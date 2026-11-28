@@ -414,7 +414,12 @@ If a pass dies or gives up after an accepted cancel, the next pass re-runs the
 run only when both markers name the exact run id, attempt and nonce and a
 cancelled step had run past its threshold. An intent marker alone, a run a
 maintainer or the concurrency group cancelled, and a run whose markers cannot
-be read are all left for a human. At attempt 3 it neither cancels nor re-runs; it
+be read are all left for a human. Every mutating call heal makes (cancel, re-run failed jobs,
+re-run one job) is classed as accepted, definitively refused (403, 404, 409 or
+422 with a GitHub error body) or unknown (a transport error, timeout, 5xx,
+other status or unparseable body). Only a definitive refusal may lead to
+another mutating call; an unknown outcome, or a deciding read that fails,
+stops the pass with a non-zero exit. At attempt 3 it neither cancels nor re-runs; it
 fails with the reason. To keep a stalled run dead, unset the variable or
 delete the draft. If `release.yml` at the run's commit cannot be read, that
 pass judges no stall and cancels or resumes nothing.

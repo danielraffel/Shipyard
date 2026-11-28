@@ -61,7 +61,7 @@ class DecideTests(unittest.TestCase):
         src = (ROOT / "scripts" / "release_draft_heal.py").read_text()
         # Every write is a POST whose endpoint is named on the same line or
         # comes from the re-run endpoint tuple; none publishes or edits a release.
-        self.assertEqual(src.count('"-X", "POST"'), 5)
+        self.assertEqual(src.count('"-X", "POST"'), 4)
         for endpoint in ("rerun-failed-jobs", "/cancel", "/rerun", "/comments", "/commits/{sha}/comments"):
             self.assertIn(endpoint, src)
         # A normal cancel only: force-cancel skips the keychain restore.
@@ -299,7 +299,8 @@ class FakeGitHub:
                  cancel_refusal: str | None = None, fail_reads_after_rerun: bool = False,
                  attempt_after_rerun=None, markers: list | None = None, marker_read_fails: bool = False,
                  marker_write_fails: bool = False, die_on_cancel: bool = False,
-                 die_on_accepted: bool = False) -> None:
+                 die_on_accepted: bool = False, outcomes: dict | None = None,
+                 final_read_fails: bool = False) -> None:
         self.now = datetime.now(timezone.utc)
         self.step_minutes_ago = step_minutes_ago
         self.step = step
@@ -325,12 +326,30 @@ class FakeGitHub:
         self.marker_write_fails = marker_write_fails
         self.die_on_cancel = die_on_cancel
         self.die_on_accepted = die_on_accepted
+        # name -> (GitHub acted on it, exception factory or None)
+        self.outcomes = dict(outcomes or {})
+        # The read right after the run settles fails (and only that one).
+        self.final_read_fails = final_read_fails
+        self._settled_reads = 0
         self.posts: list[str] = []
         self.reads: list[str] = []
         self.cancelled_at: str | None = None
 
     def stamp(self, minutes: float) -> str:
         return (self.now - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _cancel(self) -> None:
+        self.cancelled_at = self.stamp(0)
+        if self.settles:
+            self.state.update(status="completed", conclusion="cancelled")
+
+    def _mutation(self, name: str, effect) -> None:
+        """Apply ``effect`` and answer per self.outcomes[name] (default: accepted)."""
+        applies, error = self.outcomes.get(name, (True, None))
+        if applies:
+            effect()
+        if error is not None:
+            raise error()
 
     def _restart(self) -> None:
         if self.rerun_fails_fast:
@@ -355,16 +374,14 @@ class FakeGitHub:
                     raise RuntimeError("the heal runner went away before the cancel")
                 if self.cancel_refusal:
                     raise subprocess.CalledProcessError(1, ["gh"], stderr=self.cancel_refusal)
-                self.cancelled_at = self.stamp(0)
-                if self.settles:
-                    self.state.update(status="completed", conclusion="cancelled")
+                self._mutation("cancel", self._cancel)
             elif url.endswith("/rerun-failed-jobs"):
                 self.rerun_requested = True
                 if not self.failed_rerun_restarts:
-                    raise subprocess.CalledProcessError(1, ["gh"], stderr="no failed jobs (HTTP 422)")
-                self._restart()
+                    raise refusal(422, "no failed jobs")
+                self._mutation("rerun-failed-jobs", self._restart)
             elif url.endswith("/jobs/11/rerun"):
-                self._restart()
+                self._mutation("jobs/11/rerun", self._restart)
             return "{}"
         url = args[1]
         self.reads.append(url)
@@ -381,6 +398,10 @@ class FakeGitHub:
         if "/issues?" in url:
             return json.dumps([{"number": 42, "labels": [{"name": "release-blocked"}]}] if self.issue else [])
         if url.endswith("/runs/7"):
+            if self.final_read_fails and self.state["status"] == "completed" and not self.rerun_requested:
+                self._settled_reads += 1
+                if self._settled_reads == 2:
+                    raise subprocess.CalledProcessError(1, ["gh"], stderr="Bad Gateway (HTTP 502)")
             if self.fail_reads_after_rerun and self.rerun_requested:
                 raise subprocess.CalledProcessError(1, ["gh"], stderr="Bad Gateway (HTTP 502)")
             if self.die_on_poll:
@@ -417,6 +438,25 @@ class FakeGitHub:
         age = self.step_minutes_ago if self.state["status"] != "completed" else max(self.step_minutes_ago, 30)
         return json.dumps({"workflow_runs": [{"id": 7, "head_sha": "tagsha",
                                               "updated_at": self.stamp(age), **self.state}]})
+
+
+def refusal(status: int, message: str):
+    """A definitive GitHub refusal as `gh api` reports it: JSON body plus status."""
+    return subprocess.CalledProcessError(1, ["gh"], output=json.dumps({"message": message}),
+                                         stderr=f"gh: {message} (HTTP {status})")
+
+
+def _err(kind: str):
+    return {
+        "refused-422": lambda: refusal(422, "Unprocessable"),
+        "refused-403": lambda: refusal(403, "Resource not accessible by integration"),
+        "5xx": lambda: subprocess.CalledProcessError(1, ["gh"], output='{"message":"Server Error"}',
+                                                     stderr="gh: Server Error (HTTP 502)"),
+        "4xx-no-body": lambda: subprocess.CalledProcessError(1, ["gh"], stderr="gh: Unprocessable (HTTP 422)"),
+        "500-other-4xx": lambda: refusal(429, "rate limited"),
+        "transport": lambda: subprocess.CalledProcessError(1, ["gh"], stderr="dial tcp: connection reset"),
+        "timeout": lambda: subprocess.TimeoutExpired(["gh"], 120),
+    }[kind]
 
 
 MISSING = object()
@@ -481,7 +521,7 @@ class StallMainTests(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertEqual([p.rsplit("/", 1)[-1] for p in fake.posts], ["comments", "cancel", "comments", "rerun-failed-jobs"])
         self.assertEqual(fake.state["run_attempt"], 3)
-        self.assertIn("outcome is unknown", out)
+        self.assertIn("no new attempt was confirmed", out)
 
     def test_fallback_needs_positive_proof_the_attempt_did_not_advance(self) -> None:
         # Attempt 2; the first re-run request is refused, then the fresh read
@@ -498,6 +538,59 @@ class StallMainTests(unittest.TestCase):
                           attempt_after_rerun=2, issue=False)
         rc, out = heal_main(fake)
         self.assertIn("repos/o/r/actions/jobs/11/rerun", fake.posts)
+
+    def test_every_mutating_call_continues_only_on_accept_or_definitive_refusal(self) -> None:
+        R, C, F, J = ("comments", "cancel", "rerun-failed-jobs", "rerun")
+        # (call, GitHub acted, error) -> (exit code, POSTs after the intent marker)
+        table = [
+            # cancel: only an accepted cancel goes on.
+            ("cancel", True, None, 0, [C, R, F, R]),
+            ("cancel", False, "refused-422", 1, [C]),
+            ("cancel", False, "refused-403", 1, [C]),
+            ("cancel", True, "5xx", 1, [C]),
+            ("cancel", True, "transport", 1, [C]),
+            ("cancel", True, "timeout", 1, [C]),
+            ("cancel", False, "4xx-no-body", 1, [C]),
+            # rerun-failed-jobs: a definitive refusal may fall back; unknown never.
+            ("rerun-failed-jobs", True, None, 0, [C, R, F, R]),
+            ("rerun-failed-jobs", False, "refused-422", 0, [C, R, F, J, R]),
+            ("rerun-failed-jobs", False, "refused-403", 0, [C, R, F, J, R]),
+            ("rerun-failed-jobs", True, "5xx", 1, [C, R, F]),
+            ("rerun-failed-jobs", False, "5xx", 1, [C, R, F]),
+            ("rerun-failed-jobs", True, "transport", 1, [C, R, F]),
+            ("rerun-failed-jobs", True, "timeout", 1, [C, R, F]),
+            ("rerun-failed-jobs", False, "4xx-no-body", 1, [C, R, F]),
+            ("rerun-failed-jobs", False, "500-other-4xx", 1, [C, R, F]),
+            # job rerun (reached through a refused first request): nothing follows it.
+            ("jobs/11/rerun", True, None, 0, [C, R, F, J, R]),
+            ("jobs/11/rerun", False, "refused-422", 1, [C, R, F, J]),
+            ("jobs/11/rerun", True, "5xx", 1, [C, R, F, J]),
+            ("jobs/11/rerun", True, "timeout", 1, [C, R, F, J]),
+        ]
+        for call, acted, error, rc_want, posts_want in table:
+            with self.subTest(call=call, acted=acted, error=error):
+                outcomes = {call: (acted, _err(error) if error else None)}
+                if call == "jobs/11/rerun":
+                    outcomes["rerun-failed-jobs"] = (False, _err("refused-422"))
+                fake = FakeGitHub(step_minutes_ago=45, attempt=1, outcomes=outcomes)
+                rc, out = heal_main(fake)
+                self.assertEqual(rc, rc_want, out)
+                self.assertEqual([p.rsplit("/", 1)[-1] for p in fake.posts[1:]], posts_want, out)
+                self.assertLessEqual(fake.state["run_attempt"], heal.MAX_ATTEMPTS)
+
+    def test_classification_of_mutation_errors(self) -> None:
+        for kind, want in (("refused-422", heal.REFUSED), ("refused-403", heal.REFUSED), ("5xx", heal.UNKNOWN),
+                           ("4xx-no-body", heal.UNKNOWN), ("500-other-4xx", heal.UNKNOWN),
+                           ("transport", heal.UNKNOWN), ("timeout", heal.UNKNOWN)):
+            with self.subTest(kind=kind):
+                self.assertEqual(heal.classify_mutation_error(_err(kind)())[0], want)
+
+    def test_an_unreadable_final_read_is_a_failure_not_success(self) -> None:
+        fake = FakeGitHub(step_minutes_ago=45, issue=False, final_read_fails=True)
+        rc, out = heal_main(fake)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("outcome unknown", out)
+        self.assertNotIn("rerun-failed-jobs", " ".join(fake.posts))
 
     def test_an_api_error_after_the_cancel_does_not_abort_the_pass(self) -> None:
         fake = FakeGitHub(step_minutes_ago=45, poll_errors=2, issue=False)

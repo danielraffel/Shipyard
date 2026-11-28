@@ -345,9 +345,56 @@ def cargo_version(cargo_toml: Path) -> str:
     return m.group(1)
 
 
+GH_TIMEOUT_SECS = 120
+
+
 def _gh(*args: str) -> str:
-    out = subprocess.run(["gh", *args], check=True, capture_output=True, text=True)
+    out = subprocess.run(["gh", *args], check=True, capture_output=True, text=True, timeout=GH_TIMEOUT_SECS)
     return out.stdout
+
+
+ACCEPTED = "accepted"
+REFUSED = "refused"
+UNKNOWN = "unknown"
+# 4xx statuses GitHub documents as rejecting the request without acting on it.
+NON_MUTATING_STATUSES = frozenset({403, 404, 409, 422})
+
+
+def classify_mutation_error(exc: BaseException) -> tuple[str, str]:
+    """(REFUSED or UNKNOWN, detail) for a failed mutating ``gh api`` call.
+
+    Only a documented non-mutating 4xx with a parseable GitHub error body
+    (JSON with a ``message``) is a definitive refusal. A transport error, a
+    timeout, a 5xx, any other status, or an unparseable body leaves the
+    request's effect unknown: GitHub may have acted on it.
+    """
+    if not isinstance(exc, subprocess.CalledProcessError):
+        return UNKNOWN, f"{type(exc).__name__}: {exc}"
+    stderr = (exc.stderr or "").strip()
+    m = re.search(r"\(HTTP (\d{3})\)", stderr)
+    status = int(m.group(1)) if m else None
+    try:
+        body = json.loads(exc.stdout or "")
+    except (json.JSONDecodeError, TypeError):
+        body = None
+    message = body.get("message") if isinstance(body, dict) else None
+    if status in NON_MUTATING_STATUSES and isinstance(message, str) and message:
+        return REFUSED, f"HTTP {status}: {message}"
+    return UNKNOWN, f"HTTP {status if status else 'unknown'}: {stderr or 'no detail'}"
+
+
+def mutate(endpoint: str) -> tuple[str, str]:
+    """POST ``endpoint``: (ACCEPTED | REFUSED | UNKNOWN, detail).
+
+    Only REFUSED may lead to another mutating call; UNKNOWN must stop the pass.
+    """
+    try:
+        _gh("api", "-X", "POST", endpoint)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+        outcome, detail = classify_mutation_error(exc)
+        print(f"POST {endpoint}: {outcome}: {detail}", file=sys.stderr)
+        return outcome, detail
+    return ACCEPTED, ""
 
 
 ALREADY_RUNNING = re.compile(r"already (running|in progress|queued)|currently running|in progress", re.I)
@@ -471,15 +518,6 @@ def _try_run(repo: str, run_id: int) -> dict | None:
         return None
 
 
-def _post_rerun(endpoint: str) -> bool:
-    try:
-        _gh("api", "-X", "POST", endpoint)
-        return True
-    except subprocess.CalledProcessError as exc:
-        print(f"re-run via {endpoint} refused: {(exc.stderr or '').strip()}", file=sys.stderr)
-        return False
-
-
 def _attempt_of(run: dict | None) -> int | None:
     """``run_attempt`` when it is a positive integer, else None (unknown).
 
@@ -519,9 +557,17 @@ def rerun_and_confirm(repo: str, tag: str, run_id: int, attempt: int, stall: Sta
         return 1
 
     first = f"repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs"
-    accepted = _post_rerun(first)
-    confirmed = _wait_for(restarted, timeout=RERUN_CONFIRM_SECS, poll=10, sleep=sleep) if accepted else False
+    outcome, detail = mutate(first)
+    if outcome == UNKNOWN:
+        return stop(f"the re-run request's outcome is unknown ({detail})")
+    confirmed = False
+    if outcome == ACCEPTED:
+        if not _wait_for(restarted, timeout=RERUN_CONFIRM_SECS, poll=10, sleep=sleep):
+            # Accepted but not seen: a second request could start another attempt.
+            return stop("GitHub accepted the re-run request but no new attempt was confirmed")
+        confirmed = True
     if not confirmed:
+        # Only a definitive refusal reaches the fallback.
         latest = _try_run(repo, run_id)
         if latest is None:
             return stop("the run could not be read after the re-run request, so its outcome is unknown")
@@ -537,8 +583,11 @@ def rerun_and_confirm(repo: str, tag: str, run_id: int, attempt: int, stall: Sta
             return stop(f"attempt {current} reached the cap of {MAX_ATTEMPTS}")
     if not confirmed:
         fallback = f"repos/{repo}/actions/jobs/{stall.job_id}/rerun"
-        if not (_post_rerun(fallback) and _wait_for(restarted, timeout=RERUN_CONFIRM_SECS, poll=10, sleep=sleep)):
-            return stop("the stalled run is cancelled but no re-run was confirmed")
+        outcome, detail = mutate(fallback)
+        if outcome != ACCEPTED:
+            return stop(f"the job re-run request was {outcome} ({detail})")
+        if not _wait_for(restarted, timeout=RERUN_CONFIRM_SECS, poll=10, sleep=sleep):
+            return stop("GitHub accepted the job re-run request but no new attempt was confirmed")
     message = (f"release-heal: {what} release run {run_id} ({tag}): job "
                f"`{stall.job_name}` step `{stall.step_name}` had run "
                f"{int(stall.elapsed_secs // 60)} min, over its {int(stall.threshold_secs // 60)} min "
@@ -635,13 +684,13 @@ def cancel_and_rerun(repo: str, tag: str, run: dict, stall: Stall, *, sleep=None
         print(f"::error title=Release {tag} heal did not cancel stalled run {run_id}::"
               "could not record the cancel intent on the run's commit")
         return 1
-    try:
-        _gh("api", "-X", "POST", f"repos/{repo}/actions/runs/{run_id}/cancel")
-    except subprocess.CalledProcessError as exc:
-        # Refused, including 409 (already stopping, so not by heal): heal did
-        # not cancel it, so it writes no accepted marker and re-runs nothing.
+    outcome, detail = mutate(f"repos/{repo}/actions/runs/{run_id}/cancel")
+    if outcome != ACCEPTED:
+        # Refused (409 included: already stopping, not by heal) or unknown:
+        # heal cannot show it cancelled the run, so it writes no accepted
+        # marker and re-runs nothing.
         print(f"::error title=Release {tag} heal could not cancel stalled run {run_id}::"
-              f"{(exc.stderr or '').strip() or 'no detail'}; left for a human")
+              f"cancel {outcome}: {detail or 'no detail'}; left for a human")
         return 1
     print(f"cancel accepted for run {run_id}")
     if not write_cancel_marker(repo, run, ACCEPTED_KIND,
@@ -659,7 +708,11 @@ def cancel_and_rerun(repo: str, tag: str, run: dict, stall: Stall, *, sleep=None
               f"run {run_id} is not completed {CANCEL_SETTLE_SECS // 60} min after the cancel; "
               "the next heal pass re-runs it once it stops")
         return 1
-    latest = _try_run(repo, run_id) or {}
+    latest = _try_run(repo, run_id)
+    if latest is None:
+        print(f"::error title=Release {tag} heal cannot read run {run_id} after its cancel::"
+              "outcome unknown; the next heal pass judges it")
+        return 1
     if latest.get("conclusion") != "cancelled":
         print(f"run {run_id} finished {latest.get('conclusion')} before the cancel took effect; "
               "the next heal pass judges it")
