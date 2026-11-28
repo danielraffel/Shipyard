@@ -33,11 +33,14 @@ struct Row {
 /// Rows listed as from a fork, by number.
 type Forks<'a> = &'a [u64];
 
+/// Rows listed as drafts, by number.
+type Drafts<'a> = &'a [u64];
+
 fn branch(number: u64) -> String {
     format!("feature/{number}")
 }
 
-fn listing(rows: &[Row], forks: Forks<'_>) -> String {
+fn listing(rows: &[Row], forks: Forks<'_>, drafts: Drafts<'_>) -> String {
     let nodes: Vec<_> = rows
         .iter()
         .map(|row| {
@@ -49,6 +52,7 @@ fn listing(rows: &[Row], forks: Forks<'_>) -> String {
             json!({
                 "number": row.number, "headRefName": branch(row.number), "baseRefName": row.base,
                 "headRefOid": row.head, "isCrossRepository": forks.contains(&row.number),
+                "isDraft": drafts.contains(&row.number),
                 "author": {"login": "someone"},
                 "labels": {"nodes": labels},
                 "carriedCommits": {"totalCount": row.range.len(),
@@ -80,11 +84,36 @@ fn compare(range: &[Node], parents: bool) -> String {
 
 /// Run the guard for the row numbered `p`, every other row judged `gate`.
 fn run(rows: &[Row], p: u64, gate: &dyn Fn(u64) -> Judgement) -> Option<Refusal> {
-    let listed = listing(rows, &[]);
+    run_listed(rows, rows, p, &[], gate)
+}
+
+/// [`run`], where only `listed_rows` are in the open listing (the rest are
+/// closed but still answer compares) and `drafts` are listed as drafts.
+/// An ancestry probe `of...ancestor` answers from `of`'s `main...` range.
+fn run_listed(
+    rows: &[Row],
+    listed_rows: &[Row],
+    p: u64,
+    drafts: Drafts<'_>,
+    gate: &dyn Fn(u64) -> Judgement,
+) -> Option<Refusal> {
+    let listed = listing(listed_rows, &[], drafts);
     let run_gh = |argv: &[String]| -> Result<String, String> {
         let joined = argv.join(" ");
         if joined.contains("OPEN") {
             return Ok(listed.clone());
+        }
+        if argv.iter().any(|arg| arg.ends_with("?per_page=1")) {
+            let range = joined
+                .split("compare/")
+                .nth(1)
+                .and_then(|rest| rest.split('?').next())
+                .unwrap_or_default();
+            let (of, ancestor) = range.split_once("...").unwrap_or_default();
+            let row = rows.iter().find(|row| row.head == of);
+            let reaches = of == ancestor
+                || row.is_some_and(|row| row.range.iter().any(|(sha, _)| *sha == ancestor));
+            return Ok(if reaches { "behind" } else { "diverged" }.to_owned());
         }
         for row in rows {
             if joined.contains(&format!("compare/main...{}?", row.head)) {
@@ -303,7 +332,7 @@ fn a_fork_parent_never_excuses_a_q_as_stacked_on_it() {
         },
     ];
     let refuse = |forks: Forks<'_>| {
-        let listed = listing(&rows, forks);
+        let listed = listing(&rows, forks, &[]);
         let run_gh = |argv: &[String]| -> Result<String, String> {
             let joined = argv.join(" ");
             if joined.contains("OPEN") {
@@ -333,7 +362,200 @@ fn a_fork_parent_never_excuses_a_q_as_stacked_on_it() {
         refuse(&[700]).expect("refused").token,
         "carries_unapproved_commits:#701"
     );
-    // Control: the same head-branch name in this repository is P's real
-    // branch, so Q targeting it is stacked on P.
-    assert_eq!(refuse(&[]), None);
+}
+
+/// Review 1754-r7-f1: a name chain alone never proves a stack. A transitive
+/// child Q (held) targets R's branch; R targets P's branch. Q introduced C
+/// (C is in Q's diff against R's branch), and P carries C.
+mod proof {
+    use super::*;
+
+    const C: &str = "c900000000000000000000000000000000000000";
+    const R_HEAD: &str = "ca00000000000000000000000000000000000000";
+    const STALE_R: &str = "cb00000000000000000000000000000000000000";
+    const Q_HEAD: &str = "cc00000000000000000000000000000000000000";
+    const P_HEAD: &str = "cd00000000000000000000000000000000000000";
+
+    /// P (#800): A then C merged in. R (#801) on P's branch at A. Q (#802) on
+    /// R's branch, introducing C.
+    fn world(
+        r_head: &'static str,
+        r_range: &'static [Node],
+        r_own: &'static [Node],
+        q_range: &'static [Node],
+        q_own: &'static [Node],
+    ) -> [Row; 3] {
+        [
+            Row {
+                number: 800,
+                base: "main",
+                head: P_HEAD,
+                range: &[(A, &[MAIN_TIP]), (C, &[MAIN_TIP]), (P_HEAD, &[A, C])],
+                own: &[(A, &[MAIN_TIP]), (C, &[MAIN_TIP]), (P_HEAD, &[A, C])],
+                stacked_on: None,
+            },
+            Row {
+                number: 801,
+                base: "feature/800",
+                head: r_head,
+                range: r_range,
+                own: r_own,
+                stacked_on: Some(800),
+            },
+            Row {
+                number: 802,
+                base: "feature/801",
+                head: Q_HEAD,
+                range: q_range,
+                own: q_own,
+                stacked_on: Some(801),
+            },
+        ]
+    }
+
+    /// R is up to date: it contains P's head.
+    fn fresh() -> [Row; 3] {
+        world(
+            R_HEAD,
+            &[
+                (A, &[MAIN_TIP]),
+                (C, &[MAIN_TIP]),
+                (P_HEAD, &[A, C]),
+                (R_HEAD, &[P_HEAD]),
+            ],
+            &[(R_HEAD, &[P_HEAD])],
+            &[
+                (A, &[MAIN_TIP]),
+                (C, &[MAIN_TIP]),
+                (P_HEAD, &[A, C]),
+                (R_HEAD, &[P_HEAD]),
+                (Q_HEAD, &[R_HEAD]),
+            ],
+            &[(Q_HEAD, &[R_HEAD])],
+        )
+    }
+
+    /// R is stale (or its branch was reset): it does not contain P's head.
+    fn stale() -> [Row; 3] {
+        world(
+            STALE_R,
+            &[(A, &[MAIN_TIP]), (STALE_R, &[A])],
+            &[(STALE_R, &[A])],
+            // Q branched off the stale R and introduced C.
+            &[
+                (A, &[MAIN_TIP]),
+                (STALE_R, &[A]),
+                (C, &[STALE_R]),
+                (Q_HEAD, &[C]),
+            ],
+            &[(C, &[STALE_R]), (Q_HEAD, &[C])],
+        )
+    }
+
+    #[test]
+    fn a_proven_stack_never_blocks_its_parent() {
+        assert_eq!(run(&fresh(), 800, &held), None);
+    }
+
+    #[test]
+    fn a_stack_whose_parent_head_is_not_an_ancestor_is_not_stacked() {
+        let refused = run(&stale(), 800, &held).expect("refused");
+        assert_eq!(refused.token, "carries_unapproved_commits:#802");
+        assert!(refused.detail.contains(C), "{}", refused.detail);
+    }
+}
+
+/// A closed P (its branch name reused by nothing listed) proves no stack,
+/// and neither does an unreadable ancestry compare.
+#[test]
+fn proven_stacked_needs_a_listed_parent_and_a_readable_ancestry() {
+    let child = OpenPr {
+        number: 2,
+        head_ref: "feat/child".to_owned(),
+        base_ref: "feat/p".to_owned(),
+        head_sha: "ch".to_owned(),
+        cross_repository: false,
+        author: None,
+        commits: super::CommitList::Complete(std::collections::BTreeSet::new()),
+        stacked_on: Some(1),
+        draft: Some(false),
+    };
+    let p = OpenPr {
+        number: 1,
+        head_ref: "feat/p".to_owned(),
+        base_ref: "main".to_owned(),
+        head_sha: "ph".to_owned(),
+        commits: super::CommitList::Complete(std::collections::BTreeSet::new()),
+        stacked_on: None,
+        ..child.clone()
+    };
+    let behind = |_: &[String]| -> Result<String, String> { Ok("behind".to_owned()) };
+    let both = [p.clone(), child.clone()];
+    assert_eq!(
+        super::proven_stacked(&behind, "o/r", 1, "feat/p", "ph", &both),
+        std::iter::once(2).collect()
+    );
+    // P closed: not in the listing.
+    assert!(
+        super::proven_stacked(
+            &behind,
+            "o/r",
+            1,
+            "feat/p",
+            "ph",
+            std::slice::from_ref(&child)
+        )
+        .is_empty()
+    );
+    // P listed at another head than the one under admission.
+    assert!(super::proven_stacked(&behind, "o/r", 1, "feat/p", "other", &both).is_empty());
+    // Draft unknown.
+    let unknown = [
+        OpenPr {
+            draft: None,
+            ..p.clone()
+        },
+        child.clone(),
+    ];
+    assert!(super::proven_stacked(&behind, "o/r", 1, "feat/p", "ph", &unknown).is_empty());
+    // A draft P.
+    let draft = [
+        OpenPr {
+            draft: Some(true),
+            ..p.clone()
+        },
+        child.clone(),
+    ];
+    assert!(super::proven_stacked(&behind, "o/r", 1, "feat/p", "ph", &draft).is_empty());
+    // A draft intermediate: grandchild on the child's branch.
+    let grandchild = OpenPr {
+        number: 3,
+        head_ref: "feat/grandchild".to_owned(),
+        base_ref: "feat/child".to_owned(),
+        head_sha: "gh".to_owned(),
+        ..child.clone()
+    };
+    let chain = [p.clone(), child.clone(), grandchild.clone()];
+    assert_eq!(
+        super::proven_stacked(&behind, "o/r", 1, "feat/p", "ph", &chain),
+        [2, 3].into_iter().collect()
+    );
+    let draft_mid = [
+        p.clone(),
+        OpenPr {
+            draft: Some(true),
+            ..child.clone()
+        },
+        grandchild,
+    ];
+    assert_eq!(
+        super::proven_stacked(&behind, "o/r", 1, "feat/p", "ph", &draft_mid),
+        std::iter::once(2).collect(),
+        "the draft child is stacked, but nothing proves the grandchild through it"
+    );
+    // Unreadable or diverged ancestry.
+    let failing = |_: &[String]| -> Result<String, String> { Err("HTTP 502".to_owned()) };
+    assert!(super::proven_stacked(&failing, "o/r", 1, "feat/p", "ph", &both).is_empty());
+    let diverged = |_: &[String]| -> Result<String, String> { Ok("diverged".to_owned()) };
+    assert!(super::proven_stacked(&diverged, "o/r", 1, "feat/p", "ph", &both).is_empty());
 }

@@ -88,7 +88,7 @@ fn listing(rows: &[Row]) -> String {
                 .collect();
             json!({
                 "number": row.number, "headRefName": row.head_ref, "baseRefName": row.base_ref,
-                "headRefOid": row.head, "isCrossRepository": false,
+                "headRefOid": row.head, "isCrossRepository": false, "isDraft": false,
                 "author": {"login": "someone"},
                 "labels": {"nodes": labels},
                 "carriedCommits": {"totalCount": row.range.len(),

@@ -118,7 +118,13 @@ targets the base and carries P's commits (a child opened against main, a
 pull request that merged P's branch, or a rollup that merged P's head)
 refuses P until Q's current head is approved, and so does a P carrying Q's.
 A stacked child must target its parent's branch (`shipyard pr --stacked-on
-<n>`): then it is stacked on P, and never blocks its parent, held or not.
+<n>`): then it is stacked on P, and never blocks its parent, held or not. A
+stack is proven, never read from names alone: every parent on the chain from
+Q to P (P included) must be an open, non-draft, same-repository pull request
+at its listed head, and each parent's head an ancestor of its child's head
+(one compare per link). A reused or reset branch, a closed or draft parent,
+a fork, or an unreadable compare leaves Q judged like any other pull
+request.
 Named residual: a held Q retargeted onto P's branch is stacked on P and
 clears; P's own exact-head approval, over a diff containing those commits, is
 then the only control. The refusal names the move: retarget Q onto P's head

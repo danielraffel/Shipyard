@@ -30,6 +30,7 @@ fn open(number: u64, head_ref: &str, base_ref: &str, head: &str, shas: &[&str]) 
         author: None,
         commits: CommitList::Complete(set(shas)),
         stacked_on: None,
+        draft: Some(false),
     }
 }
 
@@ -43,13 +44,30 @@ fn held() -> OpenPr {
     )
 }
 
+/// No pull request proven stacked on the candidate.
+static NO_STACK: BTreeSet<u64> = BTreeSet::new();
+
 fn candidate(commits: &BTreeSet<String>) -> Candidate<'_> {
+    with_stack(commits, &NO_STACK)
+}
+
+fn with_stack<'a>(commits: &'a BTreeSet<String>, stacked: &'a BTreeSet<u64>) -> Candidate<'a> {
     Candidate {
         number: 11369,
         base_ref: "main",
-        head_ref: "feat/real-world-inputs-t8",
         commits,
+        stacked,
     }
+}
+
+/// [`super::proven_stacked`] for candidate `number` (head branch `head_ref`,
+/// head `phead`, listed open and not a draft) among `others`, with every
+/// ancestry compare answering `ancestry`.
+fn proven(number: u64, head_ref: &str, others: &[OpenPr], ancestry: &str) -> BTreeSet<u64> {
+    let mut rows = others.to_vec();
+    rows.push(open(number, head_ref, "main", "phead", &[]));
+    let run_gh = |_: &[String]| -> Result<String, String> { Ok(ancestry.to_owned()) };
+    super::proven_stacked(&run_gh, "o/r", number, head_ref, "phead", &rows)
 }
 
 fn judge_all(judgement: &Judgement, overlaps: Vec<Carried>) -> Vec<(Carried, Judgement)> {
@@ -145,7 +163,9 @@ fn the_candidates_own_base_branch_pr_and_a_pr_stacked_on_it_never_block() {
         HELD_HEAD,
         &[OWN],
     );
-    assert!(carried(&candidate(&own), &[base_pr.clone(), stacked_on_p]).is_empty());
+    let others = [base_pr.clone(), stacked_on_p];
+    let stacked = proven(11369, "feat/real-world-inputs-t8", &others, "behind");
+    assert!(carried(&with_stack(&own, &stacked), &others).is_empty());
     // A fork's branch that happens to be named like the base is not it.
     let fork = OpenPr {
         cross_repository: true,
@@ -199,6 +219,7 @@ fn listing(prs: &[(&OpenPr, usize)]) -> serde_json::Value {
                 "baseRefName": pr.base_ref,
                 "headRefOid": pr.head_sha,
                 "isCrossRepository": pr.cross_repository,
+                "isDraft": pr.draft,
                 "author": {"login": "someone"},
                 "carriedCommits": {
                     "totalCount": total,
@@ -432,19 +453,20 @@ fn stack() -> Vec<OpenPr> {
     ]
 }
 
-fn p_candidate(commits: &BTreeSet<String>) -> Candidate<'_> {
+fn p_candidate<'a>(commits: &'a BTreeSet<String>, stacked: &'a BTreeSet<u64>) -> Candidate<'a> {
     Candidate {
         number: 11363,
         base_ref: "main",
-        head_ref: P_HEAD_BRANCH,
         commits,
+        stacked,
     }
 }
 
 #[test]
 fn transitive_descendants_of_the_candidate_never_block_it() {
     let own = set(&[P_OWN]);
-    assert!(carried(&p_candidate(&own), &stack()).is_empty());
+    let stacked = proven(11363, P_HEAD_BRANCH, &stack(), "behind");
+    assert!(carried(&p_candidate(&own, &stacked), &stack()).is_empty());
 }
 
 #[test]
@@ -452,14 +474,22 @@ fn a_cycle_in_base_chains_ends_the_walk() {
     let own = set(&[P_OWN]);
     let a = open(1, "a", "b", "ah", &[P_OWN]);
     let b = open(2, "b", "a", "bh", &[P_OWN]);
-    assert_eq!(carried(&p_candidate(&own), &[a, b]).len(), 2);
+    let others = [a, b];
+    let stacked = proven(11363, P_HEAD_BRANCH, &others, "behind");
+    assert_eq!(carried(&p_candidate(&own, &stacked), &others).len(), 2);
 }
 
 #[test]
 fn the_live_stack_through_github_reads_admits_the_origin_pr() {
-    let others = stack();
+    let mut others = stack();
+    // P (#11363) is listed open, not a draft, at the head under admission.
+    others.push(open(11363, P_HEAD_BRANCH, "main", P_OWN, &[P_OWN]));
     let run_gh = |argv: &[String]| -> Result<String, String> {
         let joined = argv.join(" ");
+        // The stack proof: each parent's head is an ancestor of its child's.
+        if argv.iter().any(|arg| arg.ends_with("?per_page=1")) {
+            return Ok("behind".to_owned());
+        }
         if joined.contains("compare/main...") {
             return Ok(json!({"total": 1, "shas": [P_OWN]}).to_string());
         }
@@ -834,6 +864,7 @@ fn over_cap_listing(number: u64, head_ref: &str, base_ref: &str, head: &str) -> 
             "baseRefName": base_ref,
             "headRefOid": head,
             "isCrossRepository": false,
+            "isDraft": false,
             "author": {"login": "someone"},
             "carriedCommits": {"totalCount": 278, "nodes": []},
         }],
@@ -1265,9 +1296,38 @@ fn an_over_cap_candidate_is_not_blocked_by_commits_q_only_inherits() {
 fn an_over_cap_candidates_base_branch_pr_and_stacked_prs_are_not_read() {
     let base_pr = open_q(1, "main", "release", Q_HEAD);
     let stacked = open_q(2, "feat/on-top", "m2/combined-reexport", Q_HEAD);
-    let reads = |_: &str| None;
+    // P itself, listed open and not a draft at the head under admission.
+    let p = open_q(229, "m2/combined-reexport", "main", BIG_HEAD);
+    // Only the stack proof's ancestry compare is read.
+    let reads = |joined: &str| {
+        joined
+            .contains(&format!("compare/{Q_HEAD}...{BIG_HEAD}?per_page=1"))
+            .then(|| Ok("behind".to_owned()))
+    };
     let mut judge = |_: &OpenPr| Judgement::Unapproved("held".to_owned());
-    assert_eq!(big_refusal(&[&base_pr, &stacked], &reads, &mut judge), None);
+    assert_eq!(
+        big_refusal(&[&base_pr, &stacked, &p], &reads, &mut judge),
+        None
+    );
+
+    // Review 1754-r7-f1: with P a draft, the name chain proves no stack, so
+    // the same Q is read and, carrying P's root unapproved, refuses.
+    let draft_p = OpenPr {
+        draft: Some(true),
+        ..p
+    };
+    let reads = |joined: &str| {
+        if graph_read(joined, Q_HEAD) {
+            return Some(Ok(graph(&[(Q_ROOT, &[MAIN_TIP]), (Q_TIP, &[Q_ROOT])])));
+        }
+        // Q's own commits against its own base (P's branch).
+        if joined.contains(&format!("compare/m2/combined-reexport...{Q_HEAD}?")) {
+            return Some(Ok(json!({"total": 2, "shas": [Q_ROOT, Q_TIP]}).to_string()));
+        }
+        probe_read(joined, Q_ROOT).then(|| Ok("behind".to_owned()))
+    };
+    let refusal = big_refusal(&[&stacked, &draft_p], &reads, &mut judge).expect("refused");
+    assert_eq!(refusal.token, "carries_unapproved_commits:#2");
 }
 
 #[test]

@@ -16,9 +16,13 @@
 //!
 //! * Q is P's own base-branch pull request (same repository, Q's head branch
 //!   is P's base); a properly stacked P never targets the steward's base.
-//! * Q is stacked on P, directly or transitively (following Q's base branch
-//!   through other open pull requests' head branches reaches P's head
-//!   branch): Q builds on P.
+//! * Q is proven stacked on P, directly or transitively ([`proven_stacked`]):
+//!   following Q's base branch through open pull requests' head branches
+//!   reaches P, every parent on the way (P included) is an open, non-draft,
+//!   same-repository pull request at its listed head, and each parent's head
+//!   is an ancestor of its child's (one compare per link). A name chain alone
+//!   proves nothing; a reused or reset branch, a closed or draft parent, a
+//!   fork, or an unreadable compare leaves Q to be judged.
 //! * Q only inherits the commit: Q "introduced" a commit only if it is in Q's
 //!   own diff against Q's own base branch (`Q.base...Q.head`), not merely
 //!   reachable from Q. A pull request stacked on another branch therefore
@@ -123,7 +127,7 @@ const SHAS_NAMED: usize = 10;
 const OPEN_PULL_COMMITS_QUERY: &str = "query($owner:String!,$name:String!,$cursor:String){\
      repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:50,after:$cursor){\
      pageInfo{hasNextPage endCursor} nodes{number headRefName headRefOid baseRefName \
-     isCrossRepository author{login} labels(first:50){nodes{name}} \
+     isCrossRepository isDraft author{login} labels(first:50){nodes{name}} \
      carriedCommits:commits(first:100){totalCount nodes{commit{oid}}}}}}}";
 
 /// The commits a pull request carries, as far as the steward read them.
@@ -151,6 +155,9 @@ pub(super) struct OpenPr {
     /// The parent pull request a `stacked:<n>` label names, the label
     /// `shipyard pr --stacked-on <n>` applies.
     pub stacked_on: Option<u64>,
+    /// Whether the pull request is a draft; `None` when the listing did not
+    /// say, which never proves a stack.
+    pub draft: Option<bool>,
 }
 
 /// The candidate under admission.
@@ -159,10 +166,10 @@ pub(super) struct Candidate<'a> {
     pub number: u64,
     /// The steward's base: P's base branch.
     pub base_ref: &'a str,
-    /// P's head branch.
-    pub head_ref: &'a str,
     /// P's commits not on the base.
     pub commits: &'a BTreeSet<String>,
+    /// The open pull requests proven stacked on P ([`proven_stacked`]).
+    pub stacked: &'a BTreeSet<u64>,
 }
 
 /// Another open pull request whose commits P may carry.
@@ -212,7 +219,7 @@ pub(super) fn carried(candidate: &Candidate<'_>, others: &[OpenPr]) -> Vec<Carri
     unrelated(
         candidate.number,
         candidate.base_ref,
-        candidate.head_ref,
+        candidate.stacked,
         others,
     )
     .filter_map(|q| match &q.commits {
@@ -233,29 +240,87 @@ pub(super) fn carried(candidate: &Candidate<'_>, others: &[OpenPr]) -> Vec<Carri
 }
 
 /// The open pull requests whose commits P must not carry unapproved: every
-/// one but P itself, P's own base-branch pull request, and those stacked on
-/// P. Pure. A labelled stack is still checked here when it is unrelated to P:
-/// the label is a repair-lane marker and never excuses Q. A Q stacked on P is
-/// excluded by the base-branch relation itself, regardless of labels, but
-/// only when P's head branch is in this repository: a fork's head branch
-/// shares only a name with this repository's branches (a fork PR from its
-/// `main` would otherwise make every Q targeting `main` look stacked on it).
+/// one but P itself, P's own base-branch pull request, and those proven
+/// stacked on P (`stacked`, see [`proven_stacked`]). Pure. A labelled stack
+/// is still checked here when it is unrelated to P: the label is a
+/// repair-lane marker and never excuses Q.
 fn unrelated<'a>(
     number: u64,
     base_ref: &'a str,
-    head_ref: &'a str,
+    stacked: &'a BTreeSet<u64>,
     others: &'a [OpenPr],
 ) -> impl Iterator<Item = &'a OpenPr> {
-    let p_cross_repository = others
-        .iter()
-        .any(|row| row.number == number && row.cross_repository);
     others
         .iter()
         .filter(move |q| q.number != number)
         // Q is P's base-branch pull request.
         .filter(move |q| q.cross_repository || q.head_ref != base_ref)
-        // Q is stacked on P, directly or through other open pull requests.
-        .filter(move |q| p_cross_repository || !stacked_on(q, head_ref, others))
+        // Q is proven stacked on P.
+        .filter(move |q| !stacked.contains(&q.number))
+}
+
+/// Which open pull requests are stacked on P (`number`, head branch
+/// `head_ref`, head `head_sha`), proven link by link. Q is stacked on P when
+/// following base branches from Q through open pull requests reaches P, and
+/// every link (child, parent) holds: the parent is an open, non-draft,
+/// same-repository pull request in the listing whose head branch is the
+/// child's base, and the parent's listed head is the child's head or an
+/// ancestor of it (one compare per link). P itself must be listed that way,
+/// at the head under admission. A name chain alone proves nothing: a reused
+/// or reset branch, a closed or draft parent, a fork, or an unreadable
+/// compare leaves Q unproven, and Q is judged like any other pull request.
+fn proven_stacked(
+    run_gh: RunGh<'_>,
+    repo: &str,
+    number: u64,
+    head_ref: &str,
+    head_sha: &str,
+    others: &[OpenPr],
+) -> BTreeSet<u64> {
+    let parent_row = |child: &OpenPr| {
+        others.iter().find(|row| {
+            row.number != child.number && !row.cross_repository && row.head_ref == child.base_ref
+        })
+    };
+    let Some(p) = others.iter().find(|row| row.number == number) else {
+        return BTreeSet::new();
+    };
+    if p.cross_repository
+        || p.draft != Some(false)
+        || p.head_ref != head_ref
+        || p.head_sha != head_sha
+    {
+        return BTreeSet::new();
+    }
+    let mut proven = BTreeSet::new();
+    for q in others.iter().filter(|q| q.number != number) {
+        let mut seen = BTreeSet::new();
+        let mut child = q;
+        let mut holds = true;
+        let mut reached = false;
+        while seen.insert(child.number) {
+            let Some(parent) = parent_row(child) else {
+                break;
+            };
+            if parent.draft != Some(false)
+                || !(parent.head_sha == child.head_sha
+                    || is_ancestor(run_gh, repo, &parent.head_sha, &child.head_sha)
+                        .unwrap_or(false))
+            {
+                holds = false;
+                break;
+            }
+            if parent.number == number {
+                reached = true;
+                break;
+            }
+            child = parent;
+        }
+        if holds && reached {
+            proven.insert(q.number);
+        }
+    }
+    proven
 }
 
 /// A `carries_unapproved_commits` refusal also names the move that clears a
@@ -288,27 +353,6 @@ fn stacked_label_parent(name: &str) -> Option<u64> {
 
 /// The label prefix `shipyard pr --stacked-on <n>` applies, as `stacked:<n>`.
 pub(in crate::app) const STACKED_LABEL_PREFIX: &str = "stacked:";
-
-/// Whether `q`'s base-branch chain, followed through other open (same
-/// repository) pull requests' head branches, reaches `head_ref`. Pure; a cycle
-/// ends the walk.
-fn stacked_on(q: &OpenPr, head_ref: &str, others: &[OpenPr]) -> bool {
-    let mut seen = BTreeSet::new();
-    let mut base = q.base_ref.as_str();
-    while seen.insert(base) {
-        if base == head_ref {
-            return true;
-        }
-        match others
-            .iter()
-            .find(|r| !r.cross_repository && r.head_ref == base)
-        {
-            Some(parent) => base = parent.base_ref.as_str(),
-            None => return false,
-        }
-    }
-    false
-}
 
 /// What an overlap with `q` narrows to once `q`'s own diff is read.
 #[derive(Debug)]
@@ -842,11 +886,12 @@ pub(super) fn refusal_with(
         Ok(others) => others,
         Err(error) => return Some(unreadable(error.clone())),
     };
+    let stacked = proven_stacked(run_gh, repo, number, head_ref, head_sha, others);
     let candidate = Candidate {
         number,
         base_ref: base,
-        head_ref,
         commits: &own,
+        stacked: &stacked,
     };
     let overlaps = carried(&candidate, others);
     let mut judged = Vec::with_capacity(overlaps.len());
@@ -980,7 +1025,8 @@ fn over_cap_refusal(
     };
     let mut judged = Vec::new();
     let mut probes_left = MAX_REVERSE_PROBES;
-    for q in unrelated(number, base, head_ref, others) {
+    let stacked = proven_stacked(run_gh, repo, number, head_ref, head_sha, others);
+    for q in unrelated(number, base, &stacked, others) {
         let roots = cache
             .roots
             .entry((q.number, q.head_sha.clone()))
@@ -1352,6 +1398,7 @@ fn parse_open_pr(run_gh: RunGh<'_>, repo: &str, node: &Value) -> Result<OpenPr, 
             .flatten()
             .filter_map(|label| label.get("name").and_then(Value::as_str))
             .find_map(stacked_label_parent),
+        draft: node.get("isDraft").and_then(Value::as_bool),
     })
 }
 
