@@ -96,8 +96,8 @@ a head that carries another open pull request's unapproved commits. Before it
 enqueues or merges pull request P, it reads P's commits that are not on the
 base (the compare API `base...head`) and, once per pass, the commits of every
 other open pull request in the repository. If P carries any commit of a pull
-request Q whose current head is not approved, and that commit is Q's (see
-below), P is refused with `blocked_on=carries_unapproved_commits:#Q`, and
+request Q whose current head is not approved (a counted HOLD, or no counted
+APPROVE), P is refused with `blocked_on=carries_unapproved_commits:#Q`, and
 `blocked_detail` names the shared commits and why Q is not approved. Commits
 already on the base never count, nor does a shared commit whose change the base tip
 already has under other shas (a non-merge commit with the patch-id of a
@@ -110,38 +110,15 @@ Q when it is P's own base-branch
 pull request, is stacked on P (following its base branch through other open
 pull requests' head branches reaches P's head branch), only inherits the
 commit (a commit counts as Q's only if it is in Q's own diff against Q's own
-base branch), or P's branch held the commit first. Whose a shared commit
-is, is read from GitHub's repository activity log
-(`GET /repos/{owner}/{repo}/activity?ref=refs/heads/<branch>`), which records
-every sha each branch moved to with the server's timestamp; graph shape,
-labels, opening order and verdict times never decide it, since the graph is
-the same whether Q branched off P or P took Q's commits. A commit Q introduced
-is P's own exactly when P's branch, in its current life (from its last
-creation), held it strictly before Q's branch did. A child stacked on P that
-targets the base, held or unreviewed, therefore never blocks its parent, and
-each parent of a child built on several parents is settled on its own. A
-commit that came to P from Q (P merged Q, was reset or fast-forwarded onto Q,
-or cherry-picked the same sha) stays Q's and refuses P while Q's current head
-is not approved, however recent P's approval or however old Q's HOLD. An
-unreadable log, a log of Q's branch that is not whole and current (it must
-start at a creation no later than Q was opened, chain each entry's `before`
-to the previous `after`, end at Q's listed head, and show every shared
-commit Q holds), a log of P's branch with a gap, a deletion not followed by
-a creation (in the log's own order, not by timestamp), or another entry in
-the same second as the creation that starts its current life, a log whose
-times run backwards, any log entry that is malformed (every field present
-and well typed, its `ref` naming the branch, its shas fitting its kind;
-nothing is skipped), a compare over the cap, more than 60 logged entries (each log
-is one read of at most 61 entries, newest first, never paged), a
-cross-repository branch, or equal times leave the commit Q's. Ownership
-follows push order, not intent: a child pushed before its parent, or in the
-same second, owns the shared commits, and the detail says which
-branch held it first or why that could not be settled. An over-cap Q, and
-every overlap of an over-cap P (more than 250 commits), are cleared only by
-Q's approval. Named residuals: the log's retention bounds what can be proved
-(an expired entry can only make a commit Q's), and a commit that reached P's
-branch first through some third branch counts as P's, though P's reviewer
-approved a diff containing it. Land or
+base branch). Nothing else excuses Q: not head ancestry, a `stacked:<n>`
+label, the opening order, `Supersedes #n`, the clean-replacement marker, or
+which first-parent chain a shared commit sits on, since the commit graph
+cannot say whether Q branched off P or P took Q's commits. So a Q that
+targets the base and carries P's commits (a child opened against main, a
+pull request that merged P's branch, or a rollup that merged P's head)
+refuses P until Q's current head is approved, and so does a P carrying Q's.
+A stacked child must target its parent's branch (`shipyard pr --stacked-on
+<n>`): then it is stacked on P, and never blocks its parent, held or not. Land or
 approve Q first, or drop its commits from P; a branch built on another pull
 request should target that pull request's branch. At most 250 commits are read
 per pull request. A Q whose listing is larger (for example a stacked pull
@@ -194,8 +171,9 @@ its own size; the reverse root probe ends that. On 2026-11-08 three ready
 pull requests on main were each held by a stacked pull request that had merged
 their branch; every shared commit was on the held pull request's own
 first-parent chain, and the stacked pull request, whose base is not main, was
-never going to be reviewed. Ownership by first arrival ends that: those
-commits reached the ready pull requests' branches first.)
+never going to be reviewed. Retargeting such a pull request onto the branch
+it builds on clears it; a first-parent rule that cleared it in place was
+removed, because it also cleared commits the held pull request introduced.)
 
 No stacking by default: `shipyard pr` refuses a base other than the
 configured one unless `--stacked-on <n>` names the open parent pull request,
@@ -427,7 +405,7 @@ close anything. See [superseded-close.md](superseded-close.md).
 | `ejected_same_head:<cause>:needs_new_head` | The same, under the retry discipline ([Ejection guards](#ejection-guards)): `<cause>` is `failed_checks` with no infrastructure signature, `merge_conflict`, or `invalid_merge_commit`. Only a new head moves it; for `invalid_merge_commit` or `merge_conflict`, merge the base once and push once | author or repair lane |
 | `generated_path_batch:#<n>` | Approved and green, but this head changes a generated path (`[auto_merge] generated_paths`) that queued entry `#<n>` also changes; `blocked_detail` names the shared paths. Not an error: the steward admits it on the first pass after `#<n>` leaves the queue | steward (nothing to do) |
 | `waiting_full_test_tier`, `waiting_enqueue_requirements` | Admission waits on a deferred check tier or a GitHub requirement | CI |
-| `carries_unapproved_commits:#Q` | Approved and green, but carries commits that open pull request #Q introduced first, whose head is not approved; `blocked_detail` names the commits and which branch held them first | Q's reviewer, or the author: drop Q's commits |
+| `carries_unapproved_commits:#Q` | Approved and green, but carries commits of open pull request #Q, whose head is not approved; `blocked_detail` names the commits | Q's reviewer, or the author: drop Q's commits |
 | `carried_commits_over_cap:#N`, `carried_commits_unreadable` | Whether the head carries unapproved commits could not be proven (an unapproved #N whose own diff is over 250 commits while P has more than 50 commits to probe and #N's head reaches a root of P's commits, or P's commits have more than 50 roots; for a P over 250 commits, an unapproved #N whose own commits are over 250, have more than 50 roots, or exceed P's 100 probes; or a failed read) | author, or next pass |
 | `revalidating` | The head or queue changed during the pass | next pass |
 | `waiting_code_owner:<owners>` | Approved and green, but the base's ruleset requires a code-owner review and no owner `CODEOWNERS` (at the base) assigns to a changed file has approved this exact head. The steward asks GitHub nothing and records no mutation; it posts one comment per head mentioning the owners (`+`-joined in the token). It never reads `reviewDecision`, which is `null` on a base that requires zero approvals even after the owner approves. A team or e-mail owner, or a file the PR author owns, is left to GitHub | code owner |

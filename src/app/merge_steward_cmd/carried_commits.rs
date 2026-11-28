@@ -26,32 +26,14 @@
 //!   keeps P admissible when P's own commit reached Q through a chain. A pull
 //!   request that merges another pull request's branch still has those
 //!   commits in its own diff and is still caught.
-//! * Q introduced the commit, but P's branch held it first: P owns it (see
-//!   [`ownership`]). Head ancestry, labels (`stacked:<n>`), opening order,
-//!   `Supersedes #n`, the clean-replacement marker and verdict times never
-//!   decide whose a shared commit is: the commit graph is the same whether Q
-//!   branched off P or P took Q's commits. GitHub's repository activity log
-//!   records, with the server's timestamp, every sha each branch moved to,
-//!   so a shared commit is P's exactly when P's branch (in its current life)
-//!   held it strictly before Q's branch did. A child stacked on P that
-//!   targets the base, held or unreviewed, therefore never blocks P, a
-//!   parent with several children or a child built on several parents is
-//!   settled pair by pair, and a commit that came to P from Q (P merged Q,
-//!   was reset or fast-forwarded onto Q, or cherry-picked the same sha)
-//!   stays Q's: while Q's current head is not approved it refuses P, however
-//!   recent P's approval or however old Q's HOLD. An unreadable log, a log of
-//!   Q's branch that is not whole and current (see [`ownership`]), a compare
-//!   over the cap, more logged entries than the read limit, a
-//!   cross-repository branch, or equal times leave the commit Q's, and the
-//!   refusal says so. Ownership follows push order, not intent: a child
-//!   pushed before its parent, or in the same second, owns the shared
-//!   commits.
-//!   Ownership is read only for an overlap whose shared commits are listed:
-//!   an over-cap Q, and every overlap of an over-cap P, clear only by Q's
-//!   approval. Named residuals: the log's retention bounds what can be
-//!   proved (an expired entry can only make a commit Q's); and a commit that
-//!   reached P's branch first through some third branch is P's, though P's
-//!   reviewer approved a diff containing it.
+//! * Never excused otherwise: not head ancestry, not a `stacked:<n>` label,
+//!   not the opening order, not `Supersedes #n` or the clean-replacement
+//!   marker, and not which first-parent chain a shared commit sits on. The
+//!   commit graph cannot say whether Q branched off P or P took Q's commits,
+//!   so a Q that targets the base and carries P's commits (or P carrying
+//!   Q's) refuses until Q's current head is approved. A stacked child must
+//!   target its parent's branch (`shipyard pr --stacked-on <n>`): then it is
+//!   stacked on P above, and never blocks its parent.
 //! * A carried commit whose change is already on the base under other shas
 //!   (a merge that only re-applies landed content, a cherry-pick with the
 //!   base's patch-id and matching changed entries): see [`landed`]. The
@@ -138,7 +120,7 @@ const SHAS_NAMED: usize = 10;
 const OPEN_PULL_COMMITS_QUERY: &str = "query($owner:String!,$name:String!,$cursor:String){\
      repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:50,after:$cursor){\
      pageInfo{hasNextPage endCursor} nodes{number headRefName headRefOid baseRefName \
-     isCrossRepository createdAt author{login} labels(first:50){nodes{name}} \
+     isCrossRepository author{login} labels(first:50){nodes{name}} \
      carriedCommits:commits(first:100){totalCount nodes{commit{oid}}}}}}}";
 
 /// The commits a pull request carries, as far as the steward read them.
@@ -166,8 +148,6 @@ pub(super) struct OpenPr {
     /// The parent pull request a `stacked:<n>` label names, the label
     /// `shipyard pr --stacked-on <n>` applies.
     pub stacked_on: Option<u64>,
-    /// When the pull request was opened (GitHub's `createdAt`), when listed.
-    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// The candidate under admission.
@@ -252,9 +232,8 @@ pub(super) fn carried(candidate: &Candidate<'_>, others: &[OpenPr]) -> Vec<Carri
 /// The open pull requests whose commits P must not carry unapproved: every
 /// one but P itself, P's own base-branch pull request, and those stacked on
 /// P. Pure. A labelled stack is still checked here when it is unrelated to P:
-/// the label is a repair-lane marker and never excuses Q (whose a shared
-/// commit is, is settled by [`ownership`]). A Q stacked on P is excluded by
-/// the base-branch relation itself, regardless of labels.
+/// the label is a repair-lane marker and never excuses Q. A Q stacked on P is
+/// excluded by the base-branch relation itself, regardless of labels.
 fn unrelated<'a>(
     number: u64,
     base_ref: &'a str,
@@ -637,10 +616,8 @@ pub(super) struct PassCache {
     /// every over-cap candidate and admission path in the pass.
     roots: BTreeMap<(u64, String), Result<Roots, String>>,
     /// Commit graphs (`base...head` with parents), by `(base, head)`, read
-    /// once per pass: own diffs, and each logged head for [`ownership`].
+    /// once per pass.
     graphs: GraphCache,
-    /// Branch activity logs, by branch, for [`ownership`].
-    activity: ownership::ActivityCache,
 }
 
 impl PassCache {
@@ -843,13 +820,7 @@ pub(super) fn refusal_with(
         commits: &own,
     };
     let overlaps = carried(&candidate, others);
-    // P's own row: whether its branch is in this repository's activity log.
-    let p_cross_repository = others
-        .iter()
-        .find(|row| row.number == number)
-        .is_none_or(|row| row.cross_repository);
     let mut judged = Vec::with_capacity(overlaps.len());
-    let mut notes = Vec::new();
     for overlap in overlaps {
         let q = others
             .iter()
@@ -868,124 +839,11 @@ pub(super) fn refusal_with(
         ) else {
             continue;
         };
-        let Some(settled) = without_p_owned(
-            settled,
-            run_gh,
-            repo,
-            base,
-            (number, head_ref, p_cross_repository),
-            q,
-            (&mut cache.activity, &mut cache.graphs),
-            &mut notes,
-        ) else {
-            continue;
-        };
         if let Some(settled) = landed::without_landed_commits(run_gh, repo, base, settled) {
             judged.push(settled);
         }
     }
-    decide(base, &judged).map(|mut refusal| {
-        // Only notes for a pull request the refusal still names.
-        for (q, note) in notes {
-            if judged.iter().any(|(carried, _)| carried.number() == q) {
-                refusal.detail.push_str(&note);
-            }
-        }
-        refusal
-    })
-}
-
-/// Drop from a refusing overlap with `q` the shared commits P owns: those
-/// P's branch held strictly before `q`'s did ([`ownership`]). `None` when
-/// every shared commit is P's. An approved `q` and an unbounded overlap are
-/// returned as they are. When ownership cannot be settled the overlap is kept
-/// whole, and `notes` says why; when commits stay `q`'s, `notes` says that.
-#[allow(clippy::too_many_arguments)]
-fn without_p_owned(
-    settled: (Carried, Judgement),
-    run_gh: RunGh<'_>,
-    repo: &str,
-    base: &str,
-    (number, head_ref, p_cross_repository): (u64, &str, bool),
-    q: &OpenPr,
-    (activity, graphs): (&mut ownership::ActivityCache, &mut GraphCache),
-    notes: &mut Vec<(u64, String)>,
-) -> Option<(Carried, Judgement)> {
-    Some(match settled {
-        (
-            Carried::Shares {
-                number: q_number,
-                head_sha: q_head,
-                shared,
-            },
-            judgement,
-        ) if judgement != Judgement::Approved
-            // An over-cap Q (its own diff over the cap, narrowed by probing)
-            // clears only through its approval: ownership is never read for
-            // it, since the walk cannot see all of Q's commits.
-            && !matches!(
-                graphs.get(&(q.base_ref.clone(), q.head_sha.clone())),
-                Some(Ok(CommitGraph::OverCap { .. }))
-            ) =>
-        {
-            match ownership::p_owned(
-                run_gh,
-                repo,
-                base,
-                head_ref,
-                p_cross_repository,
-                q,
-                &shared,
-                activity,
-                graphs,
-            ) {
-                Ok(owned) => {
-                    let kept: Vec<String> = shared
-                        .iter()
-                        .filter(|sha| !owned.contains(*sha))
-                        .cloned()
-                        .collect();
-                    if kept.is_empty() {
-                        return None;
-                    }
-                    notes.push((
-                        q_number,
-                        format!(
-                            "; #{q_number}'s branch held {} of them before #{number}'s did \
-                             (repository activity log), so they are #{q_number}'s",
-                            kept.len()
-                        ),
-                    ));
-                    (
-                        Carried::Shares {
-                            number: q_number,
-                            head_sha: q_head,
-                            shared: kept,
-                        },
-                        judgement,
-                    )
-                }
-                Err(error) => {
-                    notes.push((
-                        q_number,
-                        format!(
-                            "; which branch held #{q_number}'s shared commits first could not \
-                             be settled ({error}), so they count as #{q_number}'s"
-                        ),
-                    ));
-                    (
-                        Carried::Shares {
-                            number: q_number,
-                            head_sha: q_head,
-                            shared,
-                        },
-                        judgement,
-                    )
-                }
-            }
-        }
-        settled => settled,
-    })
+    decide(base, &judged)
 }
 
 /// Q's approval is judged only at the head the listing saw, so the live
@@ -1465,10 +1323,6 @@ fn parse_open_pr(run_gh: RunGh<'_>, repo: &str, node: &Value) -> Result<OpenPr, 
             .flatten()
             .filter_map(|label| label.get("name").and_then(Value::as_str))
             .find_map(stacked_label_parent),
-        created_at: node
-            .get("createdAt")
-            .and_then(Value::as_str)
-            .and_then(|at| at.parse().ok()),
     })
 }
 
@@ -1491,8 +1345,6 @@ fn rest_commits(run_gh: RunGh<'_>, repo: &str, number: u64) -> Result<BTreeSet<S
 }
 
 mod landed;
-
-mod ownership;
 
 #[cfg(test)]
 mod stacked_verdict_tests;

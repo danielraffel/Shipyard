@@ -10,10 +10,10 @@
 //! history), so a guard that excused Q on ancestry would admit P in the held
 //! and unapproved cases.
 //!
-//! No label, opening order or ancestry excuses Q: which pull request owns a
-//! shared commit is read from the repository activity log (see
-//! `parent_child_tests`). These fixtures serve no log, so every shared
-//! commit here counts as Q's.
+//! No label, opening order or ancestry excuses Q: a Q that targets the base
+//! and shares commits with P refuses P until Q's current head is approved. A
+//! stacked child targets its parent's branch instead (see
+//! `parent_child_tests`).
 
 use std::cell::{Cell, RefCell};
 
