@@ -47,34 +47,26 @@
 //! unread. The summary tokens are `mq_stall=#<pr>:run:<id>:job:<id>:<age>m`
 //! and `pr_stall=...`.
 //!
-//! **Recover** (`[auto_merge] mq_stall_recover`, `off | shadow | apply`,
-//! default off; queue head only). `shadow`, or `apply` on a pass that does
-//! not apply, reports `would_cancel` and writes nothing; a pull request stall
-//! only ever reports `would_cancel`. Under `apply` the steward cancels the
-//! stalled run once per run id, under the run mutation guard, after a fresh
-//! read shows the entry is still the head on the same group and the job is
-//! still queued with no runner. At most one cancel per repository per pass,
-//! at most one per pull request in [`PER_PR_WINDOW_SECS`] (a re-enqueued head
-//! gets a new run id), and at most `mq_stall_max_cancels_per_hour` (default
-//! 3) per repository per hour. Every attempt is a receipt in the steward
-//! ledger.
+//! **Report** (`[auto_merge] mq_stall_recover` and `pr_stall_recover`, each
+//! `off | shadow`, default off). `shadow` adds `would_cancel` for each stall
+//! of its kind; nothing is ever cancelled. `apply` is read as `shadow` with a
+//! `config_error`: a recovery that acts is a follow-up, built from at least
+//! 48 hours of shadow data compared with what actually happened.
 //!
-//! **Prove** ([`progress`]), on a later pass, from a fresh run read:
-//! recovered only when the run concluded `cancelled` and the pull request
-//! moved: it left the open set, sits in the queue on a different group, has
-//! a newer merge-group run, or this pass enqueued it again. Until
-//! [`RECOVERY_WINDOW_SECS`] after the act a receipt that has not moved stays
-//! pending. After it the receipt becomes `unrecovered`
-//! (`mq_stall_unrecovered`) and that run is never cancelled again. A failed
-//! run read keeps the receipt pending for at most [`PROGRESS_UNREAD_SECS`].
+//! **Evidence.** Every job listing is validated before it decides anything
+//! ([`read_jobs`]): unique positive job ids, as many distinct jobs as
+//! `total_count`, each `run_id` equal to the run read, every deciding field
+//! of its type, status and conclusion from GitHub's closed sets, and sane
+//! times (none more than [`CLOCK_SKEW_SECS`] in the future, `started_at`
+//! never before `created_at`). A listing that fails any of these is unread.
 
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
-use super::{MutationControl, PrReport, RepoObservation, StewardLedger};
+use super::RepoObservation;
 use crate::merge_steward::StewardRun;
 use crate::merge_steward::mq_stall::{MqStallMode, MqStallPolicy};
 
@@ -82,29 +74,15 @@ use crate::merge_steward::mq_stall::{MqStallMode, MqStallPolicy};
 pub(super) const MAX_TARGET_READS: usize = 15;
 /// The most job reads one pass spends looking for witnesses.
 pub(super) const MAX_WITNESS_READS: usize = 10;
-/// A receipt's outcome while its cancel is in flight; saved before the cancel.
-pub(super) const INTENT: &str = "pending";
-/// What a later pass reads an intent with no outcome as: the cancel may or
-/// may not have landed. It counts against every limit like any attempt.
-pub(super) const CANCEL_UNKNOWN: &str = "cancel_unknown";
 /// A witness must be created at least this long after the stalled job, so a
 /// batch sibling taking the one free runner never counts.
 pub(super) const WITNESS_MARGIN_SECS: i64 = 300;
-/// At most one stall cancel per pull request in this window.
-pub(super) const PER_PR_WINDOW_SECS: i64 = 6 * 3600;
-/// A receipt is proved no sooner than this after its last act.
-pub(super) const PROGRESS_MIN_SECS: i64 = 60;
-/// How long the entry may take to move after the act before the receipt is
-/// unrecovered. Vellum #825, cancelled by hand at 04:56Z on 2026-11-28, was
-/// ejected at 04:57 and re-enqueued by the steward at 05:33.
-pub(super) const RECOVERY_WINDOW_SECS: i64 = 3600;
-/// How long a receipt may wait on a run read that keeps failing.
-pub(super) const PROGRESS_UNREAD_SECS: i64 = 3600;
-/// Receipts older than this are dropped once proved.
-const RECEIPT_RETENTION_DAYS: i64 = 7;
+/// How far in the future a job time may be before the listing is refused:
+/// GitHub's clock and ours differ by seconds, never minutes.
+pub(super) const CLOCK_SKEW_SECS: i64 = 120;
 
 /// Which stall.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Kind {
     /// The queue head's merge-group run.
@@ -266,7 +244,11 @@ pub(super) fn parse_job(row: &Value) -> Result<Job, String> {
             .and_then(Value::as_u64)
             .filter(|id| *id > 0)
             .ok_or_else(|| "a workflow job had no id".to_owned())?,
-        run_id: row.get("run_id").and_then(Value::as_u64).unwrap_or(0),
+        run_id: row
+            .get("run_id")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0)
+            .ok_or_else(|| "a workflow job had no positive run_id".to_owned())?,
         name: text("name").unwrap_or_default(),
         status: closed(
             row.get("status").and_then(Value::as_str),
@@ -292,11 +274,14 @@ fn read_value(
     serde_json::from_str(&raw).map_err(|error| format!("malformed JSON from `{path}`: {error}"))
 }
 
-/// The jobs of one run's latest attempt, one page, proved complete.
+/// The jobs of one run's latest attempt, one page, validated: every row
+/// parses ([`parse_job`]), names this run, has a unique id, the distinct
+/// count equals `total_count`, and its times are sane at `now`.
 pub(super) fn read_jobs(
     run_gh: &dyn Fn(&[String]) -> Result<String, String>,
     repo: &str,
     run_id: u64,
+    now: DateTime<Utc>,
 ) -> Result<Vec<Job>, String> {
     let value = read_value(
         run_gh,
@@ -306,8 +291,57 @@ pub(super) fn read_jobs(
         .get("jobs")
         .and_then(Value::as_array)
         .ok_or_else(|| format!("run {run_id} jobs answer had no jobs"))?;
-    super::merge_group_stall::complete_page(&value, rows.len(), "workflow jobs")?;
-    rows.iter().map(parse_job).collect()
+    let jobs = rows.iter().map(parse_job).collect::<Result<Vec<_>, _>>()?;
+    validate_listing(&value, &jobs, run_id, now)?;
+    Ok(jobs)
+}
+
+/// The listing checks [`read_jobs`] applies after parsing.
+pub(super) fn validate_listing(
+    answer: &Value,
+    jobs: &[Job],
+    run_id: u64,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    let total = answer
+        .get("total_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("run {run_id} jobs answer had no numeric total_count"))?;
+    let mut ids = std::collections::BTreeSet::new();
+    for job in jobs {
+        if job.run_id != run_id {
+            return Err(format!(
+                "job {} names run {}, not run {run_id}",
+                job.id, job.run_id
+            ));
+        }
+        if !ids.insert(job.id) {
+            return Err(format!("run {run_id} lists job {} twice", job.id));
+        }
+    }
+    if ids.len() as u64 != total {
+        return Err(format!(
+            "run {run_id} lists {} distinct jobs, total_count says {total}",
+            ids.len()
+        ));
+    }
+    let latest = now + chrono::Duration::seconds(CLOCK_SKEW_SECS);
+    for job in jobs {
+        for (what, at) in [
+            ("created_at", job.created_at),
+            ("started_at", job.started_at),
+        ] {
+            if at.is_some_and(|at| at > latest) {
+                return Err(format!("job {}'s {what} is in the future", job.id));
+            }
+        }
+        if let (Some(created), Some(started)) = (job.created_at, job.started_at)
+            && started < created
+        {
+            return Err(format!("job {} started before it was created", job.id));
+        }
+    }
+    Ok(())
 }
 
 /// A workflow's runs created at or after `since`, newest page only: a
@@ -505,6 +539,7 @@ fn targets<'a>(
 struct Reader<'a> {
     run_gh: &'a dyn Fn(&[String]) -> Result<String, String>,
     repo: &'a str,
+    now: DateTime<Utc>,
     cache: BTreeMap<u64, Vec<Job>>,
     reads: usize,
 }
@@ -515,7 +550,7 @@ impl Reader<'_> {
             return Ok(jobs.clone());
         }
         self.reads += 1;
-        let jobs = read_jobs(self.run_gh, self.repo, run_id)?;
+        let jobs = read_jobs(self.run_gh, self.repo, run_id, self.now)?;
         self.cache.insert(run_id, jobs.clone());
         Ok(jobs)
     }
@@ -544,6 +579,7 @@ pub(super) fn detect(
     let mut reader = Reader {
         run_gh,
         repo: &observation.repo,
+        now,
         cache: BTreeMap::new(),
         reads: 0,
     };
@@ -737,509 +773,14 @@ pub(super) fn detect(
     detection
 }
 
-/// One cancel attempt, kept so it happens once per run.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub(super) struct Receipt {
-    /// `OWNER/REPO`.
-    pub(super) repo: String,
-    #[serde(default)]
-    pub(super) kind: Kind,
-    pub(super) pr: u64,
-    pub(super) run_id: u64,
-    pub(super) job_id: u64,
-    /// The group head (merge queue) or the pull request head.
-    #[serde(alias = "group_sha")]
-    pub(super) head_sha: String,
-    /// RFC 3339.
-    pub(super) at: String,
-    /// `cancelled` or `failed: ...`.
-    pub(super) outcome: String,
-    /// `recovered: ...` or `unrecovered: ...`; absent until proved.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) progress: Option<String>,
-    /// When the progress was proved, RFC 3339.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) proved_at: Option<String>,
-}
-
-fn parse_at(text: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(text)
-        .ok()
-        .map(|at| at.with_timezone(&Utc))
-}
-
-impl Receipt {
-    fn at(&self) -> Option<DateTime<Utc>> {
-        parse_at(&self.at)
-    }
-
-    fn unrecovered(&self) -> bool {
-        self.progress
-            .as_deref()
-            .is_some_and(|progress| progress.starts_with("unrecovered"))
-    }
-
-    /// `#<pr>:run:<id>`.
-    fn token(&self) -> String {
-        format!("#{}:run:{}", self.pr, self.run_id)
-    }
-}
-
-/// The ledger key for one run.
-pub(super) fn receipt_key(repo: &str, run_id: u64) -> String {
-    format!("{}#{run_id}", repo.to_ascii_lowercase())
-}
-
-/// A pull request as a fresh read sees it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Entry {
-    /// The pull request head.
-    pub(super) head: Option<String>,
-    /// The queue position, when queued.
-    pub(super) position: Option<u64>,
-    /// The merge group head, when queued.
-    pub(super) group: Option<String>,
-}
-
-/// A run as a fresh read sees it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct RunState {
-    pub(super) status: String,
-    pub(super) conclusion: Option<String>,
-    pub(super) run_attempt: u64,
-}
-
-/// A run read for the proof. The status and conclusion come from the same
-/// closed sets as a job's; anything else is unreadable and proves nothing.
-pub(super) fn parse_run_state(value: &Value) -> Result<RunState, String> {
-    let status = closed(
-        value.get("status").and_then(Value::as_str),
-        &JOB_STATUSES,
-        "run status",
-    )?
-    .to_owned();
-    let conclusion = match value.get("conclusion") {
-        None | Some(Value::Null) => None,
-        Some(conclusion) => {
-            Some(closed(conclusion.as_str(), &JOB_CONCLUSIONS, "run conclusion")?.to_owned())
-        }
-    };
-    let run_attempt = value
-        .get("run_attempt")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "the run answer had no numeric run_attempt".to_owned())?;
-    Ok(RunState {
-        status,
-        conclusion,
-        run_attempt,
-    })
-}
-
-/// The acts and reads the recovery needs, kept apart so it is testable.
-pub(super) trait Acts {
-    /// Re-read the pull request and its queue entry.
-    fn reread_entry(&self, pr: u64) -> Result<Entry, String>;
-    /// Re-read every job of the run's latest attempt, proved complete.
-    fn reread_jobs(&self, run_id: u64) -> Result<Vec<Job>, String>;
-    /// Cancel the run under the run mutation guard; `Ok` once GitHub accepted.
-    fn cancel(&self, run: &StewardRun) -> Result<(), String>;
-    /// Save the steward ledger now.
-    fn persist(&self, ledger: &StewardLedger) -> Result<(), String>;
-    /// Read one run.
-    fn read_run(&self, run_id: u64) -> Result<RunState, String>;
-}
-
-/// What the act did for one stall this pass.
+/// What the report says for one stall.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct Action {
     pub(super) kind: Kind,
     pub(super) pr: u64,
     pub(super) run_id: u64,
-    /// `would_cancel`, `cancelled`, `cancel_failed`, `refused`, `deferred` or
-    /// `already_attempted`.
+    /// `would_cancel`; nothing is ever cancelled.
     pub(super) outcome: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) detail: Option<String>,
-}
-
-/// Re-read the entry and the job right before a cancel. `Err` names why the
-/// cancel is refused.
-fn still_stalled(stall: &Stall, acts: &dyn Acts) -> Result<(), String> {
-    let entry = acts
-        .reread_entry(stall.pr)
-        .map_err(|error| format!("entry re-read failed: {error}"))?;
-    match stall.kind {
-        Kind::MergeQueue => {
-            if entry.position != stall.position
-                || !entry
-                    .group
-                    .as_deref()
-                    .is_some_and(|group| group.eq_ignore_ascii_case(&stall.head_sha))
-            {
-                return Err(format!(
-                    "entry moved: position {:?}, group {}",
-                    entry.position,
-                    entry.group.as_deref().unwrap_or("absent")
-                ));
-            }
-        }
-        Kind::PullRequest => {
-            if !entry
-                .head
-                .as_deref()
-                .is_some_and(|head| head.eq_ignore_ascii_case(&stall.head_sha))
-                || entry.position.is_some()
-            {
-                return Err(format!(
-                    "pull request moved: head {}, queued {}",
-                    entry.head.as_deref().unwrap_or("unknown"),
-                    entry.position.is_some()
-                ));
-            }
-        }
-    }
-    // Every job of the run, as detection judged them: a sibling that started
-    // since would be cancelled with the run.
-    let jobs = acts
-        .reread_jobs(stall.run_id)
-        .map_err(|error| format!("job re-read failed: {error}"))?;
-    if let Some(started) = jobs.iter().find(|job| {
-        job.id != stall.job_id
-            && !job.status.eq_ignore_ascii_case("completed")
-            && (job.status.eq_ignore_ascii_case("in_progress") || job.has_runner())
-    }) {
-        return Err(format!(
-            "job {} of the run started ({}) since detection",
-            started.id, started.status
-        ));
-    }
-    let job = jobs
-        .into_iter()
-        .find(|job| job.id == stall.job_id)
-        .ok_or_else(|| format!("job {} is no longer in the run", stall.job_id))?;
-    if !job.waiting() {
-        return Err(format!(
-            "job {} is now {} {}",
-            stall.job_id,
-            job.status,
-            if job.has_runner() {
-                "with a runner"
-            } else {
-                "with no runner"
-            }
-        ));
-    }
-    Ok(())
-}
-
-/// Decide and, in `apply` on an applying pass, cancel at most one stalled
-/// run. `opted_out` names pull requests the steward must not touch.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // The stalls, their policy, the pass and its one actor, each refusal in order.
-pub(super) fn act(
-    detection: &Detection,
-    policy: &MqStallPolicy,
-    applying: bool,
-    opted_out: &std::collections::BTreeSet<u64>,
-    observation: &RepoObservation,
-    ledger: &mut StewardLedger,
-    acts: &dyn Acts,
-    now: DateTime<Utc>,
-) -> Vec<Action> {
-    let mut actions = Vec::new();
-    if detection.unread.is_some() {
-        return actions;
-    }
-    let prefix = format!("{}#", observation.repo.to_ascii_lowercase());
-    let hour = now - chrono::Duration::hours(1);
-    let mut cancelled_this_pass = false;
-    for stall in &detection.stalls {
-        let mode = stall.kind.mode(policy);
-        if mode == MqStallMode::Off {
-            continue;
-        }
-        let mut record = |outcome: &str, detail: Option<String>| {
-            actions.push(Action {
-                kind: stall.kind,
-                pr: stall.pr,
-                run_id: stall.run_id,
-                outcome: outcome.to_owned(),
-                detail,
-            });
-        };
-        let key = receipt_key(&observation.repo, stall.run_id);
-        if let Some(done) = ledger.mq_stall_cancels.get(&key) {
-            record(
-                "already_attempted",
-                Some(format!(
-                    "{}; {}",
-                    done.outcome,
-                    done.progress.as_deref().unwrap_or("progress pending")
-                )),
-            );
-            continue;
-        }
-        if opted_out.contains(&stall.pr) {
-            record(
-                "refused",
-                Some(format!("#{} carries the opt-out label", stall.pr)),
-            );
-            continue;
-        }
-        // Pull request stalls are report only, whatever the mode says.
-        if mode == MqStallMode::Shadow || !applying || stall.kind == Kind::PullRequest {
-            record("would_cancel", Some(stall.token()));
-            continue;
-        }
-        if cancelled_this_pass {
-            record(
-                "deferred",
-                Some("one stall cancel per repository per pass".to_owned()),
-            );
-            continue;
-        }
-        let recent = ledger
-            .mq_stall_cancels
-            .iter()
-            .filter(|(key, receipt)| {
-                key.starts_with(&prefix) && receipt.at().is_none_or(|at| at > hour)
-            })
-            .count();
-        let per_pr = now - chrono::Duration::seconds(PER_PR_WINDOW_SECS);
-        if let Some(earlier) = ledger.mq_stall_cancels.iter().find(|(key, receipt)| {
-            key.starts_with(&prefix)
-                && receipt.pr == stall.pr
-                && receipt.at().is_none_or(|at| at > per_pr)
-        }) {
-            record(
-                "refused",
-                Some(format!(
-                    "#{} already had a stall cancel at {} (run {}); one per pull request in {} hours",
-                    stall.pr,
-                    earlier.1.at,
-                    earlier.1.run_id,
-                    PER_PR_WINDOW_SECS / 3600
-                )),
-            );
-            continue;
-        }
-        if recent >= policy.max_cancels_per_hour as usize {
-            record(
-                "refused",
-                Some(format!(
-                    "{recent} stall cancels in the last hour (cap {})",
-                    policy.max_cancels_per_hour
-                )),
-            );
-            continue;
-        }
-        let Some(run) = observation.runs.iter().find(|run| run.id == stall.run_id) else {
-            record("refused", Some("run not in this pass's census".to_owned()));
-            continue;
-        };
-        if let Err(why) = still_stalled(stall, acts) {
-            record("refused", Some(why));
-            continue;
-        }
-        cancelled_this_pass = true;
-        // The intent is durable before the cancel: a crash or a failed save
-        // after it can never lose the attempt from the limits or the proof.
-        ledger.mq_stall_cancels.insert(
-            key.clone(),
-            Receipt {
-                repo: observation.repo.clone(),
-                kind: stall.kind,
-                pr: stall.pr,
-                run_id: stall.run_id,
-                job_id: stall.job_id,
-                head_sha: stall.head_sha.clone(),
-                at: now.to_rfc3339(),
-                outcome: INTENT.to_owned(),
-                progress: None,
-                proved_at: None,
-            },
-        );
-        if let Err(error) = acts.persist(ledger) {
-            ledger.mq_stall_cancels.remove(&key);
-            record(
-                "intent_not_saved",
-                Some(format!("{}; not cancelled: {error}", stall.token())),
-            );
-            continue;
-        }
-        let (outcome, result) = match acts.cancel(run) {
-            Ok(()) => ("cancelled".to_owned(), "cancelled"),
-            Err(error) => (format!("failed: {error}"), "cancel_failed"),
-        };
-        if let Some(receipt) = ledger.mq_stall_cancels.get_mut(&key) {
-            receipt.outcome.clone_from(&outcome);
-        }
-        let saved = acts
-            .persist(ledger)
-            .err()
-            .map_or_else(String::new, |error| {
-                format!("; outcome not saved ({error}), the next pass reads {CANCEL_UNKNOWN}")
-            });
-        record(result, Some(format!("{}; {outcome}{saved}", stall.token())));
-    }
-    actions
-}
-
-/// How a cancelled queue-head run's pull request moved, if it did.
-fn queue_moved(
-    receipt: &Receipt,
-    observation: &RepoObservation,
-    reports: &[PrReport],
-    cancelled_at: DateTime<Utc>,
-) -> Option<String> {
-    let Some(pr) = observation
-        .prs
-        .iter()
-        .find(|pr| pr.fact.number == receipt.pr)
-    else {
-        return Some("pull request no longer open".to_owned());
-    };
-    if pr.fact.queue_position.is_some()
-        && let Some(group) = observation.merge_group_heads.get(&receipt.pr)
-        && !group.eq_ignore_ascii_case(&receipt.head_sha)
-    {
-        return Some(format!(
-            "re-enqueued on group {}",
-            group.get(..12).unwrap_or(group)
-        ));
-    }
-    if let Some(run) = observation.runs.iter().find(|run| {
-        run.id != receipt.run_id
-            && super::merge_group_pr_number(run) == Some(receipt.pr)
-            && run_created(run).is_some_and(|at| at >= cancelled_at)
-    }) {
-        return Some(format!("fresh merge_group run {}", run.id));
-    }
-    reports
-        .iter()
-        .find(|report| {
-            report.number == receipt.pr
-                && report.mutation.as_deref().is_some_and(|mutation| {
-                    mutation
-                        .split(',')
-                        .any(|part| part.contains("enqueued") && !part.starts_with("would_"))
-                })
-        })
-        .map(|_| "re-enqueued this pass".to_owned())
-}
-
-/// One receipt's next step from a fresh run read: `Some(verdict)` once
-/// proved, `None` while it waits.
-fn prove(
-    receipt: &Receipt,
-    state: &RunState,
-    observation: &RepoObservation,
-    reports: &[PrReport],
-    at: DateTime<Utc>,
-    now: DateTime<Utc>,
-    lines: &mut Vec<String>,
-) -> Option<String> {
-    let cancelled = state.status.eq_ignore_ascii_case("completed")
-        && state.conclusion.as_deref() == Some("cancelled");
-    // Ok: recovered. Err: not yet, with why.
-    let step: Result<String, String> = match receipt.kind {
-        Kind::MergeQueue if !cancelled => Err(format!(
-            "run is {}/{} after `{}`",
-            state.status,
-            state.conclusion.as_deref().unwrap_or("none"),
-            receipt.outcome
-        )),
-        Kind::MergeQueue => queue_moved(receipt, observation, reports, at).ok_or_else(|| {
-            format!(
-                "run cancelled, but #{} is neither re-enqueued nor on a fresh merge_group run",
-                receipt.pr
-            )
-        }),
-        // No pull request stall is ever cancelled; a receipt of one is from
-        // an older binary and is closed.
-        Kind::PullRequest => {
-            return Some("unrecovered: pull request stalls are report only".to_owned());
-        }
-    };
-    match step {
-        Ok(how) => Some(format!("recovered: {how}")),
-        Err(why) if (now - at).num_seconds() >= RECOVERY_WINDOW_SECS => {
-            Some(format!("unrecovered: {why}"))
-        }
-        Err(why) => {
-            lines.push(format!("{}: progress pending: {why}", receipt.token()));
-            None
-        }
-    }
-}
-
-/// Prove each pending receipt of `observation.repo` from a fresh run read.
-/// Only an applying pass calls it.
-/// Returns (kind, token) of receipts that became unrecovered, and one line
-/// per receipt touched.
-pub(super) fn progress(
-    acts: &dyn Acts,
-    observation: &RepoObservation,
-    reports: &[PrReport],
-    ledger: &mut StewardLedger,
-    now: DateTime<Utc>,
-) -> (Vec<(Kind, String)>, Vec<String>) {
-    let prefix = format!("{}#", observation.repo.to_ascii_lowercase());
-    let mut unrecovered = Vec::new();
-    let mut lines = Vec::new();
-    for (key, receipt) in &mut ledger.mq_stall_cancels {
-        if !key.starts_with(&prefix) || receipt.progress.is_some() {
-            continue;
-        }
-        // An earlier pass saved the intent and never its outcome.
-        if receipt.outcome == INTENT {
-            CANCEL_UNKNOWN.clone_into(&mut receipt.outcome);
-            lines.push(format!(
-                "{}: the cancel's outcome was never saved; read as {CANCEL_UNKNOWN}",
-                receipt.token()
-            ));
-        }
-        // A receipt whose time cannot be read is an attempt of unknown age:
-        // it stays, counted against every limit, and is never retried.
-        let Some(at) = receipt.at() else {
-            CANCEL_UNKNOWN.clone_into(&mut receipt.outcome);
-            receipt.progress = Some("unrecovered: receipt time unreadable".to_owned());
-            receipt.proved_at = Some(now.to_rfc3339());
-            unrecovered.push((receipt.kind, receipt.token()));
-            continue;
-        };
-        let last = at;
-        if (now - last).num_seconds() < PROGRESS_MIN_SECS {
-            continue;
-        }
-        let verdict = match acts.read_run(receipt.run_id) {
-            Err(error) if (now - last).num_seconds() >= PROGRESS_UNREAD_SECS => {
-                Some(format!("unrecovered: run unread for an hour: {error}"))
-            }
-            Err(error) => {
-                lines.push(format!(
-                    "{}: progress pending, run unread: {error}",
-                    receipt.token()
-                ));
-                None
-            }
-            Ok(state) => prove(receipt, &state, observation, reports, at, now, &mut lines),
-        };
-        if let Some(verdict) = verdict {
-            lines.push(format!("{}: {verdict}", receipt.token()));
-            receipt.progress = Some(verdict);
-            receipt.proved_at = Some(now.to_rfc3339());
-            if receipt.unrecovered() {
-                unrecovered.push((receipt.kind, receipt.token()));
-            }
-        }
-    }
-    let horizon = now - chrono::Duration::days(RECEIPT_RETENTION_DAYS);
-    // Only a proved receipt with a readable time past the horizon is
-    // dropped; one whose time cannot be read is kept.
-    ledger.mq_stall_cancels.retain(|_, receipt| {
-        receipt.progress.is_none() || receipt.at().is_none_or(|at| at > horizon)
-    });
-    (unrecovered, lines)
 }
 
 /// The summary tokens the tick prints.
@@ -1249,20 +790,11 @@ pub(super) struct Summary {
     pub(super) mq_stall: Vec<String>,
     /// Pull request stalls, the same shape.
     pub(super) pr_stall: Vec<String>,
-    /// `<outcome>:#<pr>:run:<id>` per act.
+    /// `would_cancel:#<pr>:run:<id>` per stall whose kind is in shadow.
     pub(super) act: Vec<String>,
-    /// Queue head receipts that are unrecovered: `#<pr>:run:<id>`.
-    pub(super) mq_stall_unrecovered: Vec<String>,
-    /// Pull request receipts that are unrecovered.
-    pub(super) pr_stall_unrecovered: Vec<String>,
-    /// What failed: `unread` when detection could not read, and
-    /// `<outcome>:#<pr>:run:<id>` for a cancel that failed or was refused for
-    /// an unsaved intent.
+    /// `unread` when detection could not read.
     pub(super) errors: Vec<String>,
 }
-
-/// Outcomes that are failures of the recovery itself.
-const FAILED_OUTCOMES: [&str; 2] = ["cancel_failed", "intent_not_saved"];
 
 /// The repository report.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1270,240 +802,58 @@ pub(super) struct RepoStatus {
     pub(super) mode: MqStallMode,
     pub(super) pr_mode: MqStallMode,
     pub(super) threshold_minutes: u32,
-    pub(super) max_cancels_per_hour: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) config_error: Option<String>,
     pub(super) detection: Detection,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) actions: Vec<Action>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) progress: Vec<String>,
     pub(super) summary: Summary,
 }
 
-/// Build the report and its summary tokens.
-pub(super) fn status(
-    policy: &MqStallPolicy,
-    detection: Detection,
-    actions: Vec<Action>,
-    progress_lines: Vec<String>,
-    newly_unrecovered: Vec<(Kind, String)>,
-    ledger: &StewardLedger,
-    repo: &str,
-) -> RepoStatus {
+/// Build the report: the stalls, `would_cancel` for each one whose kind is in
+/// shadow, and the summary tokens. Reports only; nothing acts on it.
+pub(super) fn status(policy: &MqStallPolicy, detection: Detection) -> RepoStatus {
     let mut summary = Summary::default();
-    let mut unrecovered = newly_unrecovered;
+    let mut actions = Vec::new();
     for stall in &detection.stalls {
         match stall.kind {
             Kind::MergeQueue => summary.mq_stall.push(stall.token()),
             Kind::PullRequest => summary.pr_stall.push(stall.token()),
         }
-        // A stall still standing on a run whose cancel did not recover it.
-        if let Some(receipt) = ledger
-            .mq_stall_cancels
-            .get(&receipt_key(repo, stall.run_id))
-            .filter(|receipt| receipt.unrecovered())
-        {
-            unrecovered.push((receipt.kind, receipt.token()));
+        if detection.unread.is_none() && stall.kind.mode(policy) == MqStallMode::Shadow {
+            summary
+                .act
+                .push(format!("would_cancel:#{}:run:{}", stall.pr, stall.run_id));
+            actions.push(Action {
+                kind: stall.kind,
+                pr: stall.pr,
+                run_id: stall.run_id,
+                outcome: "would_cancel".to_owned(),
+            });
         }
-    }
-    for action in &actions {
-        let token = format!("{}:#{}:run:{}", action.outcome, action.pr, action.run_id);
-        if FAILED_OUTCOMES.contains(&action.outcome.as_str()) {
-            summary.errors.push(token.clone());
-        }
-        summary.act.push(token);
     }
     if detection.unread.is_some() {
         summary.errors.push("unread".to_owned());
-    }
-    for (kind, token) in unrecovered {
-        let list = match kind {
-            Kind::MergeQueue => &mut summary.mq_stall_unrecovered,
-            Kind::PullRequest => &mut summary.pr_stall_unrecovered,
-        };
-        if !list.contains(&token) {
-            list.push(token);
-        }
     }
     RepoStatus {
         mode: policy.mode,
         pr_mode: policy.pr_mode,
         threshold_minutes: policy.minutes,
-        max_cancels_per_hour: policy.max_cancels_per_hour,
         config_error: policy.error.clone(),
         detection,
         actions,
-        progress: progress_lines,
         summary,
     }
 }
 
 impl RepoStatus {
     /// The repository errors this step adds to the pass: a detection that
-    /// could not read, and a cancel that failed or never saved its intent.
+    /// could not read.
     pub(super) fn errors(&self) -> Vec<String> {
-        let mut errors = Vec::new();
-        if let Some(unread) = &self.detection.unread {
-            errors.push(format!(
-                "mq_stall: detection unread, nothing decided: {unread}"
-            ));
-        }
-        for action in &self.actions {
-            if FAILED_OUTCOMES.contains(&action.outcome.as_str()) {
-                errors.push(format!(
-                    "mq_stall: {} #{} run {}: {}",
-                    action.outcome,
-                    action.pr,
-                    action.run_id,
-                    action.detail.as_deref().unwrap_or_default()
-                ));
-            }
-        }
-        errors
-    }
-}
-
-/// No acts: a pass without mutation control decides, never acts.
-pub(super) struct NoActs;
-
-impl Acts for NoActs {
-    fn reread_entry(&self, _pr: u64) -> Result<Entry, String> {
-        Err("no mutation control".to_owned())
-    }
-    fn reread_jobs(&self, _run_id: u64) -> Result<Vec<Job>, String> {
-        Err("no mutation control".to_owned())
-    }
-    fn cancel(&self, _run: &StewardRun) -> Result<(), String> {
-        Err("no mutation control".to_owned())
-    }
-    fn persist(&self, _ledger: &StewardLedger) -> Result<(), String> {
-        Err("no mutation control".to_owned())
-    }
-    fn read_run(&self, _run_id: u64) -> Result<RunState, String> {
-        Err("no mutation control".to_owned())
-    }
-}
-
-/// The steward's GitHub acts and reads.
-pub(super) struct GitHubActs<'a> {
-    pub(super) actions: &'a crate::cloud::GitHubActions,
-    pub(super) control: Option<&'a MutationControl>,
-    pub(super) observation: &'a RepoObservation,
-    /// Where the steward ledger is saved.
-    pub(super) ledger_path: &'a std::path::Path,
-}
-
-impl GitHubActs<'_> {
-    fn api(&self, path: &str) -> Result<Value, String> {
-        read_value(
-            &|argv: &[String]| self.actions.run_gh(argv).map_err(|error| error.to_string()),
-            path,
-        )
-    }
-
-    /// Run one guarded run mutation.
-    fn guarded(
-        &self,
-        run: &StewardRun,
-        action: &str,
-        tokens: (&str, &str),
-        reason: &str,
-        mutate: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(), String> {
-        let control = self
-            .control
-            .ok_or_else(|| "a run mutation requires mutation control".to_owned())?;
-        let guard = super::acquire_run_mutation_guard(control, self.observation, run, action)?;
-        let result = mutate();
-        let (token, reason) = match &result {
-            Ok(()) => (tokens.0, reason.to_owned()),
-            Err(error) => (tokens.1, error.clone()),
-        };
-        guard
-            .finish_with_reason(token, &reason)
-            .map_err(|audit| format!("mutation audit failed: {audit}"))?;
-        result
-    }
-}
-
-impl Acts for GitHubActs<'_> {
-    fn reread_entry(&self, pr: u64) -> Result<Entry, String> {
-        let repo = &self.observation.repo;
-        let (owner, name) = repo
-            .split_once('/')
-            .ok_or_else(|| format!("repository `{repo}` is not OWNER/REPO"))?;
-        let query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid mergeQueueEntry{position headCommit{oid}}}}}";
-        let raw = self
-            .actions
-            .clone()
-            .with_repo_override(repo)
-            .run_gh(&[
-                "api".to_owned(),
-                "graphql".to_owned(),
-                "-f".to_owned(),
-                format!("query={query}"),
-                "-f".to_owned(),
-                format!("owner={owner}"),
-                "-f".to_owned(),
-                format!("name={name}"),
-                "-F".to_owned(),
-                format!("number={pr}"),
-            ])
-            .map_err(|error| error.to_string())?;
-        let value: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
-        let node = value
-            .pointer("/data/repository/pullRequest")
-            .filter(|node| !node.is_null())
-            .ok_or_else(|| "pull request not in the answer".to_owned())?;
-        let entry = node.get("mergeQueueEntry").filter(|entry| !entry.is_null());
-        Ok(Entry {
-            head: node
-                .get("headRefOid")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            position: entry
-                .and_then(|entry| entry.get("position"))
-                .and_then(Value::as_u64),
-            group: entry
-                .and_then(|entry| entry.pointer("/headCommit/oid"))
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        })
-    }
-
-    fn persist(&self, ledger: &StewardLedger) -> Result<(), String> {
-        super::ledger::save_ledger(self.ledger_path, ledger)
-            .map_err(|error| error.message().to_owned())
-    }
-
-    fn reread_jobs(&self, run_id: u64) -> Result<Vec<Job>, String> {
-        read_jobs(
-            &|argv: &[String]| self.actions.run_gh(argv).map_err(|error| error.to_string()),
-            &self.observation.repo,
-            run_id,
-        )
-    }
-
-    fn cancel(&self, run: &StewardRun) -> Result<(), String> {
-        self.guarded(
-            run,
-            "runner steward cancel a run whose job GitHub never gave a runner",
-            ("mq_stall_cancelled", "mq_stall_cancel_failed"),
-            "job queued with no runner while newer jobs with its labels started",
-            || {
-                self.actions
-                    .cancel_workflow_run(&self.observation.repo, run.id)
-                    .map_err(|error| error.to_string())
-            },
-        )
-    }
-
-    fn read_run(&self, run_id: u64) -> Result<RunState, String> {
-        let value = self.api(&format!(
-            "repos/{}/actions/runs/{run_id}",
-            self.observation.repo
-        ))?;
-        parse_run_state(&value).map_err(|error| format!("run {run_id}: {error}"))
+        self.detection
+            .unread
+            .iter()
+            .map(|unread| format!("mq_stall: detection unread, nothing decided: {unread}"))
+            .collect()
     }
 }

@@ -261,9 +261,8 @@ struct RepoReport {
     /// the repository was not observed.
     #[serde(skip_serializing_if = "Option::is_none")]
     merge_group_stalled: Option<Value>,
-    /// The queue head's merge-group job GitHub never gave a runner, and what
-    /// the recovery did ([`mq_stall`]). Absent when the repository was not
-    /// observed.
+    /// Jobs GitHub never gave a runner, reported only ([`mq_stall`]).
+    /// Absent when the repository was not observed.
     #[serde(skip_serializing_if = "Option::is_none")]
     mq_stall: Option<mq_stall::RepoStatus>,
     /// Required checks re-run (or, in shadow, that would be) because they
@@ -383,11 +382,6 @@ struct StewardLedger {
     /// `merge_group_stall`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     doomed_dequeues: BTreeMap<String, merge_group_stall::Receipt>,
-    /// Queue-head runs cancelled because GitHub never gave their job a
-    /// runner, keyed `repo#run-id`: once per run, with the progress proof.
-    /// See `mq_stall`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    mq_stall_cancels: BTreeMap<String, mq_stall::Receipt>,
     /// The last good read of the queue-removals ledger, honoured while the
     /// file cannot be read. See `defect_fix_removals`.
     #[serde(default)]

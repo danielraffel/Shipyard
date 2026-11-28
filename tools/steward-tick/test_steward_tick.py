@@ -377,33 +377,30 @@ class StewardTickArchiveTests(unittest.TestCase):
         )
         stub.chmod(0o755)
 
-    def test_a_dispatch_stall_and_its_recovery_are_summary_fields(self):
+    def test_a_dispatch_stall_report_is_summary_fields(self):
         self.steward_prints_repo({"mq_stall": {"summary": {
             "mq_stall": ["#825:run:46104476461:job:140854026289:68m"],
             "pr_stall": ["#842:run:46111057074:job:140874457840:257m"],
-            "act": ["cancelled:#825:run:46104476461", "deferred:#842:run:46111057074"],
-            "mq_stall_unrecovered": [],
-            "pr_stall_unrecovered": ["#833:run:46118730933"],
-            "errors": ["unread", "cancel_failed:#825:run:46104476461"],
+            "act": ["would_cancel:#825:run:46104476461", "would_cancel:#842:run:46111057074"],
+            "errors": ["unread"],
         }}})
         self.run_tick()
         line = self.summary_line()
         self.assertIn(" mq_stall=#825:run:46104476461:job:140854026289:68m", line)
         self.assertIn(" pr_stall=#842:run:46111057074:job:140874457840:257m", line)
-        self.assertIn(" stall_act=cancelled:#825:run:46104476461,deferred:#842:run:46111057074", line)
-        self.assertIn(" pr_stall_unrecovered=#833:run:46118730933", line)
-        self.assertNotIn("mq_stall_unrecovered=", line)
-        self.assertIn(" stall_error=unread,cancel_failed:#825:run:46104476461", line)
+        self.assertIn(" stall_act=would_cancel:#825:run:46104476461,would_cancel:#842:run:46111057074", line)
+        self.assertIn(" stall_error=unread", line)
+        self.assertNotIn("_unrecovered=", line)
 
     def test_no_stall_fields_from_an_older_binary_or_a_quiet_pass(self):
         self.steward_prints([], rc=0)
         self.run_tick()
-        for field in (" mq_stall=", " pr_stall=", " stall_act=", "_unrecovered=", " stall_error="):
+        for field in (" mq_stall=", " pr_stall=", " stall_act=", " stall_error="):
             self.assertNotIn(field, self.summary_line())
         self.steward_prints_repo({"mq_stall": {"summary": {
-            "mq_stall": [], "pr_stall": [], "act": [], "mq_stall_unrecovered": [], "pr_stall_unrecovered": []}}})
+            "mq_stall": [], "pr_stall": [], "act": [], "errors": []}}})
         self.run_tick()
-        for field in (" mq_stall=", " pr_stall=", " stall_act=", "_unrecovered=", " stall_error="):
+        for field in (" mq_stall=", " pr_stall=", " stall_act=", " stall_error="):
             self.assertNotIn(field, self.summary_line())
 
     def test_clean_pass_reports_zero_for_both(self):

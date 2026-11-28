@@ -40,7 +40,7 @@
 //! red_everywhere = "shadow"           # off | shadow (default) | enforce
 //! flake_requeue = "shadow"            # off | shadow | apply (see `flake_requeue`)
 //! unstable_advisory_checks = ["zizmor (report only)"]  # default: unset
-//! mq_stall_recover = "off"            # off (default) | shadow | apply (see `mq_stall`)
+//! mq_stall_recover = "off"            # off (default) | shadow, report only (see `mq_stall`)
 //! ```
 //!
 //! `red_everywhere` is not an ejection guard but lives in the same table: it
@@ -164,9 +164,9 @@ pub struct EjectionGuards {
     /// ejected along with another pull request's
     /// ([`super::flake_requeue::FlakePolicy`]).
     pub flake_requeue: super::flake_requeue::FlakePolicy,
-    /// What the steward does when GitHub never gives the queue head's
+    /// What the steward reports when GitHub never gives the queue head's
     /// merge-group job a runner (`[auto_merge] mq_stall_recover`, default
-    /// off). See [`super::mq_stall`].
+    /// off; report only). See [`super::mq_stall`].
     pub mq_stall: super::mq_stall::MqStallPolicy,
     /// On a base with no merge queue, the checks that are not required and
     /// may be red or pending on a head GitHub reports `UNSTABLE` that the
