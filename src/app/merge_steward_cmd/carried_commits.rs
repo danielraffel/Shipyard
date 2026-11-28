@@ -33,7 +33,10 @@
 //!   so a Q that targets the base and carries P's commits (or P carrying
 //!   Q's) refuses until Q's current head is approved. A stacked child must
 //!   target its parent's branch (`shipyard pr --stacked-on <n>`): then it is
-//!   stacked on P above, and never blocks its parent.
+//!   stacked on P above, and never blocks its parent. Named residual: a held
+//!   Q retargeted onto P's branch is stacked on P and clears; P's own
+//!   exact-head approval, over a diff containing those commits, is then the
+//!   only control.
 //! * A carried commit whose change is already on the base under other shas
 //!   (a merge that only re-applies landed content, a cherry-pick with the
 //!   base's patch-id and matching changed entries): see [`landed`]. The
@@ -233,20 +236,46 @@ pub(super) fn carried(candidate: &Candidate<'_>, others: &[OpenPr]) -> Vec<Carri
 /// one but P itself, P's own base-branch pull request, and those stacked on
 /// P. Pure. A labelled stack is still checked here when it is unrelated to P:
 /// the label is a repair-lane marker and never excuses Q. A Q stacked on P is
-/// excluded by the base-branch relation itself, regardless of labels.
+/// excluded by the base-branch relation itself, regardless of labels, but
+/// only when P's head branch is in this repository: a fork's head branch
+/// shares only a name with this repository's branches (a fork PR from its
+/// `main` would otherwise make every Q targeting `main` look stacked on it).
 fn unrelated<'a>(
     number: u64,
     base_ref: &'a str,
     head_ref: &'a str,
     others: &'a [OpenPr],
 ) -> impl Iterator<Item = &'a OpenPr> {
+    let p_cross_repository = others
+        .iter()
+        .any(|row| row.number == number && row.cross_repository);
     others
         .iter()
         .filter(move |q| q.number != number)
         // Q is P's base-branch pull request.
         .filter(move |q| q.cross_repository || q.head_ref != base_ref)
         // Q is stacked on P, directly or through other open pull requests.
-        .filter(move |q| !stacked_on(q, head_ref, others))
+        .filter(move |q| p_cross_repository || !stacked_on(q, head_ref, others))
+}
+
+/// A `carries_unapproved_commits` refusal also names the move that clears a
+/// Q built on P: retarget Q onto P's head branch, or close it.
+fn with_retarget(refusal: Refusal, head_ref: &str) -> Refusal {
+    let Some(q) = refusal
+        .token
+        .strip_prefix("carries_unapproved_commits:#")
+        .map(str::to_owned)
+    else {
+        return refusal;
+    };
+    Refusal {
+        detail: format!(
+            "{}; or, if #{q} builds on this pull request, retarget #{q} onto `{head_ref}` \
+             (`ghapp pr edit {q} --base {head_ref}`), or close it",
+            refusal.detail
+        ),
+        ..refusal
+    }
 }
 
 /// The parent number of a `stacked:<n>` label, if `name` is one. Pure.
@@ -843,7 +872,7 @@ pub(super) fn refusal_with(
             judged.push(settled);
         }
     }
-    decide(base, &judged)
+    decide(base, &judged).map(|refusal| with_retarget(refusal, head_ref))
 }
 
 /// Q's approval is judged only at the head the listing saw, so the live
@@ -1006,7 +1035,7 @@ fn over_cap_refusal(
             ));
         }
     }
-    decide(base, &judged)
+    decide(base, &judged).map(|refusal| with_retarget(refusal, head_ref))
 }
 
 /// Record `q` as unbounded unless the gate admits its head.

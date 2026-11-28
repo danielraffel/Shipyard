@@ -376,7 +376,8 @@ fn callers_move(kind: &str, facts: &Facts<'_>, stall: &Stall) -> Option<NextActi
             format!(
                 "This head carries commits of open {arg}, whose head is not \
                  approved{detail_suffix}: wait for {arg}'s approval, or drop its commits from \
-                 this branch."
+                 this branch, or, if {arg} builds on this pull request, retarget {arg} onto \
+                 this pull request's head branch, or close it."
             ),
         ),
         "direct_merge_refused" => NextAction::stop(
@@ -1134,6 +1135,11 @@ mod tests {
         );
         assert_eq!(next.actor, Actor::Author);
         assert!(next.action.contains("#10's approval"), "{next:?}");
+        assert!(
+            next.action
+                .contains("retarget #10 onto this pull request's head branch, or close it"),
+            "{next:?}"
+        );
     }
 
     #[test]

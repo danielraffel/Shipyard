@@ -118,7 +118,12 @@ targets the base and carries P's commits (a child opened against main, a
 pull request that merged P's branch, or a rollup that merged P's head)
 refuses P until Q's current head is approved, and so does a P carrying Q's.
 A stacked child must target its parent's branch (`shipyard pr --stacked-on
-<n>`): then it is stacked on P, and never blocks its parent, held or not. Land or
+<n>`): then it is stacked on P, and never blocks its parent, held or not.
+Named residual: a held Q retargeted onto P's branch is stacked on P and
+clears; P's own exact-head approval, over a diff containing those commits, is
+then the only control. The refusal names the move: retarget Q onto P's head
+branch if Q builds on P, or close it. The stacked-on-P exclusion applies only
+when P's head branch is in this repository, never for a fork's. Land or
 approve Q first, or drop its commits from P; a branch built on another pull
 request should target that pull request's branch. At most 250 commits are read
 per pull request. A Q whose listing is larger (for example a stacked pull

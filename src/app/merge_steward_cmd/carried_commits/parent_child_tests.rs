@@ -30,11 +30,14 @@ struct Row {
     stacked_on: Option<u64>,
 }
 
+/// Rows listed as from a fork, by number.
+type Forks<'a> = &'a [u64];
+
 fn branch(number: u64) -> String {
     format!("feature/{number}")
 }
 
-fn listing(rows: &[Row]) -> String {
+fn listing(rows: &[Row], forks: Forks<'_>) -> String {
     let nodes: Vec<_> = rows
         .iter()
         .map(|row| {
@@ -45,7 +48,7 @@ fn listing(rows: &[Row]) -> String {
                 .collect();
             json!({
                 "number": row.number, "headRefName": branch(row.number), "baseRefName": row.base,
-                "headRefOid": row.head, "isCrossRepository": false,
+                "headRefOid": row.head, "isCrossRepository": forks.contains(&row.number),
                 "author": {"login": "someone"},
                 "labels": {"nodes": labels},
                 "carriedCommits": {"totalCount": row.range.len(),
@@ -77,7 +80,7 @@ fn compare(range: &[Node], parents: bool) -> String {
 
 /// Run the guard for the row numbered `p`, every other row judged `gate`.
 fn run(rows: &[Row], p: u64, gate: &dyn Fn(u64) -> Judgement) -> Option<Refusal> {
-    let listed = listing(rows);
+    let listed = listing(rows, &[]);
     let run_gh = |argv: &[String]| -> Result<String, String> {
         let joined = argv.join(" ");
         if joined.contains("OPEN") {
@@ -190,6 +193,14 @@ fn a_parent_whose_children_target_main_is_refused_until_they_are_approved() {
         assert_eq!(refused.token, "carries_unapproved_commits:#12984");
         assert!(refused.detail.contains(A), "{}", refused.detail);
         assert!(refused.detail.contains("of #12987"), "{}", refused.detail);
+        assert!(
+            refused.detail.contains(
+                "or, if #12984 builds on this pull request, retarget #12984 onto \
+                 `feature/12982` (`ghapp pr edit 12984 --base feature/12982`), or close it"
+            ),
+            "names the retarget: {}",
+            refused.detail
+        );
     }
 
     // Control: both children approved admit the parent.
@@ -228,4 +239,101 @@ fn a_parent_carrying_a_held_prs_exact_head_is_refused() {
 
     // Control: Q approved admits P.
     assert_eq!(run(&rows, 599, &|_| Judgement::Approved), None);
+}
+
+/// Named residual: a held Q retargeted onto P's branch is stacked on P and
+/// clears. P's own exact-head approval covers those commits (they are in P's
+/// diff against the base); it is the only control left.
+#[test]
+fn residual_a_held_pr_retargeted_onto_the_parents_branch_clears() {
+    const QH: &str = "ad00000000000000000000000000000000000000";
+    const PH: &str = "ae00000000000000000000000000000000000000";
+    let p = Row {
+        number: 599,
+        base: "main",
+        head: PH,
+        range: &[(QH, &[MAIN_TIP]), (PH, &[QH])],
+        own: &[(QH, &[MAIN_TIP]), (PH, &[QH])],
+        stacked_on: None,
+    };
+    let q_on_main = Row {
+        number: 600,
+        base: "main",
+        head: QH,
+        range: &[(QH, &[MAIN_TIP])],
+        own: &[(QH, &[MAIN_TIP])],
+        stacked_on: None,
+    };
+    assert!(
+        run(&[p, q_on_main], 599, &held).is_some(),
+        "on main it refuses"
+    );
+    let retargeted = Row {
+        base: "feature/599",
+        own: &[],
+        ..q_on_main
+    };
+    assert_eq!(run(&[p, retargeted], 599, &held), None);
+}
+
+/// A fork's head branch shares only a name with this repository's branches:
+/// a fork P from its `main` never makes a Q targeting `main` stacked on P.
+#[test]
+fn a_fork_parent_never_excuses_a_q_as_stacked_on_it() {
+    // P (#700) is a fork PR whose head branch is named `main`; Q (#701)
+    // targets main and carries P's commit.
+    const PH: &str = "af00000000000000000000000000000000000000";
+    const QH: &str = "b100000000000000000000000000000000000000";
+    let rows = [
+        Row {
+            number: 700,
+            base: "main",
+            head: PH,
+            range: &[(PH, &[MAIN_TIP])],
+            own: &[(PH, &[MAIN_TIP])],
+            stacked_on: None,
+        },
+        Row {
+            number: 701,
+            base: "main",
+            head: QH,
+            range: &[(PH, &[MAIN_TIP]), (QH, &[PH])],
+            own: &[(PH, &[MAIN_TIP]), (QH, &[PH])],
+            stacked_on: None,
+        },
+    ];
+    let refuse = |forks: Forks<'_>| {
+        let listed = listing(&rows, forks);
+        let run_gh = |argv: &[String]| -> Result<String, String> {
+            let joined = argv.join(" ");
+            if joined.contains("OPEN") {
+                return Ok(listed.clone());
+            }
+            for row in &rows {
+                if joined.contains(&format!("compare/main...{}?", row.head)) {
+                    return Ok(compare(row.range, joined.contains("parents")));
+                }
+            }
+            Err(format!("not served: {joined}"))
+        };
+        // P's head branch is named `main`.
+        refusal_with(
+            &run_gh,
+            "danielraffel/Shipyard",
+            "main",
+            700,
+            "main",
+            PH,
+            &mut PassCache::default(),
+            &mut |_: &OpenPr| held(701),
+        )
+    };
+    // The fork P: Q is judged, and refuses.
+    assert_eq!(
+        refuse(&[700]).expect("refused").token,
+        "carries_unapproved_commits:#701"
+    );
+    // Control: the same head-branch name in this repository is P's real
+    // branch, so Q targeting it is stacked on P.
+    assert_eq!(refuse(&[]), None);
 }
