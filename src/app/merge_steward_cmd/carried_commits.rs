@@ -251,10 +251,10 @@ pub(super) fn carried(candidate: &Candidate<'_>, others: &[OpenPr]) -> Vec<Carri
 
 /// The open pull requests whose commits P must not carry unapproved: every
 /// one but P itself, P's own base-branch pull request, and those stacked on
-/// P. Pure. A labelled stack is still checked here when it is unrelated to P;
-/// the label is a repair-lane marker and never excuses Q on its own (it only
-/// unlocks the older-parent graph proof, see [`older_parent_of`]). A Q stacked
-/// on P is excluded by the base-branch relation itself, regardless of labels.
+/// P. Pure. A labelled stack is still checked here when it is unrelated to P:
+/// the label is a repair-lane marker and never excuses Q (whose a shared
+/// commit is, is settled by [`ownership`]). A Q stacked on P is excluded by
+/// the base-branch relation itself, regardless of labels.
 fn unrelated<'a>(
     number: u64,
     base_ref: &'a str,

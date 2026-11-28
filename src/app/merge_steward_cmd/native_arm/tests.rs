@@ -1219,10 +1219,10 @@ fn carrying_with_logs(log: &str, p_first: bool) -> String {
     );
     let (p_hour, q_hour) = if p_first { (1, 2) } else { (2, 1) };
     let p_log = format!(
-        r#"{{"at":"2026-10-04T0{p_hour}:00:00Z","kind":"branch_creation","before":"{ZERO}","after":"{CARRIED}"}}"#
+        r#"{{"at":"2026-10-04T0{p_hour}:00:00Z","kind":"branch_creation","before":"{ZERO}","after":"{CARRIED}","ref":"refs/heads/feature"}}"#
     );
     let q_log = format!(
-        r#"{{"at":"2026-10-04T0{q_hour}:00:00Z","kind":"branch_creation","before":"{ZERO}","after":"{HELD_HEAD}"}}"#
+        r#"{{"at":"2026-10-04T0{q_hour}:00:00Z","kind":"branch_creation","before":"{ZERO}","after":"{HELD_HEAD}","ref":"refs/heads/feat/real-world-inputs-t2"}}"#
     );
     format!(
         r#"# CARRIED_COMMITS

@@ -156,13 +156,18 @@ fn run_logged(
                             };
                             // Each entry starts where the previous one left
                             // the branch; a creation starts from nothing.
-                            let before = if kind == "branch_creation" || index == 0 {
+                            // A log that starts mid-life starts from some
+                            // earlier commit.
+                            let before = if kind == "branch_creation" {
                                 ZERO.to_owned()
+                            } else if index == 0 {
+                                BASE_TIP.to_owned()
                             } else {
                                 entries[index - 1].1.trim_start_matches('+').to_owned()
                             };
                             json!({"at": format!("2026-11-27T{hour:02}:00:00Z"),
-                                "kind": kind, "before": before, "after": after})
+                                "kind": kind, "before": before, "after": after,
+                                "ref": format!("refs/heads/{}", branch(*number))})
                             .to_string()
                         })
                         .rev()

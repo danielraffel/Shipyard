@@ -33,9 +33,10 @@ fn q(created_at: &str, cross_repository: bool) -> OpenPr {
 /// `(hour, kind, before, after)`.
 type Entry = (u32, &'static str, &'static str, &'static str);
 
-fn entry((hour, kind, before, after): &Entry) -> String {
-    json!({"at": format!("2026-11-27T{hour:02}:00:00Z"), "kind": kind, "before": before, "after": after})
-        .to_string()
+fn entry((hour, kind, before, after): &Entry, branch: &str) -> String {
+    json!({"at": format!("2026-11-27T{hour:02}:00:00Z"), "kind": kind, "before": before,
+        "after": after, "ref": format!("refs/heads/{branch}")})
+    .to_string()
 }
 
 /// A served world: each branch's log, and `main...sha` as a list of commits
@@ -71,7 +72,7 @@ impl World {
                         return Ok(entries
                             .iter()
                             .rev()
-                            .map(entry)
+                            .map(|logged| entry(logged, branch))
                             .collect::<Vec<_>>()
                             .join("\n"));
                     }
@@ -303,7 +304,7 @@ fn the_activity_read_is_one_bounded_page() {
     // never paginated; a full page is refused.
     let argvs = std::cell::RefCell::new(Vec::new());
     let full_page = (0..=MAX_PUSHES_READ)
-        .map(|_| entry(&(1, "push", C, C)))
+        .map(|_| entry(&(1, "push", C, C), P_BRANCH))
         .collect::<Vec<_>>()
         .join("\n");
     let run_gh = |argv: &[String]| -> Result<String, String> {
@@ -436,4 +437,109 @@ fn a_log_that_runs_backwards_in_time_fails_closed() {
         .settle(&q(OPENED, false), false)
         .expect_err("backwards");
     assert!(error.contains("backwards"), "{error}");
+}
+
+#[test]
+fn every_malformed_activity_entry_fails_the_whole_log_closed() {
+    // Review 1754-r5-f1 and its class: every field present, well typed and
+    // consistent with its kind, or the log is unreadable. Nothing is skipped.
+    let good = || {
+        json!({"at": "2026-11-27T01:00:00Z", "kind": "push", "before": X, "after": C,
+            "ref": format!("refs/heads/{P_BRANCH}")})
+    };
+    let with = |field: &str, value: serde_json::Value| {
+        let mut entry = good();
+        entry[field] = value;
+        entry
+    };
+    let without = |field: &str| {
+        let mut entry = good();
+        entry.as_object_mut().expect("object").remove(field);
+        entry
+    };
+    let cases: Vec<(&str, String)> = vec![
+        ("not JSON", "{not json".to_owned()),
+        ("no at", without("at").to_string()),
+        ("at not a string", with("at", json!(7)).to_string()),
+        ("at not a time", with("at", json!("yesterday")).to_string()),
+        ("no kind", without("kind").to_string()),
+        ("kind not a string", with("kind", json!(null)).to_string()),
+        ("unknown kind", with("kind", json!("tag_push")).to_string()),
+        ("no before", without("before").to_string()),
+        ("before not a sha", with("before", json!("c1")).to_string()),
+        (
+            "before not hex",
+            with("before", json!("z".repeat(40))).to_string(),
+        ),
+        ("no after", without("after").to_string()),
+        ("after not a sha", with("after", json!(42)).to_string()),
+        ("no ref", without("ref").to_string()),
+        (
+            "ref not a string",
+            with("ref", json!(["refs/heads/x"])).to_string(),
+        ),
+        (
+            "ref of another branch",
+            with("ref", json!("refs/heads/other")).to_string(),
+        ),
+        (
+            "push to the zero sha",
+            with("after", json!(ZERO)).to_string(),
+        ),
+        (
+            "push from the zero sha",
+            with("before", json!(ZERO)).to_string(),
+        ),
+        (
+            "force push to the zero sha",
+            json!({"at": "2026-11-27T01:00:00Z", "kind": "force_push", "before": X,
+                "after": ZERO, "ref": format!("refs/heads/{P_BRANCH}")})
+            .to_string(),
+        ),
+        (
+            "creation from a commit",
+            json!({"at": "2026-11-27T01:00:00Z", "kind": "branch_creation", "before": X,
+                "after": C, "ref": format!("refs/heads/{P_BRANCH}")})
+            .to_string(),
+        ),
+        (
+            "creation of the zero sha",
+            json!({"at": "2026-11-27T01:00:00Z", "kind": "branch_creation", "before": ZERO,
+                "after": ZERO, "ref": format!("refs/heads/{P_BRANCH}")})
+            .to_string(),
+        ),
+        (
+            "deletion to a commit",
+            json!({"at": "2026-11-27T01:00:00Z", "kind": "branch_deletion", "before": C,
+                "after": X, "ref": format!("refs/heads/{P_BRANCH}")})
+            .to_string(),
+        ),
+        (
+            "deletion from the zero sha",
+            json!({"at": "2026-11-27T01:00:00Z", "kind": "branch_deletion", "before": ZERO,
+                "after": ZERO, "ref": format!("refs/heads/{P_BRANCH}")})
+            .to_string(),
+        ),
+    ];
+    for (shape, line) in &cases {
+        let run_gh = |_: &[String]| -> Result<String, String> { Ok(line.clone()) };
+        assert!(
+            super::read_activity(&run_gh, "o/r", P_BRANCH).is_err(),
+            "{shape} must make the log unreadable: {line}"
+        );
+    }
+
+    // Control: the well-formed entry is read, kept, and settles nothing away.
+    let line = good().to_string();
+    let run_gh = |_: &[String]| -> Result<String, String> { Ok(line.clone()) };
+    let activity = super::read_activity(&run_gh, "o/r", P_BRANCH).expect("read");
+    assert_eq!(activity.entries.len(), 1);
+
+    // And through the judgement: one malformed entry in P's log refuses.
+    let mut world = World::parent_first();
+    world.logs.insert(
+        P_BRANCH,
+        vec![(1, "branch_creation", ZERO, C), (2, "push", C, ZERO)],
+    );
+    assert!(world.settle(&q(OPENED, false), false).is_err());
 }

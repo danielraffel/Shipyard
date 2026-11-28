@@ -129,7 +129,9 @@ to the previous `after`, end at Q's listed head, and show every shared
 commit Q holds), a log of P's branch with a gap, a deletion not followed by
 a creation (in the log's own order, not by timestamp), or another entry in
 the same second as the creation that starts its current life, a log whose
-times run backwards, a compare over the cap, more than 60 logged entries (each log
+times run backwards, any log entry that is malformed (every field present
+and well typed, its `ref` naming the branch, its shas fitting its kind;
+nothing is skipped), a compare over the cap, more than 60 logged entries (each log
 is one read of at most 61 entries, newest first, never paged), a
 cross-repository branch, or equal times leave the commit Q's. Ownership
 follows push order, not intent: a child pushed before its parent, or in the

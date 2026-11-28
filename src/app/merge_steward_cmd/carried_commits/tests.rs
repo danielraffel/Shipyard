@@ -640,7 +640,8 @@ fn ownership_refusal(
                                 ("push", entries[index - 1].1.clone())
                             };
                             json!({"at": format!("2026-11-27T{hour:02}:00:00Z"),
-                                "kind": kind, "before": before, "after": head})
+                                "kind": kind, "before": before, "after": head,
+                                "ref": format!("refs/heads/{branch}")})
                             .to_string()
                         })
                         .rev()
@@ -1162,10 +1163,10 @@ fn an_over_cap_own_diff_is_never_cleared_by_ownership() {
     .to_string();
     let zero = "0".repeat(40);
     let p_log = json!({"at": "2026-11-27T01:00:00Z", "kind": "branch_creation",
-        "before": zero, "after": INDEPENDENT})
+        "before": zero, "after": INDEPENDENT, "ref": "refs/heads/feat/independent"})
     .to_string();
     let q_log = json!({"at": "2026-11-27T02:00:00Z", "kind": "branch_creation",
-        "before": zero, "after": STACKED_HEAD})
+        "before": zero, "after": STACKED_HEAD, "ref": "refs/heads/feat/stacked"})
     .to_string();
     let run_gh = |argv: &[String]| -> Result<String, String> {
         let joined = argv.join(" ");

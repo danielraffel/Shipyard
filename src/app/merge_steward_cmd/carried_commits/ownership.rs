@@ -39,6 +39,12 @@
 //! over-cap Q (its own diff over the cap) is never judged here; it clears
 //! only through its approval.
 //!
+//! Every entry is parsed strictly: its time, kind, `before`, `after` and
+//! `ref` must be present and well typed, the `ref` must name the branch, and
+//! the shas must fit the kind (a creation from the zero sha, a deletion to
+//! it, anything else from a commit to a commit). One entry that does not fit
+//! makes the whole log unreadable; no entry is ever skipped.
+//!
 //! Ownership follows push order, not intent: a child pushed before its
 //! parent, or in the same second, owns the shared commits. For P only
 //! the branch's current life counts (entries from its last creation), so a
@@ -116,11 +122,101 @@ fn encode(branch: &str) -> String {
         .collect()
 }
 
+/// The `before` of a creation and the `after` of a deletion.
+const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
+
+/// One activity entry exactly as GitHub logged it.
+#[derive(Debug)]
+struct Logged {
+    at: DateTime<Utc>,
+    kind: Kind,
+    before: String,
+    after: String,
+}
+
+/// A 40-hex sha, lower-cased.
+fn sha(value: &serde_json::Value, field: &str, branch: &str) -> Result<String, String> {
+    let text = value
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            format!("activity of {branch} has an entry whose {field} is not a string")
+        })?;
+    if text.len() == 40 && text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(text.to_ascii_lowercase())
+    } else {
+        Err(format!(
+            "activity of {branch} has an entry whose {field} {text:?} is not a 40-hex sha"
+        ))
+    }
+}
+
+/// Parse one activity entry strictly. Every field (`at`, `kind`, `before`,
+/// `after`, `ref`) must be present and well typed, `ref` must name `branch`,
+/// the kind must be one GitHub documents, and the shas must fit the kind: a
+/// creation moves from the zero sha to a commit, a deletion from a commit to
+/// the zero sha, and every other kind from a commit to a commit. An entry
+/// that does not fit is unreadable, and so is the whole log: nothing is ever
+/// skipped.
+fn parse_entry(line: &str, branch: &str) -> Result<Logged, String> {
+    let value: serde_json::Value = serde_json::from_str(line)
+        .map_err(|error| format!("activity of {branch} malformed: {error}"))?;
+    let text = |field: &str| {
+        value
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                format!("activity of {branch} has an entry whose {field} is not a string")
+            })
+    };
+    let expected_ref = format!("refs/heads/{branch}");
+    let logged_ref = text("ref")?;
+    if logged_ref != expected_ref {
+        return Err(format!(
+            "activity of {branch} has an entry for {logged_ref:?}, not {expected_ref}"
+        ));
+    }
+    let at = text("at")?
+        .parse::<DateTime<Utc>>()
+        .map_err(|error| format!("activity of {branch} has an entry with a bad time: {error}"))?;
+    let kind = match text("kind")? {
+        "branch_creation" => Kind::Creation,
+        "branch_deletion" => Kind::Deletion,
+        "push" | "force_push" | "pr_merge" | "merge_queue_merge" => Kind::Push,
+        other => {
+            return Err(format!(
+                "activity of {branch} has an entry of unknown kind {other:?}"
+            ));
+        }
+    };
+    let before = sha(&value, "before", branch)?;
+    let after = sha(&value, "after", branch)?;
+    let (before_zero, after_zero) = (before == ZERO_SHA, after == ZERO_SHA);
+    let fits = match kind {
+        Kind::Creation => before_zero && !after_zero,
+        Kind::Deletion => !before_zero && after_zero,
+        Kind::Push => !before_zero && !after_zero,
+    };
+    if !fits {
+        return Err(format!(
+            "activity of {branch} has a {kind:?} entry at {at} from {before} to {after}, \
+             which that kind cannot make"
+        ));
+    }
+    Ok(Logged {
+        at,
+        kind,
+        before,
+        after,
+    })
+}
+
 /// `branch`'s activity log, oldest first in the log's own order, deletions
-/// kept. Every entry but a creation must start where the previous entry left
-/// the branch (`before` equals the previous `after`); the first entry that
-/// does not is recorded as the log's gap. Times must not run backwards in
-/// log order; a log whose times do is refused.
+/// kept, every entry parsed strictly ([`parse_entry`]). Every entry but a
+/// creation must start where the previous entry left the branch (`before`
+/// equals the previous `after`); the first entry that does not is recorded
+/// as the log's gap. Times must not run backwards in log order; a log whose
+/// times do is refused.
 fn read_activity(run_gh: RunGh<'_>, repo: &str, branch: &str) -> Result<Activity, String> {
     let raw = run_gh(&[
         "api".to_owned(),
@@ -132,70 +228,49 @@ fn read_activity(run_gh: RunGh<'_>, repo: &str, branch: &str) -> Result<Activity
             MAX_PUSHES_READ + 1
         ),
         "--jq".to_owned(),
-        ".[] | {at: .timestamp, kind: .activity_type, before: .before, after: .after}".to_owned(),
+        ".[] | {at: .timestamp, kind: .activity_type, before: .before, after: .after, ref: .ref}"
+            .to_owned(),
     ])
     .map_err(|error| format!("activity of {branch} unreadable: {error}"))?;
-    let mut entries: Vec<&str> = raw.lines().filter(|line| !line.trim().is_empty()).collect();
-    if entries.len() > MAX_PUSHES_READ {
+    let mut lines: Vec<&str> = raw.lines().filter(|line| !line.trim().is_empty()).collect();
+    if lines.len() > MAX_PUSHES_READ {
         return Err(format!(
             "activity of {branch} has more than {MAX_PUSHES_READ} entries, over the read cap"
         ));
     }
     // The page is newest first; walk it oldest first.
-    entries.reverse();
-    let mut pushes: Vec<Push> = Vec::new();
+    lines.reverse();
+    let mut entries: Vec<Push> = Vec::new();
     let mut gap = None;
     let mut previous: Option<String> = None;
-    for line in entries {
-        let value: serde_json::Value = serde_json::from_str(line)
-            .map_err(|error| format!("activity of {branch} malformed: {error}"))?;
-        let field = |name: &str| {
-            value
-                .get(name)
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| format!("activity of {branch} has an entry without {name}"))
-        };
-        let kind = field("kind")?;
-        let after = field("after")?.to_ascii_lowercase();
-        let before = value
-            .get("before")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_ascii_lowercase);
-        if kind != "branch_creation"
+    for line in lines {
+        let logged = parse_entry(line, branch)?;
+        if logged.kind != Kind::Creation
             && gap.is_none()
             && previous
                 .as_ref()
-                .is_some_and(|previous| before.as_ref() != Some(previous))
+                .is_some_and(|previous| *previous != logged.before)
         {
             gap = Some(format!(
                 "the activity log of {branch} skips from {} to {}",
                 previous.as_deref().unwrap_or_default(),
-                before.as_deref().unwrap_or("an entry without before")
+                logged.before
             ));
         }
-        previous = Some(after.clone());
-        let at = field("at")?
-            .parse::<DateTime<Utc>>()
-            .map_err(|error| format!("activity of {branch}: bad time: {error}"))?;
-        if pushes.last().is_some_and(|last| last.at > at) {
+        previous = Some(logged.after.clone());
+        if entries.last().is_some_and(|last| last.at > logged.at) {
             return Err(format!(
-                "the activity log of {branch} runs backwards in time at {at}"
+                "the activity log of {branch} runs backwards in time at {}",
+                logged.at
             ));
         }
-        let kind = match kind {
-            "branch_creation" => Kind::Creation,
-            "branch_deletion" => Kind::Deletion,
-            _ => Kind::Push,
-        };
-        if kind != Kind::Deletion && after.bytes().all(|byte| byte == b'0') {
-            continue;
-        }
-        pushes.push(Push { at, after, kind });
+        entries.push(Push {
+            at: logged.at,
+            after: logged.after,
+            kind: logged.kind,
+        });
     }
-    Ok(Activity {
-        entries: pushes,
-        gap,
-    })
+    Ok(Activity { entries, gap })
 }
 
 /// When `pushes` first reached each of `shas` (by `base...after`), for those
