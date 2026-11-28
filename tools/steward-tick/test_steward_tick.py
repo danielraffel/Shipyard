@@ -37,6 +37,10 @@ class StewardTickArchiveTests(unittest.TestCase):
             HOME=str(self.home),
             PATH=f"{local}:/usr/bin:/bin",
             SHIPYARD_STEWARD_INVARIANTS="0",
+            # The release canary runs double-forked and detached, so it keeps
+            # appending to summary.log after the tick exits and races the temp
+            # dir cleanup ("Directory not empty"). Only the canary tests opt in.
+            SHIPYARD_RELEASE_CANARY="off",
         )
         self.log_dir = self.home / "Library" / "Logs" / "shipyard-steward-tick"
         self.log_dir.mkdir(parents=True)
@@ -115,7 +119,7 @@ class StewardTickArchiveTests(unittest.TestCase):
             "fi\n"
             "printf '%s\\n' '{\"repos\":[]}'\n"
         )
-        result = self.run_tick()
+        result = self.run_tick(SHIPYARD_RELEASE_CANARY="on")
         self.assertEqual(result.returncode, 0, result.stderr)
         summary = self.log_dir / "summary.log"
         for _ in range(100):
@@ -627,6 +631,7 @@ class StewardTickReleaseCanaryLauncherTests(unittest.TestCase):
 
     def setUp(self):
         StewardTickLauncherTests.setUp(self)
+        self.env["SHIPYARD_RELEASE_CANARY"] = "on"
         (self.home / "canary-recorder.py").write_text(CANARY_RECORDER)
         shipyard = self.home / ".local" / "bin" / "shipyard"
         shipyard.write_text(
