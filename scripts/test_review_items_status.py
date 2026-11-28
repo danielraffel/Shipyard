@@ -14,7 +14,9 @@ agrees.
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import pathlib
 import sys
 import unittest
@@ -352,6 +354,24 @@ class ReviewItemsStatus(unittest.TestCase):
                 self.assertEqual(self.posted()["state"], "failure", result.stdout)
                 self.assertIn("cannot be read", self.posted()["description"])
 
+    def test_a_base_that_requires_no_review_cannot_skip_its_items(self) -> None:
+        # 1767-r4-f1: arm_requires_head_approval = false returned allowed before the items check.
+        no_review = 'arm_requires_head_approval = false\n'
+        for annotations in ([listing(HOTSPOT)], [listing()]):
+            with self.subTest(items=len(annotations[0]["message"].splitlines()) - 1):
+                state = self.judged(self.trail(approve(HOTSPOT)), ITEMS + no_review,
+                                    annotations=annotations)
+                self.assertEqual(state, "failure")
+                self.assertIn("must require review", self.posted()["description"])
+        # Control: without the review-items keys the same base is allowed, as before.
+        self.assertEqual(self.judged(self.trail(approve()), rv.SIGNERS + no_review), "success")
+
+    def test_the_host_opt_out_never_reaches_the_status(self) -> None:
+        # The status pins review on whatever the host says, so the host opt-out's early allow
+        # (which reads no config) is never a path the status takes.
+        result = self.post(self.answers(self.trail(approve())), SHIPYARD_REVIEW_BEFORE_ARM="0")
+        self.assertNotEqual(self.posted()["state"], "success", result.stdout)
+
     def test_a_half_or_malformed_setting_refuses_every_head(self) -> None:
         for config in (
                 rv.SIGNERS + 'review_items_check = "review-items"\n',
@@ -577,6 +597,73 @@ class MalformedListings(unittest.TestCase):
         # Control: two pages that agree, every row distinct.
         self.assertEqual(read_raw([{"total_count": 2, "workflow_runs": [items_run(699)]},
                                    {"total_count": 2, "workflow_runs": [run]}]), ("ok", [HOTSPOT]))
+
+
+class EveryAllowedPath(unittest.TestCase):
+    """1767-r4: every path of _review_gate that can allow a head passes through the items check
+    in review_gate: an exact-head APPROVE, a carried approval (merge-only or rebase), a rollup and
+    a guard-mode admission. Only the exact-head APPROVE comment can accept an item."""
+
+    guard = arm.guard
+    POLICY = {"check": "review-items", "workflow": WORKFLOW}
+
+    def gate(self, approval: Any, items: list[str], comments: bool = True,
+             policy: Any = POLICY) -> tuple[bool, str, Any]:
+        guard = self.guard
+        body = approve(HOTSPOT)
+
+        def fake_gate(classification, repo, dry_run=False):
+            guard.REVIEW_CONTEXT["review_items"] = policy
+            if comments:
+                guard.REVIEW_CONTEXT["comments"] = [{"id": 1, "body": body,
+                                                     "created_at": "2026-10-12T15:00:00Z",
+                                                     "updated_at": "2026-10-12T15:00:00Z"}]
+            if approval is not None:
+                classification["approval"] = approval
+            return True, "allowed", None
+
+        saved = (guard._review_gate, guard.read_review_items, guard._edit_checked)
+        guard._review_gate = fake_gate
+        guard.read_review_items = lambda repo, head, items_policy: ("ok", list(items))
+        guard._edit_checked = lambda classification, repo, result: result
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                return guard.review_gate({"repo": REPO, "pr": 784, "head": HEAD}, REPO, dry_run=True)
+        finally:
+            guard._review_gate, guard.read_review_items, guard._edit_checked = saved
+            guard.REVIEW_CONTEXT.clear()
+
+    PATHS = {
+        "exact-head APPROVE": {"verdict_comment_id": 1, "approved_head": HEAD},
+        "merge-only or rebase carry": {"verdict_comment_id": 1, "approved_head": OTHER},
+        "APPROVED review": {"verdict_review_id": 7, "approved_head": HEAD},
+        "rollup": {"approved_head": HEAD, "rollup": [{"pr": 1, "head": OTHER}]},
+        "guard-mode admission": {"approved_head": HEAD, "admission_run_id": 3},
+        "no approval recorded": None,
+    }
+
+    def test_only_the_exact_head_approve_accepts_on_every_path(self) -> None:
+        for path, approval in self.PATHS.items():
+            with self.subTest(path=path):
+                allowed, message, _ = self.gate(approval, [HOTSPOT])
+                self.assertEqual(allowed, path == "exact-head APPROVE", message)
+                if not allowed:
+                    self.assertIn(f"unaccepted review items: {HOTSPOT}", message)
+
+    def test_a_head_with_no_items_is_allowed_on_every_path(self) -> None:
+        for path, approval in self.PATHS.items():
+            with self.subTest(path=path):
+                self.assertTrue(self.gate(approval, [])[0])
+
+    def test_an_allowed_path_that_read_no_verdicts_refuses(self) -> None:
+        allowed, message, _ = self.gate(self.PATHS["exact-head APPROVE"], [], comments=False)
+        self.assertFalse(allowed)
+        self.assertIn("cannot be judged", message)
+
+    def test_unset_keys_leave_every_path_unchanged(self) -> None:
+        for path, approval in self.PATHS.items():
+            with self.subTest(path=path):
+                self.assertTrue(self.gate(approval, [HOTSPOT], policy=None)[0])
 
 
 class AcceptingBody(unittest.TestCase):

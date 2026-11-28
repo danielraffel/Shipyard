@@ -1697,6 +1697,12 @@ def _review_items_checked(classification: dict[str, Any], repo: str | None,
     items_policy = REVIEW_CONTEXT.get("review_items")
     if not items_policy:
         return result
+    if "comments" not in REVIEW_CONTEXT:
+        # Every allowed path that judges items reads the verdicts first; an allowed result
+        # that did not is a path this check cannot evaluate, so it refuses, never skips.
+        why = ("review items are configured, but this path allowed the head before its "
+               "verdicts were read, so the items cannot be judged")
+        return False, f"PR #{classification.get('pr')} ({classification.get('repo') or repo}): {why}", None
     repo = classification.get("repo") or repo
     number = classification.get("pr")
     head = str(classification.get("head") or "").lower()
@@ -4328,6 +4334,15 @@ def _review_gate(classification: dict[str, Any], repo: str | None, dry_run: bool
             # A host that requires guard admission never takes this early
             # return: a base cannot opt out of review to dodge the host rule
             # (src/head_approval/guard.rs checks the host rule first too).
+            if policy.get("review_items"):
+                # Review items are accepted only by a counted exact-head APPROVE, which a base
+                # that requires no review never reads: refuse rather than skip the items.
+                why = ("a base with review items must require review: only a counted "
+                       "exact-head APPROVE accepts them, and this base requires none")
+                return False, f"{label} ({repo}): {why}", review_fix(
+                    "review_items_refused", why, repo, number, head,
+                    f"set [auto_merge] arm_requires_head_approval = true (or remove the review-items "
+                    f"keys) in the default branch's .shipyard/config.toml of {repo}", False)
             return True, f"{repo} does not require a review before arming", None
         live_head = ((pull.get("head") or {}).get("sha") or "").lower()
         if live_head != head.lower():

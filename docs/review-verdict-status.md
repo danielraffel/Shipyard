@@ -373,7 +373,14 @@ review_items_workflow = ".github/workflows/review-items.yml"
 
 Both unset is off, and nothing below is read. Setting one without the other,
 an empty name, or a workflow path outside `.github/workflows/` refuses every
-head.
+head. So does setting them on a base that requires no review
+(`arm_requires_head_approval = false`): only a counted exact-head APPROVE
+accepts an item, so such a base could never judge one. Every other path that
+can allow a head (an exact-head APPROVE, a merge-only or rebase carry, a
+rollup, a guard-mode admission) goes through the items check, and only the
+exact-head APPROVE comment accepts items. A host that opted out of review
+before arm (`review-before-arm` opt-out file) reads nothing at all, items
+included; the status pins review on, so it never takes that path.
 
 **Where the items come from.** Only the newest `pull_request_target` run of
 exactly `review_items_workflow` on the exact head counts. Its job named
