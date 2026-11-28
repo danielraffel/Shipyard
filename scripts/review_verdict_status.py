@@ -84,6 +84,8 @@ HEAD_CHECK_EVENTS = frozenset({"pull_request_target"})
 # The guard's refusal causes that mean "no counted verdict yet": the head has
 # no verdict, or only an earlier head's approval that does not carry. Every
 # other refusal (a HOLD, an unreadable review, a self-approval) is a failure.
+# ``approval_void``: every APPROVE predates the pull request's latest base
+# change, so it waits on a re-review against the new base.
 # ``review_items_pending``: the base's review-items run on the head has not
 # finished (or not started); its completion re-judges the head through
 # ``workflow_run``. ``review_items_unaccepted``: the approval does not accept
@@ -91,7 +93,7 @@ HEAD_CHECK_EVENTS = frozenset({"pull_request_target"})
 # on the reviewer like an approval that does not count. An unreadable,
 # failed or malformed item list fails.
 AWAITING_CAUSES = frozenset({"unreviewed", "approval_does_not_carry", "admission_missing",
-                             "review_items_pending", "review_items_unaccepted"})
+                             "approval_void", "review_items_pending", "review_items_unaccepted"})
 # The guard's message for ``review_items_unaccepted`` names the ids after this.
 UNACCEPTED_PREFIX = "unaccepted review items: "
 # A base whose `[auto_merge] approval_source = "guard"` takes authorization
