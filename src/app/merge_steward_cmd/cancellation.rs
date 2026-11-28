@@ -677,9 +677,6 @@ pub(super) fn apply_repo_plan(
         args.apply,
         Utc::now(),
     );
-    // The queue head's merge-group job GitHub never gave a runner: prove
-    // earlier cancels first (after this pass's admissions, so a re-enqueue
-    // above counts), then detect and, under apply, cancel. See `mq_stall`.
     // The queue head's merge-group job GitHub never gave a runner, and
     // approved pull request heads' required jobs: detection and reporting
     // only, nothing is cancelled. See `mq_stall`.

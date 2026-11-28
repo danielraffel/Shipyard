@@ -808,3 +808,74 @@ fn a_witness_with_impossible_times_decides_nothing() {
         assert!(detection.unread.is_some(), "{key}={value}");
     }
 }
+
+/// A required check names a run, not every job in it. #842's run with a
+/// required `gpu-macos-arm64` job that already passed and an unrelated job
+/// still queued is not a stall; the queued job produces no required check.
+#[test]
+fn an_unrelated_queued_job_in_a_run_with_a_required_job_is_not_a_stall() {
+    const RUN_842: u64 = 46_111_057_074;
+    const REQUIRED_JOB: u64 = 140_874_457_840;
+    const OTHER_JOB: u64 = 140_874_457_999;
+    let mut shape = Shape::load("mq_stall_vellum_pr_jobs.json");
+    let required = shape.job_mut(REQUIRED_JOB);
+    required["status"] = "completed".into();
+    required["conclusion"] = "success".into();
+    required["runner_id"] = 35_840.into();
+    required["runner_name"] = "studio-vellum-gate-01".into();
+    required["started_at"] = "2026-11-28T05:13:00Z".into();
+    required["check_run_url"] =
+        format!("https://api.github.com/repos/{REPO}/check-runs/{REQUIRED_JOB}").into();
+    let mut other = shape.job_mut(REQUIRED_JOB).clone();
+    other["id"] = OTHER_JOB.into();
+    other["name"] = "docs-preview".into();
+    other["status"] = "queued".into();
+    other["conclusion"] = Value::Null;
+    other["runner_id"] = 0.into();
+    other["runner_name"] = "".into();
+    other["started_at"] = other["created_at"].clone();
+    other["check_run_url"] =
+        format!("https://api.github.com/repos/{REPO}/check-runs/{OTHER_JOB}").into();
+    shape.jobs.get_mut(&RUN_842).expect("run").push(other);
+    let head = shape
+        .census
+        .iter()
+        .find(|run| run.id == RUN_842)
+        .expect("run")
+        .head_sha
+        .clone();
+    let row = parse_pr(
+        &serde_json::json!({
+            "id": "PR_842", "number": 842, "state": "OPEN", "isDraft": false,
+            "baseRefName": "main", "headRefOid": head, "headRefName": "branch-842",
+            "mergeStateStatus": "BLOCKED", "autoMergeRequest": null, "labels": [],
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "review-verdict", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "completedAt": "2026-11-28T05:00:00Z"},
+                {"__typename": "CheckRun", "name": "gpu-macos-arm64", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "completedAt": "2026-11-28T06:00:00Z",
+                 "detailsUrl": format!("https://github.com/{REPO}/actions/runs/{RUN_842}/job/{REQUIRED_JOB}")},
+            ],
+        }),
+        &BTreeMap::new(),
+    )
+    .expect("pr");
+    let runs = shape
+        .census
+        .iter()
+        .filter(|run| run.id == RUN_842)
+        .cloned()
+        .collect::<Vec<_>>();
+    let observation = observation(vec![row], runs);
+    let detection = detect(&shape, &observation, shape.now);
+    assert!(detection.unread.is_none(), "{detection:?}");
+    assert!(detection.stalls.is_empty(), "{detection:?}");
+    assert!(
+        detection
+            .notes
+            .iter()
+            .any(|note| note.contains(&format!("job {OTHER_JOB}"))
+                && note.contains("no required check")),
+        "{detection:?}"
+    );
+}

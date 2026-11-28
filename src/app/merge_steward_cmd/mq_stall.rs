@@ -113,9 +113,18 @@ pub(super) struct Job {
     pub(super) runner_id: Option<u64>,
     pub(super) runner_name: Option<String>,
     pub(super) labels: Vec<String>,
+    /// The check run this job reports as, from `check_run_url`; absent when
+    /// the row has none.
+    pub(super) check_run: Option<u64>,
 }
 
 impl Job {
+    /// The check-run id this job reports as: `check_run_url`'s, or the job
+    /// id, which GitHub gives a job's check run.
+    pub(super) fn check_run_id(&self) -> u64 {
+        self.check_run.unwrap_or(self.id)
+    }
+
     /// GitHub gave the job a runner.
     pub(super) fn has_runner(&self) -> bool {
         self.runner_id.is_some_and(|id| id > 0)
@@ -263,6 +272,15 @@ pub(super) fn parse_job(row: &Value) -> Result<Job, String> {
             value.as_str().map(str::to_owned)
         })?,
         labels,
+        check_run: optional(row, "check_run_url", Value::as_str)?
+            .map(|url| {
+                url.rsplit('/')
+                    .next()
+                    .and_then(|id| id.parse::<u64>().ok())
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| "a workflow job's `check_run_url` names no check run".to_owned())
+            })
+            .transpose()?,
     })
 }
 
@@ -442,8 +460,10 @@ struct Target<'a> {
     position: Option<u64>,
     head_sha: String,
     run: &'a StewardRun,
-    /// Pull request only: the run ids of the head's required checks.
-    required_runs: Vec<u64>,
+    /// Pull request only: the check-run ids of the head's required checks.
+    /// A job is required when its check run is one of these, or its name is
+    /// a required context; never because a required check names its run.
+    required_check_ids: Vec<u64>,
 }
 
 fn targets<'a>(
@@ -475,7 +495,7 @@ fn targets<'a>(
             position: Some(position),
             head_sha: group.clone(),
             run,
-            required_runs: Vec::new(),
+            required_check_ids: Vec::new(),
         }));
     }
     // Pull request targets cost reads; only a base that asks for them pays.
@@ -503,12 +523,12 @@ fn targets<'a>(
         .collect::<Vec<_>>();
     prs.sort_by_key(|pr| pr.fact.number);
     for pr in prs {
-        let required_runs = pr
+        let required_check_ids = pr
             .fact
             .checks
             .iter()
             .filter(|check| required.contains(&check.name.as_str()))
-            .filter_map(|check| check.run_id)
+            .filter_map(|check| check.check_id)
             .collect::<Vec<_>>();
         let mut runs = observation
             .runs
@@ -530,7 +550,7 @@ fn targets<'a>(
             position: None,
             head_sha: pr.fact.head_sha.clone(),
             run,
-            required_runs: required_runs.clone(),
+            required_check_ids: required_check_ids.clone(),
         }));
     }
     out
@@ -618,7 +638,7 @@ pub(super) fn detect(
                 continue;
             }
             if target.kind == Kind::PullRequest
-                && !target.required_runs.contains(&target.run.id)
+                && !target.required_check_ids.contains(&job.check_run_id())
                 && !observation
                     .required_checks
                     .iter()

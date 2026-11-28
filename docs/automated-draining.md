@@ -923,7 +923,9 @@ A target run is read only once it is older than the threshold (at most 15 per
 pass). A job is stalled when it is `queued`, has no runner (runner id absent
 or 0 and no runner name), has labels, has waited `mq_stall_minutes` (20) since
 it was created, and no other job of its run is `in_progress`. A pull request
-job must produce a required check. It counts only with a witness: a job of
+job must itself produce a required check: its name is a required context, or
+its check run is the one a required check names. A required check that names
+the run does not make every job in it required. It counts only with a witness: a job of
 the same repository created at least 5 minutes after it, whose labels include
 all of the stalled job's, that started on a runner. Witnesses come from the
 pass's run census and one listing of the stalled workflow's runs since the
