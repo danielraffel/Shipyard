@@ -1561,3 +1561,155 @@ fn an_unread_detection_or_a_failed_cancel_is_a_repository_error() {
         unread.errors()
     );
 }
+
+/// Receipts whose time cannot be read: kept, counted against every limit,
+/// never retried, and never aged out.
+#[test]
+fn malformed_receipts_are_kept_and_counted() {
+    for bad_at in ["garbage", "", "2026-13-01T00:00:00Z", "1764316800"] {
+        let (shape, observation, detection) = stalled_825();
+        let acts = FakeActs::head_825();
+        let apply = policy(MqStallMode::Apply, MqStallMode::Off);
+        // Per pull request: one unreadable receipt of #825 refuses its cancel.
+        let mut ledger = StewardLedger::default();
+        prior_receipt(&mut ledger, 825, RUN_825 - 5, shape.now);
+        if let Some(receipt) = ledger
+            .mq_stall_cancels
+            .get_mut(&mq_stall::receipt_key(REPO, RUN_825 - 5))
+        {
+            bad_at.clone_into(&mut receipt.at);
+        }
+        let (unrecovered, _) = mq_stall::progress(&acts, &observation, &[], &mut ledger, shape.now);
+        assert_eq!(unrecovered.len(), 1, "{bad_at}");
+        let kept = receipt(&ledger, RUN_825 - 5);
+        assert_eq!(kept.outcome, mq_stall::CANCEL_UNKNOWN, "{bad_at}");
+        let refused = act(
+            &detection,
+            &apply,
+            true,
+            &observation,
+            &mut ledger,
+            &acts,
+            shape.now,
+        );
+        assert_eq!(refused[0].outcome, "refused", "{bad_at}: {refused:?}");
+        // Still there a month later.
+        mq_stall::progress(
+            &acts,
+            &observation,
+            &[],
+            &mut ledger,
+            shape.now + chrono::Duration::days(30),
+        );
+        assert!(
+            ledger
+                .mq_stall_cancels
+                .contains_key(&mq_stall::receipt_key(REPO, RUN_825 - 5)),
+            "{bad_at}: dropped"
+        );
+        // Hourly: three unreadable receipts of other pull requests fill the cap.
+        let mut ledger = StewardLedger::default();
+        for pr in [901, 902, 903] {
+            prior_receipt(&mut ledger, pr, 1_000 + pr, shape.now);
+            if let Some(receipt) = ledger
+                .mq_stall_cancels
+                .get_mut(&mq_stall::receipt_key(REPO, 1_000 + pr))
+            {
+                bad_at.clone_into(&mut receipt.at);
+            }
+        }
+        let capped = act(
+            &detection,
+            &apply,
+            true,
+            &observation,
+            &mut ledger,
+            &acts,
+            shape.now,
+        );
+        assert!(
+            capped[0]
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("cap 3"),
+            "{bad_at}: {capped:?}"
+        );
+        assert!(acts.cancels.borrow().is_empty(), "{bad_at}");
+    }
+}
+
+/// Job and run fields outside GitHub's documented values are unreadable.
+#[test]
+fn job_and_run_fields_outside_their_closed_sets_are_unreadable() {
+    let base = serde_json::json!({
+        "id": JOB_825, "run_id": RUN_825, "name": "gpu-macos-arm64", "status": "queued",
+        "conclusion": null, "created_at": "2026-11-28T03:46:57Z",
+        "started_at": "2026-11-28T03:46:57Z", "runner_id": 0, "runner_name": "",
+        "labels": ["self-hosted"],
+    });
+    let with = |key: &str, value: Value| {
+        let mut row = base.clone();
+        row[key] = value;
+        row
+    };
+    assert!(mq_stall::parse_job(&base).is_ok());
+    for status in mq_stall::JOB_STATUSES {
+        assert!(
+            mq_stall::parse_job(&with("status", status.into())).is_ok(),
+            "{status}"
+        );
+    }
+    for conclusion in mq_stall::JOB_CONCLUSIONS {
+        assert!(
+            mq_stall::parse_job(&with("conclusion", conclusion.into())).is_ok(),
+            "{conclusion}"
+        );
+    }
+    let table: Vec<(&str, Value)> = vec![
+        ("status", "bogus".into()),
+        ("status", "Queued".into()),
+        ("status", Value::Null),
+        ("status", 3.into()),
+        ("conclusion", "weird".into()),
+        ("conclusion", 5.into()),
+        ("created_at", "yesterday".into()),
+        ("created_at", 5.into()),
+        ("started_at", "x".into()),
+        ("runner_id", "35831".into()),
+        ("runner_name", 7.into()),
+        ("labels", serde_json::json!(["self-hosted", 1])),
+    ];
+    for (key, value) in &table {
+        assert!(
+            mq_stall::parse_job(&with(key, value.clone())).is_err(),
+            "{key} = {value}"
+        );
+    }
+    // The final sibling safeguard reads through the same parser: a sibling in
+    // an unknown state makes the re-read fail, so nothing is cancelled.
+    let mut sibling = base.clone();
+    sibling["id"] = (JOB_825 + 1).into();
+    sibling["status"] = "paused".into();
+    let answer = serde_json::json!({"total_count": 2, "jobs": [base, sibling]}).to_string();
+    assert!(mq_stall::read_jobs(&|_: &[String]| Ok(answer.clone()), REPO, RUN_825).is_err());
+    // A run read for the proof uses the same sets.
+    let run = |status: Value, conclusion: Value| {
+        mq_stall::parse_run_state(&serde_json::json!({
+            "status": status, "conclusion": conclusion, "run_attempt": 1,
+        }))
+    };
+    assert!(run("completed".into(), "cancelled".into()).is_ok());
+    assert!(run("in_progress".into(), Value::Null).is_ok());
+    for (status, conclusion) in [
+        (Value::from("finished"), Value::from("cancelled")),
+        (Value::from("completed"), Value::from("canceled")),
+        (Value::Null, Value::Null),
+        (Value::from("completed"), Value::from(1)),
+    ] {
+        assert!(
+            run(status.clone(), conclusion.clone()).is_err(),
+            "{status} {conclusion}"
+        );
+    }
+}

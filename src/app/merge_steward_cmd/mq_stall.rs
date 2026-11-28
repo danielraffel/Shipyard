@@ -179,14 +179,6 @@ impl Job {
     }
 }
 
-fn time(value: Option<&Value>) -> Option<DateTime<Utc>> {
-    value
-        .and_then(Value::as_str)
-        .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
-        .map(|at| at.with_timezone(&Utc))
-}
-
-/// One job row.
 /// A field that is absent or `null`, or of its type; any other type makes the
 /// whole row unreadable, never a default.
 fn optional<'a, T>(
@@ -202,10 +194,59 @@ fn optional<'a, T>(
     }
 }
 
-/// One job row. A malformed runner field or label is unreadable: it must
-/// never read as "no runner" or narrow the labels.
+/// Job statuses GitHub documents; anything else is unreadable.
+pub(super) const JOB_STATUSES: [&str; 6] = [
+    "queued",
+    "in_progress",
+    "completed",
+    "waiting",
+    "pending",
+    "requested",
+];
+/// Job conclusions GitHub documents; anything else is unreadable.
+pub(super) const JOB_CONCLUSIONS: [&str; 9] = [
+    "success",
+    "failure",
+    "neutral",
+    "cancelled",
+    "skipped",
+    "timed_out",
+    "action_required",
+    "stale",
+    "startup_failure",
+];
+
+/// A timestamp that is absent or `null`, or RFC 3339; anything else is
+/// unreadable, never "no time".
+fn optional_time(row: &Value, key: &str) -> Result<Option<DateTime<Utc>>, String> {
+    match row.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+            .map(|at| Some(at.with_timezone(&Utc)))
+            .ok_or_else(|| format!("a workflow job's `{key}` is not an RFC 3339 time")),
+    }
+}
+
+/// A value from a closed set, or unreadable.
+fn closed<'a>(value: Option<&'a str>, allowed: &[&str], what: &str) -> Result<&'a str, String> {
+    value
+        .filter(|value| allowed.contains(value))
+        .ok_or_else(|| format!("a workflow job's {what} {value:?} is not one GitHub documents"))
+}
+
+/// One job row. A malformed runner field, label, status, conclusion or time
+/// is unreadable: it must never read as "no runner", narrow the labels, or
+/// pass for a state the steward knows.
 pub(super) fn parse_job(row: &Value) -> Result<Job, String> {
     let text = |key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
+    match row.get("conclusion") {
+        None | Some(Value::Null) => {}
+        Some(value) => {
+            closed(value.as_str(), &JOB_CONCLUSIONS, "conclusion")?;
+        }
+    }
     let labels = match row.get("labels") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(labels)) => labels
@@ -227,9 +268,14 @@ pub(super) fn parse_job(row: &Value) -> Result<Job, String> {
             .ok_or_else(|| "a workflow job had no id".to_owned())?,
         run_id: row.get("run_id").and_then(Value::as_u64).unwrap_or(0),
         name: text("name").unwrap_or_default(),
-        status: text("status").ok_or_else(|| "a workflow job had no status".to_owned())?,
-        created_at: time(row.get("created_at")),
-        started_at: time(row.get("started_at")),
+        status: closed(
+            row.get("status").and_then(Value::as_str),
+            &JOB_STATUSES,
+            "status",
+        )?
+        .to_owned(),
+        created_at: optional_time(row, "created_at")?,
+        started_at: optional_time(row, "started_at")?,
         runner_id: optional(row, "runner_id", Value::as_u64)?,
         runner_name: optional(row, "runner_name", |value| {
             value.as_str().map(str::to_owned)
@@ -763,6 +809,32 @@ pub(super) struct RunState {
     pub(super) run_attempt: u64,
 }
 
+/// A run read for the proof. The status and conclusion come from the same
+/// closed sets as a job's; anything else is unreadable and proves nothing.
+pub(super) fn parse_run_state(value: &Value) -> Result<RunState, String> {
+    let status = closed(
+        value.get("status").and_then(Value::as_str),
+        &JOB_STATUSES,
+        "run status",
+    )?
+    .to_owned();
+    let conclusion = match value.get("conclusion") {
+        None | Some(Value::Null) => None,
+        Some(conclusion) => {
+            Some(closed(conclusion.as_str(), &JOB_CONCLUSIONS, "run conclusion")?.to_owned())
+        }
+    };
+    let run_attempt = value
+        .get("run_attempt")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "the run answer had no numeric run_attempt".to_owned())?;
+    Ok(RunState {
+        status,
+        conclusion,
+        run_attempt,
+    })
+}
+
 /// The acts and reads the recovery needs, kept apart so it is testable.
 pub(super) trait Acts {
     /// Re-read the pull request and its queue entry.
@@ -929,14 +1001,14 @@ pub(super) fn act(
             .mq_stall_cancels
             .iter()
             .filter(|(key, receipt)| {
-                key.starts_with(&prefix) && receipt.at().is_some_and(|at| at > hour)
+                key.starts_with(&prefix) && receipt.at().is_none_or(|at| at > hour)
             })
             .count();
         let per_pr = now - chrono::Duration::seconds(PER_PR_WINDOW_SECS);
         if let Some(earlier) = ledger.mq_stall_cancels.iter().find(|(key, receipt)| {
             key.starts_with(&prefix)
                 && receipt.pr == stall.pr
-                && receipt.at().is_some_and(|at| at > per_pr)
+                && receipt.at().is_none_or(|at| at > per_pr)
         }) {
             record(
                 "refused",
@@ -1126,7 +1198,10 @@ pub(super) fn progress(
                 receipt.token()
             ));
         }
+        // A receipt whose time cannot be read is an attempt of unknown age:
+        // it stays, counted against every limit, and is never retried.
         let Some(at) = receipt.at() else {
+            CANCEL_UNKNOWN.clone_into(&mut receipt.outcome);
             receipt.progress = Some("unrecovered: receipt time unreadable".to_owned());
             receipt.proved_at = Some(now.to_rfc3339());
             unrecovered.push((receipt.kind, receipt.token()));
@@ -1159,8 +1234,10 @@ pub(super) fn progress(
         }
     }
     let horizon = now - chrono::Duration::days(RECEIPT_RETENTION_DAYS);
+    // Only a proved receipt with a readable time past the horizon is
+    // dropped; one whose time cannot be read is kept.
     ledger.mq_stall_cancels.retain(|_, receipt| {
-        receipt.progress.is_none() || receipt.at().is_some_and(|at| at > horizon)
+        receipt.progress.is_none() || receipt.at().is_none_or(|at| at > horizon)
     });
     (unrecovered, lines)
 }
@@ -1427,20 +1504,6 @@ impl Acts for GitHubActs<'_> {
             "repos/{}/actions/runs/{run_id}",
             self.observation.repo
         ))?;
-        Ok(RunState {
-            status: value
-                .get("status")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("run {run_id} answer had no status"))?
-                .to_owned(),
-            conclusion: value
-                .get("conclusion")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            run_attempt: value
-                .get("run_attempt")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| format!("run {run_id} answer had no run_attempt"))?,
-        })
+        parse_run_state(&value).map_err(|error| format!("run {run_id}: {error}"))
     }
 }

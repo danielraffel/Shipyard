@@ -921,8 +921,10 @@ all of the stalled job's, that started on a runner. Witnesses come from the
 pass's run census and one listing of the stalled workflow's runs since the
 stalled job, so a witness run that already completed counts; at most 10 job
 reads, and the scan stops once every stall has one. Jobs are read once per
-pass. A failed or partial read, or a job whose runner fields or labels have
-the wrong type, decides nothing (`detection.unread`).
+pass. A failed or partial read, or a job whose runner fields, labels or
+times have the wrong type or whose status or conclusion is not one GitHub
+documents, decides nothing (`detection.unread`). The final re-read before a
+cancel and the run read of the proof use the same rules.
 
 The tick's summary line names each stall as
 `mq_stall=#<pr>:run:<id>:job:<id>:<age>m` (queue head) or `pr_stall=...`
@@ -960,7 +962,9 @@ pull request in six hours (a re-enqueued head gets a new run id), and
 receipt in the steward ledger (`mq_stall_cancels`), saved as an intent
 before the cancel: when the save fails nothing is cancelled
 (`intent_not_saved`), and an intent a later pass finds with no outcome reads
-`cancel_unknown` and counts against every limit.
+`cancel_unknown` and counts against every limit. A receipt whose time cannot
+be read is kept for good as `cancel_unknown`, counted against every limit; only
+a proved receipt with a readable time is dropped after seven days.
 
 A head cancel is not free. The cancelled required check ejects the entry,
 every group behind it is rebuilt (after the 04:56 hand cancel #769's finished
