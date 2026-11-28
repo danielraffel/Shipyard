@@ -203,6 +203,8 @@ def _run_diagnostic(args: list[str], timeout: float, env: dict[str, str] | None 
         return f"{args[0]}: not available on this host\n"
     except subprocess.TimeoutExpired:
         return f"{args[0]}: no answer within {timeout:.0f}s\n"
+    except OSError as error:
+        return f"{args[0]}: could not run: {error}\n"
     out = result.stdout
     if result.stderr:
         out += result.stderr
@@ -277,12 +279,45 @@ def capture_diagnostics(
     return path
 
 
-def _stop_group(proc: subprocess.Popen) -> None:
-    """SIGTERM the build's process group, then SIGKILL it after the grace period.
+def _is_windows() -> bool:
+    return os.name == "nt"
 
-    The SIGKILL goes to the group whether or not the leader exited on SIGTERM:
-    a child that ignores SIGTERM must not outlive the build.
+
+TASKKILL_TIMEOUT_SECS = 30
+
+
+def _popen_group_kwargs() -> dict:
+    """Start the build as its own process group, the portable way."""
+    if _is_windows():
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
+    return {"start_new_session": True}
+
+
+def _stop_tree_windows(proc: subprocess.Popen) -> None:
+    """Kill the build and every descendant on Windows (no process groups or signals)."""
+    try:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=TASKKILL_TIMEOUT_SECS, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    # taskkill missing or stuck: at least the build process itself goes.
+    with contextlib.suppress(OSError):
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=KILL_WAIT_SECS)
+
+
+def _stop_group(proc: subprocess.Popen) -> None:
+    """Stop the build and everything it started.
+
+    POSIX: SIGTERM the build's process group, then SIGKILL it after the grace
+    period whether or not the leader exited, so a child that ignores SIGTERM
+    does not outlive the build. Windows: ``taskkill /T /F``, then the
+    process's own kill.
     """
+    if _is_windows():
+        _stop_tree_windows(proc)
+        return
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(proc.pid, signal.SIGTERM)
     with contextlib.suppress(subprocess.TimeoutExpired):
@@ -315,18 +350,21 @@ def run_bounded(
     started = time.monotonic()
     shown = " ".join(redact(a) for a in args)
     print(f"{_stamp(started)} running (limit {timeout:.0f}s): {shown}", flush=True)
-    proc = subprocess.Popen(
-        args,
-        cwd=cwd,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        start_new_session=True,
-    )
+    try:
+        proc = subprocess.Popen(
+            args,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **_popen_group_kwargs(),
+        )
+    except OSError as error:
+        raise BuildFailed(f"could not start {shown}: {error}") from error
     log = log_path.open("w", encoding="utf-8")
 
     def pump() -> None:

@@ -353,6 +353,10 @@ def _gh(*args: str) -> str:
     return out.stdout
 
 
+# Every way a `gh` call can fail without returning: a non-zero exit, the
+# timeout above, or the process not starting at all.
+GH_ERRORS = (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError)
+
 ACCEPTED = "accepted"
 REFUSED = "refused"
 UNKNOWN = "unknown"
@@ -378,19 +382,24 @@ def classify_mutation_error(exc: BaseException) -> tuple[str, str]:
     except (json.JSONDecodeError, TypeError):
         body = None
     message = body.get("message") if isinstance(body, dict) else None
+    detail = stderr or (f"HTTP {status}: {message}" if status else "no detail")
     if status in NON_MUTATING_STATUSES and isinstance(message, str) and message:
-        return REFUSED, f"HTTP {status}: {message}"
-    return UNKNOWN, f"HTTP {status if status else 'unknown'}: {stderr or 'no detail'}"
+        return REFUSED, detail
+    return UNKNOWN, detail
 
 
-def mutate(endpoint: str) -> tuple[str, str]:
-    """POST ``endpoint``: (ACCEPTED | REFUSED | UNKNOWN, detail).
+def mutate(endpoint: str, *fields: str) -> tuple[str, str]:
+    """POST ``endpoint`` (with ``-f`` ``fields``): (ACCEPTED | REFUSED | UNKNOWN, detail).
 
-    Only REFUSED may lead to another mutating call; UNKNOWN must stop the pass.
+    Every write heal makes goes through here. Only REFUSED may lead to another
+    mutating call; UNKNOWN must stop the pass.
     """
+    args = ["api", "-X", "POST", endpoint]
+    for field in fields:
+        args += ["-f", field]
     try:
-        _gh("api", "-X", "POST", endpoint)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+        _gh(*args)
+    except GH_ERRORS as exc:
         outcome, detail = classify_mutation_error(exc)
         print(f"POST {endpoint}: {outcome}: {detail}", file=sys.stderr)
         return outcome, detail
@@ -503,9 +512,12 @@ def _comment_on_blocked_issue(repo: str, body: str) -> None:
         issues = [i for i in issues if "pull_request" not in i]
         if not issues:
             return
-        _gh("api", "-X", "POST", f"repos/{repo}/issues/{issues[0]['number']}/comments", "-f", f"body={body}")
+        outcome, detail = mutate(f"repos/{repo}/issues/{issues[0]['number']}/comments", f"body={body}")
+        if outcome != ACCEPTED:
+            print(f"::warning::the {BLOCKED_LABEL} comment was {outcome}: {detail}")
+            return
         print(f"commented on {BLOCKED_LABEL} issue #{issues[0]['number']}")
-    except (subprocess.CalledProcessError, json.JSONDecodeError, KeyError) as exc:
+    except (*GH_ERRORS, json.JSONDecodeError, KeyError, TypeError) as exc:
         print(f"::warning::could not comment on the {BLOCKED_LABEL} issue: {exc}")
 
 
@@ -513,7 +525,7 @@ def _try_run(repo: str, run_id: int) -> dict | None:
     """The run, or None when the read fails; a poll must not abort the pass."""
     try:
         return _run(repo, run_id)
-    except (subprocess.CalledProcessError, json.JSONDecodeError) as exc:
+    except (*GH_ERRORS, json.JSONDecodeError) as exc:
         print(f"::warning::could not read run {run_id}: {exc}")
         return None
 
@@ -625,10 +637,11 @@ def write_cancel_marker(repo: str, run: dict, kind: str, text: str, nonce: str) 
         return False
     attempt = int(run.get("run_attempt") or 1)
     body = f"{text}\n\n{marker_line(kind, run['id'], attempt, nonce)}"
-    try:
-        _gh("api", "-X", "POST", f"repos/{repo}/commits/{sha}/comments", "-f", f"body={body}")
-    except subprocess.CalledProcessError as exc:
-        print(f"::warning::could not record {kind} for run {run['id']}: {(exc.stderr or '').strip()}")
+    outcome, detail = mutate(f"repos/{repo}/commits/{sha}/comments", f"body={body}")
+    if outcome != ACCEPTED:
+        # An unknown intent write stops the cancel (a stray intent alone proves
+        # nothing); an unknown accepted write leaves the run for a human.
+        print(f"::warning::{kind} for run {run['id']} was {outcome}: {detail}")
         return False
     print(f"recorded {kind} for run {run['id']} attempt {attempt} (nonce {nonce})")
     return True
@@ -657,7 +670,7 @@ def has_cancel_marker(repo: str, run: dict) -> bool | None:
                         nonces[match.group(1)].add(match.group(4))
             if len(comments) < 100:
                 return bool(nonces[INTENT_KIND] & nonces[ACCEPTED_KIND])
-    except (subprocess.CalledProcessError, json.JSONDecodeError, AttributeError, TypeError) as exc:
+    except (*GH_ERRORS, json.JSONDecodeError, AttributeError, TypeError) as exc:
         print(f"::warning::could not read the cancel markers on {sha}: {exc}")
         return None
     return None
@@ -734,7 +747,7 @@ def workflow_timeouts_at(repo: str, ref: str | None) -> dict[str, int] | None:
     try:
         text = _gh("api", f"repos/{repo}/contents/.github/workflows/release.yml?ref={ref}",
                    "-H", "Accept: application/vnd.github.raw+json")
-    except (subprocess.CalledProcessError, OSError) as exc:
+    except GH_ERRORS as exc:
         print(f"::warning::could not read release.yml at {ref}; skipping stall judgement this pass: "
               f"{getattr(exc, 'stderr', '') or exc}")
         return None
@@ -742,6 +755,17 @@ def workflow_timeouts_at(repo: str, ref: str | None) -> dict[str, int] | None:
 
 
 def main() -> int:
+    """One heal pass. A GitHub read that fails decides nothing: the pass exits 1."""
+    try:
+        return _main()
+    except (*GH_ERRORS, json.JSONDecodeError) as exc:
+        detail = getattr(exc, "stderr", "") or exc
+        print(f"::error title=Release heal could not read GitHub::{type(exc).__name__}: {detail}; "
+              "outcome unknown, nothing further was done this pass")
+        return 1
+
+
+def _main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     ap.add_argument("--cargo-toml", default="Cargo.toml")
@@ -805,17 +829,16 @@ def main() -> int:
             return 1
         return cancel_and_rerun(repo, tag, run, stall)
     if decision.action == "rerun" and not args.dry_run:
-        try:
-            _gh("api", "-X", "POST", f"repos/{repo}/actions/runs/{decision.run_id}/rerun-failed-jobs")
-        except subprocess.CalledProcessError as exc:
-            detail = (exc.stderr or "").strip()
+        outcome, detail = mutate(f"repos/{repo}/actions/runs/{decision.run_id}/rerun-failed-jobs")
+        if outcome != ACCEPTED:
             if rerun_refusal_is_benign(detail):
                 print(f"rerun request was refused, the run is already running: {detail}", file=sys.stderr)
                 return 0
             m = re.search(r"\(HTTP (\d{3})\)", detail)
             status = m.group(1) if m else "unknown"
-            print(f"::error title=Release {tag} heal could not re-run run {decision.run_id}::HTTP {status}: {detail}")
-            print(f"rerun request failed (HTTP {status}): {detail}", file=sys.stderr)
+            print(f"::error title=Release {tag} heal could not re-run run {decision.run_id}::"
+                  f"{outcome}, HTTP {status}: {detail}")
+            print(f"rerun request {outcome} (HTTP {status}): {detail}", file=sys.stderr)
             return 1
         print(f"re-ran failed jobs of run {decision.run_id}")
     if decision.action == "fail":

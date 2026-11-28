@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -59,11 +60,18 @@ class DecideTests(unittest.TestCase):
 
     def test_heal_only_calls_rerun_cancel_and_comment_write_endpoints(self) -> None:
         src = (ROOT / "scripts" / "release_draft_heal.py").read_text()
-        # Every write is a POST whose endpoint is named on the same line or
-        # comes from the re-run endpoint tuple; none publishes or edits a release.
-        self.assertEqual(src.count('"-X", "POST"'), 4)
-        for endpoint in ("rerun-failed-jobs", "/cancel", "/rerun", "/comments", "/commits/{sha}/comments"):
-            self.assertIn(endpoint, src)
+        # Every write goes through mutate(), the one place that POSTs, so every
+        # write's outcome is classified; none publishes or edits a release.
+        self.assertEqual(src.count('"-X", "POST"'), 1)
+        self.assertNotRegex(src, r'_gh\([^)]*"-X"')
+        calls = re.findall(r"mutate\(f\"([^\"]+)\"", src)
+        suffixes = sorted({c.rsplit("/", 1)[-1] for c in calls})
+        self.assertEqual(suffixes, ["cancel", "comments", "rerun-failed-jobs"])
+        # The two re-run endpoints passed by name: the first request and the job fallback.
+        self.assertIn('first = f"repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs"', src)
+        self.assertIn('fallback = f"repos/{repo}/actions/jobs/{stall.job_id}/rerun"', src)
+        self.assertEqual(src.count("mutate(first)") + src.count("mutate(fallback)"), 2)
+        self.assertEqual(len(re.findall(r"(?<!def )\bmutate\(", src)), len(calls) + 2)
         # A normal cancel only: force-cancel skips the keychain restore.
         self.assertNotIn("/force-cancel", src)
         for bad in ("-X\", \"PATCH", "/git/refs", "releases/", '"DELETE"'):
@@ -584,6 +592,55 @@ class StallMainTests(unittest.TestCase):
                            ("transport", heal.UNKNOWN), ("timeout", heal.UNKNOWN)):
             with self.subTest(kind=kind):
                 self.assertEqual(heal.classify_mutation_error(_err(kind)())[0], want)
+
+    def test_try_run_treats_every_gh_failure_as_unknown(self) -> None:
+        for error in (subprocess.TimeoutExpired(["gh"], 120), OSError("gh not found"),
+                      subprocess.CalledProcessError(1, ["gh"], stderr="(HTTP 502)")):
+            with self.subTest(error=type(error).__name__), \
+                    mock.patch.object(heal, "_gh", side_effect=error), contextlib.redirect_stdout(io.StringIO()):
+                self.assertIsNone(heal._try_run("o/r", 7))
+
+    def test_a_failed_github_read_ends_the_pass_non_zero(self) -> None:
+        for error in (subprocess.TimeoutExpired(["gh"], 120), OSError("gh not found")):
+            with self.subTest(error=type(error).__name__):
+                fake = FakeGitHub(step_minutes_ago=45, issue=False)
+
+                def failing(*args, _fake=fake, _error=error):
+                    if "/releases" in args[1]:
+                        raise _error
+                    return _fake(*args)
+
+                rc, out = heal_main(failing)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("outcome unknown", out)
+                self.assertEqual(fake.posts, [])
+
+    def test_ordinary_failed_run_rerun_goes_through_the_classifier(self) -> None:
+        stamp = (datetime.now(timezone.utc) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        release_run = {"id": 7, "status": "completed", "conclusion": "failure", "updated_at": stamp, "run_attempt": 1}
+        table = [
+            (None, 0, "re-ran failed jobs"),
+            ("refused-422", 1, "refused"),
+            ("5xx", 1, "unknown"),
+            ("timeout", 1, "unknown"),
+            ("transport", 1, "unknown"),
+        ]
+        for error, rc_want, text in table:
+            with self.subTest(error=error):
+                def fake(*args, _error=error):
+                    if "-X" in args:
+                        if _error:
+                            raise _err(_error)()
+                        return "{}"
+                    if "/jobs" in args[1]:
+                        return json.dumps({"jobs": []})
+                    if "/releases" in args[1]:
+                        return json.dumps([{"tag_name": "v1.2.3", "draft": True}])
+                    return json.dumps({"workflow_runs": [release_run]})
+
+                rc, out = heal_main(fake)
+                self.assertEqual(rc, rc_want, out)
+                self.assertIn(text, out)
 
     def test_an_unreadable_final_read_is_a_failure_not_success(self) -> None:
         fake = FakeGitHub(step_minutes_ago=45, issue=False, final_read_fails=True)

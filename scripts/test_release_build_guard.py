@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -155,6 +156,63 @@ class BoundedBuildTests(unittest.TestCase):
                 package_release.package(args)
             smoke.assert_not_called()
             self.assertIn("refusing to sign", str(raised.exception.code))
+
+    def test_windows_stops_the_tree_with_taskkill_not_process_groups(self) -> None:
+        proc = mock.Mock(pid=4242)
+        ran: list[list[str]] = []
+        for taskkill_error in (None, FileNotFoundError("taskkill")):
+            with self.subTest(taskkill_error=taskkill_error):
+                ran.clear()
+                proc.reset_mock()
+
+                def fake_run(args, **kwargs):
+                    ran.append(list(args))
+                    if taskkill_error:
+                        raise taskkill_error
+                    return subprocess.CompletedProcess(args, 0, "", "")
+
+                with mock.patch.object(guard, "_is_windows", return_value=True), \
+                        mock.patch.object(guard.subprocess, "run", side_effect=fake_run), \
+                        mock.patch.object(guard.os, "killpg", side_effect=AssertionError("POSIX only")):
+                    guard._stop_group(proc)
+                self.assertEqual(ran, [["taskkill", "/T", "/F", "/PID", "4242"]])
+                proc.kill.assert_called_once()
+
+    def test_windows_popen_uses_a_new_process_group_not_a_session(self) -> None:
+        with mock.patch.object(guard, "_is_windows", return_value=True):
+            kwargs = guard._popen_group_kwargs()
+        self.assertIn("creationflags", kwargs)
+        self.assertNotIn("start_new_session", kwargs)
+        self.assertEqual(guard._popen_group_kwargs(), {"start_new_session": True})
+
+    def test_windows_timeout_path_kills_the_build_without_posix_calls(self) -> None:
+        ran: list[list[str]] = []
+
+        def fake_run(args, **kwargs):
+            ran.append(list(args))
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as temp, redirect_stdout(StringIO()), \
+                mock.patch.object(guard, "_is_windows", return_value=True), \
+                mock.patch.object(guard, "_popen_group_kwargs", return_value={}), \
+                mock.patch.object(guard.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(guard.os, "killpg", side_effect=AssertionError("POSIX only")):
+            started = time.monotonic()
+            with self.assertRaises(guard.BuildTimedOut):
+                guard.run_bounded(["/bin/sh", "-c", "exec sleep 60"], cwd=Path(temp), timeout=0.5,
+                                  diagnostics_dir=Path(temp), diagnose=lambda *a, **k: Path(temp) / "r")
+            self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual(ran[0][:4], ["taskkill", "/T", "/F", "/PID"])
+
+    def test_a_build_that_cannot_start_is_a_build_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as temp, redirect_stdout(StringIO()):
+            with self.assertRaises(guard.BuildFailed):
+                guard.run_bounded([str(Path(temp) / "no-such-cargo")], cwd=Path(temp), timeout=5,
+                                  diagnostics_dir=Path(temp))
+
+    def test_a_diagnostic_that_cannot_run_is_reported_not_raised(self) -> None:
+        with mock.patch.object(guard.subprocess, "run", side_effect=PermissionError("denied")):
+            self.assertIn("could not run", guard._run_diagnostic(["lsof"], 5))
 
     def test_failed_build_raises_build_failed_without_diagnostics(self) -> None:
         diagnose = mock.Mock()
