@@ -1489,24 +1489,69 @@ def parse_review_items(message: Any) -> list[str] | str:
     return items
 
 
-def _listing(path: str, key: str, what: str) -> list[dict[str, Any]]:
-    """Every row of a paginated ``{total_count, <key>: [...]}`` listing, or
-    ``GuardError`` when a page, a row or the count is unreadable or the rows
-    fall short of the count (a missing row could be the one that decides)."""
+def _text(value: Any) -> bool:
+    return isinstance(value, str)
+
+
+def _sha(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+
+
+def _optional_text(value: Any) -> bool:
+    return value is None or isinstance(value, str)
+
+
+def _row_id(value: Any) -> bool:
+    return is_number_id(value)
+
+
+# Every field each row of a listing must carry, well typed, before any row is filtered: a row
+# that cannot be read could be the one that decides, so it makes the whole listing unreadable.
+RUN_FIELDS = {"id": _row_id, "name": _text, "path": _text, "event": _text, "head_sha": _sha,
+              "status": _text, "conclusion": _optional_text}
+JOB_FIELDS = {"id": _row_id, "name": _text, "run_id": _row_id, "head_sha": _sha, "status": _text,
+              "conclusion": _optional_text, "check_run_url": _text}
+ANNOTATION_FIELDS = {"title": _optional_text, "message": _optional_text, "annotation_level": _text}
+
+
+def _bad_row(row: Any, fields: dict[str, Any]) -> str | None:
+    """Why a listing row is unreadable, or ``None``."""
+    if not isinstance(row, dict):
+        return "a row is not an object"
+    for name, valid in fields.items():
+        if name not in row or not valid(row[name]):
+            return f"a row has no well-typed {name} ({row.get(name)!r:.40})"
+    return None
+
+
+def _listing(path: str, key: str, what: str, fields: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every row of a paginated ``{total_count, <key>: [...]}`` listing, each validated against
+    ``fields`` before anything filters it, or ``GuardError``. The pages must agree on
+    ``total_count``, the row ids must be unique, and the number of distinct ids must equal it: a
+    repeated row cannot stand in for a missing one, which could be the one that decides."""
     value = run_real_gh(["api", "--paginate", "--slurp", path])
     pages = value if isinstance(value, list) else [value]
     rows: list[dict[str, Any]] = []
-    total = 0
+    totals = set()
     for page in pages:
         listed = page.get(key) if isinstance(page, dict) else None
         count = page.get("total_count") if isinstance(page, dict) else None
-        if (not isinstance(listed, list) or type(count) is not int or count < 0
-                or not all(isinstance(row, dict) for row in listed)):
+        if not isinstance(listed, list) or type(count) is not int or count < 0:
             raise GuardError(f"{what} are unreadable")
+        for row in listed:
+            bad = _bad_row(row, fields)
+            if bad is not None:
+                raise GuardError(f"{what} are unreadable: {bad}")
         rows.extend(listed)
-        total = max(total, count)
-    if len(rows) < total:
-        raise GuardError(f"{what} are incomplete: {len(rows)} of {total} read")
+        totals.add(count)
+    if len(totals) != 1:
+        raise GuardError(f"{what} are unreadable: the pages disagree on total_count {sorted(totals)}")
+    total = totals.pop()
+    ids = [row["id"] for row in rows]
+    if len(set(ids)) != len(ids):
+        raise GuardError(f"{what} are unreadable: a row id repeats")
+    if len(ids) != total:
+        raise GuardError(f"{what} are incomplete: {len(ids)} distinct rows for total_count {total}")
     return rows
 
 
@@ -1527,16 +1572,13 @@ def read_review_items(repo: str, head: str, items: dict[str, str]) -> tuple[str,
         return _REVIEW_ITEMS_CACHE[key]
     check, workflow = items["check"], items["workflow"]
     runs = _listing(f"repos/{repo}/actions/runs?head_sha={head}&event={REVIEW_ITEMS_EVENT}"
-                    "&per_page=100", "workflow_runs", f"the workflow runs on {head[:12]}")
+                    "&per_page=100", "workflow_runs", f"the workflow runs on {head[:12]}", RUN_FIELDS)
     counting = []
     for run in runs:
-        if (not is_number_id(run.get("id")) or not isinstance(run.get("path"), str)
-                or not isinstance(run.get("event"), str) or not isinstance(run.get("head_sha"), str)):
-            raise GuardError(f"the workflow runs on {head[:12]} contain a malformed run")
         # A run of another file, event or head says nothing about this head's
         # items, whatever it is named.
         if (run["path"] == workflow and run["event"] == REVIEW_ITEMS_EVENT
-                and run["head_sha"].lower() == head.lower()):
+                and run["head_sha"] == head.lower()):
             counting.append(run)
     if not counting:
         result: tuple[str, Any] = ("waiting", f"no {REVIEW_ITEMS_EVENT} run of {workflow} on "
@@ -1547,40 +1589,53 @@ def read_review_items(repo: str, head: str, items: dict[str, str]) -> tuple[str,
         return result
     run = max(counting, key=lambda row: row["id"])
     run_id = run["id"]
-    if run.get("status") != "completed":
+    if run["status"] != "completed":
         result = ("waiting", f"{workflow} run {run_id} has not completed")
         _REVIEW_ITEMS_CACHE[key] = result
         return result
-    if run.get("conclusion") != "success":
-        result = ("refused", f"{workflow} run {run_id} concluded {run.get('conclusion')}")
+    if run["conclusion"] != "success":
+        result = ("refused", f"{workflow} run {run_id} concluded {run['conclusion']}")
         _REVIEW_ITEMS_CACHE[key] = result
         return result
     jobs = _listing(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100", "jobs",
-                    f"the jobs of run {run_id}")
-    named = [job for job in jobs if job.get("name") == check]
+                    f"the jobs of run {run_id}", JOB_FIELDS)
+    named = [job for job in jobs if job["name"] == check]
     if len(named) != 1:
         result = ("refused", f"{workflow} run {run_id} has {len(named)} jobs named `{check}`, "
                              "not exactly one")
         _REVIEW_ITEMS_CACHE[key] = result
         return result
     job = named[0]
-    url = _CHECK_RUN_URL.fullmatch(str(job.get("check_run_url") or ""))
-    if (job.get("run_id") != run_id or str(job.get("head_sha") or "").lower() != head.lower()
+    url = _CHECK_RUN_URL.fullmatch(job["check_run_url"])
+    if (job["run_id"] != run_id or job["head_sha"] != head.lower()
             or url is None or url.group(1).lower() != repo.lower()):
         raise GuardError(f"job `{check}` of run {run_id} is malformed")
-    if job.get("status") != "completed" or job.get("conclusion") != "success":
-        result = ("refused", f"job `{check}` of run {run_id} is {job.get('status')} "
-                             f"{job.get('conclusion')}, not completed success")
+    if job["status"] != "completed" or job["conclusion"] != "success":
+        result = ("refused", f"job `{check}` of run {run_id} is {job['status']} "
+                             f"{job['conclusion']}, not completed success")
         _REVIEW_ITEMS_CACHE[key] = result
         return result
-    annotations = _rest_pages(f"repos/{repo}/check-runs/{url.group(2)}/annotations?per_page=100")
-    lists = [row for row in annotations if row.get("title") == REVIEW_ITEMS_TITLE]
+    check_run_id = int(url.group(2))
+    annotations = _rest_pages(f"repos/{repo}/check-runs/{check_run_id}/annotations?per_page=100")
+    for row in annotations:
+        bad = _bad_row(row, ANNOTATION_FIELDS)
+        if bad is not None:
+            raise GuardError(f"the annotations of job `{check}` are unreadable: {bad}")
+    # Annotations carry no id, so their completeness is the check run's own count.
+    check_run = run_real_gh(["api", f"repos/{repo}/check-runs/{check_run_id}"])
+    output = check_run.get("output") if isinstance(check_run, dict) else None
+    count = output.get("annotations_count") if isinstance(output, dict) else None
+    if (not isinstance(check_run, dict) or check_run.get("id") != check_run_id
+            or type(count) is not int or count != len(annotations)):
+        raise GuardError(f"the annotations of job `{check}` are incomplete or unreadable: "
+                         f"{len(annotations)} read for annotations_count {count!r}")
+    lists = [row for row in annotations if row["title"] == REVIEW_ITEMS_TITLE]
     if len(lists) != 1:
         result = ("refused", f"job `{check}` of run {run_id} carries {len(lists)} "
                              f"`{REVIEW_ITEMS_TITLE}` annotations, not exactly one")
         _REVIEW_ITEMS_CACHE[key] = result
         return result
-    parsed = parse_review_items(lists[0].get("message"))
+    parsed = parse_review_items(lists[0]["message"])
     result = (("refused", f"the `{REVIEW_ITEMS_TITLE}` annotation of job `{check}` (run "
                           f"{run_id}) is malformed: {parsed}")
               if isinstance(parsed, str) else ("ok", parsed))

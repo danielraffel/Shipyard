@@ -102,6 +102,9 @@ class ReviewItemsStatus(unittest.TestCase):
             ("/jobs?", {"pages": [{"total_count": len(jobs), "jobs": jobs}]}),
             ("/annotations?", {"pages": [[listing(HOTSPOT)] if annotations is None
                                          else annotations]}),
+            # The job check run's own annotation count, which proves the listing complete.
+            ("check-runs/9001", {"json": {"id": 9001, "output": {
+                "annotations_count": 1 if annotations is None else len(annotations)}}}),
         ]
         return answers
 
@@ -340,6 +343,15 @@ class ReviewItemsStatus(unittest.TestCase):
         self.post(answers)
         self.assertEqual(self.posted()["state"], "failure")
 
+    def test_a_malformed_row_anywhere_fails_the_status(self) -> None:
+        for kw in (dict(runs=[items_run(), without(dict(VERDICT_RUNS[0], id=501), "name")]),
+                   dict(jobs=[items_job(), items_job(9100, name=None)]),
+                   dict(annotations=[listing(HOTSPOT), dict(listing(), title=5)])):
+            with self.subTest(kw=kw):
+                result = self.post(self.answers(self.trail(approve(HOTSPOT)), **kw))
+                self.assertEqual(self.posted()["state"], "failure", result.stdout)
+                self.assertIn("cannot be read", self.posted()["description"])
+
     def test_a_half_or_malformed_setting_refuses_every_head(self) -> None:
         for config in (
                 rv.SIGNERS + 'review_items_check = "review-items"\n',
@@ -432,6 +444,8 @@ def read_items(runs: list[dict[str, Any]], jobs: list[dict[str, Any]] | None = N
         "actions/runs?head_sha": [{"total_count": len(runs), "workflow_runs": runs}],
         "/jobs?": [{"total_count": 1, "jobs": jobs or [items_job()]}],
         "/annotations?": [annotations if annotations is not None else [listing()]],
+        "check-runs/9001": {"id": 9001, "output": {
+            "annotations_count": len(annotations) if annotations is not None else 1}},
     }
 
     def fake(arguments: list[str]) -> Any:
@@ -446,6 +460,123 @@ def read_items(runs: list[dict[str, Any]], jobs: list[dict[str, Any]] | None = N
     finally:
         guard.run_real_gh = saved
         guard._REVIEW_ITEMS_CACHE.clear()
+
+
+def read_raw(runs_pages: list[Any], jobs_pages: list[Any] | None = None,
+             annotations: list[Any] | None = None, check_run: Any = None) -> tuple[str, Any]:
+    """``read_review_items`` against exactly these pages, in process."""
+    guard = arm.guard
+    notes = [listing(HOTSPOT)] if annotations is None else annotations
+    answers = {
+        "actions/runs?head_sha": runs_pages,
+        "/jobs?": jobs_pages if jobs_pages is not None else [{"total_count": 1, "jobs": [items_job()]}],
+        "/annotations?": [notes],
+        "check-runs/9001": check_run if check_run is not None else {
+            "id": 9001, "output": {"annotations_count": len(notes)}},
+    }
+
+    def fake(arguments: list[str]) -> Any:
+        return next(answer for needle, answer in answers.items() if needle in arguments[-1])
+
+    saved = guard.run_real_gh
+    guard.run_real_gh = fake
+    guard._REVIEW_ITEMS_CACHE.clear()
+    try:
+        return guard.read_review_items(REPO, HEAD, {"check": "review-items", "workflow": WORKFLOW})
+    finally:
+        guard.run_real_gh = saved
+        guard._REVIEW_ITEMS_CACHE.clear()
+
+
+def without(row: dict[str, Any], key: str) -> dict[str, Any]:
+    return {k: v for k, v in row.items() if k != key}
+
+
+class MalformedListings(unittest.TestCase):
+    """1767-r3: every row of every listing is validated before any filtering. A missing or
+    ill-typed deciding field, a repeated id, or a distinct-id count other than total_count makes
+    the source unreadable (GuardError, so the status fails), never a row silently dropped."""
+
+    def runs(self, *rows: Any, total: int | None = None) -> list[Any]:
+        return [{"total_count": len(rows) if total is None else total, "workflow_runs": list(rows)}]
+
+    def jobs(self, *rows: Any, total: int | None = None) -> list[Any]:
+        return [{"total_count": len(rows) if total is None else total, "jobs": list(rows)}]
+
+    def unreadable(self, **kw: Any) -> None:
+        with self.assertRaises(arm.guard.GuardError):
+            read_raw(**kw)
+
+    def test_control_a_well_formed_source_reads(self) -> None:
+        self.assertEqual(read_raw(self.runs(*VERDICT_RUNS, items_run())), ("ok", [HOTSPOT]))
+
+    def test_every_malformed_run_row_is_unreadable(self) -> None:
+        # Even a row of another workflow (the Review verdict run) is validated before the filter.
+        other = VERDICT_RUNS[0]
+        cases = {f"{target} {key} {how}": row
+                 for target, base in (("items", items_run()), ("other", other))
+                 for key in ("id", "name", "path", "event", "head_sha", "status", "conclusion")
+                 for how, row in (("missing", without(base, key)),
+                                  ("ill-typed", dict(base, **{key: 7 if key != "id" else "7"})))}
+        cases.update({"null name": dict(other, name=None), "short head": dict(items_run(), head_sha="a" * 12),
+                      "upper-case head": dict(items_run(), head_sha=HEAD.upper()),
+                      "bool id": dict(items_run(), id=True), "zero id": dict(items_run(), id=0),
+                      "not an object": "row"})
+        for why, row in cases.items():
+            with self.subTest(why=why):
+                self.unreadable(runs_pages=self.runs(items_run(701), row))
+
+    def test_every_malformed_job_row_is_unreadable(self) -> None:
+        other = items_job(9100, name="lint")
+        cases = {f"{target} {key} {how}": row
+                 for target, base in (("items", items_job()), ("other", other))
+                 for key in ("id", "name", "run_id", "head_sha", "status", "conclusion", "check_run_url")
+                 for how, row in (("missing", without(base, key)),
+                                  ("ill-typed", dict(base, **{key: 7 if key not in ("id", "run_id") else "7"})))}
+        cases["null name"] = dict(other, name=None)
+        for why, row in cases.items():
+            with self.subTest(why=why):
+                jobs = [row] if why.startswith("items") else [items_job(), row]
+                self.unreadable(runs_pages=self.runs(items_run()), jobs_pages=self.jobs(*jobs))
+
+    def test_every_malformed_annotation_row_is_unreadable(self) -> None:
+        base = listing(HOTSPOT)
+        cases = {"title ill-typed": dict(base, title=["review-items"]),
+                 "title a number": dict(base, title=3),
+                 "message ill-typed": dict(base, message=7),
+                 "level missing": without(base, "annotation_level"),
+                 "title missing": without(base, "title"),
+                 "message missing": without(base, "message"),
+                 "not an object": "row"}
+        for why, row in cases.items():
+            with self.subTest(why=why):
+                notes = [base, row] if why != "title ill-typed" else [row, base]
+                self.unreadable(runs_pages=self.runs(items_run()), annotations=notes)
+
+    def test_ids_must_be_unique_and_number_total_count(self) -> None:
+        run, job = items_run(), items_job()
+        cases = {
+            "a repeated run satisfies a raw count": dict(runs_pages=self.runs(run, run, total=2)),
+            "distinct runs short of the count": dict(runs_pages=self.runs(run, total=2)),
+            "more runs than the count": dict(runs_pages=self.runs(run, items_run(699), total=1)),
+            "pages disagree on the count": dict(runs_pages=[
+                {"total_count": 2, "workflow_runs": [run]},
+                {"total_count": 3, "workflow_runs": [items_run(699)]}]),
+            "a repeated job": dict(runs_pages=self.runs(run), jobs_pages=self.jobs(job, job, total=2)),
+            "jobs short of the count": dict(runs_pages=self.runs(run), jobs_pages=self.jobs(job, total=2)),
+            "annotations short of the check run's count": dict(
+                runs_pages=self.runs(run), check_run={"id": 9001, "output": {"annotations_count": 2}}),
+            "annotation count unreadable": dict(
+                runs_pages=self.runs(run), check_run={"id": 9001, "output": {"annotations_count": "1"}}),
+            "the count of another check run": dict(
+                runs_pages=self.runs(run), check_run={"id": 4242, "output": {"annotations_count": 1}}),
+        }
+        for why, kw in cases.items():
+            with self.subTest(why=why):
+                self.unreadable(**kw)
+        # Control: two pages that agree, every row distinct.
+        self.assertEqual(read_raw([{"total_count": 2, "workflow_runs": [items_run(699)]},
+                                   {"total_count": 2, "workflow_runs": [run]}]), ("ok", [HOTSPOT]))
 
 
 class AcceptingBody(unittest.TestCase):
