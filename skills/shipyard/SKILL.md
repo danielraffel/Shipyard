@@ -4717,6 +4717,10 @@ tick later. The repository report's `flake_requeue` section carries
 one issue per signature (marker on the last line, updated by comment, closed
 issues left alone, test names sanitised). Do not push a no-op head for such a
 row; fix or list the flaky test. See `docs/automated-draining.md` "Flakes".
+The classifier reads coloured job logs (it asks `gh` for escape sequences;
+`ghapp` neutralises them) and a ctest block whose `Errors while running CTest`
+line lands before the first test, so GPU-log ejections now get a signature
+where they used to be refused unread.
 
 **A queue-head job GitHub never gives a runner is reported, never cancelled.**
 On a merge-queue base the steward reports the queue head's merge-group job

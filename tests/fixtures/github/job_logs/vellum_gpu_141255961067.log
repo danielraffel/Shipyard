@@ -1,0 +1,69 @@
+2026-11-29T07:22:52.6581770Z ##[group]Run VELLUM_MIRROR_LIVE_GPU=1 \
+2026-11-29T07:22:52.6581990Z VELLUM_MIRROR_LIVE_GPU=1 \
+2026-11-29T07:22:52.6582200Z   ctest --test-dir build-gpu --output-on-failure
+2026-11-29T07:22:52.6582520Z ./build-gpu/apps/gpu-native/vellum-gpu-native.app/Contents/MacOS/vellum-gpu-native \
+2026-11-29T07:22:52.6582880Z   --self-test --capture "$RUNNER_TEMP/vellum-gpu-proof.png" \
+2026-11-29T07:22:52.6583130Z   | tee "$RUNNER_TEMP/vellum-gpu-proof.txt"
+2026-11-29T07:22:52.6583340Z file "$RUNNER_TEMP/vellum-gpu-proof.png"
+2026-11-29T07:22:52.6583590Z shasum -a 256 "$RUNNER_TEMP/vellum-gpu-proof.png" \
+2026-11-29T07:22:52.6583820Z   > "$RUNNER_TEMP/vellum-gpu-proof.sha256"
+2026-11-29T07:22:52.6607310Z shell: /bin/bash -e {0}
+2026-11-29T07:22:52.6607460Z env:
+2026-11-29T07:22:52.6607580Z   VELLUM_UNLISTED_TEST_POLICY: gpu
+2026-11-29T07:22:52.6607740Z   VELLUM_RELEASE_VERSION: 0.2.4
+2026-11-29T07:22:52.6607900Z   VELLUM_RELEASE_TAG: v0.2.4
+2026-11-29T07:22:52.6608090Z   VELLUM_RELEASE_ARCHIVE: vellum-sdk-0.2.4-darwin-arm64.tar.gz
+2026-11-29T07:22:52.6608330Z   VELLUM_RELEASE_NAME: Vellum 0.2.4 experimental SDK
+2026-11-29T07:22:52.6608510Z   VELLUM_BUILD_JOBS: 4
+2026-11-29T07:22:52.6608780Z   VELLUM_SKIA_ARCHIVE: /Users/admin/actions-runner/_work/_temp/skia-build-mac-universal-gpu-release.zip
+2026-11-29T07:22:52.6609170Z   VELLUM_MIRROR_DEPS_DIR: /Users/admin/actions-runner/_work/_temp/vellum-mirror-deps
+2026-11-29T07:22:52.6609550Z   VELLUM_V8_ARCHIVE: /Users/admin/actions-runner/_work/_temp/v8-mac-arm64-m158-15.8.62.6-38351a002e2c.zip
+2026-11-29T07:22:52.6609970Z   VELLUM_AUTHORING_TEST_BUNDLE: /Users/admin/actions-runner/_work/_temp/vellum-ui-native.iife.js
+2026-11-29T07:22:52.6610370Z   VELLUM_PHASE3_TEST_BUNDLE: /Users/admin/actions-runner/_work/_temp/vellum-phase3-native.iife.js
+2026-11-29T07:22:52.6610790Z   VELLUM_VIEW_AUDIO_ARCHIVE: /Users/admin/actions-runner/_work/_temp/pulp-view-audio/libpulp-view-audio.a
+2026-11-29T07:22:52.6611140Z   VELLUM_EMSDK: /Users/admin/actions-runner/_work/_temp/emsdk
+2026-11-29T07:22:52.6611610Z   VELLUM_CHROME_PATH: /Users/admin/actions-runner/_work/_tool/setup-chrome/chrome/151.0.7922.47/arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing
+2026-11-29T07:22:52.6612160Z   VELLUM_CHROME_PROVENANCE: /Users/admin/actions-runner/_work/_temp/browser-provenance.json
+2026-11-29T07:22:52.6612430Z   VELLUM_REQUIRE_CHROME_PROVENANCE: 1
+2026-11-29T07:22:52.6612580Z ##[endgroup]
+2026-11-29T07:47:50.6604750Z 268/280 Test #268: vellum.framework.design-frame-host-param ......................   Passed    0.24 sec
+2026-11-29T07:47:50.6605540Z         Start 269: vellum.framework.host-param-surface-model
+2026-11-29T07:47:50.9022640Z 269/280 Test #269: vellum.framework.host-param-surface-model .....................   Passed    0.24 sec
+2026-11-29T07:47:50.9023190Z         Start 270: vellum.framework.js-bytecode-embed
+2026-11-29T07:47:51.1395240Z 270/280 Test #270: vellum.framework.js-bytecode-embed ............................   Passed    0.24 sec
+2026-11-29T07:47:51.1395880Z         Start 271: vellum.framework.jsx-lock
+2026-11-29T07:47:51.3693180Z 271/280 Test #271: vellum.framework.jsx-lock .....................................   Passed    0.23 sec
+2026-11-29T07:47:51.3693920Z         Start 272: vellum.framework.macos-accessibility-roles
+2026-11-29T07:47:51.6437940Z 272/280 Test #272: vellum.framework.macos-accessibility-roles ....................   Passed    0.27 sec
+2026-11-29T07:47:51.6443880Z         Start 273: vellum.framework.macos-text-accessibility
+2026-11-29T07:47:51.9141320Z 273/280 Test #273: vellum.framework.macos-text-accessibility .....................   Passed    0.27 sec
+2026-11-29T07:47:51.9143850Z         Start 274: vellum.framework.macos-window-host-accessibility
+2026-11-29T07:47:52.2451720Z 274/280 Test #274: vellum.framework.macos-window-host-accessibility ..............   Passed    0.33 sec
+2026-11-29T07:47:52.2458200Z         Start 275: vellum.framework.main-thread-timer
+2026-11-29T07:47:52.6262500Z 275/280 Test #275: vellum.framework.main-thread-timer ............................   Passed    0.38 sec
+2026-11-29T07:47:52.6264970Z         Start 276: vellum.framework.native-dialog-delivery
+2026-11-29T07:47:52.6464600Z 276/280 Test #276: vellum.framework.native-dialog-delivery .......................   Passed    0.02 sec
+2026-11-29T07:47:52.6467160Z         Start 277: vellum.framework.web-view
+2026-11-29T07:47:54.6072750Z 277/280 Test #277: vellum.framework.web-view .....................................   Passed    1.96 sec
+2026-11-29T07:47:54.6110860Z         Start 278: vellum.framework.plugin-view-host-native-child
+2026-11-29T07:47:54.8785480Z 278/280 Test #278: vellum.framework.plugin-view-host-native-child ................   Passed    0.27 sec
+2026-11-29T07:47:54.8786080Z         Start 279: vellum.framework.plugin-view-host-cursor
+2026-11-29T07:47:55.1555900Z 279/280 Test #279: vellum.framework.plugin-view-host-cursor ......................   Passed    0.28 sec
+2026-11-29T07:47:55.1561690Z         Start 280: vellum.framework.accessibility-geometry
+2026-11-29T07:47:55.1915980Z 280/280 Test #280: vellum.framework.accessibility-geometry .......................   Passed    0.04 sec
+2026-11-29T07:47:55.1927320Z 
+2026-11-29T07:47:55.1927580Z 99% tests passed, 1 tests failed out of 280
+2026-11-29T07:47:55.1927810Z 
+2026-11-29T07:47:55.1927900Z Label Time Summary:
+2026-11-29T07:47:55.1928110Z framework    =  19.16 sec*proc (54 tests)
+2026-11-29T07:47:55.1928390Z gpu          = 725.15 sec*proc (83 tests)
+2026-11-29T07:47:55.1928650Z pr-fast      = 268.30 sec*proc (191 tests)
+2026-11-29T07:47:55.1928930Z slow         = 508.87 sec*proc (6 tests)
+2026-11-29T07:47:55.1929160Z wgsl         =   0.06 sec*proc (3 tests)
+2026-11-29T07:47:55.1929280Z 
+2026-11-29T07:47:55.1934300Z Total Test time (real) = 1502.44 sec
+2026-11-29T07:47:55.1934480Z 
+2026-11-29T07:47:55.1934580Z The following tests FAILED:
+2026-11-29T07:47:55.1934780Z Errors while running CTest
+2026-11-29T07:47:55.1935040Z 	128 - vellum.mirror-install-consumer (Failed)           slow
+2026-11-29T07:47:55.1945270Z ##[error]Process completed with exit code 8.

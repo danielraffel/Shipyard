@@ -1,0 +1,246 @@
+{
+ "id": 141292977863,
+ "name": "gpu-macos-arm64",
+ "steps": [
+  {
+   "name": "Set up job",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:13:33Z"
+  },
+  {
+   "name": "Check out full preserved Vellum history without credentials",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:13:37Z"
+  },
+  {
+   "name": "Derive the release identity from CMakeLists.txt",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:13:44Z"
+  },
+  {
+   "name": "Classify the change against the base's rules",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:13:44Z"
+  },
+  {
+   "name": "Choose the pull-request proof depth",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T09:13:44Z"
+  },
+  {
+   "name": "Reuse an identical-tree proof",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:13:44Z"
+  },
+  {
+   "name": "Agree with the early decision",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:13:45Z"
+  },
+  {
+   "name": "Refuse to build off a Mac",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T09:13:45Z"
+  },
+  {
+   "name": "Re-check the external state a reused proof read",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T09:13:45Z"
+  },
+  {
+   "name": "Size builds to this runner",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:13:45Z"
+  },
+  {
+   "name": "Download and verify the locked Skia and Dawn archive",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:13:45Z"
+  },
+  {
+   "name": "Download and verify the locked V8 provider",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:13:53Z"
+  },
+  {
+   "name": "Set up the authoring toolchain",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:13:55Z"
+  },
+  {
+   "name": "Verify the exact release source contract",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:14:08Z"
+  },
+  {
+   "name": "Build the installed TypeScript and JSX Phase 3 fixture",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:23:20Z"
+  },
+  {
+   "name": "Build the cheap pull-request slice",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T09:23:26Z"
+  },
+  {
+   "name": "Run the pr-fast tests",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T09:23:26Z"
+  },
+  {
+   "name": "Prove the cheap lane was allowed",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T09:23:26Z"
+  },
+  {
+   "name": "Fetch and verify the pinned Pulp view-audio archive",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:23:26Z"
+  },
+  {
+   "name": "Build the release GPU slice",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:23:44Z"
+  },
+  {
+   "name": "Stress parallel text shaping in Release",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:28:57Z"
+  },
+  {
+   "name": "Stress parallel text shaping with AddressSanitizer",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:28:58Z"
+  },
+  {
+   "name": "Install the pinned Emscripten SDK",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:29:18Z"
+  },
+  {
+   "name": "Install the pinned Chrome browser",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:30:18Z"
+  },
+  {
+   "name": "Export the pinned Chrome browser path",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:30:48Z"
+  },
+  {
+   "name": "Record exact Chrome browser provenance",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:30:48Z"
+  },
+  {
+   "name": "Build the source-matched browser payload",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:30:48Z"
+  },
+  {
+   "name": "Prove the installed SDK artifact is reproducible",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:31:36Z"
+  },
+  {
+   "name": "Verify renderer provenance and byte identity",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:38:27Z"
+  },
+  {
+   "name": "Prove and install the gpu-runtime package for mirror consumers",
+   "conclusion": "success",
+   "started_at": "2026-11-29T09:38:28Z"
+  },
+  {
+   "name": "Run native, capture, and sterile-consumer tests",
+   "conclusion": "failure",
+   "started_at": "2026-11-29T09:39:02Z"
+  },
+  {
+   "name": "Execute every declared parity proof",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T10:05:26Z"
+  },
+  {
+   "name": "Upload parity proof execution receipt",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T10:05:26Z"
+  },
+  {
+   "name": "Prove the RmlUi SDK archive is reproducible and consumable",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T10:05:26Z"
+  },
+  {
+   "name": "Verify the binary deployment boundary",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T10:05:26Z"
+  },
+  {
+   "name": "Smoke every public template through the installed SDK",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T10:05:26Z"
+  },
+  {
+   "name": "Prove installed HTML import through DesignIR and GPU capture",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T10:05:26Z"
+  },
+  {
+   "name": "Record the tree this pull-request proof covered",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T10:05:26Z"
+  },
+  {
+   "name": "Upload the proven-tree receipt",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T10:05:26Z"
+  },
+  {
+   "name": "Record private-release trust controls",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T10:05:26Z"
+  },
+  {
+   "name": "Gate every release mutation on exact provenance readiness",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T10:05:26Z"
+  },
+  {
+   "name": "Prove a skipped proof was allowed",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T10:05:26Z"
+  },
+  {
+   "name": "Record the classifier-skip equivalence receipt",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T10:05:26Z"
+  },
+  {
+   "name": "Upload the classifier-skip equivalence receipt",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T10:05:26Z"
+  },
+  {
+   "name": "Upload retained GPU evidence",
+   "conclusion": "success",
+   "started_at": "2026-11-29T10:05:26Z"
+  },
+  {
+   "name": "Post Set up the authoring toolchain",
+   "conclusion": "skipped",
+   "started_at": "2026-11-29T10:06:38Z"
+  },
+  {
+   "name": "Post Check out full preserved Vellum history without credentials",
+   "conclusion": "success",
+   "started_at": "2026-11-29T10:06:38Z"
+  },
+  {
+   "name": "Complete job",
+   "conclusion": "success",
+   "started_at": "2026-11-29T10:06:38Z"
+  }
+ ]
+}
