@@ -943,6 +943,12 @@ that fails is unread (`detection.unread`), so nothing is reported from it:
   `conclusion` null or one of GitHub's documented values;
 - no time more than two minutes in the future, and no `started_at` before its
   `created_at`.
+- a job's name is a non-empty string.
+
+The witness listing of the stalled workflow's runs is read page by page
+(at most 5 pages of 100). It needs a numeric `total_count` that is the same on
+every page and as many distinct runs as it says, each of that workflow, with
+a status from the same closed set. A listing over 5 pages is unread at once.
 
 ```toml
 [auto_merge]

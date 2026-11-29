@@ -689,6 +689,9 @@ fn job_fields_outside_their_closed_sets_are_unreadable() {
         );
     }
     let table: Vec<(&str, Value)> = vec![
+        ("name", Value::Null),
+        ("name", "".into()),
+        ("name", 7.into()),
         ("id", Value::Null),
         ("id", 0.into()),
         ("run_id", Value::Null),
@@ -878,4 +881,151 @@ fn an_unrelated_queued_job_in_a_run_with_a_required_job_is_not_a_stall() {
                 && note.contains("no required check")),
         "{detection:?}"
     );
+}
+
+fn run_row(id: u64, workflow_id: u64, status: &str) -> Value {
+    serde_json::json!({
+        "id": id, "workflow_id": workflow_id, "run_attempt": 1,
+        "name": "Locked macOS GPU proof", "head_sha": G825,
+        "head_branch": "gh-readonly-queue/main/pr-825-x", "status": status,
+        "conclusion": null, "event": "merge_group",
+        "created_at": "2026-11-28T03:46:56Z", "pull_requests": [],
+    })
+}
+
+/// One fake page of a workflow listing: its `total_count` and rows.
+type Page = (Value, Vec<Value>);
+
+/// The workflow listing is read page by page until complete, and refused
+/// when it cannot be shown complete and consistent.
+#[test]
+fn workflow_run_listings_are_paged_and_validated() {
+    const WF: u64 = 318_592_245;
+    let since = at("2026-11-28T03:46:57Z");
+    // pages: (total_count on that page, rows on that page)
+    let read = |pages: Vec<Page>| {
+        let pages = RefCell::new(pages.into_iter());
+        mq_stall::read_workflow_runs(
+            &move |argv: &[String]| {
+                let path = argv.last().cloned().unwrap_or_default();
+                assert!(path.contains("&page="), "{path}");
+                let (total, rows) = pages
+                    .borrow_mut()
+                    .next()
+                    .unwrap_or((Value::Null, Vec::new()));
+                Ok(serde_json::json!({"total_count": total, "workflow_runs": rows}).to_string())
+            },
+            REPO,
+            WF,
+            since,
+        )
+    };
+    let page = |from: u64, n: u64| {
+        (from..from + n)
+            .map(|id| run_row(id, WF, "completed"))
+            .collect::<Vec<_>>()
+    };
+    // Complete over two pages.
+    let two = read(vec![
+        (150.into(), page(1, 100)),
+        (150.into(), page(101, 50)),
+    ])
+    .expect("two pages");
+    assert_eq!(two.len(), 150);
+    let bad: Vec<(&str, Vec<Page>)> = vec![
+        (
+            "first page only",
+            vec![(150.into(), page(1, 100)), (150.into(), Vec::new())],
+        ),
+        ("fewer than total", vec![(3.into(), page(1, 2))]),
+        ("over the page cap", vec![(501.into(), page(1, 100))]),
+        ("no total_count", vec![(Value::Null, page(1, 2))]),
+        (
+            "total changes between pages",
+            vec![(150.into(), page(1, 100)), (151.into(), page(101, 51))],
+        ),
+        (
+            "duplicate across pages",
+            vec![(150.into(), page(1, 100)), (150.into(), page(100, 50))],
+        ),
+        // Two copies of run 1 alongside run 2: the distinct count matches.
+        (
+            "duplicate within a page",
+            vec![(
+                2.into(),
+                vec![
+                    run_row(1, WF, "completed"),
+                    run_row(1, WF, "completed"),
+                    run_row(2, WF, "completed"),
+                ],
+            )],
+        ),
+        (
+            "another workflow's run",
+            vec![(1.into(), vec![run_row(1, WF + 1, "completed")])],
+        ),
+        (
+            "unknown run status",
+            vec![(1.into(), vec![run_row(1, WF, "paused")])],
+        ),
+        (
+            "malformed run",
+            vec![(1.into(), vec![serde_json::json!({"id": 1})])],
+        ),
+    ];
+    for (what, pages) in bad {
+        assert!(read(pages).is_err(), "{what}");
+    }
+}
+
+/// In a pass, an incomplete witness listing decides nothing.
+#[test]
+fn an_incomplete_workflow_listing_decides_nothing() {
+    let mut shape = Shape::load("mq_stall_vellum_825.json");
+    let extra = run_row(46_200_000_000, 318_592_245, "completed");
+    // total_count says one more run than the listing holds.
+    shape.workflow_runs.push(extra);
+    let listing = shape.workflow_runs.clone();
+    let short = listing.len() - 1;
+    let observation = queue_825(&shape);
+    let detection = mq_stall::detect(
+        &|argv: &[String]| {
+            let path = argv.last().cloned().unwrap_or_default();
+            if path.contains("/actions/workflows/") {
+                return Ok(serde_json::json!({
+                    "total_count": listing.len(),
+                    "workflow_runs": listing[..short],
+                })
+                .to_string());
+            }
+            shape.gh(argv)
+        },
+        &observation,
+        Some(crate::merge_steward::DEFAULT_APPROVAL_CONTEXT),
+        20,
+        shape.now,
+    );
+    assert!(detection.stalls.is_empty(), "{detection:?}");
+    assert!(detection.unread.is_some(), "{detection:?}");
+}
+
+/// A listing over the page cap is refused on its first page, without
+/// reading the rest.
+#[test]
+fn a_workflow_listing_over_the_page_cap_is_refused_at_once() {
+    let calls = RefCell::new(0u32);
+    let rows = (1..=100)
+        .map(|id| run_row(id, 318_592_245, "completed"))
+        .collect::<Vec<_>>();
+    let result = mq_stall::read_workflow_runs(
+        &|_: &[String]| {
+            *calls.borrow_mut() += 1;
+            Ok(serde_json::json!({"total_count": 501, "workflow_runs": rows}).to_string())
+        },
+        REPO,
+        318_592_245,
+        at("2026-11-28T03:46:57Z"),
+    );
+    assert!(result.is_err());
+    assert_eq!(*calls.borrow(), 1);
 }

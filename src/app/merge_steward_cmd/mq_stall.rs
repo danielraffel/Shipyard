@@ -258,7 +258,9 @@ pub(super) fn parse_job(row: &Value) -> Result<Job, String> {
             .and_then(Value::as_u64)
             .filter(|id| *id > 0)
             .ok_or_else(|| "a workflow job had no positive run_id".to_owned())?,
-        name: text("name").unwrap_or_default(),
+        name: text("name")
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| "a workflow job had no name".to_owned())?,
         status: closed(
             row.get("status").and_then(Value::as_str),
             &JOB_STATUSES,
@@ -362,31 +364,75 @@ pub(super) fn validate_listing(
     Ok(())
 }
 
-/// A workflow's runs created at or after `since`, newest page only: a
-/// witness source, so a partial page can only miss evidence, never invent it.
+/// The most pages of a workflow's runs one listing reads.
+pub(super) const MAX_RUN_PAGES: u64 = 5;
+
+/// A workflow's runs created at or after `since`, every page, validated: a
+/// numeric `total_count` the same on every page, every row parses, names
+/// this workflow, has a status from the closed set and a unique id, and the
+/// distinct count equals `total_count`. More than [`MAX_RUN_PAGES`] pages,
+/// or anything else, is unread.
 pub(super) fn read_workflow_runs(
     run_gh: &dyn Fn(&[String]) -> Result<String, String>,
     repo: &str,
     workflow_id: u64,
     since: DateTime<Utc>,
 ) -> Result<Vec<StewardRun>, String> {
-    let value = read_value(
-        run_gh,
-        &format!(
-            "repos/{repo}/actions/workflows/{workflow_id}/runs?created=%3E%3D{}&per_page=100",
-            since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-        ),
-    )?;
-    let rows = value
-        .get("workflow_runs")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "workflow runs answer had no workflow_runs".to_owned())?;
-    rows.iter()
-        .map(|row| {
-            super::observation::parse_run(row)
-                .ok_or_else(|| "workflow runs answer held a malformed run".to_owned())
-        })
-        .collect()
+    let created = since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut runs: Vec<StewardRun> = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
+    let mut total: Option<u64> = None;
+    for page in 1..=MAX_RUN_PAGES {
+        let value = read_value(
+            run_gh,
+            &format!(
+                "repos/{repo}/actions/workflows/{workflow_id}/runs?created=%3E%3D{created}&per_page=100&page={page}"
+            ),
+        )?;
+        let count = value
+            .get("total_count")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "workflow runs answer had no numeric total_count".to_owned())?;
+        if total.is_some_and(|total| total != count) {
+            return Err("workflow runs changed between pages; refusing the listing".to_owned());
+        }
+        total = Some(count);
+        if count > MAX_RUN_PAGES * 100 {
+            return Err(format!(
+                "workflow {workflow_id} has {count} runs since {created}, over {MAX_RUN_PAGES} pages"
+            ));
+        }
+        let rows = value
+            .get("workflow_runs")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "workflow runs answer had no workflow_runs".to_owned())?;
+        for row in rows {
+            let run = super::observation::parse_run(row)
+                .ok_or_else(|| "workflow runs answer held a malformed run".to_owned())?;
+            if run.workflow_id != workflow_id {
+                return Err(format!(
+                    "run {} is of workflow {}, not {workflow_id}",
+                    run.id, run.workflow_id
+                ));
+            }
+            closed(Some(run.status.as_str()), &JOB_STATUSES, "run status")?;
+            if !ids.insert(run.id) {
+                return Err(format!("workflow runs list run {} twice", run.id));
+            }
+            runs.push(run);
+        }
+        if rows.is_empty() || ids.len() as u64 >= count {
+            break;
+        }
+    }
+    let total = total.unwrap_or(0);
+    if ids.len() as u64 != total {
+        return Err(format!(
+            "workflow runs listed {} distinct runs, total_count says {total}",
+            ids.len()
+        ));
+    }
+    Ok(runs)
 }
 
 /// The job that waits, and the job that proves runners were being handed out.
