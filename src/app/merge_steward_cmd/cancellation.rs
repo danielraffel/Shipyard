@@ -1094,6 +1094,19 @@ pub(super) fn apply_pr_plans_with_poison(
                 error = Some("management mutation requires mutation control".to_owned());
             }
         }
+        if args.apply
+            && error.is_none()
+            && let Some(context) = mutation_context.as_ref()
+        {
+            let (stacked_mutation, stacked_error) =
+                super::stale_stacked_label::reconcile_stale_stacked_label(context, pr, ledger);
+            if let Some(stacked_mutation) = stacked_mutation {
+                mutation = Some(mutation.map_or(stacked_mutation.clone(), |prior| {
+                    format!("{prior},{stacked_mutation}")
+                }));
+            }
+            error = stacked_error;
+        }
         if args.apply && error.is_none() {
             if let Some(context) = mutation_context.as_ref() {
                 let (recovery_mutation, recovery_error) =

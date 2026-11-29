@@ -97,6 +97,8 @@ PR. Fleet-pass verifies the named parent and head only when deciding whether to
 retarget; a forged, stale, closed, or unreadable parent is reported and never
 retargeted automatically.
 
+The steward clears a stale `stacked:<n>` label: when PR `<n>` is merged or closed and the labelled PR targets the steward's base, the pass removes the label and reports `stacked_label_cleared=#<pr>`; an unreadable parent or child keeps it. A retargeted head whose required checks never ran reads `required_never_ran` with actor `repair`: the repair lane merges `origin/<base>` once and pushes so they run (the steward does not push; the base change already voided the approval).
+
 ## Overdue pull requests and what lands next: `shipyard overdue`, `shipyard next`
 
 `shipyard fleet-report [--format md|json] [--hosts-file PATH]` combines the
