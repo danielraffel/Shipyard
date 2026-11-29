@@ -248,7 +248,8 @@ class SourceParseTests(unittest.TestCase):
     def test_invariants_newest_line_per_repo_and_paren_tokens(self) -> None:
         # the fixture lines are dated 2026-11-29; judge them as of 01:41Z that day
         at = dt_epoch("20261129T014100Z")
-        conds, ok = rn.invariant_conditions((FIX / "summary.log").read_text(), at)
+        conds, ok, bad = rn.invariant_conditions((FIX / "summary.log").read_text(), at)
+        self.assertEqual(len(bad), 2)  # the ERROR repo and the stale repo are errors, not silence
         self.assertEqual(sorted(c["key"] for c in conds), [
             "invariant:Generous-Corp/pulp:required_context_producer",
             "invariant:Generous-Corp/pulp:required_never_ran",
@@ -280,7 +281,7 @@ class SourceParseTests(unittest.TestCase):
 
         def fake(cmd, **kw):
             seen.append(cmd)
-            return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout='100\n95\n{"episodes": {}}', stderr="")
         with mock.patch.object(rn.subprocess, "run", fake):
             rn.read_episode_file("m3")
         self.assertEqual(seen[0][:6], ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
@@ -459,6 +460,163 @@ class AlertTests(unittest.TestCase):
                 mock.patch.object(rn, "run_alerts", side_effect=RuntimeError("boom")):
             lines = rn.run(a, now=NOW)
         self.assertTrue(any("fleet-alerts internal error" in ln for ln in lines))
+
+
+class HoldRepairTests(AlertTests):
+    """One class: an alert clears only when its source was read fresh and
+    complete this pass and the condition is absent from that read."""
+
+    def ssh(self, rc: int = 0, out: str = '100\n95\n{"episodes": {}}'):
+        return mock.patch.object(rn.subprocess, "run", lambda cmd, **kw:
+                                 subprocess.CompletedProcess(cmd, rc, stdout=out, stderr=""))
+
+    # f1
+    def test_f1_an_open_key_survives_the_two_sighting_filter_on_a_new_head(self) -> None:
+        data = {"findings": {"stuck_approved:o/r#5@newhead": {"runs": 1, "issue": None, "evidence": []}}}
+        self.assertEqual(rn.drain_conditions(data), [])  # a new alert needs two sightings
+        kept = rn.drain_conditions(data, frozenset({"stuck_approved:o/r#5"}))
+        self.assertEqual([c["key"] for c in kept], ["stuck_approved:o/r#5"])
+        data["findings"]["stuck_approved:o/r#5@old"] = {"runs": 9, "issue": 1, "evidence": []}
+        self.assertEqual(len(rn.drain_conditions(data, frozenset({"stuck_approved:o/r#5"}))), 1)
+
+    def test_f1_through_a_pass_no_false_clear_and_no_second_open(self) -> None:
+        state = {"alerts": {"bootstrapped": True, "open": {"stuck_approved:o/r#5": {"source": "drain_watch"}},
+                            "posts": {}, "overflow": {}, "failures": {}}}
+        self.conds = [self.cond("stuck_approved:o/r#5")]
+        self.go(state)
+        self.assertEqual(self.posts, [])
+
+    # f2
+    def test_f2_stale_local_and_remote_episode_files_are_unread(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "e.json"
+            f.write_text('{"episodes": {}}')
+            old = rn.EPISODES
+            rn.EPISODES = str(f)
+            try:
+                self.assertEqual(rn.read_episode_file("local", os.path.getmtime(f) + 60), {"episodes": {}})
+                with self.assertRaises(RuntimeError):
+                    rn.read_episode_file("local", os.path.getmtime(f) + 3600)
+            finally:
+                rn.EPISODES = old
+        with self.ssh(out='10000\n100\n{"episodes": {}}'):
+            with self.assertRaises(RuntimeError):
+                rn.read_episode_file("m3")
+        with self.ssh():
+            self.assertEqual(rn.read_episode_file("m3"), {"episodes": {}})
+
+    # f3
+    def test_f3_bootstrap_restores_the_source_and_needs_it_read_to_close(self) -> None:
+        body = lambda k, src: f"<!-- fleet-alert key={k} event=open source={src} id=x -->"
+        self.thread = [{"user": {"id": BOT}, "created_at": "2026-11-30T00:00:00Z", "body": body("a", "invariants:o/r")},
+                       {"user": {"id": BOT}, "created_at": "2026-11-30T00:00:00Z", "body": body("b", "serving_truth:gone")},
+                       {"user": {"id": BOT}, "created_at": "2026-11-30T00:00:00Z",
+                        "body": "<!-- fleet-alert key=c event=open -->"}]
+        state: dict = {}
+        self.ok = {"drain_watch"}  # neither o/r invariants nor host "gone" was read
+        self.go(state)
+        self.assertEqual(self.posts, [])
+        self.assertEqual(sorted(state["alerts"]["open"]), ["a", "b", "c"])
+        self.assertEqual(state["alerts"]["open"]["a"]["source"], "invariants:o/r")
+        self.ok = {"invariants:o/r"}  # now a's source is read fresh and the key is absent
+        self.go(state, now=NOW + 600)
+        self.assertEqual(len(self.posts), 1)
+        self.assertIn("key=a event=close", self.posts[0])
+        self.assertEqual(sorted(state["alerts"]["open"]), ["b", "c"])
+
+    def test_f3_stale_or_error_invariant_repos_are_errors_and_clear_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            summ = Path(d) / "summary.log"
+            summ.write_text((FIX / "summary.log").read_text())
+            at = dt_epoch("20261129T014100Z")
+            os.utime(summ, (at, at))
+            a = argparse.Namespace(drain_state=str(Path(d) / "none"), summary=str(summ))
+            conds, ok, errors = rn.gather({"serving_truth_hosts": []}, a, at)
+        self.assertTrue(any("invariants:Generous-Corp/vellum" in e for e in errors))
+        self.assertTrue(any("invariants:danielraffel/tartci" in e for e in errors))
+        self.assertNotIn("invariants:Generous-Corp/vellum", ok)
+
+    # f4
+    def test_f4_a_missing_or_unreadable_file_is_unread_not_empty(self) -> None:
+        old = rn.EPISODES
+        rn.EPISODES = str(self.dir / "missing.json")
+        try:
+            with self.assertRaises(OSError):
+                rn.read_episode_file("local", NOW)
+        finally:
+            rn.EPISODES = old
+        with self.ssh(rc=3, out=""):
+            with self.assertRaises(RuntimeError):
+                rn.read_episode_file("m3")
+        with self.ssh(out='100\n95\n{}'):
+            with self.assertRaises(ValueError):
+                rn.read_episode_file("m3")
+        with self.assertRaises(ValueError):
+            rn.drain_conditions({})
+
+    def test_f4_gather_reports_the_failed_host_and_marks_it_unread(self) -> None:
+        a = argparse.Namespace(drain_state=str(self.dir / "none"), summary=str(self.dir / "none2"))
+        with self.ssh(rc=3, out=""):
+            conds, ok, errors = rn.gather({"serving_truth_hosts": ["m3"]}, a, NOW)
+        self.assertNotIn("serving_truth:m3", ok)
+        self.assertTrue(any(e.startswith("serving_truth:m3") for e in errors))
+
+    # f5
+    def test_f5_a_full_final_page_is_incomplete_history_and_posts_nothing(self) -> None:
+        page = json.dumps([{"id": i} for i in range(100)])
+        with mock.patch.object(rn, "MAX_PAGES", 2), mock.patch.object(
+                rn.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=page, stderr="")):
+            with self.assertRaises(RuntimeError):
+                rn.thread_comments("ghapp", "o/r", 1)
+        self.conds = [self.cond("k")]
+        with mock.patch.object(rn, "thread_comments", side_effect=RuntimeError("thread history incomplete")), \
+                mock.patch.object(rn, "gather", lambda *x: (list(self.conds), set(self.ok), [])), \
+                mock.patch.object(rn, "comment", lambda *x: (self.posts.append(1), (True, ""))[1]):
+            lines = rn.run_alerts(self.a(), {}, NOW, STAMP)
+        self.assertEqual(self.posts, [])
+        self.assertIn("incomplete", lines[0])
+
+    # f6
+    def test_f6_intent_is_written_before_the_post(self) -> None:
+        self.conds = [self.cond("k")]
+        seen = {}
+
+        def post(ghapp, repo, number, body):
+            seen["intent"] = json.loads((self.dir / "state.json").read_text())["alerts"].get("intent")
+            return True, ""
+        state: dict = {}
+        with mock.patch.object(rn, "gather", lambda *x: (list(self.conds), {"drain_watch"}, [])), \
+                mock.patch.object(rn, "comment", post), mock.patch.object(rn, "thread_comments", lambda *x: []):
+            rn.run_alerts(self.a(), state, NOW, STAMP)
+        self.assertEqual(seen["intent"]["key"], "k")
+        self.assertNotIn("intent", state["alerts"])
+
+    def crash_after_landing(self):
+        self.conds = [self.cond("k")]
+        state: dict = {}
+
+        def post(ghapp, repo, number, body):
+            self.thread.append({"user": {"id": BOT}, "created_at": "2026-11-30T01:40:01Z", "body": body})
+            raise KeyboardInterrupt  # the POST landed; the process died before recording it
+        with mock.patch.object(rn, "gather", lambda *x: (list(self.conds), {"drain_watch"}, [])), \
+                mock.patch.object(rn, "comment", post), mock.patch.object(rn, "thread_comments", lambda *x: []):
+            with self.assertRaises(KeyboardInterrupt):
+                rn.run_alerts(self.a(), state, NOW, STAMP)
+        return json.loads((self.dir / "state.json").read_text())
+
+    def test_f6_a_landed_but_unrecorded_post_is_reconciled_not_reposted(self) -> None:
+        state = self.crash_after_landing()
+        self.assertIn("intent", state["alerts"])
+        self.go(state, now=NOW + 600)
+        self.assertEqual(self.posts, [])
+        self.assertIn("k", state["alerts"]["open"])
+        self.assertNotIn("intent", state["alerts"])
+
+    def test_f6_a_post_that_did_not_land_is_retried(self) -> None:
+        state = self.crash_after_landing()
+        self.thread = []  # the thread does not hold it
+        self.go(state, now=NOW + 600)
+        self.assertEqual(len(self.posts), 1)
 
 
 if __name__ == "__main__":

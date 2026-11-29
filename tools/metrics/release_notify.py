@@ -48,6 +48,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 
 REPO = "danielraffel/Shipyard"
 LABEL = "release-blocked"
@@ -254,7 +255,9 @@ DAILY_CAP = 10  # comments a day in total; the last slot is kept for the overflo
 FRESH = 30 * 60  # a source older than this is unknown, never "cleared"
 EPISODES = "~/.tartci/state/serving-truth/serving-truth-episodes.json"
 DRAIN_KINDS = ("stuck_approved", "base_stalled", "merge_group_stalled")
-MARK = re.compile(r"<!--\s*fleet-alert key=(\S+) event=(open|close|overflow)\s*-->")
+MARK = re.compile(r"<!--\s*fleet-alert key=(\S+) event=(open|close|overflow)"
+                  r"(?: source=(\S+))?(?: id=(\S+))?\s*-->")
+MAX_PAGES = 30
 UNSAFE = re.compile(r"[^A-Za-z0-9._:/#@+=-]")
 INVARIANT = re.compile(r"^(\d{8}T\d{6}Z) (\S+) rc=.*? invariants=(\S+)")
 
@@ -288,13 +291,23 @@ def normalize_drain_key(key: str) -> str:
     return alert_key(kind, rest)
 
 
-def drain_conditions(data: object) -> list[dict]:
-    """Allowlisted findings drain-watch has seen twice, the bar for its own issue."""
-    out = []
+def drain_conditions(data: object, open_keys: set | frozenset = frozenset()) -> list[dict]:
+    """Allowlisted findings. A new alert needs two sightings (drain-watch's own bar
+    for an issue); an alert already open stays true while any finding for its
+    normalized key is present, whatever its run count or head."""
+    out, seen = [], set()
     findings = data.get("findings") if isinstance(data, dict) else None
-    for key, st in (findings or {}).items():
-        if key.split(":", 1)[0] not in DRAIN_KINDS or not isinstance(st, dict) or st.get("runs", 0) < 2:
+    if not isinstance(findings, dict):
+        raise ValueError("drain-watch state has no findings object")
+    for key, st in findings.items():
+        if key.split(":", 1)[0] not in DRAIN_KINDS or not isinstance(st, dict):
             continue
+        norm = normalize_drain_key(key)
+        if st.get("runs", 0) < 2 and norm not in open_keys:
+            continue
+        if norm in seen:
+            continue
+        seen.add(norm)
         lines = [str(e)[:200] for e in (st.get("evidence") or [])[:3]]
         if st.get("issue"):
             lines.append(f"drain-watch issue: https://github.com/danielraffel/Shipyard/issues/{st['issue']}")
@@ -317,7 +330,7 @@ def split_ids(value: str) -> list[str]:
     return out + [cur] if cur else out
 
 
-def invariant_conditions(text: str, now: float) -> tuple[list[dict], set[str]]:
+def invariant_conditions(text: str, now: float) -> tuple[list[dict], set[str], list[str]]:
     """Conditions from the newest `invariants=` field of each repo in the tick's
     summary.log, and the sources it read cleanly (a repo whose newest line is
     stale or says ERROR is unknown, so its open alerts stay open)."""
@@ -326,13 +339,15 @@ def invariant_conditions(text: str, now: float) -> tuple[list[dict], set[str]]:
         m = INVARIANT.match(line)
         if m:
             newest[m.group(2)] = (m.group(1), m.group(3))
-    out, ok = [], set()
+    out, ok, bad = [], set(), []
     for repo, (stamp, value) in newest.items():
         try:
             at = dt.datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
         except ValueError:
+            bad.append(f"invariants:{repo}: unparseable stamp")
             continue
         if now - at > FRESH or not (value in ("ok", "off") or value.startswith("FAIL:")):
+            bad.append(f"invariants:{repo}: " + ("stale" if now - at > FRESH else f"unreadable ({value[:20]})"))
             continue
         ok.add(f"invariants:{repo}")
         for item in split_ids(value[5:]) if value.startswith("FAIL:") else []:
@@ -340,31 +355,39 @@ def invariant_conditions(text: str, now: float) -> tuple[list[dict], set[str]]:
             out.append({"key": alert_key("invariant", repo, ident), "source": f"invariants:{repo}",
                         "title": f"steward invariant {ident} failing on {repo}",
                         "lines": [f"summary.log {stamp}: {item[:200]}"]})
-    return out, ok
+    return out, ok, bad
 
 
-def own_marker(c: dict, bot_id: int) -> tuple[str, str] | None:
-    """(key, event) when this comment is one the loop posted: marker and the
-    bot's numeric id both match. Anyone else's lookalike is not ours."""
+def parse_marker(c: dict, bot_id: int) -> dict | None:
+    """The marker of a comment the loop posted: marker and the bot's numeric id
+    both match. Anyone else's lookalike is not ours."""
     user = c.get("user") or {}
     m = MARK.search(c.get("body") or "")
     if m and user.get("id") == bot_id:
-        return m.group(1), m.group(2)
+        return {"key": m.group(1), "event": m.group(2), "source": m.group(3) or "unknown",
+                "id": m.group(4) or ""}
     return None
 
 
-def alert_body(event: str, cond: dict) -> str:
+def own_marker(c: dict, bot_id: int) -> tuple[str, str] | None:
+    p = parse_marker(c, bot_id)
+    return (p["key"], p["event"]) if p else None
+
+
+def alert_body(event: str, cond: dict, nonce: str = "") -> str:
     key = cond["key"]
     head = {"open": "Fleet alert opened", "close": "Fleet alert cleared"}[event]
     note = ("It will be reported once more when the detector clears."
             if event == "open" else "The detector no longer reports it.")
-    return "\n".join([f"<!-- fleet-alert key={key} event={event} -->", f"**{head}:** {cond['title']}",
+    src = UNSAFE.sub("_", cond.get("source", "unknown"))
+    return "\n".join([f"<!-- fleet-alert key={key} event={event} source={src} id={nonce} -->",
+                      f"**{head}:** {cond['title']}",
                       f"Key: `{key}`", *[f"- {ln}" for ln in cond.get("lines", [])], "", note])
 
 
-def overflow_body(keys: list[str], day: str) -> str:
+def overflow_body(keys: list[str], day: str, nonce: str = "") -> str:
     shown = ", ".join(f"`{k}`" for k in keys[:12]) + (" ..." if len(keys) > 12 else "")
-    return "\n".join([f"<!-- fleet-alert key=overflow:{day} event=overflow -->",
+    return "\n".join([f"<!-- fleet-alert key=overflow:{day} event=overflow source=none id={nonce} -->",
                       f"**Fleet alerts over the daily limit ({DAILY_CAP}):** {len(keys)} change(s) "
                       "were not posted individually today.", shown,
                       "They stay owed and post when the budget resets, if still true."])
@@ -390,20 +413,30 @@ def load_alert_config(path: str | None) -> dict:
     return cfg
 
 
-def read_episode_file(host: str) -> object:
-    """The host's episode file, over ssh BatchMode like watch_inputs (never events.jsonl)."""
+def check_episodes(data: object) -> object:
+    if not isinstance(data, dict) or not isinstance(data.get("episodes"), dict):
+        raise ValueError("serving-truth file has no episodes object")
+    return data
+
+
+def read_episode_file(host: str, now: float | None = None) -> object:
+    """The host's episode file, fresh within FRESH, or an error: a missing,
+    unreadable or stale file is an unread source, never an empty one. Read over
+    ssh BatchMode like watch_inputs, never events.jsonl. The remote age uses the
+    remote clock, so host clock skew does not matter."""
     if host == "local":
-        try:
-            with open(os.path.expanduser(EPISODES)) as fh:
-                return json.load(fh)
-        except FileNotFoundError:
-            return {}
-    out = subprocess.run(["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host,
-                          f"test -f {EPISODES} && cat {EPISODES} || echo '{{}}'"],
+        path = os.path.expanduser(EPISODES)
+        return check_episodes(json.loads(read_fresh(path, time.time() if now is None else now)))
+    script = (f"f={EPISODES}; [ -f \"$f\" ] || exit 3; date +%s; "
+              "stat -f %m \"$f\" 2>/dev/null || stat -c %Y \"$f\"; cat \"$f\"")
+    out = subprocess.run(["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, script],
                          capture_output=True, text=True, timeout=30)
     if out.returncode != 0:
         raise RuntimeError(f"{host}: ssh exit {out.returncode}")
-    return json.loads(out.stdout)
+    first, second, body = out.stdout.split("\n", 2)
+    if int(first) - int(second) > FRESH:
+        raise RuntimeError(f"{host}: episode file is stale")
+    return check_episodes(json.loads(body))
 
 
 def read_fresh(path: str, now: float, tail: int = 0) -> str:
@@ -416,23 +449,25 @@ def read_fresh(path: str, now: float, tail: int = 0) -> str:
         return fh.read().decode("utf-8", "replace")
 
 
-def gather(cfg: dict, a: argparse.Namespace, now: float) -> tuple[list[dict], set[str], list[str]]:
+def gather(cfg: dict, a: argparse.Namespace, now: float,
+           open_keys: set | frozenset = frozenset()) -> tuple[list[dict], set[str], list[str]]:
     """Conditions now true, the sources read cleanly, and one error per failed source."""
     conds, ok, errors = [], set(), []
     for host in cfg["serving_truth_hosts"]:
         try:
-            conds += episode_conditions(read_episode_file(host), host)
+            conds += episode_conditions(read_episode_file(host, now), host)
             ok.add(f"serving_truth:{host}")
-        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        except (OSError, ValueError, RuntimeError, IndexError, subprocess.TimeoutExpired) as exc:
             errors.append(f"serving_truth:{host}: {str(exc)[:100]}")
     try:
-        conds += drain_conditions(json.loads(read_fresh(a.drain_state, now)))
+        conds += drain_conditions(json.loads(read_fresh(a.drain_state, now)), open_keys)
         ok.add("drain_watch")
     except (OSError, ValueError, RuntimeError) as exc:
         errors.append(f"drain_watch: {str(exc)[:100]}")
     try:
-        found, seen = invariant_conditions(read_fresh(a.summary, now, tail=512 * 1024), now)
+        found, seen, bad = invariant_conditions(read_fresh(a.summary, now, tail=512 * 1024), now)
         conds, ok = conds + found, ok | seen
+        errors += bad
     except (OSError, RuntimeError) as exc:
         errors.append(f"invariants: {str(exc)[:100]}")
     return conds, ok, errors
@@ -440,7 +475,7 @@ def gather(cfg: dict, a: argparse.Namespace, now: float) -> tuple[list[dict], se
 
 def thread_comments(ghapp: str, repo: str, number: int) -> list[dict]:
     out, page = [], 1
-    while page <= 30:
+    while page <= MAX_PAGES:
         r = subprocess.run([ghapp, "api", f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}"],
                            capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
@@ -450,31 +485,58 @@ def thread_comments(ghapp: str, repo: str, number: int) -> list[dict]:
         if len(batch) < 100:
             return out
         page += 1
-    return out
+    raise RuntimeError(f"thread history incomplete after {MAX_PAGES} pages")
 
 
 def bootstrap(al: dict, comments: list[dict], bot_id: int) -> None:
     """Rebuild the ledger from our own earlier comments, so a lost state file
-    does not re-post what the thread already says."""
-    latest: dict[str, tuple[str, dict]] = {}
+    does not re-post what the thread already says. Each restored alert keeps the
+    source its marker names, and may close only once that source is read fresh."""
+    latest: dict[str, dict] = {}
     for c in comments:
-        mark = own_marker(c, bot_id)
+        mark = parse_marker(c, bot_id)
         if not mark:
             continue
-        key, event = mark
         day = (c.get("created_at") or "")[:10]
         al["posts"][day] = al["posts"].get(day, 0) + 1
-        if event == "overflow":
+        if mark["event"] == "overflow":
             al["overflow"][day] = True
         else:
-            latest[key] = (event, {"source": "unknown", "since": c.get("created_at", "")})
-    al["open"] = {k: rec for k, (ev, rec) in latest.items() if ev == "open"}
+            latest[mark["key"]] = {"event": mark["event"], "source": mark["source"],
+                                   "since": c.get("created_at", "")}
+    al["open"] = {k: {"source": v["source"], "since": v["since"]} for k, v in latest.items()
+                  if v["event"] == "open"}
     al["bootstrapped"] = True
+
+
+def apply_event(al: dict, event: str, key: str, source: str, day: str, stamp: str) -> None:
+    al["posts"][day] = al["posts"].get(day, 0) + 1
+    if event == "overflow":
+        al["overflow"][day] = True
+    elif event == "open":
+        al["open"][key] = {"source": source, "since": stamp}
+    else:
+        al["open"].pop(key, None)
+
+
+def reconcile(al: dict, comments: list[dict], bot_id: int, stamp: str) -> None:
+    """An intent record means a post may or may not have landed. The thread
+    decides: our marker with that nonce there means it did (apply it); absent
+    means it did not (the event is owed again). Either way the intent ends."""
+    intent = al.pop("intent", None)
+    if not intent:
+        return
+    for c in comments:
+        mark = parse_marker(c, bot_id)
+        if mark and mark["id"] == intent["id"]:
+            apply_event(al, intent["event"], intent["key"], intent["source"], intent["day"], stamp)
+            return
 
 
 def run_alerts(a: argparse.Namespace, state: dict, now: float, stamp: str) -> list[str]:
     """Post the opens and closes owed. A failure is one log line and a retry on
-    the next pass; it never becomes a condition of its own."""
+    the next pass; it never becomes a condition of its own. An alert closes only
+    when its source was read fresh and complete this pass and the key is absent."""
     cfg = load_alert_config(a.alerts_config)
     if a.alerts:
         cfg["enabled"] = True
@@ -489,18 +551,38 @@ def run_alerts(a: argparse.Namespace, state: dict, now: float, stamp: str) -> li
         al.setdefault(k, {})
     try:
         if not al.get("bootstrapped"):
+            al.pop("intent", None)  # the thread read below already holds any such post
             bootstrap(al, thread_comments(a.ghapp, a.repo, thread), bot_id)
-        conds, ok, errors = gather(cfg, a, now)
+        elif al.get("intent"):
+            reconcile(al, thread_comments(a.ghapp, a.repo, thread), bot_id, stamp)
+            if not a.dry_run:
+                save_state(a.state, state)
+        conds, ok, errors = gather(cfg, a, now, frozenset(al["open"]))
     except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return [f"{stamp} fleet-alerts read: {str(exc)[:160]}"]
     lines += [f"{stamp} fleet-alerts source unread, its alerts stay as they are: {e}" for e in errors]
     current = {c["key"]: c for c in conds}
     for key, rec in al["open"].items():
         if rec.get("source") == "unknown" and key in current:
-            rec["source"] = current[key]["source"]  # adopted by a bootstrapped ledger
-    owed = [("close", {"key": k, "title": f"{k} (detector cleared)", "lines": []}) for k, rec in sorted(al["open"].items())
-            if k not in current and (rec.get("source") in ok or rec.get("source") == "unknown" and not errors)]
+            rec["source"] = current[key]["source"]  # a marker without a source, adopted when seen
+    owed = [("close", {"key": k, "title": f"{k} (detector cleared)", "lines": [], "source": rec.get("source", "unknown")})
+            for k, rec in sorted(al["open"].items()) if k not in current and rec.get("source") in ok]
     owed += [("open", current[k]) for k in sorted(current) if k not in al["open"]]
+
+    def deliver(event: str, key: str, source: str, body_for) -> tuple[bool, str]:
+        nonce = uuid.uuid4().hex[:12]
+        al["intent"] = {"id": nonce, "event": event, "key": key, "source": source, "day": day}
+        save_state(a.state, state)  # before the POST: an ambiguous delivery is reconciled, not repeated
+        good, why = comment(a.ghapp, a.repo, str(thread), body_for(nonce))
+        if good:
+            al.pop("intent", None)
+            apply_event(al, event, key, source, day, stamp)
+            save_state(a.state, state)
+        else:
+            al.pop("intent", None)  # a refused POST did not land
+            save_state(a.state, state)
+        return good, why
+
     deferred: list[str] = []
     for event, cond in owed:
         if al["posts"].get(day, 0) >= cap - 1:
@@ -510,29 +592,19 @@ def run_alerts(a: argparse.Namespace, state: dict, now: float, stamp: str) -> li
             lines.append(f"{stamp} fleet-alerts would post {event} {cond['key']} on #{thread}")
             al["posts"][day] = al["posts"].get(day, 0) + 1
             continue
-        good, why = comment(a.ghapp, a.repo, str(thread), alert_body(event, cond))
+        good, why = deliver(event, cond["key"], cond["source"], lambda n, e=event, c=cond: alert_body(e, c, n))
         if not good:
             n = al["failures"][cond["key"]] = al["failures"].get(cond["key"], 0) + 1
             if n == 1 or n % 36 == 0:
                 lines.append(f"{stamp} fleet-alerts post failed for {cond['key']} ({n}x): {why[:100]}")
-            continue
-        al["failures"].pop(cond["key"], None)
-        al["posts"][day] = al["posts"].get(day, 0) + 1
-        if event == "open":
-            al["open"][cond["key"]] = {"source": cond["source"], "since": stamp}
         else:
-            al["open"].pop(cond["key"], None)
-        save_state(a.state, state)  # before the next post: a crash must not repeat this one
+            al["failures"].pop(cond["key"], None)
     if deferred and not al["overflow"].get(day) and al["posts"].get(day, 0) < cap:
         if a.dry_run:
             lines.append(f"{stamp} fleet-alerts would post overflow summary for {len(deferred)} change(s)")
         else:
-            good, why = comment(a.ghapp, a.repo, str(thread), overflow_body(deferred, day))
-            if good:
-                al["overflow"][day] = True
-                al["posts"][day] = al["posts"].get(day, 0) + 1
-                save_state(a.state, state)
-            else:
+            good, why = deliver("overflow", f"overflow:{day}", "none", lambda n: overflow_body(deferred, day, n))
+            if not good:
                 lines.append(f"{stamp} fleet-alerts overflow summary failed: {why[:100]}")
     for old in sorted(al["posts"])[:-14]:
         al["posts"].pop(old, None)

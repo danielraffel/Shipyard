@@ -138,8 +138,13 @@ Each condition has a key made of the condition, the host or repository and the
 subject, with no head SHA and no hour (`stuck_approved:Generous-Corp/vellum#811`,
 `serving_truth:scan_blind_while_queued:studio`,
 `invariant:danielraffel/pulp-gpu-nam:approval_admission_config`). It posts one
-comment when a key opens and one when its detector clears. A source that cannot
-be read (ssh down, file older than 30 minutes) never closes anything.
+comment when a key opens and one when its detector clears. An alert clears only
+when its own source was read this pass, complete and no older than 30 minutes,
+and the key is absent from that read. A missing, stale or unparseable file, an
+unreachable host, an invariant repo that is stale or reports ERROR, a host
+removed from the config, or an incomplete thread history all leave alerts as
+they are. A post is preceded by an intent record and reconciled against the
+thread on the next pass, so an ambiguous delivery is not repeated.
 
 - At most 10 comments a day in total (UTC). The last slot is kept for one
   overflow summary naming the changes held back; they post the next day if
