@@ -205,13 +205,16 @@ def send(msg: dict, cmux: str) -> tuple[bool, str]:
     return out.returncode == 0, (out.stderr or out.stdout).strip()[:160]
 
 
+AMBIGUOUS = "ambiguous: "  # prefix of a failed post whose outcome is unknown
+
+
 def comment(ghapp: str, repo: str, number: str, body: str) -> tuple[bool, str]:
     try:
         out = subprocess.run([ghapp, "api", "-X", "POST",
                               f"repos/{repo}/issues/{number}/comments", "-f", f"body={body}"],
                              capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return False, str(exc)[:160]
+        return False, AMBIGUOUS + str(exc)[:140]  # the POST may have landed
     return out.returncode == 0, (out.stderr or out.stdout).strip()[:160]
 
 
@@ -374,6 +377,11 @@ def own_marker(c: dict, bot_id: int) -> tuple[str, str] | None:
     return (p["key"], p["event"]) if p else None
 
 
+def one_line(text: object) -> str:
+    """Detector text on one line, with nothing that could close the marker comment."""
+    return " ".join(str(text).split()).replace("-->", "--\u200b>")
+
+
 def alert_body(event: str, cond: dict, nonce: str = "") -> str:
     key = cond["key"]
     head = {"open": "Fleet alert opened", "close": "Fleet alert cleared"}[event]
@@ -381,8 +389,8 @@ def alert_body(event: str, cond: dict, nonce: str = "") -> str:
             if event == "open" else "The detector no longer reports it.")
     src = UNSAFE.sub("_", cond.get("source", "unknown"))
     return "\n".join([f"<!-- fleet-alert key={key} event={event} source={src} id={nonce} -->",
-                      f"**{head}:** {cond['title']}",
-                      f"Key: `{key}`", *[f"- {ln}" for ln in cond.get("lines", [])], "", note])
+                      f"**{head}:** {one_line(cond['title'])}",
+                      f"Key: `{key}`", *[f"- {one_line(ln)}" for ln in cond.get("lines", [])], "", note])
 
 
 def overflow_body(keys: list[str], day: str, nonce: str = "") -> str:
@@ -428,7 +436,7 @@ def read_episode_file(host: str, now: float | None = None) -> object:
         path = os.path.expanduser(EPISODES)
         return check_episodes(json.loads(read_fresh(path, time.time() if now is None else now)))
     script = (f"f={EPISODES}; [ -f \"$f\" ] || exit 3; date +%s; "
-              "stat -f %m \"$f\" 2>/dev/null || stat -c %Y \"$f\"; cat \"$f\"")
+              "stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\"; cat \"$f\"")
     out = subprocess.run(["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, script],
                          capture_output=True, text=True, timeout=30)
     if out.returncode != 0:
@@ -569,6 +577,8 @@ def run_alerts(a: argparse.Namespace, state: dict, now: float, stamp: str) -> li
             for k, rec in sorted(al["open"].items()) if k not in current and rec.get("source") in ok]
     owed += [("open", current[k]) for k in sorted(current) if k not in al["open"]]
 
+    halted: list[str] = []
+
     def deliver(event: str, key: str, source: str, body_for) -> tuple[bool, str]:
         nonce = uuid.uuid4().hex[:12]
         al["intent"] = {"id": nonce, "event": event, "key": key, "source": source, "day": day}
@@ -578,6 +588,9 @@ def run_alerts(a: argparse.Namespace, state: dict, now: float, stamp: str) -> li
             al.pop("intent", None)
             apply_event(al, event, key, source, day, stamp)
             save_state(a.state, state)
+        elif why.startswith(AMBIGUOUS):
+            halted.append(why)  # timeout or OSError: keep the intent; next pass reconciles it from the thread
+            save_state(a.state, state)
         else:
             al.pop("intent", None)  # a refused POST did not land
             save_state(a.state, state)
@@ -585,6 +598,8 @@ def run_alerts(a: argparse.Namespace, state: dict, now: float, stamp: str) -> li
 
     deferred: list[str] = []
     for event, cond in owed:
+        if halted:
+            break  # one intent at a time: the unknown outcome is settled on the next pass first
         if al["posts"].get(day, 0) >= cap - 1:
             deferred.append(cond["key"])
             continue
@@ -599,7 +614,7 @@ def run_alerts(a: argparse.Namespace, state: dict, now: float, stamp: str) -> li
                 lines.append(f"{stamp} fleet-alerts post failed for {cond['key']} ({n}x): {why[:100]}")
         else:
             al["failures"].pop(cond["key"], None)
-    if deferred and not al["overflow"].get(day) and al["posts"].get(day, 0) < cap:
+    if deferred and not halted and not al["overflow"].get(day) and al["posts"].get(day, 0) < cap:
         if a.dry_run:
             lines.append(f"{stamp} fleet-alerts would post overflow summary for {len(deferred)} change(s)")
         else:

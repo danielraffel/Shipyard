@@ -618,6 +618,58 @@ class HoldRepairTests(AlertTests):
         self.go(state, now=NOW + 600)
         self.assertEqual(len(self.posts), 1)
 
+    def ambiguous_then_ok(self, state: dict) -> list[str]:
+        self.conds = [self.cond("k"), self.cond("j")]
+        calls: list[str] = []
+
+        def post(ghapp, repo, number, body):
+            calls.append(body)
+            return False, rn.AMBIGUOUS + "timed out"
+        with mock.patch.object(rn, "gather", lambda *x: (list(self.conds), {"drain_watch"}, [])), \
+                mock.patch.object(rn, "comment", post), mock.patch.object(rn, "thread_comments", lambda *x: []):
+            rn.run_alerts(self.a(), state, NOW, STAMP)
+        return calls
+
+    def test_f7_an_ambiguous_failure_keeps_the_intent_and_posts_nothing_more(self) -> None:
+        state: dict = {}
+        calls = self.ambiguous_then_ok(state)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("intent", state["alerts"])
+
+    def test_f7_the_next_pass_reconciles_a_timed_out_post_that_landed(self) -> None:
+        state: dict = {}
+        calls = self.ambiguous_then_ok(state)
+        self.thread = [{"user": {"id": BOT}, "created_at": "2026-11-30T01:40:01Z", "body": calls[0]}]
+        self.conds = [self.cond("j")]  # the one that was posted (keys post in sorted order)
+        self.go(state, now=NOW + 600)
+        self.assertEqual(self.posts, [])  # not reposted
+        self.assertIn("j", state["alerts"]["open"])
+
+    def test_f7_a_definite_refusal_still_retries(self) -> None:
+        self.conds = [self.cond("k")]
+        state: dict = {}
+        self.post_ok = False
+        self.go(state)
+        self.assertNotIn("intent", state["alerts"])
+
+    def test_n3_detector_text_cannot_break_the_marker(self) -> None:
+        body = rn.alert_body("open", {"key": "k", "title": "a --> b\nc", "lines": ["x\n--> y"]}, "n")
+        self.assertEqual(body.count("-->"), 1)
+        self.assertEqual(len(body.splitlines()), 6)
+
+    def test_n1_remote_age_tries_gnu_stat_first(self) -> None:
+        seen = {}
+
+        def run(cmd, **kw):
+            seen["script"] = cmd[-1]
+            return mock.Mock(returncode=0, stdout="100\n100\n[]")
+        with mock.patch.object(rn.subprocess, "run", run):
+            try:
+                rn.read_episode_file("h", NOW)
+            except Exception:
+                pass
+        self.assertLess(seen["script"].index("stat -c %Y"), seen["script"].index("stat -f %m"))
+
 
 if __name__ == "__main__":
     unittest.main()
