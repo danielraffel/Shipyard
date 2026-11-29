@@ -652,6 +652,16 @@ class HoldRepairTests(AlertTests):
         self.go(state)
         self.assertNotIn("intent", state["alerts"])
 
+    def test_f7_comment_classifies_exit_codes(self) -> None:
+        def run_with(rc: int, err: str):
+            with mock.patch.object(rn.subprocess, "run", lambda *a, **k: mock.Mock(returncode=rc, stdout="", stderr=err)):
+                return rn.comment("g", "o/r", "1", "b")
+        self.assertEqual(run_with(0, ""), (True, ""))
+        for err in ("gh: HTTP 502", "gh: HTTP 408", "gh: HTTP 429", "connection reset", ""):
+            self.assertTrue(run_with(1, err)[1].startswith(rn.AMBIGUOUS), err)
+        for err in ("gh: Validation Failed (HTTP 422)", "gh: Not Found (HTTP 404)"):
+            self.assertFalse(run_with(1, err)[1].startswith(rn.AMBIGUOUS), err)
+
     def test_n3_detector_text_cannot_break_the_marker(self) -> None:
         body = rn.alert_body("open", {"key": "k", "title": "a --> b\nc", "lines": ["x\n--> y"]}, "n")
         self.assertEqual(body.count("-->"), 1)

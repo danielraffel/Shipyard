@@ -215,7 +215,13 @@ def comment(ghapp: str, repo: str, number: str, body: str) -> tuple[bool, str]:
                              capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, AMBIGUOUS + str(exc)[:140]  # the POST may have landed
-    return out.returncode == 0, (out.stderr or out.stdout).strip()[:160]
+    detail = (out.stderr or out.stdout).strip()[:160]
+    if out.returncode == 0:
+        return True, detail
+    code = re.search(r"\bHTTP (\d{3})\b", detail)
+    if code and code.group(1)[0] == "4" and code.group(1) not in ("408", "429"):
+        return False, detail  # a client error refused the POST: it did not land
+    return False, AMBIGUOUS + detail  # 5xx, a reset, a client-side timeout: it may have landed
 
 
 def on_failure(state: dict, msg: dict, issues: list[dict], detail: str, now: float,
