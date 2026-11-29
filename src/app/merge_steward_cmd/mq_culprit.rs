@@ -26,8 +26,9 @@
 //!   cut short) is unread, never a partial set: a partial set would clear
 //!   every entry it missed.
 //! * **Failing tests** come from each failing Actions job's own ctest
-//!   `The following tests FAILED:` block, read exactly as the same-head retry
-//!   classifier reads it ([`crate::environment_requeue::read_job`]). A step
+//!   `The following tests FAILED:` block, read with this module's own
+//!   escape-safe log read and tolerant parse ([`failed_tests_in_block`]); the
+//!   shared retry classifiers keep their own read unchanged. A step
 //!   that carried an infrastructure, network or interruption signature names
 //!   no culprit test, and neither does a failure that names no test (a
 //!   compile error, a crashed step): the network can produce those too.
@@ -94,7 +95,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::StewardLedger;
-use crate::environment_requeue::{StepReading, known_flaky_match, read_job};
+use crate::environment_requeue::{StepReading, known_flaky_match};
 use crate::merge_steward::mq_culprit::{MqCulpritMode, MqCulpritPolicy, WINDOW_HOURS};
 
 /// How long a group reading or a fingerprint is kept after it was last used.
@@ -916,6 +917,113 @@ impl GhReads<'_> {
     }
 }
 
+impl GhReads<'_> {
+    /// The tests one failing Actions job's failing steps named, leaving out
+    /// a step with an infrastructure, network or interruption signature at
+    /// its failure. This module's own read: the shared classifiers keep
+    /// theirs ([`crate::environment_requeue`]). The log is read with the
+    /// escape-safe reader ([`crate::gate_cost::fetch_job_log`]), because a
+    /// coloured log is withheld by `gh` without it, and parsed with
+    /// [`failed_tests_in_block`].
+    fn failing_tests(&self, check: &str, job_id: u64) -> Result<Vec<String>, String> {
+        let job = self.json(&format!("repos/{}/actions/jobs/{job_id}", self.repo))?;
+        let started = job
+            .get("steps")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|step| step.get("conclusion").and_then(Value::as_str) == Some("failure"))
+            .map(|step| {
+                step.get("started_at")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>();
+        if started.is_empty() {
+            return Err(format!(
+                "`{check}` [job {job_id}] failed with no failing step recorded"
+            ));
+        }
+        let log =
+            crate::gate_cost::fetch_job_log(self.run_gh, self.repo, job_id).map_err(|error| {
+                format!("the log of `{check}` [job {job_id}] could not be read ({error})")
+            })?;
+        let mut tests = Vec::new();
+        for started in started.into_iter().flatten() {
+            if crate::environment_requeue::infra_signature_at_failure(&log, &started).is_some()
+                || matches!(
+                    crate::environment_requeue::read_failing_step(&log, &started),
+                    StepReading::Environment(_) | StepReading::Interruption(_)
+                )
+            {
+                continue;
+            }
+            tests.extend(failed_tests_in_block(&log, &started));
+        }
+        Ok(tests)
+    }
+}
+
+/// The tests a failing step's ctest `The following tests FAILED:` blocks
+/// name, tolerant of ctest's stderr line `Errors while running CTest`
+/// landing anywhere in a block when stdout and stderr interleave (real
+/// Vellum jobs 141255961067, 141040611891 and 140652639477 print it between
+/// the header and the test line). A block ends at a blank line or the step's
+/// `##[error]`. Empty when a block names nothing it can parse, or when the
+/// last block ends more than
+/// [`crate::environment_requeue::FAILURE_PROXIMITY_LINES`] before the error.
+pub(super) fn failed_tests_in_block(log: &str, started_at: &str) -> Vec<String> {
+    const CTEST_ERRORS: &str = "Errors while running CTest";
+    let Some(output) = crate::environment_requeue::failing_step_output(log, started_at) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let mut last_end = None;
+    let mut index = 0;
+    while index < output.len() {
+        if output[index].trim() != "The following tests FAILED:" {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        let mut entries = 0;
+        while let Some(line) = output.get(index) {
+            let text = line.trim();
+            if text == CTEST_ERRORS {
+                index += 1;
+                continue;
+            }
+            if text.is_empty() || text.starts_with("##[error]") {
+                break;
+            }
+            // `128 - <name> (Failed)   <labels>`
+            let Some(name) = text.split_once(" - ").and_then(|(number, rest)| {
+                number.trim().parse::<u64>().ok()?;
+                let name = rest.rsplit_once(" (").map_or(rest, |(name, _)| name).trim();
+                (!name.is_empty()).then(|| name.to_owned())
+            }) else {
+                return Vec::new();
+            };
+            names.push(name);
+            entries += 1;
+            index += 1;
+        }
+        if entries == 0 {
+            return Vec::new();
+        }
+        last_end = Some(index);
+    }
+    match last_end {
+        Some(end)
+            if output.len().saturating_sub(end)
+                <= crate::environment_requeue::FAILURE_PROXIMITY_LINES =>
+        {
+            names
+        }
+        _ => Vec::new(),
+    }
+}
+
 impl Reads for GhReads<'_> {
     fn failed_groups(&self, since: DateTime<Utc>) -> Result<Vec<GroupRef>, String> {
         let mut pages = Vec::new();
@@ -957,18 +1065,8 @@ impl Reads for GhReads<'_> {
         let (failing, complete) = failing_jobs(&runs)?;
         let mut tests: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (check, job_id) in failing {
-            for step in read_job(self.run_gh, self.repo, &check, job_id)? {
-                if step.infra.is_some()
-                    || matches!(
-                        step.reading,
-                        StepReading::Environment(_) | StepReading::Interruption(_)
-                    )
-                {
-                    continue;
-                }
-                for test in step.failed_tests {
-                    tests.entry(test).or_default().insert(check.clone());
-                }
+            for test in self.failing_tests(&check, job_id)? {
+                tests.entry(test).or_default().insert(check.clone());
             }
         }
         Ok(GroupReading {

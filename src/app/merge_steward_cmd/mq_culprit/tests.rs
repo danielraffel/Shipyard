@@ -650,7 +650,7 @@ fn the_real_interleaved_ctest_logs_name_their_test() {
             .and_then(|step| step["started_at"].as_str())
             .expect("failing step");
         assert_eq!(
-            crate::environment_requeue::failed_tests_in_step(&log, started),
+            failed_tests_in_block(&log, started),
             vec![test.to_owned()],
             "job {job}"
         );

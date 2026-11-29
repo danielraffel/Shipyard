@@ -765,10 +765,8 @@ fn failed_required_checks(
     Ok(failed)
 }
 
-/// Read every failing step of one failing required Actions job. Shared with
-/// the steward's merge-queue culprit attribution, which reads the failing
-/// tests of each failed merge group the same way.
-pub(crate) fn read_job(
+/// Read every failing step of one failing required Actions job.
+fn read_job(
     run_gh: RunGh<'_>,
     repo: &str,
     check: &str,
@@ -788,9 +786,7 @@ pub(crate) fn read_job(
              evidence of anything"
         ));
     }
-    // Logs carry ANSI colour; the shared reader asks `gh` (and `ghapp`, which
-    // neutralises them) to return them instead of withholding the response.
-    let log = crate::gate_cost::fetch_job_log(run_gh, repo, job_id).map_err(|error| {
+    let log = api(run_gh, format!("repos/{repo}/actions/jobs/{job_id}/logs")).map_err(|error| {
         format!("the log of `{check}` [job {job_id}] could not be read ({error})")
     })?;
     Ok(failing
@@ -1203,13 +1199,6 @@ pub fn failed_tests_in_step(log: &str, started_at: &str) -> Vec<String> {
                 return Vec::new();
             };
             let text = line.trim();
-            // ctest's stderr line can land between the header and its first
-            // entry when stdout and stderr interleave (real Vellum jobs
-            // 141255961067, 141040611891, 140652639477).
-            if entries == 0 && text == "Errors while running CTest" {
-                index += 1;
-                continue;
-            }
             if text.is_empty() || text == "Errors while running CTest" || text.starts_with(ERROR) {
                 break;
             }
