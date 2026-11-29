@@ -370,6 +370,43 @@ class StewardTickArchiveTests(unittest.TestCase):
         self.run_tick()
         self.assertNotIn("advisory_not_green", self.summary_line())
 
+    def steward_prints_repo(self, repo_fields):
+        body = json.dumps({"repos": [dict({"repo": "acme/repo", "prs": [], "errors": []}, **repo_fields)]})
+        (self.home / "pass.json").write_text(body)
+        stub = self.home / ".local" / "bin" / "shipyard"
+        stub.write_text(
+            "#!/bin/bash\n"
+            "if [ \"$1\" = --version ]; then echo 'shipyard 1.0'; exit 0; fi\n"
+            f"cat '{self.home / 'pass.json'}'\n"
+        )
+        stub.chmod(0o755)
+
+    def test_a_dispatch_stall_report_is_summary_fields(self):
+        self.steward_prints_repo({"mq_stall": {"summary": {
+            "mq_stall": ["#825:run:46104476461:job:140854026289:68m"],
+            "pr_stall": ["#842:run:46111057074:job:140874457840:257m"],
+            "act": ["would_cancel:#825:run:46104476461", "would_cancel:#842:run:46111057074"],
+            "errors": ["unread"],
+        }}})
+        self.run_tick()
+        line = self.summary_line()
+        self.assertIn(" mq_stall=#825:run:46104476461:job:140854026289:68m", line)
+        self.assertIn(" pr_stall=#842:run:46111057074:job:140874457840:257m", line)
+        self.assertIn(" stall_act=would_cancel:#825:run:46104476461,would_cancel:#842:run:46111057074", line)
+        self.assertIn(" stall_error=unread", line)
+        self.assertNotIn("_unrecovered=", line)
+
+    def test_no_stall_fields_from_an_older_binary_or_a_quiet_pass(self):
+        self.steward_prints([], rc=0)
+        self.run_tick()
+        for field in (" mq_stall=", " pr_stall=", " stall_act=", " stall_error="):
+            self.assertNotIn(field, self.summary_line())
+        self.steward_prints_repo({"mq_stall": {"summary": {
+            "mq_stall": [], "pr_stall": [], "act": [], "errors": []}}})
+        self.run_tick()
+        for field in (" mq_stall=", " pr_stall=", " stall_act=", " stall_error="):
+            self.assertNotIn(field, self.summary_line())
+
     def test_clean_pass_reports_zero_for_both(self):
         self.steward_prints([{"number": 1, "mutation": "enqueued"}], rc=0)
         self.run_tick()

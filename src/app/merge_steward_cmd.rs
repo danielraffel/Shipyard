@@ -261,6 +261,10 @@ struct RepoReport {
     /// the repository was not observed.
     #[serde(skip_serializing_if = "Option::is_none")]
     merge_group_stalled: Option<Value>,
+    /// Jobs GitHub never gave a runner, reported only ([`mq_stall`]).
+    /// Absent when the repository was not observed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mq_stall: Option<mq_stall::RepoStatus>,
     /// Required checks re-run (or, in shadow, that would be) because they
     /// failed for an infrastructure reason, and outage findings
     /// ([`infra_rerun`]). Absent when the repository was not observed.
@@ -1965,6 +1969,7 @@ fn deferred_rate_limit_repo_report(
     RepoReport {
         base_poison: None,
         merge_group_stalled: None,
+        mq_stall: None,
         uncertain_mutations: Vec::new(),
         repo: repo.to_owned(),
         base: base.to_owned(),
@@ -2002,6 +2007,7 @@ fn unreadable_repo_report(
     RepoReport {
         base_poison: None,
         merge_group_stalled: None,
+        mq_stall: None,
         uncertain_mutations: Vec::new(),
         api_calls: None,
         repo: repo.to_owned(),
@@ -2089,6 +2095,7 @@ fn append_unmatched_recovery_errors(
         reports.push(RepoReport {
             base_poison: None,
             merge_group_stalled: None,
+            mq_stall: None,
             uncertain_mutations: Vec::new(),
             api_calls: None,
             repo: repo.clone(),
@@ -2136,6 +2143,7 @@ fn persist_final_ledger(
         reports.push(RepoReport {
             base_poison: None,
             merge_group_stalled: None,
+            mq_stall: None,
             uncertain_mutations: Vec::new(),
             api_calls: None,
             repo: "steward".to_owned(),
@@ -2334,6 +2342,7 @@ pub(super) mod infra_rerun;
 pub(super) mod invariants;
 mod ledger;
 mod merge_group_stall;
+mod mq_stall;
 mod mutation_outcome;
 mod native_arm;
 pub(super) mod next_action;

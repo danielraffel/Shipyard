@@ -872,6 +872,88 @@ record. A file that cannot be read never stalls the queue: the last good read
 only a head that left the queue since that read is held
 (`defect_fix_removed:unjudged`); after that the error is only logged.
 
+## Jobs GitHub never gives a runner
+
+Sometimes the queue head's merge-group job stays `queued` with no runner
+while later jobs with the same labels get runners. Under an `ALLGREEN` merge
+queue that holds every entry behind it until the ruleset's check timeout (360
+minutes on Vellum). On 2026-11-28 Vellum run 46104476461 (#825) waited 69
+minutes while a job created 11 minutes after it (#791's, 04:08:34) started
+at 04:11:24, and it was cancelled by hand.
+
+Most long waits are not this. A runner label with more jobs than runners is
+served out of order, and a job created in the same batch as the waiting one
+getting the free runner proves only that runners were short. At 07:38Z the
+same day #825's head job waited 32 minutes while its batch sibling (#816,
+created two seconds later) ran, then got a runner and #825 merged by itself.
+The seven Vellum pull request GPU jobs queued from 05:12Z were the same kind
+of backlog on their label.
+
+The steward detects and reports these; it never cancels anything. A head
+cancel is not free: the cancelled required check ejects the entry, every
+group behind it is rebuilt (after the 04:56 hand cancel #769's finished
+58-minute GPU job was discarded), and the head comes back only when the
+normal admission path re-enqueues it (#825, 37 minutes later). A recovery
+that acts is a follow-up, built from at least 48 hours of shadow data: every
+`would_cancel` compared with what happened, how many of those jobs later got
+a runner unaided and how many of those heads merged without help.
+
+Each pass on a merge-queue base the steward reads the queue head entry only:
+its unfinished `merge_group` runs on its current group head. With
+`pr_stall_recover` not `off` it also reads open, non-draft pull requests
+whose head the approval context (`review-verdict`) reports green, and their
+`pull_request` runs on that exact head that are still `queued`.
+
+A target run is read only once it is older than the threshold (at most 15 per
+pass). A job is stalled when it is `queued`, has no runner (runner id absent
+or 0 and no runner name), has labels, has waited `mq_stall_minutes` (20) since
+it was created, and no other job of its run is `in_progress`. A pull request
+job must itself produce a required check: its name is a required context, or
+its check run is the one a required check names. A required check that names
+the run does not make every job in it required. It counts only with a witness: a job of
+the same repository created at least 5 minutes after it, whose labels include
+all of the stalled job's, that started on a runner. Witnesses come from the
+pass's run census and one listing of the stalled workflow's runs since the
+stalled job, so a witness run that already completed counts; at most 10 job
+reads, and the scan stops once every stall has one. Jobs are read once per
+pass.
+
+Every job listing is validated before it decides anything, and a listing
+that fails is unread (`detection.unread`), so nothing is reported from it:
+
+- unique, positive job ids, and as many distinct jobs as `total_count`;
+- every job's `run_id` is the run that was read;
+- runner id, runner name, labels and times of their types, `status` one of
+  queued, in_progress, completed, waiting, pending or requested, and
+  `conclusion` null or one of GitHub's documented values;
+- no time more than two minutes in the future, and no `started_at` before its
+  `created_at`.
+- a job's name is a non-empty string.
+
+The witness listing of the stalled workflow's runs is read page by page
+(at most 5 pages of 100). It needs a numeric `total_count` that is the same on
+every page and as many distinct runs as it says, each of that workflow, with
+a status from the same closed set. A listing over 5 pages is unread at once.
+
+```toml
+[auto_merge]
+mq_stall_recover = "off"   # off (default) | shadow: the queue head
+pr_stall_recover = "off"   # off (default) | shadow: approved PR heads (off skips the reads)
+mq_stall_minutes = 20      # 5..=360
+```
+
+Read from the base branch's config. `shadow` adds `would_cancel` for each
+stall of its kind. `apply` is read as `shadow` and reported as
+`config_error`; any other value keeps `off` and is reported the same way.
+
+The tick's summary line names each stall as
+`mq_stall=#<pr>:run:<id>:job:<id>:<age>m` (queue head) or `pr_stall=...`
+(pull request), shadow's reports as `stall_act=would_cancel:#<pr>:run:<id>`,
+and an unread detection as `stall_error=unread`, which also goes to the
+repository's `errors` and makes the pass unhealthy. Each field is printed
+only when it has a value. The repository report's `mq_stall` section carries
+the detection and the `would_cancel` reports.
+
 ## Red everywhere: one cause on the base
 
 When one required check fails the same way on three or more open pull requests
@@ -908,6 +990,7 @@ red_everywhere = "shadow"   # off | shadow (default) | enforce
 | row `next_action.action`, base tip unreadable | The cautious text: "Failing on N PRs with the same test: ... Likely a base-level cause; do not repair this PR, wait for the base fix or merge main once main is green. Base health could not be read, so this is the cautious reading." |
 | `summary.log` | `red_everywhere=<episodes>` on each repository line |
 | `summary.log` | `recovery_store=<active>/<limit>` on each repository line: the recovery store's fill after the pass retired requests for pull requests that closed, merged or moved head (or aged past 7 days). `!FULL` means it cannot take another request; `ERROR` means the prune failed; `off` means recovery publication is disabled |
+| `summary.log` | `mq_stall=`, `pr_stall=`, `stall_act=` and `stall_error=` on a repository line only when set: jobs GitHub never gave a runner, shadow's `would_cancel`, and an unread detection. See [Jobs GitHub never gives a runner](#jobs-github-never-gives-a-runner) |
 | enqueue (enforce only) | a member whose head has not changed since the episode began is not enqueued: `held_red_everywhere:<check>`. Nothing is dequeued or closed |
 
 A member that pushes a new head leaves the episode; the episode ends (and is

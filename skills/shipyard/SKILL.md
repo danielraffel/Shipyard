@@ -4716,6 +4716,24 @@ one issue per signature (marker on the last line, updated by comment, closed
 issues left alone, test names sanitised). Do not push a no-op head for such a
 row; fix or list the flaky test. See `docs/automated-draining.md` "Flakes".
 
+**A queue-head job GitHub never gives a runner is reported, never cancelled.**
+On a merge-queue base the steward reports the queue head's merge-group job
+that sits `queued` with no runner for `[auto_merge] mq_stall_minutes` (20)
+while a job created at least 5 minutes after it, with the same or more labels,
+started on a runner (`mq_stall=#<pr>:run:<id>:job:<id>:<age>m`). A batch
+sibling taking the one free runner is a short label, not a stall. With
+`pr_stall_recover = "shadow"` it also reports approved pull request heads'
+required jobs (`pr_stall=`). `shadow` on either knob adds
+`stall_act=would_cancel:...`; `apply` reads as `shadow` with a
+`config_error`. Every job listing is validated (unique ids, the count matches
+`total_count`, each job names its run, closed status and conclusion sets, no
+future or reversed times) and an invalid one is `stall_error=unread`, a
+repository error. A cancel ejects the head and rebuilds every group behind
+it, so the recovery that acts is a follow-up built from at least 48 hours of
+shadow data. Treat a `would_cancel` as evidence for the operator, not a
+reason to cancel by hand. See `docs/automated-draining.md` "Jobs GitHub
+never gives a runner".
+
 **A row marked `red_everywhere` is a base-level failure only when the base is red on that check.**
 When one required check fails the same test on three or more open pull requests,
 the steward reports the episode in the repository's `red_everywhere` section and
