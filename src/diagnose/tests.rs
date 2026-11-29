@@ -620,3 +620,31 @@ fn superseded_annotation_uses_environment_requeue_phrase() {
         Some("superseded")
     );
 }
+
+#[test]
+fn a_lost_runner_annotation_on_the_failed_job_is_infra_and_nothing_else_is() {
+    let target = job(1, "macos", "failure");
+    let rule = |note: Option<&str>| {
+        let mut context = Context::new();
+        if let Some(note) = note {
+            context.annotations.insert(1, vec![note.to_owned()]);
+        }
+        let doc = build(
+            std::slice::from_ref(&target),
+            &HashMap::new(),
+            &["macos".to_owned()],
+            &context,
+            DEFAULT_MAX_BYTES,
+        );
+        let class = &doc.checks[0].classification;
+        (class.class.clone(), class.rule.clone())
+    };
+    for text in crate::environment_requeue::RUNNER_LOST_ANNOTATIONS {
+        assert_eq!(
+            rule(Some(&format!("The runner: x {text}. more"))),
+            ("infra".to_owned(), "lost_runner".to_owned())
+        );
+    }
+    assert_eq!(rule(None).0, "real");
+    assert_eq!(rule(Some("Process completed with exit code 1.")).0, "real");
+}

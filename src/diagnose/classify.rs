@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use super::evidence::clip;
 use super::{Context, Job, Step, seconds};
-use crate::environment_requeue::SUPERSEDED_ANNOTATIONS;
+use crate::environment_requeue::{RUNNER_LOST_ANNOTATIONS, SUPERSEDED_ANNOTATIONS};
 use crate::gate_cost::proxy;
 
 /// The runner or a service failed.
@@ -285,6 +285,13 @@ pub fn classify(
     let step_name = step.map_or("", |step| step.name.as_str());
     if let Some(found) = needs_starved(job, siblings, step_name, window, context) {
         return found;
+    }
+    if let Some(hit) = notes(job.id).iter().find(|message| {
+        RUNNER_LOST_ANNOTATIONS
+            .iter()
+            .any(|text| message.contains(text))
+    }) {
+        return Classification::new(INFRA, "lost_runner", short(hit));
     }
     if job.steps().is_empty() {
         return Classification::new(

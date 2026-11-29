@@ -77,7 +77,7 @@ fn job(id: i64, name: &str, conclusion: &str, runnerless: bool) -> Job {
 }
 
 #[test]
-fn annotations_are_read_for_cancelled_required_jobs_and_starved_siblings_only() {
+fn annotations_are_read_for_failed_and_cancelled_required_jobs_and_starved_siblings_only() {
     let target = Target {
         head_sha: "abc".to_owned(),
         jobs: vec![
@@ -94,7 +94,7 @@ fn annotations_are_read_for_cancelled_required_jobs_and_starved_siblings_only() 
         ],
         unreadable: Vec::new(),
     };
-    assert_eq!(annotation_targets(&target), vec![2, 3]);
+    assert_eq!(annotation_targets(&target), vec![1, 2, 3]);
 }
 
 #[test]
