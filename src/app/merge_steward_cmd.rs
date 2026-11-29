@@ -2364,6 +2364,7 @@ mod scheduling_loop;
 mod shadow_ledger;
 pub(super) mod solo_entry;
 mod stale_merge_ref;
+mod stale_stacked_label;
 mod superseded;
 mod terminal_handoff;
 mod unapproved_admission;

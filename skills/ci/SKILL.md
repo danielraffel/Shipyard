@@ -4610,6 +4610,8 @@ spent on a state that was never going to change.
   `retargeted: ...`. A parent closed unmerged is `STACK-PARENT-CLOSED`: never
   retargeted.
 
+The steward clears a stale `stacked:<n>` label: when PR `<n>` is merged or closed and the labelled PR targets the steward's base, the pass removes the label and reports `stacked_label_cleared=#<pr>`; an unreadable parent or child keeps it. A retargeted head whose required checks never ran reads `required_never_ran` with actor `repair`: the repair lane merges `origin/<base>` once and pushes so they run (the steward does not push; the base change already voided the approval).
+
 ### Where the `on:` reader refuses, and why the list is long on purpose
 
 `workflow.rs` over-approximates: for a *scheduling* question a missed lane is

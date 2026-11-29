@@ -216,6 +216,18 @@ not the stack's base is `STACK-LABEL-MISMATCH`, and a parent that cannot be
 read (a bogus number) is `STACK-PARENT-UNREADABLE`, reported without aborting
 the rest of the listing. None of those three is retargeted.
 
+A `stacked:<n>` label whose parent is finished is stale, and the steward clears
+it. When PR `<n>` is merged or closed and the labelled pull request targets the
+steward's base (GitHub retargets a child when its parent merges, but leaves the
+label), the pass removes the label and reports `stacked_label_cleared=#<pr>` as
+the row's mutation. It reads the parent and the child's base first; if either
+cannot be read, or the child still targets another branch, the label stays. The
+retarget does not fire `synchronize`, so the required checks may never have run
+on the head: that row reads `required_never_ran` with actor `repair`, and the
+repair lane merges `origin/<base>` once and pushes so the required checks run
+on the retargeted head. The steward does not push, and a base change already
+voids the old approval, so the head needs a fresh review.
+
 Labels keep a pull request out of admission, and the steward refuses it:
 `owner-decision`, `superseded` and `PARKED/<platform>`. `PARKED/<platform>`
 excuses only that platform's CI, never a HOLD that names a code defect. If only

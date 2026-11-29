@@ -366,7 +366,7 @@ fn with_retarget(refusal: Refusal, head_ref: &str) -> Refusal {
 }
 
 /// The parent number of a `stacked:<n>` label, if `name` is one. Pure.
-fn stacked_label_parent(name: &str) -> Option<u64> {
+pub(super) fn stacked_label_parent(name: &str) -> Option<u64> {
     name.strip_prefix(STACKED_LABEL_PREFIX)?
         .parse()
         .ok()

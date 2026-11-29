@@ -244,6 +244,9 @@ struct Facts<'a> {
     error: Option<&'a str>,
     /// The policy's approval context (`review-verdict`).
     approval_context: &'a str,
+    /// The pull request still carries a `stacked:<n>` label while it targets
+    /// the steward's base: a retargeted stacked child (its parent landed).
+    retargeted_stacked: bool,
 }
 
 /// The next action for one classified row.
@@ -272,6 +275,11 @@ pub(super) fn for_row(context: &RowContext<'_>, stall: &Stall) -> NextAction {
             .join(","),
         error: context.error,
         approval_context: context.policy.approval_context.as_str(),
+        retargeted_stacked: context.pr.labels.iter().any(|label| {
+            label
+                .strip_prefix(super::carried_commits::STACKED_LABEL_PREFIX)
+                .is_some_and(|parent| parent.parse::<u64>().is_ok())
+        }),
     };
     let mut next = callers_move(kind, &facts, stall)
         .or_else(|| code_owners_move(kind, &facts))
@@ -345,6 +353,16 @@ fn callers_move(kind: &str, facts: &Facts<'_>, stall: &Stall) -> Option<NextActi
             ),
         ),
         "merge_state" => merge_state(arg, base, *number),
+        "required_never_ran" if facts.retargeted_stacked => NextAction::new(
+            Actor::Repair,
+            format!(
+                "Stacked child whose parent landed: GitHub retargeted it to {base} without \
+                 firing CI, so required check(s) {arg} never ran on this head. The repair lane \
+                 merges origin/{base} once and pushes, so the required checks run on the \
+                 retargeted head; the old approval is void on a base change, so it needs a \
+                 fresh review too. The steward does not push."
+            ),
+        ),
         "required_never_ran" => NextAction::new(
             Actor::Author,
             format!(
@@ -1147,6 +1165,33 @@ mod tests {
         let next = next("required_never_ran:macos", None, true, "CLEAN");
         assert_eq!(next.actor, Actor::Author);
         assert!(next.action.contains("merge main once"), "{next:?}");
+    }
+
+    #[test]
+    fn a_retargeted_stacked_child_with_a_check_that_never_ran_goes_to_the_repair_lane() {
+        let mut pr = pr("CLEAN");
+        pr.labels.push("stacked:13063".to_owned());
+        let policy = policy(true);
+        let next = for_row(
+            &RowContext {
+                repo: "Generous-Corp/pulp",
+                base: "main",
+                pr: &pr,
+                policy: &policy,
+                error: None,
+            },
+            &stall("required_never_ran:macos", None),
+        );
+        assert_eq!(next.actor, Actor::Repair);
+        assert!(
+            next.action.contains("merges origin/main once and pushes"),
+            "{next:?}"
+        );
+        assert!(
+            next.action
+                .contains("required checks run on the retargeted head"),
+            "{next:?}"
+        );
     }
 
     #[test]
