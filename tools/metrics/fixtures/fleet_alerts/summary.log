@@ -1,0 +1,7 @@
+20261129T013000Z danielraffel/Shipyard rc=0 counts=0 took=3s invariants=ok red_everywhere=0
+20261129T013500Z danielraffel/pulp-gpu-nam rc=0 counts=0 took=3s invariants=FAIL:approval_admission_config red_everywhere=0
+20261129T013500Z Generous-Corp/pulp rc=0 counts=0 took=3s invariants=FAIL:required_context_producer(fix#1382@v0.433.0,host=v0.432.0,eta=03:40Z),required_never_ran red_everywhere=0
+20261129T013500Z Generous-Corp/vellum rc=0 counts=0 took=3s invariants=ERROR red_everywhere=0
+20261129T013500Z fleet invariants=ok
+20261129T014000Z danielraffel/Shipyard rc=0 counts=0 took=3s invariants=ok red_everywhere=0
+20261128T010000Z danielraffel/tartci rc=0 counts=0 took=3s invariants=FAIL:old_one red_everywhere=0

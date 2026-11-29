@@ -19,6 +19,13 @@ failures to one target it comments on the issue instead, logs one line, and
 stops; if even the comment cannot be posted it stops after 24 hours. The tick
 never waits on this and it exits 0.
 
+Fleet alerts (default off). With `enabled: true` in
+~/.config/shipyard/fleet-alerts.json (or SHIPYARD_FLEET_ALERTS=on, or
+`--alerts`), each pass also reads an allowlist of existing detectors and posts
+one comment per normalized condition key on the coordination thread, once when
+the condition opens and once when its detector clears. See
+docs/release-watchdog.md, "Fleet alerts".
+
 Targets file (`--targets`, else ~/.config/shipyard/release-notify-targets,
 else release-notify-targets.txt next to this script), one per line:
 
@@ -36,10 +43,12 @@ import datetime as dt
 import fcntl
 import json
 import os
+import copy
 import re
 import subprocess
 import sys
 import time
+import uuid
 
 REPO = "danielraffel/Shipyard"
 LABEL = "release-blocked"
@@ -196,14 +205,23 @@ def send(msg: dict, cmux: str) -> tuple[bool, str]:
     return out.returncode == 0, (out.stderr or out.stdout).strip()[:160]
 
 
+AMBIGUOUS = "ambiguous: "  # prefix of a failed post whose outcome is unknown
+
+
 def comment(ghapp: str, repo: str, number: str, body: str) -> tuple[bool, str]:
     try:
         out = subprocess.run([ghapp, "api", "-X", "POST",
                               f"repos/{repo}/issues/{number}/comments", "-f", f"body={body}"],
                              capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return False, str(exc)[:160]
-    return out.returncode == 0, (out.stderr or out.stdout).strip()[:160]
+        return False, AMBIGUOUS + str(exc)[:140]  # the POST may have landed
+    detail = (out.stderr or out.stdout).strip()[:160]
+    if out.returncode == 0:
+        return True, detail
+    code = re.search(r"\bHTTP (\d{3})\b", detail)
+    if code and code.group(1)[0] == "4" and code.group(1) not in ("408", "429"):
+        return False, detail  # a client error refused the POST: it did not land
+    return False, AMBIGUOUS + detail  # 5xx, a reset, a client-side timeout: it may have landed
 
 
 def on_failure(state: dict, msg: dict, issues: list[dict], detail: str, now: float,
@@ -234,6 +252,387 @@ def on_failure(state: dict, msg: dict, issues: list[dict], detail: str, now: flo
         return [f"{stamp} release-notify ERROR gave up on {msg['key']} to {who} after 24 h: "
                 f"send {detail}; comment {why}"]
     return []
+
+
+# --------------------------------------------------------------- fleet alerts
+# Delivery of conditions that existing detectors already find. No new
+# detection, no ack, no decision parser, nothing here acts on a condition.
+
+THREAD = 1608
+BOT_USER_ID = 288178668  # shipyard-local[bot], the author of every thread comment
+DAILY_CAP = 10  # comments a day in total; the last slot is kept for the overflow summary
+FRESH = 30 * 60  # a source older than this is unknown, never "cleared"
+EPISODES = "~/.tartci/state/serving-truth/serving-truth-episodes.json"
+DRAIN_KINDS = ("stuck_approved", "base_stalled", "merge_group_stalled")
+MARK = re.compile(r"<!--\s*fleet-alert key=(\S+) event=(open|close|overflow)"
+                  r"(?: source=(\S+))?(?: id=(\S+))?\s*-->")
+MAX_PAGES = 30
+UNSAFE = re.compile(r"[^A-Za-z0-9._:/#@+=-]")
+INVARIANT = re.compile(r"^(\d{8}T\d{6}Z) (\S+) rc=.*? invariants=(\S+)")
+
+
+def alert_key(*parts: object) -> str:
+    """A stable key: condition, host or repo, subject. Never a head SHA or an hour."""
+    return UNSAFE.sub("_", ":".join(str(p) for p in parts))
+
+
+def episode_conditions(data: object, host: str) -> list[dict]:
+    """Open serving-truth episodes (`fixed_at` unset). A fixed episode leaves the file."""
+    out = []
+    episodes = data.get("episodes") if isinstance(data, dict) else None
+    for ep in (episodes or {}).values():
+        if not isinstance(ep, dict) or ep.get("fixed_at") or not ep.get("rule"):
+            continue
+        h = ep.get("host") or host
+        out.append({"key": alert_key("serving_truth", ep["rule"], h), "source": f"serving_truth:{host}",
+                    "title": f"serving-truth {ep['rule']} on {h}",
+                    "lines": [f"detected {ep.get('detected_at', '?')}, symptom since {ep.get('symptom_at', '?')}",
+                              f"episode issue: {ep['issue']}" if ep.get("issue") else
+                              "episode issue: none (detector runs in shadow)"]})
+    return out
+
+
+def normalize_drain_key(key: str) -> str:
+    """Drop the head SHA that drain-watch keys carry: one PR or base is one condition."""
+    kind, _, rest = key.partition(":")
+    if kind in ("stuck_approved", "base_stalled"):
+        rest = rest.split("@", 1)[0]
+    return alert_key(kind, rest)
+
+
+def drain_conditions(data: object, open_keys: set | frozenset = frozenset()) -> list[dict]:
+    """Allowlisted findings. A new alert needs two sightings (drain-watch's own bar
+    for an issue); an alert already open stays true while any finding for its
+    normalized key is present, whatever its run count or head."""
+    out, seen = [], set()
+    findings = data.get("findings") if isinstance(data, dict) else None
+    if not isinstance(findings, dict):
+        raise ValueError("drain-watch state has no findings object")
+    for key, st in findings.items():
+        if key.split(":", 1)[0] not in DRAIN_KINDS or not isinstance(st, dict):
+            continue
+        norm = normalize_drain_key(key)
+        if st.get("runs", 0) < 2 and norm not in open_keys:
+            continue
+        if norm in seen:
+            continue
+        seen.add(norm)
+        lines = [str(e)[:200] for e in (st.get("evidence") or [])[:3]]
+        if st.get("issue"):
+            lines.append(f"drain-watch issue: https://github.com/danielraffel/Shipyard/issues/{st['issue']}")
+        out.append({"key": normalize_drain_key(key), "source": "drain_watch",
+                    "title": f"drain-watch {key.split(':', 1)[0]} {normalize_drain_key(key).split(':', 1)[1]}",
+                    "lines": lines})
+    return out
+
+
+def split_ids(value: str) -> list[str]:
+    """Split `a(x,y),b` on the commas outside parentheses."""
+    out, depth, cur = [], 0, ""
+    for ch in value:
+        depth += (ch == "(") - (ch == ")")
+        if ch == "," and depth <= 0:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    return out + [cur] if cur else out
+
+
+def invariant_conditions(text: str, now: float) -> tuple[list[dict], set[str], list[str]]:
+    """Conditions from the newest `invariants=` field of each repo in the tick's
+    summary.log, and the sources it read cleanly (a repo whose newest line is
+    stale or says ERROR is unknown, so its open alerts stay open)."""
+    newest: dict[str, tuple[str, str]] = {}
+    for line in text.splitlines():
+        m = INVARIANT.match(line)
+        if m:
+            newest[m.group(2)] = (m.group(1), m.group(3))
+    out, ok, bad = [], set(), []
+    for repo, (stamp, value) in newest.items():
+        try:
+            at = dt.datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
+        except ValueError:
+            bad.append(f"invariants:{repo}: unparseable stamp")
+            continue
+        if now - at > FRESH or not (value in ("ok", "off") or value.startswith("FAIL:")):
+            bad.append(f"invariants:{repo}: " + ("stale" if now - at > FRESH else f"unreadable ({value[:20]})"))
+            continue
+        ok.add(f"invariants:{repo}")
+        for item in split_ids(value[5:]) if value.startswith("FAIL:") else []:
+            ident = item.split("(", 1)[0]
+            out.append({"key": alert_key("invariant", repo, ident), "source": f"invariants:{repo}",
+                        "title": f"steward invariant {ident} failing on {repo}",
+                        "lines": [f"summary.log {stamp}: {item[:200]}"]})
+    return out, ok, bad
+
+
+def parse_marker(c: dict, bot_id: int) -> dict | None:
+    """The marker of a comment the loop posted: marker and the bot's numeric id
+    both match. Anyone else's lookalike is not ours."""
+    user = c.get("user") or {}
+    m = MARK.search(c.get("body") or "")
+    if m and user.get("id") == bot_id:
+        return {"key": m.group(1), "event": m.group(2), "source": m.group(3) or "unknown",
+                "id": m.group(4) or ""}
+    return None
+
+
+def own_marker(c: dict, bot_id: int) -> tuple[str, str] | None:
+    p = parse_marker(c, bot_id)
+    return (p["key"], p["event"]) if p else None
+
+
+def one_line(text: object) -> str:
+    """Detector text on one line, with nothing that could close the marker comment."""
+    return " ".join(str(text).split()).replace("-->", "--\u200b>")
+
+
+def alert_body(event: str, cond: dict, nonce: str = "") -> str:
+    key = cond["key"]
+    head = {"open": "Fleet alert opened", "close": "Fleet alert cleared"}[event]
+    note = ("It will be reported once more when the detector clears."
+            if event == "open" else "The detector no longer reports it.")
+    src = UNSAFE.sub("_", cond.get("source", "unknown"))
+    return "\n".join([f"<!-- fleet-alert key={key} event={event} source={src} id={nonce} -->",
+                      f"**{head}:** {one_line(cond['title'])}",
+                      f"Key: `{key}`", *[f"- {one_line(ln)}" for ln in cond.get("lines", [])], "", note])
+
+
+def overflow_body(keys: list[str], day: str, nonce: str = "") -> str:
+    shown = ", ".join(f"`{k}`" for k in keys[:12]) + (" ..." if len(keys) > 12 else "")
+    return "\n".join([f"<!-- fleet-alert key=overflow:{day} event=overflow source=none id={nonce} -->",
+                      f"**Fleet alerts over the daily limit ({DAILY_CAP}):** {len(keys)} change(s) "
+                      "were not posted individually today.", shown,
+                      "They stay owed and post when the budget resets, if still true."])
+
+
+def load_alert_config(path: str | None) -> dict:
+    cfg = {"enabled": False, "thread": THREAD, "bot_user_id": BOT_USER_ID, "daily_cap": DAILY_CAP,
+           "serving_truth_hosts": ["local"]}
+    try:
+        with open(path or home(".config", "shipyard", "fleet-alerts.json")) as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            cfg.update({k: v for k, v in loaded.items() if k in cfg})
+    except (OSError, ValueError):
+        pass
+    env = os.environ.get("SHIPYARD_FLEET_ALERTS", "")
+    if env == "on":
+        cfg["enabled"] = True
+    elif env == "off":
+        cfg["enabled"] = False
+    cfg["serving_truth_hosts"] = [h for h in cfg["serving_truth_hosts"]
+                                  if isinstance(h, str) and SAFE.match(h)]
+    return cfg
+
+
+def check_episodes(data: object) -> object:
+    if not isinstance(data, dict) or not isinstance(data.get("episodes"), dict):
+        raise ValueError("serving-truth file has no episodes object")
+    return data
+
+
+def read_episode_file(host: str, now: float | None = None) -> object:
+    """The host's episode file, fresh within FRESH, or an error: a missing,
+    unreadable or stale file is an unread source, never an empty one. Read over
+    ssh BatchMode like watch_inputs, never events.jsonl. The remote age uses the
+    remote clock, so host clock skew does not matter."""
+    if host == "local":
+        path = os.path.expanduser(EPISODES)
+        return check_episodes(json.loads(read_fresh(path, time.time() if now is None else now)))
+    script = (f"f={EPISODES}; [ -f \"$f\" ] || exit 3; date +%s; "
+              "stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\"; cat \"$f\"")
+    out = subprocess.run(["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, script],
+                         capture_output=True, text=True, timeout=30)
+    if out.returncode != 0:
+        raise RuntimeError(f"{host}: ssh exit {out.returncode}")
+    first, second, body = out.stdout.split("\n", 2)
+    if int(first) - int(second) > FRESH:
+        raise RuntimeError(f"{host}: episode file is stale")
+    return check_episodes(json.loads(body))
+
+
+def read_fresh(path: str, now: float, tail: int = 0) -> str:
+    if now - os.path.getmtime(path) > FRESH:
+        raise RuntimeError(f"{os.path.basename(path)} is stale")
+    with open(path, "rb") as fh:
+        if tail:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - tail))
+        return fh.read().decode("utf-8", "replace")
+
+
+def gather(cfg: dict, a: argparse.Namespace, now: float,
+           open_keys: set | frozenset = frozenset()) -> tuple[list[dict], set[str], list[str]]:
+    """Conditions now true, the sources read cleanly, and one error per failed source."""
+    conds, ok, errors = [], set(), []
+    for host in cfg["serving_truth_hosts"]:
+        try:
+            conds += episode_conditions(read_episode_file(host, now), host)
+            ok.add(f"serving_truth:{host}")
+        except (OSError, ValueError, RuntimeError, IndexError, subprocess.TimeoutExpired) as exc:
+            errors.append(f"serving_truth:{host}: {str(exc)[:100]}")
+    try:
+        conds += drain_conditions(json.loads(read_fresh(a.drain_state, now)), open_keys)
+        ok.add("drain_watch")
+    except (OSError, ValueError, RuntimeError) as exc:
+        errors.append(f"drain_watch: {str(exc)[:100]}")
+    try:
+        found, seen, bad = invariant_conditions(read_fresh(a.summary, now, tail=512 * 1024), now)
+        conds, ok = conds + found, ok | seen
+        errors += bad
+    except (OSError, RuntimeError) as exc:
+        errors.append(f"invariants: {str(exc)[:100]}")
+    return conds, ok, errors
+
+
+def thread_comments(ghapp: str, repo: str, number: int) -> list[dict]:
+    out, page = [], 1
+    while page <= MAX_PAGES:
+        r = subprocess.run([ghapp, "api", f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}"],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError(f"ghapp exit {r.returncode}: {r.stderr.strip()[:120]}")
+        batch = json.loads(r.stdout)
+        out += batch
+        if len(batch) < 100:
+            return out
+        page += 1
+    raise RuntimeError(f"thread history incomplete after {MAX_PAGES} pages")
+
+
+def bootstrap(al: dict, comments: list[dict], bot_id: int) -> None:
+    """Rebuild the ledger from our own earlier comments, so a lost state file
+    does not re-post what the thread already says. Each restored alert keeps the
+    source its marker names, and may close only once that source is read fresh."""
+    latest: dict[str, dict] = {}
+    for c in comments:
+        mark = parse_marker(c, bot_id)
+        if not mark:
+            continue
+        day = (c.get("created_at") or "")[:10]
+        al["posts"][day] = al["posts"].get(day, 0) + 1
+        if mark["event"] == "overflow":
+            al["overflow"][day] = True
+        else:
+            latest[mark["key"]] = {"event": mark["event"], "source": mark["source"],
+                                   "since": c.get("created_at", "")}
+    al["open"] = {k: {"source": v["source"], "since": v["since"]} for k, v in latest.items()
+                  if v["event"] == "open"}
+    al["bootstrapped"] = True
+
+
+def apply_event(al: dict, event: str, key: str, source: str, day: str, stamp: str) -> None:
+    al["posts"][day] = al["posts"].get(day, 0) + 1
+    if event == "overflow":
+        al["overflow"][day] = True
+    elif event == "open":
+        al["open"][key] = {"source": source, "since": stamp}
+    else:
+        al["open"].pop(key, None)
+
+
+def reconcile(al: dict, comments: list[dict], bot_id: int, stamp: str) -> None:
+    """An intent record means a post may or may not have landed. The thread
+    decides: our marker with that nonce there means it did (apply it); absent
+    means it did not (the event is owed again). Either way the intent ends."""
+    intent = al.pop("intent", None)
+    if not intent:
+        return
+    for c in comments:
+        mark = parse_marker(c, bot_id)
+        if mark and mark["id"] == intent["id"]:
+            apply_event(al, intent["event"], intent["key"], intent["source"], intent["day"], stamp)
+            return
+
+
+def run_alerts(a: argparse.Namespace, state: dict, now: float, stamp: str) -> list[str]:
+    """Post the opens and closes owed. A failure is one log line and a retry on
+    the next pass; it never becomes a condition of its own. An alert closes only
+    when its source was read fresh and complete this pass and the key is absent."""
+    cfg = load_alert_config(a.alerts_config)
+    if a.alerts:
+        cfg["enabled"] = True
+    if not cfg["enabled"]:
+        return []
+    lines: list[str] = []
+    bot_id, thread, cap = cfg["bot_user_id"], cfg["thread"], int(cfg["daily_cap"])
+    day = dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%Y-%m-%d")
+    saved = state.get("alerts", {})
+    al = copy.deepcopy(saved) if a.dry_run else state.setdefault("alerts", {})
+    for k in ("open", "posts", "overflow", "failures"):
+        al.setdefault(k, {})
+    try:
+        if not al.get("bootstrapped"):
+            al.pop("intent", None)  # the thread read below already holds any such post
+            bootstrap(al, thread_comments(a.ghapp, a.repo, thread), bot_id)
+        elif al.get("intent"):
+            reconcile(al, thread_comments(a.ghapp, a.repo, thread), bot_id, stamp)
+            if not a.dry_run:
+                save_state(a.state, state)
+        conds, ok, errors = gather(cfg, a, now, frozenset(al["open"]))
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return [f"{stamp} fleet-alerts read: {str(exc)[:160]}"]
+    lines += [f"{stamp} fleet-alerts source unread, its alerts stay as they are: {e}" for e in errors]
+    current = {c["key"]: c for c in conds}
+    for key, rec in al["open"].items():
+        if rec.get("source") == "unknown" and key in current:
+            rec["source"] = current[key]["source"]  # a marker without a source, adopted when seen
+    owed = [("close", {"key": k, "title": f"{k} (detector cleared)", "lines": [], "source": rec.get("source", "unknown")})
+            for k, rec in sorted(al["open"].items()) if k not in current and rec.get("source") in ok]
+    owed += [("open", current[k]) for k in sorted(current) if k not in al["open"]]
+
+    halted: list[str] = []
+
+    def deliver(event: str, key: str, source: str, body_for) -> tuple[bool, str]:
+        nonce = uuid.uuid4().hex[:12]
+        al["intent"] = {"id": nonce, "event": event, "key": key, "source": source, "day": day}
+        save_state(a.state, state)  # before the POST: an ambiguous delivery is reconciled, not repeated
+        good, why = comment(a.ghapp, a.repo, str(thread), body_for(nonce))
+        if good:
+            al.pop("intent", None)
+            apply_event(al, event, key, source, day, stamp)
+            save_state(a.state, state)
+        elif why.startswith(AMBIGUOUS):
+            halted.append(why)  # timeout or OSError: keep the intent; next pass reconciles it from the thread
+            save_state(a.state, state)
+        else:
+            al.pop("intent", None)  # a refused POST did not land
+            save_state(a.state, state)
+        return good, why
+
+    deferred: list[str] = []
+    for event, cond in owed:
+        if halted:
+            break  # one intent at a time: the unknown outcome is settled on the next pass first
+        if al["posts"].get(day, 0) >= cap - 1:
+            deferred.append(cond["key"])
+            continue
+        if a.dry_run:
+            lines.append(f"{stamp} fleet-alerts would post {event} {cond['key']} on #{thread}")
+            al["posts"][day] = al["posts"].get(day, 0) + 1
+            continue
+        good, why = deliver(event, cond["key"], cond["source"], lambda n, e=event, c=cond: alert_body(e, c, n))
+        if not good:
+            n = al["failures"][cond["key"]] = al["failures"].get(cond["key"], 0) + 1
+            if n == 1 or n % 36 == 0:
+                lines.append(f"{stamp} fleet-alerts post failed for {cond['key']} ({n}x): {why[:100]}")
+        else:
+            al["failures"].pop(cond["key"], None)
+    if deferred and not halted and not al["overflow"].get(day) and al["posts"].get(day, 0) < cap:
+        if a.dry_run:
+            lines.append(f"{stamp} fleet-alerts would post overflow summary for {len(deferred)} change(s)")
+        else:
+            good, why = deliver("overflow", f"overflow:{day}", "none", lambda n: overflow_body(deferred, day, n))
+            if not good:
+                lines.append(f"{stamp} fleet-alerts overflow summary failed: {why[:100]}")
+    for old in sorted(al["posts"])[:-14]:
+        al["posts"].pop(old, None)
+        al["overflow"].pop(old, None)
+    if owed or errors:
+        lines.append(f"{stamp} fleet-alerts open={len(al['open'])} owed={len(owed)} deferred={len(deferred)}")
+    return lines
 
 
 def run(a: argparse.Namespace, now: float | None = None) -> list[str]:
@@ -281,6 +680,10 @@ def run(a: argparse.Namespace, now: float | None = None) -> list[str]:
         if sent or failed:
             lines.append(f"{stamp} release-notify sent={sent} failed={failed} "
                          f"open={len(issues)} targets={source or 'none'}")
+    try:
+        lines += run_alerts(a, state, now, stamp)
+    except Exception as exc:  # delivery trouble must not break the release notifier
+        lines.append(f"{stamp} fleet-alerts internal error: {repr(exc)[:120]}")
     if not a.dry_run:
         save_state(a.state, state)
         if lines:
@@ -301,11 +704,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--interval", type=float, default=600)
     ap.add_argument("--ghapp", default=os.environ.get("RELEASE_NOTIFY_GHAPP", "ghapp"))
     ap.add_argument("--cmux", default=os.environ.get("RELEASE_NOTIFY_CMUX", "cmux"))
+    ap.add_argument("--alerts", action="store_true", help="enable fleet alerts for this run")
+    ap.add_argument("--alerts-config", help="default ~/.config/shipyard/fleet-alerts.json")
+    ap.add_argument("--drain-state", help="drain-watch state file, default <log-dir>/drain-watch-state.json")
     ap.add_argument("--force", action="store_true", help="ignore --interval")
     ap.add_argument("--dry-run", action="store_true", help="print what would be sent, change nothing")
     a = ap.parse_args(argv)
     a.state = a.state or os.path.join(a.log_dir, "release-notify-state.json")
     a.summary = a.summary or os.path.join(a.log_dir, "summary.log")
+    a.drain_state = a.drain_state or os.path.join(a.log_dir, "drain-watch-state.json")
     lock_path = os.path.join(a.log_dir, "release-notify.lock")
     try:
         os.makedirs(a.log_dir, exist_ok=True)
