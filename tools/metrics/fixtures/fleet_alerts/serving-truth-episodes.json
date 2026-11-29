@@ -1,0 +1,23 @@
+{
+  "episodes": {
+    "scan_blind_while_queued:studio": {
+      "detected_at": "2026-11-28T22:53:13Z",
+      "fixed_at": null,
+      "host": "studio",
+      "issue": null,
+      "latest": "2026-11-29T01:37:44Z",
+      "rule": "scan_blind_while_queued",
+      "symptom_at": "2026-11-28T22:52:40Z",
+      "title": "[tartci] serving-truth: scan_blind_while_queued on studio"
+    },
+    "lane_death_by_signal:studio": {
+      "detected_at": "2026-11-25T23:45:00Z",
+      "fixed_at": "2026-11-25T23:49:16Z",
+      "host": "studio",
+      "issue": "1700",
+      "rule": "lane_death_by_signal",
+      "symptom_at": "2026-11-25T23:40:00Z"
+    }
+  },
+  "last_fixed": {"host_queued_no_job_start:studio": "2026-11-29T01:22:19Z"}
+}

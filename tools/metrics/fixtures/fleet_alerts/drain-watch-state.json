@@ -1,0 +1,10 @@
+{
+  "findings": {
+    "stuck_approved:Generous-Corp/vellum#811@9b593b9ade4a": {"runs": 98, "issue": 1730, "evidence": ["Generous-Corp/vellum#811 head 9b593b9ade4a blocked_on DIRTY since 2026-11-26T10:00:00Z"]},
+    "base_stalled:Generous-Corp/pulp@abc123def456": {"runs": 3, "issue": 1731, "evidence": ["Generous-Corp/pulp base abc123def456 oldest eligible PR #9 age=50m"]},
+    "merge_group_stalled:Generous-Corp/pulp": {"runs": 2, "issue": null, "evidence": []},
+    "stuck_approved:Generous-Corp/vellum#900@aaaaaaaaaaaa": {"runs": 1, "issue": null, "evidence": []},
+    "pass_fault:lane:PermissionError": {"runs": 40, "issue": 1740, "evidence": []},
+    "host_unreachable:m1:2026112901": {"runs": 5, "issue": null, "evidence": []}
+  }
+}

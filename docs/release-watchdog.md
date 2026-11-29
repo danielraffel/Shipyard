@@ -117,6 +117,53 @@ python3 scripts/release_watchdog.py --dry-run watchdog --workflow "Assign versio
   --run-id <id> --run-url <url> --conclusion failure
 ```
 
+## Fleet alerts
+
+Detectors already find most fleet trouble, and almost all of it stays in a log
+or an issue nobody reads. `release_notify.py` can also deliver those findings
+to the coordination thread (danielraffel/Shipyard#1608). It adds no detection
+and takes no action. It is off unless enabled.
+
+It reads an allowlist of sources each pass:
+
+- the tartci serving-truth episode file (`~/.tartci/state/serving-truth/serving-truth-episodes.json`)
+  on each configured host, over ssh BatchMode (`local` reads the file directly);
+  an episode is open until its `fixed_at` is set, never `events.jsonl`;
+- drain-watch's `stuck_approved`, `base_stalled` and `merge_group_stalled`
+  findings from `drain-watch-state.json`, once drain-watch has seen them twice;
+- a failing steward invariant, from the newest `invariants=FAIL:...` field of
+  each repo in the tick's `summary.log`.
+
+Each condition has a key made of the condition, the host or repository and the
+subject, with no head SHA and no hour (`stuck_approved:Generous-Corp/vellum#811`,
+`serving_truth:scan_blind_while_queued:studio`,
+`invariant:danielraffel/pulp-gpu-nam:approval_admission_config`). It posts one
+comment when a key opens and one when its detector clears. A source that cannot
+be read (ssh down, file older than 30 minutes) never closes anything.
+
+- At most 10 comments a day in total (UTC). The last slot is kept for one
+  overflow summary naming the changes held back; they post the next day if
+  still true.
+- Every comment carries a hidden `<!-- fleet-alert key=... event=... -->`
+  marker. After a lost state file the ledger is rebuilt from the thread, trusting
+  only comments with the marker and the bot's numeric user id (288178668), so
+  a lookalike from another account is ignored.
+- A failed post is one log line and a retry on the next pass. It is never a
+  condition and never an issue.
+- There is no ack and nothing parses replies.
+
+Enable it on the host that runs the steward tick by writing
+`~/.config/shipyard/fleet-alerts.json`:
+
+```json
+{"enabled": true, "serving_truth_hosts": ["local", "m5s"]}
+```
+
+`SHIPYARD_FLEET_ALERTS=on` or `off` overrides the file, and `--alerts` enables
+it for one run. Preview with
+`python3 -I tools/metrics/release_notify.py --dry-run --force --alerts`, which
+prints what it would post and changes nothing.
+
 ## Differences from Pulp
 
 - Shipyard's pull requests carry no version, so layer 3 judges merged
