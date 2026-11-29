@@ -1729,3 +1729,44 @@ fn a_check_capped_by_the_run_cap_without_its_own_rerun_says_so() {
     );
     assert!(acts.posts.borrow().is_empty());
 }
+
+// GitHub's documented text for a runner that went away mid-job (no recorded
+// lost-runner failure was found in recent Pulp or Vellum runs, so this
+// fixture follows the documented annotation, not a captured one).
+const LOST_RUNNER_NOTE: &str = "The self-hosted runner: tartci-runner-3 lost communication with the server. Verify the machine is running and has a healthy network connection. Anything in your workflow that terminates the runner process, starves it for CPU/Memory, or blocks its network access can cause this error.";
+
+fn diagnosed_with_notes(jobs: &[Job], notes: &[(i64, &str)]) -> (Diagnosis, Vec<Job>) {
+    let notes: HashMap<i64, Vec<String>> = notes
+        .iter()
+        .map(|(id, text)| (*id, vec![(*text).to_owned()]))
+        .collect();
+    (
+        diagnose_gathered(jobs, &HashMap::new(), notes, &required()),
+        jobs.to_vec(),
+    )
+}
+
+#[test]
+fn a_runner_lost_mid_step_is_rerun_only_with_the_annotation() {
+    let jobs = [job(101, "macos", 10, 1, HEAD, "Run tests")];
+    let (doc, jobs_read) = diagnosed_with_notes(&jobs, &[(101, LOST_RUNNER_NOTE)]);
+    let class = &doc.checks[0].classification;
+    assert_eq!(
+        (class.class.as_str(), class.rule.as_str()),
+        ("infra", "lost_runner")
+    );
+    assert_eq!(
+        judge_run(10, HEAD, &doc, &jobs_read, "review-verdict", &["macos"]),
+        RunVerdict::Rerun(Scope::Jobs(vec![(101, "macos".to_owned())]))
+    );
+    // The same job with no annotation is a code failure: never re-run.
+    let (doc, jobs_read) = diagnosed_with_notes(&jobs, &[]);
+    assert_eq!(doc.checks[0].classification.class, "real");
+    assert!(matches!(
+        judge_run(10, HEAD, &doc, &jobs_read, "review-verdict", &["macos"]),
+        RunVerdict::Decline(_)
+    ));
+    // An unrelated annotation does not widen the rule.
+    let (doc, _) = diagnosed_with_notes(&jobs, &[(101, "Process completed with exit code 1.")]);
+    assert_eq!(doc.checks[0].classification.class, "real");
+}

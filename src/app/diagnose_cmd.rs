@@ -496,7 +496,7 @@ fn required_policy(read: &Read<'_>, repo: &str, base: &str) -> Result<Vec<String
 }
 
 /// The jobs whose check-run annotations decide a classification: every
-/// cancelled required job, and up to [`MAX_SIBLING_READS`] runner-less
+/// cancelled or failed required job, and up to [`MAX_SIBLING_READS`] runner-less
 /// cancelled siblings of each failed required job.
 pub(super) fn annotation_targets(target: &Target) -> Vec<i64> {
     let required = |job: &Job| target.required.contains(&job.name);
@@ -506,14 +506,19 @@ pub(super) fn annotation_targets(target: &Target) -> Vec<i64> {
             Some("cancelled") => {
                 ids.insert(job.id);
             }
-            Some("failure") => ids.extend(
-                target
-                    .jobs
-                    .iter()
-                    .filter(|sibling| sibling.run_id == job.run_id && sibling.runnerless())
-                    .take(MAX_SIBLING_READS)
-                    .map(|sibling| sibling.id),
-            ),
+            Some("failure") => {
+                // The failed job's own record: GitHub says there when the
+                // runner, not the job, went away mid-step.
+                ids.insert(job.id);
+                ids.extend(
+                    target
+                        .jobs
+                        .iter()
+                        .filter(|sibling| sibling.run_id == job.run_id && sibling.runnerless())
+                        .take(MAX_SIBLING_READS)
+                        .map(|sibling| sibling.id),
+                );
+            }
             _ => {}
         }
     }
