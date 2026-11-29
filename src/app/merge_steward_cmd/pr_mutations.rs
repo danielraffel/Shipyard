@@ -1379,6 +1379,42 @@ fn mq_culprit_hold(
     if ledger.mq_culprit.holds != before {
         let _ = save_ledger(context.ledger_path, ledger);
     }
+    // A held head has an owner (contract A7): the durable needs-agent record
+    // the recovery path keeps for a failed head, naming the test. The
+    // recovery reconcile leaves it alone while the hold covers this head
+    // (`mq_culprit::holds_head`), and resolves it on the first pass after the
+    // hold is released or the head moves.
+    if let Some(token) = token.as_deref() {
+        let owner = super::handoff::terminal_owner_route_or_unresolved(
+            &context.mutation_control.state_dir,
+            &context.observation.repo,
+            pr.fact.number,
+            &pr.fact.head_sha,
+        );
+        let contexts = vec![token.to_owned()];
+        let recorded = super::terminal_handoff::actionable_failure_is_recorded(
+            ledger,
+            &context.observation.repo,
+            &context.observation.base,
+            pr.fact.number,
+            &pr.fact.head_sha,
+            owner.clone(),
+            contexts.clone(),
+        )
+        .unwrap_or(false);
+        if !recorded {
+            let _ = super::terminal_handoff::persist_actionable_failure(
+                context.ledger_path,
+                ledger,
+                &context.observation.repo,
+                &context.observation.base,
+                pr.fact.number,
+                &pr.fact.head_sha,
+                owner,
+                contexts,
+            );
+        }
+    }
     token
 }
 

@@ -35,8 +35,10 @@
 //! A pull request `P` is the culprit for test `T` when every one of these
 //! holds:
 //!
-//! * `P` is alone in a failed group that failed `T`, or `P` is the only
-//!   common member of two or more failed groups that failed `T`;
+//! * `T` failed two or more failed groups that contain `P`, and `P` is the
+//!   only member they share. One failed group is never enough, even with `P`
+//!   alone in it: a flaky test fails a lone entry too (Generous-Corp/vellum#833
+//!   was alone in one failed group and later merged clean);
 //! * no failed group in the window failed `T` without `P` in it (the
 //!   flake-class rule: a test failing across unrelated pull requests is the
 //!   base or a flake, never this pull request);
@@ -45,7 +47,8 @@
 //! * every failed group in the window was read. One that cannot be read
 //!   could hold the evidence that clears `P`, so the pass attributes nothing
 //!   and reports `attribution_unread` instead (fail closed: no attribution,
-//!   no hold).
+//!   no hold). A group whose commit is already on the base landed and is
+//!   skipped; each group is read at most once a pass, a failed read included.
 //!
 //! ## The hold
 //!
@@ -55,14 +58,22 @@
 //! with the base branch, its name, status, previous name and the `+`/`-`
 //! lines of its patch, hashed like `git patch-id`. A merge of the base moves
 //! the merge base and the line numbers and leaves the fingerprint alone; any
-//! real edit changes it. The hold is recorded in the ledger and outlives the
-//! window: a merge-only head is still held days later, and the first head
-//! whose own diff changed clears it (`cleared`).
+//! real edit changes it and clears the hold (`cleared`).
 //!
-//! A held head reads `held_mq_culprit:<test>:<groups>`, and its next action
-//! goes to the author: fix the failing test; merging the base alone will not
-//! clear it. A recorded hold whose new head's diff cannot be read stays held
-//! (`diff_unread`): a blocked record is cleared only by a positive read.
+//! A recorded hold is judged again on every pass: when a failed group without
+//! `P` now fails `T`, `T` is listed in `known_flaky_tests`, or the base is
+//! confirmed red on its check, the hold is released (`released`). A hold
+//! recorded under `shadow` is enforced under `apply` only when the window
+//! still holds fresh evidence for it (`shadow_unconfirmed` otherwise). A hold
+//! never expires by age; it goes when its pull request is no longer open.
+//!
+//! A held head reads `held_mq_culprit:<test>:<groups>`; its next action goes
+//! to the author and names what releases it. It also has an owner: the
+//! durable needs-agent record (an actionable-failure terminal handoff naming
+//! the token) the recovery path keeps for a failed head, which the recovery
+//! reconcile leaves in place while the hold covers the head. A recorded hold
+//! whose new head's diff cannot be read stays held (`diff_unread`): a blocked
+//! record is cleared only by a positive read.
 //!
 //! ## Cost
 //!
@@ -88,8 +99,6 @@ use crate::merge_steward::mq_culprit::{MqCulpritMode, MqCulpritPolicy, WINDOW_HO
 
 /// How long a group reading or a fingerprint is kept after it was last used.
 pub(super) const READING_DAYS: i64 = 7;
-/// How long a hold is kept: longer than any head waits.
-pub(super) const HOLD_DAYS: i64 = 30;
 /// The most failed groups one pass reads for the first time.
 pub(super) const MAX_NEW_GROUPS: usize = 20;
 /// The most pages of failed merge-group runs one pass lists.
@@ -123,6 +132,10 @@ pub(super) struct State {
     /// This pass only: first-time group reads spent per repository.
     #[serde(skip)]
     pub(super) new_reads: BTreeMap<String, usize>,
+    /// This pass only: group reads that failed or were incomplete, so each
+    /// is tried once a pass, keyed [`group_key`].
+    #[serde(skip)]
+    pub(super) pass_reads: BTreeMap<String, Result<GroupReading, String>>,
     /// This pass only: what the steward decided. Never persisted.
     #[serde(skip)]
     pub(super) pass: Vec<Decision>,
@@ -164,6 +177,10 @@ pub(super) struct GroupReading {
     /// When the steward last used it (epoch seconds).
     #[serde(default)]
     pub(super) seen_epoch: i64,
+    /// The group commit is on the base: it landed, so it is not a failed
+    /// group.
+    #[serde(default)]
+    pub(super) landed: bool,
 }
 
 /// One culprit hold.
@@ -185,9 +202,24 @@ pub(super) struct Hold {
     /// Later heads read as carrying the same change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) same_heads: Vec<String>,
+    /// The mode it was recorded under (`shadow` or `apply`). A shadow record
+    /// is enforced only once fresh evidence confirms it under apply.
+    #[serde(default = "shadow_label")]
+    pub(super) recorded_in: String,
+    /// When it was last judged (epoch seconds).
+    #[serde(default)]
+    pub(super) last_seen_epoch: i64,
+}
+
+fn shadow_label() -> String {
+    MqCulpritMode::Shadow.label().to_owned()
 }
 
 impl Hold {
+    fn recorded_in_apply(&self) -> bool {
+        self.recorded_in == MqCulpritMode::Apply.label()
+    }
+
     fn token(&self) -> String {
         format!(
             "{TOKEN_PREFIX}{}:{}",
@@ -215,8 +247,11 @@ pub(super) struct Decision {
     /// Failed groups it failed.
     pub(super) groups: usize,
     /// `held` (apply), `would_hold` (shadow), `diff_unread` (a recorded hold
-    /// whose new head could not be read; held under apply) or `cleared` (the
-    /// head's own diff changed).
+    /// whose new head could not be read; held under apply), `cleared` (the
+    /// head's own diff changed), `released` (an exclusion now applies: a
+    /// failed group without it failed the test, a known flake, or the base is
+    /// red) or `shadow_unconfirmed` (a shadow record with no fresh evidence
+    /// under apply).
     pub(super) outcome: &'static str,
     pub(super) detail: String,
 }
@@ -321,83 +356,149 @@ pub(super) fn evaluate(
     }
     let key = hold_key(candidate.repo, candidate.pr);
     if let Some(hold) = state.holds.get(&key).cloned() {
+        if let Some(stored) = state.holds.get_mut(&key) {
+            stored.last_seen_epoch = now.timestamp();
+        }
         match same_change(&hold, candidate, reads, state, now) {
-            Ok(true) => return held(candidate, &hold, state, "held"),
-            Ok(false) => {
-                state.holds.remove(&key);
-                state.pass.push(Decision {
-                    repo: candidate.repo.to_owned(),
-                    pr: candidate.pr,
-                    head: candidate.head.to_ascii_lowercase(),
-                    test: hold.test.clone(),
-                    groups: hold.groups.len(),
-                    outcome: "cleared",
-                    detail: format!(
-                        "head {} changes the pull request's own diff since it failed {} merge \
-                         group(s) on `{}`; the hold is cleared",
-                        short(candidate.head),
-                        hold.groups.len(),
-                        hold.test
-                    ),
-                });
-            }
-            Err(error) => {
-                // A blocked record is cleared only by a positive read.
-                let token = held(candidate, &hold, state, "diff_unread");
-                if let Some(decision) = state.pass.last_mut() {
-                    decision.detail = format!("{}; {error}", decision.detail);
+            Ok(true) => {
+                if let Rejudged::Final(verdict) = rejudge(candidate, &hold, reads, state, now) {
+                    return verdict;
                 }
+            }
+            Ok(false) => release(
+                candidate,
+                &hold,
+                state,
+                "cleared",
+                &format!(
+                    "head {} changes the pull request's own diff since it failed {} merge \
+                     group(s) on `{}`",
+                    short(candidate.head),
+                    hold.groups.len(),
+                    hold.test
+                ),
+            ),
+            Err(error) => {
+                // A blocked record is cleared only by a positive read; a hold
+                // recorded in shadow is never enforced without fresh evidence.
+                if candidate.mode == MqCulpritMode::Apply && !hold.recorded_in_apply() {
+                    state.unread.push(unread(candidate, error));
+                    return None;
+                }
+                let token = held(candidate, &hold, state, "diff_unread");
+                append_detail(state, &error);
                 return token;
             }
         }
     }
-    let culprit = match attribute(candidate, reads, state, now) {
-        Ok(Some(culprit)) => culprit,
-        Ok(None) => return None,
+    attribute_and_hold(candidate, reads, state, now)
+}
+
+/// What judging a recorded hold again decided.
+enum Rejudged {
+    /// The admission verdict: `Some(token)` refuses it.
+    Final(Option<String>),
+    /// The hold was released; attribution runs afresh.
+    Released,
+}
+
+/// A recorded hold whose head still carries the culprit's change, judged
+/// again against this pass's evidence.
+fn rejudge(
+    candidate: &Candidate<'_>,
+    hold: &Hold,
+    reads: &dyn Reads,
+    state: &mut State,
+    now: DateTime<Utc>,
+) -> Rejudged {
+    let key = hold_key(candidate.repo, candidate.pr);
+    let readings = match window_readings(candidate, reads, state, now) {
+        Ok(readings) => readings,
+        Err(error) => {
+            if candidate.mode == MqCulpritMode::Apply && !hold.recorded_in_apply() {
+                state.unread.push(unread(candidate, error));
+                return Rejudged::Final(None);
+            }
+            // The evidence that could release it is unread: it stays held.
+            let token = held(candidate, hold, state, "held");
+            append_detail(
+                state,
+                &format!("the hold could not be judged again: {error}"),
+            );
+            return Rejudged::Final(token);
+        }
+    };
+    if let Some(why) = excluded(candidate, &hold.test, &hold.checks, &readings) {
+        release(candidate, hold, state, "released", &why);
+        return Rejudged::Released;
+    }
+    if candidate.mode == MqCulpritMode::Apply && !hold.recorded_in_apply() {
+        // Recorded in shadow: enforced only on fresh evidence in the window.
+        let fresh = judge(candidate, &readings).filter(|culprit| culprit.test == hold.test);
+        let Some(fresh) = fresh else {
+            release(
+                candidate,
+                hold,
+                state,
+                "shadow_unconfirmed",
+                "recorded in shadow, and the window holds no fresh evidence for it",
+            );
+            return Rejudged::Released;
+        };
+        if let Some(stored) = state.holds.get_mut(&key) {
+            MqCulpritMode::Apply
+                .label()
+                .clone_into(&mut stored.recorded_in);
+            stored.groups = fresh.groups;
+            stored.attributed_at = now.to_rfc3339();
+        }
+    }
+    let hold = state
+        .holds
+        .get(&key)
+        .cloned()
+        .unwrap_or_else(|| hold.clone());
+    Rejudged::Final(held(candidate, &hold, state, "held"))
+}
+
+fn attribute_and_hold(
+    candidate: &Candidate<'_>,
+    reads: &dyn Reads,
+    state: &mut State,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let culprit = match window_readings(candidate, reads, state, now) {
+        Ok(readings) => judge(candidate, &readings)?,
         Err(detail) => {
-            state.unread.push(Unread {
-                repo: candidate.repo.to_owned(),
-                pr: candidate.pr,
-                detail,
-            });
+            state.unread.push(unread(candidate, detail));
             return None;
         }
     };
     let culprit_print = match cached_fingerprint(reads, state, candidate.repo, &culprit.head, now) {
         Ok(print) => print,
         Err(error) => {
-            state.unread.push(Unread {
-                repo: candidate.repo.to_owned(),
-                pr: candidate.pr,
-                detail: format!(
-                    "the diff of culprit head {} could not be read: {error}",
-                    short(&culprit.head)
-                ),
-            });
+            let detail = format!(
+                "the diff of culprit head {} could not be read: {error}",
+                short(&culprit.head)
+            );
+            state.unread.push(unread(candidate, detail));
             return None;
         }
     };
-    let same = if candidate.head.eq_ignore_ascii_case(&culprit.head) {
-        true
-    } else {
+    if !candidate.head.eq_ignore_ascii_case(&culprit.head) {
         match cached_fingerprint(reads, state, candidate.repo, candidate.head, now) {
-            Ok(print) => print == culprit_print,
+            // The head already changes what failed: nothing to hold.
+            Ok(print) if print != culprit_print => return None,
+            Ok(_) => {}
             Err(error) => {
-                state.unread.push(Unread {
-                    repo: candidate.repo.to_owned(),
-                    pr: candidate.pr,
-                    detail: format!(
-                        "the diff of head {} could not be read: {error}",
-                        short(candidate.head)
-                    ),
-                });
+                let detail = format!(
+                    "the diff of head {} could not be read: {error}",
+                    short(candidate.head)
+                );
+                state.unread.push(unread(candidate, detail));
                 return None;
             }
         }
-    };
-    if !same {
-        // The head already changes what failed: nothing to hold.
-        return None;
     }
     let hold = Hold {
         pr: candidate.pr,
@@ -408,9 +509,47 @@ pub(super) fn evaluate(
         fingerprint: culprit_print,
         attributed_at: now.to_rfc3339(),
         same_heads: Vec::new(),
+        recorded_in: candidate.mode.label().to_owned(),
+        last_seen_epoch: now.timestamp(),
     };
-    state.holds.insert(key, hold.clone());
+    state
+        .holds
+        .insert(hold_key(candidate.repo, candidate.pr), hold.clone());
     held(candidate, &hold, state, "held")
+}
+
+fn unread(candidate: &Candidate<'_>, detail: String) -> Unread {
+    Unread {
+        repo: candidate.repo.to_owned(),
+        pr: candidate.pr,
+        detail,
+    }
+}
+
+fn append_detail(state: &mut State, more: &str) {
+    if let Some(decision) = state.pass.last_mut() {
+        decision.detail = format!("{}; {more}", decision.detail);
+    }
+}
+
+/// Drop a hold and record why.
+fn release(
+    candidate: &Candidate<'_>,
+    hold: &Hold,
+    state: &mut State,
+    outcome: &'static str,
+    why: &str,
+) {
+    state.holds.remove(&hold_key(candidate.repo, candidate.pr));
+    state.pass.push(Decision {
+        repo: candidate.repo.to_owned(),
+        pr: candidate.pr,
+        head: candidate.head.to_ascii_lowercase(),
+        test: hold.test.clone(),
+        groups: hold.groups.len(),
+        outcome,
+        detail: format!("{why}; the hold is released"),
+    });
 }
 
 /// Record a hold decision; the token under apply.
@@ -514,14 +653,15 @@ pub(super) struct Culprit {
     pub(super) head: String,
 }
 
-/// The culprit attribution for `candidate`: `Ok(None)` when it is not the
-/// culprit of anything, `Err` when a failed group could not be read.
-pub(super) fn attribute(
+/// The failed groups of the window that did not land, each read once a
+/// pass (a failed or incomplete read is remembered for the pass too). `Err`
+/// when the listing or any group could not be read.
+pub(super) fn window_readings(
     candidate: &Candidate<'_>,
     reads: &dyn Reads,
     state: &mut State,
     now: DateTime<Utc>,
-) -> Result<Option<Culprit>, String> {
+) -> Result<Vec<(String, GroupReading)>, String> {
     let since = now - Duration::hours(i64::from(WINDOW_HOURS));
     let repo = candidate.repo.to_ascii_lowercase();
     let listed = state
@@ -537,29 +677,38 @@ pub(super) fn attribute(
         .filter(|group| time(&group.at).is_some_and(|at| at >= since))
     {
         let key = group_key(&repo, &group.sha);
-        if let Some(reading) = state.groups.get_mut(&key) {
+        let reading = if let Some(reading) = state.groups.get_mut(&key) {
             reading.seen_epoch = now.timestamp();
-            readings.push((group.sha.clone(), reading.clone()));
-            continue;
-        }
-        let spent = state.new_reads.entry(repo.clone()).or_default();
-        if *spent >= MAX_NEW_GROUPS {
-            unread.push(format!(
-                "{}: over this pass's {MAX_NEW_GROUPS} new group reads",
-                short(&group.sha)
-            ));
-            continue;
-        }
-        *spent += 1;
-        match reads.group(&group.sha) {
-            Ok(mut reading) => {
-                reading.at.clone_from(&group.at);
-                reading.seen_epoch = now.timestamp();
-                if reading.complete {
+            Ok(reading.clone())
+        } else if let Some(memo) = state.pass_reads.get(&key) {
+            memo.clone()
+        } else {
+            let spent = state.new_reads.entry(repo.clone()).or_default();
+            let read = if *spent >= MAX_NEW_GROUPS {
+                Err(format!("over this pass's {MAX_NEW_GROUPS} new group reads"))
+            } else {
+                *spent += 1;
+                reads.group(&group.sha).map(|mut reading| {
+                    reading.at.clone_from(&group.at);
+                    reading.seen_epoch = now.timestamp();
+                    reading
+                })
+            };
+            match &read {
+                Ok(reading) if reading.complete => {
                     state.groups.insert(key, reading.clone());
                 }
-                readings.push((group.sha.clone(), reading));
+                _ => {
+                    state.pass_reads.insert(key, read.clone());
+                }
             }
+            read
+        };
+        match reading {
+            // A group commit already on the base landed: it did not fail the
+            // queue, whatever one of its runs concluded.
+            Ok(reading) if reading.landed => {}
+            Ok(reading) => readings.push((group.sha.clone(), reading)),
             Err(error) => unread.push(format!("{}: {error}", short(&group.sha))),
         }
     }
@@ -572,64 +721,83 @@ pub(super) fn attribute(
             unread.join("; ")
         ));
     }
-    Ok(judge(candidate, &readings))
+    Ok(readings)
 }
 
-/// The culprit the window's failed-group readings name, if any.
+/// Why `test` is not this pull request's, when it is not: a configured known
+/// flake, a check confirmed red on the base, or a failed group without the
+/// pull request that failed it too (the flake-class rule).
+fn excluded(
+    candidate: &Candidate<'_>,
+    test: &str,
+    checks: &[String],
+    readings: &[(String, GroupReading)],
+) -> Option<String> {
+    if let Some(pattern) = candidate
+        .known_flaky
+        .iter()
+        .find(|pattern| known_flaky_match(pattern, test))
+    {
+        return Some(format!("`{test}` matches known_flaky_tests `{pattern}`"));
+    }
+    if let Some(check) = checks
+        .iter()
+        .find(|check| candidate.base_red.contains(check))
+    {
+        return Some(format!("`{check}` is confirmed red on the base"));
+    }
+    readings
+        .iter()
+        .find(|(_, reading)| {
+            reading.tests.contains_key(test) && !reading.members.contains_key(&candidate.pr)
+        })
+        .map(|(sha, _)| {
+            format!(
+                "failed group {} failed `{test}` without this pull request",
+                short(sha)
+            )
+        })
+}
+
+/// The culprit the window's failed-group readings name, if any: the test
+/// failed two or more failed groups that contain the pull request, it is the
+/// only member they share, and no exclusion applies. One failed group is
+/// never enough: a flaky test fails a lone entry too.
 fn judge(candidate: &Candidate<'_>, readings: &[(String, GroupReading)]) -> Option<Culprit> {
     let mine = readings
         .iter()
         .filter(|(_, reading)| reading.members.contains_key(&candidate.pr))
         .collect::<Vec<_>>();
-    if mine.is_empty() {
-        return None;
-    }
     let tests = mine
         .iter()
         .flat_map(|(_, reading)| reading.tests.keys())
         .collect::<BTreeSet<_>>();
     let mut best: Option<Culprit> = None;
     for test in tests {
-        if candidate
-            .known_flaky
-            .iter()
-            .any(|pattern| known_flaky_match(pattern, test))
-        {
-            continue;
-        }
         let mut failing = mine
             .iter()
             .filter(|(_, reading)| reading.tests.contains_key(test))
             .collect::<Vec<_>>();
+        if failing.len() < 2 {
+            continue;
+        }
         failing.sort_by(|(a_sha, a), (b_sha, b)| (&a.at, a_sha).cmp(&(&b.at, b_sha)));
         let checks = failing
             .iter()
             .flat_map(|(_, reading)| reading.tests.get(test).into_iter().flatten())
             .cloned()
-            .collect::<BTreeSet<_>>();
-        if checks
-            .iter()
-            .any(|check| candidate.base_red.contains(check))
-        {
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if excluded(candidate, test, &checks, readings).is_some() {
             continue;
         }
-        // The flake-class rule: the same test failing a group this pull
-        // request is not in says the base or a flake, not this pull request.
-        if readings.iter().any(|(_, reading)| {
-            reading.tests.contains_key(test) && !reading.members.contains_key(&candidate.pr)
-        }) {
-            continue;
-        }
-        let alone = failing
-            .iter()
-            .any(|(_, reading)| reading.members.len() == 1);
         let common = failing
             .iter()
             .map(|(_, reading)| reading.members.keys().copied().collect::<BTreeSet<_>>())
             .reduce(|left, right| left.intersection(&right).copied().collect())
             .unwrap_or_default();
-        let only_common = failing.len() >= 2 && common.len() == 1;
-        if !alone && !only_common {
+        if common.len() != 1 {
             continue;
         }
         let Some(head) = failing
@@ -641,7 +809,7 @@ fn judge(candidate: &Candidate<'_>, readings: &[(String, GroupReading)]) -> Opti
         };
         let culprit = Culprit {
             test: test.clone(),
-            checks: checks.into_iter().collect(),
+            checks,
             groups: failing.iter().map(|(sha, _)| sha.clone()).collect(),
             head,
         };
@@ -655,11 +823,23 @@ fn judge(candidate: &Candidate<'_>, readings: &[(String, GroupReading)]) -> Opti
     best
 }
 
+/// Whether an applied hold covers `pr` at `head` (a head already read as
+/// carrying the culprit's change). Reads nothing.
+pub(super) fn holds_head(state: &State, repo: &str, pr: u64, head: &str) -> bool {
+    let head = head.to_ascii_lowercase();
+    state.holds.get(&hold_key(repo, pr)).is_some_and(|hold| {
+        hold.recorded_in_apply() && (hold.culprit_head == head || hold.same_heads.contains(&head))
+    })
+}
+
 /// The report section for `repo`, with this pass's decisions; prunes old
-/// readings and holds.
+/// readings, and the holds of pull requests that are no longer open (`open`,
+/// this pass's observation). A hold never expires by age: it is judged again
+/// every pass instead.
 pub(super) fn finish(
     policy: &MqCulpritPolicy,
     repo: &str,
+    open: Option<&BTreeSet<u64>>,
     ledger: &mut StewardLedger,
     now: DateTime<Utc>,
 ) -> RepoStatus {
@@ -675,10 +855,12 @@ pub(super) fn finish(
     state.unread = rest;
     state.catalogue.remove(&lower);
     state.new_reads.remove(&lower);
-    prune(state, now);
+    let prefix = format!("{lower}@");
+    state.pass_reads.retain(|key, _| !key.starts_with(&prefix));
+    prune(state, &lower, open, now);
     let summary = decisions
         .iter()
-        .filter(|decision| decision.outcome != "cleared")
+        .filter(|decision| matches!(decision.outcome, "held" | "would_hold" | "diff_unread"))
         .map(|decision| {
             format!(
                 "#{}:{}:{}",
@@ -699,7 +881,7 @@ pub(super) fn finish(
     }
 }
 
-fn prune(state: &mut State, now: DateTime<Utc>) {
+fn prune(state: &mut State, repo: &str, open: Option<&BTreeSet<u64>>, now: DateTime<Utc>) {
     let reading_cutoff = (now - Duration::days(READING_DAYS)).timestamp();
     state
         .groups
@@ -707,10 +889,12 @@ fn prune(state: &mut State, now: DateTime<Utc>) {
     state
         .fingerprints
         .retain(|_, print| print.seen_epoch >= reading_cutoff);
-    let hold_cutoff = now - Duration::days(HOLD_DAYS);
-    state
-        .holds
-        .retain(|_, hold| time(&hold.attributed_at).is_some_and(|at| at >= hold_cutoff));
+    if let Some(open) = open {
+        let prefix = format!("{repo}#");
+        state
+            .holds
+            .retain(|key, hold| !key.starts_with(&prefix) || open.contains(&hold.pr));
+    }
 }
 
 // ── GitHub reads ─────────────────────────────────────────────────────────
@@ -759,7 +943,13 @@ impl Reads for GhReads<'_> {
             "repos/{}/compare/{}...{sha}",
             self.repo, self.base
         ))?;
-        let members = members_from_compare(&compare, sha)?;
+        let Some(members) = members_from_compare(&compare, sha)? else {
+            return Ok(GroupReading {
+                complete: true,
+                landed: true,
+                ..GroupReading::default()
+            });
+        };
         let runs = self.json(&format!(
             "repos/{}/commits/{sha}/check-runs?per_page=100",
             self.repo
@@ -787,6 +977,7 @@ impl Reads for GhReads<'_> {
             tests,
             complete,
             seen_epoch: 0,
+            landed: false,
         })
     }
 
@@ -850,22 +1041,34 @@ pub(super) fn failed_groups_from(pages: &[Value], base: &str) -> Result<Vec<Grou
 }
 
 /// The members of a merge group, from `compare/<base>...<group>`: the
-/// first-parent chain from the group commit down to the merge base, each step
-/// a `Merge pull request #N` commit whose second parent is the head entry `N`
-/// was queued at. Anything that is not such a chain is an error.
+/// first-parent chain from the group commit while it stays off the base (the
+/// compare lists exactly the commits the base does not reach), each step a
+/// `Merge pull request #N` commit whose second parent is the head entry `N`
+/// was queued at. `None` when the group commit is on the base: it landed. A
+/// compare cut short or a step that is not a queue merge is an error, never a
+/// partial set.
+///
+/// The chain ends at the first commit the base reaches, not at the compare's
+/// merge base: once a member's own head lands on the base it becomes the
+/// merge base, below the commit the group was stacked on.
 pub(super) fn members_from_compare(
     compare: &Value,
     group: &str,
-) -> Result<BTreeMap<u64, String>, String> {
-    let base = compare
-        .pointer("/merge_base_commit/sha")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "the compare carried no merge base".to_owned())?
-        .to_ascii_lowercase();
+) -> Result<Option<BTreeMap<u64, String>>, String> {
     let commits = compare
         .get("commits")
         .and_then(Value::as_array)
         .ok_or_else(|| "the compare carried no commits".to_owned())?;
+    let total = compare
+        .get("total_commits")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "the compare carried no total_commits".to_owned())?;
+    if total != commits.len() as u64 {
+        return Err(format!(
+            "the compare lists {} of {total} commits",
+            commits.len()
+        ));
+    }
     let by_sha = commits
         .iter()
         .filter_map(|commit| {
@@ -878,31 +1081,12 @@ pub(super) fn members_from_compare(
             ))
         })
         .collect::<BTreeMap<_, _>>();
-    let mut members = BTreeMap::new();
     let mut current = group.to_ascii_lowercase();
-    if current == base {
-        return Err("the group commit is on the base already".to_owned());
+    if !by_sha.contains_key(&current) {
+        return Ok(None);
     }
-    for _ in 0..=commits.len() {
-        if current == base {
-            return if members.is_empty() {
-                Err("the group has no queue merge above its merge base".to_owned())
-            } else {
-                Ok(members)
-            };
-        }
-        let commit = by_sha.get(&current).ok_or_else(|| {
-            format!(
-                "commit {} of the group's chain is not in the compare (it lists {} of {} \
-                 commits)",
-                short(&current),
-                commits.len(),
-                compare
-                    .get("total_commits")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-            )
-        })?;
+    let mut members = BTreeMap::new();
+    while let Some(commit) = by_sha.get(&current) {
         let subject = commit
             .pointer("/commit/message")
             .and_then(Value::as_str)
@@ -911,11 +1095,9 @@ pub(super) fn members_from_compare(
         let number = subject
             .strip_prefix("Merge pull request #")
             .and_then(|rest| {
-                let digits = rest
-                    .split(|ch: char| !ch.is_ascii_digit())
+                rest.split(|ch: char| !ch.is_ascii_digit())
                     .next()
-                    .unwrap_or("");
-                digits.parse::<u64>().ok()
+                    .and_then(|digits| digits.parse::<u64>().ok())
             })
             .ok_or_else(|| {
                 format!(
@@ -945,7 +1127,7 @@ pub(super) fn members_from_compare(
         }
         current.clone_from(first);
     }
-    Err("the group's chain did not reach its merge base".to_owned())
+    Ok(Some(members))
 }
 
 /// The failing Actions jobs of a check-run listing (newest run per name,

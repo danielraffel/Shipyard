@@ -80,7 +80,7 @@ impl Fake {
                     .map(|test| ((*test).to_owned(), [CHECK.to_owned()].into()))
                     .collect(),
                 complete: true,
-                seen_epoch: 0,
+                ..GroupReading::default()
             }),
         );
     }
@@ -144,7 +144,7 @@ fn pass(state: &mut State) -> RepoStatus {
         mode: MqCulpritMode::Apply,
         error: None,
     };
-    let status = finish(&policy, REPO, &mut ledger, now());
+    let status = finish(&policy, REPO, None, &mut ledger, now());
     *state = ledger.mq_culprit;
     status
 }
@@ -241,22 +241,52 @@ fn a_real_code_change_clears_the_hold() {
     );
 }
 
+/// Generous-Corp/vellum#833 was alone in group `ba6edabcba31`, which failed
+/// `vellum.app-host-agent-workflow`, and later merged on a head that only
+/// merged main on top of the failed one. One failed group is never enough.
 #[test]
-fn a_pull_request_alone_in_a_failing_group_is_the_culprit() {
+fn a_pull_request_alone_in_one_failed_group_is_not_held() {
     let mut fake = Fake::default();
-    fake.add_group("g1", 30, &[(500, "a500")], &["unit.parser"]);
-    fake.print("a500", "fp-500");
-    fake.print("m500", "fp-500");
+    fake.add_group(
+        "ba6edabcba31",
+        60,
+        &[(833, "8605c0f5443c")],
+        &["vellum.app-host-agent-workflow"],
+    );
+    fake.print("8605c0f5443c", "fp-833");
+    fake.print("a8e77e819df6", "fp-833");
     let mut state = State::default();
     assert_eq!(
         evaluate(
-            &candidate(MqCulpritMode::Apply, 500, "m500", &[]),
+            &candidate(MqCulpritMode::Apply, 833, "a8e77e819df6", &[]),
+            &fake,
+            &mut state,
+            now(),
+        ),
+        None
+    );
+    assert!(state.holds.is_empty());
+}
+
+/// Generous-Corp/vellum#791 was alone in two failed groups
+/// (`a616c7b8a01f`, `7b1712b5c2cf`) that failed the same test: held.
+#[test]
+fn a_pull_request_alone_in_two_failed_groups_is_the_culprit() {
+    let mut fake = Fake::default();
+    fake.add_group("a616c7b8a01f", 90, &[(791, "a791")], &["unit.parser"]);
+    fake.add_group("7b1712b5c2cf", 30, &[(791, "a791")], &["unit.parser"]);
+    fake.print("a791", "fp-791");
+    fake.print("m791", "fp-791");
+    let mut state = State::default();
+    assert_eq!(
+        evaluate(
+            &candidate(MqCulpritMode::Apply, 791, "m791", &[]),
             &fake,
             &mut state,
             now(),
         )
         .as_deref(),
-        Some("held_mq_culprit:unit.parser:1")
+        Some("held_mq_culprit:unit.parser:2")
     );
 }
 
@@ -511,7 +541,9 @@ fn members_come_from_the_real_stacked_group_chain() {
         .expect("group sha")
         .to_owned();
     assert!(group.starts_with("0eb67df42368"));
-    let members = members_from_compare(&compare, &group).expect("members");
+    let members = members_from_compare(&compare, &group)
+        .expect("members")
+        .expect("not landed");
     assert_eq!(
         members.keys().copied().collect::<Vec<_>>(),
         vec![792, 843, 846, 852]
@@ -579,8 +611,54 @@ fn failed_groups_are_listed_once_per_group_commit() {
     assert!(failed_groups_from(&[page], "main").is_err());
 }
 
+fn text_fixture(name: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/github/mq_culprit")
+        .join(name);
+    std::fs::read_to_string(&path).expect("fixture")
+}
+
+/// `gh` withholds a coloured log unless asked with `--allow-escape-sequences`:
+/// this fake answers a job log only then, the way `gh` does.
+fn escape_guarded_log(argv: &[String], log: &str) -> Result<String, String> {
+    if argv.iter().any(|arg| arg == "--allow-escape-sequences") {
+        Ok(log.to_owned())
+    } else {
+        Err("the response contains terminal escape sequences; pass \
+             --allow-escape-sequences to output it anyway"
+            .to_owned())
+    }
+}
+
+/// The real Vellum logs of #792's groups and #823's lone group. In three of
+/// them stdout and stderr interleave, so `Errors while running CTest` sits
+/// between the ctest header and the test line; the control (141292977863)
+/// prints them in order.
 #[test]
-fn a_group_reading_names_the_failing_test_from_the_job_log() {
+fn the_real_interleaved_ctest_logs_name_their_test() {
+    for (job, test) in [
+        ("141255961067", TEST),
+        ("141040611891", TEST),
+        ("140652639477", "vellum.app-host-agent-workflow"),
+        ("141292977863", TEST),
+    ] {
+        let log = text_fixture(&format!("vellum_job_{job}.log"));
+        let steps = fixture(&format!("vellum_job_{job}.json"));
+        let started = steps["steps"]
+            .as_array()
+            .and_then(|steps| steps.iter().find(|step| step["conclusion"] == "failure"))
+            .and_then(|step| step["started_at"].as_str())
+            .expect("failing step");
+        assert_eq!(
+            crate::environment_requeue::failed_tests_in_step(&log, started),
+            vec![test.to_owned()],
+            "job {job}"
+        );
+    }
+}
+
+#[test]
+fn a_group_reading_names_the_failing_test_from_the_real_job_log() {
     let compare = fixture("vellum_group_846_compare.json");
     let group = compare["commits"]
         .as_array()
@@ -589,20 +667,13 @@ fn a_group_reading_names_the_failing_test_from_the_job_log() {
         .expect("group sha")
         .to_owned();
     let runs = json!({"total_count": 2, "check_runs": [
-        {"id": 141_292_977_863_u64, "name": CHECK, "status": "completed", "conclusion": "failure",
+        {"id": 141_255_961_067_u64, "name": CHECK, "status": "completed", "conclusion": "failure",
          "app": {"slug": "github-actions"}},
         {"id": 1, "name": "release-policy", "status": "completed", "conclusion": "success",
          "app": {"slug": "github-actions"}}
     ]});
-    let job = json!({"steps": [{"name": "Run native, capture, and sterile-consumer tests",
-        "conclusion": "failure", "started_at": "2026-11-29T09:12:21Z"}]});
-    let log = "2026-11-29T09:12:21.0000000Z ##[group]Run ctest --output-on-failure\n\
-               2026-11-29T09:12:21.0000000Z ctest --output-on-failure\n\
-               2026-11-29T09:12:21.0000000Z ##[endgroup]\n\
-               2026-11-29T09:40:00.0000000Z The following tests FAILED:\n\
-               2026-11-29T09:40:00.0000000Z \t 41 - vellum.mirror-install-consumer (Failed)\n\
-               2026-11-29T09:40:00.0000000Z Errors while running CTest\n\
-               2026-11-29T09:40:01.0000000Z ##[error]Process completed with exit code 8.\n";
+    let job = fixture("vellum_job_141255961067.json");
+    let log = text_fixture("vellum_job_141255961067.log");
     let run_gh = |argv: &[String]| -> Result<String, String> {
         let path = argv.last().cloned().unwrap_or_default();
         if path.contains("/compare/") {
@@ -610,7 +681,7 @@ fn a_group_reading_names_the_failing_test_from_the_job_log() {
         } else if path.contains("/check-runs") {
             Ok(runs.to_string())
         } else if path.ends_with("/logs") {
-            Ok(log.to_owned())
+            escape_guarded_log(argv, &log)
         } else if path.contains("/actions/jobs/") {
             Ok(job.to_string())
         } else {
@@ -624,6 +695,7 @@ fn a_group_reading_names_the_failing_test_from_the_job_log() {
     };
     let reading = reads.group(&group).expect("reading");
     assert!(reading.complete);
+    assert!(!reading.landed);
     assert_eq!(
         reading.members.keys().copied().collect::<Vec<_>>(),
         vec![792, 843, 846, 852]
@@ -632,4 +704,226 @@ fn a_group_reading_names_the_failing_test_from_the_job_log() {
         reading.tests,
         BTreeMap::from([(TEST.to_owned(), [CHECK.to_owned()].into())])
     );
+}
+
+// ── F2: a recorded hold is judged again every pass ─────────────────────
+
+fn held_792(state: &mut State, mode: MqCulpritMode) {
+    let fake = Fake::vellum_792();
+    evaluate(
+        &candidate(mode, 792, MERGE_MAIN_HEAD, &[]),
+        &fake,
+        state,
+        now(),
+    );
+    pass(state);
+    assert!(state.holds.contains_key(&hold_key(REPO, 792)));
+}
+
+#[test]
+fn a_recorded_hold_is_released_when_the_test_fails_without_it() {
+    let mut state = State::default();
+    held_792(&mut state, MqCulpritMode::Apply);
+    let mut fake = Fake::vellum_792();
+    fake.add_group("g900", 5, &[(900, "a900")], &[TEST]);
+    assert_eq!(
+        evaluate(
+            &candidate(MqCulpritMode::Apply, 792, SECOND_MERGE_MAIN_HEAD, &[]),
+            &fake,
+            &mut state,
+            now(),
+        ),
+        None
+    );
+    assert!(state.holds.is_empty());
+    let status = pass(&mut state);
+    assert_eq!(status.decisions[0].outcome, "released");
+    assert!(status.summary.is_empty());
+}
+
+#[test]
+fn a_recorded_hold_is_released_by_a_known_flake_or_a_red_base() {
+    let flaky = [TEST.to_owned()];
+    let base_red = [CHECK.to_owned()];
+    for (flaky, base_red) in [(&flaky[..], &[][..]), (&[][..], &base_red[..])] {
+        let mut state = State::default();
+        held_792(&mut state, MqCulpritMode::Apply);
+        let fake = Fake::vellum_792();
+        let judged = Candidate {
+            known_flaky: flaky,
+            base_red,
+            ..candidate(MqCulpritMode::Apply, 792, SECOND_MERGE_MAIN_HEAD, &[])
+        };
+        assert_eq!(evaluate(&judged, &fake, &mut state, now()), None);
+        assert!(state.holds.is_empty());
+        assert_eq!(pass(&mut state).decisions[0].outcome, "released");
+    }
+}
+
+#[test]
+fn a_shadow_hold_is_not_enforced_under_apply_without_fresh_evidence() {
+    let mut state = State::default();
+    held_792(&mut state, MqCulpritMode::Shadow);
+    // A shadow record gives the recovery reconcile nothing to keep.
+    assert!(!holds_head(&state, REPO, 792, MERGE_MAIN_HEAD));
+    // Ten days later, with no failed group left in the window.
+    let later = Fake {
+        prints: Fake::vellum_792().prints,
+        ..Fake::default()
+    };
+    assert_eq!(
+        evaluate(
+            &candidate(MqCulpritMode::Apply, 792, SECOND_MERGE_MAIN_HEAD, &[]),
+            &later,
+            &mut state,
+            now() + Duration::days(10),
+        ),
+        None
+    );
+    assert!(state.holds.is_empty());
+    assert_eq!(pass(&mut state).decisions[0].outcome, "shadow_unconfirmed");
+    // With the evidence still in the window, the shadow record is confirmed
+    // and enforced.
+    let mut state = State::default();
+    held_792(&mut state, MqCulpritMode::Shadow);
+    assert!(
+        evaluate(
+            &candidate(MqCulpritMode::Apply, 792, SECOND_MERGE_MAIN_HEAD, &[]),
+            &Fake::vellum_792(),
+            &mut state,
+            now(),
+        )
+        .is_some()
+    );
+    assert!(holds_head(&state, REPO, 792, SECOND_MERGE_MAIN_HEAD));
+}
+
+#[test]
+fn a_hold_never_expires_by_age_and_goes_when_its_pull_request_closes() {
+    let mut state = State::default();
+    held_792(&mut state, MqCulpritMode::Apply);
+    let mut ledger = StewardLedger {
+        mq_culprit: std::mem::take(&mut state),
+        ..StewardLedger::default()
+    };
+    let policy = MqCulpritPolicy {
+        mode: MqCulpritMode::Apply,
+        error: None,
+    };
+    let open = BTreeSet::from([792_u64]);
+    finish(
+        &policy,
+        REPO,
+        Some(&open),
+        &mut ledger,
+        now() + Duration::days(90),
+    );
+    assert!(ledger.mq_culprit.holds.contains_key(&hold_key(REPO, 792)));
+    let closed = BTreeSet::from([1_u64]);
+    finish(&policy, REPO, Some(&closed), &mut ledger, now());
+    assert!(ledger.mq_culprit.holds.is_empty());
+}
+
+// ── F4 and F5: landed groups, late reads, one read a pass ──────────────
+
+#[test]
+fn a_failed_run_whose_group_landed_is_not_a_failed_group() {
+    // 36d9617e33b7 failed a run and is #839's merge commit on main.
+    let landed = fixture("vellum_group_36d9617e33b7_compare.json");
+    assert_eq!(
+        members_from_compare(&landed, "36d9617e33b762d776da4525ddbdca5c2ea1c59a"),
+        Ok(None)
+    );
+    // Groups read late, after a member's own head landed: the chain ends at
+    // the first commit the base reaches.
+    for (name, expected) in [
+        (
+            "vellum_group_a616c7b8a01f_compare.json",
+            vec![769, 791, 825],
+        ),
+        (
+            "vellum_group_ee72f067d4c6_compare.json",
+            vec![791, 803, 840, 842, 854],
+        ),
+    ] {
+        let compare = fixture(name);
+        let group = compare["commits"]
+            .as_array()
+            .and_then(|commits| commits.last())
+            .and_then(|commit| commit["sha"].as_str())
+            .expect("group sha")
+            .to_owned();
+        let members = members_from_compare(&compare, &group)
+            .expect(name)
+            .expect("not landed");
+        assert_eq!(
+            members.keys().copied().collect::<Vec<_>>(),
+            expected,
+            "{name}"
+        );
+    }
+    // A landed group in the window neither blocks nor counts.
+    let mut fake = Fake::vellum_792();
+    fake.listed
+        .as_mut()
+        .expect("listed")
+        .as_mut()
+        .expect("ok")
+        .push(GroupRef {
+            sha: "36d9617e33b7".to_owned(),
+            at: now().to_rfc3339(),
+        });
+    fake.groups.insert(
+        "36d9617e33b7".to_owned(),
+        Ok(GroupReading {
+            complete: true,
+            landed: true,
+            // Were it counted, this would read as the test failing without
+            // #792 and release it.
+            tests: BTreeMap::from([(TEST.to_owned(), [CHECK.to_owned()].into())]),
+            ..GroupReading::default()
+        }),
+    );
+    let mut state = State::default();
+    assert!(
+        evaluate(
+            &candidate(MqCulpritMode::Apply, 792, MERGE_MAIN_HEAD, &[]),
+            &fake,
+            &mut state,
+            now(),
+        )
+        .is_some()
+    );
+    assert!(state.unread.is_empty());
+}
+
+#[test]
+fn an_unreadable_group_is_read_once_a_pass() {
+    let mut fake = Fake::vellum_792();
+    fake.groups
+        .insert("9dd9716ebed2".to_owned(), Err("HTTP 502".to_owned()));
+    let mut state = State::default();
+    for pr in [792, 843, 852, 846] {
+        evaluate(
+            &candidate(MqCulpritMode::Apply, pr, "x", &[]),
+            &fake,
+            &mut state,
+            now(),
+        );
+    }
+    let reads = |calls: &[String]| {
+        calls
+            .iter()
+            .filter(|call| *call == "group 9dd9716ebed2")
+            .count()
+    };
+    assert_eq!(reads(&fake.calls.borrow()), 1);
+    pass(&mut state);
+    evaluate(
+        &candidate(MqCulpritMode::Apply, 792, "x", &[]),
+        &fake,
+        &mut state,
+        now(),
+    );
+    assert_eq!(reads(&fake.calls.borrow()), 2, "a new pass tries it again");
 }

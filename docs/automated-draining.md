@@ -1028,9 +1028,11 @@ a ctest `The following tests FAILED:` block. A step with an infrastructure,
 network or interruption signature names no test, and a failure that names no
 test (a compile error, a crashed step) is not attributed.
 
-A pull request is the culprit for a test when it is alone in a failed group
-that failed it, or the only common member of two or more failed groups that
-failed it, and none of these holds:
+A pull request is the culprit for a test when the test failed two or more
+failed groups that contain it and it is the only member they share. One failed
+group is never enough, even with the pull request alone in it: a flaky test
+fails a lone entry too (vellum#833 was alone in one failed group and later
+merged clean). None of these may hold:
 
 * a failed group without it failed the same test (the flake-class rule: the
   base or a flake, not this pull request);
@@ -1038,17 +1040,24 @@ failed it, and none of these holds:
 * a check that named it is confirmed red on the base by this pass's
   base-poison reading;
 * any failed group in the window could not be read. Then nothing is
-  attributed and the candidate is reported under `attribution_unread`.
+  attributed and the candidate is reported under `attribution_unread`. A group
+  whose commit is already on the base landed and is skipped, and each group is
+  read at most once a pass, a failed read included.
 
 The hold lasts while the head carries the same change as the head that
 failed: the diff fingerprint against its merge base (each changed file's
 name, status, previous name and the `+`/`-` lines of its patch, hashed like
 `git patch-id`). A merge of the base keeps the fingerprint; any edit of the
-pull request's own lines changes it and clears the hold. The hold is kept in
-the ledger for 30 days, so it outlives the 24-hour window. A recorded hold
-whose new head's diff cannot be read stays held (`diff_unread`). A group
-reading that later turns out to include an entry that landed only makes
-attribution more conservative (a larger common set).
+pull request's own lines changes it and clears the hold. A recorded hold is
+judged again every pass and released when one of the exclusions above now
+applies. A hold recorded in `shadow` is enforced under `apply` only with fresh
+evidence in the window. A hold never expires by age; it goes when its pull
+request closes. A recorded hold whose new head's diff cannot be read stays
+held (`diff_unread`).
+
+A held head has an owner: the steward keeps a durable needs-agent record (an
+actionable-failure terminal handoff naming `held_mq_culprit:<test>:<n>`), and
+the recovery reconcile leaves it in place while the hold covers the head.
 
 ```toml
 [auto_merge]
@@ -1064,8 +1073,8 @@ own, and does not consult it.
 |---|---|
 | enqueue (apply only) | a held head is not enqueued: `held_mq_culprit:<test>:<failed groups>` |
 | row `blocked_on` | `held_mq_culprit:<test>`, with `blocked_detail` `failed N merge groups` |
-| row `next_action` | author: "Fix the failing test <test> (failed N merge groups); merging main alone won't clear this ..." |
-| repository report `mq_culprit` | `mode`, `decisions` (`held`, `would_hold`, `diff_unread`, `cleared`, with the groups and heads), `summary`, `attribution_unread` |
+| row `next_action` | author: "Fix the failing test <test> (failed N merge groups); merging main alone won't clear this. The hold lifts when this pull request's own diff changes, or when the test is shown not to be its own ..." |
+| repository report `mq_culprit` | `mode`, `decisions` (`held`, `would_hold`, `diff_unread`, `cleared`, `released`, `shadow_unconfirmed`, with the groups and heads), `summary`, `attribution_unread` |
 | `summary.log` | `mq_culprit=#<pr>:<test>:<n>` and `mq_culprit_unread=#<pr>` on a repository line, only when set |
 
 Reads, when on: one listing of failed merge-group runs a pass (up to three

@@ -1203,6 +1203,13 @@ pub fn failed_tests_in_step(log: &str, started_at: &str) -> Vec<String> {
                 return Vec::new();
             };
             let text = line.trim();
+            // ctest's stderr line can land between the header and its first
+            // entry when stdout and stderr interleave (real Vellum jobs
+            // 141255961067, 141040611891, 140652639477).
+            if entries == 0 && text == "Errors while running CTest" {
+                index += 1;
+                continue;
+            }
             if text.is_empty() || text == "Errors while running CTest" || text.starts_with(ERROR) {
                 break;
             }

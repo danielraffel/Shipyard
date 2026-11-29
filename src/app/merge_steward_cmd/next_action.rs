@@ -687,9 +687,12 @@ fn mq_culprit(facts: &Facts<'_>) -> NextAction {
     NextAction::new(
         Actor::Author,
         format!(
-            "Fix the failing test {arg} ({}); merging {base} alone won't clear this: the \
-             steward holds this pull request until its own diff changes. `shipyard diagnose \
-             --pr {number} --repo {repo}` names the failure; fix it and push once.",
+            "Fix the failing test {arg} ({}); merging {base} alone won't clear this. The hold \
+             lifts when this pull request's own diff changes, or when the test is shown not to \
+             be its own: a failed merge group without it fails the same test, the test is \
+             listed in `known_flaky_tests`, or the base is confirmed red on its check. \
+             `shipyard diagnose --pr {number} --repo {repo}` names the failure; fix it and push \
+             once.",
             detail.unwrap_or("failed merge groups")
         ),
     )
@@ -1169,6 +1172,8 @@ mod tests {
             "{next:?}"
         );
         assert!(next.actionable());
+        assert!(next.action.contains("known_flaky_tests"), "{next:?}");
+        assert!(next.action.contains("own diff changes"), "{next:?}");
     }
 
     #[test]

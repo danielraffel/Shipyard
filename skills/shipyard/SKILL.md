@@ -4754,8 +4754,11 @@ is not enqueued (`held_red_everywhere:<check>`) and `repair_skip` is true. See
 **A row reading `held_mq_culprit:<test>` is the culprit of several failed merge groups; merging the base will not clear it.**
 Under `[auto_merge] mq_culprit_hold = "apply"` (default `off`; `shadow` reports
 `would_hold` only), the steward names a pull request the culprit for a failing
-test when it was alone in a failed merge group that failed it, or the only common
-member of two or more such groups, and no group without it failed the same test.
+test when the test failed two or more failed merge groups that contain it, it is
+the only member they share, and no group without it failed the same test (one
+failed group is never enough). The hold is judged again every pass and released
+when a group without it fails the test, the test is listed in `known_flaky_tests`,
+or the base is confirmed red on its check.
 It is then not enqueued until its own diff changes: a head that only merges the
 base keeps the same diff fingerprint and stays held. Its `next_action` goes to the
 author: fix the failing test, push once. An unreadable group membership attributes

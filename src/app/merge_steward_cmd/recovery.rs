@@ -151,6 +151,20 @@ pub(super) fn reconcile_recovery_signal(
         }
         _ => false,
     };
+    // A head the merge-queue culprit hold covers keeps the needs-agent record
+    // the hold wrote: the hold, not a green decision, says whether an agent
+    // is needed. See `mq_culprit`.
+    if !needs_agent
+        && matches!(decision, StewardDecision::ArmMergeQueue)
+        && super::mq_culprit::holds_head(
+            &ledger.mq_culprit,
+            &context.observation.repo,
+            observed.fact.number,
+            &observed.fact.head_sha,
+        )
+    {
+        return (None, None);
+    }
     if signal_is_converged(observed, needs_agent) {
         return if needs_agent {
             enqueue_recovery_after_revalidation(context, observed, policy, decision, ledger)

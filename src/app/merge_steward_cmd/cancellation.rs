@@ -678,9 +678,17 @@ pub(super) fn apply_repo_plan(
         Utc::now(),
     );
     // Culprit holds decided by the enqueue path above. See `mq_culprit`.
+    // Holds of pull requests no longer open are dropped; the observation
+    // lists every open pull request on the base.
+    let open_prs = observation
+        .prs
+        .iter()
+        .map(|pr| pr.fact.number)
+        .collect::<std::collections::BTreeSet<_>>();
     let mq_culprit_status = super::mq_culprit::finish(
         &policy.ejection_guards.mq_culprit,
         &observation.repo,
+        Some(&open_prs),
         ledger,
         Utc::now(),
     );

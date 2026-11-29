@@ -410,7 +410,9 @@ fn red_everywhere_enforce_holds_an_unchanged_member_head_from_the_queue() {
 /// The merge-queue culprit hold on the real enqueue path: a recorded hold on
 /// this head refuses it under `apply` before any enqueue; `off` and `shadow`
 /// enqueue as before.
-fn enqueue_held_culprit(mode: crate::merge_steward::mq_culprit::MqCulpritMode) -> Outcome {
+fn enqueue_held_culprit(
+    mode: crate::merge_steward::mq_culprit::MqCulpritMode,
+) -> (Outcome, StewardLedger) {
     let temp = tempfile::tempdir().expect("temp");
     let actions = steward_gh(&temp, JUMP_ACCEPTED, &approval());
     let pr = ready_pr();
@@ -428,6 +430,8 @@ fn enqueue_held_culprit(mode: crate::merge_steward::mq_culprit::MqCulpritMode) -
             fingerprint: "fp".to_owned(),
             attributed_at: chrono::Utc::now().to_rfc3339(),
             same_heads: Vec::new(),
+            recorded_in: "apply".to_owned(),
+            last_seen_epoch: 0,
         },
     );
     // A pass that has listed the failed groups already: shadow re-attributes
@@ -452,17 +456,20 @@ fn enqueue_held_culprit(mode: crate::merge_steward::mq_culprit::MqCulpritMode) -
             enqueue_pull_request(&context, &pr, &queue_policy(), &mut ledger)
         })
     });
-    Outcome {
-        mutation,
-        error,
-        calls: fs::read_to_string(temp.path().join("calls")).unwrap_or_default(),
-    }
+    (
+        Outcome {
+            mutation,
+            error,
+            calls: fs::read_to_string(temp.path().join("calls")).unwrap_or_default(),
+        },
+        ledger,
+    )
 }
 
 #[test]
 fn a_recorded_merge_queue_culprit_is_not_enqueued_under_apply_only() {
     use crate::merge_steward::mq_culprit::MqCulpritMode;
-    let held = enqueue_held_culprit(MqCulpritMode::Apply);
+    let (held, ledger) = enqueue_held_culprit(MqCulpritMode::Apply);
     assert_eq!(
         held.mutation.as_deref(),
         Some("held_mq_culprit:vellum.mirror-install-consumer:2"),
@@ -470,8 +477,26 @@ fn a_recorded_merge_queue_culprit_is_not_enqueued_under_apply_only() {
         held.error
     );
     assert!(enqueues(&held.calls).is_empty(), "{}", held.calls);
+    // The held head has an owner: a durable needs-agent record naming it.
+    let records = ledger
+        .terminal_handoffs
+        .values()
+        .filter(|record| {
+            record.failure_contexts
+                == vec!["held_mq_culprit:vellum.mirror-install-consumer:2".to_owned()]
+        })
+        .count();
+    assert_eq!(records, 1, "{:?}", ledger.terminal_handoffs);
     for mode in [MqCulpritMode::Shadow, MqCulpritMode::Off] {
-        let admitted = enqueue_held_culprit(mode);
+        let (admitted, ledger) = enqueue_held_culprit(mode);
+        assert!(
+            ledger
+                .terminal_handoffs
+                .values()
+                .all(|record| record.failure_contexts.is_empty()),
+            "{mode:?}: {:?}",
+            ledger.terminal_handoffs
+        );
         assert_eq!(
             enqueues(&admitted.calls).len(),
             1,
