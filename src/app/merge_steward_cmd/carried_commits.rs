@@ -22,7 +22,13 @@
 //!   same-repository pull request at its listed head, and each parent's head
 //!   is an ancestor of its child's (one compare per link). A name chain alone
 //!   proves nothing; a reused or reset branch, a closed or draft parent, a
-//!   fork, or an unreadable compare leaves Q to be judged.
+//!   fork, or an unreadable compare leaves Q to be judged. Every listed field
+//!   the proof reads is parsed strictly (state `OPEN`, `isCrossRepository`
+//!   and `isDraft` booleans, non-empty branch names, a 40-hex head); a row
+//!   that is malformed never proves a stack, and an unknown
+//!   `isCrossRepository` is taken as a fork everywhere. Only the stacks of
+//!   pull requests that share commits with P are walked, and each compare is
+//!   made once per pass.
 //! * Q only inherits the commit: Q "introduced" a commit only if it is in Q's
 //!   own diff against Q's own base branch (`Q.base...Q.head`), not merely
 //!   reachable from Q. A pull request stacked on another branch therefore
@@ -126,7 +132,7 @@ const SHAS_NAMED: usize = 10;
 /// Every open pull request with its first commits, paged.
 const OPEN_PULL_COMMITS_QUERY: &str = "query($owner:String!,$name:String!,$cursor:String){\
      repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:50,after:$cursor){\
-     pageInfo{hasNextPage endCursor} nodes{number headRefName headRefOid baseRefName \
+     pageInfo{hasNextPage endCursor} nodes{number state headRefName headRefOid baseRefName \
      isCrossRepository isDraft author{login} labels(first:50){nodes{name}} \
      carriedCommits:commits(first:100){totalCount nodes{commit{oid}}}}}}}";
 
@@ -158,6 +164,10 @@ pub(super) struct OpenPr {
     /// Whether the pull request is a draft; `None` when the listing did not
     /// say, which never proves a stack.
     pub draft: Option<bool>,
+    /// Whether every field a stack proof reads came back well formed: state
+    /// `OPEN`, `isCrossRepository` and `isDraft` booleans, non-empty branch
+    /// names and a 40-hex head. A row that is not never proves a stack.
+    pub provable: bool,
 }
 
 /// The candidate under admission.
@@ -269,6 +279,7 @@ fn unrelated<'a>(
 /// at the head under admission. A name chain alone proves nothing: a reused
 /// or reset branch, a closed or draft parent, a fork, or an unreadable
 /// compare leaves Q unproven, and Q is judged like any other pull request.
+#[allow(clippy::too_many_arguments)]
 fn proven_stacked(
     run_gh: RunGh<'_>,
     repo: &str,
@@ -276,6 +287,8 @@ fn proven_stacked(
     head_ref: &str,
     head_sha: &str,
     others: &[OpenPr],
+    consider: &dyn Fn(&OpenPr) -> bool,
+    ancestry: &mut AncestryCache,
 ) -> BTreeSet<u64> {
     let parent_row = |child: &OpenPr| {
         others.iter().find(|row| {
@@ -285,7 +298,8 @@ fn proven_stacked(
     let Some(p) = others.iter().find(|row| row.number == number) else {
         return BTreeSet::new();
     };
-    if p.cross_repository
+    if !p.provable
+        || p.cross_repository
         || p.draft != Some(false)
         || p.head_ref != head_ref
         || p.head_sha != head_sha
@@ -293,7 +307,7 @@ fn proven_stacked(
         return BTreeSet::new();
     }
     let mut proven = BTreeSet::new();
-    for q in others.iter().filter(|q| q.number != number) {
+    for q in others.iter().filter(|q| q.number != number && consider(q)) {
         let mut seen = BTreeSet::new();
         let mut child = q;
         let mut holds = true;
@@ -302,11 +316,14 @@ fn proven_stacked(
             let Some(parent) = parent_row(child) else {
                 break;
             };
-            if parent.draft != Some(false)
-                || !(parent.head_sha == child.head_sha
-                    || is_ancestor(run_gh, repo, &parent.head_sha, &child.head_sha)
-                        .unwrap_or(false))
-            {
+            let linked = parent.head_sha == child.head_sha
+                || *ancestry
+                    .entry((parent.head_sha.clone(), child.head_sha.clone()))
+                    .or_insert_with(|| {
+                        is_ancestor(run_gh, repo, &parent.head_sha, &child.head_sha)
+                            .unwrap_or(false)
+                    });
+            if !child.provable || !parent.provable || parent.draft != Some(false) || !linked {
                 holds = false;
                 break;
             }
@@ -322,6 +339,11 @@ fn proven_stacked(
     }
     proven
 }
+
+/// Ancestry compares made this pass, by `(ancestor, head)`: whether
+/// `ancestor` is in `head`'s history. A failed read is recorded as `false`
+/// (not proven), never retried within the pass.
+pub(super) type AncestryCache = BTreeMap<(String, String), bool>;
 
 /// A `carries_unapproved_commits` refusal also names the move that clears a
 /// Q built on P: retarget Q onto P's head branch, or close it.
@@ -691,6 +713,8 @@ pub(super) struct PassCache {
     /// Commit graphs (`base...head` with parents), by `(base, head)`, read
     /// once per pass.
     graphs: GraphCache,
+    /// Stack-proof ancestry compares ([`proven_stacked`]).
+    ancestry: AncestryCache,
 }
 
 impl PassCache {
@@ -886,7 +910,29 @@ pub(super) fn refusal_with(
         Ok(others) => others,
         Err(error) => return Some(unreadable(error.clone())),
     };
-    let stacked = proven_stacked(run_gh, repo, number, head_ref, head_sha, others);
+    // Walk only the stacks of pull requests that share commits with P.
+    let sharing: BTreeSet<u64> = carried(
+        &Candidate {
+            number,
+            base_ref: base,
+            commits: &own,
+            stacked: &BTreeSet::new(),
+        },
+        others,
+    )
+    .iter()
+    .map(Carried::number)
+    .collect();
+    let stacked = proven_stacked(
+        run_gh,
+        repo,
+        number,
+        head_ref,
+        head_sha,
+        others,
+        &|q| sharing.contains(&q.number),
+        &mut cache.ancestry,
+    );
     let candidate = Candidate {
         number,
         base_ref: base,
@@ -1025,7 +1071,18 @@ fn over_cap_refusal(
     };
     let mut judged = Vec::new();
     let mut probes_left = MAX_REVERSE_PROBES;
-    let stacked = proven_stacked(run_gh, repo, number, head_ref, head_sha, others);
+    // Which pull requests share commits with an over-cap P is not known
+    // before their roots are read, so every one is considered.
+    let stacked = proven_stacked(
+        run_gh,
+        repo,
+        number,
+        head_ref,
+        head_sha,
+        others,
+        &|_| true,
+        &mut cache.ancestry,
+    );
     for q in unrelated(number, base, &stacked, others) {
         let roots = cache
             .roots
@@ -1377,15 +1434,26 @@ fn parse_open_pr(run_gh: RunGh<'_>, repo: &str, node: &Value) -> Result<OpenPr, 
     } else {
         CommitList::OverCap { total }
     };
+    let cross_repository = node.get("isCrossRepository").and_then(Value::as_bool);
+    let draft = node.get("isDraft").and_then(Value::as_bool);
+    let head_ref = text("headRefName")?;
+    let base_ref = text("baseRefName")?;
+    let head_sha = text("headRefOid")?;
+    let provable = node.get("state").and_then(Value::as_str) == Some("OPEN")
+        && cross_repository.is_some()
+        && draft.is_some()
+        && !head_ref.is_empty()
+        && !base_ref.is_empty()
+        && head_sha.len() == 40
+        && head_sha.bytes().all(|byte| byte.is_ascii_hexdigit());
     Ok(OpenPr {
         number,
-        head_ref: text("headRefName")?,
-        base_ref: text("baseRefName")?,
-        head_sha: text("headRefOid")?,
-        cross_repository: node
-            .get("isCrossRepository")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        head_ref,
+        base_ref,
+        head_sha,
+        // An unknown identity is treated as a fork: every use of it then
+        // fails closed (never P's base-branch pull request, never a parent).
+        cross_repository: cross_repository.unwrap_or(true),
         author: node
             .pointer("/author/login")
             .and_then(Value::as_str)
@@ -1398,7 +1466,8 @@ fn parse_open_pr(run_gh: RunGh<'_>, repo: &str, node: &Value) -> Result<OpenPr, 
             .flatten()
             .filter_map(|label| label.get("name").and_then(Value::as_str))
             .find_map(stacked_label_parent),
-        draft: node.get("isDraft").and_then(Value::as_bool),
+        draft,
+        provable,
     })
 }
 

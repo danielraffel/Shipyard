@@ -380,12 +380,13 @@ fn the_guard_admits_the_landed_merge_shape_and_refuses_it_with_one_extra_line() 
         commits: CommitList::Complete(std::iter::once(MERGE.to_owned()).collect()),
         stacked_on: None,
         draft: Some(false),
+        provable: true,
     };
     let listing = json!({"data": {"repository": {"pullRequests": {
         "pageInfo": {"hasNextPage": false, "endCursor": null},
         "nodes": [{
             "number": 11772, "headRefName": q.head_ref, "baseRefName": "main",
-            "headRefOid": Q_HEAD, "isCrossRepository": false, "isDraft": false,
+            "headRefOid": Q_HEAD, "state": "OPEN", "isCrossRepository": false, "isDraft": false,
             "author": {"login": "someone"},
             "carriedCommits": {"totalCount": 1, "nodes": [{"commit": {"oid": MERGE}}]},
         }],

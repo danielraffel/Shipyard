@@ -51,7 +51,7 @@ fn listing(rows: &[Row], forks: Forks<'_>, drafts: Drafts<'_>) -> String {
                 .collect();
             json!({
                 "number": row.number, "headRefName": branch(row.number), "baseRefName": row.base,
-                "headRefOid": row.head, "isCrossRepository": forks.contains(&row.number),
+                "headRefOid": row.head, "state": "OPEN", "isCrossRepository": forks.contains(&row.number),
                 "isDraft": drafts.contains(&row.number),
                 "author": {"login": "someone"},
                 "labels": {"nodes": labels},
@@ -97,6 +97,28 @@ fn run_listed(
     drafts: Drafts<'_>,
     gate: &dyn Fn(u64) -> Judgement,
 ) -> Option<Refusal> {
+    run_counted(
+        rows,
+        listed_rows,
+        p,
+        drafts,
+        gate,
+        &mut PassCache::default(),
+        &std::cell::RefCell::new(Vec::new()),
+    )
+}
+
+/// [`run_listed`] with the pass cache `cache` and every ancestry compare
+/// recorded in `compares` as `of...ancestor`.
+fn run_counted(
+    rows: &[Row],
+    listed_rows: &[Row],
+    p: u64,
+    drafts: Drafts<'_>,
+    gate: &dyn Fn(u64) -> Judgement,
+    cache: &mut PassCache,
+    compares: &std::cell::RefCell<Vec<String>>,
+) -> Option<Refusal> {
     let listed = listing(listed_rows, &[], drafts);
     let run_gh = |argv: &[String]| -> Result<String, String> {
         let joined = argv.join(" ");
@@ -110,6 +132,7 @@ fn run_listed(
                 .and_then(|rest| rest.split('?').next())
                 .unwrap_or_default();
             let (of, ancestor) = range.split_once("...").unwrap_or_default();
+            compares.borrow_mut().push(range.to_owned());
             let row = rows.iter().find(|row| row.head == of);
             let reaches = of == ancestor
                 || row.is_some_and(|row| row.range.iter().any(|(sha, _)| *sha == ancestor));
@@ -138,7 +161,7 @@ fn run_listed(
         p,
         &branch(p),
         parent.head,
-        &mut PassCache::default(),
+        cache,
         &mut judge,
     )
 }
@@ -452,6 +475,42 @@ mod proof {
         )
     }
 
+    /// Review 1754-r8-f2: each ancestry compare is made once per pass, and
+    /// a stacked pull request sharing no commit with P is never walked.
+    #[test]
+    fn each_stack_compare_is_made_once_and_only_for_sharing_prs() {
+        const S_HEAD: &str = "ce00000000000000000000000000000000000000";
+        let [p, r, q] = fresh();
+        // S is on P's branch but its listing shares nothing with P.
+        let s_row = Row {
+            number: 803,
+            base: "feature/800",
+            head: S_HEAD,
+            range: &[(S_HEAD, &[P_HEAD])],
+            own: &[(S_HEAD, &[P_HEAD])],
+            stacked_on: Some(800),
+        };
+        let rows = [p, r, q, s_row];
+        let compares = std::cell::RefCell::new(Vec::new());
+        let mut cache = PassCache::default();
+        for _ in 0..2 {
+            assert_eq!(
+                run_counted(&rows, &rows, 800, &[], &held, &mut cache, &compares),
+                None
+            );
+        }
+        let mut made = compares.into_inner();
+        made.sort();
+        assert_eq!(
+            made,
+            vec![
+                format!("{R_HEAD}...{P_HEAD}"),
+                format!("{Q_HEAD}...{R_HEAD}"),
+            ],
+            "one compare per link, both admissions together, none for S"
+        );
+    }
+
     #[test]
     fn a_proven_stack_never_blocks_its_parent() {
         assert_eq!(run(&fresh(), 800, &held), None);
@@ -479,6 +538,7 @@ fn proven_stacked_needs_a_listed_parent_and_a_readable_ancestry() {
         commits: super::CommitList::Complete(std::collections::BTreeSet::new()),
         stacked_on: Some(1),
         draft: Some(false),
+        provable: true,
     };
     let p = OpenPr {
         number: 1,
@@ -492,12 +552,12 @@ fn proven_stacked_needs_a_listed_parent_and_a_readable_ancestry() {
     let behind = |_: &[String]| -> Result<String, String> { Ok("behind".to_owned()) };
     let both = [p.clone(), child.clone()];
     assert_eq!(
-        super::proven_stacked(&behind, "o/r", 1, "feat/p", "ph", &both),
+        prove(&behind, "o/r", 1, "feat/p", "ph", &both),
         std::iter::once(2).collect()
     );
     // P closed: not in the listing.
     assert!(
-        super::proven_stacked(
+        prove(
             &behind,
             "o/r",
             1,
@@ -508,25 +568,27 @@ fn proven_stacked_needs_a_listed_parent_and_a_readable_ancestry() {
         .is_empty()
     );
     // P listed at another head than the one under admission.
-    assert!(super::proven_stacked(&behind, "o/r", 1, "feat/p", "other", &both).is_empty());
+    assert!(prove(&behind, "o/r", 1, "feat/p", "other", &both).is_empty());
     // Draft unknown.
     let unknown = [
         OpenPr {
             draft: None,
+            provable: true,
             ..p.clone()
         },
         child.clone(),
     ];
-    assert!(super::proven_stacked(&behind, "o/r", 1, "feat/p", "ph", &unknown).is_empty());
+    assert!(prove(&behind, "o/r", 1, "feat/p", "ph", &unknown).is_empty());
     // A draft P.
     let draft = [
         OpenPr {
             draft: Some(true),
+            provable: true,
             ..p.clone()
         },
         child.clone(),
     ];
-    assert!(super::proven_stacked(&behind, "o/r", 1, "feat/p", "ph", &draft).is_empty());
+    assert!(prove(&behind, "o/r", 1, "feat/p", "ph", &draft).is_empty());
     // A draft intermediate: grandchild on the child's branch.
     let grandchild = OpenPr {
         number: 3,
@@ -537,25 +599,113 @@ fn proven_stacked_needs_a_listed_parent_and_a_readable_ancestry() {
     };
     let chain = [p.clone(), child.clone(), grandchild.clone()];
     assert_eq!(
-        super::proven_stacked(&behind, "o/r", 1, "feat/p", "ph", &chain),
+        prove(&behind, "o/r", 1, "feat/p", "ph", &chain),
         [2, 3].into_iter().collect()
     );
     let draft_mid = [
         p.clone(),
         OpenPr {
             draft: Some(true),
+            provable: true,
             ..child.clone()
         },
         grandchild,
     ];
     assert_eq!(
-        super::proven_stacked(&behind, "o/r", 1, "feat/p", "ph", &draft_mid),
+        prove(&behind, "o/r", 1, "feat/p", "ph", &draft_mid),
         std::iter::once(2).collect(),
         "the draft child is stacked, but nothing proves the grandchild through it"
     );
     // Unreadable or diverged ancestry.
     let failing = |_: &[String]| -> Result<String, String> { Err("HTTP 502".to_owned()) };
-    assert!(super::proven_stacked(&failing, "o/r", 1, "feat/p", "ph", &both).is_empty());
+    assert!(prove(&failing, "o/r", 1, "feat/p", "ph", &both).is_empty());
     let diverged = |_: &[String]| -> Result<String, String> { Ok("diverged".to_owned()) };
-    assert!(super::proven_stacked(&diverged, "o/r", 1, "feat/p", "ph", &both).is_empty());
+    assert!(prove(&diverged, "o/r", 1, "feat/p", "ph", &both).is_empty());
+}
+
+/// [`super::proven_stacked`] over every listed pull request, fresh cache.
+fn prove(
+    run_gh: &dyn Fn(&[String]) -> Result<String, String>,
+    repo: &str,
+    number: u64,
+    head_ref: &str,
+    head_sha: &str,
+    others: &[OpenPr],
+) -> std::collections::BTreeSet<u64> {
+    super::proven_stacked(
+        run_gh,
+        repo,
+        number,
+        head_ref,
+        head_sha,
+        others,
+        &|_| true,
+        &mut std::collections::BTreeMap::new(),
+    )
+}
+
+/// Review 1754-r8-f1: every field a stack proof reads must parse strictly.
+/// Each malformed shape of the parent's or the child's listing row leaves the
+/// stack unproven (or the listing unreadable); nothing defaults to "same
+/// repository" or "not a draft".
+#[test]
+fn every_malformed_stack_field_proves_no_stack() {
+    const P_SHA: &str = "d100000000000000000000000000000000000000";
+    const C_SHA: &str = "d200000000000000000000000000000000000000";
+    let row = |number: u64, head_ref: &str, base_ref: &str, head: &str| {
+        json!({"number": number, "state": "OPEN", "headRefName": head_ref,
+            "baseRefName": base_ref, "headRefOid": head, "isCrossRepository": false,
+            "isDraft": false, "author": {"login": "someone"}, "labels": {"nodes": []},
+            "carriedCommits": {"totalCount": 0, "nodes": []}})
+    };
+    let parent = || row(1, "feat/p", "main", P_SHA);
+    let child = || row(2, "feat/child", "feat/p", C_SHA);
+    let behind = |_: &[String]| -> Result<String, String> { Ok("behind".to_owned()) };
+    let no_rest = |argv: &[String]| -> Result<String, String> {
+        Err(format!("not served: {}", argv.join(" ")))
+    };
+    let proves = |p: &serde_json::Value, c: &serde_json::Value| -> bool {
+        let (Ok(p), Ok(c)) = (
+            super::parse_open_pr(&no_rest, "o/r", p),
+            super::parse_open_pr(&no_rest, "o/r", c),
+        ) else {
+            return false;
+        };
+        prove(&behind, "o/r", 1, "feat/p", P_SHA, &[p, c]).contains(&2)
+    };
+    assert!(proves(&parent(), &child()), "control: well formed proves");
+    let mutations: Vec<(&str, serde_json::Value)> = vec![
+        ("isCrossRepository", serde_json::Value::Null),
+        ("isCrossRepository", json!("false")),
+        ("isDraft", serde_json::Value::Null),
+        ("isDraft", json!(0)),
+        ("state", serde_json::Value::Null),
+        ("state", json!("CLOSED")),
+        ("state", json!("MERGED")),
+        ("headRefName", json!("")),
+        ("headRefName", json!(7)),
+        ("baseRefName", json!("")),
+        ("baseRefName", serde_json::Value::Null),
+        ("headRefOid", json!("d1")),
+        ("headRefOid", json!("z".repeat(40))),
+        ("headRefOid", serde_json::Value::Null),
+    ];
+    for (field, value) in &mutations {
+        for side in ["parent", "child"] {
+            let (mut p, mut c) = (parent(), child());
+            let target = if side == "parent" { &mut p } else { &mut c };
+            target[*field] = value.clone();
+            assert!(
+                !proves(&p, &c),
+                "{side} {field} = {value} must prove no stack"
+            );
+            let (mut p, mut c) = (parent(), child());
+            let target = if side == "parent" { &mut p } else { &mut c };
+            target.as_object_mut().expect("object").remove(*field);
+            assert!(
+                !proves(&p, &c),
+                "{side} without {field} must prove no stack"
+            );
+        }
+    }
 }

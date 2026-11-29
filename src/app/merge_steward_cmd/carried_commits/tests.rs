@@ -31,6 +31,7 @@ fn open(number: u64, head_ref: &str, base_ref: &str, head: &str, shas: &[&str]) 
         commits: CommitList::Complete(set(shas)),
         stacked_on: None,
         draft: Some(false),
+        provable: true,
     }
 }
 
@@ -67,7 +68,16 @@ fn proven(number: u64, head_ref: &str, others: &[OpenPr], ancestry: &str) -> BTr
     let mut rows = others.to_vec();
     rows.push(open(number, head_ref, "main", "phead", &[]));
     let run_gh = |_: &[String]| -> Result<String, String> { Ok(ancestry.to_owned()) };
-    super::proven_stacked(&run_gh, "o/r", number, head_ref, "phead", &rows)
+    super::proven_stacked(
+        &run_gh,
+        "o/r",
+        number,
+        head_ref,
+        "phead",
+        &rows,
+        &|_| true,
+        &mut std::collections::BTreeMap::new(),
+    )
 }
 
 fn judge_all(judgement: &Judgement, overlaps: Vec<Carried>) -> Vec<(Carried, Judgement)> {
@@ -218,7 +228,7 @@ fn listing(prs: &[(&OpenPr, usize)]) -> serde_json::Value {
                 "headRefName": pr.head_ref,
                 "baseRefName": pr.base_ref,
                 "headRefOid": pr.head_sha,
-                "isCrossRepository": pr.cross_repository,
+                "state": "OPEN", "isCrossRepository": pr.cross_repository,
                 "isDraft": pr.draft,
                 "author": {"login": "someone"},
                 "carriedCommits": {
@@ -426,28 +436,28 @@ fn stack() -> Vec<OpenPr> {
             11364,
             "feat/real-world-inputs-t6",
             P_HEAD_BRANCH,
-            "t6head",
+            "7600000000000000000000000000000000000006",
             &[P_OWN, T6_OWN],
         ),
         open(
             11365,
             "feat/c5",
             "feat/real-world-inputs-t6",
-            "c5head",
+            "c500000000000000000000000000000000000005",
             &[P_OWN, T6_OWN, CHILD_OWN],
         ),
         open(
             11367,
             "feat/c7",
             "feat/real-world-inputs-t6",
-            "c7head",
+            "c700000000000000000000000000000000000007",
             &[P_OWN, T6_OWN],
         ),
         open(
             11368,
             "feat/c8",
             "feat/real-world-inputs-t6",
-            "c8head",
+            "c800000000000000000000000000000000000008",
             &[P_OWN, T6_OWN],
         ),
     ]
@@ -863,7 +873,7 @@ fn over_cap_listing(number: u64, head_ref: &str, base_ref: &str, head: &str) -> 
             "headRefName": head_ref,
             "baseRefName": base_ref,
             "headRefOid": head,
-            "isCrossRepository": false,
+            "state": "OPEN", "isCrossRepository": false,
             "isDraft": false,
             "author": {"login": "someone"},
             "carriedCommits": {"totalCount": 278, "nodes": []},
@@ -1314,6 +1324,7 @@ fn an_over_cap_candidates_base_branch_pr_and_stacked_prs_are_not_read() {
     // the same Q is read and, carrying P's root unapproved, refuses.
     let draft_p = OpenPr {
         draft: Some(true),
+        provable: true,
         ..p
     };
     let reads = |joined: &str| {

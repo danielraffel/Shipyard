@@ -124,7 +124,11 @@ Q to P (P included) must be an open, non-draft, same-repository pull request
 at its listed head, and each parent's head an ancestor of its child's head
 (one compare per link). A reused or reset branch, a closed or draft parent,
 a fork, or an unreadable compare leaves Q judged like any other pull
-request.
+request. Every listed field the proof reads must be well formed (state
+`OPEN`, `isCrossRepository` and `isDraft` booleans, non-empty branch names,
+a 40-hex head); a malformed row never proves a stack, and an unknown
+`isCrossRepository` counts as a fork. Only the stacks of pull requests that
+share commits with P are walked, and each compare is made once per pass.
 Named residual: a held Q retargeted onto P's branch is stacked on P and
 clears; P's own exact-head approval, over a diff containing those commits, is
 then the only control. The refusal names the move: retarget Q onto P's head
