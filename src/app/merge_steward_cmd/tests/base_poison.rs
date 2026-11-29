@@ -406,3 +406,77 @@ fn red_everywhere_enforce_holds_an_unchanged_member_head_from_the_queue() {
     let shadow = enqueue_in_episode(RedEverywhereMode::Shadow);
     assert_eq!(enqueues(&shadow.calls).len(), 1, "{}", shadow.calls);
 }
+
+/// The merge-queue culprit hold on the real enqueue path: a recorded hold on
+/// this head refuses it under `apply` before any enqueue; `off` and `shadow`
+/// enqueue as before.
+fn enqueue_held_culprit(mode: crate::merge_steward::mq_culprit::MqCulpritMode) -> Outcome {
+    let temp = tempfile::tempdir().expect("temp");
+    let actions = steward_gh(&temp, JUMP_ACCEPTED, &approval());
+    let pr = ready_pr();
+    let mut observation = observation_for(pr.clone(), true);
+    observation.repo = "Generous-Corp/pulp".to_owned();
+    let mut ledger = StewardLedger::default();
+    ledger.mq_culprit.holds.insert(
+        crate::app::merge_steward_cmd::mq_culprit::hold_key("Generous-Corp/pulp", pr.fact.number),
+        crate::app::merge_steward_cmd::mq_culprit::Hold {
+            pr: pr.fact.number,
+            test: "vellum.mirror-install-consumer".to_owned(),
+            checks: vec!["gpu-macos-arm64".to_owned()],
+            groups: vec!["g1".to_owned(), "g2".to_owned()],
+            culprit_head: pr.fact.head_sha.to_ascii_lowercase(),
+            fingerprint: "fp".to_owned(),
+            attributed_at: chrono::Utc::now().to_rfc3339(),
+            same_heads: Vec::new(),
+        },
+    );
+    // A pass that has listed the failed groups already: shadow re-attributes
+    // nothing new.
+    ledger
+        .mq_culprit
+        .catalogue
+        .insert("generous-corp/pulp".to_owned(), Ok(Vec::new()));
+    let mutation_control = mutation_control(&temp, "studio", "studio");
+    let ledger_path = temp.path().join("ledger.json");
+    let mut context =
+        mutation_apply_context(&actions, &observation, &ledger_path, &mutation_control);
+    context.ejection_guards.mq_culprit.mode = mode;
+    let arms = temp
+        .path()
+        .join("state")
+        .join(crate::queue_arm_gate::ARMS_LEDGER);
+    let guards = temp.path().join("guards");
+    fs::create_dir_all(&guards).expect("guards");
+    let (mutation, error) = with_real_guard(&arms, &guards, || {
+        crate::head_approval::with_host_review_default(false, || {
+            enqueue_pull_request(&context, &pr, &queue_policy(), &mut ledger)
+        })
+    });
+    Outcome {
+        mutation,
+        error,
+        calls: fs::read_to_string(temp.path().join("calls")).unwrap_or_default(),
+    }
+}
+
+#[test]
+fn a_recorded_merge_queue_culprit_is_not_enqueued_under_apply_only() {
+    use crate::merge_steward::mq_culprit::MqCulpritMode;
+    let held = enqueue_held_culprit(MqCulpritMode::Apply);
+    assert_eq!(
+        held.mutation.as_deref(),
+        Some("held_mq_culprit:vellum.mirror-install-consumer:2"),
+        "{:?}",
+        held.error
+    );
+    assert!(enqueues(&held.calls).is_empty(), "{}", held.calls);
+    for mode in [MqCulpritMode::Shadow, MqCulpritMode::Off] {
+        let admitted = enqueue_held_culprit(mode);
+        assert_eq!(
+            enqueues(&admitted.calls).len(),
+            1,
+            "{mode:?}: {}",
+            admitted.calls
+        );
+    }
+}

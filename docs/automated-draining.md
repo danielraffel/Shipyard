@@ -1009,6 +1009,70 @@ A member that pushes a new head leaves the episode; the episode ends (and is
 forgotten) when fewer than three members remain. Not yet built: filing an
 issue when an episode lasts a second pass.
 
+## Merge-queue culprit: one pull request failing several merge groups
+
+A merge-queue entry is built on every entry ahead of it, so one broken head
+fails its own merge group and every group stacked on it. On 2026-11-29
+Generous-Corp/vellum#792 sat at the bottom of the queue while the groups of
+#843, #852 and #846, each built on it, failed the same test
+(`vellum.mirror-install-consumer`). After the queue ejected it, a merge of
+`origin/main` gave it a new head, and the same-head re-enqueue refusal,
+which compares head SHAs, no longer recognised it.
+
+The steward reads every `merge_group` workflow run that concluded `failure`
+in the last 24 hours. For each failed group it reads, once, its members (the
+first-parent chain of `Merge pull request #N` commits from the group commit
+down to its merge base with the base branch; the second parent of each is the
+head that entry was queued at) and the tests its failing Actions jobs named in
+a ctest `The following tests FAILED:` block. A step with an infrastructure,
+network or interruption signature names no test, and a failure that names no
+test (a compile error, a crashed step) is not attributed.
+
+A pull request is the culprit for a test when it is alone in a failed group
+that failed it, or the only common member of two or more failed groups that
+failed it, and none of these holds:
+
+* a failed group without it failed the same test (the flake-class rule: the
+  base or a flake, not this pull request);
+* the test matches `known_flaky_tests`;
+* a check that named it is confirmed red on the base by this pass's
+  base-poison reading;
+* any failed group in the window could not be read. Then nothing is
+  attributed and the candidate is reported under `attribution_unread`.
+
+The hold lasts while the head carries the same change as the head that
+failed: the diff fingerprint against its merge base (each changed file's
+name, status, previous name and the `+`/`-` lines of its patch, hashed like
+`git patch-id`). A merge of the base keeps the fingerprint; any edit of the
+pull request's own lines changes it and clears the hold. The hold is kept in
+the ledger for 30 days, so it outlives the 24-hour window. A recorded hold
+whose new head's diff cannot be read stays held (`diff_unread`). A group
+reading that later turns out to include an entry that landed only makes
+attribution more conservative (a larger common set).
+
+```toml
+[auto_merge]
+mq_culprit_hold = "off"   # off (default) | shadow | apply
+```
+
+`off` makes no reads. `shadow` attributes and reports `would_hold`. `apply`
+also refuses admission. Only the steward's own enqueue path checks the hold;
+the native auto-merge backstop arms only pull requests the steward does not
+own, and does not consult it.
+
+| Where | What it shows |
+|---|---|
+| enqueue (apply only) | a held head is not enqueued: `held_mq_culprit:<test>:<failed groups>` |
+| row `blocked_on` | `held_mq_culprit:<test>`, with `blocked_detail` `failed N merge groups` |
+| row `next_action` | author: "Fix the failing test <test> (failed N merge groups); merging main alone won't clear this ..." |
+| repository report `mq_culprit` | `mode`, `decisions` (`held`, `would_hold`, `diff_unread`, `cleared`, with the groups and heads), `summary`, `attribution_unread` |
+| `summary.log` | `mq_culprit=#<pr>:<test>:<n>` and `mq_culprit_unread=#<pr>` on a repository line, only when set |
+
+Reads, when on: one listing of failed merge-group runs a pass (up to three
+pages of 100), and for each failed group not read before one compare, one
+check-run listing and a job and log read per failing job, at most 20 new
+groups a pass. A head's fingerprint is one compare, kept per head.
+
 ## Solo entry: a pull request that must merge alone
 
 Some repositories tag a release only on a commit whose tail is all evidence.

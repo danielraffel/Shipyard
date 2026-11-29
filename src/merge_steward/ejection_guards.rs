@@ -41,6 +41,7 @@
 //! flake_requeue = "shadow"            # off | shadow | apply (see `flake_requeue`)
 //! unstable_advisory_checks = ["zizmor (report only)"]  # default: unset
 //! mq_stall_recover = "off"            # off (default) | shadow, report only (see `mq_stall`)
+//! mq_culprit_hold = "off"             # off (default) | shadow | apply (see `mq_culprit`)
 //! ```
 //!
 //! `red_everywhere` is not an ejection guard but lives in the same table: it
@@ -168,6 +169,10 @@ pub struct EjectionGuards {
     /// merge-group job a runner (`[auto_merge] mq_stall_recover`, default
     /// off; report only). See [`super::mq_stall`].
     pub mq_stall: super::mq_stall::MqStallPolicy,
+    /// The merge-queue culprit hold (`[auto_merge] mq_culprit_hold`, default
+    /// off): a pull request that failed several merge groups is held until
+    /// its own diff changes. See [`super::mq_culprit`].
+    pub mq_culprit: super::mq_culprit::MqCulpritPolicy,
     /// On a base with no merge queue, the checks that are not required and
     /// may be red or pending on a head GitHub reports `UNSTABLE` that the
     /// steward still merges (`[auto_merge] unstable_advisory_checks`). `None`
@@ -217,6 +222,7 @@ impl EjectionGuards {
             dequeue_doomed_groups_error: None,
             flake_requeue: super::flake_requeue::FlakePolicy::for_base(merge_queue),
             mq_stall: super::mq_stall::MqStallPolicy::default(),
+            mq_culprit: super::mq_culprit::MqCulpritPolicy::default(),
             unstable_advisory_checks: None,
             unstable_advisory_checks_error: None,
             repair_unstable_reds: false,
@@ -233,6 +239,7 @@ impl EjectionGuards {
         guards.base_poison = crate::base_health::BasePoisonPolicy::from_table(table, merge_queue);
         guards.flake_requeue = super::flake_requeue::FlakePolicy::from_table(table, merge_queue);
         guards.derived_files = crate::apply_derived::DerivedFilesConfig::from_table(table);
+        guards.mq_culprit = super::mq_culprit::MqCulpritPolicy::from_table(table, merge_queue);
         if merge_queue {
             guards.mq_stall = super::mq_stall::MqStallPolicy::from_table(table);
         }

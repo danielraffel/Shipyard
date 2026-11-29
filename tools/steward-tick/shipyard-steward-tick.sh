@@ -234,10 +234,15 @@ steward_one() {
     pr_stall=$(stall_field pr_stall)
     stall_act=$(stall_field act)
     stall_error=$(stall_field errors)
+    # Merge-queue culprits (`mq_culprit`): #<pr>:<test>:<failed groups> per
+    # held (or, in shadow, would-be held) pull request, and the candidates
+    # whose attribution could not be read. Printed only when non-empty.
+    mq_culprit=$(jq -r '[.repos[]?.mq_culprit?.summary[]? | tostring | gsub("[[:space:][:cntrl:],;=]+";"_")] | join(",")' "$out" 2>/dev/null || true)
+    mq_culprit_unread=$(jq -r '[.repos[]?.mq_culprit?.attribution_unread[]? | "#\(.pr)"] | unique | join(",")' "$out" 2>/dev/null || true)
     # Heads merged over advisory checks that were red or pending (GitHub
     # UNSTABLE, [auto_merge] unstable_advisory_checks): logged, never a gate.
     advisory_not_green=$(jq -r '[.repos[]?.prs[]? | . as $pr | (.mutation // "" | tostring | split(",")[] | select(startswith("advisory_not_green:")) | "#\($pr.number):" + (ltrimstr("advisory_not_green:") | gsub("[[:space:][:cntrl:];=]+";"_")))] | join(",")' "$out" 2>/dev/null || true)
-    echo "$stamp $repo rc=$rc $counts took=${took}s ver=$steward_ver launcher=$launcher_path invariants=$invariants red_everywhere=$red_everywhere recovery_store=$recovery_store${oldest:+ oldest=$oldest}${mq_stall:+ mq_stall=$mq_stall}${pr_stall:+ pr_stall=$pr_stall}${stall_act:+ stall_act=$stall_act}${stall_error:+ stall_error=$stall_error}${advisory_not_green:+ advisory_not_green=$advisory_not_green}" >> "$log_dir/summary.log"
+    echo "$stamp $repo rc=$rc $counts took=${took}s ver=$steward_ver launcher=$launcher_path invariants=$invariants red_everywhere=$red_everywhere recovery_store=$recovery_store${oldest:+ oldest=$oldest}${mq_stall:+ mq_stall=$mq_stall}${pr_stall:+ pr_stall=$pr_stall}${stall_act:+ stall_act=$stall_act}${stall_error:+ stall_error=$stall_error}${mq_culprit:+ mq_culprit=$mq_culprit}${mq_culprit_unread:+ mq_culprit_unread=$mq_culprit_unread}${advisory_not_green:+ advisory_not_green=$advisory_not_green}" >> "$log_dir/summary.log"
   elif grep -q "another steward apply pass is already running" "$out.err" 2>/dev/null; then
     echo "$stamp $repo skipped=lock_busy" >> "$log_dir/summary.log"
   else

@@ -287,6 +287,24 @@ fn admission_outcomes_are_named() {
 }
 
 #[test]
+fn a_merge_queue_culprit_hold_names_the_test_and_the_group_count() {
+    let pr = pr_with(792, &[], "CLEAN", &green_rollup());
+    let (stall, _) = row(
+        &pr,
+        Some("held_mq_culprit:vellum.mirror-install-consumer:4"),
+        GateRead::Unread,
+    );
+    assert_eq!(
+        stall.blocked_on,
+        "held_mq_culprit:vellum.mirror-install-consumer"
+    );
+    assert_eq!(
+        stall.blocked_detail.as_deref(),
+        Some("failed 4 merge groups")
+    );
+}
+
+#[test]
 fn the_summary_counts_tokens_and_lists_the_three_oldest_blocked() {
     let report = |number: u64, token: &str, since: Option<&str>| PrReport {
         number,

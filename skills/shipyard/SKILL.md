@@ -4751,6 +4751,18 @@ red_everywhere` is `shadow` by default; under `enforce` an unchanged member head
 is not enqueued (`held_red_everywhere:<check>`) and `repair_skip` is true. See
 `docs/automated-draining.md` "Red everywhere".
 
+**A row reading `held_mq_culprit:<test>` is the culprit of several failed merge groups; merging the base will not clear it.**
+Under `[auto_merge] mq_culprit_hold = "apply"` (default `off`; `shadow` reports
+`would_hold` only), the steward names a pull request the culprit for a failing
+test when it was alone in a failed merge group that failed it, or the only common
+member of two or more such groups, and no group without it failed the same test.
+It is then not enqueued until its own diff changes: a head that only merges the
+base keeps the same diff fingerprint and stays held. Its `next_action` goes to the
+author: fix the failing test, push once. An unreadable group membership attributes
+nothing and is reported under `attribution_unread`. `summary.log` shows
+`mq_culprit=#<pr>:<test>:<n>`. See `docs/automated-draining.md` "Merge-queue
+culprit".
+
 **Each applying steward pass retires dead recovery requests and reports the store's fill.**
 Pending, unattempted recovery requests whose pull request merged, closed or moved to
 a new head are superseded (so is any older than 7 days); the next pass republishes a

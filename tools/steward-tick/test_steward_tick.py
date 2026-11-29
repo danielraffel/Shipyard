@@ -407,6 +407,25 @@ class StewardTickArchiveTests(unittest.TestCase):
         for field in (" mq_stall=", " pr_stall=", " stall_act=", " stall_error="):
             self.assertNotIn(field, self.summary_line())
 
+    def test_a_merge_queue_culprit_is_a_summary_field(self):
+        self.steward_prints_repo({"mq_culprit": {
+            "mode": "apply",
+            "summary": ["#792:vellum.mirror-install-consumer:4", "#9:a b,c:2"],
+            "attribution_unread": [{"pr": 801, "detail": "x"}, {"pr": 801, "detail": "y"}],
+        }})
+        self.run_tick()
+        line = self.summary_line()
+        self.assertIn(" mq_culprit=#792:vellum.mirror-install-consumer:4,#9:a_b_c:2", line)
+        self.assertIn(" mq_culprit_unread=#801", line)
+
+    def test_no_culprit_fields_from_an_older_binary_or_a_quiet_pass(self):
+        self.steward_prints([], rc=0)
+        self.run_tick()
+        self.assertNotIn(" mq_culprit", self.summary_line())
+        self.steward_prints_repo({"mq_culprit": {"mode": "off"}})
+        self.run_tick()
+        self.assertNotIn(" mq_culprit", self.summary_line())
+
     def test_clean_pass_reports_zero_for_both(self):
         self.steward_prints([{"number": 1, "mutation": "enqueued"}], rc=0)
         self.run_tick()

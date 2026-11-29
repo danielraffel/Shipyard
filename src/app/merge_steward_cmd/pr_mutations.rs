@@ -509,6 +509,12 @@ fn enqueue_pull_request_with_recovery(
     ) {
         return (Some(format!("held_red_everywhere:{check}")), None);
     }
+    // A pull request named the culprit of failed merge groups waits until its
+    // own diff changes; a merge of the base alone does not clear it. See
+    // `mq_culprit`.
+    if let Some(token) = mq_culprit_hold(context, pr, ledger) {
+        return (Some(token), None);
+    }
     let fast_track_jump = matches!(
         admission,
         super::base_poison::Admission::FastTrack { jump: true }
@@ -1326,6 +1332,54 @@ fn same_head_enqueue_refusal(
             .refusal(pr.fact.number, &pr.fact.head_sha)
             .unwrap_or_else(|| "merge-queue state refused enqueue".to_owned())),
     })
+}
+
+/// The culprit hold's verdict on this head ([`super::mq_culprit::evaluate`]),
+/// read through this pass's GitHub transport. Off reads nothing. A hold
+/// created or cleared is saved before the refusal is returned; a save that
+/// fails still refuses (a refusal is the safe side).
+fn mq_culprit_hold(
+    context: &MutationApplyContext<'_>,
+    pr: &ObservedPr,
+    ledger: &mut StewardLedger,
+) -> Option<String> {
+    let policy = &context.ejection_guards.mq_culprit;
+    if policy.mode == crate::merge_steward::mq_culprit::MqCulpritMode::Off {
+        return None;
+    }
+    let run_gh = |argv: &[String]| {
+        context
+            .actions
+            .run_gh(argv)
+            .map_err(|error| error.to_string())
+    };
+    let reads = super::mq_culprit::GhReads {
+        run_gh: &run_gh,
+        repo: &context.observation.repo,
+        base: &context.observation.base,
+    };
+    let base_red = context
+        .base_poison
+        .map(super::base_poison::RepoPoison::confirmed_contexts)
+        .unwrap_or_default();
+    let before = ledger.mq_culprit.holds.clone();
+    let token = super::mq_culprit::evaluate(
+        &super::mq_culprit::Candidate {
+            mode: policy.mode,
+            repo: &context.observation.repo,
+            pr: pr.fact.number,
+            head: &pr.fact.head_sha,
+            known_flaky: &context.ejection_guards.known_flaky_tests,
+            base_red: &base_red,
+        },
+        &reads,
+        &mut ledger.mq_culprit,
+        chrono::Utc::now(),
+    );
+    if ledger.mq_culprit.holds != before {
+        let _ = save_ledger(context.ledger_path, ledger);
+    }
+    token
 }
 
 /// The flake class's reading of one refused same-head ejection

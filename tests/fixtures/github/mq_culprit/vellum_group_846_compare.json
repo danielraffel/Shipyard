@@ -1,0 +1,611 @@
+{
+  "merge_base_commit": {
+    "sha": "ef158702d8bb840aa9924b5014e94828b340952f"
+  },
+  "total_commits": 48,
+  "commits": [
+    {
+      "sha": "8bd06544e2ca5a938d4d34774eee23208d86cffb",
+      "parents": [
+        {
+          "sha": "403c3545f7c7db66c0c88249109ed5a2e1ad8468"
+        }
+      ],
+      "commit": {
+        "message": "fix: scope editor text accessibility by root"
+      }
+    },
+    {
+      "sha": "0bc9aceb7bf96d6f8a19aa17ba5e850737c230c2",
+      "parents": [
+        {
+          "sha": "8bd06544e2ca5a938d4d34774eee23208d86cffb"
+        },
+        {
+          "sha": "a89c98efe5d17798095050056e7f6d98988a25da"
+        }
+      ],
+      "commit": {
+        "message": "Merge origin/main into repair-2"
+      }
+    },
+    {
+      "sha": "a6eb9fa03793a0b1602aee89ce6034ff69838d8f",
+      "parents": [
+        {
+          "sha": "0bc9aceb7bf96d6f8a19aa17ba5e850737c230c2"
+        }
+      ],
+      "commit": {
+        "message": "fix: preserve scoped accessibility registrations"
+      }
+    },
+    {
+      "sha": "98370f9d2386438b946b0a416c40d20cbb833881",
+      "parents": [
+        {
+          "sha": "a6eb9fa03793a0b1602aee89ce6034ff69838d8f"
+        }
+      ],
+      "commit": {
+        "message": "fix: clean up owner-scoped text nodes"
+      }
+    },
+    {
+      "sha": "5d59cddd873a8ed8195f7b620476c0d57f51c6bb",
+      "parents": [
+        {
+          "sha": "98370f9d2386438b946b0a416c40d20cbb833881"
+        }
+      ],
+      "commit": {
+        "message": "fix: retain text accessibility identifiers"
+      }
+    },
+    {
+      "sha": "01fe3132fb77a8b770a52c72dbe914a22cce3f4a",
+      "parents": [
+        {
+          "sha": "ef0b574302af7b9e8b358d03f7828c41de4369ab"
+        },
+        {
+          "sha": "a89c98efe5d17798095050056e7f6d98988a25da"
+        }
+      ],
+      "commit": {
+        "message": "Merge remote-tracking branch 'origin/main' into HEAD"
+      }
+    },
+    {
+      "sha": "1e1823570ea4f2b23c6d9930681dd855427edb94",
+      "parents": [
+        {
+          "sha": "5d59cddd873a8ed8195f7b620476c0d57f51c6bb"
+        }
+      ],
+      "commit": {
+        "message": "fix: retain accessibility lookup results"
+      }
+    },
+    {
+      "sha": "d522e2f80d1b7567610621ac2c309bb4c740287c",
+      "parents": [
+        {
+          "sha": "1e1823570ea4f2b23c6d9930681dd855427edb94"
+        },
+        {
+          "sha": "36ad2bb655f6c2ccfa4d969923288e1dcc43871f"
+        }
+      ],
+      "commit": {
+        "message": "Merge origin/main into repair-lane-3-791"
+      }
+    },
+    {
+      "sha": "e777cc660146ff59a37079be3fff7674617dc0a7",
+      "parents": [
+        {
+          "sha": "d522e2f80d1b7567610621ac2c309bb4c740287c"
+        }
+      ],
+      "commit": {
+        "message": "fix: provide default text accessibility backend"
+      }
+    },
+    {
+      "sha": "07743e2f4885153a5e5c04dc5f3f7c5a1b261ab6",
+      "parents": [
+        {
+          "sha": "e777cc660146ff59a37079be3fff7674617dc0a7"
+        }
+      ],
+      "commit": {
+        "message": "fix: complete owner scoped accessibility backends"
+      }
+    },
+    {
+      "sha": "ccf487fff595faa31719e888675c3f88a020184a",
+      "parents": [
+        {
+          "sha": "07743e2f4885153a5e5c04dc5f3f7c5a1b261ab6"
+        }
+      ],
+      "commit": {
+        "message": "fix: record text accessibility framework sources"
+      }
+    },
+    {
+      "sha": "fd5d90b9c48c37b4b154dc2efa1be3a9e91d9ba9",
+      "parents": [
+        {
+          "sha": "ccf487fff595faa31719e888675c3f88a020184a"
+        }
+      ],
+      "commit": {
+        "message": "fix: keep Windows text backend on mirrored provider"
+      }
+    },
+    {
+      "sha": "ae0521d94f9dc5df415d6a1978d4451ece53a2cf",
+      "parents": [
+        {
+          "sha": "fd5d90b9c48c37b4b154dc2efa1be3a9e91d9ba9"
+        }
+      ],
+      "commit": {
+        "message": "fix: stop referencing removed Windows text backend"
+      }
+    },
+    {
+      "sha": "944c3d0329a4401c600e10d480fb76a674cbd530",
+      "parents": [
+        {
+          "sha": "ae0521d94f9dc5df415d6a1978d4451ece53a2cf"
+        }
+      ],
+      "commit": {
+        "message": "fix: keep shared accessibility elements parentless"
+      }
+    },
+    {
+      "sha": "c4c9a762922216bbeae8675e6c6464924e02586a",
+      "parents": [
+        {
+          "sha": "944c3d0329a4401c600e10d480fb76a674cbd530"
+        },
+        {
+          "sha": "80d5500f7ddec654f4d2cef65370b626939ecc87"
+        }
+      ],
+      "commit": {
+        "message": "Merge origin/main into lane/d9-macos-a11y-host"
+      }
+    },
+    {
+      "sha": "4bb01d34422cfb2c40a1c7855eeb0740b6ba98bb",
+      "parents": [
+        {
+          "sha": "c4c9a762922216bbeae8675e6c6464924e02586a"
+        }
+      ],
+      "commit": {
+        "message": "fix: keep macOS text accessibility public backend functions out of anonymous namespace"
+      }
+    },
+    {
+      "sha": "b46f1419bcc2f682bc92e0089314140ba862233b",
+      "parents": [
+        {
+          "sha": "4bb01d34422cfb2c40a1c7855eeb0740b6ba98bb"
+        }
+      ],
+      "commit": {
+        "message": "fix: balance accessibility wrapper retains and keep native subviews in editor accessibility children"
+      }
+    },
+    {
+      "sha": "bea7d8483179fb5b3c5a671e2bcada959419b239",
+      "parents": [
+        {
+          "sha": "b46f1419bcc2f682bc92e0089314140ba862233b"
+        }
+      ],
+      "commit": {
+        "message": "fix: propagate aria-hidden through editor accessibility exposure flags"
+      }
+    },
+    {
+      "sha": "b213580ed7bef6f64a39cd01621ac21ba958e2a1",
+      "parents": [
+        {
+          "sha": "bea7d8483179fb5b3c5a671e2bcada959419b239"
+        },
+        {
+          "sha": "b85818182b9821056ae14227f52b7a963a45715e"
+        }
+      ],
+      "commit": {
+        "message": "fix: classify accessibility tests and align editor exposure with viewport"
+      }
+    },
+    {
+      "sha": "9e3526c39cba4cae1566f862ed40b0091fb75184",
+      "parents": [
+        {
+          "sha": "b213580ed7bef6f64a39cd01621ac21ba958e2a1"
+        }
+      ],
+      "commit": {
+        "message": "fix: register native geometry test before the framework source guard"
+      }
+    },
+    {
+      "sha": "026271b5815f5914c129ecadff9d33de5c5bbc67",
+      "parents": [
+        {
+          "sha": "9e3526c39cba4cae1566f862ed40b0091fb75184"
+        }
+      ],
+      "commit": {
+        "message": "fix: record accessibility geometry as a non-compilable private header"
+      }
+    },
+    {
+      "sha": "1286f566a5102ac3f1440e8bc837656b9eadc451",
+      "parents": [
+        {
+          "sha": "01fe3132fb77a8b770a52c72dbe914a22cce3f4a"
+        },
+        {
+          "sha": "212b51c44f02f4131664ca6f6b108ac2b98b9a55"
+        }
+      ],
+      "commit": {
+        "message": "Merge origin/main into lane/d9-macos-a11y-tests"
+      }
+    },
+    {
+      "sha": "9a09a3029b27b75cfefb3aa4245a9d20e2b891c6",
+      "parents": [
+        {
+          "sha": "026271b5815f5914c129ecadff9d33de5c5bbc67"
+        }
+      ],
+      "commit": {
+        "message": "fix: scope the default text accessibility backend off native platforms"
+      }
+    },
+    {
+      "sha": "36fdfb50f692d1f457756132a40dad1b23de3c75",
+      "parents": [
+        {
+          "sha": "9a09a3029b27b75cfefb3aa4245a9d20e2b891c6"
+        },
+        {
+          "sha": "212b51c44f02f4131664ca6f6b108ac2b98b9a55"
+        }
+      ],
+      "commit": {
+        "message": "Merge origin/main into lane/d9-macos-a11y-host"
+      }
+    },
+    {
+      "sha": "fcc7c703c2c310a4c26b4a60d96e073be0b396c2",
+      "parents": [
+        {
+          "sha": "36fdfb50f692d1f457756132a40dad1b23de3c75"
+        },
+        {
+          "sha": "bfff75d6cbef5901a7a85f90c6f0cf721a31f746"
+        }
+      ],
+      "commit": {
+        "message": "Merge origin/main"
+      }
+    },
+    {
+      "sha": "e1bb0c67004b562ded0c6a9e2d23bd1f98e217f0",
+      "parents": [
+        {
+          "sha": "fcc7c703c2c310a4c26b4a60d96e073be0b396c2"
+        },
+        {
+          "sha": "88f0e136a9c29b35ef01247b4ba465cfe8f1cec7"
+        }
+      ],
+      "commit": {
+        "message": "Merge origin/main into lane/d9-macos-a11y-host"
+      }
+    },
+    {
+      "sha": "b0ffa295cec637c174e264505da76d33b3e570f5",
+      "parents": [
+        {
+          "sha": "1286f566a5102ac3f1440e8bc837656b9eadc451"
+        },
+        {
+          "sha": "88f0e136a9c29b35ef01247b4ba465cfe8f1cec7"
+        }
+      ],
+      "commit": {
+        "message": "Merge origin/main into lane/d9-macos-a11y-tests"
+      }
+    },
+    {
+      "sha": "f1084bf5bc45ab88702b9f8a5a2249256bbdef91",
+      "parents": [
+        {
+          "sha": "b0ffa295cec637c174e264505da76d33b3e570f5"
+        },
+        {
+          "sha": "e1bb0c67004b562ded0c6a9e2d23bd1f98e217f0"
+        }
+      ],
+      "commit": {
+        "message": "Merge remote-tracking branch 'origin/lane/d9-macos-a11y-host' into lane/d9-macos-a11y-tests"
+      }
+    },
+    {
+      "sha": "9cc25904dbb702bf879720b541146bda08f15e93",
+      "parents": [
+        {
+          "sha": "f1084bf5bc45ab88702b9f8a5a2249256bbdef91"
+        },
+        {
+          "sha": "12bf2de39fc6a69805db73633a66617c46989a33"
+        }
+      ],
+      "commit": {
+        "message": "Merge remote-tracking branch 'origin/main' into lane/d9-macos-a11y-tests"
+      }
+    },
+    {
+      "sha": "83c95a493bce8a7f304dc8b78413b544b9f9521c",
+      "parents": [
+        {
+          "sha": "9cc25904dbb702bf879720b541146bda08f15e93"
+        }
+      ],
+      "commit": {
+        "message": "test: cover owner-scoped text accessibility and the +1 lookup retain"
+      }
+    },
+    {
+      "sha": "d314a520edc40ce2df400c8dbb18b353d87c9991",
+      "parents": [
+        {
+          "sha": "83c95a493bce8a7f304dc8b78413b544b9f9521c"
+        }
+      ],
+      "commit": {
+        "message": "test: expect the editor view to drop aria-hidden elements"
+      }
+    },
+    {
+      "sha": "7ae1fa75bbe4cae3be3e4acd21f9307caf48bac2",
+      "parents": [
+        {
+          "sha": "d314a520edc40ce2df400c8dbb18b353d87c9991"
+        },
+        {
+          "sha": "5fad074405ff4f4dd86462236ca9ee71a89e2dd3"
+        }
+      ],
+      "commit": {
+        "message": "Merge origin/main into lane/d9-macos-a11y-tests"
+      }
+    },
+    {
+      "sha": "8ded8c6b3f59a4fb282c44790495ff81a65a0639",
+      "parents": [
+        {
+          "sha": "e1bb0c67004b562ded0c6a9e2d23bd1f98e217f0"
+        },
+        {
+          "sha": "3e9fb100ee398ef940f97e2ec54ad3bbcfdb3426"
+        }
+      ],
+      "commit": {
+        "message": "Merge origin/main into lane/d9-macos-a11y-host"
+      }
+    },
+    {
+      "sha": "609d5bc72ca21441094c1935731c97a7891ff57d",
+      "parents": [
+        {
+          "sha": "7ae1fa75bbe4cae3be3e4acd21f9307caf48bac2"
+        },
+        {
+          "sha": "8ded8c6b3f59a4fb282c44790495ff81a65a0639"
+        }
+      ],
+      "commit": {
+        "message": "Merge the rebuilt lane/d9-macos-a11y-host into lane/d9-macos-a11y-tests"
+      }
+    },
+    {
+      "sha": "75d9ac66d18771cbd3939c42bc9c446fcf661cf5",
+      "parents": [
+        {
+          "sha": "63db22bdad29dd0958cfbe413757bbad4ad327f3"
+        }
+      ],
+      "commit": {
+        "message": "test(provenance): fail clearly when authority tests run in a partial clone"
+      }
+    },
+    {
+      "sha": "0b05702c77f9861fd266d55c2cb5b9d09cfa3513",
+      "parents": [
+        {
+          "sha": "609d5bc72ca21441094c1935731c97a7891ff57d"
+        },
+        {
+          "sha": "98dd86cfb3c7e6ca44cbe9a030bbf68ccc528ab6"
+        }
+      ],
+      "commit": {
+        "message": "Merge remote-tracking branch 'origin/main' into HEAD"
+      }
+    },
+    {
+      "sha": "9d90d4ca5840f2aabb1034f8efd58e968784e686",
+      "parents": [
+        {
+          "sha": "98dd86cfb3c7e6ca44cbe9a030bbf68ccc528ab6"
+        }
+      ],
+      "commit": {
+        "message": "build(deps): clear dependabot alerts in pulp-react and jsx-runtime lockfiles"
+      }
+    },
+    {
+      "sha": "79dd96d30f2bd811a6f4c73ba8fca7d79dbb8cd5",
+      "parents": [
+        {
+          "sha": "75d9ac66d18771cbd3939c42bc9c446fcf661cf5"
+        },
+        {
+          "sha": "a563a7a70457181faf57d0b170a9e80344a7e257"
+        }
+      ],
+      "commit": {
+        "message": "Merge origin/main into repair branch"
+      }
+    },
+    {
+      "sha": "2f39243c28a36546597ed3a2e227b4174486af0c",
+      "parents": [
+        {
+          "sha": "79dd96d30f2bd811a6f4c73ba8fca7d79dbb8cd5"
+        }
+      ],
+      "commit": {
+        "message": "test(provenance): cover partial clone repair"
+      }
+    },
+    {
+      "sha": "285e05bbd6c16e61e4d9d8efd864c48fc35ce1e5",
+      "parents": [
+        {
+          "sha": "a563a7a70457181faf57d0b170a9e80344a7e257"
+        }
+      ],
+      "commit": {
+        "message": "ci: build the SDK once on pull requests and queue runs that cannot touch the link"
+      }
+    },
+    {
+      "sha": "53791662eaa1d1286be3fbc463ca40dfc5ca8256",
+      "parents": [
+        {
+          "sha": "9d90d4ca5840f2aabb1034f8efd58e968784e686"
+        },
+        {
+          "sha": "b700331bb156b029b3a1549b260abe52a0955c04"
+        }
+      ],
+      "commit": {
+        "message": "fix(deps): restore npm 10 lockfile compatibility and merge main"
+      }
+    },
+    {
+      "sha": "71e3b429caa616f2fd0e38097a5120f9b68f5271",
+      "parents": [
+        {
+          "sha": "285e05bbd6c16e61e4d9d8efd864c48fc35ce1e5"
+        },
+        {
+          "sha": "a3ce0f3f476338d05d1b22814d43567cd25a1acb"
+        }
+      ],
+      "commit": {
+        "message": "fix: fail closed when selecting the SDK reproducibility proof"
+      }
+    },
+    {
+      "sha": "0e5c0e34040448c70c198bc89e22a3b36a523458",
+      "parents": [
+        {
+          "sha": "2f39243c28a36546597ed3a2e227b4174486af0c"
+        },
+        {
+          "sha": "fc3e5b6289f9593b71456fe9e73988bcc323abb8"
+        }
+      ],
+      "commit": {
+        "message": "Merge remote-tracking branch 'origin/main' into repair843"
+      }
+    },
+    {
+      "sha": "69f2a0daf540655c904a4a651a0108a62d74f1c4",
+      "parents": [
+        {
+          "sha": "0b05702c77f9861fd266d55c2cb5b9d09cfa3513"
+        },
+        {
+          "sha": "fc3e5b6289f9593b71456fe9e73988bcc323abb8"
+        }
+      ],
+      "commit": {
+        "message": "Merge origin/main into lane/d9-macos-a11y-tests"
+      }
+    },
+    {
+      "sha": "aa92e763c4ca1c403eedc0a3f2731abf5d1a7225",
+      "parents": [
+        {
+          "sha": "ef158702d8bb840aa9924b5014e94828b340952f"
+        },
+        {
+          "sha": "69f2a0daf540655c904a4a651a0108a62d74f1c4"
+        }
+      ],
+      "commit": {
+        "message": "Merge pull request #792 from Generous-Corp/lane/d9-macos-a11y-tests"
+      }
+    },
+    {
+      "sha": "e8ae2a7d893079061519acb54699eebfb1cf2308",
+      "parents": [
+        {
+          "sha": "aa92e763c4ca1c403eedc0a3f2731abf5d1a7225"
+        },
+        {
+          "sha": "0e5c0e34040448c70c198bc89e22a3b36a523458"
+        }
+      ],
+      "commit": {
+        "message": "Merge pull request #843 from Generous-Corp/fix/authority-tests-partial-clone"
+      }
+    },
+    {
+      "sha": "9dd9716ebed219ca4fdb3fcad4e29832837de07a",
+      "parents": [
+        {
+          "sha": "e8ae2a7d893079061519acb54699eebfb1cf2308"
+        },
+        {
+          "sha": "71e3b429caa616f2fd0e38097a5120f9b68f5271"
+        }
+      ],
+      "commit": {
+        "message": "Merge pull request #852 from Generous-Corp/ci/sdk-single-build-on-pr"
+      }
+    },
+    {
+      "sha": "0eb67df423687ebcec299113091bdaf3d738d7fe",
+      "parents": [
+        {
+          "sha": "9dd9716ebed219ca4fdb3fcad4e29832837de07a"
+        },
+        {
+          "sha": "53791662eaa1d1286be3fbc463ca40dfc5ca8256"
+        }
+      ],
+      "commit": {
+        "message": "Merge pull request #846 from Generous-Corp/chore/deps-dependabot-alerts"
+      }
+    }
+  ]
+}

@@ -513,6 +513,18 @@ fn arm_candidate(facts: &RowFacts<'_>, policy: &StewardPolicy) -> (Stall, SinceH
     if let Some((token, detail)) = generated_path_wait(&parts) {
         return green(token, green_since(), detail);
     }
+    // `held_mq_culprit:<test>:<groups>`: the row names the test, the detail
+    // the group count. See `mq_culprit`.
+    if let Some((test, groups)) = parts
+        .iter()
+        .find_map(|part| super::mq_culprit::parse_token(part))
+    {
+        return green(
+            format!("{}{test}", super::mq_culprit::TOKEN_PREFIX),
+            green_since(),
+            Some(format!("failed {groups} merge groups")),
+        );
+    }
     if let Some(part) = parts.iter().find(|part| {
         part.starts_with("carries_unapproved_commits")
             || part.starts_with("carried_commits_over_cap")

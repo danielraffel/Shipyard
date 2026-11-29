@@ -389,6 +389,7 @@ fn callers_move(kind: &str, facts: &Facts<'_>, stall: &Stall) -> Option<NextActi
             ),
         ),
         "ejected_same_head" => ejected_same_head(facts),
+        "held_mq_culprit" => mq_culprit(facts),
         "carries_unapproved_commits" => NextAction::new(
             Actor::Author,
             format!(
@@ -670,6 +671,28 @@ fn ejected_same_head(facts: &Facts<'_>) -> NextAction {
         )
     };
     NextAction::new(Actor::Author, action)
+}
+
+/// A head the steward holds as the culprit of failed merge groups: the
+/// author fixes the test; a merge of the base alone does not clear it.
+fn mq_culprit(facts: &Facts<'_>) -> NextAction {
+    let Facts {
+        arg,
+        base,
+        number,
+        repo,
+        detail,
+        ..
+    } = facts;
+    NextAction::new(
+        Actor::Author,
+        format!(
+            "Fix the failing test {arg} ({}); merging {base} alone won't clear this: the \
+             steward holds this pull request until its own diff changes. `shipyard diagnose \
+             --pr {number} --repo {repo}` names the failure; fix it and push once.",
+            detail.unwrap_or("failed merge groups")
+        ),
+    )
 }
 
 fn excluded_label(label: &str) -> NextAction {
@@ -1127,6 +1150,25 @@ mod tests {
         assert_eq!(next.actor, Actor::Author);
         assert!(next.action.contains("merge main once"), "{next:?}");
         assert!(next.action.contains("does not re-enqueue"), "{next:?}");
+    }
+
+    #[test]
+    fn a_merge_queue_culprit_is_the_authors_and_a_merge_of_main_does_not_clear_it() {
+        let next = next(
+            "held_mq_culprit:vellum.mirror-install-consumer",
+            Some("failed 4 merge groups"),
+            true,
+            "CLEAN",
+        );
+        assert_eq!(next.actor, Actor::Author);
+        assert!(
+            next.action.starts_with(
+                "Fix the failing test vellum.mirror-install-consumer (failed 4 merge groups); \
+                 merging main alone won't clear this"
+            ),
+            "{next:?}"
+        );
+        assert!(next.actionable());
     }
 
     #[test]

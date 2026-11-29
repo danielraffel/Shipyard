@@ -281,6 +281,11 @@ struct RepoReport {
     /// was not observed.
     #[serde(skip_serializing_if = "Option::is_none")]
     flake_requeue: Option<flake_requeue::RepoStatus>,
+    /// Pull requests held as the culprit of several failed merge groups, and
+    /// candidates whose attribution could not be read ([`mq_culprit`]).
+    /// Absent when the repository was not observed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mq_culprit: Option<mq_culprit::RepoStatus>,
     /// The tick-start invariants ([`invariants`]): `{id, ok, detail, fix}`
     /// per check. Absent when they are off or the repository was not
     /// observed.
@@ -402,6 +407,10 @@ struct StewardLedger {
     /// root-cause issues. See `flake_requeue`.
     #[serde(default, skip_serializing_if = "flake_requeue::State::is_empty")]
     flake_requeue: flake_requeue::State,
+    /// Failed merge groups read, culprit holds and head fingerprints. See
+    /// `mq_culprit`.
+    #[serde(default, skip_serializing_if = "mq_culprit::State::is_empty")]
+    mq_culprit: mq_culprit::State,
     /// CI-health conditions currently active, keyed by repository and condition.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     ci_health_seen: BTreeSet<String>,
@@ -1992,6 +2001,7 @@ fn deferred_rate_limit_repo_report(
         infra_rerun: None,
         red_everywhere: None,
         flake_requeue: None,
+        mq_culprit: None,
         invariants: Vec::new(),
         solo_entry: None,
         recovery_store: None,
@@ -2030,6 +2040,7 @@ fn unreadable_repo_report(
         infra_rerun: None,
         red_everywhere: None,
         flake_requeue: None,
+        mq_culprit: None,
         invariants: Vec::new(),
         solo_entry: None,
         recovery_store: None,
@@ -2118,6 +2129,7 @@ fn append_unmatched_recovery_errors(
             infra_rerun: None,
             red_everywhere: None,
             flake_requeue: None,
+            mq_culprit: None,
             invariants: Vec::new(),
             solo_entry: None,
             recovery_store: None,
@@ -2166,6 +2178,7 @@ fn persist_final_ledger(
             infra_rerun: None,
             red_everywhere: None,
             flake_requeue: None,
+            mq_culprit: None,
             invariants: Vec::new(),
             solo_entry: None,
             recovery_store: None,
@@ -2342,6 +2355,7 @@ pub(super) mod infra_rerun;
 pub(super) mod invariants;
 mod ledger;
 mod merge_group_stall;
+mod mq_culprit;
 mod mq_stall;
 mod mutation_outcome;
 mod native_arm;

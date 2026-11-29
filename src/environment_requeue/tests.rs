@@ -261,9 +261,9 @@ impl FakeGh {
     fn call(&self, args: &[String]) -> Result<String, String> {
         assert_eq!(args[0], "api");
         self.answers
-            .get(&args[1])
+            .get(args.last().expect("path"))
             .cloned()
-            .unwrap_or_else(|| Err(format!("unexpected call {}", args[1])))
+            .unwrap_or_else(|| Err(format!("unexpected call {}", args.last().expect("path"))))
     }
 }
 
@@ -417,9 +417,9 @@ fn assess_group(
     }
     let gh = |args: &[String]| {
         answers
-            .get(&args[1])
+            .get(args.last().expect("path"))
             .cloned()
-            .unwrap_or_else(|| Err(format!("unexpected call {}", args[1])))
+            .unwrap_or_else(|| Err(format!("unexpected call {}", args.last().expect("path"))))
     };
     assess(&gh, REPO, &report, true).expect("applies")
 }
@@ -900,9 +900,9 @@ fn assess_flaky(
     }
     let gh = |args: &[String]| {
         answers
-            .get(&args[1])
+            .get(args.last().expect("path"))
             .cloned()
-            .unwrap_or_else(|| Err(format!("unexpected call {}", args[1])))
+            .unwrap_or_else(|| Err(format!("unexpected call {}", args.last().expect("path"))))
     };
     assess_with(&gh, REPO, &report, true, Some(&known)).expect("applies")
 }

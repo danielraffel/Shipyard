@@ -765,8 +765,10 @@ fn failed_required_checks(
     Ok(failed)
 }
 
-/// Read every failing step of one failing required Actions job.
-fn read_job(
+/// Read every failing step of one failing required Actions job. Shared with
+/// the steward's merge-queue culprit attribution, which reads the failing
+/// tests of each failed merge group the same way.
+pub(crate) fn read_job(
     run_gh: RunGh<'_>,
     repo: &str,
     check: &str,
@@ -786,7 +788,9 @@ fn read_job(
              evidence of anything"
         ));
     }
-    let log = api(run_gh, format!("repos/{repo}/actions/jobs/{job_id}/logs")).map_err(|error| {
+    // Logs carry ANSI colour; the shared reader asks `gh` (and `ghapp`, which
+    // neutralises them) to return them instead of withholding the response.
+    let log = crate::gate_cost::fetch_job_log(run_gh, repo, job_id).map_err(|error| {
         format!("the log of `{check}` [job {job_id}] could not be read ({error})")
     })?;
     Ok(failing
