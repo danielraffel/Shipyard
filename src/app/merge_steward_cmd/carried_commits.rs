@@ -16,9 +16,19 @@
 //!
 //! * Q is P's own base-branch pull request (same repository, Q's head branch
 //!   is P's base); a properly stacked P never targets the steward's base.
-//! * Q is stacked on P, directly or transitively (following Q's base branch
-//!   through other open pull requests' head branches reaches P's head
-//!   branch): Q builds on P.
+//! * Q is proven stacked on P, directly or transitively ([`proven_stacked`]):
+//!   following Q's base branch through open pull requests' head branches
+//!   reaches P, every parent on the way (P included) is an open, non-draft,
+//!   same-repository pull request at its listed head, and each parent's head
+//!   is an ancestor of its child's (one compare per link). A name chain alone
+//!   proves nothing; a reused or reset branch, a closed or draft parent, a
+//!   fork, or an unreadable compare leaves Q to be judged. Every listed field
+//!   the proof reads is parsed strictly (state `OPEN`, `isCrossRepository`
+//!   and `isDraft` booleans, non-empty branch names, a 40-hex head); a row
+//!   that is malformed never proves a stack, and an unknown
+//!   `isCrossRepository` is taken as a fork everywhere. Only the stacks of
+//!   pull requests that share commits with P are walked, and each compare is
+//!   made once per pass.
 //! * Q only inherits the commit: Q "introduced" a commit only if it is in Q's
 //!   own diff against Q's own base branch (`Q.base...Q.head`), not merely
 //!   reachable from Q. A pull request stacked on another branch therefore
@@ -26,43 +36,17 @@
 //!   keeps P admissible when P's own commit reached Q through a chain. A pull
 //!   request that merges another pull request's branch still has those
 //!   commits in its own diff and is still caught.
-//! * Never excused by ancestry alone: a Q that contains P's whole head (Q
-//!   built on P while targeting the base, or Q merged P back in) is judged
-//!   like any other Q. Head ancestry cannot say which pull request introduced
-//!   a shared commit, so the commits both ranges hold clear P only while Q's
-//!   listed head is approved, without a HOLD, or once they are on the base,
-//!   with one exception, the declared older parent: when Q declares the
-//!   stack (Q is labelled `stacked:<P>`, or reaches P through a chain of
-//!   open pull requests' `stacked:<n>` labels and base branches), P was
-//!   opened before Q, and Q's own diff holds P's exact head, a shared commit
-//!   on P's first-parent chain is P's own even though it is on Q's
-//!   first-parent chain too (Q branched off P's line). The label never clears
-//!   anything by itself; it only unlocks that graph proof, and its `labeled`
-//!   event names who declared the stack. `Supersedes #n` and the
-//!   clean-replacement marker are never read here: they say P is to be
-//!   closed, not merged. Commits P merged in (off P's first-parent chain), an
-//!   undeclared Q, a Q built on an older head of P's, and a P opened after Q
-//!   stay refused, and the refusal detail names which of the three it was
-//!   and the fix. Named residual: a Q labelled `stacked:P` whose author
-//!   opened P first and reset it onto Q's held commits is cleared; the label
-//!   event names who declared it.
-//! * Q merged P's branch without being stacked on it: a shared commit counts
-//!   against P only when it is on Q's first-parent chain (`Q.base..Q.head`
-//!   walked through first parents) or is not on P's own first-parent chain
-//!   (`base..P.head`). A commit on P's first-parent chain that reached Q only
-//!   through a merge's second parent is P's own, so it does not hold P; when
-//!   every shared commit is P's own, Q is cleared, and a refusal P still gets
-//!   from another pull request says "#Q merged or built on #P's branch; not
-//!   carried".
-//!   The real catches remain: P merging held work in (the held commits are
-//!   P's second parent, so not on P's first-parent chain) and P built
-//!   straight on commits on Q's own first-parent chain (on both chains). A
-//!   first-parent read that fails or is over the cap keeps the overlap.
-//!   Named residual: P built straight on commits that held Q itself took in
-//!   through a merge's second parent (Q = merge(Q.base, X) with P on X, or Q's
-//!   tip re-hung as merge(Q.base, old tip)) is cleared. The commit graph
-//!   cannot tell that from Q having merged P's branch, so X lands under P's
-//!   own approval; P's reviewer reviews X as P's diff.
+//! * Never excused otherwise: not head ancestry, not a `stacked:<n>` label,
+//!   not the opening order, not `Supersedes #n` or the clean-replacement
+//!   marker, and not which first-parent chain a shared commit sits on. The
+//!   commit graph cannot say whether Q branched off P or P took Q's commits,
+//!   so a Q that targets the base and carries P's commits (or P carrying
+//!   Q's) refuses until Q's current head is approved. A stacked child must
+//!   target its parent's branch (`shipyard pr --stacked-on <n>`): then it is
+//!   stacked on P above, and never blocks its parent. Named residual: a held
+//!   Q retargeted onto P's branch is stacked on P and clears; P's own
+//!   exact-head approval, over a diff containing those commits, is then the
+//!   only control.
 //! * A carried commit whose change is already on the base under other shas
 //!   (a merge that only re-applies landed content, a cherry-pick with the
 //!   base's patch-id and matching changed entries): see [`landed`]. The
@@ -148,8 +132,8 @@ const SHAS_NAMED: usize = 10;
 /// Every open pull request with its first commits, paged.
 const OPEN_PULL_COMMITS_QUERY: &str = "query($owner:String!,$name:String!,$cursor:String){\
      repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:50,after:$cursor){\
-     pageInfo{hasNextPage endCursor} nodes{number headRefName headRefOid baseRefName \
-     isCrossRepository author{login} labels(first:50){nodes{name}} \
+     pageInfo{hasNextPage endCursor} nodes{number state headRefName headRefOid baseRefName \
+     isCrossRepository isDraft author{login} labels(first:50){nodes{name}} \
      carriedCommits:commits(first:100){totalCount nodes{commit{oid}}}}}}}";
 
 /// The commits a pull request carries, as far as the steward read them.
@@ -177,6 +161,13 @@ pub(super) struct OpenPr {
     /// The parent pull request a `stacked:<n>` label names, the label
     /// `shipyard pr --stacked-on <n>` applies.
     pub stacked_on: Option<u64>,
+    /// Whether the pull request is a draft; `None` when the listing did not
+    /// say, which never proves a stack.
+    pub draft: Option<bool>,
+    /// Whether every field a stack proof reads came back well formed: state
+    /// `OPEN`, `isCrossRepository` and `isDraft` booleans, non-empty branch
+    /// names and a 40-hex head. A row that is not never proves a stack.
+    pub provable: bool,
 }
 
 /// The candidate under admission.
@@ -185,10 +176,10 @@ pub(super) struct Candidate<'a> {
     pub number: u64,
     /// The steward's base: P's base branch.
     pub base_ref: &'a str,
-    /// P's head branch.
-    pub head_ref: &'a str,
     /// P's commits not on the base.
     pub commits: &'a BTreeSet<String>,
+    /// The open pull requests proven stacked on P ([`proven_stacked`]).
+    pub stacked: &'a BTreeSet<u64>,
 }
 
 /// Another open pull request whose commits P may carry.
@@ -238,7 +229,7 @@ pub(super) fn carried(candidate: &Candidate<'_>, others: &[OpenPr]) -> Vec<Carri
     unrelated(
         candidate.number,
         candidate.base_ref,
-        candidate.head_ref,
+        candidate.stacked,
         others,
     )
     .filter_map(|q| match &q.commits {
@@ -259,15 +250,14 @@ pub(super) fn carried(candidate: &Candidate<'_>, others: &[OpenPr]) -> Vec<Carri
 }
 
 /// The open pull requests whose commits P must not carry unapproved: every
-/// one but P itself, P's own base-branch pull request, and those stacked on
-/// P. Pure. A labelled stack is still checked here when it is unrelated to P;
-/// the label is a repair-lane marker and never excuses Q on its own (it only
-/// unlocks the older-parent graph proof, see [`older_parent_of`]). A Q stacked
-/// on P is excluded by the base-branch relation itself, regardless of labels.
+/// one but P itself, P's own base-branch pull request, and those proven
+/// stacked on P (`stacked`, see [`proven_stacked`]). Pure. A labelled stack
+/// is still checked here when it is unrelated to P: the label is a
+/// repair-lane marker and never excuses Q.
 fn unrelated<'a>(
     number: u64,
     base_ref: &'a str,
-    head_ref: &'a str,
+    stacked: &'a BTreeSet<u64>,
     others: &'a [OpenPr],
 ) -> impl Iterator<Item = &'a OpenPr> {
     others
@@ -275,8 +265,104 @@ fn unrelated<'a>(
         .filter(move |q| q.number != number)
         // Q is P's base-branch pull request.
         .filter(move |q| q.cross_repository || q.head_ref != base_ref)
-        // Q is stacked on P, directly or through other open pull requests.
-        .filter(move |q| !stacked_on(q, head_ref, others))
+        // Q is proven stacked on P.
+        .filter(move |q| !stacked.contains(&q.number))
+}
+
+/// Which open pull requests are stacked on P (`number`, head branch
+/// `head_ref`, head `head_sha`), proven link by link. Q is stacked on P when
+/// following base branches from Q through open pull requests reaches P, and
+/// every link (child, parent) holds: the parent is an open, non-draft,
+/// same-repository pull request in the listing whose head branch is the
+/// child's base, and the parent's listed head is the child's head or an
+/// ancestor of it (one compare per link). P itself must be listed that way,
+/// at the head under admission. A name chain alone proves nothing: a reused
+/// or reset branch, a closed or draft parent, a fork, or an unreadable
+/// compare leaves Q unproven, and Q is judged like any other pull request.
+#[allow(clippy::too_many_arguments)]
+fn proven_stacked(
+    run_gh: RunGh<'_>,
+    repo: &str,
+    number: u64,
+    head_ref: &str,
+    head_sha: &str,
+    others: &[OpenPr],
+    consider: &dyn Fn(&OpenPr) -> bool,
+    ancestry: &mut AncestryCache,
+) -> BTreeSet<u64> {
+    let parent_row = |child: &OpenPr| {
+        others.iter().find(|row| {
+            row.number != child.number && !row.cross_repository && row.head_ref == child.base_ref
+        })
+    };
+    let Some(p) = others.iter().find(|row| row.number == number) else {
+        return BTreeSet::new();
+    };
+    if !p.provable
+        || p.cross_repository
+        || p.draft != Some(false)
+        || p.head_ref != head_ref
+        || p.head_sha != head_sha
+    {
+        return BTreeSet::new();
+    }
+    let mut proven = BTreeSet::new();
+    for q in others.iter().filter(|q| q.number != number && consider(q)) {
+        let mut seen = BTreeSet::new();
+        let mut child = q;
+        let mut holds = true;
+        let mut reached = false;
+        while seen.insert(child.number) {
+            let Some(parent) = parent_row(child) else {
+                break;
+            };
+            let linked = parent.head_sha == child.head_sha
+                || *ancestry
+                    .entry((parent.head_sha.clone(), child.head_sha.clone()))
+                    .or_insert_with(|| {
+                        is_ancestor(run_gh, repo, &parent.head_sha, &child.head_sha)
+                            .unwrap_or(false)
+                    });
+            if !child.provable || !parent.provable || parent.draft != Some(false) || !linked {
+                holds = false;
+                break;
+            }
+            if parent.number == number {
+                reached = true;
+                break;
+            }
+            child = parent;
+        }
+        if holds && reached {
+            proven.insert(q.number);
+        }
+    }
+    proven
+}
+
+/// Ancestry compares made this pass, by `(ancestor, head)`: whether
+/// `ancestor` is in `head`'s history. A failed read is recorded as `false`
+/// (not proven), never retried within the pass.
+pub(super) type AncestryCache = BTreeMap<(String, String), bool>;
+
+/// A `carries_unapproved_commits` refusal also names the move that clears a
+/// Q built on P: retarget Q onto P's head branch, or close it.
+fn with_retarget(refusal: Refusal, head_ref: &str) -> Refusal {
+    let Some(q) = refusal
+        .token
+        .strip_prefix("carries_unapproved_commits:#")
+        .map(str::to_owned)
+    else {
+        return refusal;
+    };
+    Refusal {
+        detail: format!(
+            "{}; or, if #{q} builds on this pull request, retarget #{q} onto `{head_ref}` \
+             (`ghapp pr edit {q} --base {head_ref}`), or close it",
+            refusal.detail
+        ),
+        ..refusal
+    }
 }
 
 /// The parent number of a `stacked:<n>` label, if `name` is one. Pure.
@@ -289,87 +375,6 @@ fn stacked_label_parent(name: &str) -> Option<u64> {
 
 /// The label prefix `shipyard pr --stacked-on <n>` applies, as `stacked:<n>`.
 pub(in crate::app) const STACKED_LABEL_PREFIX: &str = "stacked:";
-
-/// Whether `q`'s base-branch chain, followed through other open (same
-/// repository) pull requests' head branches, reaches `head_ref`. Pure; a cycle
-/// ends the walk.
-fn stacked_on(q: &OpenPr, head_ref: &str, others: &[OpenPr]) -> bool {
-    let mut seen = BTreeSet::new();
-    let mut base = q.base_ref.as_str();
-    while seen.insert(base) {
-        if base == head_ref {
-            return true;
-        }
-        match others
-            .iter()
-            .find(|r| !r.cross_repository && r.head_ref == base)
-        {
-            Some(parent) => base = parent.base_ref.as_str(),
-            None => return false,
-        }
-    }
-    false
-}
-
-/// Whether `q` declares a stack on P (`p_number`, head branch `p_head_ref`):
-/// walking from `q`, some pull request on the walk is labelled
-/// `stacked:<P>` or (same repository) targets P's head branch. Each step
-/// follows the `stacked:<n>` label to that open pull request, or else the
-/// base branch to the open same-repository pull request whose head branch it
-/// is. Pure; a cycle or a walk off the open pull requests ends it.
-fn declared_stack_reaches(q: &OpenPr, p_number: u64, p_head_ref: &str, others: &[OpenPr]) -> bool {
-    let mut seen = BTreeSet::new();
-    let mut at = q;
-    while seen.insert(at.number) {
-        if at.stacked_on == Some(p_number) || (!at.cross_repository && at.base_ref == p_head_ref) {
-            return true;
-        }
-        let next = others
-            .iter()
-            .find(|s| Some(s.number) == at.stacked_on)
-            .or_else(|| {
-                others
-                    .iter()
-                    .find(|s| !s.cross_repository && s.head_ref == at.base_ref)
-            });
-        match next {
-            Some(next) => at = next,
-            None => return false,
-        }
-    }
-    false
-}
-
-/// Why P is not `q`'s older parent, when the shared commits sit on both
-/// first-parent chains. Each names the fix in the refusal detail.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum OlderParentMiss {
-    /// P was opened after `q`.
-    NewerParent,
-    /// `q` does not declare a stack on P.
-    Undeclared,
-    /// `q`'s own diff does not hold P's current head.
-    HeadNotContained,
-}
-
-impl OlderParentMiss {
-    /// The refusal-detail suffix naming the fix.
-    fn detail(self, p: u64, q: u64) -> String {
-        match self {
-            Self::Undeclared => format!(
-                "; #{q} built on #{p}'s head but is not labelled stacked:{p}: label it \
-                 (shipyard pr --stacked-on {p}) or retarget #{q} onto #{p}'s branch"
-            ),
-            Self::NewerParent => format!(
-                "; #{q} built on #{p}'s head but #{p} was opened after #{q}: retarget #{q} \
-                 onto #{p}'s branch"
-            ),
-            Self::HeadNotContained => {
-                format!("; #{q} is on an older head of #{p}: merge #{p} into #{q}")
-            }
-        }
-    }
-}
 
 /// What an overlap with `q` narrows to once `q`'s own diff is read.
 #[derive(Debug)]
@@ -419,8 +424,7 @@ fn introduced_overlap(
         }
         Carried::Unbounded { .. } => (own.clone(), false),
     };
-    // The same read later gives `q`'s first-parent chain, so `q`'s own diff
-    // and its chain describe one comparison even if `q`'s base moves.
+    // One cached read per `(base, head)` for the pass.
     match cached_graph(run_gh, repo, graphs, &q.base_ref, &q.head_sha)? {
         CommitGraph::Complete(introduced) => {
             let shared: Vec<String> = candidates
@@ -706,9 +710,11 @@ pub(super) struct PassCache {
     /// Each open pull request's own roots, by number and listed head, for
     /// every over-cap candidate and admission path in the pass.
     roots: BTreeMap<(u64, String), Result<Roots, String>>,
-    /// Commit graphs (`base...head` with parents), by `(base, head)`: a
-    /// pull request's own diff and its first-parent chain come from one read.
+    /// Commit graphs (`base...head` with parents), by `(base, head)`, read
+    /// once per pass.
     graphs: GraphCache,
+    /// Stack-proof ancestry compares ([`proven_stacked`]).
+    ancestry: AncestryCache,
 }
 
 impl PassCache {
@@ -904,16 +910,37 @@ pub(super) fn refusal_with(
         Ok(others) => others,
         Err(error) => return Some(unreadable(error.clone())),
     };
+    // Walk only the stacks of pull requests that share commits with P.
+    let sharing: BTreeSet<u64> = carried(
+        &Candidate {
+            number,
+            base_ref: base,
+            commits: &own,
+            stacked: &BTreeSet::new(),
+        },
+        others,
+    )
+    .iter()
+    .map(Carried::number)
+    .collect();
+    let stacked = proven_stacked(
+        run_gh,
+        repo,
+        number,
+        head_ref,
+        head_sha,
+        others,
+        &|q| sharing.contains(&q.number),
+        &mut cache.ancestry,
+    );
     let candidate = Candidate {
         number,
         base_ref: base,
-        head_ref,
         commits: &own,
+        stacked: &stacked,
     };
     let overlaps = carried(&candidate, others);
     let mut judged = Vec::with_capacity(overlaps.len());
-    let mut merged_own = Vec::new();
-    let mut stack_misses = Vec::new();
     for overlap in overlaps {
         let q = others
             .iter()
@@ -932,195 +959,11 @@ pub(super) fn refusal_with(
         ) else {
             continue;
         };
-        let graphs = std::cell::RefCell::new(&mut cache.graphs);
-        let mut chain = |chain_base: &str, chain_head: &str| {
-            cached_graph(
-                run_gh,
-                repo,
-                &mut graphs.borrow_mut(),
-                chain_base,
-                chain_head,
-            )
-            .and_then(|graph| first_parent_chain(&graph, chain_base, chain_head))
-        };
-        let mut older_parent = || {
-            let graph = cached_graph(
-                run_gh,
-                repo,
-                &mut graphs.borrow_mut(),
-                &q.base_ref,
-                &q.head_sha,
-            );
-            older_parent_of(number, head_sha, head_ref, q, others, graph.as_ref())
-        };
-        let mut miss = None;
-        match without_own_commits(
-            settled,
-            base,
-            head_sha,
-            q,
-            &mut older_parent,
-            &mut chain,
-            &mut miss,
-        ) {
-            Some(settled) => {
-                if let Some(settled) = landed::without_landed_commits(run_gh, repo, base, settled) {
-                    judged.push(settled);
-                    if let Some(miss) = miss {
-                        stack_misses.push((q.number, miss));
-                    }
-                }
-            }
-            None => merged_own.push(q.number),
+        if let Some(settled) = landed::without_landed_commits(run_gh, repo, base, settled) {
+            judged.push(settled);
         }
     }
-    decide(base, &judged).map(|mut refusal| {
-        for (q, miss) in stack_misses {
-            refusal.detail.push_str(&miss.detail(number, q));
-        }
-        for q in merged_own {
-            use std::fmt::Write as _;
-            let _ = write!(
-                refusal.detail,
-                "; #{q} merged or built on #{number}'s branch; not carried"
-            );
-        }
-        refusal
-    })
-}
-
-/// Reads a `(base, head)` first-parent chain.
-type ChainReader<'a> = dyn FnMut(&str, &str) -> Result<BTreeSet<String>, String> + 'a;
-
-/// Whether `q` builds on P as a declared older parent: P (`number`, head
-/// branch `head_ref`) was opened before `q`, `q` declares the stack (see
-/// [`declared_stack_reaches`]), and `q`'s own diff (`graph`,
-/// `q.base...q.head`) holds P's exact head, so `q`'s head contains every
-/// commit P has. Pure. The miss says which condition failed, checked in that
-/// order.
-///
-/// This is the evidence the commit graph alone lacks. When P's and `q`'s
-/// first-parent chains share a run of commits, the graph cannot say whether
-/// `q` branched off P or P branched off `q`; `q`'s author declared that `q`
-/// builds on P, P proposed those commits first, and P's exact-head approval
-/// reviewed them as P's own diff. The declaration alone clears nothing: an
-/// undeclared `q`, a `q` older than P, and a `q` that does not contain P's
-/// current head (P moved on since `q` took it) are not older parents. Named
-/// residual: a `q` labelled `stacked:P` whose author opened P first and reset
-/// it onto `q`'s held commits is cleared; the label event names who declared
-/// it.
-fn older_parent_of(
-    number: u64,
-    p_head: &str,
-    head_ref: &str,
-    q: &OpenPr,
-    others: &[OpenPr],
-    graph: Result<&CommitGraph, &String>,
-) -> Result<(), OlderParentMiss> {
-    if number >= q.number {
-        return Err(OlderParentMiss::NewerParent);
-    }
-    if !declared_stack_reaches(q, number, head_ref, others) {
-        return Err(OlderParentMiss::Undeclared);
-    }
-    if matches!(graph, Ok(CommitGraph::Complete(introduced)) if introduced.contains_key(p_head)) {
-        Ok(())
-    } else {
-        Err(OlderParentMiss::HeadNotContained)
-    }
-}
-
-/// Drop from a refusing overlap with `q` the commits that are P's own: on P's
-/// first-parent chain (`base..p_head`) and either not on `q`'s
-/// (`q.base..q.head`), or on both chains while P is `q`'s older parent
-/// (`older_parent`, see [`older_parent_of`]). A commit of the first kind
-/// reached `q` only through a merge's second parent, so `q` merged P's branch;
-/// one of the second kind is P's line that `q` built on. Either way P carries
-/// nothing of `q`'s through it. A shared commit off P's first-parent chain
-/// (work P merged in) is never P's own. `None` when every shared commit is
-/// P's own. An approved `q`, an unbounded overlap, and any chain that cannot
-/// be read keep the overlap as it is. When a kept commit is on both chains,
-/// `miss` is set to why P is not `q`'s older parent.
-fn without_own_commits(
-    settled: (Carried, Judgement),
-    base: &str,
-    p_head: &str,
-    q: &OpenPr,
-    older_parent: &mut dyn FnMut() -> Result<(), OlderParentMiss>,
-    chain: &mut ChainReader<'_>,
-    miss: &mut Option<OlderParentMiss>,
-) -> Option<(Carried, Judgement)> {
-    let (
-        Carried::Shares {
-            number,
-            head_sha,
-            shared,
-        },
-        judgement,
-    ) = &settled
-    else {
-        return Some(settled);
-    };
-    if *judgement == Judgement::Approved {
-        return Some(settled);
-    }
-    let (Ok(p_chain), Ok(q_chain)) = (chain(base, p_head), chain(&q.base_ref, &q.head_sha)) else {
-        return Some(settled);
-    };
-    let older_parent = older_parent();
-    let kept: Vec<String> = shared
-        .iter()
-        .filter(|sha| !p_chain.contains(*sha) || (q_chain.contains(*sha) && older_parent.is_err()))
-        .cloned()
-        .collect();
-    if kept.is_empty() {
-        return None;
-    }
-    if kept
-        .iter()
-        .any(|sha| p_chain.contains(sha) && q_chain.contains(sha))
-    {
-        *miss = older_parent.err();
-    }
-    Some((
-        Carried::Shares {
-            number: *number,
-            head_sha: head_sha.clone(),
-            shared: kept,
-        },
-        judgement.clone(),
-    ))
-}
-
-/// `head`'s first-parent chain not on `base` (`git log --first-parent
-/// base..head`): from `head`, follow each commit's first parent while it is
-/// one of `head`'s commits not on `base`. An over-cap compare is an error, so
-/// the caller keeps the overlap.
-fn first_parent_chain(
-    graph: &CommitGraph,
-    base: &str,
-    head: &str,
-) -> Result<BTreeSet<String>, String> {
-    let graph = match graph {
-        CommitGraph::Complete(graph) => graph,
-        CommitGraph::OverCap { total } => {
-            return Err(format!(
-                "compare {base}...{head} has {total} commits, over the first-parent read cap"
-            ));
-        }
-    };
-    let mut chain = BTreeSet::new();
-    let mut at = head.to_owned();
-    while let Some(parents) = graph.get(&at) {
-        if !chain.insert(at.clone()) {
-            break;
-        }
-        match parents.first() {
-            Some(first) => at = first.clone(),
-            None => break,
-        }
-    }
-    Ok(chain)
+    decide(base, &judged).map(|refusal| with_retarget(refusal, head_ref))
 }
 
 /// Q's approval is judged only at the head the listing saw, so the live
@@ -1228,7 +1071,19 @@ fn over_cap_refusal(
     };
     let mut judged = Vec::new();
     let mut probes_left = MAX_REVERSE_PROBES;
-    for q in unrelated(number, base, head_ref, others) {
+    // Which pull requests share commits with an over-cap P is not known
+    // before their roots are read, so every one is considered.
+    let stacked = proven_stacked(
+        run_gh,
+        repo,
+        number,
+        head_ref,
+        head_sha,
+        others,
+        &|_| true,
+        &mut cache.ancestry,
+    );
+    for q in unrelated(number, base, &stacked, others) {
         let roots = cache
             .roots
             .entry((q.number, q.head_sha.clone()))
@@ -1283,7 +1138,7 @@ fn over_cap_refusal(
             ));
         }
     }
-    decide(base, &judged)
+    decide(base, &judged).map(|refusal| with_retarget(refusal, head_ref))
 }
 
 /// Record `q` as unbounded unless the gate admits its head.
@@ -1579,15 +1434,26 @@ fn parse_open_pr(run_gh: RunGh<'_>, repo: &str, node: &Value) -> Result<OpenPr, 
     } else {
         CommitList::OverCap { total }
     };
+    let cross_repository = node.get("isCrossRepository").and_then(Value::as_bool);
+    let draft = node.get("isDraft").and_then(Value::as_bool);
+    let head_ref = text("headRefName")?;
+    let base_ref = text("baseRefName")?;
+    let head_sha = text("headRefOid")?;
+    let provable = node.get("state").and_then(Value::as_str) == Some("OPEN")
+        && cross_repository.is_some()
+        && draft.is_some()
+        && !head_ref.is_empty()
+        && !base_ref.is_empty()
+        && head_sha.len() == 40
+        && head_sha.bytes().all(|byte| byte.is_ascii_hexdigit());
     Ok(OpenPr {
         number,
-        head_ref: text("headRefName")?,
-        base_ref: text("baseRefName")?,
-        head_sha: text("headRefOid")?,
-        cross_repository: node
-            .get("isCrossRepository")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        head_ref,
+        base_ref,
+        head_sha,
+        // An unknown identity is treated as a fork: every use of it then
+        // fails closed (never P's base-branch pull request, never a parent).
+        cross_repository: cross_repository.unwrap_or(true),
         author: node
             .pointer("/author/login")
             .and_then(Value::as_str)
@@ -1600,6 +1466,8 @@ fn parse_open_pr(run_gh: RunGh<'_>, repo: &str, node: &Value) -> Result<OpenPr, 
             .flatten()
             .filter_map(|label| label.get("name").and_then(Value::as_str))
             .find_map(stacked_label_parent),
+        draft,
+        provable,
     })
 }
 
@@ -1625,6 +1493,9 @@ mod landed;
 
 #[cfg(test)]
 mod stacked_verdict_tests;
+
+#[cfg(test)]
+mod parent_child_tests;
 
 #[cfg(test)]
 mod tests;

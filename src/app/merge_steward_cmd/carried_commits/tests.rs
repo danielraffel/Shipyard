@@ -30,6 +30,8 @@ fn open(number: u64, head_ref: &str, base_ref: &str, head: &str, shas: &[&str]) 
         author: None,
         commits: CommitList::Complete(set(shas)),
         stacked_on: None,
+        draft: Some(false),
+        provable: true,
     }
 }
 
@@ -43,13 +45,39 @@ fn held() -> OpenPr {
     )
 }
 
+/// No pull request proven stacked on the candidate.
+static NO_STACK: BTreeSet<u64> = BTreeSet::new();
+
 fn candidate(commits: &BTreeSet<String>) -> Candidate<'_> {
+    with_stack(commits, &NO_STACK)
+}
+
+fn with_stack<'a>(commits: &'a BTreeSet<String>, stacked: &'a BTreeSet<u64>) -> Candidate<'a> {
     Candidate {
         number: 11369,
         base_ref: "main",
-        head_ref: "feat/real-world-inputs-t8",
         commits,
+        stacked,
     }
+}
+
+/// [`super::proven_stacked`] for candidate `number` (head branch `head_ref`,
+/// head `phead`, listed open and not a draft) among `others`, with every
+/// ancestry compare answering `ancestry`.
+fn proven(number: u64, head_ref: &str, others: &[OpenPr], ancestry: &str) -> BTreeSet<u64> {
+    let mut rows = others.to_vec();
+    rows.push(open(number, head_ref, "main", "phead", &[]));
+    let run_gh = |_: &[String]| -> Result<String, String> { Ok(ancestry.to_owned()) };
+    super::proven_stacked(
+        &run_gh,
+        "o/r",
+        number,
+        head_ref,
+        "phead",
+        &rows,
+        &|_| true,
+        &mut std::collections::BTreeMap::new(),
+    )
 }
 
 fn judge_all(judgement: &Judgement, overlaps: Vec<Carried>) -> Vec<(Carried, Judgement)> {
@@ -145,7 +173,9 @@ fn the_candidates_own_base_branch_pr_and_a_pr_stacked_on_it_never_block() {
         HELD_HEAD,
         &[OWN],
     );
-    assert!(carried(&candidate(&own), &[base_pr.clone(), stacked_on_p]).is_empty());
+    let others = [base_pr.clone(), stacked_on_p];
+    let stacked = proven(11369, "feat/real-world-inputs-t8", &others, "behind");
+    assert!(carried(&with_stack(&own, &stacked), &others).is_empty());
     // A fork's branch that happens to be named like the base is not it.
     let fork = OpenPr {
         cross_repository: true,
@@ -198,7 +228,8 @@ fn listing(prs: &[(&OpenPr, usize)]) -> serde_json::Value {
                 "headRefName": pr.head_ref,
                 "baseRefName": pr.base_ref,
                 "headRefOid": pr.head_sha,
-                "isCrossRepository": pr.cross_repository,
+                "state": "OPEN", "isCrossRepository": pr.cross_repository,
+                "isDraft": pr.draft,
                 "author": {"login": "someone"},
                 "carriedCommits": {
                     "totalCount": total,
@@ -405,46 +436,47 @@ fn stack() -> Vec<OpenPr> {
             11364,
             "feat/real-world-inputs-t6",
             P_HEAD_BRANCH,
-            "t6head",
+            "7600000000000000000000000000000000000006",
             &[P_OWN, T6_OWN],
         ),
         open(
             11365,
             "feat/c5",
             "feat/real-world-inputs-t6",
-            "c5head",
+            "c500000000000000000000000000000000000005",
             &[P_OWN, T6_OWN, CHILD_OWN],
         ),
         open(
             11367,
             "feat/c7",
             "feat/real-world-inputs-t6",
-            "c7head",
+            "c700000000000000000000000000000000000007",
             &[P_OWN, T6_OWN],
         ),
         open(
             11368,
             "feat/c8",
             "feat/real-world-inputs-t6",
-            "c8head",
+            "c800000000000000000000000000000000000008",
             &[P_OWN, T6_OWN],
         ),
     ]
 }
 
-fn p_candidate(commits: &BTreeSet<String>) -> Candidate<'_> {
+fn p_candidate<'a>(commits: &'a BTreeSet<String>, stacked: &'a BTreeSet<u64>) -> Candidate<'a> {
     Candidate {
         number: 11363,
         base_ref: "main",
-        head_ref: P_HEAD_BRANCH,
         commits,
+        stacked,
     }
 }
 
 #[test]
 fn transitive_descendants_of_the_candidate_never_block_it() {
     let own = set(&[P_OWN]);
-    assert!(carried(&p_candidate(&own), &stack()).is_empty());
+    let stacked = proven(11363, P_HEAD_BRANCH, &stack(), "behind");
+    assert!(carried(&p_candidate(&own, &stacked), &stack()).is_empty());
 }
 
 #[test]
@@ -452,14 +484,22 @@ fn a_cycle_in_base_chains_ends_the_walk() {
     let own = set(&[P_OWN]);
     let a = open(1, "a", "b", "ah", &[P_OWN]);
     let b = open(2, "b", "a", "bh", &[P_OWN]);
-    assert_eq!(carried(&p_candidate(&own), &[a, b]).len(), 2);
+    let others = [a, b];
+    let stacked = proven(11363, P_HEAD_BRANCH, &others, "behind");
+    assert_eq!(carried(&p_candidate(&own, &stacked), &others).len(), 2);
 }
 
 #[test]
 fn the_live_stack_through_github_reads_admits_the_origin_pr() {
-    let others = stack();
+    let mut others = stack();
+    // P (#11363) is listed open, not a draft, at the head under admission.
+    others.push(open(11363, P_HEAD_BRANCH, "main", P_OWN, &[P_OWN]));
     let run_gh = |argv: &[String]| -> Result<String, String> {
         let joined = argv.join(" ");
+        // The stack proof: each parent's head is an ancestor of its child's.
+        if argv.iter().any(|arg| arg.ends_with("?per_page=1")) {
+            return Ok("behind".to_owned());
+        }
         if joined.contains("compare/main...") {
             return Ok(json!({"total": 1, "shas": [P_OWN]}).to_string());
         }
@@ -594,73 +634,21 @@ fn first_parent_refusal(
 const P_LINE: Graph<'static> = &[(FP_P1, &[FP_MAIN]), (FP_P2, &[FP_P1])];
 
 #[test]
-fn a_stacked_pr_that_merged_the_candidates_branch_does_not_hold_it() {
-    // Q (base feat/x) merged P's branch: P1 and P2 are on P's first-parent
-    // chain and reached Q only as QM's second parent.
+fn a_pr_that_merged_the_candidates_branch_holds_it_until_approved() {
+    // Q (base feat/x, not P's branch) merged P's branch: P1 and P2 reached Q
+    // only as QM's second parent. No graph shape excuses Q any more: P is
+    // refused until Q is approved. (Q targeting P's branch instead is stacked
+    // on P and never blocks it; see the next test.)
     let q = open(21, "feat/q2", "feat/x", FP_QM, &[FP_P1, FP_P2, FP_QM]);
     let q_graph: Graph<'_> = &[
         (FP_P1, &[FP_MAIN]),
         (FP_P2, &[FP_P1]),
         (FP_QM, &["feat-x-tip", FP_P2]),
     ];
-    assert_eq!(first_parent_refusal(FP_P2, P_LINE, &[(&q, q_graph)]), None);
-
-    // A refusal P still gets from another pull request says why Q is not in it.
-    let held = open(30, "feat/held", "main", FP_H2, &[FP_H1, FP_H2]);
-    let held_graph: Graph<'_> = &[(FP_H1, &[FP_MAIN]), (FP_H2, &[FP_H1])];
-    let p_graph: Graph<'_> = &[
-        (FP_P1, &[FP_MAIN]),
-        (FP_P2, &[FP_P1]),
-        (FP_H1, &[FP_MAIN]),
-        (FP_H2, &[FP_H1]),
-        (FP_PM, &[FP_P2, FP_H2]),
-    ];
-    let refusal = first_parent_refusal(FP_PM, p_graph, &[(&q, q_graph), (&held, held_graph)])
-        .expect("the held pull request still refuses");
-    assert_eq!(refusal.token, "carries_unapproved_commits:#30");
-    assert!(
-        refusal
-            .detail
-            .contains("#21 merged or built on #11363's branch; not carried"),
-        "{}",
-        refusal.detail
-    );
-    assert!(!refusal.detail.contains("of #21"), "{}", refusal.detail);
-}
-
-#[test]
-fn a_candidate_that_merged_a_held_branch_is_refused() {
-    // Q (base feat/x) merged the held branch H1..H2, and P merged that same
-    // held branch: H1 and H2 are a merge's second parent on both sides, so on
-    // neither first-parent chain. Not being P's own, they are carried.
-    let q = open(31, "feat/held", "feat/x", FP_QM, &[FP_H1, FP_H2, FP_QM]);
-    let q_graph: Graph<'_> = &[
-        (FP_H1, &[FP_MAIN]),
-        (FP_H2, &[FP_H1]),
-        (FP_QM, &["feat-x-tip", FP_H2]),
-    ];
-    let p_graph: Graph<'_> = &[
-        (FP_P1, &[FP_MAIN]),
-        (FP_H1, &[FP_MAIN]),
-        (FP_H2, &[FP_H1]),
-        (FP_PM, &[FP_P1, FP_H2]),
-    ];
-    let refusal = first_parent_refusal(FP_PM, p_graph, &[(&q, q_graph)]).expect("refused");
-    assert_eq!(refusal.token, "carries_unapproved_commits:#31");
-    assert!(refusal.detail.contains(FP_H1), "{}", refusal.detail);
-    assert!(refusal.detail.contains(FP_H2), "{}", refusal.detail);
-}
-
-#[test]
-fn a_candidate_fast_forwarded_onto_a_held_prs_commits_is_refused() {
-    // P built straight on Q's commits: they are on both first-parent chains.
-    let q = open(32, "feat/held", "main", FP_H2, &[FP_H1, FP_H2]);
-    let q_graph: Graph<'_> = &[(FP_H1, &[FP_MAIN]), (FP_H2, &[FP_H1])];
-    let p_graph: Graph<'_> = &[(FP_H1, &[FP_MAIN]), (FP_H2, &[FP_H1]), (FP_P1, &[FP_H2])];
-    let refusal = first_parent_refusal(FP_P1, p_graph, &[(&q, q_graph)]).expect("refused");
-    assert_eq!(refusal.token, "carries_unapproved_commits:#32");
-    assert!(refusal.detail.contains(FP_H1), "{}", refusal.detail);
-    assert!(refusal.detail.contains(FP_H2), "{}", refusal.detail);
+    let refusal = first_parent_refusal(FP_P2, P_LINE, &[(&q, q_graph)]).expect("refused");
+    assert_eq!(refusal.token, "carries_unapproved_commits:#21");
+    assert!(refusal.detail.contains(FP_P1), "{}", refusal.detail);
+    assert!(refusal.detail.contains(FP_P2), "{}", refusal.detail);
 }
 
 #[test]
@@ -677,7 +665,7 @@ fn a_pr_stacked_on_the_candidate_still_never_blocks_it() {
 }
 
 #[test]
-fn a_merge_of_the_candidates_branch_with_one_real_q_commit_is_refused_for_that_commit() {
+fn a_merge_of_the_candidates_branch_with_one_real_q_commit_names_every_shared_commit() {
     // P is built on Q1, Q's own first-parent commit; Q later merged P's branch,
     // which is how P1 and P2 reached Q. Only Q1 is carried.
     let q = open(
@@ -697,13 +685,13 @@ fn a_merge_of_the_candidates_branch_with_one_real_q_commit_is_refused_for_that_c
     let refusal = first_parent_refusal(FP_P2, p_graph, &[(&q, q_graph)]).expect("refused");
     assert_eq!(refusal.token, "carries_unapproved_commits:#34");
     assert!(
-        refusal.detail.contains("carries 1 commit(s) of #34"),
+        refusal.detail.contains("carries 3 commit(s) of #34"),
         "{}",
         refusal.detail
     );
     assert!(refusal.detail.contains(FP_Q1), "{}", refusal.detail);
-    assert!(!refusal.detail.contains(FP_P1), "{}", refusal.detail);
-    assert!(!refusal.detail.contains(FP_P2), "{}", refusal.detail);
+    assert!(refusal.detail.contains(FP_P1), "{}", refusal.detail);
+    assert!(refusal.detail.contains(FP_P2), "{}", refusal.detail);
 }
 
 #[test]
@@ -801,7 +789,7 @@ fn a_candidate_that_merged_a_held_pr_and_then_main_is_refused() {
 }
 
 #[test]
-fn a_criss_cross_merge_is_refused_for_qs_own_commit_only() {
+fn a_criss_cross_merge_is_refused_for_every_shared_commit() {
     // P merged Q1 and Q (base feat/x) merged P1: P1 is P's own, Q1 is Q's.
     let q = open(38, "feat/q8", "feat/x", FP_QM, &[FP_Q1, FP_P1, FP_QM]);
     let q_graph: Graph<'_> = &[
@@ -817,16 +805,14 @@ fn a_criss_cross_merge_is_refused_for_qs_own_commit_only() {
     let refusal = first_parent_refusal(FP_PM, p_graph, &[(&q, q_graph)]).expect("refused");
     assert_eq!(refusal.token, "carries_unapproved_commits:#38");
     assert!(refusal.detail.contains(FP_Q1), "{}", refusal.detail);
-    assert!(!refusal.detail.contains(FP_P1), "{}", refusal.detail);
+    assert!(refusal.detail.contains(FP_P1), "{}", refusal.detail);
 }
 
 #[test]
-fn residual_a_candidate_built_on_commits_a_held_pr_merged_in_is_cleared() {
-    // Named residual, documented as current behaviour: held Q (base feat/x)
-    // is merge(feat/x tip, X2), taking X1..X2 in as a second parent, and P is
-    // built straight on X2. X1 and X2 are on P's first-parent chain and not
-    // on Q's, which the graph cannot tell from Q having merged P's branch, so
-    // Q is cleared and X lands under P's own approval.
+fn a_candidate_built_on_commits_a_held_pr_merged_in_is_refused() {
+    // Held Q (base feat/x) is merge(feat/x tip, X2), taking X1..X2 in as a
+    // second parent, and P is built straight on X2. The first-parent rule
+    // used to clear this as a named residual; it is refused now.
     let q = open(39, "feat/q9", "feat/x", FP_QM, &[FP_H1, FP_H2, FP_QM]);
     let q_graph: Graph<'_> = &[
         (FP_H1, &[FP_MAIN]),
@@ -834,7 +820,8 @@ fn residual_a_candidate_built_on_commits_a_held_pr_merged_in_is_cleared() {
         (FP_QM, &["feat-x-tip", FP_H2]),
     ];
     let p_graph: Graph<'_> = &[(FP_H1, &[FP_MAIN]), (FP_H2, &[FP_H1]), (FP_P1, &[FP_H2])];
-    assert_eq!(first_parent_refusal(FP_P1, p_graph, &[(&q, q_graph)]), None);
+    let refusal = first_parent_refusal(FP_P1, p_graph, &[(&q, q_graph)]).expect("refused");
+    assert_eq!(refusal.token, "carries_unapproved_commits:#39");
 }
 
 #[test]
@@ -886,7 +873,8 @@ fn over_cap_listing(number: u64, head_ref: &str, base_ref: &str, head: &str) -> 
             "headRefName": head_ref,
             "baseRefName": base_ref,
             "headRefOid": head,
-            "isCrossRepository": false,
+            "state": "OPEN", "isCrossRepository": false,
+            "isDraft": false,
             "author": {"login": "someone"},
             "carriedCommits": {"totalCount": 278, "nodes": []},
         }],
@@ -1239,6 +1227,28 @@ fn an_over_cap_candidate_carrying_an_unapproved_prs_commit_is_refused() {
     );
 }
 
+/// Review 1754-r2-f1: an over-cap P (more than 250 commits) that carries a
+/// held Q's exact head is refused; only Q's approval clears it.
+#[test]
+fn an_over_cap_candidate_carrying_a_held_prs_exact_head_is_refused() {
+    let q = open_q(228, "feat/other", "main", Q_HEAD);
+    let reads = |joined: &str| {
+        if graph_read(joined, Q_HEAD) {
+            return Some(Ok(graph(&[(Q_ROOT, &[MAIN_TIP]), (Q_TIP, &[Q_ROOT])])));
+        }
+        probe_read(joined, Q_ROOT).then(|| Ok("behind".to_owned()))
+    };
+    let refusal =
+        big_refusal(&[&q], &reads, &mut |_| Judgement::Held("HOLD".to_owned())).expect("refused");
+    assert_eq!(refusal.token, "carries_unapproved_commits:#228");
+
+    // Control: Q approved admits P.
+    assert_eq!(
+        big_refusal(&[&q], &reads, &mut |_| Judgement::Approved),
+        None
+    );
+}
+
 #[test]
 fn an_over_cap_candidate_carrying_only_a_branch_merged_into_q_is_refused() {
     // Q merged a side branch; P carries only that branch's commit, which is
@@ -1296,9 +1306,39 @@ fn an_over_cap_candidate_is_not_blocked_by_commits_q_only_inherits() {
 fn an_over_cap_candidates_base_branch_pr_and_stacked_prs_are_not_read() {
     let base_pr = open_q(1, "main", "release", Q_HEAD);
     let stacked = open_q(2, "feat/on-top", "m2/combined-reexport", Q_HEAD);
-    let reads = |_: &str| None;
+    // P itself, listed open and not a draft at the head under admission.
+    let p = open_q(229, "m2/combined-reexport", "main", BIG_HEAD);
+    // Only the stack proof's ancestry compare is read.
+    let reads = |joined: &str| {
+        joined
+            .contains(&format!("compare/{Q_HEAD}...{BIG_HEAD}?per_page=1"))
+            .then(|| Ok("behind".to_owned()))
+    };
     let mut judge = |_: &OpenPr| Judgement::Unapproved("held".to_owned());
-    assert_eq!(big_refusal(&[&base_pr, &stacked], &reads, &mut judge), None);
+    assert_eq!(
+        big_refusal(&[&base_pr, &stacked, &p], &reads, &mut judge),
+        None
+    );
+
+    // Review 1754-r7-f1: with P a draft, the name chain proves no stack, so
+    // the same Q is read and, carrying P's root unapproved, refuses.
+    let draft_p = OpenPr {
+        draft: Some(true),
+        provable: true,
+        ..p
+    };
+    let reads = |joined: &str| {
+        if graph_read(joined, Q_HEAD) {
+            return Some(Ok(graph(&[(Q_ROOT, &[MAIN_TIP]), (Q_TIP, &[Q_ROOT])])));
+        }
+        // Q's own commits against its own base (P's branch).
+        if joined.contains(&format!("compare/m2/combined-reexport...{Q_HEAD}?")) {
+            return Some(Ok(json!({"total": 2, "shas": [Q_ROOT, Q_TIP]}).to_string()));
+        }
+        probe_read(joined, Q_ROOT).then(|| Ok("behind".to_owned()))
+    };
+    let refusal = big_refusal(&[&stacked, &draft_p], &reads, &mut judge).expect("refused");
+    assert_eq!(refusal.token, "carries_unapproved_commits:#2");
 }
 
 #[test]

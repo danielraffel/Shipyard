@@ -33,6 +33,8 @@ fn stacked_q(base_ref: &str, stacked_on: Option<u64>) -> OpenPr {
         author: None,
         commits: CommitList::Complete(set(&[SHARED, Q_HEAD])),
         stacked_on,
+        draft: Some(false),
+        provable: true,
     }
 }
 
@@ -46,6 +48,8 @@ fn parent(head_ref: &str) -> OpenPr {
         author: None,
         commits: CommitList::Complete(set(&[PARENT_HEAD])),
         stacked_on: None,
+        draft: Some(false),
+        provable: true,
     }
 }
 
@@ -62,7 +66,8 @@ fn node(pr: &OpenPr, labels: &[String], total: usize) -> serde_json::Value {
         "headRefName": pr.head_ref,
         "baseRefName": pr.base_ref,
         "headRefOid": pr.head_sha,
-        "isCrossRepository": pr.cross_repository,
+        "state": "OPEN", "isCrossRepository": pr.cross_repository,
+        "isDraft": pr.draft,
         "author": {"login": "someone"},
         "labels": {"nodes": labels.iter().map(|name| json!({"name": name})).collect::<Vec<_>>()},
         "carriedCommits": {
