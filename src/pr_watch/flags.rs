@@ -662,6 +662,15 @@ pub(super) fn all_required_green_since(
 /// Labels that say a pull request is deliberately left unarmed.
 pub const HOLD_LABELS: [&str; 2] = ["shipyard:no-auto-merge", "shipyard:hold"];
 
+/// Whether `label` is one of [`HOLD_LABELS`] (GitHub label names are
+/// case-insensitive).
+#[must_use]
+pub fn is_hold_label(label: &str) -> bool {
+    HOLD_LABELS
+        .iter()
+        .any(|hold| label.eq_ignore_ascii_case(hold))
+}
+
 /// Flag 6: every required check on the current head has been green for longer
 /// than the threshold, and nothing will merge it: auto-merge is not armed, it
 /// is not queued, and it was not ejected (an ejected head is flag 2's). A pull

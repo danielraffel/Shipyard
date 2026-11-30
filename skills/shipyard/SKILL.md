@@ -880,6 +880,14 @@ a 15s deadline, then lets the push go and says why. With no hook, check first:
 clone once the clone sets `git config core.hooksPath .githooks`. The claim
 grammar has one parser, `src/work_claim.rs`, used by the relay and `shipyard
 advance` too. `repair-claim-taken:` comments get the `ghapp` session stamp.
+One check runs even with the switch off: a repair lane (a claim owner whose
+signer is `repair-lane` or `drain-operator`, as fleet-pass exports in
+`SHIPYARD_CLAIM_OWNER`) is refused `claim post` on, and any push to, a pull
+request carrying a fleet hold label (whatever `excluded_admission_label`
+matches: `owner-decision`, `superseded`, `PARKED/*`, `shipyard:hold`,
+`shipyard:no-auto-merge`), read right before the push, and it fails closed
+when the labels cannot be read. The refusal starts `claim-fence: hold-label:`
+and names how to release the lane's claim. The owner's own push is unaffected.
 Full reference: `docs/claim-fence.md`.
 
 ## An adversarial ruling is stamped like a verdict and counted by nothing
@@ -4079,12 +4087,15 @@ reporting `required_never_ran:<context>` while GitHub shows the rule green.
   `required_pending`.
 - **Labels.** `owner-decision`, `superseded` and `PARKED/<platform>` PRs are not
   exempt: they should never be queued, so on positive evidence they are
-  dequeued like any other. The same three labels also deny admission:
+  dequeued like any other. Those three labels and the deliberate holds in
+  `HOLD_LABELS` (`shipyard:hold`, `shipyard:no-auto-merge`) deny admission:
   `classify_pr` returns `ExcludedLabel` (after the opt-out label, before queue
   position) so no enqueue, exact-head merge, native arm or backstop arm happens
   while one is attached, and removing the label admits the PR on the next pass.
   The set lives in `excluded_admission_label` in `src/merge_steward.rs`, which
-  the `blocked_on` report reads too.
+  the `blocked_on` report reads too. A held PR reads `excluded_label:<label>`,
+  never `merge_state:DIRTY` or `required_failed`, so the steward never routes
+  it to the repair lane.
 
 The reviewer policy is read once per pass, strictly (`read_policy_required`).
 Every withdrawal runs under the PR mutation guard on Shipyard's internal

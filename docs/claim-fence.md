@@ -12,7 +12,8 @@ claim is live, so two sessions do not repair the same pull request at once.
 ## Off by default
 
 The fence runs only with `SHIPYARD_CLAIM_FENCE=on`; unset, or any other value,
-is off, and the fence reads nothing. This follows the default-off rollout rule
+is off, and the fence reads nothing (except a repair lane's
+[hold-label check](#held-pull-requests)). This follows the default-off rollout rule
 in `docs/autonomy-contract.md`. Turn it on in this order:
 
 1. The lanes export `SHIPYARD_CLAIM_OWNER` set to the name they write in their
@@ -26,6 +27,42 @@ in `docs/autonomy-contract.md`. Turn it on in this order:
 `SHIPYARD_CLAIM_FENCE` is an owner and incident switch. Agents never set it,
 the same rule as `GHAPP_ALLOW_*`; a refused agent takes the claim instead.
 The refusal text names no switch.
+
+## Held pull requests
+
+One check runs whether or not the switch is on. A repair lane never claims or
+pushes a pull request that carries a fleet hold label: any label
+`excluded_admission_label` in `src/merge_steward.rs` matches, the same set that
+denies admission (`owner-decision`, `superseded`, `PARKED/<platform>`, and the
+`HOLD_LABELS` in `src/pr_watch/flags.rs`: `shipyard:hold` and
+`shipyard:no-auto-merge`; any case). A session is a repair lane when its claim owner
+(`SHIPYARD_CLAIM_OWNER`, or `shipyard claim post --owner`) names a signer in
+`REPAIR_LANE_SIGNERS`: `repair-lane` or `drain-operator`, the signers
+fleet-pass runs those passes as.
+
+- `shipyard claim post` refuses a repair lane's claim on a held pull request.
+- `shipyard claim check-push` (the hook, or the explicit call) and the
+  `shipyard pr`/`ship` push read the labels of each pushed branch's open pull
+  request right before the push. A label added after the lane claimed the pull
+  request still stops it:
+
+  ```text
+  claim-fence: hold-label: refusing repair-lane push by repair-lane/repair to <repo> <branch>: pull request #<n> carries `shipyard:hold`, a deliberate hold only its owner pushes to.
+  claim-fence: hold-label: do not push; release this lane's claim (...) with the reason `shipyard:hold`, and take the next entry.
+  ```
+
+  The hook posts nothing. The text names `shipyard claim release` when this
+  worktree recorded the claim, or `repair-claim-released: <owner>` otherwise;
+  a claim left alone expires at its own time.
+- It fails closed: when the pull request or its labels cannot be read, the
+  repair lane's push is refused for this pass. A deliberate hold is a hard hold
+  under `docs/autonomy-contract.md`, not claim coordination, so the fence's
+  fail-open rule does not apply to it.
+
+Every other session (the pull request's owner included) is not checked for
+labels, and with the switch off reads nothing. The steward also refuses a held
+pull request admission and reports it as `excluded_label:<label>`, never as a
+repair-lane token ([automated draining](automated-draining.md)).
 
 ## What is fenced
 

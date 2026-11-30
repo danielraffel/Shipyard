@@ -49,7 +49,7 @@ pub(super) fn claim_command<W: Write>(
             } else {
                 branches
             };
-            if !env.enabled {
+            if !env.enabled && !env.repair_lane() {
                 return Ok(ExitCode::SUCCESS);
             }
             match github_target(&url) {
@@ -200,7 +200,8 @@ pub(super) fn fence_before_push(
     branch: &str,
     gh_override: Option<&Path>,
 ) -> Result<Vec<(OsString, OsString)>, CliFailure> {
-    if !fence_env().enabled {
+    let env = fence_env();
+    if !env.enabled && !env.repair_lane() {
         return Ok(Vec::new());
     }
     let Some(repo) = super::ship_cmd::git_repo_slug(cwd) else {

@@ -688,6 +688,17 @@ fn excluded_label(label: &str) -> NextAction {
             Actor::Owner,
             format!("Labelled {label}: parked. Stop; it lands when the owner unparks it."),
         )
+    } else if crate::pr_watch::flags::is_hold_label(label) {
+        // A deliberate hold is its owner's: the repair lane never claims,
+        // repairs or pushes it (Generous-Corp/pulp#13127, 2026-11-30).
+        NextAction::new(
+            Actor::Author,
+            format!(
+                "Labelled {label}, a deliberate hold: only its owner pushes to it. The repair \
+                 lane does not claim, repair or push it. Its owner may remove the label to let \
+                 the steward admit it, or stop if that is intended."
+            ),
+        )
     } else {
         NextAction::new(
             Actor::Author,
@@ -1061,6 +1072,21 @@ mod tests {
             assert!(next.stop, "{token}");
             assert!(next.actionable(), "{token}");
             assert!(next.action.contains(needle), "{token}: {next:?}");
+        }
+    }
+
+    #[test]
+    fn a_hold_label_is_never_the_repair_lanes_move() {
+        for token in [
+            "excluded_label:shipyard:hold",
+            "excluded_label:shipyard:no-auto-merge",
+        ] {
+            let next = next(token, None, true, "DIRTY");
+            assert_ne!(next.actor, Actor::Repair, "{token}");
+            assert!(
+                next.action.contains("does not claim, repair or push"),
+                "{token}: {next:?}"
+            );
         }
     }
 
