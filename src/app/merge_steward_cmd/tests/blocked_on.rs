@@ -159,6 +159,57 @@ fn owner_decision_and_skip_labels_win_over_the_pipeline_state() {
     assert_eq!(token(&opted_out, None), "excluded_label:steward:skip");
 }
 
+/// A held PR that is still queued or armed says it can still land, and
+/// `next_action` carries it; a held PR that is neither does not.
+#[test]
+fn a_held_pr_still_queued_or_armed_says_it_is_in_flight() {
+    let mut queued = pr_with(9, &["shipyard:hold"], "CLEAN", &green_rollup());
+    queued.fact.queue_position = Some(2);
+    let (blocked, _) = row(&queued, None, GateRead::Unread);
+    assert_eq!(blocked.blocked_on, "excluded_label:shipyard:hold");
+    let detail = blocked.blocked_detail.clone().expect("in-flight detail");
+    assert!(
+        detail.contains("in the merge queue at position 2"),
+        "{detail}"
+    );
+    assert!(detail.contains("does not dequeue it"), "{detail}");
+    let next = crate::app::merge_steward_cmd::next_action::for_row(
+        &crate::app::merge_steward_cmd::next_action::RowContext {
+            repo: "owner/repo",
+            base: "main",
+            pr: &queued.fact,
+            policy: &queue_policy(),
+            error: None,
+        },
+        &blocked,
+    );
+    assert!(
+        next.action.contains("Still in flight: in the merge queue"),
+        "{next:?}"
+    );
+
+    let mut armed = pr_with(10, &["shipyard:hold"], "CLEAN", &green_rollup());
+    armed.fact.auto_merge_active = true;
+    let (blocked, _) = row(&armed, None, GateRead::Unread);
+    let detail = blocked.blocked_detail.expect("in-flight detail");
+    assert!(detail.contains("the steward disarms"), "{detail}");
+
+    let mut owner = pr_with(11, &["owner-decision"], "CLEAN", &green_rollup());
+    owner.fact.auto_merge_active = true;
+    let (blocked, _) = row(&owner, None, GateRead::Unread);
+    assert_eq!(blocked.blocked_on, "owner_decision");
+    assert!(
+        blocked
+            .blocked_detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("GitHub lands it")),
+        "{blocked:?}"
+    );
+
+    let idle = pr_with(12, &["shipyard:hold"], "CLEAN", &green_rollup());
+    assert_eq!(row(&idle, None, GateRead::Unread).0.blocked_detail, None);
+}
+
 #[test]
 fn shipyard_hold_labels_report_why_the_pr_is_held() {
     for held in ["shipyard:hold", "Shipyard:Hold", "shipyard:no-auto-merge"] {

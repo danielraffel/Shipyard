@@ -32,6 +32,15 @@ impl Fixture {
     /// A fake `gh` answering the guard's reads for PR 4242 with `comments`,
     /// and the enqueue itself, logging every call.
     fn new(comments: &Value, base_config: &str) -> Self {
+        Self::labelled(comments, base_config, &[])
+    }
+
+    /// [`Fixture::new`] with `labels` on the pull request.
+    fn labelled(comments: &Value, base_config: &str, labels: &[&str]) -> Self {
+        let labels = json!({
+            "totalCount": labels.len(),
+            "nodes": labels.iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
+        });
         let temp = tempfile::tempdir().expect("temp");
         let answers = json!([
             ["enqueuePullRequest", {"json": {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"position": 1}}}}}],
@@ -46,7 +55,7 @@ impl Fixture {
             ["node(id:", {"json": {"data": {"node": {
                 "number": 4242, "state": "OPEN", "headRefOid": HEAD, "baseRefName": "main",
                 "isInMergeQueue": false, "mergeQueueEntry": null, "autoMergeRequest": null,
-                "repository": {"nameWithOwner": REPO},
+                "repository": {"nameWithOwner": REPO}, "labels": labels,
                 "timelineItems": {"pageInfo": {"hasPreviousPage": false}, "nodes": []}}}}}],
             ["/pulls/4242", {"json": {"number": 4242, "base": {"ref": "main", "repo": {"default_branch": "main"}},
                 "head": {"sha": HEAD}, "user": {"login": "shipyard-local[bot]", "type": "Bot"}}}],
@@ -469,4 +478,33 @@ fn internal_mutations_carry_a_fresh_one_shot_nonce() {
     assert_eq!(consume(super::NONCE_INTERNAL_REMOVAL), "True");
     assert_eq!(consume(super::NONCE_INTERNAL_REMOVAL), "False", "replayed");
     assert_eq!(consume(super::NONCE_INTERNAL_ARM), "True");
+}
+
+/// A hold label refuses Shipyard's own landings of an approved head: the
+/// steward's enqueue (the transport the carrier and base-health jump use too)
+/// and `ship`'s arm (also `auto-merge` and `pr` without `--no-arm`). The same
+/// approved head without the label lands.
+#[test]
+fn a_held_approved_head_is_refused_on_every_shipyard_landing() {
+    for label in ["shipyard:hold", "Shipyard:No-Auto-Merge", "PARKED/linux"] {
+        let fixture = Fixture::labelled(
+            &approve(HEAD, "reviewer: pulp-review\n"),
+            SIGNED_BASE,
+            &["bug", label],
+        );
+        let expected = format!("it carries the hold label `{label}`");
+        let result = fixture.enqueue(HEAD);
+        assert_refused(&fixture, &result, &expected);
+        let error = fixture.arm().expect_err("refused");
+        assert!(is_refusal(&error), "{error}");
+        assert!(error.contains(&expected), "{error}");
+        assert!(!fixture.armed(), "{}", fixture.calls());
+    }
+    let control = Fixture::labelled(
+        &approve(HEAD, "reviewer: pulp-review\n"),
+        SIGNED_BASE,
+        &["bug"],
+    );
+    control.enqueue(HEAD).expect("allowed");
+    assert!(control.mutated(), "{}", control.calls());
 }

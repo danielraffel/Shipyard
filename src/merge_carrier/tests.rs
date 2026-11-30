@@ -70,6 +70,7 @@ fn armed() -> CarrierFacts {
         number: 7,
         head_sha: HEAD.to_owned(),
         draft: false,
+        labels: Vec::new(),
         merge_state: "BLOCKED".to_owned(),
         queue: CarrierQueueFact::ArmedNotQueued,
         approved_head: true,
@@ -309,6 +310,59 @@ fn a_removal_whose_group_run_is_still_live_is_held() {
 }
 
 // True positives.
+
+/// A hold label stops the re-arm (and every other carrier action) on a
+/// removal the carrier would otherwise re-arm, in any spelling.
+#[test]
+fn a_held_pull_request_is_never_rearmed() {
+    for label in [
+        "shipyard:hold",
+        "Shipyard:Hold",
+        "shipyard:no-auto-merge",
+        "owner-decision",
+        "PARKED/linux",
+    ] {
+        let mut facts = ejected_with(starved_macos());
+        facts.labels = vec!["bug".to_owned(), label.to_owned()];
+        assert_eq!(
+            held(&plan(&facts)),
+            &CarrierHold::ExcludedLabel {
+                label: label.to_owned()
+            },
+            "{label}"
+        );
+    }
+    // Control: an ordinary label still re-arms.
+    let mut facts = ejected_with(starved_macos());
+    facts.labels = vec!["bug".to_owned()];
+    assert!(matches!(
+        plan(&facts).action(),
+        Some(CarrierAction::Rearm { .. })
+    ));
+}
+
+/// A hold label stops the merge update (a push to the held branch, the
+/// pulp#13127 class) and the re-dispatch as well as the re-arm.
+#[test]
+fn a_held_pull_request_is_never_updated_or_redispatched() {
+    let mut behind = armed();
+    behind.merge_state = "BEHIND".to_owned();
+    behind.carry_approval = Some("review:shipyard-review[bot] app=1".to_owned());
+    behind.carries_last_day = Some(0);
+    let mut cancelled = armed();
+    cancelled.required = vec![required("macos", "CANCELLED", 9), green("Enforce")];
+    cancelled.runs = vec![run(9, "pull_request", HEAD, "completed", 1)];
+    for mut facts in [behind, cancelled] {
+        assert!(plan(&facts).action().is_some(), "control: unheld acts");
+        facts.labels = vec!["shipyard:hold".to_owned()];
+        assert_eq!(
+            held(&plan(&facts)),
+            &CarrierHold::ExcludedLabel {
+                label: "shipyard:hold".to_owned()
+            }
+        );
+    }
+}
 
 #[test]
 fn a_starved_removal_rearms_the_exact_head() {

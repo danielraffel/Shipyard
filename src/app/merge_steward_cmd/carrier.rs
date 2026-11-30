@@ -353,6 +353,7 @@ fn carrier_facts(
         number: fact.number,
         head_sha: fact.head_sha.clone(),
         draft: fact.draft,
+        labels: fact.labels.clone(),
         merge_state: fact.merge_state.to_ascii_uppercase(),
         queue: if fact.queue_position.is_some() {
             CarrierQueueFact::Queued

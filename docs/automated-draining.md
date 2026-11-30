@@ -239,12 +239,27 @@ case-insensitively, and one function, `excluded_admission_label` in
 `src/merge_steward.rs`, decides the set: the merge-queue enqueue, the
 exact-head merge on a base without a queue, the final live re-read before
 either, the native auto-merge backstop, the `blocked_on` report, recovery
-signals, the dwell pass and the infra re-run sweep all read it. A label stops
-new admission only. A pull request already in the merge queue, or with native
-auto-merge already armed, when the label is added stays there: no pass
-dequeues or disarms it for the label. What withdraws an in-flight landing is a
-HOLD verdict at that exact head, which the unapproved-admission sweep acts on
-(it disarms the request and dequeues the entry). `PARKED/<platform>`
+signals, the dwell pass, the infra re-run sweep, the base-fix `jump` enqueue
+and the `runner carrier` planner (no re-arm, re-dispatch or branch update) all
+read it. The `ghapp` queue-arm guard refuses the same labels on every arm,
+enqueue or merge, with no override, including the review-only run before
+Shipyard's own landings; a Rust test checks its list against the function. A
+label stops
+new admission. For a landing already in flight:
+
+- An armed native auto-merge request on a pull request carrying `shipyard:hold`
+  or `shipyard:no-auto-merge` is disarmed by the steward's next pass, whoever
+  owns the pull request. `owner-decision`, `superseded` and
+  `PARKED/<platform>` do not disarm.
+- A merge-queue entry made before the label stays, and lands with its group:
+  no pass dequeues for a label, because a dequeue discards the group's runs.
+  The row reads `excluded_label:<label>` with an `in flight:` detail naming
+  the queue position, and `next_action` repeats it.
+- To withdraw a queued landing of your own pull request, push a new commit to
+  its branch (GitHub removes a queued pull request whose head changes) or close
+  it and reopen it once the hold is released. A reviewer's HOLD verdict at that
+  exact head also withdraws it (the unapproved-admission sweep dequeues it), but
+  an author cannot post a verdict on its own pull request. `PARKED/<platform>`
 excuses only that platform's CI, never a HOLD that names a code defect. If only
 the owner can fix it (secrets, environments), close it with a tracking issue
 rather than leaving it open.

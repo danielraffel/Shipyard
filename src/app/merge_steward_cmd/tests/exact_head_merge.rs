@@ -626,6 +626,101 @@ fn an_armed_request_on_an_unapproved_waiting_head_is_disarmed() {
     assert!(!calls.contains("enablePullRequestAutoMerge"), "{calls}");
 }
 
+/// Run one apply pass over the approved, clean, armed PR carrying `labels`.
+#[cfg(unix)]
+fn armed_pass(labels: &[&str]) -> (PrReport, String) {
+    let temp = tempfile::tempdir().expect("temp");
+    let log = temp.path().join("calls");
+    let fixture = Fixture {
+        armed: true,
+        census_labels: labels,
+        live_labels: labels,
+        ..Fixture::approved_clean()
+    };
+    let actions = fake_gh(&temp, &fixture.script(&log));
+    let mut pr = observed_pr(true, true);
+    pr.fact
+        .labels
+        .extend(labels.iter().map(|label| (*label).to_owned()));
+    let observation = observation(pr);
+    let args = StewardCommandArgs {
+        repos: vec!["owner/repo".to_owned()],
+        base: "main".to_owned(),
+        opt_out_label: "steward:skip".to_owned(),
+        provenance_blocking_labels: default_provenance_blocking_labels(),
+        managed_label: MANAGED_LABEL.to_owned(),
+        handoff_context: HANDOFF_CONTEXT.to_owned(),
+        max_transient_reruns: 1,
+        recover_hosted_setup_eviction_priority: false,
+        coalesce: true,
+        preempt_capacity: true,
+        max_preemptions_per_head: 1,
+        arm_unqueued: false,
+        approval_context: crate::merge_steward::DEFAULT_APPROVAL_CONTEXT.to_owned(),
+        wake_owner: false,
+        unapproved_dequeue: crate::app::merge_steward_cmd::DequeueMode::Report,
+        solo_entry: crate::app::merge_steward_cmd::solo_entry::Settings::default(),
+        infra_rerun: crate::app::merge_steward_cmd::InfraRerunMode::Off,
+        pass_budget: None,
+        pass_deadline: None,
+        invariants: None,
+        apply: true,
+        ledger: None,
+    };
+    let mut ledger = StewardLedger::default();
+    let control = mutation_control(&temp, "studio", "studio");
+    let mut policy = no_queue_policy(required(true));
+    policy.opt_out_label = "steward:skip".to_owned();
+    let (mut reports, _failed) = apply_pr_plans(
+        &actions,
+        &args,
+        &observation,
+        &policy,
+        &temp.path().join("ledger.json"),
+        &mut ledger,
+        Some(&control),
+    );
+    (
+        reports.remove(0),
+        fs::read_to_string(log).unwrap_or_default(),
+    )
+}
+
+/// A held, approved, armed PR is disarmed, never merged: the hold denies
+/// admission, so an arm left on it would let GitHub land the head with no
+/// steward decision. `owner-decision`, an exclusion that is not a deliberate
+/// hold, keeps its arm.
+#[cfg(unix)]
+#[test]
+fn an_armed_request_on_a_held_pr_is_disarmed() {
+    for held in ["shipyard:hold", "Shipyard:Hold", "shipyard:no-auto-merge"] {
+        let (report, calls) = armed_pass(&[held]);
+        assert_eq!(
+            report.decision,
+            StewardDecision::ExcludedLabel {
+                label: held.to_owned()
+            }
+        );
+        assert!(
+            report
+                .mutation
+                .as_deref()
+                .is_some_and(|mutation| mutation.contains(&format!("auto_merge_disabled:{HEAD}"))),
+            "{held}: {report:?}\n{calls}"
+        );
+        assert!(calls.contains("disablePullRequestAutoMerge"), "{calls}");
+        assert!(!calls.contains("mergePullRequest("), "{calls}");
+        assert!(!calls.contains("enablePullRequestAutoMerge"), "{calls}");
+    }
+    let (report, calls) = armed_pass(&["owner-decision"]);
+    assert!(
+        matches!(report.decision, StewardDecision::ExcludedLabel { .. }),
+        "{report:?}"
+    );
+    assert!(!calls.contains("disablePullRequestAutoMerge"), "{calls}");
+    assert!(!calls.contains("mergePullRequest("), "{calls}");
+}
+
 /// The shapes the live repositories show: the canonical job's check run from
 /// github-actions (app 15368), and a status of the same name that the job
 /// posts with its `GITHUB_TOKEN`, so its creator is `github-actions[bot]`.

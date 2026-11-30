@@ -309,6 +309,7 @@ pub(super) fn for_row(context: &RowContext<'_>, stall: &Stall) -> NextAction {
 fn callers_move(kind: &str, facts: &Facts<'_>, stall: &Stall) -> Option<NextAction> {
     let Facts {
         arg,
+        detail,
         detail_suffix,
         repo,
         base,
@@ -321,14 +322,8 @@ fn callers_move(kind: &str, facts: &Facts<'_>, stall: &Stall) -> Option<NextActi
             Actor::Author,
             "Draft: mark it ready for review when it is.".to_owned(),
         ),
-        "owner_decision" => NextAction::stop(
-            Actor::Owner,
-            format!(
-                "Labelled {OWNER_DECISION_LABEL}: the owner decides. Stop and report; do not \
-                 push."
-            ),
-        ),
-        "excluded_label" => excluded_label(arg),
+        "owner_decision" => in_flight(owner_decision(), *detail),
+        "excluded_label" => in_flight(excluded_label(arg), *detail),
         "provenance_blocked" => NextAction::stop(
             Actor::Owner,
             format!("Labelled {arg}: provenance unresolved; the owner clears it. Stop and report."),
@@ -670,6 +665,27 @@ fn ejected_same_head(facts: &Facts<'_>) -> NextAction {
         )
     };
     NextAction::new(Actor::Author, action)
+}
+
+fn owner_decision() -> NextAction {
+    NextAction::stop(
+        Actor::Owner,
+        format!(
+            "Labelled {OWNER_DECISION_LABEL}: the owner decides. Stop and report; do not push."
+        ),
+    )
+}
+
+/// `next` with a held row's in-flight detail ([`super::blocked_on`]) added:
+/// the label does not stop a landing already queued or armed, so the caller
+/// is told what does.
+fn in_flight(mut next: NextAction, detail: Option<&str>) -> NextAction {
+    if let Some(detail) =
+        detail.and_then(|detail| detail.strip_prefix(super::blocked_on::IN_FLIGHT_PREFIX))
+    {
+        next.action = format!("{} Still in flight: {detail}.", next.action);
+    }
+    next
 }
 
 fn excluded_label(label: &str) -> NextAction {

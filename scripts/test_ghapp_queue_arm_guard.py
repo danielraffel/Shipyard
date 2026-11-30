@@ -2616,6 +2616,16 @@ def opened(graphql_response: dict[str, Any]) -> dict[str, Any]:
     return response
 
 
+def labelled(graphql_response: dict[str, Any], *names: str,
+             total: int | None = None) -> dict[str, Any]:
+    """``graphql_response`` with ``names`` as its pull request's labels."""
+    response = copy.deepcopy(graphql_response)
+    pr = response["data"]["repository"]["pullRequest"]
+    pr["labels"] = {"totalCount": len(names) if total is None else total,
+                    "nodes": [{"name": name} for name in names]}
+    return response
+
+
 HEAD_784 = "fd0e94e25f447578256f3aae97cc0ab6103d5f0c"
 HOLD_784 = "cb5c1f796dac6851062af69def634aade161fb1f"
 APPROVE_784_COMMENT = 6127196414
@@ -2849,6 +2859,30 @@ class ReviewBeforeArm(unittest.TestCase):
         result = self.arm(490, "danielraffel/tartci", self.case("tartci-490"))
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("a HOLD naming head 82eeaab8a6bd makes it un-approvable", result.stderr)
+
+    def held_784(self, *names: str, total: int | None = None
+                 ) -> list[tuple[str, dict[str, Any]]]:
+        return self.case("shipyard-784", graphql=labelled(
+            opened(review_fixture("shipyard-784-graphql.json")), *names, total=total))
+
+    def test_a_hold_label_refuses_an_approved_head_with_no_override(self) -> None:
+        # vellum#883: `shipyard:hold` was added and the head was still landed.
+        for label in ("shipyard:hold", "Shipyard:Hold", "shipyard:no-auto-merge",
+                      "owner-decision", "superseded", "PARKED/linux"):
+            with self.subTest(label=label):
+                result = self.arm(784, "danielraffel/Shipyard", self.held_784("bug", label),
+                                  GHAPP_ALLOW_QUEUE_REARM="1")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("queue-arm-guard: refusing to arm or merge a held pull request: "
+                              f"PR #784: it carries the hold label `{label}`", result.stderr)
+        # Control: the same approved head with an ordinary label lands.
+        result = self.arm(784, "danielraffel/Shipyard", self.held_784("bug"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_labels_that_cannot_all_be_read_refuse(self) -> None:
+        result = self.arm(784, "danielraffel/Shipyard", self.held_784("bug", total=101))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("not all of its labels could be read", result.stderr)
 
     def test_a_verdict_naming_the_head_is_allowed(self) -> None:
         # The App's APPROVE on the App's own PR counts: the author is the
@@ -3944,6 +3978,15 @@ class ShipyardReviewOnly(unittest.TestCase):
         control = self.land(self.approved_784(comments=self.signed("infra-review2")))
         self.assertEqual(control.returncode, 0, control.stderr)
         self.assertEqual(self.ledger()[-1]["verdict"], "allowed")
+
+    def test_a_hold_label_refuses_shipyards_own_landing(self) -> None:
+        held = self.case("shipyard-784", graphql=labelled(
+            opened(review_fixture("shipyard-784-graphql.json")), "shipyard:hold"))
+        result = self.land(held)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("it carries the hold label `shipyard:hold`", result.stderr)
+        entry = self.ledger()[-1]
+        self.assertEqual((entry["verdict"], entry["pr"]), ("refused", 784))
 
     def test_an_unverdicted_head_is_refused_and_recorded(self) -> None:
         result = self.land(self.approved_784(comments=[[]], reviews=[[]]))

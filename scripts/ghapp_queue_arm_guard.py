@@ -380,8 +380,20 @@ _TIMELINE = (
 )
 _PR_FIELDS = (
     "number state headRefOid headRefName isCrossRepository baseRefName isInMergeQueue mergeQueueEntry{state position} "
-    "autoMergeRequest{enabledAt} repository{nameWithOwner} " + _TIMELINE
+    "autoMergeRequest{enabledAt} repository{nameWithOwner} labels(first:100){totalCount nodes{name}} "
+    + _TIMELINE
 )
+# Labels that keep a pull request out of admission. Mirrors
+# `excluded_admission_label` in src/merge_steward.rs (a Rust test checks the
+# two agree): the exact labels, plus any `PARKED/<platform>`. Compared
+# case-insensitively, as GitHub compares label names.
+ADMISSION_HOLD_LABELS = (
+    "owner-decision",
+    "superseded",
+    "shipyard:hold",
+    "shipyard:no-auto-merge",
+)
+ADMISSION_HOLD_PREFIX = "parked/"
 PR_BY_NUMBER_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name)"
     "{pullRequest(number:$number){" + _PR_FIELDS + "}}}"
@@ -5597,11 +5609,40 @@ def _with_push_activity(response: Any) -> Any:
     return attach_push_activity(response, repo, lambda path: run_real_gh(["api", path]))
 
 
+def admission_hold(response: Any) -> str | None:
+    """Why the pull request in ``response`` may not be admitted for a label, or ``None``.
+
+    The first hold label in the pull request's own spelling, or a reason the
+    labels could not all be read (more labels than the page holds, or a
+    malformed list). A response without ``labels`` at all carries no label
+    facts and holds nothing here.
+    """
+    pr = _pull_request(response)
+    labels = pr.get("labels") if isinstance(pr, dict) else None
+    if labels is None:
+        return None
+    nodes = labels.get("nodes") if isinstance(labels, dict) else None
+    if not isinstance(nodes, list):
+        return "its labels could not be read"
+    names = [node.get("name") for node in nodes if isinstance(node, dict)]
+    if len(names) != len(nodes) or not all(isinstance(name, str) for name in names):
+        return "its labels could not be read"
+    for name in names:
+        lowered = name.lower()
+        if lowered in ADMISSION_HOLD_LABELS or lowered.startswith(ADMISSION_HOLD_PREFIX):
+            return f"it carries the hold label `{name}`"
+    total = labels.get("totalCount")
+    if not isinstance(total, int) or total > len(names):
+        return "not all of its labels could be read"
+    return None
+
+
 def _target(response: Any, action: str, bound: Any) -> dict[str, Any]:
     """One classified landing target, with the base its required checks are read from."""
     response = _with_push_activity(response)
     return {**classify_pr_queue_state(response), "action": action, "base": _base_ref(response),
-            "bound_head": bound if isinstance(bound, str) else None}
+            "bound_head": bound if isinstance(bound, str) else None,
+            "admission_hold": admission_hold(response)}
 
 
 def arm_request(args: list[str]) -> list[dict[str, Any]] | None:
@@ -5740,6 +5781,30 @@ def review_override(message: str) -> bool:
     return False
 
 
+def hold_label_refusal(targets: list[dict[str, Any]]) -> bool:
+    """Print and return whether a hold label refuses the landing.
+
+    Nothing overrides it: the label is the owner's statement that the pull
+    request must not land, and only removing it releases the hold.
+    """
+    held = [
+        f"PR #{target.get('pr') or '?'}: {target['admission_hold']}"
+        for target in targets
+        if target.get("admission_hold")
+    ]
+    if not held:
+        return False
+    print(
+        f"queue-arm-guard: refusing to arm or merge a held pull request: {' | '.join(held)}. "
+        "A hold label (`shipyard:hold`, `shipyard:no-auto-merge`, `owner-decision`, "
+        "`superseded`, `PARKED/<platform>`) keeps it out of admission; it lands only after "
+        "the hold is released (`shipyard advance OWNER/REPO#N --release-hold` for "
+        "`shipyard:no-auto-merge`).",
+        file=sys.stderr,
+    )
+    return True
+
+
 def review_refusal(targets: list[dict[str, Any]], repo: str | None) -> bool:
     """Print and return whether an unreviewed head refuses the arm.
 
@@ -5787,7 +5852,7 @@ def review_only(args: list[str]) -> int:
         return 1
     if targets is None:
         return 0
-    refused = review_refusal(targets, repo)
+    refused = hold_label_refusal(targets) or review_refusal(targets, repo)
     record_arms(targets, repo, "refused" if refused else "allowed", review)
     return 1 if refused else 0
 
@@ -5853,6 +5918,10 @@ def judge(args: list[str], seen: dict[str, Any]) -> int:
         return 1
     if targets is None:
         return 0
+    # Before the queue-state rules: GHAPP_ALLOW_QUEUE_REARM overrides those,
+    # never a hold label.
+    if hold_label_refusal(targets):
+        return 1
     repo = os.environ.get("GH_REPO") or None
     verdicts = []
     # The queue-state rules judge arms and enqueues; a direct merge does not

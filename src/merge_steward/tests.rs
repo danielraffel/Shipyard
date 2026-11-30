@@ -2287,3 +2287,33 @@ mod bot_adoption {
         }
     }
 }
+
+/// The `ghapp` queue-arm guard refuses the same hold labels admission does:
+/// its `ADMISSION_HOLD_LABELS` / `ADMISSION_HOLD_PREFIX` name every label
+/// `excluded_admission_label` matches.
+#[test]
+fn the_queue_arm_guard_refuses_the_same_hold_labels() {
+    let guard = crate::ghapp_guards::MANAGED_GUARDS
+        .iter()
+        .find(|guard| guard.name == "queue-arm-guard")
+        .expect("queue-arm-guard is bundled");
+    let source = std::str::from_utf8(guard.contents).expect("utf-8");
+    let start = source
+        .find("ADMISSION_HOLD_LABELS = (")
+        .expect("ADMISSION_HOLD_LABELS");
+    let block = &source[start..start + source[start..].find(')').expect("tuple end")];
+    let mut exact = vec![OWNER_DECISION_LABEL, SUPERSEDED_LABEL];
+    exact.extend(crate::pr_watch::flags::HOLD_LABELS);
+    let listed = block.matches('"').count() / 2;
+    assert_eq!(listed, exact.len(), "{block}");
+    for label in exact {
+        assert!(block.contains(&format!("\"{label}\"")), "{label}: {block}");
+        assert!(excluded_admission_label(&[label.to_owned()]).is_some());
+    }
+    assert!(
+        source.contains(&format!(
+            "ADMISSION_HOLD_PREFIX = \"{PARKED_LABEL_PREFIX}\""
+        )),
+        "parked prefix"
+    );
+}
