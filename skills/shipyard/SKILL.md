@@ -6217,7 +6217,8 @@ the back` or `... is NOT queued`.
 
 `src/base_health/merge_group.rs` judges the base from merge groups rather
 than from main or its tip: `actions/runs?event=merge_group` (one page,
-distinct `gh-readonly-queue/<base>/` heads, at most six), each head's check
+distinct `gh-readonly-queue/<base>/` heads, at most six), each head's
+`actions/runs?head_sha=<head>&event=merge_group` check suites and its check
 runs (stopping once every required context passed in its newest verdict),
 `compare/<base>...<head>` merge-commit subjects for the pull-request sets of
 groups in a failing streak only, and the poisoned check's first failure
@@ -6225,7 +6226,13 @@ annotation that is not GitHub's generic `Process completed with exit code`
 line. Poisoned = at least two consecutive failures of one required context
 (cancelled or running checks neither break nor extend a streak) whose
 pull-request sets differ and share no pull request; stale after two hours;
-cleared by the next pass. `[base_health] merge_group_hold` (`off` / `dry-run`
+cleared by the next pass. A GitHub Actions check run counts only when its
+`check_suite.id` is one of that head's merge-group suites: a merged group's
+head becomes the base tip, and a later `push` run on it (Vellum's
+`provenance-verify` fails on push while its ledger budget is over) is no
+verdict for the group, passing or failing. An unreadable, truncated or
+suiteless association read is `Unknown`; other integrations' check runs keep
+the name-and-app rule. `[base_health] merge_group_hold` (`off` / `dry-run`
 default on a merge-queue base / `on`) and `auto_jump` are read with the
 ejection guards from the base's `.shipyard/config.toml`
 (`EjectionGuards::base_poison`); a typo falls back to dry-run and off.
