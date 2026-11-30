@@ -30,9 +30,14 @@
 //!
 //! Every read fails closed: an unreadable page, a page without its array or
 //! `total_count`, a listing that ends short of its count, or a listing past
-//! the page cap is an error, never a partial answer. What an empty suite set
-//! or an unattributed row means is the caller's decision, because it differs:
-//! a poison reader treats it as "no verdict", a stall reader as "unread".
+//! the page cap is an error, never a partial answer, and so is a listing that
+//! moved between pages (a changed `total_count` or a repeated row id), or a
+//! run of the event without a `check_suite_id`. What an empty suite set, an
+//! unattributed row or a foreign row means is the caller's decision, because
+//! it differs: the poison reader treats an empty suite set as unread and the
+//! others as "no verdict"; the stall reader, whose "absent" can dequeue,
+//! treats an empty suite set or an unattributed row named for a required
+//! context as unread and a foreign row as present.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -113,6 +118,11 @@ pub struct SelectedChecks {
     pub owned: Vec<Value>,
     /// Check runs that could not be placed.
     pub unattributed: Vec<Value>,
+    /// GitHub Actions check runs from another event's suite. They are no
+    /// verdict for the event, but GitHub's required-check rule matches by
+    /// commit, context and app, not by event, so a reader that must not read
+    /// absence (a stall detector) still sees them here.
+    pub foreign: Vec<Value>,
 }
 
 impl SelectedChecks {
@@ -152,6 +162,8 @@ fn read_all(
     what: &str,
 ) -> Result<Vec<Value>, String> {
     let mut rows: Vec<Value> = Vec::new();
+    let mut ids: BTreeSet<u64> = BTreeSet::new();
+    let mut first_total: Option<u64> = None;
     for page in 1..=max_pages {
         let body = read_json(gh, &path_of(page))?;
         let listed = body
@@ -163,6 +175,24 @@ fn read_all(
                 "{what} page {page} had no numeric total_count; refusing a reading that cannot be shown complete"
             )
         })?;
+        // The listing moved under the read (a row was created or removed
+        // between pages): rows shifted across the page boundary, so the
+        // reading may repeat one row and miss another.
+        if *first_total.get_or_insert(total) != total {
+            return Err(format!(
+                "{what} changed between pages (total_count {} then {total}); refusing a shifted reading",
+                first_total.unwrap_or(total)
+            ));
+        }
+        if let Some(repeated) = listed
+            .iter()
+            .filter_map(|row| row.get("id").and_then(Value::as_u64))
+            .find(|id| !ids.insert(*id))
+        {
+            return Err(format!(
+                "{what} page {page} repeated row {repeated}; refusing a shifted reading"
+            ));
+        }
         if listed.is_empty() && (rows.len() as u64) < total {
             return Err(format!(
                 "{what} ended at {} of {total} rows; refusing a partial reading",
@@ -189,7 +219,7 @@ fn read_all(
 ///
 /// # Errors
 ///
-/// Any unreadable or incomplete page.
+/// Any unreadable or incomplete page, or a kept run without a `check_suite_id`.
 pub fn event_runs(
     gh: &GhReader<'_>,
     repo: &str,
@@ -228,9 +258,18 @@ pub fn event_runs(
         if !ours {
             continue;
         }
-        if let Some(suite) = run.get("check_suite_id").and_then(Value::as_u64) {
-            out.suites.insert(suite);
-        }
+        // A run of the event whose suite cannot be read would turn its own
+        // check runs into another event's: refuse the reading instead.
+        let suite = run
+            .get("check_suite_id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                format!(
+                    "a {} workflow run on {sha} has no check_suite_id; refusing to read its check runs as another event's",
+                    event.as_str()
+                )
+            })?;
+        out.suites.insert(suite);
         out.runs.push(run);
     }
     Ok(out)
@@ -331,11 +370,12 @@ pub fn select_checks(
     let rows = commit_check_runs(gh, repo, sha)?;
     let mut owned = Vec::new();
     let mut unattributed = Vec::new();
+    let mut foreign = Vec::new();
     for run in rows {
         match attribute(&run, &event_runs.suites) {
             Attribution::Owned => owned.push(run),
             Attribution::Unattributed => unattributed.push(run),
-            Attribution::Foreign => {}
+            Attribution::Foreign => foreign.push(run),
         }
     }
     Ok(SelectedChecks {
@@ -343,6 +383,7 @@ pub fn select_checks(
         event_runs,
         owned,
         unattributed,
+        foreign,
     })
 }
 

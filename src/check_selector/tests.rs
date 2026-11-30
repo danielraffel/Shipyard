@@ -224,7 +224,17 @@ fn an_unreadable_or_incomplete_read_is_an_error() {
     }
     let mut capped = Canned::new().with(runs_path(1), group_runs(&[GROUP_SUITE]));
     for number in 1..=MAX_CHECK_RUN_PAGES {
-        capped = capped.with(checks_path(number), page(&one_full_page, 1_000));
+        let rows = (0..100)
+            .map(|index| {
+                actions_run(
+                    "other",
+                    "success",
+                    u64::from(number) * 1_000 + index,
+                    GROUP_SUITE,
+                )
+            })
+            .collect::<Vec<_>>();
+        capped = capped.with(checks_path(number), page(&rows, 1_000));
     }
     let error = select_checks(
         &|args| capped.call(args),
@@ -271,4 +281,65 @@ fn another_event_or_commit_in_the_run_listing_is_dropped() {
     .expect("read");
     assert_eq!(runs.suites, BTreeSet::from([GROUP_SUITE]));
     assert_eq!(runs.runs.len(), 1);
+}
+
+/// A listing that moved between page reads (a row created at the top shifts
+/// the last row of page one onto page two, or the count changes) is refused:
+/// the reading may repeat one row and miss the newest.
+#[test]
+fn a_listing_that_shifted_between_pages_is_an_error() {
+    let first = (0..100)
+        .map(|index| actions_run("other", "success", 1_000 - index, GROUP_SUITE))
+        .collect::<Vec<_>>();
+    let repeated = Canned::new()
+        .with(runs_path(1), group_runs(&[GROUP_SUITE]))
+        .with(checks_path(1), page(&first, 101))
+        .with(
+            checks_path(2),
+            page(&[actions_run("other", "success", 901, GROUP_SUITE)], 101),
+        );
+    let error = select_checks(
+        &|args| repeated.call(args),
+        "o/r",
+        SHA,
+        CheckEvent::MergeGroup,
+    )
+    .expect_err("repeated row");
+    assert!(error.contains("repeated"), "{error}");
+    let recounted = Canned::new()
+        .with(runs_path(1), group_runs(&[GROUP_SUITE]))
+        .with(checks_path(1), page(&first, 101))
+        .with(
+            checks_path(2),
+            page(&[actions_run("other", "success", 5, GROUP_SUITE)], 102),
+        );
+    let error = select_checks(
+        &|args| recounted.call(args),
+        "o/r",
+        SHA,
+        CheckEvent::MergeGroup,
+    )
+    .expect_err("changed count");
+    assert!(error.contains("changed between pages"), "{error}");
+}
+
+/// A run of the event without a readable check suite would turn its own
+/// check runs into another event's: the reading is refused.
+#[test]
+fn an_event_run_without_a_check_suite_is_an_error() {
+    let canned = Canned::new().with(
+        runs_path(1),
+        json!({"total_count": 2, "workflow_runs": [
+            {"head_sha": SHA, "event": "merge_group", "check_suite_id": GROUP_SUITE},
+            {"head_sha": SHA, "event": "merge_group"},
+        ]}),
+    );
+    let error = event_runs(
+        &|args| canned.call(args),
+        "o/r",
+        SHA,
+        CheckEvent::MergeGroup,
+    )
+    .expect_err("no suite");
+    assert!(error.contains("check_suite_id"), "{error}");
 }

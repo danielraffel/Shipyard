@@ -11,20 +11,25 @@
 //! entry was dequeued by hand.
 //!
 //! **Detection** (always on, report only). For each queue entry with a merge
-//! group head ([`RepoObservation::merge_group_heads`]) and no active run on
-//! that head in the pass's run census, the group is read: its `merge_group`
-//! workflow runs, the check runs those runs own, and its commit statuses
-//! ([`read_group`], three reads when each listing fits one page). Runs and
-//! check runs go through [`crate::check_selector`], so a merged group's later
-//! `push` run on the same commit is not the group's. A required context is
-//! present when a check run the group owns, or a status, of that name exists
-//! from the app its rule names ([`present`]). When every run has
-//! completed and a required context is still absent ([`judge`]):
+//! group head ([`RepoObservation::merge_group_heads`]) and no active run of
+//! any event on that head in the pass's run census, the group is read: its
+//! `merge_group` workflow runs, its check runs and its commit statuses
+//! ([`read_group`], three reads when each listing fits one page), through
+//! [`crate::check_selector`]. Only the group's own `merge_group` runs can be a
+//! failed producer, so a merged group's later `push` run never dooms it. A
+//! required context is present when a check run of any event, or a status, of
+//! that name exists from the app its rule names ([`present`]), as GitHub's own
+//! rule reads it: here "absent" can dequeue, so doubt never reads as absent.
+//! No `merge_group` suite, or a check run named for a required context that
+//! cannot be placed, makes the group unread; a check run of any event still
+//! going makes it `Running`. When every run has completed and a required
+//! context is still absent ([`judge`]):
 //!
 //! * the entry is **doomed** at once when a completed run that produces the
 //!   context failed. A run produces a context when its workflow name or file
 //!   name, normalized, is the context, or when `[base_health.control_workflows]`
-//!   names its file for the context;
+//!   names its file for the context. A failed run is not the producer's
+//!   answer when a newer run of the same workflow file concluded `success`;
 //! * otherwise it is **stalled** once [`STALL_MINUTES`] have passed since the
 //!   last run completed.
 //!
@@ -84,6 +89,9 @@ pub(super) struct GroupFacts {
     pub(super) checks: Vec<(String, Option<u64>)>,
     /// Commit statuses: context and the app its creator acts for.
     pub(super) statuses: Vec<(String, Option<u64>)>,
+    /// A check run of any event on the head has not completed: some run is
+    /// still going, so nothing is decided yet.
+    pub(super) pending_checks: bool,
 }
 
 /// The run that should have produced a missing context, and failed.
@@ -155,9 +163,10 @@ pub(super) fn present(facts: &GroupFacts, rule: &RequiredCheck) -> bool {
     facts.checks.iter().any(matches) || facts.statuses.iter().any(matches)
 }
 
-/// Whether a newer run of the same workflow on the head replaced `run`: a
-/// failed or cancelled attempt followed by a later run is not the workflow's
-/// answer. Workflows are told apart by file path, else by name.
+/// Whether a newer run of the same workflow on the head that concluded
+/// `success` replaced `run`. A newer run that was cancelled or skipped
+/// replaces nothing: it posts no context either. Workflows are told apart by
+/// file path, else by name; a run with neither is never superseded.
 fn superseded(run: &GroupRun, runs: &[GroupRun]) -> bool {
     let key = |run: &GroupRun| {
         if run.path.is_empty() {
@@ -166,8 +175,16 @@ fn superseded(run: &GroupRun, runs: &[GroupRun]) -> bool {
             run.path.clone()
         }
     };
-    runs.iter()
-        .any(|other| other.id > run.id && key(other) == key(run))
+    let own = key(run);
+    !own.is_empty()
+        && runs.iter().any(|other| {
+            other.id > run.id
+                && key(other) == own
+                && other
+                    .conclusion
+                    .as_deref()
+                    .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("success"))
+        })
 }
 
 /// Judge one group head from facts read this pass.
@@ -178,10 +195,11 @@ pub(super) fn judge(
     enqueued_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Verdict {
-    if facts
-        .runs
-        .iter()
-        .any(|run| !run.status.eq_ignore_ascii_case("completed"))
+    if facts.pending_checks
+        || facts
+            .runs
+            .iter()
+            .any(|run| !run.status.eq_ignore_ascii_case("completed"))
     {
         return Verdict::Running;
     }
@@ -245,14 +263,15 @@ fn time(value: Option<&Value>) -> Option<DateTime<Utc>> {
         .map(|at| at.with_timezone(&Utc))
 }
 
-/// The three reads for one group head: its `merge_group` workflow runs, the
-/// check runs those runs own, and its commit statuses. Runs and check runs go
-/// through [`crate::check_selector`], so a merged group's later `push` run on
-/// the same commit neither counts as the group's run nor makes a context
-/// present, and both listings are read page by page. Any failure, a listing
-/// that cannot be shown complete, or a check run named for a required context
-/// that cannot be placed in a suite fails the whole reading: a partial
-/// reading decides nothing.
+/// The three reads for one group head: its `merge_group` workflow runs, its
+/// check runs and its commit statuses. Runs and check runs go through
+/// [`crate::check_selector`] and are read page by page; only the group's own
+/// runs are kept as runs, so another event's failed run is never a failed
+/// producer, while a check run of any event counts toward presence (see the
+/// module doc). Any failure, a listing that cannot be shown complete, no
+/// `merge_group` suite at all, or a check run named for a required context
+/// that cannot be placed fails the whole reading: a partial reading decides
+/// nothing.
 pub(super) fn read_group(
     run_gh: &dyn Fn(&[String]) -> Result<String, String>,
     repo: &str,
@@ -260,6 +279,13 @@ pub(super) fn read_group(
     required: &[RequiredCheck],
 ) -> Result<GroupFacts, String> {
     let selected = check_selector::select_checks(run_gh, repo, sha, CheckEvent::MergeGroup)?;
+    // No merge-group run at all: the group cannot be told apart from
+    // anything else on the commit, so the reading decides nothing.
+    if selected.event_runs.suites.is_empty() {
+        return Err(format!(
+            "no merge-group check suite could be read for {sha}; refusing to read its contexts as absent"
+        ));
+    }
     if let Some(rule) = required
         .iter()
         .find(|rule| selected.unattributed_named(&rule.context, rule.app_id))
@@ -285,9 +311,25 @@ pub(super) fn read_group(
             url: text("html_url"),
         });
     }
+    // GitHub's required-check rule matches a check run by commit, context and
+    // app, not by event: on a queued head another event's check run of that
+    // name satisfies it. So for presence, which here can lead to a dequeue,
+    // a foreign check run counts. Only which runs failed or are still going
+    // is scoped to the group's own `merge_group` runs.
+    facts.pending_checks = selected
+        .owned
+        .iter()
+        .chain(&selected.foreign)
+        .chain(&selected.unattributed)
+        .any(|row| {
+            row.get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|status| !status.eq_ignore_ascii_case("completed"))
+        });
     facts.checks = selected
         .owned
         .iter()
+        .chain(&selected.foreign)
         .filter_map(|row| {
             Some((
                 row.get("name")?.as_str()?.to_owned(),
@@ -413,13 +455,12 @@ pub(super) fn observe(
             continue;
         };
         // Only a run still going means the group is still building; a
-        // completed run in the census must not suppress the reading, and
-        // neither does another event's run on the same commit (a merged
-        // head's later push run). A run whose event is unknown still defers.
+        // completed run in the census must not suppress the reading. A run of
+        // any event still going defers it: a `push` or dispatched run on the
+        // queue branch can still post a required context.
         if observation.runs.iter().any(|run| {
             run.head_sha.eq_ignore_ascii_case(group_sha)
                 && !run.status.eq_ignore_ascii_case("completed")
-                && (run.event.is_empty() || run.event == "merge_group")
         }) {
             continue;
         }

@@ -1124,14 +1124,15 @@ nothing.
 shared reader for "which check run decides this context on this commit, for
 this event". It lists `actions/runs?head_sha=<sha>&event=<event>` (re-checking
 head and event) and the commit's check runs (up to 5 pages each, numeric
-`total_count` required on every page), counts a GitHub Actions check run only
-inside the event's check suites, keeps runs with no suite or app apart as
-`unattributed`, and `newest(context, app)` returns the largest check-run id
+`total_count` required on every page; a changed count or repeated id between
+pages, or an event run without `check_suite_id`, is an error), counts a GitHub
+Actions check run only inside the event's check suites, keeps runs with no
+suite or app apart as `unattributed` and other events' as `foreign`, and `newest(context, app)` returns the largest check-run id
 (`cmp_id_then_time`). Any unreadable or incomplete page is an `Err`. Callers
 decide what an empty suite set or an unattributed row means:
 `base_health::merge_group` treats no suite as unread and an unattributed row
-as no verdict; `merge_group_stall` treats an unattributed row named for a
-required context as unread. A new reader that judges a merge group, or the
+as no verdict; `merge_group_stall` treats no suite, or an unattributed row named for a
+required context, as unread and a foreign row as present. A new reader that judges a merge group, or the
 base tip's `push` verdict, should go through it rather than reading
 `commits/<sha>/check-runs` by SHA alone.
 
@@ -6410,16 +6411,19 @@ pull request is closed or no longer at the receipted head, so a closed pull
 request does not hold the repository for the retention. The tick's own lock now waits up to 30 s
 (`acquire_ledger_lock_within`).
 `src/app/merge_steward_cmd/merge_group_stall.rs`: for each queue entry
-whose `merge_group_heads` sha has no active `merge_group` (or event-unknown)
-run in the census, reads `check_selector::select_checks(.., MergeGroup)`
+whose `merge_group_heads` sha has no active run of any event in the census,
+reads `check_selector::select_checks(.., MergeGroup)`
 (`actions/runs?head_sha=&event=merge_group`, then `commits/<sha>/check-runs`
-up to 5 pages; Actions check runs count only inside the group's own suites)
-and `commits/<sha>/statuses`. A failed or incomplete read, a full statuses
-page, or an unattributed check run (no suite id or app) named for a required
-context makes it unread. `judge`: any run not
-completed is `Running`; required contexts absent (check run or status from the
-rule's app) are `Stalled` at once with `doomed` when a failed run produces one
-(a failed run that a newer run of the same workflow file replaced does not)
+up to 5 pages) and `commits/<sha>/statuses`. Runs are the group's own
+`merge_group` runs; presence counts owned and foreign check runs (GitHub's
+rule is commit, context and app). A failed or incomplete read, a full
+statuses page, no `merge_group` suite, or an unattributed check run (no suite
+id or app) named for a required context makes it unread; any check run still
+going sets `pending_checks`. `judge`: any run not completed, or
+`pending_checks`, is `Running`; required contexts absent (check run or status
+from the rule's app) are `Stalled` at once with `doomed` when a failed run
+produces one (unless a newer run of the same workflow file concluded
+`success`; a cancelled one does not count)
 (normalized workflow name or file stem equals the context, or
 `[base_health.control_workflows]` names its file), else after
 `STALL_MINUTES` (30) since the last run completed. Rows get

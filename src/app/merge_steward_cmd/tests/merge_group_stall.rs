@@ -96,6 +96,7 @@ fn vellum_406() -> GroupFacts {
             ("framework-trusted-judge".to_owned(), Some(ACTIONS)),
         ],
         statuses: vec![("release-path-review".to_owned(), Some(ACTIONS))],
+        pending_checks: false,
     }
 }
 
@@ -226,7 +227,7 @@ fn a_partial_read_is_unread_and_decides_nothing() {
     let failing_statuses = |argv: &[String]| -> Result<String, String> {
         let line = argv.join(" ");
         if line.contains("actions/runs?head_sha=") {
-            return Ok(r#"{"total_count":0,"workflow_runs":[]}"#.to_owned());
+            return Ok(r#"{"total_count":1,"workflow_runs":[{"id":1,"head_sha":"df1ddd39202e6544885d2d596d4f2b1159c753cf","event":"merge_group","check_suite_id":500,"status":"completed"}]}"#.to_owned());
         }
         if line.contains("/check-runs") {
             return Ok(r#"{"total_count":0,"check_runs":[]}"#.to_owned());
@@ -745,10 +746,11 @@ fn a_completed_run_in_the_census_does_not_suppress_the_reading() {
     );
 }
 
-/// A merged head's later `push` run still going in the census is not the
-/// group building: the doomed group is still read and found.
+/// A `push` run still going on the queue head in the census can still post a
+/// required context: the reading is deferred and nothing is decided, even
+/// though the group's own producer failed.
 #[test]
-fn another_events_active_run_in_the_census_does_not_suppress_the_reading() {
+fn another_events_active_run_in_the_census_defers_the_reading() {
     let mut observation = observation_for(queued_pr(), true);
     observation.repo = REPO.to_owned();
     observation.required_checks = required();
@@ -801,13 +803,8 @@ fn another_events_active_run_in_the_census_does_not_suppress_the_reading() {
         &BTreeMap::new(),
         at("2026-11-13T14:00:00Z"),
     );
-    assert_eq!(*reads.borrow(), 3, "the group is read");
-    let entry = pass.stalled(406).expect("found");
-    assert!(
-        matches!(&entry.verdict, Verdict::Stalled { doomed: Some(failed), .. } if failed.context == "framework-trusted-verify"),
-        "{:?}",
-        entry.verdict
-    );
+    assert_eq!(*reads.borrow(), 0, "the reading is deferred");
+    assert!(pass.stalled(406).is_none(), "{:?}", pass.entries);
 }
 
 /// Pagination metadata must prove the page is complete: a missing or
@@ -933,11 +930,12 @@ fn a_merged_heads_failing_push_run_does_not_doom_the_group() {
     );
 }
 
-/// A `push` run's check run named for the missing context does not make the
-/// context present on the group: the group's own producer failed, so it is
-/// still doomed.
+/// GitHub satisfies a required check by commit, context and app, not by
+/// event. A `push` run's check run of the required name, from the rule's app,
+/// on the queue head makes the context present: the group is not doomed
+/// even though its own `merge_group` producer failed.
 #[test]
-fn a_merged_heads_push_check_run_does_not_make_a_context_present() {
+fn another_events_check_run_of_the_required_name_makes_the_context_present() {
     let runs = serde_json::json!({"total_count": 3, "workflow_runs": [
         workflow_run(10, "Release policy", "release-policy.yml", "merge_group", GROUP_SUITE, "success"),
         workflow_run(11, "Framework trusted verify", "framework-trusted-verify.yml", "merge_group", GROUP_SUITE + 1, "failure"),
@@ -948,11 +946,7 @@ fn a_merged_heads_push_check_run_does_not_make_a_context_present() {
         check_run(1, "release-policy", GROUP_SUITE),
     ]});
     let verdict = judge_read(&group_reader(runs, vec![checks]));
-    assert!(
-        matches!(&verdict, Verdict::Stalled { doomed: Some(failed), missing, .. }
-            if failed.run_id == 11 && missing == &vec!["framework-trusted-verify".to_owned()]),
-        "{verdict:?}"
-    );
+    assert_eq!(verdict, Verdict::Complete);
 }
 
 /// A failed attempt of a workflow followed by a newer run of the same
@@ -1020,4 +1014,77 @@ fn an_unreadable_page_or_unplaceable_row_leaves_the_group_unread() {
     let error =
         merge_group_stall::read_group(&reader, REPO, GROUP, &required()).expect_err("unread");
     assert!(error.contains("framework-trusted-verify"), "{error}");
+}
+
+/// A failed producer followed by a newer run of the same workflow that was
+/// cancelled: the cancelled run posts nothing, so the group is still doomed.
+#[test]
+fn a_failed_run_followed_by_a_cancelled_run_still_dooms() {
+    let runs = serde_json::json!({"total_count": 3, "workflow_runs": [
+        workflow_run(10, "Release policy", "release-policy.yml", "merge_group", GROUP_SUITE, "success"),
+        workflow_run(11, "Framework trusted verify", "framework-trusted-verify.yml", "merge_group", GROUP_SUITE + 1, "failure"),
+        workflow_run(12, "Framework trusted verify", "framework-trusted-verify.yml", "merge_group", GROUP_SUITE + 2, "cancelled"),
+    ]});
+    let checks = serde_json::json!({"total_count": 1, "check_runs": [
+        check_run(1, "release-policy", GROUP_SUITE),
+    ]});
+    let verdict = judge_read(&group_reader(runs, vec![checks]));
+    assert!(
+        matches!(&verdict, Verdict::Stalled { doomed: Some(failed), .. } if failed.run_id == 11),
+        "{verdict:?}"
+    );
+}
+
+/// A check run of another event still going on the head (its workflow run
+/// not in the census yet) can still post a required context: `Running`.
+#[test]
+fn another_events_check_run_still_going_is_running_not_doomed() {
+    let runs = serde_json::json!({"total_count": 2, "workflow_runs": [
+        workflow_run(10, "Release policy", "release-policy.yml", "merge_group", GROUP_SUITE, "success"),
+        workflow_run(11, "Framework trusted verify", "framework-trusted-verify.yml", "merge_group", GROUP_SUITE + 1, "failure"),
+    ]});
+    let mut going = check_run(30, "build", PUSH_SUITE);
+    going["status"] = serde_json::json!("in_progress");
+    going["conclusion"] = serde_json::Value::Null;
+    let checks = serde_json::json!({"total_count": 2, "check_runs": [
+        going,
+        check_run(1, "release-policy", GROUP_SUITE),
+    ]});
+    let verdict = judge_read(&group_reader(runs, vec![checks]));
+    assert_eq!(verdict, Verdict::Running);
+}
+
+/// A run of the group without a readable check suite, or no merge-group run
+/// at all, leaves the group unread: the reading cannot tell the group's
+/// check runs from anything else's.
+#[test]
+fn no_merge_group_suite_leaves_the_group_unread() {
+    let checks = serde_json::json!({"total_count": 1, "check_runs": [
+        check_run(1, "release-policy", GROUP_SUITE),
+    ]});
+    let none = serde_json::json!({"total_count": 0, "workflow_runs": []});
+    let reader = group_reader(none, vec![checks.clone()]);
+    let error =
+        merge_group_stall::read_group(&reader, REPO, GROUP, &required()).expect_err("unread");
+    assert!(error.contains("no merge-group check suite"), "{error}");
+    let mut suiteless = workflow_run(
+        11,
+        "Framework trusted verify",
+        "framework-trusted-verify.yml",
+        "merge_group",
+        GROUP_SUITE,
+        "failure",
+    );
+    suiteless
+        .as_object_mut()
+        .expect("object")
+        .remove("check_suite_id");
+    let runs = serde_json::json!({"total_count": 2, "workflow_runs": [
+        workflow_run(10, "Release policy", "release-policy.yml", "merge_group", GROUP_SUITE, "success"),
+        suiteless,
+    ]});
+    let reader = group_reader(runs, vec![checks]);
+    let error =
+        merge_group_stall::read_group(&reader, REPO, GROUP, &required()).expect_err("unread");
+    assert!(error.contains("check_suite_id"), "{error}");
 }
