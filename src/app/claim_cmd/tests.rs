@@ -359,3 +359,155 @@ fn recording_a_claim_keeps_a_relative_core_worktree_working() {
     assert_eq!(top(&lane), lane_top, "the lane's top level moved");
     assert_eq!(top(&main), main_top, "the main worktree's top level moved");
 }
+
+/// A repo whose `origin` is `url`, and a `gh` stub that answers PR 462 open on
+/// any branch with `labels`, logging each call.
+#[cfg(unix)]
+fn held_repo(
+    url: &str,
+    labels: &str,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "fix"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+    git(&["remote", "add", "origin", url]);
+    let log = temp.path().join("gh.log");
+    let gh = temp.path().join("gh");
+    script(
+        temp.path(),
+        "gh",
+        &format!(
+            "echo \"$*\" >> '{}'\ncase \"$2\" in *pulls*) echo 462 ;; *labels*) printf '%s\\n' {labels} ;; *) : ;; esac",
+            log.display()
+        ),
+    );
+    (temp, repo, gh, log)
+}
+
+#[cfg(unix)]
+fn lane_env(owner: Option<&str>) -> FenceEnv {
+    FenceEnv {
+        owner: owner.map(str::to_owned),
+        enabled: false,
+        records: Vec::new(),
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn with_the_switch_off_check_push_refuses_a_repair_lane_on_a_held_pr_only() {
+    let url = "git@github.com:Generous-Corp/vellum.git";
+    let (_temp, repo, gh, log) = held_repo(url, "shipyard:hold");
+    let branches = vec!["fix".to_owned()];
+    let lane = lane_env(Some("repair-lane/repair"));
+    assert_eq!(
+        check_push_exit(&repo, &lane, url, &branches, Some(&gh)),
+        ExitCode::from(1),
+        "a repair lane's push to a held PR is refused with the fence off"
+    );
+    std::fs::remove_file(&log).expect("log");
+    assert_eq!(
+        check_push_exit(
+            &repo,
+            &lane_env(Some("team-lead")),
+            url,
+            &branches,
+            Some(&gh)
+        ),
+        ExitCode::SUCCESS
+    );
+    assert_eq!(
+        check_push_exit(&repo, &lane_env(None), url, &branches, Some(&gh)),
+        ExitCode::SUCCESS
+    );
+    assert!(
+        !log.exists(),
+        "nothing read for a non-repair push with the fence off"
+    );
+    let (_temp, repo, gh, _) = held_repo(url, "bug");
+    assert_eq!(
+        check_push_exit(&repo, &lane, url, &branches, Some(&gh)),
+        ExitCode::SUCCESS,
+        "an unheld PR is pushed"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn with_the_switch_off_shipyard_pr_refuses_a_repair_lane_on_a_held_pr_only() {
+    let url = "git@github.com:Generous-Corp/vellum.git";
+    let (_temp, repo, gh, log) = held_repo(url, "shipyard:hold");
+    let refused = fence_before_push_with(
+        &repo,
+        "fix",
+        Some(&gh),
+        &lane_env(Some("repair-lane/repair")),
+    )
+    .expect_err("held");
+    assert!(
+        refused.message.contains("hold-label"),
+        "{}",
+        refused.message
+    );
+    std::fs::remove_file(&log).expect("log");
+    assert!(
+        fence_before_push_with(&repo, "fix", Some(&gh), &lane_env(Some("team-lead")))
+            .expect("owner")
+            .is_empty()
+    );
+    assert!(
+        !log.exists(),
+        "nothing read for a non-repair push with the fence off"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn an_unrecognised_remote_is_noted_for_others_and_refused_for_a_repair_lane() {
+    let url = "m3-git:Generous-Corp/vellum.git";
+    let lane = lane_env(Some("drain-operator/operator"));
+    let mut others = lane_env(Some("team-lead"));
+    others.enabled = true;
+    assert_eq!(
+        remote_target(&others, Some(url)),
+        RemoteTarget::Unchecked(format!(
+            "claim-fence: {url} is not a GitHub remote; not checked"
+        ))
+    );
+    assert!(
+        matches!(remote_target(&lane, Some(url)), RemoteTarget::Refused(text) if text.contains("hold-label"))
+    );
+    let (_temp, repo, gh, log) = held_repo(url, "shipyard:hold");
+    let branches = vec!["fix".to_owned()];
+    assert_eq!(
+        check_push_exit(&repo, &lane, url, &branches, Some(&gh)),
+        ExitCode::from(1)
+    );
+    assert_eq!(
+        check_push_exit(&repo, &others, url, &branches, Some(&gh)),
+        ExitCode::SUCCESS
+    );
+    assert!(fence_before_push_with(&repo, "fix", Some(&gh), &lane).is_err());
+    assert!(
+        fence_before_push_with(&repo, "fix", Some(&gh), &others)
+            .expect("noted, not refused")
+            .is_empty()
+    );
+    assert!(!log.exists(), "an unrecognised remote is never read");
+}

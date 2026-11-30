@@ -83,10 +83,10 @@ impl FakeGitHub {
         if path == &format!("repos/{REPO}/issues/462/comments") {
             return Ok(self.comments.join("\n"));
         }
-        if path == &format!("repos/{REPO}/issues/462/labels") {
+        if path == &format!("repos/{REPO}/issues/462/labels?per_page=100") {
             return Ok(self.labels.borrow().join("\n"));
         }
-        if path == &format!("repos/{REPO}/issues/463/labels") {
+        if path == &format!("repos/{REPO}/issues/463/labels?per_page=100") {
             return Ok(String::new());
         }
         panic!("unexpected read {args:?}");
@@ -894,4 +894,20 @@ fn repair_lane_owners_are_the_fleet_pass_repair_signers() {
     ] {
         assert!(!is_repair_lane(owner), "{owner}");
     }
+}
+
+#[test]
+fn a_repair_lane_does_not_take_a_claim_on_a_held_pull_request() {
+    let github = FakeGitHub::new(&[(1, "2026-11-16T18:17:00Z", INCIDENT)]);
+    let posted = RefCell::new(Vec::new());
+    // Unheld: the repair lane takes the lead's claim.
+    take_with(&github, Some(REPAIR_LANE), "team-lead", &posted).expect("unheld take");
+    assert_eq!(posted.borrow().len(), 1);
+    github.labels.borrow_mut().push("shipyard:hold".to_owned());
+    let error = take_with(&github, Some(REPAIR_LANE), "team-lead", &posted).expect_err("held");
+    assert!(error.0.contains("hold-label"), "{error:?}");
+    assert!(error.0.contains("shipyard:hold"), "{error:?}");
+    assert_eq!(posted.borrow().len(), 1, "nothing posted on a held take");
+    // Another owner still takes it.
+    take_with(&github, Some("vellum-lead"), "team-lead", &posted).expect("owner take");
 }
