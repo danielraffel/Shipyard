@@ -2428,7 +2428,11 @@ fn rest_statuses(rows: &[(u64, &str, &str, &str)]) -> Vec<StewardCheck> {
             crate::app::merge_steward_cmd::parse_rest_status(&json!({
                 "id": id, "context": context, "state": state,
                 "created_at": at, "updated_at": at,
-                "description": "awaiting reviewer verdict for head 64a8250eada9",
+                "description": match (*context, *state) {
+                    ("Vellum trusted freeze", "pending") => "Validating with base-branch controls",
+                    ("Vellum trusted freeze", _) => "Trusted Vellum authority validation passed",
+                    _ => "awaiting reviewer verdict for head 64a8250eada9",
+                },
                 "creator": {"login": "github-actions[bot]", "id": 41_898_282},
             }))
         })
@@ -2453,8 +2457,11 @@ fn waiting_token(pr: &ObservedPr, policy: &StewardPolicy) -> String {
     .blocked_on
 }
 
-/// Generous-Corp/pulp#13064's required rules, check runs and commit-status
-/// history at head 64a8250e, as REST listed them on 2026-11-30.
+/// Generous-Corp/pulp#13064 at head 64a8250e: its required rules, a reduced
+/// copy of its check runs (every one a required rule selects, plus a few
+/// others) and its full commit-status history, as REST listed them on
+/// 2026-11-30. REST's latest-only check-run list shows a later `review-verdict`
+/// attempt; the 04:09:20Z one is the time the 04:30Z tick reported as `since`.
 #[allow(clippy::too_many_lines)]
 fn pulp_13064_head() -> (StewardPolicy, ObservedPr) {
     let mut policy = app_bound_policy(&[
@@ -2634,8 +2641,7 @@ fn pulp_13064_head() -> (StewardPolicy, ObservedPr) {
 /// history still held the `pending` row `Vellum trusted freeze` posted six
 /// seconds before its `success` row, and that superseded row counted as work
 /// in flight. The thirteen pending `review-verdict` rows were already set
-/// aside on an old head. The rows below are the head's real check runs and
-/// status history.
+/// aside on an old head.
 #[test]
 fn pulp_13064_a_superseded_pending_status_does_not_hide_checks_that_never_ran() {
     let (policy, pr) = pulp_13064_head();
