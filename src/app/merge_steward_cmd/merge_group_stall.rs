@@ -12,10 +12,13 @@
 //!
 //! **Detection** (always on, report only). For each queue entry with a merge
 //! group head ([`RepoObservation::merge_group_heads`]) and no active run on
-//! that head in the pass's run census, the group is read: its workflow runs,
-//! its check runs and its commit statuses ([`read_group`], three reads). A
-//! required context is present when a check run or status of that name
-//! exists from the app its rule names ([`present`]). When every run has
+//! that head in the pass's run census, the group is read: its `merge_group`
+//! workflow runs, the check runs those runs own, and its commit statuses
+//! ([`read_group`], three reads when each listing fits one page). Runs and
+//! check runs go through [`crate::check_selector`], so a merged group's later
+//! `push` run on the same commit is not the group's. A required context is
+//! present when a check run the group owns, or a status, of that name exists
+//! from the app its rule names ([`present`]). When every run has
 //! completed and a required context is still absent ([`judge`]):
 //!
 //! * the entry is **doomed** at once when a completed run that produces the
@@ -48,6 +51,7 @@ use serde_json::Value;
 
 use super::{MutationApplyContext, ObservedPr, PrReport, RepoObservation, StewardLedger};
 use crate::base_health::PoisonHold;
+use crate::check_selector::{self, CheckEvent};
 use crate::merge_steward::{RequiredCheck, StewardDecision};
 
 /// Minutes after the last run completed before an absent context with no
@@ -151,6 +155,21 @@ pub(super) fn present(facts: &GroupFacts, rule: &RequiredCheck) -> bool {
     facts.checks.iter().any(matches) || facts.statuses.iter().any(matches)
 }
 
+/// Whether a newer run of the same workflow on the head replaced `run`: a
+/// failed or cancelled attempt followed by a later run is not the workflow's
+/// answer. Workflows are told apart by file path, else by name.
+fn superseded(run: &GroupRun, runs: &[GroupRun]) -> bool {
+    let key = |run: &GroupRun| {
+        if run.path.is_empty() {
+            run.name.clone()
+        } else {
+            run.path.clone()
+        }
+    };
+    runs.iter()
+        .any(|other| other.id > run.id && key(other) == key(run))
+}
+
 /// Judge one group head from facts read this pass.
 pub(super) fn judge(
     facts: &GroupFacts,
@@ -188,6 +207,7 @@ pub(super) fn judge(
                 run.conclusion
                     .as_deref()
                     .is_some_and(|conclusion| FAILED.contains(&conclusion))
+                    && !superseded(run, &facts.runs)
             })
             .find(|run| produces(run, context, producers))
             .map(|run| FailedProducer {
@@ -225,50 +245,32 @@ fn time(value: Option<&Value>) -> Option<DateTime<Utc>> {
         .map(|at| at.with_timezone(&Utc))
 }
 
-/// Prove one page holds the whole answer: `total_count` must be present, a
-/// number, and no larger than the rows returned. Missing or malformed
-/// metadata cannot prove completeness, so the reading is refused.
-pub(super) fn complete_page(answer: &Value, rows: usize, what: &str) -> Result<(), String> {
-    let total = answer
-        .get("total_count")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| format!("{what} answer had no numeric total_count; refusing a reading that cannot be shown complete"))?;
-    if total > rows as u64 {
-        return Err(format!(
-            "more than one page of {what}; refusing a partial reading"
-        ));
-    }
-    Ok(())
-}
-
-/// The three reads for one group head. Any failure, or a page that may not
-/// hold everything, fails the whole reading: a partial reading decides
-/// nothing.
+/// The three reads for one group head: its `merge_group` workflow runs, the
+/// check runs those runs own, and its commit statuses. Runs and check runs go
+/// through [`crate::check_selector`], so a merged group's later `push` run on
+/// the same commit neither counts as the group's run nor makes a context
+/// present, and both listings are read page by page. Any failure, a listing
+/// that cannot be shown complete, or a check run named for a required context
+/// that cannot be placed in a suite fails the whole reading: a partial
+/// reading decides nothing.
 pub(super) fn read_group(
     run_gh: &dyn Fn(&[String]) -> Result<String, String>,
     repo: &str,
     sha: &str,
+    required: &[RequiredCheck],
 ) -> Result<GroupFacts, String> {
-    let runs = read_json(
-        run_gh,
-        &format!("repos/{repo}/actions/runs?head_sha={sha}&per_page=100"),
-    )?;
-    let rows = runs
-        .get("workflow_runs")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "workflow runs answer had no workflow_runs".to_owned())?;
-    complete_page(&runs, rows.len(), "workflow runs")?;
+    let selected = check_selector::select_checks(run_gh, repo, sha, CheckEvent::MergeGroup)?;
+    if let Some(rule) = required
+        .iter()
+        .find(|rule| selected.unattributed_named(&rule.context, rule.app_id))
+    {
+        return Err(format!(
+            "a `{}` check run on {sha} has no readable check suite or integration; refusing to read the context as absent",
+            rule.context
+        ));
+    }
     let mut facts = GroupFacts::default();
-    for row in rows {
-        // The filter is GitHub's; re-check it so another commit's run never
-        // speaks for this head.
-        if !row
-            .get("head_sha")
-            .and_then(Value::as_str)
-            .is_some_and(|head| head.eq_ignore_ascii_case(sha))
-        {
-            continue;
-        }
+    for row in &selected.event_runs.runs {
         let text = |key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
         facts.runs.push(GroupRun {
             id: row
@@ -283,16 +285,8 @@ pub(super) fn read_group(
             url: text("html_url"),
         });
     }
-    let checks = read_json(
-        run_gh,
-        &format!("repos/{repo}/commits/{sha}/check-runs?per_page=100"),
-    )?;
-    let rows = checks
-        .get("check_runs")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "check runs answer had no check_runs".to_owned())?;
-    complete_page(&checks, rows.len(), "check runs")?;
-    facts.checks = rows
+    facts.checks = selected
+        .owned
         .iter()
         .filter_map(|row| {
             Some((
@@ -419,10 +413,13 @@ pub(super) fn observe(
             continue;
         };
         // Only a run still going means the group is still building; a
-        // completed run in the census must not suppress the reading.
+        // completed run in the census must not suppress the reading, and
+        // neither does another event's run on the same commit (a merged
+        // head's later push run). A run whose event is unknown still defers.
         if observation.runs.iter().any(|run| {
             run.head_sha.eq_ignore_ascii_case(group_sha)
                 && !run.status.eq_ignore_ascii_case("completed")
+                && (run.event.is_empty() || run.event == "merge_group")
         }) {
             continue;
         }
@@ -431,7 +428,12 @@ pub(super) fn observe(
             .get(&pr.fact.number)
             .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
             .map(|at| at.with_timezone(&Utc));
-        match read_group(run_gh, &observation.repo, group_sha) {
+        match read_group(
+            run_gh,
+            &observation.repo,
+            group_sha,
+            &observation.required_checks,
+        ) {
             Ok(facts) => {
                 let verdict = judge(
                     &facts,

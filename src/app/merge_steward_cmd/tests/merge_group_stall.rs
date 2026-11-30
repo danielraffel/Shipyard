@@ -18,6 +18,10 @@ use crate::merge_steward::RequiredCheck;
 const GROUP: &str = "df1ddd39202e6544885d2d596d4f2b1159c753cf";
 const REPO: &str = "Generous-Corp/vellum";
 const ACTIONS: u64 = 15_368;
+/// The check suite of the group's own merge-group runs.
+const GROUP_SUITE: u64 = 500;
+/// The check suite of a `push` run on the same commit after the group merged.
+const PUSH_SUITE: u64 = 900;
 
 fn at(text: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(text)
@@ -218,7 +222,7 @@ fn a_partial_read_is_unread_and_decides_nothing() {
         }
         Err(format!("unexpected {line}"))
     };
-    assert!(merge_group_stall::read_group(&more_pages, REPO, GROUP).is_err());
+    assert!(merge_group_stall::read_group(&more_pages, REPO, GROUP, &required()).is_err());
     let failing_statuses = |argv: &[String]| -> Result<String, String> {
         let line = argv.join(" ");
         if line.contains("actions/runs?head_sha=") {
@@ -229,7 +233,8 @@ fn a_partial_read_is_unread_and_decides_nothing() {
         }
         Err("HTTP 502".to_owned())
     };
-    let error = merge_group_stall::read_group(&failing_statuses, REPO, GROUP).expect_err("partial");
+    let error = merge_group_stall::read_group(&failing_statuses, REPO, GROUP, &required())
+        .expect_err("partial");
     assert!(error.contains("502"), "{error}");
 }
 
@@ -703,15 +708,82 @@ fn a_completed_run_in_the_census_does_not_suppress_the_reading() {
         if line.contains("actions/runs?head_sha=") {
             return Ok(serde_json::json!({"total_count": 2, "workflow_runs": [
                 {"id": 43_437_128_575_u64, "name": "Release policy", "path": ".github/workflows/release-policy.yml",
-                 "status": "completed", "conclusion": "success", "updated_at": "2026-11-13T13:51:39Z", "head_sha": GROUP},
+                 "status": "completed", "conclusion": "success", "updated_at": "2026-11-13T13:51:39Z", "head_sha": GROUP,
+                 "event": "merge_group", "check_suite_id": GROUP_SUITE},
                 {"id": 43_437_128_609_u64, "name": "Framework trusted verify", "path": ".github/workflows/framework-trusted-verify.yml",
                  "status": "completed", "conclusion": "failure", "updated_at": "2026-11-13T13:50:16Z", "head_sha": GROUP,
+                 "event": "merge_group", "check_suite_id": GROUP_SUITE + 1,
                  "html_url": "https://github.com/Generous-Corp/vellum/actions/runs/43437128609"},
             ]}).to_string());
         }
         if line.contains("/check-runs") {
             return Ok(serde_json::json!({"total_count": 1, "check_runs": [
-                {"name": "release-policy", "app": {"id": ACTIONS}},
+                {"id": 1, "name": "release-policy", "app": {"id": ACTIONS}, "check_suite": {"id": GROUP_SUITE}},
+            ]})
+            .to_string());
+        }
+        if line.contains("/statuses") {
+            return Ok(serde_json::json!([
+                {"context": "release-path-review", "creator": {"login": "github-actions[bot]", "id": 41_898_282}},
+            ]).to_string());
+        }
+        Err(format!("unexpected {line}"))
+    };
+    let pass = merge_group_stall::observe(
+        &run_gh,
+        &observation,
+        PoisonHold::On,
+        &BTreeMap::new(),
+        at("2026-11-13T14:00:00Z"),
+    );
+    assert_eq!(*reads.borrow(), 3, "the group is read");
+    let entry = pass.stalled(406).expect("found");
+    assert!(
+        matches!(&entry.verdict, Verdict::Stalled { doomed: Some(failed), .. } if failed.context == "framework-trusted-verify"),
+        "{:?}",
+        entry.verdict
+    );
+}
+
+/// A merged head's later `push` run still going in the census is not the
+/// group building: the doomed group is still read and found.
+#[test]
+fn another_events_active_run_in_the_census_does_not_suppress_the_reading() {
+    let mut observation = observation_for(queued_pr(), true);
+    observation.repo = REPO.to_owned();
+    observation.required_checks = required();
+    observation.merge_group_heads = BTreeMap::from([(406, GROUP.to_owned())]);
+    observation.runs = vec![crate::merge_steward::StewardRun {
+        id: 43_437_128_609,
+        workflow_id: 1,
+        run_attempt: 1,
+        workflow: "Framework trusted verify".to_owned(),
+        head_sha: GROUP.to_owned(),
+        head_branch: "gh-readonly-queue/main/pr-406-x".to_owned(),
+        status: "in_progress".to_owned(),
+        event: "push".to_owned(),
+        pull_request_number: None,
+        created_at: "2026-11-13T13:49:00Z".to_owned(),
+        jobs: Vec::new(),
+    }];
+    let reads = RefCell::new(0);
+    let run_gh = |argv: &[String]| -> Result<String, String> {
+        *reads.borrow_mut() += 1;
+        let line = argv.join(" ");
+        if line.contains("actions/runs?head_sha=") {
+            return Ok(serde_json::json!({"total_count": 2, "workflow_runs": [
+                {"id": 43_437_128_575_u64, "name": "Release policy", "path": ".github/workflows/release-policy.yml",
+                 "status": "completed", "conclusion": "success", "updated_at": "2026-11-13T13:51:39Z", "head_sha": GROUP,
+                 "event": "merge_group", "check_suite_id": GROUP_SUITE},
+                {"id": 43_437_128_609_u64, "name": "Framework trusted verify", "path": ".github/workflows/framework-trusted-verify.yml",
+                 "status": "completed", "conclusion": "failure", "updated_at": "2026-11-13T13:50:16Z", "head_sha": GROUP,
+                 "event": "merge_group", "check_suite_id": GROUP_SUITE + 1,
+                 "html_url": "https://github.com/Generous-Corp/vellum/actions/runs/43437128609"},
+            ]}).to_string());
+        }
+        if line.contains("/check-runs") {
+            return Ok(serde_json::json!({"total_count": 1, "check_runs": [
+                {"id": 1, "name": "release-policy", "app": {"id": ACTIONS}, "check_suite": {"id": GROUP_SUITE}},
             ]})
             .to_string());
         }
@@ -751,7 +823,8 @@ fn missing_or_malformed_pagination_metadata_refuses_the_reading() {
             }
             Err(format!("unexpected {line}"))
         };
-        let error = merge_group_stall::read_group(&reader, REPO, GROUP).expect_err("refused");
+        let error =
+            merge_group_stall::read_group(&reader, REPO, GROUP, &required()).expect_err("refused");
         assert!(error.contains("total_count"), "{runs_total}: {error}");
     }
     for checks_total in ["", r#""total_count": "1","#] {
@@ -766,7 +839,185 @@ fn missing_or_malformed_pagination_metadata_refuses_the_reading() {
             }
             Err(format!("unexpected {line}"))
         };
-        let error = merge_group_stall::read_group(&reader, REPO, GROUP).expect_err("refused");
+        let error =
+            merge_group_stall::read_group(&reader, REPO, GROUP, &required()).expect_err("refused");
         assert!(error.contains("total_count"), "{checks_total}: {error}");
     }
+}
+
+/// A group head's reads: workflow runs, check-run pages (by page number),
+/// and statuses. A page missing from `check_pages` answers HTTP 502.
+fn group_reader(
+    runs: serde_json::Value,
+    check_pages: Vec<serde_json::Value>,
+) -> impl Fn(&[String]) -> Result<String, String> {
+    move |argv: &[String]| -> Result<String, String> {
+        let line = argv.join(" ");
+        if line.contains("actions/runs?head_sha=") {
+            return Ok(runs.to_string());
+        }
+        if line.contains("/check-runs") {
+            let page = line
+                .split("page=")
+                .last()
+                .and_then(|page| page.parse::<usize>().ok())
+                .unwrap_or(1);
+            return check_pages
+                .get(page - 1)
+                .map(ToString::to_string)
+                .ok_or_else(|| format!("HTTP 502 {line}"));
+        }
+        if line.contains("/statuses") {
+            return Ok(serde_json::json!([
+                {"context": "release-path-review", "creator": {"login": "github-actions[bot]", "id": 41_898_282}},
+            ])
+            .to_string());
+        }
+        Err(format!("unexpected {line}"))
+    }
+}
+
+fn workflow_run(
+    id: u64,
+    name: &str,
+    file: &str,
+    event: &str,
+    suite: u64,
+    conclusion: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "name": name, "path": format!(".github/workflows/{file}"),
+        "status": "completed", "conclusion": conclusion, "updated_at": "2026-11-13T13:51:39Z",
+        "head_sha": GROUP, "event": event, "check_suite_id": suite,
+        "html_url": format!("https://github.com/{REPO}/actions/runs/{id}"),
+    })
+}
+
+fn check_run(id: u64, name: &str, suite: u64) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "name": name, "status": "completed", "conclusion": "success",
+        "app": {"id": ACTIONS, "slug": "github-actions"}, "check_suite": {"id": suite},
+    })
+}
+
+fn judge_read(reader: &dyn Fn(&[String]) -> Result<String, String>) -> Verdict {
+    let facts = merge_group_stall::read_group(reader, REPO, GROUP, &required()).expect("read");
+    merge_group_stall::judge(
+        &facts,
+        &required(),
+        &BTreeMap::new(),
+        None,
+        at("2026-11-13T14:00:00Z"),
+    )
+}
+
+/// After the group merged, its head is the base tip and a `push` run on it
+/// fails "Framework trusted verify". That run is not the group's: it must
+/// not doom the group (and so dequeue a good entry).
+#[test]
+fn a_merged_heads_failing_push_run_does_not_doom_the_group() {
+    let runs = serde_json::json!({"total_count": 2, "workflow_runs": [
+        workflow_run(10, "Release policy", "release-policy.yml", "merge_group", GROUP_SUITE, "success"),
+        workflow_run(20, "Framework trusted verify", "framework-trusted-verify.yml", "push", PUSH_SUITE, "failure"),
+    ]});
+    let checks = serde_json::json!({"total_count": 1, "check_runs": [
+        check_run(1, "release-policy", GROUP_SUITE),
+    ]});
+    let verdict = judge_read(&group_reader(runs, vec![checks]));
+    assert!(
+        matches!(
+            &verdict,
+            Verdict::Stalled { doomed: None, .. } | Verdict::Watching { .. }
+        ),
+        "{verdict:?}"
+    );
+}
+
+/// A `push` run's check run named for the missing context does not make the
+/// context present on the group: the group's own producer failed, so it is
+/// still doomed.
+#[test]
+fn a_merged_heads_push_check_run_does_not_make_a_context_present() {
+    let runs = serde_json::json!({"total_count": 3, "workflow_runs": [
+        workflow_run(10, "Release policy", "release-policy.yml", "merge_group", GROUP_SUITE, "success"),
+        workflow_run(11, "Framework trusted verify", "framework-trusted-verify.yml", "merge_group", GROUP_SUITE + 1, "failure"),
+        workflow_run(20, "Framework trusted verify", "framework-trusted-verify.yml", "push", PUSH_SUITE, "success"),
+    ]});
+    let checks = serde_json::json!({"total_count": 2, "check_runs": [
+        check_run(30, "framework-trusted-verify", PUSH_SUITE),
+        check_run(1, "release-policy", GROUP_SUITE),
+    ]});
+    let verdict = judge_read(&group_reader(runs, vec![checks]));
+    assert!(
+        matches!(&verdict, Verdict::Stalled { doomed: Some(failed), missing, .. }
+            if failed.run_id == 11 && missing == &vec!["framework-trusted-verify".to_owned()]),
+        "{verdict:?}"
+    );
+}
+
+/// A failed attempt of a workflow followed by a newer run of the same
+/// workflow is not the workflow's answer: the group is not doomed by it.
+#[test]
+fn a_failed_run_superseded_by_a_newer_run_of_the_same_workflow_does_not_doom() {
+    let runs = serde_json::json!({"total_count": 3, "workflow_runs": [
+        workflow_run(10, "Release policy", "release-policy.yml", "merge_group", GROUP_SUITE, "success"),
+        workflow_run(11, "Framework trusted verify", "framework-trusted-verify.yml", "merge_group", GROUP_SUITE + 1, "failure"),
+        workflow_run(12, "Framework trusted verify", "framework-trusted-verify.yml", "merge_group", GROUP_SUITE + 2, "success"),
+    ]});
+    let checks = serde_json::json!({"total_count": 1, "check_runs": [
+        check_run(1, "release-policy", GROUP_SUITE),
+    ]});
+    let verdict = judge_read(&group_reader(runs, vec![checks]));
+    assert!(
+        matches!(
+            &verdict,
+            Verdict::Stalled { doomed: None, .. } | Verdict::Watching { .. }
+        ),
+        "{verdict:?}"
+    );
+}
+
+/// A merged head carries more than 100 check runs; the group's own run on
+/// page two is still read, and the context is present.
+#[test]
+fn check_runs_past_the_first_page_of_100_are_read() {
+    let runs = serde_json::json!({"total_count": 2, "workflow_runs": [
+        workflow_run(10, "Release policy", "release-policy.yml", "merge_group", GROUP_SUITE, "success"),
+        workflow_run(11, "Framework trusted verify", "framework-trusted-verify.yml", "merge_group", GROUP_SUITE + 1, "success"),
+    ]});
+    let mut first = (0..99_u64)
+        .map(|index| check_run(1_000 + index, "push-only", PUSH_SUITE))
+        .collect::<Vec<_>>();
+    first.push(check_run(1, "release-policy", GROUP_SUITE));
+    let page_one = serde_json::json!({"total_count": 101, "check_runs": first});
+    let page_two = serde_json::json!({"total_count": 101, "check_runs": [
+        check_run(2, "framework-trusted-verify", GROUP_SUITE + 1),
+    ]});
+    let verdict = judge_read(&group_reader(runs, vec![page_one, page_two]));
+    assert_eq!(verdict, Verdict::Complete);
+}
+
+/// An unreadable second page, or a required-context check run that cannot
+/// be placed in a suite, leaves the group unread: nothing is decided.
+#[test]
+fn an_unreadable_page_or_unplaceable_row_leaves_the_group_unread() {
+    let runs = serde_json::json!({"total_count": 1, "workflow_runs": [
+        workflow_run(10, "Release policy", "release-policy.yml", "merge_group", GROUP_SUITE, "success"),
+    ]});
+    let full = (0..100_u64)
+        .map(|index| check_run(1_000 + index, "push-only", PUSH_SUITE))
+        .collect::<Vec<_>>();
+    let page_one = serde_json::json!({"total_count": 101, "check_runs": full});
+    let reader = group_reader(runs.clone(), vec![page_one]);
+    let error =
+        merge_group_stall::read_group(&reader, REPO, GROUP, &required()).expect_err("unread");
+    assert!(error.contains("502"), "{error}");
+
+    let suiteless = serde_json::json!({"total_count": 1, "check_runs": [
+        {"id": 5, "name": "framework-trusted-verify", "app": {"id": ACTIONS}},
+    ]});
+    let reader = group_reader(runs, vec![suiteless]);
+    let error =
+        merge_group_stall::read_group(&reader, REPO, GROUP, &required()).expect_err("unread");
+    assert!(error.contains("framework-trusted-verify"), "{error}");
 }
