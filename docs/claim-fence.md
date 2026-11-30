@@ -57,7 +57,8 @@ fleet-pass runs those passes as.
 - It fails closed: when the pull request or its labels cannot be read, the
   repair lane's push is refused for this pass. A deliberate hold is a hard hold
   under `docs/autonomy-contract.md`, not claim coordination, so the fence's
-  fail-open rule does not apply to it.
+  fail-open rule does not apply to it. A remote URL that is not recognised as GitHub (an SSH host
+  alias, say) is still let through with a note, as for every other check.
 
 Every other session (the pull request's owner included) is not checked for
 labels, and with the switch off reads nothing. The steward also refuses a held
