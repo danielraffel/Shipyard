@@ -97,6 +97,7 @@ fn vellum_406() -> GroupFacts {
         ],
         statuses: vec![("release-path-review".to_owned(), Some(ACTIONS))],
         pending_checks: false,
+        no_group_runs: false,
     }
 }
 
@@ -1054,19 +1055,14 @@ fn another_events_check_run_still_going_is_running_not_doomed() {
     assert_eq!(verdict, Verdict::Running);
 }
 
-/// A run of the group without a readable check suite, or no merge-group run
-/// at all, leaves the group unread: the reading cannot tell the group's
-/// check runs from anything else's.
+/// A run of the group without a readable check suite leaves the group
+/// unread: the reading cannot tell the group's check runs from anything
+/// else's.
 #[test]
-fn no_merge_group_suite_leaves_the_group_unread() {
+fn a_group_run_without_a_check_suite_leaves_the_group_unread() {
     let checks = serde_json::json!({"total_count": 1, "check_runs": [
         check_run(1, "release-policy", GROUP_SUITE),
     ]});
-    let none = serde_json::json!({"total_count": 0, "workflow_runs": []});
-    let reader = group_reader(none, vec![checks.clone()]);
-    let error =
-        merge_group_stall::read_group(&reader, REPO, GROUP, &required()).expect_err("unread");
-    assert!(error.contains("no merge-group check suite"), "{error}");
     let mut suiteless = workflow_run(
         11,
         "Framework trusted verify",
@@ -1087,4 +1083,119 @@ fn no_merge_group_suite_leaves_the_group_unread() {
     let error =
         merge_group_stall::read_group(&reader, REPO, GROUP, &required()).expect_err("unread");
     assert!(error.contains("check_suite_id"), "{error}");
+}
+
+/// A group whose workflows never started: no `merge_group` run on the head.
+/// Nothing can be doomed (no producer ran), but once the entry has waited
+/// [`merge_group_stall::STALL_MINUTES`] since it was enqueued it is reported
+/// with the stall token, so the scheduling loop and drain watch still see it.
+#[test]
+fn a_group_whose_workflows_never_started_is_reported_after_the_wait_and_never_doomed() {
+    let checks = serde_json::json!({"total_count": 1, "check_runs": [
+        check_run(1, "release-policy", PUSH_SUITE),
+    ]});
+    let none = serde_json::json!({"total_count": 0, "workflow_runs": []});
+    let reader = group_reader(none, vec![checks]);
+    let facts = merge_group_stall::read_group(&reader, REPO, GROUP, &required()).expect("read");
+    let enqueued = at("2026-11-13T13:00:00Z");
+    let early = merge_group_stall::judge(
+        &facts,
+        &required(),
+        &BTreeMap::new(),
+        Some(enqueued),
+        at("2026-11-13T13:20:00Z"),
+    );
+    assert!(matches!(early, Verdict::Watching { .. }), "{early:?}");
+    let late = merge_group_stall::judge(
+        &facts,
+        &required(),
+        &BTreeMap::new(),
+        Some(enqueued),
+        at("2026-11-13T13:31:00Z"),
+    );
+    assert_eq!(
+        late,
+        Verdict::NeverStarted {
+            missing: vec!["framework-trusted-verify".to_owned()],
+            since: Some(enqueued),
+        }
+    );
+    let mut pass = StallPass {
+        mode: PoisonHold::On,
+        ..StallPass::default()
+    };
+    pass.entries.insert(
+        406,
+        Entry {
+            pr: 406,
+            pr_head: queued_pr().fact.head_sha,
+            group_sha: GROUP.to_owned(),
+            verdict: late,
+        },
+    );
+    assert!(pass.stalled(406).is_none(), "never doomed, never dequeued");
+    let mut reports = vec![PrReport {
+        number: 406,
+        head_sha: queued_pr().fact.head_sha,
+        decision: queued(),
+        mutation: None,
+        error: None,
+        blocked: crate::app::merge_steward_cmd::blocked_on::Stall {
+            blocked_on: "queued".to_owned(),
+            ..Default::default()
+        },
+        required_checks: Vec::new(),
+    }];
+    merge_group_stall::annotate(&pass, &mut reports);
+    assert_eq!(
+        reports[0].blocked.blocked_on,
+        "merge_group_stalled:framework-trusted-verify"
+    );
+    assert!(
+        reports[0]
+            .blocked
+            .blocked_detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with("never started:")),
+        "{:?}",
+        reports[0].blocked
+    );
+    let lines = pass.lines();
+    assert!(
+        lines[0].ends_with("no merge_group run started"),
+        "{lines:?}"
+    );
+}
+
+/// A run with neither a workflow path nor a name has no key, so no newer run
+/// can supersede it, even one that succeeded.
+#[test]
+fn a_run_without_a_workflow_key_is_never_superseded() {
+    let keyless = |id: u64, conclusion: &str| GroupRun {
+        id,
+        name: String::new(),
+        path: String::new(),
+        status: "completed".to_owned(),
+        conclusion: Some(conclusion.to_owned()),
+        updated_at: Some(at("2026-11-13T13:50:00Z")),
+        url: None,
+    };
+    let facts = GroupFacts {
+        runs: vec![keyless(11, "failure"), keyless(12, "success")],
+        ..GroupFacts::default()
+    };
+    // Policy names the (empty) file as the context's producer, so the
+    // keyless failed run is the failed producer.
+    let producers = BTreeMap::from([("framework-trusted-verify".to_owned(), String::new())]);
+    let verdict = merge_group_stall::judge(
+        &facts,
+        &required(),
+        &producers,
+        None,
+        at("2026-11-13T14:00:00Z"),
+    );
+    assert!(
+        matches!(&verdict, Verdict::Stalled { doomed: Some(failed), .. } if failed.run_id == 11),
+        "{verdict:?}"
+    );
 }

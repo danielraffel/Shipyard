@@ -1131,8 +1131,9 @@ suite or app apart as `unattributed` and other events' as `foreign`, and `newest
 (`cmp_id_then_time`). Any unreadable or incomplete page is an `Err`. Callers
 decide what an empty suite set or an unattributed row means:
 `base_health::merge_group` treats no suite as unread and an unattributed row
-as no verdict; `merge_group_stall` treats no suite, or an unattributed row named for a
-required context, as unread and a foreign row as present. A new reader that judges a merge group, or the
+as no verdict; `merge_group_stall` treats an unattributed row named for a required context
+as unread, no suite as never started (reported, never doomed), and a foreign
+row as present. A new reader that judges a merge group, or the
 base tip's `push` verdict, should go through it rather than reading
 `commits/<sha>/check-runs` by SHA alone.
 
@@ -6417,8 +6418,11 @@ reads `check_selector::select_checks(.., MergeGroup)`
 up to 5 pages) and `commits/<sha>/statuses`. Runs are the group's own
 `merge_group` runs; presence counts owned and foreign check runs (GitHub's
 rule is commit, context and app). A failed or incomplete read, a full
-statuses page, no `merge_group` suite, or an unattributed check run (no suite
-id or app) named for a required context makes it unread; any check run still
+statuses page, or an unattributed check run (no suite id or app) named for a
+required context makes it unread; no `merge_group` suite sets
+`no_group_runs`, which `judge` reports as `NeverStarted` (same
+`merge_group_stalled:` token, detail `never started:`, never dequeued) once
+`STALL_MINUTES` pass since `enqueued_at`; any check run still
 going sets `pending_checks`. `judge`: any run not completed, or
 `pending_checks`, is `Running`; required contexts absent (check run or status
 from the rule's app) are `Stalled` at once with `doomed` when a failed run

@@ -887,8 +887,12 @@ each. Only the group's own `event=merge_group` workflow runs can be a failed
 producer, so a later `push` run on the same commit never dooms the group.
 Presence follows GitHub's own rule (commit, context and app, any event): here
 "absent" can dequeue, so a check run of another event counts as present. A
-check run of any event still going makes the group `Running`, and a group with
-no `merge_group` check suite is unread. When every run completed and a required context is still absent, the row reads
+check run of any event still going makes the group `Running`. A group whose
+workflows never started (no `merge_group` run on the head) is never doomed,
+but once it has been enqueued 30 minutes with a context absent it is reported
+with the same `merge_group_stalled:<context>` token, its `blocked_detail`
+starting `never started:`, so the scheduling loop and drain watch still see
+it. When every run completed and a required context is still absent, the row reads
 `merge_group_stalled:<context>` and the repository report has a
 `merge-group-stalled` line (drain watch files it as `merge_group_stalled`).
 It is `doomed` when a completed run that produces the context failed: its

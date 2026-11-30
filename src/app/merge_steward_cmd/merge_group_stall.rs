@@ -20,10 +20,13 @@
 //! required context is present when a check run of any event, or a status, of
 //! that name exists from the app its rule names ([`present`]), as GitHub's own
 //! rule reads it: here "absent" can dequeue, so doubt never reads as absent.
-//! No `merge_group` suite, or a check run named for a required context that
-//! cannot be placed, makes the group unread; a check run of any event still
-//! going makes it `Running`. When every run has completed and a required
-//! context is still absent ([`judge`]):
+//! A check run named for a required context that cannot be placed makes the
+//! group unread; a check run of any event still going makes it `Running`.
+//! When no `merge_group` run ever started on the head and a context is
+//! absent, the entry is **never started** once [`STALL_MINUTES`] have passed
+//! since it was enqueued: reported like a stall, never doomed or dequeued.
+//! When every run has completed and a required context is still absent
+//! ([`judge`]):
 //!
 //! * the entry is **doomed** at once when a completed run that produces the
 //!   context failed. A run produces a context when its workflow name or file
@@ -33,8 +36,10 @@
 //! * otherwise it is **stalled** once [`STALL_MINUTES`] have passed since the
 //!   last run completed.
 //!
-//! Either way the row's `blocked_on` becomes `merge_group_stalled:<context>`
-//! (counted in the pass summary) and the repository report gets a
+//! In all three cases the row's `blocked_on` becomes
+//! `merge_group_stalled:<context>` (counted in the pass summary;
+//! `blocked_detail` starting `doomed:` or `never started:` tells the shapes
+//! apart) and the repository report gets a
 //! `merge-group-stalled ...` line. A run still going, or any read that
 //! failed, decides nothing; a failed read is reported as unread.
 //!
@@ -92,6 +97,9 @@ pub(super) struct GroupFacts {
     /// A check run of any event on the head has not completed: some run is
     /// still going, so nothing is decided yet.
     pub(super) pending_checks: bool,
+    /// No `merge_group` workflow run was listed on the head: its workflows
+    /// never started, or have not started yet.
+    pub(super) no_group_runs: bool,
 }
 
 /// The run that should have produced a missing context, and failed.
@@ -124,6 +132,14 @@ pub(super) enum Verdict {
         /// Set when the run that produces a missing context failed.
         #[serde(skip_serializing_if = "Option::is_none")]
         doomed: Option<FailedProducer>,
+    },
+    /// No `merge_group` workflow run ever started on the head, a context is
+    /// absent, and [`STALL_MINUTES`] have passed since the entry was enqueued.
+    /// Reported, never dequeued: with no run of the group, nothing proves a
+    /// producer failed.
+    NeverStarted {
+        missing: Vec<String>,
+        since: Option<DateTime<Utc>>,
     },
 }
 
@@ -211,6 +227,23 @@ pub(super) fn judge(
     if missing.is_empty() {
         return Verdict::Complete;
     }
+    let waited_since =
+        |since: DateTime<Utc>| now - since >= chrono::Duration::minutes(STALL_MINUTES);
+    if facts.no_group_runs {
+        // Nothing of the group's ran, so nothing can be doomed; after the
+        // usual wait the entry is still reported, so it is not invisible.
+        return if enqueued_at.is_some_and(waited_since) {
+            Verdict::NeverStarted {
+                missing,
+                since: enqueued_at,
+            }
+        } else {
+            Verdict::Watching {
+                missing,
+                since: enqueued_at,
+            }
+        };
+    }
     let since = facts
         .runs
         .iter()
@@ -236,7 +269,7 @@ pub(super) fn judge(
                 url: run.url.clone(),
             })
     });
-    let waited = since.is_some_and(|since| now - since >= chrono::Duration::minutes(STALL_MINUTES));
+    let waited = since.is_some_and(waited_since);
     if doomed.is_some() || waited {
         Verdict::Stalled {
             missing,
@@ -268,10 +301,10 @@ fn time(value: Option<&Value>) -> Option<DateTime<Utc>> {
 /// [`crate::check_selector`] and are read page by page; only the group's own
 /// runs are kept as runs, so another event's failed run is never a failed
 /// producer, while a check run of any event counts toward presence (see the
-/// module doc). Any failure, a listing that cannot be shown complete, no
-/// `merge_group` suite at all, or a check run named for a required context
-/// that cannot be placed fails the whole reading: a partial reading decides
-/// nothing.
+/// module doc). A head with no `merge_group` run is read with
+/// [`GroupFacts::no_group_runs`] set. Any failure, a listing that cannot be
+/// shown complete, or a check run named for a required context that cannot
+/// be placed fails the whole reading: a partial reading decides nothing.
 pub(super) fn read_group(
     run_gh: &dyn Fn(&[String]) -> Result<String, String>,
     repo: &str,
@@ -279,13 +312,6 @@ pub(super) fn read_group(
     required: &[RequiredCheck],
 ) -> Result<GroupFacts, String> {
     let selected = check_selector::select_checks(run_gh, repo, sha, CheckEvent::MergeGroup)?;
-    // No merge-group run at all: the group cannot be told apart from
-    // anything else on the commit, so the reading decides nothing.
-    if selected.event_runs.suites.is_empty() {
-        return Err(format!(
-            "no merge-group check suite could be read for {sha}; refusing to read its contexts as absent"
-        ));
-    }
     if let Some(rule) = required
         .iter()
         .find(|rule| selected.unattributed_named(&rule.context, rule.app_id))
@@ -295,7 +321,12 @@ pub(super) fn read_group(
             rule.context
         ));
     }
-    let mut facts = GroupFacts::default();
+    // No merge-group run at all: no producer can be blamed, so the group is
+    // never doomed; `judge` reports it as never started after the wait.
+    let mut facts = GroupFacts {
+        no_group_runs: selected.event_runs.suites.is_empty(),
+        ..GroupFacts::default()
+    };
     for row in &selected.event_runs.runs {
         let text = |key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
         facts.runs.push(GroupRun {
@@ -414,6 +445,15 @@ impl StallPass {
                         "; doomed: run {} ({}) {}",
                         failed.run_id, failed.workflow, failed.conclusion
                     ))
+                ));
+            }
+            if let Verdict::NeverStarted { missing, since } = &entry.verdict {
+                lines.push(format!(
+                    "merge-group-stalled #{} group {} missing {} since {}; no merge_group run started",
+                    entry.pr,
+                    short(&entry.group_sha),
+                    missing.join(","),
+                    since.map_or_else(|| "unknown".to_owned(), |at| at.to_rfc3339()),
                 ));
             }
         }
@@ -545,6 +585,24 @@ pub(super) fn annotate_defect_fix(
 /// Mark stalled rows: `blocked_on` `merge_group_stalled:<context>`.
 pub(super) fn annotate(pass: &StallPass, reports: &mut [PrReport]) {
     for report in reports.iter_mut() {
+        if let Some(Entry {
+            verdict: Verdict::NeverStarted { missing, since },
+            group_sha,
+            ..
+        }) = pass.entries.get(&report.number)
+        {
+            // The same token as a stall, so the scheduling loop, drain watch
+            // and release watchdog see it; the detail says which shape.
+            report.blocked.blocked_on = format!("merge_group_stalled:{}", missing.join(","));
+            report.blocked.since = since.map(|at| at.to_rfc3339());
+            report.blocked.since_source = Some("merge_group_enqueued");
+            report.blocked.blocked_detail = Some(format!(
+                "never started: no merge_group workflow run started on group {} and `{}` never reported; not dequeued",
+                short(group_sha),
+                missing.join(",")
+            ));
+            continue;
+        }
         let Some(entry) = pass.stalled(report.number) else {
             continue;
         };
