@@ -1244,8 +1244,8 @@ queue removal is refreshable.
 The arm guard refuses to arm, enqueue or merge a pull request that carries a
 hold label: `shipyard:hold`, `shipyard:no-auto-merge`, `owner-decision`,
 `superseded` or any `PARKED/<platform>`, compared case-insensitively. It
-refuses too when it cannot read every label (more than 100, or a malformed
-list). The rule runs before the queue-state rules and in the review-only run
+refuses too when it cannot read every label (more than 100, a malformed
+list, or an answer with no `labels` at all). The rule runs before the queue-state rules and in the review-only run
 before Shipyard's own landings, and nothing overrides it:
 `GHAPP_ALLOW_QUEUE_REARM=1` does not. The list mirrors
 `excluded_admission_label` in `src/merge_steward.rs`, and a Rust test fails

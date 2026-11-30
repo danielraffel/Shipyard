@@ -4255,6 +4255,7 @@ else:
             "number": 42, "state": "OPEN", "headRefOid": GATE_HEAD, "baseRefName": "main",
             "isInMergeQueue": false, "mergeQueueEntry": null, "autoMergeRequest": null,
             "repository": {"nameWithOwner": "Generous-Corp/pulp"},
+            "labels": {"totalCount": 0, "nodes": []},
             "timelineItems": {"pageInfo": {"hasPreviousPage": false}, "nodes": []},
         });
         let answers = serde_json::json!([

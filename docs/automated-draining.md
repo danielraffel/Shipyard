@@ -249,7 +249,9 @@ new admission. For a landing already in flight:
 
 - An armed native auto-merge request on a pull request carrying `shipyard:hold`
   or `shipyard:no-auto-merge` is disarmed by the steward's next pass, whoever
-  owns the pull request. `owner-decision`, `superseded` and
+  owns the pull request and whatever it classifies as: the disarm reads the
+  labels, so it covers `shipyard:no-auto-merge` where it is the opt-out label
+  (the default) and the decision is `opted_out`. `owner-decision`, `superseded` and
   `PARKED/<platform>` do not disarm.
 - A merge-queue entry made before the label stays, and lands with its group:
   no pass dequeues for a label, because a dequeue discards the group's runs.

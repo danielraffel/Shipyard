@@ -5613,14 +5613,17 @@ def admission_hold(response: Any) -> str | None:
     """Why the pull request in ``response`` may not be admitted for a label, or ``None``.
 
     The first hold label in the pull request's own spelling, or a reason the
-    labels could not all be read (more labels than the page holds, or a
-    malformed list). A response without ``labels`` at all carries no label
-    facts and holds nothing here.
+    labels could not all be read: more labels than the page holds, a
+    malformed list, or no ``labels`` at all (the query always asks for them).
+    A response with no pull request object is left to the classification,
+    which reads it as ``unknown``.
     """
     pr = _pull_request(response)
-    labels = pr.get("labels") if isinstance(pr, dict) else None
-    if labels is None:
+    if not isinstance(pr, dict):
         return None
+    labels = pr.get("labels")
+    if labels is None:
+        return "its labels could not be read"
     nodes = labels.get("nodes") if isinstance(labels, dict) else None
     if not isinstance(nodes, list):
         return "its labels could not be read"

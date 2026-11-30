@@ -1190,7 +1190,7 @@ pub(super) fn apply_pr_plans_with_poison(
         if args.apply
             && error.is_none()
             && pr.fact.auto_merge_active
-            && super::exact_head_merge::owns_for_disarm(&decision)
+            && super::exact_head_merge::owns_for_disarm(&decision, &pr.fact)
         {
             // An armed request survives a later push by anyone with
             // write access, and the steward admits an owned head itself,

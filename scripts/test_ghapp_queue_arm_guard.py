@@ -102,12 +102,28 @@ def retargeted(at: str) -> dict[str, Any]:
              "previousRefName": "parent", "currentRefName": "main"}]}}}}}
 
 
+def unlabelled(value: Any) -> Any:
+    """``value`` with an empty label list on every pull request object that
+    has none. The captured responses predate the guard's ``labels`` read, and
+    the guard refuses a pull request whose labels it cannot read; a capture
+    stands for a pull request that carries no label."""
+    if isinstance(value, list):
+        return [unlabelled(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    value = {key: unlabelled(item) for key, item in value.items()}
+    if "headRefOid" in value and "state" in value and "labels" not in value:
+        value["labels"] = {"totalCount": 0, "nodes": []}
+    return value
+
+
 def review_fixture(name: str) -> Any:
-    return json.loads((FIXTURES / "review_before_arm" / name).read_text(encoding="utf-8"))
+    return unlabelled(
+        json.loads((FIXTURES / "review_before_arm" / name).read_text(encoding="utf-8")))
 
 
 def fixture(name: str) -> dict[str, Any]:
-    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+    return unlabelled(json.loads((FIXTURES / name).read_text(encoding="utf-8")))
 
 
 def expectations() -> dict[str, Any]:
@@ -1256,10 +1272,12 @@ class InstalledLayoutEndToEnd(unittest.TestCase):
             shutil.copy(SCRIPT, guards / "queue-arm-guard")
             shutil.copy(SCRIPT.with_name("ghapp_queue_removal_guard.py"), guards / "queue-removal-guard")
             fake_gh = guards / "gh"
+            answer = guards / "pr_queued.json"
+            answer.write_text(json.dumps(fixture("pr_queued.json")), encoding="utf-8")
             fake_gh.write_text(
                 "#!/bin/sh\n"
                 f"printf '%s\\n' \"$*\" >> '{guards / 'calls'}'\n"
-                f"cat '{FIXTURES / 'pr_queued.json'}'\n",
+                f"cat '{answer}'\n",
                 encoding="utf-8",
             )
             for executable in (fake_gh, guards / "queue-arm-guard"):
@@ -2883,6 +2901,22 @@ class ReviewBeforeArm(unittest.TestCase):
         result = self.arm(784, "danielraffel/Shipyard", self.held_784("bug", total=101))
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("not all of its labels could be read", result.stderr)
+
+    def test_missing_or_null_labels_refuse(self) -> None:
+        # The query always asks for labels, so an answer without them is
+        # unreadable, never "no labels": the jump reads it the same way.
+        for drop in (True, False):
+            with self.subTest(missing=drop):
+                graphql = opened(review_fixture("shipyard-784-graphql.json"))
+                pr = graphql["data"]["repository"]["pullRequest"]
+                if drop:
+                    del pr["labels"]
+                else:
+                    pr["labels"] = None
+                result = self.arm(784, "danielraffel/Shipyard",
+                                  self.case("shipyard-784", graphql=graphql))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("PR #784: its labels could not be read", result.stderr)
 
     def test_a_verdict_naming_the_head_is_allowed(self) -> None:
         # The App's APPROVE on the App's own PR counts: the author is the

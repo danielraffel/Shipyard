@@ -27,6 +27,7 @@ use super::{
 };
 use crate::auto_arm::first_graphql_error;
 use crate::merge_queue_control::MergeQueueMutationGuard;
+use crate::merge_steward::StewardPullRequest;
 
 /// GraphQL document that disarms native auto-merge. Variable: `id`.
 const DISABLE_AUTO_MERGE_MUTATION: &str = "mutation($id:ID!){disablePullRequestAutoMerge(input:\
@@ -59,27 +60,33 @@ fn join(prior: Option<String>, next: &str) -> String {
     prior.map_or_else(|| next.to_owned(), |prior| format!("{prior},{next}"))
 }
 
-/// Whether the steward must not leave an auto-merge request armed on a pull
-/// request with `decision`, on any base: it owns the pull request, or the
-/// pull request carries a deliberate hold
-/// ([`crate::pr_watch::flags::HOLD_LABELS`]).
+/// Whether the steward must not leave an auto-merge request armed on `pr`
+/// with `decision`, on any base: the steward owns it, or any of its labels is
+/// a deliberate hold ([`crate::pr_watch::flags::HOLD_LABELS`]), whatever the
+/// classification (`ExcludedLabel`, or `OptedOut` where the hold label is
+/// the opt-out label, as `shipyard:no-auto-merge` is by default).
 ///
 /// A held pull request is never admitted, so an arm left on it would land an
-/// approved head through GitHub with no steward decision. Before hold labels
-/// denied admission, an owned `shipyard:hold` pull request was disarmed here
-/// as an owned one; this keeps that, for every held pull request on the base,
-/// which is the authority the unapproved-admission sweep already exercises.
-/// The other exclusion labels (`owner-decision`, `superseded`,
-/// `PARKED/<platform>`) keep their arm.
-pub(super) fn owns_for_disarm(decision: &StewardDecision) -> bool {
-    match decision {
-        StewardDecision::ExcludedLabel { label } => crate::pr_watch::flags::is_hold_label(label),
-        StewardDecision::Unmanaged
-        | StewardDecision::HandoffMissing
-        | StewardDecision::OptedOut
-        | StewardDecision::ProvenanceBlocked { .. } => false,
-        _ => true,
+/// approved head through GitHub with no steward decision. Disarming every
+/// held pull request on the base is the authority the unapproved-admission
+/// sweep already exercises. The other exclusion labels (`owner-decision`,
+/// `superseded`, `PARKED/<platform>`) keep their arm.
+pub(super) fn owns_for_disarm(decision: &StewardDecision, pr: &StewardPullRequest) -> bool {
+    if pr
+        .labels
+        .iter()
+        .any(|label| crate::pr_watch::flags::is_hold_label(label))
+    {
+        return true;
     }
+    !matches!(
+        decision,
+        StewardDecision::Unmanaged
+            | StewardDecision::HandoffMissing
+            | StewardDecision::OptedOut
+            | StewardDecision::ExcludedLabel { .. }
+            | StewardDecision::ProvenanceBlocked { .. }
+    )
 }
 
 /// Disarm native auto-merge on `pr` under an already-held guard, recording

@@ -340,7 +340,8 @@ impl SweepPass {
 
 /// Whether the sweep judges `pr` on this pass, from census facts.
 pub(super) fn applies(pr: &ObservedPr, decision: &StewardDecision) -> bool {
-    pr.fact.queue_position.is_some() || (pr.fact.auto_merge_active && !owns_for_disarm(decision))
+    pr.fact.queue_position.is_some()
+        || (pr.fact.auto_merge_active && !owns_for_disarm(decision, &pr.fact))
 }
 
 /// The gate's verdict on one head.
@@ -702,7 +703,7 @@ pub(super) fn sweep(
         actions,
         observation,
         pr,
-        owns_for_disarm(decision),
+        owns_for_disarm(decision, &pr.fact),
         pass,
         ledger,
     );

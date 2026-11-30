@@ -4098,7 +4098,8 @@ reporting `required_never_ran:<context>` while GitHub shows the rule green.
   never `merge_state:DIRTY` or `required_failed`, so the steward never routes
   it to the repair lane. The label stops new admission. An armed request on a PR
   carrying `shipyard:hold` or `shipyard:no-auto-merge` is disarmed by the next
-  pass (`owns_for_disarm`); a queue entry made before the label stays (no pass
+  pass, whatever its classification (`owns_for_disarm` reads the labels, so
+  the default opt-out `shipyard:no-auto-merge` is covered too); a queue entry made before the label stays (no pass
   dequeues for a label), and the row's `in flight:` detail and `next_action`
   say so. The owner withdraws it by pushing a new commit or closing the PR. The infra re-run sweep reads the same function, so a held
   PR gets no infra re-runs. The base-fix `jump` enqueue and the `runner
