@@ -129,15 +129,33 @@ It reads an allowlist of sources each pass:
 - the tartci serving-truth episode file (`~/.tartci/state/serving-truth/serving-truth-episodes.json`)
   on each configured host, over ssh BatchMode (`local` reads the file directly);
   an episode is open until its `fixed_at` is set, never `events.jsonl`;
-- drain-watch's `stuck_approved`, `base_stalled` and `merge_group_stalled`
-  findings from `drain-watch-state.json`, once drain-watch has seen them twice;
+- drain-watch's `stuck_approved`, `base_stalled`, `base_held` and
+  `merge_group_stalled` findings from `drain-watch-state.json`, once
+  drain-watch has seen them twice. `base_held` is the base-poison hold keeping
+  PRs out of the queue past `DRAIN_WATCH_BASE_HELD_MIN` (default 30); its
+  comment leads with drain-watch's newest reading (repository, contexts, how
+  long, PRs held, cause text), so it posts about one drain-watch run after the
+  bound and once more when a fresh tick holds nothing;
+- `observatory_budget`, an early warning for each repository listed in
+  `observatory_budget_repos` (none by default): the open issue titled
+  "Observatory events due for classification within 24 hours", authored by
+  `github-actions[bot]`, that Vellum's scheduled `deadline_warning.py` keeps
+  open while the pending count is at or above its warning level
+  (`receiver-policy.json` `pending_warning`, 15 of the limit 20). The comment
+  names the count, warning level and limit, whether pushes to `main` already
+  fail, and `next_action: open classification PRs`. It is read with `ghread`
+  (`--ghread`, `RELEASE_NOTIFY_GHREAD`), falling back to `ghapp` for owners
+  `ghread` refuses. A failed or incomplete read, or a pending-count sentence
+  it does not recognise, leaves the alert as it is. It changes nothing about
+  admission: the base-poison hold does not read it;
 - a failing steward invariant, from the newest `invariants=FAIL:...` field of
   each repo in the tick's `summary.log`.
 
 Each condition has a key made of the condition, the host or repository and the
 subject, with no head SHA and no hour (`stuck_approved:Generous-Corp/vellum#811`,
 `serving_truth:scan_blind_while_queued:studio`,
-`invariant:danielraffel/pulp-gpu-nam:approval_admission_config`). It posts one
+`invariant:danielraffel/pulp-gpu-nam:approval_admission_config`,
+`base_held:Generous-Corp/vellum`, `observatory_budget:Generous-Corp/vellum`). It posts one
 comment when a key opens and one when its detector clears. An alert clears only
 when its own source was read this pass, complete and no older than 30 minutes,
 and the key is absent from that read. A missing, stale or unparseable file, an
@@ -161,7 +179,8 @@ Enable it on the host that runs the steward tick by writing
 `~/.config/shipyard/fleet-alerts.json`:
 
 ```json
-{"enabled": true, "serving_truth_hosts": ["local", "m5s"]}
+{"enabled": true, "serving_truth_hosts": ["local", "m5s"],
+ "observatory_budget_repos": ["Generous-Corp/vellum"]}
 ```
 
 `SHIPYARD_FLEET_ALERTS=on` or `off` overrides the file, and `--alerts` enables
