@@ -1,0 +1,69 @@
+2026-11-27T18:12:27.2343710Z ##[group]Run VELLUM_MIRROR_LIVE_GPU=1 \
+2026-11-27T18:12:27.2343920Z VELLUM_MIRROR_LIVE_GPU=1 \
+2026-11-27T18:12:27.2347220Z   ctest --test-dir build-gpu --output-on-failure
+2026-11-27T18:12:27.2347490Z ./build-gpu/apps/gpu-native/vellum-gpu-native.app/Contents/MacOS/vellum-gpu-native \
+2026-11-27T18:12:27.2347790Z   --self-test --capture "$RUNNER_TEMP/vellum-gpu-proof.png" \
+2026-11-27T18:12:27.2348010Z   | tee "$RUNNER_TEMP/vellum-gpu-proof.txt"
+2026-11-27T18:12:27.2348190Z file "$RUNNER_TEMP/vellum-gpu-proof.png"
+2026-11-27T18:12:27.2348370Z shasum -a 256 "$RUNNER_TEMP/vellum-gpu-proof.png" \
+2026-11-27T18:12:27.2348590Z   > "$RUNNER_TEMP/vellum-gpu-proof.sha256"
+2026-11-27T18:12:27.2366300Z shell: /bin/bash -e {0}
+2026-11-27T18:12:27.2366420Z env:
+2026-11-27T18:12:27.2366560Z   VELLUM_UNLISTED_TEST_POLICY: gpu
+2026-11-27T18:12:27.2366700Z   VELLUM_RELEASE_VERSION: 0.2.4
+2026-11-27T18:12:27.2366850Z   VELLUM_RELEASE_TAG: v0.2.4
+2026-11-27T18:12:27.2367010Z   VELLUM_RELEASE_ARCHIVE: vellum-sdk-0.2.4-darwin-arm64.tar.gz
+2026-11-27T18:12:27.2367230Z   VELLUM_RELEASE_NAME: Vellum 0.2.4 experimental SDK
+2026-11-27T18:12:27.2367390Z   VELLUM_BUILD_JOBS: 6
+2026-11-27T18:12:27.2367620Z   VELLUM_SKIA_ARCHIVE: /Users/admin/actions-runner/_work/_temp/skia-build-mac-universal-gpu-release.zip
+2026-11-27T18:12:27.2367930Z   VELLUM_MIRROR_DEPS_DIR: /Users/admin/actions-runner/_work/_temp/vellum-mirror-deps
+2026-11-27T18:12:27.2368260Z   VELLUM_V8_ARCHIVE: /Users/admin/actions-runner/_work/_temp/v8-mac-arm64-m158-15.8.62.6-38351a002e2c.zip
+2026-11-27T18:12:27.2368590Z   VELLUM_AUTHORING_TEST_BUNDLE: /Users/admin/actions-runner/_work/_temp/vellum-ui-native.iife.js
+2026-11-27T18:12:27.2368930Z   VELLUM_PHASE3_TEST_BUNDLE: /Users/admin/actions-runner/_work/_temp/vellum-phase3-native.iife.js
+2026-11-27T18:12:27.2369270Z   VELLUM_VIEW_AUDIO_ARCHIVE: /Users/admin/actions-runner/_work/_temp/pulp-view-audio/libpulp-view-audio.a
+2026-11-27T18:12:27.2369530Z   VELLUM_EMSDK: /Users/admin/actions-runner/_work/_temp/emsdk
+2026-11-27T18:12:27.2369920Z   VELLUM_CHROME_PATH: /Users/admin/actions-runner/_work/_tool/setup-chrome/chrome/151.0.7922.47/arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing
+2026-11-27T18:12:27.2370360Z   VELLUM_CHROME_PROVENANCE: /Users/admin/actions-runner/_work/_temp/browser-provenance.json
+2026-11-27T18:12:27.2370610Z   VELLUM_REQUIRE_CHROME_PROVENANCE: 1
+2026-11-27T18:12:27.2370740Z ##[endgroup]
+2026-11-27T18:33:40.1924710Z 246/258 Test #246: vellum.framework.wgsl-validate-creates-stamp-dir ..............   Passed    0.01 sec
+2026-11-27T18:33:40.1925070Z         Start 247: vellum.framework.widget-bridge-param-model
+2026-11-27T18:33:40.4560500Z 247/258 Test #247: vellum.framework.widget-bridge-param-model ....................   Passed    0.26 sec
+2026-11-27T18:33:40.4561640Z         Start 248: vellum.framework.accessibility-tree
+2026-11-27T18:33:40.6551730Z 248/258 Test #248: vellum.framework.accessibility-tree ...........................   Passed    0.20 sec
+2026-11-27T18:33:40.6557700Z         Start 249: vellum.framework.accessibility-provider
+2026-11-27T18:33:40.8234680Z 249/258 Test #249: vellum.framework.accessibility-provider .......................   Passed    0.17 sec
+2026-11-27T18:33:40.8236360Z         Start 250: vellum.framework.scripted-ui-param-model
+2026-11-27T18:33:41.0744600Z 250/258 Test #250: vellum.framework.scripted-ui-param-model ......................   Passed    0.25 sec
+2026-11-27T18:33:41.0745680Z         Start 251: vellum.framework.design-codegen-web-grid
+2026-11-27T18:33:41.2437460Z 251/258 Test #251: vellum.framework.design-codegen-web-grid ......................   Passed    0.17 sec
+2026-11-27T18:33:41.2438830Z         Start 252: vellum.framework.design-frame-host-param
+2026-11-27T18:33:41.3991290Z 252/258 Test #252: vellum.framework.design-frame-host-param ......................   Passed    0.16 sec
+2026-11-27T18:33:41.3992190Z         Start 253: vellum.framework.host-param-surface-model
+2026-11-27T18:33:41.5478050Z 253/258 Test #253: vellum.framework.host-param-surface-model .....................   Passed    0.15 sec
+2026-11-27T18:33:41.5478770Z         Start 254: vellum.framework.main-thread-timer
+2026-11-27T18:33:41.9351480Z 254/258 Test #254: vellum.framework.main-thread-timer ............................   Passed    0.39 sec
+2026-11-27T18:33:41.9353380Z         Start 255: vellum.framework.native-dialog-delivery
+2026-11-27T18:33:41.9490970Z 255/258 Test #255: vellum.framework.native-dialog-delivery .......................   Passed    0.01 sec
+2026-11-27T18:33:41.9492280Z         Start 256: vellum.framework.web-view
+2026-11-27T18:33:43.6772940Z 256/258 Test #256: vellum.framework.web-view .....................................   Passed    1.73 sec
+2026-11-27T18:33:43.6793250Z         Start 257: vellum.framework.plugin-view-host-native-child
+2026-11-27T18:33:43.8773520Z 257/258 Test #257: vellum.framework.plugin-view-host-native-child ................   Passed    0.20 sec
+2026-11-27T18:33:43.8778420Z         Start 258: vellum.framework.plugin-view-host-cursor
+2026-11-27T18:33:44.0985410Z 258/258 Test #258: vellum.framework.plugin-view-host-cursor ......................   Passed    0.22 sec
+2026-11-27T18:33:44.0991600Z 
+2026-11-27T18:33:44.0991910Z 99% tests passed, 1 tests failed out of 258
+2026-11-27T18:33:44.0992080Z 
+2026-11-27T18:33:44.0992150Z Label Time Summary:
+2026-11-27T18:33:44.0992340Z framework    =  11.88 sec*proc (42 tests)
+2026-11-27T18:33:44.0992560Z gpu          = 647.45 sec*proc (79 tests)
+2026-11-27T18:33:44.0992760Z pr-fast      = 207.01 sec*proc (173 tests)
+2026-11-27T18:33:44.0993520Z slow         = 422.32 sec*proc (6 tests)
+2026-11-27T18:33:44.0994210Z wgsl         =   0.06 sec*proc (3 tests)
+2026-11-27T18:33:44.0994350Z 
+2026-11-27T18:33:44.0994440Z Total Test time (real) = 1276.89 sec
+2026-11-27T18:33:44.0994530Z 
+2026-11-27T18:33:44.0994600Z The following tests FAILED:
+2026-11-27T18:33:44.0994770Z Errors while running CTest
+2026-11-27T18:33:44.0994980Z 	173 - vellum.app-host-agent-workflow (Failed)           gpu
+2026-11-27T18:33:44.1008060Z ##[error]Process completed with exit code 8.

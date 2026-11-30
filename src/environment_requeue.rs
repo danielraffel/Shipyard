@@ -786,7 +786,9 @@ fn read_job(
              evidence of anything"
         ));
     }
-    let log = api(run_gh, format!("repos/{repo}/actions/jobs/{job_id}/logs")).map_err(|error| {
+    // Logs carry ANSI colour; the shared reader asks `gh` (and `ghapp`, which
+    // neutralises them) to return them instead of withholding the response.
+    let log = crate::gate_cost::fetch_job_log(run_gh, repo, job_id).map_err(|error| {
         format!("the log of `{check}` [job {job_id}] could not be read ({error})")
     })?;
     Ok(failing
@@ -1175,10 +1177,12 @@ fn widened_attribution(
 /// tests FAILED:` blocks, every block in the step. Empty, which grants no
 /// known-flake allowance, when the step has no block, when a block does not
 /// end on a recognised terminator (a blank line, `Errors while running
-/// CTest`, or the step's `##[error]`), so an interleaved or wrapped line can
-/// never silently drop entries, or when the last block ends more than
+/// CTest`, or the step's `##[error]`), when a parsed name contains a control
+/// character, or when the last block ends more than
 /// [`FAILURE_PROXIMITY_LINES`] before the step's error: then something else
-/// in the step failed.
+/// in the step failed. An `Errors while running CTest` line between entries
+/// is skipped when an entry follows it; a wrapped line that is not an entry
+/// makes the result empty, so no entry is silently dropped.
 #[must_use]
 pub fn failed_tests_in_step(log: &str, started_at: &str) -> Vec<String> {
     let Some(output) = failing_step_output(log, started_at) else {
@@ -1199,17 +1203,32 @@ pub fn failed_tests_in_step(log: &str, started_at: &str) -> Vec<String> {
                 return Vec::new();
             };
             let text = line.trim();
+            // ctest's stderr line can land between the header and its first
+            // entry when stdout and stderr interleave (real Vellum jobs
+            // 141255961067, 141040611891, 140652639477).
+            if entries == 0 && text == "Errors while running CTest" {
+                index += 1;
+                continue;
+            }
+            // The marker can land mid-block too; an entry right after it
+            // means the block continues.
+            if text == "Errors while running CTest"
+                && output
+                    .get(index + 1)
+                    .is_some_and(|next| ctest_entry(next.trim()).is_some())
+            {
+                index += 1;
+                continue;
+            }
             if text.is_empty() || text == "Errors while running CTest" || text.starts_with(ERROR) {
                 break;
             }
-            // `13716 - <name> (Failed)`
-            let Some(name) = text.split_once(" - ").and_then(|(number, rest)| {
-                number.trim().parse::<u64>().ok()?;
-                let name = rest.rsplit_once(" (").map_or(rest, |(name, _)| name).trim();
-                (!name.is_empty()).then(|| name.to_owned())
-            }) else {
+            let Some(name) = ctest_entry(text) else {
                 return Vec::new();
             };
+            if name.chars().any(char::is_control) {
+                return Vec::new();
+            }
             names.push(name);
             entries += 1;
             index += 1;
@@ -1223,6 +1242,14 @@ pub fn failed_tests_in_step(log: &str, started_at: &str) -> Vec<String> {
         Some(end) if output.len().saturating_sub(end) <= FAILURE_PROXIMITY_LINES => names,
         _ => Vec::new(),
     }
+}
+
+/// The test name of a ctest failure entry, `13716 - <name> (Failed)`.
+fn ctest_entry(text: &str) -> Option<String> {
+    let (number, rest) = text.split_once(" - ")?;
+    number.trim().parse::<u64>().ok()?;
+    let name = rest.rsplit_once(" (").map_or(rest, |(name, _)| name).trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// Whether `name` matches a `known_flaky_tests` entry: an exact name, or a

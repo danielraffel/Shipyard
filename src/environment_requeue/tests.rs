@@ -261,9 +261,9 @@ impl FakeGh {
     fn call(&self, args: &[String]) -> Result<String, String> {
         assert_eq!(args[0], "api");
         self.answers
-            .get(&args[1])
+            .get(args.last().expect("path"))
             .cloned()
-            .unwrap_or_else(|| Err(format!("unexpected call {}", args[1])))
+            .unwrap_or_else(|| Err(format!("unexpected call {}", args.last().expect("path"))))
     }
 }
 
@@ -417,9 +417,9 @@ fn assess_group(
     }
     let gh = |args: &[String]| {
         answers
-            .get(&args[1])
+            .get(args.last().expect("path"))
             .cloned()
-            .unwrap_or_else(|| Err(format!("unexpected call {}", args[1])))
+            .unwrap_or_else(|| Err(format!("unexpected call {}", args.last().expect("path"))))
     };
     assess(&gh, REPO, &report, true).expect("applies")
 }
@@ -900,9 +900,9 @@ fn assess_flaky(
     }
     let gh = |args: &[String]| {
         answers
-            .get(&args[1])
+            .get(args.last().expect("path"))
             .cloned()
-            .unwrap_or_else(|| Err(format!("unexpected call {}", args[1])))
+            .unwrap_or_else(|| Err(format!("unexpected call {}", args.last().expect("path"))))
     };
     assess_with(&gh, REPO, &report, true, Some(&known)).expect("applies")
 }
@@ -1235,4 +1235,137 @@ fn a_bare_star_or_a_test_glob_never_lists_the_check() {
     for pattern in ["*", "**", "mac*"] {
         assert!(!assess_flaky(&answers, 1, &[pattern]).allowed, "{pattern}");
     }
+}
+
+// ── coloured GPU logs (Generous-Corp/vellum) ────────────────────────────
+
+fn vellum_gpu(job: &str) -> (String, String) {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/github/job_logs");
+    let log = std::fs::read_to_string(dir.join(format!("vellum_gpu_{job}.log"))).expect("log");
+    let steps: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join(format!("vellum_gpu_{job}.json"))).expect("job"),
+    )
+    .expect("json");
+    let started = steps["steps"]
+        .as_array()
+        .and_then(|steps| steps.iter().find(|step| step["conclusion"] == "failure"))
+        .and_then(|step| step["started_at"].as_str())
+        .expect("failing step")
+        .to_owned();
+    (log, started)
+}
+
+/// Three of these real logs print ctest's `Errors while running CTest`
+/// between the header and the test line; the control prints them in order.
+#[test]
+fn real_interleaved_ctest_blocks_name_their_test() {
+    for (job, test) in [
+        ("141255961067", "vellum.mirror-install-consumer"),
+        ("141040611891", "vellum.mirror-install-consumer"),
+        ("140652639477", "vellum.app-host-agent-workflow"),
+        ("141292977863", "vellum.mirror-install-consumer"),
+    ] {
+        let (log, started) = vellum_gpu(job);
+        assert_eq!(
+            failed_tests_in_step(&log, &started),
+            vec![test.to_owned()],
+            "job {job}"
+        );
+    }
+}
+
+/// `gh` withholds a coloured log unless asked with
+/// `--allow-escape-sequences`; `read_job` asks.
+#[test]
+fn read_job_asks_for_a_coloured_log() {
+    let (log, started) = vellum_gpu("141255961067");
+    let job = serde_json::json!({"steps": [{"name": "Run native, capture, and sterile-consumer tests",
+        "conclusion": "failure", "started_at": started}]});
+    let run_gh = |args: &[String]| -> Result<String, String> {
+        let path = args.last().cloned().unwrap_or_default();
+        if path.ends_with("/logs") {
+            if args.iter().any(|arg| arg == "--allow-escape-sequences") {
+                Ok(log.clone())
+            } else {
+                Err("the response contains terminal escape sequences; pass \
+                     --allow-escape-sequences to output it anyway"
+                    .to_owned())
+            }
+        } else if path.ends_with("/actions/jobs/141255961067") {
+            Ok(job.to_string())
+        } else {
+            Err(format!("unexpected call {path}"))
+        }
+    };
+    let steps = read_job(&run_gh, REPO, "gpu-macos-arm64", 141_255_961_067).expect("read");
+    assert_eq!(steps.len(), 1);
+    assert_eq!(
+        steps[0].failed_tests,
+        vec!["vellum.mirror-install-consumer".to_owned()]
+    );
+}
+
+/// A step's output as the runner prints it, the script echo and the summary
+/// carrying real colour and OSC bytes.
+fn coloured_ctest_log(header: &str, entry_prefix: &str) -> String {
+    let stamp = "2026-10-09T23:20:00.0000000Z ";
+    let mut log = String::from(
+        "2026-10-09T23:10:00.0000000Z ##[group]Run ./bootstrap.sh\n\
+         2026-10-09T23:10:00.0000000Z \x1b[36;1m./bootstrap.sh\x1b[0m\n\
+         2026-10-09T23:10:00.0000000Z ##[endgroup]\n",
+    );
+    for line in [
+        "\x1b]0;ctest\x07\x1b[31m99% tests passed, 1 tests failed out of 24365\x1b[0m",
+        header,
+        &format!("{entry_prefix}\t13700 - flaky.listed (Failed)"),
+        &format!("{entry_prefix}\t13701 - real.break (Failed)\x1b[0m"),
+        "Errors while running CTest",
+        "##[error]Process completed with exit code 8.",
+    ] {
+        log.push_str(stamp);
+        log.push_str(line);
+        log.push('\n');
+    }
+    log
+}
+
+#[test]
+fn raw_escape_bytes_outside_the_structure_parse_like_the_neutralised_log() {
+    let raw = coloured_ctest_log("The following tests FAILED:", "");
+    let started = "2026-10-09T23:10:00Z";
+    assert_eq!(
+        failed_tests_in_step(&raw, started),
+        vec!["flaky.listed".to_owned(), "real.break".to_owned()]
+    );
+}
+
+#[test]
+fn raw_escape_bytes_before_the_header_or_an_entry_fail_closed() {
+    let started = "2026-10-09T23:10:00Z";
+    let header = coloured_ctest_log("\x1b[1mThe following tests FAILED:", "");
+    assert!(failed_tests_in_step(&header, started).is_empty());
+    let entry = coloured_ctest_log("The following tests FAILED:", "\x1b[31m");
+    assert!(failed_tests_in_step(&entry, started).is_empty());
+}
+
+#[test]
+fn a_test_name_with_a_control_character_reads_as_no_tests() {
+    let log = ctest_log(&["a\x1b]0;t\x07b"]);
+    assert!(failed_tests_in_step(&log, "2026-10-09T23:10:00Z").is_empty());
+}
+
+#[test]
+fn an_error_marker_between_entries_does_not_drop_the_later_entries() {
+    let log = step_log(&[
+        "The following tests FAILED:",
+        "\t1 - flaky.listed (Failed)",
+        "Errors while running CTest",
+        "\t2 - real.break (Failed)",
+        "##[error]Process completed with exit code 8.",
+    ]);
+    assert_eq!(
+        failed_tests_in_step(&log, "2026-10-09T23:10:00Z"),
+        vec!["flaky.listed".to_owned(), "real.break".to_owned()]
+    );
 }

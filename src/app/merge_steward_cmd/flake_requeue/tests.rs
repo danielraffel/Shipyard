@@ -61,6 +61,8 @@ struct Case<'a> {
     poison: Option<RepoPoison>,
     /// What the base tip answers for every check.
     tip: TipAnswer,
+    /// What the group's chain reads as; by default the head alone.
+    members: Result<Vec<u64>, String>,
     now: DateTime<Utc>,
 }
 
@@ -75,6 +77,7 @@ impl<'a> Case<'a> {
             defect_fix_removed: false,
             poison: Some(green_base(&["macos"])),
             tip: Ok(Some("success".to_owned())),
+            members: Ok(vec![pr]),
             now: now(),
         }
     }
@@ -92,6 +95,7 @@ impl<'a> Case<'a> {
                 defect_fix_removed: self.defect_fix_removed,
                 poison: self.poison.as_ref(),
                 tip: &tip,
+                members: &|_: &str| self.members.clone(),
             },
             ledger,
             path,
@@ -895,4 +899,61 @@ fn shadow_reports_the_root_cause_without_filing() {
         json["flake_root_cause"][0]["prs"],
         serde_json::json!([12201, 12202])
     );
+}
+
+#[test]
+fn a_stacked_group_does_not_corroborate_its_own_bottom_entry() {
+    // P (12201) failed its own group g1; Q (12202) is stacked on P, so its
+    // group g2 holds both and fails the same way. That is one failure.
+    let mut ledger = StewardLedger::default();
+    let bottom = Case::new(12201, "aaaa", "2026-11-13T20:00:00Z", "g1");
+    assert_eq!(bottom.run(&mut ledger), None);
+    let mut stacked = Case::new(12202, "bbbb", "2026-11-13T21:00:00Z", "g2");
+    stacked.members = Ok(vec![12201, 12202]);
+    assert_eq!(stacked.run(&mut ledger), None, "Q is not independent of P");
+    // The reverse also holds: P ejected again later is not corroborated by Q.
+    assert_eq!(bottom.run(&mut ledger), None, "P is not corroborated by Q");
+    assert!(ledger.flake_requeue.requeued.is_empty());
+}
+
+#[test]
+fn an_unreadable_group_chain_corroborates_nothing() {
+    let mut ledger = StewardLedger::default();
+    let mut first = Case::new(12201, "aaaa", "2026-11-13T20:00:00Z", "g1");
+    first.members = Err("compare failed".to_owned());
+    assert_eq!(first.run(&mut ledger), None);
+    let second = Case::new(12202, "bbbb", "2026-11-13T21:00:00Z", "g2");
+    assert_eq!(second.run(&mut ledger), None, "the other chain is unread");
+    let mut third = Case::new(12203, "cccc", "2026-11-13T21:30:00Z", "g3");
+    third.members = Err("compare failed".to_owned());
+    assert_eq!(third.run(&mut ledger), None, "this chain is unread");
+}
+
+#[test]
+fn members_are_read_from_queue_merge_messages_or_not_at_all() {
+    let read = |messages: &[&str], pr| members_from_messages(messages.iter().copied(), pr);
+    assert_eq!(
+        read(
+            &[
+                "Merge pull request #7 from o/a\n\nbody (#99)",
+                "Fix thing (#8)"
+            ],
+            8
+        ),
+        Some(vec![7, 8])
+    );
+    assert_eq!(read(&["Fix thing (#8)"], 9), None, "own number missing");
+    assert_eq!(read(&["Fix thing (#8)", "no number"], 8), None);
+}
+
+#[test]
+fn groups_sharing_a_predecessor_do_not_corroborate_each_other() {
+    // P+Q (g1) and P+R (g2) both fail because of P.
+    let mut ledger = StewardLedger::default();
+    let mut q = Case::new(12202, "bbbb", "2026-11-13T20:00:00Z", "g1");
+    q.members = Ok(vec![12201, 12202]);
+    assert_eq!(q.run(&mut ledger), None);
+    let mut r = Case::new(12203, "cccc", "2026-11-13T21:00:00Z", "g2");
+    r.members = Ok(vec![12201, 12203]);
+    assert_eq!(r.run(&mut ledger), None, "one underlying failure");
 }
