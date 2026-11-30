@@ -4095,7 +4095,11 @@ reporting `required_never_ran:<context>` while GitHub shows the rule green.
   The set lives in `excluded_admission_label` in `src/merge_steward.rs`, which
   the `blocked_on` report reads too. A held PR reads `excluded_label:<label>`,
   never `merge_state:DIRTY` or `required_failed`, so the steward never routes
-  it to the repair lane.
+  it to the repair lane. The label stops new admission only: a PR already queued
+  or armed when it is added stays queued or armed (no pass dequeues or disarms
+  for a label); a HOLD verdict at that head is what the unapproved-admission
+  sweep withdraws. The infra re-run sweep reads the same function, so a held
+  PR gets no infra re-runs.
 
 The reviewer policy is read once per pass, strictly (`read_policy_required`).
 Every withdrawal runs under the PR mutation guard on Shipyard's internal

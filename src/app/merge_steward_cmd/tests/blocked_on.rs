@@ -160,6 +160,16 @@ fn owner_decision_and_skip_labels_win_over_the_pipeline_state() {
 }
 
 #[test]
+fn shipyard_hold_labels_report_why_the_pr_is_held() {
+    for held in ["shipyard:hold", "Shipyard:Hold", "shipyard:no-auto-merge"] {
+        let pr = pr_with(9, &[held], "CLEAN", &green_rollup());
+        let (blocked, hint) = row(&pr, Some("waiting_head_approval"), GateRead::Unread);
+        assert_eq!(blocked.blocked_on, format!("excluded_label:{held}"));
+        assert_eq!(hint, SinceHint::Labeled(held.to_owned()));
+    }
+}
+
+#[test]
 fn merge_state_draft_and_queue_are_named() {
     let dirty = pr_with(9, &[], "DIRTY", &green_rollup());
     let (blocked, hint) = row(&dirty, None, GateRead::Unread);

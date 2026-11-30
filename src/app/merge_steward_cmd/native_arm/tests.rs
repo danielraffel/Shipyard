@@ -417,6 +417,40 @@ fn the_opt_out_label_excludes_a_pr_from_the_backstop() {
     assert!(!log.exists());
 }
 
+/// A `shipyard:hold` pull request is never armed by the backstop, whatever
+/// the opt-out label is; without the label the same row arms.
+#[cfg(unix)]
+#[test]
+fn a_shipyard_hold_label_excludes_a_pr_from_the_backstop() {
+    for (labels, arms) in [
+        (serde_json::json!([]), true),
+        (serde_json::json!([{"name": "shipyard:hold"}]), false),
+        (serde_json::json!([{"name": "Shipyard:Hold"}]), false),
+    ] {
+        let temp = tempfile::tempdir().expect("temp");
+        let log = temp.path().join("calls.log");
+        let actions = fake_gh(&temp, &never_armed_then_arms(&log.display().to_string()));
+        let observation = observation(pr_row(&serde_json::json!({ "labels": labels })), true);
+        let (status, _) = apply_native_arm_backstop(
+            &actions,
+            &observation,
+            &report(StewardDecision::Unmanaged),
+            "steward:skip",
+            true,
+            no_authority_needed,
+        );
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            calls.contains("enablePullRequestAutoMerge"),
+            arms,
+            "{labels}: {status:?}\n{calls}"
+        );
+        if !arms {
+            assert!(status.results.is_empty(), "{labels}: {status:?}");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_repo_without_native_auto_merge_declines_the_whole_pass() {

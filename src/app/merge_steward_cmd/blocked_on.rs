@@ -25,7 +25,7 @@ use crate::head_approval::ApprovalBlocker;
 use crate::merge_steward::{StewardPullRequest, selected_required_check};
 
 // The hold labels live beside admission so both read one definition.
-use crate::merge_steward::{OWNER_DECISION_LABEL, PARKED_LABEL_PREFIX, SUPERSEDED_LABEL};
+use crate::merge_steward::OWNER_DECISION_LABEL;
 
 /// Tokens that are not blocked: the summary leaves them out of its oldest
 /// list.
@@ -346,10 +346,10 @@ fn classify_token(facts: &RowFacts<'_>, policy: &StewardPolicy) -> (Stall, Since
     if let Some(label) = find_label(pr, |label| label.eq_ignore_ascii_case(OWNER_DECISION_LABEL)) {
         return undated("owner_decision".to_owned(), None, SinceHint::Labeled(label));
     }
-    if let Some(label) = find_label(pr, |label| {
-        label.eq_ignore_ascii_case(SUPERSEDED_LABEL)
-            || label.to_ascii_lowercase().starts_with(PARKED_LABEL_PREFIX)
-    }) {
+    // Every other admission hold (`superseded`, `PARKED/<platform>`,
+    // `shipyard:hold`, `shipyard:no-auto-merge`) from the one definition
+    // admission itself reads.
+    if let Some(label) = crate::merge_steward::excluded_admission_label(&pr.labels) {
         return undated(
             format!("excluded_label:{label}"),
             None,

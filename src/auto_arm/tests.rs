@@ -602,6 +602,32 @@ fn an_unrelated_failure_is_not_read_as_auto_merge_being_disabled() {
     }
 }
 
+/// The backstop never arms a `shipyard:hold` or `shipyard:no-auto-merge`
+/// pull request, in any spelling, even when the opt-out label is another one.
+#[test]
+fn shipyard_hold_labels_exclude_a_backstop_candidate() {
+    for held in [
+        "shipyard:hold",
+        "SHIPYARD:Hold",
+        "shipyard:no-auto-merge",
+        "Shipyard:No-Auto-Merge",
+    ] {
+        let mut pr = open_pr();
+        assert_eq!(
+            preselect_backstop_candidate(&pr, true, "steward:skip"),
+            ArmVerdict::Arm
+        );
+        pr.labels = vec![held.to_owned()];
+        assert_eq!(
+            preselect_backstop_candidate(&pr, true, "steward:skip"),
+            ArmVerdict::Skip(ArmSkip::ExcludedLabel {
+                label: held.to_owned()
+            }),
+            "{held}"
+        );
+    }
+}
+
 #[test]
 fn fleet_hold_labels_exclude_a_backstop_candidate() {
     for held in ["owner-decision", "superseded", "PARKED/windows"] {

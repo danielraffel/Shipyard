@@ -234,7 +234,17 @@ Labels keep a pull request out of admission, and the steward refuses it:
 request is its owner's: its row reads `excluded_label:<label>` whatever its
 merge state or checks, so the steward never routes it to the repair lane, and a
 repair lane is refused a claim on it and a push to it
-([claim fence](claim-fence.md#held-pull-requests)). `PARKED/<platform>`
+([claim fence](claim-fence.md#held-pull-requests)). Labels are compared
+case-insensitively, and one function, `excluded_admission_label` in
+`src/merge_steward.rs`, decides the set: the merge-queue enqueue, the
+exact-head merge on a base without a queue, the final live re-read before
+either, the native auto-merge backstop, the `blocked_on` report, recovery
+signals, the dwell pass and the infra re-run sweep all read it. A label stops
+new admission only. A pull request already in the merge queue, or with native
+auto-merge already armed, when the label is added stays there: no pass
+dequeues or disarms it for the label. What withdraws an in-flight landing is a
+HOLD verdict at that exact head, which the unapproved-admission sweep acts on
+(it disarms the request and dequeues the entry). `PARKED/<platform>`
 excuses only that platform's CI, never a HOLD that names a code defect. If only
 the owner can fix it (secrets, environments), close it with a tracking issue
 rather than leaving it open.
@@ -1273,7 +1283,7 @@ unmanaged pull request (not the steward's to merge; the census does not read
 its checks), a conflicting one without the managed label (the `dirty` state
 escalates it), drafts, queued pull requests (the queue owns them), and ones
 deliberately parked with a hold label the pipeline skips (`owner-decision`,
-`superseded`, `PARKED/<platform>`). A row the pass budget deferred is judged
+`superseded`, `PARKED/<platform>`, `shipyard:hold`, `shipyard:no-auto-merge`). A row the pass budget deferred is judged
 from the census facts it carries.
 
 Everything is keyed on (pull request, head). The first pass that judges it

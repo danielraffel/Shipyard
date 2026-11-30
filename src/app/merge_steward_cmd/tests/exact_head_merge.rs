@@ -38,6 +38,22 @@ fn no_queue_policy(required_checks: Vec<RequiredCheck>) -> StewardPolicy {
 /// The PR as GitHub reports it; its rollup optionally carries an app-less `review-verdict` commit
 /// status in `state`, as the canonical workflow posts it.
 fn pr_json_with_status(head: &str, clean: bool, armed: bool, status: Option<&str>) -> String {
+    pr_json_labelled(head, clean, armed, status, &[])
+}
+
+/// [`pr_json_with_status`] with `labels` attached.
+fn pr_json_labelled(
+    head: &str,
+    clean: bool,
+    armed: bool,
+    status: Option<&str>,
+    labels: &[&str],
+) -> String {
+    let labels = labels
+        .iter()
+        .map(|name| format!(r#"{{"name":"{name}"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
     let status = status.map_or_else(String::new, |state| {
         format!(
             r#",{{"__typename":"StatusContext","context":"review-verdict","state":"{state}","createdAt":"2026-10-30T00:02:00Z"}}"#
@@ -50,7 +66,7 @@ fn pr_json_with_status(head: &str, clean: bool, armed: bool, status: Option<&str
         "null"
     };
     format!(
-        r#"{{"id":"PR_kw","number":42,"state":"OPEN","isDraft":false,"baseRefName":"main","headRefOid":"{head}","headRefName":"feature","mergeStateStatus":"{state}","autoMergeRequest":{auto_merge},"labels":[],"statusCheckRollup":[{{"__typename":"CheckRun","name":"macos","status":"COMPLETED","conclusion":"SUCCESS","completedAt":"2026-10-30T00:00:00Z","detailsUrl":"https://github.com/owner/repo/actions/runs/100"}}{status}]}}"#
+        r#"{{"id":"PR_kw","number":42,"state":"OPEN","isDraft":false,"baseRefName":"main","headRefOid":"{head}","headRefName":"feature","mergeStateStatus":"{state}","autoMergeRequest":{auto_merge},"labels":[{labels}],"statusCheckRollup":[{{"__typename":"CheckRun","name":"macos","status":"COMPLETED","conclusion":"SUCCESS","completedAt":"2026-10-30T00:00:00Z","detailsUrl":"https://github.com/owner/repo/actions/runs/100"}}{status}]}}"#
     )
 }
 
@@ -148,6 +164,10 @@ struct Fixture<'a> {
     status: Option<&'a str>,
     /// Who created that status.
     status_creator: (&'a str, u64),
+    /// Labels on the census row.
+    census_labels: &'a [&'a str],
+    /// Labels on the live `pr view` read.
+    live_labels: &'a [&'a str],
 }
 
 impl Fixture<'_> {
@@ -162,6 +182,8 @@ impl Fixture<'_> {
             check_run: true,
             status: None,
             status_creator: ACTIONS_BOT,
+            census_labels: &[],
+            live_labels: &[],
         }
     }
 
@@ -206,7 +228,13 @@ esac
             policy = self.policy,
             comments = self.comments,
             queue_head = self.queue_head,
-            live_pr = pr_json_with_status(self.live_head, self.clean, self.armed, self.status),
+            live_pr = pr_json_labelled(
+                self.live_head,
+                self.clean,
+                self.armed,
+                self.status,
+                self.live_labels
+            ),
         )
     }
 }
@@ -225,12 +253,18 @@ fn run(fixture: &Fixture<'_>) -> Outcome {
     let temp = tempfile::tempdir().expect("temp");
     let log = temp.path().join("calls");
     let actions = fake_gh(&temp, &fixture.script(&log));
-    let pr = observed_pr_with(
+    let mut pr = observed_pr_with(
         fixture.clean,
         fixture.armed,
         fixture.check_run,
         fixture.status,
         fixture.status_creator,
+    );
+    pr.fact.labels.extend(
+        fixture
+            .census_labels
+            .iter()
+            .map(|label| (*label).to_owned()),
     );
     let observation = observation(pr.clone());
     let policy = no_queue_policy(required(true));
@@ -428,6 +462,47 @@ fn unapproved_held_or_earlier_head_approval_is_never_merged() {
             outcome.mutation.as_deref(),
             Some("waiting_head_approval"),
             "{comments}: {:?}",
+            outcome.error
+        );
+        assert_no_write(&outcome);
+    }
+}
+
+/// An approved, clean, all-green head carrying a hold label is never merged
+/// by exact head: neither when the census saw the label, nor when the label
+/// arrived after the census and only the live revalidation read sees it.
+#[cfg(unix)]
+#[test]
+fn a_held_head_is_never_merged_by_exact_head() {
+    for held in ["shipyard:hold", "Shipyard:Hold", "shipyard:no-auto-merge"] {
+        let both = [held];
+        let outcome = run(&Fixture {
+            census_labels: &both,
+            live_labels: &both,
+            ..Fixture::approved_clean()
+        });
+        assert!(
+            matches!(
+                outcome.decision,
+                StewardDecision::ExcludedLabel { .. } | StewardDecision::OptedOut
+            ),
+            "{held}: {:?}",
+            outcome.decision
+        );
+        assert_no_write(&outcome);
+
+        let outcome = run(&Fixture {
+            live_labels: &both,
+            ..Fixture::approved_clean()
+        });
+        assert_eq!(outcome.decision, StewardDecision::ArmMergeQueue, "{held}");
+        assert!(
+            !outcome
+                .mutation
+                .as_deref()
+                .is_some_and(|mutation| mutation.starts_with("merged_exact_head")),
+            "{held}: {:?} {:?}",
+            outcome.mutation,
             outcome.error
         );
         assert_no_write(&outcome);

@@ -1388,6 +1388,42 @@ fn every_hold_labels_entry_denies_admission_and_removal_readmits() {
     }
 }
 
+/// Under the default policy `shipyard:no-auto-merge` is the opt-out label and
+/// still reads `OptedOut`; `shipyard:hold` is excluded either way.
+#[test]
+fn default_policy_keeps_the_opt_out_and_excludes_shipyard_hold() {
+    let policy = queue_policy();
+    let mut pr = green_pr();
+    pr.labels.push("shipyard:no-auto-merge".to_owned());
+    assert_eq!(
+        classify_pr(&pr, &policy, &BTreeMap::new()),
+        StewardDecision::OptedOut
+    );
+    pr.labels = vec!["shipyard:hold".to_owned()];
+    assert_eq!(
+        classify_pr(&pr, &policy, &BTreeMap::new()),
+        StewardDecision::ExcludedLabel {
+            label: "shipyard:hold".to_owned()
+        }
+    );
+}
+
+/// On a base with no merge queue, a held PR never reaches the exact-head
+/// merge decision.
+#[test]
+fn shipyard_hold_denies_the_exact_head_merge_path_too() {
+    let mut policy = queue_policy();
+    policy.merge_queue = false;
+    let mut pr = green_pr();
+    pr.labels.push("shipyard:hold".to_owned());
+    assert_eq!(
+        classify_pr(&pr, &policy, &BTreeMap::new()),
+        StewardDecision::ExcludedLabel {
+            label: "shipyard:hold".to_owned()
+        }
+    );
+}
+
 #[test]
 fn a_hold_label_denies_the_exact_head_merge_path_too() {
     let mut policy = queue_policy();
