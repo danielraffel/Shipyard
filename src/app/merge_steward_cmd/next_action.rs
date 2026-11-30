@@ -15,6 +15,9 @@
 use serde::Serialize;
 
 use super::blocked_on::Stall;
+
+/// The opt-out hold label, released through `shipyard advance --release-hold`.
+const NO_AUTO_MERGE_LABEL: &str = crate::pr_watch::flags::HOLD_LABELS[0];
 use crate::merge_steward::{
     OWNER_DECISION_LABEL, PARKED_LABEL_PREFIX, SUPERSEDED_LABEL, StewardPolicy, StewardPullRequest,
 };
@@ -328,7 +331,7 @@ fn callers_move(kind: &str, facts: &Facts<'_>, stall: &Stall) -> Option<NextActi
                  push."
             ),
         ),
-        "excluded_label" => excluded_label(arg),
+        "excluded_label" => excluded_label(arg, repo, *number),
         "provenance_blocked" => NextAction::stop(
             Actor::Owner,
             format!("Labelled {arg}: provenance unresolved; the owner clears it. Stop and report."),
@@ -672,7 +675,7 @@ fn ejected_same_head(facts: &Facts<'_>) -> NextAction {
     NextAction::new(Actor::Author, action)
 }
 
-fn excluded_label(label: &str) -> NextAction {
+fn excluded_label(label: &str, repo: &str, number: u64) -> NextAction {
     if label.eq_ignore_ascii_case(SUPERSEDED_LABEL) {
         // A superseded pull request needs no owner: the author confirms the
         // successor and closes it. Naming the owner here made agents wait for
@@ -687,6 +690,31 @@ fn excluded_label(label: &str) -> NextAction {
         NextAction::stop(
             Actor::Owner,
             format!("Labelled {label}: parked. Stop; it lands when the owner unparks it."),
+        )
+    } else if label.eq_ignore_ascii_case(NO_AUTO_MERGE_LABEL) {
+        // The opt-out hold names what it waits for in `hold-condition:` lines;
+        // releasing it is `shipyard advance --release-hold`'s job
+        // (docs/automated-draining.md), never the repair lane's.
+        NextAction::new(
+            Actor::Author,
+            format!(
+                "Labelled {label}, a deliberate hold: the repair lane does not claim, repair or \
+                 push it. Once every `hold-condition:` it names is met, an agent that neither \
+                 wrote nor approved it releases it with `shipyard advance {repo}#{number} \
+                 --release-hold` (or `--decision` naming the DECISIONS entry that releases it); \
+                 otherwise stop."
+            ),
+        )
+    } else if crate::pr_watch::flags::is_hold_label(label) {
+        // A deliberate hold is its owner's: the repair lane never claims,
+        // repairs or pushes it (Generous-Corp/pulp#13127, 2026-11-30).
+        NextAction::new(
+            Actor::Author,
+            format!(
+                "Labelled {label}, a deliberate hold: only its owner pushes to it. The repair \
+                 lane does not claim, repair or push it. Its owner may remove the label to let \
+                 the steward admit it, or stop if that is intended."
+            ),
         )
     } else {
         NextAction::new(
@@ -1065,11 +1093,34 @@ mod tests {
     }
 
     #[test]
-    fn the_opt_out_label_is_the_authors_to_remove() {
-        let next = next("excluded_label:shipyard:no-auto-merge", None, true, "CLEAN");
-        assert_eq!(next.actor, Actor::Author);
-        assert!(!next.stop);
-        assert!(next.action.contains("remove the label"), "{next:?}");
+    fn a_hold_label_is_never_the_repair_lanes_move() {
+        for token in [
+            "excluded_label:shipyard:hold",
+            "excluded_label:shipyard:no-auto-merge",
+        ] {
+            let next = next(token, None, true, "DIRTY");
+            assert_ne!(next.actor, Actor::Repair, "{token}");
+            assert!(
+                next.action.contains("does not claim, repair or push"),
+                "{token}: {next:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_opt_out_label_is_released_through_advance_release_hold() {
+        let opt_out = next("excluded_label:shipyard:no-auto-merge", None, true, "CLEAN");
+        assert_eq!(opt_out.actor, Actor::Author);
+        assert!(!opt_out.stop);
+        assert!(opt_out.action.contains("--release-hold"), "{opt_out:?}");
+        assert!(
+            opt_out.action.contains("neither wrote nor approved"),
+            "{opt_out:?}"
+        );
+        assert!(!opt_out.action.contains("remove the label"), "{opt_out:?}");
+        // `shipyard:hold` is the owner's to remove.
+        let held = next("excluded_label:shipyard:hold", None, true, "CLEAN");
+        assert!(held.action.contains("remove the label"), "{held:?}");
     }
 
     #[test]

@@ -26,6 +26,9 @@ struct FakeGitHub {
     comments: Vec<String>,
     /// PR 463, open on `other`.
     other: Vec<String>,
+    /// PR 462's labels, read at the time of each read (a test adds one
+    /// between the claim and the push).
+    labels: RefCell<Vec<String>>,
     fail_reads: Cell<u32>,
     calls: Cell<u32>,
     clock: Cell<Duration>,
@@ -41,6 +44,7 @@ impl FakeGitHub {
                 .map(|(id, at, body)| record(*id, at, body))
                 .collect(),
             other: Vec::new(),
+            labels: RefCell::new(Vec::new()),
             fail_reads: Cell::new(0),
             calls: Cell::new(0),
             clock: Cell::new(Duration::ZERO),
@@ -78,6 +82,12 @@ impl FakeGitHub {
         }
         if path == &format!("repos/{REPO}/issues/462/comments") {
             return Ok(self.comments.join("\n"));
+        }
+        if path == &format!("repos/{REPO}/issues/462/labels?per_page=100") {
+            return Ok(self.labels.borrow().join("\n"));
+        }
+        if path == &format!("repos/{REPO}/issues/463/labels?per_page=100") {
+            return Ok(String::new());
         }
         panic!("unexpected read {args:?}");
     }
@@ -756,4 +766,148 @@ fn until_reads_a_time_or_a_duration_and_stays_within_a_day() {
         assert!(parse_until(bad, now).is_err(), "{bad}");
     }
     assert_eq!(claim_time(at(22, 0)), "2026-11-16T22:00:00Z");
+}
+
+/// Generous-Corp/pulp#13127 (2026-11-30): the repair lane claimed and pushed a
+/// `shipyard:hold` security fix over its owner's reviewed work.
+const REPAIR_LANE: &str = "repair-lane/repair";
+
+fn repair_lane(enabled: bool) -> FenceEnv {
+    FenceEnv {
+        owner: Some(REPAIR_LANE.to_owned()),
+        enabled,
+        records: Vec::new(),
+    }
+}
+
+#[test]
+fn a_repair_lane_does_not_claim_a_held_pull_request() {
+    let posted = RefCell::new(Vec::new());
+    for held in [
+        "shipyard:hold",
+        "shipyard:no-auto-merge",
+        "Shipyard:Hold",
+        "owner-decision",
+        "PARKED/linux",
+    ] {
+        let github = FakeGitHub::new(&[]);
+        github.labels.borrow_mut().push(held.to_owned());
+        let error = post_with(&github, REPAIR_LANE, &posted).expect_err(held);
+        assert!(error.0.contains("hold-label"), "{error:?}");
+        assert!(error.0.contains(held), "{error:?}");
+        // The pull request's owner still claims its own held work.
+        post_with(&github, "team-lead", &posted).expect("the owner claims a held PR");
+    }
+    assert_eq!(posted.borrow().len(), 5, "only the owner's claims posted");
+    // Unheld, the repair lane claims as before.
+    let github = FakeGitHub::new(&[]);
+    github.labels.borrow_mut().push("bug".to_owned());
+    post_with(&github, REPAIR_LANE, &posted).expect("unheld PR is claimed");
+}
+
+#[test]
+fn a_hold_label_added_after_the_claim_stops_the_repair_lane_s_push() {
+    let github = FakeGitHub::new(&[]);
+    // Selected and claimed while unheld: the push check allows it, with the
+    // fence switch off or on.
+    for enabled in [false, true] {
+        assert_eq!(
+            push(&github, &repair_lane(enabled), "fix").fence,
+            if enabled {
+                Fence::Allow
+            } else {
+                Fence::Disabled
+            }
+        );
+    }
+    // The owner labels it before the lane pushes.
+    github.labels.borrow_mut().push("shipyard:hold".to_owned());
+    for enabled in [false, true] {
+        let outcome = push(&github, &repair_lane(enabled), "fix");
+        let text = refused(&outcome.fence);
+        assert!(text.contains("hold-label"), "{text}");
+        assert!(text.contains("#462 carries `shipyard:hold`"), "{text}");
+        assert!(
+            text.contains("repair-claim-released: repair-lane/repair"),
+            "{text}"
+        );
+    }
+    // With this worktree's claim record, it names the release command.
+    let env = FenceEnv {
+        records: vec![ClaimRecord {
+            repo: REPO.to_ascii_lowercase(),
+            pr: 462,
+            owner: REPAIR_LANE.to_owned(),
+            until: "2026-11-16T22:00:00Z".to_owned(),
+            comment_id: 7,
+        }],
+        ..repair_lane(false)
+    };
+    let outcome = push(&github, &env, "fix");
+    assert!(
+        refused(&outcome.fence)
+            .contains("shipyard claim release --repo Generous-Corp/vellum --pr 462"),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn the_owner_still_pushes_to_its_held_pull_request() {
+    let github = FakeGitHub::new(&[]);
+    github.labels.borrow_mut().push("shipyard:hold".to_owned());
+    // The fence off: nothing is read for a session that is not a repair lane.
+    let outcome = push(&github, &FenceEnv::default(), "fix");
+    assert_eq!(outcome.fence, Fence::Disabled);
+    assert_eq!(github.calls.get(), 0);
+    // The fence on: the owner lane's push is judged on claims alone.
+    assert_eq!(
+        push(&github, &on(Some("team-lead")), "fix").fence,
+        Fence::Allow
+    );
+}
+
+#[test]
+fn a_repair_lane_push_fails_closed_when_labels_cannot_be_read() {
+    let github = FakeGitHub::new(&[]);
+    github.fail_reads.set(2);
+    let outcome = push(&github, &repair_lane(false), "fix");
+    let text = refused(&outcome.fence);
+    assert!(text.contains("could not read whether"), "{text}");
+}
+
+#[test]
+fn repair_lane_owners_are_the_fleet_pass_repair_signers() {
+    for owner in [
+        "repair-lane/repair",
+        "repair-lane/repair-2",
+        "drain-operator/operator",
+        "repair-lane",
+    ] {
+        assert!(is_repair_lane(owner), "{owner}");
+    }
+    for owner in [
+        "team-lead",
+        "pulp-review/reviewer",
+        "lane-a",
+        "repair-lanes/x",
+        "",
+    ] {
+        assert!(!is_repair_lane(owner), "{owner}");
+    }
+}
+
+#[test]
+fn a_repair_lane_does_not_take_a_claim_on_a_held_pull_request() {
+    let github = FakeGitHub::new(&[(1, "2026-11-16T18:17:00Z", INCIDENT)]);
+    let posted = RefCell::new(Vec::new());
+    // Unheld: the repair lane takes the lead's claim.
+    take_with(&github, Some(REPAIR_LANE), "team-lead", &posted).expect("unheld take");
+    assert_eq!(posted.borrow().len(), 1);
+    github.labels.borrow_mut().push("shipyard:hold".to_owned());
+    let error = take_with(&github, Some(REPAIR_LANE), "team-lead", &posted).expect_err("held");
+    assert!(error.0.contains("hold-label"), "{error:?}");
+    assert!(error.0.contains("shipyard:hold"), "{error:?}");
+    assert_eq!(posted.borrow().len(), 1, "nothing posted on a held take");
+    // Another owner still takes it.
+    take_with(&github, Some("vellum-lead"), "team-lead", &posted).expect("owner take");
 }

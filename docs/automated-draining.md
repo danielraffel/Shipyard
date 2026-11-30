@@ -229,7 +229,12 @@ on the retargeted head. The steward does not push, and a base change already
 voids the old approval, so the head needs a fresh review.
 
 Labels keep a pull request out of admission, and the steward refuses it:
-`owner-decision`, `superseded` and `PARKED/<platform>`. `PARKED/<platform>`
+`owner-decision`, `superseded`, `PARKED/<platform>`, and the deliberate holds
+`shipyard:hold` and `shipyard:no-auto-merge` (`HOLD_LABELS`). A held pull
+request is its owner's: its row reads `excluded_label:<label>` whatever its
+merge state or checks, so the steward never routes it to the repair lane, and a
+repair lane is refused a claim on it and a push to it
+([claim fence](claim-fence.md#held-pull-requests)). `PARKED/<platform>`
 excuses only that platform's CI, never a HOLD that names a code defect. If only
 the owner can fix it (secrets, environments), close it with a tracking issue
 rather than leaving it open.
@@ -417,7 +422,7 @@ close anything. See [superseded-close.md](superseded-close.md).
 | `ejection_cap` | The queue removed this head too often since its last approval | reviewer, or a new push |
 | `approval_unread` | The approval gate could not be read this pass | next pass |
 | `owner_decision` | Labelled `owner-decision` | owner |
-| `excluded_label:<label>` | `superseded`, `PARKED/<platform>` or the opt-out label | whoever owns the label |
+| `excluded_label:<label>` | `superseded`, `PARKED/<platform>`, `shipyard:hold` or the opt-out label. It outranks a DIRTY or red head, so a held pull request never reads a repair-lane token | whoever owns the label; never the repair lane |
 | `excluded_label:shipyard:no-auto-merge` | A hold: the opt-out label, with a comment naming what it waits for (`hold-condition:` lines) | any agent that neither wrote nor approved it: `shipyard advance OWNER/REPO#N --release-hold` once every named condition is met, or with `--decision` naming the DECISIONS entry that releases it. It checks green required checks and the steward's exact-head approval itself, writes through `ghapp`, and audits the act ([advance](advance.md)) |
 | `provenance_blocked:<labels>` | A provenance-blocking label | owner |
 | `stale_merge_ref:<contexts>` | Approved (the gate approves this exact head), and every red required context went red on a test merge commit that no longer exists: its failing run is a `pull_request` run of this head whose tested base is not the base of the pull request's current `merge_commit_sha`, and the same context is green on the base tip. A red on the current merge ref never reads this, however old. See [Stale merge refs](#stale-merge-refs) | steward: retriggers it through `shipyard advance --retrigger` |

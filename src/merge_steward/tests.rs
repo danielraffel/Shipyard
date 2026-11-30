@@ -1315,6 +1315,79 @@ fn fleet_hold_labels_deny_admission_and_removal_readmits() {
     }
 }
 
+/// Generous-Corp/pulp#13127 (2026-11-30): a `shipyard:hold` security fix
+/// that was DIRTY read `merge_state:DIRTY`, a repair-lane row, and the repair
+/// lane pushed a base merge over the owner's reviewed fix. A held pull request
+/// reads its label, never a state the repair lane is routed to.
+#[test]
+fn a_shipyard_hold_label_keeps_a_dirty_or_red_pr_off_the_repair_route() {
+    let policy = queue_policy();
+    for held in ["shipyard:hold", "Shipyard:Hold"] {
+        let mut dirty = green_pr();
+        dirty.merge_state = "DIRTY".to_owned();
+        assert!(
+            matches!(
+                classify_pr(&dirty, &policy, &BTreeMap::new()),
+                StewardDecision::NeedsUpdate { .. }
+            ),
+            "control: an unheld DIRTY PR still goes to the repair route"
+        );
+        dirty.labels.push(held.to_owned());
+        assert_eq!(
+            classify_pr(&dirty, &policy, &BTreeMap::new()),
+            StewardDecision::ExcludedLabel {
+                label: held.to_owned()
+            },
+            "{held} on a DIRTY head"
+        );
+    }
+    assert_eq!(
+        crate::merge_steward::excluded_admission_label(&["shipyard:no-auto-merge".to_owned()]),
+        Some("shipyard:no-auto-merge".to_owned()),
+        "every HOLD_LABELS label is a fleet hold"
+    );
+    assert_eq!(
+        crate::merge_steward::excluded_admission_label(&["shipyard:holder".to_owned()]),
+        None
+    );
+}
+
+/// Every `HOLD_LABELS` entry denies admission, in any case, and removing it
+/// readmits. The opt-out label is set to something else here, so
+/// `shipyard:no-auto-merge` is judged as a hold label, not as the opt-out.
+#[test]
+fn every_hold_labels_entry_denies_admission_and_removal_readmits() {
+    let mut policy = queue_policy();
+    policy.opt_out_label = "repo:opt-out".to_owned();
+    for held in [
+        "shipyard:hold",
+        "SHIPYARD:HOLD",
+        "shipyard:no-auto-merge",
+        "Shipyard:No-Auto-Merge",
+    ] {
+        let mut pr = green_pr();
+        assert_eq!(
+            classify_pr(&pr, &policy, &BTreeMap::new()),
+            StewardDecision::ArmMergeQueue,
+            "control: the unlabelled PR is admitted"
+        );
+        pr.labels.push(held.to_owned());
+        assert_eq!(
+            classify_pr(&pr, &policy, &BTreeMap::new()),
+            StewardDecision::ExcludedLabel {
+                label: held.to_owned()
+            },
+            "{held}"
+        );
+        pr.labels.clear();
+        assert_eq!(
+            classify_pr(&pr, &policy, &BTreeMap::new()),
+            StewardDecision::ArmMergeQueue,
+            "{held} removed"
+        );
+    }
+}
+
 #[test]
 fn a_hold_label_denies_the_exact_head_merge_path_too() {
     let mut policy = queue_policy();

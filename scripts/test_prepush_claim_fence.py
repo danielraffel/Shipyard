@@ -15,13 +15,14 @@ REFS = "refs/heads/fix 1111 refs/heads/fix 2222\n"
 URL = "git@github.com:Generous-Corp/vellum.git"
 
 
-def run_with_fence(root: Path, status: int) -> tuple[subprocess.CompletedProcess[str], str]:
+def run_with_fence(root: Path, status: int, owner: str = "", fence_on: str = "on") -> tuple[subprocess.CompletedProcess[str], str]:
     env = os.environ.copy()
     env.pop("RUSTUP_AUTO_INSTALL", None)
     env.update(provision(root))
     env["SHIPYARD_PREPUSH_BASE"] = "HEAD"
     env["SHIPYARD_ENFORCE_PREPUSH"] = "0"
-    env["SHIPYARD_CLAIM_FENCE"] = "on"
+    env["SHIPYARD_CLAIM_FENCE"] = fence_on
+    env["SHIPYARD_CLAIM_OWNER"] = owner
     seen = root / "fence-call.txt"
     fence = Path(env["PATH"].split(os.pathsep)[0]) / "shipyard"
     fence.write_text(
@@ -62,6 +63,39 @@ class PrePushClaimFenceTests(unittest.TestCase):
         self.assertIn("claim check-push could not run; pushing without the check", proc.stderr)
 
 
+    def test_a_repair_lane_fails_closed_when_check_push_cannot_run(self) -> None:
+        for owner in ("repair-lane/repair", "Drain-Operator/operator"):
+            for fence_on in ("on", ""):
+                with self.subTest(owner=owner, fence=fence_on), tempfile.TemporaryDirectory() as td:
+                    proc, _ = run_with_fence(Path(td), 2, owner=owner, fence_on=fence_on)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("a repair lane does not push without the hold-label check", proc.stderr)
+                self.assertNotIn("gates clean", proc.stderr)
+        # Any other owner keeps the fail-open behaviour.
+        with tempfile.TemporaryDirectory() as td:
+            proc, _ = run_with_fence(Path(td), 2, owner="team-lead", fence_on="")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_a_repair_lane_without_shipyard_is_refused(self) -> None:
+        for owner, refused in (("repair-lane/repair-2", True), ("team-lead", False)):
+            with self.subTest(owner=owner), tempfile.TemporaryDirectory() as td:
+                env = os.environ.copy()
+                env.pop("RUSTUP_AUTO_INSTALL", None)
+                env.update(provision(Path(td)))
+                env["SHIPYARD_PREPUSH_BASE"] = "HEAD"
+                env["SHIPYARD_ENFORCE_PREPUSH"] = "0"
+                env["SHIPYARD_CLAIM_FENCE"] = ""
+                env["SHIPYARD_CLAIM_OWNER"] = owner
+                proc = subprocess.run(
+                    ["bash", str(HOOK), "origin", URL],
+                    cwd=ROOT, env=env, text=True, capture_output=True, input=REFS, timeout=120,
+                )
+                self.assertEqual(proc.returncode, 1 if refused else 0, proc.stderr)
+                self.assertEqual(
+                    "shipyard is not on PATH; a repair lane does not push" in proc.stderr, refused,
+                    proc.stderr,
+                )
+
     def test_a_missing_shipyard_is_named_only_when_the_fence_is_on(self) -> None:
         for fence, named in (("on", True), ("", False)):
             with self.subTest(fence=fence), tempfile.TemporaryDirectory() as td:
@@ -71,6 +105,7 @@ class PrePushClaimFenceTests(unittest.TestCase):
                 env["SHIPYARD_PREPUSH_BASE"] = "HEAD"
                 env["SHIPYARD_ENFORCE_PREPUSH"] = "0"
                 env["SHIPYARD_CLAIM_FENCE"] = fence
+                env.pop("SHIPYARD_CLAIM_OWNER", None)
                 proc = subprocess.run(
                     ["bash", str(HOOK), "origin", URL],
                     cwd=ROOT, env=env, text=True, capture_output=True, input=REFS, timeout=120,

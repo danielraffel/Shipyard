@@ -49,16 +49,7 @@ pub(super) fn claim_command<W: Write>(
             } else {
                 branches
             };
-            if !env.enabled {
-                return Ok(ExitCode::SUCCESS);
-            }
-            match github_target(&url) {
-                Ok(repo) => Ok(report(&run_fence(cwd, &repo, &branches, None))),
-                Err(note) => {
-                    eprintln!("{note}");
-                    Ok(ExitCode::SUCCESS)
-                }
-            }
+            Ok(check_push_exit(cwd, &env, &url, &branches, None))
         }
         ClaimCommand::Post {
             pr,
@@ -200,13 +191,85 @@ pub(super) fn fence_before_push(
     branch: &str,
     gh_override: Option<&Path>,
 ) -> Result<Vec<(OsString, OsString)>, CliFailure> {
-    if !fence_env().enabled {
+    fence_before_push_with(cwd, branch, gh_override, &fence_env())
+}
+
+/// Whether this session's push is checked at all: the claim fence is on, or
+/// the pusher is a repair lane, whose hold-label check runs either way.
+fn push_is_checked(env: &FenceEnv) -> bool {
+    env.enabled || env.repair_lane()
+}
+
+/// Where a push's remote points, for the fence.
+#[derive(Debug, Eq, PartialEq)]
+enum RemoteTarget {
+    /// A GitHub repository: check it.
+    Repo(String),
+    /// Not GitHub: print the note and let the push go.
+    Unchecked(String),
+    /// Not GitHub, and the pusher is a repair lane: refuse.
+    Refused(String),
+}
+
+/// The fence's reading of a remote URL (`None` when it could not be read).
+/// A repair lane only ever pushes to GitHub, so a remote the fence cannot
+/// read as GitHub (an SSH host alias, say) refuses its push rather than skip
+/// the hold-label check.
+fn remote_target(env: &FenceEnv, url: Option<&str>) -> RemoteTarget {
+    let url = url.unwrap_or("origin");
+    match github_target(url) {
+        Ok(repo) => RemoteTarget::Repo(repo),
+        Err(note) if env.repair_lane() => RemoteTarget::Refused(format!(
+            "{note}\nclaim-fence: hold-label: refusing a repair-lane push to a remote the \
+             hold-label check cannot read; push to the GitHub URL"
+        )),
+        Err(note) => RemoteTarget::Unchecked(note),
+    }
+}
+
+/// `shipyard claim check-push`'s answer for `env`, after the hook's stdin.
+fn check_push_exit(
+    cwd: &Path,
+    env: &FenceEnv,
+    url: &str,
+    branches: &[String],
+    gh_override: Option<&Path>,
+) -> ExitCode {
+    if !push_is_checked(env) {
+        return ExitCode::SUCCESS;
+    }
+    match remote_target(env, Some(url)) {
+        RemoteTarget::Repo(repo) => report(&run_fence(cwd, env, &repo, branches, gh_override)),
+        RemoteTarget::Unchecked(note) => {
+            eprintln!("{note}");
+            ExitCode::SUCCESS
+        }
+        RemoteTarget::Refused(text) => {
+            eprintln!("{text}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn fence_before_push_with(
+    cwd: &Path,
+    branch: &str,
+    gh_override: Option<&Path>,
+    env: &FenceEnv,
+) -> Result<Vec<(OsString, OsString)>, CliFailure> {
+    if !push_is_checked(env) {
         return Ok(Vec::new());
     }
-    let Some(repo) = super::ship_cmd::git_repo_slug(cwd) else {
-        return Ok(Vec::new());
+    let url = super::ship_cmd::git_origin_url(cwd);
+    let repo = match remote_target(env, url.as_deref()) {
+        RemoteTarget::Repo(repo) => repo,
+        RemoteTarget::Unchecked(note) => {
+            eprintln!("{note}");
+            return Ok(Vec::new());
+        }
+        RemoteTarget::Refused(text) => return Err(CliFailure::new(1, text)),
     };
-    match run_fence(cwd, &repo, &[branch.to_owned()], gh_override) {
+    match run_fence(cwd, env, &repo, &[branch.to_owned()], gh_override) {
         Fence::Refuse(text) => Err(CliFailure::new(1, text)),
         other => {
             if let Some(message) = other.message() {
@@ -246,13 +309,19 @@ fn head_sha(cwd: &Path) -> Option<String> {
     (output.status.success() && sha.len() == 40).then_some(sha)
 }
 
-fn run_fence(cwd: &Path, repo: &str, branches: &[String], gh_override: Option<&Path>) -> Fence {
+fn run_fence(
+    cwd: &Path,
+    env: &FenceEnv,
+    repo: &str,
+    branches: &[String],
+    gh_override: Option<&Path>,
+) -> Fence {
     if branches.is_empty() {
         return Fence::Allow;
     }
     let env = FenceEnv {
         records: read_records(cwd),
-        ..fence_env()
+        ..env.clone()
     };
     let read =
         |repo: &str, args: &[String], timeout: Duration| fleet_gh(repo, args, gh_override, timeout);

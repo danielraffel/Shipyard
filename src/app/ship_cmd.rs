@@ -1536,8 +1536,12 @@ mod render;
 use render::{render_human, render_json};
 
 pub(super) fn git_repo_slug(cwd: &Path) -> Option<String> {
-    let remote = git_optional(cwd, &["remote", "get-url", "origin"])?;
-    parse_github_repo_slug(&remote)
+    parse_github_repo_slug(&git_origin_url(cwd)?)
+}
+
+/// `origin`'s URL, when there is one.
+pub(super) fn git_origin_url(cwd: &Path) -> Option<String> {
+    git_optional(cwd, &["remote", "get-url", "origin"])
 }
 
 fn git_required(cwd: &Path, args: &[&str]) -> Result<String, CliFailure> {

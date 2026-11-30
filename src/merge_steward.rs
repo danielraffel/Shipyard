@@ -970,9 +970,13 @@ pub fn arm_survives_queue_state(
 }
 
 /// Fleet hold labels that deny admission: `owner-decision` (needs the owner),
-/// `superseded`, and any `PARKED/<platform>`. This is the one place they are
-/// evaluated; classification, the exact-head merge, native arming, the
-/// backstop pre-selection, and the `blocked_on` report all read it.
+/// `superseded`, any `PARKED/<platform>`, and the deliberate holds in
+/// [`crate::pr_watch::flags::HOLD_LABELS`] (`shipyard:hold`,
+/// `shipyard:no-auto-merge`). This is the one place they are evaluated;
+/// classification, the exact-head merge, native arming, the backstop
+/// pre-selection, and the `blocked_on` report all read it. A held pull request
+/// reads `excluded_label:<label>`, so the steward never routes it to the repair
+/// lane (no `required_failed`, `merge_state` or loop escalation for it).
 pub const OWNER_DECISION_LABEL: &str = "owner-decision";
 /// The `superseded` hold label.
 pub const SUPERSEDED_LABEL: &str = "superseded";
@@ -988,6 +992,7 @@ pub fn excluded_admission_label(labels: &[String]) -> Option<String> {
             label.eq_ignore_ascii_case(OWNER_DECISION_LABEL)
                 || label.eq_ignore_ascii_case(SUPERSEDED_LABEL)
                 || label.to_ascii_lowercase().starts_with(PARKED_LABEL_PREFIX)
+                || crate::pr_watch::flags::is_hold_label(label)
         })
         .cloned()
 }

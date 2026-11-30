@@ -7,6 +7,15 @@
 //! be read within its deadline: refusing every repair push during a GitHub
 //! incident would buy no protection. It is off unless `SHIPYARD_CLAIM_FENCE=on`
 //! (default-off rollout). See `docs/claim-fence.md`.
+//!
+//! One check runs without the switch: a repair lane (an owner whose signer is
+//! in [`REPAIR_LANE_SIGNERS`]) never claims or pushes a pull request carrying a
+//! fleet hold label ([`crate::merge_steward::excluded_admission_label`]:
+//! `owner-decision`, `superseded`, `PARKED/*` and the
+//! [`crate::pr_watch::flags::HOLD_LABELS`]), and it fails closed when the
+//! labels cannot be read. A deliberate hold is a hard hold under the autonomy
+//! contract, not claim coordination; Generous-Corp/pulp#13127 (2026-11-30) was
+//! a held security fix the repair lane pushed over.
 
 use std::time::Duration;
 
@@ -56,6 +65,19 @@ pub(crate) struct FenceEnv {
     /// The claims `shipyard claim post` recorded in this worktree's own git
     /// config. Each exempts exactly one claim comment.
     pub(crate) records: Vec<ClaimRecord>,
+}
+
+/// The signers fleet-pass runs the repair and operator passes as
+/// (`SHIPYARD_CLAIM_OWNER` is `<signer>/<tag>`). A pusher or claimer whose
+/// owner names one of them is a repair lane, which a hold label stops.
+pub(crate) const REPAIR_LANE_SIGNERS: [&str; 2] = ["repair-lane", "drain-operator"];
+
+/// Whether `owner` (`<signer>` or `<signer>/<tag>`) is a repair lane.
+pub(crate) fn is_repair_lane(owner: &str) -> bool {
+    let signer = owner.split('/').next().unwrap_or_default().trim();
+    REPAIR_LANE_SIGNERS
+        .iter()
+        .any(|lane| signer.eq_ignore_ascii_case(lane))
 }
 
 /// The longest claim `shipyard claim post` writes.
@@ -123,6 +145,11 @@ impl ClaimRecord {
 }
 
 impl FenceEnv {
+    /// Whether this session pushes as a repair lane ([`is_repair_lane`]).
+    pub(crate) fn repair_lane(&self) -> bool {
+        self.owner.as_deref().is_some_and(is_repair_lane)
+    }
+
     pub(crate) fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Self {
         let owner = env(OWNER_ENV)
             .map(|value| value.trim().to_owned())
@@ -177,6 +204,14 @@ pub(crate) fn check_push(
     branches: &[String],
 ) -> Outcome {
     let mut notes = Vec::new();
+    if env.repair_lane()
+        && let Some(refusal) = hold_refusal(io, env, repo, branches)
+    {
+        return Outcome {
+            fence: Fence::Refuse(refusal),
+            notes,
+        };
+    }
     if !env.enabled {
         return Outcome {
             fence: Fence::Disabled,
@@ -185,6 +220,111 @@ pub(crate) fn check_push(
     }
     let fence = judge(io, env, repo, branches, &mut notes);
     Outcome { fence, notes }
+}
+
+/// A repair lane's push to a held pull request: the refusal text, or `None`
+/// when no pushed branch's open pull request carries a hold label. Read right
+/// before the push, so a label added after the lane claimed the pull request
+/// still stops it. Fails closed: a repair push waits for a readable GitHub
+/// rather than risk a held pull request.
+fn hold_refusal(
+    io: &FenceIo<'_>,
+    env: &FenceEnv,
+    repo: &str,
+    branches: &[String],
+) -> Option<String> {
+    let owner = env.owner.as_deref().unwrap_or_default();
+    for branch in branches {
+        let prs = match open_prs(io, repo, branch) {
+            Ok(prs) => prs,
+            Err(reason) => return Some(unreadable_hold(repo, branch, owner, &reason)),
+        };
+        for pr in prs {
+            match hold_label_on(io, repo, pr) {
+                Ok(Some(label)) => return Some(held_push_refusal(env, repo, branch, pr, &label)),
+                Ok(None) => {}
+                Err(reason) => return Some(unreadable_hold(repo, branch, owner, &reason)),
+            }
+        }
+    }
+    None
+}
+
+fn unreadable_hold(repo: &str, branch: &str, owner: &str, reason: &str) -> String {
+    format!(
+        "claim-fence: hold-label: refusing repair-lane push by {owner} to {repo} {branch}: \
+         could not read whether its pull request carries a hold label ({reason}). A repair \
+         lane does not push without that read; try again in a later pass."
+    )
+}
+
+/// The refusal for a repair lane's push to `repo#pr`, which carries `label`.
+/// The lane's claim is not released here (a hook posts nothing): the text
+/// names how to release it, or it expires at its own time.
+fn held_push_refusal(env: &FenceEnv, repo: &str, branch: &str, pr: u64, label: &str) -> String {
+    let owner = env.owner.as_deref().unwrap_or_default();
+    let release = if env
+        .records
+        .iter()
+        .any(|record| record.repo == repo.to_ascii_lowercase() && record.pr == pr)
+    {
+        format!("run `shipyard claim release --repo {repo} --pr {pr}`")
+    } else {
+        format!("post `repair-claim-released: {owner}` on it, or let the claim expire")
+    };
+    format!(
+        "claim-fence: hold-label: refusing repair-lane push by {owner} to {repo} {branch}: \
+         pull request #{pr} carries `{label}`, a deliberate hold only its owner pushes to.\n\
+         claim-fence: hold-label: do not push; release this lane's claim ({release}) with \
+         the reason `{label}`, and take the next entry."
+    )
+}
+
+/// A repair lane may not claim (`post`) or take (`take`) a claim on a pull
+/// request with a fleet hold label, and does neither when the labels cannot
+/// be read. Any other owner passes without a read.
+fn refuse_held_claim(io: &FenceIo<'_>, repo: &str, pr: u64, owner: &str) -> Result<(), TakeError> {
+    if !is_repair_lane(owner) {
+        return Ok(());
+    }
+    match hold_label_on(io, repo, pr) {
+        Ok(None) => Ok(()),
+        Ok(Some(label)) => Err(TakeError(format!(
+            "hold-label: {owner} cannot claim {repo}#{pr}: it carries `{label}`, a deliberate \
+             hold only its owner pushes to. The repair lane leaves it alone."
+        ))),
+        Err(reason) => Err(TakeError(format!(
+            "hold-label: {owner} cannot claim {repo}#{pr}: its labels could not be read \
+             ({reason}); a repair lane does not claim without that read"
+        ))),
+    }
+}
+
+/// The first fleet hold label on `repo#pr`: the same set that denies
+/// admission ([`crate::merge_steward::excluded_admission_label`]), so the
+/// repair lane and the steward never disagree on what a hold is.
+pub(crate) fn hold_label_on(
+    io: &FenceIo<'_>,
+    repo: &str,
+    pr: u64,
+) -> Result<Option<String>, String> {
+    let raw = read_retry(
+        io,
+        repo,
+        &[
+            "api".to_owned(),
+            format!("repos/{repo}/issues/{pr}/labels?per_page=100"),
+            "--jq".to_owned(),
+            ".[].name".to_owned(),
+        ],
+    )?;
+    let labels: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    Ok(crate::merge_steward::excluded_admission_label(&labels))
 }
 
 fn judge(
@@ -423,6 +563,7 @@ pub(crate) fn take(
     if reason.len() > 300 {
         return Err(TakeError("--reason is longer than 300 bytes".to_owned()));
     }
+    refuse_held_claim(io, repo, pr, owner)?;
     let comments = read_comments(io, repo, pr).map_err(TakeError)?;
     let lifetime = chrono::Duration::hours(UNREADABLE_TIME_LIFETIME_HOURS);
     let live: Vec<HeldClaim> = held_claims_in_records(&comments)
@@ -589,6 +730,7 @@ pub(crate) fn post(
                 .to_owned(),
         ));
     }
+    refuse_held_claim(io, repo, pr, owner)?;
     let comments = read_comments(io, repo, pr).map_err(TakeError)?;
     let lifetime = chrono::Duration::hours(UNREADABLE_TIME_LIFETIME_HOURS);
     if let Some(other) = held_claims_in_records(&comments)
