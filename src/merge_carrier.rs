@@ -232,6 +232,10 @@ pub struct CarrierFacts {
     pub head_sha: String,
     /// Draft flag.
     pub draft: bool,
+    /// The pull request's labels, in its own spelling. A label
+    /// [`crate::merge_steward::excluded_admission_label`] matches holds it.
+    #[serde(default)]
+    pub labels: Vec<String>,
     /// `mergeStateStatus`, upper case.
     pub merge_state: String,
     /// Queue state.
@@ -325,6 +329,13 @@ pub enum CarrierHold {
     Queued,
     /// Draft.
     Draft,
+    /// Carries a hold label that keeps it out of admission (`shipyard:hold`,
+    /// `shipyard:no-auto-merge`, `owner-decision`, `superseded`,
+    /// `PARKED/<platform>`): nothing re-arms, re-dispatches or updates it.
+    ExcludedLabel {
+        /// The label, in the pull request's own spelling.
+        label: String,
+    },
     /// Conflicting; a steward resolves it.
     Conflicting {
         /// `mergeStateStatus`.
@@ -506,6 +517,9 @@ pub fn plan(facts: &CarrierFacts) -> CarrierPlan {
             );
         }
     };
+    if let Some(label) = crate::merge_steward::excluded_admission_label(&facts.labels) {
+        return hold(facts, CarrierHold::ExcludedLabel { label });
+    }
     if facts.draft {
         return hold(facts, CarrierHold::Draft);
     }

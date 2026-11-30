@@ -397,7 +397,7 @@ pub(in crate::app) fn jump(
     let Some((owner, name)) = repo.split_once('/') else {
         return format!("failed: repo `{repo}` is not OWNER/REPO");
     };
-    let query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id state headRefOid baseRefName mergeQueueEntry{position}}}}";
+    let query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id state headRefOid baseRefName mergeQueueEntry{position} labels(first:100){totalCount nodes{name}}}}}";
     let raw = match actions.run_gh(&[
         "api".to_owned(),
         "graphql".to_owned(),
@@ -426,6 +426,11 @@ pub(in crate::app) fn jump(
     let (id, head) = (field("id"), field("headRefOid"));
     if field("state") != "OPEN" {
         return "not_open".to_owned();
+    }
+    // A hold label keeps the fix out of admission like any other pull
+    // request: the jump is an enqueue, so it refuses before the dequeue.
+    if let Some(refusal) = hold_label_refusal(node) {
+        return refusal;
     }
     if let Some(expected) = expected {
         if !expected.head.eq_ignore_ascii_case(&head) {
@@ -499,6 +504,37 @@ pub(in crate::app) fn jump(
 }
 
 /// Whether an enqueue mutation answer holds a queue entry.
+/// `refused: ...` when the pull request `node` carries a label
+/// [`crate::merge_steward::excluded_admission_label`] matches, or when its
+/// labels cannot all be read.
+fn hold_label_refusal(node: &Value) -> Option<String> {
+    let labels = node.get("labels");
+    let names = labels
+        .and_then(|labels| labels.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|nodes| {
+            nodes
+                .iter()
+                .map(|node| node.get("name").and_then(Value::as_str).map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        });
+    let Some(Some(names)) = names else {
+        return Some("refused: the pull request's labels could not be read".to_owned());
+    };
+    if let Some(label) = crate::merge_steward::excluded_admission_label(&names) {
+        return Some(format!(
+            "refused: labelled `{label}`, a hold that keeps it out of admission"
+        ));
+    }
+    let total = labels
+        .and_then(|labels| labels.get("totalCount"))
+        .and_then(Value::as_u64);
+    if total != Some(names.len() as u64) {
+        return Some("refused: not all of the pull request's labels could be read".to_owned());
+    }
+    None
+}
+
 fn enqueue_outcome<E: std::fmt::Display>(answer: Result<String, E>) -> Result<(), String> {
     match answer {
         Ok(raw)
@@ -750,7 +786,7 @@ case "$*" in
   *isInMergeQueue*) printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"number":8933,"state":"OPEN","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","isInMergeQueue":true,"mergeQueueEntry":{{"state":"QUEUED","position":3}},"autoMergeRequest":null,"timelineItems":{{"pageInfo":{{"hasPreviousPage":false}},"nodes":[]}}}}}}}}}}' ;;
   *check-runs*) printf '%s' '[{{"total_count":2,"check_runs":[{{"id":9,"name":"macos","status":"completed","app":{{"slug":"github-actions"}}}},{{"id":750,"name":"shipyard-test-tier/macos","status":"completed","app":{{"slug":"pulp-tier-records"}},"output":{{"summary":"{summary}"}}}}]}}]' ;;
   *actions/jobs/9*) printf '%s' '{{"id":9,"run_id":700,"run_attempt":1}}' ;;
-  *headRefOid*) printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"id":"PR_1","state":"OPEN","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","baseRefName":"main","mergeQueueEntry":{{"position":3}}}}}}}}}}' ;;
+  *headRefOid*) printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"id":"PR_1","state":"OPEN","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","baseRefName":"main","mergeQueueEntry":{{"position":3}},"labels":{{"totalCount":0,"nodes":[]}}}}}}}}}}' ;;
   *) echo "unexpected: $*" >&2; exit 2 ;;
 esac
 "#,
@@ -802,6 +838,25 @@ esac
         plain_answer: &str,
         expected: Option<Expected<'_>>,
     ) -> (String, String) {
+        run_jump_labelled(
+            comments,
+            jump_answer,
+            plain_answer,
+            expected,
+            r#"{"totalCount":0,"nodes":[]}"#,
+        )
+    }
+
+    /// [`run_jump_expecting`] with `labels` as the pull request's label
+    /// connection.
+    #[cfg(unix)]
+    fn run_jump_labelled(
+        comments: &str,
+        jump_answer: &str,
+        plain_answer: &str,
+        expected: Option<Expected<'_>>,
+        labels: &str,
+    ) -> (String, String) {
         let temp = tempfile::tempdir().expect("temp");
         let log = temp.path().join("calls.log");
         let script = format!(
@@ -816,7 +871,7 @@ case "$*" in
   *pulls/8933*) printf '%s' '{{"number":8933,"user":{{"login":"author","type":"User"}}}}' ;;
   *check-runs*) printf '%s' '[{{"total_count":0,"check_runs":[]}}]' ;;
   *isInMergeQueue*) printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"number":8933,"state":"OPEN","headRefOid":"{HEAD}","isInMergeQueue":true,"mergeQueueEntry":{{"state":"QUEUED","position":3}},"autoMergeRequest":null,"timelineItems":{{"pageInfo":{{"hasPreviousPage":false}},"nodes":[]}}}}}}}}}}' ;;
-  *headRefOid*) printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"id":"PR_1","state":"OPEN","headRefOid":"{HEAD}","baseRefName":"main","mergeQueueEntry":{{"position":3}}}}}}}}}}' ;;
+  *headRefOid*) printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"id":"PR_1","state":"OPEN","headRefOid":"{HEAD}","baseRefName":"main","mergeQueueEntry":{{"position":3}},"labels":{labels}}}}}}}}}' ;;
   *dequeuePullRequest*) printf '%s' '{{"data":{{"dequeuePullRequest":{{"mergeQueueEntry":{{"id":"MQE_1"}}}}}}}}' ;;
   *enqueuePullRequest*jump:true*) printf '%s' '{jump_answer}' ;;
   *enqueuePullRequest*) printf '%s' '{plain_answer}' ;;
@@ -894,6 +949,50 @@ esac
         let (outcome, calls) = run_jump(&stale, QUEUED_FIRST, QUEUED_LAST);
         assert!(outcome.starts_with("refused: "), "{outcome}");
         assert!(!calls.contains("dequeuePullRequest"), "{calls}");
+    }
+
+    /// A hold label refuses the jump before the dequeue, in any spelling; an
+    /// unreadable or truncated label list refuses too.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_fix_is_never_dequeued_or_jumped() {
+        for (labels, expect) in [
+            (
+                r#"{"totalCount":2,"nodes":[{"name":"bug"},{"name":"shipyard:hold"}]}"#,
+                "refused: labelled `shipyard:hold`",
+            ),
+            (
+                r#"{"totalCount":1,"nodes":[{"name":"Shipyard:No-Auto-Merge"}]}"#,
+                "refused: labelled `Shipyard:No-Auto-Merge`",
+            ),
+            (
+                r#"{"totalCount":1,"nodes":[{"name":"owner-decision"}]}"#,
+                "refused: labelled `owner-decision`",
+            ),
+            (
+                r#"{"totalCount":101,"nodes":[{"name":"bug"}]}"#,
+                "refused: not all of the pull request's labels",
+            ),
+            (
+                "null",
+                "refused: the pull request's labels could not be read",
+            ),
+        ] {
+            let (outcome, calls) =
+                run_jump_labelled(&jump_approval(), QUEUED_FIRST, QUEUED_LAST, None, labels);
+            assert!(outcome.starts_with(expect), "{labels}: {outcome}");
+            assert!(!calls.contains("dequeuePullRequest"), "{calls}");
+            assert!(!calls.contains("enqueuePullRequest"), "{calls}");
+        }
+        // Control: an ordinary label does not hold the fix.
+        let (outcome, _) = run_jump_labelled(
+            &jump_approval(),
+            QUEUED_FIRST,
+            QUEUED_LAST,
+            None,
+            r#"{"totalCount":1,"nodes":[{"name":"bug"}]}"#,
+        );
+        assert_eq!(outcome, "jumped");
     }
 
     #[cfg(unix)]

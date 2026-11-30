@@ -38,6 +38,22 @@ fn no_queue_policy(required_checks: Vec<RequiredCheck>) -> StewardPolicy {
 /// The PR as GitHub reports it; its rollup optionally carries an app-less `review-verdict` commit
 /// status in `state`, as the canonical workflow posts it.
 fn pr_json_with_status(head: &str, clean: bool, armed: bool, status: Option<&str>) -> String {
+    pr_json_labelled(head, clean, armed, status, &[])
+}
+
+/// [`pr_json_with_status`] with `labels` attached.
+fn pr_json_labelled(
+    head: &str,
+    clean: bool,
+    armed: bool,
+    status: Option<&str>,
+    labels: &[&str],
+) -> String {
+    let labels = labels
+        .iter()
+        .map(|name| format!(r#"{{"name":"{name}"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
     let status = status.map_or_else(String::new, |state| {
         format!(
             r#",{{"__typename":"StatusContext","context":"review-verdict","state":"{state}","createdAt":"2026-10-30T00:02:00Z"}}"#
@@ -50,7 +66,7 @@ fn pr_json_with_status(head: &str, clean: bool, armed: bool, status: Option<&str
         "null"
     };
     format!(
-        r#"{{"id":"PR_kw","number":42,"state":"OPEN","isDraft":false,"baseRefName":"main","headRefOid":"{head}","headRefName":"feature","mergeStateStatus":"{state}","autoMergeRequest":{auto_merge},"labels":[],"statusCheckRollup":[{{"__typename":"CheckRun","name":"macos","status":"COMPLETED","conclusion":"SUCCESS","completedAt":"2026-10-30T00:00:00Z","detailsUrl":"https://github.com/owner/repo/actions/runs/100"}}{status}]}}"#
+        r#"{{"id":"PR_kw","number":42,"state":"OPEN","isDraft":false,"baseRefName":"main","headRefOid":"{head}","headRefName":"feature","mergeStateStatus":"{state}","autoMergeRequest":{auto_merge},"labels":[{labels}],"statusCheckRollup":[{{"__typename":"CheckRun","name":"macos","status":"COMPLETED","conclusion":"SUCCESS","completedAt":"2026-10-30T00:00:00Z","detailsUrl":"https://github.com/owner/repo/actions/runs/100"}}{status}]}}"#
     )
 }
 
@@ -148,6 +164,10 @@ struct Fixture<'a> {
     status: Option<&'a str>,
     /// Who created that status.
     status_creator: (&'a str, u64),
+    /// Labels on the census row.
+    census_labels: &'a [&'a str],
+    /// Labels on the live `pr view` read.
+    live_labels: &'a [&'a str],
 }
 
 impl Fixture<'_> {
@@ -162,6 +182,8 @@ impl Fixture<'_> {
             check_run: true,
             status: None,
             status_creator: ACTIONS_BOT,
+            census_labels: &[],
+            live_labels: &[],
         }
     }
 
@@ -206,7 +228,13 @@ esac
             policy = self.policy,
             comments = self.comments,
             queue_head = self.queue_head,
-            live_pr = pr_json_with_status(self.live_head, self.clean, self.armed, self.status),
+            live_pr = pr_json_labelled(
+                self.live_head,
+                self.clean,
+                self.armed,
+                self.status,
+                self.live_labels
+            ),
         )
     }
 }
@@ -225,12 +253,18 @@ fn run(fixture: &Fixture<'_>) -> Outcome {
     let temp = tempfile::tempdir().expect("temp");
     let log = temp.path().join("calls");
     let actions = fake_gh(&temp, &fixture.script(&log));
-    let pr = observed_pr_with(
+    let mut pr = observed_pr_with(
         fixture.clean,
         fixture.armed,
         fixture.check_run,
         fixture.status,
         fixture.status_creator,
+    );
+    pr.fact.labels.extend(
+        fixture
+            .census_labels
+            .iter()
+            .map(|label| (*label).to_owned()),
     );
     let observation = observation(pr.clone());
     let policy = no_queue_policy(required(true));
@@ -434,6 +468,47 @@ fn unapproved_held_or_earlier_head_approval_is_never_merged() {
     }
 }
 
+/// An approved, clean, all-green head carrying a hold label is never merged
+/// by exact head: neither when the census saw the label, nor when the label
+/// arrived after the census and only the live revalidation read sees it.
+#[cfg(unix)]
+#[test]
+fn a_held_head_is_never_merged_by_exact_head() {
+    for held in ["shipyard:hold", "Shipyard:Hold", "shipyard:no-auto-merge"] {
+        let both = [held];
+        let outcome = run(&Fixture {
+            census_labels: &both,
+            live_labels: &both,
+            ..Fixture::approved_clean()
+        });
+        assert!(
+            matches!(
+                outcome.decision,
+                StewardDecision::ExcludedLabel { .. } | StewardDecision::OptedOut
+            ),
+            "{held}: {:?}",
+            outcome.decision
+        );
+        assert_no_write(&outcome);
+
+        let outcome = run(&Fixture {
+            live_labels: &both,
+            ..Fixture::approved_clean()
+        });
+        assert_eq!(outcome.decision, StewardDecision::ArmMergeQueue, "{held}");
+        assert!(
+            !outcome
+                .mutation
+                .as_deref()
+                .is_some_and(|mutation| mutation.starts_with("merged_exact_head")),
+            "{held}: {:?} {:?}",
+            outcome.mutation,
+            outcome.error
+        );
+        assert_no_write(&outcome);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn moved_head_is_never_merged() {
@@ -549,6 +624,111 @@ fn an_armed_request_on_an_unapproved_waiting_head_is_disarmed() {
     assert!(calls.contains("disablePullRequestAutoMerge"), "{calls}");
     assert!(!calls.contains("mergePullRequest("), "{calls}");
     assert!(!calls.contains("enablePullRequestAutoMerge"), "{calls}");
+}
+
+/// Run one apply pass over the approved, clean, armed PR carrying `labels`,
+/// with `opt_out` as the steward's opt-out label.
+#[cfg(unix)]
+fn armed_pass(labels: &[&str], opt_out: &str) -> (PrReport, String) {
+    let temp = tempfile::tempdir().expect("temp");
+    let log = temp.path().join("calls");
+    let fixture = Fixture {
+        armed: true,
+        census_labels: labels,
+        live_labels: labels,
+        ..Fixture::approved_clean()
+    };
+    let actions = fake_gh(&temp, &fixture.script(&log));
+    let mut pr = observed_pr(true, true);
+    pr.fact
+        .labels
+        .extend(labels.iter().map(|label| (*label).to_owned()));
+    let observation = observation(pr);
+    let args = StewardCommandArgs {
+        repos: vec!["owner/repo".to_owned()],
+        base: "main".to_owned(),
+        opt_out_label: opt_out.to_owned(),
+        provenance_blocking_labels: default_provenance_blocking_labels(),
+        managed_label: MANAGED_LABEL.to_owned(),
+        handoff_context: HANDOFF_CONTEXT.to_owned(),
+        max_transient_reruns: 1,
+        recover_hosted_setup_eviction_priority: false,
+        coalesce: true,
+        preempt_capacity: true,
+        max_preemptions_per_head: 1,
+        arm_unqueued: false,
+        approval_context: crate::merge_steward::DEFAULT_APPROVAL_CONTEXT.to_owned(),
+        wake_owner: false,
+        unapproved_dequeue: crate::app::merge_steward_cmd::DequeueMode::Report,
+        solo_entry: crate::app::merge_steward_cmd::solo_entry::Settings::default(),
+        infra_rerun: crate::app::merge_steward_cmd::InfraRerunMode::Off,
+        pass_budget: None,
+        pass_deadline: None,
+        invariants: None,
+        apply: true,
+        ledger: None,
+    };
+    let mut ledger = StewardLedger::default();
+    let control = mutation_control(&temp, "studio", "studio");
+    let mut policy = no_queue_policy(required(true));
+    policy.opt_out_label = opt_out.to_owned();
+    let (mut reports, _failed) = apply_pr_plans(
+        &actions,
+        &args,
+        &observation,
+        &policy,
+        &temp.path().join("ledger.json"),
+        &mut ledger,
+        Some(&control),
+    );
+    (
+        reports.remove(0),
+        fs::read_to_string(log).unwrap_or_default(),
+    )
+}
+
+/// A held, approved, armed PR is disarmed, never merged: the hold denies
+/// admission, so an arm left on it would let GitHub land the head with no
+/// steward decision. Run at the production default, where
+/// `shipyard:no-auto-merge` is the opt-out label and classifies `OptedOut`,
+/// and with another opt-out label, where it classifies `ExcludedLabel`.
+/// `owner-decision`, an exclusion that is not a deliberate hold, keeps its
+/// arm.
+#[cfg(unix)]
+#[test]
+fn an_armed_request_on_a_held_pr_is_disarmed() {
+    for opt_out in ["shipyard:no-auto-merge", "steward:skip"] {
+        for held in ["shipyard:hold", "Shipyard:Hold", "shipyard:no-auto-merge"] {
+            let (report, calls) = armed_pass(&[held], opt_out);
+            assert!(
+                matches!(
+                    report.decision,
+                    StewardDecision::ExcludedLabel { .. } | StewardDecision::OptedOut
+                ),
+                "{opt_out} {held}: {report:?}"
+            );
+            assert!(
+                report.mutation.as_deref().is_some_and(
+                    |mutation| mutation.contains(&format!("auto_merge_disabled:{HEAD}"))
+                ),
+                "{opt_out} {held}: {report:?}\n{calls}"
+            );
+            assert!(calls.contains("disablePullRequestAutoMerge"), "{calls}");
+            assert!(!calls.contains("mergePullRequest("), "{calls}");
+            assert!(!calls.contains("enablePullRequestAutoMerge"), "{calls}");
+        }
+        let (report, calls) = armed_pass(&["owner-decision"], opt_out);
+        assert!(
+            matches!(report.decision, StewardDecision::ExcludedLabel { .. }),
+            "{report:?}"
+        );
+        assert!(!calls.contains("disablePullRequestAutoMerge"), "{calls}");
+        assert!(!calls.contains("mergePullRequest("), "{calls}");
+    }
+    // The production default classifies `shipyard:no-auto-merge` OptedOut:
+    // the disarm reads the label, not the classification.
+    let (report, _) = armed_pass(&["shipyard:no-auto-merge"], "shipyard:no-auto-merge");
+    assert_eq!(report.decision, StewardDecision::OptedOut);
 }
 
 /// The shapes the live repositories show: the canonical job's check run from

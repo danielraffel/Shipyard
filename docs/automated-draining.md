@@ -234,7 +234,34 @@ Labels keep a pull request out of admission, and the steward refuses it:
 request is its owner's: its row reads `excluded_label:<label>` whatever its
 merge state or checks, so the steward never routes it to the repair lane, and a
 repair lane is refused a claim on it and a push to it
-([claim fence](claim-fence.md#held-pull-requests)). `PARKED/<platform>`
+([claim fence](claim-fence.md#held-pull-requests)). Labels are compared
+case-insensitively, and one function, `excluded_admission_label` in
+`src/merge_steward.rs`, decides the set: the merge-queue enqueue, the
+exact-head merge on a base without a queue, the final live re-read before
+either, the native auto-merge backstop, the `blocked_on` report, recovery
+signals, the dwell pass, the infra re-run sweep, the base-fix `jump` enqueue
+and the `runner carrier` planner (no re-arm, re-dispatch or branch update) all
+read it. The `ghapp` queue-arm guard refuses the same labels on every arm,
+enqueue or merge, with no override, including the review-only run before
+Shipyard's own landings; a Rust test checks its list against the function. A
+label stops
+new admission. For a landing already in flight:
+
+- An armed native auto-merge request on a pull request carrying `shipyard:hold`
+  or `shipyard:no-auto-merge` is disarmed by the steward's next pass, whoever
+  owns the pull request and whatever it classifies as: the disarm reads the
+  labels, so it covers `shipyard:no-auto-merge` where it is the opt-out label
+  (the default) and the decision is `opted_out`. `owner-decision`, `superseded` and
+  `PARKED/<platform>` do not disarm.
+- A merge-queue entry made before the label stays, and lands with its group:
+  no pass dequeues for a label, because a dequeue discards the group's runs.
+  The row reads `excluded_label:<label>` with an `in flight:` detail naming
+  the queue position, and `next_action` repeats it.
+- To withdraw a queued landing of your own pull request, push a new commit to
+  its branch (GitHub removes a queued pull request whose head changes) or close
+  it and reopen it once the hold is released. A reviewer's HOLD verdict at that
+  exact head also withdraws it (the unapproved-admission sweep dequeues it), but
+  an author cannot post a verdict on its own pull request. `PARKED/<platform>`
 excuses only that platform's CI, never a HOLD that names a code defect. If only
 the owner can fix it (secrets, environments), close it with a tracking issue
 rather than leaving it open.
@@ -1273,7 +1300,7 @@ unmanaged pull request (not the steward's to merge; the census does not read
 its checks), a conflicting one without the managed label (the `dirty` state
 escalates it), drafts, queued pull requests (the queue owns them), and ones
 deliberately parked with a hold label the pipeline skips (`owner-decision`,
-`superseded`, `PARKED/<platform>`). A row the pass budget deferred is judged
+`superseded`, `PARKED/<platform>`, `shipyard:hold`, `shipyard:no-auto-merge`). A row the pass budget deferred is judged
 from the census facts it carries.
 
 Everything is keyed on (pull request, head). The first pass that judges it

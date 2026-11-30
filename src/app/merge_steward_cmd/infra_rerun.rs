@@ -69,10 +69,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{GitHubActions, ObservedPr, RepoObservation, RequiredCheck, StewardLedger};
 use crate::diagnose::{CheckDiagnosis, Diagnosis, Job, classify};
-use crate::merge_steward::{
-    OWNER_DECISION_LABEL, PARKED_LABEL_PREFIX, SUPERSEDED_LABEL, StewardCheck, StewardCheckSource,
-    is_full_sha,
-};
+use crate::merge_steward::{StewardCheck, StewardCheckSource, is_full_sha};
 
 /// Re-runs per (head SHA, check), the first included.
 pub(super) const MAX_RERUNS: u32 = 2;
@@ -364,14 +361,12 @@ pub(super) fn candidates(
 }
 
 fn pr_excluded(pr: &ObservedPr, excluded_labels: &[String]) -> bool {
-    pr.fact.labels.iter().any(|label| {
-        label.eq_ignore_ascii_case(SUPERSEDED_LABEL)
-            || label.eq_ignore_ascii_case(OWNER_DECISION_LABEL)
-            || label.to_ascii_lowercase().starts_with(PARKED_LABEL_PREFIX)
-            || excluded_labels
+    crate::merge_steward::excluded_admission_label(&pr.fact.labels).is_some()
+        || pr.fact.labels.iter().any(|label| {
+            excluded_labels
                 .iter()
                 .any(|excluded| label.eq_ignore_ascii_case(excluded))
-    })
+        })
 }
 
 /// Pull requests whose checks the census did not read and whose checks can

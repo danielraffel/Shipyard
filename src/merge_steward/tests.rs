@@ -1388,6 +1388,42 @@ fn every_hold_labels_entry_denies_admission_and_removal_readmits() {
     }
 }
 
+/// Under the default policy `shipyard:no-auto-merge` is the opt-out label and
+/// still reads `OptedOut`; `shipyard:hold` is excluded either way.
+#[test]
+fn default_policy_keeps_the_opt_out_and_excludes_shipyard_hold() {
+    let policy = queue_policy();
+    let mut pr = green_pr();
+    pr.labels.push("shipyard:no-auto-merge".to_owned());
+    assert_eq!(
+        classify_pr(&pr, &policy, &BTreeMap::new()),
+        StewardDecision::OptedOut
+    );
+    pr.labels = vec!["shipyard:hold".to_owned()];
+    assert_eq!(
+        classify_pr(&pr, &policy, &BTreeMap::new()),
+        StewardDecision::ExcludedLabel {
+            label: "shipyard:hold".to_owned()
+        }
+    );
+}
+
+/// On a base with no merge queue, a held PR never reaches the exact-head
+/// merge decision.
+#[test]
+fn shipyard_hold_denies_the_exact_head_merge_path_too() {
+    let mut policy = queue_policy();
+    policy.merge_queue = false;
+    let mut pr = green_pr();
+    pr.labels.push("shipyard:hold".to_owned());
+    assert_eq!(
+        classify_pr(&pr, &policy, &BTreeMap::new()),
+        StewardDecision::ExcludedLabel {
+            label: "shipyard:hold".to_owned()
+        }
+    );
+}
+
 #[test]
 fn a_hold_label_denies_the_exact_head_merge_path_too() {
     let mut policy = queue_policy();
@@ -2250,4 +2286,34 @@ mod bot_adoption {
             assert_eq!(decide(&pr, &adopt), expected, "{label}");
         }
     }
+}
+
+/// The `ghapp` queue-arm guard refuses the same hold labels admission does:
+/// its `ADMISSION_HOLD_LABELS` / `ADMISSION_HOLD_PREFIX` name every label
+/// `excluded_admission_label` matches.
+#[test]
+fn the_queue_arm_guard_refuses_the_same_hold_labels() {
+    let guard = crate::ghapp_guards::MANAGED_GUARDS
+        .iter()
+        .find(|guard| guard.name == "queue-arm-guard")
+        .expect("queue-arm-guard is bundled");
+    let source = std::str::from_utf8(guard.contents).expect("utf-8");
+    let start = source
+        .find("ADMISSION_HOLD_LABELS = (")
+        .expect("ADMISSION_HOLD_LABELS");
+    let block = &source[start..start + source[start..].find(')').expect("tuple end")];
+    let mut exact = vec![OWNER_DECISION_LABEL, SUPERSEDED_LABEL];
+    exact.extend(crate::pr_watch::flags::HOLD_LABELS);
+    let listed = block.matches('"').count() / 2;
+    assert_eq!(listed, exact.len(), "{block}");
+    for label in exact {
+        assert!(block.contains(&format!("\"{label}\"")), "{label}: {block}");
+        assert!(excluded_admission_label(&[label.to_owned()]).is_some());
+    }
+    assert!(
+        source.contains(&format!(
+            "ADMISSION_HOLD_PREFIX = \"{PARKED_LABEL_PREFIX}\""
+        )),
+        "parked prefix"
+    );
 }

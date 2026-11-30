@@ -25,7 +25,7 @@ use crate::head_approval::ApprovalBlocker;
 use crate::merge_steward::{StewardPullRequest, selected_required_check};
 
 // The hold labels live beside admission so both read one definition.
-use crate::merge_steward::{OWNER_DECISION_LABEL, PARKED_LABEL_PREFIX, SUPERSEDED_LABEL};
+use crate::merge_steward::OWNER_DECISION_LABEL;
 
 /// Tokens that are not blocked: the summary leaves them out of its oldest
 /// list.
@@ -343,18 +343,8 @@ fn classify_token(facts: &RowFacts<'_>, policy: &StewardPolicy) -> (Stall, Since
     if pr.draft || matches!(facts.decision, StewardDecision::Draft) {
         return undated("draft".to_owned(), None, SinceHint::HeadPushed);
     }
-    if let Some(label) = find_label(pr, |label| label.eq_ignore_ascii_case(OWNER_DECISION_LABEL)) {
-        return undated("owner_decision".to_owned(), None, SinceHint::Labeled(label));
-    }
-    if let Some(label) = find_label(pr, |label| {
-        label.eq_ignore_ascii_case(SUPERSEDED_LABEL)
-            || label.to_ascii_lowercase().starts_with(PARKED_LABEL_PREFIX)
-    }) {
-        return undated(
-            format!("excluded_label:{label}"),
-            None,
-            SinceHint::Labeled(label),
-        );
+    if let Some(held) = held_row(pr) {
+        return held;
     }
     match facts.decision {
         // Both answered above; kept total without a panic.
@@ -1291,6 +1281,60 @@ fn dated(
 
 fn green(token: String, since: Option<String>, detail: Option<String>) -> (Stall, SinceHint) {
     dated(token, since, "checks_green", detail)
+}
+
+/// The row of a pull request an admission label holds: `owner_decision`
+/// first, then every other hold (`superseded`, `PARKED/<platform>`,
+/// `shipyard:hold`, `shipyard:no-auto-merge`) from the one definition
+/// admission itself reads, with its in-flight detail.
+fn held_row(pr: &StewardPullRequest) -> Option<(Stall, SinceHint)> {
+    if let Some(label) = find_label(pr, |label| label.eq_ignore_ascii_case(OWNER_DECISION_LABEL)) {
+        let detail = in_flight(pr, &label);
+        return Some(undated(
+            "owner_decision".to_owned(),
+            detail,
+            SinceHint::Labeled(label),
+        ));
+    }
+    let label = crate::merge_steward::excluded_admission_label(&pr.labels)?;
+    Some(undated(
+        format!("excluded_label:{label}"),
+        in_flight(pr, &label),
+        SinceHint::Labeled(label),
+    ))
+}
+
+/// Prefix of a held row's detail when the pull request can still land.
+pub(super) const IN_FLIGHT_PREFIX: &str = "in flight: ";
+
+/// Why a pull request held by `label` can still land, or `None`.
+///
+/// A hold label stops new admission only: a merge-queue entry made before it
+/// stays and lands with its group, and an armed native auto-merge request
+/// lands the head once its checks pass. The row says so rather than reading
+/// as safely held.
+fn in_flight(pr: &StewardPullRequest, label: &str) -> Option<String> {
+    if let Some(position) = pr.queue_position {
+        return Some(format!(
+            "{IN_FLIGHT_PREFIX}in the merge queue at position {position}, and the label does \
+             not dequeue it: it lands with its merge group unless its owner pushes a new \
+             commit (GitHub removes a queued pull request whose head changes) or closes it"
+        ));
+    }
+    if !pr.auto_merge_active {
+        return None;
+    }
+    Some(if crate::pr_watch::flags::is_hold_label(label) {
+        format!(
+            "{IN_FLIGHT_PREFIX}native auto-merge is armed; the steward disarms an armed \
+             request on a held pull request on its next pass"
+        )
+    } else {
+        format!(
+            "{IN_FLIGHT_PREFIX}native auto-merge is armed, and GitHub lands it once its \
+             checks pass unless its owner disarms it, pushes a new commit or closes it"
+        )
+    })
 }
 
 fn undated(token: String, detail: Option<String>, hint: SinceHint) -> (Stall, SinceHint) {

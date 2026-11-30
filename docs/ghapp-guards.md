@@ -1239,6 +1239,20 @@ refusal names the other's allowed path: the arm guard's same-head refusal points
 at `gh pr update-branch <n>`, and the refresh guard's refusal says a same-head
 queue removal is refreshable.
 
+### A hold label keeps a pull request out of the landing path
+
+The arm guard refuses to arm, enqueue or merge a pull request that carries a
+hold label: `shipyard:hold`, `shipyard:no-auto-merge`, `owner-decision`,
+`superseded` or any `PARKED/<platform>`, compared case-insensitively. It
+refuses too when it cannot read every label (more than 100, a malformed
+list, or an answer with no `labels` at all). The rule runs before the queue-state rules and in the review-only run
+before Shipyard's own landings, and nothing overrides it:
+`GHAPP_ALLOW_QUEUE_REARM=1` does not. The list mirrors
+`excluded_admission_label` in `src/merge_steward.rs`, and a Rust test fails
+when the two disagree. On 2026-11-30 Generous-Corp/vellum#883 was enqueued 42
+minutes after `shipyard:hold` was added, because admission did not read that
+label.
+
 ## Overrides and bypasses
 
 | variable | who sets it | effect |
