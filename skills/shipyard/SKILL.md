@@ -4195,13 +4195,32 @@ adopt_bot_authors = ["dependabot"]   # default: none
 The steward then admits an unlabeled pull request whose GitHub author is that
 App (`app/dependabot`; a person's login never matches) only at a head that is
 admissible now: the approval context (`review-verdict`) is a required check
-bound to an app, no newer approval status disagrees, and every required check
-is green at that exact head. It merges (or enqueues) that head through the
-same live revalidation and approval gate as any other. Any other state stays
-`unmanaged`: no rerun, recovery signal or wake for a bot's pull request, and a
-new push needs a new verdict. Holds, `shipyard:no-auto-merge` and provenance
-labels still win. The list is read only from the base ref; a list that is not
-an array of bot logins adopts nothing and is reported in the pass's `errors`.
+bound to an app, no newer approval status disagrees, every required check is
+green at that exact head, and the exact-head approval gate returns `Approved`
+(an adopted head is never admitted on `NotRequired`, on either the enqueue or
+the direct-merge path, so a `review-verdict` job in the head's own workflow is
+never enough). It merges (or enqueues) that head through the same live
+revalidation as any other. Any other state stays `unmanaged`: no rerun,
+recovery signal or wake for a bot's pull request. Holds, `shipyard:no-auto-merge`
+and provenance labels still win.
+
+Adoption is keyed on who **opened** the pull request, not on who wrote the
+head commit. A person who pushes onto a Dependabot branch leaves it adoptable;
+the reviewer's verdict for that exact head is then the only guard, so review
+it as the code it is. List only an App that nothing else can author as: never
+a shared identity such as `github-actions`, which any workflow with
+`pull-requests: write` can open pull requests as.
+
+Adoption writes no handoff record, but it does change the pull request: when
+the decision stops being `unmanaged` the steward removes `shipyard:unmanaged`,
+and like any head it owns it disarms a native auto-merge request armed on an
+adopted head before admitting it. The list is read only from the base ref,
+once per pass. The extra check reads are bounded: only a listed bot's pull
+request that could still be adopted on its census facts (not a draft, not
+conflicting, no opt-out, hold or provenance label) is read, nothing is read
+once the pass deadline has passed, and the first rate-limited answer stops the
+rest. A list that is not an array of bot logins adopts nothing, and it and any
+failed check read are reported in the pass's `errors` and mark it unhealthy.
 
 A managed semantic blocker receives one deduplicated
 `shipyard:needs-agent` label plus failed `shipyard/steward-recovery` status;

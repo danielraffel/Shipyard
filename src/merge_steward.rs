@@ -1117,6 +1117,23 @@ pub fn is_adoptable_bot_author(pr: &StewardPullRequest, policy: &StewardPolicy) 
         })
 }
 
+/// Whether `pr` is a bot's pull request the steward would hold only by
+/// adoption: its author is listed ([`is_adoptable_bot_author`]) and it was
+/// never handed off with the managed label.
+///
+/// Such a head is admitted only on an `Approved` exact-head gate, never on
+/// `NotRequired`: with no handoff, the reviewer's verdict for that head is
+/// the only authority, and a required check bound to GitHub Actions can be
+/// produced by a job the head's own workflow defines.
+#[must_use]
+pub fn is_adopted_bot_pull_request(pr: &StewardPullRequest, policy: &StewardPolicy) -> bool {
+    is_adoptable_bot_author(pr, policy)
+        && !policy
+            .managed_label
+            .as_deref()
+            .is_some_and(|managed| has_pr_label(pr, managed))
+}
+
 /// Whether this pull request is implicitly managed by the local fleet.
 ///
 /// Fleet-authored pull requests are managed even before the explicit handoff

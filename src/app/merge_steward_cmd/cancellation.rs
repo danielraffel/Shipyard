@@ -191,8 +191,12 @@ pub(super) fn apply_repo_plan(
     let policy = pass_policy(actions, args, observation);
     // A bot the base adopts is read in full now that its list is known; see
     // `with_adoptable_bot_checks`.
-    let (adopted_observation, bot_adoption_errors) =
-        super::observation::with_adoptable_bot_checks(actions, observation, &policy);
+    let (adopted_observation, bot_adoption_errors) = super::observation::with_adoptable_bot_checks(
+        actions,
+        observation,
+        &policy,
+        args.pass_deadline,
+    );
     let observation = adopted_observation.as_ref().unwrap_or(observation);
     let bot_adoption_errors = bot_adoption_errors
         .into_iter()

@@ -67,7 +67,10 @@
 //! every required check is green at that exact head, and nothing else holds
 //! it (see [`super::classify_pr`]). A head that is not admissible stays
 //! `Unmanaged`, so the steward never reruns, repairs or wakes an agent for
-//! a bot's pull request. Unset means none; a value that is not an array of
+//! a bot's pull request. The admission itself needs an `Approved` exact-head
+//! gate. Adoption is keyed on who opened the pull request, not who wrote its
+//! head commit, so never list a shared identity such as `github-actions`,
+//! which any workflow with `pull-requests: write` can open one as. Unset means none; a value that is not an array of
 //! bot logins is ignored whole and reported in
 //! [`EjectionGuards::adopt_bot_authors_error`].
 

@@ -448,7 +448,7 @@ close anything. See [superseded-close.md](superseded-close.md).
 | `admitted` | Enqueued or merged this pass (outranks any label) | nobody |
 | `ready` | Approved and green; a dry run would admit it | steward |
 | `draft`, `unmanaged`, `handoff_missing`, `invalid_head`, `direct_merge_refused`, `required_policy_unknown` | The steward does not own or cannot admit it yet | author or config |
-| `unmanaged` on a bot's pull request | A Dependabot or Renovate pull request on a base that does not list the bot in `[auto_merge] adopt_bot_authors`, or whose head is not yet approved and green. A listed bot is adopted at an admissible head with no handoff | config (opt the base in), else the reviewer |
+| `unmanaged` on a bot's pull request | A Dependabot or Renovate pull request on a base that does not list the bot in `[auto_merge] adopt_bot_authors`, or whose head is not yet approved and green. A listed bot is adopted, keyed on who opened the pull request, only at a head the exact-head gate returns `Approved` for, with every required check green; never list a shared identity such as `github-actions` | config (opt the base in), else the reviewer |
 | `unmanaged:automation` | A release-automation PR (`release/version-bump` or `release/version-at-land`, labels `automation` and `shipyard:unmanaged`): the release automation lands it | nobody (actor `automation`; the loss report counts it `intentional`) |
 
 The approval tokens come from the same review and comment reads the gate made

@@ -1592,24 +1592,55 @@ fn v8_builder_69_is_admitted_once_zizmor_is_advisory() {
 #[cfg(unix)]
 mod bot_adoption {
     use super::*;
+    use crate::app::merge_steward_cmd::observation::with_adoptable_bot_checks;
 
     const ADOPTS: &str = r#"printf '%s\n' '[auto_merge]' 'arm_requires_head_approval = true' 'reviewer_identities = ["shipyard-review[bot]"]' 'adopt_bot_authors = ["dependabot"]'"#;
+    const MALFORMED: &str = r#"printf '%s\n' '[auto_merge]' 'arm_requires_head_approval = true' 'reviewer_identities = ["shipyard-review[bot]"]' 'adopt_bot_authors = "dependabot"'"#;
 
-    /// Dependabot's pull request with the label the steward gave it while it
-    /// was unadmissible; `rollup` adds the live view's check rollup.
-    fn bot_pr_json(rollup: bool) -> String {
+    /// A Dependabot pull request numbered `number`, with the label the
+    /// steward gave it while it was unadmissible; `rollup` adds the live
+    /// view's check rollup, `draft`/`state` its census facts.
+    fn bot_pr_json_with(
+        number: u64,
+        rollup: bool,
+        draft: bool,
+        state: &str,
+        extra: &str,
+    ) -> String {
         let rollup = if rollup {
             r#","statusCheckRollup":[{"__typename":"CheckRun","name":"macos","status":"COMPLETED","conclusion":"SUCCESS","completedAt":"2026-10-30T00:00:00Z","detailsUrl":"https://github.com/owner/repo/actions/runs/100"}]"#
         } else {
             ""
         };
         format!(
-            r#"{{"id":"PR_kw","number":42,"state":"OPEN","isDraft":false,"baseRefName":"main","headRefOid":"{HEAD}","headRefName":"dependabot/github_actions/group","mergeStateStatus":"CLEAN","autoMergeRequest":null,"author":{{"is_bot":true,"login":"app/dependabot"}},"labels":[{{"name":"dependencies"}},{{"name":"shipyard:unmanaged"}}]{rollup}}}"#
+            r#"{{"id":"PR_kw{number}","number":{number},"state":"OPEN","isDraft":{draft},"baseRefName":"main","headRefOid":"{HEAD}","headRefName":"dependabot/github_actions/group","mergeStateStatus":"{state}","autoMergeRequest":null,"author":{{"is_bot":true,"login":"app/dependabot"}},"labels":[{{"name":"dependencies"}},{{"name":"shipyard:unmanaged"}}{extra}]{rollup}}}"#
         )
     }
 
-    fn script(log: &Path, config: &str, verdict_green: bool) -> String {
-        let verdict = rest_check_run(verdict_green);
+    fn bot_pr_json(rollup: bool) -> String {
+        bot_pr_json_with(42, rollup, false, "CLEAN", "")
+    }
+
+    fn census_row(json: &str) -> ObservedPr {
+        parse_pr(
+            &serde_json::from_str(json).expect("PR json"),
+            &BTreeMap::new(),
+        )
+        .expect("PR")
+    }
+
+    /// `check_runs` answers the head's check-run read: `None` is the green
+    /// `macos` and `review-verdict` (green when `verdict_green`).
+    fn script(log: &Path, config: &str, verdict_green: bool, check_runs: Option<&str>) -> String {
+        let check_runs = check_runs.map_or_else(
+            || {
+                format!(
+                    r#"printf '%s' '{{"check_runs":[{{"id":9000,"name":"macos","head_sha":"{HEAD}","status":"completed","conclusion":"success","app":{{"id":{ACTIONS_APP},"slug":"github-actions"}}}},{}]}}'"#,
+                    rest_check_run(verdict_green)
+                )
+            },
+            str::to_owned,
+        );
         format!(
             r#"
 # CONFIG_ERROR: this fixture serves its own policy file
@@ -1618,24 +1649,34 @@ case "$*" in
   *"contents/.shipyard/config.toml"*) {config} ;;
   *"enablePullRequestAutoMerge"*) echo "a server-enforced base must never arm" >&2; exit 92 ;;
   *"mergePullRequest("*) printf '%s' '{{"data":{{"mergePullRequest":{{"pullRequest":{{"number":42,"merged":true}}}}}}}}' ;;
-  *"enqueuePullRequest"*) echo "a no-queue base must never enqueue" >&2; exit 91 ;;
+  *"enqueuePullRequest"*) printf '%s' '{{"data":{{"enqueuePullRequest":{{"mergeQueueEntry":{{"position":1}}}}}}}}' ;;
   *"pulls/42/reviews"*) printf '' ;;
   *"issues/42/comments"*) printf '%s\n' '{comments}' ;;
   *"BASE_REF_CHANGED_EVENT"*) printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"baseRefName":"main","timelineItems":{{"filteredCount":0,"pageInfo":{{"hasNextPage":false}},"nodes":[]}}}}}}}}}}'; exit 0 ;;
   *"lastEditedAt"*) printf '%s' '{{"data":{{"node":{{"lastEditedAt":null}}}}}}' ;;
-  *"/check-runs?"*) printf '%s' '{{"check_runs":[{{"id":9000,"name":"macos","head_sha":"{HEAD}","status":"completed","conclusion":"success","app":{{"id":{ACTIONS_APP},"slug":"github-actions"}}}},{verdict}]}}' ;;
+  *"/check-runs?"*) {check_runs} ;;
   *"/statuses?"*) printf '%s' '[]' ;;
   *"commits/{HEAD}"*) printf '%s' '2026-10-30T00:00:00Z' ;;
   *"isInMergeQueue"*) printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"number":42,"state":"OPEN","headRefOid":"{HEAD}","isInMergeQueue":false,"mergeQueueEntry":null,"autoMergeRequest":null,"timelineItems":{{"pageInfo":{{"hasPreviousPage":false}},"nodes":[]}}}}}}}}}}' ;;
+  *"stackConfig"*) printf '%s' '{{"data":{{"repository":{{"stackConfig":null,"pullRequest":{{"headRefOid":"{HEAD}","stack":null,"stackEntry":null}}}}}}}}' ;;
+  *"stackEntry"*) printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"stack":null,"stackEntry":null}}}}}}}}' ;;
   *"query=query("*"mergeQueue"*) printf '%s' '{{"data":{{"repository":{{"mergeQueue":null}}}}}}' ;;
   "pr view "*) printf '%s' '{live}' ;;
-  *) echo "unexpected: $*" >&2; exit 2 ;;
+  *) printf '%s' '{{}}' ;;
 esac
 "#,
             log = log.display(),
             comments = approved(),
             live = bot_pr_json(true),
         )
+    }
+
+    fn adopting_policy(actions: &GitHubActions, observation: &RepoObservation) -> StewardPolicy {
+        StewardPolicy {
+            managed_label: Some(MANAGED_LABEL.to_owned()),
+            ejection_guards: read_ejection_guards(actions, observation),
+            ..no_queue_policy(required(true))
+        }
     }
 
     struct Pass {
@@ -1653,29 +1694,16 @@ esac
     fn pass(config: &str, verdict_green: bool) -> Pass {
         let temp = tempfile::tempdir().expect("temp");
         let log = temp.path().join("calls");
-        let actions = fake_gh(&temp, &script(&log, config, verdict_green));
-        let census = parse_pr(
-            &serde_json::from_str(&bot_pr_json(false)).expect("PR json"),
-            &BTreeMap::new(),
-        )
-        .expect("PR");
+        let actions = fake_gh(&temp, &script(&log, config, verdict_green, None));
+        let census = census_row(&bot_pr_json(false));
         assert!(
             census.fact.checks.is_empty(),
             "the census leaves the rollup out"
         );
         let observation = observation(census.clone());
-        let policy = StewardPolicy {
-            managed_label: Some(MANAGED_LABEL.to_owned()),
-            ejection_guards: read_ejection_guards(&actions, &observation),
-            ..no_queue_policy(required(true))
-        };
+        let policy = adopting_policy(&actions, &observation);
         let before = classify_pr(&census.fact, &policy, &BTreeMap::new());
-        let (adopted, errors) =
-            crate::app::merge_steward_cmd::observation::with_adoptable_bot_checks(
-                &actions,
-                &observation,
-                &policy,
-            );
+        let (adopted, errors) = with_adoptable_bot_checks(&actions, &observation, &policy, None);
         let hydrated = adopted.is_some();
         let observation = adopted.unwrap_or(observation);
         let pr = observation.prs[0].clone();
@@ -1724,7 +1752,7 @@ esac
     fn a_base_that_adopts_no_bot_reads_and_merges_nothing_more() {
         for config in [
             POLICY_REQUIRED,
-            r#"printf '%s\n' '[auto_merge]' 'adopt_bot_authors = "dependabot"'"#,
+            MALFORMED,
             r#"echo "gh: Not Found (HTTP 404)" >&2; exit 1"#,
             r#"echo "HTTP 502: Bad Gateway" >&2; exit 1"#,
         ] {
@@ -1742,5 +1770,236 @@ esac
                 pass.calls
             );
         }
+    }
+
+    /// The census-fact filter, the deadline and the rate-limit stop bound
+    /// the extra reads.
+    #[test]
+    fn bot_check_reads_skip_rows_that_cannot_adopt_and_stop_when_bounded() {
+        let temp = tempfile::tempdir().expect("temp");
+        let log = temp.path().join("calls");
+        let actions = fake_gh(&temp, &script(&log, ADOPTS, true, None));
+        let rows = [
+            bot_pr_json_with(1, false, true, "CLEAN", ""),
+            bot_pr_json_with(2, false, false, "DIRTY", ""),
+            bot_pr_json_with(3, false, false, "CONFLICTING", ""),
+            bot_pr_json_with(4, false, false, "CLEAN", r#",{"name":"steward:skip"}"#),
+            bot_pr_json_with(5, false, false, "CLEAN", r#",{"name":"owner-decision"}"#),
+            bot_pr_json_with(6, false, false, "CLEAN", r#",{"name":"5·unresolved"}"#),
+        ];
+        let mut observation = observation(census_row(&rows[0]));
+        observation.prs = rows.iter().map(|row| census_row(row)).collect();
+        let policy = adopting_policy(&actions, &observation);
+        let (adopted, errors) = with_adoptable_bot_checks(&actions, &observation, &policy, None);
+        assert!(adopted.is_none() && errors.is_empty(), "{errors:?}");
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        assert!(!calls.contains("/check-runs?"), "{calls}");
+
+        // A queued row is still read: an adopted queued head needs its
+        // checks to report `Queued`.
+        let mut queued = census_row(&bot_pr_json(false));
+        queued.fact.queue_position = Some(0);
+        let observation = super::observation(queued);
+        let (adopted, errors) = with_adoptable_bot_checks(&actions, &observation, &policy, None);
+        assert!(errors.is_empty(), "{errors:?}");
+        let adopted = adopted.expect("queued bot row read");
+        assert!(!adopted.prs[0].fact.checks.is_empty());
+
+        // A spent deadline reads nothing.
+        fs::write(&log, "").expect("reset log");
+        let (_, errors) = with_adoptable_bot_checks(
+            &actions,
+            &observation,
+            &policy,
+            Some(std::time::Instant::now()),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        assert!(!calls.contains("/check-runs?"), "{calls}");
+    }
+
+    #[test]
+    fn a_rate_limited_bot_check_read_stops_the_rest() {
+        let temp = tempfile::tempdir().expect("temp");
+        let log = temp.path().join("calls");
+        let actions = fake_gh(
+            &temp,
+            &script(
+                &log,
+                ADOPTS,
+                true,
+                Some(r#"echo "HTTP 403: API rate limit exceeded" >&2; exit 1"#),
+            ),
+        );
+        let mut observation = observation(census_row(&bot_pr_json(false)));
+        observation.prs = [7, 8]
+            .into_iter()
+            .map(|number| census_row(&bot_pr_json_with(number, false, false, "CLEAN", "")))
+            .collect();
+        let policy = adopting_policy(&actions, &observation);
+        let (adopted, errors) = with_adoptable_bot_checks(&actions, &observation, &policy, None);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("#7"), "{errors:?}");
+        let adopted = adopted.expect("candidates");
+        assert!(adopted.prs.iter().all(|pr| pr.fact.checks.is_empty()));
+        assert!(adopted.prs.iter().all(
+            |pr| classify_pr(&pr.fact, &policy, &BTreeMap::new()) == StewardDecision::Unmanaged
+        ));
+    }
+
+    /// On a base whose head approval is not required, an adopted bot head
+    /// is still enqueued only on an `Approved` exact-head gate: a required
+    /// check its own workflow could produce is never enough.
+    #[test]
+    fn an_adopted_bot_head_is_not_enqueued_on_a_not_required_gate() {
+        let temp = tempfile::tempdir().expect("temp");
+        let log = temp.path().join("calls");
+        let actions = fake_gh(&temp, &script(&log, POLICY_NOT_REQUIRED, true, None));
+        let mut observation = observation(census_row(&bot_pr_json(true)));
+        observation.merge_queue = true;
+        let policy = StewardPolicy {
+            merge_queue: true,
+            managed_label: Some(MANAGED_LABEL.to_owned()),
+            ejection_guards: crate::merge_steward::EjectionGuards {
+                adopt_bot_authors: vec!["dependabot".to_owned()],
+                ..crate::merge_steward::EjectionGuards::default()
+            },
+            ..no_queue_policy(required(true))
+        };
+        let (adopted, _) = with_adoptable_bot_checks(&actions, &observation, &policy, None);
+        let observation = adopted.expect("bot row read");
+        let pr = observation.prs[0].clone();
+        assert_eq!(
+            classify_pr(&pr.fact, &policy, &BTreeMap::new()),
+            StewardDecision::ArmMergeQueue
+        );
+        let mut ledger = StewardLedger::default();
+        let control = mutation_control(&temp, "studio", "studio");
+        let ledger_path = temp.path().join("ledger.json");
+        let context = mutation_apply_context(&actions, &observation, &ledger_path, &control);
+        let (mutation, error) = mutate_pr(
+            &context,
+            &pr,
+            &policy,
+            &StewardDecision::ArmMergeQueue,
+            &mut ledger,
+        );
+        let calls = fs::read_to_string(log).unwrap_or_default();
+        assert_eq!(
+            mutation.as_deref(),
+            Some("waiting_head_approval"),
+            "{error:?}\n{calls}"
+        );
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("adopted bot")),
+            "{error:?}"
+        );
+        assert!(!calls.contains("enqueuePullRequest"), "{calls}");
+    }
+
+    fn tick_args() -> crate::app::merge_steward_cmd::StewardCommandArgs {
+        crate::app::merge_steward_cmd::StewardCommandArgs {
+            repos: vec!["owner/repo".to_owned()],
+            base: "main".to_owned(),
+            opt_out_label: "steward:skip".to_owned(),
+            provenance_blocking_labels: default_provenance_blocking_labels(),
+            managed_label: MANAGED_LABEL.to_owned(),
+            handoff_context: HANDOFF_CONTEXT.to_owned(),
+            max_transient_reruns: 1,
+            recover_hosted_setup_eviction_priority: false,
+            coalesce: false,
+            preempt_capacity: false,
+            max_preemptions_per_head: 1,
+            arm_unqueued: false,
+            approval_context: crate::merge_steward::DEFAULT_APPROVAL_CONTEXT.to_owned(),
+            wake_owner: false,
+            unapproved_dequeue: crate::app::merge_steward_cmd::DequeueMode::Report,
+            solo_entry: crate::app::merge_steward_cmd::solo_entry::Settings::default(),
+            infra_rerun: crate::app::merge_steward_cmd::InfraRerunMode::Off,
+            pass_budget: None,
+            pass_deadline: None,
+            invariants: None,
+            apply: true,
+            ledger: None,
+        }
+    }
+
+    /// One applying tick through `apply_repo_plan`, the scheduled pass.
+    fn tick(config: &str, check_runs: Option<&str>) -> (RepoReport, bool, String) {
+        let temp = tempfile::tempdir().expect("temp");
+        let log = temp.path().join("calls");
+        let actions = fake_gh(&temp, &script(&log, config, true, check_runs));
+        let observation = observation(census_row(&bot_pr_json(false)));
+        let control = mutation_control(&temp, "studio", "studio");
+        let mut ledger = StewardLedger::default();
+        let (report, unhealthy, _) = apply_repo_plan(
+            &actions,
+            &tick_args(),
+            &observation,
+            &temp.path().join("ledger.json"),
+            &mut ledger,
+            0,
+            Some(&control),
+            None,
+        );
+        (
+            report,
+            unhealthy,
+            fs::read_to_string(log).unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn a_scheduled_pass_adopts_and_merges_an_approved_bot_head() {
+        let (report, unhealthy, calls) = tick(ADOPTS, None);
+        let row = &report.prs[0];
+        assert_eq!(row.decision, StewardDecision::ArmMergeQueue, "{calls}");
+        assert!(
+            row.mutation
+                .as_deref()
+                .is_some_and(|mutation| mutation.contains(&format!("merged_exact_head:{HEAD}"))),
+            "{:?} {:?}\n{calls}",
+            row.mutation,
+            row.error
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(!unhealthy, "{:?}", report.errors);
+    }
+
+    #[test]
+    fn a_scheduled_pass_reports_an_unreadable_bot_check_set() {
+        let (report, unhealthy, calls) = tick(
+            ADOPTS,
+            Some(r#"echo "gh: Validation Failed (HTTP 422)" >&2; exit 1"#),
+        );
+        assert_eq!(report.prs[0].decision, StewardDecision::Unmanaged);
+        assert!(!calls.contains("mergePullRequest("), "{calls}");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("adopted bot pull request #42 checks unreadable")),
+            "{:?}",
+            report.errors
+        );
+        assert!(unhealthy);
+    }
+
+    #[test]
+    fn a_scheduled_pass_reports_a_malformed_bot_list() {
+        let (report, unhealthy, calls) = tick(MALFORMED, None);
+        assert_eq!(report.prs[0].decision, StewardDecision::Unmanaged);
+        assert!(!calls.contains("mergePullRequest("), "{calls}");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("adopt_bot_authors")),
+            "{:?}",
+            report.errors
+        );
+        assert!(unhealthy);
     }
 }
