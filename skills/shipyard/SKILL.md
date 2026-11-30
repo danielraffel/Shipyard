@@ -892,7 +892,9 @@ and names how to release the lane's claim. The owner's own push is unaffected.
 A repair lane's live claim binds only other repair lanes: a pusher that is not
 a repair lane (no repair signer in `SHIPYARD_CLAIM_OWNER` or in this worktree's
 claim records) pushes past it, on `claim check-push` and `shipyard pr`/`ship`,
-with `claim-fence: owner push supersedes repair-lane claim <owner> ...`.
+with `claim-fence: a pusher that is not a repair lane supersedes repair-lane claim
+<owner> ...` (plus a do-not-push warning for a lane when `SHIPYARD_CLAIM_OWNER`
+is unset).
 Nothing is posted for the lane; its next push must start from the moved head.
 Claims by any other owner stay exclusive. Pulp's own
 `prepush_claim_check.py` needs the same rule separately.

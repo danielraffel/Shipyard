@@ -930,7 +930,8 @@ fn a_non_repair_pusher_is_allowed_past_a_repair_lane_claim() {
             assert_eq!(outcome.fence, Fence::Allow, "{owner:?} over {lane_claim}");
             assert_eq!(outcome.notes.len(), 1, "{:?}", outcome.notes);
             assert!(
-                outcome.notes[0].contains("owner push supersedes repair-lane claim"),
+                outcome.notes[0]
+                    .contains("a pusher that is not a repair lane supersedes repair-lane claim"),
                 "{:?}",
                 outcome.notes
             );
@@ -1023,4 +1024,35 @@ fn the_hold_label_still_stops_a_repair_lane_while_the_owner_passes_its_claim() {
     }
     let outcome = push(&github, &on(Some("team-lead")), "fix");
     assert_eq!(outcome.fence, Fence::Allow, "{outcome:?}");
+}
+
+#[test]
+fn an_unset_owner_passing_a_repair_lane_claim_is_warned_it_may_be_a_lane() {
+    // A repair lane that lost its SHIPYARD_CLAIM_OWNER export used to be
+    // refused by its own claim; now it passes, so the note must tell it.
+    let github = FakeGitHub::new(&[(5, "2026-11-16T18:00:00Z", LANE_CLAIM)]);
+    let outcome = push(&github, &on(None), "fix");
+    assert_eq!(outcome.fence, Fence::Allow, "{outcome:?}");
+    assert_eq!(outcome.notes.len(), 1, "{:?}", outcome.notes);
+    let note = &outcome.notes[0];
+    assert!(
+        note.contains(
+            "a pusher that is not a repair lane supersedes repair-lane claim repair-lane/repair"
+        ),
+        "{note}"
+    );
+    assert!(!note.contains("owner push"), "{note}");
+    assert!(
+        note.contains(
+            "SHIPYARD_CLAIM_OWNER is unset. If you are a repair lane, your owner export is missing: do not push."
+        ),
+        "{note}"
+    );
+    // A named non-repair pusher gets no such warning.
+    let outcome = push(&github, &on(Some("c4a-row2b")), "fix");
+    assert!(
+        !outcome.notes[0].contains("is unset"),
+        "{:?}",
+        outcome.notes
+    );
 }

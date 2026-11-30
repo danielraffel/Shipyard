@@ -414,7 +414,7 @@ fn judge(
             // Every other foreign claim binds every pusher.
             for claim in foreign {
                 if is_repair_lane(&claim.owner) && !env.ranks_as_repair_lane() {
-                    superseded.push(superseded_note(repo, pr, claim));
+                    superseded.push(superseded_note(env, repo, pr, claim));
                 } else {
                     return Fence::Refuse(refusal(repo, branch, pr, claim));
                 }
@@ -428,16 +428,29 @@ fn judge(
 /// The note for a push that goes ahead over a repair lane's live claim. The
 /// fence posts nothing for the lane: it runs before the push lands, and a
 /// release by name could end another session's claim under the same name.
-fn superseded_note(repo: &str, pr: u64, claim: &HeldClaim) -> String {
-    format!(
-        "claim-fence: owner push supersedes repair-lane claim {owner} on {repo}#{pr} until \
-         {until} (comment {id}): a repair lane never outranks a pull request's owner, so the \
-         push goes ahead. The claim stays until the lane releases it or it expires; the \
-         lane's next push must start from the moved head.",
+///
+/// The pusher is never checked to be the owner, only not to be a repair lane.
+/// With [`OWNER_ENV`] unset, the note also warns a repair lane that lost its
+/// owner export: before, its own claim refused it, which is how a missing
+/// export was noticed; now it would pass every lane's claim.
+fn superseded_note(env: &FenceEnv, repo: &str, pr: u64, claim: &HeldClaim) -> String {
+    let mut note = format!(
+        "claim-fence: a pusher that is not a repair lane supersedes repair-lane claim {owner} \
+         on {repo}#{pr} until {until} (comment {id}): a repair lane never outranks a pull \
+         request's owner, so the push goes ahead. The claim stays until the lane releases it \
+         or it expires; the lane's next push must start from the moved head.",
         owner = claim.owner,
         until = claim.until,
         id = claim.comment_id,
-    )
+    );
+    if env.owner.is_none() {
+        note.push_str("\nclaim-fence: ");
+        note.push_str(OWNER_ENV);
+        note.push_str(
+            " is unset. If you are a repair lane, your owner export is missing: do not push.",
+        );
+    }
+    note
 }
 
 /// No override is named here: a refusal points only at the take.
