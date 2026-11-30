@@ -22,6 +22,15 @@
 //! is the GitHub adapter and stays bounded: at most [`GROUP_SAMPLE`] merge
 //! groups, and it stops reading groups as soon as every required context has
 //! passed in the newest group that reported it.
+//!
+//! A group's verdict is its own merge-group runs' verdict. A merged group's
+//! head becomes the base tip, and a later `push` run on that same commit posts
+//! a second check run under the same name. That run judges the base, not the
+//! group: Vellum's `provenance-verify` deliberately fails on pushes to `main`
+//! while its ledger-wide budget is over and passes on `merge_group`. So a
+//! GitHub Actions check run counts only when its check suite belongs to a
+//! `merge_group` workflow run for that head; a check run from any other run
+//! on the commit, passing or failing, is no verdict for the group.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,6 +47,11 @@ pub const GROUP_SAMPLE: usize = 6;
 pub const MIN_STREAK: usize = 2;
 /// Merge-group workflow runs listed to find [`GROUP_SAMPLE`] distinct heads.
 const RUN_LIST_PAGE: u32 = 40;
+/// Merge-group workflow runs read per head to find its check suites.
+const HEAD_RUN_PAGE: u32 = 100;
+/// GitHub Actions' integration id: its check runs belong to a workflow run,
+/// which has an event.
+const ACTIONS_APP_ID: u64 = crate::reviewer_receipt::SHARED_ACTIONS_APP_ID;
 
 /// One required context's newest check on a merge-group head.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -377,8 +391,73 @@ pub fn merged_prs(messages: &[&str]) -> BTreeSet<u64> {
         .collect()
 }
 
-/// The newest check per required context on one head.
-fn checks_for_head(value: &Value, required: &[RequiredCheck]) -> Vec<GroupCheck> {
+/// The check suites of the `merge_group` workflow runs on `sha`.
+///
+/// Fails closed: an unreadable answer, a truncated listing, or a head with no
+/// merge-group suite is an error, so the caller reports the base unread
+/// rather than judging the group from runs that are not its own.
+fn merge_group_suites(gh: &GhReader<'_>, repo: &str, sha: &str) -> Result<BTreeSet<u64>, String> {
+    let path = format!(
+        "repos/{repo}/actions/runs?head_sha={sha}&event=merge_group&per_page={HEAD_RUN_PAGE}"
+    );
+    let value = read_json(gh, &path)?;
+    let runs = value
+        .get("workflow_runs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("merge-group runs of {sha} had no workflow_runs array"))?;
+    if value
+        .get("total_count")
+        .and_then(Value::as_u64)
+        .is_some_and(|total| total > runs.len() as u64)
+    {
+        return Err(format!(
+            "{sha} has more merge-group runs than one page returned; refusing a partial reading"
+        ));
+    }
+    let suites = runs
+        .iter()
+        // The filters are GitHub's; re-check them so another commit's or
+        // another event's run never speaks for this group.
+        .filter(|run| {
+            run.get("head_sha")
+                .and_then(Value::as_str)
+                .is_some_and(|head| head.eq_ignore_ascii_case(sha))
+                && run.get("event").and_then(Value::as_str) == Some("merge_group")
+        })
+        .filter_map(|run| run.get("check_suite_id").and_then(Value::as_u64))
+        .collect::<BTreeSet<_>>();
+    if suites.is_empty() {
+        return Err(format!(
+            "no merge-group check suite could be read for {sha}"
+        ));
+    }
+    Ok(suites)
+}
+
+/// Whether a check run is the merge group's own: a GitHub Actions run must
+/// sit in one of the group's `suites`. Another integration's check run has no
+/// workflow event to tell a group's run from a push's, so it keeps the rule
+/// it always had. A run whose integration cannot be read never counts.
+fn group_owns(run: &Value, suites: &BTreeSet<u64>) -> bool {
+    let app_id = run.pointer("/app/id").and_then(Value::as_u64);
+    let slug = run.pointer("/app/slug").and_then(Value::as_str);
+    let actions = app_id == Some(ACTIONS_APP_ID) || slug == Some("github-actions");
+    if actions {
+        return run
+            .pointer("/check_suite/id")
+            .and_then(Value::as_u64)
+            .is_some_and(|suite| suites.contains(&suite));
+    }
+    app_id.is_some() || slug.is_some()
+}
+
+/// The newest check per required context on one head, counting only the
+/// check runs the merge group owns (see [`group_owns`]).
+fn checks_for_head(
+    value: &Value,
+    required: &[RequiredCheck],
+    suites: &BTreeSet<u64>,
+) -> Vec<GroupCheck> {
     let mut out: Vec<GroupCheck> = Vec::new();
     for run in value
         .get("check_runs")
@@ -398,6 +477,9 @@ fn checks_for_head(value: &Value, required: &[RequiredCheck]) -> Vec<GroupCheck>
         {
             continue;
         }
+        if !group_owns(run, suites) {
+            continue;
+        }
         let id = run.get("id").and_then(Value::as_u64);
         let check = GroupCheck {
             context: name.to_owned(),
@@ -415,7 +497,8 @@ fn checks_for_head(value: &Value, required: &[RequiredCheck]) -> Vec<GroupCheck>
                 .filter(|title| !title.is_empty())
                 .map(str::to_owned),
         };
-        // A re-run is a new check run with a larger id: keep the newest.
+        // A re-run, or a later merge-group attempt on the same head, is a new
+        // check run with a larger id: keep the newest.
         match out.iter_mut().find(|existing| existing.context == name) {
             Some(existing) if existing.check_id < id => *existing = check,
             Some(_) => {}
@@ -453,10 +536,32 @@ fn first_error_line(gh: &GhReader<'_>, repo: &str, check_id: u64) -> Option<Stri
         })
 }
 
+/// One merge group's own checks: its merge-group check suites, then the
+/// head's check runs that belong to them.
+fn read_group(
+    gh: &GhReader<'_>,
+    repo: &str,
+    sha: String,
+    top: Option<u64>,
+    required: &[RequiredCheck],
+) -> Result<MergeGroup, String> {
+    let suites = merge_group_suites(gh, repo, &sha)?;
+    let value = read_json(
+        gh,
+        &format!("repos/{repo}/commits/{sha}/check-runs?per_page=100"),
+    )?;
+    Ok(MergeGroup {
+        checks: checks_for_head(&value, required, &suites),
+        head_sha: sha,
+        prs: top.into_iter().collect(),
+    })
+}
+
 /// Read the newest merge groups on `base` and judge them.
 ///
-/// Reads one page of `merge_group` workflow runs, then each distinct head's
-/// check runs (newest first, stopping once the verdict is settled), then the
+/// Reads one page of `merge_group` workflow runs, then for each distinct head
+/// (newest first, stopping once the verdict is settled) its merge-group check
+/// suites and its check runs, then the
 /// commits of only those groups that sit in a failing streak, and finally the
 /// failure annotations of a poisoned context's newest check.
 #[must_use]
@@ -505,18 +610,10 @@ pub fn read(
     }
     let mut groups = Vec::new();
     for (sha, top) in heads {
-        let checks = match read_json(
-            gh,
-            &format!("repos/{repo}/commits/{sha}/check-runs?per_page=100"),
-        ) {
-            Ok(value) => checks_for_head(&value, required),
+        match read_group(gh, repo, sha, top, required) {
+            Ok(group) => groups.push(group),
             Err(detail) => return MergeGroupHealth::Unknown { detail },
-        };
-        groups.push(MergeGroup {
-            head_sha: sha,
-            prs: top.into_iter().collect(),
-            checks,
-        });
+        }
         if !undecided(&groups, &contexts) {
             break;
         }
