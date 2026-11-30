@@ -41,6 +41,7 @@
 //! flake_requeue = "shadow"            # off | shadow | apply (see `flake_requeue`)
 //! unstable_advisory_checks = ["zizmor (report only)"]  # default: unset
 //! mq_stall_recover = "off"            # off (default) | shadow, report only (see `mq_stall`)
+//! adopt_bot_authors = ["dependabot"]  # default: none (see below)
 //! ```
 //!
 //! `red_everywhere` is not an ejection guard but lives in the same table: it
@@ -58,6 +59,20 @@
 //! non-empty strings, an `auto_merge` that is not a table, or a config that
 //! cannot be read all leave the list unknown, and then only `CLEAN` is
 //! admitted (see [`super::merge_state_wait`]).
+//!
+//! `adopt_bot_authors` is not an ejection guard either. It names GitHub App
+//! bots (`dependabot`, `renovate`) whose pull requests the steward adopts
+//! without a `steward-handoff`, and only at a head that is already
+//! admissible: the approval context is a required check bound to an app,
+//! every required check is green at that exact head, and nothing else holds
+//! it (see [`super::classify_pr`]). A head that is not admissible stays
+//! `Unmanaged`, so the steward never reruns, repairs or wakes an agent for
+//! a bot's pull request. The admission itself needs an `Approved` exact-head
+//! gate. Adoption is keyed on who opened the pull request, not who wrote its
+//! head commit, so never list a shared identity such as `github-actions`,
+//! which any workflow with `pull-requests: write` can open one as. Unset means none; a value that is not an array of
+//! bot logins is ignored whole and reported in
+//! [`EjectionGuards::adopt_bot_authors_error`].
 
 use serde::Serialize;
 
@@ -81,6 +96,8 @@ pub const RED_EVERYWHERE_KEY: &str = "red_everywhere";
 pub const UNSTABLE_ADVISORY_CHECKS_KEY: &str = "unstable_advisory_checks";
 /// `[auto_merge]` key selecting [`EjectionGuards::repair_unstable_reds`].
 pub const REPAIR_UNSTABLE_REDS_KEY: &str = "repair_unstable_reds";
+/// `[auto_merge]` key naming the bots in [`EjectionGuards::adopt_bot_authors`].
+pub const ADOPT_BOT_AUTHORS_KEY: &str = "adopt_bot_authors";
 
 /// What the steward does when the same required check fails the same way on
 /// many open pull requests (`[auto_merge] red_everywhere`).
@@ -187,6 +204,13 @@ pub struct EjectionGuards {
     /// `shipyard apply-derived` can fix ([`crate::apply_derived`]). The
     /// default is unconfigured, and then the steward never names the command.
     pub derived_files: crate::apply_derived::DerivedFilesConfig,
+    /// GitHub App bot logins, normalized to the bare login (`dependabot`),
+    /// whose admissible pull requests the steward adopts without a handoff
+    /// (`[auto_merge] adopt_bot_authors`, default none).
+    pub adopt_bot_authors: Vec<String>,
+    /// Why `adopt_bot_authors` did not parse, when it did not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adopt_bot_authors_error: Option<String>,
     /// Why the base config could not be read, when it could not. The guards
     /// then keep their merge-queue defaults (on) with no generated paths.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -221,6 +245,8 @@ impl EjectionGuards {
             unstable_advisory_checks_error: None,
             repair_unstable_reds: false,
             derived_files: crate::apply_derived::DerivedFilesConfig::default(),
+            adopt_bot_authors: Vec::new(),
+            adopt_bot_authors_error: None,
             read_error: None,
         }
     }
@@ -269,6 +295,17 @@ impl EjectionGuards {
                     "{CONFIG_TABLE}.{UNSTABLE_ADVISORY_CHECKS_KEY} must be an array of check \
                      names; only CLEAN heads are admitted"
                 ));
+            }
+        }
+        if let Some(value) = section.get(ADOPT_BOT_AUTHORS_KEY) {
+            match parse_bot_logins(value) {
+                Some(bots) => guards.adopt_bot_authors = bots,
+                None => {
+                    guards.adopt_bot_authors_error = Some(format!(
+                        "{CONFIG_TABLE}.{ADOPT_BOT_AUTHORS_KEY} must be an array of bot logins \
+                         such as \"dependabot\"; no bot pull request is adopted"
+                    ));
+                }
             }
         }
         guards.batch_guard = flag(BATCH_GUARD_KEY, guards.batch_guard);
@@ -392,6 +429,33 @@ fn parse_check_names(value: &toml::Value) -> Option<Vec<String>> {
                 .map(str::to_owned)
         })
         .collect()
+}
+
+/// A TOML array of GitHub App bot logins, each normalized to its bare login:
+/// `dependabot`, `dependabot[bot]` and `app/dependabot` all name the same
+/// App. `None` for any other shape or any entry that is not a login, so one
+/// malformed entry never adopts on behalf of a list nobody wrote.
+fn parse_bot_logins(value: &toml::Value) -> Option<Vec<String>> {
+    let mut bots = value
+        .as_array()?
+        .iter()
+        .map(|entry| normalize_bot_login(entry.as_str()?))
+        .collect::<Option<Vec<_>>>()?;
+    bots.sort();
+    bots.dedup();
+    Some(bots)
+}
+
+fn normalize_bot_login(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let login = trimmed.strip_prefix("app/").unwrap_or(trimmed);
+    let login = login.strip_suffix("[bot]").unwrap_or(login);
+    let valid = !login.is_empty()
+        && !login.starts_with('-')
+        && login
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-');
+    valid.then(|| login.to_ascii_lowercase())
 }
 
 #[cfg(test)]
@@ -592,5 +656,68 @@ generated_paths = [
         };
         let guards = EjectionGuards::from_config(&served, "o/r", "main", true);
         assert_eq!(guards.generated_paths.len(), 7);
+    }
+
+    #[test]
+    fn adopt_bot_authors_is_empty_unless_a_valid_list_is_set() {
+        for raw in ["", "[auto_merge]\n", "auto_merge = \"x\"\n"] {
+            let guards = EjectionGuards::from_table(&table(raw), false);
+            assert!(guards.adopt_bot_authors.is_empty(), "{raw:?}");
+            assert!(guards.adopt_bot_authors_error.is_none(), "{raw:?}");
+        }
+        let listed = EjectionGuards::from_table(
+            &table(
+                "[auto_merge]\nadopt_bot_authors = [\" Dependabot \", \"renovate[bot]\", \"app/dependabot\"]\n",
+            ),
+            false,
+        );
+        assert_eq!(
+            listed.adopt_bot_authors,
+            vec!["dependabot".to_owned(), "renovate".to_owned()]
+        );
+        assert!(listed.adopt_bot_authors_error.is_none());
+        // One bad entry voids the whole list rather than adopting part of it.
+        for raw in [
+            "[auto_merge]\nadopt_bot_authors = \"dependabot\"\n",
+            "[auto_merge]\nadopt_bot_authors = [\"dependabot\", 7]\n",
+            "[auto_merge]\nadopt_bot_authors = [\"dependabot\", \"\"]\n",
+            "[auto_merge]\nadopt_bot_authors = [\"dependabot\", \"evil/../x\"]\n",
+            "[auto_merge]\nadopt_bot_authors = [\"dependabot\", \"*\"]\n",
+        ] {
+            let guards = EjectionGuards::from_table(&table(raw), false);
+            assert!(guards.adopt_bot_authors.is_empty(), "{raw:?}");
+            assert!(guards.adopt_bot_authors_error.is_some(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn adopt_bot_authors_is_read_from_the_base_and_lost_when_unreadable() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let served = |argv: &[String]| {
+            asked.borrow_mut().push(argv.join(" "));
+            Ok("[auto_merge]\nadopt_bot_authors = [\"dependabot\"]\n".to_owned())
+        };
+        let guards = EjectionGuards::from_config(&served, "o/r", "main", false);
+        assert_eq!(guards.adopt_bot_authors, vec!["dependabot".to_owned()]);
+        assert!(
+            asked
+                .borrow()
+                .iter()
+                .all(|argv| argv.contains("contents/.shipyard/config.toml?ref=main")),
+            "the list comes from the base ref only: {:?}",
+            asked.borrow()
+        );
+        let failing = |_: &[String]| Err("HTTP 502: Bad Gateway".to_owned());
+        assert!(
+            EjectionGuards::from_config(&failing, "o/r", "main", false)
+                .adopt_bot_authors
+                .is_empty()
+        );
+        let malformed = |_: &[String]| Ok("[auto_merge\nadopt_bot_authors = [".to_owned());
+        assert!(
+            EjectionGuards::from_config(&malformed, "o/r", "main", false)
+                .adopt_bot_authors
+                .is_empty()
+        );
     }
 }

@@ -189,6 +189,19 @@ pub(super) fn apply_repo_plan(
         None
     };
     let policy = pass_policy(actions, args, observation);
+    // A bot the base adopts is read in full now that its list is known; see
+    // `with_adoptable_bot_checks`.
+    let (adopted_observation, bot_adoption_errors) = super::observation::with_adoptable_bot_checks(
+        actions,
+        observation,
+        &policy,
+        args.pass_deadline,
+    );
+    let observation = adopted_observation.as_ref().unwrap_or(observation);
+    let bot_adoption_errors = bot_adoption_errors
+        .into_iter()
+        .chain(policy.ejection_guards.adopt_bot_authors_error.clone())
+        .collect::<Vec<_>>();
     // Solo entry, before any admission: while a ready solo pull request
     // holds the repository, nothing else is enqueued or armed. Reads nothing
     // for a repository with no setting. See `solo_entry`.
@@ -695,6 +708,7 @@ pub(super) fn apply_repo_plan(
     let mq_stall_errors = mq_stall_status.errors();
     let mut unhealthy = (args.preempt_capacity && observation.preemption_error.is_some())
         || !mq_stall_errors.is_empty()
+        || !bot_adoption_errors.is_empty()
         || native_arm_failed
         || infra_rerun_failed
         || pr_mutation_failed
@@ -847,6 +861,7 @@ pub(super) fn apply_repo_plan(
                 .chain(wedge_observation_error)
                 .chain(superseded_rate_limit)
                 .chain(mq_stall_errors)
+                .chain(bot_adoption_errors)
                 .collect(),
         },
         unhealthy,

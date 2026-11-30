@@ -1890,3 +1890,291 @@ fn the_status_app_setting_refuses_github_actions_and_malformed_tables() {
         assert!(parse(bad).is_err(), "{bad}");
     }
 }
+
+mod bot_adoption {
+    //! `[auto_merge] adopt_bot_authors`: an unlabeled bot pull request is
+    //! adopted only at a head that is admissible now.
+    use super::*;
+
+    const ACTIONS_APP: u64 = 15368;
+
+    fn bound(name: &str, conclusion: Option<&str>) -> StewardCheck {
+        StewardCheck {
+            app_id: Some(ACTIONS_APP),
+            ..check(
+                name,
+                if conclusion.is_some() {
+                    "COMPLETED"
+                } else {
+                    "IN_PROGRESS"
+                },
+                conclusion,
+            )
+        }
+    }
+
+    /// v8-builder's shape: no merge queue, `review-verdict` and the CI
+    /// checks required and bound to GitHub Actions, the managed-label policy
+    /// the CLI always runs, and the bot list from the base config.
+    fn policy(adopt: &[&str]) -> StewardPolicy {
+        let ejection_guards = EjectionGuards {
+            adopt_bot_authors: adopt.iter().map(|bot| (*bot).to_owned()).collect(),
+            ..EjectionGuards::default()
+        };
+        StewardPolicy {
+            merge_queue: false,
+            managed_label: Some("shipyard:managed".to_owned()),
+            required_checks: ["review-verdict", "unit-tests"]
+                .into_iter()
+                .map(|context| RequiredCheck {
+                    context: context.to_owned(),
+                    app_id: Some(ACTIONS_APP),
+                })
+                .collect(),
+            ejection_guards,
+            ..queue_policy()
+        }
+    }
+
+    fn dependabot_pr() -> StewardPullRequest {
+        StewardPullRequest {
+            author: Some("app/dependabot".to_owned()),
+            head_branch: "dependabot/github_actions/github-actions-1".to_owned(),
+            labels: vec!["dependencies".to_owned(), "shipyard:unmanaged".to_owned()],
+            checks: vec![
+                bound("review-verdict", Some("SUCCESS")),
+                bound("unit-tests", Some("SUCCESS")),
+            ],
+            ..green_pr()
+        }
+    }
+
+    fn decide(pr: &StewardPullRequest, policy: &StewardPolicy) -> StewardDecision {
+        classify_pr(pr, policy, &BTreeMap::new())
+    }
+
+    #[test]
+    fn an_approved_green_bot_head_is_admitted_when_the_base_adopts_the_bot() {
+        assert_eq!(
+            decide(&dependabot_pr(), &policy(&["dependabot"])),
+            StewardDecision::ArmMergeQueue
+        );
+    }
+
+    #[test]
+    fn a_bot_the_base_does_not_list_stays_unmanaged() {
+        for adopt in [&[][..], &["renovate"][..]] {
+            assert_eq!(
+                decide(&dependabot_pr(), &policy(adopt)),
+                StewardDecision::Unmanaged,
+                "{adopt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_person_or_unknown_author_named_like_the_bot_stays_unmanaged() {
+        for author in [
+            Some("dependabot"),
+            Some("dependabot[bot]"),
+            Some("app/dependabot-fork"),
+            Some("app/"),
+            None,
+        ] {
+            let pr = StewardPullRequest {
+                author: author.map(str::to_owned),
+                ..dependabot_pr()
+            };
+            assert_eq!(
+                decide(&pr, &policy(&["dependabot"])),
+                StewardDecision::Unmanaged,
+                "{author:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bot_head_that_is_not_admissible_stays_unmanaged() {
+        let adopt = policy(&["dependabot"]);
+        let cases: Vec<(&str, StewardPullRequest)> = vec![
+            (
+                "verdict pending",
+                StewardPullRequest {
+                    checks: vec![
+                        bound("review-verdict", None),
+                        bound("unit-tests", Some("SUCCESS")),
+                    ],
+                    ..dependabot_pr()
+                },
+            ),
+            (
+                "verdict HOLD",
+                StewardPullRequest {
+                    checks: vec![
+                        bound("review-verdict", Some("FAILURE")),
+                        bound("unit-tests", Some("SUCCESS")),
+                    ],
+                    ..dependabot_pr()
+                },
+            ),
+            (
+                "verdict from another producer",
+                StewardPullRequest {
+                    checks: vec![
+                        StewardCheck {
+                            app_id: Some(1),
+                            ..bound("review-verdict", Some("SUCCESS"))
+                        },
+                        bound("unit-tests", Some("SUCCESS")),
+                    ],
+                    ..dependabot_pr()
+                },
+            ),
+            (
+                "required check red",
+                StewardPullRequest {
+                    checks: vec![
+                        bound("review-verdict", Some("SUCCESS")),
+                        bound("unit-tests", Some("FAILURE")),
+                    ],
+                    ..dependabot_pr()
+                },
+            ),
+            (
+                "checks never read",
+                StewardPullRequest {
+                    checks: Vec::new(),
+                    ..dependabot_pr()
+                },
+            ),
+            (
+                "draft",
+                StewardPullRequest {
+                    draft: true,
+                    ..dependabot_pr()
+                },
+            ),
+            (
+                "conflicting",
+                StewardPullRequest {
+                    merge_state: "DIRTY".to_owned(),
+                    ..dependabot_pr()
+                },
+            ),
+        ];
+        for (name, pr) in cases {
+            assert_eq!(decide(&pr, &adopt), StewardDecision::Unmanaged, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_disagreeing_approval_status_keeps_the_bot_unmanaged() {
+        let mut pr = dependabot_pr();
+        // A newer HOLD status from a producer the bound rule does not select:
+        // the required check stays green, but the verdict disagrees.
+        pr.checks.push(StewardCheck {
+            source: StewardCheckSource::StatusContext,
+            app_id: Some(1),
+            observed_at: Some("2026-11-08T00:00:00Z".to_owned()),
+            ..check("review-verdict", "COMPLETED", Some("FAILURE"))
+        });
+        let mut no_adoption = policy(&[]);
+        no_adoption.managed_label = None;
+        assert_eq!(
+            decide(&pr, &no_adoption),
+            StewardDecision::RequiredFailed {
+                contexts: vec!["review-verdict (commit status)".to_owned()]
+            },
+            "the fixture must leave the bound required check green"
+        );
+        // On either merge path: a merge-queue base has no exact-head merge
+        // refusal of its own, so adoption must read the verdict itself.
+        for merge_queue in [false, true] {
+            let mut adopt = policy(&["dependabot"]);
+            adopt.merge_queue = merge_queue;
+            assert_eq!(
+                decide(&pr, &adopt),
+                StewardDecision::Unmanaged,
+                "merge_queue={merge_queue}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_approval_rule_not_bound_to_an_app_never_adopts() {
+        for merge_queue in [false, true] {
+            let mut adopt = policy(&["dependabot"]);
+            adopt.merge_queue = merge_queue;
+            for rule in &mut adopt.required_checks {
+                if rule.context == "review-verdict" {
+                    rule.app_id = None;
+                }
+            }
+            assert_eq!(
+                decide(&dependabot_pr(), &adopt),
+                StewardDecision::Unmanaged,
+                "merge_queue={merge_queue}"
+            );
+            // And with no approval rule at all.
+            adopt
+                .required_checks
+                .retain(|rule| rule.context != "review-verdict");
+            assert_eq!(
+                decide(&dependabot_pr(), &adopt),
+                StewardDecision::Unmanaged,
+                "merge_queue={merge_queue}, no approval rule"
+            );
+        }
+    }
+
+    #[test]
+    fn a_merge_queue_base_adopts_an_approved_head_and_keeps_it_queued() {
+        let mut adopt = policy(&["dependabot"]);
+        adopt.merge_queue = true;
+        assert_eq!(
+            decide(&dependabot_pr(), &adopt),
+            StewardDecision::ArmMergeQueue
+        );
+        let queued = StewardPullRequest {
+            queue_position: Some(0),
+            ..dependabot_pr()
+        };
+        assert_eq!(
+            decide(&queued, &adopt),
+            StewardDecision::Queued { position: 0 }
+        );
+        // A queued head whose approval is gone is not adopted.
+        let unapproved = StewardPullRequest {
+            checks: vec![
+                bound("review-verdict", None),
+                bound("unit-tests", Some("SUCCESS")),
+            ],
+            ..queued
+        };
+        assert_eq!(decide(&unapproved, &adopt), StewardDecision::Unmanaged);
+    }
+
+    #[test]
+    fn holds_and_opt_outs_outrank_adoption() {
+        let adopt = policy(&["dependabot"]);
+        for (label, expected) in [
+            ("shipyard:no-auto-merge", StewardDecision::OptedOut),
+            (
+                "owner-decision",
+                StewardDecision::ExcludedLabel {
+                    label: "owner-decision".to_owned(),
+                },
+            ),
+            (
+                "5·unresolved",
+                StewardDecision::ProvenanceBlocked {
+                    labels: vec!["5·unresolved".to_owned()],
+                },
+            ),
+        ] {
+            let mut pr = dependabot_pr();
+            pr.labels.push(label.to_owned());
+            assert_eq!(decide(&pr, &adopt), expected, "{label}");
+        }
+    }
+}

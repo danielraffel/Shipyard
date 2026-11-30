@@ -71,11 +71,11 @@ pub(super) fn mutate_pr_with_recovery(
     // head, so a moved head or a late HOLD is still refused fail-closed.
     if matches!(decision, StewardDecision::ArmMergeQueue)
         && let Ok((gate, _events)) = read_head_gate(context, pr, ledger)
-        && !gate.allows()
+        && !gate_admits(&gate, pr, policy)
     {
         return (
             Some("waiting_head_approval".to_owned()),
-            Some(gate.explain()),
+            Some(gate_refusal(&gate, pr, policy)),
         );
     }
     let queue_positions = match merge_queue_snapshot(
@@ -560,6 +560,37 @@ fn enqueue_pull_request_with_recovery(
     }
 }
 
+/// Whether the exact-head gate lets this head be enqueued. An adopted bot's
+/// pull request needs `Approved`; `NotRequired` is not enough for it (see
+/// [`crate::merge_steward::is_adopted_bot_pull_request`]).
+fn gate_admits(
+    gate: &crate::head_approval::HeadGate,
+    pr: &ObservedPr,
+    policy: &StewardPolicy,
+) -> bool {
+    if crate::merge_steward::is_adopted_bot_pull_request(&pr.fact, policy) {
+        matches!(gate, crate::head_approval::HeadGate::Approved { .. })
+    } else {
+        gate.allows()
+    }
+}
+
+fn gate_refusal(
+    gate: &crate::head_approval::HeadGate,
+    pr: &ObservedPr,
+    policy: &StewardPolicy,
+) -> String {
+    if gate.allows() && crate::merge_steward::is_adopted_bot_pull_request(&pr.fact, policy) {
+        format!(
+            "head {} is an adopted bot pull request and needs an exact-head approval; head \
+             approval is not required on this base, so it was not enqueued",
+            pr.fact.head_sha.get(..12).unwrap_or(&pr.fact.head_sha)
+        )
+    } else {
+        gate.explain()
+    }
+}
+
 #[allow(clippy::too_many_lines)] // The B1 approval re-read and the guarded enqueue stay together.
 fn enqueue_admitted_pull_request(
     context: &MutationApplyContext<'_>,
@@ -589,13 +620,13 @@ fn enqueue_admitted_pull_request(
                 approval_comment_id = approval.comment_id();
                 approval_app_id = approval.app_id();
             }
-            Ok((gate, events)) if gate.allows() => {
+            Ok((gate, events)) if gate_admits(&gate, pr, policy) => {
                 verdict_audit_events = events;
             }
             Ok((gate, _events)) => {
                 return (
                     Some("waiting_head_approval".to_owned()),
-                    Some(gate.explain()),
+                    Some(gate_refusal(&gate, pr, policy)),
                 );
             }
             Err(error) => return (None, Some(error)),
