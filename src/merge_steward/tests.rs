@@ -1352,6 +1352,42 @@ fn a_shipyard_hold_label_keeps_a_dirty_or_red_pr_off_the_repair_route() {
     );
 }
 
+/// Every `HOLD_LABELS` entry denies admission, in any case, and removing it
+/// readmits. The opt-out label is set to something else here, so
+/// `shipyard:no-auto-merge` is judged as a hold label, not as the opt-out.
+#[test]
+fn every_hold_labels_entry_denies_admission_and_removal_readmits() {
+    let mut policy = queue_policy();
+    policy.opt_out_label = "repo:opt-out".to_owned();
+    for held in [
+        "shipyard:hold",
+        "SHIPYARD:HOLD",
+        "shipyard:no-auto-merge",
+        "Shipyard:No-Auto-Merge",
+    ] {
+        let mut pr = green_pr();
+        assert_eq!(
+            classify_pr(&pr, &policy, &BTreeMap::new()),
+            StewardDecision::ArmMergeQueue,
+            "control: the unlabelled PR is admitted"
+        );
+        pr.labels.push(held.to_owned());
+        assert_eq!(
+            classify_pr(&pr, &policy, &BTreeMap::new()),
+            StewardDecision::ExcludedLabel {
+                label: held.to_owned()
+            },
+            "{held}"
+        );
+        pr.labels.clear();
+        assert_eq!(
+            classify_pr(&pr, &policy, &BTreeMap::new()),
+            StewardDecision::ArmMergeQueue,
+            "{held} removed"
+        );
+    }
+}
+
 #[test]
 fn a_hold_label_denies_the_exact_head_merge_path_too() {
     let mut policy = queue_policy();
