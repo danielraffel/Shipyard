@@ -1305,3 +1305,67 @@ fn read_job_asks_for_a_coloured_log() {
         vec!["vellum.mirror-install-consumer".to_owned()]
     );
 }
+
+/// A step's output as the runner prints it, the script echo and the summary
+/// carrying real colour and OSC bytes.
+fn coloured_ctest_log(header: &str, entry_prefix: &str) -> String {
+    let stamp = "2026-10-09T23:20:00.0000000Z ";
+    let mut log = String::from(
+        "2026-10-09T23:10:00.0000000Z ##[group]Run ./bootstrap.sh\n\
+         2026-10-09T23:10:00.0000000Z \x1b[36;1m./bootstrap.sh\x1b[0m\n\
+         2026-10-09T23:10:00.0000000Z ##[endgroup]\n",
+    );
+    for line in [
+        "\x1b]0;ctest\x07\x1b[31m99% tests passed, 1 tests failed out of 24365\x1b[0m",
+        header,
+        &format!("{entry_prefix}\t13700 - flaky.listed (Failed)"),
+        &format!("{entry_prefix}\t13701 - real.break (Failed)\x1b[0m"),
+        "Errors while running CTest",
+        "##[error]Process completed with exit code 8.",
+    ] {
+        log.push_str(stamp);
+        log.push_str(line);
+        log.push('\n');
+    }
+    log
+}
+
+#[test]
+fn raw_escape_bytes_outside_the_structure_parse_like_the_neutralised_log() {
+    let raw = coloured_ctest_log("The following tests FAILED:", "");
+    let started = "2026-10-09T23:10:00Z";
+    assert_eq!(
+        failed_tests_in_step(&raw, started),
+        vec!["flaky.listed".to_owned(), "real.break".to_owned()]
+    );
+}
+
+#[test]
+fn raw_escape_bytes_before_the_header_or_an_entry_fail_closed() {
+    let started = "2026-10-09T23:10:00Z";
+    let header = coloured_ctest_log("\x1b[1mThe following tests FAILED:", "");
+    assert!(failed_tests_in_step(&header, started).is_empty());
+    let entry = coloured_ctest_log("The following tests FAILED:", "\x1b[31m");
+    assert!(failed_tests_in_step(&entry, started).is_empty());
+}
+
+#[test]
+fn a_test_name_with_a_control_character_reads_as_no_tests() {
+    let log = ctest_log(&["a\x1b]0;t\x07b"]);
+    assert!(failed_tests_in_step(&log, "2026-10-09T23:10:00Z").is_empty());
+}
+
+#[test]
+fn an_error_marker_between_entries_does_not_drop_the_later_entries() {
+    let log = step_log(&[
+        "The following tests FAILED:",
+        "\t1 - flaky.listed (Failed)",
+        "Errors while running CTest",
+        "\t2 - real.break (Failed)",
+        "##[error]Process completed with exit code 8.",
+    ]);
+    assert_eq!(
+        failed_tests_in_step(&log, "2026-10-09T23:10:00Z"),
+        vec!["flaky.listed".to_owned(), "real.break".to_owned()]
+    );
+}
