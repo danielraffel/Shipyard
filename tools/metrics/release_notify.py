@@ -23,7 +23,10 @@ Fleet alerts (default off). With `enabled: true` in
 ~/.config/shipyard/fleet-alerts.json (or SHIPYARD_FLEET_ALERTS=on, or
 `--alerts`), each pass also reads an allowlist of existing detectors and posts
 one comment per normalized condition key on the coordination thread, once when
-the condition opens and once when its detector clears. See
+the condition opens and once when its detector clears. The sources include
+drain-watch's `base_held` (the base-poison hold past its bound) and, for the
+repositories in `observatory_budget_repos`, Vellum's observatory pending-count
+warning (`observatory_budget`, an early warning read with ghread). See
 docs/release-watchdog.md, "Fleet alerts".
 
 Targets file (`--targets`, else ~/.config/shipyard/release-notify-targets,
@@ -263,10 +266,19 @@ BOT_USER_ID = 288178668  # shipyard-local[bot], the author of every thread comme
 DAILY_CAP = 10  # comments a day in total; the last slot is kept for the overflow summary
 FRESH = 30 * 60  # a source older than this is unknown, never "cleared"
 EPISODES = "~/.tartci/state/serving-truth/serving-truth-episodes.json"
-DRAIN_KINDS = ("stuck_approved", "base_stalled", "merge_group_stalled")
+DRAIN_KINDS = ("stuck_approved", "base_stalled", "base_held", "merge_group_stalled")
+# Vellum's observatory pending-count warning, read from its own scheduled job's issue
+# (tools/provenance/deadline_warning.py on the default branch, posted by GITHUB_TOKEN).
+OBSERVATORY_TITLE = "Observatory events due for classification within 24 hours"
+OBSERVATORY_AUTHOR = "github-actions[bot]"
+OBSERVATORY_LABEL = "shipyard:needs-agent"
+OBSERVATORY_PRESSURE = re.compile(r"(\d+) observations are pending, at or above the warning level "
+                                  r"(\d+) of the limit (\d+)\.")
+OBSERVATORY_PAGES = 5
 MARK = re.compile(r"<!--\s*fleet-alert key=(\S+) event=(open|close|overflow)"
                   r"(?: source=(\S+))?(?: id=(\S+))?\s*-->")
 MAX_PAGES = 30
+REPO_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.][A-Za-z0-9_.-]*$")
 UNSAFE = re.compile(r"[^A-Za-z0-9._:/#@+=-]")
 INVARIANT = re.compile(r"^(\d{8}T\d{6}Z) (\S+) rc=.*? invariants=(\S+)")
 
@@ -318,12 +330,76 @@ def drain_conditions(data: object, open_keys: set | frozenset = frozenset()) -> 
             continue
         seen.add(norm)
         lines = [str(e)[:200] for e in (st.get("evidence") or [])[:3]]
+        if kind_of(key) == "base_held" and st.get("detail"):
+            # How long and how many PRs change every run; the evidence keeps first sightings.
+            lines = [str(st["detail"])[:600], *lines[1:]]
         if st.get("issue"):
             lines.append(f"drain-watch issue: https://github.com/danielraffel/Shipyard/issues/{st['issue']}")
         out.append({"key": normalize_drain_key(key), "source": "drain_watch",
                     "title": f"drain-watch {key.split(':', 1)[0]} {normalize_drain_key(key).split(':', 1)[1]}",
                     "lines": lines})
     return out
+
+
+def kind_of(key: str) -> str:
+    return key.split(":", 1)[0]
+
+
+def observatory_condition(repo: str, issues: list[dict]) -> list[dict]:
+    """The observatory_budget early warning for `repo`, from its own warning issue: the
+    pending count at or above the warning level, before the limit fails pushes to main.
+    Only an open issue with the exact title, written by GitHub Actions, counts. An issue
+    that names pending pressure in words this does not parse is an error, never a clear."""
+    out = []
+    for issue in issues:
+        user = issue.get("user") or {}
+        if (issue.get("title") != OBSERVATORY_TITLE or "pull_request" in issue
+                or user.get("login") != OBSERVATORY_AUTHOR or user.get("type") != "Bot"):
+            continue
+        body = issue.get("body") or ""
+        m = OBSERVATORY_PRESSURE.search(body)
+        if not m:
+            if "observations are pending" in body:
+                raise ValueError(f"{repo}#{issue.get('number')}: pending-count sentence not recognised")
+            continue
+        count, warning, limit = (int(x) for x in m.groups())
+        over = (f"over the limit {limit}: pushes to main and release tags fail provenance-verify"
+                if count > limit else f"under the limit {limit}: classify before pushes to main fail")
+        out.append({"key": alert_key("observatory_budget", repo), "source": f"observatory_budget:{repo}",
+                    "title": f"observatory_budget on {repo}: {count} pending events, warning level {warning}",
+                    "lines": ["cause: observatory_budget (pending observation events at or above the warning level)",
+                              over,
+                              "next_action: open classification PRs (a disposition per pending event, "
+                              "provenance/pulp-observatory/README.md)",
+                              f"warning issue: {issue.get('html_url', '')}"]})
+        break
+    return out
+
+
+def read_repo_issues(ghread: str, ghapp: str, repo: str) -> list[dict]:
+    """The open issues of `repo` carrying the warning issue's label. Generous-Corp reads go through ghread (its own budget);
+    ghread refuses other owners (exit 75), which fall back to ghapp, as does a host
+    without ghread. A full last page is
+    an incomplete read."""
+    out: list[dict] = []
+    for page in range(1, OBSERVATORY_PAGES + 1):
+        # deadline_warning.py labels its issue on every create and edit: one page a pass.
+        path = f"repos/{repo}/issues?state=open&labels={OBSERVATORY_LABEL}&per_page=100&page={page}"
+        try:
+            r = subprocess.run([ghread, "api", path], capture_output=True, text=True, timeout=60)
+        except FileNotFoundError:  # no ghread on this host
+            r = subprocess.CompletedProcess([ghread], 75, "", "")
+        if r.returncode == 75:
+            r = subprocess.run([ghapp, "api", path], capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError(f"issues read exit {r.returncode}: {r.stderr.strip()[:120]}")
+        batch = json.loads(r.stdout)
+        if not isinstance(batch, list):
+            raise ValueError("issues read is not a list")
+        out += batch
+        if len(batch) < 100:
+            return out
+    raise RuntimeError(f"open issues incomplete after {OBSERVATORY_PAGES} pages")
 
 
 def split_ids(value: str) -> list[str]:
@@ -409,7 +485,7 @@ def overflow_body(keys: list[str], day: str, nonce: str = "") -> str:
 
 def load_alert_config(path: str | None) -> dict:
     cfg = {"enabled": False, "thread": THREAD, "bot_user_id": BOT_USER_ID, "daily_cap": DAILY_CAP,
-           "serving_truth_hosts": ["local"]}
+           "serving_truth_hosts": ["local"], "observatory_budget_repos": []}
     try:
         with open(path or home(".config", "shipyard", "fleet-alerts.json")) as fh:
             loaded = json.load(fh)
@@ -424,6 +500,9 @@ def load_alert_config(path: str | None) -> dict:
         cfg["enabled"] = False
     cfg["serving_truth_hosts"] = [h for h in cfg["serving_truth_hosts"]
                                   if isinstance(h, str) and SAFE.match(h)]
+    repos = cfg["observatory_budget_repos"]
+    cfg["observatory_budget_repos"] = [r for r in (repos if isinstance(repos, list) else [])
+                                       if isinstance(r, str) and REPO_NAME.match(r)]
     return cfg
 
 
@@ -478,6 +557,13 @@ def gather(cfg: dict, a: argparse.Namespace, now: float,
         ok.add("drain_watch")
     except (OSError, ValueError, RuntimeError) as exc:
         errors.append(f"drain_watch: {str(exc)[:100]}")
+    for repo in cfg.get("observatory_budget_repos") or []:
+        try:
+            issues = read_repo_issues(getattr(a, "ghread", "ghread"), getattr(a, "ghapp", "ghapp"), repo)
+            conds += observatory_condition(repo, issues)
+            ok.add(f"observatory_budget:{repo}")
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            errors.append(f"observatory_budget:{repo}: {str(exc)[:100]}")
     try:
         found, seen, bad = invariant_conditions(read_fresh(a.summary, now, tail=512 * 1024), now)
         conds, ok = conds + found, ok | seen
@@ -703,6 +789,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repo", default=REPO)
     ap.add_argument("--interval", type=float, default=600)
     ap.add_argument("--ghapp", default=os.environ.get("RELEASE_NOTIFY_GHAPP", "ghapp"))
+    ap.add_argument("--ghread", default=os.environ.get("RELEASE_NOTIFY_GHREAD", "ghread"),
+                    help="read-only GitHub client for other repositories (observatory_budget)")
     ap.add_argument("--cmux", default=os.environ.get("RELEASE_NOTIFY_CMUX", "cmux"))
     ap.add_argument("--alerts", action="store_true", help="enable fleet alerts for this run")
     ap.add_argument("--alerts-config", help="default ~/.config/shipyard/fleet-alerts.json")

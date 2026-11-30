@@ -1122,3 +1122,85 @@ fn the_invariant_is_absent_when_recovery_publication_is_off() {
             .all(|invariant| invariant.id != RECOVERY_CONSUMER)
     );
 }
+
+const FORGE_TRIGGER: &str = "\
+name: build-trigger
+on: [push]
+jobs:
+  macos:
+    uses: Generous-Corp/forge/.github/workflows/build.yml@main
+";
+const FORGE_BUILD: &str = "\
+name: build
+on:
+  workflow_call:
+jobs:
+  macos:
+    runs-on: [self-hosted, macos]
+    steps:
+      - run: make
+";
+
+fn reusable_fixture(trigger: &str, build: &str) -> Fixture {
+    let mut fixture = Fixture::clean();
+    fixture.repo = "Generous-Corp/forge";
+    fixture.required = vec![required("macos / macos")];
+    fixture.head_checks = BTreeSet::new();
+    fixture.workflows = Ok(vec![
+        format!("# shipyard-file: build-trigger.yml\n{trigger}"),
+        format!("# shipyard-file: build.yml\n{build}"),
+    ]);
+    fixture
+}
+
+#[test]
+fn a_reusable_workflow_call_produces_caller_slash_callee() {
+    let fixture = reusable_fixture(FORGE_TRIGGER, FORGE_BUILD);
+    assert!(find(&fixture.evaluate(), PRODUCER).ok);
+}
+
+#[test]
+fn a_caller_job_without_uses_does_not_produce_a_slash_context() {
+    let trigger = "jobs:\n  macos:\n    runs-on: x\n    steps:\n      - run: true\n";
+    let fixture = reusable_fixture(trigger, FORGE_BUILD);
+    assert!(find(&fixture.evaluate(), PRODUCER).incident());
+    // Control: the same files with `uses:` produce it.
+    assert!(
+        find(
+            &reusable_fixture(FORGE_TRIGGER, FORGE_BUILD).evaluate(),
+            PRODUCER
+        )
+        .ok
+    );
+}
+
+#[test]
+fn a_local_callee_without_the_named_job_does_not_produce() {
+    let build = FORGE_BUILD.replace("  macos:", "  linux:");
+    let fixture = reusable_fixture(FORGE_TRIGGER, &build);
+    assert!(find(&fixture.evaluate(), PRODUCER).incident());
+    // Control: the right callee job produces it.
+    assert!(
+        find(
+            &reusable_fixture(FORGE_TRIGGER, FORGE_BUILD).evaluate(),
+            PRODUCER
+        )
+        .ok
+    );
+}
+
+#[test]
+fn a_cross_repository_call_is_accepted_on_the_caller_job() {
+    let mut fixture = reusable_fixture(FORGE_TRIGGER, FORGE_BUILD);
+    fixture.repo = "other/repo";
+    fixture.workflows = Ok(vec![FORGE_TRIGGER.to_owned()]);
+    assert!(find(&fixture.evaluate(), PRODUCER).ok);
+}
+
+#[test]
+fn a_named_caller_job_and_local_path_are_followed() {
+    let trigger = "jobs:\n  call:\n    name: Mac\n    uses: ./.github/workflows/build.yml\n";
+    let mut fixture = reusable_fixture(trigger, FORGE_BUILD);
+    fixture.required = vec![required("Mac / macos")];
+    assert!(find(&fixture.evaluate(), PRODUCER).ok);
+}

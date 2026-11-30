@@ -1395,6 +1395,87 @@ fn checks_are_consulted(pr: &ObservedPr) -> bool {
         || is_implicitly_managed(&pr.fact)
 }
 
+/// `observation` with the complete check set of every pull request from a
+/// bot the base adopts (`[auto_merge] adopt_bot_authors`) that the census
+/// left unhydrated, or `None` when there is none.
+///
+/// The census reads checks only for managed pull requests
+/// ([`checks_are_consulted`]), and an adopted bot's pull request is
+/// unmanaged until classification sees an admissible head, so the pass reads
+/// these few heads here, once it knows the base's list. A repository that
+/// adopts no bot reads nothing more, and neither does a row that cannot be
+/// adopted on its census facts ([`could_adopt_on_census_facts`]).
+///
+/// The reads are bounded like the census: nothing is read once `deadline`
+/// has passed, and the first rate-limited answer stops the rest. A head
+/// whose checks were not read keeps none, which classifies `Unmanaged`; a
+/// failed read is returned, never guessed past.
+pub(super) fn with_adoptable_bot_checks(
+    actions: &GitHubActions,
+    observation: &RepoObservation,
+    policy: &crate::merge_steward::StewardPolicy,
+    deadline: Option<Instant>,
+) -> (Option<RepoObservation>, Vec<String>) {
+    let candidates = observation
+        .prs
+        .iter()
+        .enumerate()
+        .filter(|(_, pr)| {
+            !checks_are_consulted(pr)
+                && crate::merge_steward::is_adoptable_bot_author(&pr.fact, policy)
+                && could_adopt_on_census_facts(pr, policy)
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return (None, Vec::new());
+    }
+    let mut adopted = observation.clone();
+    let mut errors = Vec::new();
+    for index in candidates {
+        let pr = &mut adopted.prs[index];
+        pr.fact.checks.clear();
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            break;
+        }
+        if let Err(error) = hydrate_complete_head_checks(actions, &adopted.repo, pr, deadline) {
+            pr.fact.checks.clear();
+            let rate_limited = super::pass_budget::is_rate_limited(&error);
+            errors.push(format!(
+                "adopted bot pull request #{} checks unreadable: {error}",
+                pr.fact.number
+            ));
+            if rate_limited {
+                break;
+            }
+        }
+    }
+    (Some(adopted), errors)
+}
+
+/// Whether a bot's pull request could still be adopted on what the census
+/// already shows: a full head that is not a draft, not conflicting, and
+/// carries no opt-out, hold or provenance label. A queued row is kept: an
+/// adopted queued head needs its checks to report `Queued`.
+fn could_adopt_on_census_facts(
+    pr: &ObservedPr,
+    policy: &crate::merge_steward::StewardPolicy,
+) -> bool {
+    let fact = &pr.fact;
+    is_full_sha(&fact.head_sha)
+        && !fact.draft
+        && !matches!(
+            fact.merge_state.to_ascii_uppercase().as_str(),
+            "DIRTY" | "CONFLICTING"
+        )
+        && !fact
+            .labels
+            .iter()
+            .any(|label| label.eq_ignore_ascii_case(&policy.opt_out_label))
+        && crate::merge_steward::excluded_admission_label(&fact.labels).is_none()
+        && crate::merge_steward::matching_provenance_blockers(fact, policy).is_empty()
+}
+
 fn hydrate_complete_head_checks(
     actions: &GitHubActions,
     repo: &str,

@@ -1,0 +1,35 @@
+[
+ {
+  "number": 821,
+  "title": "Observatory events due for classification within 24 hours",
+  "html_url": "https://github.com/Generous-Corp/vellum/issues/821",
+  "user": {
+   "login": "github-actions[bot]",
+   "id": 41898282,
+   "type": "Bot"
+  },
+  "body": "72 observations are pending, at or above the warning level 15 of the limit 20. At the limit, pushes to `main` fail `provenance-verify`; each needs a disposition, and a coalescing evidence PR does not clear them.\n\n| event | commit | class | lane | deadline | hours left | action |\n| --- | --- | --- | --- | --- | --- | --- |\n| obs-1 | `abc123def` x | port | `someone` | 2026-12-01T00:00:00Z | 30 | Classify with a resolution event (a disposition) |\n"
+ },
+ {
+  "number": 830,
+  "title": "Observatory events due for classification within 24 hours",
+  "html_url": "https://github.com/Generous-Corp/vellum/issues/830",
+  "user": {
+   "login": "someone",
+   "id": 5,
+   "type": "User"
+  },
+  "body": "99 observations are pending, at or above the warning level 15 of the limit 20. At the limit, pushes to `main` fail `provenance-verify`; each needs a disposition, and a coalescing evidence PR does not clear them.\n\n| event | commit | class | lane | deadline | hours left | action |\n| --- | --- | --- | --- | --- | --- | --- |\n| obs-1 | `abc123def` x | port | `someone` | 2026-12-01T00:00:00Z | 30 | Classify with a resolution event (a disposition) |\n"
+ },
+ {
+  "number": 812,
+  "title": "Observatory events overdue for classification",
+  "html_url": "https://github.com/Generous-Corp/vellum/issues/812",
+  "user": {
+   "login": "github-actions[bot]",
+   "id": 41898282,
+   "type": "Bot"
+  },
+  "body": "3 pending observation event(s) are past their classification deadline."
+ }
+]

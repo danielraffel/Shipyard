@@ -376,6 +376,120 @@ class BaseStalledTests(Base):
         self.assertEqual(self.store()["issues"][0]["state"], "closed")
         self.assertNotIn("base_stalled:acme/repo@base-old", self.state()["findings"])
 
+VELLUM_CAUSE = "observatory-verify concluded 'failure'; provenance-verify is the required observatory gate"
+
+
+class BaseHeldTests(Base):
+    """The base-poison hold keeping approved, green PRs out of the queue past its bound."""
+
+    def held_tick(self, t, held=(868, 869), token="held_base_poisoned:provenance-verify", errors=False):
+        prs = [{"number": n, "head_sha": f"h{n}", "blocked_on": "admission_pending", "mutation": token,
+                "since": None, "next_action": {"actor": "steward", "action": "x", "stop": False}} for n in held]
+        prs.append({"number": 1, "head_sha": "h1", "blocked_on": "required_pending", "mutation": None,
+                    "since": None, "next_action": {"actor": "ci", "action": "x", "stop": False}})
+        repo = {"repo": REPO, "prs": prs, "errors": ["boom"] if errors else [],
+                "base_poison": {"confirmed": ["provenance-verify"] if held else [],
+                                "health": {"state": "poisoned", "contexts": [
+                                    {"context": "provenance-verify", "first_error": VELLUM_CAUSE, "groups": []}]}}}
+        (self.log / f"{REPO.replace('/', '_')}-{stamp(t)}.json").write_text(json.dumps({"repos": [repo]}))
+
+    def held_for(self, minutes, step=5, end=NOW, **kw):
+        for m in range(minutes, -1, -step):
+            self.held_tick(end - dt.timedelta(minutes=m), **kw)
+
+    def held_findings(self, now=NOW):
+        _, _, findings = self.run_once(now)
+        return [f for f in findings if f["kind"] == "base_held"]
+
+    def test_a_hold_under_the_bound_is_quiet(self):
+        self.held_for(25)
+        self.assertEqual(self.held_findings(), [])
+
+    def test_a_hold_past_the_bound_names_check_age_count_and_cause(self):
+        self.held_for(40)
+        found = self.held_findings()
+        self.assertEqual([f["key"] for f in found], ["base_held:acme/repo"])
+        detail = found[0]["detail"]
+        for want in ("provenance-verify", "40m", "2 PR(s) held: acme/repo#868, acme/repo#869", f"`{VELLUM_CAUSE}`"):
+            self.assertIn(want, detail)
+        self.held_tick(NOW + dt.timedelta(minutes=5))
+        self.run_once(NOW + dt.timedelta(minutes=5))
+        issues = self.store()["issues"]
+        self.assertEqual(len(issues), 1, "one issue per episode, on the second sighting")
+        self.assertIn("<!-- drain-watch:base_held:acme/repo -->", issues[0]["body"])
+        st = self.state()["findings"]["base_held:acme/repo"]
+        self.assertIn("45m", st["detail"], "the state keeps the newest reading")
+
+    def test_a_dry_run_would_hold_holds_nothing(self):
+        self.held_for(60, token="would_hold_base_poisoned:provenance-verify")
+        self.assertEqual(self.held_findings(), [])
+
+    def test_a_compound_mutation_still_counts_as_held(self):
+        self.held_for(40, token="label_added,held_base_poisoned:provenance-verify")
+        self.assertEqual(len(self.held_findings()), 1)
+
+    def test_an_unreadable_tick_neither_breaks_nor_extends_the_hold(self):
+        for m in (40, 35):
+            self.held_tick(NOW - dt.timedelta(minutes=m))
+        self.held_tick(NOW - dt.timedelta(minutes=30), errors=True)
+        self.held_for(25)
+        found = self.held_findings()
+        self.assertEqual(len(found), 1)
+        self.assertIn("40m", found[0]["detail"])
+
+    def test_a_readable_tick_that_holds_nothing_ends_the_episode(self):
+        self.held_for(60, end=NOW - dt.timedelta(minutes=25))
+        self.held_tick(NOW - dt.timedelta(minutes=20), held=())
+        self.held_for(15)
+        self.assertEqual(self.held_findings(), [])
+
+    def test_stale_ticks_never_clear_an_open_hold(self):
+        self.held_for(40)
+        self.run_once(NOW)
+        self.held_tick(NOW + dt.timedelta(minutes=5))
+        self.run_once(NOW + dt.timedelta(minutes=5))
+        for m in (45, 50, 55, 60, 65):  # well past CLEAR_RUNS runs with only stale ticks
+            self.run_once(NOW + dt.timedelta(minutes=m))
+        self.assertEqual(self.store()["issues"][0]["state"], "open")
+        self.assertIn("base_held:acme/repo", self.state()["findings"])
+
+    def test_an_unreadable_newest_tick_keeps_the_hold_open(self):
+        self.held_for(40)
+        self.run_once(NOW)
+        self.held_tick(NOW + dt.timedelta(minutes=5))
+        self.run_once(NOW + dt.timedelta(minutes=5))
+        for m in (10, 15, 20, 25):
+            self.held_tick(NOW + dt.timedelta(minutes=m), held=(), errors=True)
+            self.run_once(NOW + dt.timedelta(minutes=m))
+        self.assertEqual(self.store()["issues"][0]["state"], "open")
+
+    def test_a_fresh_tick_that_holds_nothing_clears_it(self):
+        self.held_for(40)
+        self.run_once(NOW)
+        self.held_tick(NOW + dt.timedelta(minutes=5))
+        self.run_once(NOW + dt.timedelta(minutes=5))
+        self.held_tick(NOW + dt.timedelta(minutes=10), held=())
+        self.run_once(NOW + dt.timedelta(minutes=10))
+        self.assertEqual(self.store()["issues"][0]["state"], "closed")
+        self.assertNotIn("base_held:acme/repo", self.state()["findings"])
+
+    def test_the_bound_is_configurable(self):
+        self.held_for(40)
+        old = dw.BASE_HELD
+        dw.BASE_HELD = dt.timedelta(minutes=60)
+        self.addCleanup(setattr, dw, "BASE_HELD", old)
+        self.assertEqual(self.held_findings(), [])
+
+    def test_a_bound_past_the_stall_window_still_dates_the_hold(self):
+        old = dw.BASE_HELD
+        dw.BASE_HELD = dt.timedelta(minutes=180)
+        self.addCleanup(setattr, dw, "BASE_HELD", old)
+        self.held_for(200, step=10)
+        found = self.held_findings()
+        self.assertEqual(len(found), 1)
+        self.assertIn("200m", found[0]["detail"])
+
+
 class TranscriptAndTimeTests(Base):
     def test_transcripts_are_not_scanned_but_runner_lines_are(self):
         (self.fleet / "repair.last-output.txt").write_text(

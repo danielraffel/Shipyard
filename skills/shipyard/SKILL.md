@@ -4181,7 +4181,48 @@ head, workstream, context, or disposition and increments the durable ownership
 generation; ordinary invocations never adopt another session implicitly.
 The apply-mode steward inventories all other open PRs as `unmanaged`, adds the
 explanatory `shipyard:unmanaged` label, but never enqueues, reruns, cancels, or
-signals recovery for them. A managed semantic blocker receives one deduplicated
+signals recovery for them.
+
+A bot's pull request (Dependabot, Renovate) has no agent session to hand it
+off. A base can let the steward adopt named bots itself by setting, in the
+base branch's `.shipyard/config.toml`:
+
+```toml
+[auto_merge]
+adopt_bot_authors = ["dependabot"]   # default: none
+```
+
+The steward then admits an unlabeled pull request whose GitHub author is that
+App (`app/dependabot`; a person's login never matches) only at a head that is
+admissible now: the approval context (`review-verdict`) is a required check
+bound to an app, no newer approval status disagrees, every required check is
+green at that exact head, and the exact-head approval gate returns `Approved`
+(an adopted head is never admitted on `NotRequired`, on either the enqueue or
+the direct-merge path, so a `review-verdict` job in the head's own workflow is
+never enough). It merges (or enqueues) that head through the same live
+revalidation as any other. Any other state stays `unmanaged`: no rerun,
+recovery signal or wake for a bot's pull request. Holds, `shipyard:no-auto-merge`
+and provenance labels still win.
+
+Adoption is keyed on who **opened** the pull request, not on who wrote the
+head commit. A person who pushes onto a Dependabot branch leaves it adoptable;
+the reviewer's verdict for that exact head is then the only guard, so review
+it as the code it is. List only an App that nothing else can author as: never
+a shared identity such as `github-actions`, which any workflow with
+`pull-requests: write` can open pull requests as.
+
+Adoption writes no handoff record, but it does change the pull request: when
+the decision stops being `unmanaged` the steward removes `shipyard:unmanaged`,
+and like any head it owns it disarms a native auto-merge request armed on an
+adopted head before admitting it. The list is read only from the base ref,
+once per pass. The extra check reads are bounded: only a listed bot's pull
+request that could still be adopted on its census facts (not a draft, not
+conflicting, no opt-out, hold or provenance label) is read, nothing is read
+once the pass deadline has passed, and the first rate-limited answer stops the
+rest. A list that is not an array of bot logins adopts nothing, and it and any
+failed check read are reported in the pass's `errors` and mark it unhealthy.
+
+A managed semantic blocker receives one deduplicated
 `shipyard:needs-agent` label plus failed `shipyard/steward-recovery` status;
 healthy deterministic progress clears the signal. This lets a cheap recovery
 agent handle exceptions without spending model tokens on polling.
@@ -6223,15 +6264,24 @@ the back` or `... is NOT queued`.
 
 `src/base_health/merge_group.rs` judges the base from merge groups rather
 than from main or its tip: `actions/runs?event=merge_group` (one page,
-distinct `gh-readonly-queue/<base>/` heads, at most six), each head's check
-runs (stopping once every required context passed in its newest verdict),
+distinct `gh-readonly-queue/<base>/` heads, at most six), each head's
+`actions/runs?head_sha=<head>&event=merge_group` check suites and all of its
+check runs (paged to `total_count`, at most five pages, else `Unknown`; a
+merged head's own group runs are the oldest rows) (stopping once every
+required context passed in its newest verdict),
 `compare/<base>...<head>` merge-commit subjects for the pull-request sets of
 groups in a failing streak only, and the poisoned check's first failure
 annotation that is not GitHub's generic `Process completed with exit code`
 line. Poisoned = at least two consecutive failures of one required context
 (cancelled or running checks neither break nor extend a streak) whose
 pull-request sets differ and share no pull request; stale after two hours;
-cleared by the next pass. `[base_health] merge_group_hold` (`off` / `dry-run`
+cleared by the next pass. A GitHub Actions check run counts only when its
+`check_suite.id` is one of that head's merge-group suites: a merged group's
+head becomes the base tip, and a later `push` run on it (Vellum's
+`provenance-verify` fails on push while its ledger budget is over) is no
+verdict for the group, passing or failing. An unreadable, truncated or
+suiteless association read is `Unknown`; other integrations' check runs keep
+the name-and-app rule. `[base_health] merge_group_hold` (`off` / `dry-run`
 default on a merge-queue base / `on`) and `auto_jump` are read with the
 ejection guards from the base's `.shipyard/config.toml`
 (`EjectionGuards::base_poison`); a typo falls back to dry-run and off.

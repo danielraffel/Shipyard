@@ -240,8 +240,8 @@ class SourceParseTests(unittest.TestCase):
     def test_drain_watch_allowlist_runs_and_head_free_keys(self) -> None:
         conds = rn.drain_conditions(json.loads((FIX / "drain-watch-state.json").read_text()))
         self.assertEqual(sorted(c["key"] for c in conds), [
-            "base_stalled:Generous-Corp/pulp", "merge_group_stalled:Generous-Corp/pulp",
-            "stuck_approved:Generous-Corp/vellum#811"])
+            "base_held:Generous-Corp/vellum", "base_stalled:Generous-Corp/pulp",
+            "merge_group_stalled:Generous-Corp/pulp", "stuck_approved:Generous-Corp/vellum#811"])
         stuck = next(c for c in conds if c["key"].startswith("stuck_approved"))
         self.assertIn("issues/1730", " ".join(stuck["lines"]))
 
@@ -271,7 +271,7 @@ class SourceParseTests(unittest.TestCase):
             a = argparse.Namespace(drain_state=str(drain), summary=str(summ))
             cfg = {"serving_truth_hosts": []}
             conds, ok, errors = rn.gather(cfg, a, at)
-        self.assertEqual(len(conds), 3)
+        self.assertEqual(len(conds), 4)
         self.assertEqual(ok, {"drain_watch"})
         self.assertEqual(len(errors), 1)
         self.assertIn("stale", errors[0])
@@ -287,6 +287,118 @@ class SourceParseTests(unittest.TestCase):
         self.assertEqual(seen[0][:6], ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
         self.assertIn("serving-truth-episodes.json", seen[0][-1])
         self.assertNotIn("events.jsonl", " ".join(seen[0]))
+
+
+def vellum_issues() -> list[dict]:
+    return json.loads((FIX / "vellum-open-issues.json").read_text())
+
+
+def completed(cmd: list[str], rc: int = 0, out: object = None) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(cmd, rc, stdout=json.dumps(out if out is not None else []), stderr="")
+
+
+class BaseHeldDeliveryTests(unittest.TestCase):
+    def test_base_held_is_delivered_with_its_newest_reading_first(self) -> None:
+        conds = rn.drain_conditions(json.loads((FIX / "drain-watch-state.json").read_text()))
+        held = next(c for c in conds if c["key"] == "base_held:Generous-Corp/vellum")
+        first = held["lines"][0]
+        for want in ("provenance-verify", "35m", "2 PR(s) held: Generous-Corp/vellum#868, Generous-Corp/vellum#869", "observatory-verify concluded"):
+            self.assertIn(want, first)
+        self.assertIn("issues/1805", held["lines"][-1])
+        body = rn.alert_body("open", held, "n1")
+        self.assertIn("key=base_held:Generous-Corp/vellum event=open", body)
+
+    def test_base_held_needs_two_sightings_like_every_drain_kind(self) -> None:
+        data = {"findings": {"base_held:o/r": {"runs": 1, "detail": "x", "evidence": []}}}
+        self.assertEqual(rn.drain_conditions(data), [])
+        self.assertEqual(len(rn.drain_conditions(data, frozenset({"base_held:o/r"}))), 1)
+
+
+class ObservatoryBudgetTests(unittest.TestCase):
+    REPO = "Generous-Corp/vellum"
+
+    def test_pending_at_the_warning_level_is_an_early_warning_with_a_next_action(self) -> None:
+        conds = rn.observatory_condition(self.REPO, vellum_issues())
+        self.assertEqual([c["key"] for c in conds], ["observatory_budget:Generous-Corp/vellum"])
+        c = conds[0]
+        self.assertEqual(c["source"], "observatory_budget:Generous-Corp/vellum")
+        self.assertIn("72 pending events, warning level 15", c["title"])
+        text = "\n".join(c["lines"])
+        self.assertIn("cause: observatory_budget", text)
+        self.assertIn("next_action: open classification PRs", text)
+        self.assertIn("over the limit 20", text)
+        self.assertIn("issues/821", text)
+
+    def test_under_the_limit_it_still_fires_before_pushes_fail(self) -> None:
+        issues = vellum_issues()
+        issues[0]["body"] = issues[0]["body"].replace("72 observations", "16 observations")
+        conds = rn.observatory_condition(self.REPO, issues)
+        self.assertEqual(len(conds), 1)
+        self.assertIn("under the limit 20", "\n".join(conds[0]["lines"]))
+
+    def test_only_the_bot_written_issue_with_the_exact_title_counts(self) -> None:
+        bot, person, overdue = vellum_issues()
+        self.assertEqual(rn.observatory_condition(self.REPO, [person, overdue]), [])
+        renamed = dict(bot, title="Observatory events due soon")
+        self.assertEqual(rn.observatory_condition(self.REPO, [renamed]), [])
+
+    def test_due_soon_without_count_pressure_is_clear(self) -> None:
+        bot = vellum_issues()[0]
+        bot["body"] = "2 pending observation event(s) reach their classification deadline within 24 hours."
+        self.assertEqual(rn.observatory_condition(self.REPO, [bot]), [])
+
+    def test_a_reworded_pressure_sentence_is_an_error_not_a_clear(self) -> None:
+        bot = vellum_issues()[0]
+        bot["body"] = "72 observations are pending; the warning level is 15."
+        with self.assertRaises(ValueError):
+            rn.observatory_condition(self.REPO, [bot])
+
+    def test_gather_reads_through_ghread_and_marks_the_source_read(self) -> None:
+        seen = []
+
+        def fake(cmd, **kw):
+            seen.append(cmd)
+            return completed(cmd, out=vellum_issues())
+        a = argparse.Namespace(drain_state="/nonexistent", summary="/nonexistent", ghread="ghread-x", ghapp="ghapp-x")
+        cfg = {"serving_truth_hosts": [], "observatory_budget_repos": [self.REPO]}
+        with mock.patch.object(rn.subprocess, "run", fake):
+            conds, ok, errors = rn.gather(cfg, a, NOW)
+        self.assertEqual([c["key"] for c in conds], ["observatory_budget:Generous-Corp/vellum"])
+        self.assertIn("observatory_budget:Generous-Corp/vellum", ok)
+        self.assertEqual(seen[0][:2], ["ghread-x", "api"])
+        self.assertIn("repos/Generous-Corp/vellum/issues?state=open", seen[0][2])
+        self.assertIn("labels=shipyard:needs-agent", seen[0][2])
+
+    def test_a_failed_read_is_unread_so_an_open_alert_stays(self) -> None:
+        a = argparse.Namespace(drain_state="/nonexistent", summary="/nonexistent", ghread="r", ghapp="w")
+        cfg = {"serving_truth_hosts": [], "observatory_budget_repos": [self.REPO]}
+        with mock.patch.object(rn.subprocess, "run", lambda cmd, **kw: completed(cmd, rc=1)):
+            conds, ok, errors = rn.gather(cfg, a, NOW)
+        self.assertNotIn("observatory_budget:Generous-Corp/vellum", ok)
+        self.assertTrue(any(e.startswith("observatory_budget:Generous-Corp/vellum") for e in errors))
+
+    def test_ghread_refusal_falls_back_to_ghapp_and_a_full_last_page_is_incomplete(self) -> None:
+        calls = []
+
+        def fake(cmd, **kw):
+            calls.append(cmd[0])
+            if cmd[0] == "r":
+                return completed(cmd, rc=75)
+            return completed(cmd, out=[{"number": i} for i in range(100)])
+        with mock.patch.object(rn.subprocess, "run", fake):
+            with self.assertRaises(RuntimeError):
+                rn.read_repo_issues("r", "w", "danielraffel/x")
+        self.assertEqual(calls[:2], ["r", "w"])
+        self.assertEqual(len(calls), 2 * rn.OBSERVATORY_PAGES)
+
+    def test_config_lists_repos_and_drops_unsafe_names(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.json"
+            p.write_text(json.dumps({"enabled": True, "observatory_budget_repos": [self.REPO, "-x/y", "a b/c", 3]}))
+            with mock.patch.dict(os.environ, {"SHIPYARD_FLEET_ALERTS": ""}):
+                cfg = rn.load_alert_config(str(p))
+                self.assertEqual(cfg["observatory_budget_repos"], [self.REPO])
+                self.assertEqual(rn.load_alert_config(str(Path(d) / "none.json"))["observatory_budget_repos"], [])
 
 
 def dt_epoch(stamp: str) -> float:

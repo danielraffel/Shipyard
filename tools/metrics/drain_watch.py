@@ -18,6 +18,8 @@ Kinds:
   stuck_approved a PR approved at its exact head with every required check green that the
                  steward has not merged or queued for 60 min or more, whatever holds it
                  (the steward's `approved_stuck` dwell row, which names its blocked_on)
+  base_held      the steward's base-poison hold (`held_base_poisoned:<context>`) has kept
+                 PRs out of the merge queue for 30 min or more (DRAIN_WATCH_BASE_HELD_MIN)
   stuck_claim    a repair claim 30 min or more old whose PR head has not moved
   pass_fault     new log lines matching a fault signature, per signature and lane
   launcher_fallback
@@ -93,6 +95,10 @@ NEVER_PAGE_STATES = {"queued", "capacity_queued"}
 # A queued PR is not paged about until it has sat queued this long: past it, the
 # queue itself is stuck. Minutes, from DRAIN_WATCH_QUEUED_BOUND_MIN.
 QUEUED_BOUND = dt.timedelta(minutes=int(os.environ.get("DRAIN_WATCH_QUEUED_BOUND_MIN", "120") or 120))
+# How long the base-poison hold may keep PRs out of the queue before it is a
+# finding. Minutes, from DRAIN_WATCH_BASE_HELD_MIN.
+BASE_HELD = dt.timedelta(minutes=int(os.environ.get("DRAIN_WATCH_BASE_HELD_MIN", "30") or 30))
+HELD_PART = re.compile(r"(?:^|,)held_base_poisoned:")
 APP_BOUND = re.compile(r"\s*\(app_id=\d+\)\s*$")
 
 
@@ -235,6 +241,7 @@ def recent_ticks(log_dir, now, span):
                                      "required": [c for c in (r.get("required_contexts") or []) if isinstance(c, str)],
                                      "stuck": stuck.get(p["number"])}
             rows["_base_stalled"] = base_stalled
+            rows["_held"] = held_summary(r)
             bo = dwell.get("base_observed")
             rows["_base_observed"] = bo if isinstance(bo, str) and bo else None
             be = dwell.get("base_eligible")
@@ -405,6 +412,85 @@ def check_base_stalled(per_repo, now):
                             key=f"base_stalled:{repo}@{head}",
                             detail=f"base {head[:12]} unchanged {item.get('age')}m; oldest eligible PR #{item.get('pr')}; failed_job={job}",
                             evidence=[f"{repo} base {head} oldest eligible PR #{item.get('pr')} age={item.get('age')}m failed_job={job}"]))
+    return out
+
+
+def held_summary(r):
+    """The steward's base-poison hold in one repository's tick, or None when it held
+    nothing: the PRs it kept out of the queue (a `held_base_poisoned:` mutation part;
+    `would_hold_` under dry-run holds nothing), the confirmed contexts, and each
+    context's cause text (the failing check's own output title, else its first error
+    line, as the steward read it)."""
+    prs, from_tokens = [], []
+    for p in r.get("prs") or []:
+        mut = str(p.get("mutation") or "")
+        m = HELD_PART.search(mut)
+        if m:
+            prs.append(p.get("number"))
+            from_tokens.append(mut[m.end():])
+    if not prs:
+        return None
+    bp = r.get("base_poison") if isinstance(r.get("base_poison"), dict) else {}
+    confirmed = bp.get("confirmed")
+    if isinstance(confirmed, list) and confirmed and all(isinstance(c, str) for c in confirmed):
+        contexts = sorted(confirmed)
+    else:
+        contexts = sorted(set(from_tokens))
+    health = bp.get("health") if isinstance(bp.get("health"), dict) else {}
+    causes = {}
+    for c in health.get("contexts") or []:
+        if isinstance(c, dict) and isinstance(c.get("context"), str) and c.get("first_error"):
+            causes[c["context"]] = str(c["first_error"])
+    return {"prs": sorted(n for n in prs if isinstance(n, int)), "contexts": contexts, "causes": causes}
+
+
+def held_since(ticks):
+    """(newest readable tick time, when its hold began, its hold summary). The hold began at
+    the oldest tick of the unbroken held run: an unreadable tick neither breaks nor extends
+    it, only a readable tick with nothing held ends it. (t, None, None) when nothing is held."""
+    t_last, rows = latest_valid(ticks)
+    if rows is None or not rows.get("_held"):
+        return t_last, None, None
+    start = t_last
+    for t, r in reversed(ticks):
+        if r is None:
+            continue
+        if not r.get("_held"):
+            break
+        start = t
+    return t_last, start, rows["_held"]
+
+
+def cause_text(text):
+    """A check's cause text for an issue or a thread comment: one line, quoted, so an
+    `@name` in it notifies nobody."""
+    one = " ".join(str(text).split()).replace("`", "'")[:160]
+    return f"`{one}`" if one else "no first error read"
+
+
+def check_base_held(per_repo, now):
+    """One finding per repository whose base-poison hold has kept approved, green PRs
+    out of the merge queue for BASE_HELD or more, in its newest fresh tick. The key has
+    no head and no context: one episode is one finding, cleared by a fresh tick that
+    holds nothing."""
+    out = []
+    for repo, ticks in per_repo.items():
+        t_last, start, held = held_since(ticks)
+        if held is None or now - t_last > BASE_TICK_FRESH or t_last - start < BASE_HELD:
+            continue
+        age = int((t_last - start).total_seconds() // 60)
+        ctx = ",".join(held["contexts"]) or "unknown"
+        prs = held["prs"]
+        # Full references: the alert is posted in another repository, where `#868` links elsewhere.
+        shown = ", ".join(f"{repo}#{n}" for n in prs[:8]) + (" ..." if len(prs) > 8 else "")
+        causes = [f"{c} cause: {cause_text(held['causes'].get(c, ''))}" for c in held["contexts"]] or [
+            "cause: no first error read"]
+        out.append(dict(kind="base_held", repo=repo, lane="-", key=f"base_held:{repo}",
+                        detail=(f"{repo} base poisoned on {ctx}: merge queue admission held {age}m+ "
+                                f"(since {start.isoformat(timespec='minutes')}), {len(prs)} PR(s) held: {shown}; "
+                                + "; ".join(causes)),
+                        evidence=[f"{repo} held_base_poisoned:{ctx} since {start.isoformat(timespec='minutes')}",
+                                  *[f"{repo} {line}" for line in causes]]))
     return out
 
 
@@ -615,7 +701,8 @@ def save_state(path, s):
 
 
 def collect(a, now, state):
-    per_repo = recent_ticks(a.log_dir, now, STALL_WINDOW + dt.timedelta(minutes=30))
+    # Enough history to date a hold past its bound, whatever the bound is set to.
+    per_repo = recent_ticks(a.log_dir, now, max(STALL_WINDOW, BASE_HELD) + dt.timedelta(minutes=30))
     f = []
     sup = set()
     state["_sup_run"] = sup
@@ -624,6 +711,7 @@ def collect(a, now, state):
     f += check_merge_group_stalled(per_repo, now, sup)
     f += check_stuck_approved(per_repo, now)
     f += check_base_stalled(per_repo, now)
+    f += check_base_held(per_repo, now)
     state["_stuck_open"] = stuck_open(per_repo, now)
     current_base = {finding["key"] for finding in f if finding.get("kind") == "base_stalled"}
     # An absent base finding is authoritative only for a fresh, readable tick.
@@ -653,6 +741,16 @@ def collect(a, now, state):
         moved = observed is not None and observed != head
         none_waiting = observed == head and rows.get("_base_eligible") == 0
         if not (moved or none_waiting):
+            current_base.add(key)
+    # A base_held finding clears only on a fresh, readable tick of its repository that
+    # holds nothing. A stale or unreadable newest tick keeps it, as for base_stalled.
+    held_now = {finding["key"] for finding in f if finding.get("kind") == "base_held"}
+    for key in state.get("findings", {}):
+        if not key.startswith("base_held:") or key in held_now:
+            continue
+        ticks = per_repo.get(key[len("base_held:"):], [])
+        t_last, rows = ticks[-1] if ticks else (None, None)
+        if rows is None or now - t_last > BASE_TICK_FRESH or rows.get("_held"):
             current_base.add(key)
     state["_base_open"] = current_base
     f += check_stuck_claims(per_repo, a.runner_dir, now, sup)
@@ -696,6 +794,7 @@ def run(a, now=None, issues=None):
             d[f["kind"]] = d.get(f["kind"], 0) + 1
             lines.append(f"{stamp} drain-watch kind={f['kind']} repo={f['repo']} lane={f['lane']} "
                          f"detail={f['detail'].replace(' ', '_')} first_seen={st['first_seen']} count={st['runs']}")
+        st["detail"] = f["detail"]  # the newest reading; fleet alerts show it first
         st["evidence"] = (st.get("evidence", []) + [e for e in f["evidence"] if e not in st.get("evidence", [])])[:6]
     # File or refresh issues. A finding whose issue call failed stays `pending` in the
     # state with its evidence and is retried on later runs even if its log lines are
@@ -729,7 +828,7 @@ def run(a, now=None, issues=None):
             continue
         st = findings_state[key]
         stuck = key.startswith("stuck_approved:")
-        base = key.startswith("base_stalled:")
+        base = key.startswith(("base_stalled:", "base_held:"))
         if stuck:
             # Cleared only on evidence the PR merged, closed or moved: absent from a
             # fresh tick of its repository, or there at another head. A missing row
@@ -738,8 +837,9 @@ def run(a, now=None, issues=None):
             if repo not in stuck_repos or key in stuck_keys:
                 continue
         if base and key not in base_open:
-            # Base-head keyed findings clear as soon as a later fresh tick
-            # reports a different head or no eligible PR.
+            # Base findings clear as soon as a later fresh tick reports a
+            # different head or no eligible PR (base_stalled), or nothing held
+            # (base_held).
             if st.get("issue"):
                 if a.dry_run:
                     actions.append(f"would close issue #{st['issue']} for {key}")

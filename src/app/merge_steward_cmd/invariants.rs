@@ -482,6 +482,134 @@ fn template_matches(line: &str, context: &str) -> bool {
         && context.ends_with(suffix)
 }
 
+/// A job read line by line from a workflow: its id, `name:` and `uses:`,
+/// all lower-cased and unquoted.
+struct Job {
+    id: String,
+    name: Option<String>,
+    uses: Option<String>,
+}
+
+impl Job {
+    fn is_named(&self, token: &str) -> bool {
+        self.id == token
+            || self.name.as_deref() == Some(token)
+            || self
+                .name
+                .as_deref()
+                .is_some_and(|name| template_matches(&format!("name: {name}"), token))
+    }
+}
+
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+fn scalar(value: &str) -> String {
+    value
+        .split(" #")
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .trim_matches(['"', '\''])
+        .to_owned()
+}
+
+/// The jobs under a workflow's top-level `jobs:` key.
+fn jobs_of(text: &str) -> Vec<Job> {
+    let mut jobs: Vec<Job> = Vec::new();
+    let (mut in_jobs, mut job_indent, mut body_indent) = (false, None, None);
+    for raw in text.lines() {
+        let line = raw.to_ascii_lowercase();
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = indent_of(&line);
+        if indent == 0 {
+            in_jobs = trimmed == "jobs:";
+            job_indent = None;
+            continue;
+        }
+        if !in_jobs {
+            continue;
+        }
+        let job_at = *job_indent.get_or_insert(indent);
+        if indent == job_at {
+            if let Some(id) = trimmed.strip_suffix(':') {
+                jobs.push(Job {
+                    id: scalar(id),
+                    name: None,
+                    uses: None,
+                });
+                body_indent = None;
+            }
+        } else if indent > job_at {
+            let body_at = *body_indent.get_or_insert(indent);
+            if indent != body_at {
+                continue;
+            }
+            let Some(job) = jobs.last_mut() else { continue };
+            if let Some(value) = trimmed.strip_prefix("name:") {
+                job.name = Some(scalar(value));
+            } else if let Some(value) = trimmed.strip_prefix("uses:") {
+                job.uses = Some(scalar(value));
+            }
+        }
+    }
+    jobs
+}
+
+/// Marks the file a workflow text came from, so a local reusable call can
+/// be followed to its file.
+const FILE_MARKER: &str = "# shipyard-file: ";
+
+fn marked(name: &str, text: &str) -> String {
+    format!("{FILE_MARKER}{name}\n{text}")
+}
+
+fn file_of(text: &str) -> Option<&str> {
+    text.lines()
+        .next()
+        .and_then(|line| line.strip_prefix(FILE_MARKER))
+}
+
+/// Whether `context` is `<caller job> / <called job>` from a reusable
+/// workflow call. GitHub names the check run that way: `macos / macos` is
+/// the `macos` job of `build-trigger.yml` calling a workflow whose own job
+/// is `macos`. A call to a workflow in this repository on the base is
+/// followed to its file and must hold the called job; a call into another
+/// repository cannot be read, so the caller job with a `uses:` is taken as
+/// the evidence. Only one level of nesting is followed.
+fn reusable_produces(texts: &[String], repo: &str, context: &str) -> bool {
+    let Some((outer, inner)) = context.split_once(" / ") else {
+        return false;
+    };
+    let repo = repo.to_ascii_lowercase();
+    texts
+        .iter()
+        .flat_map(|text| jobs_of(text))
+        .filter(|job| job.is_named(outer))
+        .filter_map(|job| job.uses)
+        .any(|uses| {
+            let path = uses.split('@').next().unwrap_or_default();
+            let local = path.strip_prefix("./").or_else(|| {
+                path.strip_prefix(&format!("{repo}/"))
+                    .filter(|_| path.contains("/.github/workflows/"))
+            });
+            let Some(local) = local else {
+                return uses.contains(".github/workflows/");
+            };
+            let Some(file) = local.strip_prefix(".github/workflows/") else {
+                return false;
+            };
+            texts
+                .iter()
+                .filter(|text| file_of(text).is_some_and(|name| name.eq_ignore_ascii_case(file)))
+                .any(|text| jobs_of(text).iter().any(|job| job.is_named(inner)))
+        })
+}
+
 fn names_token(line: &str, token: &str) -> bool {
     let is_word = |character: char| character.is_ascii_alphanumeric() || "_-".contains(character);
     let mut from = 0;
@@ -517,7 +645,9 @@ fn producer(facts: &Facts<'_>) -> Invariant {
             continue;
         }
         match facts.workflows {
-            Ok(texts) if texts.iter().any(|text| workflow_names(text, &name)) => {}
+            Ok(texts)
+                if texts.iter().any(|text| workflow_names(text, &name))
+                    || reusable_produces(texts, facts.repo, &name) => {}
             Ok(_) => missing.push(check.context.clone()),
             Err(_) => unconfirmed.push(check.context.clone()),
         }
@@ -1007,7 +1137,7 @@ fn workflow_texts(
         }
         let cached = cache.join(sha);
         if let Ok(text) = std::fs::read_to_string(&cached) {
-            texts.push(text);
+            texts.push(marked(name, &text));
             continue;
         }
         let text = actions
@@ -1021,7 +1151,7 @@ fn workflow_texts(
         // A blob is content-addressed: a failed cache write only costs the
         // next pass one read.
         let _ = std::fs::create_dir_all(&cache).and_then(|()| std::fs::write(&cached, &text));
-        texts.push(text);
+        texts.push(marked(name, &text));
     }
     Ok(texts)
 }
@@ -1041,7 +1171,13 @@ fn local_workflows(dir: &Path) -> Result<Vec<String>, String> {
     paths
         .iter()
         .map(|path| {
-            std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            std::fs::read_to_string(path)
+                .map(|text| marked(name, &text))
+                .map_err(|error| format!("{}: {error}", path.display()))
         })
         .collect()
 }
