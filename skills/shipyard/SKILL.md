@@ -882,11 +882,12 @@ grammar has one parser, `src/work_claim.rs`, used by the relay and `shipyard
 advance` too. `repair-claim-taken:` comments get the `ghapp` session stamp.
 One check runs even with the switch off: a repair lane (a claim owner whose
 signer is `repair-lane` or `drain-operator`, as fleet-pass exports in
-`SHIPYARD_CLAIM_OWNER`) is refused `claim post` on, and any push to, a pull
+`SHIPYARD_CLAIM_OWNER`) is refused `claim post`/`claim take` on, and any push to, a pull
 request carrying a fleet hold label (whatever `excluded_admission_label`
 matches: `owner-decision`, `superseded`, `PARKED/*`, `shipyard:hold`,
 `shipyard:no-auto-merge`), read right before the push, and it fails closed
-when the labels cannot be read. The refusal starts `claim-fence: hold-label:`
+when the labels cannot be read, the remote is not GitHub, or the hook cannot
+run `claim check-push`. The refusal starts `claim-fence: hold-label:`
 and names how to release the lane's claim. The owner's own push is unaffected.
 Full reference: `docs/claim-fence.md`.
 

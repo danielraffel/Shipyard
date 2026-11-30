@@ -280,6 +280,26 @@ fn held_push_refusal(env: &FenceEnv, repo: &str, branch: &str, pr: u64, label: &
     )
 }
 
+/// A repair lane may not claim (`post`) or take (`take`) a claim on a pull
+/// request with a fleet hold label, and does neither when the labels cannot
+/// be read. Any other owner passes without a read.
+fn refuse_held_claim(io: &FenceIo<'_>, repo: &str, pr: u64, owner: &str) -> Result<(), TakeError> {
+    if !is_repair_lane(owner) {
+        return Ok(());
+    }
+    match hold_label_on(io, repo, pr) {
+        Ok(None) => Ok(()),
+        Ok(Some(label)) => Err(TakeError(format!(
+            "hold-label: {owner} cannot claim {repo}#{pr}: it carries `{label}`, a deliberate \
+             hold only its owner pushes to. The repair lane leaves it alone."
+        ))),
+        Err(reason) => Err(TakeError(format!(
+            "hold-label: {owner} cannot claim {repo}#{pr}: its labels could not be read \
+             ({reason}); a repair lane does not claim without that read"
+        ))),
+    }
+}
+
 /// The first fleet hold label on `repo#pr`: the same set that denies
 /// admission ([`crate::merge_steward::excluded_admission_label`]), so the
 /// repair lane and the steward never disagree on what a hold is.
@@ -293,7 +313,7 @@ pub(crate) fn hold_label_on(
         repo,
         &[
             "api".to_owned(),
-            format!("repos/{repo}/issues/{pr}/labels"),
+            format!("repos/{repo}/issues/{pr}/labels?per_page=100"),
             "--jq".to_owned(),
             ".[].name".to_owned(),
         ],
@@ -543,6 +563,7 @@ pub(crate) fn take(
     if reason.len() > 300 {
         return Err(TakeError("--reason is longer than 300 bytes".to_owned()));
     }
+    refuse_held_claim(io, repo, pr, owner)?;
     let comments = read_comments(io, repo, pr).map_err(TakeError)?;
     let lifetime = chrono::Duration::hours(UNREADABLE_TIME_LIFETIME_HOURS);
     let live: Vec<HeldClaim> = held_claims_in_records(&comments)
@@ -709,23 +730,7 @@ pub(crate) fn post(
                 .to_owned(),
         ));
     }
-    if is_repair_lane(owner) {
-        match hold_label_on(io, repo, pr) {
-            Ok(Some(label)) => {
-                return Err(TakeError(format!(
-                    "hold-label: {owner} cannot claim {repo}#{pr}: it carries `{label}`, a \
-                     deliberate hold only its owner pushes to. The repair lane leaves it alone."
-                )));
-            }
-            Ok(None) => {}
-            Err(reason) => {
-                return Err(TakeError(format!(
-                    "hold-label: {owner} cannot claim {repo}#{pr}: its labels could not be read \
-                     ({reason}); a repair lane does not claim without that read"
-                )));
-            }
-        }
-    }
+    refuse_held_claim(io, repo, pr, owner)?;
     let comments = read_comments(io, repo, pr).map_err(TakeError)?;
     let lifetime = chrono::Duration::hours(UNREADABLE_TIME_LIFETIME_HOURS);
     if let Some(other) = held_claims_in_records(&comments)

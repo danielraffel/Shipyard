@@ -40,7 +40,8 @@ denies admission (`owner-decision`, `superseded`, `PARKED/<platform>`, and the
 `REPAIR_LANE_SIGNERS`: `repair-lane` or `drain-operator`, the signers
 fleet-pass runs those passes as.
 
-- `shipyard claim post` refuses a repair lane's claim on a held pull request.
+- `shipyard claim post` and `shipyard claim take` refuse a repair lane's claim
+  on a held pull request.
 - `shipyard claim check-push` (the hook, or the explicit call) and the
   `shipyard pr`/`ship` push read the labels of each pushed branch's open pull
   request right before the push. A label added after the lane claimed the pull
@@ -54,14 +55,28 @@ fleet-pass runs those passes as.
   The hook posts nothing. The text names `shipyard claim release` when this
   worktree recorded the claim, or `repair-claim-released: <owner>` otherwise;
   a claim left alone expires at its own time.
-- It fails closed: when the pull request or its labels cannot be read, the
-  repair lane's push is refused for this pass. A deliberate hold is a hard hold
-  under `docs/autonomy-contract.md`, not claim coordination, so the fence's
-  fail-open rule does not apply to it. A remote URL that is not recognised as GitHub (an SSH host
-  alias, say) is still let through with a note, as for every other check.
+- It fails closed for a repair lane. Each of these refuses its push:
+  - the pull request or its labels cannot be read;
+  - the remote URL is not recognised as GitHub (an SSH host alias, say): a
+    repair lane only pushes to GitHub, so it pushes to the GitHub URL instead;
+  - in Shipyard's `.githooks/pre-push`, `shipyard` is not on PATH, or `claim
+    check-push` exits with anything but 0 or 1 (an older CLI, a usage error).
+
+  A deliberate hold is a hard hold under `docs/autonomy-contract.md`, not
+  claim coordination, so the fence's fail-open rule does not apply to it. The
+  cost is liveness only: while the shared App read budget is drained, the
+  repair and operator lanes push nothing.
+
+This is a convention check, not a boundary. It keys on the owner name the lane
+exports, so an unset `SHIPYARD_CLAIM_OWNER`, another signer, or `git push
+--no-verify` skips it. It also has no notion of who owns the pull request: a
+`repair-lane` or `drain-operator` session is refused on a held pull request
+even when it wrote that pull request.
 
 Every other session (the pull request's owner included) is not checked for
-labels, and with the switch off reads nothing. The steward also refuses a held
+labels, and with the switch off reads nothing; a remote that is not GitHub
+prints `claim-fence: <url> is not a GitHub remote; not checked` (for `shipyard
+pr`/`ship` too) and the push goes ahead. The steward also refuses a held
 pull request admission and reports it as `excluded_label:<label>`, never as a
 repair-lane token ([automated draining](automated-draining.md)).
 
@@ -96,9 +111,20 @@ opts in (Vellum and Pulp in their own pull requests):
    ```sh
    push_refs=""
    [ -t 0 ] || push_refs="$(cat)"
+   case "$(printf '%s' "${SHIPYARD_CLAIM_OWNER:-}" | cut -d/ -f1 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" in
+       repair-lane|drain-operator) repair_lane=1 ;; *) repair_lane=0 ;;
+   esac
    if command -v shipyard >/dev/null 2>&1; then
        printf '%s\n' "$push_refs" | shipyard claim check-push "${1:-}" "${2:-}"
-       case $? in 0) ;; 1) exit 1 ;; *) [ "${SHIPYARD_CLAIM_FENCE:-}" != on ] || echo "claim-fence: could not run; pushing without the check" >&2 ;; esac
+       status=$?
+       case $status in
+           0) ;;
+           1) exit 1 ;;
+           *) [ "$repair_lane" != 1 ] || { echo "claim-fence: hold-label: check-push could not run (exit $status); a repair lane does not push" >&2; exit 1; }
+              [ "${SHIPYARD_CLAIM_FENCE:-}" != on ] || echo "claim-fence: could not run; pushing without the check" >&2 ;;
+       esac
+   elif [ "$repair_lane" = 1 ]; then
+       echo "claim-fence: hold-label: shipyard is not on PATH; a repair lane does not push" >&2; exit 1
    elif [ "${SHIPYARD_CLAIM_FENCE:-}" = on ]; then
        echo "claim-fence: shipyard is not on PATH; pushing without the check" >&2
    fi
