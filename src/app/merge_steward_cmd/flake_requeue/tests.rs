@@ -945,3 +945,15 @@ fn members_are_read_from_queue_merge_messages_or_not_at_all() {
     assert_eq!(read(&["Fix thing (#8)"], 9), None, "own number missing");
     assert_eq!(read(&["Fix thing (#8)", "no number"], 8), None);
 }
+
+#[test]
+fn groups_sharing_a_predecessor_do_not_corroborate_each_other() {
+    // P+Q (g1) and P+R (g2) both fail because of P.
+    let mut ledger = StewardLedger::default();
+    let mut q = Case::new(12202, "bbbb", "2026-11-13T20:00:00Z", "g1");
+    q.members = Ok(vec![12201, 12202]);
+    assert_eq!(q.run(&mut ledger), None);
+    let mut r = Case::new(12203, "cccc", "2026-11-13T21:00:00Z", "g2");
+    r.members = Ok(vec![12201, 12203]);
+    assert_eq!(r.run(&mut ledger), None, "one underlying failure");
+}

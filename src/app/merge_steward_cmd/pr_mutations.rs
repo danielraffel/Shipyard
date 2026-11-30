@@ -1418,16 +1418,27 @@ fn flake_requeue_verdict(
         if total != Some(commits.len() as u64) {
             return Err("the merge group's commit list was truncated".to_owned());
         }
-        super::flake_requeue::members_from_messages(
-            commits.iter().map(|commit| {
+        // Walk the queue-merge chain along first parents only: a merge
+        // commit's second parent carries the pull request's own commits.
+        let by_sha = commits
+            .iter()
+            .filter_map(|commit| Some((commit.get("sha")?.as_str()?, commit)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut messages = Vec::new();
+        let mut at = commits
+            .last()
+            .and_then(|commit| commit.get("sha")?.as_str());
+        while let Some(commit) = at.and_then(|sha| by_sha.get(sha)) {
+            messages.push(
                 commit
                     .pointer("/commit/message")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-            }),
-            pr.fact.number,
-        )
-        .ok_or_else(|| "the merge group's chain does not name this pull request".to_owned())
+                    .unwrap_or(""),
+            );
+            at = commit.pointer("/parents/0/sha").and_then(Value::as_str);
+        }
+        super::flake_requeue::members_from_messages(messages, pr.fact.number)
+            .ok_or_else(|| "the merge group's chain does not name this pull request".to_owned())
     };
     super::flake_requeue::consider(
         &super::flake_requeue::Ejection {

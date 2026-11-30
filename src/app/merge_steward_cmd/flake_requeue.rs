@@ -579,8 +579,8 @@ pub(super) fn issue_key(repo: &str, signature: &str) -> String {
 /// The other pull requests whose heads the same signature ejected, from a
 /// different merge group, within the window of `this`.
 ///
-/// Two ejections corroborate each other only if neither pull request is a
-/// member of the other's failing group. In a stacked queue the bottom entry
+/// Two ejections corroborate each other only if their failing groups share
+/// no pull request. In a stacked queue the bottom entry
 /// P and a pull request Q stacked on it fail the same way (Q's group holds
 /// P), which is one failure, not two. A sighting whose group membership
 /// could not be read corroborates nothing.
@@ -601,7 +601,11 @@ pub(super) fn corroborating(state: &State, this: &Sighting, window: Duration) ->
                 && !other.merge_group.eq_ignore_ascii_case(&this.merge_group)
                 && time(&other.at).is_some_and(|other_at| (other_at - at).abs() <= window)
                 && other.members.as_ref().is_some_and(|other_members| {
-                    !this_members.contains(&other.pr) && !other_members.contains(&this.pr)
+                    // Disjoint chains: a shared predecessor (P+Q and P+R) is
+                    // one underlying failure, not two.
+                    this_members
+                        .iter()
+                        .all(|member| !other_members.contains(member))
                 })
         })
         .map(|other| other.pr)

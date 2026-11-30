@@ -140,7 +140,7 @@ case "$*" in
   *"actions/jobs/7/logs"*) __JOB_LOG_ANSWER__ ;;
   *"actions/jobs/7"*) printf '%s' '{"id":7,"status":"completed","conclusion":"failure","steps":[{"name":"Test","conclusion":"failure","started_at":"2026-10-31T21:05:00Z"}]}' ;;
   *"check-runs/7/annotations"*) printf '%s' '[]' ;;
-  *"compare/main..."*) printf '%s' '{"total_commits":1,"commits":[{"commit":{"message":"Merge pull request #42 from owner/feature\n\nbody"}}]}' ;;
+  *"compare/main..."*) printf '%s' '{"total_commits":2,"commits":[{"sha":"f1","parents":[{"sha":"f0"}],"commit":{"message":"feature work without a number"}},{"sha":"m1","parents":[{"sha":"bb"},{"sha":"f1"}],"commit":{"message":"Merge pull request #42 from owner/feature"}}]}' ;;
   *"stackConfig"*) printf '%s' '{"data":{"repository":{"stackConfig":null,"pullRequest":{"headRefOid":"__HEAD__","stack":null,"stackEntry":null}}}}' ;;
   *"stackEntry"*) printf '%s' '{"data":{"repository":{"pullRequest":{"stack":null,"stackEntry":null}}}}' ;;
   *"enqueuePullRequest"*) printf '%s' '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"position":1}}}}' ;;
