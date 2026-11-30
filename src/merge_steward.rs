@@ -555,8 +555,23 @@ pub fn classify_pr(
         return decision;
     }
     if let Some(decision) = classify_management(pr, policy) {
+        if decision == StewardDecision::Unmanaged
+            && let Some(adopted) = classify_bot_adoption(pr, policy, transient_attempts)
+        {
+            return adopted;
+        }
         return decision;
     }
+    classify_admission(pr, policy, transient_attempts)
+}
+
+/// The admission decision for a pull request the steward manages: every
+/// check after provenance, exclusion labels and management.
+fn classify_admission(
+    pr: &StewardPullRequest,
+    policy: &StewardPolicy,
+    transient_attempts: &BTreeMap<u64, u32>,
+) -> StewardDecision {
     if pr.draft {
         return StewardDecision::Draft;
     }
@@ -1037,13 +1052,80 @@ fn classify_management(pr: &StewardPullRequest, policy: &StewardPolicy) -> Optio
     (!has_successful_status(pr, &policy.handoff_context)).then_some(StewardDecision::HandoffMissing)
 }
 
+/// The decision for an unlabeled pull request from a bot the base config
+/// adopts ([`is_adoptable_bot_author`]), or `None` to leave it `Unmanaged`.
+///
+/// Adoption happens only at a head that is admissible right now, so it never
+/// buys a bot's pull request a rerun, a repair agent or a wake: the approval
+/// context must be a required check bound to an app (on any merge path, not
+/// only the no-queue one), no newer approval status may disagree, and the
+/// head must classify `ArmMergeQueue` with its queue position set aside,
+/// which means every required check, the approval among them, is green from
+/// its bound producer at this exact head. A queued adopted head reports
+/// `Queued`, so it is not relabelled while it waits in the queue. Every
+/// other state, including any transient rerun, stays `Unmanaged`.
+fn classify_bot_adoption(
+    pr: &StewardPullRequest,
+    policy: &StewardPolicy,
+    transient_attempts: &BTreeMap<u64, u32>,
+) -> Option<StewardDecision> {
+    if !is_adoptable_bot_author(pr, policy)
+        || !approval_rule_is_app_bound(policy)
+        || !approval_status_agrees(pr, policy)
+    {
+        return None;
+    }
+    let unqueued = StewardPullRequest {
+        queue_position: None,
+        ..pr.clone()
+    };
+    (classify_admission(&unqueued, policy, transient_attempts) == StewardDecision::ArmMergeQueue)
+        .then(|| classify_admission(pr, policy, transient_attempts))
+}
+
+/// Whether the approval context is a required check bound to an app, so no
+/// other actor can post a status that satisfies it.
+fn approval_rule_is_app_bound(policy: &StewardPolicy) -> bool {
+    let context = policy.approval_context.trim();
+    !context.is_empty()
+        && policy
+            .required_checks
+            .iter()
+            .any(|check| check.context == context && check.app_id.is_some())
+}
+
+/// Whether `pr` was opened by a GitHub App bot the base config adopts
+/// (`[auto_merge] adopt_bot_authors`).
+///
+/// Only the bot form `gh` (and the in-process reader) give an App author,
+/// `app/<login>`, matches: a user account cannot have a `/` in its login, so
+/// a person named like a configured bot is never adopted. The author is
+/// GitHub's record of who opened the pull request, not anything its content
+/// controls.
+#[must_use]
+pub fn is_adoptable_bot_author(pr: &StewardPullRequest, policy: &StewardPolicy) -> bool {
+    pr.author
+        .as_deref()
+        .and_then(|author| author.strip_prefix("app/"))
+        .is_some_and(|login| {
+            !login.is_empty()
+                && policy
+                    .ejection_guards
+                    .adopt_bot_authors
+                    .iter()
+                    .any(|bot| bot.eq_ignore_ascii_case(login))
+        })
+}
+
 /// Whether this pull request is implicitly managed by the local fleet.
 ///
 /// Fleet-authored pull requests are managed even before the explicit handoff
 /// label is copied. Keep this predicate shared with observation hydration so
 /// an unlabeled fleet pull request receives the same complete check set that
 /// classification will consult. Other bot or App authors must carry the
-/// explicit handoff label; a branch prefix is not an authority signal.
+/// explicit handoff label, except that a base may adopt named bots at an
+/// admissible head ([`is_adoptable_bot_author`]); a branch prefix is not an
+/// authority signal.
 #[must_use]
 pub fn is_implicitly_managed(pr: &StewardPullRequest) -> bool {
     pr.author.as_deref().is_some_and(is_fleet_app)

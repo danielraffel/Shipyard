@@ -1395,6 +1395,52 @@ fn checks_are_consulted(pr: &ObservedPr) -> bool {
         || is_implicitly_managed(&pr.fact)
 }
 
+/// `observation` with the complete check set of every pull request from a
+/// bot the base adopts (`[auto_merge] adopt_bot_authors`) that the census
+/// left unhydrated, or `None` when there is none.
+///
+/// The census reads checks only for managed pull requests
+/// ([`checks_are_consulted`]), and an adopted bot's pull request is
+/// unmanaged until classification sees an admissible head, so the pass reads
+/// these few heads here, once it knows the base's list. A repository that
+/// adopts no bot reads nothing more. A head whose checks cannot be read keeps
+/// none, which classifies `Unmanaged`: the read failure is returned, never
+/// guessed past.
+pub(super) fn with_adoptable_bot_checks(
+    actions: &GitHubActions,
+    observation: &RepoObservation,
+    policy: &crate::merge_steward::StewardPolicy,
+) -> (Option<RepoObservation>, Vec<String>) {
+    let candidates = observation
+        .prs
+        .iter()
+        .enumerate()
+        .filter(|(_, pr)| {
+            !checks_are_consulted(pr)
+                && is_full_sha(&pr.fact.head_sha)
+                && crate::merge_steward::is_adoptable_bot_author(&pr.fact, policy)
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return (None, Vec::new());
+    }
+    let mut adopted = observation.clone();
+    let mut errors = Vec::new();
+    for index in candidates {
+        let pr = &mut adopted.prs[index];
+        pr.fact.checks.clear();
+        if let Err(error) = hydrate_complete_head_checks(actions, &adopted.repo, pr, None) {
+            pr.fact.checks.clear();
+            errors.push(format!(
+                "adopted bot pull request #{} checks unreadable: {error}",
+                pr.fact.number
+            ));
+        }
+    }
+    (Some(adopted), errors)
+}
+
 fn hydrate_complete_head_checks(
     actions: &GitHubActions,
     repo: &str,

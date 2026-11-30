@@ -4181,7 +4181,29 @@ head, workstream, context, or disposition and increments the durable ownership
 generation; ordinary invocations never adopt another session implicitly.
 The apply-mode steward inventories all other open PRs as `unmanaged`, adds the
 explanatory `shipyard:unmanaged` label, but never enqueues, reruns, cancels, or
-signals recovery for them. A managed semantic blocker receives one deduplicated
+signals recovery for them.
+
+A bot's pull request (Dependabot, Renovate) has no agent session to hand it
+off. A base can let the steward adopt named bots itself by setting, in the
+base branch's `.shipyard/config.toml`:
+
+```toml
+[auto_merge]
+adopt_bot_authors = ["dependabot"]   # default: none
+```
+
+The steward then admits an unlabeled pull request whose GitHub author is that
+App (`app/dependabot`; a person's login never matches) only at a head that is
+admissible now: the approval context (`review-verdict`) is a required check
+bound to an app, no newer approval status disagrees, and every required check
+is green at that exact head. It merges (or enqueues) that head through the
+same live revalidation and approval gate as any other. Any other state stays
+`unmanaged`: no rerun, recovery signal or wake for a bot's pull request, and a
+new push needs a new verdict. Holds, `shipyard:no-auto-merge` and provenance
+labels still win. The list is read only from the base ref; a list that is not
+an array of bot logins adopts nothing and is reported in the pass's `errors`.
+
+A managed semantic blocker receives one deduplicated
 `shipyard:needs-agent` label plus failed `shipyard/steward-recovery` status;
 healthy deterministic progress clears the signal. This lets a cheap recovery
 agent handle exceptions without spending model tokens on polling.

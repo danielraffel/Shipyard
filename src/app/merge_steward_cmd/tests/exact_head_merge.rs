@@ -1585,3 +1585,162 @@ fn v8_builder_69_is_admitted_once_zizmor_is_advisory() {
         );
     }
 }
+
+/// `[auto_merge] adopt_bot_authors`, through the pass's own reads: the base
+/// config, the adopted bot's check read, classification, and the live
+/// revalidation before the exact-head merge.
+#[cfg(unix)]
+mod bot_adoption {
+    use super::*;
+
+    const ADOPTS: &str = r#"printf '%s\n' '[auto_merge]' 'arm_requires_head_approval = true' 'reviewer_identities = ["shipyard-review[bot]"]' 'adopt_bot_authors = ["dependabot"]'"#;
+
+    /// Dependabot's pull request with the label the steward gave it while it
+    /// was unadmissible; `rollup` adds the live view's check rollup.
+    fn bot_pr_json(rollup: bool) -> String {
+        let rollup = if rollup {
+            r#","statusCheckRollup":[{"__typename":"CheckRun","name":"macos","status":"COMPLETED","conclusion":"SUCCESS","completedAt":"2026-10-30T00:00:00Z","detailsUrl":"https://github.com/owner/repo/actions/runs/100"}]"#
+        } else {
+            ""
+        };
+        format!(
+            r#"{{"id":"PR_kw","number":42,"state":"OPEN","isDraft":false,"baseRefName":"main","headRefOid":"{HEAD}","headRefName":"dependabot/github_actions/group","mergeStateStatus":"CLEAN","autoMergeRequest":null,"author":{{"is_bot":true,"login":"app/dependabot"}},"labels":[{{"name":"dependencies"}},{{"name":"shipyard:unmanaged"}}]{rollup}}}"#
+        )
+    }
+
+    fn script(log: &Path, config: &str, verdict_green: bool) -> String {
+        let verdict = rest_check_run(verdict_green);
+        format!(
+            r#"
+# CONFIG_ERROR: this fixture serves its own policy file
+printf '%s\n' "$*" >> '{log}'
+case "$*" in
+  *"contents/.shipyard/config.toml"*) {config} ;;
+  *"enablePullRequestAutoMerge"*) echo "a server-enforced base must never arm" >&2; exit 92 ;;
+  *"mergePullRequest("*) printf '%s' '{{"data":{{"mergePullRequest":{{"pullRequest":{{"number":42,"merged":true}}}}}}}}' ;;
+  *"enqueuePullRequest"*) echo "a no-queue base must never enqueue" >&2; exit 91 ;;
+  *"pulls/42/reviews"*) printf '' ;;
+  *"issues/42/comments"*) printf '%s\n' '{comments}' ;;
+  *"BASE_REF_CHANGED_EVENT"*) printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"baseRefName":"main","timelineItems":{{"filteredCount":0,"pageInfo":{{"hasNextPage":false}},"nodes":[]}}}}}}}}}}'; exit 0 ;;
+  *"lastEditedAt"*) printf '%s' '{{"data":{{"node":{{"lastEditedAt":null}}}}}}' ;;
+  *"/check-runs?"*) printf '%s' '{{"check_runs":[{{"id":9000,"name":"macos","head_sha":"{HEAD}","status":"completed","conclusion":"success","app":{{"id":{ACTIONS_APP},"slug":"github-actions"}}}},{verdict}]}}' ;;
+  *"/statuses?"*) printf '%s' '[]' ;;
+  *"commits/{HEAD}"*) printf '%s' '2026-10-30T00:00:00Z' ;;
+  *"isInMergeQueue"*) printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"number":42,"state":"OPEN","headRefOid":"{HEAD}","isInMergeQueue":false,"mergeQueueEntry":null,"autoMergeRequest":null,"timelineItems":{{"pageInfo":{{"hasPreviousPage":false}},"nodes":[]}}}}}}}}}}' ;;
+  *"query=query("*"mergeQueue"*) printf '%s' '{{"data":{{"repository":{{"mergeQueue":null}}}}}}' ;;
+  "pr view "*) printf '%s' '{live}' ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac
+"#,
+            log = log.display(),
+            comments = approved(),
+            live = bot_pr_json(true),
+        )
+    }
+
+    struct Pass {
+        before: StewardDecision,
+        decision: StewardDecision,
+        hydrated: bool,
+        errors: Vec<String>,
+        mutation: Option<String>,
+        error: Option<String>,
+        calls: String,
+    }
+
+    /// One pass over the census row the steward observed: policy from the
+    /// served base config, the adopted bot's checks, then the PR mutation.
+    fn pass(config: &str, verdict_green: bool) -> Pass {
+        let temp = tempfile::tempdir().expect("temp");
+        let log = temp.path().join("calls");
+        let actions = fake_gh(&temp, &script(&log, config, verdict_green));
+        let census = parse_pr(
+            &serde_json::from_str(&bot_pr_json(false)).expect("PR json"),
+            &BTreeMap::new(),
+        )
+        .expect("PR");
+        assert!(
+            census.fact.checks.is_empty(),
+            "the census leaves the rollup out"
+        );
+        let observation = observation(census.clone());
+        let policy = StewardPolicy {
+            managed_label: Some(MANAGED_LABEL.to_owned()),
+            ejection_guards: read_ejection_guards(&actions, &observation),
+            ..no_queue_policy(required(true))
+        };
+        let before = classify_pr(&census.fact, &policy, &BTreeMap::new());
+        let (adopted, errors) =
+            crate::app::merge_steward_cmd::observation::with_adoptable_bot_checks(
+                &actions,
+                &observation,
+                &policy,
+            );
+        let hydrated = adopted.is_some();
+        let observation = adopted.unwrap_or(observation);
+        let pr = observation.prs[0].clone();
+        let decision = classify_pr(&pr.fact, &policy, &BTreeMap::new());
+        let mut ledger = StewardLedger::default();
+        let control = mutation_control(&temp, "studio", "studio");
+        let ledger_path = temp.path().join("ledger.json");
+        let context = mutation_apply_context(&actions, &observation, &ledger_path, &control);
+        let (mutation, error) = mutate_pr(&context, &pr, &policy, &decision, &mut ledger);
+        Pass {
+            before,
+            decision,
+            hydrated,
+            errors,
+            mutation,
+            error,
+            calls: fs::read_to_string(log).unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn an_adopted_bot_pull_request_merges_at_its_approved_head() {
+        let pass = pass(ADOPTS, true);
+        assert_eq!(pass.before, StewardDecision::Unmanaged);
+        assert!(pass.hydrated);
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        assert_eq!(pass.decision, StewardDecision::ArmMergeQueue);
+        assert!(pass.error.is_none(), "{:?}\n{}", pass.error, pass.calls);
+        assert!(
+            pass.calls.contains("mergePullRequest(") && pass.calls.contains(HEAD),
+            "{:?}\n{}",
+            pass.mutation,
+            pass.calls
+        );
+    }
+
+    #[test]
+    fn a_bot_head_awaiting_its_verdict_is_not_adopted_or_merged() {
+        let pass = pass(ADOPTS, false);
+        assert!(pass.hydrated);
+        assert_eq!(pass.decision, StewardDecision::Unmanaged);
+        assert!(!pass.calls.contains("mergePullRequest("), "{}", pass.calls);
+    }
+
+    #[test]
+    fn a_base_that_adopts_no_bot_reads_and_merges_nothing_more() {
+        for config in [
+            POLICY_REQUIRED,
+            r#"printf '%s\n' '[auto_merge]' 'adopt_bot_authors = "dependabot"'"#,
+            r#"echo "gh: Not Found (HTTP 404)" >&2; exit 1"#,
+            r#"echo "HTTP 502: Bad Gateway" >&2; exit 1"#,
+        ] {
+            let pass = pass(config, true);
+            assert!(!pass.hydrated, "{config}");
+            assert_eq!(pass.decision, StewardDecision::Unmanaged, "{config}");
+            assert!(
+                !pass.calls.contains("/check-runs?"),
+                "{config}\n{}",
+                pass.calls
+            );
+            assert!(
+                !pass.calls.contains("mergePullRequest("),
+                "{config}\n{}",
+                pass.calls
+            );
+        }
+    }
+}
