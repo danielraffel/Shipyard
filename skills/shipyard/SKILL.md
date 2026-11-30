@@ -889,6 +889,13 @@ matches: `owner-decision`, `superseded`, `PARKED/*`, `shipyard:hold`,
 when the labels cannot be read, the remote is not GitHub, or the hook cannot
 run `claim check-push`. The refusal starts `claim-fence: hold-label:`
 and names how to release the lane's claim. The owner's own push is unaffected.
+A repair lane's live claim binds only other repair lanes: a pusher that is not
+a repair lane (no repair signer in `SHIPYARD_CLAIM_OWNER` or in this worktree's
+claim records) pushes past it, on `claim check-push` and `shipyard pr`/`ship`,
+with `claim-fence: owner push supersedes repair-lane claim <owner> ...`.
+Nothing is posted for the lane; its next push must start from the moved head.
+Claims by any other owner stay exclusive. Pulp's own
+`prepush_claim_check.py` needs the same rule separately.
 Full reference: `docs/claim-fence.md`.
 
 ## An adversarial ruling is stamped like a verdict and counted by nothing

@@ -16,6 +16,13 @@
 //! labels cannot be read. A deliberate hold is a hard hold under the autonomy
 //! contract, not claim coordination; Generous-Corp/pulp#13127 (2026-11-30) was
 //! a held security fix the repair lane pushed over.
+//!
+//! A repair lane's claim binds only other repair lanes. A pusher that is not
+//! a repair lane (the pull request's owner, a human) passes it with a note:
+//! a repair lane helps a pull request and never outranks its owner, who was
+//! otherwise locked out of their own pull request until the claim expired
+//! (Generous-Corp/pulp#13127 and #13146, 2026-11-30). Any other claim still
+//! binds every pusher.
 
 use std::time::Duration;
 
@@ -148,6 +155,19 @@ impl FenceEnv {
     /// Whether this session pushes as a repair lane ([`is_repair_lane`]).
     pub(crate) fn repair_lane(&self) -> bool {
         self.owner.as_deref().is_some_and(is_repair_lane)
+    }
+
+    /// Whether this pusher ranks as a repair lane against another repair
+    /// lane's claim: its owner names a repair signer, or this worktree
+    /// recorded a claim under one (a lane that posted with `claim post` but
+    /// did not export [`OWNER_ENV`] still yields to another lane's claim).
+    /// Every other pusher outranks a repair-lane claim; see [`judge`].
+    fn ranks_as_repair_lane(&self) -> bool {
+        self.repair_lane()
+            || self
+                .records
+                .iter()
+                .any(|record| is_repair_lane(&record.owner))
     }
 
     pub(crate) fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Self {
@@ -335,6 +355,8 @@ fn judge(
     notes: &mut Vec<String>,
 ) -> Fence {
     let lifetime = chrono::Duration::hours(UNREADABLE_TIME_LIFETIME_HOURS);
+    // Noted only when the whole push is allowed.
+    let mut superseded = Vec::new();
     for branch in branches {
         let prs = match open_prs(io, repo, branch) {
             Ok(prs) => prs,
@@ -380,19 +402,42 @@ fn judge(
                     ));
                 }
             }
-            let foreign = live.iter().find(|claim| {
+            let foreign = live.iter().filter(|claim| {
                 env.owner.as_deref() != Some(claim.owner.as_str())
                     && !env
                         .records
                         .iter()
                         .any(|record| record.names(repo, pr, claim))
             });
-            if let Some(claim) = foreign {
-                return Fence::Refuse(refusal(repo, branch, pr, claim));
+            // A repair lane helps a pull request and never outranks its
+            // owner: a repair-lane claim binds only another repair lane.
+            // Every other foreign claim binds every pusher.
+            for claim in foreign {
+                if is_repair_lane(&claim.owner) && !env.ranks_as_repair_lane() {
+                    superseded.push(superseded_note(repo, pr, claim));
+                } else {
+                    return Fence::Refuse(refusal(repo, branch, pr, claim));
+                }
             }
         }
     }
+    notes.append(&mut superseded);
     Fence::Allow
+}
+
+/// The note for a push that goes ahead over a repair lane's live claim. The
+/// fence posts nothing for the lane: it runs before the push lands, and a
+/// release by name could end another session's claim under the same name.
+fn superseded_note(repo: &str, pr: u64, claim: &HeldClaim) -> String {
+    format!(
+        "claim-fence: owner push supersedes repair-lane claim {owner} on {repo}#{pr} until \
+         {until} (comment {id}): a repair lane never outranks a pull request's owner, so the \
+         push goes ahead. The claim stays until the lane releases it or it expires; the \
+         lane's next push must start from the moved head.",
+        owner = claim.owner,
+        until = claim.until,
+        id = claim.comment_id,
+    )
 }
 
 /// No override is named here: a refusal points only at the take.

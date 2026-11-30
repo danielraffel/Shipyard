@@ -511,3 +511,73 @@ fn an_unrecognised_remote_is_noted_for_others_and_refused_for_a_repair_lane() {
     );
     assert!(!log.exists(), "an unrecognised remote is never read");
 }
+
+/// `held_repo`, but PR 462 is unheld and carries a live claim by `claimer`.
+#[cfg(unix)]
+fn claimed_repo(
+    url: &str,
+    claimer: &str,
+) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let (temp, repo, gh, _log) = held_repo(url, "bug");
+    let now = Utc::now();
+    let comment = serde_json::json!({
+        "id": 77,
+        "type": "Bot",
+        "association": "NONE",
+        "at": crate::claim_fence::claim_time(now - chrono::Duration::minutes(5)),
+        "body": format!(
+            "repair-claim: {claimer} until {}",
+            crate::claim_fence::claim_time(now + chrono::Duration::hours(2))
+        ),
+    });
+    let comments = temp.path().join("comments.json");
+    std::fs::write(&comments, format!("{comment}\n")).expect("comments");
+    script(
+        temp.path(),
+        "gh",
+        &format!(
+            "case \"$2 $3\" in *pulls*) echo 462 ;; *labels*) echo bug ;; *comments*) cat '{}' ;; *) : ;; esac",
+            comments.display()
+        ),
+    );
+    (temp, repo, gh)
+}
+
+#[test]
+#[cfg(unix)]
+fn an_owner_push_passes_a_repair_lane_claim_on_both_push_paths() {
+    let url = "git@github.com:Generous-Corp/pulp.git";
+    let branches = vec!["fix".to_owned()];
+    let switched_on = |owner: Option<&str>| FenceEnv {
+        enabled: true,
+        ..lane_env(owner)
+    };
+    let (_temp, repo, gh) = claimed_repo(url, "repair-lane/repair");
+    for owner in [None, Some("c4a-row2b")] {
+        let env = switched_on(owner);
+        assert_eq!(
+            check_push_exit(&repo, &env, url, &branches, Some(&gh)),
+            ExitCode::SUCCESS,
+            "check-push lets {owner:?} past the repair lane's claim"
+        );
+        assert!(
+            fence_before_push_with(&repo, "fix", Some(&gh), &env).is_ok(),
+            "shipyard pr lets {owner:?} past the repair lane's claim"
+        );
+    }
+    // Another repair lane is still refused on both paths.
+    let lane = switched_on(Some("drain-operator/operator"));
+    assert_eq!(
+        check_push_exit(&repo, &lane, url, &branches, Some(&gh)),
+        ExitCode::from(1)
+    );
+    assert!(fence_before_push_with(&repo, "fix", Some(&gh), &lane).is_err());
+    // A claim by a non-repair owner still refuses the owner lane.
+    let (_temp, repo, gh) = claimed_repo(url, "team-lead");
+    let env = switched_on(Some("c4a-row2b"));
+    assert_eq!(
+        check_push_exit(&repo, &env, url, &branches, Some(&gh)),
+        ExitCode::from(1)
+    );
+    assert!(fence_before_push_with(&repo, "fix", Some(&gh), &env).is_err());
+}
