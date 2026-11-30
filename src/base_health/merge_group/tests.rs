@@ -208,7 +208,7 @@ fn check_runs(rows: &[(&str, &str, u64)]) -> Value {
 
 /// GitHub Actions check runs, each in the named check suite.
 fn check_runs_in(rows: &[(&str, &str, u64, u64)]) -> Value {
-    json!({"check_runs": rows.iter().map(|(name, conclusion, id, suite)| json!({
+    json!({"total_count": rows.len(), "check_runs": rows.iter().map(|(name, conclusion, id, suite)| json!({
         "id": id,
         "name": name,
         "status": "completed",
@@ -238,7 +238,7 @@ fn head_runs(sha: &str, suites: &[u64]) -> Value {
 }
 
 fn check_runs_with_app(rows: &[(&str, &str, u64)], app_id: u64) -> Value {
-    json!({"check_runs": rows.iter().map(|(name, conclusion, id)| json!({
+    json!({"total_count": rows.len(), "check_runs": rows.iter().map(|(name, conclusion, id)| json!({
         "id": id,
         "name": name,
         "status": "completed",
@@ -699,7 +699,9 @@ fn an_actions_check_run_without_a_suite_never_passes_a_group() {
             .unwrap_or_default();
         let mut rows = rows;
         rows.push(suiteless(id));
-        canned.responses.insert(path, json!({"check_runs": rows}));
+        canned
+            .responses
+            .insert(path, json!({"total_count": rows.len(), "check_runs": rows}));
     }
     let health = read_canned(&canned);
     assert_eq!(
@@ -750,4 +752,64 @@ fn the_newest_merge_group_attempt_decides_the_group() {
         "{health:?}"
     );
     assert_eq!(health.poisoned()[0].check_id, Some(30));
+}
+
+/// One page of a head's check-run listing: `rows` out of `total`.
+fn page_of(rows: &[(&str, &str, u64, u64)], total: usize) -> Value {
+    let mut page = check_runs_in(rows);
+    page["total_count"] = json!(total);
+    page
+}
+
+/// A merged head's listing is newest first: its push and default-branch
+/// runs fill the first page, and the group's own runs sit beyond it. The
+/// verdict needs every page.
+#[test]
+fn a_group_check_run_beyond_the_first_page_still_decides() {
+    let mut canned = two_merged_heads((&[GROUP_SUITE], &[]), (&[GROUP_SUITE], &[]));
+    for (sha, base) in [(NEWER, 1_000), (OLDER, 2_000)] {
+        let push_rows = (0..100)
+            .map(|offset| (CONTEXT, "failure", base + 200 - offset, PUSH_SUITE))
+            .collect::<Vec<_>>();
+        canned.responses.insert(
+            format!("repos/o/r/commits/{sha}/check-runs"),
+            page_of(&push_rows, 102),
+        );
+        canned.responses.insert(
+            format!("repos/o/r/commits/{sha}/check-runs?per_page=100&page=2"),
+            page_of(
+                &[
+                    (CONTEXT, "success", base + 2, GROUP_SUITE),
+                    (GATE, "success", base + 1, GROUP_SUITE),
+                ],
+                102,
+            ),
+        );
+    }
+    let health = read_canned(&canned);
+    match &health {
+        MergeGroupHealth::Clear { passed, .. } => {
+            assert!(passed.contains(&CONTEXT.to_owned()), "{health:?}");
+        }
+        other => panic!("the group's own pass on page 2 was missed: {other:?}"),
+    }
+}
+
+/// A listing longer than the page cap is unread, never a partial verdict.
+#[test]
+fn a_check_run_listing_beyond_the_page_cap_is_unknown() {
+    let mut canned = two_merged_heads((&[GROUP_SUITE], &[]), (&[GROUP_SUITE], &[]));
+    let push_rows = (0..100)
+        .map(|offset| (CONTEXT, "failure", 5_000 - offset, PUSH_SUITE))
+        .collect::<Vec<_>>();
+    // Every page answers with the same full page of a 1000-row listing.
+    canned.responses.insert(
+        format!("repos/o/r/commits/{NEWER}/check-runs"),
+        page_of(&push_rows, 1_000),
+    );
+    let health = read_canned(&canned);
+    assert!(
+        matches!(health, MergeGroupHealth::Unknown { .. }),
+        "{health:?}"
+    );
 }

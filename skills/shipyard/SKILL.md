@@ -6218,8 +6218,10 @@ the back` or `... is NOT queued`.
 `src/base_health/merge_group.rs` judges the base from merge groups rather
 than from main or its tip: `actions/runs?event=merge_group` (one page,
 distinct `gh-readonly-queue/<base>/` heads, at most six), each head's
-`actions/runs?head_sha=<head>&event=merge_group` check suites and its check
-runs (stopping once every required context passed in its newest verdict),
+`actions/runs?head_sha=<head>&event=merge_group` check suites and all of its
+check runs (paged to `total_count`, at most five pages, else `Unknown`; a
+merged head's own group runs are the oldest rows) (stopping once every
+required context passed in its newest verdict),
 `compare/<base>...<head>` merge-commit subjects for the pull-request sets of
 groups in a failing streak only, and the poisoned check's first failure
 annotation that is not GitHub's generic `Process completed with exit code`

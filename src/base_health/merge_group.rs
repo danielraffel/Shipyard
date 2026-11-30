@@ -49,6 +49,12 @@ pub const MIN_STREAK: usize = 2;
 const RUN_LIST_PAGE: u32 = 40;
 /// Merge-group workflow runs read per head to find its check suites.
 const HEAD_RUN_PAGE: u32 = 100;
+/// Check runs read per page of one head's listing.
+const CHECK_RUN_PAGE: u32 = 100;
+/// Pages of one head's check runs read before the read is called incomplete.
+/// A merged head carries its push and default-branch runs too (175 rows on a
+/// Vellum tip, 144 on a Pulp one), and its group's own runs are the oldest.
+const MAX_CHECK_RUN_PAGES: u32 = 5;
 /// GitHub Actions' integration id: its check runs belong to a workflow run,
 /// which has an event.
 const ACTIONS_APP_ID: u64 = crate::reviewer_receipt::SHARED_ACTIONS_APP_ID;
@@ -405,11 +411,7 @@ fn merge_group_suites(gh: &GhReader<'_>, repo: &str, sha: &str) -> Result<BTreeS
         .get("workflow_runs")
         .and_then(Value::as_array)
         .ok_or_else(|| format!("merge-group runs of {sha} had no workflow_runs array"))?;
-    if value
-        .get("total_count")
-        .and_then(Value::as_u64)
-        .is_some_and(|total| total > runs.len() as u64)
-    {
+    if value.get("total_count").and_then(Value::as_u64) != Some(runs.len() as u64) {
         return Err(format!(
             "{sha} has more merge-group runs than one page returned; refusing a partial reading"
         ));
@@ -536,6 +538,45 @@ fn first_error_line(gh: &GhReader<'_>, repo: &str, check_id: u64) -> Option<Stri
         })
 }
 
+/// Every check run on `sha`, as one `check_runs` listing.
+///
+/// The listing is newest first, and on a merged head the group's own runs
+/// are the oldest, so the first page alone can miss them. Reads until
+/// `total_count` rows are in hand, at most [`MAX_CHECK_RUN_PAGES`] pages; a
+/// page without its array or count, a short listing, or the page cap is an
+/// error, never a partial verdict.
+fn head_check_runs(gh: &GhReader<'_>, repo: &str, sha: &str) -> Result<Value, String> {
+    let mut rows: Vec<Value> = Vec::new();
+    for page in 1..=MAX_CHECK_RUN_PAGES {
+        let body = read_json(
+            gh,
+            &format!("repos/{repo}/commits/{sha}/check-runs?per_page={CHECK_RUN_PAGE}&page={page}"),
+        )?;
+        let listed = body
+            .get("check_runs")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("check runs of {sha} page {page} had no check_runs array"))?;
+        let total = body
+            .get("total_count")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("check runs of {sha} page {page} had no total_count"))?;
+        if listed.is_empty() && (rows.len() as u64) < total {
+            return Err(format!(
+                "check runs of {sha} ended at {} of {total} rows",
+                rows.len()
+            ));
+        }
+        rows.extend(listed.iter().cloned());
+        if rows.len() as u64 >= total {
+            return Ok(serde_json::json!({ "check_runs": rows }));
+        }
+    }
+    Err(format!(
+        "{sha} has more than {} check runs; refusing a partial reading",
+        u64::from(MAX_CHECK_RUN_PAGES) * u64::from(CHECK_RUN_PAGE)
+    ))
+}
+
 /// One merge group's own checks: its merge-group check suites, then the
 /// head's check runs that belong to them.
 fn read_group(
@@ -546,10 +587,7 @@ fn read_group(
     required: &[RequiredCheck],
 ) -> Result<MergeGroup, String> {
     let suites = merge_group_suites(gh, repo, &sha)?;
-    let value = read_json(
-        gh,
-        &format!("repos/{repo}/commits/{sha}/check-runs?per_page=100"),
-    )?;
+    let value = head_check_runs(gh, repo, &sha)?;
     Ok(MergeGroup {
         checks: checks_for_head(&value, required, &suites),
         head_sha: sha,
