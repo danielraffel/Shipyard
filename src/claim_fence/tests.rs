@@ -911,3 +911,148 @@ fn a_repair_lane_does_not_take_a_claim_on_a_held_pull_request() {
     // Another owner still takes it.
     take_with(&github, Some("vellum-lead"), "team-lead", &posted).expect("owner take");
 }
+
+/// A repair lane's live claim on PR 462, posted the way fleet-pass posts it.
+const LANE_CLAIM: &str = "repair-claim: repair-lane/repair until 2026-11-16T22:00:00Z";
+
+#[test]
+fn a_non_repair_pusher_is_allowed_past_a_repair_lane_claim() {
+    // Generous-Corp/pulp#13127 and #13146 (2026-11-30): the owner lane's push
+    // was refused by the repair lane's claim until it expired.
+    for lane_claim in [
+        LANE_CLAIM,
+        "repair-claim: drain-operator/operator until 2026-11-16T22:00:00Z",
+        "repair-claim: Repair-Lane/repair-2 (rebase) until 2026-11-16T22:00:00Z",
+    ] {
+        let github = FakeGitHub::new(&[(5, "2026-11-16T18:00:00Z", lane_claim)]);
+        for owner in [None, Some("team-lead"), Some("c4a-row2b")] {
+            let outcome = push(&github, &on(owner), "fix");
+            assert_eq!(outcome.fence, Fence::Allow, "{owner:?} over {lane_claim}");
+            assert_eq!(outcome.notes.len(), 1, "{:?}", outcome.notes);
+            assert!(
+                outcome.notes[0]
+                    .contains("a pusher that is not a repair lane supersedes repair-lane claim"),
+                "{:?}",
+                outcome.notes
+            );
+            assert!(
+                outcome.notes[0].contains("(comment 5)"),
+                "{:?}",
+                outcome.notes
+            );
+        }
+    }
+    // A claim a repair lane took from the owner gives way too.
+    let github = FakeGitHub::new(&[
+        (1, "2026-11-16T18:00:00Z", INCIDENT),
+        (
+            2,
+            "2026-11-16T18:10:00Z",
+            "repair-claim-taken: repair-lane/repair from team-lead reason=steward escalated",
+        ),
+    ]);
+    let outcome = push(&github, &on(None), "fix");
+    assert_eq!(outcome.fence, Fence::Allow, "{outcome:?}");
+    assert!(
+        outcome.notes[0].contains("repair-lane claim repair-lane/repair"),
+        "{:?}",
+        outcome.notes
+    );
+}
+
+#[test]
+fn a_repair_lane_is_still_refused_by_another_repair_lane_s_claim() {
+    let github = FakeGitHub::new(&[(5, "2026-11-16T18:00:00Z", LANE_CLAIM)]);
+    for owner in ["repair-lane/repair-2", "drain-operator/operator"] {
+        let text = refused(&push(&github, &on(Some(owner)), "fix").fence).to_owned();
+        assert!(
+            text.contains("live repair claim by repair-lane/repair"),
+            "{text}"
+        );
+    }
+    // A lane that recorded its claim with `claim post` but exported no
+    // owner still ranks as a repair lane.
+    let env = FenceEnv {
+        owner: None,
+        enabled: true,
+        records: vec![ClaimRecord {
+            repo: REPO.to_ascii_lowercase(),
+            pr: 463,
+            owner: "repair-lane/repair-2".to_owned(),
+            until: "2026-11-16T22:00:00Z".to_owned(),
+            comment_id: 9,
+        }],
+    };
+    refused(&push(&github, &env, "fix").fence);
+    // The lane's own claim does not refuse it.
+    assert_eq!(
+        push(&github, &on(Some(REPAIR_LANE)), "fix").fence,
+        Fence::Allow
+    );
+}
+
+#[test]
+fn a_non_repair_claim_still_blocks_every_other_pusher() {
+    let github = FakeGitHub::new(&[(1, "2026-11-16T18:17:00Z", INCIDENT)]);
+    for owner in [None, Some("vellum-lead"), Some(REPAIR_LANE)] {
+        refused(&push(&github, &on(owner), "fix").fence);
+    }
+    // Beside a repair-lane claim, the other claim still refuses, and no
+    // supersede note is printed for a push that does not go ahead.
+    let github = FakeGitHub::new(&[
+        (5, "2026-11-16T18:00:00Z", LANE_CLAIM),
+        (6, "2026-11-16T18:05:00Z", INCIDENT),
+    ]);
+    let outcome = push(&github, &on(Some("vellum-lead")), "fix");
+    assert!(
+        refused(&outcome.fence).contains("live repair claim by team-lead"),
+        "{outcome:?}"
+    );
+    assert!(outcome.notes.is_empty(), "{:?}", outcome.notes);
+}
+
+#[test]
+fn the_hold_label_still_stops_a_repair_lane_while_the_owner_passes_its_claim() {
+    let github = FakeGitHub::new(&[(5, "2026-11-16T18:00:00Z", LANE_CLAIM)]);
+    github.labels.borrow_mut().push("shipyard:hold".to_owned());
+    for enabled in [false, true] {
+        let outcome = push(&github, &repair_lane(enabled), "fix");
+        assert!(
+            refused(&outcome.fence).contains("hold-label"),
+            "{outcome:?}"
+        );
+    }
+    let outcome = push(&github, &on(Some("team-lead")), "fix");
+    assert_eq!(outcome.fence, Fence::Allow, "{outcome:?}");
+}
+
+#[test]
+fn an_unset_owner_passing_a_repair_lane_claim_is_warned_it_may_be_a_lane() {
+    // A repair lane that lost its SHIPYARD_CLAIM_OWNER export used to be
+    // refused by its own claim; now it passes, so the note must tell it.
+    let github = FakeGitHub::new(&[(5, "2026-11-16T18:00:00Z", LANE_CLAIM)]);
+    let outcome = push(&github, &on(None), "fix");
+    assert_eq!(outcome.fence, Fence::Allow, "{outcome:?}");
+    assert_eq!(outcome.notes.len(), 1, "{:?}", outcome.notes);
+    let note = &outcome.notes[0];
+    assert!(
+        note.contains(
+            "a pusher that is not a repair lane supersedes repair-lane claim repair-lane/repair"
+        ),
+        "{note}"
+    );
+    assert!(!note.contains("owner push"), "{note}");
+    assert!(
+        note.contains(
+            "SHIPYARD_CLAIM_OWNER is unset. If you are a repair lane, your owner export is missing: do not push."
+        ),
+        "{note}"
+    );
+    // A named non-repair pusher gets no such warning.
+    let outcome = push(&github, &on(Some("c4a-row2b")), "fix");
+    assert!(
+        !outcome.notes[0].contains("is unset"),
+        "{:?}",
+        outcome.notes
+    );
+}

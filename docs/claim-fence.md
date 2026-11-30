@@ -7,7 +7,9 @@ repair-claim: <owner> [(<note>)] until <UTC time>
 ```
 
 The fence refuses a push to that pull request's branch while another owner's
-claim is live, so two sessions do not repair the same pull request at once.
+claim is live, so two sessions do not repair the same pull request at once. A
+repair lane's claim binds only other repair lanes: the pull request's owner
+pushes past it ([below](#a-repair-lanes-claim-gives-way-to-the-owner)).
 
 ## Off by default
 
@@ -18,7 +20,10 @@ in `docs/autonomy-contract.md`. Turn it on in this order:
 
 1. The lanes export `SHIPYARD_CLAIM_OWNER` set to the name they write in their
    own `repair-claim:` lines (fleet-pass posts `repair-claim: $SIGNER/$TAG`).
-   Without it, a lane's own claim refuses its own `shipyard pr` push.
+   Without it (and with no worktree claim record), a repair lane ranks as a
+   pusher that is not a repair lane: it passes every repair lane's claim, its
+   own included, with a warning that its owner export is missing. A lane under
+   any other signer is refused by its own claim.
 2. The lanes post a `repair-claim-taken:` (`shipyard claim take`) before they
    repair a STEWARD-ESCALATED or OWNER-EXCLUSION-LAPSED entry, which the brief
    tells them to repair over an owner's live claim.
@@ -79,6 +84,92 @@ prints `claim-fence: <url> is not a GitHub remote; not checked` (for `shipyard
 pr`/`ship` too) and the push goes ahead. The steward also refuses a held
 pull request admission and reports it as `excluded_label:<label>`, never as a
 repair-lane token ([automated draining](automated-draining.md)).
+
+## A repair lane's claim gives way to the owner
+
+A repair lane helps a pull request and never outranks its owner. When the live
+claim belongs to a repair lane (its owner names a signer in
+`REPAIR_LANE_SIGNERS`, `repair-lane` or `drain-operator`) and the pusher is not
+a repair lane, the push goes ahead with a note:
+
+```text
+claim-fence: a pusher that is not a repair lane supersedes repair-lane claim repair-lane/repair on <repo>#<n> until <time> (comment <id>): a repair lane never outranks a pull request's owner, so the push goes ahead. The claim stays until the lane releases it or it expires; the lane's next push must start from the moved head.
+```
+
+The pusher is never checked to be the owner, only not to be a repair lane.
+When `SHIPYARD_CLAIM_OWNER` is unset, the note adds:
+
+```text
+claim-fence: SHIPYARD_CLAIM_OWNER is unset. If you are a repair lane, your owner export is missing: do not push.
+```
+
+This applies to `claim check-push` and to the `shipyard pr`/`ship` push, which
+share one decision. Before it, the owner lanes of Generous-Corp/pulp#13127 and
+#13146 were refused their own pushes, could not take the claim under their
+permission policy, and waited about 45 minutes for the claim to expire.
+
+The pusher ranks as a repair lane when `SHIPYARD_CLAIM_OWNER` names a repair
+signer, or when this worktree holds a claim record (`shipyard claim post`)
+under one; every other pusher is not. So:
+
+| Live claim by | Pusher | Push |
+|---|---|---|
+| a repair lane | not a repair lane (owner lane, human, `SHIPYARD_CLAIM_OWNER` unset) | allowed, with the note |
+| a repair lane | another repair lane | refused, as before |
+| anyone else | anyone but that owner | refused, as before |
+
+A claim a repair lane took from an owner (`repair-claim-taken:`, the
+STEWARD-ESCALATED case) is the lane's claim, so it gives way too. With a
+repair-lane claim and another owner's claim both live, the other claim still
+refuses, and no note is printed. The hold-label check above is unchanged: a
+repair lane is refused on a held pull request whoever holds the claim.
+
+Nothing is posted for the lane. The fence runs before the push lands, so a
+release posted then could end a claim for a push that never happens, and the
+only release that cannot end another session's claim of the same name is the
+one `shipyard claim release` posts from the lane's own worktree. The still-live
+claim also keeps other repair lanes off the pull request while the owner
+pushes. The lane finds out from git: its next push from the old head is
+rejected as non-fast-forward until it fetches the owner's head. Its claim ends
+at its own time or when it releases it.
+
+That rejection is a safe failure only while the lane does not force-push, and
+posting no release relies on it. Not force-pushing is a brief rule, not an
+enforced one: fleet-pass's deny list blocks `git push --no-verify` and `git
+push -n` but not `--force`, `-f`, `--force-with-lease` or a `+refspec`.
+
+### Why not match the pull request's owner marker
+
+Matching the `<!-- shipyard-owner: ... -->` body marker to this session would
+let only the recorded owner through. It is not used:
+
+- the marker is an address for notifications, not an authority
+  (`src/owner_registry.rs`), and a later `shipyard pr` push rewrites it, so a
+  repair lane's own push can move the marker to the lane and lock the owner
+  out again;
+- a pull request opened with `ghapp pr create` has no marker;
+- a Claude session id is shared by every teammate of one team;
+- it costs one more GraphQL read inside the 15-second deadline.
+
+### What this trusts
+
+Any session that is not a repair lane, not only the pull request's true owner,
+can now push past a repair lane's claim. That relaxes only a lock an automated
+helper holds; it grants no admission, approval or merge, and claims by any
+other owner stay exclusive. It keys on the owner name a session exports, like
+the rest of the fence, so it is coordination, not a boundary.
+
+An unset `SHIPYARD_CLAIM_OWNER` used to be the least privileged identity, refused
+by every live claim. It now outranks a repair lane. Exclusion between repair
+lanes therefore rests on fleet-pass exporting `SHIPYARD_CLAIM_OWNER`
+(`$SIGNER/$TAG`): fleet-pass posts its claims as raw comments, so its lanes
+have no worktree claim record to fall back on. A lane that drops the export
+passes another lane's claim where it was refused before; the note's warning is
+the only trace.
+
+Pulp's pre-push hook reads claims with its own `tools/scripts/prepush_claim_check.py`,
+not `shipyard claim check-push`, so it needs the same rule in its own pull
+request before Pulp owner pushes pass a repair-lane claim.
 
 ## What is fenced
 
@@ -248,7 +339,8 @@ The fence counts a claim as yours only when all of these hold:
   expired, not released, not taken since. A later claim under the same owner
   name is another comment, so it does not match.
 
-Every other live claim on the pull request still refuses the push. A record
+Every other live claim on the pull request still refuses the push (a repair
+lane's gives way to a pusher that is not one). A record
 that matches no live claim prints a note naming it and counts for nothing.
 
 `release` reads the pull request first. It posts `repair-claim-released:
@@ -270,7 +362,9 @@ an override.
 
 `SHIPYARD_CLAIM_OWNER` is the owner name you claimed with. A live claim by that
 name does not block you; when it is unset and no record matches, every live
-claim does. The fleet runner exports it; other sessions post their claim
+claim by another owner who is not a repair lane does, and a repair lane's
+claim gives way with a note
+([above](#a-repair-lanes-claim-gives-way-to-the-owner)). The fleet runner exports it; other sessions post their claim
 instead.
 
 The owner is not inferred from the session: no environment variable carries an
