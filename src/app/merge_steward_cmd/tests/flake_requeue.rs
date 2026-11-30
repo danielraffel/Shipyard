@@ -30,6 +30,25 @@ const TIP_PENDING: &str = r#"{"total_count":1,"check_runs":[{"id":32,"name":"mac
 /// The base requires an exact-head approval from the review App.
 const CONFIG: &str = r#"printf '%s\n' '[auto_merge]' 'arm_requires_head_approval = true' 'reviewer_identities = ["shipyard-review[bot]"]' '[queue.environment_requeue]' 'enabled = true'"#;
 
+/// A fixture timestamp `day_offset` days and `h:m` after the day the
+/// fixtures are anchored to. Anchored to the real clock (21:00 is three
+/// hours ago, fixed once per process) so receipts and trips stay inside the
+/// retention floors `flake_requeue::prune` measures from `Utc::now()`, and
+/// the ordering the tests rely on is the one they were written with.
+fn ts(day_offset: i64, h: i64, m: i64) -> String {
+    static ANCHOR: std::sync::OnceLock<chrono::DateTime<chrono::Utc>> = std::sync::OnceLock::new();
+    let anchor = *ANCHOR.get_or_init(|| {
+        use chrono::Timelike;
+        let at = chrono::Utc::now() - chrono::Duration::hours(3);
+        at.with_second(0)
+            .and_then(|at| at.with_nanosecond(0))
+            .unwrap_or(at)
+    });
+    (anchor + chrono::Duration::minutes(day_offset * 24 * 60 + (h - 21) * 60 + m))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
+}
+
 fn verdict_comment(id: u64, at: &str, verdict: &str, head: &str) -> String {
     format!(
         r#"{{"id":{id},"login":"shipyard-review[bot]","type":"Bot","at":"{at}","updated_at":"{at}","node_id":"IC_{id}","body":"verdict: {verdict} head:{head}","performed_via_github_app_id":99}}"#
@@ -37,7 +56,7 @@ fn verdict_comment(id: u64, at: &str, verdict: &str, head: &str) -> String {
 }
 
 fn approve() -> String {
-    verdict_comment(12001, "2026-10-31T20:00:00Z", "APPROVE", HEAD)
+    verdict_comment(12001, &ts(0, 20, 00), "APPROVE", HEAD)
 }
 
 /// The live pull request as `pr view` answers it.
@@ -88,7 +107,7 @@ struct Serve {
     /// The base tip's `macos` check runs (a check-runs answer).
     tip: String,
     /// The head's `failed_checks` removals: `(at, merge group)`.
-    removals: Vec<(&'static str, &'static str)>,
+    removals: Vec<(String, &'static str)>,
 }
 
 impl Serve {
@@ -99,7 +118,7 @@ impl Serve {
             pr_view: live_pr(HEAD, false, ""),
             batch_mate: false,
             tip: TIP_GREEN.to_owned(),
-            removals: vec![("2026-10-31T21:10:00Z", GROUP)],
+            removals: vec![(ts(0, 21, 10), GROUP)],
         }
     }
 }
@@ -192,7 +211,7 @@ fn other_pr_sighting() -> Sighting {
             tests: vec![MIDI.to_owned()],
         },
         merge_group: "c0ffee0000000000000000000000000000000002".to_owned(),
-        at: "2026-10-31T20:10:00Z".to_owned(),
+        at: ts(0, 20, 10),
         seen_epoch: chrono::Utc::now().timestamp(),
         members: Some(vec![43]),
     }
@@ -330,7 +349,7 @@ fn no_requeue_without_the_live_approved_unchanged_ready_head() {
     let held = format!(
         "{}\n{}",
         approve(),
-        verdict_comment(12002, "2026-10-31T22:00:00Z", "HOLD", HEAD)
+        verdict_comment(12002, &ts(0, 22, 00), "HOLD", HEAD)
     );
     let cases = [
         (
@@ -345,7 +364,7 @@ fn no_requeue_without_the_live_approved_unchanged_ready_head() {
         ),
         (
             "approval of an older head",
-            verdict_comment(12003, "2026-10-30T20:00:00Z", "APPROVE", OLD_HEAD),
+            verdict_comment(12003, &ts(-1, 20, 00), "APPROVE", OLD_HEAD),
             live_pr(HEAD, false, ""),
         ),
         ("moved head", approve(), live_pr(MOVED, false, "")),
@@ -516,7 +535,7 @@ fn a_defect_fix_removed_flake_head_is_never_requeued() {
             pr: 42,
             head: HEAD.to_owned(),
             reason: "defect-fix".to_owned(),
-            at: "2026-10-31T21:20:00Z".to_owned(),
+            at: ts(0, 21, 20),
             note: None,
             host: None,
         }],
@@ -585,13 +604,10 @@ fn the_sweep_trips_a_signature_whose_requeued_head_was_ejected_again() {
         .requeued
         .get_mut(&key())
         .expect("receipt")
-        .at = "2026-10-31T21:20:00Z".to_owned();
+        .at = ts(0, 21, 20);
     // Second ejection, same test, another merge group.
     let again = Serve {
-        removals: vec![
-            ("2026-10-31T21:10:00Z", GROUP),
-            ("2026-10-31T21:40:00Z", GROUP_2),
-        ],
+        removals: vec![(ts(0, 21, 10), GROUP), (ts(0, 21, 40), GROUP_2)],
         ..Serve::approved()
     };
     // No admission pass here: with required approval the gate stops a head
@@ -631,7 +647,7 @@ fn the_sweep_trips_a_signature_whose_requeued_head_was_ejected_again() {
         .expect("the signature tripped");
     assert_eq!(
         (trip.pr, trip.at.as_str(), trip.unread),
-        (42, "2026-10-31T21:40:00Z", false)
+        (42, ts(0, 21, 40).as_str(), false)
     );
     assert!(ledger.flake_requeue.requeued[&key()].swept);
     // Another corroborated head on the signature, with no receipt of its
@@ -658,10 +674,7 @@ fn the_sweep_trips_a_signature_whose_requeued_head_was_ejected_again() {
 fn the_sweep_trips_on_an_unread_re_ejection_and_holds_on_an_unread_timeline() {
     let temp = tempfile::tempdir().expect("temp");
     let again = Serve {
-        removals: vec![
-            ("2026-10-31T21:10:00Z", GROUP),
-            ("2026-10-31T21:40:00Z", GROUP_2),
-        ],
+        removals: vec![(ts(0, 21, 10), GROUP), (ts(0, 21, 40), GROUP_2)],
         ..Serve::approved()
     };
     let actions = fake_gh(&temp, &script(&temp, &again));
@@ -678,8 +691,8 @@ fn the_sweep_trips_on_an_unread_re_ejection_and_holds_on_an_unread_timeline() {
             crate::app::merge_steward_cmd::flake_requeue::Receipt {
                 repo: "owner/repo".to_owned(),
                 signature: format!("macos: {MIDI}"),
-                ejection_at: "2026-10-31T21:10:00Z".to_owned(),
-                at: "2026-10-31T21:20:00Z".to_owned(),
+                ejection_at: ts(0, 21, 10),
+                at: ts(0, 21, 20),
                 state: ReceiptState::Done,
                 attempts: 1,
                 swept: false,
@@ -742,8 +755,8 @@ fn the_sweep_holds_when_the_queue_report_has_no_removal() {
         Receipt {
             repo: "owner/repo".to_owned(),
             signature: format!("macos: {MIDI}"),
-            ejection_at: "2026-10-31T21:10:00Z".to_owned(),
-            at: "2026-10-31T21:20:00Z".to_owned(),
+            ejection_at: ts(0, 21, 10),
+            at: ts(0, 21, 20),
             state: ReceiptState::Done,
             attempts: 1,
             swept: false,
