@@ -175,6 +175,11 @@ pub(super) struct Sighting {
     pub(super) at: String,
     /// When the steward last saw this ejection (epoch seconds).
     pub(super) seen_epoch: i64,
+    /// The pull requests in the ejecting merge group's queue-merge chain
+    /// (this head's own number included). `None` when the chain could not be
+    /// read, which corroborates nothing (fail closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) members: Option<Vec<u64>>,
 }
 
 /// The failing required checks of one ejection, with their failing tests.
@@ -573,8 +578,17 @@ pub(super) fn issue_key(repo: &str, signature: &str) -> String {
 
 /// The other pull requests whose heads the same signature ejected, from a
 /// different merge group, within the window of `this`.
+///
+/// Two ejections corroborate each other only if neither pull request is a
+/// member of the other's failing group. In a stacked queue the bottom entry
+/// P and a pull request Q stacked on it fail the same way (Q's group holds
+/// P), which is one failure, not two. A sighting whose group membership
+/// could not be read corroborates nothing.
 pub(super) fn corroborating(state: &State, this: &Sighting, window: Duration) -> Vec<u64> {
     let Some(at) = time(&this.at) else {
+        return Vec::new();
+    };
+    let Some(this_members) = this.members.as_ref() else {
         return Vec::new();
     };
     state
@@ -586,6 +600,9 @@ pub(super) fn corroborating(state: &State, this: &Sighting, window: Duration) ->
                 && other.signature.text == this.signature.text
                 && !other.merge_group.eq_ignore_ascii_case(&this.merge_group)
                 && time(&other.at).is_some_and(|other_at| (other_at - at).abs() <= window)
+                && other.members.as_ref().is_some_and(|other_members| {
+                    !this_members.contains(&other.pr) && !other_members.contains(&this.pr)
+                })
         })
         .map(|other| other.pr)
         .collect::<BTreeSet<_>>()
@@ -632,6 +649,37 @@ pub(super) struct Ejection<'a> {
     pub(super) poison: Option<&'a RepoPoison>,
     /// Reads a check's newest completed verdict on the base tip.
     pub(super) tip: TipVerdict<'a>,
+    /// Reads the pull requests in a merge group commit's queue-merge chain.
+    pub(super) members: GroupMembers<'a>,
+}
+
+/// Reads the pull request numbers a merge group commit holds.
+pub(super) type GroupMembers<'a> = &'a dyn Fn(&str) -> Result<Vec<u64>, String>;
+
+/// The pull request numbers named by the first lines of queue-merge commit
+/// messages (`Merge pull request #N from ...` or a squash title ending
+/// `(#N)`). `None` unless every message names one, and `pr` (the ejected
+/// head's own number) is among them: a chain that does not read cleanly is
+/// not evidence of anything.
+pub(super) fn members_from_messages<'m>(
+    messages: impl IntoIterator<Item = &'m str>,
+    pr: u64,
+) -> Option<Vec<u64>> {
+    let mut members = BTreeSet::new();
+    for message in messages {
+        let line = message.lines().next().unwrap_or("").trim();
+        let number = line
+            .strip_prefix("Merge pull request #")
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .or_else(|| {
+                line.strip_suffix(')')
+                    .and_then(|rest| rest.rsplit_once("(#"))
+                    .map(|(_, digits)| digits)
+            })
+            .and_then(|digits| digits.parse::<u64>().ok())?;
+        members.insert(number);
+    }
+    members.contains(&pr).then(|| members.into_iter().collect())
 }
 
 /// What the enqueue path should do with a flake-classified ejection.
@@ -725,10 +773,25 @@ fn record(ejection: &Ejection<'_>, state: &mut State, now: DateTime<Utc>) -> Opt
     let at = ejection.at.filter(|at| time(at).is_some())?;
     let merge_group = ejection.verdict.merge_group_commit.clone()?;
     prune(state, now);
+    let head = ejection.head.to_ascii_lowercase();
+    // One read per group: a membership already read for this very sighting
+    // is kept, and an unreadable chain is left `None`.
+    let known = state
+        .sightings
+        .iter()
+        .find(|seen| {
+            seen.repo.eq_ignore_ascii_case(ejection.repo)
+                && seen.pr == ejection.pr
+                && seen.head == head
+                && seen.merge_group.eq_ignore_ascii_case(&merge_group)
+        })
+        .and_then(|seen| seen.members.clone());
+    let members = known.or_else(|| (ejection.members)(&merge_group).ok());
     let this = Sighting {
+        members,
         repo: ejection.repo.to_owned(),
         pr: ejection.pr,
-        head: ejection.head.to_ascii_lowercase(),
+        head,
         signature,
         merge_group,
         at: at.to_owned(),

@@ -140,6 +140,7 @@ case "$*" in
   *"actions/jobs/7/logs"*) __JOB_LOG_ANSWER__ ;;
   *"actions/jobs/7"*) printf '%s' '{"id":7,"status":"completed","conclusion":"failure","steps":[{"name":"Test","conclusion":"failure","started_at":"2026-10-31T21:05:00Z"}]}' ;;
   *"check-runs/7/annotations"*) printf '%s' '[]' ;;
+  *"compare/main..."*) printf '%s' '{"total_commits":1,"commits":[{"commit":{"message":"Merge pull request #42 from owner/feature\n\nbody"}}]}' ;;
   *"stackConfig"*) printf '%s' '{"data":{"repository":{"stackConfig":null,"pullRequest":{"headRefOid":"__HEAD__","stack":null,"stackEntry":null}}}}' ;;
   *"stackEntry"*) printf '%s' '{"data":{"repository":{"pullRequest":{"stack":null,"stackEntry":null}}}}' ;;
   *"enqueuePullRequest"*) printf '%s' '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"position":1}}}}' ;;
@@ -193,6 +194,7 @@ fn other_pr_sighting() -> Sighting {
         merge_group: "c0ffee0000000000000000000000000000000002".to_owned(),
         at: "2026-10-31T20:10:00Z".to_owned(),
         seen_epoch: chrono::Utc::now().timestamp(),
+        members: Some(vec![43]),
     }
 }
 

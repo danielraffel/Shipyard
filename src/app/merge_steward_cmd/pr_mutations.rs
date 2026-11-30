@@ -1395,8 +1395,43 @@ fn flake_requeue_verdict(
             &value, check, app_id,
         ))
     };
+    // The pull requests in the ejecting merge group's queue-merge chain: the
+    // commits the group holds beyond the base branch, by their messages.
+    let members = |group: &str| -> Result<Vec<u64>, String> {
+        let raw = context
+            .actions
+            .run_gh(&[
+                "api".to_owned(),
+                format!(
+                    "repos/{}/compare/{}...{group}?per_page=100",
+                    context.observation.repo, context.observation.base
+                ),
+            ])
+            .map_err(|error| error.to_string())?;
+        let value = serde_json::from_str::<Value>(&raw)
+            .map_err(|error| format!("the merge group's commits were not JSON: {error}"))?;
+        let commits = value
+            .get("commits")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "the merge group's commits were not listed".to_owned())?;
+        let total = value.get("total_commits").and_then(Value::as_u64);
+        if total != Some(commits.len() as u64) {
+            return Err("the merge group's commit list was truncated".to_owned());
+        }
+        super::flake_requeue::members_from_messages(
+            commits.iter().map(|commit| {
+                commit
+                    .pointer("/commit/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            }),
+            pr.fact.number,
+        )
+        .ok_or_else(|| "the merge group's chain does not name this pull request".to_owned())
+    };
     super::flake_requeue::consider(
         &super::flake_requeue::Ejection {
+            members: &members,
             policy: &context.ejection_guards.flake_requeue,
             repo: &context.observation.repo,
             pr: pr.fact.number,
