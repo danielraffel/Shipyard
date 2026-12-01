@@ -157,6 +157,7 @@ struct Pass<'a> {
     temp: &'a tempfile::TempDir,
     now: DateTime<Utc>,
     census: Option<&'a dyn Fn(DateTime<Utc>) -> Vec<StewardRun>>,
+    autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control,
 }
 
 impl Pass<'_> {
@@ -165,6 +166,7 @@ impl Pass<'_> {
         let state_dir = self.temp.path().join("state");
         dwell_pass::run(
             &DwellInput {
+                autonomy: &self.autonomy,
                 observation: &self.observation,
                 policy: &policy,
                 dwell_policy: &self.dwell_policy,
@@ -210,6 +212,7 @@ fn pass(temp: &tempfile::TempDir, prs: Vec<ObservedPr>, reports: Vec<PrReport>) 
         temp,
         now: now(),
         census: None,
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
     }
 }
 
@@ -327,6 +330,43 @@ fn a_stale_verdict_check_is_rerun_once_with_the_intent_saved_first() {
         second.overdue[0].escalated,
         "an act that did not clear it escalates"
     );
+}
+
+/// A clamp written after the pass started (so the pass-start read saw none)
+/// stops the next act: the steward re-reads it right before the intent.
+#[test]
+fn a_clamp_written_mid_pass_stops_the_next_act() {
+    let temp = tempfile::tempdir().unwrap();
+    let state_dir = temp.path().join("state");
+    let prs = vec![pr(1, Some("SUCCESS"), Some("FAILURE"), &[])];
+    let mut pass = pass(
+        &temp,
+        prs,
+        vec![report(1, "required_failed:review-verdict", Some(15))],
+    );
+    pass.autonomy = crate::app::merge_steward_cmd::autonomy_pass::Control {
+        state_dir: Some(state_dir.clone()),
+        repo: "owner/repo".to_owned(),
+        base_epoch: Some(0),
+        ..crate::app::merge_steward_cmd::autonomy_pass::Control::default()
+    };
+    crate::autonomy::clamp::write_off(
+        &state_dir,
+        "owner/repo",
+        crate::autonomy::clamp::Level::Off,
+        "travel",
+        now(),
+    )
+    .expect("off");
+    let mut ledger = established();
+    let acts = FakeActs {
+        ledger_path: Some(temp.path().join("ledger.json")),
+        ..FakeActs::default()
+    };
+    let report = pass.run(&mut ledger, &acts);
+    assert!(acts.calls.borrow().is_empty(), "{:?}", acts.calls.borrow());
+    let outcome = report.overdue[0].act_outcome.clone().unwrap_or_default();
+    assert!(outcome.contains("autonomy clamp"), "{outcome}");
 }
 
 #[test]

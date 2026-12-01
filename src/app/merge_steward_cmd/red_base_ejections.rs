@@ -103,6 +103,22 @@ pub(super) fn reconcile(
     poison: Option<&RepoPoison>,
     now: DateTime<Utc>,
 ) -> Vec<String> {
+    reconcile_under(mode, apply, ledger, observation, poison, now, &|| None)
+}
+
+/// [`reconcile`], re-reading the host autonomy clamp right before each
+/// entry is excused: a clamp written since the pass started stops that
+/// excuse and the rest, which only report.
+#[allow(clippy::too_many_lines)] // One pass over the entries, in order.
+pub(super) fn reconcile_under(
+    mode: PoisonHold,
+    apply: bool,
+    ledger: &mut StewardLedger,
+    observation: &RepoObservation,
+    poison: Option<&RepoPoison>,
+    now: DateTime<Utc>,
+    clamp_now: &dyn Fn() -> Option<String>,
+) -> Vec<String> {
     let line = |text: String| format!("red_base_reenqueue: {text}");
     let key = key(&observation.repo, &observation.base);
     if mode == PoisonHold::Off {
@@ -174,7 +190,7 @@ pub(super) fn reconcile(
             entry.until = Some(now.to_rfc3339());
         }
         if entry.until.is_some() {
-            if mode == PoisonHold::On && apply {
+            if mode == PoisonHold::On && apply && clamp_now().is_none() {
                 entry.ready = true;
                 lines.push(line(format!(
                     "#{} at {}: red-base ejections on `{}` excused from the ejection cap; admitted as usual",
@@ -210,9 +226,10 @@ pub(super) fn reconcile_for_pass(
     observation: &RepoObservation,
     poison: Option<&RepoPoison>,
     now: DateTime<Utc>,
+    clamp_now: &dyn Fn() -> Option<String>,
 ) -> Vec<String> {
     if apply {
-        return reconcile(mode, true, ledger, observation, poison, now);
+        return reconcile_under(mode, true, ledger, observation, poison, now, clamp_now);
     }
     let mut scratch = StewardLedger {
         red_base_ejections: ledger.red_base_ejections.clone(),

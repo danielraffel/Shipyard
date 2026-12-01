@@ -124,6 +124,10 @@ pub(super) trait Acts {
     fn read_ref(&self, branch: &str) -> Result<String, String>;
     /// Cancel the run under the mutation guard; `Ok` once GitHub accepted.
     fn cancel(&self, run: &StewardRun) -> Result<(), String>;
+    /// Why a host autonomy clamp, re-read now, stops the next cancel.
+    fn clamped(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Decide and, under `on`, act on every suspect. Returns the report lines.
@@ -173,6 +177,15 @@ pub(super) fn decide(
             ));
             continue;
         };
+        // Re-read right before each cancel: a clamp written since the pass
+        // started stops this one and the rest, and records nothing.
+        if let Some(why) = acts.clamped() {
+            lines.push(format!(
+                "orphan_cancel: would cancel run {} ({}) on {}: autonomy clamp: {why}",
+                run.id, run.workflow, run.head_branch
+            ));
+            continue;
+        }
         let outcome = match acts.cancel(run) {
             Ok(()) => "cancelled".to_owned(),
             Err(error) => format!("failed: {error}"),
@@ -202,9 +215,14 @@ struct GitHubActs<'a> {
     actions: &'a crate::cloud::GitHubActions,
     control: Option<&'a MutationControl>,
     observation: &'a RepoObservation,
+    clamp_now: &'a dyn Fn() -> Option<String>,
 }
 
 impl Acts for GitHubActs<'_> {
+    fn clamped(&self) -> Option<String> {
+        (self.clamp_now)()
+    }
+
     fn read_ref(&self, branch: &str) -> Result<String, String> {
         self.actions
             .run_gh(&[
@@ -249,6 +267,7 @@ pub(super) fn run(
     control: Option<&MutationControl>,
     apply: bool,
     observation: &RepoObservation,
+    clamp_now: &dyn Fn() -> Option<String>,
 ) -> Vec<String> {
     if !observation.merge_queue {
         return Vec::new();
@@ -267,6 +286,7 @@ pub(super) fn run(
             actions,
             control,
             observation,
+            clamp_now,
         },
         Utc::now(),
     )

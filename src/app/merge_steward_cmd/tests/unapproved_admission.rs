@@ -140,6 +140,18 @@ struct Fixture {
     policy_stderr: Option<&'static str>,
     /// Reason of the latest removal (with `removals`).
     latest_removal_reason: &'static str,
+    /// Run the pass-start autonomy clamp read with this clamp file on the
+    /// host; `None` skips the read.
+    clamp: Option<ClampCase>,
+}
+
+/// The host autonomy clamp a pass starts under.
+#[derive(Clone, Copy, Debug)]
+enum ClampCase {
+    Absent,
+    Present,
+    Halt,
+    Malformed,
 }
 
 impl Fixture {
@@ -168,6 +180,7 @@ impl Fixture {
             labels: &[],
             policy_stderr: None,
             latest_removal_reason: "MANUAL",
+            clamp: None,
         }
     }
 
@@ -289,6 +302,8 @@ struct Outcome {
     report: PrReport,
     calls: String,
     ledger: StewardLedger,
+    /// Whether the pass ran under a host autonomy clamp.
+    clamped: bool,
 }
 
 fn run(fixture: &Fixture) -> Outcome {
@@ -298,6 +313,42 @@ fn run(fixture: &Fixture) -> Outcome {
 /// One steward pass over `fixture`, carrying `ledger` from earlier passes.
 fn run_with(fixture: &Fixture, ledger: StewardLedger) -> Outcome {
     run_poisoned(fixture, ledger, None)
+}
+
+/// Write the clamp `case` names on the host and run the steward's
+/// pass-start clamp read, as `steward_repo_observed` does.
+fn start_under_clamp(
+    case: ClampCase,
+    repo: &str,
+    control: &MutationControl,
+    actions: &GitHubActions,
+    args: &mut StewardCommandArgs,
+    ledger: &mut StewardLedger,
+) {
+    let path = crate::autonomy::clamp::clamp_path(&control.state_dir, repo);
+    match case {
+        ClampCase::Absent => {}
+        ClampCase::Present | ClampCase::Halt => {
+            crate::autonomy::clamp::write_off(
+                &control.state_dir,
+                repo,
+                if matches!(case, ClampCase::Halt) {
+                    crate::autonomy::clamp::Level::Halt
+                } else {
+                    crate::autonomy::clamp::Level::Off
+                },
+                "travel",
+                chrono::Utc::now(),
+            )
+            .expect("off");
+        }
+        ClampCase::Malformed => {
+            fs::create_dir_all(path.parent().expect("dir")).expect("dir");
+            fs::write(&path, "{ not a clamp").expect("write");
+        }
+    }
+    args.autonomy.state_dir = Some(control.state_dir.clone());
+    crate::app::merge_steward_cmd::autonomy_pass::begin(actions, args, repo, "main", ledger);
 }
 
 /// [`run_with`] under a preset merge-group reading.
@@ -330,7 +381,8 @@ fn run_poisoned(
     observation.repo = fixture.repo.to_owned();
     observation.allow_auto_merge = true;
     observation.required_checks = policy.required_checks.clone();
-    let args = StewardCommandArgs {
+    let mut args = StewardCommandArgs {
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec![fixture.repo.to_owned()],
         base: "main".to_owned(),
         opt_out_label: "steward:skip".to_owned(),
@@ -365,6 +417,16 @@ fn run_poisoned(
         }
     };
     let control = mutation_control(&temp, "studio", "studio");
+    if let Some(case) = fixture.clamp {
+        start_under_clamp(
+            case,
+            fixture.repo,
+            &control,
+            &actions,
+            &mut args,
+            &mut ledger,
+        );
+    }
     let (reports, unhealthy, _) =
         crate::app::merge_steward_cmd::cancellation::apply_pr_plans_with_poison(
             &actions,
@@ -384,6 +446,7 @@ fn run_poisoned(
         reports,
         calls: fs::read_to_string(log).unwrap_or_default(),
         ledger,
+        clamped: args.autonomy.clamped(),
     }
 }
 
@@ -479,6 +542,28 @@ fn an_armed_unapproved_head_on_the_queue_path_is_disarmed() {
     let outcome = run(&Fixture::unapproved(Admission::NativeQueue));
     assert_eq!(outcome.report.decision, StewardDecision::Unmanaged);
     assert_disarmed(&outcome);
+}
+
+/// A host autonomy clamp lowers acts, never the safety net: the stale arm on
+/// an unapproved head is disarmed whether the clamp is present (off or the
+/// reserved halt), absent or malformed.
+#[test]
+fn a_stale_arm_is_disarmed_with_the_clamp_present_absent_and_malformed() {
+    for (case, clamped) in [
+        (ClampCase::Present, true),
+        (ClampCase::Halt, true),
+        (ClampCase::Absent, false),
+        (ClampCase::Malformed, true),
+    ] {
+        for path in [Admission::NativeQueue, Admission::NoQueue] {
+            let outcome = run(&Fixture {
+                clamp: Some(case),
+                ..Fixture::unapproved(path)
+            });
+            assert_eq!(outcome.clamped, clamped, "{case:?} {path:?}");
+            assert_disarmed(&outcome);
+        }
+    }
 }
 
 #[test]

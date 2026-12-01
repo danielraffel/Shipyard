@@ -179,6 +179,27 @@ request's exact head.
 
 See [examples and scenarios](docs/examples.md) for complete configurations.
 
+## Autonomy mode
+
+The autonomy mode is one per-repository switch for the merge steward's
+automatic actions: re-runs, re-enqueues, dequeues and similar acts beyond
+merging approved heads. It is off by default.
+
+- Turn it on with a reviewed change to the base branch's
+  `.shipyard/config.toml`: `[autonomy] mode = "shadow"` first, which only
+  records what it would do, then `"full"`. Raise `epoch` by one each time.
+- Turn it off on the steward host with
+  `shipyard autonomy off --repo OWNER/REPO --reason "..."`, or `--all`.
+  From a phone, in a repo whose mode is on, add the `autonomy:off` label to
+  any open issue.
+- `shipyard autonomy resume --repo OWNER/REPO --reason "..."` lifts a manual
+  off. `shipyard autonomy status --repo OWNER/REPO` shows each knob's value
+  and where it came from.
+
+Off never stops safety holds, the reviewer, or merging approved heads. It
+does not reach Shipyard's release workflows or TartCI's host agents. See
+[docs/autonomy-mode.md](docs/autonomy-mode.md) for the full rules.
+
 ## What it does not do
 
 - It does not replace GitHub's pull request or merge-queue authority.

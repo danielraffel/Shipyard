@@ -246,6 +246,8 @@ pub(super) struct DwellInput<'a> {
     /// the tick a base-stalled alarm first escalates with no failing job
     /// visible in the active runs.
     pub completed_merge_group_runs: Option<&'a dyn Fn(DateTime<Utc>) -> Vec<StewardRun>>,
+    /// The host autonomy clamp, re-read before each act.
+    pub autonomy: &'a super::autonomy_pass::Control,
 }
 
 /// Read `[auto_merge.dwell]` from the base's `.shipyard/config.toml`, through
@@ -256,6 +258,7 @@ pub(super) fn read_policy(
     repo: &str,
     base: &str,
     merge_queue: bool,
+    clamped: bool,
 ) -> DwellPolicy {
     let argv = [
         "api".to_owned(),
@@ -265,7 +268,17 @@ pub(super) fn read_policy(
     ];
     match actions.run_gh(&argv) {
         Ok(raw) => match raw.parse::<toml::Table>() {
-            Ok(table) => DwellPolicy::from_table(&crate::autonomy::expand(&table, merge_queue)),
+            Ok(table) => {
+                let mut policy = DwellPolicy::from_table(&crate::autonomy::expand_capped(
+                    &table,
+                    merge_queue,
+                    clamped,
+                ));
+                if clamped {
+                    crate::autonomy::clamp_dwell(&mut policy);
+                }
+                policy
+            }
             Err(error) => DwellPolicy {
                 read_error: Some(format!(
                     ".shipyard/config.toml on {base} does not parse: {error}"
@@ -834,6 +847,14 @@ fn take_act(
     if super::pass_budget::deadline_passed(input.deadline) {
         return Ok((
             format!("{}: not taken (the pass time budget is spent)", kind.key()),
+            true,
+        ));
+    }
+    // A host autonomy clamp written since the pass started stops the act:
+    // a local file read, right before the write-ahead intent.
+    if let Some(why) = input.autonomy.clamped_now() {
+        return Ok((
+            format!("{}: not taken (autonomy clamp: {why})", kind.key()),
             true,
         ));
     }

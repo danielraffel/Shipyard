@@ -44,7 +44,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::merge_steward::EjectionGuards;
-use crate::merge_steward::dwell::DwellPolicy;
+use crate::merge_steward::dwell::{ActMode, DwellPolicy};
+use crate::merge_steward::flake_requeue::FlakeMode;
+
+pub mod clamp;
 
 /// The base config table the key lives in.
 pub const CONFIG_TABLE: &str = "autonomy";
@@ -480,6 +483,7 @@ pub const KNOBS: &[Knob] = &[
     read("preempt_capacity", Autonomous, StewardFlag, "runner steward --no-preempt-capacity", Lever::PreemptCapacity),
     read("coalesce", Autonomous, StewardFlag, "runner steward --no-coalesce", Lever::Coalesce),
     read("hosted_setup_eviction", Autonomous, StewardFlag, "runner steward --recover-hosted-setup-eviction-priority", Lever::HostedSetupEviction),
+    elsewhere("stale_run_wedge_cancel", Autonomous, StewardFlag, "stale PR concurrency-wedge cancel (rides --no-coalesce, so the clamp lowers it)"),
     elsewhere("recovery_worker", Autonomous, HostConfig, "[merge_steward.recovery_worker] (its own command; disabled on m3)"),
     elsewhere("runner_carrier", Autonomous, Outside, "tartci shipyard_steward_scheduler.py live, runner carrier --apply (not installed)"),
     elsewhere("boot_requeue", Autonomous, HostConfig, "queue.boot_requeue.enabled (host job queue)"),
@@ -498,6 +502,7 @@ pub const KNOBS: &[Knob] = &[
     elsewhere("fix_review_kick", Signal, HostConfig, "base_health.fix_review_kick, fix_review_priority_file"),
     elsewhere("tick_reports", Signal, Outside, "m3 tick: drain-watch, release canary, loss report, PR metrics"),
     elsewhere("pr_watch", Signal, Outside, "[pr_watch] and the daemon"),
+    elsewhere("stacked_label_clear", Signal, Outside, "steward clears a stale stacked:<n> label (built in)"),
 ];
 
 /// Knobs `full` may move to their acting value. Each entry is added by its
@@ -515,6 +520,114 @@ pub fn expand(table: &toml::Table, merge_queue: bool) -> toml::Table {
         BaseKey::from_table(table).mode,
         GRADUATED,
     )
+}
+
+/// [`expand`] under a host clamp when `clamped`: a clamp lowers the
+/// effective mode to `off`, so no preset applies.
+#[must_use]
+pub fn expand_capped(table: &toml::Table, merge_queue: bool, clamped: bool) -> toml::Table {
+    if clamped {
+        table.clone()
+    } else {
+        expand(table, merge_queue)
+    }
+}
+
+/// Force every group C knob in `guards` (and `dwell`, when given) down, as a
+/// host clamp does: whatever the base config or the mode set, each act ends
+/// at shadow, dry-run or off. Only [`Group::Autonomous`] knobs are touched;
+/// which knobs those are is [`KNOBS`]'s decision, not this function's.
+pub fn clamp_policies(guards: &mut EjectionGuards, mut dwell: Option<&mut DwellPolicy>) {
+    for lever in KNOBS
+        .iter()
+        .filter(|knob| knob.group == Group::Autonomous)
+        .filter_map(|knob| knob.lever)
+    {
+        lower(lever, guards, dwell.as_deref_mut());
+    }
+}
+
+/// [`clamp_policies`] for the dwell policy alone.
+pub fn clamp_dwell(dwell: &mut DwellPolicy) {
+    let mut guards = EjectionGuards::default();
+    clamp_policies(&mut guards, Some(dwell));
+}
+
+/// How a clamp lowers one lever. Only called for group C levers.
+fn lower(lever: Lever, guards: &mut EjectionGuards, dwell: Option<&mut DwellPolicy>) {
+    let poison = &mut guards.base_poison;
+    match lever {
+        Lever::DwellAct => {
+            if let Some(dwell) = dwell
+                && dwell.act == ActMode::Apply
+            {
+                dwell.act = ActMode::Shadow;
+            }
+        }
+        Lever::FlakeRequeue => {
+            if guards.flake_requeue.mode == FlakeMode::Apply {
+                guards.flake_requeue.mode = FlakeMode::Shadow;
+            }
+        }
+        Lever::EnvironmentRequeue => guards.environment_requeue_clamped = true,
+        Lever::DequeueDoomedGroups => {
+            guards.dequeue_doomed_groups = guards.dequeue_doomed_groups.min_dry_run();
+        }
+        Lever::MergeGroupPause => poison.pause = poison.pause.min_dry_run(),
+        Lever::ReorderFix => poison.acts.reorder_fix = poison.acts.reorder_fix.min_dry_run(),
+        Lever::CancelOrphanedGroups => {
+            poison.acts.cancel_orphaned_groups = poison.acts.cancel_orphaned_groups.min_dry_run();
+        }
+        Lever::ReenqueueRedBaseEjections => {
+            poison.acts.reenqueue_red_base_ejections =
+                poison.acts.reenqueue_red_base_ejections.min_dry_run();
+        }
+        Lever::AdoptBotAuthors => guards.adopt_bot_authors.clear(),
+        // Report only already (`apply` is read as shadow); steward flags,
+        // which the steward lowers on its own arguments; and restrictions,
+        // landing and signals, which a clamp never lowers.
+        Lever::MqStallRecover
+        | Lever::PrStallRecover
+        | Lever::InfraRerun
+        | Lever::TransientReruns
+        | Lever::PreemptCapacity
+        | Lever::Coalesce
+        | Lever::HostedSetupEviction
+        | Lever::BatchGuard
+        | Lever::RedOutranksPending
+        | Lever::InfraOnlyRetry
+        | Lever::RedEverywhere
+        | Lever::MergeGroupHold
+        | Lever::UnapprovedDequeue
+        | Lever::AutoJump
+        | Lever::SoloEntry
+        | Lever::RepairUnstableReds
+        | Lever::NotifyFixPr
+        | Lever::WakeOwner => {}
+    }
+}
+
+/// [`StewardFlags`] under a clamp: each group C flag at its lowest value.
+#[must_use]
+pub fn clamp_flags(flags: &StewardFlags) -> StewardFlags {
+    let mut lowered = flags.clone();
+    for lever in KNOBS
+        .iter()
+        .filter(|knob| knob.group == Group::Autonomous)
+        .filter_map(|knob| knob.lever)
+    {
+        match lever {
+            Lever::InfraRerun if lowered.infra_rerun == "enforce" => {
+                "shadow".clone_into(&mut lowered.infra_rerun);
+            }
+            Lever::TransientReruns => lowered.max_transient_reruns = 0,
+            Lever::PreemptCapacity => lowered.preempt_capacity = false,
+            Lever::Coalesce => lowered.coalesce = false,
+            Lever::HostedSetupEviction => lowered.recover_hosted_setup_eviction_priority = false,
+            _ => {}
+        }
+    }
+    lowered
 }
 
 /// The base config under `mode`, with `graduated` knobs acting under `full`.
@@ -620,6 +733,11 @@ pub struct Policies {
 }
 
 impl Policies {
+    /// Lower every group C knob, as a host clamp does.
+    pub fn clamp(&mut self) {
+        clamp_policies(&mut self.guards, Some(&mut self.dwell));
+    }
+
     /// Parse `table` as written, with no expansion.
     #[must_use]
     pub fn parse(table: &toml::Table, merge_queue: bool) -> Self {
@@ -671,7 +789,9 @@ pub fn lever_value(
         Lever::CancelOrphanedGroups => label(&poison.acts.cancel_orphaned_groups),
         Lever::ReenqueueRedBaseEjections => label(&poison.acts.reenqueue_red_base_ejections),
         Lever::NotifyFixPr => label(&poison.acts.notify_fix_pr),
-        Lever::EnvironmentRequeue => policies.environment_requeue.to_string(),
+        Lever::EnvironmentRequeue => {
+            (policies.environment_requeue && !guards.environment_requeue_clamped).to_string()
+        }
         Lever::InfraRerun => flags?.infra_rerun.clone(),
         Lever::TransientReruns => flags?.max_transient_reruns.to_string(),
         Lever::WakeOwner => flags?.wake_owner.to_string(),
@@ -707,6 +827,8 @@ pub enum Source {
     Host,
     /// The knob does not apply to this base.
     NotApplicable,
+    /// A host clamp forced it down.
+    Clamp,
 }
 
 /// One knob's row in `status`.
@@ -724,9 +846,18 @@ pub struct Row {
     /// The value the mode would set, when it has a preset for this knob.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// What a host clamp does to it: the value it forces (group C), `never`
+    /// (groups A and D) or `runs` (group B under `off`). `None` with no
+    /// clamp in force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clamp: Option<String>,
     /// The value the steward runs under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective: Option<String>,
+    /// The value a host clamp would force, whether or not one is in force,
+    /// so `shipyard autonomy off` can say what it changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_clamped: Option<String>,
     /// Where `effective` came from.
     pub source: Source,
     /// Why.
@@ -754,6 +885,9 @@ pub struct Resolution {
     /// is then `off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_error: Option<String>,
+    /// The host clamp this pass ran under.
+    #[serde(default)]
+    pub clamp: clamp::PassClamp,
 }
 
 fn raw_label(value: &toml::Value) -> String {
@@ -768,6 +902,7 @@ fn raw_label(value: &toml::Value) -> String {
 /// from. `table` is the base config as written; `None` when it could not be
 /// read (`config_error` says why, and the mode is `off`).
 #[must_use]
+#[allow(clippy::too_many_lines, reason = "one row per knob, in one place")]
 pub fn resolve(
     repo: &str,
     base: &str,
@@ -775,14 +910,33 @@ pub fn resolve(
     config_error: Option<String>,
     merge_queue: bool,
     flags: Option<&StewardFlags>,
+    pass_clamp: &clamp::PassClamp,
 ) -> Resolution {
     let empty = toml::Table::new();
     let table = table.unwrap_or(&empty);
     let base_key = BaseKey::from_table(table);
-    let effective_mode = base_key.mode;
-    let expanded = expand_at(table, merge_queue, effective_mode, GRADUATED);
+    let clamped = pass_clamp.clamped();
+    let effective_mode = if clamped { Mode::Off } else { base_key.mode };
+    let unclamped = Policies::parse(
+        &expand_at(table, merge_queue, base_key.mode, GRADUATED),
+        merge_queue,
+    );
     let baseline = Policies::parse(table, merge_queue);
-    let effective = Policies::parse(&expanded, merge_queue);
+    let mut effective = Policies::parse(
+        &expand_at(table, merge_queue, effective_mode, GRADUATED),
+        merge_queue,
+    );
+    let clamped_flags = flags.map(clamp_flags);
+    if clamped {
+        effective.clamp();
+    }
+    let mut under_clamp = baseline.clone();
+    under_clamp.clamp();
+    let effective_flags = if clamped {
+        clamped_flags.as_ref()
+    } else {
+        flags
+    };
     let shape = if merge_queue {
         "a merge-queue base"
     } else {
@@ -810,10 +964,25 @@ pub fn resolve(
                         .value(),
                     )
                 });
-            let value = lever_value(lever, &effective, flags, merge_queue);
+            let value = lever_value(lever, &effective, effective_flags, merge_queue);
             let before = lever_value(lever, &baseline, flags, merge_queue);
+            let unclamped_value = lever_value(lever, &unclamped, flags, merge_queue);
+            let clamp_column = clamped.then(|| match knob.group {
+                Group::Autonomous => value.clone().unwrap_or_else(|| "-".to_owned()),
+                Group::Landing => "runs".to_owned(),
+                Group::Safety | Group::Signal => "never".to_owned(),
+            });
             let (source, why) = if !lever.applies(merge_queue) {
                 (Source::NotApplicable, format!("does not apply to {shape}"))
+            } else if clamped && value != unclamped_value {
+                (
+                    Source::Clamp,
+                    format!(
+                        "host clamp: {} -> {}",
+                        unclamped_value.as_deref().unwrap_or("?"),
+                        value.as_deref().unwrap_or("?")
+                    ),
+                )
             } else if lever.path().is_none() {
                 (
                     Source::Host,
@@ -849,7 +1018,9 @@ pub fn resolve(
                 group: knob.group.letter().to_owned(),
                 location: knob.location.to_owned(),
                 explicit,
-                mode: mode_value.filter(|_| effective_mode != Mode::Off),
+                mode: mode_value.filter(|_| base_key.mode != Mode::Off),
+                clamp: clamp_column,
+                if_clamped: lever_value(lever, &under_clamp, clamped_flags.as_ref(), merge_queue),
                 effective: value,
                 source,
                 why,
@@ -865,6 +1036,7 @@ pub fn resolve(
         graduated: GRADUATED.iter().map(|name| (*name).to_owned()).collect(),
         rows,
         config_error,
+        clamp: pass_clamp.clone(),
     }
 }
 
@@ -874,7 +1046,9 @@ pub fn resolve(
 pub fn outside(group: Group) -> Vec<&'static Knob> {
     KNOBS
         .iter()
-        .filter(|knob| knob.group == group && knob.lever.is_none())
+        .filter(|knob| {
+            knob.group == group && knob.lever.is_none() && knob.reach != Reach::StewardFlag
+        })
         .collect()
 }
 
