@@ -56,6 +56,9 @@ pub(crate) enum LoopState {
     Ejected,
     /// Its merge group can never finish (a required context will never post).
     StuckGroup,
+    /// No workflow of its merge group ever started (no runner, or a workflow
+    /// that did not trigger): an infrastructure fault, not the head's.
+    GroupNeverStarted,
     /// The tooling around the PR failed (an interrupted or never-started
     /// check, an unreadable gate, a steward error): not the PR's result.
     Tooling,
@@ -105,7 +108,7 @@ pub(crate) struct Row {
 
 /// The table: every state's act and clock. One definition, documented in
 /// `docs/scheduling-loop.md`.
-pub(crate) const TABLE: [Row; 12] = [
+pub(crate) const TABLE: [Row; 13] = [
     Row {
         start: 0,
         state: LoopState::Queued,
@@ -218,6 +221,16 @@ pub(crate) const TABLE: [Row; 12] = [
     },
     Row {
         start: 0,
+        state: LoopState::GroupNeverStarted,
+        action: "check runners and the workflow trigger, then re-enqueue the same head; never dequeue as defect-fix",
+        first: LoopActor::Repair,
+        second: LoopActor::Repair,
+        first_minutes: Some(30),
+        second_minutes: 30,
+        third_minutes: 30,
+    },
+    Row {
+        start: 0,
         state: LoopState::Tooling,
         action: "re-run on another slot",
         first: LoopActor::Steward,
@@ -259,7 +272,8 @@ pub(crate) struct Loop {
 /// pipeline skips by design (`owner-decision`, `superseded`, `PARKED/*`,
 /// the opt-out label, provenance labels).
 ///
-/// Precedence: a merge group that can never finish, then the merge queue,
+/// Precedence: a merge group that can never finish or never started, then
+/// the merge queue,
 /// then the state the row's `blocked_on` token names (the steward already
 /// chose one token per row), with a quarantined review of the current head
 /// replacing `awaiting_review` only.
@@ -272,6 +286,12 @@ pub(crate) fn state_for(
     let kind = token.split_once(':').map_or(token, |(kind, _)| kind);
     if kind == "merge_group_stalled" {
         return Some(LoopState::StuckGroup);
+    }
+    // Its own state, never `StuckGroup`: that state's act dequeues the head
+    // as a defect, and a group whose workflows never started says nothing
+    // about the head.
+    if kind == "merge_group_never_started" {
+        return Some(LoopState::GroupNeverStarted);
     }
     if matches!(decision, StewardDecision::Queued { .. }) || matches!(kind, "queued" | "admitted") {
         return Some(LoopState::Queued);
@@ -582,7 +602,7 @@ fn specific_evidence(
             .and(facts.since)
     };
     match state {
-        LoopState::Queued => facts.enqueued_at,
+        LoopState::Queued | LoopState::GroupNeverStarted => facts.enqueued_at,
         LoopState::Quarantined => quarantined_at.and_then(|(_, since)| *since),
         LoopState::RequiredRed => source(&["check_completed"]),
         LoopState::Hold => source(&["hold_posted"]),

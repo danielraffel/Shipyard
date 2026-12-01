@@ -1147,22 +1147,31 @@ fn a_group_whose_workflows_never_started_is_reported_after_the_wait_and_never_do
         required_checks: Vec::new(),
     }];
     merge_group_stall::annotate(&pass, &mut reports);
+    // Its own token, never the stall token: the scheduling loop turns a
+    // stall into a defect-fix dequeue, and this group's head did nothing.
     assert_eq!(
         reports[0].blocked.blocked_on,
-        "merge_group_stalled:framework-trusted-verify"
+        "merge_group_never_started:framework-trusted-verify"
     );
+    let state = crate::app::merge_steward_cmd::scheduling_loop::state_for(
+        &reports[0].blocked.blocked_on,
+        &queued(),
+        false,
+    )
+    .expect("covered by the loop");
+    assert_eq!(
+        state,
+        crate::app::merge_steward_cmd::scheduling_loop::LoopState::GroupNeverStarted
+    );
+    let action = crate::app::merge_steward_cmd::scheduling_loop::row(state).action;
     assert!(
-        reports[0]
-            .blocked
-            .blocked_detail
-            .as_deref()
-            .is_some_and(|detail| detail.starts_with("never started:")),
-        "{:?}",
-        reports[0].blocked
+        action.starts_with("check runners and the workflow trigger"),
+        "{action}"
     );
+    assert!(!action.starts_with("dequeue"), "{action}");
     let lines = pass.lines();
     assert!(
-        lines[0].ends_with("no merge_group run started"),
+        lines[0].starts_with("merge-group-never-started #406 group df1ddd39202e"),
         "{lines:?}"
     );
 }

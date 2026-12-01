@@ -15,6 +15,10 @@ Kinds:
                  a queued PR row whose merge group can never finish (the steward's
                  `merge_group_stalled:<context>` token: every run done, a required
                  context absent)
+  merge_group_never_started
+                 a queued PR row whose merge group's workflows never started (the
+                 steward's `merge_group_never_started:<context>` token): an
+                 infrastructure fault (runners, the workflow trigger), not the head's
   stuck_approved a PR approved at its exact head with every required check green that the
                  steward has not merged or queued for 60 min or more, whatever holds it
                  (the steward's `approved_stuck` dwell row, which names its blocked_on)
@@ -339,19 +343,24 @@ def check_stale_hold(per_repo, now, sup=None):
 
 
 def check_merge_group_stalled(per_repo, now, sup=None):
-    """Rows the steward marked `merge_group_stalled:<context>` in its latest tick."""
+    """Rows the steward marked `merge_group_stalled:<context>` (can never finish) or
+    `merge_group_never_started:<context>` (its workflows never started) in its latest
+    tick, one finding kind each."""
     out = []
+    kinds = (("merge_group_stalled", "merge group(s) can never finish"),
+             ("merge_group_never_started", "merge group(s) whose workflows never started (check runners and the trigger)"))
     for repo, ticks in per_repo.items():
         t_last, rows = latest_valid(ticks)
         if rows is None or now - t_last > dt.timedelta(minutes=30):
             continue
-        # Never suppressed: the steward says this merge group can never finish.
-        stalled = sorted(pr for pr, o in rows.items() if isinstance(pr, int) and o["token"].startswith("merge_group_stalled:"))
-        if stalled:
-            out.append(dict(kind="merge_group_stalled", repo=repo, lane="-", key=f"merge_group_stalled:{repo}",
-                            detail=f"{len(stalled)} merge group(s) can never finish: " + ",".join(f"#{n}" for n in stalled[:5]),
-                            evidence=[f"{repo}#{n} {rows[n]['token']} since {rows[n]['since'].isoformat() if rows[n]['since'] else 'unknown'}"
-                                      for n in stalled[:5]]))
+        for kind, what in kinds:
+            # Never suppressed: the steward says this merge group will not finish by itself.
+            hits = sorted(pr for pr, o in rows.items() if isinstance(pr, int) and o["token"].startswith(f"{kind}:"))
+            if hits:
+                out.append(dict(kind=kind, repo=repo, lane="-", key=f"{kind}:{repo}",
+                                detail=f"{len(hits)} {what}: " + ",".join(f"#{n}" for n in hits[:5]),
+                                evidence=[f"{repo}#{n} {rows[n]['token']} since {rows[n]['since'].isoformat() if rows[n]['since'] else 'unknown'}"
+                                          for n in hits[:5]]))
     return out
 
 

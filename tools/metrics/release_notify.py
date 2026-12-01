@@ -266,7 +266,8 @@ BOT_USER_ID = 288178668  # shipyard-local[bot], the author of every thread comme
 DAILY_CAP = 10  # comments a day in total; the last slot is kept for the overflow summary
 FRESH = 30 * 60  # a source older than this is unknown, never "cleared"
 EPISODES = "~/.tartci/state/serving-truth/serving-truth-episodes.json"
-DRAIN_KINDS = ("stuck_approved", "base_stalled", "base_held", "merge_group_stalled")
+DRAIN_KINDS = ("stuck_approved", "base_stalled", "base_held", "merge_group_stalled",
+               "merge_group_never_started")
 # Vellum's observatory pending-count warning, read from its own scheduled job's issue
 # (tools/provenance/deadline_warning.py on the default branch, posted by GITHUB_TOKEN).
 OBSERVATORY_TITLE = "Observatory events due for classification within 24 hours"

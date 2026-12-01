@@ -6376,7 +6376,9 @@ still `quarantined`.
 
 `src/app/merge_steward_cmd/scheduling_loop.rs`: the loop contract
 (docs/scheduling-loop.md). `state_for` maps a row to one `LoopState` (precedence
-`merge_group_stalled` > `Queued` decision or `queued`/`admitted` > quarantined at
+`merge_group_stalled` (`StuckGroup`) or `merge_group_never_started`
+(`GroupNeverStarted`, action: check runners and trigger, re-enqueue the same
+head, never a defect-fix dequeue) > `Queued` decision or `queued`/`admitted` > quarantined at
 the head > the `blocked_on` table; drafts, unowned and skip-labelled rows get
 none; unknown tokens are `tooling`). `classify` applies `TABLE` (start level,
 first actor, first deadline, then two more; L1 repair or adversary, L2
@@ -6420,8 +6422,9 @@ up to 5 pages) and `commits/<sha>/statuses`. Runs are the group's own
 rule is commit, context and app). A failed or incomplete read, a full
 statuses page, or an unattributed check run (no suite id or app) named for a
 required context makes it unread; no `merge_group` suite sets
-`no_group_runs`, which `judge` reports as `NeverStarted` (same
-`merge_group_stalled:` token, detail `never started:`, never dequeued) once
+`no_group_runs`, which `judge` reports as `NeverStarted` (own token
+`merge_group_never_started:<contexts>`, line `merge-group-never-started ...`,
+drain-watch kind `merge_group_never_started`, never dequeued) once
 `STALL_MINUTES` pass since `enqueued_at`; any check run still
 going sets `pending_checks`. `judge`: any run not completed, or
 `pending_checks`, is `Running`; required contexts absent (check run or status

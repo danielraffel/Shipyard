@@ -175,6 +175,16 @@ class DetectionTests(Base):
         self.assertEqual([(x["kind"], x["detail"].split(":")[1].strip()) for x in f], [("merge_group_stalled", "#406")])
         self.assertIn("merge_group_stalled:framework-trusted-verify", f[0]["evidence"][0])
 
+    def test_merge_group_never_started_rows_are_their_own_kind(self):
+        self.tick(NOW, [(406, "h", "merge_group_never_started:framework-trusted-verify", "repair", NOW - dt.timedelta(minutes=65)),
+                        (407, "i", "merge_group_stalled:release-policy", "steward", NOW - dt.timedelta(minutes=65)),
+                        (411, "j", "queued", "steward", NOW - dt.timedelta(minutes=10))])
+        _, _, f = self.run_once()
+        got = sorted((x["kind"], x["detail"].split(":")[1].strip()) for x in f)
+        self.assertEqual(got, [("merge_group_never_started", "#406"), ("merge_group_stalled", "#407")])
+        never = next(x for x in f if x["kind"] == "merge_group_never_started")
+        self.assertIn("merge_group_never_started:framework-trusted-verify", never["evidence"][0])
+
     def test_stuck_claim_needs_age_and_unmoved_head(self):
         self.tick(NOW, [(5, "H1", "required_failed:macos", "repair", NOW - dt.timedelta(hours=1)),
                         (6, "H3", "required_failed:macos", "repair", NOW - dt.timedelta(hours=1))])

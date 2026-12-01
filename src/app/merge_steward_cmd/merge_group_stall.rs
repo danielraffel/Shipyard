@@ -24,7 +24,7 @@
 //! group unread; a check run of any event still going makes it `Running`.
 //! When no `merge_group` run ever started on the head and a context is
 //! absent, the entry is **never started** once [`STALL_MINUTES`] have passed
-//! since it was enqueued: reported like a stall, never doomed or dequeued.
+//! since it was enqueued: reported with its own token, never doomed or dequeued.
 //! When every run has completed and a required context is still absent
 //! ([`judge`]):
 //!
@@ -36,11 +36,13 @@
 //! * otherwise it is **stalled** once [`STALL_MINUTES`] have passed since the
 //!   last run completed.
 //!
-//! In all three cases the row's `blocked_on` becomes
-//! `merge_group_stalled:<context>` (counted in the pass summary;
-//! `blocked_detail` starting `doomed:` or `never started:` tells the shapes
-//! apart) and the repository report gets a
-//! `merge-group-stalled ...` line. A run still going, or any read that
+//! A doomed or stalled row's `blocked_on` becomes
+//! `merge_group_stalled:<context>` (counted in the pass summary) and the
+//! repository report gets a `merge-group-stalled ...` line. A never-started
+//! row gets its own token, `merge_group_never_started:<context>`, and a
+//! `merge-group-never-started ...` line: the scheduling loop maps it to an
+//! infrastructure act (check runners and the trigger, re-enqueue the same
+//! head), never to the defect-fix dequeue a stall gets. A run still going, or any read that
 //! failed, decides nothing; a failed read is reported as unread.
 //!
 //! **Act** (`[merge_queue] dequeue_doomed_groups`, `off | dry-run | on`,
@@ -449,7 +451,7 @@ impl StallPass {
             }
             if let Verdict::NeverStarted { missing, since } = &entry.verdict {
                 lines.push(format!(
-                    "merge-group-stalled #{} group {} missing {} since {}; no merge_group run started",
+                    "merge-group-never-started #{} group {} missing {} since {}",
                     entry.pr,
                     short(&entry.group_sha),
                     missing.join(","),
@@ -591,13 +593,15 @@ pub(super) fn annotate(pass: &StallPass, reports: &mut [PrReport]) {
             ..
         }) = pass.entries.get(&report.number)
         {
-            // The same token as a stall, so the scheduling loop, drain watch
-            // and release watchdog see it; the detail says which shape.
-            report.blocked.blocked_on = format!("merge_group_stalled:{}", missing.join(","));
+            // Its own token: the scheduling loop maps `merge_group_stalled`
+            // to a defect-fix dequeue, and a group whose workflows never
+            // started says nothing against the head. Drain watch and the
+            // release watchdog read this token as its own kind.
+            report.blocked.blocked_on = format!("merge_group_never_started:{}", missing.join(","));
             report.blocked.since = since.map(|at| at.to_rfc3339());
             report.blocked.since_source = Some("merge_group_enqueued");
             report.blocked.blocked_detail = Some(format!(
-                "never started: no merge_group workflow run started on group {} and `{}` never reported; not dequeued",
+                "no merge_group workflow run started on group {} and `{}` never reported; check runners and the workflow trigger, then re-enqueue the same head",
                 short(group_sha),
                 missing.join(",")
             ));

@@ -476,6 +476,7 @@ close anything. See [superseded-close.md](superseded-close.md).
 | `admission_pending` | Admission returned an outcome with no token of its own; see `blocked_detail` | next pass |
 | `queued` | In the merge queue | queue |
 | `merge_group_stalled:<contexts>` | In the merge queue, but its merge group can never finish: every workflow run on the group head completed and a required context (from the app its rule names) never reported. Reported at once when the run that produces the context failed (`blocked_detail` starts `doomed:` and names the run), otherwise after 30 minutes. See [Merge groups that can never finish](#merge-groups-that-can-never-finish) | steward under `dequeue_doomed_groups = "on"`, else operator |
+| `merge_group_never_started:<contexts>` | In the merge queue, but no `merge_group` workflow run ever started on its group head and a required context is still absent 30 minutes after it was enqueued: no runner, or a workflow that did not trigger. Never doomed or dequeued as a defect. See [Merge groups that can never finish](#merge-groups-that-can-never-finish) | repair lane (check runners and the workflow trigger, then re-enqueue the same head) |
 | `defect_fix_removed:<reason>` | This exact head was removed from the merge queue for a defect (a `defect-fix` line in the queue-removals ledger, written by the ghapp queue-removal guard or by the steward's own `dequeue_doomed_groups`), so the steward does not enqueue or arm it again; `blocked_detail` names when, from which host, and the note. `defect_fix_removed:unjudged` means the ledger could not be read and this head left the queue after its last good read. A new head is admitted as usual | repair lane: fix the defect and push a new head |
 | `admitted` | Enqueued or merged this pass (outranks any label) | nobody |
 | `ready` | Approved and green; a dry run would admit it | steward |
@@ -889,10 +890,13 @@ Presence follows GitHub's own rule (commit, context and app, any event): here
 "absent" can dequeue, so a check run of another event counts as present. A
 check run of any event still going makes the group `Running`. A group whose
 workflows never started (no `merge_group` run on the head) is never doomed,
-but once it has been enqueued 30 minutes with a context absent it is reported
-with the same `merge_group_stalled:<context>` token, its `blocked_detail`
-starting `never started:`, so the scheduling loop and drain watch still see
-it. When every run completed and a required context is still absent, the row reads
+but once it has been enqueued 30 minutes with a context absent the row reads
+`merge_group_never_started:<context>` and the report has a
+`merge-group-never-started` line. That is an infrastructure fault (no runner,
+a workflow that did not trigger), so its scheduling-loop state is
+`group_never_started` (check runners and the trigger, then re-enqueue the
+same head), never the defect-fix dequeue a stall gets; drain watch files it
+as `merge_group_never_started`. When every run completed and a required context is still absent, the row reads
 `merge_group_stalled:<context>` and the repository report has a
 `merge-group-stalled` line (drain watch files it as `merge_group_stalled`).
 It is `doomed` when a completed run that produces the context failed: its
