@@ -165,6 +165,8 @@ struct Outcome {
     report: PrReport,
     calls: String,
     ledger: StewardLedger,
+    /// Uncertain mutations left in the audit after the pass.
+    uncertain_left: usize,
 }
 
 fn census(fixture: &Fixture) -> ObservedPr {
@@ -279,6 +281,9 @@ fn run_with(fixture: &Fixture, mut ledger: StewardLedger) -> Outcome {
         report: reports[0].clone(),
         calls: fs::read_to_string(log).unwrap_or_default(),
         ledger,
+        uncertain_left: crate::merge_queue_control::uncertain_mutations(&control.state_dir)
+            .expect("audit")
+            .len(),
     }
 }
 
@@ -676,6 +681,25 @@ fn an_uncertain_withdrawal_is_settled_and_retried() {
         mutation(&outcome).contains(&format!("dequeued_held:superseded:{HEAD}")),
         "{:?}\n{}",
         outcome.report,
+        outcome.calls
+    );
+}
+
+/// A pass killed after its dequeue landed leaves the pull request neither
+/// queued nor armed, so the per-PR path never runs for it; the pass-level
+/// settlement must still clear the entry, or the control lock refuses every
+/// later mutation of that pull request.
+#[test]
+fn an_uncertain_withdrawal_on_a_pull_request_no_longer_queued_is_settled() {
+    let outcome = run(&Fixture {
+        queued: false,
+        uncertain: true,
+        ..Fixture::queued("superseded")
+    });
+    assert_eq!(outcome.uncertain_left, 0, "{}", outcome.calls);
+    assert!(
+        outcome.calls.contains("labels(first:100)"),
+        "settled from a fresh read\n{}",
         outcome.calls
     );
 }

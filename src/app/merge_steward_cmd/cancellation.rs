@@ -997,6 +997,10 @@ pub(super) fn apply_pr_plans_with_poison(
         super::unapproved_admission::prune(ledger, observation);
         super::held_withdrawal::prune(ledger, observation);
         if let Some(context) = mutation_context.as_ref() {
+            if let Err(error) = super::held_withdrawal::settle_all_uncertain(context) {
+                eprintln!("runner steward: {error}");
+                unhealthy = true;
+            }
             // Comments a crash left owed. See `held_withdrawal`.
             for error in super::held_withdrawal::replay_pending(context, ledger) {
                 eprintln!("runner steward: {error}");

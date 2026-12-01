@@ -475,9 +475,16 @@ pub(super) fn replay_pending(
     errors
 }
 
-/// Settle an `uncertain` withdrawal of `pr` a killed pass left, from a fresh
-/// read, so it never blocks this pass's guard.
-fn settle_uncertain(context: &MutationApplyContext<'_>, pr: &ObservedPr) -> Result<(), String> {
+/// Settle an `uncertain` withdrawal a killed pass left, from a fresh read of
+/// the pull request it names, so it never blocks that pull request's guard.
+///
+/// `only` limits it to one pull request (the guard about to be taken);
+/// `None` settles every such entry for the repository, including those on a
+/// pull request no longer queued or armed, which [`withdraw`] never reaches.
+fn settle_uncertain_for(
+    context: &MutationApplyContext<'_>,
+    only: Option<&ObservedPr>,
+) -> Result<(), String> {
     let control = context.mutation_control;
     crate::merge_queue_control::reconcile_uncertain_actions(
         &control.state_dir,
@@ -486,9 +493,22 @@ fn settle_uncertain(context: &MutationApplyContext<'_>, pr: &ObservedPr) -> Resu
         &context.observation.base,
         |action| action == GUARD_ACTION,
         |entry| {
-            if entry.get("pr").and_then(Value::as_u64) != Some(pr.fact.number) {
+            let Some(number) = entry.get("pr").and_then(Value::as_u64) else {
+                return UncertainVerdict::Unresolved("no pull request recorded".to_owned());
+            };
+            if only.is_some_and(|pr| pr.fact.number != number) {
                 return UncertainVerdict::Unresolved("another pull request".to_owned());
             }
+            let Some(pr) = context
+                .observation
+                .prs
+                .iter()
+                .find(|pr| pr.fact.number == number)
+            else {
+                return UncertainVerdict::Unresolved(format!(
+                    "PR #{number} is not in this pass's census"
+                ));
+            };
             match read_live(context.actions, context.observation, pr) {
                 Err(error) => UncertainVerdict::Unresolved(error),
                 Ok(live) if !live.queued && !live.armed => UncertainVerdict::Accepted(
@@ -501,6 +521,19 @@ fn settle_uncertain(context: &MutationApplyContext<'_>, pr: &ObservedPr) -> Resu
         },
     )
     .map(|_| ())
+}
+
+fn settle_uncertain(context: &MutationApplyContext<'_>, pr: &ObservedPr) -> Result<(), String> {
+    settle_uncertain_for(context, Some(pr))
+}
+
+/// Settle every uncertain withdrawal of this repository, once per pass, before
+/// any pull request is judged. A pass killed after its dequeue or disarm
+/// landed leaves the pull request neither queued nor armed, so [`applies`] is
+/// false for it and [`withdraw`] never settles the entry; without this the
+/// control lock refuses every later mutation of that pull request.
+pub(super) fn settle_all_uncertain(context: &MutationApplyContext<'_>) -> Result<(), String> {
+    settle_uncertain_for(context, None)
 }
 
 /// Withdraw `pr`'s admission because it carries a hold label.
