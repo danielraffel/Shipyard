@@ -1922,6 +1922,7 @@ fn the_fix_reorder_is_held_while_a_solo_pr_holds_the_repository() {
         true,
         &observation,
         Some(&streak),
+        &|| None,
     );
     assert_eq!(
         held,
@@ -1930,7 +1931,18 @@ fn the_fix_reorder_is_held_while_a_solo_pr_holds_the_repository() {
     assert!(fs::read_to_string(&log).unwrap_or_default().is_empty());
 
     // Controls: no poison runs nothing; an inactive gate does not hold.
-    assert!(fix_reorder_step(&holding_gate(), &actions, None, true, &observation, None).is_empty());
+    assert!(
+        fix_reorder_step(
+            &holding_gate(),
+            &actions,
+            None,
+            true,
+            &observation,
+            None,
+            &|| None
+        )
+        .is_empty()
+    );
     let open = fix_reorder_step(
         &Gate::Off,
         &actions,
@@ -1938,6 +1950,7 @@ fn the_fix_reorder_is_held_while_a_solo_pr_holds_the_repository() {
         true,
         &observation,
         Some(&streak),
+        &|| None,
     );
     assert!(open.iter().all(|line| !line.contains("held")), "{open:?}");
 
@@ -1952,6 +1965,7 @@ fn the_fix_reorder_is_held_while_a_solo_pr_holds_the_repository() {
         true,
         &observation,
         Some(&confirmed),
+        &|| None,
     );
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert!(

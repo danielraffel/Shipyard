@@ -1697,6 +1697,7 @@ fn a_report_pass_reports_would_re_enqueue_and_persists_nothing() {
         &observation,
         Some(&red),
         Utc::now(),
+        &|| None,
     );
     let before =
         red_base_ejections::entries(&ledger, &observation.repo, &observation.base).to_vec();
@@ -1709,6 +1710,7 @@ fn a_report_pass_reports_would_re_enqueue_and_persists_nothing() {
         &observation,
         Some(&green),
         Utc::now(),
+        &|| None,
     );
     assert!(
         lines.iter().any(|line| line.contains("would re-enqueue")),
@@ -1834,4 +1836,155 @@ fn a_head_red_on_two_contexts_keeps_a_window_for_each() {
         &early,
     );
     assert_eq!(removal_count(&kept), 1);
+}
+
+/// [`FakeActs`] on a host where a clamp is written right after the first
+/// cancel lands.
+struct ClampAfterFirstCancel(FakeActs);
+
+impl crate::app::merge_steward_cmd::orphan_groups::Acts for ClampAfterFirstCancel {
+    fn read_ref(&self, branch: &str) -> Result<String, String> {
+        self.0.read_ref(branch)
+    }
+    fn cancel(&self, run: &crate::merge_steward::StewardRun) -> Result<(), String> {
+        self.0.cancel(run)
+    }
+    fn clamped(&self) -> Option<String> {
+        (!self.0.cancels.borrow().is_empty()).then(|| "off clamp written mid-pass".to_owned())
+    }
+}
+
+/// Each orphan cancel re-reads the clamp: one written after the first
+/// cancel stops the second, which only reports and records nothing.
+#[test]
+fn a_clamp_written_after_the_first_orphan_cancel_stops_the_next() {
+    use crate::app::merge_steward_cmd::orphan_groups;
+    let first = "gh-readonly-queue/main/pr-408-8c606bc733cb0104495158fdab5eb8e63b48c850";
+    let second = "gh-readonly-queue/main/pr-410-8c606bc733cb0104495158fdab5eb8e63b48c850";
+    let mut observation = observation_for(pr_408(), true);
+    observation.runs = vec![
+        run(11, "merge_group", first, 'd', "in_progress"),
+        run(12, "merge_group", second, 'c', "in_progress"),
+    ];
+    let acts = ClampAfterFirstCancel(FakeActs {
+        refs: BTreeMap::new(),
+        cancel: Ok(()),
+        reads: std::cell::RefCell::default(),
+        cancels: std::cell::RefCell::default(),
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lines = orphan_groups::decide(
+        PoisonHold::On,
+        Some(dir.path()),
+        &observation,
+        &acts,
+        Utc::now(),
+    );
+    assert_eq!(acts.0.cancels.borrow().len(), 1, "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("would cancel") && line.contains("autonomy clamp")),
+        "{lines:?}"
+    );
+}
+
+/// The reorder re-reads the clamp right before it acts: under one it
+/// reports, sends nothing and records no decision.
+#[test]
+fn a_clamp_re_read_before_the_reorder_stops_it() {
+    use crate::app::merge_steward_cmd::fix_reorder;
+    let fix = open_pr(
+        409,
+        'b',
+        Some(2),
+        Some("2026-11-13T10:35:37Z"),
+        Some("2026-11-13T10:41:08Z"),
+    );
+    let other = open_pr(
+        408,
+        'a',
+        Some(1),
+        Some("2026-11-13T09:58:37Z"),
+        Some("2026-11-13T10:34:36Z"),
+    );
+    let prs = [other, fix];
+    let on = with_acts(
+        poison(PoisonHold::On, &prs, streak(), tip_red()),
+        PoisonHold::On,
+    );
+    let mut observation = observation_for(prs[0].clone(), true);
+    observation.prs = prs.to_vec();
+    let temp = tempfile::tempdir().expect("temp");
+    let log = temp.path().join("calls");
+    let actions = fake_gh(
+        &temp,
+        &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 1\n", log.display()),
+    );
+    let control = mutation_control(&temp, "studio", "studio");
+    let lines = fix_reorder::run(&actions, Some(&control), true, &observation, &on, &|| {
+        Some("off clamp written mid-pass".to_owned())
+    });
+    assert!(
+        lines.iter().any(|line| line.contains("autonomy clamp")),
+        "{lines:?}"
+    );
+    assert!(fix_reorder::load(&control.state_dir).is_empty());
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(!calls.contains("dequeuePullRequest"), "{calls}");
+    assert!(!calls.contains("enqueuePullRequest"), "{calls}");
+}
+
+/// Each red-base excuse re-reads the clamp: one written after the first
+/// excuse stops the second, which only reports.
+#[test]
+fn a_clamp_written_after_the_first_red_base_excuse_stops_the_next() {
+    let prs = [
+        open_pr(408, 'a', None, None, None),
+        open_pr(409, 'b', None, None, None),
+    ];
+    let mut observation = observation_for(prs[0].clone(), true);
+    observation.prs = prs.to_vec();
+    let now = Utc::now();
+    let entry = |pr: &ObservedPr| red_base_ejections::Entry {
+        pr: pr.fact.number,
+        head: pr.fact.head_sha.clone(),
+        context: "macos".to_owned(),
+        from: (now - chrono::Duration::hours(2)).to_rfc3339(),
+        until: Some(now.to_rfc3339()),
+        ready: false,
+        recorded_at: now.to_rfc3339(),
+    };
+    let mut ledger = StewardLedger::default();
+    ledger.red_base_ejections.insert(
+        format!(
+            "{}@{}",
+            observation.repo.to_ascii_lowercase(),
+            observation.base
+        ),
+        prs.iter().map(entry).collect(),
+    );
+    let asked = std::cell::Cell::new(0);
+    let lines = red_base_ejections::reconcile_for_pass(
+        PoisonHold::On,
+        true,
+        &mut ledger,
+        &observation,
+        None,
+        now,
+        &|| {
+            asked.set(asked.get() + 1);
+            (asked.get() > 1).then(|| "off clamp written mid-pass".to_owned())
+        },
+    );
+    let ready: Vec<bool> =
+        red_base_ejections::entries(&ledger, &observation.repo, &observation.base)
+            .iter()
+            .map(|entry| entry.ready)
+            .collect();
+    assert_eq!(ready, vec![true, false], "{lines:?}");
+    assert!(
+        lines.iter().any(|line| line.contains("would re-enqueue")),
+        "{lines:?}"
+    );
 }

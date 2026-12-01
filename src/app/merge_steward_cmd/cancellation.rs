@@ -56,6 +56,7 @@ pub(super) fn fix_reorder_step(
     apply: bool,
     observation: &RepoObservation,
     base_poison: Option<&super::base_poison::RepoPoison>,
+    clamp_now: &dyn Fn() -> Option<String>,
 ) -> Vec<String> {
     match base_poison {
         None => Vec::new(),
@@ -71,9 +72,14 @@ pub(super) fn fix_reorder_step(
                 solo_gate.line().unwrap_or_default()
             )]
         }
-        Some(poison) => {
-            super::fix_reorder::run(actions, mutation_control, apply, observation, poison)
-        }
+        Some(poison) => super::fix_reorder::run(
+            actions,
+            mutation_control,
+            apply,
+            observation,
+            poison,
+            clamp_now,
+        ),
     }
 }
 
@@ -399,10 +405,9 @@ pub(super) fn apply_repo_plan(
     });
     // The red-base triage acts, each under its own `[base_health]` key; one
     // `<act>: ...` line each when it has something to say.
-    // A clamp written since the pass started stops the cancels, dequeues and
-    // re-enqueues below; each step then reports what it would do.
-    let triage_apply =
-        args.apply && (base_poison.is_none() || args.autonomy.clamped_now().is_none());
+    // Each act below re-reads the host clamp right before its own write, so
+    // a clamp written since the pass started stops the writes after it.
+    let clamp_now = || args.autonomy.clamped_now();
     let mut triage_lines = super::orphan_groups::run(
         policy
             .ejection_guards
@@ -411,16 +416,18 @@ pub(super) fn apply_repo_plan(
             .cancel_orphaned_groups,
         actions,
         mutation_control,
-        triage_apply,
+        args.apply,
         observation,
+        &clamp_now,
     );
     triage_lines.extend(fix_reorder_step(
         &solo_gate,
         actions,
         mutation_control,
-        triage_apply,
+        args.apply,
         observation,
         base_poison.as_ref(),
+        &clamp_now,
     ));
     let pause_lines = if args.apply {
         super::poison_pause::reconcile(ledger, observation, base_poison.as_ref(), Utc::now())
@@ -442,6 +449,7 @@ pub(super) fn apply_repo_plan(
         observation,
         base_poison.as_ref(),
         Utc::now(),
+        &clamp_now,
     ));
     // Shadow ledger: every would-fire episode per rule, labelled when it
     // ends, and the promotion gate it feeds. Measurement only.
