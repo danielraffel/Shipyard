@@ -1190,8 +1190,11 @@ and every host's fleet-update refused it ("no acceptable build-provenance
 attestation"). If a release is stuck as a draft, rerun the failed
 `sign-and-upload-macos` job; do not publish it by hand without an attestation.
 This recovery is automatic: the `release-heal.yml` workflow (every main
-push and every 10 minutes) re-runs the failed jobs of the current version's
-release run once it has been finished for 20 minutes, up to 3 attempts
+push, every 10 minutes, and at once when a tag-push Release run of this
+repository fails, via `workflow_run`; a hand-dispatched run does not trigger it) re-runs the failed jobs of the current version's
+release run once it has been finished for 20 minutes (no wait in the pass a
+failed run triggered; GitHub delivers the schedule only about every 30 minutes,
+so v0.461.0, v0.467.0 and v0.480.0 were re-run by hand first), up to 3 attempts
 (`scripts/release_draft_heal.py`), and fails with the failing step names when
 attempts are exhausted. A run still in progress is cancelled (a normal cancel,
 so the keychain restore runs) and re-run, inside the same 3 attempts, when its
@@ -1208,7 +1211,9 @@ run id, attempt and nonce.
 The signing step refuses binaries whose SHA-256 differs from the build step's.
 The macOS release build runs in its own step, "Build release binaries under a
 hard time limit" (`scripts/release_build_guard.py`): cargo stops after
-`SHIPYARD_RELEASE_BUILD_TIMEOUT_MINUTES` (20), with network retries and closed
+`SHIPYARD_RELEASE_BUILD_TIMEOUT_MINUTES` (20), offline (`CARGO_NET_OFFLINE=true`)
+because the step before it, "Fetch locked crate sources with retries", runs
+`cargo fetch --locked` with 4 capped attempts, and with closed
 stdin, and a stall first writes the process tree, `lsof`, `sample` output, the
 last 200 lines and the keychain state to the `release-build-diagnostics-*`
 artifact (v0.464.0's build sat at 0% CPU for over an hour). It never publishes by itself and does nothing unless
@@ -2195,13 +2200,23 @@ new prompt for the new toolchain's `cargo`.
 **`notarytool --timeout` does not bound the upload.** It caps only the wait
 for Apple's verdict. v0.398.0 sat in `notarytool submit --wait --timeout 45m`
 for hours, and Apple had no record of the submission. `scripts/package_release.py`
-therefore runs every notarytool process under its own wall-clock cap, with
-stdin closed, and stops it by process group. It retries at most twice. A retry
-waits on an existing id only after `Successfully uploaded file`, because the
-id is printed before the upload starts. The script logs the id (also to the
-step summary) for `xcrun notarytool info|log <id>`. The signing step has
-`timeout-minutes: 115` and the job has 220; `scripts/test_release_workflow.py`
-ties those limits to the script's retry constants. If a stall recurs, check
+therefore uploads with `notarytool submit` (no `--wait`, 10-minute cap per
+attempt, at most two retries) and then polls `notarytool info <id>` (2-minute
+cap per read, every 30 s, one 35-minute verdict deadline), each process with
+stdin closed and stopped by process group. v0.480.0 spent about 80 minutes on
+three 25-minute `submit --wait` attempts that never received an id; the same
+stall now fails in about 34. An id is polled, never uploaded again, only after
+`Successfully uploaded file` (or a clean submit exit), because the id is
+printed before the upload starts. The script logs the id (also to the step
+summary) for `xcrun notarytool info|log <id>`, and in CI records it with the
+DMG's SHA-256 in `SHIPYARD_NOTARY_SUBMISSION_FILE`, uploaded as the
+`notary-submission-<run>-<attempt>` artifact even when the step fails (the
+upload step is `continue-on-error` with a 5-minute limit). A call for the same
+bytes resumes that id, but in CI no step downloads the record and a re-run job
+rebuilds and re-signs, so resume never fires across heal or manual re-runs: the
+record is a manual-recovery aid for `notarytool info|log`. The signing step has `timeout-minutes: 105`
+and the job has 280; `scripts/test_release_workflow.py` ties those limits to
+the script's constants. If a stall recurs, check
 whether LuLu is holding an outbound connection from `notarytool` on the
 runner, as it did for `rustup`.
 

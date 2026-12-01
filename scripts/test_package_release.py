@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import stat
@@ -648,31 +649,56 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertEqual(outcome, "smoke ok")
         self.assertFalse(created[0].exists())
 
-    ACCEPTED = (
+    SUBMISSION_ID = "2efe2717-52ef-43a5-96dc-0797e4ca1041"
+    # `notarytool submit` without --wait, after Apple holds the whole file.
+    UPLOADED = (
+        "Conducting pre-submission checks for shipyard.dmg and initiating connection "
+        "to the Apple notary service...\n"
         "Submission ID received\n"
         "  id: 2efe2717-52ef-43a5-96dc-0797e4ca1041\n"
-        "Processing complete\n"
+        "Upload progress: 100.00% (2.9 MB of 2.9 MB)\n"
+        "Successfully uploaded file\n"
         "  id: 2efe2717-52ef-43a5-96dc-0797e4ca1041\n"
+        "  path: /tmp/shipyard.dmg\n"
+    )
+    # `notarytool info <id>`.
+    ACCEPTED = (
+        "Successfully received submission info\n"
+        "  createdDate: 2026-12-01T05:00:00.000Z\n"
+        "  id: 2efe2717-52ef-43a5-96dc-0797e4ca1041\n"
+        "  name: shipyard.dmg\n"
         "  status: Accepted\n"
     )
-    SUBMISSION_ID = "2efe2717-52ef-43a5-96dc-0797e4ca1041"
+    IN_PROGRESS = ACCEPTED.replace("status: Accepted", "status: In Progress")
+    INVALID = ACCEPTED.replace("status: Accepted", "status: Invalid")
 
-    def test_notarize_uses_keychain_profile_for_long_running_submit(self) -> None:
-        calls: list[list[str]] = []
-        streamed: list[list[str]] = []
+    def _fake_notary(self, streamed: list[list[str]], *, info=None):
+        """run_streamed stand-in: submit uploads, info answers from ``info``."""
+        answers = list(info or [(0, self.ACCEPTED)])
 
-        def fake_run(args: list[str], **_kwargs: object) -> str:
-            calls.append(args)
-            return ""
-
-        def fake_streamed(args: list[str], **kwargs: object) -> tuple[int, str]:
+        def fake_streamed(args: list[str], **kwargs: object) -> tuple[int | None, str]:
             streamed.append(args)
             if args[:3] == ["xcrun", "notarytool", "store-credentials"]:
                 self.assertEqual(
                     kwargs["timeout"], package_release.NOTARY_CREDENTIAL_TIMEOUT_SECS
                 )
                 return 0, ""
-            return 0, self.ACCEPTED
+            if args[:3] == ["xcrun", "notarytool", "submit"]:
+                self.assertEqual(kwargs["timeout"], package_release.NOTARY_SUBMIT_TIMEOUT_SECS)
+                return 0, self.UPLOADED
+            self.assertEqual(args[:4], ["xcrun", "notarytool", "info", self.SUBMISSION_ID])
+            self.assertEqual(kwargs["timeout"], package_release.NOTARY_INFO_TIMEOUT_SECS)
+            return answers.pop(0)
+
+        return fake_streamed
+
+    def test_notarize_uses_keychain_profile_for_upload_and_polls(self) -> None:
+        calls: list[list[str]] = []
+        streamed: list[list[str]] = []
+
+        def fake_run(args: list[str], **_kwargs: object) -> str:
+            calls.append(args)
+            return ""
 
         with mock.patch.dict(
             os.environ,
@@ -692,22 +718,23 @@ class PackageReleaseTests(unittest.TestCase):
         ) as delete_keychain, mock.patch.object(
             package_release, "run", side_effect=fake_run
         ), mock.patch.object(
-            package_release, "run_streamed", side_effect=fake_streamed
+            package_release, "run_streamed", side_effect=self._fake_notary(streamed)
         ), redirect_stdout(StringIO()):
             package_release.notarize_and_staple(Path("shipyard.dmg"))
 
-        store = streamed[0]
+        store, submit, info = streamed
         self.assertEqual(store[:3], ["xcrun", "notarytool", "store-credentials"])
-        self.assertEqual(len(streamed), 2)
-        submit = streamed[1]
         self.assertEqual(submit[:3], ["xcrun", "notarytool", "submit"])
         self.assertIn("--password", store)
-        self.assertNotIn("--password", submit)
-        self.assertIn("--keychain-profile", submit)
-        self.assertIn("--keychain", submit)
-        self.assertIn("--wait", submit)
-        self.assertEqual(submit[submit.index("--timeout") + 1], "20m")
-        self.assertEqual(package_release.NOTARY_WAIT_TIMEOUT, "20m")
+        for call in (submit, info):
+            self.assertNotIn("--password", call)
+            self.assertIn("--keychain-profile", call)
+            self.assertIn("--keychain", call)
+        # Upload only: the verdict comes from bounded `info` polls, never a
+        # long-lived `--wait` that cannot be resumed when it is killed.
+        self.assertNotIn("--wait", submit)
+        self.assertNotIn("--timeout", submit)
+        self.assertEqual(info[:4], ["xcrun", "notarytool", "info", self.SUBMISSION_ID])
         self.assertIn(["xcrun", "stapler", "staple", "shipyard.dmg"], calls)
         delete_keychain.assert_called_once_with(Path("/tmp/notary.keychain-db"))
 
@@ -719,10 +746,6 @@ class PackageReleaseTests(unittest.TestCase):
             calls.append(args)
             return ""
 
-        def fake_streamed(args: list[str], **_kwargs: object) -> tuple[int, str]:
-            streamed.append(args)
-            return 0, self.ACCEPTED
-
         with mock.patch.dict(
             os.environ,
             {
@@ -732,41 +755,61 @@ class PackageReleaseTests(unittest.TestCase):
             },
             clear=True,
         ), mock.patch.object(package_release, "run", side_effect=fake_run), \
-                mock.patch.object(package_release, "run_streamed", side_effect=fake_streamed), \
+                mock.patch.object(package_release, "run_streamed",
+                                  side_effect=self._fake_notary(streamed)), \
                 redirect_stdout(StringIO()):
             package_release.notarize_and_staple(Path("shipyard.dmg"))
 
-        submit = streamed[0]
+        submit, info = streamed
         self.assertEqual(submit[:3], ["xcrun", "notarytool", "submit"])
-        self.assertIn("--key", submit)
-        self.assertIn("--key-id", submit)
-        self.assertIn("--issuer", submit)
-        self.assertNotIn("--password", submit)
-        self.assertEqual(submit[submit.index("--timeout") + 1], "20m")
+        for call in (submit, info):
+            self.assertIn("--key", call)
+            self.assertIn("--key-id", call)
+            self.assertIn("--issuer", call)
+            self.assertNotIn("--password", call)
+        self.assertNotIn("--wait", submit)
         self.assertNotIn("store-credentials", " ".join(" ".join(call) for call in calls))
 
-    def _submit(self, results, *, attempts=3):
-        """Drive submit_for_notarization over scripted (returncode, output) pairs."""
+    def _submit(self, submits, infos=(), *, attempts=3, env=None, path=Path("shipyard.dmg")):
+        """Drive submit_for_notarization over scripted (returncode, output) pairs.
+
+        ``submits`` answer `notarytool submit`, ``infos`` answer `notarytool
+        info`. A fake clock advances only by the sleeps, so a poll deadline is
+        reached after ``poll_deadline`` seconds of polling.
+        """
         streamed: list[list[str]] = []
         sleeps: list[float] = []
-        queue = list(results)
+        submit_queue = list(submits)
+        info_queue = list(infos)
+        now = [0.0]
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            now[0] += seconds
 
         def fake_streamed(args: list[str], **kwargs: object) -> tuple[int | None, str]:
             streamed.append(args)
             if args[:3] == ["xcrun", "notarytool", "log"]:
                 return 0, '{"issues": [{"message": "The binary is not signed."}]}'
-            self.assertEqual(kwargs["timeout"], package_release.NOTARY_ATTEMPT_TIMEOUT_SECS)
-            return queue.pop(0)
+            if args[:3] == ["xcrun", "notarytool", "submit"]:
+                self.assertEqual(kwargs["timeout"], package_release.NOTARY_SUBMIT_TIMEOUT_SECS)
+                return submit_queue.pop(0)
+            self.assertEqual(args[2], "info")
+            self.assertEqual(kwargs["timeout"], package_release.NOTARY_INFO_TIMEOUT_SECS)
+            return info_queue.pop(0)
 
         out = StringIO()
         with mock.patch.object(package_release, "run_streamed", side_effect=fake_streamed), \
-                mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(out):
+                mock.patch.dict(os.environ, env or {}, clear=True), redirect_stdout(out):
             try:
                 result = package_release.submit_for_notarization(
-                    Path("shipyard.dmg"),
+                    path,
                     ["--key", "k.p8"],
                     attempts=attempts,
-                    sleep=sleeps.append,
+                    poll_interval=30.0,
+                    poll_deadline=300.0,
+                    sleep=fake_sleep,
+                    clock=lambda: now[0],
                 )
                 error = None
             except SystemExit as exc:
@@ -774,36 +817,99 @@ class PackageReleaseTests(unittest.TestCase):
         return result, error, streamed, sleeps, out.getvalue()
 
     def test_notarization_accepted_logs_the_submission_id(self) -> None:
-        result, error, streamed, sleeps, out = self._submit([(0, self.ACCEPTED)])
+        result, error, streamed, sleeps, out = self._submit(
+            [(0, self.UPLOADED)], [(0, self.ACCEPTED)]
+        )
         self.assertIsNone(error)
         self.assertEqual(result, self.SUBMISSION_ID)
-        self.assertEqual(len(streamed), 1)
+        self.assertEqual([args[2] for args in streamed], ["submit", "info"])
         self.assertEqual(sleeps, [])
         self.assertIn(f"notarization submission id: {self.SUBMISSION_ID}", out)
         self.assertIn(f"xcrun notarytool log {self.SUBMISSION_ID}", out)
 
-    def test_hung_upload_with_no_id_is_resubmitted_with_backoff(self) -> None:
-        result, error, streamed, sleeps, _ = self._submit(
-            [(None, "Conducting pre-submission checks...\n"), (0, self.ACCEPTED)]
+    def test_in_progress_is_polled_on_the_same_id_without_uploading_again(self) -> None:
+        result, error, streamed, sleeps, out = self._submit(
+            [(0, self.UPLOADED)],
+            [(0, self.IN_PROGRESS), (None, ""), (1, "Error: network\n"), (0, self.ACCEPTED)],
         )
         self.assertIsNone(error)
         self.assertEqual(result, self.SUBMISSION_ID)
-        self.assertEqual([args[2] for args in streamed], ["submit", "submit"])
+        # One upload; a stalled or failed status read is retried on the same id.
+        self.assertEqual([args[2] for args in streamed], ["submit", "info", "info", "info", "info"])
+        self.assertTrue(all(args[3] == self.SUBMISSION_ID for args in streamed[1:]))
+        self.assertEqual(sleeps, [30.0, 30.0, 30.0])
+        self.assertIn("status In Progress", out)
+
+    def test_accepted_from_a_failed_or_killed_info_is_not_a_verdict(self) -> None:
+        for bad in ((1, self.ACCEPTED), (None, self.ACCEPTED)):
+            with self.subTest(returncode=bad[0]):
+                result, error, streamed, sleeps, out = self._submit(
+                    [(0, self.UPLOADED)], [bad, (0, self.ACCEPTED)]
+                )
+                # Re-polled on the same id; only the clean exit 0 accepts.
+                self.assertIsNone(error)
+                self.assertEqual(result, self.SUBMISSION_ID)
+                self.assertEqual([a[2] for a in streamed], ["submit", "info", "info"])
+                self.assertEqual(sleeps, [30.0])
+                self.assertIn("ignored", out)
+                # And with only failing answers it never publishes.
+                result, error, *_ = self._submit([(0, self.UPLOADED)], [bad] * 20)
+                self.assertIsNone(result)
+                self.assertIn("no verdict", str(error))
+
+    def test_poll_deadline_fails_with_the_id_and_never_uploads_again(self) -> None:
+        result, error, streamed, sleeps, _ = self._submit(
+            [(0, self.UPLOADED)], [(0, self.IN_PROGRESS)] * 20
+        )
+        self.assertIsNotNone(error)
+        self.assertEqual([args[2] for args in streamed].count("submit"), 1)
+        # A 300 s deadline polled every 30 s: bounded, not open-ended.
+        self.assertLessEqual(sum(sleeps), 300.0)
+        self.assertGreaterEqual(len(sleeps), 9)
+        message = str(error)
+        self.assertIn("no verdict", message)
+        self.assertIn(self.SUBMISSION_ID, message)
+        self.assertIn("status In Progress", message)
+
+    def test_hung_upload_with_no_id_is_resubmitted_with_backoff(self) -> None:
+        result, error, streamed, sleeps, _ = self._submit(
+            [(None, "Conducting pre-submission checks...\n"), (0, self.UPLOADED)],
+            [(0, self.ACCEPTED)],
+        )
+        self.assertIsNone(error)
+        self.assertEqual(result, self.SUBMISSION_ID)
+        self.assertEqual([args[2] for args in streamed], ["submit", "submit", "info"])
         self.assertEqual(sleeps, [60.0])
+
+    def test_upload_that_never_returns_an_id_fails_in_about_half_an_hour(self) -> None:
+        # v0.480.0: no id on any attempt. Each attempt is capped at 10 minutes,
+        # so the whole failure is three caps and two backoffs, not 80 minutes.
+        stuck = (None, "Conducting pre-submission checks...\n")
+        result, error, streamed, sleeps, _ = self._submit([stuck, stuck, stuck])
+        self.assertIsNotNone(error)
+        self.assertEqual([args[2] for args in streamed], ["submit"] * 3)
+        self.assertEqual(sleeps, [60.0, 180.0])
+        self.assertEqual(package_release.NOTARY_SUBMIT_TIMEOUT_SECS, 10 * 60)
+        worst = 3 * package_release.NOTARY_SUBMIT_TIMEOUT_SECS + sum(sleeps)
+        self.assertLessEqual(worst, 35 * 60)
+        message = str(error)
+        self.assertIn("did not upload after 3 attempts", message)
+        self.assertIn("submission id never received", message)
+        self.assertIn("killed after 600s", message)
 
     def test_id_without_a_finished_upload_is_uploaded_again(self) -> None:
         # notarytool prints the id before the upload; a stall mid-upload
-        # leaves Apple without the file, so waiting on that id cannot succeed.
+        # leaves Apple without the file, so polling that id cannot succeed.
         mid_upload = (
             "Submission ID received\n"
             f"  id: {self.SUBMISSION_ID}\n"
             "Upload progress: 42.00% (1.2 MB of 2.9 MB)\n"
         )
         result, error, streamed, sleeps, out = self._submit(
-            [(None, mid_upload), (0, self.ACCEPTED)]
+            [(None, mid_upload), (0, self.UPLOADED)], [(0, self.ACCEPTED)]
         )
         self.assertIsNone(error)
-        self.assertEqual([args[2] for args in streamed], ["submit", "submit"])
+        self.assertEqual([args[2] for args in streamed], ["submit", "submit", "info"])
         self.assertIn(f"notarization submission id: {self.SUBMISSION_ID}", out)
         self.assertIn("did not complete", out)
 
@@ -813,6 +919,15 @@ class PackageReleaseTests(unittest.TestCase):
         )
         self.assertIsNotNone(error)
         self.assertEqual(len(streamed), 1)
+        self.assertEqual(sleeps, [])
+        self.assertIn("non-retryable", str(error))
+
+    def test_auth_failure_while_polling_is_not_retried(self) -> None:
+        result, error, streamed, sleeps, _ = self._submit(
+            [(0, self.UPLOADED)], [(69, "Error: HTTP status code: 401. Invalid credentials.\n")]
+        )
+        self.assertIsNotNone(error)
+        self.assertEqual([args[2] for args in streamed], ["submit", "info"])
         self.assertEqual(sleeps, [])
         self.assertIn("non-retryable", str(error))
 
@@ -842,24 +957,14 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertTrue(all(t == package_release.NOTARY_CREDENTIAL_TIMEOUT_SECS for _, t in calls))
         self.assertEqual(sleeps, [package_release.NOTARY_CREDENTIAL_BACKOFF_SECS])
 
-    def test_retry_after_a_finished_upload_waits_instead_of_resubmitting(self) -> None:
-        in_progress = (
-            "Submission ID received\n"
-            f"  id: {self.SUBMISSION_ID}\n"
-            "Successfully uploaded file\n"
-            f"  id: {self.SUBMISSION_ID}\n"
-            "Waiting for processing to complete.\n"
-            "Current status: In Progress...\n"
-        )
+    def test_upload_killed_after_it_completed_is_polled_not_resubmitted(self) -> None:
+        # Apple holds the file even though notarytool was stopped afterwards.
         result, error, streamed, sleeps, _ = self._submit(
-            [(None, in_progress), (0, self.ACCEPTED)]
+            [(None, self.UPLOADED)], [(0, self.ACCEPTED)]
         )
         self.assertIsNone(error)
-        self.assertEqual(streamed[0][2], "submit")
-        self.assertEqual(streamed[1][:4], ["xcrun", "notarytool", "wait", self.SUBMISSION_ID])
-        self.assertNotIn("--wait", streamed[1])
-        self.assertEqual(streamed[1][streamed[1].index("--timeout") + 1], "20m")
-        self.assertEqual(sleeps, [60.0])
+        self.assertEqual([args[2] for args in streamed], ["submit", "info"])
+        self.assertEqual(sleeps, [])
 
     def test_transient_upload_error_is_retried_at_most_twice(self) -> None:
         failure = (1, "Error: HTTP status code: 503. Service Unavailable\n")
@@ -868,18 +973,14 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertEqual(len(streamed), 3)
         self.assertEqual(sleeps, [60.0, 180.0])
         message = str(error)
-        self.assertIn("did not complete after 3 attempts", message)
+        self.assertIn("did not upload after 3 attempts", message)
         self.assertIn("submission id never received", message)
-        self.assertIn("attempt 3: notarytool exited 1", message)
+        self.assertIn("upload attempt 3: notarytool exited 1", message)
 
     def test_invalid_verdict_fails_loudly_with_the_notary_log_and_no_retry(self) -> None:
-        invalid = (
-            f"  id: {self.SUBMISSION_ID}\n"
-            "Processing complete\n"
-            f"  id: {self.SUBMISSION_ID}\n"
-            "  status: Invalid\n"
+        result, error, streamed, sleeps, _ = self._submit(
+            [(0, self.UPLOADED)], [(0, self.INVALID)]
         )
-        result, error, streamed, sleeps, _ = self._submit([(1, invalid)])
         self.assertIsNotNone(error)
         self.assertEqual(sleeps, [])
         self.assertEqual(
@@ -890,6 +991,41 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertIn("Notarization Invalid", message)
         self.assertIn(self.SUBMISSION_ID, message)
         self.assertIn("The binary is not signed.", message)
+
+    def test_uploaded_id_is_recorded_and_resumed_only_for_the_same_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            dmg = Path(temp) / "shipyard.dmg"
+            dmg.write_bytes(b"signed dmg bytes")
+            record = Path(temp) / "state" / "notary-submission.json"
+            env = {package_release.NOTARY_SUBMISSION_FILE_ENV: str(record)}
+
+            # First run: uploads, records the id with the file's digest, then
+            # is stopped while Apple still processes it.
+            _, error, streamed, _, _ = self._submit(
+                [(0, self.UPLOADED)], [(0, self.IN_PROGRESS)] * 20, env=env, path=dmg
+            )
+            self.assertIsNotNone(error)
+            saved = json.loads(record.read_text(encoding="utf-8"))
+            self.assertEqual(saved["submission_id"], self.SUBMISSION_ID)
+            self.assertEqual(saved["sha256"], package_release.sha256(dmg))
+
+            # Same bytes: resume that submission, no second upload.
+            result, error, streamed, _, out = self._submit(
+                [], [(0, self.ACCEPTED)], env=env, path=dmg
+            )
+            self.assertIsNone(error)
+            self.assertEqual(result, self.SUBMISSION_ID)
+            self.assertEqual([args[2] for args in streamed], ["info"])
+            self.assertIn("resuming recorded submission", out)
+
+            # Different bytes (a rebuilt DMG): the record is ignored, upload again.
+            dmg.write_bytes(b"rebuilt and re-signed dmg bytes")
+            result, error, streamed, _, out = self._submit(
+                [(0, self.UPLOADED)], [(0, self.ACCEPTED)], env=env, path=dmg
+            )
+            self.assertIsNone(error)
+            self.assertEqual([args[2] for args in streamed], ["submit", "info"])
+            self.assertIn("ignoring the record", out)
 
     def test_current_status_line_is_not_read_as_a_verdict(self) -> None:
         self.assertIsNone(

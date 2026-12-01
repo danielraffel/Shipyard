@@ -352,12 +352,15 @@ jobs:
     # the tagged commit's own workflow, so the v* tag rulesets, not this file,
     # are what keep an unmerged commit away from them.
     environment: release
-    # Backstop over the per-step timeouts below (toolchain 45 + build 27 +
-    # identity 10 + sign/notarize 105 + attestation 15 and its 2 min of
-    # backoff + publish 20),
-    # so a stall can never hold the release draft for the 6-hour default. The
+    # Backstop over the per-step limits below: toolchain 45 + crate fetch 27
+    # + build 27 + identity 10 + sign/notarize 105 + submission record 5
+    # + attestation 3 x 5 with 30 s and 90 s of backoff + publish 20
+    # + keychain restore 10 = 266 minutes, plus slack for the unbounded steps
+    # (runner set-up, checkout, the publication check). The workflow test
+    # counts each backoff as 3 minutes and requires 10 minutes of slack.
+    # A stall can never hold the release draft for the 6-hour default, and the
     # always() keychain restore still runs when the job is cancelled.
-    timeout-minutes: 230
+    timeout-minutes: 280
     # Uploads the DMG and publishes the release (contents) after attesting it.
     permissions:
       attestations: write
@@ -437,6 +440,22 @@ jobs:
           esac
           rustc --version | grep -q "^rustc ${SHIPYARD_RELEASE_RUST_TOOLCHAIN} "
 
+      # The crate download is the release build's only network use, so it runs
+      # on its own: `cargo fetch --locked` (every crate checksum-verified
+      # against Cargo.lock) with a 5-minute cap per attempt, 4 attempts and
+      # backoff, plus cargo's own network retries and sparse index
+      # (scripts/release_build_guard.py). v0.461.0 and v0.467.0 failed on one
+      # crates.io "transfer too slow" on Shipyard-m1-01. The build step below
+      # then runs offline, so its time limit measures compilation only.
+      - name: Fetch locked crate sources with retries
+        timeout-minutes: 27
+        env:
+          SHIPYARD_RELEASE_BUILD_DIAGNOSTICS_DIR: ${{ runner.temp }}/shipyard-build-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/release_build_guard.py fetch
+
       # The build has its own step, before any signing secret or keychain is in
       # play, with a hard limit inside it. v0.464.0's build sat at 0% CPU for
       # over an hour inside the signing step, bounded only by that step's
@@ -452,6 +471,9 @@ jobs:
         timeout-minutes: 27
         env:
           SHIPYARD_RELEASE_BUILD_TIMEOUT_MINUTES: "20"
+          # Every crate was fetched by the step above; a missing one fails at
+          # once instead of downloading inside the build's time limit.
+          CARGO_NET_OFFLINE: "true"
           # SHA-256 of both binaries; the signing step refuses any other bytes.
           SHIPYARD_RELEASE_BUILD_MANIFEST: ${{ runner.temp }}/shipyard-build-manifest-${{ github.run_id }}-${{ github.run_attempt }}.sha256
           SHIPYARD_RELEASE_BUILD_DIAGNOSTICS_DIR: ${{ runner.temp }}/shipyard-build-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
@@ -520,13 +542,16 @@ jobs:
           echo "SHIPYARD_SIGNING_IDENTITY=$IDENTITY_SHA" >> "$GITHUB_ENV"
           echo "SHIPYARD_SIGNING_KEYCHAIN_READY=1" >> "$GITHUB_ENV"
 
-      # notarytool's own --timeout bounds only the wait for Apple's verdict;
-      # v0.398.0 sat in `notarytool submit --wait` for hours with no
-      # submission reaching Apple. package_release.py caps every notarytool
-      # process, retries a stalled or failed attempt with backoff, and logs
-      # the submission id. This limit covers those retries (about 97 minutes
-      # worst case) plus 8 for signing, the DMG smoke and the upload; the
-      # build ran in the step above.
+      # Notarization is `notarytool submit` without --wait (an upload capped at
+      # 10 minutes, retried twice with backoff) and then `notarytool info <id>`
+      # polls under one 35-minute verdict deadline (scripts/package_release.py).
+      # v0.480.0 lost about 80 minutes to three 25-minute `submit --wait`
+      # attempts that never received an id; the same stall now fails in about
+      # 34. The id is logged and written to the step summary the moment it
+      # arrives, and written with the DMG's SHA-256 to the submission record
+      # the next step uploads, so a killed wait leaves a resumable id instead
+      # of nothing. This limit covers the worst case (about 89 minutes) plus 8
+      # for signing, the DMG smoke and the upload; the build ran above.
       - name: Sign, notarize, staple, and upload macOS DMG
         timeout-minutes: 105
         env:
@@ -536,6 +561,7 @@ jobs:
           SHIPYARD_NOTARIZE_APPLE_ID: ${{ secrets.MACOS_NOTARIZE_APPLE_ID }}
           SHIPYARD_NOTARIZE_APP_PASSWORD: ${{ secrets.MACOS_NOTARIZE_APP_PASSWORD }}
           SHIPYARD_NOTARIZE_TEAM_ID: ${{ secrets.MACOS_NOTARIZE_TEAM_ID }}
+          SHIPYARD_NOTARY_SUBMISSION_FILE: ${{ runner.temp }}/shipyard-notary-${{ github.run_id }}-${{ github.run_attempt }}/notary-submission.json
           SHIPYARD_RELEASE_BUILD_MANIFEST: ${{ runner.temp }}/shipyard-build-manifest-${{ github.run_id }}-${{ github.run_attempt }}.sha256
         shell: bash
         run: |
@@ -549,6 +575,18 @@ jobs:
             --defer-publish \
             --skip-build \
             --ci-mode
+      # The id and the DMG digest only; no credential is in this file. A
+      # diagnostic: it must never fail or hold the release job.
+      - name: Upload the notarization submission record
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: notary-submission-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shipyard-notary-${{ github.run_id }}-${{ github.run_attempt }}/notary-submission.json
+          if-no-files-found: ignore
+          retention-days: 14
 
       # Sigstore (fulcio/rekor) has transient TLS and 5xx failures. An attestation
       # is required before any host will install the release, so retry with
@@ -597,6 +635,7 @@ jobs:
 
       - name: Restore user keychains and delete ephemeral signing keychain
         if: always()
+        timeout-minutes: 10
         shell: bash
         run: |
           KEYCHAIN="${RUNNER_TEMP}/shipyard-ci-sign-${GITHUB_RUN_ID}.keychain-db"

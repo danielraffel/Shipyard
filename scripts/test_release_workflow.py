@@ -417,16 +417,22 @@ class ReleaseWorkflowTests(unittest.TestCase):
             * package_release.NOTARY_CREDENTIAL_TIMEOUT_SECS
             + package_release.NOTARY_CREDENTIAL_BACKOFF_SECS
             + package_release.NOTARY_SUBMIT_ATTEMPTS
-            * package_release.NOTARY_ATTEMPT_TIMEOUT_SECS
+            * package_release.NOTARY_SUBMIT_TIMEOUT_SECS
             + sum(package_release.NOTARY_RETRY_BACKOFF_SECS)
+            # The last status read may start just before the verdict deadline.
+            + package_release.NOTARY_POLL_DEADLINE_SECS
+            + package_release.NOTARY_INFO_TIMEOUT_SECS
             + package_release.NOTARY_AUX_TIMEOUT_SECS
             + 2 * package_release.STAPLER_TIMEOUT_SECS
         )
-        # At most two retries, each one hard-capped above notarytool's own wait.
+        # At most two upload retries. The first upload is capped near 10
+        # minutes, so a stuck submission is retried long before the old 25.
         self.assertEqual(package_release.NOTARY_SUBMIT_ATTEMPTS, 3)
         self.assertEqual(len(package_release.NOTARY_RETRY_BACKOFF_SECS), 2)
-        self.assertEqual(package_release.NOTARY_WAIT_TIMEOUT, "20m")
-        self.assertGreater(package_release.NOTARY_ATTEMPT_TIMEOUT_SECS, 20 * 60)
+        self.assertLessEqual(package_release.NOTARY_SUBMIT_TIMEOUT_SECS, 10 * 60)
+        self.assertLessEqual(package_release.NOTARY_INFO_TIMEOUT_SECS, 2 * 60)
+        # Apple usually answers within minutes; the deadline still allows a slow queue.
+        self.assertGreaterEqual(package_release.NOTARY_POLL_DEADLINE_SECS, 30 * 60)
         # The Python retries must finish (and report the submission id) before
         # the runner kills the step: leave at least 8 minutes for signing, the
         # DMG smoke and upload. The build runs in its own bounded step.
@@ -435,11 +441,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
         # ...yet the step must not be allowed to idle for hours.
         self.assertLessEqual(limit_secs, 2 * 60 * 60)
 
-    def test_macos_job_has_a_timeout_covering_its_bounded_steps(self) -> None:
-        job = self._macos_job()
-        self.assertIn("timeout-minutes", job)
-        job_limit = int(job["timeout-minutes"])
-        self.assertLess(job_limit, 360, "the 6-hour default is what stranded drafts")
+    # Minutes the job timeout must leave above every bounded step, for the
+    # unbounded ones (runner set-up, checkout, the publication check) and so a
+    # new step cannot silently use up that margin.
+    MACOS_JOB_SLACK_MINUTES = 10
+
+    def _macos_job_budget(self, job: dict) -> int:
+        """Minutes the macOS job's bounded steps can take: each step limit plus
+        3 per backoff sleep (each sleeps at most 90 s). Fails on a long-running
+        step with no limit."""
         bounded = 0
         for step in job["steps"]:
             name = step.get("name", "")
@@ -448,10 +458,53 @@ class ReleaseWorkflowTests(unittest.TestCase):
             elif name.startswith("Back off before"):
                 bounded += 3  # a fixed sleep of at most 90s
             elif name.startswith(
-                ("Sign, notarize", "Install pinned Rust", "Publish the", "Attest", "Import Developer ID", "Build release")
+                ("Sign, notarize", "Install pinned Rust", "Publish the", "Attest", "Import Developer ID",
+                 "Build release", "Fetch locked", "Upload the notarization", "Restore user keychains")
             ):
                 self.fail(f"long-running step {name!r} has no timeout-minutes")
-        self.assertLessEqual(bounded, job_limit)
+        return bounded
+
+    def test_macos_job_has_a_timeout_covering_its_bounded_steps(self) -> None:
+        job = self._macos_job()
+        self.assertIn("timeout-minutes", job)
+        job_limit = int(job["timeout-minutes"])
+        self.assertLess(job_limit, 360, "the 6-hour default is what stranded drafts")
+        self.assertLessEqual(self._macos_job_budget(job) + self.MACOS_JOB_SLACK_MINUTES, job_limit)
+        # The always() keychain restore is bounded too, so it cannot be cut off by the job limit.
+        restore = next(s for s in job["steps"] if s.get("name", "").startswith("Restore user keychains"))
+        self.assertEqual(restore["if"], "always()")
+        self.assertLessEqual(int(restore["timeout-minutes"]), 10)
+
+    def test_macos_crates_are_fetched_with_retries_and_the_build_is_offline(self) -> None:
+        job = self._macos_job()
+        names = [s.get("name", "") for s in job["steps"]]
+        fetch_index = names.index("Fetch locked crate sources with retries")
+        build_index = names.index("Build release binaries under a hard time limit")
+        # After the pinned toolchain is verified, directly before the build.
+        self.assertLess(names.index("Verify the release build uses the pinned toolchain"), fetch_index)
+        self.assertEqual(fetch_index + 1, build_index)
+        fetch, build = job["steps"][fetch_index], job["steps"][build_index]
+        self.assertNotIn("secrets.", json.dumps(fetch))
+        self.assertEqual(build["env"]["CARGO_NET_OFFLINE"], "true")
+        # Fetch logs land where the failure-only diagnostics upload looks.
+        self.assertEqual(fetch["env"]["SHIPYARD_RELEASE_BUILD_DIAGNOSTICS_DIR"],
+                         build["env"]["SHIPYARD_RELEASE_BUILD_DIAGNOSTICS_DIR"])
+
+    def test_notary_submission_record_is_uploaded_even_when_signing_fails(self) -> None:
+        job = self._macos_job()
+        names = [s.get("name", "") for s in job["steps"]]
+        sign_index = names.index("Sign, notarize, staple, and upload macOS DMG")
+        sign = job["steps"][sign_index]
+        record = sign["env"][package_release.NOTARY_SUBMISSION_FILE_ENV]
+        self.assertIn("${{ runner.temp }}", record)
+        self.assertIn("${{ github.run_attempt }}", record)
+        upload = job["steps"][sign_index + 1]
+        self.assertEqual(upload["name"], "Upload the notarization submission record")
+        self.assertTrue(upload["uses"].startswith("actions/upload-artifact@"))
+        self.assertEqual(upload["if"], "always()")
+        self.assertEqual(upload["with"]["path"], record)
+        self.assertEqual(upload["with"]["if-no-files-found"], "ignore")
+        self.assertNotIn("secrets.", json.dumps(upload))
 
     def test_macos_build_is_its_own_bounded_step_before_signing(self) -> None:
         import release_build_guard
@@ -492,6 +545,76 @@ class ReleaseWorkflowTests(unittest.TestCase):
         heal_env = workflow["jobs"]["heal"]["steps"][-1]["env"]
         self.assertEqual(heal_env["RELEASE_HEAL_CANCEL_STALLED"], "${{ vars.RELEASE_HEAL_CANCEL_STALLED }}")
 
+    def test_a_failed_release_run_triggers_heal_at_once_without_grace(self) -> None:
+        import yaml
+        import release_draft_heal
+
+        release = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+        workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "release-heal.yml").read_text(encoding="utf-8"))
+        triggers = workflow.get(True) or workflow.get("on")
+        # workflow_run matches on the workflow's display name, not its file.
+        self.assertEqual(triggers["workflow_run"], {"workflows": [release["name"]], "types": ["completed"]})
+        heal = workflow["jobs"]["heal"]
+        condition = heal["if"]
+        self.assertIn("github.event_name != 'workflow_run'", condition)
+        for conclusion in sorted(release_draft_heal.FAILED):
+            self.assertIn(f'"{conclusion}"', condition)
+        self.assertNotIn("success", condition)
+        self.assertNotIn("cancelled", condition)
+
+        def starts(event_name="workflow_run", run_event="push", head_repo="o/r", conclusion="failure"):
+            return self._eval_actions_if(condition, {
+                "github.event_name": event_name,
+                "github.repository": "o/r",
+                "github.event.workflow_run.event": run_event,
+                "github.event.workflow_run.head_repository.full_name": head_repo,
+                "github.event.workflow_run.conclusion": conclusion,
+            })
+
+        # Control: a failed tag-push Release run from this repository starts a pass.
+        for conclusion in sorted(release_draft_heal.FAILED):
+            self.assertTrue(starts(conclusion=conclusion), conclusion)
+        # A hand-dispatched or foreign Release run never starts a zero-grace pass.
+        self.assertFalse(starts(run_event="workflow_dispatch"))
+        self.assertFalse(starts(head_repo="someone/fork"))
+        self.assertFalse(starts(conclusion="success"))
+        self.assertFalse(starts(conclusion="cancelled"))
+        # Every other trigger is unaffected.
+        for event_name in ("push", "schedule", "workflow_dispatch"):
+            self.assertTrue(starts(event_name=event_name, run_event="", head_repo="", conclusion=""))
+        env = heal["steps"][-1]["env"]
+        self.assertEqual(
+            env[release_draft_heal.GRACE_ENV],
+            "${{ github.event_name == 'workflow_run' && '0' || '' }}",
+        )
+        # The pass runs main's own heal script, never the triggering run's code.
+        checkout = heal["steps"][0]
+        self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+        self.assertNotIn("ref", checkout.get("with", {}))
+        steps = json.dumps(heal["steps"])
+        self.assertNotIn("github.event.workflow_run", steps.replace("github.event_name == 'workflow_run'", ""))
+        for field in ("head_sha", "head_branch"):
+            self.assertNotIn(field, json.dumps(workflow))
+
+    @staticmethod
+    def _eval_actions_if(expression: str, context: dict[str, str]) -> bool:
+        """Evaluate the small GitHub expression subset heal's `if` uses."""
+        source = re.sub(r"github(?:\.[A-Za-z_]+)+", lambda m: repr(context[m.group(0)]), expression)
+        source = source.replace("&&", " and ").replace("||", " or ")
+        return bool(eval(source, {"__builtins__": {}}, {  # noqa: S307 - fixed workflow text
+            "contains": lambda haystack, needle: needle in haystack,
+            "fromJSON": json.loads,
+        }))
+
+    def test_notary_record_upload_can_neither_fail_nor_hold_the_job(self) -> None:
+        job = self._macos_job()
+        upload = next(s for s in job["steps"] if s.get("name") == "Upload the notarization submission record")
+        self.assertIs(upload["continue-on-error"], True)
+        self.assertEqual(int(upload["timeout-minutes"]), 5)
+        # Counted in the job budget like every bounded step, with the same slack.
+        self.assertLessEqual(self._macos_job_budget(job) + self.MACOS_JOB_SLACK_MINUTES,
+                             int(job["timeout-minutes"]))
+
     def test_heal_step_timeout_parser_matches_yaml_for_release_workflow(self) -> None:
         import yaml
         import release_draft_heal
@@ -514,7 +637,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertNotIn("github.event_name", auto)
         workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "release-heal.yml").read_text(encoding="utf-8"))
         triggers = workflow.get(True) or workflow.get("on")
-        self.assertEqual(set(triggers), {"push", "schedule", "workflow_dispatch"})
+        self.assertEqual(set(triggers), {"push", "schedule", "workflow_run", "workflow_dispatch"})
         self.assertEqual(workflow["concurrency"], {"group": "release-heal", "cancel-in-progress": False})
         self.assertEqual(workflow["permissions"], {})
         heal = workflow["jobs"]["heal"]
