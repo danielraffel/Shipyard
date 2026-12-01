@@ -99,6 +99,12 @@ retargeted automatically.
 
 The steward clears a stale `stacked:<n>` label: when PR `<n>` is merged or closed and the labelled PR targets the steward's base, the pass removes the label and reports `stacked_label_cleared=#<pr>`; an unreadable parent or child keeps it. A retargeted head whose required checks never ran reads `required_never_ran` with actor `repair`: the repair lane merges `origin/<base>` once and pushes so they run (the steward does not push; the base change already voided the approval).
 
+## Autonomy mode: `[autonomy]` and `shipyard autonomy status`
+
+A repository's base `.shipyard/config.toml` may carry `[autonomy] mode = "off" | "shadow" | "full"` and an `epoch`. Absent or malformed means `off`, which changes nothing. `shadow` moves preset knobs left unset to their recording value (today only `mq_stall_recover = "shadow"` on a merge-queue base); `full` acts only for knobs in the compiled `GRADUATED` list, which is empty, so `full` behaves like `shadow`. An explicit key always wins over the mode, and the mode never sets an approval, reviewer, governance or machine-only key.
+
+`KNOBS` in `src/autonomy.rs` classifies every knob into four groups: A safety and restrictions (never lowered), B landing (runs under off), C autonomous acts (a host clamp forces them down), D signals (always run). `shipyard autonomy status --repo OWNER/REPO [--json]` prints, per knob, the group, the explicit value, the mode value, the effective value and its source, from the snapshot the steward's `--apply` pass writes (`<state>/autonomy/<owner>__<repo>.status.json`); it makes no GitHub read. `--all` lists every fleet repository; `--config-file PATH [--merge-queue]` resolves a local config before it merges. Never turn the mode on by hand-editing the base config outside a reviewed pull request. See `docs/autonomy-mode.md`.
+
 ## Overdue pull requests and what lands next: `shipyard overdue`, `shipyard next`
 
 `shipyard fleet-report [--format md|json] [--hosts-file PATH]` combines the

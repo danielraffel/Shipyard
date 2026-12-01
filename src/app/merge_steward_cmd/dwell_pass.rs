@@ -249,8 +249,14 @@ pub(super) struct DwellInput<'a> {
 }
 
 /// Read `[auto_merge.dwell]` from the base's `.shipyard/config.toml`, through
-/// the same argv every base-config read uses, so the pass cache answers it.
-pub(super) fn read_policy(actions: &GitHubActions, repo: &str, base: &str) -> DwellPolicy {
+/// the same argv every base-config read uses, so the pass cache answers it,
+/// after the base's `[autonomy]` mode expands into its presets.
+pub(super) fn read_policy(
+    actions: &GitHubActions,
+    repo: &str,
+    base: &str,
+    merge_queue: bool,
+) -> DwellPolicy {
     let argv = [
         "api".to_owned(),
         "-H".to_owned(),
@@ -259,7 +265,7 @@ pub(super) fn read_policy(actions: &GitHubActions, repo: &str, base: &str) -> Dw
     ];
     match actions.run_gh(&argv) {
         Ok(raw) => match raw.parse::<toml::Table>() {
-            Ok(table) => DwellPolicy::from_table(&table),
+            Ok(table) => DwellPolicy::from_table(&crate::autonomy::expand(&table, merge_queue)),
             Err(error) => DwellPolicy {
                 read_error: Some(format!(
                     ".shipyard/config.toml on {base} does not parse: {error}"

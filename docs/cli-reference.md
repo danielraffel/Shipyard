@@ -36,6 +36,7 @@ shipyard ship --base develop   # target a different branch
 shipyard merge-queue status    # local mutation authority hold
 shipyard merge-queue hold --reason "incident"
 shipyard merge-queue resume
+shipyard autonomy status --repo OWNER/REPO   # per-knob autonomy mode from the steward snapshot (docs/autonomy-mode.md)
 
 # Immutable Pulp dependency pins (opt-in tracked policy)
 shipyard dependency pulp show             # local policy + exact lock

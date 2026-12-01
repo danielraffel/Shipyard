@@ -494,8 +494,12 @@ pub(super) fn apply_repo_plan(
         .as_deref(),
     );
     super::review_quarantine::annotate(actions, observation, &policy, &quarantine, &mut reports);
-    let dwell_policy =
-        super::dwell_pass::read_policy(actions, &observation.repo, &observation.base);
+    let dwell_policy = super::dwell_pass::read_policy(
+        actions,
+        &observation.repo,
+        &observation.base,
+        observation.merge_queue,
+    );
     // Read only on the tick a base-stalled alarm first escalates (once per
     // incident), never on every pass with a waiting PR.
     let completed_merge_group_runs = |since| {
