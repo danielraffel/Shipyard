@@ -2215,7 +2215,7 @@ upload step is `continue-on-error` with a 5-minute limit). A call for the same
 bytes resumes that id, but in CI no step downloads the record and a re-run job
 rebuilds and re-signs, so resume never fires across heal or manual re-runs: the
 record is a manual-recovery aid for `notarytool info|log`. The signing step has `timeout-minutes: 105`
-and the job has 260; `scripts/test_release_workflow.py` ties those limits to
+and the job has 280; `scripts/test_release_workflow.py` ties those limits to
 the script's constants. If a stall recurs, check
 whether LuLu is holding an outbound connection from `notarytool` on the
 runner, as it did for `rustup`.

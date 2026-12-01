@@ -441,11 +441,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
         # ...yet the step must not be allowed to idle for hours.
         self.assertLessEqual(limit_secs, 2 * 60 * 60)
 
-    def test_macos_job_has_a_timeout_covering_its_bounded_steps(self) -> None:
-        job = self._macos_job()
-        self.assertIn("timeout-minutes", job)
-        job_limit = int(job["timeout-minutes"])
-        self.assertLess(job_limit, 360, "the 6-hour default is what stranded drafts")
+    # Minutes the job timeout must leave above every bounded step, for the
+    # unbounded ones (runner set-up, checkout, the publication check) and so a
+    # new step cannot silently use up that margin.
+    MACOS_JOB_SLACK_MINUTES = 10
+
+    def _macos_job_budget(self, job: dict) -> int:
+        """Minutes the macOS job's bounded steps can take: each step limit plus
+        3 per backoff sleep (each sleeps at most 90 s). Fails on a long-running
+        step with no limit."""
         bounded = 0
         for step in job["steps"]:
             name = step.get("name", "")
@@ -455,10 +459,21 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 bounded += 3  # a fixed sleep of at most 90s
             elif name.startswith(
                 ("Sign, notarize", "Install pinned Rust", "Publish the", "Attest", "Import Developer ID",
-                 "Build release", "Fetch locked")
+                 "Build release", "Fetch locked", "Upload the notarization", "Restore user keychains")
             ):
                 self.fail(f"long-running step {name!r} has no timeout-minutes")
-        self.assertLessEqual(bounded, job_limit)
+        return bounded
+
+    def test_macos_job_has_a_timeout_covering_its_bounded_steps(self) -> None:
+        job = self._macos_job()
+        self.assertIn("timeout-minutes", job)
+        job_limit = int(job["timeout-minutes"])
+        self.assertLess(job_limit, 360, "the 6-hour default is what stranded drafts")
+        self.assertLessEqual(self._macos_job_budget(job) + self.MACOS_JOB_SLACK_MINUTES, job_limit)
+        # The always() keychain restore is bounded too, so it cannot be cut off by the job limit.
+        restore = next(s for s in job["steps"] if s.get("name", "").startswith("Restore user keychains"))
+        self.assertEqual(restore["if"], "always()")
+        self.assertLessEqual(int(restore["timeout-minutes"]), 10)
 
     def test_macos_crates_are_fetched_with_retries_and_the_build_is_offline(self) -> None:
         job = self._macos_job()
@@ -596,11 +611,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
         upload = next(s for s in job["steps"] if s.get("name") == "Upload the notarization submission record")
         self.assertIs(upload["continue-on-error"], True)
         self.assertEqual(int(upload["timeout-minutes"]), 5)
-        # Counted in the job budget like every bounded step: the step limits
-        # plus 3 minutes per backoff sleep must fit the job timeout.
-        bounded = sum(int(s["timeout-minutes"]) for s in job["steps"] if "timeout-minutes" in s)
-        bounded += 3 * sum(1 for s in job["steps"] if s.get("name", "").startswith("Back off before"))
-        self.assertLessEqual(bounded, int(job["timeout-minutes"]))
+        # Counted in the job budget like every bounded step, with the same slack.
+        self.assertLessEqual(self._macos_job_budget(job) + self.MACOS_JOB_SLACK_MINUTES,
+                             int(job["timeout-minutes"]))
 
     def test_heal_step_timeout_parser_matches_yaml_for_release_workflow(self) -> None:
         import yaml
