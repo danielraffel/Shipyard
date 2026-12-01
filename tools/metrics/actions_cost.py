@@ -34,7 +34,9 @@ import datetime as dt
 import json
 import math
 import os
+import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 SCHEMA = "shipyard-actions-cost/v1"
@@ -42,6 +44,9 @@ UTC = dt.timezone.utc
 LIST_PAGES = 10  # the search cap is 1,000 results per query, 100 a page
 JOB_PAGES = 5
 DEFAULT_READ_CAP = 20000
+MAX_WORKERS = 3  # the shared App budget is the scarce thing: never more than three reads in flight
+DEFAULT_FLOOR = 1000  # stop, with a partial marker, when fewer API calls than this remain
+RECHECK_EVERY = 50  # re-read the rate limit after this many job reads
 MULTIPLIER = {"linux": 1, "windows": 2, "macos": 10}
 JOB_FIELDS = ("id", "name", "status", "conclusion", "started_at", "completed_at", "labels", "runner_name",
               "runner_group_name", "run_attempt")
@@ -184,6 +189,105 @@ def per_day(minutes, days):
 
 
 # ------------------------------------------------------------------ reading
+class ActionsReader(wc.CostReader):
+    """The cost Reader with its cache kept private: directories 0700, files 0600."""
+
+    def save(self, kind, name, data):
+        d = os.path.join(self.root, kind)
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            tmp = os.path.join(d, f"{name}.json.tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                json.dump(data, fh)
+            os.replace(tmp, os.path.join(d, f"{name}.json"))
+        except OSError:
+            pass  # a cache that cannot be written only costs a re-read
+
+
+def read_fetch(repo):
+    """The reader for `repo`: ghread for Generous-Corp, ghapp otherwise. Where ghread cannot mint a token for a
+    Generous-Corp repo (the reader App is not installed on it) the read falls back to ghapp, and stays there."""
+    primary, app, state = pm.gh_runner(repo), pm.gh_runner("app/" + repo), {"app": False}
+
+    def fetch(path):
+        if state["app"] or not repo.startswith("Generous-Corp/"):
+            return app(path)
+        try:
+            return primary(path)
+        except pm.ReadError as e:
+            if "mint" not in str(e):
+                raise
+            state["app"] = True
+            return app(path)
+    return fetch
+
+
+APP_ANCHOR = {"danielraffel": "danielraffel/Shipyard", "Generous-Corp": "Generous-Corp/pulp"}
+
+
+def list_private(owner, anchor=None, run=None):
+    """Every private repository of `owner` the Shipyard App can see, from its installation listing."""
+    anchor = anchor or APP_ANCHOR.get(owner)
+    if not anchor:
+        raise ValueError(f"no anchor repository known for {owner}; pass --anchor OWNER/REPO")
+    run = run or pm.gh_runner("app/" + anchor)
+    out, page = [], 1
+    while True:
+        d = run(f"installation/repositories?per_page=100&page={page}")
+        items = d.get("repositories") if isinstance(d, dict) else None
+        if not isinstance(items, list):
+            raise pm.ReadError("unexpected shape")
+        out += [x["full_name"] for x in items if x.get("private") and x["full_name"].split("/")[0] == owner]
+        if len(items) < 100:
+            return sorted(out)
+        page += 1
+
+
+def has_runs(rd, since, until):
+    """One cheap read: the number of runs created in [since, until)."""
+    last = until - dt.timedelta(days=1)
+    d = rd.get(f"actions/runs?created={since}..{last}&per_page=1")
+    if not isinstance(d, dict) or "total_count" not in d:
+        raise pm.ReadError("unexpected shape")
+    return int(d["total_count"])
+
+
+def rate_remaining(repo):
+    """Core API calls left in the bucket that reads `repo`: ghread for Generous-Corp, else the App. None if unknown."""
+    argvs = [["ghapp", "api", "rate_limit"]]
+    if repo.startswith("Generous-Corp/"):
+        argvs.insert(0, ["ghread", "api", "rate_limit", "--repo", repo])
+    for argv in argvs:
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+            if p.returncode == 0:
+                return int(json.loads(p.stdout)["resources"]["core"]["remaining"])
+        except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+            pass
+    return None
+
+
+class Budget:
+    """Stops reading when the API headroom drops under `floor`. The rate limit is read at the start and again every
+    RECHECK_EVERY checks; once under the floor it stays stopped. An unreadable limit does not stop the run."""
+
+    def __init__(self, read, floor):
+        self.read, self.floor, self.stopped, self.left = read, floor, False, None
+        self.n, self.lock = 0, threading.Lock()
+
+    def ok(self):
+        with self.lock:
+            if self.stopped:
+                return False
+            if self.n % RECHECK_EVERY == 0:
+                self.left = self.read()
+                if self.left is not None and self.left < self.floor:
+                    self.stopped = True
+            self.n += 1
+            return not self.stopped
+
+
 def list_range(rd, lo, hi):
     """Runs created in [lo, hi] (datetimes). A range whose total is over the 1,000-result search cap is split in
     half. Returns (runs, complete)."""
@@ -220,7 +324,7 @@ def run_jobs(rd, run):
     return jobs, complete
 
 
-def collect_repo(rd, since, until, workers=4):
+def collect_repo(rd, since, until, workers=MAX_WORKERS, budget=None):
     """Read one repository. Returns {"private", "records", "unread", "in_flight", "partial": [reasons]} or
     {"error": reason} when the repository cannot be read."""
     try:
@@ -232,6 +336,8 @@ def collect_repo(rd, since, until, workers=4):
     runs, seen = [], set()
     try:
         for d in date_range(since, until):
+            if budget and not budget.ok():
+                break
             lo = dt.datetime(d.year, d.month, d.day, tzinfo=UTC)
             got, complete = list_range(rd, lo, lo + dt.timedelta(hours=24, seconds=-1))
             if not complete:
@@ -251,11 +357,13 @@ def collect_repo(rd, since, until, workers=4):
 
     def one(r):
         try:
+            if budget and rd.load("ajobs", str(r["id"])) is None and not budget.ok():
+                return r, None
             return r, run_jobs(rd, r)
         except (pm.Truncated, pm.ReadError):
             return r, None
 
-    with ThreadPoolExecutor(workers) as pool:
+    with ThreadPoolExecutor(max(1, min(workers, MAX_WORKERS))) as pool:
         for r, res in pool.map(one, runs):
             if res is None or not res[1]:
                 out["unread"] += 1
@@ -264,6 +372,9 @@ def collect_repo(rd, since, until, workers=4):
             if r.get("status") != "completed":
                 out["in_flight"] += 1
             out["records"].append(run_record(r, res[0], private))
+    if budget and budget.stopped:
+        out["partial"].append(f"STOPPED: API headroom {budget.left} fell under the floor {budget.floor}; "
+                              "re-run later with the same --cache to finish")
     if out["unread"]:
         out["partial"].append(f"{out['unread']} runs' jobs not read in full (cap or error); re-run with the same --cache")
     if out["in_flight"]:
@@ -341,6 +452,10 @@ def render(rep):
                 lines.append("  " + row(name, a, 1))
             lines.append("  " + row("TOTAL " + key, b["total"], 1))
     t = rep["total"]
+    if rep.get("discovered"):
+        lines.append("\nPrivate repos with runs NOT on the known list: " + ", ".join(rep["discovered"]))
+    if rep.get("unprobed"):
+        lines.append("Not probed (headroom floor or read error): " + ", ".join(rep["unprobed"]))
     lines.append(f"\nTOTAL {t['billed']} min raw, {t['mult']} multiplied, {t['runs']} runs")
     return "\n".join(lines)
 
@@ -390,14 +505,18 @@ def render_compare(c):
 def read_all(repos, since, until, a):
     data = {}
     for repo in repos:
-        rd = wc.CostReader(repo, a.cache, a.read_cap, fetch=a.fetch)
-        data[repo] = collect_repo(rd, since, until, a.workers)
+        rd = ActionsReader(repo, a.cache, a.read_cap, fetch=a.fetch or read_fetch(repo))
+        budget = Budget((lambda r=repo: a.rate(r)) if a.rate else (lambda r=repo: rate_remaining(r)), a.floor)
+        data[repo] = collect_repo(rd, since, until, a.workers, budget)
     return data
 
 
-def main(argv=None, fetch=None):
+def main(argv=None, fetch=None, rate=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--repo", action="append", required=True, help="OWNER/NAME, repeatable")
+    ap.add_argument("--repo", action="append", default=[], help="OWNER/NAME, repeatable; the known list")
+    ap.add_argument("--all-private", action="append", default=[], metavar="OWNER",
+                    help="also every private repo of OWNER the Shipyard App sees that has runs in the window; repeatable")
+    ap.add_argument("--anchor", help="OWNER/REPO the App token is minted for when listing an owner not built in")
     ap.add_argument("--since", help="first UTC day, YYYY-MM-DD")
     ap.add_argument("--until", help="end UTC day, exclusive")
     ap.add_argument("--compare", nargs=2, metavar="SINCE:UNTIL", help="two windows, side by side with deltas")
@@ -408,10 +527,11 @@ def main(argv=None, fetch=None):
     ap.add_argument("--json", help="write the report here")
     ap.add_argument("--cache", default=os.path.join(os.path.expanduser("~"), ".cache", "shipyard-actions-cost"))
     ap.add_argument("--read-cap", type=int, default=DEFAULT_READ_CAP)
-    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--workers", type=int, default=MAX_WORKERS, help=f"parallel job reads, at most {MAX_WORKERS}")
+    ap.add_argument("--floor", type=int, default=DEFAULT_FLOOR, help="stop with a partial marker when fewer API calls remain")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
-    a.fetch = fetch
+    a.fetch, a.rate = fetch, rate
     try:
         if a.compare:
             wins = [parse_window(x) for x in a.compare]
@@ -423,7 +543,28 @@ def main(argv=None, fetch=None):
             ap.error("give --since and --until, or --compare")
     except ValueError as e:
         ap.error(str(e))
-    reps = [build_report(read_all(a.repo, s, u, a), s, u, a.by, a.blocked) for s, u in wins]
+    if not a.repo and not a.all_private:
+        ap.error("give --repo or --all-private")
+    repos, extra, unprobed = list(a.repo), [], []
+    if a.all_private:
+        lo, hi = min(w[0] for w in wins), max(w[1] for w in wins)
+        budget = Budget(lambda: rate_remaining(a.anchor or APP_ANCHOR.get(a.all_private[0], "danielraffel/Shipyard")), a.floor)
+        for owner in a.all_private:
+            for repo in list_private(owner, a.anchor, a.fetch):
+                if repo in repos:
+                    continue
+                if not budget.ok():
+                    unprobed.append(repo)
+                    continue
+                rd = ActionsReader(repo, a.cache, a.read_cap, fetch=a.fetch or read_fetch(repo))
+                try:
+                    if has_runs(rd, lo, hi):
+                        extra.append(repo)
+                except (pm.ReadError, pm.Truncated):
+                    unprobed.append(repo)
+    reps = [build_report(read_all(repos + extra, s, u, a), s, u, a.by, a.blocked) for s, u in wins]
+    for r in reps:
+        r["known"], r["discovered"], r["unprobed"] = sorted(a.repo), sorted(extra), sorted(unprobed)
     out = compare_reports(*reps) if a.compare else reps[0]
     if a.compare:
         out["reports"] = reps

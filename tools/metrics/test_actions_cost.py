@@ -184,5 +184,114 @@ class Normalising(unittest.TestCase):
         self.assertEqual(c["total"]["billed"]["a"], 4)
 
 
+class ApiBudget(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.calls = []
+        self.runs = [run(i, created="2026-11-01T10:00:00Z") for i in range(1, 9)]
+
+    def fetch(self, path):
+        self.calls.append(path)
+        if path == "repos/o/r":
+            return {"private": True}
+        if "/jobs" in path:
+            return {"jobs": [job(60)]}
+        return {"total_count": len(self.runs), "workflow_runs": self.runs}
+
+    def collect(self, **kw):
+        rd = ac.ActionsReader("o/r", self.tmp, 1000, fetch=kw.pop("fetch", self.fetch))
+        return ac.collect_repo(rd, D(2026, 11, 1), D(2026, 11, 2), **kw)
+
+    def job_calls(self):
+        return [c for c in self.calls if "/jobs" in c]
+
+    def test_cache_hit_makes_no_job_call_and_is_private(self):
+        self.assertEqual(len(self.collect()["records"]), 8)
+        self.assertEqual(len(self.job_calls()), 8)
+        self.calls.clear()
+        self.assertEqual(len(self.collect()["records"]), 8)
+        self.assertEqual(self.job_calls(), [])
+        f = next(Path(self.tmp).rglob("*.json"))
+        self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(f.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_in_progress_run_is_read_again(self):
+        self.runs = [run(1, status="in_progress", conclusion=None, created="2026-11-01T10:00:00Z")]
+        self.collect()
+        self.collect()
+        self.assertEqual(len(self.job_calls()), 2)
+
+    def test_floor_stops_the_run_with_a_marker(self):
+        out = self.collect(workers=1, budget=ac.Budget(lambda: 500, 1000))
+        self.assertEqual(self.job_calls(), [])
+        self.assertEqual(self.calls, ["repos/o/r"])  # not even the listing is read
+        self.assertTrue(any("STOPPED" in p for p in out["partial"]))
+
+    def test_floor_is_rechecked_and_stops_midway(self):
+        self.runs = [run(i, created="2026-11-01T10:00:00Z") for i in range(1, 2 * ac.RECHECK_EVERY + 20)]
+        left = iter([5000, 5000, 100])  # listing check, first job check, then under the floor
+        out = self.collect(workers=1, budget=ac.Budget(lambda: next(left), 1000))
+        n = len(self.job_calls())
+        self.assertTrue(0 < n < len(self.runs), n)
+        self.assertGreater(out["unread"], 0)
+        self.assertTrue(any("STOPPED" in p for p in out["partial"]))
+
+    def test_concurrency_never_exceeds_three(self):
+        import threading
+        import time
+        lock, state = threading.Lock(), {"now": 0, "max": 0}
+
+        def slow(path):
+            if "/jobs" not in path:
+                return self.fetch(path)
+            with lock:
+                state["now"] += 1
+                state["max"] = max(state["max"], state["now"])
+            time.sleep(0.03)
+            with lock:
+                state["now"] -= 1
+            return {"jobs": [job(60)]}
+        self.collect(fetch=slow, workers=16)
+        self.assertEqual(state["max"], 3)
+
+
+class AllPrivate(unittest.TestCase):
+    def test_list_private_paginates_and_keeps_only_private_repos_of_the_owner(self):
+        pages = {1: [{"full_name": f"o/p{i}", "private": True} for i in range(99)] + [{"full_name": "o/pub", "private": False}],
+                 2: [{"full_name": "o/last", "private": True}, {"full_name": "x/other", "private": True}]}
+        got = ac.list_private("o", "o/anchor", lambda p: {"repositories": pages[int(p.rsplit("page=", 1)[1])]})
+        self.assertEqual(len(got), 100)
+        self.assertIn("o/last", got)
+        self.assertNotIn("o/pub", got)
+        self.assertNotIn("x/other", got)
+
+    def test_discovered_repos_are_those_with_runs_and_not_on_the_known_list(self):
+        runs = {"o/known": 1, "o/busy": 1, "o/idle": 0}
+
+        def fetch(path):
+            if path.startswith("installation/repositories"):
+                return {"repositories": [{"full_name": r, "private": True} for r in runs]}
+            repo = "/".join(path.split("/")[1:3])
+            if path == f"repos/{repo}":
+                return {"private": True}
+            if "/jobs" in path:
+                return {"jobs": [job(60)]}
+            if "per_page=1&" in path or path.endswith("per_page=1"):
+                return {"total_count": runs[repo], "workflow_runs": []}
+            return {"total_count": 1, "workflow_runs": [run(7, created="2026-11-01T10:00:00Z")]}
+        tmp = tempfile.mkdtemp()
+        try:
+            out = Path(tmp) / "o.json"
+            ac.main(["--repo", "o/known", "--all-private", "o", "--anchor", "o/known", "--since", "2026-11-01",
+                     "--until", "2026-11-02", "--cache", tmp, "--json", str(out), "--quiet"],
+                    fetch=fetch, rate=lambda r: 9999)
+            rep = json.loads(out.read_text())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(rep["discovered"], ["o/busy"])
+        self.assertEqual(sorted(rep["repos"]), ["o/busy", "o/known"])
+
+
 if __name__ == "__main__":
     unittest.main()
