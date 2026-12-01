@@ -34,6 +34,7 @@ import datetime as dt
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -46,6 +47,7 @@ JOB_PAGES = 5
 DEFAULT_READ_CAP = 20000
 MAX_WORKERS = 3  # the shared App budget is the scarce thing: never more than three reads in flight
 DEFAULT_FLOOR = 1000  # stop, with a partial marker, when fewer API calls than this remain
+DEFAULT_EXCLUDE = (r"^ops-quota-\d+$",)  # quota-raising repos that hold nothing: no read is spent on them
 RECHECK_EVERY = 50  # re-read the rate limit after this many job reads
 MULTIPLIER = {"linux": 1, "windows": 2, "macos": 10}
 JOB_FIELDS = ("id", "name", "status", "conclusion", "started_at", "completed_at", "labels", "runner_name",
@@ -226,8 +228,9 @@ def read_fetch(repo):
 APP_ANCHOR = {"danielraffel": "danielraffel/Shipyard", "Generous-Corp": "Generous-Corp/pulp"}
 
 
-def list_private(owner, anchor=None, run=None):
-    """Every private repository of `owner` the Shipyard App can see, from its installation listing."""
+def list_private(owner, anchor=None, run=None, exclude=DEFAULT_EXCLUDE):
+    """(kept, excluded): every private repository of `owner` the Shipyard App can see, from its installation
+    listing, less those whose name matches an `exclude` pattern."""
     anchor = anchor or APP_ANCHOR.get(owner)
     if not anchor:
         raise ValueError(f"no anchor repository known for {owner}; pass --anchor OWNER/REPO")
@@ -240,7 +243,8 @@ def list_private(owner, anchor=None, run=None):
             raise pm.ReadError("unexpected shape")
         out += [x["full_name"] for x in items if x.get("private") and x["full_name"].split("/")[0] == owner]
         if len(items) < 100:
-            return sorted(out)
+            skip = [r for r in out if any(re.search(p, r.split("/", 1)[1]) for p in exclude)]
+            return sorted(set(out) - set(skip)), sorted(skip)
         page += 1
 
 
@@ -251,6 +255,83 @@ def has_runs(rd, since, until):
     if not isinstance(d, dict) or "total_count" not in d:
         raise pm.ReadError("unexpected shape")
     return int(d["total_count"])
+
+
+# ------------------------------------------------------------------ GitHub's own billing report
+def billing_fetch(org, anchor=None):
+    """The org billing-usage reader: the App token minted for `anchor`, since the endpoint names no repository."""
+    anchor = anchor or APP_ANCHOR.get(org)
+    if not anchor:
+        raise ValueError(f"no anchor repository known for {org}; pass --anchor OWNER/REPO")
+
+    def run(path):
+        try:
+            p = subprocess.run(["ghapp", "api", path], capture_output=True, text=True, timeout=60,
+                               env=dict(os.environ, GH_REPO=anchor))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise pm.ReadError(f"ghapp: {type(e).__name__}") from e
+        if p.returncode != 0:
+            raise pm.ReadError(f"ghapp exit {p.returncode}: {(p.stdout + p.stderr).strip()[:120]}")
+        return json.loads(p.stdout)
+    return run
+
+
+def billing_items(org, since, until, fetch):
+    """Billed-minute items of `org` dated in [since, until): one read per calendar month the window touches."""
+    out, months = [], sorted({(d.year, d.month) for d in date_range(since, until)})
+    for y, m in months:
+        d = fetch(f"organizations/{org}/settings/billing/usage?year={y}&month={m}")
+        items = d.get("usageItems") if isinstance(d, dict) else None
+        if not isinstance(items, list):
+            raise pm.ReadError("unexpected shape")
+        for i in items:
+            day = parse_time(i["date"]).astimezone(UTC).date()
+            if since <= day < until and i.get("product") == "actions" and i.get("unitType") == "Minutes":
+                out.append(dict(i, day=day))
+    return out
+
+
+def bill_new():
+    return {"minutes": 0.0, "gross": 0.0, "net": 0.0, "skus": {}}
+
+
+def bill_add(a, i):
+    for k, f in (("minutes", "quantity"), ("gross", "grossAmount"), ("net", "netAmount")):
+        a[k] += i.get(f) or 0
+    sk = a["skus"].setdefault(i["sku"], {"minutes": 0.0, "net": 0.0})
+    sk["minutes"] += i.get("quantity") or 0
+    sk["net"] += i.get("netAmount") or 0
+
+
+def billing_report(items, since, until, by=None):
+    """Per-repository minutes, gross and net dollars by SKU (and by day or week), and a total."""
+    repos, total = {}, bill_new()
+    for i in items:
+        name = i.get("repositoryName") or "(org)"
+        r = repos.setdefault(name, dict(bill_new(), buckets={}))
+        bill_add(r, i)
+        bill_add(total, i)
+        if by:
+            bill_add(r["buckets"].setdefault(bucket_key(i["day"], by), bill_new()), i)
+    for r in repos.values():
+        r["buckets"] = dict(sorted(r["buckets"].items()))
+    return {"days": (until - since).days, "repos": dict(sorted(repos.items(), key=lambda kv: -kv[1]["net"])),
+            "total": total}
+
+
+def check_estimate(billing, estimate):
+    """Per repository: GitHub's billed minutes next to this script's run-based estimate. Only repos of the org
+    the billing report covers (`org/`) are checked."""
+    rows = {}
+    for full, s in estimate["repos"].items():
+        name = full.split("/", 1)[1]
+        if "total" not in s or name not in billing["repos"] and not s["total"]["billed"]:
+            continue
+        b = billing["repos"].get(name, {"minutes": 0.0, "net": 0.0})
+        e = s["total"]["billed"]
+        rows[full] = {"billing_minutes": round(b["minutes"], 1), "estimate_minutes": e,
+                      "difference": round(e - b["minutes"], 1), "billing_net": round(b["net"], 2)}
+    return rows
 
 
 def rate_remaining(repo):
@@ -454,8 +535,26 @@ def render(rep):
     t = rep["total"]
     if rep.get("discovered"):
         lines.append("\nPrivate repos with runs NOT on the known list: " + ", ".join(rep["discovered"]))
+    if rep.get("excluded") and rep["excluded"]["count"]:
+        lines.append(f"Excluded without a read: {rep['excluded']['count']} repos matching "
+                     + ", ".join(rep["excluded"]["patterns"]))
     if rep.get("unprobed"):
         lines.append("Not probed (headroom floor or read error): " + ", ".join(rep["unprobed"]))
+    bl = rep.get("billing")
+    if bl and "error" in bl:
+        lines.append(f"\nGitHub billing report for {bl['org']}: UNAVAILABLE ({bl['error']})")
+    elif bl:
+        lines.append(f"\nGitHub billing report for {bl['org']} (ground truth): "
+                     f"{bl['total']['minutes']:.0f} min, net ${bl['total']['net']:.2f}, gross ${bl['total']['gross']:.2f}")
+        for name, r in bl["repos"].items():
+            if r["minutes"] or r["net"]:
+                sk = ", ".join(f"{k} {v['minutes']:.0f} min ${v['net']:.2f}" for k, v in sorted(r["skus"].items()) if v["minutes"])
+                lines.append(f"  {name[:34]:34} {r['minutes']:8.0f} min  net ${r['net']:8.2f}  gross ${r['gross']:8.2f}  | {sk}")
+                for key, b in r["buckets"].items():
+                    lines.append(f"      [{rep['by']} {key}] {b['minutes']:.0f} min net ${b['net']:.2f}")
+        for full, c in bl.get("check", {}).items():
+            lines.append(f"  check {full}: billing {c['billing_minutes']} min, estimate {c['estimate_minutes']} min, "
+                         f"difference {c['difference']:+}")
     lines.append(f"\nTOTAL {t['billed']} min raw, {t['mult']} multiplied, {t['runs']} runs")
     return "\n".join(lines)
 
@@ -483,7 +582,18 @@ def compare_reports(ra, rb):
                       "mult_per_day": delta(per_day(ta["mult"], da), per_day(tb["mult"], db)),
                       "runs": delta(ta["runs"], tb["runs"])}
     ta, tb = ra["total"], rb["total"]
-    return {"schema": SCHEMA + "-compare", "a": ra["window"], "b": rb["window"], "repos": rows,
+    bill = {}
+    ba, bb = ra.get("billing") or {}, rb.get("billing") or {}
+    if "total" in ba and "total" in bb:
+        for name in sorted(set(ba["repos"]) | set(bb["repos"])):
+            x, y = ba["repos"].get(name, bill_new()), bb["repos"].get(name, bill_new())
+            bill[name] = {"minutes": delta(round(x["minutes"], 1), round(y["minutes"], 1)),
+                          "net": delta(round(x["net"], 2), round(y["net"], 2)),
+                          "net_per_day": delta(per_day(x["net"], da), per_day(y["net"], db))}
+        bill["TOTAL"] = {"minutes": delta(round(ba["total"]["minutes"], 1), round(bb["total"]["minutes"], 1)),
+                         "net": delta(round(ba["total"]["net"], 2), round(bb["total"]["net"], 2)),
+                         "net_per_day": delta(per_day(ba["total"]["net"], da), per_day(bb["total"]["net"], db))}
+    return {"schema": SCHEMA + "-compare", "billing": bill, "a": ra["window"], "b": rb["window"], "repos": rows,
             "total": {"billed": delta(ta["billed"], tb["billed"]), "mult": delta(ta["mult"], tb["mult"]),
                       "billed_per_day": delta(per_day(ta["billed"], da), per_day(tb["billed"], db)),
                       "mult_per_day": delta(per_day(ta["mult"], da), per_day(tb["mult"], db)),
@@ -499,6 +609,12 @@ def render_compare(c):
         f = lambda p: "n/a" if p is None else f"{p:+.1f}%"
         lines.append(f"  {repo[:38]:38} {m['a']:8} {m['b']:8} {m['delta']:+8} {f(m['pct']):>7} | "
                      f"{d['a']:8} {d['b']:8} {d['delta']:+8.2f} {f(d['pct']):>7}")
+    if c.get("billing"):
+        lines.append("  GitHub billing report (ground truth): net dollars")
+        for name, r in c["billing"].items():
+            n, d = r["net"], r["net_per_day"]
+            lines.append(f"  {name[:38]:38} {n['a']:8} {n['b']:8} {n['delta']:+8} {f(n['pct']):>7} | "
+                         f"{d['a']:8} {d['b']:8} {d['delta']:+8.2f} {f(d['pct']):>7}")
     return "\n".join(lines)
 
 
@@ -511,11 +627,15 @@ def read_all(repos, since, until, a):
     return data
 
 
-def main(argv=None, fetch=None, rate=None):
+def main(argv=None, fetch=None, rate=None, billing_fetch=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--repo", action="append", default=[], help="OWNER/NAME, repeatable; the known list")
     ap.add_argument("--all-private", action="append", default=[], metavar="OWNER",
                     help="also every private repo of OWNER the Shipyard App sees that has runs in the window; repeatable")
+    ap.add_argument("--billing-org", metavar="ORG",
+                    help="also read GitHub's own billing report for ORG (needs the App's org Administration read) and check the run-based estimate against it")
+    ap.add_argument("--exclude", action="append", default=None, metavar="REGEX",
+                    help="repo-name pattern --all-private skips without a read (default: ops-quota-NNN); repeatable")
     ap.add_argument("--anchor", help="OWNER/REPO the App token is minted for when listing an owner not built in")
     ap.add_argument("--since", help="first UTC day, YYYY-MM-DD")
     ap.add_argument("--until", help="end UTC day, exclusive")
@@ -531,7 +651,8 @@ def main(argv=None, fetch=None, rate=None):
     ap.add_argument("--floor", type=int, default=DEFAULT_FLOOR, help="stop with a partial marker when fewer API calls remain")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
-    a.fetch, a.rate = fetch, rate
+    a.exclude = list(DEFAULT_EXCLUDE) if a.exclude is None else a.exclude
+    a.fetch, a.rate, a.billing_fetch = fetch, rate, billing_fetch
     try:
         if a.compare:
             wins = [parse_window(x) for x in a.compare]
@@ -543,14 +664,16 @@ def main(argv=None, fetch=None, rate=None):
             ap.error("give --since and --until, or --compare")
     except ValueError as e:
         ap.error(str(e))
-    if not a.repo and not a.all_private:
-        ap.error("give --repo or --all-private")
-    repos, extra, unprobed = list(a.repo), [], []
+    if not a.repo and not a.all_private and not a.billing_org:
+        ap.error("give --repo, --all-private or --billing-org")
+    repos, extra, unprobed, excluded = list(a.repo), [], [], []
     if a.all_private:
         lo, hi = min(w[0] for w in wins), max(w[1] for w in wins)
         budget = Budget(lambda: rate_remaining(a.anchor or APP_ANCHOR.get(a.all_private[0], "danielraffel/Shipyard")), a.floor)
         for owner in a.all_private:
-            for repo in list_private(owner, a.anchor, a.fetch):
+            names, skipped = list_private(owner, a.anchor, a.fetch, tuple(a.exclude))
+            excluded += skipped
+            for repo in names:
                 if repo in repos:
                     continue
                 if not budget.ok():
@@ -563,8 +686,17 @@ def main(argv=None, fetch=None, rate=None):
                 except (pm.ReadError, pm.Truncated):
                     unprobed.append(repo)
     reps = [build_report(read_all(repos + extra, s, u, a), s, u, a.by, a.blocked) for s, u in wins]
-    for r in reps:
+    for r, (s, u) in zip(reps, wins):
         r["known"], r["discovered"], r["unprobed"] = sorted(a.repo), sorted(extra), sorted(unprobed)
+        r["excluded"] = {"patterns": list(a.exclude), "count": len(excluded), "repos": sorted(excluded)}
+        if a.billing_org:
+            try:
+                f = a.billing_fetch or billing_fetch(a.billing_org, a.anchor)
+                r["billing"] = billing_report(billing_items(a.billing_org, s, u, f), s, u, a.by)
+                r["billing"]["check"] = check_estimate(r["billing"], r)
+            except (pm.ReadError, ValueError, OSError) as e:
+                r["billing"] = {"error": str(e)}
+            r["billing"]["org"] = a.billing_org
     out = compare_reports(*reps) if a.compare else reps[0]
     if a.compare:
         out["reports"] = reps

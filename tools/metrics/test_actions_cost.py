@@ -260,11 +260,19 @@ class AllPrivate(unittest.TestCase):
     def test_list_private_paginates_and_keeps_only_private_repos_of_the_owner(self):
         pages = {1: [{"full_name": f"o/p{i}", "private": True} for i in range(99)] + [{"full_name": "o/pub", "private": False}],
                  2: [{"full_name": "o/last", "private": True}, {"full_name": "x/other", "private": True}]}
-        got = ac.list_private("o", "o/anchor", lambda p: {"repositories": pages[int(p.rsplit("page=", 1)[1])]})
+        got, skipped = ac.list_private("o", "o/anchor", lambda p: {"repositories": pages[int(p.rsplit("page=", 1)[1])]})
+        self.assertEqual(skipped, [])
         self.assertEqual(len(got), 100)
         self.assertIn("o/last", got)
         self.assertNotIn("o/pub", got)
         self.assertNotIn("x/other", got)
+
+    def test_ops_quota_repos_are_excluded_before_any_read(self):
+        repos = [{"full_name": f"o/{n}", "private": True} for n in ("ops-quota-001", "ops-quota-12", "ops-quota-x", "real")]
+        kept, skipped = ac.list_private("o", "o/a", lambda p: {"repositories": repos})
+        self.assertEqual((kept, skipped), (["o/ops-quota-x", "o/real"], ["o/ops-quota-001", "o/ops-quota-12"]))
+        kept, skipped = ac.list_private("o", "o/a", lambda p: {"repositories": repos}, exclude=())
+        self.assertEqual(len(kept), 4)
 
     def test_discovered_repos_are_those_with_runs_and_not_on_the_known_list(self):
         runs = {"o/known": 1, "o/busy": 1, "o/idle": 0}
@@ -291,6 +299,59 @@ class AllPrivate(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
         self.assertEqual(rep["discovered"], ["o/busy"])
         self.assertEqual(sorted(rep["repos"]), ["o/busy", "o/known"])
+
+
+def item(day, repo, sku, qty, net, unit="Minutes", product="actions"):
+    return {"date": f"{day}T00:00:00Z", "product": product, "sku": sku, "quantity": qty, "unitType": unit,
+            "grossAmount": net * 2, "netAmount": net, "repositoryName": repo}
+
+
+class Billing(unittest.TestCase):
+    def fetch(self, path):
+        m = re.search(r"year=(\d+)&month=(\d+)", path)
+        self.paths.append(path)
+        return {"usageItems": [
+            item("2026-11-02", "gm", "Actions Windows", 100, 0.8), item("2026-11-02", "gm", "Actions storage", 5, 0.1, unit="GigabyteHours"),
+            item("2026-11-30", "gm", "Actions Linux", 50, 0.4), item("2026-11-03", "forge", "Actions macOS 3-core", 10, 0.8),
+            item("2026-11-04", "gm", "Copilot", 9, 9.0, product="copilot"),
+            item("2026-12-01", "gm", "Actions Linux", 7, 0.5)]}
+
+    def report(self, since, until, by=None):
+        self.paths = []
+        items = ac.billing_items("o", since, until, self.fetch)
+        return ac.billing_report(items, since, until, by)
+
+    def test_only_minutes_of_actions_inside_the_window_count(self):
+        r = self.report(D(2026, 11, 1), D(2026, 12, 1))
+        self.assertEqual(r["total"]["minutes"], 160)
+        self.assertAlmostEqual(r["total"]["net"], 2.0)
+        self.assertEqual(list(r["repos"]), ["gm", "forge"])  # biggest net first
+        self.assertEqual(self.paths, ["organizations/o/settings/billing/usage?year=2026&month=11"])
+
+    def test_a_window_over_two_months_reads_both(self):
+        r = self.report(D(2026, 11, 30), D(2026, 12, 2))
+        self.assertEqual(len(self.paths), 2)
+        self.assertEqual(round(r["repos"]["gm"]["minutes"]), 114)  # two fetches each return 30 Nov and 1 Dec
+
+    def test_by_day_buckets_and_skus(self):
+        r = self.report(D(2026, 11, 1), D(2026, 12, 1), by="day")
+        self.assertEqual(list(r["repos"]["gm"]["buckets"]), ["2026-11-02", "2026-11-30"])
+        self.assertEqual(r["repos"]["gm"]["skus"]["Actions Windows"]["minutes"], 100)
+
+    def test_estimate_is_checked_against_billing(self):
+        b = self.report(D(2026, 11, 1), D(2026, 12, 1))
+        est = {"repos": {"o/gm": {"total": {"billed": 130}}, "o/quiet": {"total": {"billed": 0}}, "o/err": {"error": "x"}}}
+        c = ac.check_estimate(b, est)
+        self.assertEqual(c, {"o/gm": {"billing_minutes": 150.0, "estimate_minutes": 130, "difference": -20.0, "billing_net": 1.2}})
+
+    def test_compare_has_billing_deltas_per_day(self):
+        a = ac.build_report({}, D(2026, 11, 1), D(2026, 11, 11))
+        b = ac.build_report({}, D(2026, 12, 1), D(2026, 12, 6))
+        a["billing"] = ac.billing_report([dict(item("2026-11-02", "gm", "Actions Linux", 100, 10.0), day=D(2026, 11, 2))], D(2026, 11, 1), D(2026, 11, 11))
+        b["billing"] = ac.billing_report([dict(item("2026-12-02", "gm", "Actions Linux", 50, 5.0), day=D(2026, 12, 2))], D(2026, 12, 1), D(2026, 12, 6))
+        c = ac.compare_reports(a, b)["billing"]["gm"]
+        self.assertEqual(c["net"]["delta"], -5.0)
+        self.assertEqual((c["net_per_day"]["a"], c["net_per_day"]["b"]), (1.0, 1.0))
 
 
 if __name__ == "__main__":
