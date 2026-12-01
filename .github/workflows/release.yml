@@ -572,9 +572,12 @@ jobs:
             --defer-publish \
             --skip-build \
             --ci-mode
-      # The id and the DMG digest only; no credential is in this file.
+      # The id and the DMG digest only; no credential is in this file. A
+      # diagnostic: it must never fail or hold the release job.
       - name: Upload the notarization submission record
         if: always()
+        continue-on-error: true
+        timeout-minutes: 5
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: notary-submission-${{ github.run_id }}-${{ github.run_attempt }}

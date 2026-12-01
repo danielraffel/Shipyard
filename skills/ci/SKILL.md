@@ -1190,8 +1190,8 @@ and every host's fleet-update refused it ("no acceptable build-provenance
 attestation"). If a release is stuck as a draft, rerun the failed
 `sign-and-upload-macos` job; do not publish it by hand without an attestation.
 This recovery is automatic: the `release-heal.yml` workflow (every main
-push, every 10 minutes, and at once when a Release run fails, via
-`workflow_run`) re-runs the failed jobs of the current version's
+push, every 10 minutes, and at once when a tag-push Release run of this
+repository fails, via `workflow_run`; a hand-dispatched run does not trigger it) re-runs the failed jobs of the current version's
 release run once it has been finished for 20 minutes (no wait in the pass a
 failed run triggered; GitHub delivers the schedule only about every 30 minutes,
 so v0.461.0, v0.467.0 and v0.480.0 were re-run by hand first), up to 3 attempts
@@ -2210,9 +2210,11 @@ stall now fails in about 34. An id is polled, never uploaded again, only after
 printed before the upload starts. The script logs the id (also to the step
 summary) for `xcrun notarytool info|log <id>`, and in CI records it with the
 DMG's SHA-256 in `SHIPYARD_NOTARY_SUBMISSION_FILE`, uploaded as the
-`notary-submission-<run>-<attempt>` artifact even when the step fails; a run
-for the same bytes resumes that id. A re-run job rebuilds and re-signs, so its
-bytes differ and it uploads again. The signing step has `timeout-minutes: 105`
+`notary-submission-<run>-<attempt>` artifact even when the step fails (the
+upload step is `continue-on-error` with a 5-minute limit). A call for the same
+bytes resumes that id, but in CI no step downloads the record and a re-run job
+rebuilds and re-signs, so resume never fires across heal or manual re-runs: the
+record is a manual-recovery aid for `notarytool info|log`. The signing step has `timeout-minutes: 105`
 and the job has 260; `scripts/test_release_workflow.py` ties those limits to
 the script's constants. If a stall recurs, check
 whether LuLu is holding an outbound connection from `notarytool` on the

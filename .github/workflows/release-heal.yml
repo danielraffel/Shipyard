@@ -37,11 +37,14 @@ jobs:
   heal:
     runs-on: ubuntu-latest
     name: Recover a stuck draft release
-    # A completed Release run starts a pass only when it failed; a green or
-    # cancelled run is left to the scheduled passes and their grace window.
+    # A completed Release run starts a pass only when it was a tag push from
+    # this repository and it failed; a green, cancelled or hand-dispatched run
+    # is left to the scheduled passes and their grace window.
     if: >-
       github.event_name != 'workflow_run'
-      || contains(fromJSON('["failure", "timed_out", "startup_failure"]'), github.event.workflow_run.conclusion)
+      || (github.event.workflow_run.event == 'push'
+          && github.event.workflow_run.head_repository.full_name == github.repository
+          && contains(fromJSON('["failure", "timed_out", "startup_failure"]'), github.event.workflow_run.conclusion))
     # contents: write only so draft releases are listed; this job never edits one.
     # issues: write to comment on an open release-blocked issue after a stall.
     permissions:

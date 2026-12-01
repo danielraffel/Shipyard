@@ -546,6 +546,27 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertIn(f'"{conclusion}"', condition)
         self.assertNotIn("success", condition)
         self.assertNotIn("cancelled", condition)
+
+        def starts(event_name="workflow_run", run_event="push", head_repo="o/r", conclusion="failure"):
+            return self._eval_actions_if(condition, {
+                "github.event_name": event_name,
+                "github.repository": "o/r",
+                "github.event.workflow_run.event": run_event,
+                "github.event.workflow_run.head_repository.full_name": head_repo,
+                "github.event.workflow_run.conclusion": conclusion,
+            })
+
+        # Control: a failed tag-push Release run from this repository starts a pass.
+        for conclusion in sorted(release_draft_heal.FAILED):
+            self.assertTrue(starts(conclusion=conclusion), conclusion)
+        # A hand-dispatched or foreign Release run never starts a zero-grace pass.
+        self.assertFalse(starts(run_event="workflow_dispatch"))
+        self.assertFalse(starts(head_repo="someone/fork"))
+        self.assertFalse(starts(conclusion="success"))
+        self.assertFalse(starts(conclusion="cancelled"))
+        # Every other trigger is unaffected.
+        for event_name in ("push", "schedule", "workflow_dispatch"):
+            self.assertTrue(starts(event_name=event_name, run_event="", head_repo="", conclusion=""))
         env = heal["steps"][-1]["env"]
         self.assertEqual(
             env[release_draft_heal.GRACE_ENV],
@@ -555,7 +576,31 @@ class ReleaseWorkflowTests(unittest.TestCase):
         checkout = heal["steps"][0]
         self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
         self.assertNotIn("ref", checkout.get("with", {}))
-        self.assertNotIn("github.event.workflow_run.head", json.dumps(workflow))
+        steps = json.dumps(heal["steps"])
+        self.assertNotIn("github.event.workflow_run", steps.replace("github.event_name == 'workflow_run'", ""))
+        for field in ("head_sha", "head_branch"):
+            self.assertNotIn(field, json.dumps(workflow))
+
+    @staticmethod
+    def _eval_actions_if(expression: str, context: dict[str, str]) -> bool:
+        """Evaluate the small GitHub expression subset heal's `if` uses."""
+        source = re.sub(r"github(?:\.[A-Za-z_]+)+", lambda m: repr(context[m.group(0)]), expression)
+        source = source.replace("&&", " and ").replace("||", " or ")
+        return bool(eval(source, {"__builtins__": {}}, {  # noqa: S307 - fixed workflow text
+            "contains": lambda haystack, needle: needle in haystack,
+            "fromJSON": json.loads,
+        }))
+
+    def test_notary_record_upload_can_neither_fail_nor_hold_the_job(self) -> None:
+        job = self._macos_job()
+        upload = next(s for s in job["steps"] if s.get("name") == "Upload the notarization submission record")
+        self.assertIs(upload["continue-on-error"], True)
+        self.assertEqual(int(upload["timeout-minutes"]), 5)
+        # Counted in the job budget like every bounded step: the step limits
+        # plus 3 minutes per backoff sleep must fit the job timeout.
+        bounded = sum(int(s["timeout-minutes"]) for s in job["steps"] if "timeout-minutes" in s)
+        bounded += 3 * sum(1 for s in job["steps"] if s.get("name", "").startswith("Back off before"))
+        self.assertLessEqual(bounded, int(job["timeout-minutes"]))
 
     def test_heal_step_timeout_parser_matches_yaml_for_release_workflow(self) -> None:
         import yaml
