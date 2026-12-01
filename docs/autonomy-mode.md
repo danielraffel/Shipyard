@@ -109,9 +109,10 @@ Under a clamp, from the start of each repository's next steward pass:
 The steward also re-reads the clamp right before each dwell act, so a clamp
 written while a pass is running stops that pass's remaining dwell acts.
 
-The clamp is read only by the steward's act paths. The unapproved-admission
-sweep, `MergeQueueMutationGuard` and its `merge_queue/HOLD`, the ready-event
-admission (landing only) and the fleet list never read it.
+The clamp is read only by the steward's act paths: each tick pass, and the
+ready-on-event admission, whose enqueue path can reach the same-head
+re-enqueue. The unapproved-admission sweep, `MergeQueueMutationGuard` and its
+`merge_queue/HOLD`, and the fleet list never read it.
 
 ### What keeps it lower-only
 

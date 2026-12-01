@@ -65,6 +65,11 @@ struct Pass {
 }
 
 fn pass(temp: &tempfile::TempDir, body: &str) -> Pass {
+    pass_clamped(temp, body, false)
+}
+
+/// [`pass`], with a host autonomy clamp in force when `clamped`.
+fn pass_clamped(temp: &tempfile::TempDir, body: &str, clamped: bool) -> Pass {
     let log = temp.path().join("calls");
     let actions = fake_gh(temp, body);
     let pr = ready_pr();
@@ -72,7 +77,8 @@ fn pass(temp: &tempfile::TempDir, body: &str) -> Pass {
     let mut ledger = StewardLedger::default();
     let control = mutation_control(temp, "studio", "studio");
     let ledger_path = temp.path().join("ledger.json");
-    let context = mutation_apply_context(&actions, &observation, &ledger_path, &control);
+    let mut context = mutation_apply_context(&actions, &observation, &ledger_path, &control);
+    context.ejection_guards.environment_requeue_clamped = clamped;
     let (mutation, error) = mutate_pr(
         &context,
         &pr,
@@ -215,6 +221,23 @@ fn a_repository_that_has_not_opted_in_keeps_the_refusal() {
     assert_eq!(
         pass.mutation.as_deref(),
         Some("skipped_ejected_same_head:failed_checks")
+    );
+    assert!(!pass.calls.contains("enqueuePullRequest"), "{}", pass.calls);
+}
+
+/// A host autonomy clamp turns the re-enqueue off: the same infra ejection
+/// that is re-enqueued without one keeps its refusal under one.
+#[cfg(unix)]
+#[test]
+fn a_clamp_keeps_an_infra_ejection_refused() {
+    let temp = tempfile::tempdir().expect("temp");
+    let body = script(&temp.path().join("calls"), OPTED_IN, 1, "timed_out", "");
+    let pass = pass_clamped(&temp, &body, true);
+    assert_eq!(
+        pass.mutation.as_deref(),
+        Some("skipped_ejected_same_head:failed_checks"),
+        "{}",
+        pass.calls
     );
     assert!(!pass.calls.contains("enqueuePullRequest"), "{}", pass.calls);
 }

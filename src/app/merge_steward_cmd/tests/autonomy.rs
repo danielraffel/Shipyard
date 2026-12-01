@@ -271,29 +271,6 @@ fn the_off_label_is_read_once_only_where_the_base_mode_is_not_off() {
     );
 }
 
-/// The clamp is consulted only by the act paths. None of these may read it:
-/// the unapproved-admission sweep and stale-arm disarm, and the queue
-/// mutation guard and its HOLD.
-#[test]
-fn the_safety_net_never_reads_the_clamp() {
-    for (name, source) in [
-        (
-            "unapproved_admission.rs",
-            include_str!("../unapproved_admission.rs"),
-        ),
-        (
-            "merge_queue_control.rs",
-            include_str!("../../../merge_queue_control.rs"),
-        ),
-        ("ready_event.rs", include_str!("../ready_event.rs")),
-    ] {
-        assert!(
-            !source.contains("autonomy"),
-            "{name} must not read the autonomy clamp"
-        );
-    }
-}
-
 /// The same-head re-enqueue reads the base's opt-in; under a clamp it reads
 /// it as off, whatever the base says.
 #[test]

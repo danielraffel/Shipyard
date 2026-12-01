@@ -150,6 +150,7 @@ struct Fixture {
 enum ClampCase {
     Absent,
     Present,
+    Halt,
     Malformed,
 }
 
@@ -327,11 +328,15 @@ fn start_under_clamp(
     let path = crate::autonomy::clamp::clamp_path(&control.state_dir, repo);
     match case {
         ClampCase::Absent => {}
-        ClampCase::Present => {
+        ClampCase::Present | ClampCase::Halt => {
             crate::autonomy::clamp::write_off(
                 &control.state_dir,
                 repo,
-                crate::autonomy::clamp::Level::Off,
+                if matches!(case, ClampCase::Halt) {
+                    crate::autonomy::clamp::Level::Halt
+                } else {
+                    crate::autonomy::clamp::Level::Off
+                },
                 "travel",
                 chrono::Utc::now(),
             )
@@ -540,12 +545,13 @@ fn an_armed_unapproved_head_on_the_queue_path_is_disarmed() {
 }
 
 /// A host autonomy clamp lowers acts, never the safety net: the stale arm on
-/// an unapproved head is disarmed whether the clamp is present, absent or
-/// malformed.
+/// an unapproved head is disarmed whether the clamp is present (off or the
+/// reserved halt), absent or malformed.
 #[test]
 fn a_stale_arm_is_disarmed_with_the_clamp_present_absent_and_malformed() {
     for (case, clamped) in [
         (ClampCase::Present, true),
+        (ClampCase::Halt, true),
         (ClampCase::Absent, false),
         (ClampCase::Malformed, true),
     ] {
