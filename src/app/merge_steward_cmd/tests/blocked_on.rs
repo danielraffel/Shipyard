@@ -517,6 +517,7 @@ esac
 /// whatever its state. Dating reads that fail leave `since` null.
 #[cfg(unix)]
 #[test]
+#[allow(clippy::too_many_lines)] // One fixture pass, asserted row by row.
 fn every_open_pull_request_in_a_pass_carries_a_token() {
     let temp = tempfile::tempdir().expect("temp");
     let actions = fake_gh(
@@ -547,6 +548,7 @@ esac
     let mut observation = observation_for(prs[0].clone(), true);
     observation.prs = prs;
     let args = StewardCommandArgs {
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec!["owner/repo".to_owned()],
         base: "main".to_owned(),
         opt_out_label: "steward:skip".to_owned(),

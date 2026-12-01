@@ -442,6 +442,7 @@ fn runner_command_with_actions<W: Write>(
             ledger,
         } => super::merge_steward_cmd::steward_command(
             &super::merge_steward_cmd::StewardCommandArgs {
+                autonomy: super::merge_steward_cmd::autonomy_pass::Control::default(),
                 repos: repo,
                 base,
                 opt_out_label,

@@ -37,6 +37,9 @@ shipyard merge-queue status    # local mutation authority hold
 shipyard merge-queue hold --reason "incident"
 shipyard merge-queue resume
 shipyard autonomy status --repo OWNER/REPO   # per-knob autonomy mode from the steward snapshot (docs/autonomy-mode.md)
+shipyard autonomy off --repo OWNER/REPO --reason "..."   # host clamp: autonomous acts to shadow; landing and safety keep running
+shipyard autonomy off --all --reason "..."               # every fleet repo, plus the fleet clamp
+shipyard autonomy resume --repo OWNER/REPO --reason "..." # lift a manual clamp (alias: clear)
 
 # Immutable Pulp dependency pins (opt-in tracked policy)
 shipyard dependency pulp show             # local policy + exact lock

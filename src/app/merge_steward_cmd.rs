@@ -78,6 +78,9 @@ pub(super) struct StewardCommandArgs {
     /// Tick-start invariants ([`invariants`]); `None` is `--no-invariants`.
     /// [`steward_command`] fills in the checkout and the follow-up switch.
     pub(super) invariants: Option<invariants::Settings>,
+    /// The host autonomy clamp ([`autonomy_pass`]): [`steward_command`] names
+    /// the state directory, and each repository pass reads its clamp.
+    pub(super) autonomy: autonomy_pass::Control,
 }
 
 pub(super) struct AdmissionCleanArgs {
@@ -417,6 +420,11 @@ struct StewardLedger {
     /// with a solo-entry setting. See `solo_entry`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     solo_entry_native_arms: BTreeMap<String, BTreeMap<u64, String>>,
+    /// Host autonomy clamps the steward has seen, bound to a base epoch,
+    /// keyed by lowercase repository. Deleting a clamp file does not lift
+    /// one. See `autonomy_pass` and [`crate::autonomy::clamp`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    autonomy_clamps: BTreeMap<String, crate::autonomy::clamp::Memory>,
     /// Heads a pass found held, keyed `repo#pr`, so a HOLD whose comment was
     /// later deleted or edited still holds. See `held_ledger`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1470,6 +1478,7 @@ pub(super) fn steward_command<W: Write>(
             .map_err(|error| CliFailure::new(2, error))?;
     normalized_args.solo_entry =
         solo_entry::Settings::from_machine_global(&runtime_paths.global_dir);
+    normalized_args.autonomy.state_dir = Some(runtime_paths.state_dir.clone());
     if normalized_args.invariants.is_some() {
         normalized_args.invariants = Some(
             invariants::Settings::from_machine_global(
@@ -1706,22 +1715,6 @@ fn steward_repo(
     {
         dwell.errors.push(error);
     }
-    // What each autonomous knob ran under, for `shipyard autonomy status`.
-    // Only for a repository this pass observed.
-    if pass_args.apply
-        && let (Some(control), Some(_)) = (mutation_control, report.dwell.as_ref())
-        && let Err(error) = autonomy_pass::record(
-            actions,
-            pass_args,
-            &control.state_dir,
-            &report.repo,
-            &report.base,
-            report.merge_queue,
-        )
-        && let Some(dwell) = report.dwell.as_mut()
-    {
-        dwell.errors.push(error);
-    }
     if unhealthy {
         report.exit_reasons = exit_reasons(&report);
     }
@@ -1817,7 +1810,7 @@ fn record_ci_health(
 
 /// [`steward_repo`] once `actions` is scoped to `repo` and counting its
 /// GitHub reads.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn steward_repo_observed(
     actions: &GitHubActions,
     pass_args: &StewardCommandArgs,
@@ -1843,6 +1836,17 @@ fn steward_repo_observed(
         Some(&status_history_path(ledger_path, repo)),
     ) {
         Ok(observation) => {
+            // The host autonomy clamp: read once here, it lowers this pass's
+            // group C acts and nothing else. See `autonomy_pass`.
+            let mut clamped_args = args.clone();
+            autonomy_pass::begin(
+                actions,
+                &mut clamped_args,
+                &observation.repo,
+                &observation.base,
+                ledger,
+            );
+            let args = &clamped_args;
             let scope_key = actions.rate_limit_scope_key(repo);
             let cooldown_key = pass_budget::rate_limit_cooldown_key(&scope_key, repo);
             // A successful repository-wide probe proves this credential/repo
@@ -1898,6 +1902,21 @@ fn steward_repo_observed(
                     recovery_worker::recovery_consumer_facts(mutation_control, repo),
                     Utc::now(),
                 );
+            }
+            // What each knob ran under, for `shipyard autonomy status`.
+            if args.apply
+                && let Some(control) = mutation_control
+                && let Err(error) = autonomy_pass::record(
+                    actions,
+                    args,
+                    &control.state_dir,
+                    &observation.repo,
+                    &observation.base,
+                    observation.merge_queue,
+                )
+                && let Some(dwell) = report.dwell.as_mut()
+            {
+                dwell.errors.push(error);
             }
             let unhealthy = failed || !report.errors.is_empty();
             (report, unhealthy)
@@ -2337,7 +2356,7 @@ pub(super) fn named_fixes(
         base_poison::named_fixes(run_gh, repo, base, &health.poisoned_contexts(), Utc::now());
     (base_poison::choose_fix(fixes, health), error)
 }
-mod autonomy_pass;
+pub(super) mod autonomy_pass;
 mod blocked_on;
 mod cancellation;
 mod cancellation_recovery;
@@ -2417,7 +2436,6 @@ use capacity_cancellation::{
     CapacityCancelError, apply_capacity_preemption, cancel_capacity_preemption_after_revalidation,
     mark_cancellation_skipped, persist_capacity_evidence,
 };
-use generated_paths::read_ejection_guards;
 use ledger::{attempt_key, check_attempt_key, load_ledger, record_audit, save_ledger};
 /// How `repo`'s `base` admits an approved head, for `shipyard pr`'s next-steps
 /// block. Read-only.
@@ -2582,6 +2600,7 @@ fn single_pr_dry_run(
 /// caller may mutate; the caller decides what it runs.
 fn single_repo_args(repo: &str, base: &str, apply: bool) -> StewardCommandArgs {
     StewardCommandArgs {
+        autonomy: autonomy_pass::Control::default(),
         repos: vec![repo.to_owned()],
         base: base.to_owned(),
         opt_out_label: "shipyard:no-auto-merge".to_owned(),

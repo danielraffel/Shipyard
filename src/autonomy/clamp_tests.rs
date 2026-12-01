@@ -1,0 +1,237 @@
+use super::*;
+
+fn now() -> DateTime<Utc> {
+    Utc::now()
+}
+
+fn pass(state: &Path, repo: &str, epoch: Option<u64>, memory: &mut Memory) -> PassClamp {
+    evaluate(state, repo, epoch, memory, &LabelRead::NotRead)
+}
+
+#[test]
+fn off_writes_the_file_and_one_switch_row() {
+    let state = tempfile::tempdir().expect("temp");
+    let file = write_off(state.path(), "o/r", Level::Off, "travel", now()).expect("off");
+    assert_eq!(
+        read_file(state.path(), "o/r"),
+        FileRead::Valid(file.clone())
+    );
+    let rows = read_switch(state.path()).expect("log");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].action.as_str(), rows[0].id.as_str()),
+        ("off", file.id.as_str())
+    );
+    // Atomic: no temp file is left beside it.
+    let names: Vec<String> = std::fs::read_dir(state_subdir(state.path()))
+        .expect("dir")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+}
+
+#[test]
+fn no_clamp_means_no_clamp() {
+    let state = tempfile::tempdir().expect("temp");
+    let mut memory = Memory::default();
+    let clamp = pass(state.path(), "o/r", Some(0), &mut memory);
+    assert!(!clamp.clamped());
+    assert!(memory.is_empty());
+}
+
+#[test]
+fn a_clamp_is_bound_to_the_base_epoch_and_lifted_only_by_a_higher_one() {
+    let state = tempfile::tempdir().expect("temp");
+    write_off(state.path(), "o/r", Level::Off, "travel", now()).expect("off");
+    let mut memory = Memory::default();
+    assert_eq!(
+        pass(state.path(), "o/r", Some(5), &mut memory).level,
+        Some(Level::Off)
+    );
+    assert_eq!(
+        memory.bound.values().next().map(|bound| bound.epoch),
+        Some(5)
+    );
+    // The same epoch keeps it.
+    assert!(pass(state.path(), "o/r", Some(5), &mut memory).clamped());
+    // A higher epoch on the base (a reviewed pull request) lifts it, and the
+    // file left behind does not bind it again.
+    assert!(!pass(state.path(), "o/r", Some(6), &mut memory).clamped());
+    assert!(!pass(state.path(), "o/r", Some(6), &mut memory).clamped());
+    assert_eq!(memory.released.len(), 1);
+}
+
+#[test]
+fn deleting_the_clamp_file_does_not_lift_it() {
+    let state = tempfile::tempdir().expect("temp");
+    write_off(state.path(), "o/r", Level::Off, "travel", now()).expect("off");
+    let mut memory = Memory::default();
+    assert!(pass(state.path(), "o/r", Some(1), &mut memory).clamped());
+    std::fs::remove_file(clamp_path(state.path(), "o/r")).expect("rm");
+    let after = pass(state.path(), "o/r", Some(1), &mut memory);
+    assert!(after.clamped(), "{after:?}");
+    assert!(
+        after
+            .findings
+            .iter()
+            .any(|finding| finding.starts_with("autonomy_clamp_missing")),
+        "{after:?}"
+    );
+}
+
+#[test]
+fn a_clamp_deleted_before_the_steward_read_it_still_binds_from_the_log() {
+    let state = tempfile::tempdir().expect("temp");
+    write_off(state.path(), "o/r", Level::Off, "travel", now()).expect("off");
+    std::fs::remove_file(clamp_path(state.path(), "o/r")).expect("rm");
+    let mut memory = Memory::default();
+    assert!(pass(state.path(), "o/r", Some(2), &mut memory).clamped());
+}
+
+#[test]
+fn resume_lifts_a_manual_clamp_through_its_log_row() {
+    let state = tempfile::tempdir().expect("temp");
+    let file = write_off(state.path(), "o/r", Level::Off, "travel", now()).expect("off");
+    let mut memory = Memory::default();
+    assert!(pass(state.path(), "o/r", Some(1), &mut memory).clamped());
+    assert_eq!(
+        resume(state.path(), "o/r", "back", now()).expect("resume"),
+        Resumed::Lifted {
+            id: file.id.clone()
+        }
+    );
+    assert_eq!(read_file(state.path(), "o/r"), FileRead::Absent);
+    assert!(!pass(state.path(), "o/r", Some(1), &mut memory).clamped());
+    assert!(memory.released.contains(&file.id));
+    // Off then resume before any pass: never in force.
+    let state = tempfile::tempdir().expect("temp");
+    write_off(state.path(), "o/r", Level::Off, "x", now()).expect("off");
+    resume(state.path(), "o/r", "y", now()).expect("resume");
+    assert!(!pass(state.path(), "o/r", Some(1), &mut Memory::default()).clamped());
+}
+
+#[test]
+fn resume_never_lifts_a_stop_rule_clamp() {
+    let state = tempfile::tempdir().expect("temp");
+    let mut file = write_off(state.path(), "o/r", Level::Off, "tripped", now()).expect("off");
+    file.origin = Origin::StopRule;
+    crate::durable_file::replace_json(&clamp_path(state.path(), "o/r"), &file, true)
+        .expect("rewrite");
+    let mut memory = Memory::default();
+    assert!(pass(state.path(), "o/r", Some(1), &mut memory).clamped());
+    assert_eq!(
+        resume(state.path(), "o/r", "no", now()).expect("resume"),
+        Resumed::StopRule {
+            id: file.id.clone()
+        }
+    );
+    // A forged resume row for it is ignored too.
+    append_row(
+        state.path(),
+        &SwitchRow {
+            at: now(),
+            action: "resume".to_owned(),
+            repo: "o/r".to_owned(),
+            id: file.id,
+            level: Level::Off,
+            origin: Origin::StopRule,
+            reason: "forged".to_owned(),
+            host: "h".to_owned(),
+            session: None,
+        },
+    )
+    .expect("row");
+    assert!(pass(state.path(), "o/r", Some(1), &mut memory).clamped());
+    assert!(!pass(state.path(), "o/r", Some(2), &mut memory).clamped());
+}
+
+#[test]
+fn a_malformed_clamp_means_off() {
+    for body in [
+        "not json",
+        r#"{"schema":1}"#,
+        r#"{"schema":1,"id":"x","repo":"o/r","level":"yolo","origin":"manual","reason":"r","host":"h","at":"2026-12-01T00:00:00Z"}"#,
+        r#"{"schema":2,"id":"x","repo":"o/r","level":"off","origin":"manual","reason":"r","host":"h","at":"2026-12-01T00:00:00Z"}"#,
+        r#"{"schema":1,"id":"x","repo":"other/repo","level":"off","origin":"manual","reason":"r","host":"h","at":"2026-12-01T00:00:00Z"}"#,
+    ] {
+        let state = tempfile::tempdir().expect("temp");
+        std::fs::create_dir_all(state_subdir(state.path())).expect("dir");
+        std::fs::write(clamp_path(state.path(), "o/r"), body).expect("write");
+        let mut memory = Memory::default();
+        let clamp = pass(state.path(), "o/r", Some(0), &mut memory);
+        assert_eq!(clamp.level, Some(Level::Off), "{body}");
+        assert!(
+            clamp
+                .findings
+                .iter()
+                .any(|finding| finding.starts_with("autonomy_clamp_malformed")),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_switch_log_means_off() {
+    let state = tempfile::tempdir().expect("temp");
+    std::fs::create_dir_all(state_subdir(state.path())).expect("dir");
+    std::fs::write(switch_path(state.path()), "garbage\n").expect("write");
+    assert!(pass(state.path(), "o/r", Some(0), &mut Memory::default()).clamped());
+}
+
+#[test]
+fn the_fleet_clamp_covers_every_repository_including_new_ones() {
+    let state = tempfile::tempdir().expect("temp");
+    write_off(state.path(), FLEET, Level::Off, "travel", now()).expect("off");
+    for repo in ["o/one", "o/added-later"] {
+        let mut memory = Memory::default();
+        assert!(
+            pass(state.path(), repo, Some(0), &mut memory).clamped(),
+            "{repo}"
+        );
+    }
+    resume(state.path(), FLEET, "back", now()).expect("resume");
+    assert!(!pass(state.path(), "o/one", Some(0), &mut Memory::default()).clamped());
+}
+
+#[test]
+fn an_unknown_base_epoch_keeps_every_candidate_in_force_without_binding() {
+    let state = tempfile::tempdir().expect("temp");
+    write_off(state.path(), "o/r", Level::Off, "travel", now()).expect("off");
+    let mut memory = Memory::default();
+    assert!(pass(state.path(), "o/r", None, &mut memory).clamped());
+    assert!(memory.bound.is_empty());
+    // A bound clamp is not released while the epoch is unknown.
+    assert!(pass(state.path(), "o/r", Some(3), &mut memory).clamped());
+    assert!(pass(state.path(), "o/r", None, &mut memory).clamped());
+    assert_eq!(memory.bound.len(), 1);
+}
+
+#[test]
+fn the_label_fallback_lowers_to_off_and_a_failed_read_does_too() {
+    let state = tempfile::tempdir().expect("temp");
+    for (label, clamped) in [
+        (LabelRead::NotRead, false),
+        (LabelRead::Clear, false),
+        (LabelRead::Hit, true),
+        (LabelRead::Failed("HTTP 502".to_owned()), true),
+    ] {
+        let mut memory = Memory::default();
+        let clamp = evaluate(state.path(), "o/r", Some(0), &mut memory, &label);
+        assert_eq!(clamp.clamped(), clamped, "{label:?}");
+        assert_ne!(clamp.level, Some(Level::Halt), "the label never halts");
+        assert!(memory.is_empty(), "a label is never remembered");
+    }
+}
+
+#[test]
+fn halt_is_reserved_and_orders_above_off() {
+    assert!(Level::Halt > Level::Off);
+    let state = tempfile::tempdir().expect("temp");
+    write_off(state.path(), "o/r", Level::Halt, "stop", now()).expect("halt");
+    write_off(state.path(), FLEET, Level::Off, "travel", now()).expect("off");
+    assert_eq!(
+        pass(state.path(), "o/r", Some(0), &mut Memory::default()).level,
+        Some(Level::Halt)
+    );
+}

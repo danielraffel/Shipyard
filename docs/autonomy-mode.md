@@ -62,8 +62,10 @@ shipyard autonomy status --repo o/r --config-file .shipyard/config.toml [--merge
 ```
 
 Per knob it prints the group, the value the base sets (`explicit`), the value
-the mode would set, the effective value, its source (`baseline`, `mode`,
-`explicit`, `host`) and why.
+the mode would set, what a host clamp forces (`clamp`: the value for group C,
+`never` for A and D, `runs` for B), the effective value, its source
+(`baseline`, `mode`, `explicit`, `host`, `clamp`) and why. It also shows the
+clamp in force, its findings and the clamp files on this host now.
 
 It reads `<state>/autonomy/<owner>__<repo>.status.json`, which the steward's
 `--apply` pass writes for each repository it observed, so it makes no GitHub
@@ -71,3 +73,85 @@ read. Without `--repo` it lists every repository in the steward's fleet list
 and every repository with a snapshot. `--config-file` resolves a local copy of
 a base config instead (steward flags are then unknown), for checking a change
 before it merges.
+
+## The off switch: `shipyard autonomy off`
+
+```
+shipyard autonomy off --repo danielraffel/Shipyard --reason "travel: saw a bad merge"
+shipyard autonomy off --all --reason "travel"
+shipyard autonomy resume --repo danielraffel/Shipyard --reason "back"
+shipyard autonomy resume --all --yes --reason "back"
+```
+
+`off` writes `<state>/autonomy/<owner>__<repo>.clamp.json` on the steward host
+(temp file and rename), then appends a row to `<state>/autonomy/switch.jsonl`.
+It makes no GitHub read and needs no CI or merge path. Run it on the steward
+host. It prints what changes for each repository, from the last steward
+snapshot, for example `flake_requeue apply -> shadow (explicit)`.
+
+`--all` clamps every repository in the steward's fleet list and also writes
+the fleet clamp `_all.clamp.json`, which every repository reads, so a
+repository added later starts clamped.
+
+Under a clamp, from the start of each repository's next steward pass:
+
+- every group C act is forced to shadow, report, dry-run or off, even where
+  the base config sets it explicitly. Examples: `flake_requeue = "apply"`
+  reads as `shadow`, `queue.environment_requeue` as off, `--infra-rerun
+  enforce` as `shadow`, and `--max-transient-reruns` as 0;
+- the mode's presets are dropped (the effective mode is `off`);
+- groups A, B and D are untouched. The unapproved-admission sweep, the
+  stale-arm disarm, the reviewer, `merge_group_hold`, `red_everywhere` and
+  the admission guards keep refusing. Landing keeps merging approved green
+  heads, and signals keep reporting;
+- nothing in flight is undone. A re-run already started keeps running.
+
+The steward also re-reads the clamp right before each dwell act, so a clamp
+written while a pass is running stops that pass's remaining dwell acts.
+
+The clamp is read only by the steward's act paths. The unapproved-admission
+sweep, `MergeQueueMutationGuard` and its `merge_queue/HOLD`, the ready-event
+admission (landing only) and the fleet list never read it.
+
+### What keeps it lower-only
+
+- The steward binds each clamp it sees to the base's `[autonomy] epoch` and
+  remembers it in its ledger (`autonomy_clamps`). Deleting the file does not
+  lift it: the clamp stays in force and status shows
+  `autonomy_clamp_missing`. An `off` row in `switch.jsonl` whose file was
+  deleted before the steward read it binds the same way.
+- A clamp is lifted by `shipyard autonomy resume` (manual clamps only), or by
+  a higher `epoch` on the base branch, which takes a reviewed pull request.
+  `resume` logs a row naming the clamp, then removes the file. It restores
+  what the base config holds, never more. `clear` is an alias.
+- A clamp written by a stop rule (`origin = "stop_rule"`) is lifted only by a
+  higher epoch.
+- A clamp file that does not parse, or names a level or origin this build
+  does not know, means off. So does an unreadable `switch.jsonl`.
+- `halt` is reserved in the schema (`level = "halt"` orders above `off`).
+  Until its own change lands it acts as `off`, and landing keeps running.
+
+### The phone fallback: the `autonomy:off` label
+
+For a repository whose base mode is not `off`, the steward reads
+`issues?labels=autonomy:off&state=open&per_page=1` once per pass. An open
+issue with the label clamps the repository to off for that pass, and so does
+a failed read. The label is never remembered, and it never halts. A
+repository whose base mode is `off` makes no such read, so the label does
+not reach its explicit keys. Use `shipyard autonomy off` on the host for
+those.
+
+### What a clamp does not reach
+
+These are not steward knobs, and `off` leaves them running. `status` lists
+them as outside the steward:
+
+- Shipyard's release workflows: version-at-land, auto-release, release-heal
+  and the cadence check;
+- the tartci host agents: self-update, the tart pin, tool freshness, the
+  queue tick and the superseded-group reaper;
+- the recovery worker (its own command, disabled on m3), the tartci carrier
+  scheduler, `queue.boot_requeue`, and the fleet deploy in the m3 tick;
+- the native-arm backstop's environment-interruption excuse
+  (`--arm-unqueued`, landing), which reads the opt-in on its own;
+- operator commands such as `shipyard rescue` and `cloud retarget --apply`.

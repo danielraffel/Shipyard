@@ -2336,6 +2336,7 @@ fn the_real_enqueue_path_rechecks_the_queue_and_removes_its_own_entry() {
 #[cfg(unix)]
 fn tick_args(arm_unqueued: bool) -> StewardCommandArgs {
     StewardCommandArgs {
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec!["owner/repo".to_owned()],
         base: "main".to_owned(),
         opt_out_label: "steward:skip".to_owned(),

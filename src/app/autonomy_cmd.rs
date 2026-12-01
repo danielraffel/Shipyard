@@ -3,7 +3,9 @@
 //!
 //! `status` reads what the merge steward's last `--apply` pass recorded and
 //! makes no GitHub read, so it answers "what is live" even when GitHub or CI
-//! is the problem.
+//! is the problem. `off` and `resume` write the host clamp
+//! ([`crate::autonomy::clamp`]) and likewise need no GitHub, CI or merge
+//! path.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -15,17 +17,30 @@ use serde_json::Value;
 
 use super::CliFailure;
 use super::cli::AutonomyCommand;
-use crate::autonomy::{self, Group, Resolution, Row, Snapshot};
+use crate::autonomy::{self, Group, Resolution, Row, Snapshot, clamp};
 use crate::output::write_json_envelope;
+
+/// The steward's fleet list.
+pub(super) type FleetList<'a> = &'a dyn Fn() -> Result<Vec<String>, String>;
 
 pub(super) fn autonomy_command<W: Write>(
     command: AutonomyCommand,
     state_dir: &Path,
+    fleet: FleetList<'_>,
     json: bool,
     now: DateTime<Utc>,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
     match command {
+        AutonomyCommand::Off { repo, all, reason } => {
+            off_command(state_dir, fleet, repo, all, &reason, json, now, stdout)?;
+        }
+        AutonomyCommand::Resume {
+            repo,
+            all,
+            yes: _,
+            reason,
+        } => resume_command(state_dir, fleet, repo, all, &reason, json, now, stdout)?,
         AutonomyCommand::Status {
             repo,
             all: _,
@@ -35,7 +50,7 @@ pub(super) fn autonomy_command<W: Write>(
             let entries = match (repo, config_file) {
                 (Some(repo), Some(path)) => vec![offline(&repo, &path, merge_queue)?],
                 (Some(repo), None) => vec![snapshot_entry(state_dir, &repo)?],
-                (None, _) => every_entry(state_dir)?,
+                (None, _) => every_entry(state_dir, fleet)?,
             };
             render_status(stdout, json, &entries, now)?;
         }
@@ -51,6 +66,29 @@ pub(super) struct Entry {
     resolution: Option<Resolution>,
     /// Why there is no resolution, or what was resolved instead.
     note: Option<String>,
+    /// The clamp files on this host now (the repository's and the fleet's).
+    clamp_files: Vec<String>,
+}
+
+/// The clamp files on this host for `repo`, described.
+fn live_clamps(state_dir: &Path, repo: &str) -> Vec<String> {
+    [repo, clamp::FLEET]
+        .into_iter()
+        .filter_map(|scope| match clamp::read_file(state_dir, scope) {
+            clamp::FileRead::Absent => None,
+            clamp::FileRead::Valid(file) => Some(format!(
+                "{} {} ({:?}, {}, \"{}\")",
+                file.level.label(),
+                file.id,
+                file.origin,
+                file.at.format("%Y-%m-%dT%H:%MZ"),
+                file.reason
+            )),
+            clamp::FileRead::Malformed(detail) => {
+                Some(format!("malformed, reads as off: {detail}"))
+            }
+        })
+        .collect()
 }
 
 fn offline(repo: &str, path: &Path, merge_queue: bool) -> Result<Entry, CliFailure> {
@@ -69,18 +107,22 @@ fn offline(repo: &str, path: &Path, merge_queue: bool) -> Result<Entry, CliFailu
             None,
             merge_queue,
             None,
+            &crate::autonomy::clamp::PassClamp::default(),
         )),
         note: Some(format!("resolved from {}", path.display())),
+        clamp_files: Vec::new(),
     })
 }
 
-fn entry_from(repo: &str, snapshot: Option<Snapshot>) -> Entry {
+fn entry_from(state_dir: &Path, repo: &str, snapshot: Option<Snapshot>) -> Entry {
+    let clamp_files = live_clamps(state_dir, repo);
     match snapshot {
         Some(snapshot) => Entry {
             repo: snapshot.resolution.repo.clone(),
             at: Some(snapshot.at),
             resolution: Some(snapshot.resolution),
             note: None,
+            clamp_files,
         },
         None => Entry {
             repo: repo.to_owned(),
@@ -91,6 +133,7 @@ fn entry_from(repo: &str, snapshot: Option<Snapshot>) -> Entry {
                  pass --config-file"
                     .to_owned(),
             ),
+            clamp_files,
         },
     }
 }
@@ -98,14 +141,14 @@ fn entry_from(repo: &str, snapshot: Option<Snapshot>) -> Entry {
 fn snapshot_entry(state_dir: &Path, repo: &str) -> Result<Entry, CliFailure> {
     let snapshot =
         autonomy::read_status(state_dir, repo).map_err(|error| CliFailure::new(1, error))?;
-    Ok(entry_from(repo, snapshot))
+    Ok(entry_from(state_dir, repo, snapshot))
 }
 
 /// Every repository with a snapshot, and every repository in the steward's
 /// fleet list (a missing list is not an error here).
-fn every_entry(state_dir: &Path) -> Result<Vec<Entry>, CliFailure> {
+fn every_entry(state_dir: &Path, fleet: FleetList<'_>) -> Result<Vec<Entry>, CliFailure> {
     let mut repos: BTreeMap<String, String> = BTreeMap::new();
-    if let Ok(listed) = super::merge_steward_cmd::ready_event::fleet_repos() {
+    if let Ok(listed) = fleet() {
         for repo in listed {
             repos.insert(autonomy::repo_slug(&repo), repo);
         }
@@ -159,6 +202,7 @@ fn render_status<W: Write>(
                     "age_seconds": age(entry.at, now),
                     "resolution": entry.resolution,
                     "note": entry.note,
+                    "clamp_files": entry.clamp_files,
                 })
             })
             .collect::<Vec<_>>();
@@ -214,12 +258,16 @@ fn render_entry<W: Write>(
     now: DateTime<Utc>,
 ) -> std::io::Result<()> {
     let Some(resolution) = &entry.resolution else {
-        return writeln!(
+        writeln!(
             stdout,
             "{}: {}",
             entry.repo,
             entry.note.as_deref().unwrap_or("unknown")
-        );
+        )?;
+        for file in &entry.clamp_files {
+            writeln!(stdout, "  clamp file now: {file}")?;
+        }
+        return Ok(());
     };
     let key = &resolution.base_key;
     write!(
@@ -231,10 +279,29 @@ fn render_entry<W: Write>(
         key.epoch,
         resolution.effective_mode.label(),
     )?;
+    write!(
+        stdout,
+        "   clamp: {}   landing: {}",
+        resolution.clamp.level.map_or("none", |level| level.label()),
+        if resolution.clamp.level == Some(clamp::Level::Halt) {
+            "running (halt is reserved and acts as off)"
+        } else {
+            "running"
+        }
+    )?;
     if let Some(seconds) = age(entry.at, now) {
         write!(stdout, "   snapshot: {}m old", seconds.max(0) / 60)?;
     }
     writeln!(stdout)?;
+    for why in &resolution.clamp.why {
+        writeln!(stdout, "  clamp: {why}")?;
+    }
+    for finding in &resolution.clamp.findings {
+        writeln!(stdout, "  finding: {finding}")?;
+    }
+    for file in &entry.clamp_files {
+        writeln!(stdout, "  clamp file now: {file}")?;
+    }
     for note in [
         entry.note.as_deref(),
         key.error.as_deref(),
@@ -247,8 +314,8 @@ fn render_entry<W: Write>(
     }
     writeln!(
         stdout,
-        "  {:<28} {:<5} {:<10} {:<8} {:<10} {:<14} why",
-        "knob", "group", "explicit", "mode", "effective", "source"
+        "  {:<28} {:<5} {:<10} {:<8} {:<8} {:<10} {:<14} why",
+        "knob", "group", "explicit", "mode", "clamp", "effective", "source"
     )?;
     for row in &resolution.rows {
         render_row(stdout, row)?;
@@ -264,15 +331,223 @@ fn render_row<W: Write>(stdout: &mut W, row: &Row) -> std::io::Result<()> {
         .unwrap_or_default();
     writeln!(
         stdout,
-        "  {:<28} {:<5} {:<10} {:<8} {:<10} {:<14} {}",
+        "  {:<28} {:<5} {:<10} {:<8} {:<8} {:<10} {:<14} {}",
         row.knob,
         row.group,
         dash(&row.explicit),
         dash(&row.mode),
+        dash(&row.clamp),
         dash(&row.effective),
         source,
         row.why
     )
+}
+
+/// The changes a clamp makes to `repo`, from its last steward snapshot: one
+/// line per group C knob whose value it lowers.
+fn clamp_changes(state_dir: &Path, repo: &str) -> Vec<String> {
+    let Ok(Some(snapshot)) = autonomy::read_status(state_dir, repo) else {
+        return vec![
+            "no steward snapshot here: every group C act is forced down from the next pass"
+                .to_owned(),
+        ];
+    };
+    let changes = snapshot
+        .resolution
+        .rows
+        .iter()
+        .filter(|row| row.group == Group::Autonomous.letter())
+        .filter_map(|row| match (&row.effective, &row.if_clamped) {
+            (Some(now), Some(clamped)) if now != clamped => {
+                let source = serde_json::to_value(row.source)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                Some(format!("{} {now} -> {clamped} ({source})", row.knob))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if changes.is_empty() {
+        vec!["no group C act is live, so nothing changes now".to_owned()]
+    } else {
+        changes
+    }
+}
+
+/// The repositories `--all` names, and why the list could not be read.
+fn targets(
+    fleet: FleetList<'_>,
+    repo: Option<String>,
+    all: bool,
+) -> Result<(Vec<String>, Option<String>), CliFailure> {
+    match (repo, all) {
+        (Some(repo), false) => Ok((vec![repo.trim().to_owned()], None)),
+        (None, true) => match fleet() {
+            Ok(repos) => Ok((repos, None)),
+            Err(error) => Ok((Vec::new(), Some(error))),
+        },
+        _ => Err(CliFailure::new(2, "pass exactly one of --repo or --all")),
+    }
+}
+
+fn require_reason(reason: &str) -> Result<&str, CliFailure> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(CliFailure::new(2, "--reason must not be empty"));
+    }
+    Ok(reason)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn off_command<W: Write>(
+    state_dir: &Path,
+    fleet: FleetList<'_>,
+    repo: Option<String>,
+    all: bool,
+    reason: &str,
+    json: bool,
+    now: DateTime<Utc>,
+    stdout: &mut W,
+) -> Result<(), CliFailure> {
+    let reason = require_reason(reason)?;
+    let (mut repos, fleet_error) = targets(fleet, repo, all)?;
+    if all {
+        repos.push(clamp::FLEET.to_owned());
+    }
+    let mut written = Vec::new();
+    for repo in &repos {
+        let file = clamp::write_off(state_dir, repo, clamp::Level::Off, reason, now)
+            .map_err(|error| CliFailure::new(1, error))?;
+        let changes = if repo == clamp::FLEET {
+            vec![
+                "fleet clamp: every repository the steward passes, including ones added later"
+                    .to_owned(),
+            ]
+        } else {
+            clamp_changes(state_dir, repo)
+        };
+        written.push((repo.clone(), file, changes));
+    }
+    let write_error = |error: std::io::Error| CliFailure::new(1, error.to_string());
+    if json {
+        let mut data = BTreeMap::new();
+        data.insert(
+            "clamps".to_owned(),
+            Value::Array(
+                written
+                    .iter()
+                    .map(|(repo, file, changes)| {
+                        serde_json::json!({
+                            "repo": repo,
+                            "id": file.id,
+                            "level": file.level,
+                            "path": clamp::clamp_path(state_dir, repo),
+                            "changes": changes,
+                        })
+                    })
+                    .collect(),
+            ),
+        );
+        if let Some(error) = &fleet_error {
+            data.insert("fleet_list_error".to_owned(), Value::from(error.clone()));
+        }
+        return write_json_envelope(stdout, "autonomy.off", data)
+            .map_err(|error| CliFailure::new(1, error.to_string()));
+    }
+    for (repo, file, changes) in &written {
+        writeln!(
+            stdout,
+            "{repo}: clamped off ({}): {}",
+            file.id,
+            changes.join(", ")
+        )
+        .map_err(write_error)?;
+    }
+    if let Some(error) = &fleet_error {
+        writeln!(
+            stdout,
+            "fleet list unreadable ({error}); the fleet clamp still covers every repository the \
+             steward passes"
+        )
+        .map_err(write_error)?;
+    }
+    writeln!(
+        stdout,
+        "Landing, safety and signals keep running. Takes effect at each repository's next \
+         steward pass; a pass in flight takes no further dwell act. Lift with: shipyard autonomy \
+         resume {} --reason \"...\"",
+        if all {
+            "--all --yes".to_owned()
+        } else {
+            format!("--repo {}", repos[0])
+        }
+    )
+    .map_err(write_error)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resume_command<W: Write>(
+    state_dir: &Path,
+    fleet: FleetList<'_>,
+    repo: Option<String>,
+    all: bool,
+    reason: &str,
+    json: bool,
+    now: DateTime<Utc>,
+    stdout: &mut W,
+) -> Result<(), CliFailure> {
+    let reason = require_reason(reason)?;
+    let (mut repos, fleet_error) = targets(fleet, repo, all)?;
+    if all {
+        repos.push(clamp::FLEET.to_owned());
+    }
+    let mut outcomes = Vec::new();
+    for repo in &repos {
+        let outcome = clamp::resume(state_dir, repo, reason, now)
+            .map_err(|error| CliFailure::new(1, error))?;
+        outcomes.push((repo.clone(), outcome));
+    }
+    let write_error = |error: std::io::Error| CliFailure::new(1, error.to_string());
+    if json {
+        let mut data = BTreeMap::new();
+        data.insert(
+            "resumed".to_owned(),
+            Value::Array(
+                outcomes
+                    .iter()
+                    .map(|(repo, outcome)| serde_json::json!({"repo": repo, "result": outcome}))
+                    .collect(),
+            ),
+        );
+        if let Some(error) = &fleet_error {
+            data.insert("fleet_list_error".to_owned(), Value::from(error.clone()));
+        }
+        return write_json_envelope(stdout, "autonomy.resume", data)
+            .map_err(|error| CliFailure::new(1, error.to_string()));
+    }
+    for (repo, outcome) in &outcomes {
+        let line = match outcome {
+            clamp::Resumed::Lifted { id } => {
+                format!(
+                    "lifted {id}; the steward restores the base config's values at its next pass"
+                )
+            }
+            clamp::Resumed::NoClamp => "no clamp file".to_owned(),
+            clamp::Resumed::StopRule { id } => format!(
+                "{id} was written by a stop rule; only a higher [autonomy] epoch on the base lifts it"
+            ),
+            clamp::Resumed::Malformed { detail } => {
+                format!("the clamp file does not parse, so it reads as off: {detail}")
+            }
+        };
+        writeln!(stdout, "{repo}: {line}").map_err(write_error)?;
+    }
+    if let Some(error) = &fleet_error {
+        writeln!(stdout, "fleet list unreadable: {error}").map_err(write_error)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -281,7 +556,8 @@ mod tests {
 
     fn run(command: AutonomyCommand, state: &Path, json: bool) -> String {
         let mut out = Vec::new();
-        autonomy_command(command, state, json, Utc::now(), &mut out).expect("status");
+        let fleet = || Ok(vec!["o/r".to_owned()]);
+        autonomy_command(command, state, &fleet, json, Utc::now(), &mut out).expect("status");
         String::from_utf8(out).expect("utf8")
     }
 
@@ -299,6 +575,7 @@ mod tests {
             None,
             true,
             None,
+            &autonomy::clamp::PassClamp::default(),
         );
         autonomy::write_status(state.path(), &resolved, Utc::now()).expect("write");
         let text = run(
@@ -374,5 +651,147 @@ mod tests {
             false,
         );
         assert!(text.contains("no steward snapshot"), "{text}");
+    }
+
+    fn run_with(command: AutonomyCommand, state: &Path, fleet: FleetList<'_>) -> String {
+        let mut out = Vec::new();
+        autonomy_command(command, state, fleet, false, Utc::now(), &mut out).expect("command");
+        String::from_utf8(out).expect("utf8")
+    }
+
+    #[test]
+    fn off_all_clamps_every_listed_repository_and_the_fleet() {
+        let state = tempfile::tempdir().expect("temp");
+        let fleet = || Ok(vec!["o/one".to_owned(), "o/two".to_owned()]);
+        let text = run_with(
+            AutonomyCommand::Off {
+                repo: None,
+                all: true,
+                reason: "travel".to_owned(),
+            },
+            state.path(),
+            &fleet,
+        );
+        for repo in ["o/one", "o/two", clamp::FLEET] {
+            assert!(
+                matches!(
+                    clamp::read_file(state.path(), repo),
+                    clamp::FileRead::Valid(_)
+                ),
+                "{repo}: {text}"
+            );
+            assert!(text.contains(&format!("{repo}: clamped off")), "{text}");
+        }
+        // A repository added to the fleet later is clamped by the fleet file.
+        let mut memory = clamp::Memory::default();
+        assert!(
+            clamp::evaluate(
+                state.path(),
+                "o/added-later",
+                Some(0),
+                &mut memory,
+                &clamp::LabelRead::NotRead
+            )
+            .clamped()
+        );
+        let rows = clamp::read_switch(state.path()).expect("log");
+        assert_eq!(rows.len(), 3);
+        // Resume --all lifts every one of them.
+        run_with(
+            AutonomyCommand::Resume {
+                repo: None,
+                all: true,
+                yes: true,
+                reason: "back".to_owned(),
+            },
+            state.path(),
+            &fleet,
+        );
+        for repo in ["o/one", "o/two", clamp::FLEET] {
+            assert_eq!(
+                clamp::read_file(state.path(), repo),
+                clamp::FileRead::Absent
+            );
+        }
+    }
+
+    #[test]
+    fn off_names_what_it_lowers_from_the_snapshot() {
+        let state = tempfile::tempdir().expect("temp");
+        let resolved = autonomy::resolve(
+            "o/r",
+            "main",
+            Some(
+                &"[auto_merge]\nflake_requeue = \"apply\"\n"
+                    .parse()
+                    .expect("toml"),
+            ),
+            None,
+            true,
+            Some(&autonomy::StewardFlags {
+                infra_rerun: "enforce".to_owned(),
+                ..autonomy::StewardFlags::default()
+            }),
+            &clamp::PassClamp::default(),
+        );
+        autonomy::write_status(state.path(), &resolved, Utc::now()).expect("write");
+        let fleet = || Ok(Vec::new());
+        let text = run_with(
+            AutonomyCommand::Off {
+                repo: Some("o/r".to_owned()),
+                all: false,
+                reason: "travel".to_owned(),
+            },
+            state.path(),
+            &fleet,
+        );
+        assert!(
+            text.contains("flake_requeue apply -> shadow (explicit)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("infra_rerun enforce -> shadow (host)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Landing, safety and signals keep running"),
+            "{text}"
+        );
+        let status = run(
+            AutonomyCommand::Status {
+                repo: Some("o/r".to_owned()),
+                all: false,
+                config_file: None,
+                merge_queue: false,
+            },
+            state.path(),
+            false,
+        );
+        assert!(status.contains("clamp file now: off"), "{status}");
+    }
+
+    #[test]
+    fn off_needs_a_reason() {
+        let state = tempfile::tempdir().expect("temp");
+        let fleet = || Ok(Vec::new());
+        let mut out = Vec::new();
+        let error = autonomy_command(
+            AutonomyCommand::Off {
+                repo: Some("o/r".to_owned()),
+                all: false,
+                reason: "  ".to_owned(),
+            },
+            state.path(),
+            &fleet,
+            false,
+            Utc::now(),
+            &mut out,
+        )
+        .expect_err("refused");
+        assert_eq!(error.code, 2);
+        assert_eq!(
+            clamp::read_file(state.path(), "o/r"),
+            clamp::FileRead::Absent
+        );
     }
 }

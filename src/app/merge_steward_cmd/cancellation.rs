@@ -37,7 +37,11 @@ pub(super) fn pass_policy(
         managed_label: Some(args.managed_label.clone()),
         handoff_context: args.handoff_context.clone(),
         max_transient_reruns: args.max_transient_reruns,
-        ejection_guards: super::read_ejection_guards(actions, observation),
+        ejection_guards: super::generated_paths::read_ejection_guards_clamped(
+            actions,
+            observation,
+            args.autonomy.clamped(),
+        ),
     }
 }
 
@@ -499,6 +503,7 @@ pub(super) fn apply_repo_plan(
         &observation.repo,
         &observation.base,
         observation.merge_queue,
+        args.autonomy.clamped(),
     );
     // Read only on the tick a base-stalled alarm first escalates (once per
     // incident), never on every pass with a waiting PR.
@@ -524,6 +529,7 @@ pub(super) fn apply_repo_plan(
             now: Utc::now(),
             deadline: args.pass_deadline,
             completed_merge_group_runs: Some(&completed_merge_group_runs),
+            autonomy: &args.autonomy,
         },
         &reports,
         ledger,

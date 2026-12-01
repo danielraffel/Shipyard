@@ -90,6 +90,7 @@ esac
     fn tick(&mut self, run_id: u64) -> PrReport {
         let observation = observation_for(Self::observed(run_id), true);
         let args = StewardCommandArgs {
+            autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
             repos: vec!["owner/repo".to_owned()],
             base: "main".to_owned(),
             opt_out_label: "steward:skip".to_owned(),

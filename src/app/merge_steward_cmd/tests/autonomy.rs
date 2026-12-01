@@ -19,17 +19,24 @@ case "$*" in
   *"contents/.shipyard/config.toml?ref=main"*) printf '%s' '{config}' ;;
   "api graphql "*) printf '%s' '{{"data":{{"repository":{{"mergeQueue":null}}}}}}' ;;
   "pr list "*) printf '%s' '[]' ;;
+  *"issues?labels=autonomy:off"*) printf '%s' '{label}' ;;
   *"actions/runs?status="*) printf '%s' '{{"workflow_runs":[]}}' ;;
   *) printf '%s' '{{}}' ;;
 esac
 "#,
             calls = calls.display(),
+            label = if config.contains("LABEL_HIT") {
+                "[{\"number\":1}]"
+            } else {
+                "[]"
+            },
         ),
     )
 }
 
 pub(super) fn args() -> StewardCommandArgs {
     StewardCommandArgs {
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec!["owner/repo".to_owned()],
         base: "main".to_owned(),
         opt_out_label: "steward:skip".to_owned(),
@@ -136,4 +143,185 @@ fn a_dry_pass_records_nothing() {
             .expect("read")
             .is_none()
     );
+}
+
+/// One applying pass over `config` with the clamp files in the pass's state
+/// directory; returns the recorded resolution, the ledger and the calls.
+fn clamped_pass(
+    config: &str,
+    plant: impl FnOnce(&Path),
+) -> (crate::autonomy::Resolution, StewardLedger, String) {
+    let temp = tempfile::tempdir().expect("temp");
+    let calls = temp.path().join("calls");
+    let actions = repo_gh(&temp, &calls, config);
+    let control = mutation_control(&temp, "studio", "studio");
+    plant(&control.state_dir);
+    let mut args = args();
+    args.autonomy.state_dir = Some(control.state_dir.clone());
+    let mut ledger = StewardLedger::default();
+    let mut remaining = 0;
+    let (report, _) = super::super::steward_repo(
+        &actions,
+        &args,
+        "owner/repo",
+        &temp.path().join("ledger.json"),
+        &mut ledger,
+        &mut remaining,
+        Some(&control),
+        &control.global_dir,
+        &mut BTreeMap::new(),
+        &mut BTreeMap::new(),
+    );
+    assert!(report.dwell.is_some(), "{:?}", report.errors);
+    let resolution = crate::autonomy::read_status(&control.state_dir, "owner/repo")
+        .expect("read")
+        .expect("snapshot")
+        .resolution;
+    (
+        resolution,
+        ledger,
+        fs::read_to_string(&calls).unwrap_or_default(),
+    )
+}
+
+fn effective(resolution: &crate::autonomy::Resolution, knob: &str) -> Option<String> {
+    resolution
+        .rows
+        .iter()
+        .find(|row| row.knob == knob)
+        .and_then(|row| row.effective.clone())
+}
+
+const EXPLICIT_ACTS: &str =
+    "[auto_merge.dwell]\nact = \"apply\"\n[queue.environment_requeue]\nenabled = true\n";
+
+#[test]
+fn a_clamp_on_the_host_lowers_explicit_acts_for_the_pass() {
+    let (open, ledger, _) = clamped_pass(EXPLICIT_ACTS, |_| {});
+    assert_eq!(effective(&open, "dwell_acts").as_deref(), Some("apply"));
+    assert_eq!(
+        effective(&open, "environment_requeue").as_deref(),
+        Some("true")
+    );
+    assert_eq!(effective(&open, "infra_rerun").as_deref(), Some("enforce"));
+    assert!(ledger.autonomy_clamps.is_empty());
+
+    let (clamped, ledger, _) = clamped_pass(EXPLICIT_ACTS, |state| {
+        crate::autonomy::clamp::write_off(
+            state,
+            "owner/repo",
+            crate::autonomy::clamp::Level::Off,
+            "travel",
+            Utc::now(),
+        )
+        .expect("off");
+    });
+    assert_eq!(
+        clamped.clamp.level,
+        Some(crate::autonomy::clamp::Level::Off)
+    );
+    assert_eq!(effective(&clamped, "dwell_acts").as_deref(), Some("shadow"));
+    assert_eq!(
+        effective(&clamped, "environment_requeue").as_deref(),
+        Some("false")
+    );
+    assert_eq!(
+        effective(&clamped, "infra_rerun").as_deref(),
+        Some("shadow")
+    );
+    assert_eq!(
+        effective(&clamped, "transient_reruns").as_deref(),
+        Some("0")
+    );
+    // Restrictions and signals: never.
+    let row = |knob: &str| {
+        clamped
+            .rows
+            .iter()
+            .find(|row| row.knob == knob)
+            .cloned()
+            .expect("row")
+    };
+    assert_eq!(row("red_everywhere").clamp.as_deref(), Some("never"));
+    assert_eq!(row("wake_owner").clamp.as_deref(), Some("never"));
+    assert_eq!(row("auto_jump").clamp.as_deref(), Some("runs"));
+    // The steward remembers it, so deleting the file does not lift it.
+    assert!(ledger.autonomy_clamps.contains_key("owner/repo"));
+}
+
+#[test]
+fn the_off_label_is_read_once_only_where_the_base_mode_is_not_off() {
+    let label_reads = |calls: &str| {
+        calls
+            .lines()
+            .filter(|line| line.contains("issues?labels=autonomy:off"))
+            .count()
+    };
+    let (resolution, _, calls) = clamped_pass(EXPLICIT_ACTS, |_| {});
+    assert_eq!(label_reads(&calls), 0, "{calls}");
+    assert!(!resolution.clamp.clamped());
+    let (resolution, _, calls) = clamped_pass("[autonomy]\nmode = \"shadow\"\n", |_| {});
+    assert_eq!(label_reads(&calls), 1, "{calls}");
+    assert!(!resolution.clamp.clamped(), "{resolution:?}");
+    let (resolution, _, _) = clamped_pass("# LABEL_HIT\n[autonomy]\nmode = \"shadow\"\n", |_| {});
+    assert_eq!(
+        resolution.clamp.level,
+        Some(crate::autonomy::clamp::Level::Off),
+        "{resolution:?}"
+    );
+}
+
+/// The clamp is consulted only by the act paths. None of these may read it:
+/// the unapproved-admission sweep and stale-arm disarm, and the queue
+/// mutation guard and its HOLD.
+#[test]
+fn the_safety_net_never_reads_the_clamp() {
+    for (name, source) in [
+        (
+            "unapproved_admission.rs",
+            include_str!("../unapproved_admission.rs"),
+        ),
+        (
+            "merge_queue_control.rs",
+            include_str!("../../../merge_queue_control.rs"),
+        ),
+        ("ready_event.rs", include_str!("../ready_event.rs")),
+    ] {
+        assert!(
+            !source.contains("autonomy"),
+            "{name} must not read the autonomy clamp"
+        );
+    }
+}
+
+/// The same-head re-enqueue reads the base's opt-in; under a clamp it reads
+/// it as off, whatever the base says.
+#[test]
+fn a_clamp_turns_the_environment_requeue_opt_in_off() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/github/pr_real_8811_same_head_ejected.json"
+    );
+    let queue: Value =
+        serde_json::from_str(&fs::read_to_string(fixture).expect("fixture")).expect("json");
+    let report = crate::pr_queue_state::explain_pr_queue_state(&queue);
+    let temp = tempfile::tempdir().expect("temp");
+    let calls = temp.path().join("calls");
+    let actions = repo_gh(
+        &temp,
+        &calls,
+        "[queue.environment_requeue]\nenabled = true\n",
+    );
+    let observation = observation_for(ready_pr(), true);
+    let mut guards = crate::merge_steward::EjectionGuards::for_base(true);
+    let reason = |guards: &crate::merge_steward::EjectionGuards| {
+        super::super::pr_mutations::same_head_retry_verdict(&actions, &observation, &report, guards)
+            .map(|verdict| verdict.reason)
+            .unwrap_or_default()
+    };
+    let open = reason(&guards);
+    assert!(!open.contains("has not opted in"), "{open}");
+    guards.environment_requeue_clamped = true;
+    let clamped = reason(&guards);
+    assert!(clamped.contains("has not opted in"), "{clamped}");
 }

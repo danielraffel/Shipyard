@@ -1474,11 +1474,12 @@ pub(super) fn same_head_retry_verdict(
     }
     let run_gh = |args: &[String]| actions.run_gh(args).map_err(|error| error.to_string());
     match crate::environment_requeue::read_opt_in(&run_gh, &observation.repo, &observation.base) {
+        // A host autonomy clamp turns the opt-in off for this pass.
         Ok(opted_in) => crate::environment_requeue::assess_with(
             &run_gh,
             &observation.repo,
             report,
-            opted_in,
+            opted_in && !guards.environment_requeue_clamped,
             guards
                 .infra_only_retry
                 .then_some(guards.known_flaky_tests.as_slice()),

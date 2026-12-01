@@ -742,6 +742,7 @@ fn a_spent_budget_or_the_kill_switch_reads_nothing() {
 #[cfg(unix)]
 fn pass_args(apply: bool) -> StewardCommandArgs {
     StewardCommandArgs {
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec!["owner/repo".to_owned()],
         base: "main".to_owned(),
         opt_out_label: "steward:skip".to_owned(),
