@@ -5093,3 +5093,74 @@ fn pr_author_refuses_a_non_canonical_login() {
         "control: GraphQL's App login"
     );
 }
+
+/// Shipyard#1844: Shipyard's own base config lists no `human_reviewers`, so an
+/// APPROVED review or verdict marker from the owner's login (which automation
+/// also acts under) never approves a head, while the scheduled reviewer run's
+/// signed fleet verdict still does. Reads the checked-in config, so re-adding
+/// `human_reviewers = ["danielraffel"]` fails here.
+#[test]
+fn shipyards_own_config_counts_no_owner_login_approval() {
+    let config = include_str!("../../.shipyard/config.toml");
+    let table: toml::Table = config.parse().expect("toml");
+    let mut policy = ApprovalPolicy::from_table_for_repo(&table, "danielraffel/Shipyard", true);
+    assert!(policy.required);
+    assert!(policy.any_reviewer_but_author);
+    assert!(policy.validate().is_ok());
+    assert!(
+        policy.human_reviewer_logins.is_empty(),
+        "Shipyard's config lists no human_reviewers: {:?}",
+        policy.human_reviewer_logins
+    );
+    let owner_review = [
+        json!({"login": "danielraffel", "type": "User", "association": "OWNER",
+                               "at": "2026-12-01T06:00:00Z", "state": "APPROVED",
+                               "commit_id": HEAD}),
+    ];
+    let owner_marker = [person(
+        "danielraffel",
+        "OWNER",
+        &format!("verdict: APPROVE head:{HEAD}"),
+    )];
+    let signed = fleet(
+        "2026-12-01T06:24:29Z",
+        &format!(
+            "Reviewed.\n\nreviewer: infra-review2\n\
+             <!-- session: Daniels-Mac-Studio-m3/fleet-pass-reviewer-Daniels-Mac-Studio-m3-20261201T061608Z-13566 agent: infra-review2 -->\n\
+             verdict: APPROVE head:{HEAD}\n"
+        ),
+    );
+    let gate = |policy: &ApprovalPolicy, reviews: &[Value], comments: &[Value]| {
+        decide_for_author(
+            policy,
+            HEAD,
+            reviews,
+            comments,
+            &empty_queue(HEAD),
+            false,
+            Some("shipyard-local"),
+        )
+    };
+    super::with_host_sessions(None, || {
+        for source in [super::SignerSource::Host, super::SignerSource::Base] {
+            policy.signer_source = source;
+            assert!(
+                !gate(&policy, &owner_review, &[]).allows(),
+                "{source:?}: the owner's APPROVED review does not approve"
+            );
+            assert!(
+                !gate(&policy, &[], &owner_marker).allows(),
+                "{source:?}: the owner's verdict marker does not approve"
+            );
+            assert_eq!(
+                super::verdict_audit_events(HEAD, &owner_review, &[], &policy, None),
+                vec!["excluded_human_approval:danielraffel".to_owned()],
+                "{source:?}"
+            );
+            assert!(
+                gate(&policy, &[], std::slice::from_ref(&signed)).allows(),
+                "{source:?}: the signed fleet reviewer verdict approves"
+            );
+        }
+    });
+}
