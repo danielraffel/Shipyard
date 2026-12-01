@@ -132,7 +132,7 @@ pub(super) fn observe_repo_with_status_history(
 /// Fields `pr_next_action_snapshot` reads for one pull request: the census
 /// fields plus the state, diff size and merge time only a single-PR read
 /// needs.
-pub(super) const PR_VIEW_FIELDS: &str = "id,number,state,isDraft,baseRefName,headRefOid,headRefName,mergeStateStatus,autoMergeRequest,labels,author,changedFiles,mergedAt";
+pub(super) const PR_VIEW_FIELDS: &str = "id,number,state,isDraft,baseRefName,headRefOid,headRefName,mergeStateStatus,autoMergeRequest,labels,author,changedFiles,mergedAt,createdAt";
 
 /// One open pull request in the shape [`observe_repo`] gives a repository:
 /// the same policy and queue reads, one census row (`row`, a `gh pr view`
@@ -676,7 +676,7 @@ fn merge_queue_next_cursor(queue: &Value) -> Result<Option<&str>, String> {
 ///   page of pull requests requests over 500,000 possible nodes and GitHub
 ///   refuses the query outright. The only consumer is the owner fallback for an
 ///   owner wake, which [`hydrate_owner`] reads per pull request on demand.
-pub(super) const OPEN_PR_LIST_FIELDS: &str = "id,number,isDraft,baseRefName,headRefOid,headRefName,mergeStateStatus,autoMergeRequest,labels,author,changedFiles";
+pub(super) const OPEN_PR_LIST_FIELDS: &str = "id,number,isDraft,baseRefName,headRefOid,headRefName,mergeStateStatus,autoMergeRequest,labels,author,changedFiles,createdAt";
 
 /// Fields read per pull request to resolve the owner a wake is addressed to.
 pub(super) const OWNER_VIEW_FIELDS: &str = "body,commits";
@@ -961,6 +961,10 @@ fn rest_pull_request_row(value: &Value) -> Value {
             .cloned()
             .unwrap_or_else(|| Value::Array(Vec::new())),
     );
+    row.insert(
+        "createdAt".to_owned(),
+        value.get("created_at").cloned().unwrap_or(Value::Null),
+    );
     // Force the normal REST check/status hydration path below. The marker is
     // represented by the same 100-entry sentinel used for a truncated GraphQL
     // rollup, while parse_check ignores the null entries.
@@ -1025,6 +1029,10 @@ pub(super) fn parse_pr(row: &Value, positions: &BTreeMap<u64, u64>) -> Result<Ob
         queue_position: positions.get(&number).copied(),
         labels,
         checks,
+        created_at: row
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     };
     // A rollup that is present but at the page cap may be incomplete. A rollup
     // that is absent entirely was never observed, which is not the same as a

@@ -129,8 +129,8 @@ It reads an allowlist of sources each pass:
 - the tartci serving-truth episode file (`~/.tartci/state/serving-truth/serving-truth-episodes.json`)
   on each configured host, over ssh BatchMode (`local` reads the file directly);
   an episode is open until its `fixed_at` is set, never `events.jsonl`;
-- drain-watch's `stuck_approved`, `base_stalled`, `base_held` and
-  `merge_group_stalled` findings from `drain-watch-state.json`, once
+- drain-watch's `stuck_approved`, `base_stalled`, `base_held`,
+  `merge_group_stalled` and `merge_group_never_started` findings from `drain-watch-state.json`, once
   drain-watch has seen them twice. `base_held` is the base-poison hold keeping
   PRs out of the queue past `DRAIN_WATCH_BASE_HELD_MIN` (default 30); its
   comment leads with drain-watch's newest reading (repository, contexts, how

@@ -58,6 +58,7 @@ fn observed(number: u64, head_sha: String, checks: Vec<StewardCheck>) -> Observe
             queue_position: None,
             labels: Vec::new(),
             checks,
+            created_at: None,
         },
         check_rollup_maybe_truncated: false,
     }

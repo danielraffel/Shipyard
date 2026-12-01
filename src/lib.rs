@@ -47,6 +47,8 @@ pub mod capacity;
 pub mod changed_surface;
 /// Changelog tag graph extraction and markdown rendering.
 pub mod changelog;
+/// One event-scoped selector for the check run that decides a context.
+pub mod check_selector;
 /// Typed CI routing profile schema.
 pub mod ci_profile;
 /// The push fence: refuse a push to a branch another session has claimed.

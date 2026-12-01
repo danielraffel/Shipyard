@@ -11,23 +11,38 @@
 //! entry was dequeued by hand.
 //!
 //! **Detection** (always on, report only). For each queue entry with a merge
-//! group head ([`RepoObservation::merge_group_heads`]) and no active run on
-//! that head in the pass's run census, the group is read: its workflow runs,
-//! its check runs and its commit statuses ([`read_group`], three reads). A
-//! required context is present when a check run or status of that name
-//! exists from the app its rule names ([`present`]). When every run has
-//! completed and a required context is still absent ([`judge`]):
+//! group head ([`RepoObservation::merge_group_heads`]) and no active run of
+//! any event on that head in the pass's run census, the group is read: its
+//! `merge_group` workflow runs, its check runs and its commit statuses
+//! ([`read_group`], three reads when each listing fits one page), through
+//! [`crate::check_selector`]. Only the group's own `merge_group` runs can be a
+//! failed producer, so a merged group's later `push` run never dooms it. A
+//! required context is present when a check run of any event, or a status, of
+//! that name exists from the app its rule names ([`present`]), as GitHub's own
+//! rule reads it: here "absent" can dequeue, so doubt never reads as absent.
+//! A check run named for a required context that cannot be placed makes the
+//! group unread; a check run of any event still going makes it `Running`.
+//! When no `merge_group` run ever started on the head and a context is
+//! absent, the entry is **never started** once [`STALL_MINUTES`] have passed
+//! since it was enqueued: reported with its own token, never doomed or dequeued.
+//! When every run has completed and a required context is still absent
+//! ([`judge`]):
 //!
 //! * the entry is **doomed** at once when a completed run that produces the
 //!   context failed. A run produces a context when its workflow name or file
 //!   name, normalized, is the context, or when `[base_health.control_workflows]`
-//!   names its file for the context;
+//!   names its file for the context. A failed run is not the producer's
+//!   answer when a newer run of the same workflow file concluded `success`;
 //! * otherwise it is **stalled** once [`STALL_MINUTES`] have passed since the
 //!   last run completed.
 //!
-//! Either way the row's `blocked_on` becomes `merge_group_stalled:<context>`
-//! (counted in the pass summary) and the repository report gets a
-//! `merge-group-stalled ...` line. A run still going, or any read that
+//! A doomed or stalled row's `blocked_on` becomes
+//! `merge_group_stalled:<context>` (counted in the pass summary) and the
+//! repository report gets a `merge-group-stalled ...` line. A never-started
+//! row gets its own token, `merge_group_never_started:<context>`, and a
+//! `merge-group-never-started ...` line: the scheduling loop maps it to an
+//! infrastructure act (check runners and the trigger and report; the steward
+//! re-admits the same head), never to the defect-fix dequeue a stall gets. A run still going, or any read that
 //! failed, decides nothing; a failed read is reported as unread.
 //!
 //! **Act** (`[merge_queue] dequeue_doomed_groups`, `off | dry-run | on`,
@@ -48,6 +63,7 @@ use serde_json::Value;
 
 use super::{MutationApplyContext, ObservedPr, PrReport, RepoObservation, StewardLedger};
 use crate::base_health::PoisonHold;
+use crate::check_selector::{self, CheckEvent};
 use crate::merge_steward::{RequiredCheck, StewardDecision};
 
 /// Minutes after the last run completed before an absent context with no
@@ -80,6 +96,12 @@ pub(super) struct GroupFacts {
     pub(super) checks: Vec<(String, Option<u64>)>,
     /// Commit statuses: context and the app its creator acts for.
     pub(super) statuses: Vec<(String, Option<u64>)>,
+    /// A check run of any event on the head has not completed: some run is
+    /// still going, so nothing is decided yet.
+    pub(super) pending_checks: bool,
+    /// No `merge_group` workflow run was listed on the head: its workflows
+    /// never started, or have not started yet.
+    pub(super) no_group_runs: bool,
 }
 
 /// The run that should have produced a missing context, and failed.
@@ -112,6 +134,14 @@ pub(super) enum Verdict {
         /// Set when the run that produces a missing context failed.
         #[serde(skip_serializing_if = "Option::is_none")]
         doomed: Option<FailedProducer>,
+    },
+    /// No `merge_group` workflow run ever started on the head, a context is
+    /// absent, and [`STALL_MINUTES`] have passed since the entry was enqueued.
+    /// Reported, never dequeued: with no run of the group, nothing proves a
+    /// producer failed.
+    NeverStarted {
+        missing: Vec<String>,
+        since: Option<DateTime<Utc>>,
     },
 }
 
@@ -151,6 +181,30 @@ pub(super) fn present(facts: &GroupFacts, rule: &RequiredCheck) -> bool {
     facts.checks.iter().any(matches) || facts.statuses.iter().any(matches)
 }
 
+/// Whether a newer run of the same workflow on the head that concluded
+/// `success` replaced `run`. A newer run that was cancelled or skipped
+/// replaces nothing: it posts no context either. Workflows are told apart by
+/// file path, else by name; a run with neither is never superseded.
+fn superseded(run: &GroupRun, runs: &[GroupRun]) -> bool {
+    let key = |run: &GroupRun| {
+        if run.path.is_empty() {
+            run.name.clone()
+        } else {
+            run.path.clone()
+        }
+    };
+    let own = key(run);
+    !own.is_empty()
+        && runs.iter().any(|other| {
+            other.id > run.id
+                && key(other) == own
+                && other
+                    .conclusion
+                    .as_deref()
+                    .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("success"))
+        })
+}
+
 /// Judge one group head from facts read this pass.
 pub(super) fn judge(
     facts: &GroupFacts,
@@ -159,10 +213,11 @@ pub(super) fn judge(
     enqueued_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Verdict {
-    if facts
-        .runs
-        .iter()
-        .any(|run| !run.status.eq_ignore_ascii_case("completed"))
+    if facts.pending_checks
+        || facts
+            .runs
+            .iter()
+            .any(|run| !run.status.eq_ignore_ascii_case("completed"))
     {
         return Verdict::Running;
     }
@@ -173,6 +228,23 @@ pub(super) fn judge(
         .collect::<Vec<_>>();
     if missing.is_empty() {
         return Verdict::Complete;
+    }
+    let waited_since =
+        |since: DateTime<Utc>| now - since >= chrono::Duration::minutes(STALL_MINUTES);
+    if facts.no_group_runs {
+        // Nothing of the group's ran, so nothing can be doomed; after the
+        // usual wait the entry is still reported, so it is not invisible.
+        return if enqueued_at.is_some_and(waited_since) {
+            Verdict::NeverStarted {
+                missing,
+                since: enqueued_at,
+            }
+        } else {
+            Verdict::Watching {
+                missing,
+                since: enqueued_at,
+            }
+        };
     }
     let since = facts
         .runs
@@ -188,6 +260,7 @@ pub(super) fn judge(
                 run.conclusion
                     .as_deref()
                     .is_some_and(|conclusion| FAILED.contains(&conclusion))
+                    && !superseded(run, &facts.runs)
             })
             .find(|run| produces(run, context, producers))
             .map(|run| FailedProducer {
@@ -198,7 +271,7 @@ pub(super) fn judge(
                 url: run.url.clone(),
             })
     });
-    let waited = since.is_some_and(|since| now - since >= chrono::Duration::minutes(STALL_MINUTES));
+    let waited = since.is_some_and(waited_since);
     if doomed.is_some() || waited {
         Verdict::Stalled {
             missing,
@@ -225,50 +298,38 @@ fn time(value: Option<&Value>) -> Option<DateTime<Utc>> {
         .map(|at| at.with_timezone(&Utc))
 }
 
-/// Prove one page holds the whole answer: `total_count` must be present, a
-/// number, and no larger than the rows returned. Missing or malformed
-/// metadata cannot prove completeness, so the reading is refused.
-pub(super) fn complete_page(answer: &Value, rows: usize, what: &str) -> Result<(), String> {
-    let total = answer
-        .get("total_count")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| format!("{what} answer had no numeric total_count; refusing a reading that cannot be shown complete"))?;
-    if total > rows as u64 {
-        return Err(format!(
-            "more than one page of {what}; refusing a partial reading"
-        ));
-    }
-    Ok(())
-}
-
-/// The three reads for one group head. Any failure, or a page that may not
-/// hold everything, fails the whole reading: a partial reading decides
-/// nothing.
+/// The three reads for one group head: its `merge_group` workflow runs, its
+/// check runs and its commit statuses. Runs and check runs go through
+/// [`crate::check_selector`] and are read page by page; only the group's own
+/// runs are kept as runs, so another event's failed run is never a failed
+/// producer, while a check run of any event counts toward presence (see the
+/// module doc). A head with no `merge_group` run is read with
+/// [`GroupFacts::no_group_runs`] set. Any failure, a listing that cannot be
+/// shown complete, or a check run named for a required context that cannot
+/// be placed fails the whole reading: a partial reading decides nothing.
 pub(super) fn read_group(
     run_gh: &dyn Fn(&[String]) -> Result<String, String>,
     repo: &str,
     sha: &str,
+    required: &[RequiredCheck],
 ) -> Result<GroupFacts, String> {
-    let runs = read_json(
-        run_gh,
-        &format!("repos/{repo}/actions/runs?head_sha={sha}&per_page=100"),
-    )?;
-    let rows = runs
-        .get("workflow_runs")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "workflow runs answer had no workflow_runs".to_owned())?;
-    complete_page(&runs, rows.len(), "workflow runs")?;
-    let mut facts = GroupFacts::default();
-    for row in rows {
-        // The filter is GitHub's; re-check it so another commit's run never
-        // speaks for this head.
-        if !row
-            .get("head_sha")
-            .and_then(Value::as_str)
-            .is_some_and(|head| head.eq_ignore_ascii_case(sha))
-        {
-            continue;
-        }
+    let selected = check_selector::select_checks(run_gh, repo, sha, CheckEvent::MergeGroup)?;
+    if let Some(rule) = required
+        .iter()
+        .find(|rule| selected.unattributed_named(&rule.context, rule.app_id))
+    {
+        return Err(format!(
+            "a `{}` check run on {sha} has no readable check suite or integration; refusing to read the context as absent",
+            rule.context
+        ));
+    }
+    // No merge-group run at all: no producer can be blamed, so the group is
+    // never doomed; `judge` reports it as never started after the wait.
+    let mut facts = GroupFacts {
+        no_group_runs: selected.event_runs.suites.is_empty(),
+        ..GroupFacts::default()
+    };
+    for row in &selected.event_runs.runs {
         let text = |key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
         facts.runs.push(GroupRun {
             id: row
@@ -283,17 +344,25 @@ pub(super) fn read_group(
             url: text("html_url"),
         });
     }
-    let checks = read_json(
-        run_gh,
-        &format!("repos/{repo}/commits/{sha}/check-runs?per_page=100"),
-    )?;
-    let rows = checks
-        .get("check_runs")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "check runs answer had no check_runs".to_owned())?;
-    complete_page(&checks, rows.len(), "check runs")?;
-    facts.checks = rows
+    // GitHub's required-check rule matches a check run by commit, context and
+    // app, not by event: on a queued head another event's check run of that
+    // name satisfies it. So for presence, which here can lead to a dequeue,
+    // a foreign check run counts. Only which runs failed or are still going
+    // is scoped to the group's own `merge_group` runs.
+    facts.pending_checks = selected
+        .owned
         .iter()
+        .chain(&selected.foreign)
+        .chain(&selected.unattributed)
+        .any(|row| {
+            row.get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|status| !status.eq_ignore_ascii_case("completed"))
+        });
+    facts.checks = selected
+        .owned
+        .iter()
+        .chain(&selected.foreign)
         .filter_map(|row| {
             Some((
                 row.get("name")?.as_str()?.to_owned(),
@@ -380,6 +449,15 @@ impl StallPass {
                     ))
                 ));
             }
+            if let Verdict::NeverStarted { missing, since } = &entry.verdict {
+                lines.push(format!(
+                    "merge-group-never-started #{} group {} missing {} since {}",
+                    entry.pr,
+                    short(&entry.group_sha),
+                    missing.join(","),
+                    since.map_or_else(|| "unknown".to_owned(), |at| at.to_rfc3339()),
+                ));
+            }
         }
         for (pr, error) in &self.unread {
             lines.push(format!(
@@ -419,7 +497,9 @@ pub(super) fn observe(
             continue;
         };
         // Only a run still going means the group is still building; a
-        // completed run in the census must not suppress the reading.
+        // completed run in the census must not suppress the reading. A run of
+        // any event still going defers it: a `push` or dispatched run on the
+        // queue branch can still post a required context.
         if observation.runs.iter().any(|run| {
             run.head_sha.eq_ignore_ascii_case(group_sha)
                 && !run.status.eq_ignore_ascii_case("completed")
@@ -431,7 +511,12 @@ pub(super) fn observe(
             .get(&pr.fact.number)
             .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
             .map(|at| at.with_timezone(&Utc));
-        match read_group(run_gh, &observation.repo, group_sha) {
+        match read_group(
+            run_gh,
+            &observation.repo,
+            group_sha,
+            &observation.required_checks,
+        ) {
             Ok(facts) => {
                 let verdict = judge(
                     &facts,
@@ -502,6 +587,26 @@ pub(super) fn annotate_defect_fix(
 /// Mark stalled rows: `blocked_on` `merge_group_stalled:<context>`.
 pub(super) fn annotate(pass: &StallPass, reports: &mut [PrReport]) {
     for report in reports.iter_mut() {
+        if let Some(Entry {
+            verdict: Verdict::NeverStarted { missing, since },
+            group_sha,
+            ..
+        }) = pass.entries.get(&report.number)
+        {
+            // Its own token: the scheduling loop maps `merge_group_stalled`
+            // to a defect-fix dequeue, and a group whose workflows never
+            // started says nothing against the head. Drain watch and the
+            // release watchdog read this token as its own kind.
+            report.blocked.blocked_on = format!("merge_group_never_started:{}", missing.join(","));
+            report.blocked.since = since.map(|at| at.to_rfc3339());
+            report.blocked.since_source = Some("merge_group_enqueued");
+            report.blocked.blocked_detail = Some(format!(
+                "no merge_group workflow run started on group {} and `{}` never reported; check runners and the workflow trigger and report what blocks them; the steward re-admits the same head",
+                short(group_sha),
+                missing.join(",")
+            ));
+            continue;
+        }
         let Some(entry) = pass.stalled(report.number) else {
             continue;
         };

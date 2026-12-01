@@ -120,7 +120,7 @@ pub(in crate::app) fn read_probe_command<W: Write>(
                 "--repo",
                 &slug,
                 "--json",
-                "id,number,state,isDraft,baseRefName,headRefOid,headRefName,mergeStateStatus,autoMergeRequest,labels,author,changedFiles,mergedAt",
+                "id,number,state,isDraft,baseRefName,headRefOid,headRefName,mergeStateStatus,autoMergeRequest,labels,author,changedFiles,mergedAt,createdAt",
             ]),
         ),
         (

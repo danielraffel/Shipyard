@@ -513,38 +513,13 @@ esac
     assert_eq!(blocked.since.as_deref(), Some("2026-10-31T14:43:31Z"));
 }
 
-/// No open pull request is left out of the pass, and each carries a token,
-/// whatever its state. Dating reads that fail leave `since` null.
+/// One dry-run steward pass over `prs` with `actions` as GitHub.
 #[cfg(unix)]
-#[test]
-#[allow(clippy::too_many_lines)] // One fixture pass, asserted row by row.
-fn every_open_pull_request_in_a_pass_carries_a_token() {
-    let temp = tempfile::tempdir().expect("temp");
-    let actions = fake_gh(
-        &temp,
-        r#"
-case "$*" in
-  *"BASE_REF_CHANGED_EVENT"*) printf '%s' '{"data":{"repository":{"pullRequest":{"baseRefName":"main","timelineItems":{"filteredCount":0,"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}'; exit 0 ;;
-  *"commits/"*) printf '%s' '{"commit":{"committer":{"date":"2026-10-31T01:00:00Z"}}}' ;;
-  *"issues/5/events"*) printf 'owner-decision\t2026-10-31T05:00:00Z\n' ;;
-  *) echo "unreadable" >&2; exit 2 ;;
-esac
-"#,
-    );
-    let never_ran = json!([{"__typename": "CheckRun", "name": "macos [local]",
-        "status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": CHECKS_GREEN_AT}]);
-    let mut draft = pr_with(4, &[], "CLEAN", &green_rollup());
-    draft.fact.draft = true;
-    let mut unmanaged = pr_with(6, &[], "CLEAN", &green_rollup());
-    unmanaged.fact.author = Some("someone".to_owned());
-    let prs = vec![
-        pr_with(1, &[], "CLEAN", &never_ran),
-        pr_with(2, &[], "DIRTY", &green_rollup()),
-        pr_with(3, &[], "CLEAN", &green_rollup()),
-        draft,
-        pr_with(5, &["owner-decision"], "CLEAN", &green_rollup()),
-        unmanaged,
-    ];
+fn dry_run_pass(
+    actions: &GitHubActions,
+    temp: &tempfile::TempDir,
+    prs: Vec<ObservedPr>,
+) -> RepoReport {
     let mut observation = observation_for(prs[0].clone(), true);
     observation.prs = prs;
     let args = StewardCommandArgs {
@@ -574,7 +549,7 @@ esac
     };
     let mut ledger = StewardLedger::default();
     let (report, _, _) = apply_repo_plan(
-        &actions,
+        actions,
         &args,
         &observation,
         &temp.path().join("ledger.json"),
@@ -583,6 +558,44 @@ esac
         None,
         None,
     );
+    report
+}
+
+/// No open pull request is left out of the pass, and each carries a token,
+/// whatever its state. Dating reads that fail leave `since` null.
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn every_open_pull_request_in_a_pass_carries_a_token() {
+    let temp = tempfile::tempdir().expect("temp");
+    let actions = fake_gh(
+        &temp,
+        r#"
+case "$*" in
+  *"BASE_REF_CHANGED_EVENT"*) printf '%s' '{"data":{"repository":{"pullRequest":{"baseRefName":"main","timelineItems":{"filteredCount":0,"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}'; exit 0 ;;
+  *"commits/"*) printf '%s' '{"commit":{"committer":{"date":"2026-10-31T01:00:00Z"}}}' ;;
+  *"issues/5/events"*) printf 'owner-decision\t2026-10-31T05:00:00Z\n' ;;
+  *) echo "unreadable" >&2; exit 2 ;;
+esac
+"#,
+    );
+    let never_ran = json!([{"__typename": "CheckRun", "name": "macos [local]",
+        "status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": CHECKS_GREEN_AT}]);
+    let mut draft = pr_with(4, &[], "CLEAN", &green_rollup());
+    draft.fact.draft = true;
+    let mut unmanaged = pr_with(6, &[], "CLEAN", &green_rollup());
+    unmanaged.fact.author = Some("someone".to_owned());
+    let mut opened_late = pr_with(1, &[], "CLEAN", &never_ran);
+    opened_late.fact.created_at = Some("2026-10-31T02:30:00Z".to_owned());
+    let prs = vec![
+        opened_late,
+        pr_with(2, &[], "DIRTY", &green_rollup()),
+        pr_with(3, &[], "CLEAN", &green_rollup()),
+        draft,
+        pr_with(5, &["owner-decision"], "CLEAN", &green_rollup()),
+        unmanaged,
+    ];
+    let report = dry_run_pass(&actions, &temp, prs);
     let tokens: Vec<(u64, &str, Option<&str>)> = report
         .prs
         .iter()
@@ -597,7 +610,7 @@ esac
     assert_eq!(
         tokens,
         vec![
-            (1, "required_never_ran:macos", Some("2026-10-31T01:00:00Z")),
+            (1, "required_never_ran:macos", Some("2026-10-31T02:30:00Z")),
             (2, "merge_state:DIRTY", Some("2026-10-31T01:00:00Z")),
             (3, "approval_unread", Some(CHECKS_GREEN_AT)),
             (4, "draft", Some("2026-10-31T01:00:00Z")),
@@ -612,8 +625,8 @@ esac
     let rendered = serde_json::to_value(&report).expect("json");
     let first = &rendered["prs"][0];
     assert_eq!(first["blocked_on"], json!("required_never_ran:macos"));
-    assert_eq!(first["since"], json!("2026-10-31T01:00:00Z"));
-    assert_eq!(first["since_source"], json!("head_commit"));
+    assert_eq!(first["since"], json!("2026-10-31T02:30:00Z"));
+    assert_eq!(first["since_source"], json!("pr_opened"));
     assert!(rendered["blocked_summary"]["oldest"].is_array());
     // Each row names what the steward selected for every required rule, so a
     // rollout can see it pick the verdict App's status before a bind.
@@ -2187,6 +2200,12 @@ fn a_pending_review_status_does_not_hide_a_required_check_that_never_ran() {
         &stall,
     );
     assert!(next.action.contains("CI never started"), "{}", next.action);
+    // Pushing is the move that works. Dispatching is not offered:
+    // Generous-Corp/pulp's `drift-fast` and `workflow-lint` have no
+    // `workflow_dispatch`, and the `build.yml` run dispatched on pulp#13064
+    // never reached the pull request's rollup.
+    assert!(next.action.contains("push once"), "{}", next.action);
+    assert!(!next.action.contains("or dispatch"), "{}", next.action);
     // A head pushed moments ago has not been given time: the pending review
     // status keeps it pending, so a fresh push is not told its CI never ran.
     let mut fresh = pr.clone();
@@ -2412,4 +2431,462 @@ root = "test/ctest_script_inputs"
     assert_eq!(other.blocked_on, "required_failed:macos");
     let action = other.next_action.expect("next action").action;
     assert!(!action.contains("apply-derived"), "{action}");
+}
+
+/// Commit-status history rows as `repos/{repo}/commits/{sha}/statuses` lists
+/// them: `(id, context, state, created_at)`, posted by `github-actions[bot]`.
+fn rest_statuses(rows: &[(u64, &str, &str, &str)]) -> Vec<StewardCheck> {
+    rows.iter()
+        .filter_map(|(id, context, state, at)| {
+            crate::app::merge_steward_cmd::parse_rest_status(&json!({
+                "id": id, "context": context, "state": state,
+                "created_at": at, "updated_at": at,
+                "description": match (*context, *state) {
+                    ("Vellum trusted freeze", "pending") => "Validating with base-branch controls",
+                    ("Vellum trusted freeze", _) => "Trusted Vellum authority validation passed",
+                    _ => "awaiting reviewer verdict for head 64a8250eada9",
+                },
+                "creator": {"login": "github-actions[bot]", "id": 41_898_282},
+            }))
+        })
+        .collect()
+}
+
+fn waiting_token(pr: &ObservedPr, policy: &StewardPolicy) -> String {
+    let decision = classify_pr(&pr.fact, policy, &BTreeMap::new());
+    classify(
+        &RowFacts {
+            pr: &pr.fact,
+            decision: &decision,
+            mutation: None,
+            error: None,
+            approval: GateRead::Unread,
+            enqueued_at: None,
+            ejection: None,
+        },
+        policy,
+    )
+    .0
+    .blocked_on
+}
+
+/// Generous-Corp/pulp#13064 at head 64a8250e: its required rules, a reduced
+/// copy of its check runs (every one a required rule selects, plus a few
+/// others) and its full commit-status history, as REST listed them on
+/// 2026-11-30. REST's latest-only check-run list shows a later `review-verdict`
+/// attempt; the 04:09:20Z one is the time the 04:30Z tick reported as `since`.
+#[allow(clippy::too_many_lines)]
+fn pulp_13064_head() -> (StewardPolicy, ObservedPr) {
+    let mut policy = app_bound_policy(&[
+        "Build + prove + (owner-gated) deploy",
+        "Enforce version & skill sync",
+        "Vellum freeze",
+        "Vellum trusted freeze",
+        "drift-fast",
+        "macos",
+        "review-verdict",
+        "workflow-lint",
+    ]);
+    policy.approval_context = "review-verdict".to_owned();
+    let rollup = json!([
+        app_check(
+            "Build + prove + (owner-gated) deploy",
+            "COMPLETED",
+            Some("SUCCESS"),
+            "2026-11-29T01:54:42Z"
+        ),
+        app_check(
+            "Vellum freeze",
+            "COMPLETED",
+            Some("SUCCESS"),
+            "2026-11-29T01:43:42Z"
+        ),
+        app_check(
+            "workflow-lint",
+            "COMPLETED",
+            Some("SUCCESS"),
+            "2026-11-29T01:47:57Z"
+        ),
+        app_check(
+            "workflow-lint scope",
+            "COMPLETED",
+            Some("SUCCESS"),
+            "2026-11-29T01:42:11Z"
+        ),
+        app_check(
+            "build",
+            "COMPLETED",
+            Some("SUCCESS"),
+            "2026-11-29T01:58:45Z"
+        ),
+        app_check(
+            "Vellum trusted freeze",
+            "COMPLETED",
+            Some("SKIPPED"),
+            "2026-11-29T03:01:41Z"
+        ),
+        app_check(
+            "Trusted base executor",
+            "COMPLETED",
+            Some("SUCCESS"),
+            "2026-11-29T03:03:07Z"
+        ),
+        app_check(
+            "Version & skill sync checks",
+            "COMPLETED",
+            Some("SUCCESS"),
+            "2026-11-29T03:10:18Z"
+        ),
+        app_check(
+            "Enforce version & skill sync",
+            "COMPLETED",
+            Some("SUCCESS"),
+            "2026-11-29T03:10:22Z"
+        ),
+        app_check(
+            "review-verdict",
+            "COMPLETED",
+            Some("FAILURE"),
+            "2026-11-29T04:09:20Z"
+        ),
+    ]);
+    let mut pr = pr_with(13064, &[], "BLOCKED", &rollup);
+    pr.fact.checks.extend(rest_statuses(&[
+        (
+            60_138_492_376,
+            "review-verdict",
+            "pending",
+            "2026-11-29T08:33:20Z",
+        ),
+        (
+            60_138_481_313,
+            "review-verdict",
+            "pending",
+            "2026-11-29T08:32:54Z",
+        ),
+        (
+            60_135_392_694,
+            "review-verdict",
+            "pending",
+            "2026-11-29T06:28:28Z",
+        ),
+        (
+            60_135_381_648,
+            "review-verdict",
+            "pending",
+            "2026-11-29T06:28:01Z",
+        ),
+        (
+            60_135_024_194,
+            "review-verdict",
+            "pending",
+            "2026-11-29T06:13:14Z",
+        ),
+        (
+            60_135_015_893,
+            "review-verdict",
+            "pending",
+            "2026-11-29T06:12:54Z",
+        ),
+        (
+            60_132_084_912,
+            "review-verdict",
+            "pending",
+            "2026-11-29T04:09:17Z",
+        ),
+        (
+            60_132_075_607,
+            "review-verdict",
+            "pending",
+            "2026-11-29T04:08:54Z",
+        ),
+        (
+            60_131_000_711,
+            "review-verdict",
+            "pending",
+            "2026-11-29T03:24:09Z",
+        ),
+        (
+            60_130_991_448,
+            "review-verdict",
+            "pending",
+            "2026-11-29T03:23:47Z",
+        ),
+        (
+            60_130_629_443,
+            "review-verdict",
+            "pending",
+            "2026-11-29T03:09:03Z",
+        ),
+        (
+            60_130_620_577,
+            "review-verdict",
+            "pending",
+            "2026-11-29T03:08:41Z",
+        ),
+        (
+            60_130_480_407,
+            "Vellum trusted freeze",
+            "success",
+            "2026-11-29T03:03:04Z",
+        ),
+        (
+            60_130_477_722,
+            "Vellum trusted freeze",
+            "pending",
+            "2026-11-29T03:02:58Z",
+        ),
+        (
+            60_128_478_713,
+            "review-verdict",
+            "pending",
+            "2026-11-29T01:42:22Z",
+        ),
+    ]));
+    (policy, pr)
+}
+
+/// Generous-Corp/pulp#13064, head 64a8250e, 2026-11-29: GitHub retargeted the
+/// stacked child to `main` when its parent merged, and only the workflows that
+/// also trigger on `edited` ran. `drift-fast` and `macos` had no run, yet the
+/// steward read `required_pending` ("checks running, do not push") on 32 ticks
+/// from 03:03Z to 08:30Z. Every check run was complete. The REST status
+/// history still held the `pending` row `Vellum trusted freeze` posted six
+/// seconds before its `success` row, and that superseded row counted as work
+/// in flight. The thirteen pending `review-verdict` rows were already set
+/// aside on an old head.
+#[test]
+fn pulp_13064_a_superseded_pending_status_does_not_hide_checks_that_never_ran() {
+    let (policy, pr) = pulp_13064_head();
+    assert_eq!(
+        waiting_token(&pr, &policy),
+        "required_never_ran:drift-fast,macos"
+    );
+    // Control: while `Vellum trusted freeze` is still only pending (its
+    // newest row), its own workflow is running and the head stays pending.
+    let mut validating = pr.clone();
+    validating
+        .fact
+        .checks
+        .retain(|check| check.check_id != Some(60_130_480_407));
+    assert_eq!(waiting_token(&validating, &policy), "required_pending");
+}
+
+/// On an old head, a pending commit status that no required rule names is
+/// another tool's wait and does not keep a required context that never ran
+/// reading pending. A pending check run still does (a job `needs:` it), and
+/// on a fresh head the status still counts while CI starts.
+#[test]
+fn a_pending_status_no_rule_requires_does_not_hide_a_check_that_never_ran() {
+    let policy = app_bound_policy(&["macos", "lint"]);
+    let rollup = json!([app_check(
+        "lint",
+        "COMPLETED",
+        Some("SUCCESS"),
+        "2026-11-29T01:00:00Z"
+    )]);
+    let mut pr = pr_with(1, &[], "BLOCKED", &rollup);
+    pr.fact.checks.extend(rest_statuses(&[(
+        9,
+        "ci-cause",
+        "pending",
+        "2026-11-29T01:05:00Z",
+    )]));
+    assert_eq!(waiting_token(&pr, &policy), "required_never_ran:macos");
+    // Control: a non-required check run still in flight keeps it pending.
+    let mut running = pr.clone();
+    running.fact.checks.push(StewardCheck {
+        name: "classify".to_owned(),
+        source: StewardCheckSource::CheckRun,
+        app_id: Some(15368),
+        status: "IN_PROGRESS".to_owned(),
+        conclusion: None,
+        run_id: None,
+        observed_at: Some("2026-11-29T01:06:00Z".to_owned()),
+        check_id: Some(10),
+        description: None,
+    });
+    assert_eq!(waiting_token(&running, &policy), "required_pending");
+    // Control: on a head pushed moments ago the status still counts.
+    let mut fresh = pr.clone();
+    let now = Utc::now().to_rfc3339();
+    for check in &mut fresh.fact.checks {
+        check.observed_at = Some(now.clone());
+    }
+    assert_eq!(waiting_token(&fresh, &policy), "required_pending");
+}
+
+/// Generous-Corp/pulp#12799: the pull request was opened at 00:13:28Z on a
+/// commit dated 23:15:34Z the day before. Dated by the commit, its never-ran
+/// row was 58 minutes old, past the 30-minute dwell limit, at the steward's
+/// first sight, eleven seconds before GitHub created its first run. The wait
+/// starts no earlier than the pull request was opened.
+#[test]
+fn pulp_12799_a_never_ran_wait_starts_no_earlier_than_the_pull_request() {
+    assert_eq!(
+        blocked_on::never_ran_since(Some("2026-11-23T23:15:34Z"), Some("2026-11-24T00:13:28Z")),
+        Some(("2026-11-24T00:13:28Z".to_owned(), "pr_opened"))
+    );
+    // A head pushed after the pull request was opened (a rebase) dates from
+    // its own commit.
+    assert_eq!(
+        blocked_on::never_ran_since(Some("2026-11-24T02:00:00Z"), Some("2026-11-24T00:13:28Z")),
+        Some(("2026-11-24T02:00:00Z".to_owned(), "head_commit"))
+    );
+    assert_eq!(
+        blocked_on::never_ran_since(None, Some("2026-11-24T00:13:28Z")),
+        None,
+        "an unreadable commit leaves since unset, not the (possibly weeks old) creation"
+    );
+    // Without the creation time nothing bounds the committer date from
+    // below, so `since` stays unset and the dwell clock starts at the
+    // steward's first sighting.
+    assert_eq!(
+        blocked_on::never_ran_since(Some("2026-11-23T23:15:34Z"), None),
+        None
+    );
+}
+
+/// Generous-Corp/pulp#12799, #12856 and #12951 were each first seen seconds
+/// after they were opened, before GitHub had created any check, and read
+/// `required_never_ran`; each read pending on the next pass. A head with no
+/// check at all reads `required_pending` for [`blocked_on::FRESH_HEAD_GRACE`].
+#[test]
+fn pulp_12799_a_head_with_no_checks_yet_is_pending_while_ci_starts() {
+    let opened: DateTime<Utc> = "2026-11-24T00:13:28Z".parse().expect("time");
+    let pr = pr_with(12799, &[], "BLOCKED", &json!([]));
+    assert!(pr.fact.checks.is_empty());
+    let never_ran = || Stall {
+        blocked_on: "required_never_ran:drift-fast,macos".to_owned(),
+        since: Some("2026-11-24T00:13:28Z".to_owned()),
+        since_source: Some("pr_opened"),
+        ..Stall::default()
+    };
+    let settle = |stall: &mut Stall, pr: &ObservedPr, now: DateTime<Utc>| {
+        blocked_on::settle_fresh_head(stall, &pr.fact, now);
+    };
+    let mut seen = never_ran();
+    settle(&mut seen, &pr, opened + chrono::Duration::seconds(11));
+    assert_eq!(seen.blocked_on, "required_pending");
+    assert_eq!(seen.since.as_deref(), Some("2026-11-24T00:13:28Z"));
+    // Control: past the grace a head with no check never ran.
+    let mut late = never_ran();
+    settle(
+        &mut late,
+        &pr,
+        opened + blocked_on::FRESH_HEAD_GRACE + chrono::Duration::seconds(1),
+    );
+    assert_eq!(late.blocked_on, "required_never_ran:drift-fast,macos");
+    // Control: a head with checks is judged by them (a retarget leaves the
+    // old head's checks, and its age comes from those).
+    let with_checks = pr_with(12799, &[], "BLOCKED", &green_rollup());
+    let mut retargeted = never_ran();
+    settle(
+        &mut retargeted,
+        &with_checks,
+        opened + chrono::Duration::seconds(11),
+    );
+    assert_eq!(retargeted.blocked_on, "required_never_ran:drift-fast,macos");
+    // Control: an undated head is not known to be fresh.
+    let mut undated = never_ran();
+    undated.since = None;
+    settle(&mut undated, &pr, opened + chrono::Duration::seconds(11));
+    assert_eq!(undated.blocked_on, "required_never_ran:drift-fast,macos");
+    // Control: a committer date two days ahead of now (an author clock or a
+    // set `GIT_COMMITTER_DATE`) is not fresh; a head whose CI never starts
+    // must not read "checks running" until that date.
+    let mut future = never_ran();
+    future.since = Some("2026-11-26T00:13:28Z".to_owned());
+    settle(&mut future, &pr, opened + chrono::Duration::seconds(11));
+    assert_eq!(future.blocked_on, "required_never_ran:drift-fast,macos");
+    // Another app's status posted a second before GitHub Actions created its
+    // first run does not end the grace.
+    let mut bot_first = pr.clone();
+    bot_first.fact.checks.extend(rest_statuses(&[(
+        1,
+        "cubic",
+        "pending",
+        "2026-11-24T00:13:30Z",
+    )]));
+    let mut early = never_ran();
+    settle(
+        &mut early,
+        &bot_first,
+        opened + chrono::Duration::seconds(11),
+    );
+    assert_eq!(early.blocked_on, "required_pending");
+}
+
+/// The grace is applied by a steward pass, not only by its helper: a head
+/// opened seconds ago, with no check yet and an hour-old commit, reads
+/// `required_pending` in the pass report.
+#[cfg(unix)]
+#[test]
+fn a_pass_reads_a_just_opened_head_with_no_checks_as_pending() {
+    let temp = tempfile::tempdir().expect("temp");
+    let actions = fake_gh(
+        &temp,
+        r#"
+case "$*" in
+  *"BASE_REF_CHANGED_EVENT"*) printf '%s' '{"data":{"repository":{"pullRequest":{"baseRefName":"main","timelineItems":{"filteredCount":0,"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}'; exit 0 ;;
+  *"commits/"*) printf '%s' '{"commit":{"committer":{"date":"2026-10-31T01:00:00Z"}}}' ;;
+  *) echo "unreadable" >&2; exit 2 ;;
+esac
+"#,
+    );
+    let opened = (Utc::now() - chrono::Duration::seconds(11))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut fresh = pr_with(1, &[], "BLOCKED", &json!([]));
+    fresh.fact.created_at = Some(opened.clone());
+    let mut stale = pr_with(2, &[], "BLOCKED", &json!([]));
+    stale.fact.created_at = Some("2026-10-31T02:30:00Z".to_owned());
+    let report = dry_run_pass(&actions, &temp, vec![fresh, stale]);
+    let tokens: Vec<(u64, &str, Option<&str>)> = report
+        .prs
+        .iter()
+        .map(|pr| {
+            (
+                pr.number,
+                pr.blocked.blocked_on.as_str(),
+                pr.blocked.since.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tokens,
+        vec![
+            (1, "required_pending", Some(opened.as_str())),
+            (2, "required_never_ran:macos", Some("2026-10-31T02:30:00Z")),
+        ]
+    );
+}
+
+/// A status from another creator does not replace the bound app's pending
+/// row of the same context: the required-rule selection still picks the
+/// app's row, so the head is still running that check.
+#[test]
+fn a_later_status_from_another_creator_does_not_supersede_the_apps_pending_row() {
+    let policy = app_bound_policy(&["macos", "lint", "gate"]);
+    let rollup = json!([app_check(
+        "lint",
+        "COMPLETED",
+        Some("SUCCESS"),
+        "2026-11-29T01:00:00Z"
+    )]);
+    let mut pr = pr_with(1, &[], "BLOCKED", &rollup);
+    pr.fact.checks.extend(rest_statuses(&[(
+        5,
+        "gate",
+        "pending",
+        "2026-11-29T01:05:00Z",
+    )]));
+    assert_eq!(waiting_token(&pr, &policy), "required_pending");
+    pr.fact.checks.extend(
+        [json!({"id": 6, "context": "gate", "state": "success",
+                "created_at": "2026-11-29T01:06:00Z", "updated_at": "2026-11-29T01:06:00Z",
+                "creator": {"login": "alice", "id": 1}})]
+        .iter()
+        .filter_map(crate::app::merge_steward_cmd::parse_rest_status),
+    );
+    assert_eq!(waiting_token(&pr, &policy), "required_pending");
 }

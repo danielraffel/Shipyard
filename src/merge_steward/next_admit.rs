@@ -178,7 +178,7 @@ fn needs(input: &RankInput, tier: Tier) -> String {
             "merge_state" if token.ends_with("DIRTY") => "a conflict repair (merge the base in)",
             "held" => "a new head that answers the HOLD",
             "required_failed" => "a fix for the red required check",
-            "required_never_ran" => "the required check to be dispatched",
+            "required_never_ran" => "a merge of the base and a push, so the required checks run",
             "carries_unapproved_commits" => "the carried pull request to be approved or land",
             "required_pending" => "required checks to finish",
             "capacity_queued" => "a runner for the queued required checks",
@@ -243,6 +243,18 @@ mod tests {
 
     fn order(ranked: &[Ranked]) -> Vec<u64> {
         ranked.iter().map(|row| row.number).collect()
+    }
+
+    /// A never-ran head needs a merge of the base and a push. Several
+    /// required workflows cannot be dispatched (Generous-Corp/pulp's
+    /// `drift-fast`), and a dispatched run is not in the pull request rollup.
+    #[test]
+    fn a_never_ran_head_needs_a_push_not_a_dispatch() {
+        let mut row = input(40, false, OthersState::Pending);
+        row.token = "required_never_ran:drift-fast,macos".to_owned();
+        let ranked = rank(&[row]);
+        assert!(ranked[0].needs.contains("push"), "{:?}", ranked[0]);
+        assert!(!ranked[0].needs.contains("dispatch"), "{:?}", ranked[0]);
     }
 
     #[test]

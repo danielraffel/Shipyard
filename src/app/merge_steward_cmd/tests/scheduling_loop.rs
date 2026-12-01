@@ -59,6 +59,10 @@ fn every_blocked_on_token_maps_to_exactly_one_state_or_is_outside_the_loop() {
             "merge_group_stalled:framework-trusted-verify",
             Some(LoopState::StuckGroup),
         ),
+        (
+            "merge_group_never_started:framework-trusted-verify",
+            Some(LoopState::GroupNeverStarted),
+        ),
         ("transient_rerun", Some(LoopState::Tooling)),
         ("required_never_ran:macos", Some(LoopState::Tooling)),
         ("steward_error", Some(LoopState::Tooling)),
@@ -131,6 +135,11 @@ fn a_stuck_group_outranks_the_queue_and_a_quarantine_replaces_awaiting_review() 
     assert_eq!(
         state_for("merge_group_stalled:x", &queued, true),
         Some(LoopState::StuckGroup)
+    );
+    assert_eq!(
+        state_for("merge_group_never_started:x", &queued, true),
+        Some(LoopState::GroupNeverStarted),
+        "a group whose workflows never started outranks the queue too"
     );
     assert_eq!(state_for("queued", &queued, true), Some(LoopState::Queued));
     assert_eq!(
@@ -627,4 +636,47 @@ fn a_new_head_or_state_restarts_escalation_even_when_its_commit_date_is_old() {
         (state_change.level, state_change.since),
         (0, now().to_rfc3339())
     );
+}
+
+/// A merge group whose workflows never started is an infrastructure fault:
+/// the repair lane checks runners and the trigger and reports, the steward
+/// re-admits the same head, and it never gets the defect-fix dequeue a stuck group gets, which would keep an
+/// innocent head out of the queue.
+#[test]
+fn a_group_that_never_started_is_never_dequeued_as_a_defect() {
+    let queued = StewardDecision::Queued { position: 1 };
+    let state = state_for("merge_group_never_started:macos", &queued, false).expect("covered");
+    assert_ne!(state, LoopState::StuckGroup);
+    let row = scheduling_loop::row(state);
+    assert_eq!(row.state, LoopState::GroupNeverStarted);
+    assert!(!row.action.starts_with("dequeue"), "{}", row.action);
+    assert!(
+        row.action.contains("the steward re-admits the same head"),
+        "{}",
+        row.action
+    );
+    assert_ne!(
+        row.first,
+        LoopActor::Steward,
+        "the steward's act here is a dequeue"
+    );
+}
+
+/// Admission has exactly one writer, the steward. A state whose first actor
+/// is anyone else never tells that actor to enqueue.
+#[test]
+fn only_the_steward_is_told_to_enqueue() {
+    for row in &scheduling_loop::TABLE {
+        if row.first == LoopActor::Steward {
+            continue;
+        }
+        let action = row.action.to_ascii_lowercase();
+        assert!(
+            !action.contains("enqueue") && !action.contains("re-queue"),
+            "{:?} gives {:?} the act {:?}",
+            row.state,
+            row.first,
+            row.action
+        );
+    }
 }
