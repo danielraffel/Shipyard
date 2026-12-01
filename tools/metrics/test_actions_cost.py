@@ -256,7 +256,40 @@ class ApiBudget(unittest.TestCase):
         self.assertEqual(state["max"], 3)
 
 
+class Retry(unittest.TestCase):
+    def test_a_dropped_read_is_tried_again(self):
+        n = {"c": 0}
+
+        def fetch(path):
+            n["c"] += 1
+            if n["c"] < 3:
+                raise ac.pm.ReadError("reset")
+            return {"ok": 1}
+        ac.time.sleep, real = (lambda s: None), ac.time.sleep
+        try:
+            rd = ac.ActionsReader("o/r", tempfile.mkdtemp(), 100, fetch=fetch)
+            self.assertEqual(rd.get("x"), {"ok": 1})
+        finally:
+            ac.time.sleep = real
+
+
 class AllPrivate(unittest.TestCase):
+    def test_listing_mints_the_token_for_the_owners_anchor(self):
+        seen = {}
+
+        class P:
+            returncode, stdout, stderr = 0, '{"repositories": []}', ""
+
+        def fake(argv, **kw):
+            seen["env"] = kw.get("env", {}).get("GH_REPO")
+            return P()
+        real, ac.subprocess.run = ac.subprocess.run, fake
+        try:
+            ac.list_private("Generous-Corp")
+        finally:
+            ac.subprocess.run = real
+        self.assertEqual(seen["env"], "Generous-Corp/pulp")
+
     def test_list_private_paginates_and_keeps_only_private_repos_of_the_owner(self):
         pages = {1: [{"full_name": f"o/p{i}", "private": True} for i in range(99)] + [{"full_name": "o/pub", "private": False}],
                  2: [{"full_name": "o/last", "private": True}, {"full_name": "x/other", "private": True}]}
@@ -354,6 +387,11 @@ class Billing(unittest.TestCase):
         b = json.loads(out.read_text())["billing"]
         self.assertEqual(b["org"], "o")
         self.assertEqual(round(b["total"]["minutes"]), 160)
+
+    def test_check_skips_repos_of_other_owners(self):
+        b = self.report(D(2026, 11, 1), D(2026, 12, 1))
+        est = {"repos": {"o/gm": {"total": {"billed": 1}}, "other/x": {"total": {"billed": 50}}}}
+        self.assertEqual(list(ac.check_estimate(b, est, "o")), ["o/gm"])
 
     def test_compare_has_billing_deltas_per_day(self):
         a = ac.build_report({}, D(2026, 11, 1), D(2026, 11, 11))

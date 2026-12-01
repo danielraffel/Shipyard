@@ -38,6 +38,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 SCHEMA = "shipyard-actions-cost/v1"
@@ -196,6 +197,16 @@ def per_day(minutes, days):
 class ActionsReader(wc.CostReader):
     """The cost Reader with its cache kept private: directories 0700, files 0600."""
 
+    def get(self, path, tries=3):
+        """A read that survives a dropped connection: two more tries, two seconds apart."""
+        for n in range(tries):
+            try:
+                return super().get(path)
+            except pm.ReadError:
+                if n == tries - 1:
+                    raise
+                time.sleep(2)
+
     def save(self, kind, name, data):
         d = os.path.join(self.root, kind)
         try:
@@ -236,7 +247,7 @@ def list_private(owner, anchor=None, run=None, exclude=DEFAULT_EXCLUDE):
     anchor = anchor or APP_ANCHOR.get(owner)
     if not anchor:
         raise ValueError(f"no anchor repository known for {owner}; pass --anchor OWNER/REPO")
-    run = run or pm.gh_runner("app/" + anchor)
+    run = run or billing_fetch(owner, anchor)  # GH_REPO names the installation the token is minted for
     out, page = [], 1
     while True:
         d = run(f"installation/repositories?per_page=100&page={page}")
@@ -342,12 +353,14 @@ def billing_report(items, since, until, by=None):
             "total": total}
 
 
-def check_estimate(billing, estimate):
+def check_estimate(billing, estimate, org=None):
     """Per repository: GitHub's billed minutes next to this script's run-based estimate. Only repos of the org
     the billing report covers (`org/`) are checked."""
     rows = {}
     for full, s in estimate["repos"].items():
         name = full.split("/", 1)[1]
+        if org and full.split("/", 1)[0] != org:
+            continue  # the billing report does not cover this owner
         if "total" not in s or name not in billing["repos"] and not s["total"]["billed"]:
             continue
         b = billing["repos"].get(name, {"minutes": 0.0, "net": 0.0})
@@ -729,7 +742,8 @@ def main(argv=None, fetch=None, rate=None, billing_read=None):
                 else:
                     items = billing_items(a.billing_org, s, u, a.billing_read or billing_fetch(a.billing_org, a.anchor))
                 r["billing"] = billing_report(items, s, u, a.by)
-                r["billing"]["check"] = check_estimate(r["billing"], r)
+                org = a.billing_org or (items[0].get("organizationName") if items else None)
+                r["billing"]["check"] = check_estimate(r["billing"], r, org)
             except (pm.ReadError, ValueError, OSError) as e:
                 r["billing"] = {"error": str(e)}
             r["billing"]["org"] = a.billing_org or "csv:" + os.path.basename(a.billing_csv)
