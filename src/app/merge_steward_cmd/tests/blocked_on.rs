@@ -513,39 +513,13 @@ esac
     assert_eq!(blocked.since.as_deref(), Some("2026-10-31T14:43:31Z"));
 }
 
-/// No open pull request is left out of the pass, and each carries a token,
-/// whatever its state. Dating reads that fail leave `since` null.
+/// One dry-run steward pass over `prs` with `actions` as GitHub.
 #[cfg(unix)]
-#[test]
-#[allow(clippy::too_many_lines)]
-fn every_open_pull_request_in_a_pass_carries_a_token() {
-    let temp = tempfile::tempdir().expect("temp");
-    let actions = fake_gh(
-        &temp,
-        r#"
-case "$*" in
-  *"BASE_REF_CHANGED_EVENT"*) printf '%s' '{"data":{"repository":{"pullRequest":{"baseRefName":"main","timelineItems":{"filteredCount":0,"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}'; exit 0 ;;
-  *"commits/"*) printf '%s' '{"commit":{"committer":{"date":"2026-10-31T01:00:00Z"}}}' ;;
-  *"pulls/1") printf '%s' '{"number":1,"created_at":"2026-10-31T02:30:00Z"}' ;;
-  *"issues/5/events"*) printf 'owner-decision\t2026-10-31T05:00:00Z\n' ;;
-  *) echo "unreadable" >&2; exit 2 ;;
-esac
-"#,
-    );
-    let never_ran = json!([{"__typename": "CheckRun", "name": "macos [local]",
-        "status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": CHECKS_GREEN_AT}]);
-    let mut draft = pr_with(4, &[], "CLEAN", &green_rollup());
-    draft.fact.draft = true;
-    let mut unmanaged = pr_with(6, &[], "CLEAN", &green_rollup());
-    unmanaged.fact.author = Some("someone".to_owned());
-    let prs = vec![
-        pr_with(1, &[], "CLEAN", &never_ran),
-        pr_with(2, &[], "DIRTY", &green_rollup()),
-        pr_with(3, &[], "CLEAN", &green_rollup()),
-        draft,
-        pr_with(5, &["owner-decision"], "CLEAN", &green_rollup()),
-        unmanaged,
-    ];
+fn dry_run_pass(
+    actions: &GitHubActions,
+    temp: &tempfile::TempDir,
+    prs: Vec<ObservedPr>,
+) -> RepoReport {
     let mut observation = observation_for(prs[0].clone(), true);
     observation.prs = prs;
     let args = StewardCommandArgs {
@@ -574,7 +548,7 @@ esac
     };
     let mut ledger = StewardLedger::default();
     let (report, _, _) = apply_repo_plan(
-        &actions,
+        actions,
         &args,
         &observation,
         &temp.path().join("ledger.json"),
@@ -583,6 +557,44 @@ esac
         None,
         None,
     );
+    report
+}
+
+/// No open pull request is left out of the pass, and each carries a token,
+/// whatever its state. Dating reads that fail leave `since` null.
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn every_open_pull_request_in_a_pass_carries_a_token() {
+    let temp = tempfile::tempdir().expect("temp");
+    let actions = fake_gh(
+        &temp,
+        r#"
+case "$*" in
+  *"BASE_REF_CHANGED_EVENT"*) printf '%s' '{"data":{"repository":{"pullRequest":{"baseRefName":"main","timelineItems":{"filteredCount":0,"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}'; exit 0 ;;
+  *"commits/"*) printf '%s' '{"commit":{"committer":{"date":"2026-10-31T01:00:00Z"}}}' ;;
+  *"issues/5/events"*) printf 'owner-decision\t2026-10-31T05:00:00Z\n' ;;
+  *) echo "unreadable" >&2; exit 2 ;;
+esac
+"#,
+    );
+    let never_ran = json!([{"__typename": "CheckRun", "name": "macos [local]",
+        "status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": CHECKS_GREEN_AT}]);
+    let mut draft = pr_with(4, &[], "CLEAN", &green_rollup());
+    draft.fact.draft = true;
+    let mut unmanaged = pr_with(6, &[], "CLEAN", &green_rollup());
+    unmanaged.fact.author = Some("someone".to_owned());
+    let mut opened_late = pr_with(1, &[], "CLEAN", &never_ran);
+    opened_late.fact.created_at = Some("2026-10-31T02:30:00Z".to_owned());
+    let prs = vec![
+        opened_late,
+        pr_with(2, &[], "DIRTY", &green_rollup()),
+        pr_with(3, &[], "CLEAN", &green_rollup()),
+        draft,
+        pr_with(5, &["owner-decision"], "CLEAN", &green_rollup()),
+        unmanaged,
+    ];
+    let report = dry_run_pass(&actions, &temp, prs);
     let tokens: Vec<(u64, &str, Option<&str>)> = report
         .prs
         .iter()
@@ -2722,7 +2734,8 @@ fn pulp_12799_a_never_ran_wait_starts_no_earlier_than_the_pull_request() {
     );
     assert_eq!(
         blocked_on::never_ran_since(None, Some("2026-11-24T00:13:28Z")),
-        Some(("2026-11-24T00:13:28Z".to_owned(), "pr_opened"))
+        None,
+        "an unreadable commit leaves since unset, not the (possibly weeks old) creation"
     );
     // Without the creation time nothing bounds the committer date from
     // below, so `since` stays unset and the dwell clock starts at the
@@ -2778,4 +2791,101 @@ fn pulp_12799_a_head_with_no_checks_yet_is_pending_while_ci_starts() {
     undated.since = None;
     settle(&mut undated, &pr, opened + chrono::Duration::seconds(11));
     assert_eq!(undated.blocked_on, "required_never_ran:drift-fast,macos");
+    // Control: a committer date two days ahead of now (an author clock or a
+    // set `GIT_COMMITTER_DATE`) is not fresh; a head whose CI never starts
+    // must not read "checks running" until that date.
+    let mut future = never_ran();
+    future.since = Some("2026-11-26T00:13:28Z".to_owned());
+    settle(&mut future, &pr, opened + chrono::Duration::seconds(11));
+    assert_eq!(future.blocked_on, "required_never_ran:drift-fast,macos");
+    // Another app's status posted a second before GitHub Actions created its
+    // first run does not end the grace.
+    let mut bot_first = pr.clone();
+    bot_first.fact.checks.extend(rest_statuses(&[(
+        1,
+        "cubic",
+        "pending",
+        "2026-11-24T00:13:30Z",
+    )]));
+    let mut early = never_ran();
+    settle(
+        &mut early,
+        &bot_first,
+        opened + chrono::Duration::seconds(11),
+    );
+    assert_eq!(early.blocked_on, "required_pending");
+}
+
+/// The grace is applied by a steward pass, not only by its helper: a head
+/// opened seconds ago, with no check yet and an hour-old commit, reads
+/// `required_pending` in the pass report.
+#[cfg(unix)]
+#[test]
+fn a_pass_reads_a_just_opened_head_with_no_checks_as_pending() {
+    let temp = tempfile::tempdir().expect("temp");
+    let actions = fake_gh(
+        &temp,
+        r#"
+case "$*" in
+  *"BASE_REF_CHANGED_EVENT"*) printf '%s' '{"data":{"repository":{"pullRequest":{"baseRefName":"main","timelineItems":{"filteredCount":0,"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}'; exit 0 ;;
+  *"commits/"*) printf '%s' '{"commit":{"committer":{"date":"2026-10-31T01:00:00Z"}}}' ;;
+  *) echo "unreadable" >&2; exit 2 ;;
+esac
+"#,
+    );
+    let opened = (Utc::now() - chrono::Duration::seconds(11))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut fresh = pr_with(1, &[], "BLOCKED", &json!([]));
+    fresh.fact.created_at = Some(opened.clone());
+    let mut stale = pr_with(2, &[], "BLOCKED", &json!([]));
+    stale.fact.created_at = Some("2026-10-31T02:30:00Z".to_owned());
+    let report = dry_run_pass(&actions, &temp, vec![fresh, stale]);
+    let tokens: Vec<(u64, &str, Option<&str>)> = report
+        .prs
+        .iter()
+        .map(|pr| {
+            (
+                pr.number,
+                pr.blocked.blocked_on.as_str(),
+                pr.blocked.since.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tokens,
+        vec![
+            (1, "required_pending", Some(opened.as_str())),
+            (2, "required_never_ran:macos", Some("2026-10-31T02:30:00Z")),
+        ]
+    );
+}
+
+/// A status from another creator does not replace the bound app's pending
+/// row of the same context: the required-rule selection still picks the
+/// app's row, so the head is still running that check.
+#[test]
+fn a_later_status_from_another_creator_does_not_supersede_the_apps_pending_row() {
+    let policy = app_bound_policy(&["macos", "lint", "gate"]);
+    let rollup = json!([app_check(
+        "lint",
+        "COMPLETED",
+        Some("SUCCESS"),
+        "2026-11-29T01:00:00Z"
+    )]);
+    let mut pr = pr_with(1, &[], "BLOCKED", &rollup);
+    pr.fact.checks.extend(rest_statuses(&[(
+        5,
+        "gate",
+        "pending",
+        "2026-11-29T01:05:00Z",
+    )]));
+    assert_eq!(waiting_token(&pr, &policy), "required_pending");
+    pr.fact.checks.extend(
+        [json!({"id": 6, "context": "gate", "state": "success",
+                "created_at": "2026-11-29T01:06:00Z", "updated_at": "2026-11-29T01:06:00Z",
+                "creator": {"login": "alice", "id": 1}})]
+        .iter()
+        .filter_map(crate::app::merge_steward_cmd::parse_rest_status),
+    );
+    assert_eq!(waiting_token(&pr, &policy), "required_pending");
 }

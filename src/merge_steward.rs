@@ -280,6 +280,8 @@ pub struct StewardPullRequest {
     pub labels: Vec<String>,
     /// Current-head checks.
     pub checks: Vec<StewardCheck>,
+    /// When the pull request was opened (`createdAt`), when observed.
+    pub created_at: Option<String>,
 }
 
 /// Repository merge-governance facts.

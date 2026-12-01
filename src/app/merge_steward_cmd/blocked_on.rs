@@ -8,8 +8,9 @@
 //! one stable token, and `since`, when that state began, both derived from the
 //! reads the pass already made. Only a state no read dated (a draft, a merge
 //! conflict, a check that never ran) costs one more read: the head commit's
-//! time, or the time a skip label was added. A check that never ran also reads
-//! the pull request's creation time, so its wait never starts before it.
+//! time, or the time a skip label was added. A check that never ran is also
+//! floored by the pull request's creation time, which the census listing
+//! already carries, so its wait never starts before it.
 //!
 //! The token vocabulary is documented in `docs/automated-draining.md`.
 
@@ -1187,9 +1188,11 @@ fn waiting_required(
     )
 }
 
-/// A commit status an equal-context row posted later replaces. GitHub decides
-/// a status context by its newest row; the REST history the census reads keeps
-/// the older ones.
+/// A commit status a later row of the same context and the same app replaces.
+/// GitHub decides a status context by its newest row; the REST history the
+/// census reads keeps the older ones. A row from another creator does not
+/// replace it, since [`selected_required_check`] would still select the bound
+/// app's row.
 fn superseded_status(
     checks: &[crate::merge_steward::StewardCheck],
     check: &crate::merge_steward::StewardCheck,
@@ -1199,6 +1202,7 @@ fn superseded_status(
         && checks.iter().any(|other| {
             other.source == StatusContext
                 && other.name.eq_ignore_ascii_case(&check.name)
+                && other.app_id == check.app_id
                 && crate::merge_steward::cmp_recency(other, check) == std::cmp::Ordering::Greater
         })
 }
@@ -1605,10 +1609,11 @@ fn fill_since(
             // The committer date is the author's clock: a pull request opened
             // on an hour-old commit read as an hour overdue before GitHub had
             // created its first check (Generous-Corp/pulp#12799). The clock
-            // starts no earlier than the pull request was opened, and stays
-            // unset when that cannot be read, so the dwell clock starts at the
-            // steward's first sighting instead.
-            let opened = pr_opened_time(actions, repo, pr.fact.number);
+            // starts no earlier than the pull request was opened (`createdAt`,
+            // from the census listing), and stays unset unless both times are
+            // known, so the dwell clock starts at the steward's first sighting
+            // instead.
+            let opened = pr.fact.created_at.clone();
             let pushed = head_commit_time(actions, repo, &pr.fact.head_sha);
             match never_ran_since(pushed.as_deref(), opened.as_deref()) {
                 Some((since, source)) => (Some(since), source),
@@ -1636,8 +1641,9 @@ fn is_never_ran(token: &str) -> bool {
 
 /// When a never-ran head's wait began: the later of its committer date and the
 /// pull request's creation, since a check can only be expected once both the
-/// commit and the pull request exist, with its `since_source`. `None` without
-/// the creation time.
+/// commit and the pull request exist, with its `since_source`. `None` unless
+/// both were read: either alone can predate the wait by weeks (an old pull
+/// request with a new head, or an old commit in a new pull request).
 pub(super) fn never_ran_since(
     pushed: Option<&str>,
     opened: Option<&str>,
@@ -1648,9 +1654,11 @@ pub(super) fn never_ran_since(
             .map(|at| at.with_timezone(&Utc))
     };
     let opened_at = parse(opened?)?;
-    let (since, source) = match pushed.and_then(parse) {
-        Some(pushed) if pushed > opened_at => (pushed, "head_commit"),
-        _ => (opened_at, "pr_opened"),
+    let pushed_at = parse(pushed?)?;
+    let (since, source) = if pushed_at > opened_at {
+        (pushed_at, "head_commit")
+    } else {
+        (opened_at, "pr_opened")
     };
     Some((
         since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -1658,41 +1666,37 @@ pub(super) fn never_ran_since(
     ))
 }
 
-/// How long a head with no check or status at all reads `required_pending`
-/// rather than `required_never_ran` after its pull request was opened or the
-/// head was pushed. GitHub created the first run 4 to 11 seconds after the
+/// How long a never-ran head with no check or status older than this reads
+/// `required_pending` rather than `required_never_ran`, measured from its
+/// `since` (the later of the pull request's creation and the head's committer
+/// date; GitHub gives no push time). GitHub created the first run 4 to 11 seconds after the
 /// pull request on Generous-Corp/pulp#12799, #12856 and #12951, each of which
 /// the steward first saw before any check existed and called never-ran; five
 /// minutes covers a slow event delivery and still names a head whose CI never
 /// started on the next pass.
 pub(super) const FRESH_HEAD_GRACE: Duration = Duration::minutes(5);
 
-/// A head with zero checks whose wait began less than [`FRESH_HEAD_GRACE`]
-/// ago has not been given time to start CI: it reads `required_pending`.
+/// A head whose wait began less than [`FRESH_HEAD_GRACE`] ago, and that has
+/// no check older than that, has not been given time to start CI: it reads
+/// `required_pending`. An unrelated app's status posted a second before
+/// GitHub Actions created its first run does not end the grace; a retargeted
+/// head keeps its old checks and is judged by them. A `since` in the future
+/// (an author clock or `GIT_COMMITTER_DATE` ahead of now) is not fresh: its
+/// age is unknown, and a head whose CI never starts must not read "checks
+/// running" until that date.
 pub(super) fn settle_fresh_head(blocked: &mut Stall, pr: &StewardPullRequest, now: DateTime<Utc>) {
-    if !is_never_ran(&blocked.blocked_on) || !pr.checks.is_empty() {
+    if !is_never_ran(&blocked.blocked_on) || head_older_than(pr, now, FRESH_HEAD_GRACE) {
         return;
     }
     let fresh = blocked
         .since
         .as_deref()
         .and_then(|since| DateTime::parse_from_rfc3339(since).ok())
-        .is_some_and(|since| now - since.with_timezone(&Utc) < FRESH_HEAD_GRACE);
+        .map(|since| now - since.with_timezone(&Utc))
+        .is_some_and(|age| Duration::zero() <= age && age < FRESH_HEAD_GRACE);
     if fresh {
         "required_pending".clone_into(&mut blocked.blocked_on);
     }
-}
-
-fn pr_opened_time(actions: &GitHubActions, repo: &str, number: u64) -> Option<String> {
-    gh_json(
-        actions,
-        &["api".to_owned(), format!("repos/{repo}/pulls/{number}")],
-        "pull request creation time",
-    )
-    .ok()?
-    .get("created_at")
-    .and_then(serde_json::Value::as_str)
-    .map(str::to_owned)
 }
 
 fn head_commit_time(actions: &GitHubActions, repo: &str, head: &str) -> Option<String> {

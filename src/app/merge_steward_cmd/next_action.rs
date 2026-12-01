@@ -867,6 +867,7 @@ mod tests {
             queue_position: None,
             labels: Vec::new(),
             checks: Vec::new(),
+            created_at: None,
         }
     }
 

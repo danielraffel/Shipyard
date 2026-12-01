@@ -1345,6 +1345,7 @@ mod tests {
                         description: None,
                     })
                     .collect(),
+                created_at: None,
             },
             check_rollup_maybe_truncated: false,
         }

@@ -175,6 +175,7 @@ fn invalid_pr_head_skips_app_identity_hydration_without_blocking_repo() {
             queue_position: None,
             labels: Vec::new(),
             checks: Vec::new(),
+            created_at: None,
         },
         check_rollup_maybe_truncated: false,
     }];
@@ -393,7 +394,7 @@ fn current_head_check_transport_preserves_producer_identity() {
 /// Rows below follow that real shape.
 #[cfg(unix)]
 const REST_LIST_ROWS: &str = r#"[
-{"node_id":"PR_ready","number":42,"draft":false,"base":{"ref":"main"},"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref":"feature"},"auto_merge":null,"labels":[{"name":"managed"}]},
+{"node_id":"PR_ready","number":42,"created_at":"2026-11-24T00:13:28Z","draft":false,"base":{"ref":"main"},"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref":"feature"},"auto_merge":null,"labels":[{"name":"managed"}]},
 {"node_id":"PR_draft","number":43,"draft":true,"base":{"ref":"main"},"head":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","ref":"draft"},"auto_merge":null,"labels":[]},
 {"node_id":"PR_queued","number":44,"draft":false,"base":{"ref":"main"},"head":{"sha":"cccccccccccccccccccccccccccccccccccccccc","ref":"queued"},"auto_merge":null,"labels":[]}
 ]"#;
@@ -426,6 +427,11 @@ esac
     assert_eq!(prs[0].fact.head_sha, "a".repeat(40));
     assert_eq!(prs[0].fact.head_branch, "feature");
     assert_eq!(prs[0].fact.labels, vec!["managed"]);
+    // The creation time dates a never-ran row without another read.
+    assert_eq!(
+        prs[0].fact.created_at.as_deref(),
+        Some("2026-11-24T00:13:28Z")
+    );
     assert!(prs[0].check_rollup_maybe_truncated);
     // The candidate's state comes from `pulls/{n}` and is arm-ready.
     assert!(crate::auto_arm::merge_state_is_arm_ready(
@@ -1342,6 +1348,7 @@ fn open_pr_list_fields_carry_no_nested_or_heavy_connections() {
             "labels",
             "author",
             "changedFiles",
+            "createdAt",
         ]
     );
 }
@@ -1357,7 +1364,7 @@ fn bulk_pull_request_read_requests_the_pinned_fields_and_leaves_owner_open() {
         &format!(
             r#"
 case "$*" in
-  "pr list "*) printf '%s\n' "$*" >> '{root}/list-args'; printf '%s' '[{{"id":"PR_a","number":1,"isDraft":false,"baseRefName":"main","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRefName":"a","mergeStateStatus":"CLEAN","autoMergeRequest":null,"labels":[],"author":{{"login":"alice"}}}},{{"id":"PR_b","number":2,"isDraft":false,"baseRefName":"main","headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","headRefName":"b","mergeStateStatus":"CLEAN","autoMergeRequest":null,"labels":[],"author":{{"login":"bob"}}}}]' ;;
+  "pr list "*) printf '%s\n' "$*" >> '{root}/list-args'; printf '%s' '[{{"id":"PR_a","number":1,"isDraft":false,"baseRefName":"main","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRefName":"a","mergeStateStatus":"CLEAN","autoMergeRequest":null,"labels":[],"author":{{"login":"alice"}},"createdAt":"2026-11-24T00:13:28Z"}},{{"id":"PR_b","number":2,"isDraft":false,"baseRefName":"main","headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","headRefName":"b","mergeStateStatus":"CLEAN","autoMergeRequest":null,"labels":[],"author":{{"login":"bob"}}}}]' ;;
   *) printf '%s' '{{}}' ;;
 esac
 "#
@@ -1376,6 +1383,10 @@ esac
     assert_eq!(prs.len(), 2);
     assert_eq!(prs[0].owner, None, "no whence and no commits: undecided");
     assert_eq!(prs[0].fact.author.as_deref(), Some("alice"));
+    assert_eq!(
+        prs[0].fact.created_at.as_deref(),
+        Some("2026-11-24T00:13:28Z")
+    );
     assert_eq!(prs[1].owner, None, "owner is resolved lazily from PR view");
 }
 

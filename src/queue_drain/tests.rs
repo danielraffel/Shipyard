@@ -54,6 +54,7 @@ fn pr(number: u64, head: &str, merge_state: &str, checks: Vec<StewardCheck>) -> 
             queue_position: None,
             labels: Vec::new(),
             checks,
+            created_at: None,
         },
         title: format!("PR {number}"),
         body: String::new(),

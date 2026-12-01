@@ -5473,4 +5473,3 @@ mod tests {
         assert_eq!(parse_github_repo_slug("file:///tmp/repo"), None);
     }
 }
-
