@@ -229,7 +229,7 @@ pub(super) struct ReadyReads<'a> {
 /// The steward's fleet list: `$SHIPYARD_STEWARD_FLEET_REPOS`, else
 /// `~/.local/share/shipyard-steward/fleet-repos.txt`, the file the tick and
 /// the standing reviewer read. Missing or unreadable is an error.
-pub(super) fn fleet_repos() -> Result<Vec<String>, String> {
+pub(crate) fn fleet_repos() -> Result<Vec<String>, String> {
     let path = std::env::var_os("SHIPYARD_STEWARD_FLEET_REPOS")
         .filter(|value| !value.is_empty())
         .map_or_else(

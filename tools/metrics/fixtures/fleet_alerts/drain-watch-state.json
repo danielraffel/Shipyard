@@ -3,6 +3,7 @@
     "stuck_approved:Generous-Corp/vellum#811@9b593b9ade4a": {"runs": 98, "issue": 1730, "evidence": ["Generous-Corp/vellum#811 head 9b593b9ade4a blocked_on DIRTY since 2026-11-26T10:00:00Z"]},
     "base_stalled:Generous-Corp/pulp@abc123def456": {"runs": 3, "issue": 1731, "evidence": ["Generous-Corp/pulp base abc123def456 oldest eligible PR #9 age=50m"]},
     "merge_group_stalled:Generous-Corp/pulp": {"runs": 2, "issue": null, "evidence": []},
+    "merge_group_never_started:Generous-Corp/vellum": {"runs": 2, "issue": null, "evidence": ["Generous-Corp/vellum#406 merge_group_never_started:framework-trusted-verify since 2026-11-30T04:00:00+00:00"]},
     "base_held:Generous-Corp/vellum": {"runs": 2, "issue": 1805, "detail": "Generous-Corp/vellum base poisoned on provenance-verify: merge queue admission held 35m+ (since 2026-11-30T04:51+00:00), 2 PR(s) held: Generous-Corp/vellum#868, Generous-Corp/vellum#869; provenance-verify cause: `observatory-verify concluded 'failure'; provenance-verify is the required observatory gate`", "evidence": ["Generous-Corp/vellum held_base_poisoned:provenance-verify since 2026-11-30T04:51+00:00", "Generous-Corp/vellum provenance-verify cause: `observatory-verify concluded 'failure'; provenance-verify is the required observatory gate`"]},
     "stuck_approved:Generous-Corp/vellum#900@aaaaaaaaaaaa": {"runs": 1, "issue": null, "evidence": []},
     "pass_fault:lane:PermissionError": {"runs": 40, "issue": 1740, "evidence": []},

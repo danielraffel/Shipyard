@@ -99,6 +99,12 @@ retargeted automatically.
 
 The steward clears a stale `stacked:<n>` label: when PR `<n>` is merged or closed and the labelled PR targets the steward's base, the pass removes the label and reports `stacked_label_cleared=#<pr>`; an unreadable parent or child keeps it. A retargeted head whose required checks never ran reads `required_never_ran` with actor `repair`: the repair lane merges `origin/<base>` once and pushes so they run (the steward does not push; the base change already voided the approval).
 
+## Autonomy mode: `[autonomy]` and `shipyard autonomy status`
+
+A repository's base `.shipyard/config.toml` may carry `[autonomy] mode = "off" | "shadow" | "full"` and an `epoch`. Absent or malformed means `off`, which changes nothing. `shadow` moves preset knobs left unset to their recording value (today only `mq_stall_recover = "shadow"` on a merge-queue base); `full` acts only for knobs in the compiled `GRADUATED` list, which is empty, so `full` behaves like `shadow`. An explicit key always wins over the mode, and the mode never sets an approval, reviewer, governance or machine-only key.
+
+`KNOBS` in `src/autonomy.rs` classifies every knob into four groups: A safety and restrictions (never lowered), B landing (runs under off), C autonomous acts (a host clamp forces them down), D signals (always run). `shipyard autonomy status --repo OWNER/REPO [--json]` prints, per knob, the group, the explicit value, the mode value, the effective value and its source, from the snapshot the steward's `--apply` pass writes (`<state>/autonomy/<owner>__<repo>.status.json`); it makes no GitHub read. `--all` lists every fleet repository; `--config-file PATH [--merge-queue]` resolves a local config before it merges. Never turn the mode on by hand-editing the base config outside a reviewed pull request. See `docs/autonomy-mode.md`.
+
 ## Overdue pull requests and what lands next: `shipyard overdue`, `shipyard next`
 
 `shipyard fleet-report [--format md|json] [--hosts-file PATH]` combines the
@@ -1117,6 +1123,25 @@ quarantined after a failed rollback and the tag that failure made terminal.
 Fields written by earlier releases (attempt counts, `last_outcome`, alert
 bookkeeping) are ignored on read and dropped on the next write. A change that leaves the ledger as it was writes
 nothing.
+
+## One check-run selector per event
+
+`src/check_selector.rs` (`select_checks(gh, repo, sha, CheckEvent)`) is the
+shared reader for "which check run decides this context on this commit, for
+this event". It lists `actions/runs?head_sha=<sha>&event=<event>` (re-checking
+head and event) and the commit's check runs (up to 5 pages each, numeric
+`total_count` required on every page; a changed count or repeated id between
+pages, or an event run without `check_suite_id`, is an error), counts a GitHub
+Actions check run only inside the event's check suites, keeps runs with no
+suite or app apart as `unattributed` and other events' as `foreign`, and `newest(context, app)` returns the largest check-run id
+(`cmp_id_then_time`). Any unreadable or incomplete page is an `Err`. Callers
+decide what an empty suite set or an unattributed row means:
+`base_health::merge_group` treats no suite as unread and an unattributed row
+as no verdict; `merge_group_stall` treats an unattributed row named for a required context
+as unread, no suite as never started (reported, never doomed), and a foreign
+row as present. A new reader that judges a merge group, or the
+base tip's `push` verdict, should go through it rather than reading
+`commits/<sha>/check-runs` by SHA alone.
 
 ## A missing key is not an empty list
 
@@ -4043,6 +4068,13 @@ status (newest wins), as GitHub does: a status created by
 status of that name from anyone else never does. So a repository whose job
 posting the context was renamed still admits on the status alone, instead of
 reporting `required_never_ran:<context>` while GitHub shows the rule green.
+`required_never_ran` counts only the newest commit status of a context (from
+the same creator) as running, and on a head older than 10 minutes ignores a
+pending status no required rule names. A head with no check older than 5
+minutes reads `required_pending` for 5 minutes from its `since`, the later of
+the pull request's creation and the head's committer date (never a future
+one), and a never-ran row's `since` is null unless both are known. Its next action is to merge the base once
+and push; dispatching the workflow is not offered.
 
 - **Disarm (always live).** An armed native auto-merge request on such a head
   is disabled (`disarmed_stale_auto_merge:<sha>`, audit
@@ -6357,7 +6389,10 @@ still `quarantined`.
 
 `src/app/merge_steward_cmd/scheduling_loop.rs`: the loop contract
 (docs/scheduling-loop.md). `state_for` maps a row to one `LoopState` (precedence
-`merge_group_stalled` > `Queued` decision or `queued`/`admitted` > quarantined at
+`merge_group_stalled` (`StuckGroup`) or `merge_group_never_started`
+(`GroupNeverStarted`, repair-lane action: check runners and the trigger and
+report what blocks them; the steward re-admits the same head; never a
+defect-fix dequeue) > `Queued` decision or `queued`/`admitted` > quarantined at
 the head > the `blocked_on` table; drafts, unowned and skip-labelled rows get
 none; unknown tokens are `tooling`). `classify` applies `TABLE` (start level,
 first actor, first deadline, then two more; L1 repair or adversary, L2
@@ -6393,11 +6428,23 @@ pull request is closed or no longer at the receipted head, so a closed pull
 request does not hold the repository for the retention. The tick's own lock now waits up to 30 s
 (`acquire_ledger_lock_within`).
 `src/app/merge_steward_cmd/merge_group_stall.rs`: for each queue entry
-whose `merge_group_heads` sha has no active run in the census, three reads
-(`actions/runs?head_sha=`, `commits/<sha>/check-runs`, `commits/<sha>/statuses`;
-a second page or a failed read makes it unread). `judge`: any run not
-completed is `Running`; required contexts absent (check run or status from the
-rule's app) are `Stalled` at once with `doomed` when a failed run produces one
+whose `merge_group_heads` sha has no active run of any event in the census,
+reads `check_selector::select_checks(.., MergeGroup)`
+(`actions/runs?head_sha=&event=merge_group`, then `commits/<sha>/check-runs`
+up to 5 pages) and `commits/<sha>/statuses`. Runs are the group's own
+`merge_group` runs; presence counts owned and foreign check runs (GitHub's
+rule is commit, context and app). A failed or incomplete read, a full
+statuses page, or an unattributed check run (no suite id or app) named for a
+required context makes it unread; no `merge_group` suite sets
+`no_group_runs`, which `judge` reports as `NeverStarted` (own token
+`merge_group_never_started:<contexts>`, line `merge-group-never-started ...`,
+drain-watch kind `merge_group_never_started`, never dequeued) once
+`STALL_MINUTES` pass since `enqueued_at`; any check run still
+going sets `pending_checks`. `judge`: any run not completed, or
+`pending_checks`, is `Running`; required contexts absent (check run or status
+from the rule's app) are `Stalled` at once with `doomed` when a failed run
+produces one (unless a newer run of the same workflow file concluded
+`success`; a cancelled one does not count)
 (normalized workflow name or file stem equals the context, or
 `[base_health.control_workflows]` names its file), else after
 `STALL_MINUTES` (30) since the last run completed. Rows get

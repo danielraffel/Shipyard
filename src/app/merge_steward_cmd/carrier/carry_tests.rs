@@ -269,6 +269,7 @@ fn observation(merge_state: &str, head: &str) -> RepoObservation {
                     check_id: None,
                     description: None,
                 }],
+                created_at: None,
             },
             check_rollup_maybe_truncated: false,
         }],

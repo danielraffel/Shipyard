@@ -30,6 +30,9 @@ pub mod auto_arm;
 /// Classify a "Shipyard validated green but GitHub refused the merge" wedge and
 /// decide whether a red required check is a flaky leg the operator can recover.
 pub mod auto_rescue;
+/// The per-repository autonomy mode and the classification of every autonomy
+/// knob.
+pub mod autonomy;
 pub mod base_health;
 /// Base-poison signal reading and fix-PR jump advice.
 /// Which boot of this host the current process belongs to.
@@ -44,6 +47,8 @@ pub mod capacity;
 pub mod changed_surface;
 /// Changelog tag graph extraction and markdown rendering.
 pub mod changelog;
+/// One event-scoped selector for the check run that decides a context.
+pub mod check_selector;
 /// Typed CI routing profile schema.
 pub mod ci_profile;
 /// The push fence: refuse a push to a branch another session has claimed.

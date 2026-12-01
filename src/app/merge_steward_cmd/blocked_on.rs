@@ -8,7 +8,9 @@
 //! one stable token, and `since`, when that state began, both derived from the
 //! reads the pass already made. Only a state no read dated (a draft, a merge
 //! conflict, a check that never ran) costs one more read: the head commit's
-//! time, or the time a skip label was added.
+//! time, or the time a skip label was added. A check that never ran is also
+//! floored by the pull request's creation time, which the census listing
+//! already carries, so its wait never starts before it.
 //!
 //! The token vocabulary is documented in `docs/automated-draining.md`.
 
@@ -1117,12 +1119,27 @@ fn waiting_required(
     // counting it kept a head whose CI never
     // started at all (a base retarget with no `edited` trigger) reading "checks
     // running, do not push".
+    //
+    // Only a commit status that still decides its context counts. The REST
+    // status history keeps every row a context ever posted, and GitHub judges
+    // a context by its newest row, so an older `pending` row a later
+    // `success` replaced says nothing is running (Generous-Corp/pulp#13064:
+    // a superseded `Vellum trusted freeze` pending row kept a retargeted head
+    // whose `drift-fast` and `macos` never ran reading `required_pending` for
+    // five and a half hours). On an old head a commit status that no required
+    // rule names is another tool's wait, like the review status, and does not
+    // count either. Check runs keep counting whatever their name: a
+    // not-yet-created job `needs:` a running one.
     let head_is_old = head_older_than(pr, Utc::now(), NEVER_RAN_AFTER);
     let in_flight = |required: &crate::merge_steward::RequiredCheck| {
         pr.checks.iter().any(|check| {
             !check.status.eq_ignore_ascii_case("COMPLETED")
+                && !superseded_status(&pr.checks, check)
                 && (!head_is_old
-                    || !crate::merge_steward::is_review_gate(&check.name, &policy.approval_context))
+                    || (!crate::merge_steward::is_review_gate(
+                        &check.name,
+                        &policy.approval_context,
+                    ) && !unrequired_status(policy, check)))
                 && required
                     .app_id
                     .is_none_or(|app_id| check.app_id == Some(app_id))
@@ -1169,6 +1186,34 @@ fn waiting_required(
         "check_started",
         Some(context_names(policy, contexts)),
     )
+}
+
+/// A commit status a later row of the same context and the same app replaces.
+/// GitHub decides a status context by its newest row; the REST history the
+/// census reads keeps the older ones. A row from another creator does not
+/// replace it, since [`selected_required_check`] would still select the bound
+/// app's row.
+fn superseded_status(
+    checks: &[crate::merge_steward::StewardCheck],
+    check: &crate::merge_steward::StewardCheck,
+) -> bool {
+    use crate::merge_steward::StewardCheckSource::StatusContext;
+    check.source == StatusContext
+        && checks.iter().any(|other| {
+            other.source == StatusContext
+                && other.name.eq_ignore_ascii_case(&check.name)
+                && other.app_id == check.app_id
+                && crate::merge_steward::cmp_recency(other, check) == std::cmp::Ordering::Greater
+        })
+}
+
+/// A commit status whose context no required rule names.
+fn unrequired_status(policy: &StewardPolicy, check: &crate::merge_steward::StewardCheck) -> bool {
+    check.source == crate::merge_steward::StewardCheckSource::StatusContext
+        && !policy
+            .required_checks
+            .iter()
+            .any(|required| required.context.eq_ignore_ascii_case(&check.name))
 }
 
 /// A check run GitHub has accepted but no runner has started.
@@ -1511,6 +1556,7 @@ pub(super) fn annotate(
             blocked.blocked_on.clone_from(waiting);
         }
         fill_since(actions, &observation.repo, pr, &hint, &mut blocked);
+        settle_fresh_head(&mut blocked, &pr.fact, Utc::now());
         blocked.next_action = Some(super::next_action::for_row(
             &super::next_action::RowContext {
                 repo: &observation.repo,
@@ -1559,6 +1605,21 @@ fn fill_since(
     }
     let (since, source) = match hint {
         SinceHint::Known => return,
+        SinceHint::HeadPushed if is_never_ran(&blocked.blocked_on) => {
+            // The committer date is the author's clock: a pull request opened
+            // on an hour-old commit read as an hour overdue before GitHub had
+            // created its first check (Generous-Corp/pulp#12799). The clock
+            // starts no earlier than the pull request was opened (`createdAt`,
+            // from the census listing), and stays unset unless both times are
+            // known, so the dwell clock starts at the steward's first sighting
+            // instead.
+            let opened = pr.fact.created_at.clone();
+            let pushed = head_commit_time(actions, repo, &pr.fact.head_sha);
+            match never_ran_since(pushed.as_deref(), opened.as_deref()) {
+                Some((since, source)) => (Some(since), source),
+                None => (None, "head_commit"),
+            }
+        }
         SinceHint::HeadPushed => (
             head_commit_time(actions, repo, &pr.fact.head_sha),
             "head_commit",
@@ -1571,6 +1632,70 @@ fn fill_since(
     if since.is_some() {
         blocked.since = since;
         blocked.since_source = Some(source);
+    }
+}
+
+fn is_never_ran(token: &str) -> bool {
+    token.split(':').next() == Some("required_never_ran")
+}
+
+/// When a never-ran head's wait began: the later of its committer date and the
+/// pull request's creation, since a check can only be expected once both the
+/// commit and the pull request exist, with its `since_source`. `None` unless
+/// both were read: either alone can predate the wait by weeks (an old pull
+/// request with a new head, or an old commit in a new pull request).
+pub(super) fn never_ran_since(
+    pushed: Option<&str>,
+    opened: Option<&str>,
+) -> Option<(String, &'static str)> {
+    let parse = |at: &str| {
+        DateTime::parse_from_rfc3339(at)
+            .ok()
+            .map(|at| at.with_timezone(&Utc))
+    };
+    let opened_at = parse(opened?)?;
+    let pushed_at = parse(pushed?)?;
+    let (since, source) = if pushed_at > opened_at {
+        (pushed_at, "head_commit")
+    } else {
+        (opened_at, "pr_opened")
+    };
+    Some((
+        since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        source,
+    ))
+}
+
+/// How long a never-ran head with no check or status older than this reads
+/// `required_pending` rather than `required_never_ran`, measured from its
+/// `since` (the later of the pull request's creation and the head's committer
+/// date; GitHub gives no push time). GitHub created the first run 4 to 11 seconds after the
+/// pull request on Generous-Corp/pulp#12799, #12856 and #12951, each of which
+/// the steward first saw before any check existed and called never-ran; five
+/// minutes covers a slow event delivery and still names a head whose CI never
+/// started on the next pass.
+pub(super) const FRESH_HEAD_GRACE: Duration = Duration::minutes(5);
+
+/// A head whose wait began less than [`FRESH_HEAD_GRACE`] ago, and that has
+/// no check older than that, has not been given time to start CI: it reads
+/// `required_pending`. An unrelated app's status posted a second before
+/// GitHub Actions created its first run does not end the grace; a retargeted
+/// head keeps its old checks and is judged by them. A `since` in the future
+/// (an author clock or `GIT_COMMITTER_DATE` ahead of now) is not fresh: its
+/// age is unknown, and a head whose CI never starts must not read "checks
+/// running" until that date.
+pub(super) fn settle_fresh_head(blocked: &mut Stall, pr: &StewardPullRequest, now: DateTime<Utc>) {
+    if !is_never_ran(&blocked.blocked_on) || head_older_than(pr, now, FRESH_HEAD_GRACE) {
+        return;
+    }
+    let fresh = blocked
+        .since
+        .as_deref()
+        .and_then(|since| DateTime::parse_from_rfc3339(since).ok())
+        .map(|since| now - since.with_timezone(&Utc))
+        .is_some_and(|age| Duration::zero() <= age && age < FRESH_HEAD_GRACE);
+    if fresh {
+        "required_pending".clone_into(&mut blocked.blocked_on);
     }
 }
 

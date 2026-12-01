@@ -115,6 +115,14 @@ impl DequeueMode {
         }
     }
 
+    /// The config value.
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Report => "report",
+            Self::Apply => "apply",
+        }
+    }
+
     /// The mode the machine-global config at `global_dir` selects;
     /// [`Self::Report`] when it is not set.
     ///

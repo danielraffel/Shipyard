@@ -121,7 +121,7 @@ impl Mode {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Shadow => "shadow",

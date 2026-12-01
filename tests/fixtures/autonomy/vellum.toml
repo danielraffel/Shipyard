@@ -1,0 +1,15 @@
+# The autonomy-relevant tables of Generous-Corp/vellum's base .shipyard/config.toml
+# on 2026-12-01, comments removed. Used by src/autonomy/tests.rs.
+
+[auto_merge]
+reviewer_signers = ["pulp-review", "infra-review2"]
+reviewer_stamp_sessions = ["fleet-pass-reviewer-*"]
+flake_requeue = "shadow"
+known_flaky_tests = ["vellum.app-host-agent-workflow"]
+
+[queue.environment_requeue]
+enabled = true
+
+[base_health]
+merge_group_hold = "on"
+auto_jump = "on"

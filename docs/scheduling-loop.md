@@ -48,7 +48,7 @@ provenance label).
 
 The first match wins:
 
-1. `stuck_group`: the row reads `merge_group_stalled:<context>`, so its merge group can never finish.
+1. `stuck_group`: the row reads `merge_group_stalled:<context>`, so its merge group can never finish. `group_never_started`: the row reads `merge_group_never_started:<context>`, so no workflow of its merge group ever started.
 2. `queued`: the pull request is in the merge queue (or was enqueued this pass). A queued pull request is never `required_red` or `hold`, whatever a check on its head says.
 3. Otherwise the state the `blocked_on` token names (below). When that state is `awaiting_review` and the quarantine file lists this pull request at its current head, it is `quarantined` instead. The file is never pruned, so a quarantine line never overrides an approved, green, red or held head.
 
@@ -89,6 +89,7 @@ state and `since` it had.
 | `quarantined` | review the exact head with a stronger model | 2, `stronger_model` (at once) | 30 min | `coordinator` |
 | `ejected` | re-queue the same head or push a new one | 0, `steward` | 10 min | +30, +30 |
 | `stuck_group` | dequeue as defect-fix | 0, `steward` | 30 min | +30, +30 |
+| `group_never_started` | check runners and the workflow trigger and report what blocks them; the steward re-admits the same head; never dequeue as defect-fix (an infrastructure fault says nothing about the head, and admission has one writer, the steward) | 0, `repair` | 30 min | +30, +30 |
 | `tooling` | re-run on another slot | 0, `steward` | 10 min (the next tick or two) | +30, +30 |
 | `check_running` | wait for required checks | 0, `queue` | 60 min | `repair`, +60, +60 |
 | `queued`, `capacity_queued` | wait (the host is watched for capacity) | 0, `queue` | none | none |

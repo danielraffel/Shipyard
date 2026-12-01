@@ -45,6 +45,7 @@ fn pr(number: u64, checks: Vec<StewardCheck>, labels: &[&str]) -> ObservedPr {
             queue_position: None,
             labels: labels.iter().map(|label| (*label).to_owned()).collect(),
             checks,
+            created_at: None,
         },
         check_rollup_maybe_truncated: false,
     }

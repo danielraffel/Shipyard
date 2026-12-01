@@ -1159,6 +1159,13 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: DaemonCommand,
     },
+    /// The per-repository autonomy mode (`[autonomy]` on the base branch):
+    /// which autonomous acts are live, and why.
+    Autonomy {
+        /// Autonomy subcommand.
+        #[command(subcommand)]
+        command: AutonomyCommand,
+    },
     /// Inspect or change this machine's merge-queue mutation hold.
     #[command(name = "merge-queue")]
     MergeQueue {
@@ -1367,6 +1374,34 @@ pub(super) enum EvidenceCommand {
         /// Show all command-evidence bundle summaries.
         #[arg(long)]
         list: bool,
+    },
+}
+
+/// `shipyard autonomy` subcommands.
+#[derive(Clone, Debug, Subcommand)]
+pub(super) enum AutonomyCommand {
+    /// Show, per autonomous knob, the value the base sets, the value the mode
+    /// sets, the effective value and where it came from. Read-only.
+    ///
+    /// Reads the snapshot the merge steward's last `--apply` pass wrote
+    /// (`<state>/autonomy/<owner>__<repo>.status.json`); never reads GitHub.
+    /// `--config-file` resolves a local copy of a base config instead, for
+    /// checking a change before it merges.
+    Status {
+        /// Exact OWNER/REPO.
+        #[arg(long, value_name = "OWNER/REPO", conflicts_with = "all")]
+        repo: Option<String>,
+        /// Every repository in the steward's fleet list and every repository
+        /// with a snapshot. The default without `--repo`.
+        #[arg(long)]
+        all: bool,
+        /// Resolve this `.shipyard/config.toml` instead of the snapshot
+        /// (needs `--repo`; steward flags are then unknown).
+        #[arg(long, value_name = "PATH", requires = "repo")]
+        config_file: Option<PathBuf>,
+        /// With `--config-file`: the base has a merge queue.
+        #[arg(long, requires = "config_file")]
+        merge_queue: bool,
     },
 }
 
