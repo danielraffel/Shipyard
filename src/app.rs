@@ -24,6 +24,7 @@ mod cause_cmd;
 pub(crate) fn lock_cause_archive(dir: &Path) -> Result<cause_cmd::ArchiveLock, String> {
     cause_cmd::lock_archive(dir, false)
 }
+mod autonomy_cmd;
 pub(crate) mod changed_surface_cmd;
 mod changed_surface_trial_cmd;
 mod changelog_cmd;
@@ -869,6 +870,15 @@ where
                 stdout,
             );
         }
+        Command::Autonomy { command } => {
+            return autonomy_cmd::autonomy_command(
+                command,
+                &runtime_paths.state_dir,
+                cli.json,
+                chrono::Utc::now(),
+                stdout,
+            );
+        }
         Command::MergeQueue { command } => {
             return merge_queue_control_command(
                 command,
@@ -1174,6 +1184,7 @@ fn handle_operational_variant<W: Write>(
         | Command::Doctor { .. }
         | Command::Daemon { .. }
         | Command::MergeQueue { .. }
+        | Command::Autonomy { .. }
         | Command::Wait { .. }
         | Command::Update(_) => unreachable!("command handled by top-level dispatch"),
     }

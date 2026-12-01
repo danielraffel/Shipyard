@@ -227,6 +227,9 @@ mod api_budget;
 #[cfg(unix)]
 mod arm_guard;
 #[cfg(unix)]
+#[cfg(unix)]
+mod autonomy;
+#[cfg(unix)]
 mod base_poison;
 mod blocked_on;
 #[cfg(unix)]
@@ -251,7 +254,6 @@ mod mq_stall;
 #[cfg(unix)]
 mod mutation_outcome;
 mod mutations;
-#[cfg(unix)]
 mod next_action;
 mod observation;
 mod poison_pause;

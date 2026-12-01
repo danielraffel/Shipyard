@@ -1706,6 +1706,22 @@ fn steward_repo(
     {
         dwell.errors.push(error);
     }
+    // What each autonomous knob ran under, for `shipyard autonomy status`.
+    // Only for a repository this pass observed.
+    if pass_args.apply
+        && let (Some(control), Some(_)) = (mutation_control, report.dwell.as_ref())
+        && let Err(error) = autonomy_pass::record(
+            actions,
+            pass_args,
+            &control.state_dir,
+            &report.repo,
+            &report.base,
+            report.merge_queue,
+        )
+        && let Some(dwell) = report.dwell.as_mut()
+    {
+        dwell.errors.push(error);
+    }
     if unhealthy {
         report.exit_reasons = exit_reasons(&report);
     }
@@ -2321,6 +2337,7 @@ pub(super) fn named_fixes(
         base_poison::named_fixes(run_gh, repo, base, &health.poisoned_contexts(), Utc::now());
     (base_poison::choose_fix(fixes, health), error)
 }
+mod autonomy_pass;
 mod blocked_on;
 mod cancellation;
 mod cancellation_recovery;

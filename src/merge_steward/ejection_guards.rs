@@ -382,7 +382,11 @@ impl EjectionGuards {
             }
         };
         match raw.parse::<toml::Table>() {
-            Ok(table) => Self::from_table(&table, merge_queue),
+            // The base's `[autonomy]` mode expands into its presets first;
+            // `off` (or no key) leaves the table as written.
+            Ok(table) => {
+                Self::from_table(&crate::autonomy::expand(&table, merge_queue), merge_queue)
+            }
             Err(error) => Self {
                 read_error: Some(format!(
                     ".shipyard/config.toml on {base} does not parse: {error}"

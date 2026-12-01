@@ -30,6 +30,9 @@ pub mod auto_arm;
 /// Classify a "Shipyard validated green but GitHub refused the merge" wedge and
 /// decide whether a red required check is a flaky leg the operator can recover.
 pub mod auto_rescue;
+/// The per-repository autonomy mode and the classification of every autonomy
+/// knob.
+pub mod autonomy;
 pub mod base_health;
 /// Base-poison signal reading and fix-PR jump advice.
 /// Which boot of this host the current process belongs to.
