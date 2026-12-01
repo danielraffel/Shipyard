@@ -222,7 +222,9 @@ pub(crate) const TABLE: [Row; 13] = [
     Row {
         start: 0,
         state: LoopState::GroupNeverStarted,
-        action: "check runners and the workflow trigger, then re-enqueue the same head; never dequeue as defect-fix",
+        // Admission has one writer, the steward: the repair lane reports, it
+        // never enqueues or dequeues.
+        action: "check runners and the workflow trigger and report what blocks them; the steward re-admits the same head; never dequeue as defect-fix",
         first: LoopActor::Repair,
         second: LoopActor::Repair,
         first_minutes: Some(30),

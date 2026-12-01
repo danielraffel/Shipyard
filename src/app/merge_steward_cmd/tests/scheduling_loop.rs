@@ -639,8 +639,8 @@ fn a_new_head_or_state_restarts_escalation_even_when_its_commit_date_is_old() {
 }
 
 /// A merge group whose workflows never started is an infrastructure fault:
-/// its act is to check runners and the trigger and re-enqueue the same head,
-/// never the defect-fix dequeue a stuck group gets, which would keep an
+/// the repair lane checks runners and the trigger and reports, the steward
+/// re-admits the same head, and it never gets the defect-fix dequeue a stuck group gets, which would keep an
 /// innocent head out of the queue.
 #[test]
 fn a_group_that_never_started_is_never_dequeued_as_a_defect() {
@@ -651,7 +651,7 @@ fn a_group_that_never_started_is_never_dequeued_as_a_defect() {
     assert_eq!(row.state, LoopState::GroupNeverStarted);
     assert!(!row.action.starts_with("dequeue"), "{}", row.action);
     assert!(
-        row.action.contains("re-enqueue the same head"),
+        row.action.contains("the steward re-admits the same head"),
         "{}",
         row.action
     );
@@ -660,4 +660,23 @@ fn a_group_that_never_started_is_never_dequeued_as_a_defect() {
         LoopActor::Steward,
         "the steward's act here is a dequeue"
     );
+}
+
+/// Admission has exactly one writer, the steward. A state whose first actor
+/// is anyone else never tells that actor to enqueue.
+#[test]
+fn only_the_steward_is_told_to_enqueue() {
+    for row in &scheduling_loop::TABLE {
+        if row.first == LoopActor::Steward {
+            continue;
+        }
+        let action = row.action.to_ascii_lowercase();
+        assert!(
+            !action.contains("enqueue") && !action.contains("re-queue"),
+            "{:?} gives {:?} the act {:?}",
+            row.state,
+            row.first,
+            row.action
+        );
+    }
 }

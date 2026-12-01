@@ -6377,8 +6377,9 @@ still `quarantined`.
 `src/app/merge_steward_cmd/scheduling_loop.rs`: the loop contract
 (docs/scheduling-loop.md). `state_for` maps a row to one `LoopState` (precedence
 `merge_group_stalled` (`StuckGroup`) or `merge_group_never_started`
-(`GroupNeverStarted`, action: check runners and trigger, re-enqueue the same
-head, never a defect-fix dequeue) > `Queued` decision or `queued`/`admitted` > quarantined at
+(`GroupNeverStarted`, repair-lane action: check runners and the trigger and
+report what blocks them; the steward re-admits the same head; never a
+defect-fix dequeue) > `Queued` decision or `queued`/`admitted` > quarantined at
 the head > the `blocked_on` table; drafts, unowned and skip-labelled rows get
 none; unknown tokens are `tooling`). `classify` applies `TABLE` (start level,
 first actor, first deadline, then two more; L1 repair or adversary, L2

@@ -89,7 +89,7 @@ state and `since` it had.
 | `quarantined` | review the exact head with a stronger model | 2, `stronger_model` (at once) | 30 min | `coordinator` |
 | `ejected` | re-queue the same head or push a new one | 0, `steward` | 10 min | +30, +30 |
 | `stuck_group` | dequeue as defect-fix | 0, `steward` | 30 min | +30, +30 |
-| `group_never_started` | check runners and the workflow trigger, then re-enqueue the same head; never dequeue as defect-fix (an infrastructure fault says nothing about the head) | 0, `repair` | 30 min | +30, +30 |
+| `group_never_started` | check runners and the workflow trigger and report what blocks them; the steward re-admits the same head; never dequeue as defect-fix (an infrastructure fault says nothing about the head, and admission has one writer, the steward) | 0, `repair` | 30 min | +30, +30 |
 | `tooling` | re-run on another slot | 0, `steward` | 10 min (the next tick or two) | +30, +30 |
 | `check_running` | wait for required checks | 0, `queue` | 60 min | `repair`, +60, +60 |
 | `queued`, `capacity_queued` | wait (the host is watched for capacity) | 0, `queue` | none | none |

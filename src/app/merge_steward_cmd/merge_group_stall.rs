@@ -41,8 +41,8 @@
 //! repository report gets a `merge-group-stalled ...` line. A never-started
 //! row gets its own token, `merge_group_never_started:<context>`, and a
 //! `merge-group-never-started ...` line: the scheduling loop maps it to an
-//! infrastructure act (check runners and the trigger, re-enqueue the same
-//! head), never to the defect-fix dequeue a stall gets. A run still going, or any read that
+//! infrastructure act (check runners and the trigger and report; the steward
+//! re-admits the same head), never to the defect-fix dequeue a stall gets. A run still going, or any read that
 //! failed, decides nothing; a failed read is reported as unread.
 //!
 //! **Act** (`[merge_queue] dequeue_doomed_groups`, `off | dry-run | on`,
@@ -601,7 +601,7 @@ pub(super) fn annotate(pass: &StallPass, reports: &mut [PrReport]) {
             report.blocked.since = since.map(|at| at.to_rfc3339());
             report.blocked.since_source = Some("merge_group_enqueued");
             report.blocked.blocked_detail = Some(format!(
-                "no merge_group workflow run started on group {} and `{}` never reported; check runners and the workflow trigger, then re-enqueue the same head",
+                "no merge_group workflow run started on group {} and `{}` never reported; check runners and the workflow trigger and report what blocks them; the steward re-admits the same head",
                 short(group_sha),
                 missing.join(",")
             ));
