@@ -840,6 +840,23 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertEqual(sleeps, [30.0, 30.0, 30.0])
         self.assertIn("status In Progress", out)
 
+    def test_accepted_from_a_failed_or_killed_info_is_not_a_verdict(self) -> None:
+        for bad in ((1, self.ACCEPTED), (None, self.ACCEPTED)):
+            with self.subTest(returncode=bad[0]):
+                result, error, streamed, sleeps, out = self._submit(
+                    [(0, self.UPLOADED)], [bad, (0, self.ACCEPTED)]
+                )
+                # Re-polled on the same id; only the clean exit 0 accepts.
+                self.assertIsNone(error)
+                self.assertEqual(result, self.SUBMISSION_ID)
+                self.assertEqual([a[2] for a in streamed], ["submit", "info", "info"])
+                self.assertEqual(sleeps, [30.0])
+                self.assertIn("ignored", out)
+                # And with only failing answers it never publishes.
+                result, error, *_ = self._submit([(0, self.UPLOADED)], [bad] * 20)
+                self.assertIsNone(result)
+                self.assertIn("no verdict", str(error))
+
     def test_poll_deadline_fails_with_the_id_and_never_uploads_again(self) -> None:
         result, error, streamed, sleeps, _ = self._submit(
             [(0, self.UPLOADED)], [(0, self.IN_PROGRESS)] * 20

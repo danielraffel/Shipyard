@@ -908,7 +908,9 @@ def submit_for_notarization(
             timeout=NOTARY_INFO_TIMEOUT_SECS,
         )
         status = notary_final_status(output)
-        if status == "Accepted":
+        # Accepted counts only from a notarytool that exited 0: a nonzero or
+        # killed `info` whose output merely contains the string is no verdict.
+        if status == "Accepted" and returncode == 0:
             return uploaded_id
         if status in NOTARY_REJECTED_STATUSES:
             log = notary_log(uploaded_id, auth_args)
@@ -922,8 +924,13 @@ def submit_for_notarization(
                 f"::error::Notarization status of {uploaded_id} could not be read: "
                 f"non-retryable error ({fatal!r}); notarytool exited {returncode}:\n{output}"
             )
-        if status:
+        if status and returncode == 0:
             last = f"status {status}"
+        elif status:
+            last = (
+                f"status {status} ignored: notarytool info "
+                + ("was killed" if returncode is None else f"exited {returncode}")
+            )
         elif returncode is None:
             last = f"notarytool info killed after {NOTARY_INFO_TIMEOUT_SECS:.0f}s"
         else:
