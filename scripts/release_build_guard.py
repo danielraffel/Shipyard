@@ -69,6 +69,10 @@ CARGO_NETWORK_ENV = {
     "CARGO_NET_RETRY": "10",
     "CARGO_HTTP_TIMEOUT": "60",
     "CARGO_HTTP_LOW_SPEED_LIMIT": "10",
+    # crates.io's sparse index (the default since Rust 1.70) fetches only the
+    # index files the lockfile needs; set explicitly so no runner config can
+    # put the release back on a full git clone of the index.
+    "CARGO_REGISTRIES_CRATES_IO_PROTOCOL": "sparse",
     "CARGO_TERM_PROGRESS_WHEN": "never",
     "CARGO_TERM_COLOR": "never",
     "GIT_TERMINAL_PROMPT": "0",
@@ -407,3 +411,80 @@ def run_bounded(
     print(f"{_stamp(started)} exited {returncode} after {elapsed:.0f}s", flush=True)
     if returncode != 0:
         raise BuildFailed(f"command failed ({returncode}): {shown}")
+
+
+# The release build's only network use is downloading the locked crates. It is
+# its own step with retries, so a slow crates.io path (v0.461.0 and v0.467.0 on
+# Shipyard-m1-01) costs a retry instead of the release, and the build step can
+# then run with CARGO_NET_OFFLINE=true inside its own limit.
+FETCH_ATTEMPTS = 4
+FETCH_ATTEMPT_TIMEOUT_SECS = 5 * 60
+FETCH_BACKOFF_SECS = (30.0, 90.0, 180.0)
+
+
+def _no_diagnostics(_pid: int, _tail: list[str], diagnostics_dir: Path, **_kwargs: object) -> Path:
+    # A stalled download needs no process sample; its output is in the log.
+    return diagnostics_dir
+
+
+def fetch_with_retries(
+    *,
+    cwd: Path,
+    diagnostics_dir: Path,
+    attempts: int = FETCH_ATTEMPTS,
+    attempt_timeout: float = FETCH_ATTEMPT_TIMEOUT_SECS,
+    backoff: tuple[float, ...] = FETCH_BACKOFF_SECS,
+    env: dict[str, str] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    runner: Callable[..., None] = run_bounded,
+) -> int:
+    """``cargo fetch --locked`` with a hard limit per attempt, retried with backoff.
+
+    Returns the attempt that succeeded. Every crate the lockfile names is
+    downloaded and checksum-verified against ``Cargo.lock`` by cargo, for every
+    platform, so the build that follows needs no network.
+    """
+    args = ["cargo", "fetch", "--locked"]
+    failures: list[str] = []
+    for attempt in range(1, attempts + 1):
+        print(f"crate fetch attempt {attempt}/{attempts}", flush=True)
+        try:
+            runner(
+                args,
+                cwd=cwd,
+                timeout=attempt_timeout,
+                diagnostics_dir=diagnostics_dir / f"fetch-attempt-{attempt}",
+                env=build_env(env),
+                diagnose=_no_diagnostics,
+            )
+            return attempt
+        except (BuildFailed, BuildTimedOut) as error:
+            failures.append(f"attempt {attempt}: {error}")
+            print(f"crate fetch {failures[-1]}", flush=True)
+        if attempt < attempts:
+            delay = backoff[min(attempt - 1, len(backoff) - 1)] if backoff else 0.0
+            print(f"retrying the crate fetch in {delay:.0f}s", flush=True)
+            sleep(delay)
+    raise BuildFailed(
+        f"cargo fetch --locked failed after {attempts} attempts:\n  " + "\n  ".join(failures)
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Release build helpers")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("fetch", help="cargo fetch --locked with bounded retries")
+    parser.parse_args(argv)
+    root = Path(__file__).resolve().parents[1]
+    diagnostics = os.environ.get(DIAGNOSTICS_ENV)
+    fetch_with_retries(
+        cwd=root,
+        diagnostics_dir=Path(diagnostics) if diagnostics else root / "dist" / "build-diagnostics",
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

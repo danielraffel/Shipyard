@@ -275,6 +275,73 @@ class BoundedBuildTests(unittest.TestCase):
         self.assertEqual(env["CARGO_HTTP_LOW_SPEED_LIMIT"], "10")
         self.assertEqual(env["CARGO_TERM_PROGRESS_WHEN"], "never")
         self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(env["CARGO_REGISTRIES_CRATES_IO_PROTOCOL"], "sparse")
+
+    def _fetch(self, outcomes, *, attempts=guard.FETCH_ATTEMPTS):
+        calls: list[dict] = []
+        sleeps: list[float] = []
+        queue = list(outcomes)
+
+        def runner(args, **kwargs):
+            calls.append({"args": args, **kwargs})
+            outcome = queue.pop(0)
+            if outcome is not None:
+                raise outcome
+
+        with redirect_stdout(StringIO()):
+            try:
+                result = guard.fetch_with_retries(
+                    cwd=Path("/repo"),
+                    diagnostics_dir=Path("/diag"),
+                    attempts=attempts,
+                    env={"PATH": "/bin"},
+                    sleep=sleeps.append,
+                    runner=runner,
+                )
+                error = None
+            except SystemExit as exc:
+                result, error = None, exc
+        return result, error, calls, sleeps
+
+    def test_fetch_retries_a_slow_transfer_then_succeeds(self) -> None:
+        slow = guard.BuildFailed("download of config.json failed; transfer too slow")
+        result, error, calls, sleeps = self._fetch([slow, guard.BuildTimedOut("stalled"), None])
+        self.assertIsNone(error)
+        self.assertEqual(result, 3)
+        self.assertEqual(sleeps, [30.0, 90.0])
+        for call in calls:
+            self.assertEqual(call["args"], ["cargo", "fetch", "--locked"])
+            self.assertEqual(call["timeout"], guard.FETCH_ATTEMPT_TIMEOUT_SECS)
+            self.assertEqual(call["env"]["CARGO_NET_RETRY"], "10")
+        self.assertEqual(
+            [c["diagnostics_dir"] for c in calls],
+            [Path("/diag/fetch-attempt-1"), Path("/diag/fetch-attempt-2"), Path("/diag/fetch-attempt-3")],
+        )
+
+    def test_fetch_gives_up_after_its_attempts_and_names_each_failure(self) -> None:
+        failure = guard.BuildFailed("transfer too slow")
+        result, error, calls, sleeps = self._fetch([failure] * guard.FETCH_ATTEMPTS)
+        self.assertIsInstance(error, guard.BuildFailed)
+        self.assertEqual(len(calls), guard.FETCH_ATTEMPTS)
+        self.assertEqual(sleeps, list(guard.FETCH_BACKOFF_SECS))
+        self.assertIn(f"failed after {guard.FETCH_ATTEMPTS} attempts", str(error))
+        self.assertIn("attempt 4: transfer too slow", str(error))
+
+    def test_fetch_retries_fit_inside_the_workflow_step_limit(self) -> None:
+        import yaml
+
+        workflow = yaml.safe_load(
+            (Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release.yml").read_text(
+                encoding="utf-8"
+            )
+        )
+        step = next(
+            s for s in workflow["jobs"]["sign-and-upload-macos"]["steps"]
+            if s.get("name") == "Fetch locked crate sources with retries"
+        )
+        worst = guard.FETCH_ATTEMPTS * guard.FETCH_ATTEMPT_TIMEOUT_SECS + sum(guard.FETCH_BACKOFF_SECS)
+        self.assertLessEqual(worst + 60, int(step["timeout-minutes"]) * 60)
+        self.assertEqual(step["run"].strip().splitlines()[-1], "python3 scripts/release_build_guard.py fetch")
 
     def test_timeout_is_configurable_and_validated(self) -> None:
         self.assertEqual(guard.timeout_seconds({}), 20 * 60)

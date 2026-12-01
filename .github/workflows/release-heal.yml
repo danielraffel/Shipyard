@@ -8,6 +8,12 @@ name: Release Heal
 # (scripts/release_draft_heal.py) is cancelled and re-run, inside the same
 # attempt cap. The schedule runs every 10 minutes so a stall is seen within
 # 10 minutes of crossing that threshold.
+# A failed Release run also triggers a pass at once (workflow_run) with no
+# grace window, so the first automatic re-run no longer waits for a scheduled
+# pass: GitHub runs the schedule about every 30 minutes, not every 10, and
+# behind the 20-minute grace that left v0.461.0, v0.467.0 and v0.480.0 to be
+# re-run by hand first. The pass judges the current version's release, as
+# every other pass does, and never checks out the triggering run's code.
 # It lives apart from auto-release.yml because tooling reads that workflow's run
 # history as the tagging chain (doctor --release-chain, release-bot verify).
 
@@ -16,6 +22,9 @@ on:
     branches: [main]
   schedule:
     - cron: "7,17,27,37,47,57 * * * *"
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
   workflow_dispatch:
 
 concurrency:
@@ -28,6 +37,11 @@ jobs:
   heal:
     runs-on: ubuntu-latest
     name: Recover a stuck draft release
+    # A completed Release run starts a pass only when it failed; a green or
+    # cancelled run is left to the scheduled passes and their grace window.
+    if: >-
+      github.event_name != 'workflow_run'
+      || contains(fromJSON('["failure", "timed_out", "startup_failure"]'), github.event.workflow_run.conclusion)
     # contents: write only so draft releases are listed; this job never edits one.
     # issues: write to comment on an open release-blocked issue after a stall.
     permissions:
@@ -48,4 +62,7 @@ jobs:
           RELEASE_HEAL_CANCEL_STALLED: ${{ vars.RELEASE_HEAL_CANCEL_STALLED }}
           # Same focus release.yml builds for, so the expected asset set matches.
           CI_PLATFORM_FOCUS: ${{ vars.CI_PLATFORM_FOCUS || 'macos' }}
+          # 0 for the pass a failed Release run triggered; empty keeps the
+          # script's default grace window for every other pass.
+          RELEASE_HEAL_GRACE_MINUTES: ${{ github.event_name == 'workflow_run' && '0' || '' }}
         run: python3 scripts/release_draft_heal.py

@@ -148,7 +148,7 @@ The script runs the full pipeline on the local Mac:
 1. Fails fast if any env var is missing (before the Rust release build).
 2. Builds `target/release/shipyard` and `target/release/shipyard-workstream-provider` unless both are supplied with `--skip-build --binary <path> --companion-binary <path>`.
 3. Signs both Mach-O binaries with `--options runtime --timestamp` (notarytool prerequisites).
-4. Packages both signed binaries into one `.dmg`, signs the DMG, submits it via `xcrun notarytool submit --wait --timeout 20m`, and staples the accepted ticket. `--timeout` bounds only the wait for Apple's verdict, not the upload or credential lookup, so every `notarytool` process also has a 25-minute wall-clock cap with stdin closed. A stalled or failed attempt is retried at most twice, after 60 s and 180 s. Once Apple has returned a submission id, a retry waits on that submission (`notarytool wait <id>`) instead of uploading a duplicate. The id is printed (and written to the step summary in CI) as soon as it arrives, so `xcrun notarytool info <id>` and `xcrun notarytool log <id>` can diagnose a run later. An `Invalid` or `Rejected` verdict fails at once and prints `notarytool log`. In CI the signing step has `timeout-minutes: 105` and the job `timeout-minutes: 230`, so a hang can no longer hold a release draft for the 6-hour default. The CI build runs before it in its own step (see "Bounded release build").
+4. Packages both signed binaries into one `.dmg`, signs the DMG, uploads it with `xcrun notarytool submit` (no `--wait`), polls `xcrun notarytool info <id>` for the verdict, and staples the accepted ticket. Every `notarytool` process has a wall-clock cap with stdin closed: 10 minutes per upload, 2 minutes per status read. A stalled or failed upload is retried at most twice, after 60 s and 180 s, so an upload that never gets an id (v0.480.0) fails in about 34 minutes instead of 80. Once Apple holds the whole upload the id is never uploaded again: it is polled every 30 s until a verdict or 35 minutes after the upload. The id is printed (and written to the step summary in CI) as soon as it arrives, so `xcrun notarytool info <id>` and `xcrun notarytool log <id>` can diagnose a run later. With `SHIPYARD_NOTARY_SUBMISSION_FILE` set (CI sets it and uploads the file as the `notary-submission-<run>-<attempt>` artifact, even when the step fails), the uploaded id is also recorded there with the DMG's SHA-256, and a later run for the same bytes polls that submission instead of uploading; a record for other bytes is ignored. An `Invalid` or `Rejected` verdict fails at once and prints `notarytool log`. In CI the signing step has `timeout-minutes: 105` and the job `timeout-minutes: 260`, so a hang can no longer hold a release draft for the 6-hour default. The CI crate download and build run before it in their own steps (see "Bounded release build").
 5. **Runs both binaries' `--version` from the mounted DMG locally.** If either fails, the script exits and does NOT upload. This is the whole point — the Mac running the script is the same Mac that will need to launch the binaries tomorrow. Each binary must also report exactly the tag's version (`shipyard 0.438.0` for `v0.438.0`), checked here (exit 3), by the `install.sh` E2E for every installed tag (exit 4, release back to draft), and by the Linux release build on every `v*` tag before upload.
 6. On launch success: uploads via `gh release upload --clobber`, updates `checksums.sha256`, verifies public asset visibility, and runs the `install.sh` E2E. In CI the release workflow splits this: the upload step runs with `--defer-publish` (the release stays a draft), the DMG is attested, and only then does a `--publish-only` step publish it and run the install E2E. A host never sees a published release without an attestation, because `fleet-update` refuses one. Every `actions/attest` step (DMG and non-macOS assets) gets three attempts with 30 s and 90 s backoff, since Sigstore has transient TLS and 5xx failures; the action cannot report why it failed, so a deterministic failure also uses all three attempts before it fails the job.
 7. With `--rollback-tag`, verifies baseline install, pair upgrade, and rollback in an isolated temp install directory; rollback before v0.127.0 must remove the provider companion.
@@ -362,7 +362,17 @@ The script:
   `CARGO_HTTP_LOW_SPEED_LIMIT=10` unless already set, so one slow crates.io
   transfer is retried (v0.461.0 failed on "transfer too slow");
 - runs with stdin from /dev/null, `GIT_TERMINAL_PROMPT=0`, `cargo -v`, no
-  progress bar and a timestamp on every line.
+  progress bar and a timestamp on every line;
+- uses crates.io's sparse index (`CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse`).
+
+In CI the crates are downloaded first, in their own step "Fetch locked crate
+sources with retries" (`python3 scripts/release_build_guard.py fetch`):
+`cargo fetch --locked`, which checks every crate against `Cargo.lock`, capped
+at 5 minutes per attempt, 4 attempts with 30, 90 and 180 s backoff
+(`timeout-minutes: 27`). The build step then runs with `CARGO_NET_OFFLINE=true`,
+so a missing crate fails at once and the build limit measures compilation
+only. v0.461.0 and v0.467.0 failed on one crates.io "transfer too slow" on
+Shipyard-m1-01.
 
 At the limit it writes, before killing the build, the build's own process tree
 (`ps` filtered to its descendants and process group, never the whole host),
@@ -388,15 +398,17 @@ with no sockets for over an hour inside the signing step, whose only bound was
 A release stays a draft until the last `release.yml` job attests and publishes
 the DMG. If that run fails (for example the self-hosted macOS runner cannot
 download the Rust toolchain), the `release-heal.yml` workflow runs on every
-push to `main` and every 10 minutes. For the current `Cargo.toml` version it
-re-runs the failed jobs of the release run (never a cancelled one) once the run has been finished for
-20 minutes, at most 3 attempts in total. When attempts are exhausted, or a
+push to `main`, every 10 minutes (GitHub delivers the schedule about every
+30 minutes in practice), and at once when a Release run fails (`workflow_run`).
+For the current `Cargo.toml` version it re-runs the failed jobs of the release
+run (never a cancelled one) once the run has been finished for 20 minutes, or
+at once in the pass a failed run triggered, at most 3 attempts in total. When attempts are exhausted, or a
 successful run still left a draft, the job fails and prints the failing steps.
 A run still in progress is cancelled and re-run, inside the same 3 attempts,
 when the step it is on has run longer than the largest of 20 minutes, 3x that
 step's median over the last 10 green release runs, and the step's own
 `timeout-minutes` plus 5. The last term means heal never cuts short a step
-that bounds itself (a notarization retry may run 25 minutes); it backs up a
+that bounds itself (the notarization step may run over an hour); it backs up a
 runner that failed to enforce a limit and steps that have none. The current
 step's `started_at` is the progress signal, so a run moving through its steps
 is never cancelled, and a job with no step reported in progress is left alone.

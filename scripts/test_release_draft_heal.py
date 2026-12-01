@@ -44,6 +44,22 @@ class DecideTests(unittest.TestCase):
     def test_grace_window_protects_a_fresh_failure(self) -> None:
         self.assertEqual(decide(run_=run(age_min=5)).action, "noop")
 
+    def test_failure_triggered_pass_reruns_at_once_without_grace(self) -> None:
+        # The workflow_run pass starts seconds after the run failed.
+        self.assertEqual(decide(run_=run(age_min=0), grace_minutes=0).action, "rerun")
+        # ...but never past the attempt cap, and never a green run.
+        self.assertEqual(decide(run_=run(age_min=0, attempt=3), grace_minutes=0).action, "fail")
+        self.assertEqual(decide(release=None, run_=run("success", age_min=0), grace_minutes=0).action, "noop")
+
+    def test_grace_minutes_come_from_the_environment_with_the_default_otherwise(self) -> None:
+        self.assertEqual(heal.grace_minutes_from_env({}), heal.GRACE_MINUTES)
+        self.assertEqual(heal.grace_minutes_from_env({heal.GRACE_ENV: ""}), heal.GRACE_MINUTES)
+        self.assertEqual(heal.grace_minutes_from_env({heal.GRACE_ENV: "0"}), 0)
+        self.assertEqual(heal.grace_minutes_from_env({heal.GRACE_ENV: " 7 "}), 7)
+        for bad in ("-1", "soon", "1.5"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                heal.grace_minutes_from_env({heal.GRACE_ENV: bad})
+
     def test_stale_failure_reruns_failed_jobs(self) -> None:
         d = decide(run_=run(), failed_steps="sign -> Install Rust")
         self.assertEqual((d.action, d.run_id), ("rerun", 7))
@@ -119,13 +135,16 @@ class DecideTests(unittest.TestCase):
 
 
 class RerunErrorTests(unittest.TestCase):
-    def _main(self, stderr: str | None) -> tuple[int, str]:
-        """Run main() with a stale failed release run; the rerun POST fails with `stderr`."""
-        stamp = (datetime.now(timezone.utc) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    def _main(self, stderr: str | None, *, age=timedelta(hours=2), env=None,
+              posts: list | None = None) -> tuple[int, str]:
+        """Run main() with a failed release run ``age`` old; the rerun POST fails with `stderr`."""
+        stamp = (datetime.now(timezone.utc) - age).strftime("%Y-%m-%dT%H:%M:%SZ")
         release_run = {"id": 7, "status": "completed", "conclusion": "failure", "updated_at": stamp, "run_attempt": 1}
 
         def fake_gh(*args: str) -> str:
             if "-X" in args:
+                if posts is not None:
+                    posts.append(args)
                 if stderr is None:
                     return ""
                 raise subprocess.CalledProcessError(1, ["gh", *args], stderr=stderr)
@@ -142,13 +161,25 @@ class RerunErrorTests(unittest.TestCase):
             out, err = io.StringIO(), io.StringIO()
             argv = ["heal", "--repo", "o/r", "--cargo-toml", str(cargo)]
             with mock.patch.object(heal, "_gh", fake_gh), mock.patch.dict(
-                "os.environ", {"CI_MACOS_SIGNING_ENABLED": "true"}
+                "os.environ", {"CI_MACOS_SIGNING_ENABLED": "true", **(env or {})}
             ), mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 rc = heal.main()
         return rc, out.getvalue() + err.getvalue()
 
     def test_successful_rerun_exits_zero(self) -> None:
         self.assertEqual(self._main(None)[0], 0)
+
+    def test_grace_from_the_environment_reaches_the_decision(self) -> None:
+        fresh = timedelta(minutes=1)
+        posts: list = []
+        rc, out = self._main(None, age=fresh, posts=posts)
+        self.assertEqual(rc, 0)
+        self.assertEqual(posts, [])
+        self.assertIn("inside the grace window", out)
+        rc, out = self._main(None, age=fresh, env={heal.GRACE_ENV: "0"}, posts=posts)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(posts), 1)
+        self.assertIn("actions/runs/7/rerun-failed-jobs", posts[0][3])
 
     def test_lost_race_already_running_is_benign(self) -> None:
         for msg in (

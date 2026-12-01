@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import json
 import os
 import platform
 import re
@@ -34,16 +35,27 @@ SEMVER_RE = re.compile(
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
     r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
 )
-# `notarytool --timeout` bounds only the wait for Apple's verdict. An upload
-# or credential lookup that stalls never reaches that wait, so each notarytool
-# process also has a hard wall-clock cap, and a stalled or transiently failed
-# attempt is retried. The release job's step timeout is sized from these
-# numbers (scripts/test_release_workflow.py checks it).
-NOTARY_WAIT_TIMEOUT = "20m"
-NOTARY_ATTEMPT_TIMEOUT_SECS = 25 * 60
+# Notarization is an upload (`notarytool submit`, no `--wait`) followed by
+# polling `notarytool info <id>`. Every notarytool process has a hard
+# wall-clock cap with stdin closed, because an upload or credential lookup can
+# stall before notarytool prints anything (v0.480.0: three 25-minute attempts
+# that never received an id). The upload cap is short, so a stuck attempt
+# costs minutes, not half an hour; once Apple holds the whole upload the id is
+# never uploaded again, only polled, until one overall verdict deadline. The
+# release job's step timeout is sized from these numbers
+# (scripts/test_release_workflow.py checks it).
+NOTARY_SUBMIT_TIMEOUT_SECS = 10 * 60
 NOTARY_SUBMIT_ATTEMPTS = 3
 NOTARY_RETRY_BACKOFF_SECS = (60.0, 180.0)
+NOTARY_INFO_TIMEOUT_SECS = 2 * 60
+NOTARY_POLL_INTERVAL_SECS = 30.0
+NOTARY_POLL_DEADLINE_SECS = 35 * 60
 NOTARY_AUX_TIMEOUT_SECS = 5 * 60
+# When set, the submission id and the SHA-256 of the submitted file are written
+# here as soon as Apple holds the upload, so the id survives a killed job (the
+# workflow uploads the file as an artifact) and a later call for the same bytes
+# polls that submission instead of uploading again.
+NOTARY_SUBMISSION_FILE_ENV = "SHIPYARD_NOTARY_SUBMISSION_FILE"
 STAPLER_TIMEOUT_SECS = 3 * 60
 NOTARY_ID_RE = re.compile(
     r"^\s*id:\s*([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\s*$",
@@ -753,86 +765,178 @@ def notary_log(submission_id: str, auth_args: list[str]) -> str:
     return output
 
 
+NOTARY_UUID_RE = re.compile(
+    r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+)
+
+
+def record_notary_submission(file_sha: str | None, submission_id: str) -> None:
+    """Write the uploaded submission id to ``SHIPYARD_NOTARY_SUBMISSION_FILE``.
+
+    Best effort: a write failure must never fail notarization, since the id is
+    also in the job log and the step summary.
+    """
+    target = os.environ.get(NOTARY_SUBMISSION_FILE_ENV)
+    if not target or not file_sha:
+        return
+    record = {"submission_id": submission_id, "sha256": file_sha, "uploaded": True}
+    with contextlib.suppress(OSError):
+        path = Path(target)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(temp, path)
+
+
+def recorded_notary_submission(file_sha: str | None) -> str | None:
+    """The recorded uploaded submission id for exactly these bytes, if any.
+
+    A record for other bytes (a rebuilt or re-signed DMG) is ignored: its
+    ticket would not staple onto this file.
+    """
+    target = os.environ.get(NOTARY_SUBMISSION_FILE_ENV)
+    if not target or not file_sha:
+        return None
+    try:
+        record = json.loads(Path(target).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    submission_id = record.get("submission_id")
+    if (
+        record.get("sha256") != file_sha
+        or record.get("uploaded") is not True
+        or not isinstance(submission_id, str)
+        or not NOTARY_UUID_RE.fullmatch(submission_id)
+    ):
+        print(
+            f"notarization: ignoring the record in ${NOTARY_SUBMISSION_FILE_ENV}; "
+            "it is not an uploaded submission of these exact bytes",
+            flush=True,
+        )
+        return None
+    return submission_id
+
+
 def submit_for_notarization(
     path: Path,
     auth_args: list[str],
     *,
     attempts: int = NOTARY_SUBMIT_ATTEMPTS,
     backoff: tuple[float, ...] = NOTARY_RETRY_BACKOFF_SECS,
-    attempt_timeout: float = NOTARY_ATTEMPT_TIMEOUT_SECS,
+    submit_timeout: float = NOTARY_SUBMIT_TIMEOUT_SECS,
+    poll_interval: float = NOTARY_POLL_INTERVAL_SECS,
+    poll_deadline: float = NOTARY_POLL_DEADLINE_SECS,
     sleep=time.sleep,
+    clock=time.monotonic,
 ) -> str:
-    """Submit ``path`` and wait for Apple's verdict, bounded and retried.
+    """Upload ``path`` for notarization, then poll for Apple's verdict.
 
-    Each attempt is one notarytool process under ``attempt_timeout``. Once
-    Apple holds the whole upload for a submission, later attempts wait on that
-    submission rather than upload a duplicate; an id seen before the upload
-    finished is only reported. Returns the accepted submission id. An Invalid
-    or Rejected verdict is final: it fails with the notary log, without retry.
+    The upload is ``notarytool submit`` without ``--wait``, one process per
+    attempt under ``submit_timeout``; a stalled or transiently failed upload is
+    retried with ``backoff``. The id is reported the moment notarytool prints
+    it. Once Apple holds the whole upload the id is recorded and never
+    uploaded again: ``notarytool info <id>`` is polled every ``poll_interval``
+    until a verdict or ``poll_deadline`` after the upload. A recorded upload of
+    the same bytes is resumed without uploading. Returns the accepted
+    submission id. An Invalid or Rejected verdict, or an authentication
+    failure, is final.
     """
+    file_sha = sha256(path) if os.environ.get(NOTARY_SUBMISSION_FILE_ENV) else None
     submission_id: str | None = None  # latest id seen, for logs and errors
-    uploaded_id: str | None = None  # an id whose upload completed
-    failures: list[str] = []
-    for attempt in range(1, attempts + 1):
-        if uploaded_id is None:
-            args = ["xcrun", "notarytool", "submit", str(path), *auth_args, "--wait"]
-        else:
-            args = ["xcrun", "notarytool", "wait", uploaded_id, *auth_args]
-        args += ["--timeout", NOTARY_WAIT_TIMEOUT]
+    uploaded_id = recorded_notary_submission(file_sha)  # an id Apple holds the file for
+    if uploaded_id:
+        submission_id = uploaded_id
         print(
-            f"notarization attempt {attempt}/{attempts}: "
-            f"{'submit' if uploaded_id is None else 'wait on ' + uploaded_id}",
+            f"notarization: resuming recorded submission {uploaded_id} for these exact bytes",
             flush=True,
         )
-        returncode, output = run_streamed(args, timeout=attempt_timeout)
+        report_notary_submission(uploaded_id)
+    failures: list[str] = []
+    attempt = 0
+    while uploaded_id is None:
+        attempt += 1
+        print(f"notarization upload attempt {attempt}/{attempts}", flush=True)
+        returncode, output = run_streamed(
+            ["xcrun", "notarytool", "submit", str(path), *auth_args],
+            timeout=submit_timeout,
+        )
         found = notary_submission_id(output)
         if found and found != submission_id:
             submission_id = found
             report_notary_submission(found)
-        status = notary_final_status(output)
-        if found and uploaded_id is None:
-            if status or any(marker in output for marker in NOTARY_UPLOAD_DONE_MARKERS):
-                uploaded_id = found
-            else:
-                print(
-                    f"notarization: upload for {found} did not complete; "
-                    "the next attempt uploads again",
-                    flush=True,
-                )
-        if status == "Accepted":
-            return submission_id or ""
-        if status in NOTARY_REJECTED_STATUSES:
-            log = notary_log(submission_id, auth_args) if submission_id else "(no submission id)"
-            raise SystemExit(
-                f"::error::Notarization {status} for {path.name} "
-                f"(submission id {submission_id}). notarytool log:\n{log}"
-            )
         fatal = next((p for p in NOTARY_FATAL_PATTERNS if p in output), None)
         if fatal and returncode is not None:
             raise SystemExit(
                 f"::error::Notarization of {path.name} failed with a non-retryable "
                 f"error ({fatal!r}); notarytool exited {returncode}:\n{output}"
             )
+        if found and (
+            returncode == 0 or any(marker in output for marker in NOTARY_UPLOAD_DONE_MARKERS)
+        ):
+            uploaded_id = found
+            record_notary_submission(file_sha, found)
+            break
+        if found:
+            print(
+                f"notarization: upload for {found} did not complete; "
+                "the next attempt uploads again",
+                flush=True,
+            )
         if returncode is None:
             failures.append(
-                f"attempt {attempt}: notarytool killed after {attempt_timeout:.0f}s "
-                f"(status {status or 'unknown'})"
+                f"upload attempt {attempt}: notarytool killed after {submit_timeout:.0f}s"
             )
         else:
-            failures.append(
-                f"attempt {attempt}: notarytool exited {returncode} "
-                f"(status {status or 'unknown'})"
-            )
+            failures.append(f"upload attempt {attempt}: notarytool exited {returncode}")
         print(f"notarization {failures[-1]}", flush=True)
-        if attempt < attempts:
-            delay = backoff[min(attempt - 1, len(backoff) - 1)] if backoff else 0.0
-            print(f"retrying notarization in {delay:.0f}s", flush=True)
-            sleep(delay)
-    raise SystemExit(
-        f"::error::Notarization of {path.name} did not complete after {attempts} attempts "
-        f"(submission id {submission_id or 'never received'}):\n  "
-        + "\n  ".join(failures)
-    )
+        if attempt >= attempts:
+            raise SystemExit(
+                f"::error::Notarization of {path.name} did not upload after {attempts} attempts "
+                f"(submission id {submission_id or 'never received'}):\n  "
+                + "\n  ".join(failures)
+            )
+        delay = backoff[min(attempt - 1, len(backoff) - 1)] if backoff else 0.0
+        print(f"retrying the notarization upload in {delay:.0f}s", flush=True)
+        sleep(delay)
+
+    deadline = clock() + poll_deadline
+    while True:
+        returncode, output = run_streamed(
+            ["xcrun", "notarytool", "info", uploaded_id, *auth_args],
+            timeout=NOTARY_INFO_TIMEOUT_SECS,
+        )
+        status = notary_final_status(output)
+        if status == "Accepted":
+            return uploaded_id
+        if status in NOTARY_REJECTED_STATUSES:
+            log = notary_log(uploaded_id, auth_args)
+            raise SystemExit(
+                f"::error::Notarization {status} for {path.name} "
+                f"(submission id {uploaded_id}). notarytool log:\n{log}"
+            )
+        fatal = next((p for p in NOTARY_FATAL_PATTERNS if p in output), None)
+        if fatal and returncode is not None:
+            raise SystemExit(
+                f"::error::Notarization status of {uploaded_id} could not be read: "
+                f"non-retryable error ({fatal!r}); notarytool exited {returncode}:\n{output}"
+            )
+        if status:
+            last = f"status {status}"
+        elif returncode is None:
+            last = f"notarytool info killed after {NOTARY_INFO_TIMEOUT_SECS:.0f}s"
+        else:
+            last = f"notarytool info exited {returncode}"
+        if clock() + poll_interval > deadline:
+            raise SystemExit(
+                f"::error::Notarization of {path.name} has no verdict "
+                f"{poll_deadline / 60:.0f} min after its upload (submission id {uploaded_id}, "
+                f"last: {last}). It was not uploaded again; check it with "
+                f"`xcrun notarytool info {uploaded_id}`."
+            )
+        print(f"notarization {uploaded_id}: {last}; checking again in {poll_interval:.0f}s", flush=True)
+        sleep(poll_interval)
 
 
 def store_notary_credentials(
@@ -896,9 +1000,9 @@ def notarize_and_staple(path: Path) -> None:
         staple(path)
         return
 
-    # Keep the long-running `notarytool submit --wait` process free of the
-    # app-specific password. The password is used only to create a temporary
-    # keychain profile, then submit waits with that profile.
+    # Keep the notarytool submit and info processes free of the app-specific
+    # password. The password is used only to create a temporary keychain
+    # profile; the upload and every status poll use that profile.
     with tempfile.TemporaryDirectory(prefix="shipyard-notary-") as temp:
         keychain, _password = create_notary_keychain(Path(temp))
         profile = f"shipyard-notary-{os.getpid()}-{secrets.token_hex(4)}"

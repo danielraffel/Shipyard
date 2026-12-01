@@ -31,6 +31,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 GRACE_MINUTES = 20
+# release-heal.yml sets this to 0 for the pass a failed release run triggers
+# (workflow_run): GitHub has already reported the run completed, so there is
+# nothing to wait for, and a scheduled pass alone re-ran nothing for 30 to 50
+# minutes (v0.461.0, v0.467.0 and v0.480.0 were all re-run by hand first).
+GRACE_ENV = "RELEASE_HEAL_GRACE_MINUTES"
 MAX_ATTEMPTS = 3
 RELEASE_PAGE_SIZE = 100
 # Drafts list ahead of published releases, so a backlog of abandoned drafts can
@@ -335,6 +340,21 @@ def decide_stall(run: dict, stall: Stall | None, *, max_attempts: int = MAX_ATTE
         f"release run {run['id']} stalled (attempt {attempt}/{max_attempts}): {where}",
         run["id"],
     )
+
+
+def grace_minutes_from_env(environ: dict[str, str] | None = None) -> int:
+    """The grace window in minutes: ``RELEASE_HEAL_GRACE_MINUTES`` or GRACE_MINUTES."""
+    environ = os.environ if environ is None else environ
+    raw = (environ.get(GRACE_ENV) or "").strip()
+    if not raw:
+        return GRACE_MINUTES
+    try:
+        minutes = int(raw)
+    except ValueError as error:
+        raise SystemExit(f"{GRACE_ENV} must be a whole number of minutes, got {raw!r}") from error
+    if minutes < 0:
+        raise SystemExit(f"{GRACE_ENV} must not be negative, got {raw!r}")
+    return minutes
 
 
 def cargo_version(cargo_toml: Path) -> str:
@@ -784,6 +804,7 @@ def _main() -> int:
     steps = (_failed_steps(repo, run["id"])
              if unpublished and run and run.get("conclusion") in FAILED else "")
     decision = decide(release, run, now=datetime.now(timezone.utc), signing_enabled=signing,
+                      grace_minutes=grace_minutes_from_env(),
                       failed_steps=steps, expected_assets=expected_assets())
     stall = None
     cancel_enabled = os.environ.get(CANCEL_STALLED_ENV, "") == "true"

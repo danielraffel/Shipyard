@@ -53,7 +53,11 @@ The pass runner lives in fleet-handbook `scripts/pass-runner/` and is installed 
 
 ## A stalled release build stops itself
 
-The macOS release build is bounded at 20 minutes in its own step. On a stall
+The macOS release downloads its locked crates in their own retried step
+(`release_build_guard.py fetch`), then builds offline, bounded at 20 minutes in
+its own step. Notarization uploads once and polls `notarytool info <id>`; the
+id is in the job log, the step summary and the `notary-submission-*` artifact.
+On a stall
 the guard records diagnostics (process tree, `lsof`, `sample`, last output,
 keychain state) and then kills cargo; once the guard exits, the next workflow
 step uploads them as a `release-build-diagnostics-*` artifact. With
@@ -1238,10 +1242,11 @@ v0.245.0 published with no attestation after one transient Sigstore TLS error,
 and every host's fleet-update refused it ("no acceptable build-provenance
 attestation"). If a release is stuck as a draft, rerun the failed
 `sign-and-upload-macos` job; do not publish it by hand without an attestation.
-That rerun is automatic: the `release-heal.yml` workflow (main pushes and
-every 30 minutes) re-runs the failed jobs of the current version's release run
-after a 20 minute grace, at most 3 attempts, then fails naming the failing
-steps (`scripts/release_draft_heal.py`). The signing job's Rust install retries
+That rerun is automatic: the `release-heal.yml` workflow (main pushes, a
+schedule GitHub delivers about every 30 minutes, and at once when a Release run
+fails) re-runs the failed jobs of the current version's release run after a
+20 minute grace (none in the pass the failure triggered), at most 3 attempts,
+then fails naming the failing steps (`scripts/release_draft_heal.py`). The signing job's Rust install retries
 3 times because the self-hosted runner has lost `static.rust-lang.org` for
 minutes at a time (v0.381.0, v0.383.0).
 
