@@ -354,5 +354,39 @@ class Billing(unittest.TestCase):
         self.assertEqual((c["net_per_day"]["a"], c["net_per_day"]["b"]), (1.0, 1.0))
 
 
+class BillingCsv(unittest.TestCase):
+    HEAD = '"date","product","sku","quantity","unit_type","applied_cost_per_quantity","gross_amount","discount_amount","net_amount","username","organization","repository","workflow_path","cost_center_name"\n'
+
+    def write(self, rows):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        f = Path(d) / "u.csv"
+        f.write_text("\ufeff" + self.HEAD + "".join(rows), encoding="utf-8")
+        return str(f)
+
+    def row(self, day, qty, net, repo="gm", wf=".github/workflows/win.yml", unit="minutes", product="actions"):
+        return f'"{day}","{product}","actions_windows","{qty}","{unit}","0.01","{net * 2}","{net}","{net}","u","o","{repo}","{wf}",""\n'
+
+    def test_reads_minutes_in_window_with_workflow_path(self):
+        f = self.write([self.row("2026-11-02", 100, 0.8), self.row("2026-11-02", 5, 0, unit="gigabyte-hours"),
+                        self.row("2026-12-01", 9, 1), self.row("2026-11-03", 50, 0.4, wf=".github/workflows/lin.yml")])
+        items = ac.billing_csv_items(f, D(2026, 11, 1), D(2026, 12, 1))
+        self.assertEqual(len(items), 2)
+        r = ac.billing_report(items, D(2026, 11, 1), D(2026, 12, 1))
+        self.assertEqual(r["repos"]["gm"]["workflows"][".github/workflows/win.yml"]["minutes"], 100)
+        self.assertAlmostEqual(r["total"]["net"], 1.2)
+
+    def test_per_workflow_check_against_the_estimate(self):
+        f = self.write([self.row("2026-11-02", 100, 0.8)])
+        b = ac.billing_report(ac.billing_csv_items(f, D(2026, 11, 1), D(2026, 12, 1)), D(2026, 11, 1), D(2026, 12, 1))
+        est = {"repos": {"o/gm": {"total": {"billed": 90}, "by_path": {".github/workflows/win.yml": 90}}}}
+        w = ac.check_estimate(b, est)["o/gm"]["workflows"][".github/workflows/win.yml"]
+        self.assertEqual((w["billing_minutes"], w["estimate_minutes"]), (100.0, 90))
+
+    def test_run_path_loses_its_ref_suffix(self):
+        r = ac.run_record(dict(run(), path=".github/workflows/ci.yml@refs/heads/main"), [job(60)], True)
+        self.assertEqual(r["path"], ".github/workflows/ci.yml")
+
+
 if __name__ == "__main__":
     unittest.main()

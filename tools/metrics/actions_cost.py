@@ -52,7 +52,7 @@ RECHECK_EVERY = 50  # re-read the rate limit after this many job reads
 MULTIPLIER = {"linux": 1, "windows": 2, "macos": 10}
 JOB_FIELDS = ("id", "name", "status", "conclusion", "started_at", "completed_at", "labels", "runner_name",
               "runner_group_name", "run_attempt")
-RUN_FIELDS = ("id", "name", "event", "status", "conclusion", "created_at", "run_attempt")
+RUN_FIELDS = ("id", "name", "path", "event", "status", "conclusion", "created_at", "run_attempt")
 
 
 def _pr_metrics():
@@ -124,7 +124,7 @@ def run_record(run, jobs, private):
             no_runner = True
     failed = run.get("conclusion") in ("failure", "cancelled")
     return {
-        "workflow": run.get("name") or "(unnamed)", "event": run.get("event") or "unknown",
+        "path": (run.get("path") or "").split("@")[0], "workflow": run.get("name") or "(unnamed)", "event": run.get("event") or "unknown",
         "date": parse_time(run["created_at"]).astimezone(UTC).date(),
         "billed": billed, "mult": mult, "one_job": math.ceil(billed_secs / 60) if billed else 0,
         "wasted": billed if failed else 0, "wasted_mult": mult if failed else 0, "no_runner": no_runner,
@@ -172,17 +172,19 @@ def summarise(records, since, until, by=None, blocked=()):
     ndays = (until - since).days
     blocked = set(blocked)
     open_days = sum(1 for d in date_range(since, until) if d not in blocked)
-    total, wfs, buckets = acc_new(), {}, {}
+    total, wfs, buckets, by_path = acc_new(), {}, {}, {}
     for r in records:
         if not since <= r["date"] < until:
             continue
+        if r.get("path"):
+            by_path[r["path"]] = by_path.get(r["path"], 0) + r["billed"]
         acc_add(total, r)
         acc_add(wfs.setdefault(r["workflow"], acc_new()), r)
         if by:
             b = buckets.setdefault(bucket_key(r["date"], by), {"total": acc_new(), "workflows": {}})
             acc_add(b["total"], r)
             acc_add(b["workflows"].setdefault(r["workflow"], acc_new()), r)
-    return {"days": ndays, "open_days": open_days, "total": total, "workflows": wfs,
+    return {"days": ndays, "open_days": open_days, "total": total, "workflows": wfs, "by_path": by_path,
             "buckets": dict(sorted(buckets.items()))}
 
 
@@ -291,6 +293,23 @@ def billing_items(org, since, until, fetch):
     return out
 
 
+def billing_csv_items(path, since, until):
+    """Items from GitHub's downloaded usage report (the CSV with a workflow_path column), in the shape the API
+    returns, plus `workflow_path`. Rows outside [since, until), or not Actions minutes, are dropped."""
+    import csv
+    out = []
+    with open(path, newline="", encoding="utf-8-sig") as fh:
+        for r in csv.DictReader(fh):
+            day = dt.date.fromisoformat(r["date"][:10])
+            if not since <= day < until or r.get("product") != "actions" or r.get("unit_type") != "minutes":
+                continue
+            out.append({"day": day, "product": "actions", "unitType": "Minutes", "sku": r["sku"],
+                        "quantity": float(r["quantity"]), "grossAmount": float(r["gross_amount"]),
+                        "netAmount": float(r["net_amount"]), "repositoryName": r["repository"],
+                        "workflow_path": r.get("workflow_path") or "", "organizationName": r.get("organization")})
+    return out
+
+
 def bill_new():
     return {"minutes": 0.0, "gross": 0.0, "net": 0.0, "skus": {}}
 
@@ -308,8 +327,12 @@ def billing_report(items, since, until, by=None):
     repos, total = {}, bill_new()
     for i in items:
         name = i.get("repositoryName") or "(org)"
-        r = repos.setdefault(name, dict(bill_new(), buckets={}))
+        r = repos.setdefault(name, dict(bill_new(), buckets={}, workflows={}))
         bill_add(r, i)
+        if i.get("workflow_path"):
+            w = r["workflows"].setdefault(i["workflow_path"], {"minutes": 0.0, "net": 0.0})
+            w["minutes"] += i.get("quantity") or 0
+            w["net"] += i.get("netAmount") or 0
         bill_add(total, i)
         if by:
             bill_add(r["buckets"].setdefault(bucket_key(i["day"], by), bill_new()), i)
@@ -331,6 +354,12 @@ def check_estimate(billing, estimate):
         e = s["total"]["billed"]
         rows[full] = {"billing_minutes": round(b["minutes"], 1), "estimate_minutes": e,
                       "difference": round(e - b["minutes"], 1), "billing_net": round(b["net"], 2)}
+        bw, ew = b.get("workflows") or {}, s.get("by_path") or {}
+        if bw:
+            rows[full]["workflows"] = {
+                w: {"billing_minutes": round(bw.get(w, {"minutes": 0})["minutes"], 1), "estimate_minutes": ew.get(w, 0),
+                    "billing_net": round(bw.get(w, {"net": 0})["net"], 2)}
+                for w in sorted(set(bw) | set(ew), key=lambda k: -bw.get(k, {"net": 0})["net"]) if w in bw}
     return rows
 
 
@@ -555,6 +584,8 @@ def render(rep):
         for full, c in bl.get("check", {}).items():
             lines.append(f"  check {full}: billing {c['billing_minutes']} min, estimate {c['estimate_minutes']} min, "
                          f"difference {c['difference']:+}")
+            for w, x in list((c.get("workflows") or {}).items())[:8]:
+                lines.append(f"      {w[:46]:46} billing {x['billing_minutes']:8} min ${x['billing_net']:8.2f}  estimate {x['estimate_minutes']} min")
     lines.append(f"\nTOTAL {t['billed']} min raw, {t['mult']} multiplied, {t['runs']} runs")
     return "\n".join(lines)
 
@@ -636,6 +667,8 @@ def main(argv=None, fetch=None, rate=None, billing_fetch=None):
                     help="also read GitHub's own billing report for ORG (needs the App's org Administration read) and check the run-based estimate against it")
     ap.add_argument("--exclude", action="append", default=None, metavar="REGEX",
                     help="repo-name pattern --all-private skips without a read (default: ops-quota-NNN); repeatable")
+    ap.add_argument("--billing-csv", metavar="FILE",
+                    help="GitHub's downloaded usage report CSV (has workflow_path); used in place of --billing-org's API read, per-workflow check included")
     ap.add_argument("--anchor", help="OWNER/REPO the App token is minted for when listing an owner not built in")
     ap.add_argument("--since", help="first UTC day, YYYY-MM-DD")
     ap.add_argument("--until", help="end UTC day, exclusive")
@@ -664,7 +697,7 @@ def main(argv=None, fetch=None, rate=None, billing_fetch=None):
             ap.error("give --since and --until, or --compare")
     except ValueError as e:
         ap.error(str(e))
-    if not a.repo and not a.all_private and not a.billing_org:
+    if not a.repo and not a.all_private and not a.billing_org and not a.billing_csv:
         ap.error("give --repo, --all-private or --billing-org")
     repos, extra, unprobed, excluded = list(a.repo), [], [], []
     if a.all_private:
@@ -689,14 +722,17 @@ def main(argv=None, fetch=None, rate=None, billing_fetch=None):
     for r, (s, u) in zip(reps, wins):
         r["known"], r["discovered"], r["unprobed"] = sorted(a.repo), sorted(extra), sorted(unprobed)
         r["excluded"] = {"patterns": list(a.exclude), "count": len(excluded), "repos": sorted(excluded)}
-        if a.billing_org:
+        if a.billing_org or a.billing_csv:
             try:
-                f = a.billing_fetch or billing_fetch(a.billing_org, a.anchor)
-                r["billing"] = billing_report(billing_items(a.billing_org, s, u, f), s, u, a.by)
+                if a.billing_csv:
+                    items = billing_csv_items(a.billing_csv, s, u)
+                else:
+                    items = billing_items(a.billing_org, s, u, a.billing_fetch or billing_fetch(a.billing_org, a.anchor))
+                r["billing"] = billing_report(items, s, u, a.by)
                 r["billing"]["check"] = check_estimate(r["billing"], r)
             except (pm.ReadError, ValueError, OSError) as e:
                 r["billing"] = {"error": str(e)}
-            r["billing"]["org"] = a.billing_org
+            r["billing"]["org"] = a.billing_org or "csv:" + os.path.basename(a.billing_csv)
     out = compare_reports(*reps) if a.compare else reps[0]
     if a.compare:
         out["reports"] = reps
