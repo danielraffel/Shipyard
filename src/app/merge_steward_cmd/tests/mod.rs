@@ -250,6 +250,8 @@ mod fix_first;
 mod flake_requeue;
 #[cfg(unix)]
 mod head_rollup;
+#[cfg(unix)]
+mod held_withdrawal;
 mod merge_group_stall;
 mod mq_stall;
 #[cfg(unix)]

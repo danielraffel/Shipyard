@@ -243,12 +243,15 @@ pub(super) fn processing_order(
     order.sort_by_key(|&index| {
         let pr = &prs[index];
         let group = match decisions.get(index) {
-            // Queued or armed rows first: their unapproved-admission sweep
+            // A held row still queued or armed goes before everything: its
+            // withdrawal races the merge group (`held_withdrawal`).
+            _ if super::held_withdrawal::applies(pr) => 0,
+            // Queued or armed rows next: their unapproved-admission sweep
             // withdraws what the gate does not admit, and deferring it would
             // leave such an entry free to merge.
-            _ if pr.fact.queue_position.is_some() || pr.fact.auto_merge_active => 0,
-            Some(StewardDecision::ArmMergeQueue | StewardDecision::RerunTransient { .. }) => 1,
-            _ => 2,
+            _ if pr.fact.queue_position.is_some() || pr.fact.auto_merge_active => 1,
+            Some(StewardDecision::ArmMergeQueue | StewardDecision::RerunTransient { .. }) => 2,
+            _ => 3,
         };
         let number = pr.fact.number;
         let overstayed = usize::from(!readmit.contains(&number));

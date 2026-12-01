@@ -67,10 +67,11 @@ fn join(prior: Option<String>, next: &str) -> String {
 /// the opt-out label, as `shipyard:no-auto-merge` is by default).
 ///
 /// A held pull request is never admitted, so an arm left on it would land an
-/// approved head through GitHub with no steward decision. Disarming every
-/// held pull request on the base is the authority the unapproved-admission
-/// sweep already exercises. The other exclusion labels (`owner-decision`,
-/// `superseded`, `PARKED/<platform>`) keep their arm.
+/// approved head through GitHub with no steward decision. Every exclusion
+/// label (`owner-decision`, `superseded`, `PARKED/<platform>` too) is
+/// withdrawn first by [`super::held_withdrawal`], which disarms and dequeues
+/// it on every pass; this disarm is skipped for a pull request that sweep
+/// handled.
 pub(super) fn owns_for_disarm(decision: &StewardDecision, pr: &StewardPullRequest) -> bool {
     if pr
         .labels

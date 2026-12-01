@@ -172,7 +172,10 @@ fn a_held_pr_still_queued_or_armed_says_it_is_in_flight() {
         detail.contains("in the merge queue at position 2"),
         "{detail}"
     );
-    assert!(detail.contains("does not dequeue it"), "{detail}");
+    assert!(
+        detail.contains("the steward dequeues a held pull request"),
+        "{detail}"
+    );
     let next = crate::app::merge_steward_cmd::next_action::for_row(
         &crate::app::merge_steward_cmd::next_action::RowContext {
             repo: "owner/repo",
@@ -202,7 +205,7 @@ fn a_held_pr_still_queued_or_armed_says_it_is_in_flight() {
         blocked
             .blocked_detail
             .as_deref()
-            .is_some_and(|detail| detail.contains("GitHub lands it")),
+            .is_some_and(|detail| detail.contains("the steward disarms")),
         "{blocked:?}"
     );
 

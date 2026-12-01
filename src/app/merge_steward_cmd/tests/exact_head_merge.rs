@@ -209,7 +209,9 @@ case "$*" in
   *"contents/.shipyard/config.toml"*) {policy} ;;
   *"enablePullRequestAutoMerge"*) echo "a server-enforced base must never arm" >&2; exit 92 ;;
   *"mergePullRequest("*) printf '%s' '{{"data":{{"mergePullRequest":{{"pullRequest":{{"number":42,"merged":true}}}}}}}}' ;;
-  *"disablePullRequestAutoMerge"*) printf '%s' '{{"data":{{"disablePullRequestAutoMerge":{{"pullRequest":{{"number":42}}}}}}}}' ;;
+  *"disablePullRequestAutoMerge"*) : > '{log}.disarmed'; printf '%s' '{{"data":{{"disablePullRequestAutoMerge":{{"pullRequest":{{"number":42}}}}}}}}' ;;
+  *"labels(first:100)"*) armed='{auto_merge}'; if [ -e '{log}.disarmed' ]; then armed=null; fi; printf '{{"data":{{"repository":{{"pullRequest":{{"id":"PR_kw","number":42,"state":"OPEN","headRefOid":"{queue_head}","isInMergeQueue":false,"mergeQueueEntry":null,"autoMergeRequest":%s,"labels":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{held_labels}]}}}}}}}}}}' "$armed" ;;
+  *"-X POST repos/owner/repo/issues/42/comments"*) printf '{{}}' ;;
   *"enqueuePullRequest"*) echo "a no-queue base must never enqueue" >&2; exit 91 ;;
   *"pulls/42/reviews"*) printf '' ;;
   *"issues/42/comments"*) printf '%s\n' '{comments}' ;;
@@ -228,6 +230,12 @@ esac
             policy = self.policy,
             comments = self.comments,
             queue_head = self.queue_head,
+            held_labels = self
+                .live_labels
+                .iter()
+                .map(|label| format!(r#"{{"name":"{label}"}}"#))
+                .collect::<Vec<_>>()
+                .join(","),
             live_pr = pr_json_labelled(
                 self.live_head,
                 self.clean,
@@ -693,14 +701,19 @@ fn armed_pass(labels: &[&str], opt_out: &str) -> (PrReport, String) {
 /// admission, so an arm left on it would let GitHub land the head with no
 /// steward decision. Run at the production default, where
 /// `shipyard:no-auto-merge` is the opt-out label and classifies `OptedOut`,
-/// and with another opt-out label, where it classifies `ExcludedLabel`.
-/// `owner-decision`, an exclusion that is not a deliberate hold, keeps its
-/// arm.
+/// and with another opt-out label, where it classifies `ExcludedLabel`. Every
+/// exclusion label disarms, `owner-decision` too (`held_withdrawal`;
+/// Generous-Corp/pulp#13207), and exactly once.
 #[cfg(unix)]
 #[test]
 fn an_armed_request_on_a_held_pr_is_disarmed() {
     for opt_out in ["shipyard:no-auto-merge", "steward:skip"] {
-        for held in ["shipyard:hold", "Shipyard:Hold", "shipyard:no-auto-merge"] {
+        for held in [
+            "shipyard:hold",
+            "Shipyard:Hold",
+            "shipyard:no-auto-merge",
+            "owner-decision",
+        ] {
             let (report, calls) = armed_pass(&[held], opt_out);
             assert!(
                 matches!(
@@ -711,21 +724,18 @@ fn an_armed_request_on_a_held_pr_is_disarmed() {
             );
             assert!(
                 report.mutation.as_deref().is_some_and(
-                    |mutation| mutation.contains(&format!("auto_merge_disabled:{HEAD}"))
+                    |mutation| mutation.contains(&format!("disarmed_held:{held}:{HEAD}"))
                 ),
                 "{opt_out} {held}: {report:?}\n{calls}"
             );
-            assert!(calls.contains("disablePullRequestAutoMerge"), "{calls}");
+            assert_eq!(
+                calls.matches("disablePullRequestAutoMerge").count(),
+                1,
+                "{calls}"
+            );
             assert!(!calls.contains("mergePullRequest("), "{calls}");
             assert!(!calls.contains("enablePullRequestAutoMerge"), "{calls}");
         }
-        let (report, calls) = armed_pass(&["owner-decision"], opt_out);
-        assert!(
-            matches!(report.decision, StewardDecision::ExcludedLabel { .. }),
-            "{report:?}"
-        );
-        assert!(!calls.contains("disablePullRequestAutoMerge"), "{calls}");
-        assert!(!calls.contains("mergePullRequest("), "{calls}");
     }
     // The production default classifies `shipyard:no-auto-merge` OptedOut:
     // the disarm reads the label, not the classification.

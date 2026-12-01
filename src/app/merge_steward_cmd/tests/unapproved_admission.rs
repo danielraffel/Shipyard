@@ -191,6 +191,7 @@ impl Fixture {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // One fake `gh`, one case per call.
     fn script(&self, log: &Path) -> String {
         let fail = r#"echo "HTTP 502: Bad Gateway" >&2; exit 1"#;
         let policy = if let Some(stderr) = self.policy_stderr {
@@ -233,6 +234,7 @@ case "$*" in
   *"dequeuePullRequest"*)
     printf 'marker=%s\n' "${{SHIPYARD_INTERNAL_QUEUE_MUTATION:-}}" >> '{log}'
     python3 -I '{guard}' "$@" 2>> '{log}' || exit 97
+    : > '{log}.dequeued'
     printf '%s' '{dequeue_answer}' ;;
   *"enablePullRequestAutoMerge"*) echo "the sweep must never arm" >&2; exit 92 ;;
   *"mergePullRequest("*) echo "the sweep must never merge" >&2; exit 93 ;;
@@ -247,6 +249,8 @@ case "$*" in
   *"/commits/"*) printf '%s' '2026-10-30T00:00:00Z' ;;
   *"/branches/main"*) printf 'main\n' ;;
   *"contents/.shipyard?ref="*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+  *"labels(first:100)"*) {queue_fail}if [ -e '{log}.dequeued' ]; then q=false; e=null; else q={in_queue}; e='{entry}'; fi; printf '{{"data":{{"repository":{{"pullRequest":{{"id":"PR_kw42","number":42,"state":"OPEN","headRefOid":"{live_head}","isInMergeQueue":%s,"mergeQueueEntry":%s,"autoMergeRequest":{auto_merge},"labels":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{held_labels}]}}}}}}}}}}' "$q" "$e" ;;
+  *"-X POST repos/"*"/comments"*) printf '{{}}' ;;
   *"isInMergeQueue"*) {queue_fail}printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"number":42,"state":"OPEN","headRefOid":"{live_head}","isInMergeQueue":{in_queue},"mergeQueueEntry":{entry},"autoMergeRequest":{auto_merge},"timelineItems":{{"pageInfo":{{"hasPreviousPage":false}},"nodes":[{removals}]}}}}}}}}}}' ;;
   "pr view "*) printf '%s' '{live_pr}' ;;
   *) echo "unexpected: $*" >&2; exit 2 ;;
@@ -276,6 +280,12 @@ reviews = if self.reviews_unreadable {
                 String::new()
             },
             live_head = self.live_head,
+            held_labels = self
+                .labels
+                .iter()
+                .map(|label| format!(r#"{{"name":"{label}"}}"#))
+                .collect::<Vec<_>>()
+                .join(","),
             live_pr = pr_row(false),
             disarm_fail = if self.disarm_fails {
                 "echo 'GraphQL: could not disable auto-merge' >&2; exit 1; "
@@ -1220,19 +1230,34 @@ fn the_queued_head_is_judged_not_the_census_head() {
 }
 
 /// Labels the pipeline skips do not shield a queued head: an `owner-decision`,
-/// `superseded` or `PARKED/<platform>` PR should never be in the queue, so on
-/// positive evidence it is dequeued like any other.
+/// `superseded` or `PARKED/<platform>` PR should never be in the queue, so it
+/// is dequeued, by the hold-label withdrawal (`held_withdrawal`), which runs
+/// in place of the unapproved sweep for a held pull request.
 #[test]
 fn skipped_labels_do_not_shield_an_unapproved_queued_head() {
-    for labels in [
-        &["owner-decision"][..],
-        &["superseded"][..],
-        &["PARKED/linux"][..],
-    ] {
-        assert_dequeued(&run(&Fixture {
-            labels,
+    for label in ["owner-decision", "superseded", "PARKED/linux"] {
+        let outcome = run(&Fixture {
+            labels: match label {
+                "owner-decision" => &["owner-decision"][..],
+                "superseded" => &["superseded"][..],
+                _ => &["PARKED/linux"][..],
+            },
             ..queued_unapproved()
-        }));
+        });
+        assert!(
+            outcome
+                .report
+                .mutation
+                .as_deref()
+                .is_some_and(|mutation| mutation
+                    .split(',')
+                    .next()
+                    .is_some_and(|first| first == format!("dequeued_held:{label}:{HEAD}"))),
+            "{:?}\n{}",
+            outcome.report,
+            outcome.calls
+        );
+        assert_guard_accepted(&outcome);
     }
 }
 

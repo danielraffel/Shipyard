@@ -4144,12 +4144,22 @@ and push; dispatching the workflow is not offered.
   The set lives in `excluded_admission_label` in `src/merge_steward.rs`, which
   the `blocked_on` report reads too. A held PR reads `excluded_label:<label>`,
   never `merge_state:DIRTY` or `required_failed`, so the steward never routes
-  it to the repair lane. The label stops new admission. An armed request on a PR
-  carrying `shipyard:hold` or `shipyard:no-auto-merge` is disarmed by the next
-  pass, whatever its classification (`owns_for_disarm` reads the labels, so
-  the default opt-out `shipyard:no-auto-merge` is covered too); a queue entry made before the label stays (no pass
-  dequeues for a label), and the row's `in flight:` detail and `next_action`
-  say so. The owner withdraws it by pushing a new commit or closing the PR. The infra re-run sweep reads the same function, so a held
+  it to the repair lane. The label also withdraws admission already granted: on
+  every pass `held_withdrawal` disarms an armed request and dequeues a queue
+  entry on a PR carrying any of these labels, approved or not. It settles an
+  `uncertain` withdrawal from a fresh read first, re-reads the labels and
+  state uncached and bound to the node ID (an unreadable read, a removed
+  label or a merged PR writes nothing), dequeues whenever the PR is queued
+  (even after a failed disarm, an arm consumed into the queue, or a `LOCKED`
+  entry), counts only writes GitHub accepted that a second read confirms, and
+  comments once per head and label naming the label and the pass. An
+  unconfirmed write stays as `intent` and the next pass settles it
+  (Generous-Corp/pulp#13207 merged 11 minutes after `superseded` because a
+  label used to stop only new admission). It is group A: the host clamp and
+  `unapproved_dequeue = "report"` do not lower it; `merge_queue/HOLD` does
+  stop it. The window is about 12 minutes on m3 (one tick plus one pass);
+  for a hold that cannot wait, the owner pushes a new commit or closes the
+  PR. The infra re-run sweep reads the same function, so a held
   PR gets no infra re-runs. The base-fix `jump` enqueue and the `runner
   carrier` planner (`ExcludedLabel` hold: no re-arm, re-dispatch or branch
   update) read it too, and the `ghapp` queue-arm guard refuses the same labels
