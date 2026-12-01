@@ -30,7 +30,9 @@
 //! while its ledger-wide budget is over and passes on `merge_group`. So a
 //! GitHub Actions check run counts only when its check suite belongs to a
 //! `merge_group` workflow run for that head; a check run from any other run
-//! on the commit, passing or failing, is no verdict for the group.
+//! on the commit, passing or failing, is no verdict for the group. That rule,
+//! with the paging and newest-wins choice, lives in [`crate::check_selector`],
+//! which every reader judging one event's checks on a commit shares.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,6 +40,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::check_selector::{self, CheckEvent};
 use crate::merge_steward::RequiredCheck;
 use crate::validation_signals::GhReader;
 
@@ -47,18 +50,6 @@ pub const GROUP_SAMPLE: usize = 6;
 pub const MIN_STREAK: usize = 2;
 /// Merge-group workflow runs listed to find [`GROUP_SAMPLE`] distinct heads.
 const RUN_LIST_PAGE: u32 = 40;
-/// Merge-group workflow runs read per head to find its check suites.
-const HEAD_RUN_PAGE: u32 = 100;
-/// Check runs read per page of one head's listing.
-const CHECK_RUN_PAGE: u32 = 100;
-/// Pages of one head's check runs read before the read is called incomplete.
-/// A merged head carries its push and default-branch runs too (175 rows on a
-/// Vellum tip, 144 on a Pulp one), and its group's own runs are the oldest.
-const MAX_CHECK_RUN_PAGES: u32 = 5;
-/// GitHub Actions' integration id: its check runs belong to a workflow run,
-/// which has an event.
-const ACTIONS_APP_ID: u64 = crate::reviewer_receipt::SHARED_ACTIONS_APP_ID;
-
 /// One required context's newest check on a merge-group head.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct GroupCheck {
@@ -397,100 +388,46 @@ pub fn merged_prs(messages: &[&str]) -> BTreeSet<u64> {
         .collect()
 }
 
-/// The check suites of the `merge_group` workflow runs on `sha`.
+/// The newest check per required context on one head, counting only the
+/// check runs the merge group owns.
 ///
-/// Fails closed: an unreadable answer, a truncated listing, or a head with no
-/// merge-group suite is an error, so the caller reports the base unread
-/// rather than judging the group from runs that are not its own.
-fn merge_group_suites(gh: &GhReader<'_>, repo: &str, sha: &str) -> Result<BTreeSet<u64>, String> {
-    let path = format!(
-        "repos/{repo}/actions/runs?head_sha={sha}&event=merge_group&per_page={HEAD_RUN_PAGE}"
-    );
-    let value = read_json(gh, &path)?;
-    let runs = value
-        .get("workflow_runs")
-        .and_then(Value::as_array)
-        .ok_or_else(|| format!("merge-group runs of {sha} had no workflow_runs array"))?;
-    if value.get("total_count").and_then(Value::as_u64) != Some(runs.len() as u64) {
-        return Err(format!(
-            "{sha} has more merge-group runs than one page returned; refusing a partial reading"
-        ));
-    }
-    let suites = runs
-        .iter()
-        // The filters are GitHub's; re-check them so another commit's or
-        // another event's run never speaks for this group.
-        .filter(|run| {
-            run.get("head_sha")
-                .and_then(Value::as_str)
-                .is_some_and(|head| head.eq_ignore_ascii_case(sha))
-                && run.get("event").and_then(Value::as_str) == Some("merge_group")
-        })
-        .filter_map(|run| run.get("check_suite_id").and_then(Value::as_u64))
-        .collect::<BTreeSet<_>>();
-    if suites.is_empty() {
+/// Selection is [`check_selector::select_checks`] for the `merge_group`
+/// event: a GitHub Actions check run counts only when its check suite belongs
+/// to one of the group's own merge-group runs, another integration's check
+/// run keeps the rule it always had, and a run whose integration or suite
+/// cannot be read never counts. A head with no merge-group suite at all is an
+/// error, so the caller reports the base unread rather than judging the group
+/// from runs that are not its own.
+fn group_checks(
+    gh: &GhReader<'_>,
+    repo: &str,
+    sha: &str,
+    required: &[RequiredCheck],
+) -> Result<Vec<GroupCheck>, String> {
+    let selected = check_selector::select_checks(gh, repo, sha, CheckEvent::MergeGroup)?;
+    if selected.event_runs.suites.is_empty() {
         return Err(format!(
             "no merge-group check suite could be read for {sha}"
         ));
     }
-    Ok(suites)
-}
-
-/// Whether a check run is the merge group's own: a GitHub Actions run must
-/// sit in one of the group's `suites`. Another integration's check run has no
-/// workflow event to tell a group's run from a push's, so it keeps the rule
-/// it always had. A run whose integration cannot be read never counts.
-fn group_owns(run: &Value, suites: &BTreeSet<u64>) -> bool {
-    let app_id = run.pointer("/app/id").and_then(Value::as_u64);
-    let slug = run.pointer("/app/slug").and_then(Value::as_str);
-    let actions = app_id == Some(ACTIONS_APP_ID) || slug == Some("github-actions");
-    if actions {
-        return run
-            .pointer("/check_suite/id")
-            .and_then(Value::as_u64)
-            .is_some_and(|suite| suites.contains(&suite));
-    }
-    app_id.is_some() || slug.is_some()
-}
-
-/// The newest check per required context on one head, counting only the
-/// check runs the merge group owns (see [`group_owns`]).
-fn checks_for_head(
-    value: &Value,
-    required: &[RequiredCheck],
-    suites: &BTreeSet<u64>,
-) -> Vec<GroupCheck> {
     let mut out: Vec<GroupCheck> = Vec::new();
-    for run in value
-        .get("check_runs")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let Some(name) = run.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(rule) = required.iter().find(|rule| rule.context == name) else {
-            continue;
-        };
-        if rule
-            .app_id
-            .is_some_and(|app_id| run.pointer("/app/id").and_then(Value::as_u64) != Some(app_id))
-        {
+    for rule in required {
+        if out.iter().any(|check| check.context == rule.context) {
             continue;
         }
-        if !group_owns(run, suites) {
+        // A re-run, or a later merge-group attempt on the same head, is a new
+        // check run with a larger id: the selector keeps the newest.
+        let Some(run) = selected.newest(&rule.context, rule.app_id) else {
             continue;
-        }
-        let id = run.get("id").and_then(Value::as_u64);
-        let check = GroupCheck {
-            context: name.to_owned(),
+        };
+        out.push(GroupCheck {
+            context: rule.context.clone(),
             conclusion: run
                 .get("conclusion")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_ascii_lowercase(),
-            check_id: id,
+            check_id: run.get("id").and_then(Value::as_u64),
             completed_at: parse_time(run.get("completed_at")),
             title: run
                 .pointer("/output/title")
@@ -498,16 +435,9 @@ fn checks_for_head(
                 .map(str::trim)
                 .filter(|title| !title.is_empty())
                 .map(str::to_owned),
-        };
-        // A re-run, or a later merge-group attempt on the same head, is a new
-        // check run with a larger id: keep the newest.
-        match out.iter_mut().find(|existing| existing.context == name) {
-            Some(existing) if existing.check_id < id => *existing = check,
-            Some(_) => {}
-            None => out.push(check),
-        }
+        });
     }
-    out
+    Ok(out)
 }
 
 /// First line of the first failure annotation on a check run.
@@ -538,45 +468,6 @@ fn first_error_line(gh: &GhReader<'_>, repo: &str, check_id: u64) -> Option<Stri
         })
 }
 
-/// Every check run on `sha`, as one `check_runs` listing.
-///
-/// The listing is newest first, and on a merged head the group's own runs
-/// are the oldest, so the first page alone can miss them. Reads until
-/// `total_count` rows are in hand, at most [`MAX_CHECK_RUN_PAGES`] pages; a
-/// page without its array or count, a short listing, or the page cap is an
-/// error, never a partial verdict.
-fn head_check_runs(gh: &GhReader<'_>, repo: &str, sha: &str) -> Result<Value, String> {
-    let mut rows: Vec<Value> = Vec::new();
-    for page in 1..=MAX_CHECK_RUN_PAGES {
-        let body = read_json(
-            gh,
-            &format!("repos/{repo}/commits/{sha}/check-runs?per_page={CHECK_RUN_PAGE}&page={page}"),
-        )?;
-        let listed = body
-            .get("check_runs")
-            .and_then(Value::as_array)
-            .ok_or_else(|| format!("check runs of {sha} page {page} had no check_runs array"))?;
-        let total = body
-            .get("total_count")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| format!("check runs of {sha} page {page} had no total_count"))?;
-        if listed.is_empty() && (rows.len() as u64) < total {
-            return Err(format!(
-                "check runs of {sha} ended at {} of {total} rows",
-                rows.len()
-            ));
-        }
-        rows.extend(listed.iter().cloned());
-        if rows.len() as u64 >= total {
-            return Ok(serde_json::json!({ "check_runs": rows }));
-        }
-    }
-    Err(format!(
-        "{sha} has more than {} check runs; refusing a partial reading",
-        u64::from(MAX_CHECK_RUN_PAGES) * u64::from(CHECK_RUN_PAGE)
-    ))
-}
-
 /// One merge group's own checks: its merge-group check suites, then the
 /// head's check runs that belong to them.
 fn read_group(
@@ -586,10 +477,8 @@ fn read_group(
     top: Option<u64>,
     required: &[RequiredCheck],
 ) -> Result<MergeGroup, String> {
-    let suites = merge_group_suites(gh, repo, &sha)?;
-    let value = head_check_runs(gh, repo, &sha)?;
     Ok(MergeGroup {
-        checks: checks_for_head(&value, required, &suites),
+        checks: group_checks(gh, repo, &sha, required)?,
         head_sha: sha,
         prs: top.into_iter().collect(),
     })

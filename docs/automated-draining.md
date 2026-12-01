@@ -476,6 +476,7 @@ close anything. See [superseded-close.md](superseded-close.md).
 | `admission_pending` | Admission returned an outcome with no token of its own; see `blocked_detail` | next pass |
 | `queued` | In the merge queue | queue |
 | `merge_group_stalled:<contexts>` | In the merge queue, but its merge group can never finish: every workflow run on the group head completed and a required context (from the app its rule names) never reported. Reported at once when the run that produces the context failed (`blocked_detail` starts `doomed:` and names the run), otherwise after 30 minutes. See [Merge groups that can never finish](#merge-groups-that-can-never-finish) | steward under `dequeue_doomed_groups = "on"`, else operator |
+| `merge_group_never_started:<contexts>` | In the merge queue, but no `merge_group` workflow run ever started on its group head and a required context is still absent 30 minutes after it was enqueued: no runner, or a workflow that did not trigger. Never doomed or dequeued as a defect. See [Merge groups that can never finish](#merge-groups-that-can-never-finish) | repair lane checks runners and the workflow trigger and reports; the steward re-admits the same head |
 | `defect_fix_removed:<reason>` | This exact head was removed from the merge queue for a defect (a `defect-fix` line in the queue-removals ledger, written by the ghapp queue-removal guard or by the steward's own `dequeue_doomed_groups`), so the steward does not enqueue or arm it again; `blocked_detail` names when, from which host, and the note. `defect_fix_removed:unjudged` means the ledger could not be read and this head left the queue after its last good read. A new head is admitted as usual | repair lane: fix the defect and push a new head |
 | `admitted` | Enqueued or merged this pass (outranks any label) | nobody |
 | `ready` | Approved and green; a dry run would admit it | steward |
@@ -884,18 +885,35 @@ the workflow that should post one fails before posting it, nothing ever will:
 the entry sits `AWAITING_CHECKS` until the ruleset's check timeout (six hours
 on some bases) and blocks every entry behind it.
 
-Each pass, for every queue entry whose group head has no workflow run still
-active, the steward reads the group's runs, check runs and statuses (three
-reads per such entry; none for an entry whose group is still building). When
-every run completed and a required context is still absent, the row reads
+Each pass, for every queue entry whose group head has no workflow run of any
+event still active, the steward reads the group's runs, check runs and
+statuses (three reads per such entry when each listing fits one page; none for
+an entry whose group is still building) through the shared check-run selector
+(see [One check-run selector](#one-check-run-selector)), up to five pages
+each. Only the group's own `event=merge_group` workflow runs can be a failed
+producer, so a later `push` run on the same commit never dooms the group.
+Presence follows GitHub's own rule (commit, context and app, any event): here
+"absent" can dequeue, so a check run of another event counts as present. A
+check run of any event still going makes the group `Running`. A group whose
+workflows never started (no `merge_group` run on the head) is never doomed,
+but once it has been enqueued 30 minutes with a context absent the row reads
+`merge_group_never_started:<context>` and the report has a
+`merge-group-never-started` line. That is an infrastructure fault (no runner,
+a workflow that did not trigger), so its scheduling-loop state is
+`group_never_started` (the repair lane checks runners and the trigger and
+reports what blocks them; the steward re-admits the same head), never the
+defect-fix dequeue a stall gets; drain watch files it
+as `merge_group_never_started`. When every run completed and a required context is still absent, the row reads
 `merge_group_stalled:<context>` and the repository report has a
 `merge-group-stalled` line (drain watch files it as `merge_group_stalled`).
 It is `doomed` when a completed run that produces the context failed: its
 workflow name or file name is the context, or
 `[base_health.control_workflows]` names its file for it. Without a failed
 producer the row is reported once the last run has been done 30 minutes. A
-run still going, or any read that failed or came back partial, decides
-nothing.
+failed run is not a failed producer once a newer run of the same workflow file
+concluded `success`; a newer cancelled or skipped run replaces nothing. A run still going, any read that failed or came back partial, or a
+check run named for a required context that cannot be placed in a check suite
+decides nothing.
 
 ```toml
 [merge_queue]
@@ -922,6 +940,40 @@ record. A file that cannot be read never stalls the queue: the last good read
 (kept in the steward ledger) is still honoured, and for 30 minutes after it
 only a head that left the queue since that read is held
 (`defect_fix_removed:unjudged`); after that the error is only logged.
+
+
+## One check-run selector
+
+A commit can carry check runs from several workflow events, and the newest
+same-named run is not always the one that judges what a reader is asking
+about. A merged group's head becomes the base tip, and a later `push` run on
+it posts a second check run under the same name: it judges the base, not the
+group. `src/check_selector.rs` is the one place that picks the check run that
+decides a context for one event:
+
+- it lists the commit's workflow runs for that event
+  (`actions/runs?head_sha=<sha>&event=<event>`) and keeps their check suites;
+- it lists the commit's check runs, up to five pages of 100;
+- a GitHub Actions check run counts only inside one of the event's suites;
+  another integration's check run counts (it has no event to tell apart); a
+  run with no suite id or no readable integration is kept apart as
+  unattributed;
+- per context and optional app, the newest counted run decides (largest
+  check-run id), so a cancelled duplicate never hides a later success;
+- an unreadable page, a page without its array or numeric `total_count`, a
+  listing that ends short of its count, one past the page cap, one that moved
+  between pages (a changed `total_count` or a repeated row id), or a run of
+  the event without a `check_suite_id` is an error, and the reader reports
+  the commit unread.
+
+Base poison from merge groups (`base_health::merge_group`) and the merge-group
+stall detector (`merge_group_stall`) read through it with the `merge_group`
+event. They use the answer differently: for poison, another event's check run
+is no verdict; for the stall detector, whose "absent" can dequeue, it still
+counts as present. Readers of a pull request head do not use it yet: a head's required
+checks can come from `pull_request`, `pull_request_target`, `workflow_run` or
+another app, so no single event scopes them, and those readers already take
+the newest run per name.
 
 ## Jobs GitHub never gives a runner
 

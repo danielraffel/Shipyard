@@ -1497,6 +1497,28 @@ fn newer_failure_with_earlier_timestamp_but_higher_id_is_red() {
     }
 }
 
+/// A cancelled duplicate followed by a later success decides as success in
+/// either listing order: the reviewer-side "required checks green at head"
+/// selection takes the newest run per name, never the first listed
+/// (Generous-Corp/vellum#866 sat about two hours on a cancelled duplicate).
+#[test]
+fn a_cancelled_duplicate_followed_by_a_later_success_selects_the_success() {
+    let rule = RequiredCheck {
+        context: "required".to_owned(),
+        app_id: None,
+    };
+    let cancelled = run_check("CANCELLED", "2026-11-01T09:00:00Z", Some(100));
+    let success = run_check("SUCCESS", "2026-11-01T09:10:00Z", Some(101));
+    for checks in [
+        vec![cancelled.clone(), success.clone()],
+        vec![success.clone(), cancelled.clone()],
+    ] {
+        let selected = selected_required_check(&checks, &rule).expect("selected");
+        assert_eq!(selected.conclusion.as_deref(), Some("SUCCESS"));
+        assert_eq!(decision_for(checks), StewardDecision::ArmMergeQueue);
+    }
+}
+
 #[test]
 fn missing_ids_fall_back_to_timestamp_order() {
     let old_failure = run_check("FAILURE", "2026-11-01T01:00:00Z", None);

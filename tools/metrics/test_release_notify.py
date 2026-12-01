@@ -241,6 +241,7 @@ class SourceParseTests(unittest.TestCase):
         conds = rn.drain_conditions(json.loads((FIX / "drain-watch-state.json").read_text()))
         self.assertEqual(sorted(c["key"] for c in conds), [
             "base_held:Generous-Corp/vellum", "base_stalled:Generous-Corp/pulp",
+            "merge_group_never_started:Generous-Corp/vellum",
             "merge_group_stalled:Generous-Corp/pulp", "stuck_approved:Generous-Corp/vellum#811"])
         stuck = next(c for c in conds if c["key"].startswith("stuck_approved"))
         self.assertIn("issues/1730", " ".join(stuck["lines"]))
@@ -271,7 +272,7 @@ class SourceParseTests(unittest.TestCase):
             a = argparse.Namespace(drain_state=str(drain), summary=str(summ))
             cfg = {"serving_truth_hosts": []}
             conds, ok, errors = rn.gather(cfg, a, at)
-        self.assertEqual(len(conds), 4)
+        self.assertEqual(len(conds), 5)
         self.assertEqual(ok, {"drain_watch"})
         self.assertEqual(len(errors), 1)
         self.assertIn("stale", errors[0])
