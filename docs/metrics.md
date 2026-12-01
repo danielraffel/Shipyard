@@ -255,6 +255,10 @@ the shadow ran); 195 select-all (157 "cmake changed"), 114 narrowed, selected fr
 narrowed jobs, all 6 unexplained (every verdict "not excused: main evidence unread"); receipts would skip a median 0.87% of tests and one
 skipped test failed.
 
+## Billed Actions minutes
+
+`tools/metrics/actions_cost.py` counts the hosted Actions minutes GitHub bills: only jobs on a GitHub-hosted runner in a private repository, each rounded up to a whole minute, with the OS multiplier (Linux x1, Windows x2, macOS x10) shown beside the raw figure. Self-hosted jobs, public repos, skipped and zero-second jobs are 0. `--by day|week` buckets a window, `--compare A:B C:D [--like-for-like]` prints two windows with totals, per-day rates and deltas, and `--json` writes a file to diff later. Rerun: `python3 -I tools/metrics/actions_cost.py --repo OWNER/NAME --since 2026-11-01 --until 2026-12-01 --by week --json out.json`.
+
 ## Workflow cost report
 
 `tools/metrics/workflow_cost.py` answers, for one repository and window, where the runner time goes and how long

@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""Billed GitHub Actions minutes per repository and workflow, the way GitHub bills them, for one window or two.
+
+Run as `python3 -I tools/metrics/actions_cost.py --repo OWNER/REPO --since 2026-11-01 --until 2026-12-01`.
+Standard library only. Read-only: every call is a GitHub GET through `ghread` (Generous-Corp) or `ghapp` (others).
+Definitions live in docs/metrics.md ("Billed Actions minutes").
+
+  actions_cost.py --repo R [--repo R ...] --since D --until D [--by day|week] [--blocked OWNER:D:D ...]
+                  [--json OUT] [--cache DIR] [--read-cap N] [--workers N]
+  actions_cost.py --repo R ... --compare SINCE:UNTIL SINCE:UNTIL [--like-for-like] [--json OUT]
+
+`--until` is exclusive. A run belongs to the window by its `created_at` UTC date. A job is billed only when its
+repository is private and it ran on a GitHub-hosted runner; each billed job is rounded up to a whole minute, and the
+multiplied figure applies GitHub's per-minute rate by runner OS (Linux x1, Windows x2, macOS x10; larger runners
+carry other rates and are counted at their OS rate).
+
+Credit: the per-job rounding and the per-workflow columns (minutes per run, what the same work would bill as one
+job, failed or cancelled minutes) come from skills/gha-cost/measure.py in CloudYeti's gha-cost (MIT). That script
+bills self-hosted jobs and has no end date; this one does not. The notice that goes with the source:
+
+    MIT License. Copyright (c) 2026 CloudYeti. Permission is hereby granted, free of charge, to any person
+    obtaining a copy of this software and associated documentation files, to deal in the software without
+    restriction, subject to the copyright notice and this permission notice being included in all copies or
+    substantial portions of the software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+
+A run whose jobs were not read (read cap, error) or had not finished is counted under `unread` / `in_flight` and
+never as zero minutes silently.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import datetime as dt
+import json
+import math
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+SCHEMA = "shipyard-actions-cost/v1"
+UTC = dt.timezone.utc
+LIST_PAGES = 10  # the search cap is 1,000 results per query, 100 a page
+JOB_PAGES = 5
+DEFAULT_READ_CAP = 20000
+MULTIPLIER = {"linux": 1, "windows": 2, "macos": 10}
+JOB_FIELDS = ("id", "name", "status", "conclusion", "started_at", "completed_at", "labels", "runner_name",
+              "runner_group_name", "run_attempt")
+RUN_FIELDS = ("id", "name", "event", "status", "conclusion", "created_at", "run_attempt")
+
+
+def _pr_metrics():
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import workflow_cost
+    return workflow_cost
+
+
+wc = _pr_metrics()
+pm = wc.pm
+
+
+# ------------------------------------------------------------------ the billing rules
+def parse_time(s):
+    return dt.datetime.fromisoformat(s.replace("Z", "+00:00")) if s else None
+
+
+def is_hosted(job):
+    """GitHub-hosted unless the job ran on a self-hosted runner: the `self-hosted` label, or a runner group named
+    `Default` (the group every self-hosted runner starts in). Hosted runners sit in `GitHub Actions` or in a
+    named larger-runner group; those are billed."""
+    labels = [str(x).lower() for x in (job.get("labels") or [])]
+    if "self-hosted" in labels:
+        return False
+    return (job.get("runner_group_name") or "") != "Default"
+
+
+def runner_os(job):
+    labels = " ".join(str(x).lower() for x in (job.get("labels") or []))
+    for key in ("macos", "windows"):
+        if key in labels:
+            return key
+    return "linux"
+
+
+def job_seconds(job):
+    """Seconds the job ran, or 0 when it was skipped, never started or has not finished."""
+    if job.get("conclusion") == "skipped":
+        return 0.0
+    s, e = parse_time(job.get("started_at")), parse_time(job.get("completed_at"))
+    if not s or not e:
+        return 0.0
+    return max(0.0, (e - s).total_seconds())
+
+
+def job_minutes(job, private):
+    """(billed raw minutes, billed multiplied minutes, seconds) of one job. Zero unless private and hosted."""
+    secs = job_seconds(job)
+    if not private or not is_hosted(job) or secs <= 0:
+        return 0, 0, secs
+    m = math.ceil(secs / 60)
+    return m, m * MULTIPLIER[runner_os(job)], secs
+
+
+def run_record(run, jobs, private):
+    """One run reduced to what the report adds up."""
+    billed = mult = 0
+    billed_secs = 0.0
+    no_runner = False
+    for j in jobs:
+        m, x, secs = job_minutes(j, private)
+        billed += m
+        mult += x
+        if m:
+            billed_secs += secs
+        if j.get("conclusion") != "skipped" and not j.get("runner_name") and j.get("status") == "completed":
+            no_runner = True
+    failed = run.get("conclusion") in ("failure", "cancelled")
+    return {
+        "workflow": run.get("name") or "(unnamed)", "event": run.get("event") or "unknown",
+        "date": parse_time(run["created_at"]).astimezone(UTC).date(),
+        "billed": billed, "mult": mult, "one_job": math.ceil(billed_secs / 60) if billed else 0,
+        "wasted": billed if failed else 0, "wasted_mult": mult if failed else 0, "no_runner": no_runner,
+    }
+
+
+# ------------------------------------------------------------------ aggregation
+def acc_new():
+    return {"runs": 0, "billed": 0, "mult": 0, "one_job": 0, "wasted": 0, "wasted_mult": 0, "no_runner_runs": 0,
+            "events": {}}
+
+
+def acc_add(a, r):
+    a["runs"] += 1
+    for k in ("billed", "mult", "one_job", "wasted", "wasted_mult"):
+        a[k] += r[k]
+    a["no_runner_runs"] += 1 if r["no_runner"] else 0
+    a["events"][r["event"]] = a["events"].get(r["event"], 0) + 1
+
+
+def acc_merge(a, b):
+    for k in ("runs", "billed", "mult", "one_job", "wasted", "wasted_mult", "no_runner_runs"):
+        a[k] += b[k]
+    for e, n in b["events"].items():
+        a["events"][e] = a["events"].get(e, 0) + n
+
+
+def bucket_key(d, by):
+    """The bucket a UTC date falls in: its own date for `day`, the Monday of its ISO week for `week`."""
+    if by == "week":
+        return (d - dt.timedelta(days=d.weekday())).isoformat()
+    return d.isoformat()
+
+
+def date_range(since, until):
+    d = since
+    while d < until:
+        yield d
+        d += dt.timedelta(days=1)
+
+
+def summarise(records, since, until, by=None, blocked=()):
+    """Totals, per-workflow rows and (with `by`) per-bucket rows with a total, for run records in [since, until).
+    `blocked` is a set of dates on which the repository could not run hosted jobs."""
+    ndays = (until - since).days
+    blocked = set(blocked)
+    open_days = sum(1 for d in date_range(since, until) if d not in blocked)
+    total, wfs, buckets = acc_new(), {}, {}
+    for r in records:
+        if not since <= r["date"] < until:
+            continue
+        acc_add(total, r)
+        acc_add(wfs.setdefault(r["workflow"], acc_new()), r)
+        if by:
+            b = buckets.setdefault(bucket_key(r["date"], by), {"total": acc_new(), "workflows": {}})
+            acc_add(b["total"], r)
+            acc_add(b["workflows"].setdefault(r["workflow"], acc_new()), r)
+    return {"days": ndays, "open_days": open_days, "total": total, "workflows": wfs,
+            "buckets": dict(sorted(buckets.items()))}
+
+
+def per_day(minutes, days):
+    return round(minutes / days, 2) if days else 0.0
+
+
+# ------------------------------------------------------------------ reading
+def list_range(rd, lo, hi):
+    """Runs created in [lo, hi] (datetimes). A range whose total is over the 1,000-result search cap is split in
+    half. Returns (runs, complete)."""
+    q = f"actions/runs?created={lo:%Y-%m-%dT%H:%M:%SZ}..{hi:%Y-%m-%dT%H:%M:%SZ}"
+    runs, total = [], None
+    for page in range(1, LIST_PAGES + 1):
+        d = rd.get(f"{q}&per_page=100&page={page}")
+        items = d.get("workflow_runs") if isinstance(d, dict) else None
+        if not isinstance(items, list):
+            raise pm.ReadError("unexpected shape")
+        total = d.get("total_count")
+        runs += [{k: x.get(k) for k in RUN_FIELDS} for x in items]
+        if len(items) < 100:
+            break
+    if total is None or len(runs) >= total:
+        return runs, True
+    if hi - lo <= dt.timedelta(seconds=1):
+        return runs, False
+    mid = (lo + (hi - lo) / 2).replace(microsecond=0)
+    a, ca = list_range(rd, lo, mid)
+    b, cb = list_range(rd, mid + dt.timedelta(seconds=1), hi)
+    return a + b, ca and cb
+
+
+def run_jobs(rd, run):
+    """(jobs, complete), every attempt. The jobs of a completed run are cached for good."""
+    cached = rd.load("ajobs", str(run["id"]))
+    if cached is not None and max([j.get("run_attempt") or 1 for j in cached] or [1]) >= (run.get("run_attempt") or 1):
+        return cached, True
+    items, complete = rd.pages(f"actions/runs/{run['id']}/jobs?filter=all", key="jobs", max_pages=JOB_PAGES)
+    jobs = [{k: x.get(k) for k in JOB_FIELDS} for x in items]
+    if complete and run.get("status") == "completed":
+        rd.save("ajobs", str(run["id"]), jobs)
+    return jobs, complete
+
+
+def collect_repo(rd, since, until, workers=4):
+    """Read one repository. Returns {"private", "records", "unread", "in_flight", "partial": [reasons]} or
+    {"error": reason} when the repository cannot be read."""
+    try:
+        info = rd.fetch(f"repos/{rd.repo}")
+        private = bool(info["private"])
+    except (pm.ReadError, KeyError, TypeError) as e:
+        return {"error": str(e) or "unreadable"}
+    out = {"private": private, "records": [], "unread": 0, "in_flight": 0, "partial": []}
+    runs, seen = [], set()
+    try:
+        for d in date_range(since, until):
+            lo = dt.datetime(d.year, d.month, d.day, tzinfo=UTC)
+            got, complete = list_range(rd, lo, lo + dt.timedelta(hours=24, seconds=-1))
+            if not complete:
+                out["partial"].append(f"listing of {d} is over the search cap")
+            for r in got:
+                created = parse_time(r["created_at"]).astimezone(UTC).date()
+                if r["id"] not in seen and since <= created < until:
+                    seen.add(r["id"])
+                    runs.append(r)
+    except pm.Truncated:
+        out["partial"].append("read cap reached while listing")
+    except pm.ReadError as e:
+        out["partial"].append(f"listing failed: {e}")
+    if not private:  # public repositories bill nothing: count the runs, read no jobs
+        out["records"] = [run_record(r, [], False) for r in runs]
+        return out
+
+    def one(r):
+        try:
+            return r, run_jobs(rd, r)
+        except (pm.Truncated, pm.ReadError):
+            return r, None
+
+    with ThreadPoolExecutor(workers) as pool:
+        for r, res in pool.map(one, runs):
+            if res is None or not res[1]:
+                out["unread"] += 1
+                if res is None:
+                    continue
+            if r.get("status") != "completed":
+                out["in_flight"] += 1
+            out["records"].append(run_record(r, res[0], private))
+    if out["unread"]:
+        out["partial"].append(f"{out['unread']} runs' jobs not read in full (cap or error); re-run with the same --cache")
+    if out["in_flight"]:
+        out["partial"].append(f"{out['in_flight']} runs not finished; their unfinished jobs count zero")
+    return out
+
+
+# ------------------------------------------------------------------ report
+def parse_window(s):
+    a, _, b = s.partition(":")
+    since, until = dt.date.fromisoformat(a), dt.date.fromisoformat(b)
+    if until <= since:
+        raise ValueError(f"empty window {s}")
+    return since, until
+
+
+def blocked_days(specs, repo):
+    """Dates in the OWNER:SINCE:UNTIL windows that apply to `repo`."""
+    out = set()
+    for s in specs:
+        owner, _, rest = s.partition(":")
+        if repo.split("/")[0] == owner:
+            a, b = parse_window(rest)
+            out.update(date_range(a, b))
+    return out
+
+
+def build_report(data, since, until, by=None, blocked_specs=()):
+    """data: {repo: collect_repo result}. Returns the JSON-ready report."""
+    repos, total, tot_open = {}, acc_new(), 0
+    for repo, d in data.items():
+        if "error" in d:
+            repos[repo] = {"error": d["error"]}
+            continue
+        blk = blocked_days(blocked_specs, repo)
+        s = summarise(d["records"], since, until, by, blk)
+        s.update(private=d["private"], blocked_days=len(blk & set(date_range(since, until))), partial=d["partial"],
+                 unread=d["unread"], in_flight=d["in_flight"])
+        repos[repo] = s
+        acc_merge(total, s["total"])
+    return {"schema": SCHEMA, "window": {"since": since.isoformat(), "until": until.isoformat(),
+                                          "days": (until - since).days, "until_exclusive": True},
+            "by": by, "repos": repos, "total": total}
+
+
+def row(label, a, days, open_days=None):
+    n = a["runs"]
+    ev = " ".join(f"{k}:{v}" for k, v in sorted(a["events"].items()))
+    per_run = f"{a['billed'] / n:.1f}" if n else "0.0"
+    return (f"  {label[:38]:38} {a['billed']:6} min  x{a['mult']:<6} {n:5} runs  {per_run:>5} min/run"
+            f"  | one job {a['one_job']}  | failed/cancelled {a['wasted']}  | no runner {a['no_runner_runs']}"
+            f"  | {ev}")
+
+
+def render(rep):
+    w = rep["window"]
+    lines = [f"Billed Actions minutes {w['since']} to {w['until']} (exclusive), {w['days']} days"]
+    for repo, s in rep["repos"].items():
+        if "error" in s:
+            lines.append(f"\n{repo}: UNREADABLE ({s['error']})")
+            continue
+        t = s["total"]
+        note = "" if s["private"] else "  (public: nothing billed)"
+        blk = f", {s['blocked_days']} days billing-blocked" if s["blocked_days"] else ""
+        lines.append(f"\n{repo}{note}: {t['billed']} min raw, {t['mult']} multiplied; "
+                     f"{per_day(t['billed'], s['days'])}/day over {s['days']} days"
+                     f"{blk}, {per_day(t['billed'], s['open_days'])}/open day")
+        for p in s["partial"]:
+            lines.append(f"  PARTIAL: {p}")
+        for name, a in sorted(s["workflows"].items(), key=lambda kv: -kv[1]["billed"]):
+            lines.append(row(name, a, s["days"]))
+        for key, b in s["buckets"].items():
+            lines.append(f"  [{rep['by']} {key}]")
+            for name, a in sorted(b["workflows"].items(), key=lambda kv: -kv[1]["billed"]):
+                lines.append("  " + row(name, a, 1))
+            lines.append("  " + row("TOTAL " + key, b["total"], 1))
+    t = rep["total"]
+    lines.append(f"\nTOTAL {t['billed']} min raw, {t['mult']} multiplied, {t['runs']} runs")
+    return "\n".join(lines)
+
+
+def trim_like_for_like(a, b):
+    """Shorten both windows to the shorter one's length, each keeping its start."""
+    n = min((a[1] - a[0]).days, (b[1] - b[0]).days)
+    return ((a[0], a[0] + dt.timedelta(days=n)), (b[0], b[0] + dt.timedelta(days=n)))
+
+
+def delta(x, y):
+    d = y - x
+    return {"a": x, "b": y, "delta": d, "pct": round(100 * d / x, 1) if x else None}
+
+
+def compare_reports(ra, rb):
+    """Two reports side by side: totals and per-day for each repo and overall, with deltas."""
+    da, db = ra["window"]["days"], rb["window"]["days"]
+    rows = {}
+    for repo in sorted(set(ra["repos"]) | set(rb["repos"])):
+        sa, sb = ra["repos"].get(repo, {}), rb["repos"].get(repo, {})
+        ta, tb = sa.get("total") or acc_new(), sb.get("total") or acc_new()
+        rows[repo] = {"billed": delta(ta["billed"], tb["billed"]), "mult": delta(ta["mult"], tb["mult"]),
+                      "billed_per_day": delta(per_day(ta["billed"], da), per_day(tb["billed"], db)),
+                      "mult_per_day": delta(per_day(ta["mult"], da), per_day(tb["mult"], db)),
+                      "runs": delta(ta["runs"], tb["runs"])}
+    ta, tb = ra["total"], rb["total"]
+    return {"schema": SCHEMA + "-compare", "a": ra["window"], "b": rb["window"], "repos": rows,
+            "total": {"billed": delta(ta["billed"], tb["billed"]), "mult": delta(ta["mult"], tb["mult"]),
+                      "billed_per_day": delta(per_day(ta["billed"], da), per_day(tb["billed"], db)),
+                      "mult_per_day": delta(per_day(ta["mult"], da), per_day(tb["mult"], db)),
+                      "runs": delta(ta["runs"], tb["runs"])}}
+
+
+def render_compare(c):
+    a, b = c["a"], c["b"]
+    lines = [f"A {a['since']}..{a['until']} ({a['days']} d)   B {b['since']}..{b['until']} ({b['days']} d)",
+             f"  {'':38} {'A min':>8} {'B min':>8} {'delta':>8} {'pct':>7} | {'A /day':>8} {'B /day':>8} {'delta':>8} {'pct':>7}"]
+    for repo, r in list(c["repos"].items()) + [("TOTAL", c["total"])]:
+        m, d = r["billed"], r["billed_per_day"]
+        f = lambda p: "n/a" if p is None else f"{p:+.1f}%"
+        lines.append(f"  {repo[:38]:38} {m['a']:8} {m['b']:8} {m['delta']:+8} {f(m['pct']):>7} | "
+                     f"{d['a']:8} {d['b']:8} {d['delta']:+8.2f} {f(d['pct']):>7}")
+    return "\n".join(lines)
+
+
+def read_all(repos, since, until, a):
+    data = {}
+    for repo in repos:
+        rd = wc.CostReader(repo, a.cache, a.read_cap, fetch=a.fetch)
+        data[repo] = collect_repo(rd, since, until, a.workers)
+    return data
+
+
+def main(argv=None, fetch=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--repo", action="append", required=True, help="OWNER/NAME, repeatable")
+    ap.add_argument("--since", help="first UTC day, YYYY-MM-DD")
+    ap.add_argument("--until", help="end UTC day, exclusive")
+    ap.add_argument("--compare", nargs=2, metavar="SINCE:UNTIL", help="two windows, side by side with deltas")
+    ap.add_argument("--like-for-like", action="store_true", help="with --compare, trim both windows to the shorter length")
+    ap.add_argument("--by", choices=("day", "week"), help="break the window into day or ISO-week buckets with a total each")
+    ap.add_argument("--blocked", action="append", default=[], metavar="OWNER:SINCE:UNTIL",
+                    help="days hosted jobs on this owner's private repos were refused for billing; marked, and a per-open-day rate is given")
+    ap.add_argument("--json", help="write the report here")
+    ap.add_argument("--cache", default=os.path.join(os.path.expanduser("~"), ".cache", "shipyard-actions-cost"))
+    ap.add_argument("--read-cap", type=int, default=DEFAULT_READ_CAP)
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--quiet", action="store_true")
+    a = ap.parse_args(argv)
+    a.fetch = fetch
+    try:
+        if a.compare:
+            wins = [parse_window(x) for x in a.compare]
+            if a.like_for_like:
+                wins = list(trim_like_for_like(*wins))
+        elif a.since and a.until:
+            wins = [parse_window(f"{a.since}:{a.until}")]
+        else:
+            ap.error("give --since and --until, or --compare")
+    except ValueError as e:
+        ap.error(str(e))
+    reps = [build_report(read_all(a.repo, s, u, a), s, u, a.by, a.blocked) for s, u in wins]
+    out = compare_reports(*reps) if a.compare else reps[0]
+    if a.compare:
+        out["reports"] = reps
+    if a.json:
+        with open(a.json, "w") as fh:
+            json.dump(out, fh, indent=1, default=str)
+    if not a.quiet:
+        print(render_compare(out) if a.compare else render(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
