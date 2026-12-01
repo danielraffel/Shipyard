@@ -960,8 +960,16 @@ pub(super) fn apply_pr_plans_with_poison(
         solo_entry,
     });
     let mut sweep_pass = super::unapproved_admission::SweepPass::new(args.unapproved_dequeue);
+    let held_pass = super::held_withdrawal::pass_name(Utc::now());
     if args.apply {
         super::unapproved_admission::prune(ledger, observation);
+        if let Some(context) = mutation_context.as_ref() {
+            // Comments a crash left owed. See `held_withdrawal`.
+            for error in super::held_withdrawal::replay_pending(context, ledger) {
+                eprintln!("runner steward: {error}");
+                unhealthy = true;
+            }
+        }
     }
     // Rows are evaluated in `pass_budget` order, so that admission work comes
     // first and a row an earlier pass deferred is not deferred again, then
@@ -993,7 +1001,19 @@ pub(super) fn apply_pr_plans_with_poison(
         // an arm or queue entry whose current head the approval gate does
         // not admit is withdrawn before anything else acts on it. See
         // `unapproved_admission`.
-        let (stale_mutation, stale_error) = if super::unapproved_admission::applies(pr, &decision) {
+        // A hold label withdraws admission already granted (queued or
+        // armed), approved or not; it replaces the unapproved sweep for that
+        // pull request. See `held_withdrawal`.
+        let held = super::held_withdrawal::applies(pr);
+        let (stale_mutation, stale_error) = if held {
+            super::held_withdrawal::withdraw(
+                mutation_context.as_ref(),
+                args.apply,
+                pr,
+                &held_pass,
+                ledger,
+            )
+        } else if super::unapproved_admission::applies(pr, &decision) {
             super::unapproved_admission::sweep(
                 actions,
                 observation,
@@ -1194,6 +1214,7 @@ pub(super) fn apply_pr_plans_with_poison(
         if args.apply
             && error.is_none()
             && pr.fact.auto_merge_active
+            && !held
             && super::exact_head_merge::owns_for_disarm(&decision, &pr.fact)
         {
             // An armed request survives a later push by anyone with

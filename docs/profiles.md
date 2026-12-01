@@ -281,9 +281,11 @@ set.
 Routing migrations use per-PR admission holds. Add the configured Shipyard
 opt-out label (for Pulp, `shipyard:no-auto-merge`) only to the routing PRs while
 their external runner-group or reporter proofs are incomplete. The label stops
-future steward admission; it does not dequeue a PR or disable auto-merge that
-is already armed. Before adding it to an admitted PR, explicitly dequeue that
-PR or disable native auto-merge and confirm the PR is no longer queued. Never use
+future steward admission, and the steward's next pass dequeues a PR already in
+the queue and disables native auto-merge that is already armed (up to about 12
+minutes later). Before adding it to an admitted PR that must not land in that
+window, push a new commit to it or close it, and confirm the PR is no longer
+queued. Never use
 `shipyard merge-queue hold` for this purpose: a repository-wide hold suppresses
 eligible unrelated PRs and turns a local routing issue into queue-wide
 serialization. Once the proof is complete, remove the label and let the normal

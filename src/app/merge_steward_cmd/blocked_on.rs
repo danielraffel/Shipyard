@@ -1334,7 +1334,7 @@ fn green(token: String, since: Option<String>, detail: Option<String>) -> (Stall
 /// admission itself reads, with its in-flight detail.
 fn held_row(pr: &StewardPullRequest) -> Option<(Stall, SinceHint)> {
     if let Some(label) = find_label(pr, |label| label.eq_ignore_ascii_case(OWNER_DECISION_LABEL)) {
-        let detail = in_flight(pr, &label);
+        let detail = in_flight(pr);
         return Some(undated(
             "owner_decision".to_owned(),
             detail,
@@ -1344,7 +1344,7 @@ fn held_row(pr: &StewardPullRequest) -> Option<(Stall, SinceHint)> {
     let label = crate::merge_steward::excluded_admission_label(&pr.labels)?;
     Some(undated(
         format!("excluded_label:{label}"),
-        in_flight(pr, &label),
+        in_flight(pr),
         SinceHint::Labeled(label),
     ))
 }
@@ -1354,32 +1354,26 @@ pub(super) const IN_FLIGHT_PREFIX: &str = "in flight: ";
 
 /// Why a pull request held by `label` can still land, or `None`.
 ///
-/// A hold label stops new admission only: a merge-queue entry made before it
-/// stays and lands with its group, and an armed native auto-merge request
-/// lands the head once its checks pass. The row says so rather than reading
-/// as safely held.
-fn in_flight(pr: &StewardPullRequest, label: &str) -> Option<String> {
+/// The steward withdraws admission granted before a hold label on its next
+/// pass (`held_withdrawal`): it removes the merge-queue entry and disarms an
+/// armed native auto-merge request. Until that pass runs, the entry can still
+/// land with its merge group, so the row says so rather than reading as
+/// safely held.
+fn in_flight(pr: &StewardPullRequest) -> Option<String> {
     if let Some(position) = pr.queue_position {
         return Some(format!(
-            "{IN_FLIGHT_PREFIX}in the merge queue at position {position}, and the label does \
-             not dequeue it: it lands with its merge group unless its owner pushes a new \
-             commit (GitHub removes a queued pull request whose head changes) or closes it"
+            "{IN_FLIGHT_PREFIX}in the merge queue at position {position}; the steward dequeues \
+             a held pull request on its next pass, and until then it can still land with its \
+             merge group"
         ));
     }
     if !pr.auto_merge_active {
         return None;
     }
-    Some(if crate::pr_watch::flags::is_hold_label(label) {
-        format!(
-            "{IN_FLIGHT_PREFIX}native auto-merge is armed; the steward disarms an armed \
-             request on a held pull request on its next pass"
-        )
-    } else {
-        format!(
-            "{IN_FLIGHT_PREFIX}native auto-merge is armed, and GitHub lands it once its \
-             checks pass unless its owner disarms it, pushes a new commit or closes it"
-        )
-    })
+    Some(format!(
+        "{IN_FLIGHT_PREFIX}native auto-merge is armed; the steward disarms an armed request on \
+         a held pull request on its next pass"
+    ))
 }
 
 fn undated(token: String, detail: Option<String>, hint: SinceHint) -> (Stall, SinceHint) {

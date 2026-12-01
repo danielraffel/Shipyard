@@ -439,6 +439,7 @@ pub const KNOBS: &[Knob] = &[
     elsewhere("approval_policy", Safety, BaseConfig, "[auto_merge] arm_requires_head_approval, fleet_review_required, reviewer_signers, reviewer_stamp_sessions, human_reviewers, reviewer_logins, carry_excluded_paths*"),
     elsewhere("reviewer_claims", Safety, BaseConfig, "reviewer_claim_receipt, reviewer_claim_app"),
     elsewhere("hold_labels", Safety, Outside, "owner-decision, superseded, PARKED/*, shipyard:hold, shipyard:no-auto-merge"),
+    elsewhere("hold_label_withdrawal", Safety, Outside, "every steward pass: a held PR still queued or armed is dequeued and disarmed (built in)"),
     elsewhere("refresh_branch", Safety, BaseConfig, "[merge] refresh_branch (branch-refresh guard)"),
     elsewhere("merge_queue_hold", Safety, HostConfig, "<state>/merge_queue/HOLD (shipyard merge-queue hold)"),
     elsewhere("mutation_machine", Safety, HostConfig, "[merge_queue] mutation_machine"),

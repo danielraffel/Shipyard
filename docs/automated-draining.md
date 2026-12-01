@@ -244,24 +244,49 @@ and the `runner carrier` planner (no re-arm, re-dispatch or branch update) all
 read it. The `ghapp` queue-arm guard refuses the same labels on every arm,
 enqueue or merge, with no override, including the review-only run before
 Shipyard's own landings; a Rust test checks its list against the function. A
-label stops
-new admission. For a landing already in flight:
+label stops new admission.
 
-- An armed native auto-merge request on a pull request carrying `shipyard:hold`
-  or `shipyard:no-auto-merge` is disarmed by the steward's next pass, whoever
-  owns the pull request and whatever it classifies as: the disarm reads the
-  labels, so it covers `shipyard:no-auto-merge` where it is the opt-out label
-  (the default) and the decision is `opted_out`. `owner-decision`, `superseded` and
-  `PARKED/<platform>` do not disarm.
-- A merge-queue entry made before the label stays, and lands with its group:
-  no pass dequeues for a label, because a dequeue discards the group's runs.
-  The row reads `excluded_label:<label>` with an `in flight:` detail naming
-  the queue position, and `next_action` repeats it.
-- To withdraw a queued landing of your own pull request, push a new commit to
-  its branch (GitHub removes a queued pull request whose head changes) or close
-  it and reopen it once the hold is released. A reviewer's HOLD verdict at that
-  exact head also withdraws it (the unapproved-admission sweep dequeues it), but
-  an author cannot post a verdict on its own pull request. `PARKED/<platform>`
+A label also withdraws a landing already in flight, on the steward's next pass
+(`held_withdrawal` in `src/app/merge_steward_cmd/`):
+
+- A pull request carrying any hold label that is armed for native auto-merge
+  is disarmed, and one in the merge queue is dequeued, whoever owns it and
+  whether or not its head is approved. Generous-Corp/pulp#13207 shows why: it
+  was labelled `superseded` at position 1 in the queue, and merged 11 minutes
+  later because the label only stopped new admission.
+- The withdrawal takes the PR mutation guard (its `started` audit record is
+  the write-ahead intent), then reads the pull request's state and labels
+  fresh. It writes nothing when that read fails (the row reads
+  `held_withdrawal_deferred_unreadable:<head>` and the pass is unhealthy),
+  when the hold label is gone (`held_withdrawal_skipped_label_removed`), when
+  GitHub already merged it (`held_merged_before_withdrawal`, an error), or when
+  its merge group is `LOCKED` (GitHub is merging it). It disarms, then
+  dequeues, through the same guarded internal path as the unapproved-admission
+  sweep, and reads the state again: only that readback counts the withdrawal
+  (`disarmed_held:<label>:<head>`, `dequeued_held:<label>:<head>`).
+- Each withdrawal posts one comment naming the label and the pass. The comment
+  is recorded as owed in the steward ledger before the write, so a crash
+  before it posts leaves it for the next pass, which checks a marker in the
+  body before posting.
+- It is a restriction (autonomy group A, `hold_label_withdrawal`): it ignores
+  `[merge_steward] unapproved_dequeue`, counts toward no per-pass dequeue cap,
+  and no autonomy mode or clamp lowers it. Held rows that are still queued or
+  armed are evaluated first in a pass, so the pass budget never defers them. A
+  dry run reports `would_disarm_held` and `would_dequeue_held`.
+- **The window.** The withdrawal runs on the steward's tick, about every 10
+  minutes on m3, plus up to about 2 minutes of pass time. A merge group that
+  completes inside that window still lands: no label event triggers the
+  withdrawal (`shipyard pr-watch rules` reports a labelled pull request but
+  writes nothing). When a hold cannot wait, the owner pushes a new commit to
+  the branch (GitHub removes a queued pull request whose head changes) or
+  closes the pull request and reopens it once the hold is released. A
+  reviewer's HOLD verdict at that exact head also withdraws it at once (the
+  verdict hook dequeues it), but an author cannot post a verdict on its own
+  pull request.
+
+The row reads `excluded_label:<label>` with an `in flight:` detail while the
+entry or arm is still there, and `next_action` repeats it.
+`PARKED/<platform>`
 excuses only that platform's CI, never a HOLD that names a code defect. If only
 the owner can fix it (secrets, environments), close it with a tracking issue
 rather than leaving it open.

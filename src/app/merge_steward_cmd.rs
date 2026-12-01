@@ -338,6 +338,10 @@ struct StewardLedger {
     /// the head's ejection cap.
     #[serde(default)]
     steward_removals: BTreeMap<String, Vec<String>>,
+    /// Hold-label withdrawals whose comment is still owed, keyed
+    /// `repo#pr:head`. See `held_withdrawal`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    held_withdrawal_comments: BTreeMap<String, held_withdrawal::PendingComment>,
     /// Pull requests the last pass deferred (`pass_budget`), keyed by
     /// lowercase repository; the next pass evaluates them first.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2355,6 +2359,7 @@ mod flake_requeue;
 mod generated_paths;
 mod head_rollup;
 mod held_ledger;
+mod held_withdrawal;
 pub(super) mod infra_rerun;
 pub(super) mod invariants;
 mod ledger;
