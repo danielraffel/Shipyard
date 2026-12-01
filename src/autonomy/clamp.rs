@@ -376,8 +376,37 @@ pub fn resume(
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<Resumed, String> {
+    resume_inner(state_dir, repo, reason, now, || {})
+}
+
+#[cfg(test)]
+pub(super) fn resume_for_test<F: FnOnce()>(
+    state_dir: &Path,
+    repo: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+    after_snapshot: F,
+) -> Result<Resumed, String> {
+    resume_inner(state_dir, repo, reason, now, after_snapshot)
+}
+
+fn resume_inner<F: FnOnce()>(
+    state_dir: &Path,
+    repo: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+    after_snapshot: F,
+) -> Result<Resumed, String> {
+    // Acquire the writer lease before taking the snapshot. `write_off` holds
+    // the same lease while replacing the file and appending its row; reading
+    // first would let a concurrent off replace the file between our snapshot
+    // and lease acquisition, after which we could remove the new clamp.
+    let directory = state_subdir(state_dir);
+    let _lease = crate::writer_domain_lease::acquire_for_protected_path(&directory)
+        .map_err(|error| error.to_string())?;
     let file = read_file(state_dir, repo);
     let rows = read_switch(state_dir)?;
+    after_snapshot();
     let in_scope = |scope: &str| scope.eq_ignore_ascii_case(repo);
     let resumed: BTreeSet<&str> = rows
         .iter()
@@ -416,9 +445,6 @@ pub fn resume(
         .filter(|(.., origin)| *origin == Origin::Manual)
         .collect();
     if !manual.is_empty() {
-        let directory = state_subdir(state_dir);
-        let _lease = crate::writer_domain_lease::acquire_for_protected_path(&directory)
-            .map_err(|error| error.to_string())?;
         let (host, session) = writer(state_dir);
         for (id, level, origin) in &manual {
             append_row(

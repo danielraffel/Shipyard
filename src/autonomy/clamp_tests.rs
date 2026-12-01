@@ -1,4 +1,10 @@
 use super::*;
+use crate::identity::RuntimeMode;
+use crate::paths::RuntimePaths;
+use fs2::FileExt;
+use std::fs::OpenOptions;
+use std::sync::mpsc;
+use std::time::Duration;
 
 fn now() -> DateTime<Utc> {
     Utc::now()
@@ -110,6 +116,80 @@ fn resume_lifts_a_manual_clamp_through_its_log_row() {
     write_off(state.path(), "o/r", Level::Off, "x", now()).expect("off");
     resume(state.path(), "o/r", "y", now()).expect("resume");
     assert!(!pass(state.path(), "o/r", Some(1), &mut Memory::default()).clamped());
+}
+
+#[test]
+fn resume_reads_after_the_writer_lease_excludes_a_concurrent_off() {
+    // Use a state directory under the test runtime root so the production
+    // writer-domain lease is active, just as it is for the real steward.
+    let runtime = RuntimePaths::current(RuntimeMode::Shipyard);
+    std::fs::create_dir_all(&runtime.state_dir).expect("runtime state");
+    let state = tempfile::tempdir_in(&runtime.state_dir).expect("state");
+    let first = write_off(state.path(), "o/r", Level::Off, "first", now()).expect("off");
+
+    let lock_path = runtime.state_dir.join(".sandbox-writer-domain.lock");
+    let exclusive = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("writer-domain lock");
+    exclusive.lock_exclusive().expect("exclusive lock");
+
+    let state_path = state.path().to_owned();
+    let (snapshot_tx, snapshot_rx) = mpsc::channel();
+    let resume_thread = std::thread::spawn(move || {
+        resume_for_test(&state_path, "o/r", "back", now(), || {
+            snapshot_tx.send(()).expect("snapshot signal");
+        })
+        .expect("resume")
+    });
+
+    // A correctly ordered resume is blocked before its snapshot. The old
+    // ordering signalled here while holding no lease, then could remove the
+    // replacement clamp after the lease was released.
+    assert!(
+        snapshot_rx
+            .recv_timeout(Duration::from_millis(100))
+            .is_err(),
+        "resume read the clamp before acquiring the writer lease"
+    );
+
+    let second = ClampFile {
+        id: "second".to_owned(),
+        repo: "o/r".to_owned(),
+        reason: "second".to_owned(),
+        at: now(),
+        ..first.clone()
+    };
+    crate::durable_file::replace_json(&clamp_path(state.path(), "o/r"), &second, true)
+        .expect("replacement clamp");
+    append_row(
+        state.path(),
+        &SwitchRow {
+            at: second.at,
+            action: "off".to_owned(),
+            repo: second.repo.clone(),
+            id: second.id.clone(),
+            level: second.level,
+            origin: second.origin,
+            reason: second.reason.clone(),
+            host: second.host.clone(),
+            session: second.session.clone(),
+        },
+    )
+    .expect("replacement row");
+
+    exclusive.unlock().expect("unlock writer domain");
+    snapshot_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("resume snapshot after lease");
+    let outcome = resume_thread.join().expect("resume thread");
+    match outcome {
+        Resumed::Lifted { ids, .. } => assert!(ids.contains(&second.id), "{ids:?}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
