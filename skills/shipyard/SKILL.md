@@ -4992,7 +4992,9 @@ each carry is a line in `carries.jsonl` (Shipyard's own carries say
 `ghapp` the same way, requires the request to bind the approved head
 (`--match-head-commit`, `expectedHeadOid`, REST `sha=`), and counts an
 approval only from the fleet App or a login the base lists in `[auto_merge]
-human_reviewers` (each ignored human approval is printed and recorded); the
+human_reviewers` (each ignored human approval is printed and recorded;
+Shipyard's own base config lists none, because agents act under the owner's
+login, so only signed fleet reviewer verdicts count there); the
 App counts only as a `Bot` (a user account named `shipyard-local` counts for
 nothing), an App APPROVE stamped `unattributed` never counts (nor, under the
 server-side `review-verdict` status, one with no ghapp stamp), where the base
