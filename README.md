@@ -21,8 +21,9 @@ Tart provides the VM runtime; it does not by itself schedule GitHub jobs or
 manage their runner lifecycle. TartCI adds that CI pool around it: managed
 images, capacity leases, ephemeral runner registration, job cleanup, and
 metrics.
-On a managed fleet, TartCI is the supported pool path; Orchard is retired and
-should be disabled so two schedulers do not claim the same jobs or capacity.
+Our own fleet runs TartCI and stopped using Cirrus Orchard, because two
+schedulers claimed the same capacity. That is a fleet decision, not a
+judgment of Orchard; see [Using Shipyard with Cirrus Orchard](docs/orchard.md).
 
 Use Shipyard without TartCI for local, SSH, or hosted checks. Add TartCI when
 those checks need isolated Mac VM capacity. GitHub remains the authority for
@@ -202,6 +203,7 @@ Start here:
 - [Examples](docs/examples.md): common project and target configurations.
 - [Targets](docs/targets.md): local, SSH, cloud, and fallback targets.
 - [exe.dev](docs/exe-dev.md): using an exe.dev Linux VM as an SSH target.
+- [Cirrus Orchard](docs/orchard.md): what works without TartCI.
 - [CLI reference](docs/cli-reference.md): every command and option.
 
 For specific workflows:
