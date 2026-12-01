@@ -76,6 +76,7 @@ fn pr(checks: Vec<StewardCheck>) -> StewardPullRequest {
         queue_position: None,
         labels: Vec::new(),
         checks,
+        created_at: None,
     }
 }
 

@@ -4043,6 +4043,13 @@ status (newest wins), as GitHub does: a status created by
 status of that name from anyone else never does. So a repository whose job
 posting the context was renamed still admits on the status alone, instead of
 reporting `required_never_ran:<context>` while GitHub shows the rule green.
+`required_never_ran` counts only the newest commit status of a context (from
+the same creator) as running, and on a head older than 10 minutes ignores a
+pending status no required rule names. A head with no check older than 5
+minutes reads `required_pending` for 5 minutes from its `since`, the later of
+the pull request's creation and the head's committer date (never a future
+one), and a never-ran row's `since` is null unless both are known. Its next action is to merge the base once
+and push; dispatching the workflow is not offered.
 
 - **Disarm (always live).** An armed native auto-merge request on such a head
   is disabled (`disarmed_stale_auto_merge:<sha>`, audit

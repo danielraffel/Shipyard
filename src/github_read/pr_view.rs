@@ -37,6 +37,7 @@ pub(crate) enum PrField {
     Author,
     ChangedFiles,
     MergedAt,
+    CreatedAt,
     StatusCheckRollup,
 }
 
@@ -56,6 +57,7 @@ impl PrField {
             "author" => Self::Author,
             "changedFiles" => Self::ChangedFiles,
             "mergedAt" => Self::MergedAt,
+            "createdAt" => Self::CreatedAt,
             "statusCheckRollup" => Self::StatusCheckRollup,
             _ => return None,
         })
@@ -76,6 +78,7 @@ impl PrField {
             Self::Author => "author",
             Self::ChangedFiles => "changedFiles",
             Self::MergedAt => "mergedAt",
+            Self::CreatedAt => "createdAt",
             Self::StatusCheckRollup => "statusCheckRollup",
         }
     }

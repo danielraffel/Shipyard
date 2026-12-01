@@ -28,6 +28,7 @@ fn green_pr() -> StewardPullRequest {
             check_id: None,
             description: None,
         }],
+        created_at: None,
     }
 }
 

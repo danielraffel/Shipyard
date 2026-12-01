@@ -1643,6 +1643,7 @@ impl DwellActs for GitHubDwellActs<'_> {
                 queue_position: None,
                 labels: Vec::new(),
                 checks: Vec::new(),
+                created_at: None,
             },
             owner: None,
             check_rollup_maybe_truncated: false,

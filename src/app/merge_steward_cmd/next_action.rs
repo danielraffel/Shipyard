@@ -365,8 +365,9 @@ fn callers_move(kind: &str, facts: &Facts<'_>, stall: &Stall) -> Option<NextActi
             Actor::Author,
             format!(
                 "CI never started at this head (likely a base retarget): required check(s) {arg} \
-                 have no run: merge {base} once (no rebase) and push once so CI starts, or \
-                 dispatch the workflow on this branch."
+                 have no run: merge {base} once (no rebase) and push once so CI starts. Do not \
+                 dispatch a workflow instead: several required workflows cannot be dispatched, \
+                 and a dispatched run is not in the pull request's check rollup."
             ),
         ),
         "required_failed" => NextAction::new(
@@ -866,6 +867,7 @@ mod tests {
             queue_position: None,
             labels: Vec::new(),
             checks: Vec::new(),
+            created_at: None,
         }
     }
 
