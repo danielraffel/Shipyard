@@ -958,3 +958,26 @@ esac
         "a dry run wrote a carry"
     );
 }
+
+/// The base config [`POLICY_REQUIRED`] serves, with the autonomy mode on.
+const POLICY_SHADOW_MODE: &str = r#"printf '%s\n' '[autonomy]' 'mode = "shadow"' '[auto_merge]' 'arm_requires_head_approval = true' 'reviewer_identities = ["shipyard-review[bot]"]'"#;
+
+/// The event admission reads the host autonomy clamp as the tick does (its
+/// enqueue path can reach the same-head re-enqueue), and a clamp never stops
+/// landing: here the `autonomy:off` label read fails, which clamps the pass
+/// to off, and the approved green head is still enqueued.
+#[test]
+fn an_event_admission_reads_the_clamp_and_still_lands_under_it() {
+    let harness = Harness::new(&Fixture {
+        policy: Some(POLICY_SHADOW_MODE),
+        ..Fixture::approved()
+    });
+    let outcome = harness.admit(HEAD, &observed(HEAD));
+    let calls = harness.calls();
+    assert!(
+        calls.contains("issues?labels=autonomy:off"),
+        "the event admission read the clamp: {calls}"
+    );
+    assert_eq!(outcome.outcome, "admitted", "{outcome:?}\n{calls}");
+    assert_eq!(harness.enqueues(), 1, "{calls}");
+}

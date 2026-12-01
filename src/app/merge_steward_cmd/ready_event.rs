@@ -311,7 +311,7 @@ pub(super) fn admit_ready_event(
     }
     // A cheap filter before the lock: most events do not find a ready head,
     // and those never hold the lock the tick needs.
-    let args = single_repo_args(&event.repo, &event.base, apply);
+    let mut args = single_repo_args(&event.repo, &event.base, apply);
     let unlocked_ledger = match load_ledger(ledger_path) {
         Ok(ledger) => ledger,
         Err(error) => {
@@ -383,6 +383,21 @@ pub(super) fn admit_ready_event(
     {
         return ReadyEventOutcome::skipped(event, apply, "solo_entry_candidate");
     }
+    // The host autonomy clamp, read as the tick reads it: an admission here
+    // can reach the same-head re-enqueue and the flake class, both group C
+    // acts. The tick alone persists what the steward remembers.
+    args.autonomy.state_dir = Some(control.state_dir.clone());
+    let mut clamp_memory = super::StewardLedger {
+        autonomy_clamps: unlocked_ledger.autonomy_clamps.clone(),
+        ..super::StewardLedger::default()
+    };
+    super::autonomy_pass::begin(
+        actions,
+        &mut args,
+        &observation.repo,
+        &observation.base,
+        &mut clamp_memory,
+    );
     let policy = super::cancellation::pass_policy(actions, &args, &observation);
     let decision = classify_pr(
         &pr.fact,
@@ -514,6 +529,7 @@ pub(super) fn admit_ready_event(
         carried_commits: std::cell::RefCell::default(),
         changed_files: std::cell::RefCell::default(),
         ejection_guards: policy.ejection_guards.clone(),
+        autonomy: Some(&args.autonomy),
         base_poison: base_poison.as_ref(),
         defect_fix: Some(&defect_fix),
         solo_entry: None,

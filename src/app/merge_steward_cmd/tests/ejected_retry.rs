@@ -65,6 +65,11 @@ struct Pass {
 }
 
 fn pass(temp: &tempfile::TempDir, body: &str) -> Pass {
+    pass_clamped(temp, body, false)
+}
+
+/// [`pass`], with a host autonomy clamp in force when `clamped`.
+fn pass_clamped(temp: &tempfile::TempDir, body: &str, clamped: bool) -> Pass {
     let log = temp.path().join("calls");
     let actions = fake_gh(temp, body);
     let pr = ready_pr();
@@ -72,7 +77,8 @@ fn pass(temp: &tempfile::TempDir, body: &str) -> Pass {
     let mut ledger = StewardLedger::default();
     let control = mutation_control(temp, "studio", "studio");
     let ledger_path = temp.path().join("ledger.json");
-    let context = mutation_apply_context(&actions, &observation, &ledger_path, &control);
+    let mut context = mutation_apply_context(&actions, &observation, &ledger_path, &control);
+    context.ejection_guards.environment_requeue_clamped = clamped;
     let (mutation, error) = mutate_pr(
         &context,
         &pr,
@@ -217,4 +223,138 @@ fn a_repository_that_has_not_opted_in_keeps_the_refusal() {
         Some("skipped_ejected_same_head:failed_checks")
     );
     assert!(!pass.calls.contains("enqueuePullRequest"), "{}", pass.calls);
+}
+
+/// A host autonomy clamp turns the re-enqueue off: the same infra ejection
+/// that is re-enqueued without one keeps its refusal under one.
+#[cfg(unix)]
+#[test]
+fn a_clamp_keeps_an_infra_ejection_refused() {
+    let temp = tempfile::tempdir().expect("temp");
+    let body = script(&temp.path().join("calls"), OPTED_IN, 1, "timed_out", "");
+    let pass = pass_clamped(&temp, &body, true);
+    assert_eq!(
+        pass.mutation.as_deref(),
+        Some("skipped_ejected_same_head:failed_checks"),
+        "{}",
+        pass.calls
+    );
+    assert!(!pass.calls.contains("enqueuePullRequest"), "{}", pass.calls);
+}
+
+/// One pass over PR 42 the way the steward's pass builds it: the pass-start
+/// autonomy clamp read (with a clamp file when `clamped`) lowers the
+/// arguments, and the admission policy comes from them.
+#[cfg(unix)]
+fn pass_through_policy(temp: &tempfile::TempDir, body: &str, clamped: bool) -> Pass {
+    let log = temp.path().join("calls");
+    let actions = fake_gh(temp, body);
+    let pr = ready_pr();
+    let observation = observation_for(pr.clone(), true);
+    let mut ledger = StewardLedger::default();
+    let control = mutation_control(temp, "studio", "studio");
+    let ledger_path = temp.path().join("ledger.json");
+    let mut args = super::autonomy::args();
+    args.autonomy.state_dir = Some(control.state_dir.clone());
+    if clamped {
+        crate::autonomy::clamp::write_off(
+            &control.state_dir,
+            "owner/repo",
+            crate::autonomy::clamp::Level::Off,
+            "travel",
+            chrono::Utc::now(),
+        )
+        .expect("off");
+    }
+    crate::app::merge_steward_cmd::autonomy_pass::begin(
+        &actions,
+        &mut args,
+        "owner/repo",
+        "main",
+        &mut ledger,
+    );
+    let policy =
+        crate::app::merge_steward_cmd::cancellation::pass_policy(&actions, &args, &observation);
+    let mut context = mutation_apply_context(&actions, &observation, &ledger_path, &control);
+    // Only the policy carries the clamp here; the write-time re-read has its
+    // own test.
+    context.ejection_guards = policy.ejection_guards.clone();
+    let (mutation, error) = mutate_pr(
+        &context,
+        &pr,
+        &queue_policy(),
+        &StewardDecision::ArmMergeQueue,
+        &mut ledger,
+    );
+    Pass {
+        mutation,
+        error,
+        calls: fs::read_to_string(log).unwrap_or_default(),
+        retry: None,
+    }
+}
+
+/// The pass-start clamp reaches the re-enqueue through the admission policy
+/// the pass builds: re-enqueued without a clamp, refused under one.
+#[cfg(unix)]
+#[test]
+fn the_pass_policy_carries_the_clamp_to_the_re_enqueue() {
+    let open = tempfile::tempdir().expect("temp");
+    let body = script(&open.path().join("calls"), OPTED_IN, 1, "timed_out", "");
+    let pass = pass_through_policy(&open, &body, false);
+    assert!(
+        pass.calls.contains("enqueuePullRequest"),
+        "{:?}\n{}",
+        pass.mutation,
+        pass.calls
+    );
+    let clamped = tempfile::tempdir().expect("temp");
+    let body = script(&clamped.path().join("calls"), OPTED_IN, 1, "timed_out", "");
+    let pass = pass_through_policy(&clamped, &body, true);
+    assert!(!pass.calls.contains("enqueuePullRequest"), "{}", pass.calls);
+}
+
+/// A clamp written after the pass started (the pass-start read saw none)
+/// stops the re-enqueue at the write.
+#[cfg(unix)]
+#[test]
+fn a_clamp_written_mid_pass_stops_the_re_enqueue() {
+    let temp = tempfile::tempdir().expect("temp");
+    let log = temp.path().join("calls");
+    let body = script(&log, OPTED_IN, 1, "timed_out", "");
+    let actions = fake_gh(&temp, &body);
+    let pr = ready_pr();
+    let observation = observation_for(pr.clone(), true);
+    let mut ledger = StewardLedger::default();
+    let control = mutation_control(&temp, "studio", "studio");
+    let ledger_path = temp.path().join("ledger.json");
+    let autonomy = crate::app::merge_steward_cmd::autonomy_pass::Control {
+        state_dir: Some(control.state_dir.clone()),
+        repo: "owner/repo".to_owned(),
+        base_epoch: Some(0),
+        ..crate::app::merge_steward_cmd::autonomy_pass::Control::default()
+    };
+    crate::autonomy::clamp::write_off(
+        &control.state_dir,
+        "owner/repo",
+        crate::autonomy::clamp::Level::Off,
+        "travel",
+        chrono::Utc::now(),
+    )
+    .expect("off");
+    let mut context = mutation_apply_context(&actions, &observation, &ledger_path, &control);
+    context.autonomy = Some(&autonomy);
+    let (mutation, _) = mutate_pr(
+        &context,
+        &pr,
+        &queue_policy(),
+        &StewardDecision::ArmMergeQueue,
+        &mut ledger,
+    );
+    let calls = fs::read_to_string(log).unwrap_or_default();
+    assert!(!calls.contains("enqueuePullRequest"), "{calls}");
+    assert_eq!(
+        mutation.as_deref(),
+        Some("skipped_ejected_same_head:failed_checks:autonomy_clamp")
+    );
 }

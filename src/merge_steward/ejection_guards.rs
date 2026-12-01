@@ -215,6 +215,10 @@ pub struct EjectionGuards {
     /// then keep their merge-queue defaults (on) with no generated paths.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_error: Option<String>,
+    /// A host autonomy clamp forces `[queue.environment_requeue]` off for
+    /// this pass, whatever the base says ([`crate::autonomy::clamp`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub environment_requeue_clamped: bool,
 }
 
 /// `[merge_queue]` key selecting [`EjectionGuards::dequeue_doomed_groups`].
@@ -248,6 +252,7 @@ impl EjectionGuards {
             adopt_bot_authors: Vec::new(),
             adopt_bot_authors_error: None,
             read_error: None,
+            environment_requeue_clamped: false,
         }
     }
 
@@ -364,6 +369,34 @@ impl EjectionGuards {
         base: &str,
         merge_queue: bool,
     ) -> Self {
+        Self::from_config_clamped(run_gh, repo, base, merge_queue, false)
+    }
+
+    /// [`Self::from_config`] under a host autonomy clamp when `clamped`: the
+    /// mode's presets are dropped and every autonomous act is forced down
+    /// ([`crate::autonomy::clamp_policies`]). Restrictions are untouched.
+    #[must_use]
+    pub fn from_config_clamped(
+        run_gh: &dyn Fn(&[String]) -> Result<String, String>,
+        repo: &str,
+        base: &str,
+        merge_queue: bool,
+        clamped: bool,
+    ) -> Self {
+        let mut guards = Self::read_base(run_gh, repo, base, merge_queue, clamped);
+        if clamped {
+            crate::autonomy::clamp_policies(&mut guards, None);
+        }
+        guards
+    }
+
+    fn read_base(
+        run_gh: &dyn Fn(&[String]) -> Result<String, String>,
+        repo: &str,
+        base: &str,
+        merge_queue: bool,
+        clamped: bool,
+    ) -> Self {
         let raw = match run_gh(&[
             "api".to_owned(),
             "-H".to_owned(),
@@ -384,9 +417,10 @@ impl EjectionGuards {
         match raw.parse::<toml::Table>() {
             // The base's `[autonomy]` mode expands into its presets first;
             // `off` (or no key) leaves the table as written.
-            Ok(table) => {
-                Self::from_table(&crate::autonomy::expand(&table, merge_queue), merge_queue)
-            }
+            Ok(table) => Self::from_table(
+                &crate::autonomy::expand_capped(&table, merge_queue, clamped),
+                merge_queue,
+            ),
             Err(error) => Self {
                 read_error: Some(format!(
                     ".shipyard/config.toml on {base} does not parse: {error}"

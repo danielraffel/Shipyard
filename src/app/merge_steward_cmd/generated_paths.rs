@@ -66,6 +66,23 @@ pub(super) fn read_ejection_guards(
     )
 }
 
+/// [`read_ejection_guards`] under the pass's host autonomy clamp: every group
+/// C act forced down when `clamped`. Only the admission policy reads it; a
+/// batch-guard re-read needs no clamp (the batch guard is a restriction).
+pub(super) fn read_ejection_guards_clamped(
+    actions: &GitHubActions,
+    observation: &RepoObservation,
+    clamped: bool,
+) -> EjectionGuards {
+    EjectionGuards::from_config_clamped(
+        &|argv: &[String]| actions.run_gh(argv).map_err(|error| error.to_string()),
+        &observation.repo,
+        &observation.base,
+        observation.merge_queue,
+        clamped,
+    )
+}
+
 /// The mutation token deferring a head behind queued `number`, with the
 /// shared generated paths after `@` (`|`-joined; mutation parts are
 /// comma-joined).

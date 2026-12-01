@@ -1403,6 +1403,55 @@ pub(super) enum AutonomyCommand {
         #[arg(long, requires = "config_file")]
         merge_queue: bool,
     },
+    /// Clamp a repository's autonomous acts (group C) to shadow, report,
+    /// dry-run or off from the next steward pass, whatever its base config
+    /// says. Landing, safety and signals keep running.
+    ///
+    /// Writes `<state>/autonomy/<owner>__<repo>.clamp.json` on this host and
+    /// appends to `<state>/autonomy/switch.jsonl`; no GitHub read, no CI.
+    /// Run it on the steward host. `--all` clamps every repository in the
+    /// steward's fleet list and writes the fleet clamp, so a repository added
+    /// later starts clamped.
+    Off {
+        /// Exact OWNER/REPO.
+        #[arg(
+            long,
+            value_name = "OWNER/REPO",
+            conflicts_with = "all",
+            required_unless_present = "all"
+        )]
+        repo: Option<String>,
+        /// Every repository in the steward's fleet list, and the fleet clamp.
+        #[arg(long)]
+        all: bool,
+        /// Why (recorded in the clamp and the switch log).
+        #[arg(long)]
+        reason: String,
+    },
+    /// Lift a manual clamp `off` wrote. Restores what the reviewed base
+    /// config holds, never more. A clamp a stop rule wrote is lifted only by
+    /// a higher `[autonomy] epoch` on the base. Deleting the clamp file by
+    /// hand does not lift it.
+    #[command(visible_alias = "clear")]
+    Resume {
+        /// Exact OWNER/REPO.
+        #[arg(
+            long,
+            value_name = "OWNER/REPO",
+            conflicts_with = "all",
+            required_unless_present = "all"
+        )]
+        repo: Option<String>,
+        /// Every repository in the steward's fleet list, and the fleet clamp.
+        #[arg(long, requires = "yes")]
+        all: bool,
+        /// Confirm `--all`.
+        #[arg(long)]
+        yes: bool,
+        /// Why (recorded in the switch log).
+        #[arg(long)]
+        reason: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

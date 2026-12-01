@@ -92,7 +92,9 @@ required_checks = [
 ]
 
 [auto_merge]
-human_reviewers = ["danielraffel"]
+# No human_reviewers: automation acts under the owner's login, so an approval
+# from that login cannot show a human reviewed the head. Only signed fleet
+# reviewer verdicts count here.
 # An approved head held UNSTABLE on a red check that is neither required nor
 # listed advisory reads `unstable_failed:<checks>` for the repair lane, up to
 # two red runs of one check per head, then the coordinator. Routing only.

@@ -1,5 +1,25 @@
 use super::*;
 
+/// [`resolve`] with no host clamp.
+fn resolve_unclamped(
+    repo: &str,
+    base: &str,
+    table: Option<&toml::Table>,
+    config_error: Option<String>,
+    merge_queue: bool,
+    flags: Option<&StewardFlags>,
+) -> Resolution {
+    resolve(
+        repo,
+        base,
+        table,
+        config_error,
+        merge_queue,
+        flags,
+        &clamp::PassClamp::default(),
+    )
+}
+
 const SHIPYARD: &str = include_str!("../../.shipyard/config.toml");
 const PULP: &str = include_str!("../../tests/fixtures/autonomy/pulp.toml");
 const VELLUM: &str = include_str!("../../tests/fixtures/autonomy/vellum.toml");
@@ -88,7 +108,7 @@ fn shadow_and_ungraduated_full_never_yield_an_acting_value() {
         for merge_queue in [true, false] {
             let off = Policies::parse(&fixture, merge_queue);
             for mode in ["shadow", "full"] {
-                let resolved = resolve(
+                let resolved = resolve_unclamped(
                     "o/r",
                     "main",
                     Some(&with_mode(&fixture, mode, 1)),
@@ -153,7 +173,7 @@ fn shadow_turns_on_recording_for_a_knob_left_unset() {
         policies.guards.mq_stall.mode,
         crate::merge_steward::mq_stall::MqStallMode::Shadow
     );
-    let row = resolve("o/r", "main", Some(&shadow), None, true, None)
+    let row = resolve_unclamped("o/r", "main", Some(&shadow), None, true, None)
         .rows
         .into_iter()
         .find(|row| row.knob == "mq_stall_recover")
@@ -177,7 +197,7 @@ fn an_explicit_key_beats_the_mode() {
         steward_policies(&explicit, true).guards.mq_stall.mode,
         crate::merge_steward::mq_stall::MqStallMode::Off
     );
-    let row = resolve("o/r", "main", Some(&explicit), None, true, None)
+    let row = resolve_unclamped("o/r", "main", Some(&explicit), None, true, None)
         .rows
         .into_iter()
         .find(|row| row.knob == "mq_stall_recover")
@@ -190,7 +210,7 @@ fn an_explicit_key_beats_the_mode() {
 
 #[test]
 fn pulp_explicit_flake_apply_is_reported_as_explicit() {
-    let resolved = resolve(
+    let resolved = resolve_unclamped(
         "Generous-Corp/pulp",
         "main",
         Some(&with_mode(&table(PULP), "shadow", 1)),
@@ -366,7 +386,7 @@ fn restrictions_are_safety_and_landing_holds_are_not_acts() {
 
 #[test]
 fn a_resolution_lists_every_autonomous_lever_and_round_trips() {
-    let resolved = resolve(
+    let resolved = resolve_unclamped(
         "o/r",
         "main",
         Some(&table(SHIPYARD)),
@@ -404,4 +424,152 @@ fn a_resolution_lists_every_autonomous_lever_and_round_trips() {
         .expect("some");
     assert_eq!(read.resolution, resolved);
     assert!(read_status(state.path(), "x/y").expect("read").is_none());
+}
+
+fn clamped_policies(table: &toml::Table, merge_queue: bool) -> Policies {
+    let mut policies = Policies::parse(&expand_capped(table, merge_queue, true), merge_queue);
+    policies.clamp();
+    policies
+}
+
+/// A base config that sets every group C act to its acting value and every
+/// restriction to its most restrictive one.
+const EVERYTHING_ON: &str = r#"
+[autonomy]
+mode = "full"
+[auto_merge]
+flake_requeue = "apply"
+red_everywhere = "enforce"
+generated_path_batch_guard = true
+red_check_outranks_pending = true
+infra_only_same_head_retry = true
+repair_unstable_reds = true
+adopt_bot_authors = ["dependabot"]
+mq_stall_recover = "shadow"
+[auto_merge.dwell]
+act = "apply"
+[merge_queue]
+dequeue_doomed_groups = "on"
+[queue.environment_requeue]
+enabled = true
+[base_health]
+merge_group_hold = "on"
+auto_jump = "on"
+merge_group_pause = "on"
+reorder_fix = "on"
+cancel_orphaned_groups = "on"
+reenqueue_red_base_ejections = "on"
+notify_fix_pr = "on"
+"#;
+
+fn flags_on() -> StewardFlags {
+    StewardFlags {
+        infra_rerun: "enforce".to_owned(),
+        max_transient_reruns: 1,
+        wake_owner: true,
+        preempt_capacity: true,
+        coalesce: true,
+        recover_hosted_setup_eviction_priority: true,
+        solo_entry: true,
+        unapproved_dequeue: "apply".to_owned(),
+    }
+}
+
+#[test]
+fn a_clamp_forces_an_explicit_flake_apply_to_shadow() {
+    let pulp = table(PULP);
+    assert_eq!(
+        steward_policies(&pulp, true).guards.flake_requeue.mode,
+        crate::merge_steward::flake_requeue::FlakeMode::Apply
+    );
+    assert_eq!(
+        clamped_policies(&pulp, true).guards.flake_requeue.mode,
+        crate::merge_steward::flake_requeue::FlakeMode::Shadow
+    );
+    let resolved = resolve(
+        "Generous-Corp/pulp",
+        "main",
+        Some(&pulp),
+        None,
+        true,
+        None,
+        &clamp::PassClamp {
+            level: Some(clamp::Level::Off),
+            ..clamp::PassClamp::default()
+        },
+    );
+    let flake = resolved
+        .rows
+        .iter()
+        .find(|row| row.knob == "flake_requeue")
+        .expect("row");
+    assert_eq!(flake.explicit.as_deref(), Some("apply"));
+    assert_eq!(flake.effective.as_deref(), Some("shadow"));
+    assert_eq!(flake.clamp.as_deref(), Some("shadow"));
+    assert_eq!(flake.source, Source::Clamp);
+}
+
+#[test]
+fn a_clamp_leaves_no_group_c_act_acting() {
+    let raw = table(EVERYTHING_ON);
+    for merge_queue in [true, false] {
+        let lowered = clamped_policies(&raw, merge_queue);
+        let flags = clamp_flags(&flags_on());
+        for knob in KNOBS.iter().filter(|knob| knob.group == Group::Autonomous) {
+            let Some(lever) = knob.lever else { continue };
+            let value = lever_value(lever, &lowered, Some(&flags), merge_queue).unwrap_or_default();
+            assert!(
+                !["apply", "on", "enforce", "true", "1", "dependabot"].contains(&value.as_str()),
+                "{} is still {value} under a clamp (queue {merge_queue})",
+                knob.name
+            );
+        }
+    }
+}
+
+/// A clamp lowers actions, never restrictions: no group A knob changes under
+/// a clamp, nor any landing (B) or signal (D) knob, whatever the base sets.
+#[test]
+fn a_clamp_never_lowers_a_group_a_b_or_d_knob() {
+    let mut fixtures = fixtures();
+    fixtures.push(("everything_on", table(EVERYTHING_ON)));
+    for (name, fixture) in fixtures {
+        for merge_queue in [true, false] {
+            let open = steward_policies(&fixture, merge_queue);
+            let lowered = clamped_policies(&fixture, merge_queue);
+            let flags = flags_on();
+            let lowered_flags = clamp_flags(&flags);
+            for knob in KNOBS.iter().filter(|knob| knob.group != Group::Autonomous) {
+                let Some(lever) = knob.lever else { continue };
+                assert_eq!(
+                    lever_value(lever, &open, Some(&flags), merge_queue),
+                    lever_value(lever, &lowered, Some(&lowered_flags), merge_queue),
+                    "{name} (queue {merge_queue}): the clamp changed {} ({:?})",
+                    knob.name,
+                    knob.group
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_clamp_drops_the_mode_presets() {
+    let shadow = with_mode(&table(TARTCI), "shadow", 1);
+    assert_eq!(
+        clamped_policies(&shadow, true).guards.mq_stall.mode,
+        crate::merge_steward::mq_stall::MqStallMode::Off
+    );
+    let served = |_: &[String]| -> Result<String, String> { Ok(EVERYTHING_ON.to_owned()) };
+    let guards = EjectionGuards::from_config_clamped(&served, "o/r", "main", true, true);
+    assert_eq!(
+        guards.flake_requeue.mode,
+        crate::merge_steward::flake_requeue::FlakeMode::Shadow
+    );
+    assert!(guards.environment_requeue_clamped);
+    assert_eq!(guards.base_poison.hold, crate::base_health::PoisonHold::On);
+    assert_eq!(
+        guards.red_everywhere,
+        crate::merge_steward::ejection_guards::RedEverywhereMode::Enforce
+    );
 }

@@ -874,6 +874,8 @@ where
             return autonomy_cmd::autonomy_command(
                 command,
                 &runtime_paths.state_dir,
+                &runtime_paths.global_dir,
+                &merge_steward_cmd::ready_event::fleet_repos,
                 cli.json,
                 chrono::Utc::now(),
                 stdout,

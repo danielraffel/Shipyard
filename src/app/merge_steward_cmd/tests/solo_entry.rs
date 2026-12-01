@@ -1922,6 +1922,7 @@ fn the_fix_reorder_is_held_while_a_solo_pr_holds_the_repository() {
         true,
         &observation,
         Some(&streak),
+        &|| None,
     );
     assert_eq!(
         held,
@@ -1930,7 +1931,18 @@ fn the_fix_reorder_is_held_while_a_solo_pr_holds_the_repository() {
     assert!(fs::read_to_string(&log).unwrap_or_default().is_empty());
 
     // Controls: no poison runs nothing; an inactive gate does not hold.
-    assert!(fix_reorder_step(&holding_gate(), &actions, None, true, &observation, None).is_empty());
+    assert!(
+        fix_reorder_step(
+            &holding_gate(),
+            &actions,
+            None,
+            true,
+            &observation,
+            None,
+            &|| None
+        )
+        .is_empty()
+    );
     let open = fix_reorder_step(
         &Gate::Off,
         &actions,
@@ -1938,6 +1950,7 @@ fn the_fix_reorder_is_held_while_a_solo_pr_holds_the_repository() {
         true,
         &observation,
         Some(&streak),
+        &|| None,
     );
     assert!(open.iter().all(|line| !line.contains("held")), "{open:?}");
 
@@ -1952,6 +1965,7 @@ fn the_fix_reorder_is_held_while_a_solo_pr_holds_the_repository() {
         true,
         &observation,
         Some(&confirmed),
+        &|| None,
     );
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert!(
@@ -2336,6 +2350,7 @@ fn the_real_enqueue_path_rechecks_the_queue_and_removes_its_own_entry() {
 #[cfg(unix)]
 fn tick_args(arm_unqueued: bool) -> StewardCommandArgs {
     StewardCommandArgs {
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec!["owner/repo".to_owned()],
         base: "main".to_owned(),
         opt_out_label: "steward:skip".to_owned(),

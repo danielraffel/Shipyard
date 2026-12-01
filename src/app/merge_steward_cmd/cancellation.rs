@@ -37,7 +37,11 @@ pub(super) fn pass_policy(
         managed_label: Some(args.managed_label.clone()),
         handoff_context: args.handoff_context.clone(),
         max_transient_reruns: args.max_transient_reruns,
-        ejection_guards: super::read_ejection_guards(actions, observation),
+        ejection_guards: super::generated_paths::read_ejection_guards_clamped(
+            actions,
+            observation,
+            args.autonomy.clamped(),
+        ),
     }
 }
 
@@ -52,6 +56,7 @@ pub(super) fn fix_reorder_step(
     apply: bool,
     observation: &RepoObservation,
     base_poison: Option<&super::base_poison::RepoPoison>,
+    clamp_now: &dyn Fn() -> Option<String>,
 ) -> Vec<String> {
     match base_poison {
         None => Vec::new(),
@@ -67,9 +72,14 @@ pub(super) fn fix_reorder_step(
                 solo_gate.line().unwrap_or_default()
             )]
         }
-        Some(poison) => {
-            super::fix_reorder::run(actions, mutation_control, apply, observation, poison)
-        }
+        Some(poison) => super::fix_reorder::run(
+            actions,
+            mutation_control,
+            apply,
+            observation,
+            poison,
+            clamp_now,
+        ),
     }
 }
 
@@ -120,7 +130,10 @@ pub(super) fn apply_repo_plan(
         },
         _ => (Vec::new(), None),
     };
-    let wedge_reconcile_error = if args.apply && args.coalesce {
+    // Reconciling a wedge receipt is a read that settles an intent with an
+    // unknown outcome, so it runs under a host autonomy clamp too (which
+    // lowers `coalesce`); only the cancel itself is lowered.
+    let wedge_reconcile_error = if args.apply {
         super::stale_pr_wedge::reconcile_receipts(
             actions,
             &observation.repo,
@@ -392,6 +405,9 @@ pub(super) fn apply_repo_plan(
     });
     // The red-base triage acts, each under its own `[base_health]` key; one
     // `<act>: ...` line each when it has something to say.
+    // Each act below re-reads the host clamp right before its own write, so
+    // a clamp written since the pass started stops the writes after it.
+    let clamp_now = || args.autonomy.clamped_now();
     let mut triage_lines = super::orphan_groups::run(
         policy
             .ejection_guards
@@ -402,6 +418,7 @@ pub(super) fn apply_repo_plan(
         mutation_control,
         args.apply,
         observation,
+        &clamp_now,
     );
     triage_lines.extend(fix_reorder_step(
         &solo_gate,
@@ -410,6 +427,7 @@ pub(super) fn apply_repo_plan(
         args.apply,
         observation,
         base_poison.as_ref(),
+        &clamp_now,
     ));
     let pause_lines = if args.apply {
         super::poison_pause::reconcile(ledger, observation, base_poison.as_ref(), Utc::now())
@@ -431,6 +449,7 @@ pub(super) fn apply_repo_plan(
         observation,
         base_poison.as_ref(),
         Utc::now(),
+        &clamp_now,
     ));
     // Shadow ledger: every would-fire episode per rule, labelled when it
     // ends, and the promotion gate it feeds. Measurement only.
@@ -499,6 +518,7 @@ pub(super) fn apply_repo_plan(
         &observation.repo,
         &observation.base,
         observation.merge_queue,
+        args.autonomy.clamped(),
     );
     // Read only on the tick a base-stalled alarm first escalates (once per
     // incident), never on every pass with a waiting PR.
@@ -524,6 +544,7 @@ pub(super) fn apply_repo_plan(
             now: Utc::now(),
             deadline: args.pass_deadline,
             completed_merge_group_runs: Some(&completed_merge_group_runs),
+            autonomy: &args.autonomy,
         },
         &reports,
         ledger,
@@ -575,7 +596,7 @@ pub(super) fn apply_repo_plan(
                 false,
             )
         } else if args.arm_unqueued {
-            super::native_arm::apply_native_arm_backstop(
+            super::native_arm::apply_native_arm_backstop_under(
                 actions,
                 observation,
                 // A head a defect-fix removal blocks is never offered to the
@@ -604,6 +625,7 @@ pub(super) fn apply_repo_plan(
                         &observation.base,
                     )
                 },
+                Some(&args.autonomy),
             )
         } else {
             (
@@ -766,6 +788,7 @@ pub(super) fn apply_repo_plan(
     let mut cancellations = Vec::new();
     if args.apply
         && let Some(candidate) = wedge_candidates.first()
+        && args.autonomy.clamped_now().is_none()
     {
         let report = super::stale_pr_wedge::apply_candidate(
             actions,
@@ -783,7 +806,15 @@ pub(super) fn apply_repo_plan(
         cancellations.push(report);
     }
     for cancellation in planned_cancellations {
-        let (mutation, error) = if args.apply {
+        // A clamp written since the pass started stops the next cancel.
+        let clamp_now = if args.apply {
+            args.autonomy.clamped_now()
+        } else {
+            None
+        };
+        let (mutation, error) = if clamp_now.is_some() {
+            (Some("skipped_autonomy_clamp".to_owned()), None)
+        } else if args.apply {
             apply_run_cancellation(
                 actions,
                 observation,
@@ -955,6 +986,7 @@ pub(super) fn apply_pr_plans_with_poison(
         carried_commits: std::cell::RefCell::default(),
         changed_files: std::cell::RefCell::default(),
         ejection_guards: policy.ejection_guards.clone(),
+        autonomy: Some(&args.autonomy),
         base_poison,
         defect_fix: merge_group_stall.map(|stall| &stall.defect_fix),
         solo_entry,
@@ -1032,7 +1064,8 @@ pub(super) fn apply_pr_plans_with_poison(
             .is_some_and(|mutation| mutation.contains("dequeued_"))
             && let Some(mut report) = super::poison_pause::pause_pr(
                 mutation_context.as_ref(),
-                args.apply,
+                // A clamp written since the pass started stops the removal.
+                args.apply && (base_poison.is_none() || args.autonomy.clamped_now().is_none()),
                 observation,
                 pr,
                 &decision,
