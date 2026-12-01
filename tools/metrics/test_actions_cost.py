@@ -344,6 +344,17 @@ class Billing(unittest.TestCase):
         c = ac.check_estimate(b, est)
         self.assertEqual(c, {"o/gm": {"billing_minutes": 150.0, "estimate_minutes": 130, "difference": -20.0, "billing_net": 1.2}})
 
+    def test_main_reads_the_billing_report_and_checks_the_estimate(self):
+        self.paths = []
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        out = Path(tmp) / "o.json"
+        ac.main(["--billing-org", "o", "--anchor", "o/x", "--since", "2026-11-01", "--until", "2026-12-01", "--by", "day",
+                 "--cache", tmp, "--json", str(out), "--quiet"], billing_read=self.fetch)
+        b = json.loads(out.read_text())["billing"]
+        self.assertEqual(b["org"], "o")
+        self.assertEqual(round(b["total"]["minutes"]), 160)
+
     def test_compare_has_billing_deltas_per_day(self):
         a = ac.build_report({}, D(2026, 11, 1), D(2026, 11, 11))
         b = ac.build_report({}, D(2026, 12, 1), D(2026, 12, 6))

@@ -658,7 +658,7 @@ def read_all(repos, since, until, a):
     return data
 
 
-def main(argv=None, fetch=None, rate=None, billing_fetch=None):
+def main(argv=None, fetch=None, rate=None, billing_read=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--repo", action="append", default=[], help="OWNER/NAME, repeatable; the known list")
     ap.add_argument("--all-private", action="append", default=[], metavar="OWNER",
@@ -685,7 +685,7 @@ def main(argv=None, fetch=None, rate=None, billing_fetch=None):
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
     a.exclude = list(DEFAULT_EXCLUDE) if a.exclude is None else a.exclude
-    a.fetch, a.rate, a.billing_fetch = fetch, rate, billing_fetch
+    a.fetch, a.rate, a.billing_read = fetch, rate, billing_read
     try:
         if a.compare:
             wins = [parse_window(x) for x in a.compare]
@@ -727,7 +727,7 @@ def main(argv=None, fetch=None, rate=None, billing_fetch=None):
                 if a.billing_csv:
                     items = billing_csv_items(a.billing_csv, s, u)
                 else:
-                    items = billing_items(a.billing_org, s, u, a.billing_fetch or billing_fetch(a.billing_org, a.anchor))
+                    items = billing_items(a.billing_org, s, u, a.billing_read or billing_fetch(a.billing_org, a.anchor))
                 r["billing"] = billing_report(items, s, u, a.by)
                 r["billing"]["check"] = check_estimate(r["billing"], r)
             except (pm.ReadError, ValueError, OSError) as e:
