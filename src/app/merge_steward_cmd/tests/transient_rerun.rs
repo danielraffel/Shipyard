@@ -89,7 +89,66 @@ esac
 
     fn tick(&mut self, run_id: u64) -> PrReport {
         let observation = observation_for(Self::observed(run_id), true);
-        let args = StewardCommandArgs {
+        let args = Self::args();
+        let (mut reports, _) = apply_pr_plans(
+            &self.actions,
+            &args,
+            &observation,
+            &queue_policy(),
+            &self.temp.path().join("ledger.json"),
+            &mut self.ledger,
+            Some(&self.control),
+        );
+        reports.remove(0)
+    }
+
+    /// [`Self::tick`] the way the steward's pass runs it: the pass-start
+    /// autonomy clamp read lowers the arguments, and the admission policy
+    /// comes from them.
+    fn tick_under_clamp(&mut self, run_id: u64, clamped: bool) -> PrReport {
+        let observation = observation_for(Self::observed(run_id), true);
+        if clamped {
+            crate::autonomy::clamp::write_off(
+                &self.control.state_dir,
+                "owner/repo",
+                crate::autonomy::clamp::Level::Off,
+                "travel",
+                chrono::Utc::now(),
+            )
+            .expect("off");
+        }
+        let mut args = Self::args();
+        args.autonomy.state_dir = Some(self.control.state_dir.clone());
+        crate::app::merge_steward_cmd::autonomy_pass::begin(
+            &self.actions,
+            &mut args,
+            "owner/repo",
+            "main",
+            &mut self.ledger,
+        );
+        // The pass's own policy, which takes `max_transient_reruns` from the
+        // (lowered) arguments; every pull request owned, as in `tick`.
+        let mut policy = crate::app::merge_steward_cmd::cancellation::pass_policy(
+            &self.actions,
+            &args,
+            &observation,
+        );
+        policy.managed_label = queue_policy().managed_label;
+        let (mut reports, _) = apply_pr_plans(
+            &self.actions,
+            &args,
+            &observation,
+            &policy,
+            &self.temp.path().join("ledger.json"),
+            &mut self.ledger,
+            Some(&self.control),
+        );
+        reports.remove(0)
+    }
+
+    fn args() -> StewardCommandArgs {
+        StewardCommandArgs {
+            autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
             repos: vec!["owner/repo".to_owned()],
             base: "main".to_owned(),
             opt_out_label: "steward:skip".to_owned(),
@@ -112,17 +171,7 @@ esac
             invariants: None,
             apply: true,
             ledger: None,
-        };
-        let (mut reports, _) = apply_pr_plans(
-            &self.actions,
-            &args,
-            &observation,
-            &queue_policy(),
-            &self.temp.path().join("ledger.json"),
-            &mut self.ledger,
-            Some(&self.control),
-        );
-        reports.remove(0)
+        }
     }
 
     fn reruns(&self) -> usize {
@@ -149,6 +198,22 @@ fn a_runnerless_cancel_in_the_timeout_window_is_rerun_once() {
         "{report:?}"
     );
     assert_eq!(harness.reruns(), 1, "{}", harness.calls());
+}
+
+/// A host autonomy clamp lowers `--max-transient-reruns` to 0 for the pass:
+/// the same runnerless cancel is left red, and no rerun is sent.
+#[test]
+fn a_clamp_sends_no_transient_rerun() {
+    let mut harness = Harness::new(100, 1, &STARVED, "");
+    let report = harness.tick_under_clamp(100, false);
+    assert_eq!(harness.reruns(), 1, "{report:?}\n{}", harness.calls());
+    let mut harness = Harness::new(100, 1, &STARVED, "");
+    let report = harness.tick_under_clamp(100, true);
+    assert_eq!(harness.reruns(), 0, "{report:?}\n{}", harness.calls());
+    assert!(
+        !matches!(report.decision, StewardDecision::RerunTransient { .. }),
+        "{report:?}"
+    );
 }
 
 #[test]

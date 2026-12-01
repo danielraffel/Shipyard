@@ -712,6 +712,7 @@ impl GitHubReads<'_> {
             carried_commits: std::cell::RefCell::default(),
             changed_files: std::cell::RefCell::default(),
             ejection_guards: crate::merge_steward::EjectionGuards::default(),
+            autonomy: None,
             base_poison: None,
             defect_fix: None,
             solo_entry: None,

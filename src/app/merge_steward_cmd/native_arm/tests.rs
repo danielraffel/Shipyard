@@ -1514,3 +1514,70 @@ fn a_failed_required_check_still_stops_the_backstop() {
     assert!(status.results.is_empty(), "{status:?}");
     assert!(!log.exists(), "nothing may be read or armed for a red head");
 }
+
+#[cfg(unix)]
+fn run_backstop_on_8678_under(
+    actions: &GitHubActions,
+    autonomy: &crate::app::merge_steward_cmd::autonomy_pass::Control,
+) -> super::NativeArmResult {
+    let head = "f0fb2fb38ef5c900efad7ea0630906f081db53a9";
+    let observation = observation(pr_row(&serde_json::json!({"headRefOid": head})), true);
+    let (status, _) = super::apply_native_arm_backstop_under(
+        actions,
+        &observation,
+        &report(StewardDecision::Unmanaged),
+        "shipyard:no-auto-merge",
+        true,
+        no_authority_needed,
+        Some(autonomy),
+    );
+    status.results[0].clone()
+}
+
+/// Re-arming a head the queue ejected is the environment re-enqueue, a
+/// group C act: under a host clamp the backstop leaves the same starved
+/// ejection disarmed.
+#[cfg(unix)]
+#[test]
+fn a_clamp_stops_the_backstop_re_arming_an_ejected_head() {
+    let temp = tempfile::tempdir().expect("temp");
+    let actions = ejected_with_cancelled_macos(&temp, &starved_job());
+    let clamped = crate::app::merge_steward_cmd::autonomy_pass::Control {
+        clamp: crate::autonomy::clamp::PassClamp {
+            level: Some(crate::autonomy::clamp::Level::Off),
+            ..crate::autonomy::clamp::PassClamp::default()
+        },
+        ..crate::app::merge_steward_cmd::autonomy_pass::Control::default()
+    };
+    let result = run_backstop_on_8678_under(&actions, &clamped);
+    assert_eq!(result.outcome, "skipped", "{result:?}");
+    let calls = std::fs::read_to_string(temp.path().join("calls.log")).expect("log");
+    assert!(!calls.contains("enablePullRequestAutoMerge"), "{calls}");
+}
+
+/// A clamp written after the pass started stops the re-arm at the write.
+#[cfg(unix)]
+#[test]
+fn a_clamp_written_mid_pass_stops_the_backstop_re_arm() {
+    let temp = tempfile::tempdir().expect("temp");
+    let actions = ejected_with_cancelled_macos(&temp, &starved_job());
+    let state = temp.path().join("state");
+    crate::autonomy::clamp::write_off(
+        &state,
+        "owner/repo",
+        crate::autonomy::clamp::Level::Off,
+        "travel",
+        chrono::Utc::now(),
+    )
+    .expect("off");
+    let control = crate::app::merge_steward_cmd::autonomy_pass::Control {
+        state_dir: Some(state),
+        repo: "owner/repo".to_owned(),
+        base_epoch: Some(0),
+        ..crate::app::merge_steward_cmd::autonomy_pass::Control::default()
+    };
+    let result = run_backstop_on_8678_under(&actions, &control);
+    assert_eq!(result.outcome, "skipped", "{result:?}");
+    let calls = std::fs::read_to_string(temp.path().join("calls.log")).expect("log");
+    assert!(!calls.contains("enablePullRequestAutoMerge"), "{calls}");
+}

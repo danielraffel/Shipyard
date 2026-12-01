@@ -95,6 +95,7 @@ esac
         .merge_group_enqueued_at
         .insert(42, "2026-08-25T21:40:00Z".to_owned());
     let args = StewardCommandArgs {
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec!["owner/repo".to_owned()],
         base: "main".to_owned(),
         opt_out_label: "steward:skip".to_owned(),
@@ -2226,6 +2227,7 @@ esac
     );
     let observation = observation_for(ready_pr(), true);
     let args = StewardCommandArgs {
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec!["owner/repo".to_owned()],
         base: "main".to_owned(),
         opt_out_label: "steward:skip".to_owned(),
@@ -2373,6 +2375,7 @@ fn steward_dry_run_needs_no_mutation_authority_and_makes_no_remote_write() {
     let pr = ready_pr();
     let observation = observation_for(pr, true);
     let args = StewardCommandArgs {
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec!["owner/repo".to_owned()],
         base: "main".to_owned(),
         opt_out_label: "steward:skip".to_owned(),
@@ -2437,6 +2440,7 @@ echo "unexpected: $*" >&2; exit 90
     let observation = observation_for(ready_pr(), true);
     let control = mutation_control(&temp, "studio", "studio");
     let args = StewardCommandArgs {
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec!["owner/repo".to_owned()],
         base: "main".to_owned(),
         opt_out_label: "steward:skip".to_owned(),
@@ -2536,6 +2540,7 @@ echo "gh: API rate limit exceeded for installation ID 147677577. (HTTP 403)" >&2
     observation.prs.push(second);
     let control = mutation_control(&temp, "studio", "studio");
     let args = StewardCommandArgs {
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec!["owner/repo".to_owned()],
         base: "main".to_owned(),
         opt_out_label: "steward:skip".to_owned(),
@@ -2641,6 +2646,7 @@ esac
 
     fn args(wake_owner: bool) -> StewardCommandArgs {
         StewardCommandArgs {
+            autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
             repos: vec!["owner/repo".to_owned()],
             base: "main".to_owned(),
             opt_out_label: "steward:skip".to_owned(),
@@ -3003,6 +3009,7 @@ fi
     ]);
     let observation = observation_for(pr, true);
     let args = StewardCommandArgs {
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec!["owner/repo".to_owned()],
         base: "main".to_owned(),
         opt_out_label: "shipyard:no-auto-merge".to_owned(),
@@ -3070,6 +3077,7 @@ fn routing_readiness_hold_does_not_suppress_an_unrelated_pr_in_repo_plan() {
     let mut observation = observation_for(held, true);
     observation.prs.push(eligible);
     let args = StewardCommandArgs {
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec!["owner/repo".to_owned()],
         base: "main".to_owned(),
         opt_out_label: "steward:skip".to_owned(),
@@ -3120,6 +3128,7 @@ fn disabled_preemption_ignores_preemption_only_observation_errors() {
     let mut observation = observation_for(pr, true);
     observation.preemption_error = Some("preemption job hydration failed".to_owned());
     let args = StewardCommandArgs {
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec!["owner/repo".to_owned()],
         base: "main".to_owned(),
         opt_out_label: "steward:skip".to_owned(),

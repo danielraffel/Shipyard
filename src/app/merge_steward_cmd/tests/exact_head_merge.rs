@@ -581,6 +581,7 @@ fn an_armed_request_on_an_unapproved_waiting_head_is_disarmed() {
     assert!(pr.fact.auto_merge_active);
     let observation = observation(pr);
     let args = StewardCommandArgs {
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec!["owner/repo".to_owned()],
         base: "main".to_owned(),
         opt_out_label: "steward:skip".to_owned(),
@@ -653,6 +654,7 @@ fn armed_pass(labels: &[&str], opt_out: &str) -> (PrReport, String) {
         .extend(labels.iter().map(|label| (*label).to_owned()));
     let observation = observation(pr);
     let args = StewardCommandArgs {
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec!["owner/repo".to_owned()],
         base: "main".to_owned(),
         opt_out_label: opt_out.to_owned(),
@@ -916,6 +918,7 @@ fn run_recovery_clear_pass_under(
     );
     let observation = observation(pr);
     let args = StewardCommandArgs {
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec!["owner/repo".to_owned()],
         base: "main".to_owned(),
         opt_out_label: "steward:skip".to_owned(),
@@ -1864,7 +1867,10 @@ esac
     fn adopting_policy(actions: &GitHubActions, observation: &RepoObservation) -> StewardPolicy {
         StewardPolicy {
             managed_label: Some(MANAGED_LABEL.to_owned()),
-            ejection_guards: read_ejection_guards(actions, observation),
+            ejection_guards: crate::app::merge_steward_cmd::generated_paths::read_ejection_guards(
+                actions,
+                observation,
+            ),
             ..no_queue_policy(required(true))
         }
     }
@@ -2091,6 +2097,7 @@ esac
 
     fn tick_args() -> crate::app::merge_steward_cmd::StewardCommandArgs {
         crate::app::merge_steward_cmd::StewardCommandArgs {
+            autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
             repos: vec!["owner/repo".to_owned()],
             base: "main".to_owned(),
             opt_out_label: "steward:skip".to_owned(),

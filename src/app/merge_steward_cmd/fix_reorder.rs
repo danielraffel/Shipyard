@@ -184,6 +184,7 @@ pub(super) fn run(
     apply: bool,
     observation: &RepoObservation,
     poison: &RepoPoison,
+    clamp_now: &dyn Fn() -> Option<String>,
 ) -> Vec<String> {
     let line = |text: String| vec![format!("fix_reorder: {text}")];
     let candidate = match candidate(poison, observation) {
@@ -199,6 +200,16 @@ pub(super) fn run(
             candidate.pr, candidate.position, candidate.context
         ));
     };
+    // Re-read right before the act: a clamp written since the pass started
+    // stops the reorder and records nothing, so a later pass decides again.
+    if mode == crate::base_health::PoisonHold::On
+        && let Some(why) = clamp_now()
+    {
+        return line(format!(
+            "#{} would reorder from position {} (`{}` red; autonomy clamp: {why})",
+            candidate.pr, candidate.position, candidate.context
+        ));
+    }
     line(decide(
         &control.state_dir,
         &observation.repo,

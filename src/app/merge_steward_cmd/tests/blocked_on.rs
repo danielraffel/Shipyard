@@ -526,6 +526,7 @@ fn dry_run_pass(
     let mut observation = observation_for(prs[0].clone(), true);
     observation.prs = prs;
     let args = StewardCommandArgs {
+        autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec!["owner/repo".to_owned()],
         base: "main".to_owned(),
         opt_out_label: "steward:skip".to_owned(),
