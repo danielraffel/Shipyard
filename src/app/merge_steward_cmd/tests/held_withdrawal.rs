@@ -40,6 +40,23 @@ struct Fixture {
     dequeue_mode: crate::app::merge_steward_cmd::DequeueMode,
     /// Comments already on the pull request when an owed one is replayed.
     owed_comments: &'static str,
+    /// How GitHub answers the disarm.
+    disarm: Disarm,
+    /// Every state read fails once a write has landed.
+    unreadable_after_write: bool,
+    /// A manual host clamp is in force for the repository.
+    clamped: bool,
+    /// A killed pass left this pull request's withdrawal `uncertain`.
+    uncertain: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Disarm {
+    Accept,
+    Fail,
+    /// Refused because GitHub consumed the arm into a queue entry between
+    /// the pre-read and the disarm.
+    ConsumedIntoQueue,
 }
 
 impl Fixture {
@@ -56,6 +73,10 @@ impl Fixture {
             apply: true,
             dequeue_mode: crate::app::merge_steward_cmd::DequeueMode::Apply,
             owed_comments: "[]",
+            disarm: Disarm::Accept,
+            unreadable_after_write: false,
+            clamped: false,
+            uncertain: false,
         }
     }
 
@@ -81,14 +102,17 @@ printf '%s\n' "$*" >> '{log}'
 case "$*" in
   *"labels(first:100)"*)
     {unreadable}
+    {unreadable_after}
     state='{state}'; queued={queued}; entry='{entry}'; armed='{armed_json}'
+    if [ -e "$D/queued" ]; then queued=true; entry='{{"state":"QUEUED"}}'; armed=null; fi
     if [ -e "$D/dequeued" ]; then queued=false; entry=null; fi
     if [ -e "$D/merged" ]; then state=MERGED; queued=false; entry=null; fi
     if [ -e "$D/disarmed" ]; then armed=null; fi
-    printf '{{"data":{{"repository":{{"pullRequest":{{"number":42,"state":"%s","headRefOid":"{HEAD}","isInMergeQueue":%s,"mergeQueueEntry":%s,"autoMergeRequest":%s,"labels":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{labels}]}}}}}}}}}}' "$state" "$queued" "$entry" "$armed" ;;
+    printf '{{"data":{{"repository":{{"pullRequest":{{"id":"PR_kw42","number":42,"state":"%s","headRefOid":"{HEAD}","isInMergeQueue":%s,"mergeQueueEntry":%s,"autoMergeRequest":%s,"labels":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{labels}]}}}}}}}}}}' "$state" "$queued" "$entry" "$armed" ;;
   *"disablePullRequestAutoMerge"*)
     printf 'marker=%s\n' "${{SHIPYARD_INTERNAL_QUEUE_MUTATION:-}}" >> '{log}'
     python3 -I '{guard}' "$@" 2>> '{log}' || exit 97
+    {disarm_behaviour}
     : > "$D/disarmed"
     printf '%s' '{{"data":{{"disablePullRequestAutoMerge":{{"pullRequest":{{"number":42,"autoMergeRequest":null}}}}}}}}' ;;
   *"dequeuePullRequest"*)
@@ -114,6 +138,17 @@ esac
                 ":"
             },
             state = self.state,
+            unreadable_after = if self.unreadable_after_write {
+                r#"if [ -e "$D/dequeued" ] || [ -e "$D/disarmed" ]; then echo "HTTP 502: Bad Gateway" >&2; exit 1; fi"#
+            } else {
+                ":"
+            },
+            disarm_behaviour = match self.disarm {
+                Disarm::Accept => ":",
+                Disarm::Fail => r#"echo "GraphQL: could not disable auto-merge" >&2; exit 1"#,
+                Disarm::ConsumedIntoQueue =>
+                    r#": > "$D/queued"; echo "GraphQL: Pull request is in the merge queue" >&2; exit 1"#,
+            },
             queued = self.queued,
             entry = if self.queued { entry.as_str() } else { "null" },
             armed_json = if self.armed { armed } else { "null" },
@@ -182,6 +217,51 @@ fn run_with(fixture: &Fixture, mut ledger: StewardLedger) -> Outcome {
     args.unapproved_dequeue = fixture.dequeue_mode;
     args.infra_rerun = crate::app::merge_steward_cmd::InfraRerunMode::Off;
     let control = mutation_control(&temp, "studio", "studio");
+    if fixture.uncertain {
+        // A pass killed inside the guard: `started`, never finished.
+        let guard = acquire_pr_mutation_guard(
+            &control,
+            &observation,
+            &observation.prs[0],
+            crate::app::merge_steward_cmd::held_withdrawal::GUARD_ACTION,
+        )
+        .expect("guard");
+        // Dropped unfinished: the audit records the mutation `uncertain`,
+        // which blocks every later guard on this pull request.
+        drop(guard);
+        assert!(
+            !crate::merge_queue_control::uncertain_mutations(&control.state_dir)
+                .expect("audit")
+                .is_empty(),
+            "the fixture left an uncertain mutation"
+        );
+    }
+    if fixture.clamped {
+        crate::autonomy::clamp::write_off(
+            &control.state_dir,
+            "owner/repo",
+            crate::autonomy::clamp::Level::Halt,
+            "test clamp",
+            chrono::Utc::now(),
+        )
+        .expect("clamp");
+        args.autonomy.state_dir = Some(control.state_dir.clone());
+        // Every group C knob low as well, whatever the clamp lowers.
+        args.unapproved_dequeue = crate::app::merge_steward_cmd::DequeueMode::Report;
+        args.max_transient_reruns = 0;
+        args.preempt_capacity = false;
+        args.coalesce = false;
+        args.wake_owner = false;
+        args.recover_hosted_setup_eviction_priority = false;
+        crate::app::merge_steward_cmd::autonomy_pass::begin(
+            &actions,
+            &mut args,
+            "owner/repo",
+            "main",
+            &mut ledger,
+        );
+        assert!(args.autonomy.clamped(), "the clamp is in force");
+    }
     let (reports, _unhealthy, _) =
         crate::app::merge_steward_cmd::cancellation::apply_pr_plans_with_poison(
             &actions,
@@ -299,11 +379,23 @@ fn a_label_removed_before_the_write_leaves_it_alone() {
         "{:?}",
         outcome.report
     );
+    // Armed: no held withdrawal and no comment. The unapproved sweep then
+    // judges the arm as usual (here it fails closed on an unread state).
     let armed = run(&Fixture {
         live_labels: Some(""),
         ..Fixture::armed("owner-decision")
     });
-    assert_no_write(&armed);
+    assert!(
+        !mutation(&armed).contains("disarmed_held"),
+        "{:?}",
+        armed.report
+    );
+    assert!(!armed.calls.contains("comment-posted"), "{}", armed.calls);
+    assert!(
+        !armed.calls.contains("dequeuePullRequest"),
+        "{}",
+        armed.calls
+    );
 }
 
 #[test]
@@ -331,9 +423,10 @@ fn an_unreadable_state_makes_no_write() {
     }
 }
 
-/// `[merge_steward] unapproved_dequeue = "report"` is the lowest the host can
-/// set the unapproved sweep's removal; a hold is a restriction and is not
-/// governed by it.
+/// A host clamp lowers acts, never restrictions: with a manual clamp in
+/// force (read through the steward's own pass-start `begin`) and every group C
+/// knob, `unapproved_dequeue` included, at its lowest, the withdrawal still
+/// runs.
 #[test]
 fn an_autonomy_clamp_does_not_stop_it() {
     for fixture in [
@@ -341,7 +434,7 @@ fn an_autonomy_clamp_does_not_stop_it() {
         Fixture::armed("PARKED/linux"),
     ] {
         let outcome = run(&Fixture {
-            dequeue_mode: crate::app::merge_steward_cmd::DequeueMode::Report,
+            clamped: true,
             ..fixture
         });
         assert!(
@@ -389,14 +482,232 @@ fn a_group_github_merged_during_the_dequeue_is_reported() {
     assert!(!outcome.calls.contains("comment-posted"));
 }
 
+/// A `LOCKED` entry is attempted, not skipped: GitHub decides whether it can
+/// still leave.
 #[test]
-fn a_locked_merge_group_is_not_dequeued() {
+fn a_locked_merge_group_is_still_attempted() {
     let outcome = run(&Fixture {
         entry_state: "LOCKED",
         ..Fixture::queued("shipyard:hold")
     });
-    assert_no_write(&outcome);
+    assert!(
+        outcome.calls.contains("dequeuePullRequest"),
+        "{}",
+        outcome.calls
+    );
+    assert!(
+        mutation(&outcome).contains(&format!("dequeued_held:shipyard:hold:{HEAD}")),
+        "{:?}",
+        outcome.report
+    );
+}
+
+/// A held pull request that merged anyway is recorded durably.
+#[test]
+fn a_held_pull_request_that_merged_is_recorded() {
+    let outcome = run(&Fixture {
+        merged_on_dequeue: true,
+        ..Fixture::queued("superseded")
+    });
+    assert!(
+        outcome
+            .ledger
+            .audit
+            .iter()
+            .any(|entry| entry.action == "held_merged_despite_label:superseded"),
+        "no held_merged_despite_label audit"
+    );
+}
+
+/// Finding 1: the pre-read sees an arm, GitHub consumes it into a queue
+/// entry, the disarm is refused. Nothing is reported disarmed, and the new
+/// entry is removed in the same pass.
+#[test]
+fn an_arm_consumed_into_the_queue_is_dequeued_not_reported_disarmed() {
+    let outcome = run(&Fixture {
+        disarm: Disarm::ConsumedIntoQueue,
+        ..Fixture::armed("superseded")
+    });
+    assert!(
+        !mutation(&outcome).contains("disarmed_held"),
+        "{:?}",
+        outcome.report
+    );
+    assert!(
+        mutation(&outcome).contains(&format!("dequeued_held:superseded:{HEAD}")),
+        "{:?}\n{}",
+        outcome.report,
+        outcome.calls
+    );
+    let comment = outcome
+        .calls
+        .split_once("-X POST repos/owner/repo/issues/42/comments")
+        .expect("comment")
+        .1;
+    assert!(
+        comment.contains("removed this pull request from the merge queue"),
+        "{comment}"
+    );
+    assert!(!comment.contains("disabled native auto-merge"), "{comment}");
+}
+
+/// A failed disarm never holds back the dequeue of an armed, queued PR.
+#[test]
+fn a_failed_disarm_still_dequeues() {
+    let outcome = run(&Fixture {
+        armed: true,
+        disarm: Disarm::Fail,
+        ..Fixture::queued("superseded")
+    });
+    assert!(
+        outcome.calls.contains("dequeuePullRequest"),
+        "{}",
+        outcome.calls
+    );
+    assert!(
+        mutation(&outcome).contains(&format!("dequeued_held:superseded:{HEAD}")),
+        "{:?}",
+        outcome.report
+    );
+    assert!(!mutation(&outcome).contains("disarmed_held"));
     assert!(outcome.report.error.is_some());
+}
+
+/// Finding 2: an accepted dequeue whose readback fails keeps its intent
+/// record, so the next pass can settle it.
+#[test]
+fn an_unreadable_readback_after_a_write_keeps_the_intent() {
+    let outcome = run(&Fixture {
+        unreadable_after_write: true,
+        ..Fixture::queued("superseded")
+    });
+    assert!(outcome.calls.contains("dequeuePullRequest"));
+    assert!(!outcome.calls.contains("comment-posted"));
+    let pending = outcome
+        .ledger
+        .held_withdrawal_comments
+        .get(&format!("owner/repo#42:{HEAD}"))
+        .expect("intent kept");
+    assert_eq!(pending.phase, "intent");
+    assert_eq!(pending.withdrawn, vec!["dequeued".to_owned()]);
+    assert!(
+        mutation(&outcome).contains("held_withdrawal_unconfirmed"),
+        "{:?}",
+        outcome.report
+    );
+}
+
+fn ledger_with(phase: &str) -> StewardLedger {
+    let mut ledger = StewardLedger::default();
+    ledger.held_withdrawal_comments.insert(
+        format!("owner/repo#42:{HEAD}"),
+        crate::app::merge_steward_cmd::held_withdrawal::PendingComment {
+            label: "superseded".to_owned(),
+            pass: "2026-12-01T12:34:42Z (shipyard 0)".to_owned(),
+            withdrawn: vec!["dequeued".to_owned()],
+            phase: phase.to_owned(),
+            at: "2026-12-01T12:35:00Z".to_owned(),
+        },
+    );
+    ledger
+}
+
+/// Finding 3: an `intent` record is settled from one live read.
+#[test]
+fn an_intent_record_is_settled_on_the_next_pass() {
+    // Out of the queue, label still there: confirmed, comment posted once.
+    let out = run_with(
+        &Fixture {
+            queued: false,
+            ..Fixture::queued("superseded")
+        },
+        ledger_with("intent"),
+    );
+    assert_eq!(
+        out.calls.matches("comment-posted").count(),
+        1,
+        "{}",
+        out.calls
+    );
+    assert!(out.ledger.held_withdrawal_comments.is_empty());
+
+    // Still queued: dropped, and this pass withdraws it again.
+    let still = run_with(&Fixture::queued("superseded"), ledger_with("intent"));
+    assert!(
+        still.calls.contains("dequeuePullRequest"),
+        "{}",
+        still.calls
+    );
+    assert!(
+        mutation(&still).contains("dequeued_held"),
+        "{:?}",
+        still.report
+    );
+    assert!(still.ledger.held_withdrawal_comments.is_empty());
+
+    // Unreadable: kept for a later pass, nothing posted.
+    let kept = run_with(
+        &Fixture {
+            queued: false,
+            unreadable: true,
+            ..Fixture::queued("superseded")
+        },
+        ledger_with("intent"),
+    );
+    assert!(!kept.calls.contains("comment-posted"));
+    assert_eq!(
+        kept.ledger
+            .held_withdrawal_comments
+            .get(&format!("owner/repo#42:{HEAD}"))
+            .map(|pending| pending.phase.as_str()),
+        Some("intent")
+    );
+}
+
+/// Finding 4: a pass killed inside the guard leaves the withdrawal
+/// `uncertain`; the next pass settles it from a fresh read and withdraws.
+#[test]
+fn an_uncertain_withdrawal_is_settled_and_retried() {
+    let outcome = run(&Fixture {
+        uncertain: true,
+        ..Fixture::queued("superseded")
+    });
+    assert!(
+        mutation(&outcome).contains(&format!("dequeued_held:superseded:{HEAD}")),
+        "{:?}\n{}",
+        outcome.report,
+        outcome.calls
+    );
+}
+
+/// Finding 7: at most one comment per head and label, however often it is
+/// re-armed.
+#[test]
+fn a_head_and_label_get_one_comment() {
+    let first = run(&Fixture::armed("superseded"));
+    assert_eq!(first.calls.matches("comment-posted").count(), 1);
+    let again = run_with(&Fixture::armed("superseded"), first.ledger);
+    assert!(
+        mutation(&again).contains("disarmed_held"),
+        "{:?}",
+        again.report
+    );
+    assert!(!again.calls.contains("comment-posted"), "{}", again.calls);
+}
+
+/// Finding 8: a label removed since the census leaves the pull request to the
+/// unapproved-admission sweep this pass.
+#[test]
+fn a_label_removed_since_the_census_falls_through_to_the_unapproved_sweep() {
+    let outcome = run(&Fixture {
+        live_labels: Some(""),
+        ..Fixture::queued("superseded")
+    });
+    assert!(
+        outcome.calls.contains("timelineItems(last:100"),
+        "the unapproved sweep read the queue state\n{}",
+        outcome.calls
+    );
 }
 
 #[test]
@@ -412,23 +723,8 @@ fn a_dry_run_reports_and_writes_nothing() {
     );
 }
 
-fn owed_ledger() -> StewardLedger {
-    let mut ledger = StewardLedger::default();
-    ledger.held_withdrawal_comments.insert(
-        format!("owner/repo#42:{HEAD}"),
-        crate::app::merge_steward_cmd::held_withdrawal::PendingComment {
-            label: "superseded".to_owned(),
-            pass: "2026-12-01T12:34:42Z (shipyard 0)".to_owned(),
-            withdrawn: vec!["dequeued".to_owned()],
-            phase: "confirmed".to_owned(),
-            at: "2026-12-01T12:35:00Z".to_owned(),
-        },
-    );
-    ledger
-}
-
 /// A crash after the readback, before the comment, leaves it owed; the next
-/// pass posts it once.
+/// pass posts it once, looking back past the recorded time by a margin.
 #[test]
 fn an_owed_comment_is_posted_on_the_next_pass() {
     let fixture = Fixture {
@@ -436,7 +732,7 @@ fn an_owed_comment_is_posted_on_the_next_pass() {
         armed: false,
         ..Fixture::queued("superseded")
     };
-    let outcome = run_with(&fixture, owed_ledger());
+    let outcome = run_with(&fixture, ledger_with("confirmed"));
     assert_eq!(
         outcome.calls.matches("comment-posted").count(),
         1,
@@ -444,13 +740,19 @@ fn an_owed_comment_is_posted_on_the_next_pass() {
         outcome.calls
     );
     assert!(outcome.ledger.held_withdrawal_comments.is_empty());
+    // Finding 10: `since` is ten minutes before the recorded 12:35:00Z.
+    assert!(
+        outcome.calls.contains("since=2026-12-01T12:25:00Z"),
+        "{}",
+        outcome.calls
+    );
 
     let already = run_with(
         &Fixture {
-            owed_comments: r#"[{"body":"<!-- shipyard:held-withdrawal owner/repo#42:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->"}]"#,
+            owed_comments: r#"[{"body":"<!-- shipyard:held-withdrawal owner/repo#42:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|superseded -->"}]"#,
             ..fixture
         },
-        owed_ledger(),
+        ledger_with("confirmed"),
     );
     assert!(
         !already.calls.contains("comment-posted"),

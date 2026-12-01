@@ -345,6 +345,10 @@ struct StewardLedger {
     /// `repo#pr:head`. See `held_withdrawal`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     held_withdrawal_comments: BTreeMap<String, held_withdrawal::PendingComment>,
+    /// Hold-label withdrawal comments already posted, keyed
+    /// `repo#pr:head|label`: at most one per head and label.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    held_withdrawal_commented: BTreeMap<String, String>,
     /// Pull requests the last pass deferred (`pass_budget`), keyed by
     /// lowercase repository; the next pass evaluates them first.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

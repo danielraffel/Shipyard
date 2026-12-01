@@ -210,7 +210,7 @@ case "$*" in
   *"enablePullRequestAutoMerge"*) echo "a server-enforced base must never arm" >&2; exit 92 ;;
   *"mergePullRequest("*) printf '%s' '{{"data":{{"mergePullRequest":{{"pullRequest":{{"number":42,"merged":true}}}}}}}}' ;;
   *"disablePullRequestAutoMerge"*) : > '{log}.disarmed'; printf '%s' '{{"data":{{"disablePullRequestAutoMerge":{{"pullRequest":{{"number":42}}}}}}}}' ;;
-  *"labels(first:100)"*) armed='{auto_merge}'; if [ -e '{log}.disarmed' ]; then armed=null; fi; printf '{{"data":{{"repository":{{"pullRequest":{{"number":42,"state":"OPEN","headRefOid":"{queue_head}","isInMergeQueue":false,"mergeQueueEntry":null,"autoMergeRequest":%s,"labels":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{held_labels}]}}}}}}}}}}' "$armed" ;;
+  *"labels(first:100)"*) armed='{auto_merge}'; if [ -e '{log}.disarmed' ]; then armed=null; fi; printf '{{"data":{{"repository":{{"pullRequest":{{"id":"PR_kw","number":42,"state":"OPEN","headRefOid":"{queue_head}","isInMergeQueue":false,"mergeQueueEntry":null,"autoMergeRequest":%s,"labels":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{held_labels}]}}}}}}}}}}' "$armed" ;;
   *"-X POST repos/owner/repo/issues/42/comments"*) printf '{{}}' ;;
   *"enqueuePullRequest"*) echo "a no-queue base must never enqueue" >&2; exit 91 ;;
   *"pulls/42/reviews"*) printf '' ;;

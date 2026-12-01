@@ -249,7 +249,7 @@ case "$*" in
   *"/commits/"*) printf '%s' '2026-10-30T00:00:00Z' ;;
   *"/branches/main"*) printf 'main\n' ;;
   *"contents/.shipyard?ref="*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
-  *"labels(first:100)"*) {queue_fail}if [ -e '{log}.dequeued' ]; then q=false; e=null; else q={in_queue}; e='{entry}'; fi; printf '{{"data":{{"repository":{{"pullRequest":{{"number":42,"state":"OPEN","headRefOid":"{live_head}","isInMergeQueue":%s,"mergeQueueEntry":%s,"autoMergeRequest":{auto_merge},"labels":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{held_labels}]}}}}}}}}}}' "$q" "$e" ;;
+  *"labels(first:100)"*) {queue_fail}if [ -e '{log}.dequeued' ]; then q=false; e=null; else q={in_queue}; e='{entry}'; fi; printf '{{"data":{{"repository":{{"pullRequest":{{"id":"PR_kw42","number":42,"state":"OPEN","headRefOid":"{live_head}","isInMergeQueue":%s,"mergeQueueEntry":%s,"autoMergeRequest":{auto_merge},"labels":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{held_labels}]}}}}}}}}}}' "$q" "$e" ;;
   *"-X POST repos/"*"/comments"*) printf '{{}}' ;;
   *"isInMergeQueue"*) {queue_fail}printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"number":42,"state":"OPEN","headRefOid":"{live_head}","isInMergeQueue":{in_queue},"mergeQueueEntry":{entry},"autoMergeRequest":{auto_merge},"timelineItems":{{"pageInfo":{{"hasPreviousPage":false}},"nodes":[{removals}]}}}}}}}}}}' ;;
   "pr view "*) printf '%s' '{live_pr}' ;;

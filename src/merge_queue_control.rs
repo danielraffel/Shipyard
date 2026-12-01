@@ -508,6 +508,28 @@ pub fn reconcile_uncertain_admissions(
     global_dir: &Path,
     repo: &str,
     base: &str,
+    judge: impl FnMut(&serde_json::Value) -> UncertainVerdict,
+) -> Result<Vec<UncertainReconciliation>, String> {
+    reconcile_uncertain_actions(
+        state_root,
+        global_dir,
+        repo,
+        base,
+        is_admission_action,
+        judge,
+    )
+}
+
+/// [`reconcile_uncertain_admissions`] for the uncertain mutations whose
+/// recorded action `settles` accepts. The caller's `judge` must decide each
+/// one from a fresh GitHub read; only an idempotent action may be settled
+/// this way.
+pub fn reconcile_uncertain_actions(
+    state_root: &Path,
+    global_dir: &Path,
+    repo: &str,
+    base: &str,
+    settles: impl Fn(&str) -> bool,
     mut judge: impl FnMut(&serde_json::Value) -> UncertainVerdict,
 ) -> Result<Vec<UncertainReconciliation>, String> {
     let candidates = uncertain_mutations(state_root)?
@@ -518,7 +540,7 @@ pub fn reconcile_uncertain_admissions(
                 && entry
                     .get("action")
                     .and_then(serde_json::Value::as_str)
-                    .is_some_and(is_admission_action)
+                    .is_some_and(&settles)
         })
         .collect::<Vec<_>>();
     if candidates.is_empty() {

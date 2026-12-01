@@ -995,6 +995,7 @@ pub(super) fn apply_pr_plans_with_poison(
     let held_pass = super::held_withdrawal::pass_name(Utc::now());
     if args.apply {
         super::unapproved_admission::prune(ledger, observation);
+        super::held_withdrawal::prune(ledger, observation);
         if let Some(context) = mutation_context.as_ref() {
             // Comments a crash left owed. See `held_withdrawal`.
             for error in super::held_withdrawal::replay_pending(context, ledger) {
@@ -1036,8 +1037,7 @@ pub(super) fn apply_pr_plans_with_poison(
         // A hold label withdraws admission already granted (queued or
         // armed), approved or not; it replaces the unapproved sweep for that
         // pull request. See `held_withdrawal`.
-        let held = super::held_withdrawal::applies(pr);
-        let (stale_mutation, stale_error) = if held {
+        let withdrawal = super::held_withdrawal::applies(pr).then(|| {
             super::held_withdrawal::withdraw(
                 mutation_context.as_ref(),
                 args.apply,
@@ -1045,19 +1045,37 @@ pub(super) fn apply_pr_plans_with_poison(
                 &held_pass,
                 ledger,
             )
-        } else if super::unapproved_admission::applies(pr, &decision) {
-            super::unapproved_admission::sweep(
-                actions,
-                observation,
-                mutation_context.as_ref(),
-                args.apply,
-                pr,
-                &decision,
-                &mut sweep_pass,
-                ledger,
-            )
-        } else {
-            (None, None)
+        });
+        // A label removed since the census: judge the pull request as if it
+        // had none, this pass.
+        let held = withdrawal
+            .as_ref()
+            .is_some_and(|withdrawal| !withdrawal.label_removed);
+        let (stale_mutation, stale_error) = match withdrawal {
+            Some(withdrawal) if held => (withdrawal.mutation, withdrawal.error),
+            skipped => {
+                let (mutation, error) = if super::unapproved_admission::applies(pr, &decision) {
+                    super::unapproved_admission::sweep(
+                        actions,
+                        observation,
+                        mutation_context.as_ref(),
+                        args.apply,
+                        pr,
+                        &decision,
+                        &mut sweep_pass,
+                        ledger,
+                    )
+                } else {
+                    (None, None)
+                };
+                (
+                    match (skipped.and_then(|withdrawal| withdrawal.mutation), mutation) {
+                        (Some(skipped), Some(next)) => Some(format!("{skipped},{next}")),
+                        (skipped, next) => skipped.or(next),
+                    },
+                    error,
+                )
+            }
         };
         unhealthy |= stale_error.is_some();
         let fold = |mutation: Option<String>, error: Option<String>| {
