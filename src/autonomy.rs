@@ -483,6 +483,7 @@ pub const KNOBS: &[Knob] = &[
     read("preempt_capacity", Autonomous, StewardFlag, "runner steward --no-preempt-capacity", Lever::PreemptCapacity),
     read("coalesce", Autonomous, StewardFlag, "runner steward --no-coalesce", Lever::Coalesce),
     read("hosted_setup_eviction", Autonomous, StewardFlag, "runner steward --recover-hosted-setup-eviction-priority", Lever::HostedSetupEviction),
+    elsewhere("stale_run_wedge_cancel", Autonomous, StewardFlag, "stale PR concurrency-wedge cancel (rides --no-coalesce, so the clamp lowers it)"),
     elsewhere("recovery_worker", Autonomous, HostConfig, "[merge_steward.recovery_worker] (its own command; disabled on m3)"),
     elsewhere("runner_carrier", Autonomous, Outside, "tartci shipyard_steward_scheduler.py live, runner carrier --apply (not installed)"),
     elsewhere("boot_requeue", Autonomous, HostConfig, "queue.boot_requeue.enabled (host job queue)"),
@@ -501,6 +502,7 @@ pub const KNOBS: &[Knob] = &[
     elsewhere("fix_review_kick", Signal, HostConfig, "base_health.fix_review_kick, fix_review_priority_file"),
     elsewhere("tick_reports", Signal, Outside, "m3 tick: drain-watch, release canary, loss report, PR metrics"),
     elsewhere("pr_watch", Signal, Outside, "[pr_watch] and the daemon"),
+    elsewhere("stacked_label_clear", Signal, Outside, "steward clears a stale stacked:<n> label (built in)"),
 ];
 
 /// Knobs `full` may move to their acting value. Each entry is added by its
@@ -1044,7 +1046,9 @@ pub fn resolve(
 pub fn outside(group: Group) -> Vec<&'static Knob> {
     KNOBS
         .iter()
-        .filter(|knob| knob.group == group && knob.lever.is_none())
+        .filter(|knob| {
+            knob.group == group && knob.lever.is_none() && knob.reach != Reach::StewardFlag
+        })
         .collect()
 }
 

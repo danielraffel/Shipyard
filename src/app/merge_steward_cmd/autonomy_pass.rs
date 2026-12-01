@@ -150,15 +150,15 @@ pub(super) fn begin(
         Some(key) if key.mode != Mode::Off => read_label(actions, repo),
         _ => LabelRead::NotRead,
     };
+    // An epoch counts only when one was read: a missing config (a 404 can
+    // also be a misrouted read) or a malformed `[autonomy]` binds nothing.
+    let base_epoch = match (&config, &base_key) {
+        (Ok(Some(_)), Some(key)) if key.error.is_none() => Some(key.epoch),
+        _ => None,
+    };
     let key = repo.to_ascii_lowercase();
     let mut memory = ledger.autonomy_clamps.remove(&key).unwrap_or_default();
-    let pass = clamp::evaluate(
-        &state_dir,
-        repo,
-        base_key.as_ref().map(|key| key.epoch),
-        &mut memory,
-        &label,
-    );
+    let pass = clamp::evaluate(&state_dir, repo, base_epoch, &mut memory, &label);
     let before = flags(args, repo);
     if pass.clamped() {
         lower_flags(args, &before);
@@ -167,7 +167,7 @@ pub(super) fn begin(
         state_dir: Some(state_dir),
         repo: repo.to_owned(),
         clamp: pass,
-        base_epoch: base_key.map(|key| key.epoch),
+        base_epoch,
         memory: memory.clone(),
         flags_before: Some(before),
     };

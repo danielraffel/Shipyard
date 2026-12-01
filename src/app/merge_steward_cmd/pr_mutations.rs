@@ -1342,7 +1342,17 @@ fn same_head_enqueue_refusal(
             {
                 ejection.retry.clone_from(&retry);
             }
-            if retry.is_some_and(|retry| retry.allowed) {
+            if retry.as_ref().is_some_and(|retry| retry.allowed) {
+                // A clamp written since the pass started stops the re-enqueue.
+                if context
+                    .autonomy
+                    .and_then(super::autonomy_pass::Control::clamped_now)
+                    .is_some()
+                {
+                    return Some(Ok(format!(
+                        "skipped_ejected_same_head:{reason}:autonomy_clamp"
+                    )));
+                }
                 return None;
             }
             // Under the retry discipline the refusal names its one way out:

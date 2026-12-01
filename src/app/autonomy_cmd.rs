@@ -26,6 +26,7 @@ pub(super) type FleetList<'a> = &'a dyn Fn() -> Result<Vec<String>, String>;
 pub(super) fn autonomy_command<W: Write>(
     command: AutonomyCommand,
     state_dir: &Path,
+    global_dir: &Path,
     fleet: FleetList<'_>,
     json: bool,
     now: DateTime<Utc>,
@@ -33,6 +34,7 @@ pub(super) fn autonomy_command<W: Write>(
 ) -> Result<ExitCode, CliFailure> {
     match command {
         AutonomyCommand::Off { repo, all, reason } => {
+            require_steward_host(state_dir, global_dir)?;
             off_command(state_dir, fleet, repo, all, &reason, json, now, stdout)?;
         }
         AutonomyCommand::Resume {
@@ -40,7 +42,10 @@ pub(super) fn autonomy_command<W: Write>(
             all,
             yes: _,
             reason,
-        } => resume_command(state_dir, fleet, repo, all, &reason, json, now, stdout)?,
+        } => {
+            require_steward_host(state_dir, global_dir)?;
+            resume_command(state_dir, fleet, repo, all, &reason, json, now, stdout)?;
+        }
         AutonomyCommand::Status {
             repo,
             all: _,
@@ -56,6 +61,36 @@ pub(super) fn autonomy_command<W: Write>(
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Refuse `off` and `resume` on any host but the steward host (the one
+/// `[merge_queue] mutation_machine` names): the steward reads clamps only
+/// from its own state directory, so a clamp written elsewhere clamps nothing.
+fn require_steward_host(state_dir: &Path, global_dir: &Path) -> Result<(), CliFailure> {
+    let authority = crate::merge_queue_control::authority_status(
+        state_dir,
+        Path::new("."),
+        crate::identity::RuntimeMode::Shipyard,
+        global_dir,
+    )
+    .map_err(|error| CliFailure::new(1, error))?;
+    if authority["authority_matches"].as_bool() == Some(true) {
+        return Ok(());
+    }
+    let machine = authority["machine"].as_str().unwrap_or("unconfigured");
+    let message = match authority["mutation_machine"].as_str() {
+        Some(steward) => format!(
+            "refused: this host's machine tag is `{machine}`, but the steward host is `{steward}` \
+             ([merge_queue] mutation_machine). The steward reads clamps only from its own state \
+             directory, so nothing was written. Run this command on `{steward}`."
+        ),
+        None => format!(
+            "refused: [merge_queue] mutation_machine is not configured on this host (machine tag \
+             `{machine}`), so it is not the steward host and nothing was written. Run this \
+             command on the steward host."
+        ),
+    };
+    Err(CliFailure::new(1, message))
 }
 
 /// One repository's line in `status`: a resolution, when one is known.
@@ -475,7 +510,8 @@ fn off_command<W: Write>(
     writeln!(
         stdout,
         "Landing, safety and signals keep running. Takes effect at each repository's next \
-         steward pass; a pass in flight takes no further dwell act. Lift with: shipyard autonomy \
+         steward pass; a pass in flight takes no further dwell act, removal, cancel or \
+         re-enqueue. Lift with: shipyard autonomy \
          resume {} --reason \"...\"",
         if all {
             "--all --yes".to_owned()
@@ -509,6 +545,11 @@ fn resume_command<W: Write>(
             .map_err(|error| CliFailure::new(1, error))?;
         outcomes.push((repo.clone(), outcome));
     }
+    let fleet_clamp_stays = !all
+        && matches!(
+            clamp::read_file(state_dir, clamp::FLEET),
+            clamp::FileRead::Valid(_) | clamp::FileRead::Malformed(_)
+        );
     let write_error = |error: std::io::Error| CliFailure::new(1, error.to_string());
     if json {
         let mut data = BTreeMap::new();
@@ -529,18 +570,40 @@ fn resume_command<W: Write>(
     }
     for (repo, outcome) in &outcomes {
         let line = match outcome {
-            clamp::Resumed::Lifted { id } => {
-                format!(
-                    "lifted {id}; the steward restores the base config's values at its next pass"
-                )
+            clamp::Resumed::Lifted { ids, stop_rule } => {
+                let mut line = format!(
+                    "lifted {}; the steward restores the base config's values at its next pass",
+                    ids.join(", ")
+                );
+                if !stop_rule.is_empty() {
+                    line.push_str("; stop-rule clamp ");
+                    line.push_str(&stop_rule.join(", "));
+                    line.push_str(" stays until a higher [autonomy] epoch");
+                }
+                line
             }
-            clamp::Resumed::NoClamp => "no clamp file".to_owned(),
-            clamp::Resumed::StopRule { id } => format!(
-                "{id} was written by a stop rule; only a higher [autonomy] epoch on the base lifts it"
+            clamp::Resumed::NoClamp => "no clamp".to_owned(),
+            clamp::Resumed::StopRule { ids } => format!(
+                "{} was written by a stop rule; only a higher [autonomy] epoch on the base lifts it",
+                ids.join(", ")
             ),
-            clamp::Resumed::Malformed { detail } => {
-                format!("the clamp file does not parse, so it reads as off: {detail}")
-            }
+            clamp::Resumed::Malformed { detail, ids } => format!(
+                "lifted {} from the log, but the clamp file does not parse, so it still reads as \
+                 off; remove it by hand once its cause is known: {detail}",
+                if ids.is_empty() {
+                    "nothing".to_owned()
+                } else {
+                    ids.join(", ")
+                }
+            ),
+        };
+        let line = if fleet_clamp_stays && repo != clamp::FLEET {
+            format!(
+                "{line}. The fleet clamp (_all) is still in force, so it stays clamped until \
+                 `shipyard autonomy resume --all --yes`"
+            )
+        } else {
+            line
         };
         writeln!(stdout, "{repo}: {line}").map_err(write_error)?;
     }
@@ -557,7 +620,8 @@ mod tests {
     fn run(command: AutonomyCommand, state: &Path, json: bool) -> String {
         let mut out = Vec::new();
         let fleet = || Ok(vec!["o/r".to_owned()]);
-        autonomy_command(command, state, &fleet, json, Utc::now(), &mut out).expect("status");
+        autonomy_command(command, state, state, &fleet, json, Utc::now(), &mut out)
+            .expect("status");
         String::from_utf8(out).expect("utf8")
     }
 
@@ -655,7 +719,17 @@ mod tests {
 
     fn run_with(command: AutonomyCommand, state: &Path, fleet: FleetList<'_>) -> String {
         let mut out = Vec::new();
-        autonomy_command(command, state, fleet, false, Utc::now(), &mut out).expect("command");
+        steward_host(state);
+        autonomy_command(
+            command,
+            state,
+            &state.join("global"),
+            fleet,
+            false,
+            Utc::now(),
+            &mut out,
+        )
+        .expect("command");
         String::from_utf8(out).expect("utf8")
     }
 
@@ -782,6 +856,7 @@ mod tests {
                 reason: "  ".to_owned(),
             },
             state.path(),
+            &steward_host(state.path()),
             &fleet,
             false,
             Utc::now(),
@@ -792,6 +867,99 @@ mod tests {
         assert_eq!(
             clamp::read_file(state.path(), "o/r"),
             clamp::FileRead::Absent
+        );
+    }
+
+    /// Make `state` this host's state directory on the steward host: a
+    /// machine tag that `[merge_queue] mutation_machine` names. Returns the
+    /// global config directory.
+    fn steward_host(state: &Path) -> std::path::PathBuf {
+        let global = state.join("global");
+        std::fs::create_dir_all(&global).expect("global");
+        std::fs::write(
+            global.join("config.toml"),
+            "[merge_queue]\nmutation_machine = \"studio\"\n",
+        )
+        .expect("config");
+        std::fs::write(state.join("machine-tag"), "studio\n").expect("tag");
+        global
+    }
+
+    /// On any other host `off` writes nothing and says where to run it.
+    #[test]
+    fn off_and_resume_refuse_on_a_host_that_is_not_the_steward_host() {
+        let state = tempfile::tempdir().expect("temp");
+        let global = steward_host(state.path());
+        std::fs::write(state.path().join("machine-tag"), "m5studio\n").expect("tag");
+        let fleet = || Ok(vec!["o/r".to_owned()]);
+        for command in [
+            AutonomyCommand::Off {
+                repo: None,
+                all: true,
+                reason: "travel".to_owned(),
+            },
+            AutonomyCommand::Resume {
+                repo: Some("o/r".to_owned()),
+                all: false,
+                yes: false,
+                reason: "back".to_owned(),
+            },
+        ] {
+            let mut out = Vec::new();
+            let error = autonomy_command(
+                command,
+                state.path(),
+                &global,
+                &fleet,
+                false,
+                Utc::now(),
+                &mut out,
+            )
+            .expect_err("refused");
+            assert_eq!(error.code, 1);
+            assert!(
+                error.message().contains("the steward host is `studio`"),
+                "{}",
+                error.message()
+            );
+            let text = String::from_utf8(out).expect("utf8");
+            assert!(!text.contains("clamped off"), "{text}");
+        }
+        for repo in ["o/r", clamp::FLEET] {
+            assert_eq!(
+                clamp::read_file(state.path(), repo),
+                clamp::FileRead::Absent
+            );
+        }
+        assert!(clamp::read_switch(state.path()).expect("log").is_empty());
+    }
+
+    #[test]
+    fn resume_of_one_repository_says_the_fleet_clamp_stays() {
+        let state = tempfile::tempdir().expect("temp");
+        let fleet = || Ok(vec!["o/r".to_owned()]);
+        run_with(
+            AutonomyCommand::Off {
+                repo: None,
+                all: true,
+                reason: "travel".to_owned(),
+            },
+            state.path(),
+            &fleet,
+        );
+        let text = run_with(
+            AutonomyCommand::Resume {
+                repo: Some("o/r".to_owned()),
+                all: false,
+                yes: false,
+                reason: "back".to_owned(),
+            },
+            state.path(),
+            &fleet,
+        );
+        assert!(
+            text.contains("The fleet clamp (_all) is still in force"),
+            "{text}"
         );
     }
 }

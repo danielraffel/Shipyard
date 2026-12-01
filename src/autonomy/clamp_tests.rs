@@ -98,7 +98,8 @@ fn resume_lifts_a_manual_clamp_through_its_log_row() {
     assert_eq!(
         resume(state.path(), "o/r", "back", now()).expect("resume"),
         Resumed::Lifted {
-            id: file.id.clone()
+            ids: vec![file.id.clone()],
+            stop_rule: Vec::new(),
         }
     );
     assert_eq!(read_file(state.path(), "o/r"), FileRead::Absent);
@@ -123,7 +124,7 @@ fn resume_never_lifts_a_stop_rule_clamp() {
     assert_eq!(
         resume(state.path(), "o/r", "no", now()).expect("resume"),
         Resumed::StopRule {
-            id: file.id.clone()
+            ids: vec![file.id.clone()]
         }
     );
     // A forged resume row for it is ignored too.
@@ -234,4 +235,82 @@ fn halt_is_reserved_and_orders_above_off() {
         pass(state.path(), "o/r", Some(0), &mut Memory::default()).level,
         Some(Level::Halt)
     );
+}
+
+/// A 404 or a malformed `[autonomy]` reads no epoch: the clamp is in force
+/// but unbound, and a later pass binds it at the epoch it then reads, so the
+/// clamp is not lifted by a read that never saw the epoch.
+#[test]
+fn a_pass_with_no_epoch_never_binds_a_clamp_low() {
+    let state = tempfile::tempdir().expect("temp");
+    write_off(state.path(), "o/r", Level::Off, "travel", now()).expect("off");
+    let mut memory = Memory::default();
+    assert!(pass(state.path(), "o/r", None, &mut memory).clamped());
+    assert!(memory.bound.is_empty());
+    assert!(pass(state.path(), "o/r", Some(3), &mut memory).clamped());
+    assert!(pass(state.path(), "o/r", Some(3), &mut memory).clamped());
+    assert!(!pass(state.path(), "o/r", Some(4), &mut memory).clamped());
+}
+
+/// A clamp is bound no lower than the highest epoch ever read, so a pass that
+/// reads a lower epoch cannot set up an early lift.
+#[test]
+fn a_clamp_binds_at_the_highest_epoch_ever_read() {
+    let state = tempfile::tempdir().expect("temp");
+    let mut memory = Memory::default();
+    write_off(state.path(), "o/r", Level::Off, "first", now()).expect("off");
+    assert!(pass(state.path(), "o/r", Some(5), &mut memory).clamped());
+    resume(state.path(), "o/r", "back", now()).expect("resume");
+    assert!(!pass(state.path(), "o/r", Some(5), &mut memory).clamped());
+    write_off(state.path(), "o/r", Level::Off, "second", now()).expect("off");
+    // A stale read of a lower epoch binds at 5, not 2.
+    assert!(pass(state.path(), "o/r", Some(2), &mut memory).clamped());
+    assert!(pass(state.path(), "o/r", Some(5), &mut memory).clamped());
+    assert!(!pass(state.path(), "o/r", Some(6), &mut memory).clamped());
+}
+
+#[test]
+fn resume_lifts_every_manual_clamp_in_scope() {
+    // off, off, resume.
+    let state = tempfile::tempdir().expect("temp");
+    let mut memory = Memory::default();
+    write_off(state.path(), "o/r", Level::Off, "one", now()).expect("off");
+    assert!(pass(state.path(), "o/r", Some(1), &mut memory).clamped());
+    write_off(state.path(), "o/r", Level::Off, "two", now()).expect("off");
+    assert!(pass(state.path(), "o/r", Some(1), &mut memory).clamped());
+    match resume(state.path(), "o/r", "back", now()).expect("resume") {
+        Resumed::Lifted { ids, .. } => assert_eq!(ids.len(), 2, "{ids:?}"),
+        other => panic!("{other:?}"),
+    }
+    let after = pass(state.path(), "o/r", Some(1), &mut memory);
+    assert!(!after.clamped(), "{after:?}");
+    assert_eq!(
+        resume(state.path(), "o/r", "again", now()).expect("resume"),
+        Resumed::NoClamp
+    );
+    // off --repo, then off --all, then resume --repo and resume --all.
+    let state = tempfile::tempdir().expect("temp");
+    let mut memory = Memory::default();
+    write_off(state.path(), "o/r", Level::Off, "one", now()).expect("off");
+    write_off(state.path(), FLEET, Level::Off, "all", now()).expect("off");
+    assert!(pass(state.path(), "o/r", Some(1), &mut memory).clamped());
+    resume(state.path(), "o/r", "back", now()).expect("resume");
+    resume(state.path(), FLEET, "back", now()).expect("resume");
+    assert!(!pass(state.path(), "o/r", Some(1), &mut memory).clamped());
+}
+
+#[test]
+fn a_torn_last_log_line_neither_clamps_everything_nor_sticks() {
+    let state = tempfile::tempdir().expect("temp");
+    write_off(state.path(), "o/r", Level::Off, "x", now()).expect("off");
+    resume(state.path(), "o/r", "y", now()).expect("resume");
+    let path = switch_path(state.path());
+    let mut text = std::fs::read_to_string(&path).expect("log");
+    text.push_str("{\"at\":\"2026-");
+    std::fs::write(&path, text).expect("tear");
+    assert!(!pass(state.path(), "o/other", Some(0), &mut Memory::default()).clamped());
+    write_off(state.path(), "o/r", Level::Off, "z", now()).expect("off after tear");
+    let rows = read_switch(state.path()).expect("log heals");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(pass(state.path(), "o/r", Some(0), &mut Memory::default()).clamped());
 }

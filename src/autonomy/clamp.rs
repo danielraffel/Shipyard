@@ -14,15 +14,19 @@
 //! config says, and touches nothing in groups A, B or D. It never undoes
 //! anything already in flight.
 //!
-//! The steward reads it at the start of each repository pass
-//! and again right before each act it takes, both through [`evaluate`].
+//! The steward reads it at the start of each repository pass, through
+//! [`evaluate`]. It reads it again right before each dwell act and each
+//! removal, cancel and re-enqueue it writes; retries (infra and transient
+//! re-runs) keep the pass-start read.
 //! The rules that keep it lower-only:
 //!
-//! * The steward binds each clamp it sees to the base's epoch at that time,
-//!   in its own ledger ([`Memory`]). A bound clamp stays in force until the
-//!   base config carries a higher epoch (a reviewed pull request) or, for a
-//!   manual clamp, until `shipyard autonomy resume` logs a resume row for it.
-//!   A clamp a stop rule wrote is lifted only by a higher epoch.
+//! * The steward binds each clamp it sees to the highest base epoch it has
+//!   ever read for the repository, in its own ledger ([`Memory`]). A pass
+//!   that could not read an epoch (no config, a malformed `[autonomy]`, a
+//!   failed read) binds and releases nothing. A bound clamp stays in force
+//!   until the base config carries a higher epoch (a reviewed pull request)
+//!   or, for a manual clamp, until `shipyard autonomy resume` logs a resume
+//!   row for it. A clamp a stop rule wrote is lifted only by a higher epoch.
 //! * Deleting the file does not lift it: the steward remembers it, keeps it
 //!   in force and reports `autonomy_clamp_missing`. An `off` row in
 //!   `switch.jsonl` whose file was deleted before the steward ever read it is
@@ -198,14 +202,30 @@ pub fn read_switch(state_dir: &Path) -> Result<Vec<SwitchRow>, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .enumerate()
-        .map(|(index, line)| {
-            serde_json::from_str(line)
-                .map_err(|error| format!("{} line {}: {error}", path.display(), index + 1))
-        })
-        .collect()
+    // A crash mid-append leaves a final line with no newline. It is skipped
+    // when it does not parse (the clamp file it logs was written first), and
+    // the next append drops it.
+    let torn = !text.is_empty() && !text.ends_with('\n');
+    let lines: Vec<&str> = text.lines().collect();
+    let last = lines.len().saturating_sub(1);
+    let mut rows = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str(line) {
+            Ok(row) => rows.push(row),
+            Err(_) if torn && index == last => {}
+            Err(error) => {
+                return Err(format!(
+                    "{} line {}: {error}; repair or remove that line",
+                    path.display(),
+                    index + 1
+                ));
+            }
+        }
+    }
+    Ok(rows)
 }
 
 /// Who is writing: the host's machine tag and the cmux surface, when set.
@@ -230,6 +250,20 @@ pub fn writer(state_dir: &Path) -> (String, Option<String>) {
 fn append_row(state_dir: &Path, row: &SwitchRow) -> Result<(), String> {
     let path = switch_path(state_dir);
     let line = serde_json::to_string(row).map_err(|error| error.to_string())?;
+    // Drop a torn final line (a crash mid-append) so the log heals.
+    if let Ok(bytes) = std::fs::read(&path)
+        && bytes.last().is_some_and(|byte| *byte != b'\n')
+    {
+        let keep = bytes
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |at| at + 1);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_len(keep as u64))
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -300,71 +334,124 @@ pub fn write_off(
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "outcome")]
 pub enum Resumed {
-    /// The manual clamp with this id is lifted.
+    /// These manual clamps are lifted. `stop_rule` names clamps in the same
+    /// scope that stay, because only a higher base epoch lifts them.
     Lifted {
-        /// The clamp id.
-        id: String,
+        /// The lifted clamp ids.
+        ids: Vec<String>,
+        /// Stop-rule clamp ids left in force.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        stop_rule: Vec<String>,
     },
-    /// No clamp file was there.
+    /// No clamp in this scope, in the file or the log.
     NoClamp,
-    /// A stop rule wrote it; only a higher base epoch lifts it.
+    /// Only stop-rule clamps; only a higher base epoch lifts them.
     StopRule {
-        /// The clamp id.
-        id: String,
+        /// The clamp ids.
+        ids: Vec<String>,
     },
-    /// The file does not parse, so there is no id to lift; remove it by
-    /// hand once its cause is known.
+    /// The file does not parse, so it reads as off whatever the log says;
+    /// remove it by hand once its cause is known. `ids` were lifted.
     Malformed {
         /// Why.
         detail: String,
+        /// Manual clamp ids lifted from the log.
+        ids: Vec<String>,
     },
 }
 
-/// Lift `repo`'s manual clamp: log a resume row naming it, then remove the
-/// file. The row is what the steward honours, so a crash between the two
-/// still lifts it. Never lifts a stop-rule clamp, and never raises anything
-/// above the base config.
+/// Lift every manual clamp in `repo`'s scope (`owner/name` or [`FLEET`])
+/// that has no resume row yet, from the log and the file: log a resume row
+/// for each, then remove the file. The rows are what the steward honours,
+/// so a crash between the two still lifts them, and a second `off` that
+/// replaced the file is lifted too. Never lifts a stop-rule clamp, and
+/// never raises anything above the base config.
 ///
 /// # Errors
 ///
-/// When the log or the file cannot be written.
+/// When the log cannot be read or written, or the file cannot be removed.
 pub fn resume(
     state_dir: &Path,
     repo: &str,
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<Resumed, String> {
-    let clamp = match read_file(state_dir, repo) {
-        FileRead::Absent => return Ok(Resumed::NoClamp),
-        FileRead::Malformed(detail) => return Ok(Resumed::Malformed { detail }),
-        FileRead::Valid(clamp) => clamp,
+    let file = read_file(state_dir, repo);
+    let rows = read_switch(state_dir)?;
+    let in_scope = |scope: &str| scope.eq_ignore_ascii_case(repo);
+    let resumed: BTreeSet<&str> = rows
+        .iter()
+        .filter(|row| row.action == "resume" && in_scope(&row.repo))
+        .map(|row| row.id.as_str())
+        .collect();
+    let mut open: Vec<(String, Level, Origin)> = Vec::new();
+    // When the log and the file disagree about an id's origin, stop rule
+    // wins: resume may never lift what a stop rule wrote.
+    let mut push = |id: &str, level: Level, origin: Origin| {
+        if resumed.contains(id) {
+            return;
+        }
+        match open.iter_mut().find(|(seen, ..)| seen == id) {
+            Some(entry) if origin == Origin::StopRule => entry.2 = Origin::StopRule,
+            Some(_) => {}
+            None => open.push((id.to_owned(), level, origin)),
+        }
     };
-    if clamp.origin == Origin::StopRule {
-        return Ok(Resumed::StopRule { id: clamp.id });
+    for row in rows
+        .iter()
+        .filter(|row| row.action == "off" && in_scope(&row.repo))
+    {
+        push(&row.id, row.level, row.origin);
     }
-    let directory = state_subdir(state_dir);
-    let _lease = crate::writer_domain_lease::acquire_for_protected_path(&directory)
-        .map_err(|error| error.to_string())?;
-    let (host, session) = writer(state_dir);
-    append_row(
-        state_dir,
-        &SwitchRow {
-            at: now,
-            action: "resume".to_owned(),
-            repo: repo.to_owned(),
-            id: clamp.id.clone(),
-            level: clamp.level,
-            origin: clamp.origin,
-            reason: reason.to_owned(),
-            host,
-            session,
-        },
-    )?;
-    let path = clamp_path(state_dir, repo);
-    std::fs::remove_file(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    crate::durable_file::sync_parent_directory(&path)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(Resumed::Lifted { id: clamp.id })
+    if let FileRead::Valid(clamp) = &file {
+        push(&clamp.id, clamp.level, clamp.origin);
+    }
+    let stop_rule: Vec<String> = open
+        .iter()
+        .filter(|(.., origin)| *origin == Origin::StopRule)
+        .map(|(id, ..)| id.clone())
+        .collect();
+    let manual: Vec<(String, Level, Origin)> = open
+        .into_iter()
+        .filter(|(.., origin)| *origin == Origin::Manual)
+        .collect();
+    if !manual.is_empty() {
+        let directory = state_subdir(state_dir);
+        let _lease = crate::writer_domain_lease::acquire_for_protected_path(&directory)
+            .map_err(|error| error.to_string())?;
+        let (host, session) = writer(state_dir);
+        for (id, level, origin) in &manual {
+            append_row(
+                state_dir,
+                &SwitchRow {
+                    at: now,
+                    action: "resume".to_owned(),
+                    repo: repo.to_owned(),
+                    id: id.clone(),
+                    level: *level,
+                    origin: *origin,
+                    reason: reason.to_owned(),
+                    host: host.clone(),
+                    session: session.clone(),
+                },
+            )?;
+        }
+        if let FileRead::Valid(clamp) = &file
+            && clamp.origin == Origin::Manual
+        {
+            let path = clamp_path(state_dir, repo);
+            std::fs::remove_file(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            crate::durable_file::sync_parent_directory(&path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+    }
+    let ids: Vec<String> = manual.into_iter().map(|(id, ..)| id).collect();
+    Ok(match file {
+        FileRead::Malformed(detail) => Resumed::Malformed { detail, ids },
+        _ if !ids.is_empty() => Resumed::Lifted { ids, stop_rule },
+        _ if !stop_rule.is_empty() => Resumed::StopRule { ids: stop_rule },
+        _ => Resumed::NoClamp,
+    })
 }
 
 /// A clamp the steward has seen, bound to a base epoch.
@@ -393,13 +480,17 @@ pub struct Memory {
     /// Clamps lifted (by resume or a higher epoch), by id: never bound again.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub released: BTreeSet<String>,
+    /// The highest base epoch read while a clamp was in view. A clamp is
+    /// never bound below it, so a lower read cannot set up an early lift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highest_epoch: Option<u64>,
 }
 
 impl Memory {
     /// Whether there is nothing to remember.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.bound.is_empty() && self.released.is_empty()
+        self.bound.is_empty() && self.released.is_empty() && self.highest_epoch.is_none()
     }
 }
 
@@ -522,6 +613,11 @@ pub fn evaluate(
             None,
         ));
     }
+    if let Some(epoch) = base_epoch
+        && (!candidates.is_empty() || !memory.bound.is_empty())
+    {
+        memory.highest_epoch = Some(memory.highest_epoch.map_or(epoch, |seen| seen.max(epoch)));
+    }
     for (id, mut bound, written_epoch) in candidates {
         if memory.bound.contains_key(&id)
             || memory.released.contains(&id)
@@ -531,7 +627,10 @@ pub fn evaluate(
         }
         match base_epoch {
             Some(epoch) => {
-                bound.epoch = written_epoch.unwrap_or(0).max(epoch);
+                bound.epoch = written_epoch
+                    .unwrap_or(0)
+                    .max(epoch)
+                    .max(memory.highest_epoch.unwrap_or(0));
                 memory.bound.insert(id, bound);
             }
             // The base epoch is unknown: in force this pass, bound later.

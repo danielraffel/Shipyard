@@ -124,7 +124,10 @@ pub(super) fn apply_repo_plan(
         },
         _ => (Vec::new(), None),
     };
-    let wedge_reconcile_error = if args.apply && args.coalesce {
+    // Reconciling a wedge receipt is a read that settles an intent with an
+    // unknown outcome, so it runs under a host autonomy clamp too (which
+    // lowers `coalesce`); only the cancel itself is lowered.
+    let wedge_reconcile_error = if args.apply {
         super::stale_pr_wedge::reconcile_receipts(
             actions,
             &observation.repo,
@@ -396,6 +399,10 @@ pub(super) fn apply_repo_plan(
     });
     // The red-base triage acts, each under its own `[base_health]` key; one
     // `<act>: ...` line each when it has something to say.
+    // A clamp written since the pass started stops the cancels, dequeues and
+    // re-enqueues below; each step then reports what it would do.
+    let triage_apply =
+        args.apply && (base_poison.is_none() || args.autonomy.clamped_now().is_none());
     let mut triage_lines = super::orphan_groups::run(
         policy
             .ejection_guards
@@ -404,14 +411,14 @@ pub(super) fn apply_repo_plan(
             .cancel_orphaned_groups,
         actions,
         mutation_control,
-        args.apply,
+        triage_apply,
         observation,
     );
     triage_lines.extend(fix_reorder_step(
         &solo_gate,
         actions,
         mutation_control,
-        args.apply,
+        triage_apply,
         observation,
         base_poison.as_ref(),
     ));
@@ -581,7 +588,7 @@ pub(super) fn apply_repo_plan(
                 false,
             )
         } else if args.arm_unqueued {
-            super::native_arm::apply_native_arm_backstop(
+            super::native_arm::apply_native_arm_backstop_under(
                 actions,
                 observation,
                 // A head a defect-fix removal blocks is never offered to the
@@ -610,6 +617,7 @@ pub(super) fn apply_repo_plan(
                         &observation.base,
                     )
                 },
+                Some(&args.autonomy),
             )
         } else {
             (
@@ -772,6 +780,7 @@ pub(super) fn apply_repo_plan(
     let mut cancellations = Vec::new();
     if args.apply
         && let Some(candidate) = wedge_candidates.first()
+        && args.autonomy.clamped_now().is_none()
     {
         let report = super::stale_pr_wedge::apply_candidate(
             actions,
@@ -789,7 +798,15 @@ pub(super) fn apply_repo_plan(
         cancellations.push(report);
     }
     for cancellation in planned_cancellations {
-        let (mutation, error) = if args.apply {
+        // A clamp written since the pass started stops the next cancel.
+        let clamp_now = if args.apply {
+            args.autonomy.clamped_now()
+        } else {
+            None
+        };
+        let (mutation, error) = if clamp_now.is_some() {
+            (Some("skipped_autonomy_clamp".to_owned()), None)
+        } else if args.apply {
             apply_run_cancellation(
                 actions,
                 observation,
@@ -961,6 +978,7 @@ pub(super) fn apply_pr_plans_with_poison(
         carried_commits: std::cell::RefCell::default(),
         changed_files: std::cell::RefCell::default(),
         ejection_guards: policy.ejection_guards.clone(),
+        autonomy: Some(&args.autonomy),
         base_poison,
         defect_fix: merge_group_stall.map(|stall| &stall.defect_fix),
         solo_entry,
@@ -1038,7 +1056,8 @@ pub(super) fn apply_pr_plans_with_poison(
             .is_some_and(|mutation| mutation.contains("dequeued_"))
             && let Some(mut report) = super::poison_pause::pause_pr(
                 mutation_context.as_ref(),
-                args.apply,
+                // A clamp written since the pass started stops the removal.
+                args.apply && (base_poison.is_none() || args.autonomy.clamped_now().is_none()),
                 observation,
                 pr,
                 &decision,

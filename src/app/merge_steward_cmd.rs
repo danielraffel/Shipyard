@@ -657,6 +657,9 @@ struct MutationApplyContext<'a> {
     changed_files: std::cell::RefCell<generated_paths::PassCache>,
     /// The base's ejection guards ([`crate::merge_steward::EjectionGuards`]).
     ejection_guards: crate::merge_steward::EjectionGuards,
+    /// The pass's host autonomy clamp, re-read right before a removal or a
+    /// re-enqueue. `None` reads no clamp. See `autonomy_pass`.
+    autonomy: Option<&'a autonomy_pass::Control>,
     /// This pass's merge-group reading, when the base asks for one. See
     /// `base_poison`.
     base_poison: Option<&'a base_poison::RepoPoison>,

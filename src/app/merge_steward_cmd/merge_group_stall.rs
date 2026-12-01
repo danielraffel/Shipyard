@@ -696,11 +696,15 @@ pub(super) trait Acts {
     ) -> Result<Option<String>, String>;
     /// Post the comment.
     fn comment(&self, pr: u64, body: &str) -> Result<(), String>;
+    /// Why a host autonomy clamp, re-read now, stops the dequeue.
+    fn clamped(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Decide and, under `on`, dequeue a doomed entry. `None` when the act does
 /// not apply to `pr` (so the pass evaluates it as usual).
-#[allow(clippy::too_many_arguments)] // One entry's facts, the mode and its one actor.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // One entry's facts, the mode and its one actor, decided in order.
 pub(super) fn decide(
     pass: &StallPass,
     apply: bool,
@@ -744,6 +748,18 @@ pub(super) fn decide(
         return Some(report(
             Some(format!(
                 "would_dequeue_doomed_group:{}:{}",
+                failed.context,
+                short(&entry.group_sha)
+            )),
+            None,
+        ));
+    }
+    // A clamp written since the pass started stops the dequeue; nothing is
+    // recorded, so a later pass decides again.
+    if acts.clamped().is_some() {
+        return Some(report(
+            Some(format!(
+                "would_dequeue_doomed_group:{}:{}:autonomy_clamp",
                 failed.context,
                 short(&entry.group_sha)
             )),
@@ -876,6 +892,12 @@ pub(super) struct GitHubActs<'a, 'b> {
 }
 
 impl Acts for GitHubActs<'_, '_> {
+    fn clamped(&self) -> Option<String> {
+        self.context
+            .autonomy
+            .and_then(super::autonomy_pass::Control::clamped_now)
+    }
+
     fn reread(&self, pr: &ObservedPr) -> Result<(String, Option<String>), String> {
         let repo = &self.context.observation.repo;
         let (owner, name) = repo

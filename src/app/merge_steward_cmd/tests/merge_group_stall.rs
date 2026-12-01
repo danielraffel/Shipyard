@@ -1208,3 +1208,54 @@ fn a_run_without_a_workflow_key_is_never_superseded() {
         "{verdict:?}"
     );
 }
+
+/// [`FakeActs`] on a host where a clamp was written after the pass started.
+struct ClampedActs(FakeActs);
+
+impl Acts for ClampedActs {
+    fn reread(&self, pr: &ObservedPr) -> Result<(String, Option<String>), String> {
+        self.0.reread(pr)
+    }
+    fn dequeue(
+        &self,
+        pr: &ObservedPr,
+        ledger: &mut StewardLedger,
+    ) -> Result<Option<String>, String> {
+        self.0.dequeue(pr, ledger)
+    }
+    fn comment(&self, pr: u64, body: &str) -> Result<(), String> {
+        self.0.comment(pr, body)
+    }
+    fn clamped(&self) -> Option<String> {
+        Some("off clamp written mid-pass".to_owned())
+    }
+}
+
+/// A clamp re-read right before the dequeue stops it, and records nothing,
+/// so a later pass decides again.
+#[test]
+fn a_clamp_re_read_before_the_dequeue_stops_it() {
+    let pr = queued_pr();
+    let acts = ClampedActs(FakeActs::ok(&pr.fact.head_sha));
+    let mut ledger = StewardLedger::default();
+    let report = merge_group_stall::decide(
+        &doomed_pass(PoisonHold::On),
+        true,
+        REPO,
+        &pr,
+        &queued(),
+        &mut ledger,
+        &acts,
+        Utc::now(),
+    )
+    .expect("report");
+    assert_eq!(*acts.0.dequeued.borrow(), 0);
+    assert!(
+        report
+            .mutation
+            .as_deref()
+            .is_some_and(|mutation| mutation.ends_with(":autonomy_clamp")),
+        "{report:?}"
+    );
+    assert!(ledger.doomed_dequeues.is_empty());
+}

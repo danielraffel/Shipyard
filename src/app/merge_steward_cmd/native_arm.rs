@@ -192,6 +192,7 @@ pub(super) fn arming_authority(
 /// Returns the status plus whether anything genuinely failed. A refusal is not
 /// a failure: the pass reports it and moves on. With `apply`, `authorize` runs
 /// once there is a candidate, and what it returns is held until the pass ends.
+#[cfg(test)]
 pub(super) fn apply_native_arm_backstop<A: ArmAuthority>(
     actions: &GitHubActions,
     observation: &RepoObservation,
@@ -199,6 +200,31 @@ pub(super) fn apply_native_arm_backstop<A: ArmAuthority>(
     opt_out_label: &str,
     apply: bool,
     authorize: impl FnOnce() -> Result<A, ArmAuthorityRefusal>,
+) -> (NativeArmRepoStatus, bool) {
+    apply_native_arm_backstop_under(
+        actions,
+        observation,
+        pr_reports,
+        opt_out_label,
+        apply,
+        authorize,
+        None,
+    )
+}
+
+/// [`apply_native_arm_backstop`] under the pass's host autonomy clamp.
+/// Re-arming a head the queue ejected is the environment re-enqueue, a
+/// group C act: a clamp turns the opt-in off, and a clamp written since the
+/// pass started stops the re-arm write. Arming a green head that was never
+/// queued is landing and is left alone.
+pub(super) fn apply_native_arm_backstop_under<A: ArmAuthority>(
+    actions: &GitHubActions,
+    observation: &RepoObservation,
+    pr_reports: &[PrReport],
+    opt_out_label: &str,
+    apply: bool,
+    authorize: impl FnOnce() -> Result<A, ArmAuthorityRefusal>,
+    autonomy: Option<&super::autonomy_pass::Control>,
 ) -> (NativeArmRepoStatus, bool) {
     if !observation.merge_queue {
         // Without a merge queue an armed request is not consumed on enqueue:
@@ -280,6 +306,7 @@ pub(super) fn apply_native_arm_backstop<A: ArmAuthority>(
             pr,
             apply,
             &mut carried,
+            autonomy,
         );
         unhealthy |= result.error.is_some();
         results.push(result);
@@ -400,6 +427,7 @@ fn required_green_despite_blocked(
 }
 
 /// Confirm one candidate authoritatively, then arm it when `apply`.
+#[allow(clippy::too_many_lines)] // One candidate, in order; each check is a call.
 fn consider_candidate(
     actions: &GitHubActions,
     repo: &str,
@@ -407,7 +435,9 @@ fn consider_candidate(
     pr: &ObservedPr,
     apply: bool,
     carried: &mut super::carried_commits::PassCache,
+    autonomy: Option<&super::autonomy_pass::Control>,
 ) -> NativeArmResult {
+    let clamped = autonomy.is_some_and(super::autonomy_pass::Control::clamped);
     let number = pr.fact.number;
     let head_sha = pr.fact.head_sha.clone();
     let queue = match read_queue_state(actions, repo, number) {
@@ -434,11 +464,12 @@ fn consider_candidate(
     // A same-head `failed_checks` ejection is re-armed only on a classified
     // interruption or environment failure, never a real red, and only at the
     // exact head the classification read.
-    let environment =
-        match same_head_verdict(&run_gh, repo, base, &report, &queue, number, &head_sha) {
-            Ok(verdict) => verdict,
-            Err(result) => return *result,
-        };
+    let environment = match same_head_verdict(
+        &run_gh, repo, base, &report, &queue, number, &head_sha, clamped,
+    ) {
+        Ok(verdict) => verdict,
+        Err(result) => return *result,
+    };
     let same_head = environment.as_ref().is_some_and(|verdict| verdict.allowed);
     let excuse = environment
         .as_ref()
@@ -518,7 +549,23 @@ fn consider_candidate(
             skip: None,
             error: None,
         },
-        ArmVerdict::Arm => arm(actions, number, head_sha, &pr.node_id, same_head),
+        ArmVerdict::Arm => {
+            // A clamp written since the pass started stops a re-enqueue.
+            if same_head
+                && let Some(why) = autonomy.and_then(super::autonomy_pass::Control::clamped_now)
+            {
+                return NativeArmResult {
+                    number,
+                    head_sha,
+                    outcome: "skipped".to_owned(),
+                    skip: Some(ArmSkip::Unknown {
+                        detail: format!("autonomy clamp: {why}"),
+                    }),
+                    error: None,
+                };
+            }
+            arm(actions, number, head_sha, &pr.node_id, same_head)
+        }
     }
 }
 
@@ -556,6 +603,7 @@ fn tier_verdict(
 /// whether this exact head may re-enter the queue
 /// ([`crate::environment_requeue::assess`]); `None` for any other state. A
 /// moved head or an unreadable policy ends the candidate with its result.
+#[allow(clippy::too_many_arguments)] // The queue reading, the head and the pass's clamp.
 fn same_head_verdict(
     run_gh: crate::environment_requeue::RunGh<'_>,
     repo: &str,
@@ -564,6 +612,7 @@ fn same_head_verdict(
     queue: &serde_json::Value,
     number: u64,
     head_sha: &str,
+    clamped: bool,
 ) -> Result<Option<crate::environment_requeue::EnvironmentRequeue>, Box<NativeArmResult>> {
     if !crate::environment_requeue::applies(report) {
         return Ok(None);
@@ -588,7 +637,8 @@ fn same_head_verdict(
     }
     match crate::environment_requeue::read_opt_in(run_gh, repo, base) {
         Ok(opted_in) => Ok(
-            crate::environment_requeue::assess(run_gh, repo, report, opted_in)
+            // A host autonomy clamp turns the opt-in off for this pass.
+            crate::environment_requeue::assess(run_gh, repo, report, opted_in && !clamped)
                 .map(|verdict| armed_since_arrival(verdict, queue, head_sha)),
         ),
         Err(detail) => Err(skipped(
