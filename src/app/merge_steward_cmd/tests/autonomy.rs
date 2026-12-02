@@ -594,3 +594,85 @@ fn a_clamp_written_mid_pass_stops_the_next_cancel() {
     );
     assert!(!calls.contains("/cancel"), "{calls}");
 }
+
+/// The pass wires the red-base re-enqueue to the host clamp: with the act
+/// `on` and a clamp written after the pass-start read, the whole pass leaves
+/// the entry unexcused. Without a clamp the same pass excuses it, so the
+/// fixture does reach the act.
+#[test]
+fn a_pass_re_reads_the_clamp_before_the_red_base_excuse() {
+    for clamped in [false, true] {
+        let temp = tempfile::tempdir().expect("temp");
+        let calls = temp.path().join("calls");
+        let actions = repo_gh(
+            &temp,
+            &calls,
+            "[base_health]\nreenqueue_red_base_ejections = \"on\"\n",
+        );
+        let control = mutation_control(&temp, "studio", "studio");
+        let observation = observation_for(ready_pr(), true);
+        let pr = &observation.prs[0];
+        let now = Utc::now();
+        let mut ledger = StewardLedger::default();
+        ledger.red_base_ejections.insert(
+            format!(
+                "{}@{}",
+                observation.repo.to_ascii_lowercase(),
+                observation.base
+            ),
+            vec![super::super::red_base_ejections::Entry {
+                pr: pr.fact.number,
+                head: pr.fact.head_sha.clone(),
+                context: "macos".to_owned(),
+                from: (now - chrono::Duration::hours(2)).to_rfc3339(),
+                until: Some(now.to_rfc3339()),
+                ready: false,
+                recorded_at: now.to_rfc3339(),
+            }],
+        );
+        let mut args = args();
+        args.preempt_capacity = false;
+        // The pass-start read saw no clamp.
+        args.autonomy = crate::app::merge_steward_cmd::autonomy_pass::Control {
+            state_dir: Some(control.state_dir.clone()),
+            repo: "owner/repo".to_owned(),
+            base_epoch: Some(0),
+            ..crate::app::merge_steward_cmd::autonomy_pass::Control::default()
+        };
+        if clamped {
+            crate::autonomy::clamp::write_off(
+                &control.state_dir,
+                "owner/repo",
+                crate::autonomy::clamp::Level::Off,
+                "travel",
+                now,
+            )
+            .expect("off");
+        }
+        let (report, _, _) = apply_repo_plan(
+            &actions,
+            &args,
+            &observation,
+            &temp.path().join("ledger.json"),
+            &mut ledger,
+            0,
+            Some(&control),
+            None,
+        );
+        let ready: Vec<bool> = super::super::red_base_ejections::entries(
+            &ledger,
+            &observation.repo,
+            &observation.base,
+        )
+        .iter()
+        .map(|entry| entry.ready)
+        .collect();
+        assert_eq!(
+            ready,
+            vec![!clamped],
+            "clamped {clamped}: {:?} {:?}",
+            report.errors,
+            report.merge_path
+        );
+    }
+}

@@ -9,6 +9,10 @@
 //! to the fleet later starts clamped. The precedent is `merge_queue/HOLD`: a
 //! state file written by a CLI verb, never a hand edit of a config.
 //!
+//! `off` and `resume` each hold an exclusive lock on
+//! `<state>/autonomy/switch.lock` from their first read to their last write,
+//! so they never interleave. The steward pass only reads and never takes it.
+//!
 //! A clamp lowers actions, never restrictions: it forces every group C knob
 //! in [`super::KNOBS`] to shadow, report, dry-run or off, whatever the base
 //! config says, and touches nothing in groups A, B or D. It never undoes
@@ -50,6 +54,10 @@ use super::{repo_slug, state_subdir};
 pub const FLEET: &str = "_all";
 /// The audit log of every off and resume.
 pub const SWITCH_LOG: &str = "switch.jsonl";
+/// The lock file `off` and `resume` hold exclusively, so they never overlap.
+pub const SWITCH_LOCK: &str = "switch.lock";
+/// How long `off` or `resume` waits for the other to finish.
+const SWITCH_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How far a clamp lowers.
 #[derive(
@@ -247,6 +255,49 @@ pub fn writer(state_dir: &Path) -> (String, Option<String>) {
     (host, session)
 }
 
+/// An exclusive `flock` on `<state>/autonomy/switch.lock`, released when
+/// dropped (and by the kernel if the process dies). Only `off` and `resume`
+/// take it: one `off` and one `resume` never interleave, so `resume` can
+/// never remove a clamp file an `off` wrote after its snapshot. The steward
+/// pass only reads these files and never takes it.
+struct SwitchLock(std::fs::File);
+
+impl Drop for SwitchLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+/// Take [`SwitchLock`] in `directory` (which must exist), waiting up to
+/// [`SWITCH_LOCK_TIMEOUT`].
+fn lock_switch(directory: &Path) -> Result<SwitchLock, String> {
+    let path = directory.join(SWITCH_LOCK);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let deadline = std::time::Instant::now() + SWITCH_LOCK_TIMEOUT;
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(SwitchLock(file)),
+            Err(error) if error.kind() == fs2::lock_contended_error().kind() => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "{}: another `autonomy off` or `resume` held it for {}s",
+                        path.display(),
+                        SWITCH_LOCK_TIMEOUT.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        }
+    }
+}
+
 fn append_row(state_dir: &Path, row: &SwitchRow) -> Result<(), String> {
     let path = switch_path(state_dir);
     let line = serde_json::to_string(row).map_err(|error| error.to_string())?;
@@ -292,6 +343,8 @@ pub fn write_off(
         .map_err(|error| error.to_string())?;
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("{}: {error}", directory.display()))?;
+    // Held to the end: a `resume` never runs between this file and its row.
+    let _switch = lock_switch(&directory)?;
     let (host, session) = writer(state_dir);
     let clamp = ClampFile {
         schema: 1,
@@ -397,13 +450,16 @@ fn resume_inner<F: FnOnce()>(
     now: DateTime<Utc>,
     after_snapshot: F,
 ) -> Result<Resumed, String> {
-    // Acquire the writer lease before taking the snapshot. `write_off` holds
-    // the same lease while replacing the file and appending its row; reading
-    // first would let a concurrent off replace the file between our snapshot
-    // and lease acquisition, after which we could remove the new clamp.
+    // The writer lease is shared, so it does not keep a concurrent `off` out.
+    // The switch lock does: `write_off` holds it while replacing the file and
+    // appending its row, and this holds it from before the snapshot to the
+    // last write, so the file removed below is the one the snapshot read.
     let directory = state_subdir(state_dir);
     let _lease = crate::writer_domain_lease::acquire_for_protected_path(&directory)
         .map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("{}: {error}", directory.display()))?;
+    let _switch = lock_switch(&directory)?;
     let file = read_file(state_dir, repo);
     let rows = read_switch(state_dir)?;
     after_snapshot();
