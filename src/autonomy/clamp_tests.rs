@@ -29,12 +29,17 @@ fn off_writes_the_file_and_one_switch_row() {
         ("off", file.id.as_str())
     );
     // Atomic: no temp file is left beside it.
-    let names: Vec<String> = std::fs::read_dir(state_subdir(state.path()))
+    let mut names: Vec<String> = std::fs::read_dir(state_subdir(state.path()))
         .expect("dir")
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names.len(), 2, "{names:?}");
+    names.sort();
+    assert_eq!(
+        names,
+        ["o__r.clamp.json", SWITCH_LOG, SWITCH_LOCK],
+        "{names:?}"
+    );
 }
 
 #[test]
@@ -119,7 +124,7 @@ fn resume_lifts_a_manual_clamp_through_its_log_row() {
 }
 
 #[test]
-fn resume_reads_after_the_writer_lease_excludes_a_concurrent_off() {
+fn resume_waits_for_an_exclusive_writer_domain_holder_before_its_snapshot() {
     // Use a state directory under the test runtime root so the production
     // writer-domain lease is active, just as it is for the real steward.
     let runtime = RuntimePaths::current(RuntimeMode::Shipyard);
@@ -190,6 +195,70 @@ fn resume_reads_after_the_writer_lease_excludes_a_concurrent_off() {
         Resumed::Lifted { ids, .. } => assert!(ids.contains(&second.id), "{ids:?}"),
         other => panic!("{other:?}"),
     }
+}
+
+/// `off` and `resume` exclude each other (1847-r3-f1). A real `write_off`
+/// started on another thread after `resume` took its snapshot waits until
+/// `resume` returns, so `resume` never removes the newer clamp's file.
+#[test]
+fn a_concurrent_off_waits_for_resume_and_its_clamp_survives() {
+    // Under the test runtime root, so the writer-domain lease is live for
+    // both sides as it is on the steward host.
+    let runtime = RuntimePaths::current(RuntimeMode::Shipyard);
+    std::fs::create_dir_all(&runtime.state_dir).expect("runtime state");
+    let state = tempfile::tempdir_in(&runtime.state_dir).expect("state");
+    let start = now();
+    let first = write_off(state.path(), "o/r", Level::Off, "first", start).expect("off");
+
+    let state_path = state.path().to_owned();
+    let (done_tx, done_rx) = mpsc::channel();
+    let mut off_thread = None;
+    let outcome = resume_for_test(state.path(), "o/r", "back", now(), || {
+        let state_path = state_path.clone();
+        off_thread = Some(std::thread::spawn(move || {
+            let second = write_off(
+                &state_path,
+                "o/r",
+                Level::Off,
+                "second",
+                start + chrono::Duration::seconds(1),
+            );
+            done_tx.send(()).expect("done signal");
+            second
+        }));
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(750)).is_err(),
+            "a concurrent off finished while resume held its snapshot"
+        );
+    })
+    .expect("resume");
+    let second = off_thread
+        .expect("off thread")
+        .join()
+        .expect("off thread")
+        .expect("second off");
+    assert_ne!(first.id, second.id);
+    assert_eq!(
+        outcome,
+        Resumed::Lifted {
+            ids: vec![first.id.clone()],
+            stop_rule: Vec::new(),
+        }
+    );
+    assert_eq!(
+        read_file(state.path(), "o/r"),
+        FileRead::Valid(second.clone())
+    );
+    let mut memory = Memory::default();
+    assert!(pass(state.path(), "o/r", Some(1), &mut memory).clamped());
+    assert_eq!(
+        resume(state.path(), "o/r", "back again", now()).expect("resume"),
+        Resumed::Lifted {
+            ids: vec![second.id],
+            stop_rule: Vec::new(),
+        }
+    );
+    assert!(!pass(state.path(), "o/r", Some(1), &mut memory).clamped());
 }
 
 #[test]

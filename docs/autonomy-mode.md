@@ -141,6 +141,11 @@ re-enqueue. The unapproved-admission sweep, `MergeQueueMutationGuard` and its
   then removes the file. It restores what the base config holds, never more.
   `clear` is an alias. `resume --repo` says so when the fleet clamp still
   holds the repository.
+- `off` and `resume` never overlap. Each holds an exclusive lock on
+  `<state>/autonomy/switch.lock` from its first read to its last write, so an
+  `off` issued while a `resume` runs waits for it, and its clamp stays in
+  force. Either waits up to 30 seconds, then exits with an error before it
+  writes a clamp or a row. The steward pass only reads these files and never takes the lock.
 - A clamp written by a stop rule (`origin = "stop_rule"`) is lifted only by a
   higher epoch.
 - A clamp file that does not parse, or names a level or origin this build
