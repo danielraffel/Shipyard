@@ -197,19 +197,67 @@ fn the_rendered_workflow_runs_the_pinned_shipyard_commit() {
 #[test]
 fn the_rendered_concurrency_group_matches_shipyards_own_workflow() {
     let own = include_str!("../../.github/workflows/review-verdict.yml");
-    let group = |text: &str| -> Vec<String> {
+    // The template's group puts a no-op group for skipped comment runs in front
+    // of the same per-pull-request expression Shipyard's own workflow uses.
+    let tail = |text: &str| -> Vec<String> {
         text.lines()
             .map(str::trim)
-            .filter(|line| line.starts_with("group: review-verdict-"))
-            .map(str::to_owned)
+            .filter_map(|line| {
+                if let Some(rest) = line.strip_prefix("group: review-verdict-") {
+                    return Some(rest.trim_start_matches("${{ ").to_owned());
+                }
+                line.split_once("format('noop-{0}', github.run_id) || ")
+                    .map(|(_, rest)| rest.to_owned())
+            })
             .collect()
     };
     let pin = ShipyardPin {
         version: VERSION.to_owned(),
         commit: PIN.to_owned(),
     };
-    assert_eq!(group(&render_review_verdict(&pin)), group(own));
-    assert_eq!(group(own).len(), 1);
+    assert_eq!(tail(&render_review_verdict(&pin)), tail(own));
+    assert_eq!(tail(own).len(), 1);
+}
+
+#[test]
+fn the_skipped_comment_predicate_matches_in_the_job_if_and_the_group() {
+    let pin = ShipyardPin {
+        version: VERSION.to_owned(),
+        commit: PIN.to_owned(),
+    };
+    let rendered = render_review_verdict(&pin);
+    let flat = rendered
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("( ", "(");
+    let prefix = "(github.event_name != 'issue_comment' || (";
+    let start = flat
+        .find(prefix)
+        .expect("job if names the comment predicate")
+        + prefix.len();
+    let end = flat[start..]
+        .find(")) && (github.event_name != 'check_run'")
+        .expect("if ends")
+        + start;
+    let qualifies = &flat[start..end];
+    assert!(
+        flat.contains(&format!(
+            "(github.event_name == 'issue_comment' && !({qualifies})) && format('noop-{{0}}', github.run_id)"
+        )),
+        "group predicate drifted from the job if: {flat}"
+    );
+    for token in [
+        "'deleted'",
+        "'verdict:'",
+        "'reviewed:'",
+        "changes.body.from",
+    ] {
+        assert!(
+            qualifies.contains(token),
+            "{token} missing from {qualifies}"
+        );
+    }
 }
 
 #[test]

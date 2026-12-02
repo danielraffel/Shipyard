@@ -5054,6 +5054,16 @@ reviewer (the steward reads that as waiting, not `required_failed`; nothing for
 the author to do) and `failure` only for a counted HOLD, an unreadable review,
 or a failed or unreadable review-items run.
 
+The onboarded `review-verdict.yml` template (`shipyard governance onboard`)
+gives an `issue_comment` run a runner only when the comment is on a pull
+request and is a deletion, carries a `verdict:` or `reviewed:` marker, or was
+edited from one, since only those can change a verdict. Any other comment run
+is skipped and bills nothing, and takes its own `noop-<run id>` concurrency
+group so it cannot cancel a pending run that carries a verdict. The job `if:`
+and that group must keep the same predicate (a test checks it). Such a comment
+no longer heals a failed run; a push, a marker comment, a review or
+`ready_for_review` still recomputes the status.
+
 A base can make review items part of that decision: `[auto_merge]
 review_items_check = "<job name>"` with `review_items_workflow =
 ".github/workflows/<file>.yml"` (both or neither; half a setting refuses every

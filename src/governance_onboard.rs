@@ -77,13 +77,31 @@ permissions:
   actions: write
 
 concurrency:
-  group: review-verdict-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.event.check_run.pull_requests[0].number || github.event.workflow_run.head_sha || github.event.check_run.head_sha }}
+  # A comment run the job `if:` skips takes a group of its own, so it never
+  # cancels the pending run that carries a verdict. The `!(...)` text must stay
+  # identical to the `if:` predicate (a test enforces it).
+  group: >-
+    review-verdict-${{ (github.event_name == 'issue_comment' && !(github.event.issue.pull_request && (
+    github.event.action == 'deleted' ||
+    contains(github.event.comment.body, 'verdict:') ||
+    contains(github.event.comment.body, 'reviewed:') ||
+    (github.event.action == 'edited' && (
+    contains(github.event.changes.body.from, 'verdict:') ||
+    contains(github.event.changes.body.from, 'reviewed:')))))) && format('noop-{0}', github.run_id) || github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.event.check_run.pull_requests[0].number || github.event.workflow_run.head_sha || github.event.check_run.head_sha }}
   cancel-in-progress: false
 
 jobs:
   review-verdict:
+    # Only a marker line (`reviewed:` / `verdict:`), a deletion or an edit away from one
+    # can change a verdict; every other comment run is skipped and bills nothing.
     if: >-
-      (github.event_name != 'issue_comment' || github.event.issue.pull_request)
+      (github.event_name != 'issue_comment' || (github.event.issue.pull_request && (
+      github.event.action == 'deleted' ||
+      contains(github.event.comment.body, 'verdict:') ||
+      contains(github.event.comment.body, 'reviewed:') ||
+      (github.event.action == 'edited' && (
+      contains(github.event.changes.body.from, 'verdict:') ||
+      contains(github.event.changes.body.from, 'reviewed:'))))))
       && (github.event_name != 'check_run' || github.event.check_run.name == 'fleet-guard/admission')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
