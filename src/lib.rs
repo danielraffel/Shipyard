@@ -181,6 +181,7 @@ pub mod metadata_authority;
 /// Runner and CI timing metrics store and analysis helpers.
 pub mod metrics;
 mod native_executable;
+pub(crate) mod object_id;
 mod observations;
 /// Opt-in targets (`default = false`) as a reported fact on every surface.
 pub mod opt_in_targets;

@@ -434,13 +434,11 @@ fn validate_approval_value(value: &Value) -> Result<(), String> {
 }
 
 fn same_sha(left: &str, right: &str) -> bool {
-    left.len() == 40
-        || left.len() == 64 && right.len() == 40
-        || right.len() == 64 && left.eq_ignore_ascii_case(right)
+    is_sha(left) && is_sha(right) && left.eq_ignore_ascii_case(right)
 }
 
 fn is_sha(value: &str) -> bool {
-    (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    crate::object_id::is_full_object_id(value)
 }
 
 fn sha256(value: impl AsRef<[u8]>) -> String {
@@ -471,6 +469,14 @@ mod tests {
             DelegatedValidationWitness::path(Path::new("/state"), "a/b_c", 42),
             DelegatedValidationWitness::path(Path::new("/state"), "a_b/c", 42)
         );
+    }
+
+    #[test]
+    fn same_sha_requires_equal_complete_object_ids() {
+        assert!(!same_sha(&"a".repeat(40), &"b".repeat(40)));
+        assert!(!same_sha(&"x".repeat(40), &"x".repeat(40)));
+        assert!(same_sha(&"a".repeat(40), &"a".repeat(40)));
+        assert!(same_sha(&"b".repeat(64), &"b".repeat(64)));
     }
 
     #[test]

@@ -1306,10 +1306,7 @@ fn sha256_hex(value: impl AsRef<[u8]>) -> String {
 }
 
 fn is_nonzero_sha(value: &str) -> bool {
-    value.len() == 40
-        || value.len() == 64
-            && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && !value.chars().all(|character| character == '0')
+    crate::object_id::is_full_object_id(value) && !value.chars().all(|character| character == '0')
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3374,6 +3371,14 @@ fn fields(items: impl IntoIterator<Item = (&'static str, Value)>) -> BTreeMap<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonzero_sha_rejects_non_hex_sha1_and_zero_values() {
+        assert!(!is_nonzero_sha(&"x".repeat(40)));
+        assert!(!is_nonzero_sha(&"0".repeat(40)));
+        assert!(is_nonzero_sha(&"a".repeat(40)));
+        assert!(is_nonzero_sha(&"b".repeat(64)));
+    }
     use crate::merge_queue::INTERNAL_QUEUE_MUTATION_ENV;
     use crate::ship_state::DispatchedRun;
 

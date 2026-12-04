@@ -17,6 +17,15 @@ const HEAD_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const BASE_1: &str = "1111111111111111111111111111111111111111";
 const BASE_2: &str = "2222222222222222222222222222222222222222";
 
+#[test]
+fn verdict_regex_requires_the_complete_sha256_head() {
+    let full = "a".repeat(64);
+    let prefix = &full[..40];
+    assert!(super::verdict_regex().is_match(&format!("verdict: APPROVE head:{full}")));
+    assert!(!super::verdict_regex().is_match(&format!("verdict: APPROVE head:{prefix}")));
+    assert!(!super::verdict_regex().is_match(&format!("verdict: APPROVE head:{full}f")));
+}
+
 fn at(minute: i64) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 11, 9, 12, 0, 0).unwrap() + chrono::Duration::minutes(minute)
 }

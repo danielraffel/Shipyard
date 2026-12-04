@@ -148,7 +148,6 @@ from types import ModuleType
 from typing import Any
 
 
-
 ARM_MUTATIONS = ("enablepullrequestautomerge", "enqueuepullrequest")
 RETRY_HAZARD_REASONS = ("failed_checks", "merge_conflict")
 SAME_HEAD_REQUEUE_ALLOWED_REASONS = ("invalid_merge_commit",)

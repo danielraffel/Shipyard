@@ -12,6 +12,15 @@ const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const GROUP: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
 #[test]
+fn review_marker_requires_the_complete_object_id() {
+    let full = "a".repeat(64);
+    let prefix = &full[..40];
+    let marker = super::review_marker_regex().expect("regex");
+    assert!(marker.is_match(&format!("reviewed:{full}")));
+    assert!(!marker.is_match(&format!("reviewed:{prefix}")));
+}
+
+#[test]
 fn apply_without_a_class_is_refused() {
     let error = parse_classes(&[], true).expect_err("refused");
     assert_eq!(error.code, 2);

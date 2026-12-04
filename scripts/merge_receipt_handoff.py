@@ -23,6 +23,8 @@ import tempfile
 import time
 from typing import Any
 
+from git_object_id import is_full_object_id
+
 SCHEMA = "shipyard-merge-receipt-handoff/v1"
 EXIT_STALE = 3
 MAX_FUTURE_SKEW_SECS = 300
@@ -223,8 +225,7 @@ def validate_receipt_record(value: dict[str, Any], *, line_number: int, repo: st
         raise RuntimeError(f"handoff line {line_number} has an invalid pr")
     for field in ("head_sha", "validated_head_sha", "merge_commit_sha"):
         sha = value[field]
-        if (not isinstance(sha, str) or len(sha) not in (40, 64) or sha.lower() != sha
-                or not all(char in "0123456789abcdef" for char in sha)
+        if (not is_full_object_id(sha)
                 or set(sha) == {"0"}):
             raise RuntimeError(f"handoff line {line_number} has an invalid {field}")
     if value["head_sha"] != value["validated_head_sha"]:

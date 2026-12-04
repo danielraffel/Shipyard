@@ -1506,11 +1506,7 @@ fn sha256(bytes: &[u8]) -> String {
 }
 
 fn valid_sha(value: &str) -> bool {
-    value.len() == 40
-        || value.len() == 64
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    crate::object_id::is_full_object_id(value)
 }
 
 fn valid_digest(value: &str) -> bool {
@@ -1540,6 +1536,13 @@ fn valid_repository(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn valid_sha_rejects_non_hex_sha1_and_accepts_sha256() {
+        assert!(!valid_sha(&"x".repeat(40)));
+        assert!(valid_sha(&"a".repeat(40)));
+        assert!(valid_sha(&"b".repeat(64)));
+    }
     use serde_json::{Value, json};
 
     const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

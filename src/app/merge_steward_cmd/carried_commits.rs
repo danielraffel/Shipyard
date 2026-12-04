@@ -1439,13 +1439,14 @@ fn parse_open_pr(run_gh: RunGh<'_>, repo: &str, node: &Value) -> Result<OpenPr, 
     let head_ref = text("headRefName")?;
     let base_ref = text("baseRefName")?;
     let head_sha = text("headRefOid")?;
-    let provable = node.get("state").and_then(Value::as_str) == Some("OPEN")
-        && cross_repository.is_some()
-        && draft.is_some()
-        && !head_ref.is_empty()
-        && !base_ref.is_empty()
-        && head_sha.len() == 40
-        || head_sha.len() == 64 && head_sha.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let provable = provable_fields(
+        node.get("state").and_then(Value::as_str),
+        cross_repository,
+        draft,
+        &head_ref,
+        &base_ref,
+        &head_sha,
+    );
     Ok(OpenPr {
         number,
         head_ref,
@@ -1469,6 +1470,22 @@ fn parse_open_pr(run_gh: RunGh<'_>, repo: &str, node: &Value) -> Result<OpenPr, 
         draft,
         provable,
     })
+}
+
+fn provable_fields(
+    state: Option<&str>,
+    cross_repository: Option<bool>,
+    draft: Option<bool>,
+    head_ref: &str,
+    base_ref: &str,
+    head_sha: &str,
+) -> bool {
+    state == Some("OPEN")
+        && cross_repository.is_some()
+        && draft.is_some()
+        && !head_ref.is_empty()
+        && !base_ref.is_empty()
+        && crate::object_id::is_full_object_id(head_sha)
 }
 
 /// Up to [`MAX_COMMITS_PER_PR`] commits of pull request `number`, over REST.

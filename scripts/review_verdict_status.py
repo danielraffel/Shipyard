@@ -70,7 +70,6 @@ import tempfile
 from types import ModuleType
 from typing import Any, NamedTuple
 
-
 CONTEXT = "review-verdict"
 # GitHub refuses a status description over 140 characters.
 DESCRIPTION_LIMIT = 140

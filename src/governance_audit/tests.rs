@@ -23,6 +23,13 @@ fn audit_row(snapshot: &RepoSnapshot, policy: &AuditPolicy, setting: Setting) ->
         .expect("every setting has a row")
 }
 
+#[test]
+fn sha_ref_requires_an_exact_lowercase_object_id() {
+    assert!(super::SHA_REF.is_match(&"a".repeat(64)));
+    assert!(!super::SHA_REF.is_match(&"a".repeat(40)));
+    assert!(!super::SHA_REF.is_match(&format!("{}f", "a".repeat(64))));
+}
+
 fn assert_status(
     snapshot: &RepoSnapshot,
     policy: &AuditPolicy,

@@ -147,10 +147,7 @@ fn merge_tree(clone: &Path, base: &str, head: &str) -> Result<String, String> {
     tree.lines()
         .next()
         .map(str::trim)
-        .filter(|tree| {
-            tree.len() == 40
-                || tree.len() == 64 && tree.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
+        .filter(|tree| crate::object_id::is_full_object_id(tree))
         .map(str::to_owned)
         .ok_or_else(|| "merge-tree did not produce a tree".to_owned())
 }
