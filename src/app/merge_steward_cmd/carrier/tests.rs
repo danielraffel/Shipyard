@@ -12,12 +12,17 @@ const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const GROUP: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
 #[test]
-fn review_marker_requires_the_complete_object_id() {
-    let full = "a".repeat(64);
-    let prefix = &full[..40];
+fn review_marker_accepts_complete_sha1_and_sha256_ids_only() {
     let marker = super::review_marker_regex().expect("regex");
-    assert!(marker.is_match(&format!("reviewed:{full}")));
-    assert!(!marker.is_match(&format!("reviewed:{prefix}")));
+    assert!(marker.is_match(&format!("reviewed:{}", "a".repeat(40))));
+    assert!(marker.is_match(&format!("reviewed:{}", "b".repeat(64))));
+    for value in [
+        "a".repeat(41),
+        "a".repeat(63),
+        format!("{}g", "a".repeat(39)),
+    ] {
+        assert!(!marker.is_match(&format!("reviewed:{value}")));
+    }
 }
 
 #[test]

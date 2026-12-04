@@ -13,6 +13,7 @@ LABEL="com.danielraffel.shipyard.merge-receipt-handoff"
 PYTHON="$(command -v python3 2>/dev/null || true)"
 SHIPYARD="$(command -v shipyard 2>/dev/null || true)"
 SOURCE_SCRIPT="$HERE/scripts/merge_receipt_handoff.py"
+SOURCE_OBJECT_ID="$HERE/scripts/git_object_id.py"
 MANAGED_DIR="$BASE_MANAGED_DIR"
 SCRIPT="$MANAGED_DIR/merge_receipt_handoff.py"
 STATE_DIR="$MANAGED_DIR"
@@ -68,7 +69,7 @@ if [ -n "$SOURCE_HOST" ]; then
 else
   case "$SHIPYARD" in /*) ;; *) echo "--shipyard must be an absolute path" >&2; exit 2;; esac
 fi
-for path in "$PYTHON" "$SOURCE_SCRIPT" "$TEMPLATE"; do
+for path in "$PYTHON" "$SOURCE_SCRIPT" "$SOURCE_OBJECT_ID" "$TEMPLATE"; do
   [ -f "$path" ] || [ -x "$path" ] || { echo "missing required path: $path" >&2; exit 2; }
 done
 if [ -z "$SOURCE_HOST" ] && [ ! -x "$SHIPYARD" ]; then
@@ -88,8 +89,8 @@ echo "Shipyard merge-receipt handoff install plan:"; echo "  mode=$( [ -n "$SOUR
 [ "$INSTALL" = 1 ] || exit 0
 umask 077
 mkdir -p "$PLIST_DIR" "$HOME/Library/Logs" "$MANAGED_DIR" "$(dirname "$FILE")" "$(dirname "$HEALTH_FILE")"
-STAGED="$(mktemp "$PLIST_DIR/.$LABEL.XXXXXX")"; STAGED_SCRIPT="$(mktemp "$MANAGED_DIR/.merge_receipt_handoff.py.XXXXXX")"; trap 'rm -f "$STAGED" "$STAGED_SCRIPT"' EXIT
-cp "$SOURCE_SCRIPT" "$STAGED_SCRIPT"; chmod 0755 "$STAGED_SCRIPT"; mv -f "$STAGED_SCRIPT" "$SCRIPT"
+STAGED="$(mktemp "$PLIST_DIR/.$LABEL.XXXXXX")"; STAGED_SCRIPT="$(mktemp "$MANAGED_DIR/.merge_receipt_handoff.py.XXXXXX")"; STAGED_OBJECT_ID="$(mktemp "$MANAGED_DIR/.git_object_id.py.XXXXXX")"; trap 'rm -f "$STAGED" "$STAGED_SCRIPT" "$STAGED_OBJECT_ID"' EXIT
+cp "$SOURCE_SCRIPT" "$STAGED_SCRIPT"; cp "$SOURCE_OBJECT_ID" "$STAGED_OBJECT_ID"; chmod 0755 "$STAGED_SCRIPT"; chmod 0644 "$STAGED_OBJECT_ID"; mv -f "$STAGED_SCRIPT" "$SCRIPT"; mv -f "$STAGED_OBJECT_ID" "$MANAGED_DIR/git_object_id.py"
 escape() { printf '%s' "$1" | sed -e 's/[&|\\]/\\&/g'; }
 sed -e "s|@LABEL@|$(escape "$LABEL")|g" -e "s|@PYTHON@|$(escape "$PYTHON")|g" -e "s|@SCRIPT@|$(escape "$SCRIPT")|g" \
     -e "s|@MODE_ARGS@|$(escape "$MODE_ARGS")|g" -e "s|@INTERVAL@|$INTERVAL|g" \

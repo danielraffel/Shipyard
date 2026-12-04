@@ -30,6 +30,7 @@ grep -q -- '--base-branch' "$PLIST"
 grep -q '<string>com.danielraffel.shipyard.merge-receipt-handoff</string>' "$PLIST"
 PRODUCER_SCRIPT="$HOME/Library/Application Support/shipyard/merge_receipt_handoff.py"
 [ -f "$PRODUCER_SCRIPT" ]
+"$FAKE_PYTHON" "$PRODUCER_SCRIPT" --help >/dev/null
 "$ROOT/scripts/install_merge_receipt_handoff.sh" --repo owner/repo --python "$FAKE_PYTHON" \
   --source-host m3 --source-shipyard /Users/danielraffel/.local/bin/shipyard \
   --source-state-dir '/Users/danielraffel/Library/Application Support/shipyard' \
@@ -45,5 +46,6 @@ grep -q '<string>com.danielraffel.shipyard.merge-receipt-observer</string>' "$OB
 grep -q 'merge-receipt-observer/merge_receipt_handoff.py' "$OBSERVER_PLIST"
 OBSERVER_SCRIPT="$HOME/Library/Application Support/shipyard/merge-receipt-observer/merge_receipt_handoff.py"
 [ -f "$OBSERVER_SCRIPT" ]
+"$FAKE_PYTHON" "$OBSERVER_SCRIPT" --help >/dev/null
 [ "$PRODUCER_SCRIPT" != "$OBSERVER_SCRIPT" ]
 echo "merge receipt handoff installer checks passed"
