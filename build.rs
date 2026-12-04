@@ -1,5 +1,8 @@
 //! Bind producer metadata to the clean Git source used for this build.
 
+#[path = "src/object_id.rs"]
+mod object_id;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -94,11 +97,7 @@ fn main() {
     )
     .is_some_and(|files| !files.is_empty());
     let source = head.filter(|head| {
-        own_checkout
-            && clean
-            && !ignored_inputs
-            && head.len() == 40
-            && head.bytes().all(|b| b.is_ascii_hexdigit())
+        own_checkout && clean && !ignored_inputs && object_id::is_full_object_id(head)
     });
     // This identifies checkout source, not dependency/toolchain authenticity.
     // Override ambient assertions; archives and dirty source are unavailable.

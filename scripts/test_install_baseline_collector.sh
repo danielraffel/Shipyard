@@ -6,5 +6,17 @@ grep -q "merge_receipts=$TMP/managed/merge-receipt-observer/merge-receipts.jsonl
 "$SCRIPT" --python "$fake" --collector "$ROOT/scripts/collect_baseline.py" --managed-dir "$TMP/managed" --merge-receipt-source-host m3 --merge-receipts "$TMP/custom.jsonl" --merge-receipt-health "$TMP/custom.health.json" --interval 900 >"$TMP/explicit"; grep -q "merge_receipts=$TMP/custom.jsonl" "$TMP/explicit"; grep -q "merge_receipt_health=$TMP/custom.health.json" "$TMP/explicit"
 if "$SCRIPT" --python "$fake" --collector "$ROOT/scripts/collect_baseline.py" --merge-receipt-source-host 'm3;bad' --interval 900 >/dev/null 2>&1; then exit 1; fi; echo "baseline collector installer checks passed"
 FAKE_LAUNCHCTL="$TMP/launchctl"; FAKE_PLUTIL="$TMP/plutil"; printf '#!/bin/sh\nexit 0\n' > "$FAKE_LAUNCHCTL"; printf '#!/bin/sh\nexit 0\n' > "$FAKE_PLUTIL"; chmod +x "$FAKE_LAUNCHCTL" "$FAKE_PLUTIL"
-HOME="$TMP/home" SHIPYARD_LAUNCHCTL_BIN="$FAKE_LAUNCHCTL" SHIPYARD_PLUTIL_BIN="$FAKE_PLUTIL" "$SCRIPT" --python "$(command -v python3)" --collector "$ROOT/scripts/collect_baseline.py" --managed-dir "$TMP/installed" --interval 900 --install >/dev/null
-"$(command -v python3)" "$TMP/installed/collect_baseline.py" --help >/dev/null
+for layout in managed default; do
+  test_home="$TMP/$layout-home"
+  install_args=()
+  installed_dir="$test_home/Library/Application Support/shipyard"
+  if [ "$layout" = managed ]; then
+    installed_dir="$TMP/installed"
+    install_args=(--managed-dir "$installed_dir")
+  fi
+  HOME="$test_home" SHIPYARD_LAUNCHCTL_BIN="$FAKE_LAUNCHCTL" SHIPYARD_PLUTIL_BIN="$FAKE_PLUTIL" "$SCRIPT" --python "$(command -v python3)" --collector "$ROOT/scripts/collect_baseline.py" "${install_args[@]}" --interval 900 --install >/dev/null
+  for installed_script in collect_baseline.py merge_receipt_handoff.py run_baseline_collector.py; do
+    python3 -E "$installed_dir/$installed_script" --help >/dev/null
+  done
+done
+echo "baseline collector installer: 2 layouts, 6 installed script checks passed"

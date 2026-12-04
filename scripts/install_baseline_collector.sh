@@ -8,7 +8,7 @@ MERGE_RECEIPTS_EXPLICIT=0; MERGE_RECEIPT_HEALTH_EXPLICIT=0
 usage() { echo "usage: $0 [--python ABS] [--collector ABS] [--managed-dir ABS] [--db ABS] [--project NAME] [--repo OWNER/REPO] [--merge-receipt-base-branch BRANCH] [--merge-receipt-source-host HOST] [--state ABS] [--status-markdown ABS] [--merge-receipts ABS] [--merge-receipt-health ABS] [--tartci-host HOST] [--interval SECONDS] [--install]"; }
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --python) PYTHON="${2:-}"; shift 2;; --collector) SOURCE_COLLECTOR="${2:-}"; shift 2;; --managed-dir) MANAGED_DIR="${2:-}"; COLLECTOR="$MANAGED_DIR/collect_baseline.py"; shift 2;; --db) DB="${2:-}"; shift 2;; --project) PROJECT="${2:-}"; shift 2;;
+    --python) PYTHON="${2:-}"; shift 2;; --collector) SOURCE_COLLECTOR="${2:-}"; shift 2;; --managed-dir) MANAGED_DIR="${2:-}"; COLLECTOR="$MANAGED_DIR/collect_baseline.py"; HANDOFF="$MANAGED_DIR/merge_receipt_handoff.py"; WRAPPER="$MANAGED_DIR/run_baseline_collector.py"; shift 2;; --db) DB="${2:-}"; shift 2;; --project) PROJECT="${2:-}"; shift 2;;
     --repo) REPO="${2:-}"; shift 2;; --merge-receipt-base-branch) MERGE_RECEIPT_BASE_BRANCH="${2:-}"; shift 2;; --merge-receipt-source-host) MERGE_RECEIPT_SOURCE_HOST="${2:-}"; shift 2;; --state) STATE="${2:-}"; shift 2;; --status-markdown) STATUS="${2:-}"; shift 2;; --merge-receipts) MERGE_RECEIPTS="${2:-}"; MERGE_RECEIPTS_EXPLICIT=1; shift 2;; --merge-receipt-health) MERGE_RECEIPT_HEALTH="${2:-}"; MERGE_RECEIPT_HEALTH_EXPLICIT=1; shift 2;; --tartci-host) TARTCI_HOST="${2:-}"; shift 2;;
     --interval) INTERVAL="${2:-}"; shift 2;; --install) INSTALL=1; shift;; -h|--help) usage; exit 0;; *) echo "unknown option: $1" >&2; exit 2;;
   esac
