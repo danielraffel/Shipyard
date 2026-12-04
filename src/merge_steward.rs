@@ -1603,7 +1603,7 @@ pub(crate) fn is_transient_conclusion(conclusion: &str) -> bool {
 /// True only for a complete hexadecimal SHA-1.
 #[must_use]
 pub fn is_full_sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// One queued/in-progress workflow-run observation.

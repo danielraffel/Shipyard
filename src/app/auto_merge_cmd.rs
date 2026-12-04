@@ -1307,8 +1307,9 @@ fn sha256_hex(value: impl AsRef<[u8]>) -> String {
 
 fn is_nonzero_sha(value: &str) -> bool {
     value.len() == 40
-        && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && !value.chars().all(|character| character == '0')
+        || value.len() == 64
+            && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && !value.chars().all(|character| character == '0')
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

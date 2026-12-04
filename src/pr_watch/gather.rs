@@ -584,7 +584,10 @@ fn read_group_runs(
                 .head_branch
                 .rsplit_once('-')
                 .map(|(_, sha)| sha.to_owned())
-                .filter(|sha| sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit())),
+                .filter(|sha| {
+                    (sha.len() == 40 || sha.len() == 64)
+                        && sha.chars().all(|c| c.is_ascii_hexdigit())
+                }),
             created_at: run.created_at,
             completed_at: (run.status == "completed")
                 .then_some(run.updated_at)

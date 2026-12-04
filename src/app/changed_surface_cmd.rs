@@ -194,7 +194,10 @@ fn synthesize_integration_tree(
         .lines()
         .next()
         .map(str::trim)
-        .filter(|value| value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .filter(|value| {
+            (value.len() == 40 || value.len() == 64)
+                && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
         .map(str::to_owned);
     if !output.status.success() {
         return (tree, None, true);
@@ -234,9 +237,8 @@ fn synthesize_integration_commit(
     let output = child.wait_with_output().ok()?;
     let commit = String::from_utf8(output.stdout).ok()?;
     let commit = commit.trim();
-    (output.status.success()
-        && commit.len() == 40
-        && commit.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    (output.status.success() && commit.len() == 40
+        || commit.len() == 64 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()))
     .then(|| commit.to_owned())
 }
 

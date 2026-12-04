@@ -2461,8 +2461,10 @@ struct TargetExecOptions<'a> {
 }
 
 fn stale_head_reason(queued_head: &str, live_head: &str) -> Option<String> {
-    let is_sha =
-        |value: &str| value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let is_sha = |value: &str| {
+        (value.len() == 40 || value.len() == 64)
+            && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
     (is_sha(queued_head) && is_sha(live_head) && queued_head != live_head).then(|| {
         format!(
             "PR head changed from queued {queued_head} to {live_head}; cancelling stale validation"

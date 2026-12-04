@@ -163,7 +163,8 @@ pub(super) fn run<W: Write>(
         return Err(CliFailure::new(2, "--decision applies to --release-hold"));
     }
     if let Some(head) = &args.head
-        && !(head.len() == 40 && head.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        && !(head.len() == 40
+            || head.len() == 64 && head.bytes().all(|byte| byte.is_ascii_hexdigit()))
     {
         return Err(CliFailure::new(
             2,

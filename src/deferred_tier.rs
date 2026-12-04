@@ -747,7 +747,7 @@ fn tested_merge(
 }
 
 fn is_sha(text: &str) -> bool {
-    text.len() == 40 && text.chars().all(|c| c.is_ascii_hexdigit())
+    (text.len() == 40 || text.len() == 64) && text.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// `(run_id, run_attempt)` of the Actions job behind a check run (a job's id

@@ -40,7 +40,7 @@ pub(super) fn review_verdict_command<W: Write>(
         .or_else(|| gate::resolve_repo(&config, cwd))
         .ok_or_else(|| CliFailure::new(2, "No repo detected. Pass --repo OWNER/REPO."))?;
     if let Some(head) = &args.head
-        && (head.len() != 40 || !head.chars().all(|ch| ch.is_ascii_hexdigit()))
+        && (head.len() != 40 && head.len() != 64 || !head.chars().all(|ch| ch.is_ascii_hexdigit()))
     {
         return Err(CliFailure::new(
             2,

@@ -579,9 +579,10 @@ fn string<'a>(value: &'a Value, pointer: &str, label: &str) -> Result<&'a str, S
 
 fn validate_oid(value: &str, label: &str) -> Result<(), String> {
     if value.len() == 40
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        || value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
         Ok(())
     } else {

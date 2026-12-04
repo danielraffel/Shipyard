@@ -602,7 +602,9 @@ impl RecoveryStore {
                 "pull-request number must be positive".to_owned(),
             ));
         }
-        if head_sha.len() != 40 || !head_sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if head_sha.len() != 40 && head_sha.len() != 64
+            || !head_sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
             return Err(RecoveryError::InvalidRequest(
                 "head_sha must be a full 40-character hexadecimal SHA-1".to_owned(),
             ));

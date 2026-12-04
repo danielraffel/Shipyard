@@ -280,7 +280,9 @@ fn bound_record(run: &Value, head: &str) -> Result<(String, String), String> {
         return Err("external_id names another head".to_owned());
     }
     let policy_sha = field("policy_sha")
-        .filter(|sha| sha.len() == 40 && sha.chars().all(|ch| ch.is_ascii_hexdigit()))
+        .filter(|sha| {
+            (sha.len() == 40 || sha.len() == 64) && sha.chars().all(|ch| ch.is_ascii_hexdigit())
+        })
         .ok_or("external_id has no full policy_sha")?;
     let classification = field("classification")
         .filter(|value| !value.is_empty())

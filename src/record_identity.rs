@@ -27,9 +27,9 @@ pub(crate) fn canonical_repository_slug(value: &str) -> String {
     value.trim().to_ascii_lowercase()
 }
 
-/// Whether `value` is an exact lowercase SHA-1 object identity.
+/// Whether `value` is an exact lowercase Git object identity (SHA-1 or SHA-256).
 pub(crate) fn is_exact_lower_hex_sha1(value: &str) -> bool {
-    is_lower_hex_of_length(value, 40)
+    is_lower_hex_of_length(value, 40) || is_lower_hex_of_length(value, 64)
 }
 
 fn is_lower_hex_of_length(value: &str, length: usize) -> bool {

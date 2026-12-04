@@ -1445,7 +1445,7 @@ fn parse_open_pr(run_gh: RunGh<'_>, repo: &str, node: &Value) -> Result<OpenPr, 
         && !head_ref.is_empty()
         && !base_ref.is_empty()
         && head_sha.len() == 40
-        && head_sha.bytes().all(|byte| byte.is_ascii_hexdigit());
+        || head_sha.len() == 64 && head_sha.bytes().all(|byte| byte.is_ascii_hexdigit());
     Ok(OpenPr {
         number,
         head_ref,

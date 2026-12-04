@@ -96,7 +96,9 @@ fn observe_command<W: Write>(
     json: bool,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
-    if args.head.len() != 40 || !args.head.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if args.head.len() != 40 && args.head.len() != 64
+        || !args.head.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
         return Err(CliFailure::new(
             2,
             "--head must be a full 40-character commit sha",

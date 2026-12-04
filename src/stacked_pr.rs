@@ -524,7 +524,7 @@ fn apply_global_override(
 }
 
 fn is_full_sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn required_positive_u64(value: &Value, field: &str) -> Result<u64, String> {

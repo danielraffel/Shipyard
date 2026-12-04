@@ -340,7 +340,7 @@ pub(super) fn label(
             ".sha".to_owned(),
         ]);
         match tip {
-            Ok(sha) if sha.trim().len() == 40 => {
+            Ok(sha) if (sha.trim().len() == 40 || sha.trim().len() == 64) => {
                 sha.trim().clone_into(&mut control.base_sha);
                 // The dispatch boundary is after the base-tip lookup.  A
                 // prior run that started just before this request is not the

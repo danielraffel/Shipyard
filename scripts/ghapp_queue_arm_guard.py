@@ -148,6 +148,7 @@ from types import ModuleType
 from typing import Any
 
 
+
 ARM_MUTATIONS = ("enablepullrequestautomerge", "enqueuepullrequest")
 RETRY_HAZARD_REASONS = ("failed_checks", "merge_conflict")
 SAME_HEAD_REQUEUE_ALLOWED_REASONS = ("invalid_merge_commit",)
@@ -324,7 +325,7 @@ REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMIS
 # scripts/review_verdict_status.py LOGIN.
 LOGIN = re.compile(r"(?:app/)?[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\[bot\])?")
 # A commit sha as GitHub's REST API answers it: 40 lowercase hex.
-API_SHA = re.compile(r"[0-9a-f]{40}")
+API_SHA = re.compile(r"(?:[0-9a-f]{64}|[0-9a-f]{40})\Z")
 
 
 def is_login(value: Any) -> bool:
@@ -347,8 +348,8 @@ def is_api_sha(value: Any) -> bool:
 MERGE_MUTATIONS = ("mergepullrequest",)
 # Same pattern as src/head_approval.rs marker_verdict.
 _MARKER = re.compile(
-    r"^[ \t]*(?:reviewed:[ \t]*([0-9a-f]{40})"
-    r"|verdict:[ \t]*(APPROVE|HOLD)[ \t]+head:[ \t]*([0-9a-f]{40}))[ \t]*$"
+    r"^[ \t]*(?:reviewed:[ \t]*((?:[0-9a-f]{64}|[0-9a-f]{40}))"
+    r"|verdict:[ \t]*(APPROVE|HOLD)[ \t]+head:[ \t]*((?:[0-9a-f]{64}|[0-9a-f]{40})))[ \t]*$"
 )
 # The adversary's ruling on the last line of an "Adversarial review" comment,
 # exactly `adversarial-ruling: OK|FIX-FIRST|BLOCK head:<40 lowercase hex>`.
@@ -357,7 +358,7 @@ _MARKER = re.compile(
 # _MARKER does not match it, so marker_verdict (this guard, the review-verdict
 # status, every twin) returns None for a ruling. Same pattern as the stamper's.
 _RULING = re.compile(
-    r"^[ \t]*adversarial-ruling:[ \t]*(OK|FIX-FIRST|BLOCK)[ \t]+head:[ \t]*([0-9a-f]{40})[ \t]*$"
+    r"^[ \t]*adversarial-ruling:[ \t]*(OK|FIX-FIRST|BLOCK)[ \t]+head:[ \t]*((?:[0-9a-f]{64}|[0-9a-f]{40}))[ \t]*$"
 )
 OPERATOR_NOTE = (
     "An explicit authority override exists for operators; see docs/ghapp-guards.md."
@@ -1316,7 +1317,7 @@ def _admission_record(run: dict[str, Any], head: str) -> tuple[str, str] | str:
     if not isinstance(bound, str) or bound.strip().lower() != head.lower():
         return "external_id names another head"
     policy_sha = record.get("policy_sha")
-    if not (isinstance(policy_sha, str) and re.fullmatch(r"[0-9a-fA-F]{40}", policy_sha.strip())):
+    if not (isinstance(policy_sha, str) and re.fullmatch(r"(?:[0-9a-f]{64}|[0-9a-f]{40})", policy_sha.strip())):
         return "external_id has no full policy_sha"
     classification = record.get("classification")
     if not isinstance(classification, str) or not classification.strip():
@@ -1506,7 +1507,7 @@ def _text(value: Any) -> bool:
 
 
 def _sha(value: Any) -> bool:
-    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+    return isinstance(value, str) and re.fullmatch(r"(?:[0-9a-f]{64}|[0-9a-f]{40})", value) is not None
 
 
 def _optional_text(value: Any) -> bool:
@@ -2959,7 +2960,7 @@ def rollup_acceptance(repo: str, number: int, head: str, pull: dict[str, Any],
     ref = run_real_gh(["api", f"repos/{repo}/git/ref/heads/{base}"])
     tip = str(((ref or {}).get("object") or {}).get("sha") or "").lower() \
         if isinstance(ref, dict) else ""
-    if len(tip) != 40:
+    if len(tip) not in (40, 64):
         raise GuardError(f"the tip of {base} is unreadable")
     links: list[tuple[str, str]] = []
     sha = head
@@ -3239,7 +3240,7 @@ def parse_claim_receipt(
             or value.get("pr") != pr):
         raise GuardError(f"claim receipt `{context}` is bound to another pull request")
     receipt_head = value.get("head_sha")
-    if not isinstance(receipt_head, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", receipt_head):
+    if not isinstance(receipt_head, str) or not re.fullmatch(r"(?:[0-9a-f]{64}|[0-9a-f]{40})", receipt_head):
         raise GuardError(f"claim receipt `{context}` has an invalid head")
     if receipt_head.lower() != head.lower():
         raise GuardError(f"claim receipt `{context}` names another head")
@@ -3379,7 +3380,7 @@ def _tested_merge(repo: str, pr: int, base: str, head: str, record: dict[str, An
     src/deferred_tier.rs ``tested_merge``.
     """
     def is_sha(value: Any) -> bool:
-        return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{40}", value) is not None
+        return isinstance(value, str) and re.fullmatch(r"(?:[0-9a-f]{64}|[0-9a-f]{40})", value) is not None
 
     tested = record.get("tested_sha")
     if not is_sha(tested):

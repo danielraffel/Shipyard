@@ -49,7 +49,7 @@ pub(super) fn fetch_base(
     base: &str,
 ) -> Result<String, CliFailure> {
     let sha = github_branch_sha(client, cwd, repo, base)?;
-    if sha.len() != 40 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if sha.len() != 40 && sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(failure("consumer base did not resolve to a full Git SHA"));
     }
     Ok(sha.to_ascii_lowercase())
@@ -427,7 +427,7 @@ fn git_blob_sha(client: &GhClient, cwd: &Path, bytes: &[u8]) -> Result<String, C
     let sha = String::from_utf8(output.stdout)
         .map_err(|_| failure("dependency lock Git blob SHA is not valid UTF-8"))?;
     let sha = sha.trim();
-    if sha.len() != 40 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if sha.len() != 40 && sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(failure(
             "dependency lock did not produce a full Git blob SHA",
         ));

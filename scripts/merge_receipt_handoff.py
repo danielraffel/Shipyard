@@ -223,7 +223,7 @@ def validate_receipt_record(value: dict[str, Any], *, line_number: int, repo: st
         raise RuntimeError(f"handoff line {line_number} has an invalid pr")
     for field in ("head_sha", "validated_head_sha", "merge_commit_sha"):
         sha = value[field]
-        if (not isinstance(sha, str) or len(sha) != 40 or sha.lower() != sha
+        if (not isinstance(sha, str) or len(sha) not in (40, 64) or sha.lower() != sha
                 or not all(char in "0123456789abcdef" for char in sha)
                 or set(sha) == {"0"}):
             raise RuntimeError(f"handoff line {line_number} has an invalid {field}")

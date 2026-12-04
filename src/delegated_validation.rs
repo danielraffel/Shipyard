@@ -434,11 +434,13 @@ fn validate_approval_value(value: &Value) -> Result<(), String> {
 }
 
 fn same_sha(left: &str, right: &str) -> bool {
-    left.len() == 40 && right.len() == 40 && left.eq_ignore_ascii_case(right)
+    left.len() == 40
+        || left.len() == 64 && right.len() == 40
+        || right.len() == 64 && left.eq_ignore_ascii_case(right)
 }
 
 fn is_sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn sha256(value: impl AsRef<[u8]>) -> String {

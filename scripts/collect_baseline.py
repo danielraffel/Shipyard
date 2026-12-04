@@ -7,6 +7,7 @@ safe merge from a pull request.
 """
 from __future__ import annotations
 
+
 import argparse
 import datetime as dt
 import json
@@ -594,7 +595,7 @@ def consume_authenticated_strata(card: dict[str, Any], *, repo: str | None = Non
         card["provenance_status"] = "unverified_organic_input"
         return card
     if payload.get("unit") != "job" or not isinstance(payload.get("source_head"), str) \
-            or not re.fullmatch(r"[0-9a-fA-F]{40}", payload["source_head"]) \
+            or not re.fullmatch(r"(?:[0-9a-f]{64}|[0-9a-f]{40})\Z", payload["source_head"]) \
             or not isinstance(payload.get("generated_at"), str):
         card["strata"] = unavailable
         card["missing_strata"] = list(REQUIRED_STRATA)

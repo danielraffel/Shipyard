@@ -455,7 +455,8 @@ pub(crate) fn needs_an_owner(event: &RelayEvent, digest: &PrDigest) -> bool {
 fn verdict_regex() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?mi)^\s*verdict:\s*(APPROVE|HOLD)\s+head:([0-9a-f]{40})").expect("regex")
+        Regex::new(r"(?mi)^\s*verdict:\s*(APPROVE|HOLD)\s+head:((?:[0-9a-f]{64}|[0-9a-f]{40}))")
+            .expect("regex")
     })
 }
 

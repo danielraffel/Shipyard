@@ -121,7 +121,7 @@ pub(super) fn command<W: Write>(
 }
 
 pub(super) fn valid_sha(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 fn tokens(s: &str) -> Vec<String> {
     s.to_ascii_lowercase()

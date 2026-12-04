@@ -70,6 +70,7 @@ import tempfile
 from types import ModuleType
 from typing import Any, NamedTuple
 
+
 CONTEXT = "review-verdict"
 # GitHub refuses a status description over 140 characters.
 DESCRIPTION_LIMIT = 140
@@ -158,7 +159,7 @@ def _is_int(value: Any) -> bool:
 # scripts/ghapp_queue_arm_guard.py LOGIN.
 LOGIN = re.compile(r"(?:app/)?[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\[bot\])?")
 # A commit sha as GitHub's REST API and webhooks send it: 40 lowercase hex.
-SHA40 = re.compile(r"[0-9a-f]{40}")
+SHA40 = re.compile(r"(?:[0-9a-f]{64}|[0-9a-f]{40})")
 # GitHub caps refs, status contexts and workflow names well below this.
 TEXT_LIMIT = 255
 # Every ``author_association`` GitHub documents. A payload outside it is

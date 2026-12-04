@@ -735,7 +735,8 @@ fn review_marker(
     observation: &RepoObservation,
     pr: &ObservedPr,
 ) -> Result<Option<String>, String> {
-    let marker = Regex::new(r"(?im)^\s*reviewed:([0-9a-f]{40})\s*$").map_err(|e| e.to_string())?;
+    let marker = Regex::new(r"(?im)^\s*reviewed:((?:[0-9a-f]{64}|[0-9a-f]{40}))\s*$")
+        .map_err(|e| e.to_string())?;
     for page in 1..=10 {
         let value = gh_json(
             actions,

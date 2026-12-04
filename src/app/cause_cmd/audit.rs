@@ -292,12 +292,13 @@ pub(super) fn is_proven_rerun_green(value: &Value) -> bool {
         && value["fix_run_id"] == value["red_run_id"]
         && head_sha == fix_head_sha
         && head_sha.len() == 40
-        && head_sha.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && value["files_raw"].as_array().is_some_and(Vec::is_empty)
-        && value["own_files"].as_array().is_some_and(Vec::is_empty)
-        && value["files_truncated"].as_bool() == Some(false)
-        && value["own_files_truncated"].as_bool() == Some(false)
-        && value["own_files_method"].as_str() == Some("rerun_same_head")
+        || head_sha.len() == 64
+            && head_sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && value["files_raw"].as_array().is_some_and(Vec::is_empty)
+            && value["own_files"].as_array().is_some_and(Vec::is_empty)
+            && value["files_truncated"].as_bool() == Some(false)
+            && value["own_files_truncated"].as_bool() == Some(false)
+            && value["own_files_method"].as_str() == Some("rerun_same_head")
 }
 
 fn allowed_fixlink_pair(first: Option<&str>, second: Option<&str>) -> bool {
