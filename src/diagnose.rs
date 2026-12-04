@@ -160,6 +160,20 @@ pub struct Context {
     /// Test name to other pull requests that failed it recently (pr-watch's
     /// shared-failure flags). Empty means no corroboration is known.
     pub history: HashMap<String, Vec<u64>>,
+    /// GitHub merge-group history keyed by `test|file:line`. This is kept
+    /// separate from the legacy pr-watch flags so an incomplete API read can
+    /// fail closed without changing the old report shape.
+    pub signature_history: HashMap<String, Vec<u64>>,
+    /// A successful required job on the merge group's base, keyed by the same
+    /// signature. The value is the run that proved the base green.
+    pub base_pass_runs: HashMap<String, u64>,
+    /// A failed required job on the base, keyed by signature. This wins over
+    /// flake evidence and explains that main may be broken.
+    pub base_fail_runs: HashMap<String, u64>,
+    /// The target was a merge-group run, so its own queue failures cannot be
+    /// corroboration. Contract row 34
+    /// requires these to remain a real failure with an explicit explanation.
+    pub merge_group_history_seen: bool,
     /// Lines that mean the head is behind the protected base (config
     /// `diagnose.stale_base_markers`).
     pub stale_markers: Vec<Regex>,

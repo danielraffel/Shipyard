@@ -648,3 +648,75 @@ fn a_lost_runner_annotation_on_the_failed_job_is_infra_and_nothing_else_is() {
     assert_eq!(rule(None).0, "real");
     assert_eq!(rule(Some("Process completed with exit code 1.")).0, "real");
 }
+
+#[test]
+fn github_history_needs_two_other_prs_and_a_green_base() {
+    let log = "The following tests FAILED:\n  7 - plugin_view_host_reentrant_paint (Failed)\n";
+    let target = job(1, "Locked macOS GPU proof", "failure");
+    let mut context = Context::new();
+    context.signature_history.insert(
+        "plugin_view_host_reentrant_paint|plugin_view_host_reentrant_paint_test.mm:114".into(),
+        vec![984, 1008],
+    );
+    context.base_pass_runs.insert(
+        "plugin_view_host_reentrant_paint|plugin_view_host_reentrant_paint_test.mm:114".into(),
+        47_416_257_817,
+    );
+    let doc = build(
+        &[target],
+        &HashMap::from([(1, log.to_owned())]),
+        &["Locked macOS GPU proof".into()],
+        &context,
+        DEFAULT_MAX_BYTES,
+    );
+    assert_eq!(doc.checks[0].classification.class, "flake_candidate");
+}
+
+#[test]
+fn github_history_base_failure_stays_real_and_names_main() {
+    let log = "The following tests FAILED:\n  7 - plugin_view_host_reentrant_paint (Failed)\n";
+    let target = job(1, "Locked macOS GPU proof", "failure");
+    let mut context = Context::new();
+    let signature = "plugin_view_host_reentrant_paint|plugin_view_host_reentrant_paint_test.mm:114";
+    context
+        .signature_history
+        .insert(signature.into(), vec![984, 1008]);
+    context
+        .base_fail_runs
+        .insert(signature.into(), 47_416_257_817);
+    let doc = build(
+        &[target],
+        &HashMap::from([(1, log.to_owned())]),
+        &["Locked macOS GPU proof".into()],
+        &context,
+        DEFAULT_MAX_BYTES,
+    );
+    assert_eq!(doc.checks[0].classification.class, "real");
+    assert!(
+        doc.checks[0]
+            .classification
+            .why
+            .contains("main may be broken")
+    );
+}
+
+#[test]
+fn merge_group_only_history_is_real_under_contract_row_34() {
+    let log = "The following tests FAILED:\n  7 - plugin_view_host_reentrant_paint (Failed)\n";
+    let mut target = job(1, "Locked macOS GPU proof", "failure");
+    target.head_branch = Some("gh-readonly-queue/main/pr-990-deadbeef".into());
+    let mut context = Context::new();
+    context.merge_group_history_seen = true;
+    let doc = build(
+        &[target],
+        &HashMap::from([(1, log.to_owned())]),
+        &["Locked macOS GPU proof".into()],
+        &context,
+        DEFAULT_MAX_BYTES,
+    );
+    assert_eq!(doc.checks[0].classification.class, "real");
+    assert_eq!(
+        doc.checks[0].classification.why,
+        "merge-group failures are not corroboration (contract row 34)"
+    );
+}

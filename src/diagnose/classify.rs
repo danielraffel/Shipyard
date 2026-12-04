@@ -266,6 +266,7 @@ fn needs_starved(
 
 /// Classify one failing required job.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn classify(
     job: &Job,
     siblings: &[Job],
@@ -326,6 +327,84 @@ pub fn classify(
         {
             return Classification::new(INFRA, "infra_marker", short(hit));
         }
+    } else if tests.iter().all(|test| {
+        context.signature_history.contains_key(test)
+            || context.signature_history.keys().any(|key| {
+                key.strip_prefix(test.as_str())
+                    .is_some_and(|rest| rest.starts_with('|'))
+            })
+    }) {
+        let mut prs = Vec::new();
+        let mut base_failure = None;
+        let eligible = tests.iter().all(|test| {
+            let base_fail = context.base_fail_runs.get(test).copied().or_else(|| {
+                context.base_fail_runs.iter().find_map(|(key, run)| {
+                    key.strip_prefix(test.as_str())
+                        .filter(|rest| rest.starts_with('|'))
+                        .map(|_| *run)
+                })
+            });
+            if let Some(run) = base_fail {
+                base_failure = Some(run);
+            }
+            let others = context
+                .signature_history
+                .get(test)
+                .into_iter()
+                .flatten()
+                .chain(
+                    context
+                        .signature_history
+                        .iter()
+                        .filter_map(|(key, prs)| {
+                            key.strip_prefix(test.as_str())
+                                .filter(|rest| rest.starts_with('|'))
+                                .map(|_| prs)
+                        })
+                        .flatten(),
+                )
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>();
+            prs.extend(others.iter().copied());
+            let base_pass = context.base_pass_runs.contains_key(test)
+                || context.base_pass_runs.keys().any(|key| {
+                    key.strip_prefix(test.as_str())
+                        .is_some_and(|rest| rest.starts_with('|'))
+                });
+            others.len() >= 2 && base_pass
+        });
+        if let Some(run) = base_failure {
+            return Classification::new(
+                REAL,
+                "base_failed",
+                format!("fails on the base: main may be broken (run {run})"),
+            );
+        }
+        if eligible {
+            prs.sort_unstable();
+            prs.dedup();
+            let named: Vec<String> = prs.iter().take(5).map(u64::to_string).collect();
+            let base = tests
+                .iter()
+                .find_map(|test| {
+                    context.base_pass_runs.get(test).copied().or_else(|| {
+                        context.base_pass_runs.iter().find_map(|(key, run)| {
+                            key.strip_prefix(test.as_str())
+                                .filter(|rest| rest.starts_with('|'))
+                                .map(|_| *run)
+                        })
+                    })
+                })
+                .unwrap_or_default();
+            return Classification::new(
+                FLAKE,
+                "failed_on_other_heads",
+                format!(
+                    "every failing test failed in merge groups for other PRs: PR {}; base pass run {base}",
+                    named.join(", ")
+                ),
+            );
+        }
     } else if tests
         .iter()
         .all(|test| context.history.get(test).is_some_and(|prs| !prs.is_empty()))
@@ -344,6 +423,13 @@ pub fn classify(
                 "every failing test also failed on other heads: PR {}",
                 named.join(", ")
             ),
+        );
+    }
+    if !tests.is_empty() && context.merge_group_history_seen {
+        return Classification::new(
+            REAL,
+            "merge_group_not_corroboration",
+            "merge-group failures are not corroboration (contract row 34)",
         );
     }
     Classification::new(

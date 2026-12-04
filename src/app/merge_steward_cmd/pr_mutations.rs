@@ -1316,9 +1316,6 @@ fn same_head_enqueue_refusal(
             let mut retry = verdict
                 .as_ref()
                 .map(super::blocked_on::SameHeadRetry::from_verdict);
-            // The flake class: the same failing test ejected another pull
-            // request's head too. One re-enqueue of this head, outside the
-            // classifier's retry. See `flake_requeue`.
             if let (Some(verdict), Some(retry)) = (verdict.as_ref(), retry.as_mut())
                 && let Some(flake) =
                     flake_requeue_verdict(context, pr, ledger, at.as_deref(), verdict)
