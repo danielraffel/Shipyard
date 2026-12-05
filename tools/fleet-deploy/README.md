@@ -21,6 +21,17 @@ the previous file is kept as `<dest>.bak-<stamp>` (five per file). A unit
 that fails validation or install is left as it was and logged as `refused` on
 every run until `main` is fixed.
 
+Before installing `pass-runner`, fleet-deploy checks the installer's `--print-lists`
+manifest against `FLEET_PASS_LIVE` (default `~/.local/share/shipyard-steward/pass-runner`).
+A live file must match a historical blob for the same path on fleet-handbook's
+`origin/main`; missing files are allowed. Unknown content refuses the whole unit,
+leaves live files and the revision record unchanged, writes full `<name> <blob>`
+lines to `$FLEET_DEPLOY_ROOT/pass-runner.drift`, and logs `reason=live-drift` once
+per state change. To intentionally overwrite it, an operator writes those exact
+lines to `pass-runner.drift-ack` in the same directory; acknowledgements and the
+drift marker are removed only after a successful install. There is no environment
+bypass.
+
 The `launcher` unit never builds or signs anything and never activates the
 launcher; see `tools/shipyard-launcher/README.md`. Its standing states
 (`absent`, `current`, `refused`) are logged once when they change.

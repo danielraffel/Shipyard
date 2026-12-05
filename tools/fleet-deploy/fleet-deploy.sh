@@ -146,6 +146,55 @@ say_once() {
   say "$2"
 }
 
+# Check the installer's own manifest before it can replace any live file.
+# Historical post-images are accepted only for the same path on main.
+pass_runner_known() {
+  local hb="$root/fleet-handbook"
+  local live="${FLEET_PASS_LIVE:-$HOME/.local/share/shipyard-steward/pass-runner}"
+  local lists files name blob history unknown="" names="" short=""
+  if ! lists=$(cd "$hb" && bash scripts/install-pass-runner.sh --print-lists); then
+    say_once pass-runner "unit=pass-runner refused reason=manifest_unreadable"
+    return 1
+  fi
+  files=$(printf '%s\n' "$lists" | awk '$1 == "FILES" {print $2}')
+  if [ -z "$files" ]; then
+    say_once pass-runner "unit=pass-runner refused reason=manifest_empty"
+    return 1
+  fi
+  while IFS= read -r name; do
+    case "$name" in
+      */*|.|..) say_once pass-runner "unit=pass-runner refused reason=manifest_invalid"; return 1 ;;
+    esac
+    [ -f "$live/$name" ] || continue
+    if ! blob=$(git -C "$hb" hash-object -- "$live/$name"); then
+      say_once pass-runner "unit=pass-runner refused reason=live_unreadable files=$name"
+      return 1
+    fi
+    if [ -f "$root/pass-runner.drift-ack" ] && awk -v name="$name" -v blob="$blob" \
+      'NF == 2 && $1 == name && $2 == blob {found=1} END {exit !found}' "$root/pass-runner.drift-ack"; then
+      continue
+    fi
+    if ! history=$(git -C "$hb" log --raw --no-abbrev --no-renames -m --format= origin/main -- "scripts/pass-runner/$name"); then
+      say_once pass-runner "unit=pass-runner refused reason=history_unreadable files=$name"
+      return 1
+    fi
+    if printf '%s\n' "$history" | awk -v blob="$blob" \
+      '/^:/ && $4 == blob {found=1} END {exit !found}'; then
+      continue
+    fi
+    unknown="${unknown}${name} ${blob}
+"
+    names="${names}${names:+,}$name"
+    short="${short}${short:+,}${blob:0:8}"
+  done <<< "$files"
+  if [ -n "$unknown" ]; then
+    printf '%s' "$unknown" > "$root/pass-runner.drift"
+    say_once pass-runner "unit=pass-runner refused reason=live-drift files=$names live=$short"
+    return 1
+  fi
+  return 0
+}
+
 # install_launcher REV: ShipyardLauncher.app (tools/shipyard-launcher/README.md).
 # It is built, signed and notarized on the maintainer's Mac, never here, and
 # staged on this host by hand. A staged bundle is installed only when
@@ -294,11 +343,12 @@ fi
 
 if rev=$(sync_clone fleet-handbook "$handbook_remote"); then
   installed=$(cat "$root/pass-runner.rev" 2>/dev/null || echo none)
-  if [ "$rev" != "$installed" ]; then
+  if [ "$rev" != "$installed" ] && pass_runner_known; then
     out="$root/pass-runner-install-$stamp.log"
     if (cd "$root/fleet-handbook" && bash scripts/install-pass-runner.sh) >"$out" 2>&1; then
+      rm -f "$root/pass-runner.drift-ack" "$root/pass-runner.drift"
       echo "$rev" > "$root/pass-runner.rev"
-      say "unit=pass-runner installed rev=$rev from=$installed"
+      say_once pass-runner "unit=pass-runner installed rev=$rev from=$installed"
     else
       say "unit=pass-runner refused rev=$rev rc=$? installed=$installed log=$out"
     fi
