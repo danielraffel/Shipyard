@@ -10,9 +10,9 @@
 //! a run. Only a run whose event is `merge_group`, that has not completed,
 //! whose branch is a queue branch of this base, and whose head is not a
 //! current queue entry's group head is a suspect; the ref is then read in the
-//! same pass, and only a `404` (confirmed absent) makes it an orphan. A ref
-//! that exists or could not be read leaves the run alone and says so. `push`
-//! and `pull_request` runs are never touched.
+//! same pass. A complete matching-refs listing is the authority: a malformed
+//! or unreadable listing leaves every run alone. `push` and `pull_request`
+//! runs are never touched.
 //!
 //! Each cancel runs under the run mutation guard and is recorded in
 //! `<state>/base-health/orphan-cancels.jsonl`; a run already cancelled is not
@@ -21,8 +21,6 @@
 //!
 //! Reads: one complete queue-ref listing and bounded job lists for active
 //! merge-group runs. The default `dry-run` policy is the shadow mode.
-
-#![allow(dead_code)] // legacy per-ref decision helpers remain for fixture compatibility
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
@@ -39,7 +37,6 @@ use crate::merge_steward::StewardRun;
 /// Cancel receipts, one JSON line each.
 const RECEIPTS_FILE: &str = "base-health/orphan-cancels.jsonl";
 const MAX_ORPHAN_CANCELLATIONS: usize = 5;
-const MAX_REF_PAGES: usize = 10;
 
 /// One cancel decision.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -48,6 +45,9 @@ pub(super) struct Receipt {
     pub(super) repo: String,
     /// The workflow run.
     pub(super) run_id: u64,
+    /// The workflow run attempt.
+    #[serde(default)]
+    pub(super) run_attempt: u64,
     /// Its queue branch.
     pub(super) branch: String,
     /// Its head.
@@ -58,59 +58,51 @@ pub(super) struct Receipt {
     pub(super) outcome: String,
 }
 
-/// What the fresh ref read said.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum RefState {
-    /// `404`: the branch is gone.
-    Absent,
-    /// The branch exists.
-    Present,
-    /// The read failed some other way.
-    Unread(String),
-}
-
-/// Read the complete queue-ref namespace in one bounded, paginated snapshot.
-/// A full page at the bound is treated as truncated and is never used to
-/// authorize a cancellation.
+/// Read the complete queue-ref namespace in one authoritative snapshot.
 pub(super) fn matching_queue_refs(
     actions: &crate::cloud::GitHubActions,
     repo: &str,
     base: &str,
 ) -> Result<BTreeSet<String>, String> {
-    let mut refs = BTreeSet::new();
-    for page in 1..=MAX_REF_PAGES {
-        let value = actions
-            .run_gh(&[
-                "api".to_owned(),
-                format!(
-                    "repos/{repo}/git/matching-refs/heads/gh-readonly-queue/{base}/?per_page=100&page={page}"
-                ),
-            ])
-            .map_err(|error| error.to_string())?;
-        let rows = value
-            .parse::<serde_json::Value>()
-            .map_err(|error| format!("queue ref listing was not JSON: {error}"))?
-            .as_array()
-            .cloned()
-            .ok_or_else(|| "queue ref listing was not an array".to_owned())?;
-        for row in &rows {
-            let name = row
-                .get("ref")
+    let value = actions
+        .run_gh(&[
+            "api".to_owned(),
+            format!(
+                "repos/{repo}/git/matching-refs/heads/gh-readonly-queue/{}/",
+                percent_encode_component(base)
+            ),
+        ])
+        .map_err(|error| error.to_string())?;
+    parse_matching_queue_refs(&value)
+}
+
+fn parse_matching_queue_refs(value: &str) -> Result<BTreeSet<String>, String> {
+    let rows = value
+        .parse::<serde_json::Value>()
+        .map_err(|error| format!("queue ref listing was not JSON: {error}"))?
+        .as_array()
+        .cloned()
+        .ok_or_else(|| "queue ref listing was not an array".to_owned())?;
+    rows.iter()
+        .map(|row| {
+            row.get("ref")
                 .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| "queue ref listing contained a malformed ref".to_owned())?;
-            refs.insert(name.trim_start_matches("refs/heads/").to_owned());
-        }
-        if rows.len() < 100 {
-            return Ok(refs);
-        }
-        if page == MAX_REF_PAGES {
-            return Err(format!(
-                "queue ref listing exceeds {} entries; refusing a partial snapshot",
-                MAX_REF_PAGES * 100
-            ));
-        }
-    }
-    unreachable!("bounded queue-ref pagination returns from every page")
+                .map(|name| name.trim_start_matches("refs/heads/").to_owned())
+                .ok_or_else(|| "queue ref listing contained a malformed ref".to_owned())
+        })
+        .collect()
+}
+
+fn percent_encode_component(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(byte).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
 }
 
 fn age_minutes(run: &StewardRun, now: DateTime<Utc>) -> i64 {
@@ -129,6 +121,8 @@ fn orphan_candidates<'a>(
     runs: &'a [StewardRun],
     base: &str,
     refs: &BTreeSet<String>,
+    live_heads: &BTreeSet<String>,
+    unreadable_jobs: &BTreeSet<u64>,
     now: DateTime<Utc>,
 ) -> Vec<&'a StewardRun> {
     let prefix = format!("gh-readonly-queue/{base}/");
@@ -139,6 +133,8 @@ fn orphan_candidates<'a>(
                     || run.status.eq_ignore_ascii_case("in_progress"))
                 && run.head_branch.starts_with(&prefix)
                 && !refs.contains(&run.head_branch)
+                && !live_heads.contains(&run.head_sha.to_ascii_lowercase())
+                && !unreadable_jobs.contains(&run.id)
                 && !is_phantom(run, now)
         })
         .collect()
@@ -151,6 +147,7 @@ pub(super) fn decide_from_refs(
     state_dir: Option<&Path>,
     observation: &RepoObservation,
     refs: Option<&BTreeSet<String>>,
+    unreadable_jobs: &BTreeSet<u64>,
     acts: &dyn Acts,
     now: DateTime<Utc>,
 ) -> Vec<String> {
@@ -163,14 +160,27 @@ pub(super) fn decide_from_refs(
     let receipts = state_dir.map(load).unwrap_or_default();
     let mut lines = Vec::new();
     let mut attempted = 0;
-    for run in orphan_candidates(&observation.runs, &observation.base, refs, now) {
+    let live_heads = observation
+        .merge_group_heads
+        .values()
+        .map(|head| head.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    for run in orphan_candidates(
+        &observation.runs,
+        &observation.base,
+        refs,
+        &live_heads,
+        unreadable_jobs,
+        now,
+    ) {
         if attempted >= MAX_ORPHAN_CANCELLATIONS {
             break;
         }
-        if receipts
-            .iter()
-            .any(|receipt| receipt.run_id == run.id && receipt.outcome == "cancelled")
-        {
+        if receipts.iter().any(|receipt| {
+            receipt.run_id == run.id
+                && receipt.run_attempt == run.run_attempt
+                && receipt.outcome == "cancelled"
+        }) {
             continue;
         }
         let age = age_minutes(run, now);
@@ -198,12 +208,18 @@ pub(super) fn decide_from_refs(
             let receipt = Receipt {
                 repo: observation.repo.clone(),
                 run_id: run.id,
+                run_attempt: run.run_attempt,
                 branch: run.head_branch.clone(),
                 head_sha: run.head_sha.clone(),
                 at: now.to_rfc3339(),
                 outcome: outcome.clone(),
             };
-            let _ = append(state_dir, &receipt);
+            if let Err(error) = append(state_dir, &receipt) {
+                lines.push(format!(
+                    "orphan_cancel: run {} receipt not recorded: {error}",
+                    run.id
+                ));
+            }
         }
         lines.push(format!(
             "orphan_cancel: run {} {} ref={} age={age}: {outcome}",
@@ -211,34 +227,6 @@ pub(super) fn decide_from_refs(
         ));
     }
     lines
-}
-
-/// Classify a ref read: only GitHub's `404` is absence.
-pub(super) fn ref_state(result: &Result<String, String>) -> RefState {
-    match result {
-        Ok(_) => RefState::Present,
-        Err(error) if error.to_ascii_lowercase().contains("http 404") => RefState::Absent,
-        Err(error) => RefState::Unread(error.clone()),
-    }
-}
-
-/// Runs that may be orphaned: unfinished `merge_group` runs on this base's
-/// queue branches whose head is no current entry's group head.
-pub(super) fn suspects(observation: &RepoObservation) -> Vec<&StewardRun> {
-    let prefix = format!("gh-readonly-queue/{}/", observation.base);
-    let live = observation
-        .merge_group_heads
-        .values()
-        .map(|head| head.to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
-    observation
-        .runs
-        .iter()
-        .filter(|run| run.event == "merge_group")
-        .filter(|run| !run.status.eq_ignore_ascii_case("completed"))
-        .filter(|run| run.head_branch.starts_with(&prefix))
-        .filter(|run| !live.contains(&run.head_sha.to_ascii_lowercase()))
-        .collect()
 }
 
 fn load(state_dir: &Path) -> Vec<Receipt> {
@@ -269,95 +257,12 @@ fn append(state_dir: &Path, receipt: &Receipt) -> Result<(), String> {
 
 /// The acts a pass can take, kept apart so the decision is testable.
 pub(super) trait Acts {
-    /// Read the queue branch's ref.
-    fn read_ref(&self, branch: &str) -> Result<String, String>;
     /// Cancel the run under the mutation guard; `Ok` once GitHub accepted.
     fn cancel(&self, run: &StewardRun) -> Result<(), String>;
     /// Why a host autonomy clamp, re-read now, stops the next cancel.
     fn clamped(&self) -> Option<String> {
         None
     }
-}
-
-/// Decide and, under `on`, act on every suspect. Returns the report lines.
-pub(super) fn decide(
-    mode: PoisonHold,
-    state_dir: Option<&Path>,
-    observation: &RepoObservation,
-    acts: &dyn Acts,
-    now: DateTime<Utc>,
-) -> Vec<String> {
-    if mode == PoisonHold::Off {
-        return Vec::new();
-    }
-    let receipts = state_dir.map(load).unwrap_or_default();
-    let mut lines = Vec::new();
-    let mut refs: std::collections::BTreeMap<String, RefState> = std::collections::BTreeMap::new();
-    for run in suspects(observation) {
-        if receipts
-            .iter()
-            .any(|receipt| receipt.run_id == run.id && receipt.outcome == "cancelled")
-        {
-            lines.push(format!(
-                "orphan_cancel: run {} on {} already cancelled",
-                run.id, run.head_branch
-            ));
-            continue;
-        }
-        let state = refs
-            .entry(run.head_branch.clone())
-            .or_insert_with(|| ref_state(&acts.read_ref(&run.head_branch)))
-            .clone();
-        match state {
-            RefState::Present => continue,
-            RefState::Unread(error) => {
-                lines.push(format!(
-                    "orphan_cancel: run {} on {}: ref unread, left running: {error}",
-                    run.id, run.head_branch
-                ));
-                continue;
-            }
-            RefState::Absent => {}
-        }
-        let (true, Some(state_dir)) = (mode == PoisonHold::On, state_dir) else {
-            lines.push(format!(
-                "orphan_cancel: would cancel run {} ({}) on {}: its queue branch is gone",
-                run.id, run.workflow, run.head_branch
-            ));
-            continue;
-        };
-        // Re-read right before each cancel: a clamp written since the pass
-        // started stops this one and the rest, and records nothing.
-        if let Some(why) = acts.clamped() {
-            lines.push(format!(
-                "orphan_cancel: would cancel run {} ({}) on {}: autonomy clamp: {why}",
-                run.id, run.workflow, run.head_branch
-            ));
-            continue;
-        }
-        let outcome = match acts.cancel(run) {
-            Ok(()) => "cancelled".to_owned(),
-            Err(error) => format!("failed: {error}"),
-        };
-        let receipt = Receipt {
-            repo: observation.repo.clone(),
-            run_id: run.id,
-            branch: run.head_branch.clone(),
-            head_sha: run.head_sha.clone(),
-            at: now.to_rfc3339(),
-            outcome: outcome.clone(),
-        };
-        let recorded = append(state_dir, &receipt)
-            .err()
-            .map_or_else(String::new, |error| {
-                format!(" (receipt not recorded: {error})")
-            });
-        lines.push(format!(
-            "orphan_cancel: run {} ({}) on {}: {outcome}{recorded}",
-            run.id, run.workflow, run.head_branch
-        ));
-    }
-    lines
 }
 
 struct GitHubActs<'a> {
@@ -370,15 +275,6 @@ struct GitHubActs<'a> {
 impl Acts for GitHubActs<'_> {
     fn clamped(&self) -> Option<String> {
         (self.clamp_now)()
-    }
-
-    fn read_ref(&self, branch: &str) -> Result<String, String> {
-        self.actions
-            .run_gh(&[
-                "api".to_owned(),
-                format!("repos/{}/git/ref/heads/{branch}", self.observation.repo),
-            ])
-            .map_err(|error| error.to_string())
     }
 
     fn cancel(&self, run: &StewardRun) -> Result<(), String> {
@@ -410,6 +306,7 @@ impl Acts for GitHubActs<'_> {
 }
 
 /// The pass step.
+#[allow(clippy::too_many_lines)]
 pub(super) fn run(
     mode: PoisonHold,
     actions: &crate::cloud::GitHubActions,
@@ -418,18 +315,39 @@ pub(super) fn run(
     observation: &RepoObservation,
     clamp_now: &dyn Fn() -> Option<String>,
 ) -> Vec<String> {
-    if !observation.merge_queue {
+    if mode == PoisonHold::Off || !observation.merge_queue {
         return Vec::new();
     }
     // A pass that does not apply never writes or cancels.
     let mode = if apply { mode } else { mode.min_dry_run() };
     let refs = matching_queue_refs(actions, &observation.repo, &observation.base).ok();
+    let Some(refs) = refs else {
+        return decide_from_refs(
+            mode,
+            None,
+            observation,
+            None,
+            &BTreeSet::new(),
+            &GitHubActs {
+                actions,
+                control,
+                observation,
+                clamp_now,
+            },
+            Utc::now(),
+        );
+    };
     let mut observed = observation.clone();
+    let mut unreadable_jobs = BTreeSet::new();
     // A zero-job queued run older than a day is GitHub's uncancellable
     // phantom. Fetch jobs before classifying it; an unreadable jobs response
     // is conservatively treated as non-phantom.
     for run in &mut observed.runs {
-        if run.event != "merge_group" {
+        if run.event != "merge_group"
+            || !run.status.eq_ignore_ascii_case("queued")
+            || age_minutes(run, Utc::now()) <= 24 * 60
+            || refs.contains(&run.head_branch)
+        {
             continue;
         }
         let result = actions.run_gh(&[
@@ -479,14 +397,9 @@ pub(super) fn run(
                     })
                     .collect();
             }
-            None => run.jobs.push(crate::merge_steward::StewardJob {
-                id: 0,
-                name: "jobs-unreadable".to_owned(),
-                status: "unknown".to_owned(),
-                conclusion: None,
-                labels: Vec::new(),
-                runner_name: None,
-            }),
+            None => {
+                unreadable_jobs.insert(run.id);
+            }
         }
     }
     decide_from_refs(
@@ -497,7 +410,8 @@ pub(super) fn run(
             None
         },
         &observed,
-        refs.as_ref(),
+        Some(&refs),
+        &unreadable_jobs,
         &GitHubActs {
             actions,
             control,
@@ -512,6 +426,7 @@ pub(super) fn run(
 mod tests {
     use super::*;
     use crate::merge_steward::StewardJob;
+    use std::collections::BTreeMap;
 
     fn run(id: u64, event: &str, status: &str, branch: &str, created_at: &str) -> StewardRun {
         StewardRun {
@@ -548,9 +463,27 @@ mod tests {
             &now.to_rfc3339(),
         )];
         let refs = BTreeSet::from([present]);
-        assert!(orphan_candidates(&runs, "main", &refs, now).is_empty());
+        assert!(
+            orphan_candidates(
+                &runs,
+                "main",
+                &refs,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                now
+            )
+            .is_empty()
+        );
         assert_eq!(
-            orphan_candidates(&runs, "main", &BTreeSet::new(), now).len(),
+            orphan_candidates(
+                &runs,
+                "main",
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                now
+            )
+            .len(),
             1
         );
     }
@@ -574,7 +507,17 @@ mod tests {
             "gh-readonly-queue/main/pr-2-b",
             &old,
         );
-        assert!(orphan_candidates(&[phantom, push], "main", &BTreeSet::new(), now).is_empty());
+        assert!(
+            orphan_candidates(
+                &[phantom, push],
+                "main",
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                now
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -592,9 +535,95 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(
-            orphan_candidates(&runs, "main", &BTreeSet::new(), now).len(),
+            orphan_candidates(
+                &runs,
+                "main",
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                now
+            )
+            .len(),
             8
         );
         assert_eq!(MAX_ORPHAN_CANCELLATIONS, 5);
+    }
+
+    #[test]
+    fn matching_refs_requires_a_rest_array_with_ref_fields() {
+        assert!(parse_matching_queue_refs("{\"message\":\"Not Found\"}").is_err());
+        assert!(parse_matching_queue_refs("[]").is_ok());
+        assert!(parse_matching_queue_refs("[{\"node_id\":\"x\"}]").is_err());
+        let refs = parse_matching_queue_refs(
+            "[{\"ref\":\"refs/heads/gh-readonly-queue/main/pr-1-a\",\"node_id\":\"x\",\"url\":\"u\",\"object\":{\"sha\":\"a\"}}]",
+        )
+        .expect("REST matching-refs shape");
+        assert!(refs.contains("gh-readonly-queue/main/pr-1-a"));
+    }
+
+    struct FakeActs {
+        result: Result<(), String>,
+        cancels: std::cell::RefCell<Vec<u64>>,
+    }
+
+    impl Acts for FakeActs {
+        fn cancel(&self, run: &StewardRun) -> Result<(), String> {
+            self.cancels.borrow_mut().push(run.id);
+            self.result.clone()
+        }
+    }
+
+    #[test]
+    fn decide_from_refs_enforces_live_heads_cap_and_receipt_attempts() {
+        let now = Utc::now();
+        let mut observation = RepoObservation {
+            repo: "owner/repo".to_owned(),
+            base: "main".to_owned(),
+            allow_auto_merge: true,
+            merge_queue: true,
+            required_checks: Vec::new(),
+            prs: Vec::new(),
+            runs: (0..7)
+                .map(|id| {
+                    let mut run = run(
+                        id,
+                        "merge_group",
+                        "in_progress",
+                        &format!("gh-readonly-queue/main/pr-{id}-a"),
+                        &now.to_rfc3339(),
+                    );
+                    run.head_sha = if id == 0 {
+                        "b".repeat(40)
+                    } else {
+                        "a".repeat(40)
+                    };
+                    run
+                })
+                .collect(),
+            merge_group_heads: BTreeMap::from([(1, "b".repeat(40))]),
+            merge_group_enqueued_at: BTreeMap::new(),
+            base_sha: None,
+            capacity_preemption_policy: crate::merge_steward::CapacityPreemptionPolicy::disabled(),
+            preemption_error: None,
+        };
+        observation.runs[6].run_attempt = 2;
+        let acts = FakeActs {
+            result: Ok(()),
+            cancels: std::cell::RefCell::default(),
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _ = decide_from_refs(
+            PoisonHold::On,
+            Some(dir.path()),
+            &observation,
+            Some(&BTreeSet::new()),
+            &BTreeSet::new(),
+            &acts,
+            now,
+        );
+        assert_eq!(acts.cancels.borrow().len(), MAX_ORPHAN_CANCELLATIONS);
+        let receipts = load(dir.path());
+        assert_eq!(receipts.len(), MAX_ORPHAN_CANCELLATIONS);
+        assert!(receipts.iter().all(|receipt| receipt.run_attempt == 1));
     }
 }

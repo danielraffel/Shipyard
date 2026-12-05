@@ -1712,7 +1712,7 @@ pub(super) fn run_id_from_url(url: &str) -> Option<u64> {
 
 pub(super) fn active_runs(actions: &GitHubActions, repo: &str) -> Result<Vec<StewardRun>, String> {
     let mut all = Vec::new();
-    for status in ["queued", "waiting", "pending", "requested", "in_progress"] {
+    for status in ["queued", "in_progress"] {
         for page in 1..=10 {
             let value = gh_json(
                 actions,
