@@ -25,6 +25,36 @@ is ready to be handed to GitHub*. TartCI supplies the machines the tests run on.
 Nobody arms, enqueues, or merges by hand. Each step has one owner, and each
 owner only acts on evidence about the exact commit in front of it.
 
+### Queue brake for repeated merge-group failures
+
+The steward can pause admission after two distinct merge groups for different
+pull requests fail the same required check within 60 minutes. The brake keys
+only on the required check name from the repository ruleset, the completed
+check-run conclusion, the GitHub merge-group ref and PR number, and the
+steward's own `base..head` compare. It never reads job logs or test names.
+
+Configure it on the base branch (the default is deliberately inert):
+
+```toml
+[auto_merge.queue_brake]
+mode = "off" # off | shadow | apply
+```
+
+While engaged, `apply` makes no new admissions and refuses an ejected PR's
+merge-only re-admit with `held:queue_brake (merge-only re-admit)`. A PR whose
+own diff changed also waits: the brake blocks all new admissions until release.
+`shadow` computes `would_brake` and `would_refuse_readmit` while changing
+nothing. A successful merge-group run for that required check releases the
+brake, or the lead can write the current engagement id to
+`<state>/queue-brake/<repo>.release`; stale ids are ignored. The lead is paged
+once per engagement through the existing dwell-page path (or an `INCIDENT`
+line is emitted for the alarm reader when that path is unavailable).
+
+Track the operational proxy beside the brake: count repeat ejections per
+incident (about 10--25 today, target 2 or fewer) and GPU minutes spent on
+doomed groups. Those measures show whether the pause is preventing cascade
+waste rather than merely changing queue throughput.
+
 ## Who does what
 
 - **GitHub** owns pull requests, required checks, the merge queue, and the

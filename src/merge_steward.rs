@@ -16,6 +16,7 @@ pub mod ejection_guards;
 pub mod flake_requeue;
 pub mod mq_stall;
 pub mod next_admit;
+pub mod queue_brake;
 pub mod stale_merge_ref;
 pub use ejection_guards::EjectionGuards;
 
