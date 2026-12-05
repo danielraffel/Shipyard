@@ -174,6 +174,9 @@ pub struct Context {
     /// corroboration. Contract row 34
     /// requires these to remain a real failure with an explicit explanation.
     pub merge_group_history_seen: bool,
+    /// Why GitHub history could not be read. This is surfaced in the detail
+    /// and never produces flake evidence.
+    pub history_error: Option<String>,
     /// Lines that mean the head is behind the protected base (config
     /// `diagnose.stale_base_markers`).
     pub stale_markers: Vec<Regex>,

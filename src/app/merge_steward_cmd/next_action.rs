@@ -370,6 +370,11 @@ fn callers_move(kind: &str, facts: &Facts<'_>, stall: &Stall) -> Option<NextActi
                  and a dispatched run is not in the pull request's check rollup."
             ),
         ),
+        "required_failed" if arg.contains("flake_candidate") => NextAction::new(
+            Actor::Author,
+            "open a ci:flake owner issue; quarantine needs 3 excusals in 7 days (contract row 34)"
+                .to_owned(),
+        ),
         "required_failed" => NextAction::new(
             Actor::Author,
             format!(

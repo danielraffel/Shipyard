@@ -275,6 +275,30 @@ pub fn classify(
     window: &[String],
     context: &Context,
 ) -> Classification {
+    let signatures = crate::diagnose::c2::extract_lines(window)
+        .into_iter()
+        .filter(|record| !record.subject.is_empty() && !record.location.is_empty())
+        .map(|record| (record.subject, record.location))
+        .collect::<std::collections::HashMap<_, _>>();
+    let signature = |test: &str| {
+        signatures.get(test).map_or_else(
+            || {
+                let matches = context
+                    .signature_history
+                    .keys()
+                    .filter(|key| key.starts_with(&format!("{test}|")))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                Some(
+                    matches
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| test.to_owned()),
+                )
+            },
+            |location| Some(format!("{test}|{location}")),
+        )
+    };
     let notes = |id: i64| context.annotations.get(&id).map_or(&[][..], Vec::as_slice);
     match job.conclusion.as_deref() {
         Some("cancelled") => return cancelled(job, step, notes(job.id)),
@@ -327,50 +351,32 @@ pub fn classify(
         {
             return Classification::new(INFRA, "infra_marker", short(hit));
         }
-    } else if tests.iter().all(|test| {
-        context.signature_history.contains_key(test)
-            || context.signature_history.keys().any(|key| {
-                key.strip_prefix(test.as_str())
-                    .is_some_and(|rest| rest.starts_with('|'))
-            })
-    }) {
+    } else if context.history_error.is_none()
+        && tests.iter().all(|test| {
+            signature(test).is_some_and(|key| context.signature_history.contains_key(&key))
+        })
+    {
         let mut prs = Vec::new();
         let mut base_failure = None;
         let eligible = tests.iter().all(|test| {
-            let base_fail = context.base_fail_runs.get(test).copied().or_else(|| {
-                context.base_fail_runs.iter().find_map(|(key, run)| {
-                    key.strip_prefix(test.as_str())
-                        .filter(|rest| rest.starts_with('|'))
-                        .map(|_| *run)
-                })
-            });
+            let key = signature(test);
+            let base_fail = key
+                .as_ref()
+                .and_then(|key| context.base_fail_runs.get(key).copied());
             if let Some(run) = base_fail {
                 base_failure = Some(run);
             }
-            let others = context
-                .signature_history
-                .get(test)
+            let others = key
+                .as_ref()
+                .and_then(|key| context.signature_history.get(key))
                 .into_iter()
                 .flatten()
-                .chain(
-                    context
-                        .signature_history
-                        .iter()
-                        .filter_map(|(key, prs)| {
-                            key.strip_prefix(test.as_str())
-                                .filter(|rest| rest.starts_with('|'))
-                                .map(|_| prs)
-                        })
-                        .flatten(),
-                )
                 .copied()
                 .collect::<std::collections::BTreeSet<_>>();
             prs.extend(others.iter().copied());
-            let base_pass = context.base_pass_runs.contains_key(test)
-                || context.base_pass_runs.keys().any(|key| {
-                    key.strip_prefix(test.as_str())
-                        .is_some_and(|rest| rest.starts_with('|'))
-                });
+            let base_pass = key
+                .as_ref()
+                .is_some_and(|key| context.base_pass_runs.contains_key(key));
             others.len() >= 2 && base_pass
         });
         if let Some(run) = base_failure {
@@ -387,27 +393,22 @@ pub fn classify(
             let base = tests
                 .iter()
                 .find_map(|test| {
-                    context.base_pass_runs.get(test).copied().or_else(|| {
-                        context.base_pass_runs.iter().find_map(|(key, run)| {
-                            key.strip_prefix(test.as_str())
-                                .filter(|rest| rest.starts_with('|'))
-                                .map(|_| *run)
-                        })
-                    })
+                    signature(test).and_then(|key| context.base_pass_runs.get(&key).copied())
                 })
                 .unwrap_or_default();
             return Classification::new(
                 FLAKE,
                 "failed_on_other_heads",
                 format!(
-                    "every failing test failed in merge groups for other PRs: PR {}; base pass run {base}",
+                    "every failing test failed on other PR heads: PR {}; main tip TEST pass run {base}",
                     named.join(", ")
                 ),
             );
         }
-    } else if tests
-        .iter()
-        .all(|test| context.history.get(test).is_some_and(|prs| !prs.is_empty()))
+    } else if context.history_error.is_none()
+        && tests
+            .iter()
+            .all(|test| context.history.get(test).is_some_and(|prs| !prs.is_empty()))
     {
         let mut prs: Vec<u64> = tests
             .iter()
@@ -432,9 +433,9 @@ pub fn classify(
             "merge-group failures are not corroboration (contract row 34)",
         );
     }
-    Classification::new(
-        REAL,
-        "default",
-        "no infra, stale-base, interruption or flake evidence",
-    )
+    let detail = context.history_error.as_ref().map_or_else(
+        || "no infra, stale-base, interruption or flake evidence".to_owned(),
+        |error| format!("history unavailable: {error}"),
+    );
+    Classification::new(REAL, "default", detail)
 }

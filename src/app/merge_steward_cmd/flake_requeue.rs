@@ -1303,13 +1303,12 @@ pub(super) fn finish(
             issue: None,
             issue_action: "would_file",
             issue_error: None,
-            incident: if prs.len() >= 3 {
+            incident: if prs.len() >= 2 {
                 let key = issue_key(repo, &class.signature.text);
                 let day = now.date_naive().to_string();
                 if state.incident_days.get(&key) == Some(&day) {
                     None
                 } else {
-                    state.incident_days.insert(key, day);
                     Some(format!(
                         "INCIDENT flake-signature {repo} {} prs={} rate={}/{} owner=CODEOWNERS",
                         class.signature.text,
@@ -1336,6 +1335,16 @@ pub(super) fn finish(
             );
         }
         status.flake_root_cause.push(cause);
+        // The incident is now in the report consumed by the relay. Record the
+        // UTC day only after that delivery payload has been emitted.
+        if let Some(last) = status.flake_root_cause.last()
+            && last.incident.is_some()
+        {
+            state.incident_days.insert(
+                issue_key(repo, &class.signature.text),
+                now.date_naive().to_string(),
+            );
+        }
     }
     status
 }
