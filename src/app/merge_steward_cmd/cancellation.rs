@@ -420,6 +420,10 @@ pub(super) fn apply_repo_plan(
         observation,
         &clamp_now,
     );
+    let orphans_cancelled = triage_lines
+        .iter()
+        .filter(|line| line.starts_with("orphan_cancel: run ") && line.ends_with(": cancelled"))
+        .count();
     triage_lines.extend(fix_reorder_step(
         &solo_gate,
         actions,
@@ -877,6 +881,7 @@ pub(super) fn apply_repo_plan(
             blocked_summary: super::blocked_on::summarize(&reports, Utc::now()),
             prs: reports,
             cancellations,
+            orphans_cancelled,
             native_auto_merge_backstop: native_arm_status,
             stale_pr_run_wedge: super::stale_pr_wedge::repo_status(
                 Some(observation),

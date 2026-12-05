@@ -47,6 +47,7 @@ impl ReadBudget {
     /// # Errors
     /// The cap is reached or the run is cached-only; the message starts with
     /// [`STOPPED_PREFIX`].
+    #[allow(deprecated)]
     pub fn admit(&self) -> Result<(), String> {
         if self.cached_only {
             self.stopped.store(true, Ordering::Relaxed);

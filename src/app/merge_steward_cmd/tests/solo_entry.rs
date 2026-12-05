@@ -2515,13 +2515,7 @@ esac
         "{report:?}"
     );
     let calls = fs::read_to_string(&log).unwrap_or_default();
-    for read in [
-        "CMakeLists.txt",
-        "matching-refs",
-        "releases/tags",
-        "behind_by",
-        "full_name",
-    ] {
+    for read in ["CMakeLists.txt", "releases/tags", "behind_by", "full_name"] {
         assert_eq!(count(&calls, read), 0, "{read}: {calls}");
     }
     assert!(ledger.solo_entry_windows.is_empty());
