@@ -71,7 +71,11 @@ mod tests {
     #[test]
     fn exact_sha_helpers_reject_case_and_length_ambiguity() {
         assert!(is_exact_lower_hex_sha1(&"a".repeat(40)));
-        assert!(!is_exact_lower_hex_sha1(&"a".repeat(64)));
+        assert!(is_exact_lower_hex_sha1(&"a".repeat(64)));
+        for width in [41, 63, 65] {
+            assert!(!is_exact_lower_hex_sha1(&"a".repeat(width)));
+        }
+        assert!(!is_exact_lower_hex_sha1(&"A".repeat(64)));
         assert!(!is_exact_lower_hex_sha1(&"A".repeat(40)));
         assert!(!is_exact_lower_hex_sha1(&"g".repeat(40)));
         assert!(!is_exact_lower_hex_sha1(&"a".repeat(39)));

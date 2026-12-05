@@ -1,5 +1,6 @@
 """Exercise the actual build script against clean SHA-1 and SHA-256 repos."""
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -8,6 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@unittest.skipUnless(shutil.which('rustc'), 'rustc is not on PATH')
 class BuildProvenanceTests(unittest.TestCase):
     def test_clean_object_formats_and_dirty_refusal(self):
         with tempfile.TemporaryDirectory() as directory:

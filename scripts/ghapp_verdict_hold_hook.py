@@ -67,8 +67,8 @@ from typing import Any, Optional
 
 HOST_ENABLE_ENV = "SHIPYARD_HOLD_DISARMS"
 HOST_ENABLE_FILE = "hold-disarms"
-HOLD_LINE = re.compile(r"^\s*verdict:\s*HOLD\s+head:\s*((?:[0-9a-f]{64}|[0-9a-f]{40}))\s*$")
-SHA = re.compile(r"(?:[0-9a-f]{64}|[0-9a-f]{40})")
+HOLD_LINE = re.compile(r"^\s*verdict:\s*HOLD\s+head:\s*((?:[0-9a-fA-F]{64}|[0-9a-fA-F]{40}))\s*$")
+SHA = re.compile(r"(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{40})")
 COMMENTS_PATH = re.compile(r"^repos/([^/]+/[^/]+)/issues/(\d+)/comments$")
 COMMENT_PATH = re.compile(r"^repos/([^/]+/[^/]+)/issues/comments/(\d+)$")
 REVIEWS_PATH = re.compile(r"^repos/([^/]+/[^/]+)/pulls/(\d+)/reviews$")

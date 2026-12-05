@@ -14,7 +14,7 @@ for layout in managed default; do
     installed_dir="$TMP/installed"
     install_args=(--managed-dir "$installed_dir")
   fi
-  HOME="$test_home" SHIPYARD_LAUNCHCTL_BIN="$FAKE_LAUNCHCTL" SHIPYARD_PLUTIL_BIN="$FAKE_PLUTIL" "$SCRIPT" --python "$(command -v python3)" --collector "$ROOT/scripts/collect_baseline.py" "${install_args[@]}" --interval 900 --install >/dev/null
+  HOME="$test_home" SHIPYARD_LAUNCHCTL_BIN="$FAKE_LAUNCHCTL" SHIPYARD_PLUTIL_BIN="$FAKE_PLUTIL" "$SCRIPT" --python "$(command -v python3)" --collector "$ROOT/scripts/collect_baseline.py" ${install_args[@]+"${install_args[@]}"} --interval 900 --install >/dev/null
   for installed_script in collect_baseline.py merge_receipt_handoff.py run_baseline_collector.py; do
     python3 -E "$installed_dir/$installed_script" --help >/dev/null
   done

@@ -292,5 +292,19 @@ class VerdictHoldHook(unittest.TestCase):
                            wrapper.index('"$guards/queue-arm-guard" "$@" || exit 1'))
 
 
+
+class HoldHeadWidths(unittest.TestCase):
+    def test_uppercase_40_and_64_hex_hold_heads_are_recognised_and_lowered(self) -> None:
+        for width in (40, 64):
+            head = "AB" * (width // 2)
+            body = f"reason\nverdict: HOLD head: {head}"
+            self.assertEqual(hook.hold_head(body), head.lower())
+
+    def test_hold_heads_of_any_other_width_are_rejected(self) -> None:
+        for width in (41, 63, 65):
+            self.assertIsNone(hook.hold_head(f"verdict: HOLD head: {'a' * width}"))
+            self.assertIsNone(hook.hold_head(f"verdict: HOLD head: {'A' * width}"))
+
+
 if __name__ == "__main__":
     unittest.main()
