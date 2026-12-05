@@ -33,9 +33,16 @@ echo "source=Notarized Developer ID"
 """
 
 FAKE_INSTALLER = """#!/bin/bash
-# Stand-in for fleet-handbook's install-pass-runner.sh.
+# Stand-in for fleet-handbook's manifest and per-file installation.
+files=$(cd scripts/pass-runner && ls -1)
+if [ "${1:-}" = --print-lists ]; then
+  for f in $files; do echo "FILES $f"; done
+  exit 0
+fi
 [ -f "$(dirname "$0")/FAIL" ] && { echo "self-test failed" >&2; exit 3; }
-echo "$(git rev-parse --short=12 HEAD)" >> "$FLEET_PASS_LIVE/installs"
+live="${FLEET_PASS_LIVE:-$HOME/.local/share/shipyard-steward/pass-runner}"
+for f in $files; do cp "scripts/pass-runner/$f" "$live/$f"; done
+echo "$(git rev-parse --short=12 HEAD)" >> "$live/installs"
 """
 
 FAKE_LOOP_INSTALLER = """#!/bin/bash
@@ -195,6 +202,98 @@ class FleetDeployTests(unittest.TestCase):
         git(self.t / "fleet-handbook-work", "commit", "-q", "-m", "fix")
         git(self.t / "fleet-handbook-work", "push", "-q", "origin", "main")
         self.run_deploy()
+        self.assertEqual(len(self.installs()), 1)
+
+    def live_blob(self, name):
+        return subprocess.check_output(
+            ["git", "hash-object", str(self.live / name)], text=True).strip()
+
+    def seed_drift(self):
+        (self.live / "pr_trust.py").write_text("TRUST = 'local fix'\n")
+        (self.live / "other.sh").write_text("old main\n")
+        self.commit("fleet-handbook", "scripts/pass-runner/other.sh", "old main\n")
+        self.commit("fleet-handbook", "scripts/pass-runner/other.sh", "new main\n")
+        return {p.name: p.read_bytes() for p in self.live.iterdir()}
+
+    def assert_drift_refused(self, before):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        self.assertEqual({p.name: p.read_bytes() for p in self.live.iterdir()}, before)
+        root = self.t / "deploy"
+        self.assertFalse((root / "pass-runner.rev").exists())
+        blob = self.live_blob("pr_trust.py")
+        self.assertEqual((root / "pass-runner.drift").read_text(), f"pr_trust.py {blob}\n")
+        self.assertIn(f"unit=pass-runner refused reason=live-drift files=pr_trust.py live={blob[:8]}",
+                      self.log.read_text())
+
+    def test_unknown_live_file_refuses_entire_unit(self):
+        before = self.seed_drift()
+        self.assert_drift_refused(before)
+        self.assert_drift_refused(before)
+        self.assertEqual(self.log.read_text().count("reason=live-drift"), 1)
+        (self.live / "pr_trust.py").write_text("another local fix\n")
+        before["pr_trust.py"] = (self.live / "pr_trust.py").read_bytes()
+        self.assert_drift_refused(before)
+        self.assertEqual(self.log.read_text().count("reason=live-drift"), 2)
+
+    def test_wrong_ack_still_refuses_entire_unit(self):
+        before = self.seed_drift()
+        ack = self.t / "deploy" / "pass-runner.drift-ack"
+        ack.parent.mkdir()
+        ack.write_text("pr_trust.py " + "0" * 40 + "\n")
+        self.assert_drift_refused(before)
+        self.assertTrue(ack.exists())
+
+    def test_exact_ack_installs_once_and_clears_marker(self):
+        before = self.seed_drift()
+        self.assert_drift_refused(before)
+        ack = self.t / "deploy" / "pass-runner.drift-ack"
+        ack.write_text(f"pr_trust.py {self.live_blob('pr_trust.py')}\n")
+        self.run_deploy()
+        self.assertEqual((self.live / "pr_trust.py").read_text(), "TRUST = 1\n")
+        self.assertEqual((self.live / "other.sh").read_text(), "new main\n")
+        self.assertFalse(ack.exists())
+        self.assertFalse((ack.parent / "pass-runner.drift").exists())
+        self.assertTrue((ack.parent / "pass-runner.rev").exists())
+        self.run_deploy()
+        self.assertEqual(len(self.installs()), 1)
+
+    def test_older_main_live_file_is_known(self):
+        (self.live / "pr_trust.py").write_text("TRUST = 1\n")
+        self.commit("fleet-handbook", "scripts/pass-runner/pr_trust.py", "TRUST = 2\n")
+        self.run_deploy()
+        self.assertEqual((self.live / "pr_trust.py").read_text(), "TRUST = 2\n")
+        self.assertEqual(len(self.installs()), 1)
+
+    def test_content_known_only_at_another_path_is_refused(self):
+        before = self.seed_drift()
+        self.commit("fleet-handbook", "scripts/pass-runner/elsewhere.py",
+                    (self.live / "pr_trust.py").read_text())
+        self.assert_drift_refused(before)
+
+    def test_ack_is_retained_after_install_failure(self):
+        self.seed_drift()
+        ack = self.t / "deploy" / "pass-runner.drift-ack"
+        ack.parent.mkdir()
+        ack.write_text(f"pr_trust.py {self.live_blob('pr_trust.py')}\n")
+        self.commit("fleet-handbook", "scripts/FAIL", "1\n")
+        self.run_deploy()
+        self.assertTrue(ack.exists())
+        self.assertFalse((ack.parent / "pass-runner.rev").exists())
+        self.assertEqual(self.installs(), [])
+
+    def test_default_live_directory_is_guarded(self):
+        before = self.seed_drift()
+        default = self.t / ".local/share/shipyard-steward/pass-runner"
+        default.parent.mkdir(parents=True, exist_ok=True)
+        self.live.rename(default)
+        self.live = default
+        self.env.pop("FLEET_PASS_LIVE")
+        self.assert_drift_refused(before)
+
+    def test_brand_new_file_installs(self):
+        self.commit("fleet-handbook", "scripts/pass-runner/new.py", "new file\n")
+        self.run_deploy()
+        self.assertEqual((self.live / "new.py").read_text(), "new file\n")
         self.assertEqual(len(self.installs()), 1)
 
     def loop_installs(self):
