@@ -310,3 +310,28 @@ fn annotate_carries_a_ci_cause_record_for_each_failing_required_job() {
         serde_json::from_str(text.lines().nth(1).expect("a record")).expect("record");
     assert_eq!(record, causes[0]);
 }
+
+#[test]
+fn history_from_github_uses_encoded_cutoff_and_reports_truncation() {
+    let calls = std::sync::Mutex::new(Vec::<String>::new());
+    let read = |args: &[String]| {
+        calls.lock().unwrap().push(args.join(" "));
+        Ok(serde_json::json!({"workflow_runs": [], "total_count": 101}).to_string())
+    };
+    let error = history_from_github(
+        &read,
+        "o/r",
+        &["TEST".to_owned()],
+        None,
+        chrono::DateTime::parse_from_rfc3339("2026-12-04T12:00:00+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+    )
+    .expect_err("truncated history must fail closed");
+    assert!(error.contains("skipped"));
+    let query = &calls.lock().unwrap()[0];
+    assert!(
+        query.contains("created=%3E%3D2026-12-03T12%3A00%3A00%2B00%3A00"),
+        "{query}"
+    );
+}

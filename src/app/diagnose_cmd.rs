@@ -129,6 +129,19 @@ pub(super) fn diagnose_command<W: Write>(
     }
     let this_pr = args.pr.or_else(|| target.jobs.iter().find_map(queue_pr));
     context.history = load_history(state_dir, &repo, &args.base, this_pr, Utc::now());
+    context.merge_group_history_seen = target.jobs.iter().any(|job| {
+        job.head_branch
+            .as_deref()
+            .is_some_and(|branch| branch.starts_with("gh-readonly-queue/"))
+    });
+    match history_from_github(&read, &repo, &target.required, this_pr, Utc::now()) {
+        Ok(history) => {
+            context.signature_history = history.signatures;
+            context.base_pass_runs = history.base_pass_runs;
+            context.base_fail_runs = history.base_fail_runs;
+        }
+        Err(error) => context.history_error = Some(error),
+    }
     let logs = read_logs(&read, &repo, &target);
 
     let mut doc = diagnose::build(
@@ -635,7 +648,28 @@ pub(super) fn diagnose_runs(
         annotations.insert(id, messages);
     }
     let logs = read_logs(read, repo, &target);
-    let doc = diagnose_gathered(&target.jobs, &logs, annotations, required);
+    let mut context = Context::new();
+    context.annotations = annotations;
+    context.merge_group_history_seen = target.jobs.iter().any(|job| {
+        job.head_branch
+            .as_deref()
+            .is_some_and(|branch| branch.starts_with("gh-readonly-queue/"))
+    });
+    match history_from_github(
+        read,
+        repo,
+        required,
+        target.jobs.iter().find_map(queue_pr),
+        Utc::now(),
+    ) {
+        Ok(history) => {
+            context.signature_history = history.signatures;
+            context.base_pass_runs = history.base_pass_runs;
+            context.base_fail_runs = history.base_fail_runs;
+        }
+        Err(error) => context.history_error = Some(error),
+    }
+    let doc = diagnose::build(&target.jobs, &logs, required, &context, DECISION_MAX_BYTES);
     Ok((doc, target.jobs))
 }
 
@@ -693,6 +727,231 @@ pub(super) fn history_from_ledger(
     }
     out.into_iter()
         .map(|(test, prs)| (test, prs.into_iter().collect()))
+        .collect()
+}
+
+/// GitHub's pull-request-head evidence for the diagnosis classifier. All maps are
+/// populated in one bounded pass; callers discard the whole value on any API
+/// or fixture-shape error so a partial read can never create a flake.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct GithubHistory {
+    pub(super) signatures: HashMap<String, Vec<u64>>,
+    pub(super) base_pass_runs: HashMap<String, u64>,
+    pub(super) base_fail_runs: HashMap<String, u64>,
+}
+
+const MAX_HISTORY_RUNS: usize = 100;
+const MAX_HISTORY_JOB_LOGS: usize = 100;
+const MAX_HISTORY_PAGES: usize = 4;
+
+/// Read recent pull-request head runs and their failing required-job logs.
+/// Every response is paginated and bounded; an incomplete history is an error.
+#[allow(clippy::too_many_lines)]
+pub(super) fn history_from_github(
+    read: &Read<'_>,
+    repo: &str,
+    required: &[String],
+    this_pr: Option<u64>,
+    now: DateTime<Utc>,
+) -> Result<GithubHistory, String> {
+    let cutoff = encode_path_segment(&(now - Duration::hours(HISTORY_HOURS)).to_rfc3339());
+    let (rows, skipped) = paged_rows(
+        read,
+        &format!("repos/{repo}/actions/runs?event=pull_request&created=%3E%3D{cutoff}"),
+        "workflow_runs",
+        MAX_HISTORY_RUNS,
+    )?;
+    if skipped > 0 {
+        return Err(format!(
+            "history cap reached; skipped {skipped} pull-request runs"
+        ));
+    }
+    let mut out = GithubHistory::default();
+    let mut jobs_cache: HashMap<u64, Vec<Job>> = HashMap::new();
+    let mut touched_cache: HashMap<u64, bool> = HashMap::new();
+    let mut signatures = BTreeSet::new();
+    let mut logs_read = 0usize;
+    for run in &rows {
+        if run.get("event").and_then(Value::as_str) != Some("pull_request") {
+            continue;
+        }
+        let Some(run_id) = run.get("id").and_then(Value::as_u64) else {
+            return Err("pull-request run has no numeric id".to_owned());
+        };
+        let prs = run
+            .get("pull_requests")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|pr| pr.get("number").and_then(Value::as_u64))
+            .collect::<BTreeSet<_>>();
+        // A multi-PR run or queue branch is group evidence, never head evidence.
+        if prs.len() != 1
+            || run
+                .get("head_branch")
+                .and_then(Value::as_str)
+                .is_some_and(|b| b.starts_with("gh-readonly-queue/"))
+        {
+            continue;
+        }
+        let pr = *prs.iter().next().expect("one PR");
+        if Some(pr) == this_pr {
+            continue;
+        }
+        let jobs = if let Some(jobs) = jobs_cache.get(&run_id) {
+            jobs.clone()
+        } else {
+            let jobs = read_jobs(read, repo, run_id)?;
+            jobs_cache.insert(run_id, jobs.clone());
+            jobs
+        };
+        for job in jobs.iter().filter(|job| {
+            required.contains(&job.name)
+                && !job.name.to_ascii_lowercase().contains("pr-fast")
+                && !job.name.to_ascii_lowercase().contains("drift-fast")
+                && job.conclusion.as_deref() == Some("failure")
+                && !job.steps().is_empty()
+        }) {
+            if logs_read >= MAX_HISTORY_JOB_LOGS {
+                return Err("history cap reached; skipped failing job logs".to_owned());
+            }
+            logs_read += 1;
+            let id = u64::try_from(job.id).map_err(|_| "negative job id".to_owned())?;
+            let log = fetch_job_log(read, repo, id)?;
+            for signature in signatures_from_log(&log) {
+                let file = signature.split('|').nth(1).unwrap_or_default();
+                let touched = if let Some(value) = touched_cache.get(&pr) {
+                    *value
+                } else {
+                    let (files, skipped) =
+                        paged_rows(read, &format!("repos/{repo}/pulls/{pr}/files"), "", 500)?;
+                    if skipped > 0 {
+                        return Err(format!(
+                            "history cap reached; skipped {skipped} files of PR {pr}"
+                        ));
+                    }
+                    let source_dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
+                    let value = files
+                        .iter()
+                        .filter_map(|row| row.get("filename").and_then(Value::as_str))
+                        .any(|path| {
+                            path == file
+                                || (!source_dir.is_empty()
+                                    && path.starts_with(&format!("{source_dir}/")))
+                                || path.starts_with(".github/workflows/")
+                        });
+                    touched_cache.insert(pr, value);
+                    value
+                };
+                if !touched {
+                    signatures.insert((signature, pr));
+                }
+            }
+        }
+    }
+    for (signature, pr) in signatures {
+        out.signatures.entry(signature).or_default().push(pr);
+    }
+    let (main_rows, skipped) = paged_rows(
+        read,
+        &format!("repos/{repo}/actions/runs?event=push&branch=main&created=%3E%3D{cutoff}"),
+        "workflow_runs",
+        MAX_HISTORY_RUNS,
+    )?;
+    if skipped > 0 {
+        return Err(format!("history cap reached; skipped {skipped} main runs"));
+    }
+    let main_tip = main_rows
+        .first()
+        .and_then(|run| run.get("head_sha").and_then(Value::as_str))
+        .ok_or_else(|| "main runs response has no tip head_sha".to_owned())?
+        .to_owned();
+    for run in &main_rows {
+        if run.get("head_sha").and_then(Value::as_str) != Some(&main_tip) {
+            continue;
+        }
+        let Some(run_id) = run.get("id").and_then(Value::as_u64) else {
+            return Err("main run has no numeric id".to_owned());
+        };
+        let jobs = if let Some(jobs) = jobs_cache.get(&run_id) {
+            jobs.clone()
+        } else {
+            let jobs = read_jobs(read, repo, run_id)?;
+            jobs_cache.insert(run_id, jobs.clone());
+            jobs
+        };
+        for job in jobs.iter().filter(|job| job.name == "TEST") {
+            for signature in out.signatures.keys().cloned().collect::<Vec<_>>() {
+                match job.conclusion.as_deref() {
+                    Some("success") => {
+                        out.base_pass_runs.insert(signature, run_id);
+                    }
+                    Some("failure") => {
+                        out.base_fail_runs.insert(signature, run_id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for prs in out.signatures.values_mut() {
+        prs.sort_unstable();
+        prs.dedup();
+    }
+    Ok(out)
+}
+
+fn paged_rows(
+    read: &Read<'_>,
+    base: &str,
+    key: &str,
+    cap: usize,
+) -> Result<(Vec<Value>, usize), String> {
+    let mut rows = Vec::new();
+    let mut total = None;
+    for page in 1..=MAX_HISTORY_PAGES {
+        let value = read_json(read, &["api", &format!("{base}&per_page=100&page={page}")])?;
+        total = value.get("total_count").and_then(Value::as_u64).or(total);
+        let page_rows = if key.is_empty() {
+            value
+                .as_array()
+                .cloned()
+                .ok_or_else(|| "paginated response is not a list".to_owned())?
+        } else {
+            value
+                .get(key)
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(|| format!("paginated response has no {key} list"))?
+        };
+        let count = page_rows.len();
+        rows.extend(page_rows);
+        if count < 100 || total.is_some_and(|n| rows.len() as u64 >= n) || rows.len() >= cap {
+            break;
+        }
+    }
+    let skipped = rows.len().saturating_sub(cap)
+        + total.map_or(0, |n| {
+            usize::try_from(n.saturating_sub(rows.len() as u64)).unwrap_or(usize::MAX)
+        });
+    rows.truncate(cap);
+    Ok((rows, skipped))
+}
+
+fn signatures_from_log(log: &str) -> Vec<String> {
+    let raw = diagnose::evidence::split_lines(log);
+    let lines = diagnose::evidence::clean(&raw);
+    let tests = diagnose::evidence::extract(&lines, 0, lines.len()).tests;
+    let records = diagnose::c2::extract_lines(&lines);
+    tests
+        .into_iter()
+        .filter_map(|test| {
+            let location = records
+                .iter()
+                .find(|record| record.subject == test && !record.location.is_empty())
+                .map(|record| record.location.clone())?;
+            Some(format!("{test}|{location}"))
+        })
         .collect()
 }
 

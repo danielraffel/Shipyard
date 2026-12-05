@@ -141,6 +141,9 @@ pub(super) struct State {
     /// The root-cause issue per signature, keyed [`issue_key`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) issues: BTreeMap<String, IssueRecord>,
+    /// UTC day on which the incident relay last fired, keyed by signature.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) incident_days: BTreeMap<String, String>,
     /// This pass's decisions, reported and dropped. Never persisted.
     #[serde(skip)]
     pub(super) pass: Vec<Decision>,
@@ -158,6 +161,7 @@ impl State {
             && self.requeued.is_empty()
             && self.tripped.is_empty()
             && self.issues.is_empty()
+            && self.incident_days.is_empty()
     }
 }
 
@@ -319,6 +323,9 @@ pub(super) struct RootCause {
     pub(super) issue_action: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) issue_error: Option<String>,
+    /// Incident relay payload once three distinct PRs share this signature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) incident: Option<String>,
 }
 
 /// The repository report section.
@@ -1296,6 +1303,23 @@ pub(super) fn finish(
             issue: None,
             issue_action: "would_file",
             issue_error: None,
+            incident: if prs.len() >= 2 {
+                let key = issue_key(repo, &class.signature.text);
+                let day = now.date_naive().to_string();
+                if state.incident_days.get(&key) == Some(&day) {
+                    None
+                } else {
+                    Some(format!(
+                        "INCIDENT flake-signature {repo} {} prs={} rate={}/{} owner=CODEOWNERS",
+                        class.signature.text,
+                        prs.len(),
+                        prs.len(),
+                        class.sightings.len()
+                    ))
+                }
+            } else {
+                None
+            },
         };
         if policy.mode == FlakeMode::Apply && apply {
             ensure_issue(
@@ -1311,6 +1335,16 @@ pub(super) fn finish(
             );
         }
         status.flake_root_cause.push(cause);
+        // The incident is now in the report consumed by the relay. Record the
+        // UTC day only after that delivery payload has been emitted.
+        if let Some(last) = status.flake_root_cause.last()
+            && last.incident.is_some()
+        {
+            state.incident_days.insert(
+                issue_key(repo, &class.signature.text),
+                now.date_naive().to_string(),
+            );
+        }
     }
     status
 }
