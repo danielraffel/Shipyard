@@ -823,8 +823,13 @@ pub(super) fn history_from_github(
                 let touched = if let Some(value) = touched_cache.get(&pr) {
                     *value
                 } else {
-                    let (files, _) =
+                    let (files, skipped) =
                         paged_rows(read, &format!("repos/{repo}/pulls/{pr}/files"), "", 500)?;
+                    if skipped > 0 {
+                        return Err(format!(
+                            "history cap reached; skipped {skipped} files of PR {pr}"
+                        ));
+                    }
                     let source_dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
                     let value = files
                         .iter()
