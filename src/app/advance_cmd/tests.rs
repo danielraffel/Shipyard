@@ -5,6 +5,13 @@ use super::*;
 const HEAD: &str = "1111111111111111111111111111111111111111";
 const OTHER: &str = "2222222222222222222222222222222222222222";
 
+#[test]
+fn head_validation_rejects_non_hex_sha1_and_accepts_sha256() {
+    assert!(!valid_head(&"x".repeat(40)));
+    assert!(valid_head(&"a".repeat(40)));
+    assert!(valid_head(&"b".repeat(64)));
+}
+
 fn actor() -> Actor {
     Actor::from_env("m3".to_owned(), &|name| match name {
         "CLAUDE_CODE_SESSION_ID" => Some("caller-sid".to_owned()),

@@ -735,7 +735,7 @@ fn review_marker(
     observation: &RepoObservation,
     pr: &ObservedPr,
 ) -> Result<Option<String>, String> {
-    let marker = Regex::new(r"(?im)^\s*reviewed:([0-9a-f]{40})\s*$").map_err(|e| e.to_string())?;
+    let marker = review_marker_regex().map_err(|e| e.to_string())?;
     for page in 1..=10 {
         let value = gh_json(
             actions,
@@ -766,6 +766,10 @@ fn review_marker(
         }
     }
     Err("pull request has more than 1000 comments; refusing a partial approval scan".to_owned())
+}
+
+fn review_marker_regex() -> Result<Regex, regex::Error> {
+    Regex::new(r"(?im)^\s*reviewed:((?:[0-9a-f]{64}|[0-9a-f]{40}))\s*$")
 }
 
 fn runs_for_head(

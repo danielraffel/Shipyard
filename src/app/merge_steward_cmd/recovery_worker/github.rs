@@ -399,7 +399,9 @@ fn classify_pull_target(
     let current_head = pull
         .get("headRefOid")
         .and_then(Value::as_str)
-        .filter(|sha| sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .filter(|sha| {
+            (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
         .ok_or_else(|| {
             CliFailure::new(
                 1,

@@ -64,7 +64,7 @@ impl MergeReceipt {
             ("validated_head_sha", &self.validated_head_sha),
             ("merge_commit_sha", &self.merge_commit_sha),
         ] {
-            if sha.len() != 40
+            if sha.len() != 40 && sha.len() != 64
                 || !sha.bytes().all(|b| b.is_ascii_hexdigit())
                 || sha.chars().any(|c| c.is_ascii_uppercase())
                 || sha.chars().all(|c| c == '0')

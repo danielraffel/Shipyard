@@ -3189,7 +3189,7 @@ fn validate_scorecard_scope(
 }
 
 fn is_exact_sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn strata_index(event: Option<&str>, attempt: Option<i64>) -> usize {

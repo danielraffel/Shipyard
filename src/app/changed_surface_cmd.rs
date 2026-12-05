@@ -194,7 +194,10 @@ fn synthesize_integration_tree(
         .lines()
         .next()
         .map(str::trim)
-        .filter(|value| value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .filter(|value| {
+            (value.len() == 40 || value.len() == 64)
+                && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
         .map(str::to_owned);
     if !output.status.success() {
         return (tree, None, true);
@@ -234,10 +237,11 @@ fn synthesize_integration_commit(
     let output = child.wait_with_output().ok()?;
     let commit = String::from_utf8(output.stdout).ok()?;
     let commit = commit.trim();
-    (output.status.success()
-        && commit.len() == 40
-        && commit.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    .then(|| commit.to_owned())
+    (output.status.success() && valid_commit(commit)).then(|| commit.to_owned())
+}
+
+fn valid_commit(commit: &str) -> bool {
+    crate::object_id::is_full_object_id(commit)
 }
 
 #[derive(Debug, Deserialize)]
@@ -961,6 +965,13 @@ fn short_sha(sha: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_validation_rejects_non_hex_sha1_and_accepts_sha256() {
+        assert!(!valid_commit(&"x".repeat(40)));
+        assert!(valid_commit(&"a".repeat(40)));
+        assert!(valid_commit(&"b".repeat(64)));
+    }
     use crate::changed_surface::TestFamily;
     use crate::evidence::EvidenceRecord;
 

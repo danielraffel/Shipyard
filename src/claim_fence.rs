@@ -473,7 +473,7 @@ pub(crate) fn already_checked(stdin: &str, done: Option<&str>) -> bool {
     let Some(done) = done.map(str::trim) else {
         return false;
     };
-    if done.len() != 40 || !done.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if done.len() != 40 && done.len() != 64 || !done.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return false;
     }
     let shas: Vec<&str> = stdin

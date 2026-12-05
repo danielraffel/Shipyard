@@ -96,10 +96,12 @@ fn observe_command<W: Write>(
     json: bool,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
-    if args.head.len() != 40 || !args.head.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if args.head.len() != 40 && args.head.len() != 64
+        || !args.head.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
         return Err(CliFailure::new(
             2,
-            "--head must be a full 40-character commit sha",
+            "--head must be a full 40- or 64-character hexadecimal commit sha",
         ));
     }
     let path = args
@@ -362,6 +364,34 @@ fn parse_time(name: &str, value: &str) -> Result<DateTime<Utc>, CliFailure> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn invalid_head_message_names_both_object_formats() {
+        let directory = tempdir().unwrap();
+        let args = ReviewerDispatchObserveArgs {
+            repo: "owner/repo".into(),
+            pr: 7,
+            reviewer: "infra-review2".into(),
+            head: "short".into(),
+            now: None,
+            max_retries: 1,
+            store: None,
+        };
+        let error = observe_command(
+            &args,
+            directory.path(),
+            RuntimeMode::Isolated,
+            directory.path(),
+            true,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, 2);
+        assert_eq!(
+            error.message(),
+            "--head must be a full 40- or 64-character hexadecimal commit sha"
+        );
+    }
 
     fn record_args(store: &Path) -> ReviewerDispatchRecordArgs {
         ReviewerDispatchRecordArgs {

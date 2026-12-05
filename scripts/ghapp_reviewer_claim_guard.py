@@ -23,8 +23,8 @@ import sys
 from typing import Any
 
 VERDICT = re.compile(
-    r"(?:verdict:\s*(?:APPROVE|HOLD)\s+head:\s*([0-9a-fA-F]{40})|"
-    r"reviewed:\s*([0-9a-fA-F]{40}))",
+    r"(?:verdict:\s*(?:APPROVE|HOLD)\s+head:\s*((?:[0-9a-f]{64}|[0-9a-f]{40}))|"
+    r"reviewed:\s*((?:[0-9a-f]{64}|[0-9a-f]{40})))",
     re.IGNORECASE,
 )
 PR_ENDPOINT = re.compile(
@@ -355,7 +355,7 @@ def _live_pull(repo: str, pr: int) -> tuple[str, str]:
     value = json.loads(completed.stdout)
     head = ((value.get("head") or {}).get("sha") if isinstance(value, dict) else None)
     base = ((value.get("base") or {}).get("ref") if isinstance(value, dict) else None)
-    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", head):
+    if not isinstance(head, str) or not re.fullmatch(r"(?:[0-9a-f]{64}|[0-9a-f]{40})", head):
         raise RuntimeError("pull request has no exact head")
     if not isinstance(base, str) or not base:
         raise RuntimeError("pull request has no base branch")

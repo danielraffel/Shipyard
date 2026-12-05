@@ -422,7 +422,7 @@ pub(crate) fn parse_quarantine(text: &str) -> Quarantine {
             continue;
         };
         if !reference.contains('#')
-            || head.len() != 40
+            || head.len() != 40 && head.len() != 64
             || !head.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
             continue;

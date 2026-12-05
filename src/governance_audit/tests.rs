@@ -23,6 +23,19 @@ fn audit_row(snapshot: &RepoSnapshot, policy: &AuditPolicy, setting: Setting) ->
         .expect("every setting has a row")
 }
 
+#[test]
+fn sha_ref_accepts_complete_sha1_and_sha256_ids_only() {
+    assert!(super::SHA_REF.is_match(&"a".repeat(40)));
+    assert!(super::SHA_REF.is_match(&"b".repeat(64)));
+    for value in [
+        "a".repeat(41),
+        "a".repeat(63),
+        format!("{}g", "a".repeat(39)),
+    ] {
+        assert!(!super::SHA_REF.is_match(&value));
+    }
+}
+
 fn assert_status(
     snapshot: &RepoSnapshot,
     policy: &AuditPolicy,

@@ -461,9 +461,9 @@ was submitted on. A comment works too, but only its last non-empty line is read,
 and it must name the full current head:
 
 ```
-verdict: APPROVE head:<40-hex sha>
-verdict: HOLD head:<40-hex sha>
-reviewed:<40-hex sha>
+verdict: APPROVE head:<40- or 64-hex sha>
+verdict: HOLD head:<40- or 64-hex sha>
+reviewed:<40- or 64-hex sha>
 ```
 
 `reviewed:` is an alias for APPROVE. The latest verdict on the current head
@@ -4850,6 +4850,10 @@ reports. Exit 0 pass/skip, 1 canary failed, 2 infrastructure error (clone,
 tags, an unreadable issue list: never opens an issue). `--daily` stamps the UTC
 day per repo (errors retry hourly). The steward tick runs it detached for every
 fleet repo with `--daily --apply`; `SHIPYARD_RELEASE_CANARY=off` disables that.
+
+## SHA-256 repositories
+
+GitHub can create a repository with SHA-256 object IDs (REST create-repository `hash_algorithm: sha256`), and an existing repository can't be converted. Shipyard accepts a full commit ID of 40 hex characters (SHA-1) or 64 (SHA-256), lowercase in what it writes, everywhere it reads one: verdict and `reviewed:` lines, exact-head approval, ship state, receipts and wait targets. A 41–63 character string is never a full ID. Uppercase input is lowered where the old SHA-1 path lowered it.
 
 ## Skill-sync gotcha
 
