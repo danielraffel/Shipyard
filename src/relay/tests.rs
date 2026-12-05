@@ -45,6 +45,26 @@ fn verdict_prefix_does_not_match_a_known_longer_head() {
     assert!(super::scan_comments(&pr, &full).0.is_none());
 }
 
+#[test]
+fn verdict_regex_requires_a_complete_id_boundary() {
+    let re = super::verdict_regex();
+    for width in [40, 64] {
+        let id = "a".repeat(width);
+        for suffix in ["\n", " ", ""] {
+            assert!(
+                re.is_match(&format!("verdict: APPROVE head:{id}{suffix}")),
+                "accepted ID should match: {width}{suffix:?}"
+            );
+        }
+        for suffix in ["g", "0"] {
+            assert!(
+                !re.is_match(&format!("verdict: APPROVE head:{id}{suffix}")),
+                "malformed ID should not match: {width}{suffix:?}"
+            );
+        }
+    }
+}
+
 fn at(minute: i64) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 11, 9, 12, 0, 0).unwrap() + chrono::Duration::minutes(minute)
 }

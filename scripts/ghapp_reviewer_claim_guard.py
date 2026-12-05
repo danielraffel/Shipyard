@@ -23,8 +23,8 @@ import sys
 from typing import Any
 
 VERDICT = re.compile(
-    r"(?:verdict:\s*(?:APPROVE|HOLD)\s+head:\s*((?:[0-9a-f]{64}|[0-9a-f]{40}))|"
-    r"reviewed:\s*((?:[0-9a-f]{64}|[0-9a-f]{40})))",
+    r"(?:verdict:\s*(?:APPROVE|HOLD)\s+head:\s*((?:[0-9a-f]{64}|[0-9a-f]{40}))(?:\s|$)|"
+    r"reviewed:\s*((?:[0-9a-f]{64}|[0-9a-f]{40}))(?:\s|$))",
     re.IGNORECASE,
 )
 PR_ENDPOINT = re.compile(
