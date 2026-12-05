@@ -98,6 +98,10 @@ as:
 When public guidance becomes stale or assigns work poorly, correct it promptly
 and plainly rather than defending it.
 
+## Commit IDs
+
+A head named in a plan, verdict or receipt is a full commit ID: 40 hex characters in a SHA-1 repository, 64 in a SHA-256 one. Shorter or in-between lengths are refused.
+
 ## Repository policy
 
 Use Shipyard defaults when no override exists. Repository overrides may add:

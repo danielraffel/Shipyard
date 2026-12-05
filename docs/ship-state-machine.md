@@ -358,7 +358,7 @@ document:
   or the fleet author App `shipyard-local[bot]`, and listing that App is
   refused when the policy is read. An approval is an `APPROVED` review whose
   `commit_id` is the head, or a comment whose last non-empty line is
-  `verdict: APPROVE head:<40-hex>` or `reviewed:<40-hex>` naming the head and
+  `verdict: APPROVE head:<sha>` or `reviewed:<sha>` (a full 40- or 64-hex commit ID) naming the head and
   posted after the head commit. Only verdicts naming the current head count,
   and the latest of them decides: `verdict: HOLD head:<sha>` or a
   `CHANGES_REQUESTED` review on the head blocks an earlier approval, while a
@@ -565,7 +565,7 @@ authoritative even when an unrelated hosted check has a similar target name.
   command is observed by the next idle heartbeat.
   A running PR validation also re-reads `headRefOid` through the delayed
   worker's proven command-auth configuration at most once per minute. A
-  different valid 40-hex head durably requests cancellation and terminates the
+  different valid full head (40 or 64 hex) durably requests cancellation and terminates the
   process tree through the same callback path. Auth/network errors, missing
   fields, and malformed SHAs do not manufacture cancellation; the final merge
   boundary still performs its independent exact-head check.
