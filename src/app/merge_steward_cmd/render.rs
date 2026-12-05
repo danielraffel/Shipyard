@@ -97,6 +97,16 @@ pub(super) fn render_report<W: Write>(
                     .join(",")
             )
             .map_err(|error| io_failure(&error))?;
+            for row in &dwell.overdue {
+                if let Some(reason) = &row.page_undelivered {
+                    writeln!(
+                        stdout,
+                        "  page_undelivered #{} level={} {reason}",
+                        row.pr, row.level
+                    )
+                    .map_err(|error| io_failure(&error))?;
+                }
+            }
         }
         for row in &repo.ci_health {
             writeln!(stdout, "  overdue: {} {}", row.condition, row.detail)

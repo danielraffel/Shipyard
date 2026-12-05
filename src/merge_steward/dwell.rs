@@ -15,7 +15,8 @@
 //!   stacked pull request whose base merged;
 //! * otherwise an **escalation**: one overdue record per level (the limit,
 //!   then twice it, four times, ...), delivered to the owning session through
-//!   the relay when an owner record exists, else to the overdue feed.
+//!   the relay when an owner record exists, else to the overdue feed and,
+//!   from the configured level, the lead.
 //!
 //! Hard rules, enforced here and pinned by tests:
 //!
@@ -48,6 +49,8 @@ pub const STACKED_BASE_MERGED: &str = "stacked_base_merged";
 pub enum DwellState {
     /// No counting verdict names the current head.
     NeedsReview,
+    /// The standing reviewer exhausted its attempts on this head.
+    ReviewQuarantined,
     /// Required checks still run.
     RequiredPending,
     /// A required check failed on an infrastructure interruption the steward
@@ -83,8 +86,9 @@ pub enum DwellState {
 
 impl DwellState {
     /// Every state, in report order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::NeedsReview,
+        Self::ReviewQuarantined,
         Self::RequiredPending,
         Self::RequiredFailedInfra,
         Self::RequiredFailed,
@@ -105,6 +109,7 @@ impl DwellState {
     pub const fn key(self) -> &'static str {
         match self {
             Self::NeedsReview => "needs_review",
+            Self::ReviewQuarantined => "review_quarantined",
             Self::RequiredPending => "required_pending",
             Self::RequiredFailedInfra => "required_failed_infra",
             Self::RequiredFailed => "required_failed",
@@ -126,6 +131,7 @@ impl DwellState {
     pub const fn default_limit_minutes(self) -> u32 {
         match self {
             Self::NeedsReview => 20,
+            Self::ReviewQuarantined => 120,
             Self::StackedBaseMerged
             | Self::RequiredFailedInfra
             | Self::StaleVerdictCheck
@@ -153,6 +159,7 @@ impl DwellState {
             Self::StackedBaseMerged => Some(ActKind::RetargetStacked),
             Self::StaleMergeRef => Some(ActKind::RetriggerStaleRef),
             Self::NeedsReview
+            | Self::ReviewQuarantined
             | Self::RequiredPending
             | Self::RequiredFailedInfra
             | Self::RequiredFailed
@@ -175,6 +182,7 @@ impl DwellState {
             | Self::StaleMergeRef => "operator",
             Self::ApprovedGreenNotQueued => "steward",
             Self::RequiredFailed
+            | Self::ReviewQuarantined
             | Self::Dirty
             | Self::Held
             | Self::StackedBaseMerged
@@ -261,6 +269,8 @@ pub struct DwellPolicy {
     pub max_acts_per_pass: usize,
     /// Highest escalation level: level `n` fires at `limit * 2^(n-1)`.
     pub max_level: u32,
+    /// First level that pages the lead for an unowned escalation (0 disables paging).
+    pub page_lead_from_level: u32,
     /// Why the config could not be read, when it could not; the defaults
     /// apply.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,6 +289,7 @@ impl Default for DwellPolicy {
             max_escalations_per_pass: 25,
             max_acts_per_pass: 3,
             max_level: 4,
+            page_lead_from_level: 3,
             read_error: None,
         }
     }
@@ -333,6 +344,13 @@ impl DwellPolicy {
             .filter(|level| (1..=10).contains(level))
         {
             policy.max_level = level;
+        }
+        if let Some(level) = section
+            .get("page_lead_from_level")
+            .and_then(toml::Value::as_integer)
+            .and_then(|level| u32::try_from(level).ok())
+        {
+            policy.page_lead_from_level = level;
         }
         policy.dispatch = section
             .get(DISPATCH_TABLE)
@@ -401,6 +419,7 @@ pub fn state_for_token(token: &str, approval_context: &str) -> Option<DwellState
         }
         "merge_state" if arg.eq_ignore_ascii_case("DIRTY") => Some(DwellState::Dirty),
         "held" => Some(DwellState::Held),
+        "review_quarantined" => Some(DwellState::ReviewQuarantined),
         "required_never_ran" => Some(DwellState::RequiredNeverRan),
         "ready" | "admission_pending" => Some(DwellState::ApprovedGreenNotQueued),
         "carries_unapproved_commits" => Some(DwellState::CarriesUnapproved),
@@ -982,9 +1001,17 @@ pub fn track(
                     .into_iter()
                     .chain(state.seen.get(&sighting.number).copied())
                     .max();
+                // The quarantine marker dates the transition even if earlier
+                // steward passes saw it before dwell tracked the state.
                 let entered = sighting
                     .since
-                    .map_or(now, |since| floor.map_or(since, |floor| since.max(floor)))
+                    .map_or(now, |since| {
+                        if dwell == DwellState::ReviewQuarantined {
+                            since
+                        } else {
+                            floor.map_or(since, |floor| since.max(floor))
+                        }
+                    })
                     .min(now);
                 let escalated_level = if first_pass {
                     policy.limit(dwell).map_or(0, |limit| {

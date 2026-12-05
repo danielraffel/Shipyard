@@ -532,6 +532,23 @@ pub(super) fn apply_repo_plan(
         )
         .unwrap_or_default()
     };
+    let relay = std::cell::OnceCell::new();
+    let runner = crate::relay::transport::ProcessRunner {
+        timeout: crate::app::relay_cmd::CMUX_TIMEOUT,
+    };
+    let page_lead = |repo: &str, message: &str| {
+        let config = relay
+            .get_or_init(|| {
+                let dir = global_dir
+                    .or_else(|| mutation_control.map(|control| control.global_dir.as_path()))
+                    .ok_or_else(|| "no machine config directory".to_owned())?;
+                crate::app::owner_cmd::machine_relay_config_from_dir(dir)
+                    .map_err(|error| error.message)
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        super::dwell_pass::page_lead(config, &runner, repo, message)
+    };
     let dwell_report = super::dwell_pass::run(
         &super::dwell_pass::DwellInput {
             observation,
@@ -541,6 +558,7 @@ pub(super) fn apply_repo_plan(
             apply: args.apply,
             ledger_path,
             state_dir: mutation_control.map(|control| control.state_dir.as_path()),
+            page_lead: &page_lead,
             now: Utc::now(),
             deadline: args.pass_deadline,
             completed_merge_group_runs: Some(&completed_merge_group_runs),

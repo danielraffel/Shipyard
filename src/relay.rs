@@ -933,13 +933,15 @@ pub(crate) fn steward_overdue(report: &Value) -> BTreeMap<u64, Vec<RelayEvent>> 
     for row in rows {
         // Only the author's own states go to the owning session, and only a
         // level the steward has emitted (its per-pass cap holds; a level
-        // emitted in a tick this relay missed is still delivered).
+        // emitted in a tick this relay missed is still delivered). Lead pages
+        // are handled by the steward at emission time.
         let emitted = row
             .get("escalated_level")
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let level = row.get("level").and_then(Value::as_u64).unwrap_or(u64::MAX);
         if row.pointer("/act/disposition").and_then(Value::as_str) == Some("act")
+            || row.get("page_lead").and_then(Value::as_bool) == Some(true)
             || row.pointer("/owner/role").and_then(Value::as_str) != Some("author")
             || emitted < level
         {

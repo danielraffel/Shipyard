@@ -16,6 +16,7 @@ fn now() -> DateTime<Utc> {
 fn token(state: DwellState) -> &'static str {
     match state {
         DwellState::NeedsReview => "no_verdict",
+        DwellState::ReviewQuarantined => "review_quarantined",
         DwellState::RequiredPending => "required_pending",
         DwellState::RequiredFailedInfra => "transient_rerun",
         DwellState::RequiredFailed => "required_failed:macos",
@@ -76,6 +77,7 @@ fn defaults_are_the_specified_limits() {
     let policy = DwellPolicy::default();
     let expected = [
         (DwellState::NeedsReview, 20),
+        (DwellState::ReviewQuarantined, 120),
         (DwellState::RequiredPending, 60),
         (DwellState::RequiredFailedInfra, 10),
         (DwellState::RequiredFailed, 45),

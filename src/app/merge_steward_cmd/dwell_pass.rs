@@ -17,7 +17,8 @@
 //! * each new escalation, appended to the overdue feed
 //!   (`<state>/steward-dwell/overdue.jsonl`) for fleet-loop or a model pass,
 //!   and named in the tick report so `shipyard relay` delivers it to the
-//!   owning session when an owner record exists;
+//!   owning session when an owner record exists. Higher unowned escalations
+//!   page the configured lead through the same relay transport;
 //! * a per-repository snapshot (`<state>/steward-dwell/<repo>.json`) that
 //!   `shipyard overdue` and `shipyard next` read without touching GitHub.
 
@@ -40,6 +41,8 @@ use crate::merge_steward::dwell::{
 };
 use crate::merge_steward::next_admit::{self, OthersState, RankInput, Ranked};
 use crate::merge_steward::selected_required_check;
+use crate::relay::config::{Mode, RelayConfig};
+use crate::relay::transport::{CmuxRunner, Routes};
 
 /// The feed and snapshot directory under the state directory.
 pub(crate) const DIR: &str = "steward-dwell";
@@ -141,6 +144,15 @@ pub(crate) struct OverdueRecord {
     pub escalated: bool,
     /// An escalation owed but deferred by the per-pass cap.
     pub escalation_deferred: bool,
+    /// The steward handles the lead page for this feed row.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub page_lead: bool,
+    /// The relay transport that accepted the page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_delivered: Option<String>,
+    /// Why a new page could not be delivered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_undelivered: Option<String>,
     /// When this record was written.
     pub at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -225,6 +237,35 @@ pub(super) trait DwellActs {
     fn retrigger(&self, pr: &ObservedPr, ledger: &StewardLedger) -> ActOutcome;
 }
 
+pub(super) type LeadPage<'a> = dyn Fn(&str, &str) -> Result<String, String> + 'a;
+
+/// Deliver through the same configured target and cmux transport as the relay.
+pub(super) fn page_lead(
+    config: &RelayConfig,
+    runner: &dyn CmuxRunner,
+    repo: &str,
+    message: &str,
+) -> Result<String, String> {
+    if !config.enabled {
+        return Err("relay disabled".to_owned());
+    }
+    if config.mode == Mode::Shadow {
+        return Err("relay mode is shadow".to_owned());
+    }
+    let lead = config
+        .fallbacks(repo)
+        .lead
+        .ok_or_else(|| "no relay lead target configured".to_owned())?;
+    crate::relay::transport::send(
+        runner,
+        config,
+        &crate::app::owner_cmd::local_host(config),
+        &lead,
+        message,
+        &mut Routes::new(),
+    )
+}
+
 /// Everything one repository's dwell step reads.
 pub(super) struct DwellInput<'a> {
     pub observation: &'a RepoObservation,
@@ -239,6 +280,7 @@ pub(super) struct DwellInput<'a> {
     /// Where owner records and the feed live (`None` in a dry run without a
     /// state directory).
     pub state_dir: Option<&'a Path>,
+    pub page_lead: &'a LeadPage<'a>,
     pub now: DateTime<Utc>,
     /// Past this instant no GitHub-writing act is taken (`--pass-budget-secs`).
     pub deadline: Option<std::time::Instant>,
@@ -603,6 +645,9 @@ pub(super) fn run(
         )
     }));
     ledger.dwell.insert(repo_key, state);
+    if input.apply {
+        page_escalations(input, ledger, &mut report.overdue);
+    }
     if input.apply
         && let Some(state_dir) = input.state_dir
         && let Err(error) =
@@ -611,6 +656,45 @@ pub(super) fn run(
         report.errors.push(error);
     }
     report
+}
+
+fn page_escalations(input: &DwellInput<'_>, ledger: &StewardLedger, rows: &mut [OverdueRecord]) {
+    let mut pages = rows
+        .iter_mut()
+        .filter(|row| row.escalated && row.page_lead)
+        .peekable();
+    if pages.peek().is_none() {
+        return;
+    }
+    // Save the emitted levels under the steward lock before handing off to
+    // cmux. An ambiguous send must never be repeated at that level.
+    let saved = super::save_ledger(input.ledger_path, ledger);
+    for row in pages {
+        let result = if let Err(error) = &saved {
+            Err(format!("escalation not persisted: {}", error.message))
+        } else if super::pass_budget::deadline_passed(input.deadline) {
+            Err("steward pass time budget spent".to_owned())
+        } else {
+            let next = row
+                .next_action
+                .as_ref()
+                .map_or("inspect the PR", |next| &next.action);
+            let message = format!(
+                "{}#{} state={} over_minutes={} level={} next_action={}",
+                row.repo,
+                row.pr,
+                row.state.key(),
+                row.over_minutes,
+                row.level,
+                next.split_whitespace().collect::<Vec<_>>().join(" "),
+            );
+            (input.page_lead)(&row.repo, &message)
+        };
+        match result {
+            Ok(transport) => row.page_delivered = Some(transport),
+            Err(reason) => row.page_undelivered = Some(reason),
+        }
+    }
 }
 
 /// Pull requests stacked on a base whose pull request is no longer open: an
@@ -648,6 +732,12 @@ fn sightings(reports: &[PrReport], stacked: &[OpenPr]) -> (Vec<Sighting>, BTreeS
             skipped.insert(report.number);
             continue;
         }
+        let quarantine = report.blocked.blocked_on == DwellState::ReviewQuarantined.key();
+        let state_time = !quarantine
+            || matches!(
+                report.blocked.since_source,
+                Some("review_quarantine" | "quarantine_comment")
+            );
         out.push(Sighting {
             number: report.number,
             head: report.head_sha.clone(),
@@ -656,6 +746,7 @@ fn sightings(reports: &[PrReport], stacked: &[OpenPr]) -> (Vec<Sighting>, BTreeS
                 .blocked
                 .since
                 .as_deref()
+                .filter(|_| state_time)
                 .and_then(|since| DateTime::parse_from_rfc3339(since).ok())
                 .map(|since| since.with_timezone(&Utc)),
         });
@@ -936,17 +1027,20 @@ fn overdue_record(
         .iter()
         .find(|pr| pr.fact.number == number)
         .and_then(|pr| pr.fact.author.clone());
-    // Only the author's own states go to the owning (author) session; review,
-    // CI and steward states go to the feed, where the party that can act
-    // reads them.
-    let registered = (role == "author")
-        .then(|| {
-            input.state_dir.and_then(|dir| {
-                crate::owner_registry::load(dir, &input.observation.repo, number)
-                    .filter(|record| !record.released)
-            })
+    let threshold = input.dwell_policy.page_lead_from_level;
+    let page_eligible = threshold > 0 && row.overdue.level >= threshold;
+    // Author states still route to their owning session. Other feed rows
+    // qualify for a lead page only if there is no active owner record.
+    let registered = if role == "author" || page_eligible {
+        input.state_dir.and_then(|dir| {
+            crate::owner_registry::load(dir, &input.observation.repo, number)
+                .filter(|record| !record.released)
         })
-        .flatten();
+    } else {
+        None
+    };
+    let page_lead = page_eligible && registered.is_none();
+    let registered = registered.filter(|_| role == "author");
     let owner = OwnerRef {
         route: if registered.is_some() {
             "relay"
@@ -986,6 +1080,9 @@ fn overdue_record(
         act_outcome,
         escalated: row.escalate,
         escalation_deferred: row.escalation_deferred,
+        page_lead,
+        page_delivered: None,
+        page_undelivered: None,
         at: input.now,
         base_head: (row.overdue.state == DwellState::BaseStalled).then(|| row.overdue.head.clone()),
         failed_job: (row.overdue.state == DwellState::BaseStalled).then(|| {
@@ -1020,6 +1117,7 @@ fn rank_inputs(
             let age_minutes = state
                 .entries
                 .get(&report.number)
+                .filter(|entry| entry.state != DwellState::ReviewQuarantined)
                 .map(|entry| entry.entered_at)
                 .or_else(|| {
                     report

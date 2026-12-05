@@ -27,7 +27,7 @@ use crate::relay::transport::ProcessRunner;
 /// Each GitHub read may take this long.
 const GITHUB_TIMEOUT: Duration = Duration::from_mins(1);
 /// Each cmux invocation may take this long.
-const CMUX_TIMEOUT: Duration = Duration::from_secs(40);
+pub(super) const CMUX_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// What the caller asked for.
 pub(super) struct RelayArgs {

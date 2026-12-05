@@ -1317,6 +1317,7 @@ that state):
 ```toml
 [auto_merge.dwell]
 needs_review = 20               # no_verdict, approval_excluded:stale_head|predates_head, approval_void:*
+review_quarantined = 120        # exhausted review attempts on this head: escalate only
 required_pending = 60
 required_failed_infra = 10      # transient_rerun: an interruption the steward is re-running
 required_failed = 45
@@ -1333,6 +1334,7 @@ act = "shadow"                  # "apply" runs the GitHub-writing acts; "off" ru
 max_acts_per_pass = 3           # GitHub-writing acts per repository per pass
 max_escalations_per_pass = 25
 max_level = 4
+page_lead_from_level = 3       # first level that pages the lead for an unowned PR; 0 disables
 
 [auto_merge.dwell.dispatch]     # required context -> workflow file, for required_never_ran
 macos = "build.yml"
@@ -1375,14 +1377,22 @@ then twice, four and eight times it; each level is emitted once, worst first,
 at most `max_escalations_per_pass` per repository per pass (the rest wait for
 the next pass). An escalation goes to the overdue feed
 (`<state>/steward-dwell/overdue.jsonl`, rotated past 4 MiB) for fleet-loop or a
-model pass. The author's own states (failed checks, DIRTY, HOLD, a stack to
-retarget), when an owner record names the pull request (`shipyard owner
+model pass. The author's own states (failed checks, DIRTY, HOLD, review
+quarantine, a stack to retarget), when an owner record names the pull request (`shipyard owner
 register`), also go to the owning session through `shipyard relay` (event
 `overdue`, once per state, head and level the steward has emitted, inside the
 relay's per-pull-request rate limit; a notice for a head that has since moved is
-dropped). Review, CI and steward states go only to the feed, where the party
-that can act reads them, and rows the steward is acting on this pass are not
-relayed. The GitHub-writing acts ship in `shadow`: they are reported as
+dropped). Review, CI and steward states also go to the feed. Rows the steward
+is acting on this pass are omitted from the ordinary owner relay.
+
+For a feed escalation with no active owner record, the steward pages the
+machine's `[relay.repo."OWNER/REPO"].lead` at level 3 and higher by default.
+It saves the emitted level before sending one line through the relay's cmux
+transport. If the relay is in shadow mode, disabled, missing a lead target, or
+cannot deliver, the overdue feed and tick summary record `page_undelivered`
+with the reason. A delivery is attempted at most once per emitted level.
+
+The GitHub-writing acts ship in `shadow`: they are reported as
 `would_act` and escalate until the base sets `act = "apply"`.
 
 **Approved but stuck** (`approved_stuck`). Beside the token states, every pass
