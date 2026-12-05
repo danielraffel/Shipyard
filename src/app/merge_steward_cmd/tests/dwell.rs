@@ -162,7 +162,7 @@ struct Pass<'a> {
 
 impl Pass<'_> {
     fn run(&self, ledger: &mut StewardLedger, acts: &FakeActs) -> dwell_pass::DwellRepoReport {
-        self.run_with_page(ledger, acts, &|_, _| Err("no lead target".to_owned()))
+        self.run_with_page(ledger, acts, &|_, _, _| Err("no lead target".to_owned()))
     }
 
     fn run_with_page(
@@ -441,6 +441,7 @@ fn never_acts_on_dirty_held_or_carried_heads_and_escalates_them_to_the_feed() {
 #[derive(Default)]
 struct PageRunner {
     messages: RefCell<Vec<String>>,
+    feed_path: Option<std::path::PathBuf>,
 }
 
 impl crate::relay::transport::CmuxRunner for PageRunner {
@@ -452,6 +453,16 @@ impl crate::relay::transport::CmuxRunner for PageRunner {
     ) -> crate::relay::transport::CmuxResult {
         if let Some(message) = stdin {
             assert_eq!(&args[..3], ["agent", "message", "surface:lead"]);
+            if let Some(path) = &self.feed_path {
+                let feed = fs::read_to_string(path).expect("paging feed exists before transport");
+                let line = feed
+                    .lines()
+                    .rev()
+                    .find(|line| line.contains("\"page_lead\":true"))
+                    .expect("paging feed row");
+                let row: Value = serde_json::from_str(line).expect("paging feed JSON");
+                assert_eq!(row["page_state"], "paging");
+            }
             self.messages.borrow_mut().push(message.to_owned());
         }
         crate::relay::transport::CmuxResult {
@@ -484,12 +495,19 @@ fn dwell_lead_pages_only_from_level_three_and_once_even_after_restart() {
     let pass = pass(
         &temp,
         vec![pr(1, None, None, &[]), pr(2, None, None, &[])],
-        vec![report(1, "held", Some(120)), report(2, "held", Some(60))],
+        vec![
+            report(1, "no_verdict", Some(120)),
+            report(2, "held", Some(60)),
+        ],
     );
     let config = lead_config("send");
-    let runner = PageRunner::default();
-    let page_lead =
-        |repo: &str, message: &str| dwell_pass::page_lead(&config, &runner, repo, message);
+    let runner = PageRunner {
+        feed_path: Some(temp.path().join("state/steward-dwell/overdue.jsonl")),
+        ..PageRunner::default()
+    };
+    let page_lead = |repo: &str, message: &str, routes: &mut crate::relay::transport::Routes| {
+        dwell_pass::page_lead(&config, &runner, repo, message, routes)
+    };
     let report = pass.run_with_page(&mut established(), &FakeActs::default(), &page_lead);
     assert_eq!(report.overdue[0].owner.route, "feed");
     assert_eq!(report.overdue[0].level, 3);
@@ -512,7 +530,9 @@ fn dwell_lead_pages_only_from_level_three_and_once_even_after_restart() {
     pass.run_with_page(&mut ledger, &FakeActs::default(), &page_lead);
     assert_eq!(
         *runner.messages.borrow(),
-        ["owner/repo#1 state=held over_minutes=90 level=3 next_action=next for #1"]
+        [
+            "shipyard-relay: owner/repo#1 state=needs_review over_minutes=100 level=3 next_action=next for #1"
+        ]
     );
 }
 
@@ -526,13 +546,14 @@ fn dwell_lead_shadow_is_recorded_in_the_feed_and_report() {
     );
     let config = lead_config("shadow");
     let runner = PageRunner::default();
-    let page_lead =
-        |repo: &str, message: &str| dwell_pass::page_lead(&config, &runner, repo, message);
+    let page_lead = |repo: &str, message: &str, routes: &mut crate::relay::transport::Routes| {
+        dwell_pass::page_lead(&config, &runner, repo, message, routes)
+    };
     let report = pass.run_with_page(&mut established(), &FakeActs::default(), &page_lead);
     let reason = "relay mode is shadow";
     assert_eq!(report.overdue[0].page_undelivered.as_deref(), Some(reason));
     let feed = fs::read_to_string(temp.path().join("state/steward-dwell/overdue.jsonl")).unwrap();
-    let row: Value = serde_json::from_str(&feed).unwrap();
+    let row: Value = serde_json::from_str(feed.lines().last().unwrap()).unwrap();
     assert_eq!(row["page_undelivered"], reason);
     assert!(runner.messages.borrow().is_empty());
 
@@ -543,6 +564,22 @@ fn dwell_lead_shadow_is_recorded_in_the_feed_and_report() {
     );
     let disabled = pass.run_with_page(&mut established(), &FakeActs::default(), &page_lead);
     assert!(disabled.overdue[0].page_undelivered.is_none());
+}
+
+#[test]
+fn dwell_lead_page_text_is_prefixed_bounded_and_strips_controls() {
+    let text = dwell_pass::sanitize_page_message("a\u{001b}[31m\u{202e}b\u{0085}c");
+    assert!(text.starts_with("shipyard-relay: "));
+    assert!(!text.contains('\u{001b}'));
+    assert!(!text.contains('\u{202e}'));
+    assert!(!text.contains('\u{0085}'));
+    assert!(text.len() <= 300);
+    assert_eq!(
+        dwell_pass::sanitize_page_message(&"x".repeat(500))
+            .chars()
+            .count(),
+        300
+    );
 }
 
 #[test]
@@ -562,8 +599,8 @@ fn dwell_lead_tracks_quarantined_heads_from_the_recorded_quarantine_time() {
     let config = lead_config("send");
     let runner = PageRunner::default();
     let acts = FakeActs::default();
-    let report = pass.run_with_page(&mut ledger, &acts, &|repo, message| {
-        dwell_pass::page_lead(&config, &runner, repo, message)
+    let report = pass.run_with_page(&mut ledger, &acts, &|repo, message, routes| {
+        dwell_pass::page_lead(&config, &runner, repo, message, routes)
     });
     assert_eq!(report.overdue.len(), 1);
     let row = &report.overdue[0];

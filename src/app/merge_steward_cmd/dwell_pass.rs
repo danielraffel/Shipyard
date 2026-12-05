@@ -50,6 +50,7 @@ pub(crate) const DIR: &str = "steward-dwell";
 pub(crate) const FEED: &str = "overdue.jsonl";
 /// Feed size past which it is rotated to `overdue.jsonl.1`.
 const FEED_ROTATE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PAGES_PER_PASS: usize = 5;
 
 /// The ledger key of one repository and base: a steward run for another
 /// base never touches this one's dwell state.
@@ -153,6 +154,9 @@ pub(crate) struct OverdueRecord {
     /// Why a new page could not be delivered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page_undelivered: Option<String>,
+    /// Durable phase of a lead-page attempt, including the pre-send phase.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_state: Option<&'static str>,
     /// When this record was written.
     pub at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -237,7 +241,7 @@ pub(super) trait DwellActs {
     fn retrigger(&self, pr: &ObservedPr, ledger: &StewardLedger) -> ActOutcome;
 }
 
-pub(super) type LeadPage<'a> = dyn Fn(&str, &str) -> Result<String, String> + 'a;
+pub(super) type LeadPage<'a> = dyn Fn(&str, &str, &mut Routes) -> Result<String, String> + 'a;
 
 /// Deliver through the same configured target and cmux transport as the relay.
 pub(super) fn page_lead(
@@ -245,6 +249,7 @@ pub(super) fn page_lead(
     runner: &dyn CmuxRunner,
     repo: &str,
     message: &str,
+    routes: &mut Routes,
 ) -> Result<String, String> {
     if !config.enabled {
         return Err("relay disabled".to_owned());
@@ -262,7 +267,7 @@ pub(super) fn page_lead(
         &crate::app::owner_cmd::local_host(config),
         &lead,
         message,
-        &mut Routes::new(),
+        routes,
     )
 }
 
@@ -645,20 +650,39 @@ pub(super) fn run(
         )
     }));
     ledger.dwell.insert(repo_key, state);
-    if input.apply {
-        page_escalations(input, ledger, &mut report.overdue);
-    }
     if input.apply
         && let Some(state_dir) = input.state_dir
-        && let Err(error) =
-            append_feed(state_dir, report.overdue.iter().filter(|row| row.escalated))
+        && let Err(error) = append_feed(
+            state_dir,
+            report.overdue.iter_mut().filter_map(|row| {
+                if row.escalated && row.page_lead {
+                    row.page_state = Some("paging");
+                }
+                row.escalated.then_some(&*row)
+            }),
+        )
     {
         report.errors.push(error);
+    }
+    if input.apply {
+        page_escalations(input, ledger, &mut report.overdue);
+        if let Some(state_dir) = input.state_dir
+            && let Err(error) = append_feed(
+                state_dir,
+                report
+                    .overdue
+                    .iter()
+                    .filter(|row| row.escalated && row.page_lead),
+            )
+        {
+            report.errors.push(error);
+        }
     }
     report
 }
 
 fn page_escalations(input: &DwellInput<'_>, ledger: &StewardLedger, rows: &mut [OverdueRecord]) {
+    let mut routes = Routes::new();
     let mut pages = rows
         .iter_mut()
         .filter(|row| row.escalated && row.page_lead)
@@ -669,7 +693,12 @@ fn page_escalations(input: &DwellInput<'_>, ledger: &StewardLedger, rows: &mut [
     // Save the emitted levels under the steward lock before handing off to
     // cmux. An ambiguous send must never be repeated at that level.
     let saved = super::save_ledger(input.ledger_path, ledger);
-    for row in pages {
+    for (index, row) in pages.enumerate() {
+        if index >= MAX_PAGES_PER_PASS {
+            row.page_undelivered = Some("page_deferred".to_owned());
+            row.page_state = Some("deferred");
+            continue;
+        }
         let result = if let Err(error) = &saved {
             Err(format!("escalation not persisted: {}", error.message))
         } else if super::pass_budget::deadline_passed(input.deadline) {
@@ -679,7 +708,7 @@ fn page_escalations(input: &DwellInput<'_>, ledger: &StewardLedger, rows: &mut [
                 .next_action
                 .as_ref()
                 .map_or("inspect the PR", |next| &next.action);
-            let message = format!(
+            let raw_message = format!(
                 "{}#{} state={} over_minutes={} level={} next_action={}",
                 row.repo,
                 row.pr,
@@ -688,13 +717,33 @@ fn page_escalations(input: &DwellInput<'_>, ledger: &StewardLedger, rows: &mut [
                 row.level,
                 next.split_whitespace().collect::<Vec<_>>().join(" "),
             );
-            (input.page_lead)(&row.repo, &message)
+            let message = sanitize_page_message(&raw_message);
+            (input.page_lead)(&row.repo, &message, &mut routes)
         };
         match result {
-            Ok(transport) => row.page_delivered = Some(transport),
-            Err(reason) => row.page_undelivered = Some(reason),
+            Ok(transport) => {
+                row.page_delivered = Some(transport);
+                row.page_state = Some("delivered");
+            }
+            Err(reason) => {
+                row.page_undelivered = Some(reason);
+                row.page_state = Some("undelivered");
+            }
         }
     }
+}
+
+pub(super) fn sanitize_page_message(message: &str) -> String {
+    let mut sanitized = String::from(crate::relay::MESSAGE_PREFIX);
+    sanitized.push(' ');
+    sanitized.extend(message.chars().filter(|ch| {
+        let code = *ch as u32;
+        !(code <= 0x1f
+            || (0x80..=0x9f).contains(&code)
+            || (0x202a..=0x202e).contains(&code)
+            || (0x2066..=0x2069).contains(&code))
+    }));
+    sanitized.chars().take(300).collect()
 }
 
 /// Pull requests stacked on a base whose pull request is no longer open: an
@@ -1083,6 +1132,7 @@ fn overdue_record(
         page_lead,
         page_delivered: None,
         page_undelivered: None,
+        page_state: None,
         at: input.now,
         base_head: (row.overdue.state == DwellState::BaseStalled).then(|| row.overdue.head.clone()),
         failed_job: (row.overdue.state == DwellState::BaseStalled).then(|| {

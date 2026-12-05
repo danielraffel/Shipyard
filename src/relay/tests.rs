@@ -2041,6 +2041,32 @@ fn steward_overdue_relays_only_emitted_author_levels_not_being_acted_on() {
 }
 
 #[test]
+fn steward_overdue_keeps_author_notice_when_lead_page_was_not_delivered() {
+    let row = |delivered: bool| {
+        let mut value = json!({
+            "pr": 7,
+            "state": "held",
+            "head": HEAD_A,
+            "level": 3,
+            "escalated_level": 3,
+            "age_minutes": 91,
+            "limit_minutes": 30,
+            "owner": {"role": "author"},
+            "act": {"disposition": "no_act"},
+            "page_lead": true
+        });
+        if delivered {
+            value["page_delivered"] = json!("cmux");
+        }
+        value
+    };
+    let pending = steward_overdue(&json!({"repos": [{"dwell": {"overdue": [row(false)]}}]}));
+    assert!(pending.contains_key(&7));
+    let delivered = steward_overdue(&json!({"repos": [{"dwell": {"overdue": [row(true)]}}]}));
+    assert!(!delivered.contains_key(&7));
+}
+
+#[test]
 fn a_pending_overdue_notice_for_a_head_that_moved_is_dropped() {
     let pr = Pr::open(7);
     let mut h = Harness::new(

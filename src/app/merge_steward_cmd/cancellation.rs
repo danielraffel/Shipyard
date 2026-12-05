@@ -536,7 +536,7 @@ pub(super) fn apply_repo_plan(
     let runner = crate::relay::transport::ProcessRunner {
         timeout: crate::app::relay_cmd::CMUX_TIMEOUT,
     };
-    let page_lead = |repo: &str, message: &str| {
+    let page_lead = |repo: &str, message: &str, routes: &mut crate::relay::transport::Routes| {
         let config = relay
             .get_or_init(|| {
                 let dir = global_dir
@@ -547,7 +547,7 @@ pub(super) fn apply_repo_plan(
             })
             .as_ref()
             .map_err(Clone::clone)?;
-        super::dwell_pass::page_lead(config, &runner, repo, message)
+        super::dwell_pass::page_lead(config, &runner, repo, message, routes)
     };
     let dwell_report = super::dwell_pass::run(
         &super::dwell_pass::DwellInput {
