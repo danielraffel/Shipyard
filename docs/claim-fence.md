@@ -408,13 +408,24 @@ open pull request is not fenced, so the first push of a new branch is one read.
 `repair-claim-taken:` line with this session, above its last non-blank line, so
 a take names who took the claim.
 
-`repaired:` comments are not stamped here. A stamp there wakes two dormant
-readers in fleet-handbook's `must-review.py`, `owner_activity`'s
-`fleet_pushed` and `adversary_pushed`, and changes `shipyard who --contact`'s
-last stamped actor. That change gets its own follow-up.
+Every issue and pull-request comment written through `ghapp`, including
+`repair-claim:`, `repair-claim-released:`, `repair-claim-taken:` and
+`repaired:` comments, carries this hidden marker:
 
-Commits carry no session trailer: `shipyard pr` does not create the commits it
-pushes, and a pre-push hook cannot add a trailer without changing the SHA.
+```text
+<!-- shipyard-identity: agent=<name> session=<id> host=<host> provider=<claude|codex> -->
+```
+
+Missing or failed stamping refuses the comment write. The marker uses
+`SHIPYARD_AGENT_ID`, `SHIPYARD_STAMP_SESSION_ID` (then the client session
+variables), the short hostname and the inferred client provider. Missing agent
+identity is recorded as `unknown`, and missing session identity as
+`unattributed`.
+
+Agent-created commits carry an `Agent-Identity:` trailer from the installed
+`.githooks/prepare-commit-msg` hook. The hook leaves human commits without an
+identity environment unchanged. A pushed commit's trailer is the source for
+the pusher identity in Shipyard's read-side diagnosis.
 
 ## Rollback
 

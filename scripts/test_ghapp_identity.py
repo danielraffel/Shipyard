@@ -1,0 +1,67 @@
+from __future__ import annotations
+
+import importlib.util
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+
+ROOT = pathlib.Path(__file__).parent.parent
+STAMPER = ROOT / "scripts" / "ghapp_verdict_session_stamp.py"
+spec = importlib.util.spec_from_file_location("stamp", STAMPER)
+assert spec and spec.loader
+stamp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(stamp)
+
+
+class IdentityStampTests(unittest.TestCase):
+    def test_repair_claim_comment_gets_identity_marker(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {"CLAUDE_CODE_SESSION_ID": "session-1", "SHIPYARD_AGENT_ID": "agent-1"},
+            clear=True,
+        ):
+            args = stamp.rewrite(["pr", "comment", "7", "--body", "repair-claim: lane until 2099-01-01T00:00Z"])
+        body = args[-1]
+        self.assertIn("<!-- shipyard-identity: agent=agent-1 session=session-1", body)
+        self.assertIn("provider=claude -->", body)
+
+    def test_stamper_failure_is_nonzero(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(STAMPER), "pr", "comment", "7", "--body-file", "/missing/body"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("identity stamp failed", result.stderr)
+
+    def test_commit_hook_adds_identity_and_leaves_unattributed_message_alone(self) -> None:
+        hook = ROOT / ".githooks" / "prepare-commit-msg"
+        with tempfile.TemporaryDirectory() as directory:
+            message = pathlib.Path(directory) / "message"
+            message.write_text("Subject\n\nCo-Authored-By: Codex <noreply@openai.com>\n")
+            env = os.environ.copy()
+            for name in ("SHIPYARD_STAMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
+                         "CODEX_COMPANION_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID",
+                         "SHIPYARD_AGENT_ID", "SHIPYARD_PROVIDER"):
+                env.pop(name, None)
+            env.update({"CLAUDE_CODE_SESSION_ID": "session-1", "SHIPYARD_AGENT_ID": "agent-1"})
+            subprocess.run([str(hook), str(message)], env=env, check=True)
+            text = message.read_text()
+            self.assertIn("Agent-Identity: agent=agent-1 session=session-1", text)
+            self.assertTrue(text.rstrip().endswith("Co-Authored-By: Codex <noreply@openai.com>"))
+
+            plain = pathlib.Path(directory) / "plain"
+            plain.write_text("Subject\n")
+            subprocess.run([str(hook), str(plain)], env={k: v for k, v in env.items()
+                                                           if k not in {"CLAUDE_CODE_SESSION_ID", "SHIPYARD_AGENT_ID"}}, check=True)
+            self.assertNotIn("Agent-Identity:", plain.read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

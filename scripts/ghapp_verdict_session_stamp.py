@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""Stamp a verdict or adversarial-ruling comment with the session that posts it.
+"""Stamp every issue or pull-request comment with its posting identity.
 
 ``ghapp`` runs this before native ``gh``. When the request posts or edits a
-pull-request comment whose last non-blank line is a verdict marker
+comment, its body gets one canonical hidden identity marker. Verdicts retain
+the legacy session marker as well because existing guards read it. When the
+request posts or edits a pull-request comment whose last non-blank line is a verdict marker
 (``verdict: APPROVE|HOLD head:<sha>`` or ``reviewed: <sha>``) or an
 adversary's ruling (``adversarial-ruling: OK|FIX-FIRST|BLOCK head:<sha>``,
 which no guard ever counts as a verdict), the body gets
 one more line just above that marker::
 
-    <!-- session: <host>/<session>[ agent: <id>] -->
+    <!-- shipyard-identity: agent=<name> session=<id> host=<host> provider=<claude|codex> -->
 
 A comment with a ``repair-claim-taken:`` line gets the same stamp above its
 last non-blank line, so a take of someone else's live repair claim names the
 session that took it (``docs/claim-fence.md``).
 
 ``<session>`` is ``SHIPYARD_STAMP_SESSION_ID``, else ``CLAUDE_CODE_SESSION_ID``,
-else ``CODEX_COMPANION_SESSION_ID``, else ``unattributed``; ``agent`` is ``SHIPYARD_AGENT_ID`` when set. The marker
+else the Codex session variables, else ``unattributed``; ``agent`` is
+``SHIPYARD_AGENT_ID`` when set, otherwise ``unknown``. The marker
 stays the last line, so every verdict reader is unchanged. ``queue-arm-guard``
 refuses an arm whose agent id equals the deciding approval's, and only warns
 when just the session matches (every agent of one team shares it).
@@ -101,9 +104,11 @@ _RULING = re.compile(
 # the arm guard checks the stamp's host against the `session:` line, so a
 # stamp written by hand (or copied with the rest of a verdict) must not stand.
 _STAMPED = re.compile(r"<!--\s*session\s*:.*?-->", re.DOTALL | re.IGNORECASE)
-# A claim take, which gets the stamp above its last line.
+# A claim take, which gets the legacy stamp above its last line.
 _ATTRIBUTED = re.compile(r"^[ \t]*repair-claim-taken[ \t]*:", re.MULTILINE | re.IGNORECASE)
-_COMMENT_ENDPOINT = re.compile(r"^repos/[^/]+/[^/]+/issues/(?:[0-9]+/comments|comments/[0-9]+)$")
+_COMMENT_ENDPOINT = re.compile(
+    r"^repos/[^/]+/[^/]+/(?:issues/[0-9]+/comments|issues/comments/[0-9]+|"
+    r"pulls/[0-9]+/(?:comments|reviews))$")
 _API_HOST = re.compile(r"^[a-z][a-z0-9+.-]*://[^/]*(?:/api/v3)?", re.IGNORECASE)
 # The pull-request and issue commands that post a comment, with the options
 # that carry its text and the options that name a file holding it.
@@ -129,6 +134,26 @@ def stamp() -> str:
     agent = os.environ.get(AGENT_ENV, "").strip()
     tail = f" agent: {agent}" if agent and not any(c.isspace() for c in agent) else ""
     return f"<!-- session: {socket.gethostname().split('.')[0]}/{session}{tail} -->"
+
+
+IDENTITY_STAMP = "<!-- shipyard-identity: agent={agent} session={session} host={host} provider={provider} -->"
+_IDENTITY_STAMPED = re.compile(r"<!--\s*shipyard-identity\s*:.*?-->", re.DOTALL | re.IGNORECASE)
+
+
+def identity() -> str:
+    session = next((os.environ[name].strip() for name in SESSION_ENVS +
+                    ("CODEX_THREAD_ID", "CODEX_SESSION_ID")
+                    if os.environ.get(name, "").strip()), "unattributed")
+    agent = os.environ.get(AGENT_ENV, "").strip() or "unknown"
+    if os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip():
+        provider = "claude"
+    elif any(os.environ.get(name, "").strip()
+             for name in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_COMPANION_SESSION_ID")):
+        provider = "codex"
+    else:
+        provider = os.environ.get("SHIPYARD_PROVIDER", "unknown").strip() or "unknown"
+    host = socket.gethostname().split(".")[0]
+    return IDENTITY_STAMP.format(agent=agent, session=session, host=host, provider=provider)
 
 
 def _local_marker_verdict(body: str) -> Optional[Tuple[str, str]]:
@@ -220,6 +245,7 @@ def strip_stamps(body: str) -> str:
         lines = [line for line in body.split("\n")
                  if not (_STAMPED.search(line) and not _STAMPED.sub("", line).strip())]
         stripped = _STAMPED.sub("", "\n".join(lines))
+        stripped = _IDENTITY_STAMPED.sub("", stripped)
         if stripped == body:
             return body
         body = stripped
@@ -233,18 +259,23 @@ def attributed(body: str) -> bool:
     return _ATTRIBUTED.search(body) is not None
 
 
-def stamped(body: str) -> str | None:
+def stamped(body: str, comment: bool = False) -> str | None:
     """``body`` without any stamp it carried and, when it is a verdict or an
     adversarial ruling, with this session's stamp above its marker line;
     when it takes a claim (``attributed``), the same way,
     so its last line stays last for any reader; ``None`` when there is
     nothing to change (none of these, and no stamp)."""
     clean = strip_stamps(body)
-    if marker_verdict(clean) is None and marker_ruling(clean) is None and not attributed(clean):
+    if marker_verdict(clean) is None and marker_ruling(clean) is None and not attributed(clean) and not comment:
         return clean if clean != body else None
     lines = clean.splitlines()
     index = max(i for i, line in enumerate(lines) if line.strip())
-    out = "\n".join([*lines[:index], stamp(), *lines[index:]])
+    markers = []
+    if comment:
+        markers.append(identity())
+    if marker_verdict(clean) is not None or marker_ruling(clean) is not None or attributed(clean):
+        markers.append(stamp())
+    out = "\n".join([*lines[:index], *markers, *lines[index:]])
     if clean[-1:] in ("\n", "\r"):
         out += "\n"
     return out
@@ -260,13 +291,13 @@ def _field_body(flag: str, value: str) -> Optional[str]:
     return value
 
 
-def _rewrite_field(args: list[str]) -> bool:
+def _rewrite_field(args: list[str], comment: bool = False) -> bool:
     """Every `body=` field stamped or stripped in place."""
     changed = False
     for i, arg in enumerate(args[:-1]):
         if arg in ("-f", "-F", "--field", "--raw-field") and args[i + 1].startswith("body="):
             body = _field_body(arg, args[i + 1])
-            new = stamped(body) if body is not None else None
+            new = stamped(body, comment=comment) if body is not None else None
             if new is not None:
                 args[i:i + 2] = ["--raw-field", "body=" + new]
                 changed = True
@@ -274,14 +305,14 @@ def _rewrite_field(args: list[str]) -> bool:
         for flag in ("--field=", "--raw-field="):
             if arg.startswith(flag + "body="):
                 body = _field_body(flag[:-1], arg[len(flag):])
-                new = stamped(body) if body is not None else None
+                new = stamped(body, comment=comment) if body is not None else None
                 if new is not None:
                     args[i] = "--raw-field=body=" + new
                     changed = True
     return changed
 
 
-def _rewrite_input(args: list[str]) -> bool:
+def _rewrite_input(args: list[str], comment: bool = False) -> bool:
     for i, arg in enumerate(args):
         if arg == "--input" and i + 1 < len(args):
             path, span = args[i + 1], 2
@@ -295,7 +326,7 @@ def _rewrite_input(args: list[str]) -> bool:
             payload = json.load(handle)
         if not isinstance(payload, dict) or not isinstance(payload.get("body"), str):
             return False
-        new = stamped(payload["body"])
+        new = stamped(payload["body"], comment=comment)
         if new is None:
             return False
         # The same request as a field: nothing to write, so nothing to clean
@@ -306,7 +337,7 @@ def _rewrite_input(args: list[str]) -> bool:
 
 
 def _rewrite_command(out: list[str], text_flags: tuple[str, ...],
-                     file_flags: tuple[str, ...]) -> None:
+                     file_flags: tuple[str, ...], comment: bool = True) -> None:
     """Every comment text in a pull-request or issue command, stamped or
     stripped in place; a text file becomes the first text option."""
     i = 0
@@ -328,12 +359,12 @@ def _rewrite_command(out: list[str], text_flags: tuple[str, ...],
                 continue
             with open(value, encoding="utf-8", errors=BODY_ERRORS) as handle:
                 body = handle.read()
-            new = stamped(body)
+            new = stamped(body, comment=comment)
             if new is not None:
                 out[i:i + span] = [text_flags[0], new]
                 span = 2
         else:
-            new = stamped(value)
+            new = stamped(value, comment=comment)
             if new is not None:
                 out[i:i + span] = [out[i], new] if span == 2 else [f"{arg.split('=', 1)[0]}={new}"]
         i += span
@@ -344,7 +375,7 @@ def rewrite(args: list[str]) -> list[str]:
     stamps; unchanged otherwise."""
     out = list(args)
     if len(out) >= 2 and (out[0], out[1]) in COMMENT_COMMANDS:
-        _rewrite_command(out, *COMMENT_COMMANDS[(out[0], out[1])])
+        _rewrite_command(out, *COMMENT_COMMANDS[(out[0], out[1])], comment=True)
         return out
     if out and out[0] == "api":
         if not any(_COMMENT_ENDPOINT.match(api_path(arg))
@@ -352,8 +383,8 @@ def rewrite(args: list[str]) -> list[str]:
             return out
         # Both: gh sends `--input` as the request body and the fields as the
         # query, so a clean field must not hide a stamped input.
-        _rewrite_field(out)
-        _rewrite_input(out)
+        _rewrite_field(out, comment=True)
+        _rewrite_input(out, comment=True)
     return out
 
 
@@ -372,11 +403,15 @@ def main(args: list[str]) -> int:
     try:
         try:
             result = rewrite(args)
-        except Exception:  # noqa: BLE001 - never block a comment over a stamp
-            return 0
+        except Exception as error:  # noqa: BLE001 - ghapp fails closed on writes
+            print(f"shipyard identity stamp failed: {error}", file=sys.stderr)
+            return 2
         own = stamp()
-        if not any(own in arg for arg in result):
-            own = ""
+        identity_line = identity()
+        if not any(identity_line in arg for arg in result):
+            identity_line = ""
+        if identity_line and not any(stamp() in arg for arg in result):
+            own = identity_line
         sys.stdout.buffer.write(
             b"".join(item.encode("utf-8", BODY_ERRORS) + b"\0"
                      for item in [SENTINEL, *result, OWN, own, END]))

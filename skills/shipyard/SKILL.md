@@ -892,6 +892,12 @@ a 15s deadline, then lets the push go and says why. With no hook, check first:
 clone once the clone sets `git config core.hooksPath .githooks`. The claim
 grammar has one parser, `src/work_claim.rs`, used by the relay and `shipyard
 advance` too. `repair-claim-taken:` comments get the `ghapp` session stamp.
+All issue and pull-request comments written through `ghapp`, including claim
+and repair comments, also carry a hidden `shipyard-identity` marker naming the
+agent, session, host and provider. A stamp failure refuses the write. Agent
+commits receive the same fields in an `Agent-Identity:` trailer from the
+installed commit hook, which lets diagnosis and dwell output identify the
+claimant and pusher mechanically.
 One check runs even with the switch off: a repair lane (a claim owner whose
 signer is `repair-lane` or `drain-operator`, as fleet-pass exports in
 `SHIPYARD_CLAIM_OWNER`) is refused `claim post`/`claim take` on, and any push to, a pull

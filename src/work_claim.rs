@@ -297,6 +297,35 @@ pub(crate) struct HeldClaim {
     pub(crate) claimed_at: String,
     /// Order of the act that put it in these hands, oldest first.
     pub(crate) seq: usize,
+    /// Identity marker written by ghapp on the comment, when present.
+    pub(crate) identity: Option<ClaimIdentity>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ClaimIdentity {
+    pub(crate) agent: String,
+    pub(crate) session: String,
+    pub(crate) host: String,
+    pub(crate) provider: String,
+}
+
+fn claim_identity(body: &str) -> Option<ClaimIdentity> {
+    let marker = body
+        .lines()
+        .find(|line| line.trim_start().starts_with("<!-- shipyard-identity:"))?;
+    let fields: std::collections::BTreeMap<_, _> = marker
+        .trim()
+        .trim_start_matches("<!-- shipyard-identity:")
+        .trim_end_matches("-->")
+        .split_whitespace()
+        .filter_map(|field| field.split_once('='))
+        .collect();
+    Some(ClaimIdentity {
+        agent: fields.get("agent")?.to_string(),
+        session: fields.get("session")?.to_string(),
+        host: fields.get("host")?.to_string(),
+        provider: fields.get("provider")?.to_string(),
+    })
 }
 
 /// A held claim that is live at the time asked about.
@@ -352,6 +381,7 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
                             comment_id: comment.id,
                             claimed_at: comment.at.to_owned(),
                             seq,
+                            identity: claim_identity(comment.body),
                         },
                     );
                 }
@@ -367,6 +397,7 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
                                 owner,
                                 comment_id: comment.id,
                                 seq,
+                                identity: claim_identity(comment.body),
                                 ..taken
                             },
                         );
@@ -594,5 +625,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_claim_keeps_the_ghapp_identity_marker() {
+        let comments = [ClaimComment {
+            id: 17,
+            at: "2026-12-05T20:00:00Z",
+            body: "<!-- shipyard-identity: agent=lane-a session=s-1 host=m5 provider=codex -->\nrepair-claim: lane-a until 2099-01-01T00:00Z",
+        }];
+        let claims = held_claims(&comments);
+        assert_eq!(
+            claims[0].identity,
+            Some(ClaimIdentity {
+                agent: "lane-a".to_owned(),
+                session: "s-1".to_owned(),
+                host: "m5".to_owned(),
+                provider: "codex".to_owned(),
+            })
+        );
     }
 }

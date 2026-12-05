@@ -1991,7 +1991,17 @@ fi
 # then `session` in any case before the next `>`, whatever lies between
 # (Unicode whitespace is several bytes) and however the `<` is written (a
 # GraphQL or JSON `\u003c`, an HTML `&lt;`).
-ghapp_stamp_pattern='!--[^>]*[Ss][Ee][Ss][Ss][Ii][Oo][Nn]'
+ghapp_stamp_pattern='!--[^>]*([Ss][Ee][Ss][Ss][Ii][Oo][Nn]|[Ss][Hh][Ii][Pp][Yy][Aa][Rr][Dd]-[Ii][Dd][Ee][Nn][Tt][Ii][Tt][Yy])'
+ghapp_identity_session="${SHIPYARD_STAMP_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${CODEX_COMPANION_SESSION_ID:-${CODEX_THREAD_ID:-${CODEX_SESSION_ID:-unattributed}}}}}"
+ghapp_identity_agent="${SHIPYARD_AGENT_ID:-unknown}"
+if [[ -n "${CLAUDE_CODE_SESSION_ID:-}" ]]; then
+    ghapp_identity_provider=claude
+elif [[ -n "${CODEX_THREAD_ID:-}${CODEX_SESSION_ID:-}${CODEX_COMPANION_SESSION_ID:-}" ]]; then
+    ghapp_identity_provider=codex
+else
+    ghapp_identity_provider="${SHIPYARD_PROVIDER:-unknown}"
+fi
+ghapp_identity_stamp="<!-- shipyard-identity: agent=${ghapp_identity_agent} session=${ghapp_identity_session} host=$(/bin/hostname | cut -d. -f1) provider=${ghapp_identity_provider} -->"
 
 # ghapp_text_has_stamp TEXT: whether TEXT carries stamp text. Text with a
 # `\u` escape (GitHub decodes one in a GraphQL string or `--input` JSON, and
@@ -2061,6 +2071,9 @@ ghapp_stamp_text_refusal() {
             text="${text/"$own"/}"
             own=""
         fi
+        if [[ "$text" == *"$ghapp_identity_stamp"* ]]; then
+            text="${text/"$ghapp_identity_stamp"/}"
+        fi
         if [[ "$mode" == verdict ]]; then
             if [[ "$text" =~ $ghapp_verdict_pattern ]]; then
                 echo "an argument carries a verdict"
@@ -2094,6 +2107,18 @@ ghapp_stamp_text_refusal() {
 case "${1:-} ${2:-}" in
     "pr create"|"pr edit"|"issue create"|"issue edit"|" ") ghapp_stamp_check=0 ;;
     *) ghapp_stamp_check=1 ;;
+esac
+ghapp_comment_write=0
+case "${1:-} ${2:-}" in
+    "pr comment"|"issue comment"|"pr review"|"pr close"|"issue close") ghapp_comment_write=1 ;;
+    api)
+        for ghapp_argument in "${@:2}"; do
+            case "$ghapp_argument" in
+                repos/*/*/issues/*/comments*|repos/*/*/issues/comments/*|repos/*/*/pulls/*/comments*|repos/*/*/pulls/*/reviews*)
+                    ghapp_comment_write=1; break ;;
+            esac
+        done
+        ;;
 esac
 if [[ "$ghapp_stamp_check" == 1 ]]; then
     # A body read from stdin is spooled to a private file, so the stamper
@@ -2157,15 +2182,13 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
             fi
         fi
     fi
-    # A verdict the stamper did not answer for would post unstamped, and an
-    # unstamped App APPROVE is refused at arm time; refuse it now, loudly, so
-    # the reviewer retries instead of finding it later. Other comments post.
-    if [[ -x "$guards/verdict-session-stamp" && "$ghapp_answered" == 0 ]] && \
-            ! ghapp_stamp_reason="$(ghapp_stamp_text_refusal verdict "" "$@")"; then
+    # A comment the stamper did not answer for would post unstamped. Refuse it
+    # now, loudly, so every comment write carries identity.
+    if [[ -x "$guards/verdict-session-stamp" && "$ghapp_comment_write" == 1 && "$ghapp_answered" == 0 ]]; then
         [[ -z "$ghapp_stdin_file" ]] || /bin/rm -f -- "$ghapp_stdin_file"
-        echo "ghapp: refused: the verdict stamper did not answer within" \
-            "${ghapp_stamp_deadline}s (timed out or failed) and $ghapp_stamp_reason;" \
-            "verdict or ruling NOT posted, retry." >&2
+        echo "ghapp: refused: the comment identity stamper did not answer within" \
+            "${ghapp_stamp_deadline}s (timed out or failed);" \
+            "comment NOT posted, retry." >&2
         exit 1
     fi
     if ! ghapp_stamp_reason="$(ghapp_stamp_text_refusal stamp "$ghapp_own_stamp" "$@")"; then

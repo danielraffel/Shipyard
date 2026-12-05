@@ -367,6 +367,11 @@ fn judge(
                 Ok(comments) => comments,
                 Err(reason) => return Fence::FailOpen(reason),
             };
+            if let Some(pusher) = latest_push_identity(io, repo, pr) {
+                notes.push(format!(
+                    "claim-fence: latest push for {repo}#{pr}: {pusher}"
+                ));
+            }
             let held = held_claims_in_records(&comments);
             for claim in held
                 .iter()
@@ -425,6 +430,39 @@ fn judge(
     Fence::Allow
 }
 
+fn latest_push_identity(io: &FenceIo<'_>, repo: &str, pr: u64) -> Option<String> {
+    let head = read_retry(
+        io,
+        repo,
+        &[
+            "api".to_owned(),
+            format!("repos/{repo}/pulls/{pr}"),
+            "--jq".to_owned(),
+            ".head.sha".to_owned(),
+        ],
+    )
+    .ok()?;
+    let sha = head.trim();
+    if sha.is_empty() {
+        return None;
+    }
+    let message = read_retry(
+        io,
+        repo,
+        &[
+            "api".to_owned(),
+            format!("repos/{repo}/commits/{sha}"),
+            "--jq".to_owned(),
+            ".commit.message".to_owned(),
+        ],
+    )
+    .ok()?;
+    message
+        .lines()
+        .find(|line| line.trim_start().starts_with("Agent-Identity:"))
+        .map(|line| line.trim().to_owned())
+}
+
 /// The note for a push that goes ahead over a repair lane's live claim. The
 /// fence posts nothing for the lane: it runs before the push lands, and a
 /// release by name could end another session's claim under the same name.
@@ -455,15 +493,22 @@ fn superseded_note(env: &FenceEnv, repo: &str, pr: u64, claim: &HeldClaim) -> St
 
 /// No override is named here: a refusal points only at the take.
 fn refusal(repo: &str, branch: &str, pr: u64, claim: &HeldClaim) -> String {
+    let identity = claim.identity.as_ref().map_or_else(String::new, |id| {
+        format!(
+            " claimant agent={} session={} host={} provider={}",
+            id.agent, id.session, id.host, id.provider
+        )
+    });
     format!(
         "claim-fence: refusing push to {repo} {branch}: pull request #{pr} has a live \
-         repair claim by {owner} until {until} (comment {id}).\n\
+         repair claim by {owner} until {until} (comment {id}).{identity}\n\
          claim-fence: to take it over, run `shipyard claim take --repo {repo} --pr {pr} --from \
          {owner} --reason \"...\"`, naming the owner exactly as written (owner names can \
          collide), then push again.",
         owner = claim.owner,
         until = claim.until,
         id = claim.comment_id,
+        identity = identity,
     )
 }
 

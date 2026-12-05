@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Add the session identity to agent-created commits when the session exports it.
+set -euo pipefail
+message_file="${1:?commit message file is required}"
+
+session="${SHIPYARD_STAMP_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${CODEX_COMPANION_SESSION_ID:-${CODEX_THREAD_ID:-${CODEX_SESSION_ID:-}}}}}"
+agent="${SHIPYARD_AGENT_ID:-}"
+if [[ -z "$session" && -z "$agent" && -z "${SHIPYARD_PROVIDER:-}" ]]; then
+    exit 0
+fi
+host="$(/bin/hostname | cut -d. -f1)"
+if [[ -n "${CLAUDE_CODE_SESSION_ID:-}" ]]; then
+    provider=claude
+elif [[ -n "${CODEX_THREAD_ID:-}${CODEX_SESSION_ID:-}${CODEX_COMPANION_SESSION_ID:-}" ]]; then
+    provider=codex
+else
+    provider="${SHIPYARD_PROVIDER:-unknown}"
+fi
+agent="${agent:-unknown}"
+session="${session:-unattributed}"
+trailer="Agent-Identity: agent=${agent} session=${session} host=${host} provider=${provider}"
+if ! git interpret-trailers --parse "$message_file" | grep -Fqx "$trailer"; then
+    git interpret-trailers --in-place --where before --trailer "$trailer" "$message_file"
+fi
