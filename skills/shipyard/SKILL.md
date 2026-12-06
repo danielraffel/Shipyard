@@ -6820,6 +6820,10 @@ clean clone of `main`; a failure opens or edits one `release canary: vX.Y.Z
 would fail` issue and a later pass closes it. The steward tick runs it daily per
 fleet repo. Full config and exit codes are in the `ci` skill.
 
+## SHA-256 repositories
+
+New repositories may use SHA-256 object IDs (64 hex characters); existing ones stay SHA-1. Every Shipyard command that takes or prints a commit ID accepts both lengths, and the helper scripts it installs (`git_object_id.py`) are copied next to every script that imports them. Pass full IDs; a 41–63 character value is rejected rather than treated as an abbreviation of a 64-character ID.
+
 ## Skill-sync gotcha
 
 Changes to Shipyard steward behavior must carry this note or a reviewed skill-sync exception so the version-and-skill gate records the operational impact.

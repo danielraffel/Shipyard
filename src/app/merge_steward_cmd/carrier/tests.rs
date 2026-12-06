@@ -12,6 +12,20 @@ const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const GROUP: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
 #[test]
+fn review_marker_accepts_complete_sha1_and_sha256_ids_only() {
+    let marker = super::review_marker_regex().expect("regex");
+    assert!(marker.is_match(&format!("reviewed:{}", "a".repeat(40))));
+    assert!(marker.is_match(&format!("reviewed:{}", "b".repeat(64))));
+    for value in [
+        "a".repeat(41),
+        "a".repeat(63),
+        format!("{}g", "a".repeat(39)),
+    ] {
+        assert!(!marker.is_match(&format!("reviewed:{value}")));
+    }
+}
+
+#[test]
 fn apply_without_a_class_is_refused() {
     let error = parse_classes(&[], true).expect_err("refused");
     assert_eq!(error.code, 2);

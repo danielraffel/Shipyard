@@ -33,6 +33,20 @@ class FakePolicyGuard:
 
 
 class ReviewerClaimGuard(unittest.TestCase):
+    def test_verdict_requires_a_complete_id_boundary(self) -> None:
+        for width in (40, 64):
+            head = "a" * width
+            for suffix in ("\n", " ", ""):
+                matches = list(guard.VERDICT.finditer(f"verdict: APPROVE head:{head}{suffix}"))
+                self.assertEqual(len(matches), 1, (width, repr(suffix)))
+                self.assertEqual(matches[0].group(1), head)
+            for suffix in ("g", "0"):
+                self.assertEqual(
+                    list(guard.VERDICT.finditer(f"verdict: APPROVE head:{head}{suffix}")),
+                    [],
+                    (width, suffix),
+                )
+
     def test_non_verdict_requests_are_inert(self) -> None:
         self.assertEqual(guard.main(["pr", "comment", "42", "--body", "status only"]), 0)
 

@@ -25,7 +25,7 @@ SPEC.loader.exec_module(CONTROL)
 
 COMMAND = "/shipyard review"
 REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
-SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
+SHA_RE = re.compile(r"(?:[0-9a-f]{64}|[0-9a-f]{40})\Z")
 MAX_GITHUB_RESPONSE = 8 * 1024 * 1024
 MAX_PUBLISH_BODY = 4096
 RUNNING_STALE_SECONDS = 3 * 60 * 60

@@ -431,5 +431,27 @@ class VerdictContradictionGuard(unittest.TestCase):
                            wrapper.index(line))
 
 
+
+class CommitIdWidths(unittest.TestCase):
+    @staticmethod
+    def _heads(commit: str) -> list:
+        spec = importlib.util.spec_from_file_location("_guard_widths", GUARD)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.verdicts_in(["api", "-X", "POST", f"repos/{REPO}/pulls/7/reviews",
+                                   "-f", "event=APPROVE", "-f", f"commit_id={commit}"])
+
+    def test_uppercase_40_and_64_hex_commit_ids_are_lowered_and_kept(self) -> None:
+        for width in (40, 64):
+            commit = "CD" * (width // 2)
+            self.assertEqual(self._heads(commit), [("APPROVE", commit.lower())])
+
+    def test_commit_ids_of_any_other_width_fall_back_to_the_live_head(self) -> None:
+        for width in (41, 63, 65):
+            for case in (str.lower, str.upper):
+                self.assertEqual(self._heads(case("c" * width)), [("APPROVE", None)])
+
+
 if __name__ == "__main__":
     unittest.main()

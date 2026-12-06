@@ -273,8 +273,9 @@ const PR_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){reposit
 
 static JOB_URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/actions/runs/(\d+)/job/(\d+)").expect("job url pattern"));
-static QUEUE_BRANCH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"/pr-(\d+)-[0-9a-f]{40}$").expect("queue branch pattern"));
+static QUEUE_BRANCH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"/pr-(\d+)-(?:[0-9a-f]{64}|[0-9a-f]{40})$").expect("queue branch pattern")
+});
 
 /// A required context that is not green, from the PR rollup.
 #[derive(Clone, Debug, PartialEq, Eq)]

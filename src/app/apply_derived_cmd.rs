@@ -943,7 +943,10 @@ impl DerivedGitHub for LiveGitHub {
             head_repo: text(&pr, "/head/repo/full_name"),
             base_ref: text(&pr, "/base/ref"),
         };
-        if head.head_sha.len() != 40 || head.head_ref.is_empty() || head.base_ref.is_empty() {
+        if head.head_sha.len() != 40 && head.head_sha.len() != 64
+            || head.head_ref.is_empty()
+            || head.base_ref.is_empty()
+        {
             return Err(format!(
                 "#{number}: pull request read is missing its head or base"
             ));

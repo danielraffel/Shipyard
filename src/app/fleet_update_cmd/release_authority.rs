@@ -578,11 +578,7 @@ fn string<'a>(value: &'a Value, pointer: &str, label: &str) -> Result<&'a str, S
 }
 
 fn validate_oid(value: &str, label: &str) -> Result<(), String> {
-    if value.len() == 40
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if crate::object_id::is_full_object_id(value) {
         Ok(())
     } else {
         Err(format!(
@@ -661,6 +657,13 @@ pub(super) fn release_repository() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_oid_rejects_non_hex_sha1_and_accepts_sha256() {
+        assert!(validate_oid(&"x".repeat(40), "oid").is_err());
+        assert!(validate_oid(&"a".repeat(40), "oid").is_ok());
+        assert!(validate_oid(&"b".repeat(64), "oid").is_ok());
+    }
 
     fn asset(name: &str, digest: char) -> ObservedAsset {
         ObservedAsset {

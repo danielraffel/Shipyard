@@ -234,7 +234,7 @@ fn valid_repo(repo: &str) -> bool {
 }
 
 fn valid_sha(sha: &str) -> bool {
-    sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+    (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Append one validated receipt and sync the file before returning.

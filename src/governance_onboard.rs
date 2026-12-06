@@ -292,7 +292,9 @@ pub fn resolve_pin(reader: &dyn GithubReader, version: &str) -> Result<ShipyardP
     let commit = value
         .get("sha")
         .and_then(Value::as_str)
-        .filter(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .filter(|sha| {
+            (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+        })
         .ok_or_else(|| OnboardError::Unreadable(format!("{path}: no 40-hex commit sha")))?;
     Ok(ShipyardPin {
         version: version.to_owned(),

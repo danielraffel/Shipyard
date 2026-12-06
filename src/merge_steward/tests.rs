@@ -2340,3 +2340,12 @@ fn the_queue_arm_guard_refuses_the_same_hold_labels() {
         "parked prefix"
     );
 }
+
+#[test]
+fn full_object_id_validator_accepts_sha1_and_sha256_only() {
+    assert!(super::is_full_sha(&"a".repeat(40)));
+    assert!(super::is_full_sha(&"b".repeat(64)));
+    assert!(super::is_full_sha(&"b".repeat(40)));
+    assert!(!super::is_full_sha(&"a".repeat(39)));
+    assert!(!super::is_full_sha(&"a".repeat(65)));
+}

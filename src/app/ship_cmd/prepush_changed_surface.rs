@@ -1051,7 +1051,7 @@ fn percent_encode_component(value: &str) -> String {
 }
 
 fn valid_sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[cfg(unix)]
