@@ -34,6 +34,8 @@ struct FakeGitHub {
     clock: Cell<Duration>,
     read_cost: Duration,
     timeouts: RefCell<Vec<Duration>>,
+    /// PR 462's head commit message; the head is unreadable when unset.
+    head_message: RefCell<Option<String>>,
 }
 
 impl FakeGitHub {
@@ -50,6 +52,7 @@ impl FakeGitHub {
             clock: Cell::new(Duration::ZERO),
             read_cost: Duration::from_millis(100),
             timeouts: RefCell::new(Vec::new()),
+            head_message: RefCell::new(None),
         }
     }
 
@@ -79,6 +82,19 @@ impl FakeGitHub {
         }
         if path.starts_with(&format!("repos/{REPO}/pulls?")) {
             return Ok(String::new());
+        }
+        if path == &format!("repos/{REPO}/pulls/463") {
+            return Ok(String::new());
+        }
+        if path == &format!("repos/{REPO}/pulls/462") {
+            return Ok(if self.head_message.borrow().is_some() {
+                HEAD.to_owned()
+            } else {
+                String::new()
+            });
+        }
+        if path == &format!("repos/{REPO}/commits/{HEAD}") {
+            return Ok(self.head_message.borrow().clone().unwrap_or_default());
         }
         if path == &format!("repos/{REPO}/issues/462/comments") {
             return Ok(self.comments.join("\n"));
@@ -1054,5 +1070,35 @@ fn an_unset_owner_passing_a_repair_lane_claim_is_warned_it_may_be_a_lane() {
         !outcome.notes[0].contains("is unset"),
         "{:?}",
         outcome.notes
+    );
+}
+
+#[test]
+fn a_live_claim_check_names_the_agent_that_pushed_the_head() {
+    let github = FakeGitHub::new(&[(1, "2026-11-16T18:17:00Z", INCIDENT)]);
+    *github.head_message.borrow_mut() = Some(
+        "fix: x\n\nAgent-Identity: agent=lane-a session=s-1 host=m5 provider=codex\n".to_owned(),
+    );
+    let (outcome, _) = run(&github, &on(Some("team-lead")), at(18, 36));
+    assert!(
+        outcome.notes.iter().any(|note| note.contains(
+            "latest push for Generous-Corp/vellum#462: Agent-Identity: agent=lane-a session=s-1"
+        )),
+        "{:?}",
+        outcome.notes
+    );
+}
+
+#[test]
+fn a_refusal_names_the_claimant_identity_the_comment_carries() {
+    let github = FakeGitHub::new(&[(
+        1,
+        "2026-11-16T18:17:00Z",
+        "<!-- shipyard-identity: agent=lane-a session=s-1 host=m5 provider=codex -->\nrepair-claim: team-lead (repair-462-allowlist) until 2026-11-16T22:00Z",
+    )]);
+    let fence = check(&github, None, at(18, 36));
+    assert!(
+        refused(&fence).contains("claimant agent=lane-a session=s-1 host=m5 provider=codex"),
+        "{fence:?}"
     );
 }
