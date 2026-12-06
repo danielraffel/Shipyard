@@ -370,6 +370,30 @@ class StewardTickArchiveTests(unittest.TestCase):
         self.run_tick()
         self.assertNotIn("advisory_not_green", self.summary_line())
 
+    def test_held_rows_are_one_token_each(self):
+        self.steward_prints([
+            {"number": 7, "mutation": None, "structured_hold": {
+                "kind": "structured", "condition": "merged:o/r#5",
+                "outcome": "would_lift:merged:o/r#5", "mode": "shadow"}},
+            {"number": 8, "mutation": None, "structured_hold": {
+                "kind": "manual", "outcome": "manual", "mode": "shadow"}},
+            {"number": 9, "mutation": None, "structured_hold": {
+                "kind": "structured", "condition": "superseded-by:o/r#6",
+                "outcome": "close_failed:superseded-by:o/r#6", "mode": "enforce"}},
+            {"number": 10, "mutation": "enqueued"},
+        ], rc=0)
+        self.run_tick()
+        line = self.summary_line()
+        self.assertTrue(line.endswith(
+            " holds=#7:structured:merged:o/r#5:would_lift,#8:manual:manual,"
+            "#9:structured:superseded-by:o/r#6:close_failed"), line)
+        self.assertNotIn("#10:", line)
+
+    def test_no_holds_field_without_a_held_row(self):
+        self.steward_prints([{"number": 1, "mutation": "enqueued"}], rc=0)
+        self.run_tick()
+        self.assertNotIn(" holds=", self.summary_line())
+
     def steward_prints_repo(self, repo_fields):
         body = json.dumps({"repos": [dict({"repo": "acme/repo", "prs": [], "errors": []}, **repo_fields)]})
         (self.home / "pass.json").write_text(body)

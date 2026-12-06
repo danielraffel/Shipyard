@@ -1341,6 +1341,21 @@ pub(super) fn apply_pr_plans_with_poison(
         .map(|(_, report)| report)
         .collect::<Vec<_>>();
     super::pass_budget::record_deferred(ledger, &observation.repo, &reports);
+    // Structured holds: one read per held pull request, and under enforce
+    // the lift or close its met condition asks for. Attached after
+    // `blocked_on` fills each row. See `structured_holds`.
+    let structured_holds = {
+        let stop = || budget.exhausted().is_some();
+        super::structured_holds::run(
+            actions,
+            &observation.repo,
+            &observation.prs,
+            policy,
+            args.apply,
+            mutation_context.as_ref(),
+            &stop,
+        )
+    };
     let listing = mutation_context
         .as_ref()
         .and_then(|context| context.carried_commits.borrow_mut().take_open());
@@ -1370,6 +1385,7 @@ pub(super) fn apply_pr_plans_with_poison(
         !args.apply,
         &mut reports,
     );
+    unhealthy |= super::structured_holds::attach(&structured_holds, &mut reports);
     // A red row whose checks ran on a long-stale merge ref, on an approved
     // head, reads `stale_merge_ref`; the dwell pass retriggers it.
     super::stale_merge_ref::annotate(actions, observation, policy, ledger, &mut reports);

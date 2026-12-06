@@ -311,6 +311,8 @@ pub mod ship_state;
 pub mod stacked_pr;
 /// Pulp-specific stale PR workflow concurrency-wedge classification.
 pub mod stale_pr_wedge;
+/// Structured holds: the `shipyard-hold:` marker grammar and its conditions.
+pub mod structured_hold;
 /// Subprocess helpers that mark supervised child processes with
 /// `SHIPYARD_PR_RUNNING=1` (issue #266). Used by every `git` / `gh`
 /// spawn site that participates in the supervised PR / ship / merge

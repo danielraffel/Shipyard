@@ -51,6 +51,7 @@ mod governance_audit_cmd;
 mod governance_cmd;
 mod governance_onboard_cmd;
 mod guards_cmd;
+mod hold_cmd;
 mod init_cmd;
 mod inspect_cmd;
 mod landability_cmd;
@@ -533,6 +534,26 @@ where
                 },
                 cli.mode.into(),
                 &cwd,
+                stdout,
+            );
+        }
+        Command::Hold {
+            target,
+            until,
+            reason,
+            placer,
+            dry_run,
+        } => {
+            return hold_cmd::hold_command(
+                &hold_cmd::HoldArgs {
+                    target,
+                    until,
+                    reason,
+                    placer,
+                    dry_run,
+                    json: cli.json,
+                },
+                cli.mode.into(),
                 stdout,
             );
         }
@@ -1183,6 +1204,7 @@ fn handle_operational_variant<W: Write>(
         | Command::BaseHealth { .. }
         | Command::Diagnose { .. }
         | Command::ApplyDerived { .. }
+        | Command::Hold { .. }
         | Command::Doctor { .. }
         | Command::Daemon { .. }
         | Command::MergeQueue { .. }
