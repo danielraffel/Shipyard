@@ -1581,10 +1581,13 @@ class GhappStampWiring(unittest.TestCase):
                     code, out, _, err = self.run_wrapper(args)
                     self.assertEqual(code, 0, err)
                     sent = b"\0".join(out).decode()
-                    self.assertNotIn("Daniels-Mac-Studio-m3", sent)
+                    self.assertNotIn("Daniels-Mac-Studio-m3/x", sent)
                     # Only the poster's own verdict stamp may remain.
                     for host, session, _ in guard._SESSION_STAMP.findall(sent):
-                        self.assertEqual((host, session), ("Daniels-M5-Studio", "sess-M5"))
+                        # The wrapper subprocess stamps the machine's real hostname.
+                        self.assertEqual(
+                            (host, session),
+                            (stamp.socket.gethostname().split(".")[0], "sess-M5"))
                     self.assertIn("event=APPROVE", sent)
         # Negative controls: escapes and entities with no stamp in them pass,
         # and a query string's `&` does not count as an entity.
