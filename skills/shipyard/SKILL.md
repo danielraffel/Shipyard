@@ -6496,6 +6496,7 @@ Missing file = no record; unreadable = honour `StewardLedger.removal_ledger`
 (last good read) and, within `FRESH_ERROR_MINUTES` (30) of it, hold a head
 whose latest queue removal is after that read (`defect_fix_ledger_unjudged`,
 one queue-state read). The doomed-group dequeue appends its own line.
+`read_fleet` reads the ledger from every `ssh` host in the machine host table (plus the local file), since the guard writes on the host that dequeued while the steward may run elsewhere; a host that cannot be read keeps the last good rows and counts as unreadable, so admission holds rather than re-enqueuing a defect-fix head.
 `src/app/merge_steward_cmd/poison_pause.rs` adds a queue pause behind its
 own key, `[base_health] merge_group_pause` (default `dry-run`: reports
 `would_pause` and removes nothing; it removes entries only when it and the
