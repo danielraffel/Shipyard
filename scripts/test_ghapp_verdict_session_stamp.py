@@ -45,6 +45,15 @@ class Stamp(unittest.TestCase):
         self.assertEqual(guard.marker_verdict(out), ("APPROVE", HEAD))
         self.assertEqual(guard.stamped_session(out), "sess-A")
 
+    def test_codex_thread_id_is_stamped_in_the_legacy_marker(self) -> None:
+        env = {"CODEX_THREAD_ID": "thread-9"}
+        with mock.patch.dict(os.environ, env):
+            for name in ("CLAUDE_CODE_SESSION_ID", "SHIPYARD_STAMP_SESSION_ID"):
+                os.environ.pop(name, None)
+            out = stamp.stamped(VERDICT)
+        assert out is not None
+        self.assertEqual(guard.stamped_session(out), "thread-9")
+
     def test_an_agent_id_is_stamped_when_set(self) -> None:
         with mock.patch.dict(os.environ, {"SHIPYARD_AGENT_ID": "reviewer-2"}):
             out = stamp.stamped(VERDICT)

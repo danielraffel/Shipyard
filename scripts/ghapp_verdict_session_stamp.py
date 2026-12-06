@@ -152,9 +152,16 @@ def _value(label: str, value: str) -> str:
     return value
 
 
+CODEX_SESSION_ENVS = ("CODEX_THREAD_ID", "CODEX_SESSION_ID")
+
+
+def _session_id() -> str:
+    return next((os.environ[name].strip() for name in SESSION_ENVS + CODEX_SESSION_ENVS
+                 if os.environ.get(name, "").strip()), "unattributed")
+
+
 def stamp() -> str:
-    session = next((os.environ[name].strip() for name in SESSION_ENVS
-                    if os.environ.get(name, "").strip()), "unattributed")
+    session = _session_id()
     agent = os.environ.get(AGENT_ENV, "").strip()
     tail = f" agent: {_value('agent', agent)}" if agent else ""
     host = _value("host", socket.gethostname().split(".")[0])
@@ -166,9 +173,7 @@ _IDENTITY_STAMPED = re.compile(r"<!--\s*shipyard-identity\s*:.*?-->", re.DOTALL 
 
 
 def identity() -> str:
-    session = next((os.environ[name].strip() for name in SESSION_ENVS +
-                    ("CODEX_THREAD_ID", "CODEX_SESSION_ID")
-                    if os.environ.get(name, "").strip()), "unattributed")
+    session = _session_id()
     agent = os.environ.get(AGENT_ENV, "").strip() or "unknown"
     if os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip():
         provider = "claude"
