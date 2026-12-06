@@ -23,9 +23,12 @@ stays the last line, so every verdict reader is unchanged. ``queue-arm-guard``
 refuses an arm whose agent id equals the deciding approval's, and only warns
 when just the session matches (every agent of one team shares it).
 
-Output: ``SHIPYARD-STAMP-V2``, the (possibly rewritten) argv,
+Output: ``SHIPYARD-STAMP-V3``, the (possibly rewritten) argv,
 ``SHIPYARD-STAMP-OWN`` and the stamp line this run wrote (empty when none),
-then ``SHIPYARD-STAMP-END``, every item NUL-terminated. ``ghapp`` uses the
+``SHIPYARD-STAMP-IDENT`` and the identity marker every comment text in the
+argv now carries (``-`` when the request carried no comment text), then
+``SHIPYARD-STAMP-END``, every item NUL-terminated. A comment text that does
+not end up with the marker is refused here. ``ghapp`` uses the
 rewritten argv only when that whole answer arrives, reading for at most 30
 seconds; the stamper stops itself a second before that (25 s at most), and
 a verdict it did not answer for is refused, never posted unstamped. Whatever happens
@@ -64,7 +67,11 @@ from typing import Any, Callable, Optional, Tuple
 # one stray byte cannot crash the stamper and post a foreign stamp unstripped
 # (Python reads argv the same way).
 BODY_ERRORS = "surrogateescape"
-SENTINEL = "SHIPYARD-STAMP-V2"
+SENTINEL = "SHIPYARD-STAMP-V3"
+IDENT = "SHIPYARD-STAMP-IDENT"
+# IDENT names this run's canonical identity marker when the request carried
+# comment text, and this when it carried none (a delete, a bare close).
+NO_BODY = "-"
 # Precedes the stamp line this run wrote (empty when it wrote none): ghapp
 # lets that one line through its stamp-text check and nothing else.
 OWN = "SHIPYARD-STAMP-OWN"
@@ -278,6 +285,25 @@ def attributed(body: str) -> bool:
     return _ATTRIBUTED.search(body) is not None
 
 
+_BODIES = [0]  # comment texts stamped by this run (see main)
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+def _open_fence(text: str) -> str | None:
+    """The fence still open at the end of ``text`` (its delimiter), or None."""
+    opened: str | None = None
+    for line in text.splitlines():
+        match = _FENCE.match(line)
+        if not match:
+            continue
+        mark = match.group(1)
+        if opened is None:
+            opened = mark
+        elif mark[0] == opened[0] and len(mark) >= len(opened) and not line.strip(mark[0]):
+            opened = None
+    return opened
+
+
 def stamped(body: str, comment: bool = False) -> str | None:
     """``body`` without any stamp it carried and, when it is a verdict or an
     adversarial ruling, with this session's stamp above its marker line;
@@ -287,9 +313,22 @@ def stamped(body: str, comment: bool = False) -> str | None:
     clean = strip_stamps(body)
     if marker_verdict(clean) is None and marker_ruling(clean) is None and not attributed(clean) and not comment:
         return clean if clean != body else None
+    if comment:
+        _BODIES[0] += 1
     lines = clean.splitlines()
-    # A body that was only stamp text is empty now; the markers stand alone.
     index = max((i for i, line in enumerate(lines) if line.strip()), default=len(lines))
+    if comment and marker_verdict(clean) is None and marker_ruling(clean) is None \
+            and not attributed(clean) and _open_fence("\n".join(lines[:index])) is not None:
+        # A plain comment ending in (or inside) a code fence: a marker put
+        # above its last line would sit inside the fence and render as
+        # literal text. It goes after everything, on a line of its own,
+        # outside every fence (one left open is closed first).
+        text = clean.rstrip("\r\n")
+        opened = _open_fence(text)
+        if opened is not None:
+            text += "\n" + opened
+        return text + "\n\n" + identity() + ("\n" if clean[-1:] in ("\n", "\r") else "")
+    # A body that was only stamp text is empty now; the markers stand alone.
     markers = []
     if comment:
         markers.append(identity())
@@ -492,6 +531,7 @@ class ApiCall:
         self.body_flags = 0
         self.inputs: list[str] = []
         self.texts: list[str] = []  # field values, for GraphQL
+        self.fields: list[tuple[str, str]] = []  # (flag, `key=value`) in order
         self.files: list[str] = []  # files named by `=@path` or `--input`
         for flag, value in _canonical(args, 1, _VALUE_LONG | _VALUE_SHORT, _API_BOOLEAN):
             if flag == "pos":
@@ -510,6 +550,7 @@ class ApiCall:
                 self.files.append(value)
             elif flag in ("-f", "-F", "--field", "--raw-field"):
                 self.texts.append(value)
+                self.fields.append((flag, value))
                 if flag in ("-F", "--field") and "=@" in value:
                     self.files.append(value.split("=@", 1)[1])
 
@@ -565,8 +606,12 @@ def api_endpoint(endpoint: str, write: bool = False) -> str:
     label = re.match(r"^(repos/[^/]+/[^/]+/issues/[0-9]+/labels/)([^/]+)$", path)
     if label and "%" in label.group(2):
         name = unquote(label.group(2))
-        if "/" in name or any(ord(c) < 32 for c in name) or "%" in label.group(1):
-            raise ValueError("an encoded label name may not contain `/` or control characters")
+        # GitHub routes `PARKED%2FmacOS` as one label name, so a slash the
+        # caller encoded is one segment; the name may still not be a dot
+        # segment or hold control characters, a backslash or a second encoding.
+        if any(ord(c) < 32 for c in name) or "\\" in name or "%" in name \
+                or any(part in (".", "..") for part in name.split("/")):
+            raise ValueError("an encoded label name may not hide a route")
         path = label.group(1) + "x"
     if "%" in path or "//" in path or any(part in (".", "..") for part in path.split("/")):
         raise ValueError(f"endpoint {endpoint!r} hides its route")
@@ -581,8 +626,11 @@ def _gql_clean(text: str) -> str:
     while i < n:
         c = text[i]
         if text.startswith('"""', i):
-            j = text.find('"""', i + 3)
-            i = n if j < 0 else j + 3
+            # A block string ends at the first `"""` that is not `\"""`.
+            j = i + 3
+            while j < n and not (text.startswith('"""', j) and text[j - 1] != "\\"):
+                j += 1
+            i = n if j >= n else j + 3
             out.append('""')
         elif c == '"':
             i += 1
@@ -681,15 +729,17 @@ def _gql_balanced(clean: str) -> bool:
 
 
 def _gql_documents(call: ApiCall) -> list[str]:
-    """The GraphQL documents a request sends: its `query` field, or the
-    `query` of its `--input` JSON. A query file that is not a regular file
-    (a pipe, a device) cannot be read twice and is refused."""
+    """The GraphQL documents a request sends: its `query` field (a typed
+    `-F query=@file` reads that file; a raw `-f` value is the text itself), or
+    the `query` of its `--input` JSON, which holds nothing else. A file that
+    is not a regular file (a pipe, a device) cannot be read twice and is
+    refused."""
     documents: list[str] = []
-    for text in call.texts:
+    for flag, text in call.fields:
         key, _, value = text.partition("=")
         if key != "query":
             continue
-        if value.startswith("@"):
+        if value.startswith("@") and flag in ("-F", "--field"):
             path = value[1:]
             if not os.path.isfile(path):
                 raise ValueError(f"query file {path!r} is not a regular file")
@@ -703,11 +753,30 @@ def _gql_documents(call: ApiCall) -> list[str]:
             payload = json.load(handle)
         if not isinstance(payload, dict):
             raise ValueError("a GraphQL --input must be a JSON object")
+        if set(payload) - {"query"}:
+            raise ValueError("a GraphQL --input may hold only `query`; send variables as fields")
         if isinstance(payload.get("query"), str):
             documents.append(payload["query"])
     if len(documents) > 1:
         raise ValueError("more than one GraphQL query in one request")
     return documents
+
+
+def _pin_graphql_document(args: list[str], document: str) -> None:
+    """Send exactly the document that was judged. A raw `query` field is the
+    text itself and stays; a typed `query` field (`-F`, which reads a file
+    and expands placeholders) and an `--input` (a caller-owned file native gh
+    would read again, after the check) become a raw field holding the judged
+    text, in the same place."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-F", "--field") and i + 1 < len(args) \
+                and args[i + 1].partition("=")[0] == "query":
+            args[i:i + 2] = ["--raw-field", "query=" + document]
+        elif arg == "--input" and i + 1 < len(args):
+            args[i:i + 2] = ["--raw-field", "query=" + document]
+        i += 2 if arg.startswith("-") and arg in _VALUE_LONG | _VALUE_SHORT else 1
 
 
 def _check_graphql(call: ApiCall, args: list[str]) -> None:
@@ -716,11 +785,15 @@ def _check_graphql(call: ApiCall, args: list[str]) -> None:
     the fleet sends: the queue mutations, `removeLabelsFromLabelable`,
     `updatePullRequest` with no `body` in its input, and `addComment` whose
     body is the `$body` variable (stamped here)."""
-    for document in _gql_documents(call):
+    documents = _gql_documents(call)
+    for document in documents:
         clean = _gql_clean(document)
+        # A block string is lexed above (`\"""` does not end one), but the
+        # word `mutation` is also looked for in the raw document, so a
+        # document the cleaner mis-lexes in any way is still caught.
+        if '"""' in document and (_MUTATION_WORD.search(clean) or _MUTATION_WORD.search(document)):
+            raise ValueError("a GraphQL mutation may not use block strings")
         if _MUTATION_WORD.search(clean):
-            if '"""' in document:
-                raise ValueError("a GraphQL mutation may not use block strings")
             if not _gql_balanced(clean):
                 raise ValueError("a GraphQL mutation with unbalanced braces cannot be read")
             if call.inputs:
@@ -746,6 +819,7 @@ def _check_graphql(call: ApiCall, args: list[str]) -> None:
                     raise ValueError("addComment needs its `body` sent as a field")
                 continue
             raise ValueError(f"GraphQL mutation {name} is not on the stamper's allowlist")
+        _pin_graphql_document(args, document)
 
 
 def _rewrite_api(out: list[str]) -> list[str]:
@@ -761,6 +835,11 @@ def _rewrite_api(out: list[str]) -> list[str]:
     if _COMMENT_ENDPOINT.match(path):
         if call.method == "DELETE" and not call.body_flags:
             return out
+        if call.inputs and call.body_flags > len(call.inputs):
+            # With `--input`, gh sends fields as query parameters; rewritten
+            # into the JSON body they would become review fields (`event`).
+            raise ValueError("a comment or review write may not mix --input with fields; "
+                             "send everything in the JSON body or everything as fields")
         for text in call.texts:
             if re.match(r"^comments\[", text):
                 raise ValueError("a review's `comments[]` bodies cannot be stamped; "
@@ -801,6 +880,7 @@ def main(args: list[str]) -> int:
     if alarm:
         signal.alarm(deadline_seconds())
     try:
+        _BODIES[0] = 0
         try:
             result = rewrite(args)
         except Exception as error:  # noqa: BLE001 - a request it cannot vouch for is refused
@@ -819,13 +899,21 @@ def main(args: list[str]) -> int:
             # No marker was written (a stamp would have refused above), so
             # there is no own stamp to name.
             own, identity_line = "", ""
-        if not any(identity_line in arg for arg in result):
-            identity_line = ""
-        if identity_line and not any(own in arg for arg in result):
-            own = identity_line
+        carried = identity_line if any(identity_line and identity_line in arg for arg in result) \
+            else ""
+        if _BODIES[0] and not carried:
+            # A comment text was handled and the marker is not on it.
+            message = "the comment identity marker could not be written"
+            print(f"shipyard identity stamp refused: {message}", file=sys.stderr)
+            sys.stdout.buffer.write(
+                b"".join(item.encode("utf-8", BODY_ERRORS) + b"\0"
+                         for item in [REFUSE, message, END]))
+            return 2
+        if carried and not any(own in arg for arg in result):
+            own = carried
         sys.stdout.buffer.write(
             b"".join(item.encode("utf-8", BODY_ERRORS) + b"\0"
-                     for item in [SENTINEL, *result, OWN, own, END]))
+                     for item in [SENTINEL, *result, OWN, own, IDENT, carried or NO_BODY, END]))
         return 0
     finally:
         if alarm:

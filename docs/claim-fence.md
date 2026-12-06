@@ -424,8 +424,19 @@ identity is recorded as `unknown`, and missing session identity as
 
 Agent-created commits carry an `Agent-Identity:` trailer from the installed
 `.githooks/prepare-commit-msg` hook. The hook leaves human commits without an
-identity environment unchanged. A pushed commit's trailer is the source for
-the pusher identity in Shipyard's read-side diagnosis.
+identity environment unchanged. The trailer names the session that prepared
+the commit, not who pushed it: another session can push the same commit. The
+fence therefore reports the head commit's trailer only as "head commit
+metadata", read from the final trailer paragraph in the canonical form, and
+only after every claim decision for the push is made, so those optional reads
+never spend the time a later ref's check needs.
+
+A claim's identity marker counts only when it is the canonical marker on a
+line of its own, appears once, and sits on a comment that was never edited
+(an edit keeps the author, so the marker may be anyone's text). Any other
+marker is "unknown". Comment writes need the stamper's versioned (`V3`)
+answer carrying the marker; a missing, non-executable or older stamper refuses
+the write.
 
 ## Rollback
 

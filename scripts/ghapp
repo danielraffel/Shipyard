@@ -2147,63 +2147,86 @@ case "${1:-} ${2:-}" in
         ghapp_comment_write=1 ;;
     "api "*)
         # When the stamper gives no answer at all, an `api` write is refused
-        # unless it is one of the busy, comment-free paths below (labels,
-        # statuses, reruns, merges, git data), so the steward does not stall
-        # on the stamper's health. A write is any method but GET, or a body
-        # flag with no method. A GraphQL request is a write when it names a
-        # mutation or reads its query from a file. When the stamper does
-        # answer, it judges every request, and a refusal always stands.
+        # unless its ROUTE is one of the busy, comment-free paths below
+        # (labels, statuses, reruns, merges, git data), so the steward does not
+        # stall on the stamper's health. Only the parsed endpoint and method
+        # decide that: never a field value, a payload or an output filter. A
+        # request whose endpoint cannot be read with certainty is a comment
+        # write. When the stamper does answer, it judges every request, and a
+        # refusal always stands.
         ghapp_sends_body=0
-        ghapp_is_graphql=0
-        ghapp_file_ref=0
-        ghapp_mutation=0
-        ghapp_exempt=0
-        ghapp_commentish=0
+        ghapp_endpoint=""
         ghapp_method=""
-        ghapp_previous=""
+        ghapp_uncertain=0
+        ghapp_query_fields=0
+        ghapp_query_plain=1
+        ghapp_next=""
         for ghapp_argument in "${@:2}"; do
-            case "$ghapp_previous" in
-                -X|--method) ghapp_method="$ghapp_argument" ;;
+            case "$ghapp_next" in
+                method) ghapp_method="$ghapp_argument"; ghapp_next=""; continue ;;
+                body) ghapp_sends_body=1; ghapp_next=""
+                      case "$ghapp_argument" in
+                          query=*) ghapp_query_fields=$((ghapp_query_fields + 1))
+                              ghapp_query_value="${ghapp_argument#query=}"
+                              case "$ghapp_query_value" in
+                                  @*) ghapp_query_plain=0 ;;
+                                  *[Mm][Uu][Tt][Aa][Tt][Ii][Oo][Nn]*|*'\'[uU]*|*'"""'*) ghapp_query_plain=0 ;;
+                              esac
+                              case "$ghapp_query_value" in
+                                  query*|"{"*|" "*|"	"*) ;;
+                                  *) ghapp_query_plain=0 ;;
+                              esac ;;
+                      esac
+                      continue ;;
+                input) ghapp_sends_body=1; ghapp_query_plain=0; ghapp_next=""; continue ;;
+                skip) ghapp_next=""; continue ;;
             esac
             case "$ghapp_argument" in
+                -X|--method) ghapp_next=method ;;
+                -f|-F|--field|--raw-field) ghapp_next=body ;;
+                --input) ghapp_next=input ;;
+                -H|--header|--jq|-q|--template|-t|--preview|-p|--hostname|--cache) ghapp_next=skip ;;
+                -i|--include|--paginate|--silent|--slurp|--verbose|-h|--help) ;;
                 --method=*) ghapp_method="${ghapp_argument#--method=}" ;;
                 -X?*) ghapp_method="${ghapp_argument#-X}" ;;
-                -f|-F|--field|--raw-field|--input|-f?*|-F?*|--field=*|--raw-field=*|--input=*)
-                    ghapp_sends_body=1 ;;
+                -f?*|-F?*|--field=*|--raw-field=*|--input=*) ghapp_sends_body=1; ghapp_query_plain=0 ;;
+                --jq=*|--header=*|--template=*|--preview=*|--hostname=*|--cache=*|-q?*|-H?*|-t?*|-p?*) ;;
+                -*) ghapp_uncertain=1 ;;
+                *) [[ -n "$ghapp_endpoint" ]] || ghapp_endpoint="$ghapp_argument" ;;
             esac
-            case "$ghapp_argument" in
-                graphql|*/graphql) ghapp_is_graphql=1 ;;
-                *=@*|--input|--input=*) ghapp_file_ref=1 ;;
-            esac
-            if [[ "$ghapp_argument" =~ [Mm][Uu][Tt][Aa][Tt][Ii][Oo][Nn] ]]; then
-                ghapp_mutation=1
-            fi
-            case "$ghapp_argument" in
-                *[Cc][Oo][Mm][Mm][Ee][Nn][Tt]*|*[Rr][Ee][Vv][Ii][Ee][Ww]*|*[Dd][Ii][Ss][Cc][Uu][Ss][Ss]*|*[Dd][Ii][Ss][Mm][Ii][Ss][Ss]*|*[Rr][Ee][Pp][Ll][Ii]*|*%*|*..*|*\?*)
-                    ghapp_commentish=1 ;;
-                /repos/*/*/labels|/repos/*/*/labels/*|/repos/*/*/issues/*/labels|/repos/*/*/issues/*/labels/*|\
-                /repos/*/*/statuses/*|/repos/*/*/actions/*|/repos/*/*/git/*|/repos/*/*/pulls/*/merge|\
-                /repos/*/*/check-runs|/repos/*/*/check-runs/*|/repos/*/*/dispatches|/repos/*/*/merges|\
-                repos/*/*/labels|repos/*/*/labels/*|repos/*/*/issues/*/labels|repos/*/*/issues/*/labels/*|\
-                repos/*/*/statuses/*|repos/*/*/actions/*|repos/*/*/git/*|repos/*/*/pulls/*/merge|\
-                repos/*/*/check-runs|repos/*/*/check-runs/*|repos/*/*/dispatches|repos/*/*/merges)
-                    ghapp_exempt=1 ;;
-            esac
-            ghapp_previous="$ghapp_argument"
         done
+        [[ -z "$ghapp_next" ]] || ghapp_uncertain=1
+        ghapp_route="${ghapp_endpoint%%#*}"
+        ghapp_route_query="${ghapp_route#*\?}"
+        [[ "$ghapp_route_query" != "$ghapp_route" ]] && ghapp_uncertain=1
+        ghapp_route="${ghapp_route%%\?*}"
+        ghapp_route="${ghapp_route#https://*/api/v3/}"
+        ghapp_route="${ghapp_route#/}"
+        ghapp_route="${ghapp_route%/}"
         case "$ghapp_method" in
-            "") ghapp_comment_write="$ghapp_sends_body" ;;
+            "") [[ "$ghapp_sends_body" == 1 ]] && ghapp_comment_write=1 || ghapp_comment_write=0 ;;
             [Gg][Ee][Tt]) ghapp_comment_write=0 ;;
             *) ghapp_comment_write=1 ;;
         esac
-        if [[ "$ghapp_is_graphql" == 1 ]]; then
-            ghapp_comment_write=0
-            [[ "$ghapp_mutation$ghapp_file_ref" == 00 ]] || ghapp_comment_write=1
-        elif [[ "$ghapp_exempt$ghapp_commentish" == 10 ]]; then
-            ghapp_comment_write=0
+        if [[ "$ghapp_route" == graphql ]]; then
+            # A query (one inline field that reads as one, with no file, escape
+            # or block string) is no write; anything else is judged by the
+            # stamper alone.
+            ghapp_comment_write=1
+            if [[ "$ghapp_query_fields" == 1 && "$ghapp_query_plain" == 1 && "$ghapp_uncertain" == 0 ]]; then
+                ghapp_comment_write=0
+            fi
+        elif [[ "$ghapp_comment_write" == 1 ]]; then
+            case "$ghapp_route" in
+                *%*|*..*|*//*) ;;
+                repos/*/*/labels|repos/*/*/labels/*|repos/*/*/issues/*/labels|repos/*/*/issues/*/labels/*|\
+                repos/*/*/statuses/*|repos/*/*/actions/*|repos/*/*/git/*|repos/*/*/pulls/*/merge|\
+                repos/*/*/check-runs|repos/*/*/check-runs/*|repos/*/*/dispatches|repos/*/*/merges)
+                    [[ "$ghapp_uncertain" == 1 ]] || ghapp_comment_write=0 ;;
+            esac
         fi
-        unset ghapp_is_graphql ghapp_file_ref ghapp_mutation ghapp_sends_body ghapp_method \
-            ghapp_previous ghapp_exempt ghapp_commentish
+        unset ghapp_sends_body ghapp_method ghapp_next ghapp_endpoint ghapp_route ghapp_route_query \
+            ghapp_uncertain ghapp_query_fields ghapp_query_plain ghapp_query_value ghapp_argument
         ;;
 esac
 if [[ "$ghapp_stamp_check" == 1 ]]; then
@@ -2265,25 +2288,53 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
             echo "ghapp: refused: ${ghapp_stamped[1]}" >&2
             exit 1
         fi
-        if [[ "$ghapp_stamp_count" -ge 4 && "${ghapp_stamped[0]}" == "SHIPYARD-STAMP-V2" && \
-              "${ghapp_stamped[$((ghapp_stamp_count - 3))]}" == "SHIPYARD-STAMP-OWN" && \
+        # Only the versioned answer counts: an older stamper answers V2, which
+        # carries no identity result, and is no answer for a comment write.
+        if [[ "$ghapp_stamp_count" -ge 6 && "${ghapp_stamped[0]}" == "SHIPYARD-STAMP-V3" && \
+              "${ghapp_stamped[$((ghapp_stamp_count - 5))]}" == "SHIPYARD-STAMP-OWN" && \
+              "${ghapp_stamped[$((ghapp_stamp_count - 3))]}" == "SHIPYARD-STAMP-IDENT" && \
               "${ghapp_stamped[$((ghapp_stamp_count - 1))]}" == "SHIPYARD-STAMP-END" ]]; then
-            ghapp_own_stamp="${ghapp_stamped[$((ghapp_stamp_count - 2))]}"
+            ghapp_own_stamp="${ghapp_stamped[$((ghapp_stamp_count - 4))]}"
+            ghapp_ident="${ghapp_stamped[$((ghapp_stamp_count - 2))]}"
             ghapp_answered=1
-            if [[ "$ghapp_stamp_count" -gt 4 ]]; then
-                set -- "${ghapp_stamped[@]:1:$((ghapp_stamp_count - 4))}"
+            if [[ "$ghapp_stamp_count" -gt 6 ]]; then
+                set -- "${ghapp_stamped[@]:1:$((ghapp_stamp_count - 6))}"
             else
                 set --
             fi
+            # The identity the stamper reports must be on the outgoing request
+            # and must be the one this run computed.
+            if [[ "$ghapp_ident" != "-" ]]; then
+                ghapp_ident_seen=0
+                for ghapp_arg in "$@"; do
+                    [[ "$ghapp_arg" != *"$ghapp_ident"* ]] || ghapp_ident_seen=1
+                done
+                if [[ "$ghapp_ident_seen" != 1 || "$ghapp_ident" != "$ghapp_identity_stamp" ]]; then
+                    ghapp_answered=0
+                fi
+                unset ghapp_ident_seen
+            fi
+            # No identity reported (`-`) is right only for a request with no
+            # comment text; one that carries a body source is not answered.
+            if [[ "$ghapp_ident" == "-" && "$ghapp_comment_write" == 1 && "${1:-}" != api ]]; then
+                for ghapp_arg in "$@"; do
+                    case "$ghapp_arg" in
+                        -b|--body|-F|--body-file|-c|--comment|-f|--field|--raw-field|--input|\
+                        body=*|--body=*|--comment=*|--body-file=*) ghapp_answered=0 ;;
+                    esac
+                done
+            fi
+            unset ghapp_ident
         fi
     fi
     # A comment the stamper did not answer for would post unstamped. Refuse it
     # now, loudly, so every comment write carries identity.
-    if [[ -x "$guards/verdict-session-stamp" && "$ghapp_comment_write" == 1 && "$ghapp_answered" == 0 ]]; then
+    # A missing or non-executable stamper is no answer either.
+    if [[ "$ghapp_comment_write" == 1 && "$ghapp_answered" == 0 ]]; then
         [[ -z "$ghapp_stdin_file" ]] || /bin/rm -f -- "$ghapp_stdin_file"
-        echo "ghapp: refused: the comment identity stamper did not answer within" \
-            "${ghapp_stamp_deadline}s (timed out or failed);" \
-            "comment NOT posted, retry." >&2
+        echo "ghapp: refused: the comment identity stamper did not give a versioned answer" \
+            "within ${ghapp_stamp_deadline}s (missing, not executable, timed out, failed or" \
+            "out of date); comment NOT posted, retry." >&2
         exit 1
     fi
     # A verdict the stamper did not answer for would post unstamped (an

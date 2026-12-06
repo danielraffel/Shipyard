@@ -195,6 +195,17 @@ class GhappWrapperTests(unittest.TestCase):
             stand_in = guards / name
             stand_in.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             stand_in.chmod(0o755)
+        # A comment write is refused without a versioned stamper answer, so
+        # these cases install a stamper that answers for every request and
+        # changes none: each case tests only what it names.
+        stamper = guards / "verdict-session-stamp"
+        stamper.write_text(
+            "#!/bin/sh\nprintf 'SHIPYARD-STAMP-V3\\0'\n"
+            "for a in \"$@\"; do printf '%s\\0' \"$a\"; done\n"
+            "printf 'SHIPYARD-STAMP-OWN\\0\\0SHIPYARD-STAMP-IDENT\\0-\\0SHIPYARD-STAMP-END\\0'\n",
+            encoding="utf-8",
+        )
+        stamper.chmod(0o755)
         self.environment = {
             **os.environ,
             "SHIPYARD_GITHUB_APP_TOKEN_HELPER": str(self.helper),
@@ -1865,6 +1876,16 @@ class GhappWrapperTests(unittest.TestCase):
             check=True,
         )
 
+        # The close carries comment text, so it needs the real stamper's
+        # identity marker, not the pass-through stand-in.
+        scripts = Path(__file__).resolve().parent
+        guards = self.root / "guards"
+        for source, name in (
+            ("ghapp_verdict_session_stamp.py", "verdict-session-stamp"),
+            ("ghapp_queue_arm_guard.py", "queue-arm-guard"),
+        ):
+            (guards / name).write_bytes((scripts / source).read_bytes())
+            (guards / name).chmod(0o755)
         result = self.run_wrapper(
             "pr", "close", "7", "--comment", "-Rrelease/notes"
         )

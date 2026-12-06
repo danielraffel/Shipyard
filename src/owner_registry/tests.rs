@@ -220,7 +220,7 @@ fn pr_answer(body: &str) -> String {
 }
 
 #[test]
-fn registering_stores_the_record_and_writes_the_marker_over_graphql() {
+fn registering_stores_the_record_and_writes_the_marker_with_a_rest_patch() {
     let temp = tempfile::tempdir().expect("temp");
     let gh = FakeGh::new(vec![Ok(pr_answer("Summary")), Ok("{}".to_owned())]);
     let run = |args: &[String]| gh.run(args);

@@ -46,7 +46,7 @@ pub(crate) const DEADLINE: Duration = Duration::from_secs(15);
 pub(crate) const UNREADABLE_TIME_LIFETIME_HOURS: i64 = 4;
 
 /// The same record shape `shipyard advance` reads comments in.
-const COMMENT_RECORD_JQ: &str = ".[] | {id: .id, type: .user.type, association: .author_association, at: .created_at, body: .body}";
+const COMMENT_RECORD_JQ: &str = ".[] | {id: .id, type: .user.type, association: .author_association, at: .created_at, edited: (.updated_at != .created_at), body: .body}";
 
 /// A GitHub read scoped to a repository: `(repo, gh argv, timeout)`.
 pub(crate) type Read<'a> = &'a dyn Fn(&str, &[String], Duration) -> Result<String, String>;
@@ -357,6 +357,8 @@ fn judge(
     let lifetime = chrono::Duration::hours(UNREADABLE_TIME_LIFETIME_HOURS);
     // Noted only when the whole push is allowed.
     let mut superseded = Vec::new();
+    // Pull requests whose claims were decided, for the optional diagnostics.
+    let mut examined: Vec<(String, u64)> = Vec::new();
     for branch in branches {
         let prs = match open_prs(io, repo, branch) {
             Ok(prs) => prs,
@@ -367,11 +369,7 @@ fn judge(
                 Ok(comments) => comments,
                 Err(reason) => return Fence::FailOpen(reason),
             };
-            if let Some(pusher) = latest_push_identity(io, repo, pr) {
-                notes.push(format!(
-                    "claim-fence: latest push for {repo}#{pr}: {pusher}"
-                ));
-            }
+            examined.push((repo.to_owned(), pr));
             let held = held_claims_in_records(&comments);
             for claim in held
                 .iter()
@@ -427,10 +425,20 @@ fn judge(
         }
     }
     notes.append(&mut superseded);
+    // Optional diagnostics come last, from what is left of the deadline: they
+    // never spend the time a later ref's claim check needs, and a failed read
+    // here changes nothing.
+    for (repo, pr) in examined {
+        if let Some(metadata) = head_commit_identity(io, &repo, pr) {
+            notes.push(format!(
+                "claim-fence: head commit metadata for {repo}#{pr} (a trailer the committing session wrote, not proof of who pushed): {metadata}"
+            ));
+        }
+    }
     Fence::Allow
 }
 
-fn latest_push_identity(io: &FenceIo<'_>, repo: &str, pr: u64) -> Option<String> {
+fn head_commit_identity(io: &FenceIo<'_>, repo: &str, pr: u64) -> Option<String> {
     let head = read_retry(
         io,
         repo,
@@ -443,7 +451,7 @@ fn latest_push_identity(io: &FenceIo<'_>, repo: &str, pr: u64) -> Option<String>
     )
     .ok()?;
     let sha = head.trim();
-    if sha.is_empty() {
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let message = read_retry(
@@ -457,10 +465,37 @@ fn latest_push_identity(io: &FenceIo<'_>, repo: &str, pr: u64) -> Option<String>
         ],
     )
     .ok()?;
-    message
-        .lines()
-        .find(|line| line.trim_start().starts_with("Agent-Identity:"))
-        .map(|line| line.trim().to_owned())
+    commit_trailer_identity(&message)
+}
+
+/// The `Agent-Identity` trailer of a commit message: one `Key: value` line in
+/// the message's final paragraph (a paragraph made only of trailers), whose
+/// value is the canonical `agent= session= host= provider=` form. A matching
+/// line in the subject or body, a second trailer, or a malformed value is
+/// not an identity.
+pub(crate) fn commit_trailer_identity(message: &str) -> Option<String> {
+    let message = message.trim_end();
+    let last = message.rsplit("\n\n").next()?;
+    // A message with no blank line is only a subject: it has no trailers.
+    if last.len() == message.len() {
+        return None;
+    }
+    let mut found = None;
+    for line in last.lines() {
+        let (key, value) = line.split_once(": ")?;
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return None;
+        }
+        if key.eq_ignore_ascii_case("Agent-Identity") {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(value);
+        }
+    }
+    let value = found?;
+    crate::work_claim::parse_identity_fields(value)?;
+    Some(format!("Agent-Identity: {value}"))
 }
 
 /// The note for a push that goes ahead over a repair lane's live claim. The

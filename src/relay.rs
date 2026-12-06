@@ -565,6 +565,9 @@ fn scan_comments(pr: &Value, head: &str) -> (Option<String>, Option<Claim>, Opti
                 .and_then(Value::as_str)
                 .unwrap_or(""),
             body,
+            edited: comment
+                .get("lastEditedAt")
+                .is_some_and(|value| !value.is_null()),
         });
     }
     // The newest claim still held after releases and takes, read the way the

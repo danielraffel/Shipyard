@@ -309,29 +309,53 @@ pub(crate) struct ClaimIdentity {
     pub(crate) provider: String,
 }
 
-fn claim_identity(body: &str) -> Option<ClaimIdentity> {
-    let marker = body
-        .lines()
-        .find(|line| line.trim_start().starts_with("<!-- shipyard-identity:"))?;
-    let mut fields = std::collections::BTreeMap::new();
-    for (key, value) in marker
-        .trim()
-        .trim_start_matches("<!-- shipyard-identity:")
-        .trim_end_matches("-->")
-        .split_whitespace()
-        .filter_map(|field| field.split_once('='))
-    {
-        // A key given twice is a forged or garbled marker: no identity.
-        if fields.insert(key, value).is_some() {
-            return None;
-        }
+/// A value in an identity marker: the characters ghapp's stamper writes.
+fn identity_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:@/-".contains(&b))
+}
+
+/// `agent=<a> session=<s> host=<h> provider=<p>`, exactly those four keys in
+/// that order, each a plain token. Anything else (a repeated, missing,
+/// reordered or extra key, or a value with other characters) names no one.
+pub(crate) fn parse_identity_fields(fields: &str) -> Option<ClaimIdentity> {
+    let mut parts = fields.split(' ');
+    let mut take = |key: &str| -> Option<String> {
+        let value = parts.next()?.strip_prefix(key)?.strip_prefix('=')?;
+        identity_token(value).then(|| value.to_owned())
+    };
+    let identity = ClaimIdentity {
+        agent: take("agent")?,
+        session: take("session")?,
+        host: take("host")?,
+        provider: take("provider")?,
+    };
+    parts.next().is_none().then_some(identity)
+}
+
+const IDENTITY_OPEN: &str = "<!-- shipyard-identity: ";
+
+/// The identity ghapp stamped on a comment. Only the canonical marker on a
+/// line of its own counts, exactly once, and never on an edited comment: an
+/// edit keeps the author, so the marker may be anyone's text. Everything else
+/// is unknown (`None`).
+fn claim_identity(comment: &ClaimComment<'_>) -> Option<ClaimIdentity> {
+    if comment.edited {
+        return None;
     }
-    Some(ClaimIdentity {
-        agent: fields.get("agent")?.to_string(),
-        session: fields.get("session")?.to_string(),
-        host: fields.get("host")?.to_string(),
-        provider: fields.get("provider")?.to_string(),
-    })
+    let mut markers = comment
+        .body
+        .lines()
+        .filter(|line| line.to_ascii_lowercase().contains("shipyard-identity"));
+    let line = markers.next()?;
+    if markers.next().is_some() {
+        return None;
+    }
+    let fields = line.strip_prefix(IDENTITY_OPEN)?.strip_suffix(" -->")?;
+    parse_identity_fields(fields)
 }
 
 /// A held claim that is live at the time asked about.
@@ -359,6 +383,10 @@ pub(crate) struct ClaimComment<'a> {
     /// GitHub's `created_at` (RFC 3339, UTC), which orders the comments.
     pub(crate) at: &'a str,
     pub(crate) body: &'a str,
+    /// The comment was edited after it was posted. A token with
+    /// `pull-requests: write` can edit a comment and keep its author, so an
+    /// edited comment's identity marker is not the original author's word.
+    pub(crate) edited: bool,
 }
 
 /// The claims held after trusted comments in any order, expired or not.
@@ -387,7 +415,7 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
                             comment_id: comment.id,
                             claimed_at: comment.at.to_owned(),
                             seq,
-                            identity: claim_identity(comment.body),
+                            identity: claim_identity(comment),
                         },
                     );
                 }
@@ -403,7 +431,7 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
                                 owner,
                                 comment_id: comment.id,
                                 seq,
-                                identity: claim_identity(comment.body),
+                                identity: claim_identity(comment),
                                 ..taken
                             },
                         );
@@ -438,6 +466,10 @@ pub(crate) fn held_claims_in_records(comments: &[serde_json::Value]) -> Vec<Held
                 .get("body")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(""),
+            edited: comment
+                .get("edited")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true),
         })
         .collect();
     held_claims(&trusted)
@@ -639,6 +671,7 @@ mod tests {
             id: 17,
             at: "2026-12-05T20:00:00Z",
             body: "<!-- shipyard-identity: agent=lane-a session=s-1 host=m5 provider=codex -->\nrepair-claim: lane-a until 2099-01-01T00:00Z",
+            edited: false,
         }];
         let claims = held_claims(&comments);
         assert_eq!(
@@ -663,8 +696,69 @@ mod tests {
                 id: 18,
                 at: "2026-12-05T20:00:00Z",
                 body: &body,
+                edited: false,
             }];
             assert_eq!(held_claims(&comments)[0].identity, None, "{marker}");
         }
+    }
+
+    #[test]
+    fn identity_is_unknown_for_malformed_edited_or_repeated_markers() {
+        let good = "<!-- shipyard-identity: agent=a session=s host=h provider=p -->";
+        let claim = "repair-claim: a until 2099-01-01T00:00Z";
+        let cases = [
+            // Malformed: a missing key, a reordered key, an extra key, a bad value.
+            (
+                "<!-- shipyard-identity: agent=a session=s host=h -->".to_owned(),
+                false,
+            ),
+            (
+                "<!-- shipyard-identity: session=s agent=a host=h provider=p -->".to_owned(),
+                false,
+            ),
+            (
+                "<!-- shipyard-identity: agent=a session=s host=h provider=p x=y -->".to_owned(),
+                false,
+            ),
+            (
+                "<!-- shipyard-identity: agent=a b session=s host=h provider=p -->".to_owned(),
+                false,
+            ),
+            (
+                "<!-- shipyard-identity: agent=a session=s host=h provider=p>x -->".to_owned(),
+                false,
+            ),
+            // Edited: the author is not necessarily who wrote the marker.
+            (good.to_owned(), true),
+            // Two markers, even when one is canonical.
+            (
+                format!("{good}\n<!-- shipyard-identity: agent=v session=s host=h provider=p -->"),
+                false,
+            ),
+            // Not on a line of its own.
+            (format!("quoted: {good}"), false),
+        ];
+        for (marker, edited) in cases {
+            let body = format!("{marker}\n{claim}");
+            let comments = [ClaimComment {
+                id: 19,
+                at: "2026-12-05T20:00:00Z",
+                body: &body,
+                edited,
+            }];
+            assert_eq!(
+                held_claims(&comments)[0].identity,
+                None,
+                "{marker} edited={edited}"
+            );
+        }
+        let body = format!("{good}\n{claim}");
+        let comments = [ClaimComment {
+            id: 20,
+            at: "2026-12-05T20:00:00Z",
+            body: &body,
+            edited: false,
+        }];
+        assert!(held_claims(&comments)[0].identity.is_some());
     }
 }

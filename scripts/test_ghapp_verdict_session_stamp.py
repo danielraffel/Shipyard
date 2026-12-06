@@ -88,8 +88,10 @@ class Stamp(unittest.TestCase):
             env={"PATH": "/usr/bin:/bin", "CLAUDE_CODE_SESSION_ID": "sess-A"},
         )
         items = result.stdout.split(b"\0")[:-1]
-        self.assertEqual(items[-3], b"SHIPYARD-STAMP-OWN")
-        self.assertRegex(items[-2].decode(), r"^<!-- session: [^/\s]+/sess-A -->$")
+        self.assertEqual(items[-5], b"SHIPYARD-STAMP-OWN")
+        self.assertRegex(items[-4].decode(), r"^<!-- session: [^/\s]+/sess-A -->$")
+        self.assertIn(items[-4], items[5])
+        self.assertEqual(items[-3], b"SHIPYARD-STAMP-IDENT")
         self.assertIn(items[-2], items[5])
 
     def test_a_stamp_already_in_the_body_is_replaced(self) -> None:
@@ -215,24 +217,28 @@ class Stamp(unittest.TestCase):
             env={"PATH": "/usr/bin:/bin", "CLAUDE_CODE_SESSION_ID": "sess-A"},
         )
         items = result.stdout.split(b"\0")[:-1]
-        self.assertEqual(items[0], b"SHIPYARD-STAMP-V2")
+        self.assertEqual(items[0], b"SHIPYARD-STAMP-V3")
         self.assertEqual(items[1:4], [b"pr", b"comment", b"5"])
         self.assertIn(b"<!-- session:", items[5])
         # The one stamp line this run wrote, for ghapp's stamp-text check.
-        self.assertEqual(items[-3], b"SHIPYARD-STAMP-OWN")
-        self.assertRegex(items[-2].decode(), r"^<!-- session: [^/\s]+/sess-A -->$")
-        self.assertIn(items[-2], items[5])
+        self.assertEqual(items[-5], b"SHIPYARD-STAMP-OWN")
+        self.assertRegex(items[-4].decode(), r"^<!-- session: [^/\s]+/sess-A -->$")
+        self.assertIn(items[-4], items[5])
+        self.assertEqual(items[-3], b"SHIPYARD-STAMP-IDENT")
+        self.assertRegex(items[-2].decode(), r"^<!-- shipyard-identity: ")
         self.assertEqual(items[-1], b"SHIPYARD-STAMP-END")
-        self.assertEqual(len(items), 9)
+        self.assertEqual(len(items), 11)
         # A plain comment carries only the identity marker, which it names.
         plain = subprocess.run(
             [sys.executable, str(SCRIPT), "pr", "comment", "5", "--body", "hello"],
             capture_output=True, check=True, env={"PATH": "/usr/bin:/bin"},
         ).stdout.split(b"\0")[:-1]
-        self.assertEqual(plain[-3], b"SHIPYARD-STAMP-OWN")
-        self.assertRegex(plain[-2].decode(), r"^<!-- shipyard-identity: agent=unknown "
+        self.assertEqual(plain[-5], b"SHIPYARD-STAMP-OWN")
+        self.assertRegex(plain[-4].decode(), r"^<!-- shipyard-identity: agent=unknown "
                          r"session=unattributed host=\S+ provider=unknown -->$")
-        self.assertIn(plain[-2], plain[5])
+        self.assertIn(plain[-4], plain[5])
+        self.assertEqual(plain[-3], b"SHIPYARD-STAMP-IDENT")
+        self.assertEqual(plain[-2], plain[-4])
         self.assertNotIn(b"<!-- session:", plain[5])
         self.assertEqual(plain[-1], b"SHIPYARD-STAMP-END")
 
@@ -609,7 +615,8 @@ class GhappStampWiring(unittest.TestCase):
                 self.assertEqual(rest, note)
 
     def run_wrapper(self, args: list[str], *, stamper: str | None = None,
-                    stdin: bytes = b"", env: dict[str, str] | None = None
+                    stdin: bytes = b"", env: dict[str, str] | None = None,
+                    mode: int = 0o755, missing: bool = False
                     ) -> tuple[int, list[bytes], bytes, str]:
         """The stamper snippet on ``args``, with ``stamper`` as the installed
         stamper (default: the real one beside the real arm guard): (exit
@@ -624,7 +631,9 @@ class GhappStampWiring(unittest.TestCase):
                     (guards / name).write_bytes(source.read_bytes())
             else:
                 (guards / "verdict-session-stamp").write_text(stamper, encoding="utf-8")
-            (guards / "verdict-session-stamp").chmod(0o755)
+            (guards / "verdict-session-stamp").chmod(mode)
+            if missing:
+                (guards / "verdict-session-stamp").unlink()
             script = ("set -euo pipefail\nguards=\"$1\"; shift\n"
                       f"trusted_path={os.path.dirname(sys.executable)}:/usr/bin:/bin\n"
                       + ghapp[start:end] + 'printf "%s\\0" "$@"\nprintf "STDIN\\0"\n/bin/cat\n')
@@ -1185,9 +1194,16 @@ class GhappStampWiring(unittest.TestCase):
     def test_an_encoded_label_delete_passes(self) -> None:
         args = ["api", "-X", "DELETE", "repos/o/r/issues/5/labels/needs%20review"]
         self.assertEqual(self.run_ok(args), [arg.encode() for arg in args])
-        self.run_ok(["api", "-X", "DELETE", "repos/o/r/issues/5/labels/PARKED%2Fmacos%20x"][:3]
-                    + ["repos/o/r/issues/5/labels/plain"])
-        for endpoint in ("repos/o/r/issues/5/labels/a%2Fb", "repos/o/r/issues/5/labels/a%2fb",
+        # A fleet label with a slash (`PARKED/macOS`) is deleted by its encoded
+        # name, which GitHub routes as one segment.
+        for endpoint in ("repos/o/r/issues/5/labels/PARKED%2FmacOS",
+                         "repos/o/r/issues/5/labels/PARKED%2fmacos%20x"):
+            with self.subTest(endpoint=endpoint):
+                delete = ["api", "-X", "DELETE", endpoint]
+                self.assertEqual(self.run_ok(delete), [arg.encode() for arg in delete])
+        for endpoint in ("repos/o/r/issues/5/labels/..%2Fcomments/9",
+                         "repos/o/r/issues/5/labels/%2E%2E",
+                         "repos/o/r/issues/5/labels/a%255Cb",
                          "repos/o/r/issues/5/labels/a%00b", "repos/o/r/issues%2F5/labels/a",
                          "repos/o/r/issues/5%2Fcomments", "repos/o/r/labels%2F../x"):
             with self.subTest(endpoint=endpoint):
@@ -1312,9 +1328,14 @@ class GhappStampWiring(unittest.TestCase):
 
     # Answers correctly, but only after SLOW_SECONDS.
     SLOW_SECONDS = 4
-    SLOW = ("#!/bin/sh\nsleep 4\n"
-            "printf 'SHIPYARD-STAMP-V2\\0api\\0repos/o/r/issues/5/comments\\0-f\\0'\n"
-            "printf 'body=stamped\\0SHIPYARD-STAMP-OWN\\0\\0SHIPYARD-STAMP-END\\0'\n")
+    # It names the canonical identity marker the wrapper computes for the
+    # test environment (agent unknown, session sess-M5, provider claude).
+    IDENTITY_SH = ('M="<!-- shipyard-identity: agent=unknown session=sess-M5 host=$(/bin/hostname '
+                   '| cut -d. -f1) provider=claude -->"\n')
+    SLOW = ("#!/bin/sh\nsleep 4\n" + IDENTITY_SH
+            + "printf 'SHIPYARD-STAMP-V3\\0api\\0repos/o/r/issues/5/comments\\0-f\\0'\n"
+            "printf 'body=stamped\\n%s\\0SHIPYARD-STAMP-OWN\\0%s\\0SHIPYARD-STAMP-IDENT\\0%s"
+            "\\0SHIPYARD-STAMP-END\\0' \"$M\" \"$M\" \"$M\"\n")
 
     def test_a_slow_stamper_gets_the_whole_deadline_and_a_late_one_refuses_the_comment(self) -> None:
         import time
@@ -1329,7 +1350,7 @@ class GhappStampWiring(unittest.TestCase):
                     args, stamper=self.SLOW, stdin=stdin,
                     env={"SHIPYARD_STAMP_DEADLINE_SECONDS": str(self.SLOW_SECONDS + 4)})
                 self.assertEqual(code, 0, err)
-                self.assertEqual(out[-1], b"body=stamped")
+                self.assertTrue(out[-1].startswith(b"body=stamped\n<!-- shipyard-identity:"), out)
                 # ... past it the verdict is refused, loudly, never posted.
                 started = time.monotonic()
                 code, out, _, err = self.run_wrapper(
@@ -1337,7 +1358,7 @@ class GhappStampWiring(unittest.TestCase):
                     env={"SHIPYARD_STAMP_DEADLINE_SECONDS": "1"})
                 self.assertLess(time.monotonic() - started, self.SLOW_SECONDS + 3)
                 self.assertEqual(code, 1, err)
-                self.assertIn("did not answer within 1s", err)
+                self.assertIn("did not give a versioned answer within 1s", err)
                 self.assertIn("comment NOT posted, retry", err)
                 self.assertEqual(out, [])
 
@@ -1448,7 +1469,7 @@ class GhappStampWiring(unittest.TestCase):
                 with self.subTest(args=args[3:]):
                     code, out, _, err = self.run_wrapper(args, stdin=stdin)
                     self.assertEqual(code, 1 if refused else 0, err)
-                    self.assertIn("carries session stamp text", err)
+                    self.assertRegex(err, "carries session stamp text|may not mix --input")
                     self.assertTrue(refused)
 
     def test_a_comment_endpoint_however_spelled_is_a_comment(self) -> None:
@@ -1586,9 +1607,10 @@ class GhappStampWiring(unittest.TestCase):
     def test_only_the_stamp_the_stamper_wrote_passes(self) -> None:
         # A stamper that answers but leaves a foreign stamp in place (or
         # names a different line as its own) does not get it through.
-        leaves = ("#!/bin/sh\nprintf 'SHIPYARD-STAMP-V2\\0pr\\0comment\\0'\n"
-                  "printf '5\\0--body\\0%s\\0SHIPYARD-STAMP-OWN\\0%s\\0SHIPYARD-STAMP-END\\0'"
-                  " \"$OWN_BODY\" \"$OWN_LINE\"\n")
+        leaves = ("#!/bin/sh\n" + self.IDENTITY_SH
+                  + "printf 'SHIPYARD-STAMP-V3\\0pr\\0comment\\0'\n"
+                  "printf '5\\0--body\\0%s\\n%s\\0SHIPYARD-STAMP-OWN\\0%s\\0SHIPYARD-STAMP-IDENT"
+                  "\\0%s\\0SHIPYARD-STAMP-END\\0' \"$OWN_BODY\" \"$M\" \"$OWN_LINE\" \"$M\"\n")
         own = "<!-- session: Daniels-M5-Studio/sess-M5 -->"
         for body, line, refused in (
             (f"x\n{own}\nverdict: APPROVE head:{HEAD}", own, False),
@@ -1605,12 +1627,13 @@ class GhappStampWiring(unittest.TestCase):
 
     def test_the_rewritten_arguments_replace_the_originals(self) -> None:
         out = self.run_snippet(
-            "#!/bin/sh\nprintf 'SHIPYARD-STAMP-V2\\0pr\\0comment\\0'\n"
-            "printf '5\\0--body\\0stamped body\\0SHIPYARD-STAMP-OWN\\0\\0SHIPYARD-STAMP-END\\0'\n")
+            "#!/bin/sh\nprintf 'SHIPYARD-STAMP-V3\\0pr\\0comment\\0'\n"
+            "printf '5\\0--body\\0stamped body\\0SHIPYARD-STAMP-OWN\\0\\0SHIPYARD-STAMP-IDENT"
+            "\\0-\\0SHIPYARD-STAMP-END\\0'\n")
         self.assertEqual(out, ["pr", "comment", "5", "--body", "stamped body"])
 
     def test_without_both_sentinels_the_originals_stand(self) -> None:
-        truncated = "#!/bin/sh\nprintf 'SHIPYARD-STAMP-V2\\0pr\\0comment\\0'\n"
+        truncated = "#!/bin/sh\nprintf 'SHIPYARD-STAMP-V3\\0pr\\0comment\\0'\n"
         # The previous protocol, without the stamp line it wrote.
         v1 = ("#!/bin/sh\nprintf 'SHIPYARD-STAMP-V1\\0pr\\0comment\\0'\n"
               "printf '5\\0--body\\0stamped\\0SHIPYARD-STAMP-END\\0'\n")
@@ -1629,7 +1652,7 @@ class GhappStampWiring(unittest.TestCase):
     def test_a_hung_stamper_refuses_a_comment_within_the_deadline(self) -> None:
         import time
         # Starts its answer, then hangs.
-        hung = "#!/bin/sh\nprintf 'SHIPYARD-STAMP-V2\\0pr\\0'\nexec sleep 60\n"
+        hung = "#!/bin/sh\nprintf 'SHIPYARD-STAMP-V3\\0pr\\0'\nexec sleep 60\n"
         started = time.monotonic()
         out = self.run_snippet(hung, deadline=20)
         self.assertLess(time.monotonic() - started, 15)
@@ -1641,6 +1664,122 @@ class GhappStampWiring(unittest.TestCase):
         self.assertEqual(code, 1, err)
         self.assertIn("comment NOT posted, retry", err)
         self.assertEqual(posted, [])
+
+    # --- 1995-r1 repairs -------------------------------------------------
+
+    def test_an_escaped_block_string_delimiter_cannot_hide_a_later_mutation(self) -> None:
+        # 1995-r1-f1: `\"""` does not end a block string, so the cleaner used
+        # to swallow the mutation after it and nothing looked like a mutation.
+        document = ('query { a(x: """ \\""" """) { id } } '
+                    'mutation { deleteRepository(input: {repositoryId: "X"}) { clientMutationId } }')
+        self.assertIn("mutation", stamp._gql_clean(document))
+        self.assertIn("deleteRepository", stamp._gql_clean(document))
+        self.run_refused(["api", "graphql", "-f", "query=" + document])
+        # A query with a block string is still a query.
+        self.run_ok(["api", "graphql", "-f", 'query=query { a(x: """y""") { id } }'])
+
+    def test_a_stamper_that_is_missing_legacy_or_marker_free_refuses_a_comment(self) -> None:
+        # 1995-r1-f2: comment writes need the versioned answer with the marker.
+        comment = ["pr", "comment", "5", "--body", "note"]
+        legacy = ("#!/bin/sh\nprintf 'SHIPYARD-STAMP-V2\\0pr\\0comment\\0'\n"
+                  "printf '5\\0--body\\0note\\0SHIPYARD-STAMP-OWN\\0\\0SHIPYARD-STAMP-END\\0'\n")
+        v3_without_marker = ("#!/bin/sh\nprintf 'SHIPYARD-STAMP-V3\\0pr\\0comment\\0'\n"
+                             "printf '5\\0--body\\0note\\0SHIPYARD-STAMP-OWN\\0\\0SHIPYARD-STAMP-IDENT"
+                             "\\0-\\0SHIPYARD-STAMP-END\\0'\n")
+        wrong_marker = ("#!/bin/sh\nM='<!-- shipyard-identity: agent=other session=s host=h provider=p -->'\n"
+                        "printf 'SHIPYARD-STAMP-V3\\0pr\\0comment\\0'\n"
+                        "printf '5\\0--body\\0note\\n%s\\0SHIPYARD-STAMP-OWN\\0%s\\0SHIPYARD-STAMP-IDENT"
+                        "\\0%s\\0SHIPYARD-STAMP-END\\0' \"$M\" \"$M\" \"$M\"\n")
+        for label, kw in (("legacy", {"stamper": legacy}), ("no marker", {"stamper": v3_without_marker}),
+                          ("wrong marker", {"stamper": wrong_marker}),
+                          ("missing", {"stamper": self.BROKEN, "missing": True}),
+                          ("not executable", {"stamper": self.BROKEN, "mode": 0o644})):
+            with self.subTest(stamper=label):
+                err = self.run_refused(comment, **kw)
+                self.assertIn("comment NOT posted", err)
+        # A comment write with a missing stamper is refused for the api forms too.
+        self.run_refused(["api", "repos/o/r/issues/5/comments", "-f", "body=x"],
+                         stamper=self.BROKEN, missing=True)
+
+    def test_a_payload_or_filter_value_never_exempts_or_condemns_a_write(self) -> None:
+        # 1995-r1-f3: with the stamper silent only the parsed route and method
+        # decide. A comment write that merely mentions a label path in its
+        # payload stays refused; a label write whose payload or --jq mentions
+        # comments stays exempt.
+        for args in (["api", "-X", "POST", "repos/o/r/issues/5/comments", "-f", "body=repos/o/r/labels"],
+                     ["api", "-X", "POST", "repos/o/r/issues/5/comments", "--jq", "repos/o/r/statuses/x",
+                      "-f", "body=x"],
+                     ["api", "-X", "POST", "repos/o/r/issues/5/comments", "-f", "labels=repos/o/r/git/refs"],
+                     ["api", "-X", "POST", "repos/o/r/pulls/5/reviews", "-f", "body=repos/o/r/issues/5/labels"],
+                     ["api", "-X", "POST", "repos/o/r/issues/5/comments?x=repos/o/r/labels", "-f", "body=x"]):
+            with self.subTest(args=args):
+                for stamper in (self.BROKEN, self.HUNG):
+                    self.run_refused(args, stamper=stamper)
+        for args in (["api", "-X", "POST", "repos/o/r/issues/5/labels", "-f", "labels[]=comments"],
+                     ["api", "-X", "POST", "repos/o/r/issues/5/labels", "-f", "labels[]=x", "--jq", ".comments"],
+                     ["api", "-X", "POST", "repos/o/r/statuses/abc", "-f", "description=review comments"]):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_ok(args, stamper=self.BROKEN), [a.encode() for a in args])
+        # A GraphQL request the wrapper cannot read as a plain query is a write.
+        for args in (["api", "graphql", "-F", "query=@q.graphql"],
+                     ["api", "graphql", "-f", "query=mutation { x }"],
+                     ["api", "graphql", "--input", "q.json"],
+                     ["api", "graphql", "-f", "query=query { a }", "-f", "query=mutation { x }"],
+                     ["api", "graphql", "-f", "query=\\u006dutation { x }"]):
+            with self.subTest(args=args):
+                self.run_refused(args, stamper=self.BROKEN)
+
+    def test_the_judged_graphql_document_is_the_one_sent(self) -> None:
+        # 1995-r1-f4: a typed query field or --input is re-read by native gh;
+        # the stamper sends the text it judged as a raw field instead.
+        document = "query { viewer { login } }"
+        with tempfile.TemporaryDirectory() as scratch:
+            file = pathlib.Path(scratch) / "q.graphql"
+            file.write_text(document, encoding="utf-8")
+            out = self.run_ok(["api", "graphql", "-F", f"query=@{file}", "-F", "n=5"])
+            self.assertEqual(out, [b"api", b"graphql", b"--raw-field", b"query=" + document.encode(),
+                                   b"-F", b"n=5"])
+            payload = pathlib.Path(scratch) / "q.json"
+            payload.write_text(json.dumps({"query": document}), encoding="utf-8")
+            out = self.run_ok(["api", "graphql", "--input", str(payload)])
+            self.assertEqual(out, [b"api", b"graphql", b"--raw-field", b"query=" + document.encode()])
+            payload.write_text(json.dumps({"query": document, "variables": {}}), encoding="utf-8")
+            self.run_refused(["api", "graphql", "--input", str(payload)])
+        # A typed inline query would have its `{owner}` placeholders expanded
+        # by gh after the check: it becomes raw.
+        out = self.run_ok(["api", "graphql", "-F", "query=query { repository(owner: \"{owner}\") { id } }"])
+        self.assertEqual(out[2], b"--raw-field")
+
+    def test_a_review_input_may_not_be_mixed_with_fields(self) -> None:
+        # 1995-r1-f5: with --input, fields are query parameters; rewritten into
+        # the body they would replace review fields such as `event`.
+        with tempfile.TemporaryDirectory() as scratch:
+            payload = pathlib.Path(scratch) / "r.json"
+            payload.write_text(json.dumps({"body": "LGTM", "event": "COMMENT"}), encoding="utf-8")
+            self.run_refused(["api", "repos/o/r/pulls/5/reviews", "--input", str(payload),
+                              "-f", "event=APPROVE"])
+            self.run_refused(["api", "repos/o/r/pulls/5/reviews", "--input", str(payload),
+                              "-F", "event=REQUEST_CHANGES"])
+            out = self.run_ok(["api", "repos/o/r/pulls/5/reviews", "--input", str(payload)])
+            self.assertIn(b"event=COMMENT", out)
+            self.assertNotIn(b"event=APPROVE", out)
+
+    def test_a_plain_comment_ending_in_a_code_fence_keeps_its_marker_outside_it(self) -> None:
+        # 1995-r1-f8
+        for body in ("see:\n```\ncode\n```", "see:\n```\ncode\n```\n", "~~~sh\nls\n~~~", "open\n```\nnever closed"):
+            with self.subTest(body=body):
+                out = stamp.stamped(body, comment=True)
+                assert out is not None
+                self.assertIsNone(stamp._open_fence(out), out)
+                marker = out.index("<!-- shipyard-identity:")
+                self.assertIsNone(stamp._open_fence(out[:marker]), out)
+        # A verdict keeps its final line, and a plain note keeps its place.
+        verdict = stamp.stamped("ok\n```\nx\n```\nverdict: APPROVE head:" + HEAD + "\n", comment=True)
+        assert verdict is not None
+        self.assertEqual(verdict.splitlines()[-1], "verdict: APPROVE head:" + HEAD)
+        plain = stamp.stamped("one\ntwo", comment=True)
+        assert plain is not None
+        self.assertEqual(plain.splitlines()[0], "one")
 
 
 if __name__ == "__main__":

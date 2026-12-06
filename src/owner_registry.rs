@@ -483,7 +483,7 @@ fn pr_body_from(node: &Value) -> Option<PrBody> {
 /// A `gh` runner: argv after `gh`, answer on stdout.
 pub(crate) type Gh<'a> = &'a dyn Fn(&[String]) -> Result<String, String>;
 
-/// REST: replace a pull request's body.
+/// REST PATCH: replace a pull request's body (not a GraphQL mutation).
 pub(crate) fn update_body_args(repo: &str, number: u64, body: &str) -> Vec<String> {
     vec![
         "api".to_owned(),
