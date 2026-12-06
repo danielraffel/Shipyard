@@ -976,6 +976,41 @@ fn assess_merge_group(
     ))
 }
 
+/// Whether one failing check run on a live merge group, not yet ejected,
+/// failed on the environment. This is the signature layer of
+/// [`assess_with`] only: the failing step's output must carry an
+/// [`ENVIRONMENT_SIGNATURES`] line or an interruption near its `##[error]`.
+/// [`assess_with`]'s widened attribution ("passed on the pull request's own
+/// head") is left out on purpose: a head combined with the base fails exactly
+/// that way, and it would excuse every such failure.
+///
+/// `Ok(Some(reason))`: an environment failure. `Ok(None)`: the log shows no
+/// environment signature.
+///
+/// # Errors
+///
+/// The job or its log could not be read, or the conclusion is not one a log
+/// can explain; the caller must not read that as "not the environment".
+pub fn live_failure_environment(
+    run_gh: RunGh<'_>,
+    repo: &str,
+    sha: &str,
+    check: &str,
+    job_id: u64,
+    conclusion: &str,
+) -> Result<Option<String>, String> {
+    let failed = [FailedCheck {
+        name: check.to_owned(),
+        id: Some(job_id),
+        conclusion: conclusion.to_owned(),
+        actions_job: true,
+    }];
+    let mut evidence = Vec::new();
+    read_signatures(run_gh, repo, &failed, &mut evidence)?;
+    let verdict = verdict_from_evidence(sha, 1, evidence);
+    Ok(verdict.allowed.then_some(verdict.reason))
+}
+
 /// Read every failing required check's signature evidence into `evidence`,
 /// stopping at the first check that cannot be read as a signature.
 fn read_signatures(

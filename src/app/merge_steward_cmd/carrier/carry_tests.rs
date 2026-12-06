@@ -281,6 +281,7 @@ fn observation(merge_state: &str, head: &str) -> RepoObservation {
             "owner/repo",
         ),
         preemption_error: None,
+        merge_queue_grouping: None,
     }
 }
 

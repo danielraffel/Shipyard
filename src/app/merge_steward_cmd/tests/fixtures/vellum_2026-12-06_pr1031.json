@@ -581,5 +581,90 @@
     }
    ]
   }
- ]
+ ],
+ "failing_job": {
+  "_source": "GET actions/jobs/145960796702 (product-quality on ab8626df) and its log, trimmed to the failing step: its Run header and the 77 lines through ##[error].",
+  "id": 145960796702,
+  "job": {
+   "id": 145960796702,
+   "name": "product-quality",
+   "status": "completed",
+   "conclusion": "failure",
+   "steps": [
+    {
+     "name": "Set up job",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 1,
+     "started_at": "2026-12-06T05:02:48Z",
+     "completed_at": "2026-12-06T05:02:49Z"
+    },
+    {
+     "name": "Check out full preserved history",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 2,
+     "started_at": "2026-12-06T05:02:49Z",
+     "completed_at": "2026-12-06T05:02:53Z"
+    },
+    {
+     "name": "Set up Node.js",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 3,
+     "started_at": "2026-12-06T05:02:53Z",
+     "completed_at": "2026-12-06T05:02:58Z"
+    },
+    {
+     "name": "Verify CLI, installer, artifact, and agent contracts",
+     "status": "completed",
+     "conclusion": "failure",
+     "number": 4,
+     "started_at": "2026-12-06T05:02:58Z",
+     "completed_at": "2026-12-06T05:10:25Z"
+    },
+    {
+     "name": "Verify DesignIR and UI packages",
+     "status": "completed",
+     "conclusion": "skipped",
+     "number": 5,
+     "started_at": "2026-12-06T05:10:25Z",
+     "completed_at": "2026-12-06T05:10:25Z"
+    },
+    {
+     "name": "Upload product-contract evidence",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 6,
+     "started_at": "2026-12-06T05:10:25Z",
+     "completed_at": "2026-12-06T05:10:26Z"
+    },
+    {
+     "name": "Post Set up Node.js",
+     "status": "completed",
+     "conclusion": "skipped",
+     "number": 11,
+     "started_at": "2026-12-06T05:10:26Z",
+     "completed_at": "2026-12-06T05:10:26Z"
+    },
+    {
+     "name": "Post Check out full preserved history",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 12,
+     "started_at": "2026-12-06T05:10:26Z",
+     "completed_at": "2026-12-06T05:10:26Z"
+    },
+    {
+     "name": "Complete job",
+     "status": "completed",
+     "conclusion": "success",
+     "number": 13,
+     "started_at": "2026-12-06T05:10:26Z",
+     "completed_at": "2026-12-06T05:10:26Z"
+    }
+   ]
+  },
+  "log": "2026-12-06T05:02:58.4283654Z ##[group]Run python3 -I scripts/run_ci_lane.py --lane product-quality\n2026-12-06T05:02:58.4284395Z \u001b[36;1mpython3 -I scripts/run_ci_lane.py --lane product-quality\u001b[0m\n2026-12-06T05:02:58.4326221Z shell: /usr/bin/bash -e {0}\n2026-12-06T05:02:58.4326561Z env:\n2026-12-06T05:02:58.4326840Z   VELLUM_UNLISTED_TEST_POLICY: gpu\n2026-12-06T05:02:58.4327186Z ##[endgroup]\n2026-12-06T05:10:22.3904972Z     \"mirror_file_count\": 0,\n2026-12-06T05:10:22.3905236Z     \"mirror_origin_findings\": [],\n2026-12-06T05:10:22.3905530Z     \"mirror_origin_record_count\": 2971,\n2026-12-06T05:10:22.3905713Z     \"mirror_origin_records_naming_unlanded_receipts\": [],\n2026-12-06T05:10:22.3905940Z     \"mirror_renderer_pin_matches_lock\": \"deferred: no Pulp checkout\",\n2026-12-06T05:10:22.3906061Z     \"native_tree_symlinks\": [],\n2026-12-06T05:10:22.3906183Z     \"normalized_mirror_copies\": [],\n2026-12-06T05:10:22.3906310Z     \"renamed_mirror_findings\": [],\n2026-12-06T05:10:22.3906439Z     \"retired_path_findings\": [],\n2026-12-06T05:10:22.3906798Z     \"sha256:cut-manifest.json\": \"c2b392afa4c6a05d3079e31e24e21275b9a72e058adb4036539c7f5634e2d78d\",\n2026-12-06T05:10:22.3907128Z     \"sha256:cut-paths.txt\": \"efe6dbb8d517bdee801dcc37ab4dd4a9a08868618e870acd9101a195d6caa753\",\n2026-12-06T05:10:22.3907656Z     \"sha256:filter-repo-commit-map.txt\": \"c2bfb2665fbecfdab2407c02143bea0f8bf9d18cc779abb12293ff29b7f909c7\",\n2026-12-06T05:10:22.3908046Z     \"sha256:filter-repo-ref-map.txt\": \"ef7546204c7bcbdffbd7bee4d234a2956a201bf51a287de1385afe9a15b01582\",\n2026-12-06T05:10:22.3908260Z     \"source_commit_map_row\": \"0000000000000000000000000000000000000000\"\n2026-12-06T05:10:22.3908340Z   },\n2026-12-06T05:10:22.3908434Z   \"errors\": [],\n2026-12-06T05:10:22.3908574Z   \"raw_seed_present_at_active_tip\": false,\n2026-12-06T05:10:22.3908670Z   \"schema_version\": 3,\n2026-12-06T05:10:22.3908769Z   \"status\": \"pass\"\n2026-12-06T05:10:22.3908859Z }\n2026-12-06T05:10:22.3909364Z ##[endgroup]\n2026-12-06T05:10:22.3909627Z ##[group]-I scripts/test_embed_wgsl.py\n2026-12-06T05:10:22.6214910Z ...\n2026-12-06T05:10:22.6215386Z ----------------------------------------------------------------------\n2026-12-06T05:10:22.6215806Z Ran 3 tests in 0.200s\n2026-12-06T05:10:22.6215959Z \n2026-12-06T05:10:22.6216048Z OK\n2026-12-06T05:10:22.6322797Z ##[endgroup]\n2026-12-06T05:10:22.6323571Z ##[group]-I scripts/test_ctest_classes.py\n2026-12-06T05:10:23.5452372Z ..................Fs.F..UNLISTED TEST gpu-runtime.blob-cache: running as gpu; add it to ctest_classes.json\n2026-12-06T05:10:23.5602759Z .UNLISTED TEST gpu-runtime.blob-cache: running as gpu; add it to ctest_classes.json\n2026-12-06T05:10:25.2181976Z .........\n2026-12-06T05:10:25.2182646Z ======================================================================\n2026-12-06T05:10:25.2184227Z FAIL: test_a_test_leaving_the_cheap_lane_needs_a_coverage_entry (__main__.CtestClassesTest.test_a_test_leaving_the_cheap_lane_needs_a_coverage_entry)\n2026-12-06T05:10:25.2186006Z ----------------------------------------------------------------------\n2026-12-06T05:10:25.2186652Z Traceback (most recent call last):\n2026-12-06T05:10:25.2188063Z   File \"/home/runner/work/vellum/vellum/scripts/test_ctest_classes.py\", line 185, in test_a_test_leaving_the_cheap_lane_needs_a_coverage_entry\n2026-12-06T05:10:25.2189605Z     self.assertEqual(problems, [\"gpu-lane-only tests without an entry: ['vellum.mirror-install-consumer']\"])\n2026-12-06T05:10:25.2190727Z     ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n2026-12-06T05:10:25.2192289Z AssertionError: Lists differ: [\"gpu[43 chars].mirror-install-consumer', 'vellum.provider-exports-in-tree']\"] != [\"gpu[43 chars].mirror-install-consumer']\"]\n2026-12-06T05:10:25.2193283Z \n2026-12-06T05:10:25.2193498Z First differing element 0:\n2026-12-06T05:10:25.2194288Z \"gpu-[41 chars]m.mirror-install-consumer', 'vellum.provider-exports-in-tree']\"\n2026-12-06T05:10:25.2195125Z \"gpu-[41 chars]m.mirror-install-consumer']\"\n2026-12-06T05:10:25.2195481Z \n2026-12-06T05:10:25.2195990Z - [\"gpu-lane-only tests without an entry: ['vellum.mirror-install-consumer', \"\n2026-12-06T05:10:25.2197121Z ?                                                                          ^^\n2026-12-06T05:10:25.2197718Z \n2026-12-06T05:10:25.2198240Z + [\"gpu-lane-only tests without an entry: ['vellum.mirror-install-consumer']\"]\n2026-12-06T05:10:25.2199119Z ?                                                                          ^ +\n2026-12-06T05:10:25.2199494Z \n2026-12-06T05:10:25.2199774Z -  \"'vellum.provider-exports-in-tree']\"]\n2026-12-06T05:10:25.2200103Z \n2026-12-06T05:10:25.2200428Z ======================================================================\n2026-12-06T05:10:25.2201935Z FAIL: test_every_gpu_lane_only_test_declares_the_paths_only_it_covers (__main__.CtestClassesTest.test_every_gpu_lane_only_test_declares_the_paths_only_it_covers)\n2026-12-06T05:10:25.2203325Z ----------------------------------------------------------------------\n2026-12-06T05:10:25.2203969Z Traceback (most recent call last):\n2026-12-06T05:10:25.2205146Z   File \"/home/runner/work/vellum/vellum/scripts/test_ctest_classes.py\", line 172, in test_every_gpu_lane_only_test_declares_the_paths_only_it_covers\n2026-12-06T05:10:25.2206397Z     self.assertEqual(coverage_problems(document, tracked), [])\n2026-12-06T05:10:25.2207057Z     ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n2026-12-06T05:10:25.2208399Z AssertionError: Lists differ: [\"gpu-lane-only tests without an entry: ['vellum.provider-exports-in-tree']\"] != []\n2026-12-06T05:10:25.2209165Z \n2026-12-06T05:10:25.2209441Z First list contains 1 additional elements.\n2026-12-06T05:10:25.2209945Z First extra element 0:\n2026-12-06T05:10:25.2210706Z \"gpu-lane-only tests without an entry: ['vellum.provider-exports-in-tree']\"\n2026-12-06T05:10:25.2211239Z \n2026-12-06T05:10:25.2211759Z - [\"gpu-lane-only tests without an entry: ['vellum.provider-exports-in-tree']\"]\n2026-12-06T05:10:25.2212429Z + []\n2026-12-06T05:10:25.2212615Z \n2026-12-06T05:10:25.2212989Z ----------------------------------------------------------------------\n2026-12-06T05:10:25.2213581Z Ran 34 tests in 2.506s\n2026-12-06T05:10:25.2213815Z \n2026-12-06T05:10:25.2214048Z FAILED (failures=2, skipped=1)\n2026-12-06T05:10:25.2365178Z run-ci-lane: product-quality: -I scripts/test_ctest_classes.py exited 1\n2026-12-06T05:10:25.2365900Z ##[endgroup]\n2026-12-06T05:10:25.2385580Z ##[error]..................Fs.F..UNLISTED TEST gpu-runtime.blob-cache: running as gpu; add it to ctest_classes.json\n2026-12-06T05:10:25.2472541Z ##[error]Process completed with exit code 1.\n"
+ }
 }

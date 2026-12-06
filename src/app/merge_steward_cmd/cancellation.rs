@@ -849,7 +849,7 @@ pub(super) fn apply_repo_plan(
                 "config_error": policy.ejection_guards.dequeue_doomed_groups_error,
                 "lines": stall_lines,
                 "entries": stall_pass.entries,
-                "reads": "three per queue entry whose group head has no active run; two (check runs, statuses) per entry whose group head has one, none under off",
+                "reads": "three per queue entry whose group head has no active run; two (check runs, statuses) per entry whose group head has one, none under off; two more (job, log) per reported-failure candidate",
             })),
             uncertain_mutations,
             api_calls: None,

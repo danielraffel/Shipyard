@@ -81,6 +81,7 @@ fn observation(required: Vec<RequiredCheck>) -> RepoObservation {
     let mut observation = observation_for(entry_pr(&entries[0]), true);
     observation.repo = REPO.to_owned();
     observation.required_checks = required;
+    observation.merge_queue_grouping = Some("ALLGREEN".to_owned());
     observation.prs = entries.iter().map(entry_pr).collect();
     for (index, entry) in entries.iter().enumerate() {
         let pr = entry["pr"].as_u64().expect("pr");
@@ -106,10 +107,29 @@ fn observation(required: Vec<RequiredCheck>) -> RepoObservation {
 /// Answers the light reading from the fixture: check runs and statuses by
 /// commit. Anything else is an error.
 fn fixture_reader(reads: &RefCell<Vec<String>>) -> impl Fn(&[String]) -> Result<String, String> {
+    reader_with_log(reads, None)
+}
+
+/// The fixture reader, with the failing `product-quality` job's log (job
+/// 145960796702 on #1031's group) replaced by `log` when given.
+fn reader_with_log(
+    reads: &RefCell<Vec<String>>,
+    log: Option<String>,
+) -> impl Fn(&[String]) -> Result<String, String> + '_ {
     let data = fixture();
     move |argv: &[String]| {
         let line = argv.join(" ");
         reads.borrow_mut().push(line.clone());
+        let job = &data["failing_job"];
+        let id = job["id"].as_u64().expect("job id");
+        if line.contains(&format!("actions/jobs/{id}/logs")) {
+            return Ok(log
+                .clone()
+                .unwrap_or_else(|| job["log"].as_str().expect("log").to_owned()));
+        }
+        if line.contains(&format!("actions/jobs/{id}")) {
+            return Ok(job["job"].to_string());
+        }
         for entry in data["entries"].as_array().expect("entries") {
             let sha = entry["group_sha"].as_str().expect("sha");
             if !line.contains(&format!("/commits/{sha}/")) {
@@ -161,25 +181,68 @@ fn group(number: u64) -> String {
 
 struct Recorder {
     group: String,
+    /// The group head the re-read answers; `None` once dequeued.
+    queued: RefCell<Option<String>>,
     dequeued: RefCell<Vec<u64>>,
     reasons: RefCell<Vec<String>>,
     comments: RefCell<Vec<String>>,
+    /// Ledger snapshots at each save.
+    saves: RefCell<Vec<Value>>,
+    save_fails: bool,
+    /// The dequeue lands, then the pass stops (panics) before returning.
+    crash_after_dequeue: bool,
+    /// Group head -> check runs and statuses on the act-time re-read.
+    results: RefCell<BTreeMap<String, Vec<merge_group_stall::ContextResult>>>,
 }
 
 impl Recorder {
     fn new(group: String) -> Self {
+        let reads = RefCell::new(Vec::new());
+        let reader = fixture_reader(&reads);
+        let results = fixture()["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|entry| {
+                let sha = entry["group_sha"].as_str().expect("sha").to_owned();
+                let read = merge_group_stall::read_results(&reader, REPO, &sha).expect("read");
+                (sha, read)
+            })
+            .collect();
         Self {
+            queued: RefCell::new(Some(group.clone())),
             group,
             dequeued: RefCell::default(),
             reasons: RefCell::default(),
             comments: RefCell::default(),
+            saves: RefCell::default(),
+            save_fails: false,
+            crash_after_dequeue: false,
+            results: RefCell::new(results),
         }
     }
 }
 
 impl Acts for Recorder {
     fn reread(&self, pr: &ObservedPr) -> Result<(String, Option<String>), String> {
-        Ok((pr.fact.head_sha.clone(), Some(self.group.clone())))
+        Ok((pr.fact.head_sha.clone(), self.queued.borrow().clone()))
+    }
+    fn read_results(&self, sha: &str) -> Result<Vec<merge_group_stall::ContextResult>, String> {
+        self.results
+            .borrow()
+            .get(sha)
+            .cloned()
+            .ok_or_else(|| format!("unexpected group {sha}"))
+    }
+    fn save(&self, ledger: &StewardLedger) -> Result<(), String> {
+        self.saves
+            .borrow_mut()
+            .push(serde_json::to_value(ledger).expect("ledger json"));
+        if self.save_fails {
+            Err("disk full".to_owned())
+        } else {
+            Ok(())
+        }
     }
     fn dequeue(
         &self,
@@ -189,6 +252,12 @@ impl Acts for Recorder {
     ) -> Result<Option<String>, String> {
         self.dequeued.borrow_mut().push(pr.fact.number);
         self.reasons.borrow_mut().push(reason.to_owned());
+        self.queued.replace(None);
+        assert!(
+            !self.crash_after_dequeue,
+            "the pass stops after the dequeue landed"
+        );
+        let _ = &self.group;
         Ok(None)
     }
     fn comment(&self, _pr: u64, body: &str) -> Result<(), String> {
@@ -198,20 +267,29 @@ impl Acts for Recorder {
 }
 
 fn decide(pass: &StallPass, number: u64, apply: bool, acts: &Recorder) -> Option<PrReport> {
+    decide_at(
+        pass,
+        number,
+        apply,
+        acts,
+        &mut StewardLedger::default(),
+        "2026-12-06T05:10:30Z",
+    )
+}
+
+fn decide_at(
+    pass: &StallPass,
+    number: u64,
+    apply: bool,
+    acts: &Recorder,
+    ledger: &mut StewardLedger,
+    now: &str,
+) -> Option<PrReport> {
     let pr = pr(number);
     let decision = StewardDecision::Queued {
         position: pr.fact.queue_position.expect("position"),
     };
-    merge_group_stall::decide(
-        pass,
-        apply,
-        REPO,
-        &pr,
-        &decision,
-        &mut StewardLedger::default(),
-        acts,
-        at("2026-12-06T05:10:30Z"),
-    )
+    merge_group_stall::decide(pass, apply, REPO, &pr, &decision, ledger, acts, at(now))
 }
 
 fn queued_row(number: u64) -> PrReport {
@@ -256,7 +334,11 @@ fn replay_pr_1031_is_doomed_at_05_10_before_its_gpu_job_started() {
         "the GPU job had not started at 05:10:30Z"
     );
     let (pass, reads) = replay(required_nine(), PoisonHold::DryRun);
-    assert_eq!(reads.len(), 6, "two light reads per group: {reads:?}");
+    assert_eq!(
+        reads.len(),
+        8,
+        "two light reads per group, then the doomed candidate's job and log: {reads:?}"
+    );
     let entry = pass.entries.get(&1031).expect("judged");
     let Verdict::Failed {
         failed,
@@ -318,7 +400,16 @@ fn replay_pr_1031_row_no_longer_says_nothing_to_do() {
     let mut reports = vec![queued_row(1031)];
     merge_group_stall::annotate(&pass, &mut reports);
     let blocked = &reports[0].blocked;
-    assert_eq!(blocked.blocked_on, "merge_group_stalled:product-quality");
+    // Dry run: its own token, which the scheduling loop keeps queued.
+    assert_eq!(blocked.blocked_on, "merge_group_failed:product-quality");
+    assert_eq!(
+        crate::app::merge_steward_cmd::scheduling_loop::state_for(
+            &blocked.blocked_on,
+            &reports[0].decision,
+            false
+        ),
+        Some(crate::app::merge_steward_cmd::scheduling_loop::LoopState::Queued)
+    );
     let next = blocked.next_action.as_ref().expect("next action");
     assert!(!next.action.contains("Nothing to do"), "{}", next.action);
     assert!(next.action.contains("product-quality"), "{}", next.action);
@@ -339,6 +430,10 @@ fn replay_pr_1031_row_no_longer_says_nothing_to_do() {
     let (pass, _) = replay(required_nine(), PoisonHold::On);
     let mut reports = vec![queued_row(1031)];
     merge_group_stall::annotate(&pass, &mut reports);
+    assert_eq!(
+        reports[0].blocked.blocked_on,
+        "merge_group_stalled:product-quality"
+    );
     let next = reports[0].blocked.next_action.as_ref().expect("next");
     assert!(
         next.action.contains("The steward removes this entry"),
@@ -491,4 +586,388 @@ fn a_failing_context_that_is_not_required_never_dequeues() {
         assert!(decide(&pass, number, true, &acts).is_none(), "#{number}");
         assert!(acts.dequeued.borrow().is_empty());
     }
+}
+
+fn result(
+    id: u64,
+    name: &str,
+    app: u64,
+    completed: bool,
+    conclusion: Option<&str>,
+) -> merge_group_stall::ContextResult {
+    merge_group_stall::ContextResult {
+        name: name.to_owned(),
+        app: Some(app),
+        id,
+        status: false,
+        completed,
+        conclusion: conclusion.map(str::to_owned),
+        at: Some(at("2026-12-06T05:10:27Z")),
+        url: None,
+    }
+}
+
+fn product_quality() -> Vec<RequiredCheck> {
+    vec![RequiredCheck {
+        context: "product-quality".to_owned(),
+        app_id: Some(ACTIONS),
+    }]
+}
+
+/// (Fable 4) A newer re-run of the failed context beats the older failure,
+/// whether it is still going or passed.
+#[test]
+fn a_newer_rerun_in_progress_or_passed_beats_an_older_failure() {
+    let failed = result(10, "product-quality", ACTIONS, true, Some("failure"));
+    let going = result(11, "product-quality", ACTIONS, false, None);
+    let passed = result(11, "product-quality", ACTIONS, true, Some("success"));
+    assert!(
+        merge_group_stall::failed_required(std::slice::from_ref(&failed), &product_quality())
+            .is_some()
+    );
+    assert!(
+        merge_group_stall::failed_required(&[going, failed.clone()], &product_quality()).is_none()
+    );
+    assert!(merge_group_stall::failed_required(&[passed, failed], &product_quality()).is_none());
+}
+
+/// (Fable 4) A check of the same name from another app is not the required
+/// context: its failure does not count, and does not hide the rule's pass.
+#[test]
+fn the_same_name_from_another_app_is_not_the_required_context() {
+    let ours = result(10, "product-quality", ACTIONS, true, Some("success"));
+    let theirs = result(11, "product-quality", 999, true, Some("failure"));
+    assert!(
+        merge_group_stall::failed_required(&[ours, theirs.clone()], &product_quality()).is_none()
+    );
+    assert!(merge_group_stall::failed_required(&[theirs], &product_quality()).is_none());
+}
+
+/// (Fable 4) An entry ahead whose same context is still running has not
+/// passed it: the entry behind waits.
+#[test]
+fn an_entry_ahead_still_pending_keeps_the_one_behind_waiting() {
+    let own = [result(
+        10,
+        "product-quality",
+        ACTIONS,
+        true,
+        Some("failure"),
+    )];
+    let ahead_results = [result(20, "product-quality", ACTIONS, false, None)];
+    let ahead = [merge_group_stall::Ahead {
+        pr: 1022,
+        results: Some(&ahead_results),
+    }];
+    let Some(Verdict::Failed { waits_on, .. }) =
+        merge_group_stall::judge_failed(&own, &product_quality(), Some(&ahead))
+    else {
+        panic!("failed verdict expected");
+    };
+    assert_eq!(
+        waits_on.as_deref(),
+        Some("#1022 ahead has not passed `product-quality` yet")
+    );
+}
+
+/// (Fable 5) `action_required` waits for a person; it is not a failure that
+/// dooms a group.
+#[test]
+fn action_required_is_not_a_reported_failure() {
+    let waiting = result(
+        10,
+        "product-quality",
+        ACTIONS,
+        true,
+        Some("action_required"),
+    );
+    assert!(merge_group_stall::failed_required(&[waiting], &product_quality()).is_none());
+}
+
+/// (Fable 1) A re-run of `product-quality` that passed (or is still going)
+/// lands between the pass's reading and the act: nothing is dequeued and
+/// nothing is recorded, so a later pass decides again.
+#[test]
+fn a_rerun_between_observe_and_decide_refuses_the_dequeue() {
+    for rerun in [
+        result(
+            145_960_900_000,
+            "product-quality",
+            ACTIONS,
+            true,
+            Some("success"),
+        ),
+        result(145_960_900_000, "product-quality", ACTIONS, false, None),
+    ] {
+        let (pass, _) = replay(required_nine(), PoisonHold::On);
+        assert!(pass.doomed(1031).is_some());
+        let acts = Recorder::new(group(1031));
+        acts.results
+            .borrow_mut()
+            .get_mut(&group(1031))
+            .expect("group")
+            .push(rerun);
+        let mut ledger = StewardLedger::default();
+        let report = decide_at(
+            &pass,
+            1031,
+            true,
+            &acts,
+            &mut ledger,
+            "2026-12-06T05:12:00Z",
+        )
+        .expect("decided");
+        assert_eq!(
+            report.mutation.as_deref(),
+            Some("doomed_group_not_dequeued:product-quality:ab8626df1042")
+        );
+        assert!(acts.dequeued.borrow().is_empty());
+        assert!(
+            ledger.doomed_dequeues.is_empty(),
+            "{:?}",
+            ledger.doomed_dequeues
+        );
+    }
+}
+
+/// (Fable 2) A failing job whose log shows an environment failure (a host
+/// that did not resolve) keeps the entry waiting: nothing is dequeued.
+#[test]
+fn an_environment_failure_is_not_doomed() {
+    let data = fixture();
+    let log = data["failing_job"]["log"].as_str().expect("log").replace(
+        "##[error]..................Fs.F",
+        "curl: (6) Could not resolve host: registry.npmjs.org\n2026-12-06T05:10:25.2385580Z ##[error]..................Fs.F",
+    );
+    let reads = RefCell::new(Vec::new());
+    let pass = merge_group_stall::observe(
+        &reader_with_log(&reads, Some(log)),
+        &observation(required_nine()),
+        PoisonHold::On,
+        &BTreeMap::new(),
+        at("2026-12-06T05:10:30Z"),
+    );
+    let Some(Verdict::Failed { waits_on, .. }) = pass.entries.get(&1031).map(|e| &e.verdict) else {
+        panic!("{:?}", pass.entries);
+    };
+    assert!(
+        waits_on
+            .as_deref()
+            .is_some_and(|why| why.contains("environment failure")),
+        "{waits_on:?}"
+    );
+    let acts = Recorder::new(group(1031));
+    assert!(decide(&pass, 1031, true, &acts).is_none());
+    assert!(acts.dequeued.borrow().is_empty());
+}
+
+/// (Fable 2) A failing job whose log cannot be read is never read as "not
+/// the environment": the entry waits.
+#[test]
+fn an_unreadable_failing_job_is_not_doomed() {
+    let reads = RefCell::new(Vec::new());
+    let inner = fixture_reader(&reads);
+    let failing = |argv: &[String]| {
+        if argv.join(" ").contains("actions/jobs/") {
+            return Err("HTTP 502".to_owned());
+        }
+        inner(argv)
+    };
+    let pass = merge_group_stall::observe(
+        &failing,
+        &observation(required_nine()),
+        PoisonHold::On,
+        &BTreeMap::new(),
+        at("2026-12-06T05:10:30Z"),
+    );
+    assert!(pass.doomed(1031).is_none(), "{:?}", pass.entries);
+}
+
+/// (Fable 2) An outage that fails the same context on entries 2 and 3 in
+/// turn dequeues at most one: after #1031's dequeue, #1037 (now second, its
+/// group rebuilt) is capped inside the window.
+#[test]
+fn one_reported_failure_dequeue_per_context_per_window() {
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let acts = Recorder::new(group(1031));
+    let mut ledger = StewardLedger::default();
+    let first = decide_at(
+        &pass,
+        1031,
+        true,
+        &acts,
+        &mut ledger,
+        "2026-12-06T05:10:30Z",
+    )
+    .expect("decided");
+    assert_eq!(
+        first.mutation.as_deref(),
+        Some("doomed_group_dequeued:product-quality:ab8626df1042")
+    );
+    // #1037's rebuilt group, now behind #1022 only, fails the same context.
+    let mut later = pass.clone();
+    let mut entry = later.entries.get(&1031).expect("entry").clone();
+    entry.pr = 1037;
+    entry.pr_head = pr(1037).fact.head_sha;
+    entry.group_sha = "1111111111111111111111111111111111111111".to_owned();
+    later.entries.clear();
+    later.entries.insert(1037, entry);
+    let acts = Recorder::new("1111111111111111111111111111111111111111".to_owned());
+    let capped = decide_at(
+        &later,
+        1037,
+        true,
+        &acts,
+        &mut ledger,
+        "2026-12-06T05:40:00Z",
+    )
+    .expect("decided");
+    assert_eq!(
+        capped.mutation.as_deref(),
+        Some("doomed_group_capped:product-quality:111111111111")
+    );
+    assert!(acts.dequeued.borrow().is_empty());
+    // Past the window it is judged again (here it then dequeues).
+    let after = decide_at(
+        &later,
+        1037,
+        false,
+        &acts,
+        &mut ledger,
+        "2026-12-06T09:20:00Z",
+    )
+    .expect("decided");
+    assert_eq!(
+        after.mutation.as_deref(),
+        Some("would_dequeue_doomed_group:product-quality:111111111111")
+    );
+}
+
+/// (Fable 6) The intent is saved before the dequeue; a pass that stops right
+/// after the dequeue landed is settled by the next pass from one re-read,
+/// without a second dequeue, and the comment is posted then.
+#[test]
+fn the_intent_is_saved_before_the_dequeue_and_a_crash_after_it_settles() {
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let mut acts = Recorder::new(group(1031));
+    acts.crash_after_dequeue = true;
+    let mut ledger = StewardLedger::default();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decide_at(
+            &pass,
+            1031,
+            true,
+            &acts,
+            &mut ledger,
+            "2026-12-06T05:10:30Z",
+        )
+    }));
+    assert!(crashed.is_err(), "the pass stopped");
+    assert_eq!(*acts.dequeued.borrow(), vec![1031]);
+    let saved: StewardLedger = serde_json::from_value(
+        acts.saves
+            .borrow()
+            .last()
+            .cloned()
+            .expect("saved before the dequeue"),
+    )
+    .expect("ledger");
+    let key = merge_group_stall::receipt_key(REPO, 1031, &group(1031));
+    assert_eq!(
+        saved.doomed_dequeues.get(&key).map(|r| r.outcome.as_str()),
+        Some("intent")
+    );
+    // The next pass starts from the saved ledger.
+    let mut ledger = saved;
+    acts.crash_after_dequeue = false;
+    let settled = decide_at(
+        &pass,
+        1031,
+        true,
+        &acts,
+        &mut ledger,
+        "2026-12-06T05:15:00Z",
+    )
+    .expect("decided");
+    assert_eq!(
+        settled.mutation.as_deref(),
+        Some("doomed_group_dequeued:product-quality:ab8626df1042")
+    );
+    assert_eq!(*acts.dequeued.borrow(), vec![1031], "never dequeued twice");
+    assert_eq!(acts.comments.borrow().len(), 1);
+    assert_eq!(
+        ledger.doomed_dequeues.get(&key).map(|r| r.outcome.as_str()),
+        Some("dequeued")
+    );
+}
+
+/// (Fable 6) An intent that cannot be saved stops the dequeue.
+#[test]
+fn an_intent_that_cannot_be_saved_dequeues_nothing() {
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let mut acts = Recorder::new(group(1031));
+    acts.save_fails = true;
+    let mut ledger = StewardLedger::default();
+    let report = decide_at(
+        &pass,
+        1031,
+        true,
+        &acts,
+        &mut ledger,
+        "2026-12-06T05:10:30Z",
+    )
+    .expect("decided");
+    assert_eq!(
+        report.mutation.as_deref(),
+        Some("doomed_group_not_dequeued:product-quality:ab8626df1042")
+    );
+    assert!(acts.dequeued.borrow().is_empty());
+    assert!(ledger.doomed_dequeues.is_empty());
+}
+
+/// Grouping: under `HEADGREEN` (or an unread grouping) a failing group does
+/// not doom its entry; it is reported only.
+#[test]
+fn only_an_allgreen_queue_dooms_a_reported_failure() {
+    for grouping in [Some("HEADGREEN"), None] {
+        let reads = RefCell::new(Vec::new());
+        let mut observation = observation(required_nine());
+        observation.merge_queue_grouping = grouping.map(str::to_owned);
+        let pass = merge_group_stall::observe(
+            &fixture_reader(&reads),
+            &observation,
+            PoisonHold::On,
+            &BTreeMap::new(),
+            at("2026-12-06T05:10:30Z"),
+        );
+        let Some(Verdict::Failed { waits_on, .. }) = pass.entries.get(&1031).map(|e| &e.verdict)
+        else {
+            panic!("{:?}", pass.entries);
+        };
+        assert!(
+            waits_on
+                .as_deref()
+                .is_some_and(|why| why.contains("not ALLGREEN")),
+            "{grouping:?}: {waits_on:?}"
+        );
+        let acts = Recorder::new(group(1031));
+        assert!(decide(&pass, 1031, true, &acts).is_none());
+    }
+}
+
+/// The grouping strategy is read from the evaluated branch rules.
+#[test]
+fn the_grouping_strategy_is_read_from_the_evaluated_rules() {
+    let pages = serde_json::json!([[
+        {"type": "pull_request", "parameters": {}},
+        {"type": "merge_queue", "parameters": {"grouping_strategy": "ALLGREEN"}}
+    ]]);
+    assert_eq!(
+        crate::app::merge_steward_cmd::observation::merge_queue_grouping(&pages).as_deref(),
+        Some("ALLGREEN")
+    );
+    assert_eq!(
+        crate::app::merge_steward_cmd::observation::merge_queue_grouping(&serde_json::json!([])),
+        None
+    );
 }

@@ -266,6 +266,7 @@ fn doomed_pass(mode: PoisonHold) -> StallPass {
                 pr_head: pr.fact.head_sha.clone(),
                 group_sha: GROUP.to_owned(),
                 verdict,
+                ahead: Vec::new(),
             },
         )]),
         unread: BTreeMap::new(),
@@ -296,6 +297,9 @@ impl FakeActs {
 impl Acts for FakeActs {
     fn reread(&self, _pr: &ObservedPr) -> Result<(String, Option<String>), String> {
         self.reread.clone()
+    }
+    fn save(&self, _ledger: &StewardLedger) -> Result<(), String> {
+        Ok(())
     }
     fn dequeue(
         &self,
@@ -710,6 +714,8 @@ fn a_receipt_without_its_comment_text_is_not_retried_generically() {
             outcome: "dequeued".to_owned(),
             commented: false,
             comment: None,
+            context: None,
+            reported: false,
         },
     );
     let lines = merge_group_stall::retry_comments(&mut ledger, REPO, &|_, _| {
@@ -1171,6 +1177,7 @@ fn a_group_whose_workflows_never_started_is_reported_after_the_wait_and_never_do
             pr_head: queued_pr().fact.head_sha,
             group_sha: GROUP.to_owned(),
             verdict: late,
+            ahead: Vec::new(),
         },
     );
     assert!(pass.stalled(406).is_none(), "never doomed, never dequeued");
@@ -1255,6 +1262,9 @@ struct ClampedActs(FakeActs);
 impl Acts for ClampedActs {
     fn reread(&self, pr: &ObservedPr) -> Result<(String, Option<String>), String> {
         self.0.reread(pr)
+    }
+    fn save(&self, ledger: &StewardLedger) -> Result<(), String> {
+        self.0.save(ledger)
     }
     fn dequeue(
         &self,

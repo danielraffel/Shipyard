@@ -6486,9 +6486,12 @@ going (`judge_failed`): a queued group head with an active run gets the light
 `read_results` (commit check runs plus statuses, two reads; none under `off`),
 a completed one reuses `read_group`'s `results`. When the newest result of a
 required context (ruleset and classic protection alike, from the rule's app)
-has a failing conclusion (`failure`, `timed_out`, `startup_failure`,
-`action_required`, status `error`; not `cancelled`) and none passes, the
-verdict is `Failed`. It is doomed (`waits_on: None`, row
+has a failing conclusion (`failure`, `timed_out`, `startup_failure`, status
+`error`; not `cancelled` or `action_required`) and none passes, the verdict is
+`Failed`. `vet_failed` then keeps it waiting unless the queue groups
+`ALLGREEN` (`RepoObservation::merge_queue_grouping`) and
+`environment_requeue::live_failure_environment` finds no environment
+signature in the failing job's log (a status or an unread log waits). It is doomed (`waits_on: None`, row
 `merge_group_stalled:<context>`, dequeued like a stalled doomed group, comment
 says the check concluded failing) only when the same context passed on the
 group of every entry ahead (positions 1..n-1 all visible and read; the front
@@ -6498,6 +6501,13 @@ or could not be read, the row keeps its token and gets a next action that is
 not "Nothing to do", and the line reads `merge-group-failed ...`. Doomed and
 stalled rows' next action names who removes the entry in this mode (the
 steward only under `on`) and never says to push while it is queued (GH006).
+A doomed reported failure reads `merge_group_failed:<context>` (loop state
+`Queued`) unless the mode is `on`. `decide` re-reads it (`rejudge`, through
+`Acts::read_results`) before the act, caps it at one per context per repo in
+`REPORTED_FAILURE_WINDOW_MINUTES` (`doomed_group_capped`), and saves an
+`intent` receipt (`Acts::save`) and the `queue-removals.jsonl` line before
+the dequeue; a resumed `intent` whose entry left the queue settles as
+`dequeued` without a second dequeue.
 `[merge_queue] dequeue_doomed_groups` (`EjectionGuards::dequeue_doomed_groups`,
 default dry-run with a merge queue, typo keeps dry-run in
 `dequeue_doomed_groups_error`): `decide` dequeues doomed entries only, after a

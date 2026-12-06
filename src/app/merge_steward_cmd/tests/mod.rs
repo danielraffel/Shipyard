@@ -160,6 +160,7 @@ fn observation_for(pr: ObservedPr, merge_queue: bool) -> RepoObservation {
         base_sha: None,
         capacity_preemption_policy: CapacityPreemptionPolicy::pulp(),
         preemption_error: None,
+        merge_queue_grouping: None,
     }
 }
 

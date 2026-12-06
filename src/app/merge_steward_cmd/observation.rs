@@ -126,6 +126,7 @@ pub(super) fn observe_repo_with_status_history(
         base_sha,
         capacity_preemption_policy,
         preemption_error,
+        merge_queue_grouping: merge_queue_grouping(&evaluated_rules),
     })
 }
 
@@ -171,6 +172,7 @@ pub(super) fn observe_pull_request(
         base_sha,
         capacity_preemption_policy,
         preemption_error: None,
+        merge_queue_grouping: merge_queue_grouping(&evaluated_rules),
     })
 }
 
@@ -385,6 +387,23 @@ fn required_checks_with_evaluated_rules(
     let mut checks = classic_required_checks(&value)?;
     checks.extend(evaluated_required_checks(evaluated_rules)?);
     Ok(normalize_required_checks(checks))
+}
+
+/// The `grouping_strategy` of the merge queue rule among the evaluated
+/// branch rules (`--paginate --slurp`: a list of pages, or one list).
+pub(super) fn merge_queue_grouping(evaluated_rules: &Value) -> Option<String> {
+    let rows: Vec<&Value> = match evaluated_rules.as_array() {
+        Some(items) if items.iter().all(Value::is_array) => {
+            items.iter().filter_map(Value::as_array).flatten().collect()
+        }
+        Some(items) => items.iter().collect(),
+        None => Vec::new(),
+    };
+    rows.into_iter()
+        .find(|rule| rule.get("type").and_then(Value::as_str) == Some("merge_queue"))
+        .and_then(|rule| rule.pointer("/parameters/grouping_strategy"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 pub(super) fn evaluated_branch_rules(
