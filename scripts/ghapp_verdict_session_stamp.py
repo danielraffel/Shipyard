@@ -607,10 +607,16 @@ def _gql_mutation_roots(clean: str) -> list[tuple[str, str]] | None:
     i, n = 0, len(clean)
     depth = paren = 0
     fresh = True  # the next name at depth 0 is an operation type
+    header = 0  # where the current operation's header (its variables) begins
     in_mutation = False
     while i < n:
         c = clean[i]
-        if c == "{":
+        if c in "{}" and paren > 0:
+            # An object literal inside variable definitions or arguments.
+            i += 1
+        elif c == "{":
+            if depth == 0 and in_mutation and ("=" in clean[header:i] or "{" in clean[header:i]):
+                return None  # a variable default or object literal in the header
             depth += 1
             i += 1
         elif c == "}":
@@ -641,6 +647,7 @@ def _gql_mutation_roots(clean: str) -> list[tuple[str, str]] | None:
             if depth == 0 and paren == 0:
                 if fresh:
                     in_mutation = name == "mutation"
+                    header = end
                     fresh = False
             elif in_mutation and depth == 1 and paren == 0 and not clean[end:].lstrip().startswith(":"):
                 arguments = ""

@@ -1262,6 +1262,29 @@ class GhappStampWiring(unittest.TestCase):
         self.run_ok(["api", "graphql", "-f", 'query=mutation($id:ID!){enqueuePullRequest(input:{pullRequestId:$id})'
                      '{clientMutationId}}', "-f", "id=P"])
 
+    def test_variable_defaults_and_object_literals_cannot_hide_root_fields(self) -> None:
+        claim = self.CLAIM
+        shapes = (
+            'mutation($i:AddCommentInput={subjectId:"X",body:"%s"}){addComment(input:$i){clientMutationId}}' % claim,
+            'mutation($i:UpdateIssueCommentInput={id:"X",body:"%s"}){updateIssueComment(input:$i){clientMutationId}}' % claim,
+            'mutation($i:AddPullRequestReviewInput={pullRequestId:"P",event:APPROVE,body:"verdict: APPROVE head:%s"})'
+            '{addPullRequestReview(input:$i){clientMutationId}}' % HEAD,
+            'mutation($n:Int=1){enqueuePullRequest(input:{pullRequestId:"P"}){clientMutationId}}',
+        )
+        for document in shapes:
+            with self.subTest(document=document[:60]):
+                self.run_refused(["api", "graphql", "-f", "query=" + document])
+        # The fleet's own mutations (no defaults, no literals) still pass.
+        self.run_ok(["api", "graphql", "-f", "query=mutation($id:ID!,$base:String!){updatePullRequest("
+                     "input:{pullRequestId:$id,baseRefName:$base}){pullRequest{number}}}",
+                     "-f", "id=P", "-f", "base=main"])
+        self.run_ok(["api", "graphql", "-f", "query=mutation($id:ID!,$label:ID!){removeLabelsFromLabelable("
+                     "input:{labelableId:$id,labelIds:[$label]}){clientMutationId}}", "-f", "id=P", "-f", "label=L"])
+        self.run_ok(["api", "graphql", "-f", "query=mutation($id:ID!,$body:String!){addComment(input:{"
+                     "subjectId:$id,body:$body}){commentEdge{node{id}}}}", "-f", "id=P", "-f", "body=hi"])
+        self.run_ok(["api", "graphql", "-f", "query=mutation($p:ID!){enablePullRequestAutoMerge(input:{"
+                     "pullRequestId:$p,mergeMethod:MERGE}){pullRequest{id}}}", "-f", "p=P"])
+
     def test_a_boolean_flag_never_swallows_the_next_argument(self) -> None:
         text = self.CLAIM
         with tempfile.TemporaryDirectory() as scratch:
