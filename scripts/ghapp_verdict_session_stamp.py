@@ -109,6 +109,7 @@ _ATTRIBUTED = re.compile(r"^[ \t]*repair-claim-taken[ \t]*:", re.MULTILINE | re.
 _COMMENT_ENDPOINT = re.compile(
     r"^repos/[^/]+/[^/]+/(?:issues/[0-9]+/comments|issues/comments/[0-9]+|"
     r"pulls/[0-9]+/(?:comments|reviews))$")
+_ISSUE_COMMENT_ENDPOINT = re.compile(r"^repos/[^/]+/[^/]+/issues/(?:[0-9]+/comments|comments/[0-9]+)$")
 _API_HOST = re.compile(r"^[a-z][a-z0-9+.-]*://[^/]*(?:/api/v3)?", re.IGNORECASE)
 # The pull-request and issue commands that post a comment, with the options
 # that carry its text and the options that name a file holding it.
@@ -269,7 +270,8 @@ def stamped(body: str, comment: bool = False) -> str | None:
     if marker_verdict(clean) is None and marker_ruling(clean) is None and not attributed(clean) and not comment:
         return clean if clean != body else None
     lines = clean.splitlines()
-    index = max(i for i, line in enumerate(lines) if line.strip())
+    # A body that was only stamp text is empty now; the markers stand alone.
+    index = max((i for i, line in enumerate(lines) if line.strip()), default=len(lines))
     markers = []
     if comment:
         markers.append(identity())
@@ -331,7 +333,23 @@ def _rewrite_input(args: list[str], comment: bool = False) -> bool:
             return False
         # The same request as a field: nothing to write, so nothing to clean
         # up. An issue comment takes only `body`, so other keys are dropped.
-        args[i:i + span] = ["--raw-field", "body=" + new]
+        # A review or review comment needs its other keys (`event`, `path`,
+        # `line`), so scalars become fields and anything nested is refused
+        # rather than posted as a different request.
+        fields = ["--raw-field", "body=" + new]
+        if not any(_ISSUE_COMMENT_ENDPOINT.match(api_path(arg)) for arg in args):
+            for key, value in payload.items():
+                if key == "body":
+                    continue
+                if isinstance(value, bool):
+                    fields += ["-F", f"{key}={'true' if value else 'false'}"]
+                elif isinstance(value, int):
+                    fields += ["-F", f"{key}={value}"]
+                elif isinstance(value, str):
+                    fields += ["--raw-field", f"{key}={value}"]
+                else:
+                    raise ValueError(f"--input key {key!r} is not a scalar; send it as a field")
+        args[i:i + span] = fields
         return True
     return False
 

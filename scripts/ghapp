@@ -1992,16 +1992,39 @@ fi
 # (Unicode whitespace is several bytes) and however the `<` is written (a
 # GraphQL or JSON `\u003c`, an HTML `&lt;`).
 ghapp_stamp_pattern='!--[^>]*([Ss][Ee][Ss][Ss][Ii][Oo][Nn]|[Ss][Hh][Ii][Pp][Yy][Aa][Rr][Dd]-[Ii][Dd][Ee][Nn][Tt][Ii][Tt][Yy])'
-ghapp_identity_session="${SHIPYARD_STAMP_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${CODEX_COMPANION_SESSION_ID:-${CODEX_THREAD_ID:-${CODEX_SESSION_ID:-unattributed}}}}}"
-ghapp_identity_agent="${SHIPYARD_AGENT_ID:-unknown}"
-if [[ -n "${CLAUDE_CODE_SESSION_ID:-}" ]]; then
-    ghapp_identity_provider=claude
-elif [[ -n "${CODEX_THREAD_ID:-}${CODEX_SESSION_ID:-}${CODEX_COMPANION_SESSION_ID:-}" ]]; then
-    ghapp_identity_provider=codex
-else
-    ghapp_identity_provider="${SHIPYARD_PROVIDER:-unknown}"
-fi
-ghapp_identity_stamp="<!-- shipyard-identity: agent=${ghapp_identity_agent} session=${ghapp_identity_session} host=$(/bin/hostname | cut -d. -f1) provider=${ghapp_identity_provider} -->"
+# ghapp_trimmed_env NAME: the variable's value without leading or trailing
+# whitespace, as the stamper reads it (a blank value counts as unset).
+ghapp_trimmed_env() {
+    local value="${!1:-}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    printf '%s' "${value%"${value##*[![:space:]]}"}"
+}
+
+# ghapp_compute_identity: the identity marker the stamper writes into every
+# comment (scripts/ghapp_verdict_session_stamp.py `identity`), so the stamp
+# check can tell it from a forged one. Run only where a request is checked.
+ghapp_compute_identity() {
+    local name value host
+    ghapp_identity_session=unattributed
+    for name in SHIPYARD_STAMP_SESSION_ID CLAUDE_CODE_SESSION_ID CODEX_COMPANION_SESSION_ID \
+            CODEX_THREAD_ID CODEX_SESSION_ID; do
+        value="$(ghapp_trimmed_env "$name")"
+        if [[ -n "$value" ]]; then ghapp_identity_session="$value"; break; fi
+    done
+    ghapp_identity_agent="$(ghapp_trimmed_env SHIPYARD_AGENT_ID)"
+    ghapp_identity_agent="${ghapp_identity_agent:-unknown}"
+    if [[ -n "$(ghapp_trimmed_env CLAUDE_CODE_SESSION_ID)" ]]; then
+        ghapp_identity_provider=claude
+    elif [[ -n "$(ghapp_trimmed_env CODEX_THREAD_ID)$(ghapp_trimmed_env CODEX_SESSION_ID)$(ghapp_trimmed_env CODEX_COMPANION_SESSION_ID)" ]]; then
+        ghapp_identity_provider=codex
+    else
+        ghapp_identity_provider="$(ghapp_trimmed_env SHIPYARD_PROVIDER)"
+        ghapp_identity_provider="${ghapp_identity_provider:-unknown}"
+    fi
+    host="$(/bin/hostname)"
+    ghapp_identity_stamp="<!-- shipyard-identity: agent=${ghapp_identity_agent} session=${ghapp_identity_session} host=${host%%.*} provider=${ghapp_identity_provider} -->"
+}
+ghapp_identity_stamp=""
 
 # ghapp_text_has_stamp TEXT: whether TEXT carries stamp text. Text with a
 # `\u` escape (GitHub decodes one in a GraphQL string or `--input` JSON, and
@@ -2111,16 +2134,40 @@ esac
 ghapp_comment_write=0
 case "${1:-} ${2:-}" in
     "pr comment"|"issue comment"|"pr review"|"pr close"|"issue close") ghapp_comment_write=1 ;;
-    api)
+    "api "*)
+        # An `api` call writes a comment only when it names a comment endpoint
+        # and sends a body: a POST, PATCH or PUT, or a request with a field or
+        # input and no method of its own. A read of the same endpoint is not
+        # refused when the stamper is unavailable.
+        ghapp_comment_endpoint=0
+        ghapp_sends_body=0
+        ghapp_method=""
+        ghapp_previous=""
         for ghapp_argument in "${@:2}"; do
-            case "$ghapp_argument" in
-                repos/*/*/issues/*/comments*|repos/*/*/issues/comments/*|repos/*/*/pulls/*/comments*|repos/*/*/pulls/*/reviews*)
-                    ghapp_comment_write=1; break ;;
+            case "$ghapp_previous" in
+                -X|--method) ghapp_method="$ghapp_argument" ;;
             esac
+            case "$ghapp_argument" in
+                --method=*) ghapp_method="${ghapp_argument#--method=}" ;;
+                -X?*) ghapp_method="${ghapp_argument#-X}" ;;
+                -f|-F|--field|--raw-field|--input|-f?*|-F?*|--field=*|--raw-field=*|--input=*)
+                    ghapp_sends_body=1 ;;
+                *repos/*/*/issues/*/comments*|*repos/*/*/issues/comments/*|*repos/*/*/pulls/*/comments*|*repos/*/*/pulls/*/reviews*)
+                    ghapp_comment_endpoint=1 ;;
+            esac
+            ghapp_previous="$ghapp_argument"
         done
+        if [[ "$ghapp_comment_endpoint" == 1 ]]; then
+            case "$ghapp_method" in
+                [Pp][Oo][Ss][Tt]|[Pp][Aa][Tt][Cc][Hh]|[Pp][Uu][Tt]) ghapp_comment_write=1 ;;
+                "") ghapp_comment_write="$ghapp_sends_body" ;;
+            esac
+        fi
+        unset ghapp_comment_endpoint ghapp_sends_body ghapp_method ghapp_previous
         ;;
 esac
 if [[ "$ghapp_stamp_check" == 1 ]]; then
+    ghapp_compute_identity
     # A body read from stdin is spooled to a private file, so the stamper
     # reads it (and removes any stamp in it) like a body file, and the stamp
     # check can read it. An argument that still names the file afterwards
