@@ -108,7 +108,8 @@ _STAMPED = re.compile(r"<!--\s*session\s*:.*?-->", re.DOTALL | re.IGNORECASE)
 _ATTRIBUTED = re.compile(r"^[ \t]*repair-claim-taken[ \t]*:", re.MULTILINE | re.IGNORECASE)
 _COMMENT_ENDPOINT = re.compile(
     r"^repos/[^/]+/[^/]+/(?:issues/[0-9]+/comments|issues/comments/[0-9]+|"
-    r"pulls/[0-9]+/(?:comments|reviews))$")
+    r"pulls/(?:[0-9]+/(?:comments(?:/[0-9]+(?:/replies)?)?|reviews(?:/[0-9]+(?:/events)?)?)|"
+    r"comments/[0-9]+))$")
 _ISSUE_COMMENT_ENDPOINT = re.compile(r"^repos/[^/]+/[^/]+/issues/(?:[0-9]+/comments|comments/[0-9]+)$")
 _API_HOST = re.compile(r"^[a-z][a-z0-9+.-]*://[^/]*(?:/api/v3)?", re.IGNORECASE)
 # The pull-request and issue commands that post a comment, with the options
@@ -129,12 +130,24 @@ def api_path(argument: str) -> str:
     return path.strip("/")
 
 
+_IDENTITY_VALUE = re.compile(r"^[A-Za-z0-9._:@/-]+$")
+
+
+def _value(label: str, value: str) -> str:
+    """``value`` when it is safe inside a stamp, else an error: a value with
+    `-->`, a space or `key=` would forge another stamp or another field."""
+    if not _IDENTITY_VALUE.match(value):
+        raise ValueError(f"{label} {value!r} is not made of [A-Za-z0-9._:@/-]")
+    return value
+
+
 def stamp() -> str:
     session = next((os.environ[name].strip() for name in SESSION_ENVS
                     if os.environ.get(name, "").strip()), "unattributed")
     agent = os.environ.get(AGENT_ENV, "").strip()
-    tail = f" agent: {agent}" if agent and not any(c.isspace() for c in agent) else ""
-    return f"<!-- session: {socket.gethostname().split('.')[0]}/{session}{tail} -->"
+    tail = f" agent: {_value('agent', agent)}" if agent else ""
+    host = _value("host", socket.gethostname().split(".")[0])
+    return f"<!-- session: {host}/{_value('session', session)}{tail} -->"
 
 
 IDENTITY_STAMP = "<!-- shipyard-identity: agent={agent} session={session} host={host} provider={provider} -->"
@@ -154,7 +167,8 @@ def identity() -> str:
     else:
         provider = os.environ.get("SHIPYARD_PROVIDER", "unknown").strip() or "unknown"
     host = socket.gethostname().split(".")[0]
-    return IDENTITY_STAMP.format(agent=agent, session=session, host=host, provider=provider)
+    return IDENTITY_STAMP.format(agent=_value("agent", agent), session=_value("session", session),
+                                 host=_value("host", host), provider=_value("provider", provider))
 
 
 def _local_marker_verdict(body: str) -> Optional[Tuple[str, str]]:
@@ -304,14 +318,30 @@ def _rewrite_field(args: list[str], comment: bool = False) -> bool:
                 args[i:i + 2] = ["--raw-field", "body=" + new]
                 changed = True
     for i, arg in enumerate(args):
-        for flag in ("--field=", "--raw-field="):
+        for flag in ("--field=", "--raw-field=", "-f", "-F"):
             if arg.startswith(flag + "body="):
-                body = _field_body(flag[:-1], arg[len(flag):])
+                body = _field_body(flag.rstrip("=") if flag.startswith("--") else flag, arg[len(flag):])
                 new = stamped(body, comment=comment) if body is not None else None
                 if new is not None:
                     args[i] = "--raw-field=body=" + new
+                    if not flag.startswith("--"):
+                        args[i:i + 1] = ["--raw-field", "body=" + new]
                     changed = True
     return changed
+
+
+def _refuse_unparsed_shapes(args: list[str]) -> None:
+    """Request shapes the stamper cannot stamp are refused, not posted."""
+    for i, arg in enumerate(args):
+        value = ""
+        if arg in ("-f", "-F", "--field", "--raw-field") and i + 1 < len(args):
+            value = args[i + 1]
+        elif arg.startswith(("--field=", "--raw-field=")):
+            value = arg.split("=", 1)[1]
+        elif arg[:2] in ("-f", "-F") and len(arg) > 2 and not arg.startswith("--"):
+            value = arg[2:]
+        if re.match(r"^comments\[", value):
+            raise ValueError("a review's `comments[]` bodies cannot be stamped; post them as comments")
 
 
 def _rewrite_input(args: list[str], comment: bool = False) -> bool:
@@ -336,6 +366,8 @@ def _rewrite_input(args: list[str], comment: bool = False) -> bool:
         # A review or review comment needs its other keys (`event`, `path`,
         # `line`), so scalars become fields and anything nested is refused
         # rather than posted as a different request.
+        if any("=" in str(key) for key in payload):
+            raise ValueError("--input has a key containing `=`")
         fields = ["--raw-field", "body=" + new]
         if not any(_ISSUE_COMMENT_ENDPOINT.match(api_path(arg)) for arg in args):
             for key, value in payload.items():
@@ -388,6 +420,33 @@ def _rewrite_command(out: list[str], text_flags: tuple[str, ...],
         i += span
 
 
+_GRAPHQL_COMMENT = re.compile(
+    r"(?:add|update|delete|submit|resolve|unresolve|minimize|unminimize)"
+    r"(?:Pull ?Request)?(?:Review|Comment|Thread|Reply)|addDiscussion|updateDiscussion|"
+    r"createCommitComment|updateCommitComment", re.IGNORECASE)
+
+
+def _refuse_graphql_comment(args: list[str]) -> None:
+    """A GraphQL comment mutation carries no stamp, so it is refused."""
+    texts = list(args)
+    for i, arg in enumerate(args):
+        path = ""
+        if arg == "--input" and i + 1 < len(args):
+            path = args[i + 1]
+        elif arg.startswith("--input="):
+            path = arg[len("--input="):]
+        elif "=@" in arg:
+            path = arg.split("=@", 1)[1]
+        elif i and args[i - 1] in ("-F", "--field") and arg.startswith("@"):
+            path = arg[1:]
+        if path and path != "-" and os.path.isfile(path):
+            with open(path, encoding="utf-8", errors=BODY_ERRORS) as handle:
+                texts.append(handle.read())
+    if any("mutation" in text.lower() and _GRAPHQL_COMMENT.search(text) for text in texts):
+        raise ValueError("a GraphQL comment mutation cannot carry an identity stamp; "
+                         "use `gh pr comment` or the REST comment endpoint")
+
+
 def rewrite(args: list[str]) -> list[str]:
     """``args`` with every comment body stamped (a verdict) or stripped of
     stamps; unchanged otherwise."""
@@ -396,11 +455,14 @@ def rewrite(args: list[str]) -> list[str]:
         _rewrite_command(out, *COMMENT_COMMANDS[(out[0], out[1])], comment=True)
         return out
     if out and out[0] == "api":
+        if "graphql" in (api_path(arg) for arg in out[1:] if not arg.startswith("-")):
+            _refuse_graphql_comment(out)
         if not any(_COMMENT_ENDPOINT.match(api_path(arg))
                    for arg in out[1:] if not arg.startswith("-")):
             return out
         # Both: gh sends `--input` as the request body and the fields as the
         # query, so a clean field must not hide a stamped input.
+        _refuse_unparsed_shapes(out)
         _rewrite_field(out, comment=True)
         _rewrite_input(out, comment=True)
     return out
@@ -424,8 +486,12 @@ def main(args: list[str]) -> int:
         except Exception as error:  # noqa: BLE001 - ghapp fails closed on writes
             print(f"shipyard identity stamp failed: {error}", file=sys.stderr)
             return 2
-        own = stamp()
-        identity_line = identity()
+        try:
+            own = stamp()
+            identity_line = identity()
+        except ValueError as error:
+            print(f"shipyard identity stamp failed: {error}", file=sys.stderr)
+            return 2
         if not any(identity_line in arg for arg in result):
             identity_line = ""
         if identity_line and not any(stamp() in arg for arg in result):
