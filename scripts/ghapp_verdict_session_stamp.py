@@ -51,6 +51,7 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import json
+from urllib.parse import unquote
 import os
 import pathlib
 import re
@@ -68,6 +69,7 @@ SENTINEL = "SHIPYARD-STAMP-V2"
 # lets that one line through its stamp-text check and nothing else.
 OWN = "SHIPYARD-STAMP-OWN"
 END = "SHIPYARD-STAMP-END"
+REFUSE = "SHIPYARD-STAMP-REFUSE"
 # Below ghapp's own 30 s wait for the answer, so the stamper gives up first.
 # ghapp passes a lower wait in SHIPYARD_STAMP_DEADLINE_SECONDS (tests).
 DEADLINE_SECONDS = 25
@@ -120,6 +122,8 @@ COMMENT_COMMANDS = {
     ("pr", "review"): (("--body", "-b"), ("--body-file", "-F")),
     ("pr", "close"): (("--comment", "-c"), ()),
     ("issue", "close"): (("--comment", "-c"), ()),
+    ("pr", "reopen"): (("--comment", "-c"), ()),
+    ("issue", "reopen"): (("--comment", "-c"), ()),
 }
 
 
@@ -378,11 +382,7 @@ def _rewrite_command(out: list[str], text_flags: tuple[str, ...],
                      file_flags: tuple[str, ...], comment: bool = True) -> None:
     """Every comment text in a pull-request or issue command, stamped or
     stripped in place; a text file becomes the first text option."""
-    for arg in out:
-        for flag in (*text_flags, *file_flags):
-            if not flag.startswith("--") and arg.startswith(flag) and len(arg) > len(flag):
-                raise ValueError(f"attached option {arg[:3]!r}: write the text option and its "
-                                 "value as two arguments")
+    _canonical(out, 2, _CMD_VALUE_LONG, _CMD_VALUE_SHORT)
     i = 0
     while i < len(out):
         arg, value, span, is_file = out[i], None, 0, False
@@ -417,7 +417,50 @@ _VALUE_LONG = {"--method", "--field", "--raw-field", "--header", "--input", "--j
                "--template", "--preview", "--hostname", "--cache"}
 _VALUE_SHORT = {"-X", "-f", "-F", "-H", "-q", "-t", "-p"}
 _BODY_FLAGS = {"-f", "-F", "--field", "--raw-field", "--input"}
-_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+# What a pull-request or issue comment command takes as a separate value; a
+# value that starts with `-` (a bullet list) is still a value, not a flag.
+_CMD_VALUE_LONG = {"--body", "--body-file", "--comment", "--repo", "--reason", "--duplicate-of",
+                   "--reviewer", "--assignee", "--label", "--title", "--base", "--head"}
+_CMD_VALUE_SHORT = {"-b", "-F", "-c", "-R", "-t", "-B", "-H", "-r"}
+
+
+def _canonical(args: list[str], start: int, value_long: set[str],
+               value_short: set[str]) -> list[tuple[str, str | None]]:
+    """The flags and positionals of ``args[start:]`` in the one form the
+    stamper reads: a long flag, or a lone short flag the wrapper knows, with
+    its value as the next argument. Any other spelling of a flag (`--x=v`,
+    `-xv`, `-x=v`, grouped `-ab`) is refused, because each program that
+    reads the line may split it differently."""
+    out: list[tuple[str, str | None]] = []
+    i = start
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg == "--":
+            out.extend(("pos", rest) for rest in args[i:])
+            break
+        if arg.startswith("--"):
+            if "=" in arg:
+                raise ValueError(f"{arg.split('=', 1)[0]}=...: write the flag and its value as two "
+                                 "arguments")
+            flag = arg
+        elif arg.startswith("-") and len(arg) > 1 and not arg[1].isdigit():
+            if len(arg) > 2:
+                raise ValueError(f"{arg[:3]!r}: write each short flag alone, with its value as "
+                                 "the next argument")
+            flag = arg
+        else:
+            out.append(("pos", arg))
+            continue
+        if flag in value_long or flag in value_short:
+            if i >= len(args):
+                raise ValueError(f"{flag} needs a value")
+            out.append((flag, args[i]))
+            i += 1
+        else:
+            out.append((flag, None))
+    return out
 
 
 class ApiCall:
@@ -430,39 +473,16 @@ class ApiCall:
         self.inputs: list[str] = []
         self.texts: list[str] = []  # field values, for GraphQL
         self.files: list[str] = []  # files named by `=@path` or `--input`
-        i = 1
-        while i < len(args):
-            arg = args[i]
-            flag, value, span = arg, "", 1
-            if arg.startswith("--") and len(arg) > 2:
-                flag, equals, value = arg.partition("=")
-                if flag in _VALUE_LONG and not equals:
-                    if i + 1 >= len(args):
-                        raise ValueError(f"{flag} needs a value")
-                    value, span = args[i + 1], 2
-                elif flag not in _VALUE_LONG:
-                    i += 1
-                    continue
-            elif arg.startswith("-") and len(arg) > 1:
-                flag = arg[:2]
-                if flag not in _VALUE_SHORT:
-                    i += 1
-                    continue
-                if flag in ("-f", "-F") and len(arg) > 2:
-                    raise ValueError(f"attached option {arg[:3]!r}: write `{flag} key=value` "
-                                     "as two arguments")
-                value = arg[2:]
-                if not value:
-                    if i + 1 >= len(args):
-                        raise ValueError(f"{flag} needs a value")
-                    value, span = args[i + 1], 2
-            else:
+        for flag, value in _canonical(args, 1, _VALUE_LONG, _VALUE_SHORT):
+            if flag == "pos":
                 if not self.endpoint:
-                    self.endpoint = arg
-                i += 1
+                    self.endpoint = value or ""
                 continue
+            value = value or ""
             if flag in ("-X", "--method"):
                 self.method = value.upper()
+                if self.method not in _METHODS:
+                    raise ValueError(f"method {value!r} is not one of {sorted(_METHODS)}")
             if flag in _BODY_FLAGS:
                 self.body_flags += 1
             if flag == "--input":
@@ -472,12 +492,12 @@ class ApiCall:
                 self.texts.append(value)
                 if flag in ("-F", "--field") and "=@" in value:
                     self.files.append(value.split("=@", 1)[1])
-            i += span
 
     @property
     def write(self) -> bool:
+        """Anything but a GET, or a request that sends a body without a method."""
         if self.method:
-            return self.method in _WRITE_METHODS
+            return self.method != "GET"
         return self.body_flags > 0
 
 
@@ -507,75 +527,187 @@ _NON_COMMENT_WRITES = tuple(re.compile(pattern) for pattern in (
 # Words that make a path a comment surface no stamp reaches.
 _COMMENT_SURFACE = re.compile(r"comments|reviews|dismissals|discussions|replies|events",
                               re.IGNORECASE)
-_ALLOWED_MUTATIONS = {"enablePullRequestAutoMerge", "disablePullRequestAutoMerge",
-                      "enqueuePullRequest", "dequeuePullRequest", "mergePullRequest"}
-_MUTATION_WORD = re.compile(r"\bmutation\b", re.IGNORECASE)
-_MUTATION_ROOT = re.compile(r"(\w+)\s*\(\s*input\s*:")
-_COMMENT_WORDS = re.compile(r"comment|review|thread|reply|discussion|message|note", re.IGNORECASE)
+_QUEUE_MUTATIONS = {"enablePullRequestAutoMerge", "disablePullRequestAutoMerge",
+                    "enqueuePullRequest", "dequeuePullRequest", "mergePullRequest"}
+_NAME = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
+_ADD_COMMENT_BODY = re.compile(r"^\(\s*input\s*:\s*\{[^{}]*\bbody\s*:\s*\$body\b[^{}]*\}\s*\)$")
 
 
-def api_endpoint(endpoint: str) -> str:
+def api_endpoint(endpoint: str, write: bool = False) -> str:
     """The endpoint as GitHub routes it, with `repositories/<id>` spelled as
-    `repos/<owner>/<repo>`; an endpoint that hides its route is an error."""
+    `repos/<owner>/<repo>`. An endpoint that hides its route is an error: a
+    query string on a write, `..`, `//`, or `%` anywhere but the last segment
+    of a label path (`issues/N/labels/<name>`, one decoded name)."""
+    if write and "?" in endpoint.split("#", 1)[0]:
+        raise ValueError("a write endpoint may not carry a query string; send fields")
     path = api_path(endpoint)
+    label = re.match(r"^(repos/[^/]+/[^/]+/issues/[0-9]+/labels/)([^/]+)$", path)
+    if label and "%" in label.group(2):
+        name = unquote(label.group(2))
+        if "/" in name or any(ord(c) < 32 for c in name) or "%" in label.group(1):
+            raise ValueError("an encoded label name may not contain `/` or control characters")
+        path = label.group(1) + "x"
     if "%" in path or "//" in path or any(part in (".", "..") for part in path.split("/")):
         raise ValueError(f"endpoint {endpoint!r} hides its route")
     return re.sub(r"^repositories/[0-9]+(?=/|$)", "repos/_/_", path)
 
 
-def _graphql_texts(call: ApiCall, args: list[str]) -> list[str]:
-    texts = [*call.texts, *args]
-    for path in call.files:
-        if path == "-" or not os.path.isfile(path):
+def _gql_clean(text: str) -> str:
+    """``text`` without strings, `#` comments and commas (all ignored by
+    GraphQL outside a string), so only its structure is left to read."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith('"""', i):
+            j = text.find('"""', i + 3)
+            i = n if j < 0 else j + 3
+            out.append('""')
+        elif c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            out.append('""')
+        elif c == "#":
+            while i < n and text[i] not in "\r\n":
+                i += 1
+        else:
+            out.append(" " if c == "," else c)
+            i += 1
+    return "".join(out)
+
+
+def _gql_mutation_roots(clean: str) -> list[tuple[str, str]] | None:
+    """Every root field of every mutation in a cleaned document, as
+    (name, argument text); ``None`` when a mutation uses a fragment or
+    spread, which hides its fields."""
+    roots: list[tuple[str, str]] = []
+    i, n = 0, len(clean)
+    depth = paren = 0
+    fresh = True  # the next name at depth 0 is an operation type
+    in_mutation = False
+    while i < n:
+        c = clean[i]
+        if c == "{":
+            depth += 1
+            i += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                in_mutation = False
+                fresh = True
+            i += 1
+        elif c == "(":
+            paren += 1
+            i += 1
+        elif c == ")":
+            paren -= 1
+            i += 1
+        elif clean.startswith("...", i):
+            if in_mutation:
+                return None
+            i += 3
+        elif c == "@":
+            match = _NAME.match(clean, i + 1)
+            i = match.end() if match else i + 1
+        else:
+            match = _NAME.match(clean, i)
+            if not match:
+                i += 1
+                continue
+            name, end = match.group(), match.end()
+            if depth == 0 and paren == 0:
+                if fresh:
+                    in_mutation = name == "mutation"
+                    fresh = False
+            elif in_mutation and depth == 1 and paren == 0 and not clean[end:].lstrip().startswith(":"):
+                arguments = ""
+                rest = clean[end:].lstrip()
+                if rest.startswith("("):
+                    start = end + (len(clean[end:]) - len(rest))
+                    level, k = 0, start
+                    while k < n:
+                        level += clean[k] == "("
+                        level -= clean[k] == ")"
+                        k += 1
+                        if level == 0:
+                            break
+                    arguments = clean[start:k]
+                roots.append((name, arguments))
+            i = end
+    return roots
+
+
+def _gql_documents(call: ApiCall) -> list[str]:
+    """The GraphQL documents a request sends: its `query` field, or the
+    `query` of its `--input` JSON. A query file that is not a regular file
+    (a pipe, a device) cannot be read twice and is refused."""
+    documents: list[str] = []
+    for text in call.texts:
+        key, _, value = text.partition("=")
+        if key != "query":
             continue
+        if value.startswith("@"):
+            path = value[1:]
+            if not os.path.isfile(path):
+                raise ValueError(f"query file {path!r} is not a regular file")
+            with open(path, encoding="utf-8", errors=BODY_ERRORS) as handle:
+                value = handle.read()
+        documents.append(value)
+    for path in call.inputs:
+        if not os.path.isfile(path):
+            raise ValueError(f"--input {path!r} is not a regular file")
         with open(path, encoding="utf-8", errors=BODY_ERRORS) as handle:
-            raw = handle.read()
-        texts.append(raw)
-        if path in call.inputs:
-            try:
-                payload = json.loads(raw)
-            except ValueError as error:
-                raise ValueError(f"--input {path} is not JSON: {error}") from error
-            stack = [payload]
-            while stack:
-                item = stack.pop()
-                if isinstance(item, str):
-                    texts.append(item)
-                elif isinstance(item, dict):
-                    stack.extend([*item.keys(), *item.values()])
-                elif isinstance(item, list):
-                    stack.extend(item)
-    return texts
+            payload = json.load(handle)
+        if not isinstance(payload, dict):
+            raise ValueError("a GraphQL --input must be a JSON object")
+        if isinstance(payload.get("query"), str):
+            documents.append(payload["query"])
+    if len(documents) > 1:
+        raise ValueError("more than one GraphQL query in one request")
+    return documents
 
 
 def _check_graphql(call: ApiCall, args: list[str]) -> None:
-    """A query passes. A mutation passes only when every root field is one
-    of the non-comment mutations the fleet sends, and no comment, review,
-    thread or reply is named anywhere in it."""
-    for text in _graphql_texts(call, args):
-        if not _MUTATION_WORD.search(text):
-            continue
-        roots = _MUTATION_ROOT.findall(text)
-        rest = text
-        for name in _ALLOWED_MUTATIONS:
-            rest = rest.replace(name, "")
-        if not roots or any(root not in _ALLOWED_MUTATIONS for root in roots) \
-                or _COMMENT_WORDS.search(rest):
-            raise ValueError("this GraphQL mutation is not on the stamper's allowlist "
-                             f"({', '.join(sorted(_ALLOWED_MUTATIONS))}); comments cannot carry "
-                             "an identity stamp through GraphQL")
+    """Judge a GraphQL request by its operation type. A query passes, whatever
+    words its arguments hold. A mutation passes when every root field is one
+    the fleet sends: the queue mutations, `removeLabelsFromLabelable`,
+    `updatePullRequest` with no `body` in its input, and `addComment` whose
+    body is the `$body` variable (stamped here)."""
+    for document in _gql_documents(call):
+        roots = _gql_mutation_roots(_gql_clean(document))
+        if roots is None:
+            raise ValueError("a GraphQL mutation with a fragment or spread cannot be read")
+        for name, arguments in roots:
+            if name in _QUEUE_MUTATIONS or name == "removeLabelsFromLabelable":
+                continue
+            if name == "updatePullRequest":
+                if not re.match(r"^\(\s*input\s*:\s*\{", arguments) \
+                        or re.search(r"\bbody\b", arguments):
+                    raise ValueError("updatePullRequest passes only with a literal input "
+                                     "that has no `body`")
+                continue
+            if name == "addComment":
+                if not _ADD_COMMENT_BODY.match(arguments) or len(roots) != 1:
+                    raise ValueError("addComment passes only as the one root field, with "
+                                     "`body:$body` in a literal input")
+                if not _rewrite_field(args, comment=True):
+                    raise ValueError("addComment needs its `body` sent as a field")
+                continue
+            raise ValueError(f"GraphQL mutation {name} is not on the stamper's allowlist")
 
 
 def _rewrite_api(out: list[str]) -> list[str]:
     call = ApiCall(out)
     if len(call.inputs) > 1:
         raise ValueError("more than one --input")
-    if not call.write:
-        return out
-    path = api_endpoint(call.endpoint)
-    if path == "graphql":
+    if api_path(call.endpoint) == "graphql":
         _check_graphql(call, out)
         return out
+    if not call.write:
+        return out
+    path = api_endpoint(call.endpoint, write=True)
     if _COMMENT_ENDPOINT.match(path):
         if call.method == "DELETE" and not call.body_flags:
             return out
@@ -621,18 +753,25 @@ def main(args: list[str]) -> int:
     try:
         try:
             result = rewrite(args)
-        except Exception as error:  # noqa: BLE001 - ghapp fails closed on writes
-            print(f"shipyard identity stamp failed: {error}", file=sys.stderr)
+        except Exception as error:  # noqa: BLE001 - a request it cannot vouch for is refused
+            # A refusal is an answer: ghapp enforces it for every request.
+            # Silence (a timeout or crash) is not, and ghapp treats it as
+            # "stamper unavailable".
+            print(f"shipyard identity stamp refused: {error}", file=sys.stderr)
+            sys.stdout.buffer.write(
+                b"".join(item.encode("utf-8", BODY_ERRORS) + b"\0"
+                         for item in [REFUSE, str(error)[:400], END]))
             return 2
         try:
             own = stamp()
             identity_line = identity()
-        except ValueError as error:
-            print(f"shipyard identity stamp failed: {error}", file=sys.stderr)
-            return 2
+        except ValueError:
+            # No marker was written (a stamp would have refused above), so
+            # there is no own stamp to name.
+            own, identity_line = "", ""
         if not any(identity_line in arg for arg in result):
             identity_line = ""
-        if identity_line and not any(stamp() in arg for arg in result):
+        if identity_line and not any(own in arg for arg in result):
             own = identity_line
         sys.stdout.buffer.write(
             b"".join(item.encode("utf-8", BODY_ERRORS) + b"\0"

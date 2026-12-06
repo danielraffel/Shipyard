@@ -2143,17 +2143,22 @@ case "${1:-} ${2:-}" in
 esac
 ghapp_comment_write=0
 case "${1:-} ${2:-}" in
-    "pr comment"|"issue comment"|"pr review"|"pr close"|"issue close") ghapp_comment_write=1 ;;
+    "pr comment"|"issue comment"|"pr review"|"pr close"|"issue close"|"pr reopen"|"issue reopen")
+        ghapp_comment_write=1 ;;
     "api "*)
-        # Every `api` write needs the stamper's answer: it stamps a comment
-        # and refuses a write it cannot vouch for. A write is a POST, PUT,
-        # PATCH or DELETE, or a request with a body flag and no method of its
-        # own. A GraphQL request is a write when it names a mutation or reads
-        # its query from a file; a plain query is a read and needs no answer.
+        # When the stamper gives no answer at all, an `api` write is refused
+        # unless it is one of the busy, comment-free paths below (labels,
+        # statuses, reruns, merges, git data), so the steward does not stall
+        # on the stamper's health. A write is any method but GET, or a body
+        # flag with no method. A GraphQL request is a write when it names a
+        # mutation or reads its query from a file. When the stamper does
+        # answer, it judges every request, and a refusal always stands.
         ghapp_sends_body=0
         ghapp_is_graphql=0
         ghapp_file_ref=0
         ghapp_mutation=0
+        ghapp_exempt=0
+        ghapp_commentish=0
         ghapp_method=""
         ghapp_previous=""
         for ghapp_argument in "${@:2}"; do
@@ -2173,18 +2178,32 @@ case "${1:-} ${2:-}" in
             if [[ "$ghapp_argument" =~ [Mm][Uu][Tt][Aa][Tt][Ii][Oo][Nn] ]]; then
                 ghapp_mutation=1
             fi
+            case "$ghapp_argument" in
+                *[Cc][Oo][Mm][Mm][Ee][Nn][Tt]*|*[Rr][Ee][Vv][Ii][Ee][Ww]*|*[Dd][Ii][Ss][Cc][Uu][Ss][Ss]*|*[Dd][Ii][Ss][Mm][Ii][Ss][Ss]*|*[Rr][Ee][Pp][Ll][Ii]*|*%*|*..*|*\?*)
+                    ghapp_commentish=1 ;;
+                /repos/*/*/labels|/repos/*/*/labels/*|/repos/*/*/issues/*/labels|/repos/*/*/issues/*/labels/*|\
+                /repos/*/*/statuses/*|/repos/*/*/actions/*|/repos/*/*/git/*|/repos/*/*/pulls/*/merge|\
+                /repos/*/*/check-runs|/repos/*/*/check-runs/*|/repos/*/*/dispatches|/repos/*/*/merges|\
+                repos/*/*/labels|repos/*/*/labels/*|repos/*/*/issues/*/labels|repos/*/*/issues/*/labels/*|\
+                repos/*/*/statuses/*|repos/*/*/actions/*|repos/*/*/git/*|repos/*/*/pulls/*/merge|\
+                repos/*/*/check-runs|repos/*/*/check-runs/*|repos/*/*/dispatches|repos/*/*/merges)
+                    ghapp_exempt=1 ;;
+            esac
             ghapp_previous="$ghapp_argument"
         done
         case "$ghapp_method" in
-            [Pp][Oo][Ss][Tt]|[Pp][Aa][Tt][Cc][Hh]|[Pp][Uu][Tt]|[Dd][Ee][Ll][Ee][Tt][Ee])
-                ghapp_comment_write=1 ;;
             "") ghapp_comment_write="$ghapp_sends_body" ;;
+            [Gg][Ee][Tt]) ghapp_comment_write=0 ;;
+            *) ghapp_comment_write=1 ;;
         esac
         if [[ "$ghapp_is_graphql" == 1 ]]; then
             ghapp_comment_write=0
             [[ "$ghapp_mutation$ghapp_file_ref" == 00 ]] || ghapp_comment_write=1
+        elif [[ "$ghapp_exempt$ghapp_commentish" == 10 ]]; then
+            ghapp_comment_write=0
         fi
-        unset ghapp_is_graphql ghapp_file_ref ghapp_mutation ghapp_sends_body ghapp_method ghapp_previous
+        unset ghapp_is_graphql ghapp_file_ref ghapp_mutation ghapp_sends_body ghapp_method \
+            ghapp_previous ghapp_exempt ghapp_commentish
         ;;
 esac
 if [[ "$ghapp_stamp_check" == 1 ]]; then
@@ -2238,6 +2257,14 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
                  SHIPYARD_STAMP_DEADLINE_SECONDS="$ghapp_stamp_deadline" \
                  PATH="$trusted_path" "$guards/verdict-session-stamp" "$@" || true)
         ghapp_stamp_count="${#ghapp_stamped[@]}"
+        # A refusal is an answer, enforced for every request. Silence (no
+        # answer in time, or a crash) is not one; see ghapp_comment_write.
+        if [[ "$ghapp_stamp_count" -eq 3 && "${ghapp_stamped[0]}" == "SHIPYARD-STAMP-REFUSE" && \
+              "${ghapp_stamped[2]}" == "SHIPYARD-STAMP-END" ]]; then
+            [[ -z "$ghapp_stdin_file" ]] || /bin/rm -f -- "$ghapp_stdin_file"
+            echo "ghapp: refused: ${ghapp_stamped[1]}" >&2
+            exit 1
+        fi
         if [[ "$ghapp_stamp_count" -ge 4 && "${ghapp_stamped[0]}" == "SHIPYARD-STAMP-V2" && \
               "${ghapp_stamped[$((ghapp_stamp_count - 3))]}" == "SHIPYARD-STAMP-OWN" && \
               "${ghapp_stamped[$((ghapp_stamp_count - 1))]}" == "SHIPYARD-STAMP-END" ]]; then
@@ -2254,20 +2281,6 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
     # now, loudly, so every comment write carries identity.
     if [[ -x "$guards/verdict-session-stamp" && "$ghapp_comment_write" == 1 && "$ghapp_answered" == 0 ]]; then
         [[ -z "$ghapp_stdin_file" ]] || /bin/rm -f -- "$ghapp_stdin_file"
-        # Say why when the stamper refused (a short second run, stderr only).
-        ghapp_why_file="$(/usr/bin/mktemp "${TMPDIR:-/tmp}/ghapp-why.XXXXXX")" || ghapp_why_file=""
-        if [[ -n "$ghapp_why_file" ]]; then
-            ( SHIPYARD_STAMP_DEADLINE_SECONDS=2 PATH="$trusted_path" \
-                exec "$guards/verdict-session-stamp" "$@" 2>"$ghapp_why_file" >/dev/null </dev/null ) &
-            ghapp_why_pid=$!
-            for ghapp_wait in 1 2 3 4 5 6; do
-                kill -0 "$ghapp_why_pid" 2>/dev/null || break
-                /bin/sleep 0.5
-            done
-            kill "$ghapp_why_pid" 2>/dev/null || true
-            /usr/bin/head -c 600 "$ghapp_why_file" >&2
-            /bin/rm -f -- "$ghapp_why_file"
-        fi
         echo "ghapp: refused: the comment identity stamper did not answer within" \
             "${ghapp_stamp_deadline}s (timed out or failed);" \
             "comment NOT posted, retry." >&2

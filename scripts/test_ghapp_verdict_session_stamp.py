@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -120,7 +121,6 @@ class Stamp(unittest.TestCase):
                 (["pr", "comment", "5", "--body-file", str(path)], ["pr", "comment", "5"]),
                 (["issue", "comment", "5", "-F", str(path), "--repo", "o/r"],
                  ["issue", "comment", "5"]),
-                (["pr", "comment", f"--body-file={path}", "5"], ["pr", "comment"]),
             ):
                 with self.subTest(args=args):
                     out = stamp.rewrite(args)
@@ -236,13 +236,15 @@ class Stamp(unittest.TestCase):
         self.assertNotIn(b"<!-- session:", plain[5])
         self.assertEqual(plain[-1], b"SHIPYARD-STAMP-END")
 
-    def test_a_failure_prints_nothing_so_ghapp_refuses_the_post(self) -> None:
-        # Fail closed: a nonzero exit and no output, so ghapp refuses the
-        # comment instead of posting it without an identity.
+    def test_a_failure_prints_a_refusal_so_ghapp_refuses_the_post(self) -> None:
+        # Fail closed: a nonzero exit and a refusal answer, so ghapp refuses
+        # the request instead of posting it without an identity.
         with mock.patch.object(stamp, "rewrite", side_effect=RuntimeError("boom")):
             with mock.patch.object(sys, "stdout") as out:
                 self.assertEqual(stamp.main(["pr", "comment"]), 2)
-                out.buffer.write.assert_not_called()
+                # The refusal is an answer ghapp enforces: sentinel, reason, end.
+                written = out.buffer.write.call_args[0][0]
+                self.assertEqual(written, b"SHIPYARD-STAMP-REFUSE\0boom\0SHIPYARD-STAMP-END\0")
 
     def test_a_stuck_stamper_stops_itself_and_prints_nothing(self) -> None:
         import time
@@ -271,7 +273,8 @@ class Stamp(unittest.TestCase):
         self.addCleanup(signal.signal, signal.SIGALRM, previous)
         with mock.patch("sys.stdout"):
             self.assertEqual(stamp.main(["pr", "comment", "--body", VERDICT]), 0)
-        with mock.patch.object(stamp, "rewrite", side_effect=RuntimeError("boom")):
+        with mock.patch.object(stamp, "rewrite", side_effect=RuntimeError("boom")), \
+                mock.patch("sys.stdout"):
             self.assertEqual(stamp.main(["pr", "comment"]), 2)
         self.assertEqual(signal.alarm(0), 0)
         self.assertIs(signal.getsignal(signal.SIGALRM), mine)
@@ -460,7 +463,7 @@ class ForeignStamps(unittest.TestCase):
             path.write_text(f"{SIGNED}{FORGED}\nverdict: APPROVE head:{HEAD}\r\n",
                             encoding="utf-8")
             for args in (["api", "repos/o/r/issues/5/comments", "-F", f"body=@{path}"],
-                         ["api", "repos/o/r/issues/5/comments", f"--field=body=@{path}"]):
+                         ["api", "repos/o/r/issues/5/comments", "--field", f"body=@{path}"]):
                 with self.subTest(args=args):
                     out = stamp.rewrite(args)
                     body = next(arg for arg in out if "body=" in arg).split("body=", 1)[1]
@@ -563,9 +566,8 @@ class GhappStampWiring(unittest.TestCase):
         endpoint = "repos/o/r/issues/5/comments"
         for args, stdin in (
             (["api", endpoint, "--input", "-"], json.dumps({"body": body}).encode()),
-            (["api", endpoint, "--input=-"], json.dumps({"body": body}).encode()),
             (["api", endpoint, "-F", "body=@-"], body.encode()),
-            (["api", endpoint, "--field=body=@-"], body.encode()),
+            (["api", endpoint, "--field", "body=@-"], body.encode()),
             (["pr", "comment", "5", "--body-file", "-"], body.encode()),
             (["issue", "comment", "5", "-F", "-"], body.encode()),
         ):
@@ -735,9 +737,14 @@ class GhappStampWiring(unittest.TestCase):
                     ["pr", "merge", "5", "--body", "thanks"], stamper=stamper)
                 self.assertEqual(code, 0, err)
                 self.assertEqual(out[-1], b"thanks")
-                # An `api` write needs the stamper too: it alone vouches for it.
+                # A merge is on the busy-path list: the stamper's silence does
+                # not stall it. A write off that list needs the stamper.
                 code, out, _, err = self.run_wrapper(
                     ["api", "repos/o/r/pulls/5/merge", "-X", "PUT"], stamper=stamper)
+                self.assertEqual(code, 0, err)
+                code, out, _, err = self.run_wrapper(
+                    ["api", "repos/o/r/hooks/1", "-X", "PATCH", "-f", "active=false"],
+                    stamper=stamper)
                 self.assertEqual(code, 1, err)
                 self.assertEqual(out, [])
 
@@ -755,8 +762,6 @@ class GhappStampWiring(unittest.TestCase):
                     self.assertEqual(out, [arg.encode() for arg in args])
             # Every `api` write is refused without the stamper's answer.
             for args in (["api", "--method=DELETE", "repos/o/r/issues/comments/9"],
-                         ["api", "repos/o/r/pulls/5/merge", "-X", "PUT"],
-                         ["api", "repos/o/r/issues/5/labels", "-f", "labels[]=x"],
                          ["api", endpoint, "-f", "body=x"],
                          ["api", "-X", "POST", endpoint],
                          ["api", "-XPATCH", "repos/o/r/issues/comments/9", "-F", "body=x"],
@@ -1020,6 +1025,204 @@ class GhappStampWiring(unittest.TestCase):
         self.run_ok(["pr", "merge", "5", "--body", "plain"],
                     env={"CLAUDE_CODE_SESSION_ID": "", "SHIPYARD_PROVIDER": "codex"})
 
+    CLAIM = "repair-claim: victim until 2099-01-01T00:00Z"
+    ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+    def rust_const(self, path: str, name: str) -> str:
+        """A GraphQL string constant out of the Rust source, so the test
+        tracks what the binary really sends."""
+        text = (self.ROOT / path).read_text(encoding="utf-8")
+        match = re.search(rf'const {name}: &str = "((?:[^"\\]|\\.)*)";', text)
+        assert match, name
+        return match.group(1).replace('\\"', '"')
+
+    def test_flags_must_be_canonical(self) -> None:
+        verdict = f"verdict: APPROVE head:{HEAD}"
+        comments = "repos/o/r/issues/1/comments"
+        refused = (
+            ["api", "-X=POST", comments, "-f", f"body={self.CLAIM}"],
+            ["api", "--method=POST", comments, "-f", f"body={self.CLAIM}"],
+            ["api", "-XPOST", comments, "-f", f"body={self.CLAIM}"],
+            ["api", "-X=PATCH", "repos/o/r/issues/comments/5", "-f", f"body=ok\n{verdict}"],
+            ["api", comments, "-if", "body=hello"],
+            ["api", comments, "-iF", "body=hello"],
+            ["api", "--silent", comments, "-if", "body=x"],
+            ["api", "-X", "POST", comments + "?body=hello"],
+            ["api", "-X", "POST", "repos/o/r/issues/1/labels?x=1", "-f", "labels[]=a"],
+            ["api", "-X", "TRACE", comments],
+            ["api", "-X", "=POST", comments],
+            ["api", "-X=POST", "repos/o/r/commits/abc/comments", "-f", "body=x"],
+            ["pr", "review", "1", "-cb", "hello"],
+            ["pr", "review", "1", "-ab", verdict],
+            ["pr", "close", "1", "-dc", "hello"],
+            ["pr", "reopen", "1", "-c=hello"],
+            ["pr", "reopen", "1", "--comment=hello"],
+            ["issue", "reopen", "1", "--comment=hello"],
+            ["pr", "comment", "1", "--body=hi"],
+            ["api", comments, "--jq=.[]"],
+        )
+        for args in refused:
+            with self.subTest(args=args[:4]):
+                self.run_refused(args)
+        # The canonical spellings are the normal path, bullets included.
+        for args in (["pr", "comment", "1", "-b", "- a bullet\n- another"],
+                     ["pr", "comment", "1", "--body", "-x starts like a flag"]):
+            with self.subTest(args=args[2:]):
+                self.assertIn(b"<!-- shipyard-identity:", self.run_ok(args)[4])
+
+    def test_reopen_carries_a_stamped_comment(self) -> None:
+        for args in (["pr", "reopen", "1", "--comment", "back"], ["issue", "reopen", "1", "-c", "back"]):
+            with self.subTest(args=args[:2]):
+                out = self.run_ok(args)
+                self.assertTrue(out[4].startswith(b"<!-- shipyard-identity:"), out)
+        for stamper in (self.BROKEN, self.HUNG):
+            for args in (["pr", "reopen", "1", "--comment", "back"],
+                         ["issue", "reopen", "1", "--comment", "back"]):
+                with self.subTest(args=args[:2], stamper=stamper):
+                    err = self.run_refused(args, stamper=stamper)
+                    self.assertIn("comment NOT posted", err)
+
+    def test_graphql_is_judged_by_its_operation_type(self) -> None:
+        # The word `mutation` in a query, its arguments, a comment or --jq is
+        # no mutation.
+        query = "query { viewer { login } }"
+        for args in (["api", "graphql", "-f", "query=" + query, "-f", "note=mutation"],
+                     ["api", "graphql", "-f", "query=" + query, "--jq", ".data | mutation"],
+                     ["api", "graphql", "-f", "query=" + query + " # mutation { addComment }"],
+                     ["api", "graphql", "-f", 'query=query { search(query: "mutation addComment") { issueCount } }']):
+            with self.subTest(args=args[2:4]):
+                self.assertEqual(self.run_ok(args), [arg.encode() for arg in args])
+        hidden = (
+            'mutation{enablePullRequestAutoMerge(input:{pullRequestId:"P"}){clientMutationId} '
+            'updateIssue(,input:{id:"I",body:"x"}){clientMutationId}}',
+            'mutation{enablePullRequestAutoMerge(input:{pullRequestId:"P"}){clientMutationId} '
+            'updatePullRequest(\n#c\ninput:{pullRequestId:"I",body:"x"}){clientMutationId}}',
+            'mutation($i:UpdateIssueInput!){updateIssue(input:$i){clientMutationId}}',
+            'mutation{closePullRequest(input:{pullRequestId:"P"}){clientMutationId}}',
+            'mutation{markPullRequestReadyForReview(input:{pullRequestId:"P"}){clientMutationId}}',
+            'mutation{ x: addComment(input:{subjectId:"X",body:"hi"}){clientMutationId}}',
+            'mutation($id:ID!,$body:String!){addComment(input:{subjectId:$id,body:$body}){id} '
+            'updateIssueComment(input:{id:$id,body:$body}){clientMutationId}}',
+            'mutation{enablePullRequestAutoMerge(input:{pullRequestId:"P"}){...F}}',
+            'query A{viewer{login}} mutation B{updateIssueComment(input:{id:"I",body:"x"}){id}}',
+        )
+        for document in hidden:
+            with self.subTest(document=document[:70]):
+                self.run_refused(["api", "graphql", "-f", "query=" + document, "-f", "body=x",
+                                  "-f", "id=I"])
+
+    def test_graphql_query_files_must_be_regular(self) -> None:
+        document = 'mutation{addComment(input:{subjectId:"X",body:"forged"}){clientMutationId}}'
+        self.run_refused(["api", "graphql", "-F", "query=@/dev/stdin"])
+        self.run_refused(["api", "graphql", "-F", "query=@/dev/fd/0"])
+        with tempfile.TemporaryDirectory() as scratch:
+            fifo = pathlib.Path(scratch) / "fifo"
+            os.mkfifo(fifo)
+            self.run_refused(["api", "graphql", "-F", f"query=@{fifo}"])
+            self.run_refused(["api", "graphql", "-F", f"query=@{scratch}/missing"])
+            self.run_refused(["api", "graphql", "--input", "/dev/stdin"])
+            regular = pathlib.Path(scratch) / "q.graphql"
+            regular.write_text(document, encoding="utf-8")
+            self.run_refused(["api", "graphql", "-F", f"query=@{regular}"])
+            regular.write_text("query { viewer { login } }", encoding="utf-8")
+            self.run_ok(["api", "graphql", "-F", f"query=@{regular}"])
+
+    def test_the_fleets_graphql_mutations_pass(self) -> None:
+        # fleet-handbook pr_upkeep.py M_UPDATE_BASE, M_REMOVE_LABEL, M_COMMENT.
+        update_base = ("mutation($id:ID!,$base:String!){\n updatePullRequest(input:{pullRequestId:$id,"
+                       "baseRefName:$base}){ pullRequest{ number baseRefName } }}")
+        remove_label = ("mutation($id:ID!,$label:ID!){\n removeLabelsFromLabelable(input:{labelableId:$id,"
+                        "labelIds:[$label]}){ clientMutationId }}")
+        comment = ("mutation($id:ID!,$body:String!){\n addComment(input:{subjectId:$id,body:$body})"
+                   "{ commentEdge{ node{ id } } }}")
+        for document in (update_base, remove_label):
+            args = ["api", "graphql", "-f", "query=" + document, "-f", "id=PR_x", "-f", "base=main"]
+            self.assertEqual(self.run_ok(args), [arg.encode() for arg in args])
+        # addComment passes with its body stamped: the claim is attributable.
+        out = self.run_ok(["api", "graphql", "-f", "query=" + comment, "-f", "id=PR_x",
+                           "-f", f"body={self.CLAIM}"])
+        body = next(arg for arg in out if arg.startswith(b"body="))
+        self.assertTrue(body.startswith(b"body=<!-- shipyard-identity:"), body)
+        self.assertIn(self.CLAIM.encode(), body)
+        # The relay's own constant, read from the Rust source.
+        relay = self.rust_const("src/relay/pass.rs", "ADD_COMMENT_MUTATION")
+        out = self.run_ok(["api", "graphql", "-f", "query=" + relay, "-f", "id=PR_x",
+                           "-f", "body=relayed"])
+        self.assertTrue(next(arg for arg in out if arg.startswith(b"body="))
+                        .startswith(b"body=<!-- shipyard-identity:"))
+        # A body edit through GraphQL is refused (the registry now uses REST),
+        # as is an addComment with no `body` field to stamp.
+        self.run_refused(["api", "graphql", "-f", "query=mutation($id:ID!,$body:String!){"
+                          "updatePullRequest(input:{pullRequestId:$id,body:$body}){pullRequest{number}}}",
+                          "-f", "id=P", "-f", "body=x"])
+        self.run_refused(["api", "graphql", "-f", "query=" + comment, "-f", "id=PR_x"])
+        # The registry's body marker: one REST PATCH, as the Rust code sends it.
+        self.assertEqual(self.run_ok(["api", "-X", "PATCH", "repos/o/r/pulls/7", "-f",
+                                      "body=Summary\n\n<!-- shipyard-owner: host=m5 -->"])[-1][:5],
+                         b"body=")
+        # Queue mutations with selections that mention reviews still pass.
+        queue = ("mutation($id:ID!){enqueuePullRequest(input:{pullRequestId:$id})"
+                 "{mergeQueueEntry{id pullRequest{reviewDecision}}}}")
+        self.run_ok(["api", "graphql", "-f", "query=" + queue, "-f", "id=P"])
+
+    def test_graphql_commas_are_whitespace_and_pipes_are_refused_by_the_stamper(self) -> None:
+        # Commas are ignored by GraphQL: a comma after `(` does not hide the
+        # input from the updatePullRequest check (positive control)...
+        document = "mutation($id:ID!){updatePullRequest(,input:{pullRequestId:$id,baseRefName:\"x\"}){clientMutationId}}"
+        args = ["api", "graphql", "-f", "query=" + document, "-f", "id=P"]
+        self.assertEqual(self.run_ok(args), [arg.encode() for arg in args])
+        # ... and the stamper itself (not only ghapp's own file check) refuses
+        # a query that comes from a pipe, a device or a missing file.
+        with tempfile.TemporaryDirectory() as scratch:
+            for args in (["api", "graphql", "-F", "query=@/dev/null"],
+                         ["api", "graphql", "-F", f"query=@{scratch}"],
+                         ["api", "graphql", "-F", f"query=@{scratch}/missing"],
+                         ["api", "graphql", "--input", f"{scratch}/missing"],
+                         ["api", "graphql", "--input", "/dev/null"]):
+                with self.subTest(args=args[2:]), self.assertRaises(ValueError):
+                    stamp.rewrite(args)
+
+    def test_an_encoded_label_delete_passes(self) -> None:
+        args = ["api", "-X", "DELETE", "repos/o/r/issues/5/labels/needs%20review"]
+        self.assertEqual(self.run_ok(args), [arg.encode() for arg in args])
+        self.run_ok(["api", "-X", "DELETE", "repos/o/r/issues/5/labels/PARKED%2Fmacos%20x"][:3]
+                    + ["repos/o/r/issues/5/labels/plain"])
+        for endpoint in ("repos/o/r/issues/5/labels/a%2Fb", "repos/o/r/issues/5/labels/a%2fb",
+                         "repos/o/r/issues/5/labels/a%00b", "repos/o/r/issues%2F5/labels/a",
+                         "repos/o/r/issues/5%2Fcomments", "repos/o/r/labels%2F../x"):
+            with self.subTest(endpoint=endpoint):
+                self.run_refused(["api", "-X", "DELETE", endpoint])
+
+    def test_a_silent_stamper_stalls_only_comment_paths(self) -> None:
+        busy = (["api", "-X", "POST", "repos/o/r/issues/5/labels", "-f", "labels[]=x"],
+                ["api", "-X", "DELETE", "repos/o/r/issues/5/labels/needs%20review"][:3]
+                + ["repos/o/r/issues/5/labels/x"],
+                ["api", "-X", "POST", "repos/o/r/statuses/abc123", "-f", "state=success"],
+                ["api", "-X", "POST", "repos/o/r/actions/runs/9/rerun"],
+                ["api", "-X", "PUT", "repos/o/r/pulls/5/merge"],
+                ["api", "-X", "POST", "/repos/o/r/git/refs", "-f", "ref=refs/heads/x"],
+                ["pr", "merge", "5", "--squash"])
+        for stamper in (self.BROKEN, self.HUNG):
+            for args in busy:
+                with self.subTest(args=args[1:4], stamper=stamper):
+                    self.assertEqual(self.run_ok(args, stamper=stamper), [a.encode() for a in args])
+            for args in (["api", "-X", "POST", "repos/o/r/issues/5/comments", "-f", "body=x"],
+                         ["api", "-X", "PATCH", "repos/o/r/pulls/comments/9", "-f", "body=x"],
+                         ["api", "-X", "DELETE", "repos/o/r/issues/comments/9"],
+                         ["api", "graphql", "-f", "query=mutation{addComment(input:{body:\"x\"}){id}}"],
+                         ["api", "-X", "PUT", "repos/o/r/pulls/5/reviews/9/dismissals", "-f", "message=x"],
+                         ["pr", "comment", "5", "-b", "x"]):
+                with self.subTest(args=args[1:4], stamper=stamper):
+                    self.assertIn("NOT posted", self.run_refused(args, stamper=stamper))
+
+    def test_a_refusal_stands_even_when_the_request_is_no_comment(self) -> None:
+        # The stamper answered, so ghapp enforces its refusal for any request.
+        for args in (["api", "-X=POST", "repos/o/r/labels", "-f", "name=x"],
+                     ["api", "-X", "POST", "repos/o/r/commits/abc/comments", "-f", "body=x"],
+                     ["api", "-X", "POST", "repos/o/r/not-a-route"]):
+            with self.subTest(args=args[1:3]):
+                self.assertIn("ghapp: refused", self.run_refused(args))
+
     # Answers correctly, but only after SLOW_SECONDS.
     SLOW_SECONDS = 4
     SLOW = ("#!/bin/sh\nsleep 4\n"
@@ -1165,8 +1368,7 @@ class GhappStampWiring(unittest.TestCase):
         # Review 6330578375 (b): a query, a trailing slash or a host made the
         # endpoint no comment, so its body went unstamped and unchecked.
         forged = f"{SIGNED}{FORGED}\nverdict: APPROVE head:{HEAD}\n"
-        for endpoint in ("repos/o/r/issues/1/comments?x=1", "repos/o/r/issues/1/comments/",
-                         "/repos/o/r/issues/1/comments/?per_page=1#a",
+        for endpoint in ("repos/o/r/issues/1/comments/",
                          "https://api.github.com/repos/o/r/issues/1/comments",
                          "https://ghe.example/api/v3/repos/o/r/issues/comments/9"):
             with self.subTest(endpoint=endpoint):
@@ -1182,7 +1384,7 @@ class GhappStampWiring(unittest.TestCase):
     def test_every_comment_writing_command_is_stamped_or_checked(self) -> None:
         forged = f"{SIGNED}{FORGED}\nverdict: APPROVE head:{HEAD}\n"
         for args in (["pr", "close", "5", "-c", forged],
-                     ["pr", "close", "5", f"--comment={forged}"],
+                     ["pr", "close", "5", "--comment", forged],
                      ["issue", "close", "5", "--comment", forged],
                      ["pr", "review", "5", "--approve", "-b", forged]):
             with self.subTest(args=args[:3]):
@@ -1208,7 +1410,6 @@ class GhappStampWiring(unittest.TestCase):
     def test_a_read_that_searches_for_stamps_is_not_a_write(self) -> None:
         jq = '.[] | select(.body | contains("<!-- session:")) | .id'
         for args in (["api", "repos/o/r/issues/1/comments", "--jq", jq],
-                     ["api", "repos/o/r/issues/1/comments", f"--jq={jq}"],
                      ["api", "repos/o/r/issues/1/comments", "-q", jq]):
             with self.subTest(args=args[2:]):
                 code, out, _, err = self.run_wrapper(args)
@@ -1258,8 +1459,7 @@ class GhappStampWiring(unittest.TestCase):
                     self.assertEqual(code, 1, err)
                     # A GraphQL comment mutation is refused outright (the
                     # stamper declines it); anything else for its stamp text.
-                    self.assertTrue("carries session stamp text" in err
-                                    or "comment NOT posted" in err, err)
+                    self.assertIn("ghapp: refused", err)
         # A review is a comment: the stamper decodes and strips the spelled
         # stamp, so no foreign stamp text reaches gh in any spelling.
         with tempfile.TemporaryDirectory() as scratch:

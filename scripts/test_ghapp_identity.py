@@ -38,7 +38,9 @@ class IdentityStampTests(unittest.TestCase):
             check=False,
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("identity stamp failed", result.stderr)
+        self.assertIn("identity stamp refused", result.stderr)
+        # The refusal is also the stamper's answer, which ghapp enforces.
+        self.assertTrue(result.stdout.startswith("SHIPYARD-STAMP-REFUSE\0"), result.stdout)
 
     def test_commit_hook_adds_identity_and_leaves_unattributed_message_alone(self) -> None:
         hook = ROOT / ".githooks" / "prepare-commit-msg"

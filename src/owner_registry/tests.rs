@@ -234,10 +234,25 @@ fn registering_stores_the_record_and_writes_the_marker_over_graphql() {
     );
     let calls = gh.calls.borrow();
     assert_eq!(calls.len(), 2);
-    // Both are GraphQL: the registry spends no REST budget.
-    assert!(calls.iter().all(|c| c[0] == "api" && c[1] == "graphql"));
+    // The read is GraphQL; the body write is one REST PATCH, which ghapp's
+    // GraphQL allowlist would refuse as `updatePullRequest` with a body.
+    assert!(calls[0][0] == "api" && calls[0][1] == "graphql");
     assert!(calls[0].iter().any(|a| a == "number=11796"));
-    assert!(calls[1][3].contains("updatePullRequest"));
+    assert_eq!(
+        calls[1][..5],
+        [
+            "api",
+            "-X",
+            "PATCH",
+            "repos/Generous-Corp/pulp/pulls/11796",
+            "-f"
+        ]
+    );
+    assert!(
+        !calls[1]
+            .iter()
+            .any(|a| a.contains("graphql") || a.contains("mutation"))
+    );
     let body = calls[1]
         .iter()
         .find(|a| a.starts_with("body="))
