@@ -382,7 +382,7 @@ def _rewrite_command(out: list[str], text_flags: tuple[str, ...],
                      file_flags: tuple[str, ...], comment: bool = True) -> None:
     """Every comment text in a pull-request or issue command, stamped or
     stripped in place; a text file becomes the first text option."""
-    _canonical(out, 2, _CMD_VALUE_LONG, _CMD_VALUE_SHORT)
+    _canonical(out, 2, *_CMD_FLAGS[(out[0], out[1])])
     i = 0
     while i < len(out):
         arg, value, span, is_file = out[i], None, 0, False
@@ -418,15 +418,33 @@ _VALUE_LONG = {"--method", "--field", "--raw-field", "--header", "--input", "--j
 _VALUE_SHORT = {"-X", "-f", "-F", "-H", "-q", "-t", "-p"}
 _BODY_FLAGS = {"-f", "-F", "--field", "--raw-field", "--input"}
 _METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
-# What a pull-request or issue comment command takes as a separate value; a
-# value that starts with `-` (a bullet list) is still a value, not a flag.
-_CMD_VALUE_LONG = {"--body", "--body-file", "--comment", "--repo", "--reason", "--duplicate-of",
-                   "--reviewer", "--assignee", "--label", "--title", "--base", "--head"}
-_CMD_VALUE_SHORT = {"-b", "-F", "-c", "-R", "-t", "-B", "-H", "-r"}
+# Each comment command's own flags: (flags that take a value, flags that
+# do not). A boolean must never swallow the next argument, so the sets are
+# per subcommand (`pr review -c` is a boolean, `pr close -c` takes a comment).
+_CMD_FLAGS: dict[tuple[str, str], tuple[frozenset[str], frozenset[str]]] = {
+    ("pr", "comment"): (frozenset({"-b", "--body", "-F", "--body-file", "-R", "--repo"}),
+                        frozenset({"-e", "--edit-last", "--create-if-none", "--delete-last",
+                                   "--yes", "-w", "--web", "-h", "--help"})),
+    ("issue", "comment"): (frozenset({"-b", "--body", "-F", "--body-file", "-R", "--repo"}),
+                           frozenset({"-e", "--edit-last", "--create-if-none", "--delete-last",
+                                      "--yes", "-w", "--web", "-h", "--help"})),
+    ("pr", "review"): (frozenset({"-b", "--body", "-F", "--body-file", "-R", "--repo"}),
+                       frozenset({"-a", "--approve", "-c", "--comment", "-r", "--request-changes",
+                                  "-h", "--help"})),
+    ("pr", "close"): (frozenset({"-c", "--comment", "-R", "--repo"}),
+                      frozenset({"-d", "--delete-branch", "-h", "--help"})),
+    ("issue", "close"): (frozenset({"-c", "--comment", "-r", "--reason", "-R", "--repo",
+                                    "--duplicate-of"}), frozenset({"-h", "--help"})),
+    ("pr", "reopen"): (frozenset({"-c", "--comment", "-R", "--repo"}), frozenset({"-h", "--help"})),
+    ("issue", "reopen"): (frozenset({"-c", "--comment", "-R", "--repo"}),
+                          frozenset({"-h", "--help"})),
+}
+_API_BOOLEAN = frozenset({"-i", "--include", "--paginate", "--silent", "--slurp", "--verbose",
+                          "-h", "--help"})
 
 
-def _canonical(args: list[str], start: int, value_long: set[str],
-               value_short: set[str]) -> list[tuple[str, str | None]]:
+def _canonical(args: list[str], start: int, value_flags: frozenset[str] | set[str],
+               boolean_flags: frozenset[str] | set[str]) -> list[tuple[str, str | None]]:
     """The flags and positionals of ``args[start:]`` in the one form the
     stamper reads: a long flag, or a lone short flag the wrapper knows, with
     its value as the next argument. Any other spelling of a flag (`--x=v`,
@@ -453,13 +471,15 @@ def _canonical(args: list[str], start: int, value_long: set[str],
         else:
             out.append(("pos", arg))
             continue
-        if flag in value_long or flag in value_short:
+        if flag in value_flags:
             if i >= len(args):
                 raise ValueError(f"{flag} needs a value")
             out.append((flag, args[i]))
             i += 1
-        else:
+        elif flag in boolean_flags:
             out.append((flag, None))
+        else:
+            raise ValueError(f"unknown option {flag} for this command")
     return out
 
 
@@ -473,7 +493,7 @@ class ApiCall:
         self.inputs: list[str] = []
         self.texts: list[str] = []  # field values, for GraphQL
         self.files: list[str] = []  # files named by `=@path` or `--input`
-        for flag, value in _canonical(args, 1, _VALUE_LONG, _VALUE_SHORT):
+        for flag, value in _canonical(args, 1, _VALUE_LONG | _VALUE_SHORT, _API_BOOLEAN):
             if flag == "pos":
                 if not self.endpoint:
                     self.endpoint = value or ""
@@ -529,6 +549,7 @@ _COMMENT_SURFACE = re.compile(r"comments|reviews|dismissals|discussions|replies|
                               re.IGNORECASE)
 _QUEUE_MUTATIONS = {"enablePullRequestAutoMerge", "disablePullRequestAutoMerge",
                     "enqueuePullRequest", "dequeuePullRequest", "mergePullRequest"}
+_MUTATION_WORD = re.compile(r"\bmutation\b")
 _NAME = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
 _ADD_COMMENT_BODY = re.compile(r"^\(\s*input\s*:\s*\{[^{}]*\bbody\s*:\s*\$body\b[^{}]*\}\s*\)$")
 
@@ -639,6 +660,19 @@ def _gql_mutation_roots(clean: str) -> list[tuple[str, str]] | None:
     return roots
 
 
+def _gql_balanced(clean: str) -> bool:
+    depth = {"{": 0, "(": 0, "[": 0}
+    pairs = {"}": "{", ")": "(", "]": "["}
+    for c in clean:
+        if c in depth:
+            depth[c] += 1
+        elif c in pairs:
+            depth[pairs[c]] -= 1
+            if depth[pairs[c]] < 0:
+                return False
+    return not any(depth.values())
+
+
 def _gql_documents(call: ApiCall) -> list[str]:
     """The GraphQL documents a request sends: its `query` field, or the
     `query` of its `--input` JSON. A query file that is not a regular file
@@ -676,7 +710,15 @@ def _check_graphql(call: ApiCall, args: list[str]) -> None:
     `updatePullRequest` with no `body` in its input, and `addComment` whose
     body is the `$body` variable (stamped here)."""
     for document in _gql_documents(call):
-        roots = _gql_mutation_roots(_gql_clean(document))
+        clean = _gql_clean(document)
+        if _MUTATION_WORD.search(clean):
+            if '"""' in document:
+                raise ValueError("a GraphQL mutation may not use block strings")
+            if not _gql_balanced(clean):
+                raise ValueError("a GraphQL mutation with unbalanced braces cannot be read")
+            if call.inputs:
+                raise ValueError("a GraphQL mutation may not be sent with --input; use -f fields")
+        roots = _gql_mutation_roots(clean)
         if roots is None:
             raise ValueError("a GraphQL mutation with a fragment or spread cannot be read")
         for name, arguments in roots:
@@ -689,7 +731,8 @@ def _check_graphql(call: ApiCall, args: list[str]) -> None:
                                      "that has no `body`")
                 continue
             if name == "addComment":
-                if not _ADD_COMMENT_BODY.match(arguments) or len(roots) != 1:
+                if not _ADD_COMMENT_BODY.match(arguments) or len(roots) != 1 \
+                        or len(re.findall(r"\bbody\s*:", arguments)) != 1:
                     raise ValueError("addComment passes only as the one root field, with "
                                      "`body:$body` in a literal input")
                 if not _rewrite_field(args, comment=True):

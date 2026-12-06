@@ -1223,6 +1223,70 @@ class GhappStampWiring(unittest.TestCase):
             with self.subTest(args=args[1:3]):
                 self.assertIn("ghapp: refused", self.run_refused(args))
 
+    def test_graphql_mutations_refuse_input_block_strings_and_extra_bodies(self) -> None:
+        q = 'mutation($id:ID!,$body:String!){addComment(input:{subjectId:$id,body:$body}){clientMutationId}}'
+        with tempfile.TemporaryDirectory() as scratch:
+            vars_file = pathlib.Path(scratch) / "i.json"
+            vars_file.write_text(json.dumps({"query": q, "variables": {"id": "X", "body": self.CLAIM}}),
+                                 encoding="utf-8")
+            # gh sends the file as the body, so the stamped fields would only
+            # reach the query string: refused.
+            self.run_refused(["api", "graphql", "--input", str(vars_file), "-f", "body=dummy"])
+            self.run_refused(["api", "graphql", "--input", str(vars_file)])
+            queue = pathlib.Path(scratch) / "q.json"
+            queue.write_text(json.dumps({"query": 'mutation{enqueuePullRequest(input:{pullRequestId:"P"})'
+                                         '{clientMutationId}}'}), encoding="utf-8")
+            self.run_refused(["api", "graphql", "--input", str(queue)])
+        two = ('mutation($id:ID!,$body:String!,$b:String!){addComment(input:{subjectId:$id,body:$body,'
+               'body:$b}){clientMutationId}}')
+        self.run_refused(["api", "graphql", "-f", "query=" + two, "-f", "id=X", "-f", "body=x",
+                          "-f", "b=" + self.CLAIM])
+        self.run_ok(["api", "graphql", "-f", "query=" + q, "-f", "id=X", "-f", "body=ok"])
+        block = (
+            'mutation{updatePullRequest(input:{pullRequestId:"P",title:"""a\\""" """}){clientMutationId} '
+            'addComment(input:{subjectId:"X",body:"x"}){clientMutationId}}',
+            'mutation{removeLabelsFromLabelable(input:{labelableId:"P",labelIds:["""a\\""" """]})'
+            '{clientMutationId} updateIssueComment(input:{id:"X",body:"x"}){clientMutationId}}',
+            'mutation{enqueuePullRequest(input:{pullRequestId:"""P"""}){clientMutationId}}',
+        )
+        for document in block:
+            with self.subTest(document=document[:60]):
+                self.run_refused(["api", "graphql", "-f", "query=" + document])
+        for document in ('mutation{enqueuePullRequest(input:{pullRequestId:"P"}){clientMutationId}',
+                         'mutation{enqueuePullRequest(input:{pullRequestId:"P"}}){clientMutationId}}',
+                         'mutation{enqueuePullRequest(input:{pullRequestId:"P"){clientMutationId}}'):
+            with self.subTest(document=document[:60]):
+                self.run_refused(["api", "graphql", "-f", "query=" + document])
+        # A query may hold a block string, and the fleet's mutations pass.
+        self.run_ok(["api", "graphql", "-f", 'query=query{search(query:"""a b""",type:ISSUE,first:1){issueCount}}'])
+        self.run_ok(["api", "graphql", "-f", 'query=mutation($id:ID!){enqueuePullRequest(input:{pullRequestId:$id})'
+                     '{clientMutationId}}', "-f", "id=P"])
+
+    def test_a_boolean_flag_never_swallows_the_next_argument(self) -> None:
+        text = self.CLAIM
+        with tempfile.TemporaryDirectory() as scratch:
+            body_file = pathlib.Path(scratch) / "b.txt"
+            body_file.write_text(text, encoding="utf-8")
+            for args in (["pr", "review", "1", "-c", "-b" + text],
+                         ["pr", "review", "1", "--comment", "-b" + text],
+                         ["pr", "review", "1", "-r", "-b" + text],
+                         ["pr", "review", "1", "-c", "-F" + str(body_file)],
+                         ["pr", "review", "1", "-c", f"-abverdict: APPROVE head:{HEAD}"],
+                         ["pr", "comment", "1", "--nope", "x"],
+                         ["pr", "close", "1", "-z", "x"],
+                         ["api", "repos/o/r/pulls/1", "--surprise", "x"]):
+                with self.subTest(args=args[1:5]):
+                    self.run_refused(args)
+        # Booleans stand alone and the text that follows is the body, stamped.
+        for args in (["pr", "review", "1", "-c", "-b", text], ["pr", "review", "1", "--comment", "-b", text],
+                     ["pr", "review", "1", "-r", "--body", text],
+                     ["pr", "review", "1", "--approve", "-b", text], ["pr", "close", "1", "-c", text],
+                     ["pr", "close", "1", "-d", "-c", text], ["issue", "close", "1", "-r", "completed", "-c", text]):
+            with self.subTest(args=args[1:5]):
+                out = self.run_ok(args)
+                self.assertIn(b"<!-- shipyard-identity:", b"\0".join(out))
+                self.assertEqual(sum(a.count(b"<!-- shipyard-identity:") for a in out), 1)
+
     # Answers correctly, but only after SLOW_SECONDS.
     SLOW_SECONDS = 4
     SLOW = ("#!/bin/sh\nsleep 4\n"
