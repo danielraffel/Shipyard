@@ -1125,7 +1125,9 @@ class GhappStampWiring(unittest.TestCase):
             regular.write_text(document, encoding="utf-8")
             self.run_refused(["api", "graphql", "-F", f"query=@{regular}"])
             regular.write_text("query { viewer { login } }", encoding="utf-8")
-            self.run_ok(["api", "graphql", "-F", f"query=@{regular}"])
+            # A typed -F query is refused even for a harmless file: see
+            # test_a_typed_query_field_is_refused.
+            self.run_refused(["api", "graphql", "-F", f"query=@{regular}"])
 
     def test_the_fleets_graphql_mutations_pass(self) -> None:
         # fleet-handbook pr_upkeep.py M_UPDATE_BASE, M_REMOVE_LABEL, M_COMMENT.
@@ -1284,6 +1286,21 @@ class GhappStampWiring(unittest.TestCase):
                      "subjectId:$id,body:$body}){commentEdge{node{id}}}}", "-f", "id=P", "-f", "body=hi"])
         self.run_ok(["api", "graphql", "-f", "query=mutation($p:ID!){enablePullRequestAutoMerge(input:{"
                      "pullRequestId:$p,mergeMethod:MERGE}){pullRequest{id}}}", "-f", "p=P"])
+
+    def test_a_typed_query_field_is_refused(self) -> None:
+        # gh expands {owner}, {repo} and {branch} in a -F value, so a query
+        # that looks like a query by the placeholder only becomes a mutation
+        # on the wire. Only -f / --raw-field may carry the query.
+        hidden = 'query={repo}{addComment(input:{subjectId:"X",body:"x"}){clientMutationId}}'
+        for flag in ("-F", "--field"):
+            for text in (hidden, "query=query { viewer { login } }"):
+                with self.subTest(flag=flag, text=text[:30]):
+                    self.run_refused(["api", "graphql", flag, text])
+        for flag in ("-f", "--raw-field"):
+            args = ["api", "graphql", flag, "query=query { viewer { login } }"]
+            self.assertEqual(self.run_ok(args), [arg.encode() for arg in args])
+        # Other typed fields (variables) are untouched.
+        self.run_ok(["api", "graphql", "-f", "query=query($n:Int!){viewer{login}}", "-F", "n=5"])
 
     def test_a_boolean_flag_never_swallows_the_next_argument(self) -> None:
         text = self.CLAIM

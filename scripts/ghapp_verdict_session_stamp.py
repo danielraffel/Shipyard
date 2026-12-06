@@ -492,6 +492,7 @@ class ApiCall:
         self.body_flags = 0
         self.inputs: list[str] = []
         self.texts: list[str] = []  # field values, for GraphQL
+        self.typed: list[str] = []  # the values of -F / --field, which gh expands
         self.files: list[str] = []  # files named by `=@path` or `--input`
         for flag, value in _canonical(args, 1, _VALUE_LONG | _VALUE_SHORT, _API_BOOLEAN):
             if flag == "pos":
@@ -510,6 +511,8 @@ class ApiCall:
                 self.files.append(value)
             elif flag in ("-f", "-F", "--field", "--raw-field"):
                 self.texts.append(value)
+                if flag in ("-F", "--field"):
+                    self.typed.append(value)
                 if flag in ("-F", "--field") and "=@" in value:
                     self.files.append(value.split("=@", 1)[1])
 
@@ -685,17 +688,15 @@ def _gql_documents(call: ApiCall) -> list[str]:
     `query` of its `--input` JSON. A query file that is not a regular file
     (a pipe, a device) cannot be read twice and is refused."""
     documents: list[str] = []
+    for text in call.typed:
+        if text.partition("=")[0] == "query":
+            # gh expands {owner}, {repo} and {branch} in a typed value, and
+            # reads `@file`: the document would differ from what is judged.
+            raise ValueError("send the GraphQL query with -f or --raw-field, not -F or --field")
     for text in call.texts:
         key, _, value = text.partition("=")
-        if key != "query":
-            continue
-        if value.startswith("@"):
-            path = value[1:]
-            if not os.path.isfile(path):
-                raise ValueError(f"query file {path!r} is not a regular file")
-            with open(path, encoding="utf-8", errors=BODY_ERRORS) as handle:
-                value = handle.read()
-        documents.append(value)
+        if key == "query":
+            documents.append(value)
     for path in call.inputs:
         if not os.path.isfile(path):
             raise ValueError(f"--input {path!r} is not a regular file")
