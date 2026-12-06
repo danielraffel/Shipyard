@@ -14,6 +14,14 @@ profile = "solo"
 type = "rust"
 platforms = ["macos", "linux", "windows"]
 
+# Cheap checks run against the exact tree produced by merging a candidate with
+# the current base before native auto-merge can enqueue it.  A failed command
+# refuses admission; timeout, crash, and merge-conflict results remain warnings.
+[merge_queue]
+predict_checks = [
+  { name = "format", command = "cargo fmt --all --check", timeout_secs = 120 },
+]
+
 # What CI runs (see .github/workflows/ci.yml). Keep in sync.
 # Find a cargo whose sibling rustc satisfies this crate's declared MSRV. The
 # `~/.cargo/bin/cargo` rustup shim can be broken after partial rustup updates,

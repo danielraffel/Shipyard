@@ -39,6 +39,7 @@
 //! under `ALLGREEN` grouping fails every batch-mate with it.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use serde::Serialize;
 
@@ -291,6 +292,7 @@ pub(super) fn apply_native_arm_backstop_under<A: ArmAuthority>(
     let mut unhealthy = false;
     let mut results = Vec::new();
     let mut carried = super::carried_commits::PassCache::default();
+    let mut prediction_cache = super::predict_merge::Cache::default();
     for pr in &candidates {
         if authority
             .as_ref()
@@ -306,6 +308,8 @@ pub(super) fn apply_native_arm_backstop_under<A: ArmAuthority>(
             pr,
             apply,
             &mut carried,
+            &mut prediction_cache,
+            observation.base_sha.as_deref(),
             autonomy,
         );
         unhealthy |= result.error.is_some();
@@ -348,6 +352,18 @@ fn held_by_uncertainty(pr: &ObservedPr) -> NativeArmResult {
 /// `blocked_on` token the steward's own admission reports.
 pub(super) fn annotate_carried_refusals(status: &NativeArmRepoStatus, reports: &mut [PrReport]) {
     for result in &status.results {
+        if let Some(ArmSkip::Unknown { detail }) = &result.skip
+            && detail.starts_with("predicted_merge_failure:")
+            && let Some(report) = reports
+                .iter_mut()
+                .find(|report| report.number == result.number && report.head_sha == result.head_sha)
+        {
+            report.blocked = super::blocked_on::Stall {
+                blocked_on: "predicted_merge_failure".to_owned(),
+                blocked_detail: Some(detail.clone()),
+                ..super::blocked_on::Stall::default()
+            };
+        }
         let Some(ArmSkip::CarriedCommits { blocked_on, detail }) = &result.skip else {
             continue;
         };
@@ -435,11 +451,39 @@ fn consider_candidate(
     pr: &ObservedPr,
     apply: bool,
     carried: &mut super::carried_commits::PassCache,
+    prediction_cache: &mut super::predict_merge::Cache,
+    base_sha: Option<&str>,
     autonomy: Option<&super::autonomy_pass::Control>,
 ) -> NativeArmResult {
     let clamped = autonomy.is_some_and(super::autonomy_pass::Control::clamped);
     let number = pr.fact.number;
     let head_sha = pr.fact.head_sha.clone();
+    if let Some(base_sha) = base_sha {
+        match super::predict_merge::evaluate(Path::new("."), &head_sha, base_sha, prediction_cache)
+        {
+            super::predict_merge::Outcome::Refuse { name, detail } => {
+                if !apply {
+                    return NativeArmResult {
+                        number,
+                        head_sha,
+                        outcome: format!("would_refuse_predicted_merge_failure:{name}"),
+                        skip: None,
+                        error: Some(detail),
+                    };
+                }
+                return NativeArmResult {
+                    number,
+                    head_sha,
+                    outcome: "skipped".to_owned(),
+                    skip: Some(ArmSkip::Unknown {
+                        detail: format!("predicted_merge_failure:{name}: {detail}"),
+                    }),
+                    error: None,
+                };
+            }
+            _ => {}
+        }
+    }
     let queue = match read_queue_state(actions, repo, number) {
         Ok(value) => value,
         Err(detail) => {
