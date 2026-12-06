@@ -528,8 +528,8 @@ fn is_relay_message(body: &str) -> bool {
     body.lines()
         .map(str::trim)
         .find(|line| {
-            !line.is_empty()
-                && !(line.starts_with("<!-- shipyard-identity:") && line.ends_with("-->"))
+            !(line.is_empty()
+                || line.starts_with("<!-- shipyard-identity:") && line.ends_with("-->"))
         })
         .is_some_and(|line| line.starts_with(MESSAGE_PREFIX))
 }
