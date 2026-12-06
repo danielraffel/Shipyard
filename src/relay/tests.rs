@@ -2387,5 +2387,7 @@ fn a_stamped_relay_fallback_leaves_owner_activity_unchanged() {
         Some("2026-01-01T00:00:00Z"),
         "a stamped relay message is not owner activity"
     );
-    assert!(!super::is_relay_message("a human wrote shipyard-relay: later"));
+    assert!(!super::is_relay_message(
+        "a human wrote shipyard-relay: later"
+    ));
 }

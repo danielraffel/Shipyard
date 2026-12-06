@@ -812,13 +812,19 @@ mod tests {
             let mut value = value;
             // Trusted by association so the claim itself still counts.
             value["association"] = "OWNER".into();
-            assert_eq!(held_claims_in_records(&[value.clone()])[0].identity, None, "{value}");
+            assert_eq!(
+                held_claims_in_records(&[value.clone()])[0].identity,
+                None,
+                "{value}"
+            );
         }
         // Same-second timestamps (edited=false) from a fleet bot still read
         // as unverified marker text: the identity is returned for the
         // caller to label, never presented as proof.
-        assert!(held_claims_in_records(&[record(Some("Bot"), Some("shipyard-local[bot]"))])[0]
-            .identity
-            .is_some());
+        assert!(
+            held_claims_in_records(&[record(Some("Bot"), Some("shipyard-local[bot]"))])[0]
+                .identity
+                .is_some()
+        );
     }
 }
