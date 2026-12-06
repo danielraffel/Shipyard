@@ -403,6 +403,7 @@ enum Narrowed {
 /// the steward's base whose listing was complete is already listed against
 /// it. A `q` whose listing was over the cap is not yet unbounded: the cap
 /// applies to its own diff, not to that listing.
+#[allow(clippy::too_many_arguments)]
 fn introduced_overlap(
     run_gh: RunGh<'_>,
     repo: &str,
@@ -422,10 +423,10 @@ fn introduced_overlap(
             if q.base_ref == base && !candidate_cross_repository {
                 // In this direction Q carries P. The reverse direction (P
                 // carrying Q) remains a refusal.
-                if let CommitList::Complete(commits) = &q.commits {
-                    if own.is_subset(commits) {
-                        return Ok(Narrowed::Clear);
-                    }
+                if let CommitList::Complete(commits) = &q.commits
+                    && own.is_subset(commits)
+                {
+                    return Ok(Narrowed::Clear);
                 }
                 return Ok(Narrowed::Known(Carried::Shares {
                     number,
