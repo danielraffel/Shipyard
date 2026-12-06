@@ -710,10 +710,9 @@ To keep a pull request out of admission until something happens, run
 adding `shipyard:hold` by hand. It adds the label and posts a
 `shipyard-hold: until=<cond> reason="..." placer=<id>` marker. The steward
 lifts the hold once `merged:OWNER/REPO#M` merges or `head-changed[:SHA]`
-moves, and closes the pull request as superseded once
-`superseded-by:OWNER/REPO#M` merges (shadow by default: it reports
-`would_lift`/`would_close` until the base sets `[auto_merge]
-structured_holds = "enforce"`). A bare label stays a manual hold. See
+moves (shadow by default: it reports `would_lift` until the base sets
+`[auto_merge] structured_holds = "enforce"`). `superseded-by:OWNER/REPO#M`
+is report-only (`would_close`); nothing is closed. A bare label stays a manual hold. See
 `docs/structured-holds.md`.
 
 ## The merge path arms native auto-merge; it never enqueues

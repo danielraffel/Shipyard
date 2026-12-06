@@ -371,6 +371,14 @@ struct StewardLedger {
     /// sees it. Never persisted.
     #[serde(skip)]
     superseded_rate_limit: Option<String>,
+    /// Structured holds: cached outcomes and failed-lift attempts. See
+    /// `structured_holds`.
+    #[serde(default, skip_serializing_if = "structured_holds::State::is_empty")]
+    structured_holds: structured_holds::State,
+    /// This pass only: the rate-limit error that stopped the structured-hold
+    /// pass, reported in the repository's `errors`. Never persisted.
+    #[serde(skip)]
+    structured_hold_rate_limit: Option<String>,
     /// Queue entries removed while the base was poisoned, in queue order,
     /// keyed `repo@base`; restored first once the poison clears. See
     /// `poison_pause`.

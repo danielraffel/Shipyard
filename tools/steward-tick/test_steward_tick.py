@@ -378,15 +378,15 @@ class StewardTickArchiveTests(unittest.TestCase):
             {"number": 8, "mutation": None, "structured_hold": {
                 "kind": "manual", "outcome": "manual", "mode": "shadow"}},
             {"number": 9, "mutation": None, "structured_hold": {
-                "kind": "structured", "condition": "superseded-by:o/r#6",
-                "outcome": "close_failed:superseded-by:o/r#6", "mode": "enforce"}},
+                "kind": "structured", "condition": "merged:o/r#6",
+                "outcome": "lift_failed:merged:o/r#6", "mode": "enforce"}},
             {"number": 10, "mutation": "enqueued"},
         ], rc=0)
         self.run_tick()
         line = self.summary_line()
         self.assertTrue(line.endswith(
             " holds=#7:structured:merged:o/r#5:would_lift,#8:manual:manual,"
-            "#9:structured:superseded-by:o/r#6:close_failed"), line)
+            "#9:structured:merged:o/r#6:lift_failed"), line)
         self.assertNotIn("#10:", line)
 
     def test_no_holds_field_without_a_held_row(self):

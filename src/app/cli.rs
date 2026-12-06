@@ -782,14 +782,16 @@ pub(super) enum Command {
     ///   shipyard-hold: until=<cond> reason="<text>" placer=<id>
     ///
     /// Conditions: `merged:<owner/repo>#<n>` lifts the hold once that pull
-    /// request merges; `superseded-by:<owner/repo>#<n>` closes this pull
-    /// request as superseded once that one merges; `head-changed[:<sha>]`
-    /// lifts it once the head is no longer <sha> (the current head when no
-    /// SHA is given). A closed target never counts, only a merged one.
+    /// request merges into its default branch; `superseded-by:<owner/repo>#<n>`
+    /// reports this pull request superseded once that one merges (report
+    /// only: closing waits on the superseded-close policy);
+    /// `head-changed[:<sha>]` lifts it once the head is no longer <sha> (the
+    /// live head when no SHA is given; a SHA that is not the live head is
+    /// refused). A closed target never counts, only a merged one.
     ///
     /// The steward reads the marker on every pass. Under `[auto_merge]
     /// structured_holds = "shadow"` (the default) it only reports
-    /// `would_lift`/`would_close` on the row; under `"enforce"` it acts. A
+    /// `would_lift`/`would_close` on the row; under `"enforce"` it lifts. A
     /// label with no marker stays a manual hold. See
     /// docs/structured-holds.md.
     #[command(name = "hold")]

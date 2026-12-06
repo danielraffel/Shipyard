@@ -65,7 +65,17 @@ fn condition(until: &str, head: &str) -> Result<Condition, String> {
     if until == "head-changed" || until == "head-changed:" {
         return Condition::parse(&format!("head-changed:{head}"));
     }
-    Condition::parse(until)
+    let condition = Condition::parse(until)?;
+    // A SHA that is not the live head would read as already changed and
+    // lift on the steward's next pass.
+    if let Condition::HeadChanged(sha) = &condition
+        && !head.to_ascii_lowercase().starts_with(sha.as_str())
+    {
+        return Err(format!(
+            "head-changed:{sha} is not the live head {head}; omit the SHA to use the live head"
+        ));
+    }
+    Ok(condition)
 }
 
 /// The placer id: `--placer`, else `$SHIPYARD_CLAIM_OWNER`, else
@@ -390,6 +400,17 @@ mod tests {
                 .marker
                 .contains(&format!("until=head-changed:{HEAD} "))
         );
+    }
+
+    #[test]
+    fn head_changed_with_a_sha_must_name_the_live_head() {
+        let fake = Fake::new(true, false);
+        assert!(place(&fake, &target(), "head-changed:abcdef1", "x", "lead", false).is_ok());
+        let fake = Fake::new(true, false);
+        let error = place(&fake, &target(), "head-changed:1234567", "x", "lead", false)
+            .expect_err("not the live head");
+        assert!(error.contains("not the live head"), "{error}");
+        assert!(fake.writes.borrow().is_empty());
     }
 
     #[test]

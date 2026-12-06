@@ -28,8 +28,6 @@ use crate::advance::Target;
 
 /// The hold label a marker describes.
 pub const HOLD_LABEL: &str = "shipyard:hold";
-/// The label a `superseded-by` close adds.
-pub const SUPERSEDED_LABEL: &str = "superseded";
 /// The opening of a marker line.
 pub const MARKER_PREFIX: &str = "shipyard-hold:";
 /// The hidden opening of every audit comment the steward posts for an act.
@@ -265,7 +263,7 @@ fn parse_fields(text: &str) -> Result<Marker, String> {
 }
 
 /// One pull-request comment as the selection reads it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Comment {
     /// GitHub's comment id.
     pub id: u64,
@@ -276,6 +274,10 @@ pub struct Comment {
     /// Posted by a repository owner, member or collaborator, or the fleet's
     /// own App.
     pub trusted: bool,
+    /// Posted by the fleet's own App: only its audit tags count.
+    pub fleet_app: bool,
+    /// Hidden (minimized) on GitHub: its markers do not count.
+    pub minimized: bool,
 }
 
 /// What kind of hold the label is.
@@ -283,7 +285,7 @@ pub struct Comment {
 pub enum Kind {
     /// No valid marker describes it: it stays until someone lifts it.
     Manual,
-    /// The newest valid marker describes it.
+    /// The newest marker describes it, and it is valid.
     Structured {
         /// The marker.
         marker: Marker,
@@ -299,50 +301,96 @@ pub struct Selection {
     pub kind: Kind,
     /// Marker lines that did not parse: `comment <id>: <why>`.
     pub malformed: Vec<String>,
-    /// Marker lines that do not count: an untrusted author, or posted before
-    /// the label was last added.
+    /// Marker lines that do not count: an untrusted author, a minimized
+    /// comment, posted before the label was last added or after it was last
+    /// removed, or already acted on.
     pub ignored: Vec<String>,
+}
+
+/// The label events that bound which markers describe the current hold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LabelEvents {
+    /// When the hold label was last added.
+    pub added: DateTime<Utc>,
+    /// When it was last removed, if it ever was.
+    pub removed: Option<DateTime<Utc>>,
+}
+
+/// The lines of `body` outside fenced code blocks (```` ``` ```` or `~~~`):
+/// a marker quoted in a code block is an example, not a hold.
+pub fn unfenced_lines(body: &str) -> impl Iterator<Item = &str> {
+    let mut fence: Option<&'static str> = None;
+    body.lines().filter(move |line| {
+        let trimmed = line.trim_start();
+        let opener = if trimmed.starts_with("```") {
+            Some("```")
+        } else if trimmed.starts_with("~~~") {
+            Some("~~~")
+        } else {
+            None
+        };
+        match (fence, opener) {
+            (None, Some(open)) => {
+                fence = Some(open);
+                false
+            }
+            (Some(open), Some(close)) if open == close => {
+                fence = None;
+                false
+            }
+            (Some(_), _) => false,
+            (None, None) => true,
+        }
+    })
 }
 
 /// Pick the marker that describes the hold the label was last added for.
 ///
-/// Only a trusted comment posted no earlier than [`MARKER_WINDOW`] before
-/// `labeled_at` counts, and none the steward already acted on before
-/// `labeled_at`, so a marker written for an earlier hold never lifts a later
-/// one. Of those, the newest valid marker wins (by time, then
-/// comment id, then line order). A malformed marker is reported and skipped.
+/// A marker line counts only when it is outside a code block, in a comment
+/// that is not minimized, by a trusted author, posted no earlier than
+/// [`MARKER_WINDOW`] before the label was last added and not before it was
+/// last removed, and not already acted on before the label was last added.
+/// The newest counting line decides: a valid one makes the hold structured,
+/// a malformed one makes it manual (an author who corrected a marker badly
+/// must not get the older one back). Ordered by time, then comment id, then
+/// line order.
 #[must_use]
-pub fn select(comments: &[Comment], labeled_at: DateTime<Utc>) -> Selection {
+pub fn select(comments: &[Comment], events: LabelEvents) -> Selection {
     let mut ordered: Vec<&Comment> = comments.iter().collect();
     ordered.sort_by(|left, right| left.at.cmp(&right.at).then(left.id.cmp(&right.id)));
     let mut kind = Kind::Manual;
     let mut malformed = Vec::new();
     let mut ignored = Vec::new();
     for comment in ordered {
-        for parsed in comment.body.lines().filter_map(parse_line) {
-            if !comment.trusted {
-                ignored.push(format!("comment {}: untrusted author", comment.id));
-                continue;
-            }
-            if comment.at < labeled_at - MARKER_WINDOW {
-                ignored.push(format!(
-                    "comment {}: posted before the label was last added",
-                    comment.id
-                ));
+        for parsed in unfenced_lines(&comment.body).filter_map(parse_line) {
+            let skip = if comment.minimized {
+                Some("minimized")
+            } else if !comment.trusted {
+                Some("untrusted author")
+            } else if comment.at < events.added - MARKER_WINDOW {
+                Some("posted before the label was last added")
+            } else if events.removed.is_some_and(|removed| comment.at < removed) {
+                Some("posted before the label was last removed")
+            } else if spent(comments, comment.id, events.added) {
+                Some("already acted on before the label was last added")
+            } else {
+                None
+            };
+            if let Some(why) = skip {
+                ignored.push(format!("comment {}: {why}", comment.id));
                 continue;
             }
             match parsed {
-                Ok(_) if spent(comments, comment.id, labeled_at) => ignored.push(format!(
-                    "comment {}: already acted on before the label was last added",
-                    comment.id
-                )),
                 Ok(marker) => {
                     kind = Kind::Structured {
                         marker,
                         comment_id: comment.id,
                     };
                 }
-                Err(why) => malformed.push(format!("comment {}: {why}", comment.id)),
+                Err(why) => {
+                    malformed.push(format!("comment {}: {why}", comment.id));
+                    kind = Kind::Manual;
+                }
             }
         }
     }
@@ -353,16 +401,17 @@ pub fn select(comments: &[Comment], labeled_at: DateTime<Utc>) -> Selection {
     }
 }
 
-/// Whether the steward already acted on the marker in comment `marker`
-/// before the label was last added: its audit comment (lift or close)
-/// predates that label event, so the marker belongs to an earlier hold. An
-/// audit comment posted after the label event (a lift whose label removal
-/// failed) does not spend it, so the next pass can finish the act.
+/// Whether the steward already lifted the hold for the marker in comment
+/// `marker` before the label was last added: its audit comment, from the
+/// fleet App, predates that label event, so the marker belongs to an
+/// earlier hold. An audit comment posted after the label event (a lift
+/// whose label removal failed) does not spend it, so the next pass can
+/// finish the act.
 fn spent(comments: &[Comment], marker: u64, labeled_at: DateTime<Utc>) -> bool {
-    let tags = [audit_tag("lift", marker), audit_tag("close", marker)];
-    comments.iter().any(|comment| {
-        comment.at < labeled_at && tags.iter().any(|tag| comment.body.contains(tag.as_str()))
-    })
+    let tag = audit_tag(LIFT, marker);
+    comments
+        .iter()
+        .any(|comment| comment.fleet_app && comment.at < labeled_at && comment.body.contains(&tag))
 }
 
 /// A target pull request's state, as one read found it.
@@ -371,8 +420,10 @@ fn spent(comments: &[Comment], marker: u64, labeled_at: DateTime<Utc>) -> bool {
 pub enum TargetState {
     /// Open.
     Open,
-    /// Merged.
+    /// Merged into its repository's default branch.
     Merged,
+    /// Merged into another branch (a stack parent): not landed yet.
+    MergedElsewhere,
     /// Closed without merging.
     Closed,
 }
@@ -384,6 +435,7 @@ impl TargetState {
         match self {
             Self::Open => "open",
             Self::Merged => "merged",
+            Self::MergedElsewhere => "merged into a branch that is not the default",
             Self::Closed => "closed",
         }
     }
@@ -396,15 +448,17 @@ pub enum Verdict {
     Holding(String),
     /// Met: lift the hold. The text is the evidence.
     Lift(String),
-    /// Met: close this pull request as superseded. The text is the evidence.
-    Close(String),
+    /// Met: this pull request is superseded. Reported only: closing waits
+    /// on the superseded-close policy (`docs/superseded-close.md`).
+    Superseded(String),
     /// The facts could not be read: the hold stays. The text says what.
     Unread(String),
 }
 
 /// Judge `condition` against the live head and, when it names one, the
-/// target's state. Only `merged` counts for a target: a target closed
-/// without merging lifts nothing and closes nothing.
+/// target's state. Only a merge into the default branch counts for a
+/// target: a target closed without merging, or merged into a stack parent,
+/// meets nothing.
 #[must_use]
 pub fn evaluate(
     condition: &Condition,
@@ -430,7 +484,7 @@ pub fn evaluate(
                 Some(Ok(TargetState::Merged)) => {
                     let evidence = format!("{label} merged");
                     if matches!(condition, Condition::SupersededBy(_)) {
-                        Verdict::Close(evidence)
+                        Verdict::Superseded(evidence)
                     } else {
                         Verdict::Lift(evidence)
                     }
@@ -443,40 +497,37 @@ pub fn evaluate(
     }
 }
 
+/// The one act this slice performs.
+pub const LIFT: &str = "lift";
+
 /// The hidden line that ties an audit comment to one act on one marker.
 #[must_use]
 pub fn audit_tag(act: &str, marker_comment: u64) -> String {
     format!("{AUDIT_PREFIX}act={act} marker={marker_comment} -->")
 }
 
-/// Whether a comment already records `act` for this marker.
+/// Whether the fleet App already posted the audit comment for `act` on this
+/// marker. A tag in anyone else's comment proves nothing.
 #[must_use]
 pub fn audited(comments: &[Comment], act: &str, marker_comment: u64) -> bool {
     let tag = audit_tag(act, marker_comment);
-    comments.iter().any(|comment| comment.body.contains(&tag))
+    comments
+        .iter()
+        .any(|comment| comment.fleet_app && comment.body.contains(&tag))
 }
 
-/// The audit comment for an act. No line starts with `shipyard:hold` (which
+/// The audit comment for a lift. No line starts with `shipyard:hold` (which
 /// `pr_watch` reads as a new hold) or `shipyard-hold:` (a new marker).
 #[must_use]
-pub fn audit_body(act: &str, marker_comment: u64, marker: &Marker, evidence: &str) -> String {
-    let what = match act {
-        "close" => format!(
-            "Closing as superseded: the structured hold's condition `{}` is met ({evidence}).",
-            marker.condition
-        ),
-        _ => format!(
-            "Lifting the `{HOLD_LABEL}` label: the structured hold's condition `{}` is met \
-             ({evidence}).",
-            marker.condition
-        ),
-    };
+pub fn audit_body(marker_comment: u64, marker: &Marker, evidence: &str) -> String {
     format!(
-        "{what}\n\nThe hold was placed by {} in comment {marker_comment} for: {}\n\n\
+        "Lifting the `{HOLD_LABEL}` label: the structured hold's condition `{}` is met \
+         ({evidence}).\n\nThe hold was placed by {} in comment {marker_comment} for: {}\n\n\
          Posted by the Shipyard merge steward (docs/structured-holds.md).\n{}",
+        marker.condition,
         marker.placer,
         marker.reason,
-        audit_tag(act, marker_comment)
+        audit_tag(LIFT, marker_comment)
     )
 }
 
@@ -498,6 +549,15 @@ mod tests {
             at: at(minute),
             body: body.to_owned(),
             trusted: true,
+            fleet_app: true,
+            minimized: false,
+        }
+    }
+
+    fn added(minute: u32) -> LabelEvents {
+        LabelEvents {
+            added: at(minute),
+            removed: None,
         }
     }
 
@@ -566,9 +626,9 @@ mod tests {
                 10,
                 "shipyard-hold: until=merged:o/r#5 reason=\"a\" placer=x",
             ),
-            comment(4, 40, "shipyard-hold: until=bogus reason=\"c\" placer=x"),
+            comment(2, 5, "shipyard-hold: until=bogus reason=\"c\" placer=x"),
         ];
-        let selection = select(&comments, at(10));
+        let selection = select(&comments, added(10));
         assert_eq!(
             selection.kind,
             Kind::Structured {
@@ -581,7 +641,82 @@ mod tests {
             }
         );
         assert_eq!(selection.malformed.len(), 1);
-        assert!(selection.malformed[0].starts_with("comment 4: "));
+        assert!(selection.malformed[0].starts_with("comment 2: "));
+    }
+
+    #[test]
+    fn a_newer_malformed_marker_makes_the_hold_manual() {
+        let comments = [
+            comment(
+                1,
+                10,
+                "shipyard-hold: until=merged:o/r#5 reason=\"a\" placer=x",
+            ),
+            comment(
+                2,
+                20,
+                "shipyard-hold: until=merged:o/r reason=\"fixed\" placer=x",
+            ),
+        ];
+        let selection = select(&comments, added(10));
+        assert_eq!(selection.kind, Kind::Manual);
+        assert_eq!(selection.malformed.len(), 1);
+    }
+
+    #[test]
+    fn markers_in_code_blocks_or_minimized_comments_do_not_count() {
+        let fenced = comment(
+            1,
+            10,
+            "Example:\n```text\nshipyard-hold: until=merged:o/r#5 reason=\"a\" placer=x\n```",
+        );
+        let tilde = comment(
+            2,
+            11,
+            "~~~\nshipyard-hold: until=merged:o/r#5 reason=\"a\" placer=x\n~~~",
+        );
+        let selection = select(&[fenced, tilde], added(10));
+        assert_eq!(selection.kind, Kind::Manual);
+        assert!(selection.ignored.is_empty() && selection.malformed.is_empty());
+        let mut hidden = comment(
+            3,
+            12,
+            "shipyard-hold: until=merged:o/r#5 reason=\"a\" placer=x",
+        );
+        hidden.minimized = true;
+        let selection = select(&[hidden], added(10));
+        assert_eq!(selection.kind, Kind::Manual);
+        assert_eq!(selection.ignored, ["comment 3: minimized"]);
+        let after = comment(
+            4,
+            12,
+            "```\nx\n```\nshipyard-hold: until=merged:o/r#5 reason=\"a\" placer=x",
+        );
+        assert!(matches!(
+            select(&[after], added(10)).kind,
+            Kind::Structured { .. }
+        ));
+    }
+
+    #[test]
+    fn a_marker_from_before_the_label_was_last_removed_does_not_count() {
+        // Marker at 10, label removed by hand at 12, added again at 14: the
+        // marker is inside the window but belongs to the removed hold.
+        let comments = [comment(
+            1,
+            10,
+            "shipyard-hold: until=merged:o/r#5 reason=\"a\" placer=x",
+        )];
+        let events = LabelEvents {
+            added: at(14),
+            removed: Some(at(12)),
+        };
+        let selection = select(&comments, events);
+        assert_eq!(selection.kind, Kind::Manual);
+        assert_eq!(
+            selection.ignored,
+            ["comment 1: posted before the label was last removed"]
+        );
     }
 
     #[test]
@@ -591,7 +726,7 @@ mod tests {
             10,
             "shipyard-hold: until=soon reason=\"a\" placer=x",
         )];
-        let selection = select(&comments, at(10));
+        let selection = select(&comments, added(10));
         assert_eq!(selection.kind, Kind::Manual);
         assert_eq!(selection.malformed.len(), 1);
     }
@@ -599,7 +734,7 @@ mod tests {
     #[test]
     fn no_marker_is_a_manual_hold() {
         let comments = [comment(1, 10, "Holding this one, see chat.\nshipyard:hold")];
-        let selection = select(&comments, at(10));
+        let selection = select(&comments, added(10));
         assert_eq!(selection.kind, Kind::Manual);
         assert!(selection.malformed.is_empty());
         assert!(selection.ignored.is_empty());
@@ -614,12 +749,12 @@ mod tests {
             10,
             "shipyard-hold: until=head-changed:abcdef1 reason=\"a\" placer=x",
         )];
-        let selection = select(&comments, at(50));
+        let selection = select(&comments, added(50));
         assert_eq!(selection.kind, Kind::Manual);
         assert_eq!(selection.ignored.len(), 1);
         // Posted a little before the label (within the window) still counts.
         assert!(matches!(
-            select(&comments, at(20)).kind,
+            select(&comments, added(20)).kind,
             Kind::Structured { .. }
         ));
     }
@@ -632,7 +767,7 @@ mod tests {
             "shipyard-hold: until=merged:o/r#5 reason=\"a\" placer=x",
         );
         untrusted.trusted = false;
-        let selection = select(&[untrusted], at(10));
+        let selection = select(&[untrusted], added(10));
         assert_eq!(selection.kind, Kind::Manual);
         assert_eq!(selection.ignored, ["comment 1: untrusted author"]);
     }
@@ -667,7 +802,7 @@ mod tests {
         let condition = Condition::SupersededBy(target("o/r#9"));
         assert_eq!(
             evaluate(&condition, "a", Some(&Ok(TargetState::Merged))),
-            Verdict::Close("o/r#9 merged".to_owned())
+            Verdict::Superseded("o/r#9 merged".to_owned())
         );
         assert_eq!(
             evaluate(&condition, "a", Some(&Ok(TargetState::Closed))),
@@ -707,7 +842,7 @@ mod tests {
             reason: "r".to_owned(),
             placer: "p".to_owned(),
         };
-        let body = audit_body("lift", 42, &marker, "o/r#5 merged");
+        let body = audit_body(42, &marker, "o/r#5 merged");
         assert!(body.contains(&audit_tag("lift", 42)));
         for line in body.lines() {
             let line = line.trim_start();
@@ -719,5 +854,18 @@ mod tests {
         assert!(audited(&posted, "lift", 42));
         assert!(!audited(&posted, "lift", 43));
         assert!(!audited(&posted, "close", 42));
+        // A tag copied into someone else's comment proves nothing.
+        let mut copied = comment(9, 50, &body);
+        copied.fleet_app = false;
+        assert!(!audited(&[copied], "lift", 42));
+    }
+
+    #[test]
+    fn a_target_merged_into_a_stack_parent_meets_nothing() {
+        let condition = Condition::Merged(target("o/r#5"));
+        assert!(matches!(
+            evaluate(&condition, "a", Some(&Ok(TargetState::MergedElsewhere))),
+            Verdict::Holding(_)
+        ));
     }
 }
