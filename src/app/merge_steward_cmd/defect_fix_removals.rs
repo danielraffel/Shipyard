@@ -254,7 +254,7 @@ pub(super) fn read_fleet(
 
     if errors.is_empty() {
         cache.last_good_at = Some(now.to_rfc3339());
-        cache.removals = removals.clone();
+        cache.removals.clone_from(&removals);
         Reading {
             removals,
             skipped,
