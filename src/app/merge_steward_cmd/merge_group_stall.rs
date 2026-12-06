@@ -45,6 +45,22 @@
 //! re-admits the same head), never to the defect-fix dequeue a stall gets. A run still going, or any read that
 //! failed, decides nothing; a failed read is reported as unread.
 //!
+//! **A required context that reported failure** ([`judge_failed`]). A
+//! group can also be doomed while other runs on it are still going: when the
+//! newest result of a required context (a check run or a status, from the app
+//! its rule names; ruleset and classic branch protection alike) on the group
+//! head has a failing conclusion, the queue can never merge that group. It
+//! is doomed at once when that same context passed on the group of every
+//! entry ahead of it, so the failure is this entry's own; when an entry ahead
+//! failed it too, or has not passed it yet, the blame goes to the earliest
+//! such entry and this one only waits (`waits_on`). Groups with a run still
+//! going get a light reading for this ([`read_results`], two reads: the
+//! commit's check runs and statuses) unless the mode is `off`. On
+//! 2026-12-06 Vellum #1031's group `ab8626df` failed the required
+//! `product-quality` at 05:10:27Z while its GPU job had not yet started; the
+//! group ahead (#1022) had passed it at 05:08:58Z, and the GPU job then held
+//! a runner from 05:41Z for a group that could never merge.
+//!
 //! **Act** (`[merge_queue] dequeue_doomed_groups`, `off | dry-run | on`,
 //! default `dry-run`). A doomed entry only is removed from the queue through
 //! the guarded steward dequeue (audit `defect-fix`; a steward removal never
@@ -73,6 +89,37 @@ pub(super) const STALL_MINUTES: i64 = 30;
 pub(super) const DEQUEUE_AUDIT: &str = "defect-fix";
 /// Conclusions that fail a run.
 const FAILED: [&str; 4] = ["failure", "timed_out", "startup_failure", "action_required"];
+/// Conclusions (check runs) and states (statuses) that fail a required
+/// context. `cancelled` is left out: a group torn down by the queue cancels
+/// its own jobs.
+const CONTEXT_FAILED: [&str; 5] = [
+    "failure",
+    "timed_out",
+    "startup_failure",
+    "action_required",
+    "error",
+];
+
+/// One reported result of a context on a group head: a check run or a
+/// commit status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ContextResult {
+    /// Check run name or status context.
+    pub(super) name: String,
+    /// The app that posted it.
+    pub(super) app: Option<u64>,
+    /// Check run or status id; the larger id is the newer result.
+    pub(super) id: u64,
+    /// A status rather than a check run.
+    pub(super) status: bool,
+    /// Whether it has finished (a check run `completed`, a status not
+    /// `pending`).
+    pub(super) completed: bool,
+    /// Check run conclusion, or status state.
+    pub(super) conclusion: Option<String>,
+    pub(super) at: Option<DateTime<Utc>>,
+    pub(super) url: Option<String>,
+}
 
 /// One workflow run on a group head.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +149,9 @@ pub(super) struct GroupFacts {
     /// No `merge_group` workflow run was listed on the head: its workflows
     /// never started, or have not started yet.
     pub(super) no_group_runs: bool,
+    /// Every check run and status on the head with its result, for
+    /// [`judge_failed`].
+    pub(super) results: Vec<ContextResult>,
 }
 
 /// The run that should have produced a missing context, and failed.
@@ -112,6 +162,10 @@ pub(super) struct FailedProducer {
     pub(super) workflow: String,
     pub(super) conclusion: String,
     pub(super) url: Option<String>,
+    /// The context itself reported this failing conclusion (the producer is
+    /// then the check run or status, not a workflow run that never posted).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) reported: bool,
 }
 
 /// The verdict on one group head.
@@ -143,6 +197,136 @@ pub(super) enum Verdict {
         missing: Vec<String>,
         since: Option<DateTime<Utc>>,
     },
+    /// A required context reported a failing conclusion on the group head,
+    /// whether or not other runs are still going ([`judge_failed`]).
+    Failed {
+        failed: FailedProducer,
+        /// When the failing result was reported.
+        since: Option<DateTime<Utc>>,
+        /// Why this entry is not the one to blame: an entry ahead failed the
+        /// same context too, or has not passed it. `None`: every entry ahead
+        /// passed it, so the group is doomed.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        waits_on: Option<String>,
+    },
+}
+
+/// The newest result of `rule`'s context of each kind (check run, status).
+fn newest_results<'a>(
+    results: &'a [ContextResult],
+    rule: &RequiredCheck,
+) -> [Option<&'a ContextResult>; 2] {
+    let newest = |status: bool| {
+        results
+            .iter()
+            .filter(|result| {
+                result.status == status
+                    && result.name == rule.context
+                    && rule.app_id.is_none_or(|want| result.app == Some(want))
+            })
+            .max_by_key(|result| result.id)
+    };
+    [newest(false), newest(true)]
+}
+
+fn result_failed(result: &ContextResult) -> bool {
+    result.completed
+        && result
+            .conclusion
+            .as_deref()
+            .is_some_and(|conclusion| CONTEXT_FAILED.contains(&conclusion))
+}
+
+fn result_passed(result: &ContextResult) -> bool {
+    result.completed
+        && result
+            .conclusion
+            .as_deref()
+            .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("success"))
+}
+
+/// The first required context whose newest result on the head failed, with
+/// no newest result of the other kind passing it. Only required contexts
+/// count: a failing check the rules do not require never fails the group.
+pub(super) fn failed_required(
+    results: &[ContextResult],
+    required: &[RequiredCheck],
+) -> Option<FailedProducer> {
+    required.iter().find_map(|rule| {
+        let newest = newest_results(results, rule);
+        let failed = newest
+            .iter()
+            .flatten()
+            .find(|result| result_failed(result))?;
+        if newest.iter().flatten().any(|result| result_passed(result)) {
+            return None;
+        }
+        Some(FailedProducer {
+            context: rule.context.clone(),
+            run_id: failed.id,
+            workflow: failed.name.clone(),
+            conclusion: failed.conclusion.clone().unwrap_or_default(),
+            url: failed.url.clone(),
+            reported: true,
+        })
+    })
+}
+
+/// Whether `context` (from `app`) passed on a group head: its newest result
+/// succeeded and none failed.
+pub(super) fn passed_context(results: &[ContextResult], rule: &RequiredCheck) -> bool {
+    let newest = newest_results(results, rule);
+    newest.iter().flatten().any(|result| result_passed(result))
+        && !newest.iter().flatten().any(|result| result_failed(result))
+}
+
+/// One entry ahead in the queue, as the pass read it.
+pub(super) struct Ahead<'a> {
+    pub(super) pr: u64,
+    /// Its group's results, `None` when it has no group head or its reading
+    /// failed.
+    pub(super) results: Option<&'a [ContextResult]>,
+}
+
+/// Judge a group head for a required context that reported failure.
+/// `ahead` is every entry ahead of this one, front first, and must be
+/// complete: `None` when the pass could not show it. `None` when no required
+/// context failed.
+pub(super) fn judge_failed(
+    results: &[ContextResult],
+    required: &[RequiredCheck],
+    ahead: Option<&[Ahead<'_>]>,
+) -> Option<Verdict> {
+    let failed = failed_required(results, required)?;
+    let rule = required
+        .iter()
+        .find(|rule| rule.context == failed.context)?;
+    let since = results
+        .iter()
+        .find(|result| result.id == failed.run_id && result.name == failed.context)
+        .and_then(|result| result.at);
+    let waits_on = match ahead {
+        None => Some("the entries ahead could not all be read".to_owned()),
+        Some(ahead) => ahead.iter().find_map(|entry| match entry.results {
+            None => Some(format!("#{} ahead has no readable merge group", entry.pr)),
+            Some(results) if failed_required(results, std::slice::from_ref(rule)).is_some() => {
+                Some(format!(
+                    "#{} ahead also failed `{}`",
+                    entry.pr, rule.context
+                ))
+            }
+            Some(results) if !passed_context(results, rule) => Some(format!(
+                "#{} ahead has not passed `{}` yet",
+                entry.pr, rule.context
+            )),
+            Some(_) => None,
+        }),
+    };
+    Some(Verdict::Failed {
+        failed,
+        since,
+        waits_on,
+    })
 }
 
 /// Lowercase, every run of non-alphanumerics one `-`.
@@ -269,6 +453,7 @@ pub(super) fn judge(
                 workflow: run.name.clone(),
                 conclusion: run.conclusion.clone().unwrap_or_default(),
                 url: run.url.clone(),
+                reported: false,
             })
     });
     let waited = since.is_some_and(waited_since);
@@ -359,6 +544,12 @@ pub(super) fn read_group(
                 .and_then(Value::as_str)
                 .is_some_and(|status| !status.eq_ignore_ascii_case("completed"))
         });
+    facts.results = selected
+        .owned
+        .iter()
+        .chain(&selected.foreign)
+        .filter_map(check_result)
+        .collect();
     facts.checks = selected
         .owned
         .iter()
@@ -370,16 +561,8 @@ pub(super) fn read_group(
             ))
         })
         .collect();
-    let statuses = read_json(
-        run_gh,
-        &format!("repos/{repo}/commits/{sha}/statuses?per_page=100"),
-    )?;
-    let rows = statuses
-        .as_array()
-        .ok_or_else(|| "statuses answer was not a list".to_owned())?;
-    if rows.len() >= 100 {
-        return Err("a full page of statuses; refusing a partial reading".to_owned());
-    }
+    let rows = read_statuses(run_gh, repo, sha)?;
+    facts.results.extend(rows.iter().filter_map(status_result));
     facts.statuses = rows
         .iter()
         .filter_map(|row| {
@@ -393,6 +576,76 @@ pub(super) fn read_group(
         })
         .collect();
     Ok(facts)
+}
+
+/// The commit statuses on `sha`, one page; a full page is refused.
+fn read_statuses(
+    run_gh: &dyn Fn(&[String]) -> Result<String, String>,
+    repo: &str,
+    sha: &str,
+) -> Result<Vec<Value>, String> {
+    let statuses = read_json(
+        run_gh,
+        &format!("repos/{repo}/commits/{sha}/statuses?per_page=100"),
+    )?;
+    let rows = statuses
+        .as_array()
+        .ok_or_else(|| "statuses answer was not a list".to_owned())?;
+    if rows.len() >= 100 {
+        return Err("a full page of statuses; refusing a partial reading".to_owned());
+    }
+    Ok(rows.clone())
+}
+
+fn check_result(row: &Value) -> Option<ContextResult> {
+    let text = |key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
+    Some(ContextResult {
+        name: text("name")?,
+        app: row.pointer("/app/id").and_then(Value::as_u64),
+        id: row.get("id")?.as_u64()?,
+        status: false,
+        completed: text("status").is_some_and(|status| status.eq_ignore_ascii_case("completed")),
+        conclusion: text("conclusion"),
+        at: time(row.get("completed_at")),
+        url: text("html_url"),
+    })
+}
+
+fn status_result(row: &Value) -> Option<ContextResult> {
+    let text = |key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
+    let state = text("state")?;
+    Some(ContextResult {
+        name: text("context")?,
+        app: crate::merge_steward::status_creator_app_id(
+            row.pointer("/creator/login").and_then(Value::as_str),
+            row.pointer("/creator/id").and_then(Value::as_u64),
+        ),
+        id: row.get("id")?.as_u64()?,
+        status: true,
+        completed: !state.eq_ignore_ascii_case("pending"),
+        conclusion: Some(state),
+        at: time(row.get("updated_at")),
+        url: text("target_url"),
+    })
+}
+
+/// The light reading of a group head whose runs are still going: every check
+/// run on the commit (any event, as GitHub's required-check rule reads them)
+/// and its statuses, with their results. Two reads when each fits one page.
+/// Any failure or partial listing fails the reading.
+pub(super) fn read_results(
+    run_gh: &dyn Fn(&[String]) -> Result<String, String>,
+    repo: &str,
+    sha: &str,
+) -> Result<Vec<ContextResult>, String> {
+    let checks = check_selector::commit_check_runs(run_gh, repo, sha)?;
+    let mut results = checks.iter().filter_map(check_result).collect::<Vec<_>>();
+    results.extend(
+        read_statuses(run_gh, repo, sha)?
+            .iter()
+            .filter_map(status_result),
+    );
+    Ok(results)
 }
 
 /// One queue entry the pass judged.
@@ -426,11 +679,56 @@ impl StallPass {
             .filter(|entry| matches!(entry.verdict, Verdict::Stalled { .. }))
     }
 
-    /// The report lines: one `merge-group-stalled` line per stalled entry,
-    /// one per unread entry.
+    /// The doomed entry for `pr` and the failure that dooms it: a stalled
+    /// entry with a failed producer, or a required context that failed with
+    /// every entry ahead passing it.
+    pub(super) fn doomed(&self, pr: u64) -> Option<(&Entry, &FailedProducer)> {
+        let entry = self.entries.get(&pr)?;
+        match &entry.verdict {
+            Verdict::Stalled {
+                doomed: Some(failed),
+                ..
+            }
+            | Verdict::Failed {
+                failed,
+                waits_on: None,
+                ..
+            } => Some((entry, failed)),
+            _ => None,
+        }
+    }
+
+    /// The report lines: one `merge-group-stalled` line per stalled or
+    /// doomed entry, one `merge-group-failed` line per entry that waits on
+    /// an entry ahead, one per unread entry.
     pub(super) fn lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         for entry in self.entries.values() {
+            if let Verdict::Failed {
+                failed,
+                since,
+                waits_on,
+            } = &entry.verdict
+            {
+                let at = since.map_or_else(|| "unknown".to_owned(), |at| at.to_rfc3339());
+                lines.push(match waits_on {
+                    None => format!(
+                        "merge-group-stalled #{} group {} failed {} since {at}; doomed: {} {} {}, every entry ahead passed it",
+                        entry.pr,
+                        short(&entry.group_sha),
+                        failed.context,
+                        if failed.reported { "result" } else { "run" },
+                        failed.run_id,
+                        failed.conclusion
+                    ),
+                    Some(reason) => format!(
+                        "merge-group-failed #{} group {} failed {} since {at}; not blamed: {reason}",
+                        entry.pr,
+                        short(&entry.group_sha),
+                        failed.context,
+                    ),
+                });
+            }
             if let Verdict::Stalled {
                 missing,
                 since,
@@ -472,8 +770,72 @@ fn short(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
 }
 
-/// Judge every queue entry whose group head has no active run in the census.
-/// Reads three times per such entry.
+/// The readings of every queued entry with a group head: the full facts
+/// (no active run) and the light results (a run still going, unless `off`).
+/// A reading that failed is recorded in `pass.unread`.
+#[allow(clippy::type_complexity)] // Two maps keyed by pull request.
+fn read_queue(
+    run_gh: &dyn Fn(&[String]) -> Result<String, String>,
+    observation: &RepoObservation,
+    mode: PoisonHold,
+    queued: &[(u64, &ObservedPr)],
+    pass: &mut StallPass,
+) -> (BTreeMap<u64, GroupFacts>, BTreeMap<u64, Vec<ContextResult>>) {
+    // Each entry's reading: the full facts (no active run), or the light
+    // results (a run still going), or why it could not be read.
+    let mut full: BTreeMap<u64, GroupFacts> = BTreeMap::new();
+    let mut results: BTreeMap<u64, Vec<ContextResult>> = BTreeMap::new();
+    for (_, pr) in queued {
+        let number = pr.fact.number;
+        let Some(group_sha) = observation.merge_group_heads.get(&number) else {
+            continue;
+        };
+        // Only a run still going means the group is still building; a
+        // completed run in the census must not suppress the reading. A run of
+        // any event still going defers the absent-context rules: a `push` or
+        // dispatched run on the queue branch can still post a required
+        // context. A context that already failed is read either way.
+        let active = observation.runs.iter().any(|run| {
+            run.head_sha.eq_ignore_ascii_case(group_sha)
+                && !run.status.eq_ignore_ascii_case("completed")
+        });
+        if active {
+            if mode == PoisonHold::Off {
+                continue;
+            }
+            match read_results(run_gh, &observation.repo, group_sha) {
+                Ok(read) => {
+                    results.insert(number, read);
+                }
+                Err(error) => {
+                    pass.unread.insert(number, error);
+                }
+            }
+            continue;
+        }
+        match read_group(
+            run_gh,
+            &observation.repo,
+            group_sha,
+            &observation.required_checks,
+        ) {
+            Ok(facts) => {
+                results.insert(number, facts.results.clone());
+                full.insert(number, facts);
+            }
+            Err(error) => {
+                pass.unread.insert(number, error);
+            }
+        }
+    }
+    (full, results)
+}
+
+/// Judge every queued entry with a merge group head. A head with no active
+/// run in the census gets the full reading (three reads) and [`judge`]; a
+/// head with a run still going gets the light reading for [`judge_failed`]
+/// (two reads), unless the mode is `off`. A required context that reported
+/// failure decides first, then the absent-context rules.
 pub(super) fn observe(
     run_gh: &dyn Fn(&[String]) -> Result<String, String>,
     observation: &RepoObservation,
@@ -488,56 +850,82 @@ pub(super) fn observe(
     if !observation.merge_queue {
         return pass;
     }
-    for pr in observation
+    let mut queued = observation
         .prs
         .iter()
-        .filter(|pr| pr.fact.queue_position.is_some())
-    {
-        let Some(group_sha) = observation.merge_group_heads.get(&pr.fact.number) else {
+        .filter_map(|pr| Some((pr.fact.queue_position?, pr)))
+        .collect::<Vec<_>>();
+    queued.sort_by_key(|(position, _)| *position);
+    let (full, results) = read_queue(run_gh, observation, mode, &queued, &mut pass);
+    for (index, (position, pr)) in queued.iter().enumerate() {
+        let number = pr.fact.number;
+        let Some(group_sha) = observation.merge_group_heads.get(&number) else {
             continue;
         };
-        // Only a run still going means the group is still building; a
-        // completed run in the census must not suppress the reading. A run of
-        // any event still going defers it: a `push` or dispatched run on the
-        // queue branch can still post a required context.
-        if observation.runs.iter().any(|run| {
-            run.head_sha.eq_ignore_ascii_case(group_sha)
-                && !run.status.eq_ignore_ascii_case("completed")
-        }) {
-            continue;
+        let entry = |verdict| Entry {
+            pr: number,
+            pr_head: pr.fact.head_sha.clone(),
+            group_sha: group_sha.clone(),
+            verdict,
+        };
+        if let Some(read) = results.get(&number) {
+            // Every entry ahead must be visible: positions 1..position-1,
+            // one pull request each.
+            let ahead = &queued[..index];
+            let complete = ahead
+                .iter()
+                .enumerate()
+                .all(|(slot, (at, _))| usize::try_from(*at).ok() == Some(slot + 1))
+                && usize::try_from(*position).ok() == Some(index + 1);
+            let ahead = complete.then(|| {
+                ahead
+                    .iter()
+                    .map(|(_, ahead)| Ahead {
+                        pr: ahead.fact.number,
+                        results: results.get(&ahead.fact.number).map(Vec::as_slice),
+                    })
+                    .collect::<Vec<_>>()
+            });
+            if let Some(verdict) =
+                judge_failed(read, &observation.required_checks, ahead.as_deref())
+            {
+                // An entry ahead takes the blame for this context, but a
+                // producer that failed before posting another context
+                // still dooms the group on its own.
+                let absent = full
+                    .get(&number)
+                    .map(|facts| judge(facts, &observation.required_checks, producers, None, now));
+                let verdict = match (verdict, absent) {
+                    (
+                        Verdict::Failed {
+                            waits_on: Some(_), ..
+                        },
+                        Some(
+                            stalled @ Verdict::Stalled {
+                                doomed: Some(_), ..
+                            },
+                        ),
+                    ) => stalled,
+                    (verdict, _) => verdict,
+                };
+                pass.entries.insert(number, entry(verdict));
+                continue;
+            }
         }
-        let enqueued_at = observation
-            .merge_group_enqueued_at
-            .get(&pr.fact.number)
-            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-            .map(|at| at.with_timezone(&Utc));
-        match read_group(
-            run_gh,
-            &observation.repo,
-            group_sha,
-            &observation.required_checks,
-        ) {
-            Ok(facts) => {
-                let verdict = judge(
-                    &facts,
-                    &observation.required_checks,
-                    producers,
-                    enqueued_at,
-                    now,
-                );
-                pass.entries.insert(
-                    pr.fact.number,
-                    Entry {
-                        pr: pr.fact.number,
-                        pr_head: pr.fact.head_sha.clone(),
-                        group_sha: group_sha.clone(),
-                        verdict,
-                    },
-                );
-            }
-            Err(error) => {
-                pass.unread.insert(pr.fact.number, error);
-            }
+        if let Some(facts) = full.get(&number) {
+            let enqueued_at = observation
+                .merge_group_enqueued_at
+                .get(&number)
+                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                .map(|at| at.with_timezone(&Utc));
+            let verdict = judge(
+                facts,
+                &observation.required_checks,
+                producers,
+                enqueued_at,
+                now,
+            );
+            pass.entries.insert(number, entry(verdict));
         }
     }
     pass
@@ -607,6 +995,20 @@ pub(super) fn annotate(pass: &StallPass, reports: &mut [PrReport]) {
             ));
             continue;
         }
+        if let Some(Entry {
+            verdict:
+                Verdict::Failed {
+                    failed,
+                    since,
+                    waits_on,
+                },
+            group_sha,
+            ..
+        }) = pass.entries.get(&report.number)
+        {
+            annotate_failed(report, failed, *since, waits_on.as_deref(), group_sha);
+            continue;
+        }
         let Some(entry) = pass.stalled(report.number) else {
             continue;
         };
@@ -636,7 +1038,72 @@ pub(super) fn annotate(pass: &StallPass, reports: &mut [PrReport]) {
                 missing.join(",")
             ),
         });
+        // The row read `queued` ("nothing to do") before this pass found the
+        // group can never finish.
+        report.blocked.next_action = Some(super::next_action::NextAction {
+            actor: super::next_action::Actor::Steward,
+            action: format!(
+                "The merge group {} can never finish: `{}` will never report. The steward removes this entry from the queue (`dequeue_doomed_groups`); once it has left the queue, fix the failing workflow and push once. Do not push while it is queued: GitHub refuses the push.",
+                short(&entry.group_sha),
+                missing.join(",")
+            ),
+            stop: false,
+        });
     }
+}
+
+/// A row whose group head failed a required context. Doomed: the row reads
+/// `merge_group_stalled:<context>` (the scheduling loop's stuck group).
+/// Waiting on an entry ahead: the row keeps its token, and its next action
+/// no longer says there is nothing to do.
+fn annotate_failed(
+    report: &mut PrReport,
+    failed: &FailedProducer,
+    since: Option<DateTime<Utc>>,
+    waits_on: Option<&str>,
+    group_sha: &str,
+) {
+    let url = failed
+        .url
+        .as_deref()
+        .map_or_else(String::new, |url| format!(" ({url})"));
+    if let Some(reason) = waits_on {
+        report.blocked.blocked_detail = Some(format!(
+            "merge group {} failed required `{}` ({}){url}; not blamed on this entry: {reason}",
+            short(group_sha),
+            failed.context,
+            failed.conclusion
+        ));
+        report.blocked.next_action = Some(super::next_action::NextAction {
+            actor: super::next_action::Actor::Steward,
+            action: format!(
+                "Its merge group {} failed the required check `{}`, and {reason}: the queue settles that entry first and then rebuilds this group. Do not push (GitHub refuses pushes to a queued branch) and do not merge the base; the steward re-judges the rebuilt group.",
+                short(group_sha),
+                failed.context,
+            ),
+            stop: false,
+        });
+        return;
+    }
+    report.blocked.blocked_on = format!("merge_group_stalled:{}", failed.context);
+    report.blocked.since = since.map(|at| at.to_rfc3339());
+    report.blocked.since_source = Some("merge_group_context_failed");
+    report.blocked.blocked_detail = Some(format!(
+        "doomed: required `{}` concluded {} on group {}{url} and every entry ahead passed it",
+        failed.context,
+        failed.conclusion,
+        short(group_sha)
+    ));
+    report.blocked.next_action = Some(super::next_action::NextAction {
+        actor: super::next_action::Actor::Repair,
+        action: format!(
+            "The merge group {} failed the required check `{}` and every entry ahead passed it, so this entry can never merge. The steward removes it from the queue (`dequeue_doomed_groups`); once it has left the queue, fix `{}` against the current base and push once. Do not push while it is queued: GitHub refuses the push.",
+            short(group_sha),
+            failed.context,
+            failed.context
+        ),
+        stop: false,
+    });
 }
 
 /// One dequeue decision, kept so it happens once per (PR, group head).
@@ -666,6 +1133,21 @@ pub(super) fn receipt_key(repo: &str, pr: u64, group_sha: &str) -> String {
 
 /// The comment posted on a dequeued pull request.
 pub(super) fn comment_body(entry: &Entry, failed: &FailedProducer) -> String {
+    if failed.reported {
+        return format!(
+            "Shipyard removed this pull request from the merge queue (`{DEQUEUE_AUDIT}`): its merge group `{group}` can never merge.\n\n\
+The required check `{context}` concluded `{conclusion}` on the group{url}, and it passed on the group of every entry ahead of this one, so the failure comes from this pull request combined with the base. Its other runs would have held runners until they finished, and the entry would have blocked every entry behind it.\n\n\
+Nothing else changed: the pull request is still open and its head `{head}` is unchanged. Fix `{context}` against the current base and push; the new head is admitted again as usual.",
+            group = short(&entry.group_sha),
+            context = failed.context,
+            conclusion = failed.conclusion,
+            url = failed
+                .url
+                .as_deref()
+                .map_or_else(String::new, |url| format!(" ({url})")),
+            head = short(&entry.pr_head),
+        );
+    }
     format!(
         "Shipyard removed this pull request from the merge queue (`{DEQUEUE_AUDIT}`): its merge group `{group}` can never finish.\n\n\
 The required context `{context}` was never reported on the group, and the workflow that produces it, `{workflow}`, concluded `{conclusion}`{url}. Every other run on the group had completed, so the entry would have waited until the ruleset's check timeout and blocked every entry behind it.\n\n\
@@ -718,14 +1200,7 @@ pub(super) fn decide(
     if !matches!(decision, StewardDecision::Queued { .. }) || pass.mode == PoisonHold::Off {
         return None;
     }
-    let entry = pass.stalled(pr.fact.number)?;
-    let Verdict::Stalled {
-        doomed: Some(failed),
-        ..
-    } = &entry.verdict
-    else {
-        return None;
-    };
+    let (entry, failed) = pass.doomed(pr.fact.number)?;
     let report = |mutation: Option<String>, error: Option<String>| PrReport {
         number: pr.fact.number,
         head_sha: pr.fact.head_sha.clone(),

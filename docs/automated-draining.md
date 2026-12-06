@@ -953,6 +953,29 @@ concluded `success`; a newer cancelled or skipped run replaces nothing. A run st
 check run named for a required context that cannot be placed in a check suite
 decides nothing.
 
+A group is also doomed, even while its other runs are still going, when a
+required context reported a failing conclusion on its head and that same
+context passed on the group of every entry ahead of it. Required means the
+steward's full set: the base's rulesets and its classic branch protection
+(on Vellum that is 9 contexts, 6 of them from classic protection, such as
+`product-quality`). The newest check run or status of the context, from the
+app its rule names, must conclude `failure`, `timed_out`, `startup_failure`,
+`action_required` or (a status) `error`, with nothing of that name passing;
+`cancelled` does not count. A group with a run still going gets a light
+reading for this, two reads (its check runs and its statuses), none under
+`off`. When an entry ahead failed the same context too, has not passed it
+yet, or could not be read, the blame goes to that earlier entry: the later
+one is not dequeued, its row keeps its token with a `blocked_detail` naming
+the earlier entry, and the line reads `merge-group-failed`. A failing check
+the rules do not require never dooms a group.
+
+On 2026-12-06 Vellum #1031's group `ab8626df` failed the required
+`product-quality` at 05:10:27Z while #1022's group ahead had passed it at
+05:08:58Z; GitHub kept the entry `UNMERGEABLE` behind #1022 and its GPU job
+held a runner from 05:41Z. Under this rule it is doomed at 05:10:27Z, and
+#1037 behind it (which carried #1031 and failed the same check) waits on
+#1031.
+
 ```toml
 [merge_queue]
 dequeue_doomed_groups = "dry-run"   # off | dry-run (default) | on
@@ -962,7 +985,7 @@ Under `on` a doomed entry, and only a doomed one, is removed from the queue
 through the steward's guarded dequeue (audit `defect-fix`; it never counts
 toward the head's ejection cap), after a fresh read shows the same pull
 request head and the same group head still queued. One comment on the pull
-request names the context, the failed run and its conclusion. It happens once
+request names the context, the failed run (or check) and its conclusion. It happens once
 per pull request and group head; a failed dequeue is retried next pass, and
 a comment that failed is retried until posted. The pull request is never
 closed. `dry-run` reports `would_dequeue_doomed_group:<context>:<group>`.

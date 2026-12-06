@@ -98,6 +98,7 @@ fn vellum_406() -> GroupFacts {
         statuses: vec![("release-path-review".to_owned(), Some(ACTIONS))],
         pending_checks: false,
         no_group_runs: false,
+        results: Vec::new(),
     }
 }
 
@@ -593,9 +594,12 @@ fn a_stalled_row_reads_merge_group_stalled_and_reports_a_line() {
     );
 }
 
-/// The pass reads only queue entries whose group head has no active run.
+/// A queue entry whose group head has an active run gets only the light
+/// reading (check runs and statuses, for a required context that already
+/// failed), never the workflow-run listing the absent-context rules need;
+/// under `off` it is not read at all.
 #[test]
-fn an_entry_with_an_active_run_is_not_read() {
+fn an_entry_with_an_active_run_gets_only_the_light_reading() {
     let mut observation = observation_for(queued_pr(), true);
     observation.merge_group_heads = BTreeMap::from([(406, GROUP.to_owned())]);
     observation.runs = vec![crate::merge_steward::StewardRun {
@@ -614,6 +618,31 @@ fn an_entry_with_an_active_run_is_not_read() {
     let pass = merge_group_stall::observe(
         &|argv: &[String]| Err(format!("no read expected: {}", argv.join(" "))),
         &observation,
+        PoisonHold::Off,
+        &BTreeMap::new(),
+        Utc::now(),
+    );
+    assert!(
+        pass.entries.is_empty() && pass.unread.is_empty(),
+        "{pass:?}"
+    );
+    let lines = RefCell::new(Vec::new());
+    let pass = merge_group_stall::observe(
+        &|argv: &[String]| {
+            let line = argv.join(" ");
+            lines.borrow_mut().push(line.clone());
+            if line.contains("/check-runs") {
+                return Ok(serde_json::json!({"total_count": 1, "check_runs": [
+                    {"id": 1, "name": "macos", "status": "in_progress", "conclusion": null, "app": {"id": ACTIONS}},
+                ]})
+                .to_string());
+            }
+            if line.contains("/statuses") {
+                return Ok("[]".to_owned());
+            }
+            Err(format!("unexpected {line}"))
+        },
+        &observation,
         PoisonHold::On,
         &BTreeMap::new(),
         Utc::now(),
@@ -621,6 +650,12 @@ fn an_entry_with_an_active_run_is_not_read() {
     assert!(
         pass.entries.is_empty() && pass.unread.is_empty(),
         "{pass:?}"
+    );
+    let lines = lines.into_inner();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        !lines.iter().any(|line| line.contains("actions/runs")),
+        "{lines:?}"
     );
 }
 
@@ -804,7 +839,11 @@ fn another_events_active_run_in_the_census_defers_the_reading() {
         &BTreeMap::new(),
         at("2026-11-13T14:00:00Z"),
     );
-    assert_eq!(*reads.borrow(), 0, "the reading is deferred");
+    assert_eq!(
+        *reads.borrow(),
+        2,
+        "only the light reading: the absent-context rules are deferred"
+    );
     assert!(pass.stalled(406).is_none(), "{:?}", pass.entries);
 }
 

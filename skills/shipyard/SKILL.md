@@ -6479,6 +6479,20 @@ produces one (unless a newer run of the same workflow file concluded
 `STALL_MINUTES` (30) since the last run completed. Rows get
 `merge_group_stalled:<contexts>`; report `merge_group_stalled.lines` carry
 `merge-group-stalled ...` (drain watch kind `merge_group_stalled`).
+A required context that reported failure decides first, even while runs are
+going (`judge_failed`): a queued group head with an active run gets the light
+`read_results` (commit check runs plus statuses, two reads; none under `off`),
+a completed one reuses `read_group`'s `results`. When the newest result of a
+required context (ruleset and classic protection alike, from the rule's app)
+has a failing conclusion (`failure`, `timed_out`, `startup_failure`,
+`action_required`, status `error`; not `cancelled`) and none passes, the
+verdict is `Failed`. It is doomed (`waits_on: None`, row
+`merge_group_stalled:<context>`, dequeued like a stalled doomed group, comment
+says the check concluded failing) only when the same context passed on the
+group of every entry ahead (positions 1..n-1 all visible and read); otherwise
+`waits_on` names the earliest entry ahead that failed it, has not passed it,
+or could not be read, the row keeps its token and gets a next action that is
+not "Nothing to do", and the line reads `merge-group-failed ...`.
 `[merge_queue] dequeue_doomed_groups` (`EjectionGuards::dequeue_doomed_groups`,
 default dry-run with a merge queue, typo keeps dry-run in
 `dequeue_doomed_groups_error`): `decide` dequeues doomed entries only, after a

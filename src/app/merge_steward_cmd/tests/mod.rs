@@ -252,6 +252,7 @@ mod flake_requeue;
 mod head_rollup;
 #[cfg(unix)]
 mod held_withdrawal;
+mod merge_group_failed;
 mod merge_group_stall;
 mod mq_stall;
 #[cfg(unix)]
