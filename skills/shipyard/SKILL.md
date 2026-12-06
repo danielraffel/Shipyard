@@ -184,6 +184,16 @@ as `hold-condition:` lines so it can be released this way. Gotcha:
 `docs/advance.md` lands; the refusal changes nothing. Defect dequeues keep
 their own path. Full reference: `docs/advance.md`.
 
+## A head that fails merged with its base: `predict_checks`
+
+A base repo can list cheap, deterministic required checks under `[merge_queue] predict_checks` in
+`.shipyard/config.toml` (`name`, `command`, `timeout_secs`). Before the native arm pass arms an approved
+head, the steward merges the head with the current base in a scratch worktree and runs them. It needs a
+local checkout whose `origin` names the repo; with none, it does nothing. `predict_mode` is `shadow`
+(the default: the row's `predicted` field carries `would_refuse_predicted_merge_failure:<name>` and the head
+is armed as usual) or `enforce` (the head is skipped with `predicted_merge_failure:<name>` and the failing
+output). A timeout, a crash or a merge conflict never refuses. Results are cached per (head, base sha).
+
 ## An empty diff is never admitted: `empty_diff`
 
 The steward refuses a pull request that has commits but changes no files against its base (GitHub
