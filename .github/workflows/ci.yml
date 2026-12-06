@@ -199,7 +199,10 @@ jobs:
       - name: Run packaging helper tests
         # Passes only when unittest printed its own summary and it reads OK: a
         # bare `unittest discover` exits 0 when the process is ended mid-suite.
-        run: python3 scripts/run_unittest_strict.py -s scripts -p 'test_*.py'
+        run: |
+          python3 scripts/run_unittest_strict.py -s scripts -p 'test_*.py'
+          bash scripts/test_install_baseline_collector.sh
+          bash scripts/test_install_merge_receipt_handoff.sh
 
       - name: Run loss report tests
         run: python3 scripts/run_unittest_strict.py -s tools/metrics -p 'test_*.py'

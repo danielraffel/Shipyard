@@ -531,7 +531,7 @@ fn select_current_stale_generation(
         || generation.pull_request != identity.pull_request
         || generation.target != identity.target
         || generation.head_sha != identity.head_sha
-        || !canonical_hex(&generation.live_base_sha, 40)
+        || !crate::object_id::is_full_object_id(&generation.live_base_sha)
         || !canonical_hex(&generation.context_digest, 64)
         || !canonical_hex(&generation.stale_receipt_sha256, 64)
     {
@@ -980,6 +980,36 @@ fn short_sha(sha: &str) -> &str {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn current_generation_accepts_both_object_formats_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let identity = identity();
+        for (base, valid) in [
+            ("a".repeat(40), true),
+            ("b".repeat(64), true),
+            ("a".repeat(39), false),
+            ("g".repeat(64), false),
+            ("A".repeat(64), false),
+        ] {
+            fs::write(
+                temp.path().join(STALE_CURRENT_RECEIPT),
+                serde_json::to_vec(&json!({
+                    "schema_version": 1, "repository": identity.repository,
+                    "pull_request": identity.pull_request, "target": identity.target,
+                    "head_sha": identity.head_sha, "live_base_sha": base,
+                    "context_digest": "c".repeat(64), "stale_receipt_sha256": "d".repeat(64)
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                select_current_stale_generation(&identity, temp.path()).is_ok(),
+                valid,
+                "{base}"
+            );
+        }
+    }
 
     const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

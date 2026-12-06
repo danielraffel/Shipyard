@@ -291,8 +291,7 @@ pub(super) fn is_proven_rerun_green(value: &Value) -> bool {
     value["derivation"].as_str() == Some("rerun_green")
         && value["fix_run_id"] == value["red_run_id"]
         && head_sha == fix_head_sha
-        && head_sha.len() == 40
-        && head_sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && crate::object_id::is_full_object_id(head_sha)
         && value["files_raw"].as_array().is_some_and(Vec::is_empty)
         && value["own_files"].as_array().is_some_and(Vec::is_empty)
         && value["files_truncated"].as_bool() == Some(false)
@@ -347,6 +346,24 @@ pub(super) fn command<W: Write>(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn rerun_green_requires_all_provenance_conditions_for_sha1_and_sha256() {
+        let head = "a".repeat(40);
+        let mut value = serde_json::json!({
+            "derivation": "rerun_green", "fix_run_id": 1, "red_run_id": 1,
+            "head_sha": head, "fix_head_sha": "a".repeat(40), "files_raw": [], "own_files": [],
+            "files_truncated": false, "own_files_truncated": false,
+            "own_files_method": "rerun_same_head"
+        });
+        assert!(is_proven_rerun_green(&value));
+        value["head_sha"] = serde_json::json!("x".repeat(40));
+        assert!(!is_proven_rerun_green(&value));
+        value["head_sha"] = serde_json::json!("b".repeat(64));
+        value["fix_head_sha"] = serde_json::json!("b".repeat(64));
+        value["files_raw"] = serde_json::json!(["changed"]);
+        assert!(!is_proven_rerun_green(&value));
+    }
 
     #[test]
     fn legacy_root_causes_are_not_reported_as_an_empty_clean_archive() {

@@ -534,7 +534,7 @@ fn blob_at(run_gh: RunGh<'_>, repo: &str, commit: &str, path: &str) -> Result<bo
 }
 
 fn is_sha(text: &str) -> bool {
-    text.len() == 40 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+    (text.len() == 40 || text.len() == 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// The record with the highest id.

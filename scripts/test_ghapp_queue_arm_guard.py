@@ -5823,8 +5823,8 @@ class AdversarialRulingIsNoVerdict(unittest.TestCase):
         # a ruling to the stamper exactly when it is one here.
         self.assertEqual(
             guard._RULING.pattern,
-            r"^[ \t]*adversarial-ruling:[ \t]*(OK|FIX-FIRST|BLOCK)[ \t]+head:[ \t]*([0-9a-f]{40})[ \t]*$")
-        self.assertIn("([0-9a-f]{40})", guard._MARKER.pattern)
+            r"^[ \t]*adversarial-ruling:[ \t]*(OK|FIX-FIRST|BLOCK)[ \t]+head:[ \t]*((?:[0-9a-f]{64}|[0-9a-f]{40}))[ \t]*$")
+        self.assertIn("[0-9a-f]{40}", guard._MARKER.pattern)
         self.assertNotIn("adversarial", guard._MARKER.pattern)
 
     def test_a_stamped_ruling_counts_as_no_verdict_in_a_comment_scan(self) -> None:

@@ -1188,7 +1188,7 @@ fn parse_time(text: &str) -> Option<DateTime<Utc>> {
 }
 
 fn is_full_sha(text: &str) -> bool {
-    text.len() == 40 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+    (text.len() == 40 || text.len() == 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[cfg(test)]

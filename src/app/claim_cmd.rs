@@ -306,7 +306,7 @@ fn head_sha(cwd: &Path) -> Option<String> {
         .output()
         .ok()?;
     let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (output.status.success() && sha.len() == 40).then_some(sha)
+    (output.status.success() && (sha.len() == 40 || sha.len() == 64)).then_some(sha)
 }
 
 fn run_fence(
