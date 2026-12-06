@@ -2225,7 +2225,7 @@ case "${1:-} ${2:-}" in
                     [[ "$ghapp_uncertain" == 1 ]] || ghapp_comment_write=0 ;;
             esac
         fi
-        unset ghapp_sends_body ghapp_method ghapp_next ghapp_endpoint ghapp_route ghapp_route_query \
+        unset ghapp_sends_body ghapp_method ghapp_next ghapp_endpoint ghapp_route_query \
             ghapp_uncertain ghapp_query_fields ghapp_query_plain ghapp_query_value ghapp_argument
         ;;
 esac
@@ -2315,14 +2315,37 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
                 unset ghapp_ident_seen
             fi
             # No identity reported (`-`) is right only for a request with no
-            # comment text; one that carries a body source is not answered.
-            if [[ "$ghapp_ident" == "-" && "$ghapp_comment_write" == 1 && "${1:-}" != api ]]; then
-                for ghapp_arg in "$@"; do
-                    case "$ghapp_arg" in
-                        -b|--body|-F|--body-file|-c|--comment|-f|--field|--raw-field|--input|\
-                        body=*|--body=*|--comment=*|--body-file=*) ghapp_answered=0 ;;
+            # comment text. A comment or review command with no body source
+            # opens gh's editor and posts text the stamper never saw, so it
+            # is no answer either, except the two that take no text.
+            if [[ "$ghapp_ident" == "-" && "$ghapp_comment_write" == 1 ]]; then
+                if [[ "${1:-}" == api ]]; then
+                    case "${ghapp_route:-}" in
+                        *[Cc][Oo][Mm][Mm][Ee][Nn][Tt]*|*[Rr][Ee][Vv][Ii][Ee][Ww]*|*[Rr][Ee][Pp][Ll][Ii]*|*[Dd][Ii][Ss][Mm][Ii][Ss][Ss]*|*%*)
+                            for ghapp_arg in "$@"; do
+                                case "$ghapp_arg" in
+                                    -f|-F|--field|--raw-field|--input) ghapp_answered=0 ;;
+                                esac
+                            done ;;
                     esac
-                done
+                else
+                    ghapp_text_free=0
+                    ghapp_has_body=0
+                    for ghapp_arg in "$@"; do
+                        case "$ghapp_arg" in
+                            --delete-last) ghapp_text_free=1 ;;
+                            -a|--approve) [[ "${2:-}" != review ]] || ghapp_text_free=1 ;;
+                            -b|--body|-F|--body-file|--body=*|--body-file=*) ghapp_has_body=1 ;;
+                            -c|--comment|--comment=*) [[ "${2:-}" != close && "${2:-}" != reopen ]] || ghapp_has_body=1 ;;
+                        esac
+                    done
+                    case "${1:-} ${2:-}" in
+                        "pr comment"|"issue comment"|"pr review")
+                            [[ "$ghapp_text_free$ghapp_has_body" == 10 ]] || ghapp_answered=0 ;;
+                        *) [[ "$ghapp_has_body" == 0 ]] || ghapp_answered=0 ;;
+                    esac
+                    unset ghapp_text_free ghapp_has_body
+                fi
             fi
             unset ghapp_ident
         fi
@@ -2375,7 +2398,7 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
         ghapp_previous ghapp_index ghapp_arg ghapp_new ghapp_restore ghapp_own_stamp \
         ghapp_stamp_reason ghapp_answered ghapp_stamp_deadline
 fi
-unset ghapp_stamp_check
+unset ghapp_stamp_check ghapp_route
 
 # When the protected base enables durable reviewer claims, a verdict must be
 # published only by the reviewer that currently owns the exact-head claim.

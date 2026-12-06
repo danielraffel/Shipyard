@@ -245,7 +245,7 @@ fn registering_stores_the_record_and_writes_the_marker_with_a_rest_patch() {
             "-X",
             "PATCH",
             "repos/Generous-Corp/pulp/pulls/11796",
-            "-f"
+            "--raw-field"
         ]
     );
     assert!(
@@ -407,4 +407,21 @@ fn a_value_left_out_of_the_marker_does_not_make_the_address_look_changed() {
     let mut read = parse_marker("Generous-Corp/pulp", 11796, &marker).expect("parses");
     read.registered_at = at(30);
     assert!(same_address(&read, &local), "{marker}");
+}
+
+#[test]
+fn a_body_update_is_sent_as_a_raw_field_whatever_the_text_looks_like() {
+    for body in ["@/etc/hosts", "true", "5", "null"] {
+        let args = update_body_args("o/r", 3, body);
+        let at = args
+            .iter()
+            .position(|a| a == "--raw-field")
+            .expect("raw field");
+        assert_eq!(args[at + 1], format!("body={body}"));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a == "-F" || a == "--field" || a == "-f")
+        );
+    }
 }

@@ -490,7 +490,9 @@ pub(crate) fn update_body_args(repo: &str, number: u64, body: &str) -> Vec<Strin
         "-X".to_owned(),
         "PATCH".to_owned(),
         format!("repos/{repo}/pulls/{number}"),
-        "-f".to_owned(),
+        // A raw field: gh sends the text as is (`-F` would read `@file` and
+        // turn `true` or `5` into JSON).
+        "--raw-field".to_owned(),
         format!("body={body}"),
     ]
 }

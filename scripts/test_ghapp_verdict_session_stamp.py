@@ -1781,6 +1781,24 @@ class GhappStampWiring(unittest.TestCase):
         assert plain is not None
         self.assertEqual(plain.splitlines()[0], "one")
 
+    def test_an_answer_without_a_marker_never_covers_text_the_stamper_did_not_see(self) -> None:
+        # Autoreview: `gh pr comment 5` with no body opens gh's editor, and a
+        # stamper that reports "no comment text" must not let it through.
+        dash = ("#!/bin/sh\nprintf 'SHIPYARD-STAMP-V3\\0'\n"
+                "for a in \"$@\"; do printf '%s\\0' \"$a\"; done\n"
+                "printf 'SHIPYARD-STAMP-OWN\\0\\0SHIPYARD-STAMP-IDENT\\0-\\0SHIPYARD-STAMP-END\\0'\n")
+        for args in (["pr", "comment", "5"], ["issue", "comment", "5"], ["pr", "review", "5", "-r"],
+                     ["pr", "review", "5", "--comment"], ["pr", "close", "5", "-c", "bye"],
+                     ["api", "-X", "POST", "repos/o/r/issues/5/comments", "-f", "body=x"],
+                     ["api", "repos/o/r/pulls/5/reviews", "-f", "event=COMMENT"]):
+            with self.subTest(args=args):
+                self.run_refused(args, stamper=dash)
+        # What takes no text still passes.
+        for args in (["pr", "comment", "5", "--delete-last"], ["pr", "review", "5", "--approve"],
+                     ["pr", "close", "5"], ["api", "-X", "DELETE", "repos/o/r/issues/comments/9"]):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_ok(args, stamper=dash), [a.encode() for a in args])
+
 
 if __name__ == "__main__":
     unittest.main()
