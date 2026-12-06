@@ -606,7 +606,8 @@ pub(crate) enum MarkerWrite {
     Unchanged,
 }
 
-/// Put `record`'s marker into `pr`'s body over GraphQL.
+/// Put `record`'s marker into `pr`'s body with a REST `PATCH` of the pull
+/// request.
 pub(crate) fn write_marker(
     gh: Gh<'_>,
     pr: &PrBody,

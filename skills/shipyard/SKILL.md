@@ -896,8 +896,11 @@ All issue and pull-request comments written through `ghapp`, including claim
 and repair comments, also carry a hidden `shipyard-identity` marker naming the
 agent, session, host and provider. A stamp failure refuses the write. Agent
 commits receive the same fields in an `Agent-Identity:` trailer from the
-installed commit hook, which lets diagnosis and dwell output identify the
-claimant and pusher mechanically.
+installed commit hook. A claim refusal prints the claimant marker text from
+the comment, labelled unverified (REST timestamps cannot rule out an edit in
+the second a comment was posted, and only a bot poster counts), and the
+push-time note prints the head commit's trailer, which names the session
+recorded in commit metadata and is not proof of who pushed.
 One check runs even with the switch off: a repair lane (a claim owner whose
 signer is `repair-lane` or `drain-operator`, as fleet-pass exports in
 `SHIPYARD_CLAIM_OWNER`) is refused `claim post`/`claim take` on, and any push to, a pull

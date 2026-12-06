@@ -1949,35 +1949,44 @@ ghapp_queue_mutation_kinds() {
 # The two queue guards are required for the requests they judge: a missing,
 # unreadable or non-executable guard refuses every such request, with no
 # override. Requests neither guard judges pass as before.
-ghapp_queue_kinds="$(ghapp_queue_mutation_kinds "$@")"
 ghapp_guard_usable() {
     [[ -f "$1" && -r "$1" && -x "$1" ]]
 }
-if ghapp_guard_usable "$guards/queue-removal-guard"; then
-    PATH="$trusted_path" "$guards/queue-removal-guard" "$@" || exit 1
-elif [[ "$ghapp_queue_kinds" == *removal* ]]; then
-    echo "ghapp: queue-removal-guard is not installed; run \`shipyard guards install\`" >&2
-    exit 1
-fi
-# It refuses arming, enqueuing or merging a PR without an exact-head review
-# verdict, and arming or enqueuing one that is already queued, already armed,
-# merged/closed, unreadable, or ejected with no new head since. Shipyard's own
-# path carries SHIPYARD_INTERNAL_QUEUE_MUTATION=1 with a one-shot nonce.
-if ghapp_guard_usable "$guards/queue-arm-guard"; then
-    PATH="$trusted_path" "$guards/queue-arm-guard" "$@" || exit 1
-elif [[ "$ghapp_queue_kinds" == *landing* ]]; then
-    echo "ghapp: queue-arm-guard is not installed; run \`shipyard guards install\`" >&2
-    exit 1
-fi
-unset ghapp_queue_kinds
-# Optional as well. It refuses `pr update-branch` / the REST and GraphQL
-# branch-refresh equivalents only when the base branch's `[merge]
-# refresh_branch` policy is "only-if-conflicting" and the refresh is provably
-# pointless (merge queue present, PR mergeable, no required check failing).
-# The default policy, "always", allows every refresh.
-if [[ -x "$guards/branch-refresh-guard" ]]; then
-    PATH="$trusted_path" "$guards/branch-refresh-guard" "$@" || exit 1
-fi
+# The guards judge the request they are handed. For an `api` request they run
+# a second time when the stamper changed it (a typed GraphQL query read from a
+# caller-owned file, or an `--input`, becomes an inline field): once on the
+# caller's request and once on the final request gh will send, so no guard
+# approves bytes that gh then reads differently.
+ghapp_run_queue_guards() {
+    local kinds
+    kinds="$(ghapp_queue_mutation_kinds "$@")"
+    if ghapp_guard_usable "$guards/queue-removal-guard"; then
+        PATH="$trusted_path" "$guards/queue-removal-guard" "$@" || exit 1
+    elif [[ "$kinds" == *removal* ]]; then
+        echo "ghapp: queue-removal-guard is not installed; run \`shipyard guards install\`" >&2
+        exit 1
+    fi
+    # It refuses arming, enqueuing or merging a PR without an exact-head review
+    # verdict, and arming or enqueuing one that is already queued, already armed,
+    # merged/closed, unreadable, or ejected with no new head since. Shipyard's own
+    # path carries SHIPYARD_INTERNAL_QUEUE_MUTATION=1 with a one-shot nonce.
+    if ghapp_guard_usable "$guards/queue-arm-guard"; then
+        PATH="$trusted_path" "$guards/queue-arm-guard" "$@" || exit 1
+    elif [[ "$kinds" == *landing* ]]; then
+        echo "ghapp: queue-arm-guard is not installed; run \`shipyard guards install\`" >&2
+        exit 1
+    fi
+    # Optional as well. It refuses `pr update-branch` / the REST and GraphQL
+    # branch-refresh equivalents only when the base branch's `[merge]
+    # refresh_branch` policy is "only-if-conflicting" and the refresh is provably
+    # pointless (merge queue present, PR mergeable, no required check failing).
+    # The default policy, "always", allows every refresh.
+    if [[ -x "$guards/branch-refresh-guard" ]]; then
+        PATH="$trusted_path" "$guards/branch-refresh-guard" "$@" || exit 1
+    fi
+}
+ghapp_pre_guard_args=("$@")
+ghapp_run_queue_guards "$@"
 # A verdict comment gets a `<!-- session: <host>/<session>[ agent: <id>] -->`
 # line above its marker from the verdict-session-stamp guard, so
 # queue-arm-guard can tell which session approved. The stamp is the only
@@ -2164,10 +2173,15 @@ case "${1:-} ${2:-}" in
         for ghapp_argument in "${@:2}"; do
             case "$ghapp_next" in
                 method) ghapp_method="$ghapp_argument"; ghapp_next=""; continue ;;
-                body) ghapp_sends_body=1; ghapp_next=""
+                body|typedbody) ghapp_sends_body=1
                       case "$ghapp_argument" in
                           query=*) ghapp_query_fields=$((ghapp_query_fields + 1))
                               ghapp_query_value="${ghapp_argument#query=}"
+                              # Only a raw (-f) query is immutable text. A typed
+                              # (-F) query is read from a file or has `{owner}`
+                              # placeholders expanded by gh after this
+                              # classification, so it is never plain.
+                              [[ "$ghapp_next" == typedbody ]] && ghapp_query_plain=0
                               case "$ghapp_query_value" in
                                   @*) ghapp_query_plain=0 ;;
                                   *[Mm][Uu][Tt][Aa][Tt][Ii][Oo][Nn]*|*'\'[uU]*|*'"""'*) ghapp_query_plain=0 ;;
@@ -2177,13 +2191,15 @@ case "${1:-} ${2:-}" in
                                   *) ghapp_query_plain=0 ;;
                               esac ;;
                       esac
+                      ghapp_next=""
                       continue ;;
                 input) ghapp_sends_body=1; ghapp_query_plain=0; ghapp_next=""; continue ;;
                 skip) ghapp_next=""; continue ;;
             esac
             case "$ghapp_argument" in
                 -X|--method) ghapp_next=method ;;
-                -f|-F|--field|--raw-field) ghapp_next=body ;;
+                -f|--raw-field) ghapp_next=body ;;
+                -F|--field) ghapp_next=typedbody ;;
                 --input) ghapp_next=input ;;
                 -H|--header|--jq|-q|--template|-t|--preview|-p|--hostname|--cache) ghapp_next=skip ;;
                 -i|--include|--paginate|--silent|--slurp|--verbose|-h|--help) ;;
@@ -2305,14 +2321,34 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
             # The identity the stamper reports must be on the outgoing request
             # and must be the one this run computed.
             if [[ "$ghapp_ident" != "-" ]]; then
-                ghapp_ident_seen=0
+                # The marker must be in the text gh will send as the comment
+                # body, exactly once, and nowhere else on the request: the
+                # same text in a header, a filter or another field vouches
+                # for nothing.
+                ghapp_ident_total=0
+                ghapp_ident_in_body=0
+                ghapp_ident_prev=""
                 for ghapp_arg in "$@"; do
-                    [[ "$ghapp_arg" != *"$ghapp_ident"* ]] || ghapp_ident_seen=1
+                    if [[ "$ghapp_arg" == *"$ghapp_ident"* && -n "$ghapp_ident" ]]; then
+                        ghapp_ident_rest="${ghapp_arg//"$ghapp_ident"/}"
+                        ghapp_ident_count=$(( (${#ghapp_arg} - ${#ghapp_ident_rest}) / ${#ghapp_ident} ))
+                        ghapp_ident_total=$((ghapp_ident_total + ghapp_ident_count))
+                        case "$ghapp_ident_prev|$ghapp_arg" in
+                            "-b|"*|"--body|"*|"-c|"*|"--comment|"*|"-f|body="*|"--raw-field|body="*|\
+                            "-F|body="*|"--field|body="*)
+                                ghapp_ident_in_body=$((ghapp_ident_in_body + ghapp_ident_count)) ;;
+                            --body=*|--comment=*|--raw-field=body=*|--field=body=*)
+                                ghapp_ident_in_body=$((ghapp_ident_in_body + ghapp_ident_count)) ;;
+                        esac
+                    fi
+                    ghapp_ident_prev="$ghapp_arg"
                 done
-                if [[ "$ghapp_ident_seen" != 1 || "$ghapp_ident" != "$ghapp_identity_stamp" ]]; then
+                if [[ "$ghapp_ident_total" != 1 || "$ghapp_ident_in_body" != 1 || \
+                      "$ghapp_ident" != "$ghapp_identity_stamp" ]]; then
                     ghapp_answered=0
                 fi
-                unset ghapp_ident_seen
+                unset ghapp_ident_total ghapp_ident_in_body ghapp_ident_prev ghapp_ident_rest \
+                    ghapp_ident_count
             fi
             # No identity reported (`-`) is right only for a request with no
             # comment text. A comment or review command with no body source
@@ -2399,6 +2435,14 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
         ghapp_stamp_reason ghapp_answered ghapp_stamp_deadline
 fi
 unset ghapp_stamp_check ghapp_route
+if [[ "${1:-}" == api ]]; then
+    ghapp_final_args=("$@")
+    if [[ "$(printf '%s\0' "${ghapp_pre_guard_args[@]}")" != "$(printf '%s\0' "${ghapp_final_args[@]}")" ]]; then
+        ghapp_run_queue_guards "$@"
+    fi
+    unset ghapp_final_args
+fi
+unset ghapp_pre_guard_args
 
 # When the protected base enables durable reviewer claims, a verdict must be
 # published only by the reviewer that currently owns the exact-head claim.

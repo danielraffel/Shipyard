@@ -286,6 +286,7 @@ def attributed(body: str) -> bool:
 
 
 _BODIES = [0]  # comment texts stamped by this run (see main)
+_CARRIED = [0]  # of those, the ones holding exactly one identity marker
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
 
@@ -304,40 +305,50 @@ def _open_fence(text: str) -> str | None:
     return opened
 
 
+def _count_identity(text: str) -> str:
+    """``text`` itself, counted as carrying the identity marker when it holds
+    exactly one (see ``main``)."""
+    if len(_IDENTITY_STAMPED.findall(text)) == 1 and identity() in text:
+        _CARRIED[0] += 1
+    return text
+
+
 def stamped(body: str, comment: bool = False) -> str | None:
     """``body`` without any stamp it carried and, when it is a verdict or an
     adversarial ruling, with this session's stamp above its marker line;
     when it takes a claim (``attributed``), the same way,
     so its last line stays last for any reader; ``None`` when there is
-    nothing to change (none of these, and no stamp)."""
+    nothing to change (none of these, and no stamp). A comment that is none
+    of those gets its identity marker AFTER everything, outside the original
+    block: a marker above its last line would split a trailing table or
+    paragraph, and one in front would hide a protocol first line."""
     clean = strip_stamps(body)
-    if marker_verdict(clean) is None and marker_ruling(clean) is None and not attributed(clean) and not comment:
+    verdictish = marker_verdict(clean) is not None or marker_ruling(clean) is not None \
+        or attributed(clean)
+    if not verdictish and not comment:
         return clean if clean != body else None
     if comment:
         _BODIES[0] += 1
-    lines = clean.splitlines()
-    index = max((i for i, line in enumerate(lines) if line.strip()), default=len(lines))
-    if comment and marker_verdict(clean) is None and marker_ruling(clean) is None \
-            and not attributed(clean) and _open_fence("\n".join(lines[:index])) is not None:
-        # A plain comment ending in (or inside) a code fence: a marker put
-        # above its last line would sit inside the fence and render as
-        # literal text. It goes after everything, on a line of its own,
-        # outside every fence (one left open is closed first).
+    if comment and not verdictish:
         text = clean.rstrip("\r\n")
         opened = _open_fence(text)
         if opened is not None:
+            # One left open is closed first, so the marker is outside it.
             text += "\n" + opened
-        return text + "\n\n" + identity() + ("\n" if clean[-1:] in ("\n", "\r") else "")
+        sep = "\n\n" if text else ""
+        return _count_identity(text + sep + identity()
+                               + ("\n" if clean[-1:] in ("\n", "\r") else ""))
+    lines = clean.splitlines()
+    index = max((i for i, line in enumerate(lines) if line.strip()), default=len(lines))
     # A body that was only stamp text is empty now; the markers stand alone.
     markers = []
     if comment:
         markers.append(identity())
-    if marker_verdict(clean) is not None or marker_ruling(clean) is not None or attributed(clean):
-        markers.append(stamp())
+    markers.append(stamp())
     out = "\n".join([*lines[:index], *markers, *lines[index:]])
     if clean[-1:] in ("\n", "\r"):
         out += "\n"
-    return out
+    return _count_identity(out) if comment else out
 
 
 def _field_body(flag: str, value: str) -> Optional[str]:
@@ -385,8 +396,9 @@ def _rewrite_input(args: list[str], comment: bool = False, issue_endpoint: bool 
             payload = json.load(handle)
         if not isinstance(payload, dict):
             raise ValueError("--input must be a JSON object")
-        if any("=" in str(key) for key in payload) or "comments" in payload:
-            raise ValueError("--input has a `comments` key or a key containing `=`")
+        if any(any(c in str(key) for c in "=[]") for key in payload) or "comments" in payload:
+            raise ValueError("--input has a `comments` key or a key containing `=`, `[` or `]` "
+                             "(gh reads those as field syntax)")
         if "body" not in payload:
             return False
         if not isinstance(payload["body"], str):
@@ -755,8 +767,9 @@ def _gql_documents(call: ApiCall) -> list[str]:
             raise ValueError("a GraphQL --input must be a JSON object")
         if set(payload) - {"query"}:
             raise ValueError("a GraphQL --input may hold only `query`; send variables as fields")
-        if isinstance(payload.get("query"), str):
-            documents.append(payload["query"])
+        if not isinstance(payload.get("query"), str):
+            raise ValueError("a GraphQL --input must hold a string `query`")
+        documents.append(payload["query"])
     if len(documents) > 1:
         raise ValueError("more than one GraphQL query in one request")
     return documents
@@ -822,7 +835,30 @@ def _check_graphql(call: ApiCall, args: list[str]) -> None:
         _pin_graphql_document(args, document)
 
 
+def _split_attached_filters(args: list[str]) -> list[str]:
+    """``args`` with an attached long output filter (`--jq=.x`,
+    `--template=...`) as two arguments. The filter is never sent, so the
+    wrapper admits that spelling on any `api` request; the strict flag
+    grammar is for the options that shape what is sent. A value that
+    follows a flag that takes one is never split."""
+    out: list[str] = []
+    take_value = False
+    for arg in args:
+        if take_value:
+            out.append(arg)
+            take_value = False
+            continue
+        flag, equals, value = arg.partition("=")
+        if equals and flag in ("--jq", "--template"):
+            out.extend([flag, value])
+            continue
+        out.append(arg)
+        take_value = arg in _VALUE_LONG or arg in _VALUE_SHORT
+    return out
+
+
 def _rewrite_api(out: list[str]) -> list[str]:
+    out[:] = _split_attached_filters(out)
     call = ApiCall(out)
     if len(call.inputs) > 1:
         raise ValueError("more than one --input")
@@ -844,6 +880,9 @@ def _rewrite_api(out: list[str]) -> list[str]:
             if re.match(r"^comments\[", text):
                 raise ValueError("a review's `comments[]` bodies cannot be stamped; "
                                  "post them as comments")
+            if any(c in text.partition("=")[0] for c in "[]"):
+                raise ValueError("a comment or review field key may not use `[` or `]` "
+                                 "(gh reads those as structured fields)")
         _rewrite_field(out, comment=True)
         _rewrite_input(out, comment=True, issue_endpoint=bool(_ISSUE_COMMENT_ENDPOINT.match(path)))
         return out
@@ -881,6 +920,7 @@ def main(args: list[str]) -> int:
         signal.alarm(deadline_seconds())
     try:
         _BODIES[0] = 0
+        _CARRIED[0] = 0
         try:
             result = rewrite(args)
         except Exception as error:  # noqa: BLE001 - a request it cannot vouch for is refused
@@ -892,6 +932,16 @@ def main(args: list[str]) -> int:
                 b"".join(item.encode("utf-8", BODY_ERRORS) + b"\0"
                          for item in [REFUSE, str(error)[:400], END]))
             return 2
+        if any("\0" in item for item in result):
+            # NUL delimits the answer's frames; a rewritten argument that
+            # holds one (decoded JSON, a body file) would read as extra
+            # arguments after the request was judged.
+            message = "a request argument holds a NUL byte"
+            print(f"shipyard identity stamp refused: {message}", file=sys.stderr)
+            sys.stdout.buffer.write(
+                b"".join(item.encode("utf-8", BODY_ERRORS) + b"\0"
+                         for item in [REFUSE, message, END]))
+            return 2
         try:
             own = stamp()
             identity_line = identity()
@@ -899,7 +949,9 @@ def main(args: list[str]) -> int:
             # No marker was written (a stamp would have refused above), so
             # there is no own stamp to name.
             own, identity_line = "", ""
-        carried = identity_line if any(identity_line and identity_line in arg for arg in result) \
+        # The marker counts only on a comment text this run handled, exactly
+        # once in each; the same text in any other argument vouches for nothing.
+        carried = identity_line if identity_line and _BODIES[0] and _CARRIED[0] == _BODIES[0] \
             else ""
         if _BODIES[0] and not carried:
             # A comment text was handled and the marker is not on it.

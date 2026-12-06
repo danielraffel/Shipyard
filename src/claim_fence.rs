@@ -46,7 +46,7 @@ pub(crate) const DEADLINE: Duration = Duration::from_secs(15);
 pub(crate) const UNREADABLE_TIME_LIFETIME_HOURS: i64 = 4;
 
 /// The same record shape `shipyard advance` reads comments in.
-const COMMENT_RECORD_JQ: &str = ".[] | {id: .id, type: .user.type, association: .author_association, at: .created_at, edited: (.updated_at != .created_at), body: .body}";
+const COMMENT_RECORD_JQ: &str = ".[] | {id: .id, type: .user.type, login: .user.login, association: .author_association, at: .created_at, edited: (.updated_at != .created_at), body: .body}";
 
 /// A GitHub read scoped to a repository: `(repo, gh argv, timeout)`.
 pub(crate) type Read<'a> = &'a dyn Fn(&str, &[String], Duration) -> Result<String, String>;
@@ -369,8 +369,12 @@ fn judge(
                 Ok(comments) => comments,
                 Err(reason) => return Fence::FailOpen(reason),
             };
-            examined.push((repo.to_owned(), pr));
             let held = held_claims_in_records(&comments);
+            // The head-commit diagnostic only annotates a claim: with none
+            // held there is nothing to attribute, so spend no reads on it.
+            if !held.is_empty() {
+                examined.push((repo.to_owned(), pr));
+            }
             for claim in held
                 .iter()
                 .filter(|claim| crate::work_claim::claim_expiry(&claim.until).is_none())
@@ -530,7 +534,7 @@ fn superseded_note(env: &FenceEnv, repo: &str, pr: u64, claim: &HeldClaim) -> St
 fn refusal(repo: &str, branch: &str, pr: u64, claim: &HeldClaim) -> String {
     let identity = claim.identity.as_ref().map_or_else(String::new, |id| {
         format!(
-            " claimant agent={} session={} host={} provider={}",
+            " claimant marker (text on the comment; unverified, GitHub timestamps cannot rule out an edit in the second it was posted) agent={} session={} host={} provider={}",
             id.agent, id.session, id.host, id.provider
         )
     });

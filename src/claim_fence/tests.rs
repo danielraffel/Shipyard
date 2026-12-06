@@ -17,7 +17,7 @@ fn at(hour: u32, minute: u32) -> DateTime<Utc> {
 }
 
 fn record(id: u64, at: &str, body: &str) -> String {
-    json!({"id": id, "type": "Bot", "association": "NONE", "at": at, "edited": false, "body": body})
+    json!({"id": id, "type": "Bot", "login": "shipyard-local[bot]", "association": "NONE", "at": at, "edited": false, "body": body})
         .to_string()
 }
 
@@ -1163,7 +1163,23 @@ fn a_refusal_names_the_claimant_identity_the_comment_carries() {
     )]);
     let fence = check(&github, None, at(18, 36));
     assert!(
-        refused(&fence).contains("claimant agent=lane-a session=s-1 host=m5 provider=codex"),
+        refused(&fence).contains("(text on the comment; unverified, GitHub timestamps cannot rule out an edit in the second it was posted) agent=lane-a session=s-1 host=m5 provider=codex"),
         "{fence:?}"
     );
+}
+
+#[test]
+fn a_refusal_names_no_claimant_without_a_known_bot_poster() {
+    let body = "<!-- shipyard-identity: agent=lane-a session=s-1 host=m5 provider=codex -->\nrepair-claim: team-lead (x) until 2026-11-16T22:00Z";
+    for (kind, login) in [("Bot", None), ("User", Some("x[bot]")), ("Bot", Some("someone"))] {
+        let mut github = FakeGitHub::new(&[(1, "2026-11-16T18:17:00Z", body)]);
+        let mut value = json!({"id": 1, "type": kind, "association": "OWNER",
+            "at": "2026-11-16T18:17:00Z", "edited": false, "body": body});
+        if let Some(login) = login {
+            value["login"] = login.into();
+        }
+        github.comments = vec![value.to_string()];
+        let fence = check(&github, None, at(18, 36));
+        assert!(!refused(&fence).contains("claimant"), "{kind} {login:?}: {fence:?}");
+    }
 }

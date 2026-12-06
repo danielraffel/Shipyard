@@ -137,7 +137,7 @@ class Stamp(unittest.TestCase):
             args = ["pr", "comment", "5", "--body-file", str(path)]
             plain = stamp.rewrite(args)
             self.assertEqual(plain[:4], ["pr", "comment", "5", "--body"])
-            self.assertEqual(plain[4], stamp.identity() + "\njust a note")
+            self.assertEqual(plain[4], "just a note\n\n" + stamp.identity())
             self.assertIsNone(guard.stamped_session(plain[4]), "no verdict session stamp")
         stdin = ["pr", "comment", "5", "--body-file", "-"]
         self.assertEqual(stamp.rewrite(stdin), stdin)
@@ -180,7 +180,7 @@ class Stamp(unittest.TestCase):
             self.assertEqual(stamp.rewrite(args), args)
         # Every comment carries the identity marker, verdict or not.
         out = stamp.rewrite(["pr", "comment", "5", "--body", "hello"])
-        self.assertEqual(out, ["pr", "comment", "5", "--body", stamp.identity() + "\nhello"])
+        self.assertEqual(out, ["pr", "comment", "5", "--body", "hello\n\n" + stamp.identity()])
         self.assertNotIn("<!-- session:", out[4])
 
     def test_an_input_file_body_becomes_a_field_and_no_file_is_written(self) -> None:
@@ -478,7 +478,7 @@ class ForeignStamps(unittest.TestCase):
         literal = ["api", "repos/o/r/issues/5/comments", "-f", "body=@notes.md"]
         out = stamp.rewrite(literal)
         self.assertEqual(out[:2], literal[:2])
-        self.assertEqual(out[-1], f"body={stamp.identity()}\n@notes.md")
+        self.assertEqual(out[-1], f"body=@notes.md\n\n{stamp.identity()}")
 
 
 class GhappOwnerMarker(unittest.TestCase):
@@ -595,8 +595,7 @@ class GhappStampWiring(unittest.TestCase):
             with self.subTest(args=args):
                 out, rest = self.run_ghapp(args, note)
                 posted = out[-1].split("body=", 1)[-1]
-                self.assertTrue(posted.startswith(identity), posted)
-                self.assertIn("-->\na plain note", posted)
+                self.assertTrue(posted.startswith("a plain note\n\n" + identity), posted)
                 self.assertNotIn("<!-- session:", posted, "no verdict session stamp")
                 self.assertEqual(rest, b"", "nothing is left for gh to read")
 
@@ -864,7 +863,8 @@ class GhappStampWiring(unittest.TestCase):
             with self.subTest(args=args[1:]):
                 code, out, _, err = self.run_wrapper(args)
                 self.assertEqual(code, 0, err)
-                self.assertTrue(any(arg.startswith(ident.encode()) for arg in out), out)
+                self.assertTrue(any(arg.startswith(b"body=") and b"<!-- shipyard-identity:" in arg
+                                    for arg in out), out)
                 self.assertFalse(any(arg.startswith(b"-fbody") or arg.startswith(b"-Fbody")
                                      for arg in out), out)
         with tempfile.TemporaryDirectory() as scratch:
@@ -930,9 +930,9 @@ class GhappStampWiring(unittest.TestCase):
     def test_common_fleet_writes_still_pass(self) -> None:
         # Positive controls for the allowlist: what the fleet sends every day.
         out = self.run_ok(["pr", "comment", "5", "--body", "hello"])
-        self.assertTrue(out[4].startswith(b"<!-- shipyard-identity:"))
+        self.assertIn(b"<!-- shipyard-identity:", out[4])
         out = self.run_ok(["pr", "review", "5", "--approve", "--body", "LGTM"])
-        self.assertTrue(out[5].startswith(b"<!-- shipyard-identity:"))
+        self.assertIn(b"<!-- shipyard-identity:", out[5])
         for args in (["api", "-X", "POST", "repos/o/r/issues/5/labels", "-f", "labels[]=x"],
                      ["api", "-X", "POST", "repos/o/r/statuses/abc123", "-f", "state=success"],
                      ["api", "-X", "PUT", "repos/o/r/pulls/5/merge"],
@@ -968,7 +968,7 @@ class GhappStampWiring(unittest.TestCase):
                      ["api", "-X", "PATCH", "/repositories/123/issues/comments/9", "-f", "body=hi"]):
             with self.subTest(args=args[1:3]):
                 out = self.run_ok(args)
-                self.assertTrue(any(arg.startswith(b"body=<!-- shipyard-identity:") for arg in out))
+                self.assertTrue(any(arg.startswith(b"body=") and b"<!-- shipyard-identity:" in arg for arg in out))
 
     def test_graphql_mutations_are_allowlisted(self) -> None:
         mutation = 'mutation { %s(input: {subjectId: "X", body: "hi"}) { clientMutationId } }'
@@ -1068,7 +1068,6 @@ class GhappStampWiring(unittest.TestCase):
             ["pr", "reopen", "1", "--comment=hello"],
             ["issue", "reopen", "1", "--comment=hello"],
             ["pr", "comment", "1", "--body=hi"],
-            ["api", comments, "--jq=.[]"],
         )
         for args in refused:
             with self.subTest(args=args[:4]):
@@ -1083,7 +1082,7 @@ class GhappStampWiring(unittest.TestCase):
         for args in (["pr", "reopen", "1", "--comment", "back"], ["issue", "reopen", "1", "-c", "back"]):
             with self.subTest(args=args[:2]):
                 out = self.run_ok(args)
-                self.assertTrue(out[4].startswith(b"<!-- shipyard-identity:"), out)
+                self.assertIn(b"<!-- shipyard-identity:", out[4], out)
         for stamper in (self.BROKEN, self.HUNG):
             for args in (["pr", "reopen", "1", "--comment", "back"],
                          ["issue", "reopen", "1", "--comment", "back"]):
@@ -1151,14 +1150,13 @@ class GhappStampWiring(unittest.TestCase):
         out = self.run_ok(["api", "graphql", "-f", "query=" + comment, "-f", "id=PR_x",
                            "-f", f"body={self.CLAIM}"])
         body = next(arg for arg in out if arg.startswith(b"body="))
-        self.assertTrue(body.startswith(b"body=<!-- shipyard-identity:"), body)
+        self.assertIn(b"<!-- shipyard-identity:", body)
         self.assertIn(self.CLAIM.encode(), body)
         # The relay's own constant, read from the Rust source.
         relay = self.rust_const("src/relay/pass.rs", "ADD_COMMENT_MUTATION")
         out = self.run_ok(["api", "graphql", "-f", "query=" + relay, "-f", "id=PR_x",
                            "-f", "body=relayed"])
-        self.assertTrue(next(arg for arg in out if arg.startswith(b"body="))
-                        .startswith(b"body=<!-- shipyard-identity:"))
+        self.assertIn(b"<!-- shipyard-identity:", next(arg for arg in out if arg.startswith(b"body=")))
         # A body edit through GraphQL is refused (the registry now uses REST),
         # as is an addComment with no `body` field to stamp.
         self.run_refused(["api", "graphql", "-f", "query=mutation($id:ID!,$body:String!){"
@@ -1415,8 +1413,8 @@ class GhappStampWiring(unittest.TestCase):
         code, out, _, err = self.run_wrapper(["pr", "review", "5", "--approve", "--body", "LGTM"])
         self.assertEqual(code, 0, err)
         self.assertEqual(out[:5], [b"pr", b"review", b"5", b"--approve", b"--body"])
-        self.assertRegex(out[5].decode(), r"^<!-- shipyard-identity: agent=unknown "
-                         r"session=sess-M5 host=\S+ provider=claude -->\nLGTM$")
+        self.assertRegex(out[5].decode(), r"^LGTM\n\n<!-- shipyard-identity: agent=unknown "
+                         r"session=sess-M5 host=\S+ provider=claude -->$")
         # An `--input` review keeps `event` (and other scalars), not just `body`.
         with tempfile.TemporaryDirectory() as scratch:
             path = pathlib.Path(scratch) / "review.json"
@@ -1427,7 +1425,7 @@ class GhappStampWiring(unittest.TestCase):
             self.assertEqual(code, 0, err)
             self.assertIn(b"event=APPROVE", out)
             self.assertIn(b"n=3", out)
-            self.assertTrue(any(arg.startswith(b"body=<!-- shipyard-identity:") for arg in out))
+            self.assertTrue(any(arg.startswith(b"body=") and b"<!-- shipyard-identity:" in arg for arg in out))
             self.assertNotIn(b"--input", out)
             # A nested key cannot become a field: refused, never posted without it.
             path.write_text(json.dumps({"body": "x", "comments": [{"path": "a"}]}),
@@ -1801,6 +1799,163 @@ class GhappStampWiring(unittest.TestCase):
                      ["pr", "close", "5"], ["api", "-X", "DELETE", "repos/o/r/issues/comments/9"]):
             with self.subTest(args=args):
                 self.assertEqual(self.run_ok(args, stamper=dash), [a.encode() for a in args])
+
+
+    # --- 1995-r3 repairs -------------------------------------------------
+
+    def test_a_nul_in_a_rewritten_argument_is_refused_before_any_frame(self) -> None:
+        # 1995-r3-f1: NUL delimits the answer, so a body file holding one
+        # would read as extra arguments after the request was judged.
+        with tempfile.TemporaryDirectory() as scratch:
+            path = pathlib.Path(scratch) / "body.md"
+            path.write_bytes(b"first\0--repo\0evil/repo\n")
+            err = self.run_refused(["pr", "comment", "5", "--body-file", str(path)])
+            self.assertIn("NUL", err)
+            payload = json.dumps({"body": "a\u0000b"})
+            path.write_text(payload, encoding="utf-8")
+            err = self.run_refused(["api", "repos/o/r/issues/5/comments", "--input", str(path)])
+            self.assertIn("NUL", err)
+
+    def test_a_typed_query_with_the_stamper_unavailable_is_a_write(self) -> None:
+        # 1995-r3-f3: only a raw (-f) query is immutable text; gh expands a
+        # typed (-F) one after the wrapper classified it.
+        for stamper in (self.BROKEN, self.HUNG):
+            with self.subTest(stamper=stamper):
+                self.run_refused(["api", "graphql", "-F", "query=query { viewer { login } }"],
+                                 stamper=stamper)
+                self.run_refused(["api", "graphql", "--field", "query={ viewer { login } }"],
+                                 stamper=stamper)
+        args = ["api", "graphql", "-f", "query=query { viewer { login } }"]
+        self.assertEqual(self.run_ok(args, stamper=self.BROKEN), [a.encode() for a in args])
+
+    def test_the_identity_must_be_in_the_one_outgoing_body(self) -> None:
+        # 1995-r3-f5: the same marker in a header (or twice in the body)
+        # vouches for a comment whose body does not carry exactly one.
+        ident = ('M="<!-- shipyard-identity: agent=unknown session=sess-M5 host=$(/bin/hostname '
+                 '| cut -d. -f1) provider=claude -->"\n')
+        head = "printf 'SHIPYARD-STAMP-V3\\0api\\0repos/o/r/issues/5/comments\\0-f\\0"
+        tail = "SHIPYARD-STAMP-OWN\\0%s\\0SHIPYARD-STAMP-IDENT\\0%s\\0SHIPYARD-STAMP-END\\0'"
+        args = ["api", "repos/o/r/issues/5/comments", "-f", "body=plain"]
+        once = "#!/bin/sh\n" + ident + head + "body=plain\\n\\n%s\\0" + tail + ' "$M" "$M" "$M"\n'
+        header = ("#!/bin/sh\n" + ident + head + "body=plain\\0-H\\0X-Marker: %s\\0" + tail
+                  + ' "$M" "$M" "$M"\n')
+        twice = ("#!/bin/sh\n" + ident + head + "body=plain\\n%s\\n%s\\0" + tail
+                 + ' "$M" "$M" "$M" "$M"\n')
+        code, out, _, err = self.run_wrapper(args, stamper=once)
+        self.assertEqual(code, 0, err)
+        for name, bad in (("header", header), ("twice", twice)):
+            with self.subTest(case=name):
+                code, out, _, err = self.run_wrapper(args, stamper=bad)
+                self.assertEqual(code, 1, err)
+                self.assertEqual(out, [])
+
+    def test_a_request_with_an_attached_output_filter_keeps_its_strict_grammar(self) -> None:
+        # 1995-r3-f7: the wrapper admits `--jq=...` and `--template=...`, and
+        # the filter is never sent, so the stamper reads them as two arguments
+        # instead of refusing the read. Everything else stays strict.
+        for args, want in ((["api", "repos/o/r/pulls/5", "--jq=.title"],
+                            ["api", "repos/o/r/pulls/5", "--jq", ".title"]),
+                           (["api", "repos/o/r/pulls/5", "--template={{.title}}"],
+                            ["api", "repos/o/r/pulls/5", "--template", "{{.title}}"]),
+                           (["api", "repos/o/r/pulls/5/comments", "--jq=.[]"],
+                            ["api", "repos/o/r/pulls/5/comments", "--jq", ".[]"])):
+            with self.subTest(args=args):
+                self.assertEqual(stamp.rewrite(args), want)
+        for args in (["api", "repos/o/r/pulls/5", "--surprise=x"],
+                     ["api", "repos/o/r/pulls/5", "-if", "body=x"],
+                     ["api", "-X=POST", "repos/o/r/issues/5/comments", "-f", "body=x"]):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                stamp.rewrite(args)
+        # A value is never split, whatever it looks like.
+        out = stamp.rewrite(["api", "repos/o/r/issues/5/labels", "-X", "POST", "-f", "labels[]=--jq=x"])
+        self.assertEqual(out[-1], "labels[]=--jq=x")
+        # A write with an attached filter is still stamped.
+        out = stamp.rewrite(["api", "-X", "POST", "repos/o/r/issues/5/comments", "--jq=.id",
+                             "-f", "body=hi"])
+        self.assertIn("--jq", out)
+        self.assertTrue(out[-1].startswith("body=hi\n\n<!-- shipyard-identity:"))
+
+    def test_the_option_terminator_still_reads_its_positionals(self) -> None:
+        # 1995-r3-f9
+        out = stamp.rewrite(["pr", "comment", "--body", "hello", "--", "5"])
+        self.assertEqual(out[:4], ["pr", "comment", "--body", "hello\n\n" + stamp.identity()])
+        self.assertEqual(out[-2:], ["--", "5"])
+
+    def test_a_plain_comment_keeps_its_block_and_first_line(self) -> None:
+        # 1995-r3-f8: the marker goes after the whole comment, so a trailing
+        # table stays one block and a protocol first line stays first.
+        table = "Summary\n\n| a | b |\n|---|---|\n| 1 | 2 |"
+        out = stamp.stamped(table, comment=True)
+        assert out is not None
+        self.assertEqual(out, table + "\n\n" + stamp.identity())
+        one = stamp.stamped("review quarantine diagnosis: x", comment=True)
+        assert one is not None
+        self.assertEqual(one.splitlines()[0], "review quarantine diagnosis: x")
+        relay = stamp.stamped("shipyard-relay: o/r#1 moved", comment=True)
+        assert relay is not None
+        self.assertTrue(relay.startswith("shipyard-relay:"))
+        # A verdict keeps its marker line last.
+        verdict = stamp.stamped("ok\nverdict: APPROVE head:" + HEAD, comment=True)
+        assert verdict is not None
+        self.assertEqual(verdict.splitlines()[-1], "verdict: APPROVE head:" + HEAD)
+
+    def test_a_review_input_may_not_use_field_syntax_keys(self) -> None:
+        # 1995-r3-f4: gh turns `a[b]` into a nested field, changing the request.
+        with tempfile.TemporaryDirectory() as scratch:
+            path = pathlib.Path(scratch) / "review.json"
+            for key in ("comments[]", "a[b]", "x]", "k=v"):
+                path.write_text(json.dumps({"event": "COMMENT", "body": "x", key: "v"}),
+                                encoding="utf-8")
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    stamp.rewrite(["api", "repos/o/r/pulls/5/reviews", "--input", str(path)])
+        for text in ("a[b]=1", "comments[][body]=x"):
+            with self.subTest(field=text), self.assertRaises(ValueError):
+                stamp.rewrite(["api", "repos/o/r/pulls/5/reviews", "-f", text, "-f", "body=x"])
+
+    def test_a_graphql_input_file_needs_a_string_query(self) -> None:
+        # 1995-r3-f2: an input with no string query would stay unpinned.
+        with tempfile.TemporaryDirectory() as scratch:
+            path = pathlib.Path(scratch) / "q.json"
+            path.write_text(json.dumps({"query": 5}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                stamp.rewrite(["api", "graphql", "--input", str(path)])
+            path.write_text(json.dumps({"query": "query { viewer { login } }"}), encoding="utf-8")
+            out = stamp.rewrite(["api", "graphql", "--input", str(path)])
+            self.assertNotIn("--input", out)
+            self.assertIn("query=query { viewer { login } }", out)
+
+    def test_the_queue_guards_run_again_on_the_request_gh_will_send(self) -> None:
+        # 1995-r3-f2: a guard that approved a caller-owned file's bytes must
+        # also judge the final request, in which the file is pinned inline.
+        ghapp = (SCRIPT.parent / "ghapp").read_text(encoding="utf-8")
+        start = ghapp.index("ghapp_guard_usable() {")
+        mid = ghapp.index('ghapp_run_queue_guards "$@"\n', start) + len('ghapp_run_queue_guards "$@"\n')
+        again = ghapp.index('if [[ "${1:-}" == api ]]; then\n    ghapp_final_args', mid)
+        end = ghapp.index("unset ghapp_pre_guard_args\n", again) + len("unset ghapp_pre_guard_args\n")
+        with tempfile.TemporaryDirectory() as scratch:
+            guards = pathlib.Path(scratch)
+            log = guards / "log"
+            for name in ("queue-removal-guard", "queue-arm-guard", "branch-refresh-guard"):
+                (guards / name).write_text(
+                    f'#!/bin/sh\necho "{name} $*" >> "{log}"\n', encoding="utf-8")
+                (guards / name).chmod(0o755)
+            script = ("set -euo pipefail\nguards=\"$1\"; shift\ntrusted_path=/usr/bin:/bin\n"
+                      "ghapp_queue_mutation_kinds() { :; }\n"
+                      + ghapp[start:mid]
+                      + 'if [[ "$1" == api ]]; then set -- api graphql --raw-field "query=pinned"; fi\n'
+                      + ghapp[again:end])
+            subprocess.run(["/bin/bash", "-c", script, "ghapp", str(guards), "api", "graphql",
+                            "--input", "q.json"], check=True, capture_output=True)
+            lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 6, lines)
+            self.assertIn("query=pinned", lines[-1])
+            self.assertIn("--input", lines[0])
+            # An unchanged request is judged once.
+            log.unlink()
+            script = script.replace('if [[ "$1" == api ]]; then set -- api graphql --raw-field "query=pinned"; fi\n', "")
+            subprocess.run(["/bin/bash", "-c", script, "ghapp", str(guards), "api", "graphql",
+                            "-f", "query=x"], check=True, capture_output=True)
+            self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 3)
 
 
 if __name__ == "__main__":

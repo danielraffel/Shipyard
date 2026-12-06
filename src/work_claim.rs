@@ -343,7 +343,11 @@ const IDENTITY_OPEN: &str = "<!-- shipyard-identity: ";
 /// edit keeps the author, so the marker may be anyone's text. Everything else
 /// is unknown (`None`).
 fn claim_identity(comment: &ClaimComment<'_>) -> Option<ClaimIdentity> {
-    if comment.edited {
+    // REST timestamps have one-second resolution, so an unedited-looking
+    // comment may still have been edited in the second it was posted: the
+    // marker is the comment's own text, never proof, and the caller labels
+    // it so. A comment whose poster is not a known bot names no one.
+    if comment.edited || !comment.fleet_bot {
         return None;
     }
     let mut markers = comment
@@ -387,6 +391,10 @@ pub(crate) struct ClaimComment<'a> {
     /// `pull-requests: write` can edit a comment and keep its author, so an
     /// edited comment's identity marker is not the original author's word.
     pub(crate) edited: bool,
+    /// The record names the posting principal and it is a bot account
+    /// (`type` Bot and a `<name>[bot]` login). A marker on a comment whose
+    /// poster is unknown, or is a user, is only text.
+    pub(crate) fleet_bot: bool,
 }
 
 /// The claims held after trusted comments in any order, expired or not.
@@ -470,6 +478,13 @@ pub(crate) fn held_claims_in_records(comments: &[serde_json::Value]) -> Vec<Held
                 .get("edited")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(true),
+            fleet_bot: comment.get("type").and_then(serde_json::Value::as_str) == Some("Bot")
+                && comment
+                    .get("login")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|login| {
+                        login.len() > "[bot]".len() && login.ends_with("[bot]")
+                    }),
         })
         .collect();
     held_claims(&trusted)
@@ -672,6 +687,7 @@ mod tests {
             at: "2026-12-05T20:00:00Z",
             body: "<!-- shipyard-identity: agent=lane-a session=s-1 host=m5 provider=codex -->\nrepair-claim: lane-a until 2099-01-01T00:00Z",
             edited: false,
+            fleet_bot: true,
         }];
         let claims = held_claims(&comments);
         assert_eq!(
@@ -697,6 +713,7 @@ mod tests {
                 at: "2026-12-05T20:00:00Z",
                 body: &body,
                 edited: false,
+                fleet_bot: true,
             }];
             assert_eq!(held_claims(&comments)[0].identity, None, "{marker}");
         }
@@ -745,6 +762,7 @@ mod tests {
                 at: "2026-12-05T20:00:00Z",
                 body: &body,
                 edited,
+                fleet_bot: true,
             }];
             assert_eq!(
                 held_claims(&comments)[0].identity,
@@ -758,7 +776,46 @@ mod tests {
             at: "2026-12-05T20:00:00Z",
             body: &body,
             edited: false,
+            fleet_bot: true,
         }];
         assert!(held_claims(&comments)[0].identity.is_some());
+    }
+
+    #[test]
+    fn identity_needs_a_known_bot_poster() {
+        let marker = "<!-- shipyard-identity: agent=a session=s host=h provider=p -->";
+        let body = format!("{marker}\nrepair-claim: a until 2099-01-01T00:00Z");
+        let record = |kind: Option<&str>, login: Option<&str>| {
+            let mut value = serde_json::json!({
+                "id": 1, "association": "NONE", "at": "2026-12-05T20:00:00Z",
+                "edited": false, "body": body,
+            });
+            if let Some(kind) = kind {
+                value["type"] = kind.into();
+            }
+            if let Some(login) = login {
+                value["login"] = login.into();
+            }
+            value
+        };
+        // Missing metadata, a user, and a bot-shaped login on a user all
+        // name no one; so does a record with no login at all.
+        for value in [
+            record(Some("Bot"), None),
+            record(Some("User"), Some("fleet[bot]")),
+            record(Some("Bot"), Some("[bot]")),
+            record(Some("Bot"), Some("mallory")),
+        ] {
+            let mut value = value;
+            // Trusted by association so the claim itself still counts.
+            value["association"] = "OWNER".into();
+            assert_eq!(held_claims_in_records(&[value.clone()])[0].identity, None, "{value}");
+        }
+        // Same-second timestamps (edited=false) from a fleet bot still read
+        // as unverified marker text: the identity is returned for the
+        // caller to label, never presented as proof.
+        assert!(held_claims_in_records(&[record(Some("Bot"), Some("shipyard-local[bot]"))])[0]
+            .identity
+            .is_some());
     }
 }
