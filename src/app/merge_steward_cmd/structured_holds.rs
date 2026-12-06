@@ -301,21 +301,44 @@ pub(super) fn perform(io: &dyn HoldIo, number: u64, plan: &Plan) -> (String, Opt
     }
 }
 
-/// Assess and, when `enforce`, perform. The steward wraps the perform step
-/// in its mutation guard; tests call this directly.
-#[cfg(test)]
-pub(super) fn judge(
+/// Why this pass may not act: a dry run, no mutation control, or an
+/// autonomy clamp read just now. `Ok` when it may. Pure.
+pub(super) fn may_act(apply: bool, has_control: bool, clamp: Option<String>) -> Result<(), String> {
+    if !apply {
+        return Err("a dry run writes nothing".to_owned());
+    }
+    if !has_control {
+        return Err("no mutation control".to_owned());
+    }
+    if let Some(why) = clamp {
+        return Err(format!("autonomy clamp: {why}"));
+    }
+    Ok(())
+}
+
+/// One held pull request: assess it and, only in enforce mode on a pass
+/// that may act, carry out the plan through `act`. The steward's `act`
+/// takes the mutation guard around [`perform`].
+pub(super) fn evaluate_one(
     io: &dyn HoldIo,
     number: u64,
     mode: Mode,
-    enforce: bool,
+    may_act: &dyn Fn() -> Result<(), String>,
     targets: &mut Targets,
+    act: &dyn Fn(&Plan) -> (String, Option<String>),
 ) -> (Row, Option<String>) {
     let Assessment { mut row, plan } = assess(io, number, mode, targets);
-    let Some(plan) = plan.filter(|_| enforce) else {
+    let Some(plan) = plan.filter(|_| mode == Mode::Enforce) else {
         return (row, None);
     };
-    let (outcome, error) = perform(io, number, &plan);
+    if let Err(why) = may_act() {
+        row.evidence = Some(format!(
+            "{}; not acted on: {why}",
+            row.evidence.unwrap_or_default()
+        ));
+        return (row, None);
+    }
+    let (outcome, error) = act(&plan);
     row.outcome = outcome;
     (row, error)
 }
@@ -355,55 +378,34 @@ pub(super) fn run(
             break;
         }
         let number = pr.fact.number;
-        let Assessment { mut row, plan } = assess(&io, number, mode, &mut targets);
+        let clamp = || {
+            context
+                .and_then(|context| context.autonomy)
+                .and_then(super::autonomy_pass::Control::clamped_now)
+        };
+        let gate = || may_act(apply, context.is_some(), clamp());
+        let act = |plan: &Plan| match context {
+            Some(context) => guarded_perform(context, &io, pr, plan),
+            None => (
+                "unread".to_owned(),
+                Some("structured hold: no mutation control".to_owned()),
+            ),
+        };
+        let (row, error) = evaluate_one(&io, number, mode, &gate, &mut targets, &act);
+        if let Some(error) = error {
+            pass.errors.insert(number, error);
+        }
         let rate_limited = row.outcome == "unread"
             && row
                 .evidence
                 .as_deref()
                 .is_some_and(super::pass_budget::is_rate_limited);
-        if let Some(plan) = plan
-            && mode == Mode::Enforce
-        {
-            match enforce_context(apply, context) {
-                Err(why) => {
-                    row.evidence = Some(format!(
-                        "{}; not acted on: {why}",
-                        row.evidence.unwrap_or_default()
-                    ));
-                }
-                Ok(context) => {
-                    let (outcome, error) = guarded_perform(context, &io, pr, &plan);
-                    row.outcome = outcome;
-                    if let Some(error) = error {
-                        pass.errors.insert(number, error);
-                    }
-                }
-            }
-        }
         pass.rows.insert(number, row);
         if rate_limited {
             break;
         }
     }
     pass
-}
-
-/// The mutation context, when this pass may act.
-fn enforce_context<'a, 'b>(
-    apply: bool,
-    context: Option<&'a MutationApplyContext<'b>>,
-) -> Result<&'a MutationApplyContext<'b>, String> {
-    if !apply {
-        return Err("a dry run writes nothing".to_owned());
-    }
-    let context = context.ok_or("no mutation control")?;
-    if let Some(why) = context
-        .autonomy
-        .and_then(super::autonomy_pass::Control::clamped_now)
-    {
-        return Err(format!("autonomy clamp: {why}"));
-    }
-    Ok(context)
 }
 
 fn guarded_perform(
@@ -569,7 +571,7 @@ fn parse_comment(node: &Value) -> Option<Comment> {
         .is_some_and(|association| {
             crate::head_approval::TRUSTED_ASSOCIATIONS.contains(&association)
         })
-        || node.pointer("/author/__typename").and_then(Value::as_str) == Some("Bot");
+        || fleet_bot(node);
     Some(Comment {
         id: node.get("databaseId").and_then(Value::as_u64)?,
         at: node
@@ -579,6 +581,20 @@ fn parse_comment(node: &Value) -> Option<Comment> {
         body: node.get("body").and_then(Value::as_str)?.to_owned(),
         trusted,
     })
+}
+
+/// Posted by the fleet's own App ([`super::superseded::FLEET_APP_LOGINS`]),
+/// which `shipyard hold` posts through. Any other bot is not trusted: a
+/// marker lifts an admission hold.
+fn fleet_bot(node: &Value) -> bool {
+    node.pointer("/author/__typename").and_then(Value::as_str) == Some("Bot")
+        && node
+            .pointer("/author/login")
+            .and_then(Value::as_str)
+            .is_some_and(|login| {
+                let login = login.strip_suffix("[bot]").unwrap_or(login);
+                super::superseded::FLEET_APP_LOGINS.contains(&login.to_ascii_lowercase().as_str())
+            })
 }
 
 /// Parse [`TARGET_QUERY`]'s pull request.

@@ -122,6 +122,25 @@ impl HoldIo for Fake {
     }
 }
 
+/// [`evaluate_one`] with the fake: `may` says whether the pass may act.
+fn judge(
+    fake: &Fake,
+    number: u64,
+    mode: Mode,
+    may: bool,
+    targets: &mut Targets,
+) -> (Row, Option<String>) {
+    let gate = || {
+        if may {
+            Ok(())
+        } else {
+            Err("a dry run writes nothing".to_owned())
+        }
+    };
+    let act = |plan: &Plan| perform(fake, number, plan);
+    evaluate_one(fake, number, mode, &gate, targets, &act)
+}
+
 fn shadow(fake: &Fake) -> Row {
     judge(fake, 7, Mode::Shadow, false, &mut Targets::new()).0
 }
@@ -264,8 +283,13 @@ fn a_marker_for_an_earlier_hold_does_not_lift_a_later_manual_one() {
 fn shadow_records_without_mutating() {
     let fake = Fake::held(vec![comment(1, 10, &marker("superseded-by:o/r#9"))])
         .target("o/r#9", TargetState::Merged);
-    // Shadow mode, and enforce mode on a pass that may not act.
-    for (mode, acting) in [(Mode::Shadow, false), (Mode::Enforce, false)] {
+    // Shadow mode, even on a pass that may act; and enforce mode on a pass
+    // that may not (a dry run or a clamp).
+    for (mode, acting) in [
+        (Mode::Shadow, true),
+        (Mode::Shadow, false),
+        (Mode::Enforce, false),
+    ] {
         let (row, error) = judge(&fake, 7, mode, acting, &mut Targets::new());
         assert_eq!(row.outcome, "would_close:superseded-by:o/r#9");
         assert!(error.is_none());
@@ -375,7 +399,9 @@ fn the_hold_read_parses_and_binds_to_the_last_label_event() {
                 {"databaseId": 1, "createdAt": "2026-12-06T12:10:00Z", "body": "x",
                  "authorAssociation": "MEMBER", "author": {"__typename": "User", "login": "a"}},
                 {"databaseId": 2, "createdAt": "2026-12-06T12:11:00Z", "body": "y",
-                 "authorAssociation": "NONE", "author": {"__typename": "Bot", "login": "app"}},
+                 "authorAssociation": "NONE", "author": {"__typename": "Bot", "login": "shipyard-local"}},
+                {"databaseId": 4, "createdAt": "2026-12-06T12:11:30Z", "body": "w",
+                 "authorAssociation": "NONE", "author": {"__typename": "Bot", "login": "other-app"}},
                 {"databaseId": 3, "createdAt": "2026-12-06T12:12:00Z", "body": "z",
                  "authorAssociation": "NONE", "author": {"__typename": "User", "login": "b"}}
             ]
@@ -390,7 +416,7 @@ fn the_hold_read_parses_and_binds_to_the_last_label_event() {
     assert!(live.open);
     assert_eq!(live.labeled_at, Some(at(9)));
     let trusted: Vec<bool> = live.comments.iter().map(|c| c.trusted).collect();
-    assert_eq!(trusted, [true, true, false]);
+    assert_eq!(trusted, [true, true, false, false]);
     assert!(parse_hold(&pull, 8).is_err());
     let mut truncated = pull.clone();
     truncated["labels"]["pageInfo"]["hasNextPage"] = json!(true);
@@ -412,4 +438,79 @@ fn the_target_read_counts_merged_only() {
         Ok(TargetState::Open)
     );
     assert!(parse_target(&json!({"state": "CLOSED"})).is_err());
+}
+
+#[test]
+fn a_dry_run_a_missing_control_or_a_clamp_may_not_act() {
+    assert_eq!(may_act(true, true, None), Ok(()));
+    assert!(may_act(false, true, None).is_err());
+    assert!(may_act(true, false, None).is_err());
+    assert!(
+        may_act(true, true, Some("off by owner".to_owned()))
+            .expect_err("clamped")
+            .contains("autonomy clamp")
+    );
+}
+
+#[test]
+fn a_marker_already_acted_on_does_not_lift_a_quick_manual_re_hold() {
+    // Marker at 10, lifted at 12, labelled again by hand at 14: still inside
+    // the window, but the marker is spent.
+    let marked = marker(&format!("head-changed:{HEAD}"));
+    let lifted = crate::structured_hold::audit_body(
+        "lift",
+        1,
+        &crate::structured_hold::parse_line(marked.lines().nth(1).expect("line"))
+            .expect("marker")
+            .expect("valid"),
+        "moved",
+    );
+    let fake = Fake::held(vec![comment(1, 10, &marked), comment(2, 12, &lifted)]);
+    {
+        let mut live = fake.live.borrow_mut();
+        live.head = NEW_HEAD.to_owned();
+        live.labeled_at = Some(at(14));
+    }
+    let (row, _) = enforce(&fake);
+    assert_eq!(row.kind, "manual");
+    assert!(fake.writes().is_empty());
+    // The same audit comment posted after the label (a failed removal) does
+    // not spend it: the next pass finishes the lift.
+    fake.live.borrow_mut().labeled_at = Some(at(11));
+    let (row, _) = enforce(&fake);
+    assert_eq!(row.outcome, format!("lifted:head-changed:{HEAD}"));
+    assert_eq!(fake.writes(), ["unlabel #7 shipyard:hold"]);
+}
+
+#[test]
+fn the_row_carries_the_hold_at_the_top_level() {
+    let mut report = PrReport {
+        number: 7,
+        head_sha: HEAD.to_owned(),
+        decision: crate::merge_steward::StewardDecision::Draft,
+        mutation: None,
+        error: None,
+        blocked: super::super::blocked_on::Stall::default(),
+        required_checks: Vec::new(),
+    };
+    let pass = Pass {
+        rows: BTreeMap::from([(
+            7,
+            Row {
+                kind: "structured",
+                outcome: "would_lift:merged:o/r#5".to_owned(),
+                mode: "shadow",
+                ..Row::default()
+            },
+        )]),
+        errors: BTreeMap::from([(7, "boom".to_owned())]),
+    };
+    assert!(attach(&pass, std::slice::from_mut(&mut report)));
+    let json = serde_json::to_value(&report).expect("json");
+    assert_eq!(
+        json["structured_hold"]["outcome"],
+        "would_lift:merged:o/r#5"
+    );
+    assert_eq!(json["structured_hold"]["kind"], "structured");
+    assert_eq!(json["error"], "boom");
 }

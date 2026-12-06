@@ -55,12 +55,16 @@ pull request because its successor was abandoned.
 
 ### Which marker counts
 
-- Only a comment by a repository owner, member or collaborator, or by a bot
-  (the fleet posts through its App), counts.
+- Only a comment by a repository owner, member or collaborator, or by the
+  fleet's own App (`shipyard-local`, the login the steward already treats as
+  a fleet author), counts. Any other bot's marker is ignored and named on
+  the row.
 - Only a marker posted no earlier than 15 minutes before the label was last
   added counts. A marker written for an earlier hold never lifts a later one:
   if the steward lifted a hold and someone labels the pull request again by
-  hand, the old marker is ignored and the new hold is manual.
+  hand, the old marker is ignored and the new hold is manual. A marker the
+  steward already acted on (its audit comment predates the latest label
+  event) is spent, even inside the window.
 - Of the markers that count, the newest wins (by time, then comment id, then
   line order).
 - A malformed marker is skipped and named on the row (`malformed`). Markers

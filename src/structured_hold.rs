@@ -273,8 +273,8 @@ pub struct Comment {
     pub at: DateTime<Utc>,
     /// Its text.
     pub body: String,
-    /// Posted by a repository owner, member or collaborator, or a bot (the
-    /// fleet posts through its App).
+    /// Posted by a repository owner, member or collaborator, or the fleet's
+    /// own App.
     pub trusted: bool,
 }
 
@@ -307,8 +307,9 @@ pub struct Selection {
 /// Pick the marker that describes the hold the label was last added for.
 ///
 /// Only a trusted comment posted no earlier than [`MARKER_WINDOW`] before
-/// `labeled_at` counts, so a marker written for an earlier hold never lifts
-/// a later one. Of those, the newest valid marker wins (by time, then
+/// `labeled_at` counts, and none the steward already acted on before
+/// `labeled_at`, so a marker written for an earlier hold never lifts a later
+/// one. Of those, the newest valid marker wins (by time, then
 /// comment id, then line order). A malformed marker is reported and skipped.
 #[must_use]
 pub fn select(comments: &[Comment], labeled_at: DateTime<Utc>) -> Selection {
@@ -331,6 +332,10 @@ pub fn select(comments: &[Comment], labeled_at: DateTime<Utc>) -> Selection {
                 continue;
             }
             match parsed {
+                Ok(_) if spent(comments, comment.id, labeled_at) => ignored.push(format!(
+                    "comment {}: already acted on before the label was last added",
+                    comment.id
+                )),
                 Ok(marker) => {
                     kind = Kind::Structured {
                         marker,
@@ -346,6 +351,18 @@ pub fn select(comments: &[Comment], labeled_at: DateTime<Utc>) -> Selection {
         malformed,
         ignored,
     }
+}
+
+/// Whether the steward already acted on the marker in comment `marker`
+/// before the label was last added: its audit comment (lift or close)
+/// predates that label event, so the marker belongs to an earlier hold. An
+/// audit comment posted after the label event (a lift whose label removal
+/// failed) does not spend it, so the next pass can finish the act.
+fn spent(comments: &[Comment], marker: u64, labeled_at: DateTime<Utc>) -> bool {
+    let tags = [audit_tag("lift", marker), audit_tag("close", marker)];
+    comments.iter().any(|comment| {
+        comment.at < labeled_at && tags.iter().any(|tag| comment.body.contains(tag.as_str()))
+    })
 }
 
 /// A target pull request's state, as one read found it.
