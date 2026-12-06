@@ -4157,9 +4157,11 @@ and push; dispatching the workflow is not offered.
   (Generous-Corp/pulp#13207 merged 11 minutes after `superseded` because a
   label used to stop only new admission). It is group A: the host clamp and
   `unapproved_dequeue = "report"` do not lower it; `merge_queue/HOLD` does
-  stop it. The window is about 12 minutes on m3 (one tick plus one pass);
-  for a hold that cannot wait, the owner pushes a new commit or closes the
-  PR. The infra re-run sweep reads the same function, so a held
+  stop it. The window is about 12 minutes on m3 (one tick plus one pass).
+  A queued PR cannot be withdrawn by hand: GitHub refuses a push to its
+  branch (`GH006`) and the `ghapp` pr-close guard refuses closing it; it
+  leaves the queue only through a steward dequeue, a reviewer HOLD at that
+  head, or its group's ejection. The infra re-run sweep reads the same function, so a held
   PR gets no infra re-runs. The base-fix `jump` enqueue and the `runner
   carrier` planner (`ExcludedLabel` hold: no re-arm, re-dispatch or branch
   update) read it too, and the `ghapp` queue-arm guard refuses the same labels

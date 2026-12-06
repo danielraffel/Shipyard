@@ -291,11 +291,16 @@ A label also withdraws a landing already in flight, on the steward's next pass
   that completes within about 12 minutes of the label (one tick plus one pass
   on m3) can still land: no label event triggers the withdrawal
   (`shipyard pr-watch rules` reports a labelled pull request but writes
-  nothing). When a hold cannot wait, the owner pushes a new commit to the
-  branch (GitHub removes a queued pull request whose head changes) or closes
-  the pull request and reopens it once the hold is released. A reviewer's
-  HOLD verdict at that exact head also withdraws it at once (the verdict hook
-  dequeues it), but an author cannot post a verdict on its own pull request.
+  nothing). Neither the owner nor the author can withdraw a queued pull
+  request by hand: GitHub locks a queued pull request's head branch, and a
+  push is refused with `GH006` ("Branches that are queued for merging cannot
+  be updated"); closing it is refused by the `ghapp` pr-close guard. A queued
+  pull request leaves the queue only through a steward dequeue (this
+  withdrawal, or a doomed group's `defect-fix` dequeue), a reviewer's HOLD
+  verdict at that exact head (the verdict hook dequeues it at once; an author
+  cannot post a verdict on its own pull request), or its merge group's
+  ejection by GitHub. When a hold cannot wait, ask the reviewer for a HOLD at
+  that head.
 
 The row reads `excluded_label:<label>` with an `in flight:` detail while the
 entry or arm is still there, and `next_action` repeats it.
