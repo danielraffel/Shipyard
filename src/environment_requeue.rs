@@ -984,13 +984,14 @@ fn assess_merge_group(
 /// head") is left out on purpose: a head combined with the base fails exactly
 /// that way, and it would excuse every such failure.
 ///
-/// `Ok(Some(reason))`: an environment failure. `Ok(None)`: the log shows no
-/// environment signature.
+/// `Ok(Some(reason))`: an environment failure. `Ok(None)`: every failing
+/// step's output was located and shows no environment signature.
 ///
 /// # Errors
 ///
-/// The job or its log could not be read, or the conclusion is not one a log
-/// can explain; the caller must not read that as "not the environment".
+/// The job or its log could not be read, a failing step's output could not
+/// be located in the log, or the conclusion is not one a log can explain;
+/// the caller must not read that as "not the environment".
 pub fn live_failure_environment(
     run_gh: RunGh<'_>,
     repo: &str,
@@ -1007,6 +1008,18 @@ pub fn live_failure_environment(
     }];
     let mut evidence = Vec::new();
     read_signatures(run_gh, repo, &failed, &mut evidence)?;
+    // A failing step whose output could not be located (a truncated log, a
+    // runner-generated step) proves nothing either way: fail closed.
+    if let Some(step) = evidence
+        .iter()
+        .find(|step| matches!(step.reading, StepReading::NotLocated))
+    {
+        return Err(format!(
+            "the failing step `{}` of `{check}` [job {job_id}] could not be located in its log \
+             (truncated, or not this job's), so an environment failure cannot be ruled out",
+            step.step
+        ));
+    }
     let verdict = verdict_from_evidence(sha, 1, evidence);
     Ok(verdict.allowed.then_some(verdict.reason))
 }

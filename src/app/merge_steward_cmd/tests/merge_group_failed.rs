@@ -189,6 +189,8 @@ struct Recorder {
     /// Ledger snapshots at each save.
     saves: RefCell<Vec<Value>>,
     save_fails: bool,
+    /// A host autonomy clamp read at act time.
+    clamp: Option<String>,
     /// The dequeue lands, then the pass stops (panics) before returning.
     crash_after_dequeue: bool,
     /// Group head -> check runs and statuses on the act-time re-read.
@@ -217,6 +219,7 @@ impl Recorder {
             comments: RefCell::default(),
             saves: RefCell::default(),
             save_fails: false,
+            clamp: None,
             crash_after_dequeue: false,
             results: RefCell::new(results),
         }
@@ -224,6 +227,9 @@ impl Recorder {
 }
 
 impl Acts for Recorder {
+    fn clamped(&self) -> Option<String> {
+        self.clamp.clone()
+    }
     fn reread(&self, pr: &ObservedPr) -> Result<(String, Option<String>), String> {
         Ok((pr.fact.head_sha.clone(), self.queued.borrow().clone()))
     }
@@ -994,4 +1000,244 @@ fn an_intent_whose_entry_left_the_queue_is_settled_next_pass() {
     let lines = merge_group_stall::settle_intents(&mut ledger, REPO, &BTreeMap::new());
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(ledger.doomed_dequeues[&key].outcome.starts_with("settled"));
+}
+
+fn landed(at: &str) -> merge_group_stall::Receipt {
+    merge_group_stall::Receipt {
+        at: at.to_owned(),
+        outcome: "dequeued".to_owned(),
+        commented: true,
+        comment: None,
+        context: Some("product-quality".to_owned()),
+        reported: true,
+    }
+}
+
+/// (Fable 2-1) A log that ends before the failing step's `##[error]` (a
+/// truncated log) locates nothing: the reading fails closed and the entry
+/// waits instead of being doomed.
+#[test]
+fn a_truncated_failing_log_fails_closed() {
+    let data = fixture();
+    let full = data["failing_job"]["log"].as_str().expect("log");
+    let truncated = full
+        .lines()
+        .take_while(|line| !line.contains("##[error]"))
+        .take(20)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let reads = RefCell::new(Vec::new());
+    let reader = reader_with_log(&reads, Some(truncated));
+    let error = crate::environment_requeue::live_failure_environment(
+        &reader,
+        REPO,
+        &group(1031),
+        "product-quality",
+        data["failing_job"]["id"].as_u64().expect("id"),
+        "failure",
+    )
+    .expect_err("fails closed");
+    assert!(error.contains("could not be located"), "{error}");
+    let pass = merge_group_stall::observe(
+        &reader,
+        &observation(required_nine()),
+        PoisonHold::On,
+        &BTreeMap::new(),
+        at("2026-12-06T05:10:30Z"),
+    );
+    assert!(pass.doomed(1031).is_none(), "{:?}", pass.entries);
+}
+
+/// (Fable 2-2) A cap hit is not an error and does not advertise a dequeue:
+/// the row reads `merge_group_failed` (kept queued by the loop) and says it
+/// is left to GitHub's ejection. The same for an autonomy clamp.
+#[test]
+fn a_capped_or_clamped_doomed_row_is_left_to_github_without_an_error() {
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let mut ledger = StewardLedger::default();
+    ledger.doomed_dequeues.insert(
+        merge_group_stall::receipt_key(REPO, 1000, "2222222222222222222222222222222222222222"),
+        landed("2026-12-06T04:30:00Z"),
+    );
+    let acts = Recorder::new(group(1031));
+    let capped = decide_at(
+        &pass,
+        1031,
+        true,
+        &acts,
+        &mut ledger,
+        "2026-12-06T05:10:30Z",
+    )
+    .expect("decided");
+    assert_eq!(
+        capped.mutation.as_deref(),
+        Some("doomed_group_capped:product-quality:ab8626df1042")
+    );
+    assert_eq!(capped.error, None, "a cap is policy, not an error");
+    let mut clamped_acts = Recorder::new(group(1031));
+    clamped_acts.clamp = Some("host clamp".to_owned());
+    let clamped = decide_at(
+        &pass,
+        1031,
+        true,
+        &clamped_acts,
+        &mut StewardLedger::default(),
+        "2026-12-06T05:10:30Z",
+    )
+    .expect("decided");
+    assert!(clamped_acts.dequeued.borrow().is_empty());
+    for (decided, word) in [(capped, "capped"), (clamped, "autonomy clamp")] {
+        let mut row = queued_row(1031);
+        row.mutation.clone_from(&decided.mutation);
+        let mut reports = vec![row];
+        merge_group_stall::annotate(&pass, &mut reports);
+        let blocked = &reports[0].blocked;
+        assert_eq!(
+            blocked.blocked_on, "merge_group_failed:product-quality",
+            "{word}"
+        );
+        assert_eq!(
+            crate::app::merge_steward_cmd::scheduling_loop::state_for(
+                &blocked.blocked_on,
+                &reports[0].decision,
+                false
+            ),
+            Some(crate::app::merge_steward_cmd::scheduling_loop::LoopState::Queued)
+        );
+        let next = blocked.next_action.as_ref().expect("next");
+        assert!(next.action.contains(word), "{}", next.action);
+        assert!(
+            next.action.contains("left to GitHub's ejection"),
+            "{}",
+            next.action
+        );
+        assert!(
+            !next.action.contains("removes this entry"),
+            "{}",
+            next.action
+        );
+    }
+}
+
+/// (Fable 2-3) A `defect-fix-void` line after a removal retracts it; a later
+/// removal bars the head again. A failed dequeue is voided only when the
+/// re-read confirms the entry is still queued.
+#[test]
+fn a_void_line_retracts_the_latest_defect_fix_removal() {
+    use crate::app::merge_steward_cmd::defect_fix_removals::{Reading, parse};
+    let line = |reason: &str, at: &str| {
+        serde_json::json!({
+            "at": at, "reason": reason, "note": "n", "host": "shipyard-merge-steward",
+            "targets": [{"repo": REPO, "pr": 1031, "head": "8846c7d0ce04ccec570f68ba61bd3a02e14d7ad1"}]
+        })
+        .to_string()
+    };
+    let reading = |lines: &[String]| Reading {
+        removals: parse(&lines.join("\n")).0,
+        ..Reading::default()
+    };
+    let head = "8846c7d0ce04ccec570f68ba61bd3a02e14d7ad1";
+    let removed = line("defect-fix", "2026-12-06T05:10:30Z");
+    let void = line("defect-fix-void", "2026-12-06T05:10:31Z");
+    let again = line("defect-fix", "2026-12-06T06:00:00Z");
+    assert!(
+        reading(std::slice::from_ref(&removed))
+            .blocking(REPO, 1031, head)
+            .is_some()
+    );
+    assert!(
+        reading(&[removed.clone(), void.clone()])
+            .blocking(REPO, 1031, head)
+            .is_none()
+    );
+    assert!(
+        reading(&[removed, void, again])
+            .blocking(REPO, 1031, head)
+            .is_some()
+    );
+
+    assert!(merge_group_stall::void_after_failed_dequeue(&Ok((
+        head.to_owned(),
+        Some(group(1031))
+    ))));
+    assert!(!merge_group_stall::void_after_failed_dequeue(&Ok((
+        head.to_owned(),
+        None
+    ))));
+    assert!(!merge_group_stall::void_after_failed_dequeue(&Err(
+        "HTTP 502".to_owned()
+    )));
+}
+
+/// (Fable 2-4) The cap counts only dequeues that landed: a pending intent or
+/// a failed dequeue of the same context does not hold the next one back.
+#[test]
+fn the_cap_counts_only_dequeues_that_landed() {
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    for outcome in ["intent", "failed: HTTP 502", "refused: head moved to 1234"] {
+        let mut ledger = StewardLedger::default();
+        let mut receipt = landed("2026-12-06T04:30:00Z");
+        receipt.outcome = outcome.to_owned();
+        ledger.doomed_dequeues.insert(
+            merge_group_stall::receipt_key(REPO, 1000, "2222222222222222222222222222222222222222"),
+            receipt,
+        );
+        let acts = Recorder::new(group(1031));
+        let report = decide_at(
+            &pass,
+            1031,
+            true,
+            &acts,
+            &mut ledger,
+            "2026-12-06T05:10:30Z",
+        )
+        .expect("decided");
+        assert_eq!(
+            report.mutation.as_deref(),
+            Some("doomed_group_dequeued:product-quality:ab8626df1042"),
+            "{outcome}"
+        );
+    }
+}
+
+/// (Fable 2-5) The act is pinned to the failing result the pass judged: a
+/// newer re-run that failed again is a different result and is not acted on.
+#[test]
+fn a_newer_failing_rerun_is_not_the_judged_result() {
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let acts = Recorder::new(group(1031));
+    acts.results
+        .borrow_mut()
+        .get_mut(&group(1031))
+        .expect("group")
+        .push(result(
+            145_960_900_000,
+            "product-quality",
+            ACTIONS,
+            true,
+            Some("failure"),
+        ));
+    let mut ledger = StewardLedger::default();
+    let report = decide_at(
+        &pass,
+        1031,
+        true,
+        &acts,
+        &mut ledger,
+        "2026-12-06T05:12:00Z",
+    )
+    .expect("decided");
+    assert_eq!(
+        report.mutation.as_deref(),
+        Some("doomed_group_not_dequeued:product-quality:ab8626df1042")
+    );
+    assert!(
+        report
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("145960900000")),
+        "{:?}",
+        report.error
+    );
+    assert!(acts.dequeued.borrow().is_empty());
 }

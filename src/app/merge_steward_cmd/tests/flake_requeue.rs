@@ -538,6 +538,7 @@ fn a_defect_fix_removed_flake_head_is_never_requeued() {
             at: ts(0, 21, 20),
             note: None,
             host: None,
+            void: false,
         }],
         ..Reading::default()
     };

@@ -6510,6 +6510,14 @@ the dequeue; a resumed `intent` whose entry left the queue settles as
 `dequeued` without a second dequeue, and `settle_intents` settles an
 `intent` whose pull request is no longer queued at that group head
 (`settled: ...`, no comment).
+`live_failure_environment` returns `Err` when a failing step reads
+`NotLocated` (truncated log). `rejudge` refuses unless the newest failing
+result's id is `failed.run_id`. The cap counts only `dequeued` and `settled`
+receipts; a cap hit or an autonomy clamp is not an error and the row reads
+`merge_group_failed:<context>` with a "left to GitHub's ejection" next
+action. A failed dequeue confirmed still queued (`void_after_failed_dequeue`)
+appends `defect-fix-void` (`defect_fix_removals::append_void`), and
+`Reading::blocking` honours the latest line for the head.
 `[merge_queue] dequeue_doomed_groups` (`EjectionGuards::dequeue_doomed_groups`,
 default dry-run with a merge queue, typo keeps dry-run in
 `dequeue_doomed_groups_error`): `decide` dequeues doomed entries only, after a

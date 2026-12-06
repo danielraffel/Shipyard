@@ -1239,6 +1239,46 @@ fn annotate_failed(
         });
         return;
     }
+    // A doomed entry the act held back this pass (the per-context cap, or a
+    // host autonomy clamp) is not dequeued: it reads its own token, the loop
+    // keeps it queued, and GitHub's ejection removes it.
+    let held = report.mutation.as_deref().and_then(|mutation| {
+        mutation.split(',').find_map(|part| {
+            if part.starts_with("doomed_group_capped:") {
+                Some(format!(
+                    "capped: a `{}` reported-failure dequeue already landed in this repository within {REPORTED_FAILURE_WINDOW_MINUTES} minutes",
+                    failed.context
+                ))
+            } else if part.starts_with("would_dequeue_doomed_group:")
+                && part.ends_with(":autonomy_clamp")
+            {
+                Some("held: a host autonomy clamp stops the steward's dequeue".to_owned())
+            } else {
+                None
+            }
+        })
+    });
+    if let Some(why) = held {
+        report.blocked.blocked_on = format!("merge_group_failed:{}", failed.context);
+        report.blocked.since = since.map(|at| at.to_rfc3339());
+        report.blocked.since_source = Some("merge_group_context_failed");
+        report.blocked.blocked_detail = Some(format!(
+            "doomed: required `{}` concluded {} on group {}{url}; {why}",
+            failed.context,
+            failed.conclusion,
+            short(group_sha)
+        ));
+        report.blocked.next_action = Some(super::next_action::NextAction {
+            actor: super::next_action::Actor::Operator,
+            action: format!(
+                "The merge group {} failed the required check `{}` and can never merge, but the steward does not dequeue it ({why}); left to GitHub's ejection or a reviewer HOLD at this head. Do not push while it is queued: GitHub refuses the push.",
+                short(group_sha),
+                failed.context
+            ),
+            stop: false,
+        });
+        return;
+    }
     // Only under `on` is the row the scheduling loop's stuck group (whose act
     // is the defect-fix dequeue); otherwise it reads its own token and the
     // loop keeps it queued.
@@ -1291,8 +1331,8 @@ pub(super) struct Receipt {
     pub(super) reported: bool,
 }
 
-/// The reported-failure dequeue of `context` in `repo` inside the window
-/// before `now`, if any: an `intent` or a `dequeued` receipt.
+/// The reported-failure dequeue of `context` in `repo` that landed inside the
+/// window before `now`, if any.
 fn recent_reported_dequeue<'a>(
     ledger: &'a StewardLedger,
     repo: &str,
@@ -1304,8 +1344,10 @@ fn recent_reported_dequeue<'a>(
         key.starts_with(&prefix)
             && receipt.reported
             && receipt.context.as_deref() == Some(context)
-            && (matches!(receipt.outcome.as_str(), "intent" | "dequeued")
-                || receipt.outcome.starts_with("settled"))
+            // Only a dequeue that landed: `dequeued`, or an intent settled
+            // because its entry left the queue. An intent still pending, or a
+            // dequeue that failed or was refused, removed nothing.
+            && (receipt.outcome == "dequeued" || receipt.outcome.starts_with("settled"))
             && DateTime::parse_from_rfc3339(&receipt.at).is_ok_and(|at| {
                 now - at.with_timezone(&Utc)
                     < chrono::Duration::minutes(REPORTED_FAILURE_WINDOW_MINUTES)
@@ -1338,7 +1380,21 @@ fn rejudge(acts: &dyn Acts, entry: &Entry, failed: &FailedProducer) -> Option<St
         })
         .collect::<Vec<_>>();
     match judge_failed(&own, std::slice::from_ref(&rule), Some(&ahead)) {
-        Some(Verdict::Failed { waits_on: None, .. }) => None,
+        // The same failing result the pass judged: a newer failing re-run is
+        // a different result, judged by a later pass, not acted on here.
+        Some(Verdict::Failed {
+            waits_on: None,
+            failed: now,
+            ..
+        }) if now.run_id == failed.run_id => None,
+        Some(Verdict::Failed {
+            waits_on: None,
+            failed: now,
+            ..
+        }) => Some(format!(
+            "the failing `{}` result is now {}, not {} as judged",
+            failed.context, now.run_id, failed.run_id
+        )),
         Some(Verdict::Failed {
             waits_on: Some(why),
             ..
@@ -1467,16 +1523,16 @@ pub(super) fn decide(
         && !resumed
         && let Some((earlier, _)) = recent_reported_dequeue(ledger, repo, &failed.context, now)
     {
+        // Not an error: the cap is policy. The row reads `merge_group_failed`
+        // and names the earlier dequeue ([`annotate`]).
+        let _ = earlier;
         return Some(report(
             Some(format!(
                 "doomed_group_capped:{}:{}",
                 failed.context,
                 short(&entry.group_sha)
             )),
-            Some(format!(
-                "`{}` already dequeued {earlier} within {REPORTED_FAILURE_WINDOW_MINUTES} minutes; left to the queue",
-                failed.context
-            )),
+            None,
         ));
     }
     if pass.mode != PoisonHold::On || !apply {
@@ -1607,6 +1663,12 @@ pub(super) fn decide(
         )),
         error.or_else(|| (outcome != "dequeued").then_some(outcome)),
     ))
+}
+
+/// Whether a failed dequeue is confirmed to have removed nothing: the
+/// re-read after it still finds the pull request in the queue.
+pub(super) fn void_after_failed_dequeue(reread: &Result<(String, Option<String>), String>) -> bool {
+    matches!(reread, Ok((_, Some(_))))
 }
 
 /// The queue-removals ledger note for a doomed dequeue, which the repair
@@ -1829,6 +1891,27 @@ impl Acts for GitHubActs<'_, '_> {
             ledger,
             DEQUEUE_AUDIT,
         );
+        // A dequeue that failed while the entry is confirmed still queued
+        // removed nothing: retract the line written ahead of it, so the head
+        // is not barred. An unreadable or emptied entry keeps the line.
+        let result = match result {
+            Err(error) if void_after_failed_dequeue(&self.reread(pr)) => {
+                match super::defect_fix_removals::append_void(
+                    &super::defect_fix_removals::ledger_path(),
+                    &self.context.observation.repo,
+                    pr.fact.number,
+                    &pr.fact.head_sha,
+                    "the doomed-group dequeue failed and the entry is still queued",
+                    Utc::now(),
+                ) {
+                    Ok(()) => Err(error),
+                    Err(void) => Err(format!(
+                        "{error}; the queue-removals line could not be voided: {void}"
+                    )),
+                }
+            }
+            result => result,
+        };
         let outcome = if result.is_ok() {
             "doomed_group_dequeued"
         } else {

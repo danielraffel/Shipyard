@@ -37,6 +37,9 @@ use serde_json::{Value, json};
 
 /// The removal reason this module honours.
 pub(super) const DEFECT_FIX: &str = "defect-fix";
+/// Retracts the latest `defect-fix` line of a head: the steward wrote it
+/// ahead of a dequeue that then failed while the entry stayed queued.
+pub(super) const DEFECT_FIX_VOID: &str = "defect-fix-void";
 /// How long after the last good read an unreadable ledger still fails closed
 /// for heads it cannot judge.
 pub(super) const FRESH_ERROR_MINUTES: i64 = 30;
@@ -54,6 +57,9 @@ pub(super) struct Removal {
     pub(super) note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) host: Option<String>,
+    /// A `defect-fix-void` line: it cancels the earlier removals of this head.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) void: bool,
 }
 
 /// What the steward ledger keeps between passes.
@@ -123,9 +129,10 @@ pub(super) fn parse(text: &str) -> (Vec<Removal>, usize) {
             skipped += 1;
             continue;
         };
-        if reason != DEFECT_FIX {
+        if reason != DEFECT_FIX && reason != DEFECT_FIX_VOID {
             continue;
         }
+        let void = reason == DEFECT_FIX_VOID;
         for target in value
             .get("targets")
             .and_then(Value::as_array)
@@ -148,6 +155,7 @@ pub(super) fn parse(text: &str) -> (Vec<Removal>, usize) {
                 at: at.clone(),
                 note: text(&value, "note"),
                 host: text(&value, "host"),
+                void,
             });
         }
     }
@@ -187,12 +195,18 @@ pub(super) fn read(path: &Path, cache: &mut Cache, now: DateTime<Utc>) -> Readin
 
 impl Reading {
     /// The `defect-fix` removal that blocks this exact head, if any.
+    /// The latest line for the head decides: a `defect-fix-void` after the
+    /// removal retracts it.
     pub(super) fn blocking(&self, repo: &str, pr: u64, head: &str) -> Option<&Removal> {
-        self.removals.iter().rev().find(|removal| {
-            removal.repo.eq_ignore_ascii_case(repo)
-                && removal.pr == pr
-                && removal.head.eq_ignore_ascii_case(head)
-        })
+        self.removals
+            .iter()
+            .rev()
+            .find(|removal| {
+                removal.repo.eq_ignore_ascii_case(repo)
+                    && removal.pr == pr
+                    && removal.head.eq_ignore_ascii_case(head)
+            })
+            .filter(|removal| !removal.void)
     }
 
     /// Report lines.
@@ -265,13 +279,38 @@ pub(super) fn append(
     note: &str,
     now: DateTime<Utc>,
 ) -> Result<(), String> {
+    append_reason(path, DEFECT_FIX, repo, pr, head, note, now)
+}
+
+/// Retract the steward's own `defect-fix` line for a head whose dequeue
+/// failed while the entry stayed queued.
+pub(super) fn append_void(
+    path: &Path,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    note: &str,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    append_reason(path, DEFECT_FIX_VOID, repo, pr, head, note, now)
+}
+
+fn append_reason(
+    path: &Path,
+    reason: &str,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    note: &str,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
     use std::io::Write as _;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let line = json!({
         "at": now.to_rfc3339(),
-        "reason": DEFECT_FIX,
+        "reason": reason,
         "note": note,
         "host": "shipyard-merge-steward",
         "fix_pr": null,
