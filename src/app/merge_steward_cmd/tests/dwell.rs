@@ -412,7 +412,14 @@ fn never_acts_on_dirty_held_or_carried_heads_and_escalates_them_to_the_feed() {
         report(2, "held", Some(10_000)),
         report(3, "carries_unapproved_commits:#9", Some(10_000)),
     ];
-    let pass = pass(&temp, prs, reports);
+    let mut pass = pass(&temp, prs, reports);
+    // Lead paging writes a second feed row per page attempt; this test counts
+    // plain escalation rows, so it turns paging off.
+    pass.dwell_policy = DwellPolicy::from_table(
+        &"[auto_merge.dwell]\npage_lead_from_level = 0"
+            .parse()
+            .unwrap(),
+    );
     let mut ledger = established();
     let acts = FakeActs::default();
     let report = pass.run(&mut ledger, &acts);
