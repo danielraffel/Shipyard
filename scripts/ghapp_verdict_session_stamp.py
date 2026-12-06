@@ -835,6 +835,11 @@ def _check_graphql(call: ApiCall, args: list[str]) -> None:
         _pin_graphql_document(args, document)
 
 
+# Options that shape no request body: an output filter, a header, a cache
+# lifetime, a host, a preview name. The wrapper admits them attached.
+_ATTACHED_READ_FLAGS = ("--jq", "--template", "--header", "--cache", "--hostname", "--preview")
+
+
 def _split_attached_filters(args: list[str]) -> list[str]:
     """``args`` with an attached long output filter (`--jq=.x`,
     `--template=...`) as two arguments. The filter is never sent, so the
@@ -849,7 +854,7 @@ def _split_attached_filters(args: list[str]) -> list[str]:
             take_value = False
             continue
         flag, equals, value = arg.partition("=")
-        if equals and flag in ("--jq", "--template"):
+        if equals and flag in _ATTACHED_READ_FLAGS:
             out.extend([flag, value])
             continue
         out.append(arg)

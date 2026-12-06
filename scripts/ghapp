@@ -2437,9 +2437,26 @@ fi
 unset ghapp_stamp_check ghapp_route
 if [[ "${1:-}" == api ]]; then
     ghapp_final_args=("$@")
-    if [[ "$(printf '%s\0' "${ghapp_pre_guard_args[@]}")" != "$(printf '%s\0' "${ghapp_final_args[@]}")" ]]; then
+    # Only when the stamper pinned a caller-owned source (a typed query read
+    # from a file, or an `--input`): any other rewrite leaves the bytes the
+    # guards judged, and a second pass would spend a one-shot internal
+    # authorization the first pass consumed.
+    ghapp_pinned=0
+    ghapp_previous_arg=""
+    for ghapp_arg in "${ghapp_pre_guard_args[@]}"; do
+        case "$ghapp_previous_arg|$ghapp_arg" in
+            "-F|query="*|"--field|query="*) ghapp_pinned=1 ;;
+        esac
+        case "$ghapp_arg" in
+            --input|--input=*) ghapp_pinned=1 ;;
+        esac
+        ghapp_previous_arg="$ghapp_arg"
+    done
+    if [[ "$ghapp_pinned" == 1 && \
+          "$(printf '%s\0' "${ghapp_pre_guard_args[@]}")" != "$(printf '%s\0' "${ghapp_final_args[@]}")" ]]; then
         ghapp_run_queue_guards "$@"
     fi
+    unset ghapp_pinned ghapp_previous_arg ghapp_arg
     unset ghapp_final_args
 fi
 unset ghapp_pre_guard_args

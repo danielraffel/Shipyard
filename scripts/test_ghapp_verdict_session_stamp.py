@@ -1861,6 +1861,8 @@ class GhappStampWiring(unittest.TestCase):
                             ["api", "repos/o/r/pulls/5/comments", "--jq", ".[]"])):
             with self.subTest(args=args):
                 self.assertEqual(stamp.rewrite(args), want)
+        self.assertEqual(stamp.rewrite(["api", "repos/o/r", "--cache=1h", "--header=X-A: b"]),
+                         ["api", "repos/o/r", "--cache", "1h", "--header", "X-A: b"])
         for args in (["api", "repos/o/r/pulls/5", "--surprise=x"],
                      ["api", "repos/o/r/pulls/5", "-if", "body=x"],
                      ["api", "-X=POST", "repos/o/r/issues/5/comments", "-f", "body=x"]):
@@ -1964,6 +1966,16 @@ class GhappStampWiring(unittest.TestCase):
             script = script.replace('if [[ "$1" == api ]]; then set -- api graphql --raw-field "query=pinned"; fi\n', "")
             subprocess.run(["/bin/bash", "-c", script, "ghapp", str(guards), "api", "graphql",
                             "-f", "query=x"], check=True, capture_output=True)
+            self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 3)
+            # A rewrite that pins no caller-owned source (an attached filter
+            # split in two) never spends a second one-shot authorization.
+            log.unlink()
+            script2 = script.replace('"api", "graphql"', '"api", "graphql"')
+            subprocess.run(["/bin/bash", "-c", script2.replace(
+                'ghapp_run_queue_guards "$@"\nif [[ "${1:-}" == api ]]; then',
+                'ghapp_run_queue_guards "$@"\nset -- api graphql -f query=x --jq .a\nif [[ "${1:-}" == api ]]; then', 1),
+                "ghapp", str(guards), "api", "graphql", "-f", "query=x", "--jq=.a"],
+                check=True, capture_output=True)
             self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 3)
 
 

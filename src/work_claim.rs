@@ -336,6 +336,10 @@ pub(crate) fn parse_identity_fields(fields: &str) -> Option<ClaimIdentity> {
     parts.next().is_none().then_some(identity)
 }
 
+/// The Apps the fleet posts claim comments as. Another App with access to
+/// the repository can post a marker naming any session, so only these count.
+const FLEET_APP_LOGINS: [&str; 2] = ["shipyard-local[bot]", "shipyard-review[bot]"];
+
 const IDENTITY_OPEN: &str = "<!-- shipyard-identity: ";
 
 /// The identity ghapp stamped on a comment. Only the canonical marker on a
@@ -392,7 +396,7 @@ pub(crate) struct ClaimComment<'a> {
     /// edited comment's identity marker is not the original author's word.
     pub(crate) edited: bool,
     /// The record names the posting principal and it is a bot account
-    /// (`type` Bot and a `<name>[bot]` login). A marker on a comment whose
+    /// (`type` Bot and one of [`FLEET_APP_LOGINS`]). A marker on a comment whose
     /// poster is unknown, or is a user, is only text.
     pub(crate) fleet_bot: bool,
 }
@@ -482,9 +486,7 @@ pub(crate) fn held_claims_in_records(comments: &[serde_json::Value]) -> Vec<Held
                 && comment
                     .get("login")
                     .and_then(serde_json::Value::as_str)
-                    .is_some_and(|login| {
-                        login.len() > "[bot]".len() && login.ends_with("[bot]")
-                    }),
+                    .is_some_and(|login| FLEET_APP_LOGINS.contains(&login)),
         })
         .collect();
     held_claims(&trusted)
@@ -805,6 +807,7 @@ mod tests {
             record(Some("User"), Some("fleet[bot]")),
             record(Some("Bot"), Some("[bot]")),
             record(Some("Bot"), Some("mallory")),
+            record(Some("Bot"), Some("another-app[bot]")),
         ] {
             let mut value = value;
             // Trusted by association so the claim itself still counts.
