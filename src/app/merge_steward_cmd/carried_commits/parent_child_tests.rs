@@ -233,29 +233,19 @@ fn a_parent_with_children_on_its_branch_is_admitted_held_or_not() {
 }
 
 #[test]
-fn a_parent_whose_children_target_main_is_refused_until_they_are_approved() {
-    // The live #12982 shape: both children target main and carry A.
+fn a_parent_whose_same_base_children_contain_its_commits_is_admitted() {
+    // The live #12982 shape: both children target main and carry A. Their
+    // commit sets are supersets of the parent's, so the parent is not blocked.
     let rows = [
         PARENT,
         on_main(12984, A_CHILD_1, CHILD_1_RANGE),
         on_main(12987, A_CHILD_2, CHILD_2_RANGE),
     ];
     for gate in [unreviewed as fn(u64) -> Judgement, held] {
-        let refused = run(&rows, 12982, &gate).expect("refused");
-        assert_eq!(refused.token, "carries_unapproved_commits:#12984");
-        assert!(refused.detail.contains(A), "{}", refused.detail);
-        assert!(refused.detail.contains("of #12987"), "{}", refused.detail);
-        assert!(
-            refused.detail.contains(
-                "or, if #12984 builds on this pull request, retarget #12984 onto \
-                 `feature/12982` (`ghapp pr edit 12984 --base feature/12982`), or close it"
-            ),
-            "names the retarget: {}",
-            refused.detail
-        );
+        assert_eq!(run(&rows, 12982, &gate), None);
     }
 
-    // Control: both children approved admit the parent.
+    // Approved children also admit the parent.
     assert_eq!(run(&rows, 12982, &|_| Judgement::Approved), None);
 
     // Control: the same children retargeted onto the parent's branch.

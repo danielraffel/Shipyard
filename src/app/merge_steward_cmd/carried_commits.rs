@@ -36,12 +36,17 @@
 //!   keeps P admissible when P's own commit reached Q through a chain. A pull
 //!   request that merges another pull request's branch still has those
 //!   commits in its own diff and is still caught.
+//!   A same-base descendant whose commit set contains all of P's commits is
+//!   also clear: Q's superset is the descendant history of P, so P's commits
+//!   are not carried into P by Q. The reverse subset remains a true positive.
 //! * Never excused otherwise: not head ancestry, not a `stacked:<n>` label,
 //!   not the opening order, not `Supersedes #n` or the clean-replacement
 //!   marker, and not which first-parent chain a shared commit sits on. The
 //!   commit graph cannot say whether Q branched off P or P took Q's commits,
 //!   so a Q that targets the base and carries P's commits (or P carrying
-//!   Q's) refuses until Q's current head is approved. A stacked child must
+//!   Q's) refuses until Q's current head is approved, unless Q's complete
+//!   same-base commit set contains all of P's commits as described above. A
+//!   stacked child must
 //!   target its parent's branch (`shipyard pr --stacked-on <n>`): then it is
 //!   stacked on P above, and never blocks its parent. Named residual: a held
 //!   Q retargeted onto P's branch is stacked on P and clears; P's own
@@ -403,6 +408,7 @@ fn introduced_overlap(
     repo: &str,
     base: &str,
     q: &OpenPr,
+    candidate_cross_repository: bool,
     own: &BTreeSet<String>,
     overlap: Carried,
     graphs: &mut GraphCache,
@@ -413,7 +419,14 @@ fn introduced_overlap(
             head_sha,
             shared,
         } => {
-            if q.base_ref == base {
+            if q.base_ref == base && !candidate_cross_repository {
+                // In this direction Q carries P. The reverse direction (P
+                // carrying Q) remains a refusal.
+                if let CommitList::Complete(commits) = &q.commits {
+                    if own.is_subset(commits) {
+                        return Ok(Narrowed::Clear);
+                    }
+                }
                 return Ok(Narrowed::Known(Carried::Shares {
                     number,
                     head_sha,
@@ -511,6 +524,7 @@ fn resolve_overlap(
     base: &str,
     p_head: &str,
     q: &OpenPr,
+    candidate_cross_repository: bool,
     own: &BTreeSet<String>,
     overlap: Carried,
     graphs: &mut GraphCache,
@@ -525,7 +539,16 @@ fn resolve_overlap(
             Judgement::Unreadable(error),
         ))
     };
-    let narrowed = match introduced_overlap(run_gh, repo, base, q, own, overlap, graphs) {
+    let narrowed = match introduced_overlap(
+        run_gh,
+        repo,
+        base,
+        q,
+        candidate_cross_repository,
+        own,
+        overlap,
+        graphs,
+    ) {
         Ok(narrowed) => narrowed,
         Err(error) => return unreadable(error),
     };
@@ -939,6 +962,10 @@ pub(super) fn refusal_with(
         commits: &own,
         stacked: &stacked,
     };
+    let candidate_cross_repository = others
+        .iter()
+        .find(|q| q.number == number)
+        .is_some_and(|q| q.cross_repository);
     let overlaps = carried(&candidate, others);
     let mut judged = Vec::with_capacity(overlaps.len());
     for overlap in overlaps {
@@ -952,6 +979,7 @@ pub(super) fn refusal_with(
             base,
             head_sha,
             q,
+            candidate_cross_repository,
             &own,
             overlap,
             &mut cache.graphs,
