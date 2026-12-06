@@ -297,6 +297,9 @@ struct RepoReport {
     /// Absent when recovery publication is off or the pass did not apply.
     #[serde(skip_serializing_if = "Option::is_none")]
     recovery_store: Option<recovery_worker::RecoveryStoreStatus>,
+    /// Queue-brake state for this repository, when configured and observed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queue_brake: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -437,6 +440,9 @@ struct StewardLedger {
     /// later deleted or edited still holds. See `held_ledger`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     held_heads: held_ledger::HeldHeads,
+    /// Repeated merge-group failures, keyed by repository and base.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    queue_brakes: BTreeMap<String, crate::merge_steward::queue_brake::State>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -2041,6 +2047,7 @@ fn deferred_rate_limit_repo_report(
         invariants: Vec::new(),
         solo_entry: None,
         recovery_store: None,
+        queue_brake: None,
     }
 }
 
@@ -2079,6 +2086,7 @@ fn unreadable_repo_report(
         invariants: Vec::new(),
         solo_entry: None,
         recovery_store: None,
+        queue_brake: None,
     }
 }
 
@@ -2167,6 +2175,7 @@ fn append_unmatched_recovery_errors(
             invariants: Vec::new(),
             solo_entry: None,
             recovery_store: None,
+            queue_brake: None,
         });
     }
 }
@@ -2215,6 +2224,7 @@ fn persist_final_ledger(
             invariants: Vec::new(),
             solo_entry: None,
             recovery_store: None,
+            queue_brake: None,
         });
     }
 }

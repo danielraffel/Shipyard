@@ -18,6 +18,8 @@ use super::{
     },
 };
 
+use crate::merge_steward::queue_brake::{self, Admission as QueueBrakeAdmission, FailedGroup};
+
 /// The admission policy a pass applies to `observation`: the repository's
 /// merge path and required checks, the pass's labels and approval context,
 /// and the base's ejection guards. Shared by the tick and the ready-on-event
@@ -98,6 +100,86 @@ pub(super) fn native_arm_solo_hold(
             results: Vec::new(),
         }
     })
+}
+
+fn queue_brake_for_pass(
+    actions: &GitHubActions,
+    observation: &RepoObservation,
+    ledger: &mut StewardLedger,
+    mode: queue_brake::Mode,
+    deadline: Option<std::time::Instant>,
+) -> (queue_brake::Mode, Option<queue_brake::State>) {
+    if mode == queue_brake::Mode::Off {
+        return (mode, None);
+    }
+    let key = format!(
+        "{}@{}",
+        observation.repo.to_ascii_lowercase(),
+        observation.base.to_ascii_lowercase()
+    );
+    let mut state = ledger
+        .queue_brakes
+        .get(&key)
+        .cloned()
+        .unwrap_or(queue_brake::State {
+            engagement_id: 0,
+            required_check: String::new(),
+            groups: Vec::new(),
+            engaged_at: chrono::DateTime::UNIX_EPOCH,
+        });
+    let required = observation
+        .required_checks
+        .iter()
+        .map(|check| check.context.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let since = Utc::now() - chrono::Duration::minutes(60);
+    let runs = super::observation::queue_brake_merge_group_runs(
+        actions,
+        &observation.repo,
+        &observation.base,
+        since,
+        deadline,
+    )
+    .unwrap_or_default();
+    for run in runs {
+        let Ok(concluded_at) = DateTime::parse_from_rfc3339(&run.created_at) else {
+            continue;
+        };
+        let concluded_at = concluded_at.with_timezone(&Utc);
+        for job in run.jobs.iter().filter(|job| {
+            required
+                .iter()
+                .any(|check| check.eq_ignore_ascii_case(&job.name))
+        }) {
+            if job
+                .conclusion
+                .as_deref()
+                .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("success"))
+            {
+                let _ = state.release_success(&job.name, concluded_at);
+                continue;
+            }
+            if !super::dwell_pass::is_failed_merge_group_job(job) {
+                continue;
+            }
+            let Some(pr_number) = super::cancellation_revalidation::merge_group_pr_number(&run)
+            else {
+                continue;
+            };
+            let failure = FailedGroup {
+                pr_number,
+                merge_group_ref: format!("refs/heads/{}", run.head_branch),
+                required_check: job.name.clone(),
+                concluded_at,
+            };
+            let next_id = state.engagement_id.saturating_add(1).max(1);
+            state.observe_failure(&required, failure, next_id);
+        }
+    }
+    if mode == queue_brake::Mode::Apply {
+        ledger.queue_brakes.insert(key, state.clone());
+    }
+    (mode, Some(state))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -215,6 +297,16 @@ pub(super) fn apply_repo_plan(
         .into_iter()
         .chain(policy.ejection_guards.adopt_bot_authors_error.clone())
         .collect::<Vec<_>>();
+    // Read and settle the repeated merge-group brake before any admission
+    // plan can arm or enqueue a pull request. The evidence is limited to the
+    // base rules' required contexts, completed conclusions and queue refs.
+    let (queue_brake_mode, queue_brake_state) = queue_brake_for_pass(
+        actions,
+        observation,
+        ledger,
+        policy.ejection_guards.queue_brake,
+        args.pass_deadline,
+    );
     // Solo entry, before any admission: while a ready solo pull request
     // holds the repository, nothing else is enqueued or armed. Reads nothing
     // for a repository with no setting. See `solo_entry`.
@@ -311,6 +403,8 @@ pub(super) fn apply_repo_plan(
         base_poison.as_ref(),
         Some(&stall_pass),
         Some(&solo_gate),
+        queue_brake_state.as_ref(),
+        queue_brake_mode,
     );
     // The solo pull request's own outcome this pass: a head the gate
     // admitted and nothing enqueued is counted, and after three such passes
@@ -581,63 +675,78 @@ pub(super) fn apply_repo_plan(
     }
     // The backstop acts only on pull requests the steward declines to own, so
     // it can never contend with the enqueue path above. See `native_arm`.
-    let (native_arm_status, native_arm_failed) =
-        if let Some(held) = native_arm_solo_hold(&solo_gate, args.arm_unqueued) {
-            (held, false)
-        } else if args.arm_unqueued && super::pass_budget::deadline_passed(args.pass_deadline) {
-            (
-                super::native_arm::NativeArmRepoStatus {
-                    policy: format!(
-                        "deferred: the pass time budget is spent; nothing armed this pass ({})",
-                        super::pass_budget::DEFERRED
-                    ),
-                    results: Vec::new(),
+    let (native_arm_status, native_arm_failed) = if queue_brake_state
+        .as_ref()
+        .is_some_and(queue_brake::State::engaged)
+        && args.arm_unqueued
+    {
+        (
+            super::native_arm::NativeArmRepoStatus {
+                policy: if queue_brake_mode == queue_brake::Mode::Shadow {
+                    "would_brake: nothing armed this pass".to_owned()
+                } else {
+                    "held:queue_brake: nothing armed this pass".to_owned()
                 },
-                false,
-            )
-        } else if args.arm_unqueued {
-            super::native_arm::apply_native_arm_backstop_under(
-                actions,
-                observation,
-                // A head a defect-fix removal blocks is never offered to the
-                // backstop: a pull request with no row is no candidate.
-                // Nor a head the steward ledger holds.
-                &super::held_ledger::backstop_candidates(
-                    ledger,
-                    &observation.repo,
-                    reports
-                        .iter()
-                        .filter(|report| {
-                            stall_pass
-                                .defect_fix
-                                .blocking(&observation.repo, report.number, &report.head_sha)
-                                .is_none()
-                        })
-                        .cloned()
-                        .collect(),
+                results: Vec::new(),
+            },
+            false,
+        )
+    } else if let Some(held) = native_arm_solo_hold(&solo_gate, args.arm_unqueued) {
+        (held, false)
+    } else if args.arm_unqueued && super::pass_budget::deadline_passed(args.pass_deadline) {
+        (
+            super::native_arm::NativeArmRepoStatus {
+                policy: format!(
+                    "deferred: the pass time budget is spent; nothing armed this pass ({})",
+                    super::pass_budget::DEFERRED
                 ),
-                &args.opt_out_label,
-                args.apply,
-                || {
-                    super::native_arm::arming_authority(
-                        mutation_control.expect("apply mode requires mutation control"),
-                        &observation.repo,
-                        &observation.base,
-                    )
-                },
-                Some(&args.autonomy),
-            )
-        } else {
-            (
-                super::native_arm::NativeArmRepoStatus {
-                    policy: "disabled: pass --arm-unqueued to arm green, unqueued, unarmed pull \
+                results: Vec::new(),
+            },
+            false,
+        )
+    } else if args.arm_unqueued {
+        super::native_arm::apply_native_arm_backstop_under(
+            actions,
+            observation,
+            // A head a defect-fix removal blocks is never offered to the
+            // backstop: a pull request with no row is no candidate.
+            // Nor a head the steward ledger holds.
+            &super::held_ledger::backstop_candidates(
+                ledger,
+                &observation.repo,
+                reports
+                    .iter()
+                    .filter(|report| {
+                        stall_pass
+                            .defect_fix
+                            .blocking(&observation.repo, report.number, &report.head_sha)
+                            .is_none()
+                    })
+                    .cloned()
+                    .collect(),
+            ),
+            &args.opt_out_label,
+            args.apply,
+            || {
+                super::native_arm::arming_authority(
+                    mutation_control.expect("apply mode requires mutation control"),
+                    &observation.repo,
+                    &observation.base,
+                )
+            },
+            Some(&args.autonomy),
+        )
+    } else {
+        (
+            super::native_arm::NativeArmRepoStatus {
+                policy: "disabled: pass --arm-unqueued to arm green, unqueued, unarmed pull \
                          requests the steward declines to own"
-                        .to_owned(),
-                    results: Vec::new(),
-                },
-                false,
-            )
-        };
+                    .to_owned(),
+                results: Vec::new(),
+            },
+            false,
+        )
+    };
     // Which auto-merge requests are the steward's own, for the solo hold.
     super::solo_entry::record_native_arms(
         &args.solo_entry,
@@ -864,6 +973,13 @@ pub(super) fn apply_repo_plan(
             invariants: Vec::new(),
             solo_entry: solo_line,
             recovery_store,
+            queue_brake: queue_brake_state.as_ref().and_then(|state| {
+                state.engaged().then(|| match queue_brake_mode {
+                    queue_brake::Mode::Shadow => format!("shadow:{}", state.required_check),
+                    queue_brake::Mode::Apply => format!("apply:{}", state.required_check),
+                    queue_brake::Mode::Off => String::new(),
+                })
+            }),
             repo: observation.repo.clone(),
             base: args.base.clone(),
             allow_auto_merge: observation.allow_auto_merge,
@@ -954,6 +1070,8 @@ pub(super) fn apply_pr_plans_with_listing(
         None,
         None,
         None,
+        None,
+        queue_brake::Mode::Off,
     )
 }
 
@@ -971,6 +1089,8 @@ pub(super) fn apply_pr_plans_with_poison(
     base_poison: Option<&super::base_poison::RepoPoison>,
     merge_group_stall: Option<&super::merge_group_stall::StallPass>,
     solo_entry: Option<&super::solo_entry::Gate>,
+    queue_brake: Option<&queue_brake::State>,
+    queue_brake_mode: queue_brake::Mode,
 ) -> (
     Vec<PrReport>,
     bool,
@@ -1034,6 +1154,80 @@ pub(super) fn apply_pr_plans_with_poison(
         let attempts = attempts_for(ledger, &observation.repo, &pr.fact);
         let mut decision = classify_pr(&pr.fact, policy, &attempts);
         let mut reobserved: Option<Box<ObservedPr>> = None;
+        if matches!(decision, StewardDecision::ArmMergeQueue)
+            && let Some(brake) = queue_brake
+        {
+            let (previous_ejected_head, compare_is_merge_only) = if brake.engaged() {
+                match super::native_arm::read_queue_state(
+                    actions,
+                    &observation.repo,
+                    pr.fact.number,
+                )
+                .ok()
+                .map(|value| crate::pr_queue_state::explain_pr_queue_state(&value).state)
+                {
+                    Some(crate::pr_queue_state::PrQueueState::Ejected {
+                        new_head_since_removal: false,
+                        ..
+                    }) => (true, true),
+                    _ => (false, false),
+                }
+            } else {
+                (false, false)
+            };
+            match brake.admission(
+                queue_brake_mode,
+                pr.fact.number,
+                previous_ejected_head,
+                compare_is_merge_only,
+            ) {
+                QueueBrakeAdmission::Held => {
+                    return PrReport {
+                        number: pr.fact.number,
+                        head_sha: pr.fact.head_sha.clone(),
+                        decision,
+                        mutation: Some("held:queue_brake".to_owned()),
+                        error: None,
+                        blocked: super::blocked_on::Stall::default(),
+                        required_checks: Vec::new(),
+                    };
+                }
+                QueueBrakeAdmission::WouldHold => {
+                    return PrReport {
+                        number: pr.fact.number,
+                        head_sha: pr.fact.head_sha.clone(),
+                        decision,
+                        mutation: Some("would_brake".to_owned()),
+                        error: None,
+                        blocked: super::blocked_on::Stall::default(),
+                        required_checks: Vec::new(),
+                    };
+                }
+                QueueBrakeAdmission::WouldRefuseReadmit => {
+                    return PrReport {
+                        number: pr.fact.number,
+                        head_sha: pr.fact.head_sha.clone(),
+                        decision,
+                        mutation: Some("would_refuse_readmit".to_owned()),
+                        error: None,
+                        blocked: super::blocked_on::Stall::default(),
+                        required_checks: Vec::new(),
+                    };
+                }
+                QueueBrakeAdmission::RefuseReadmit => {
+                    return PrReport {
+                        number: pr.fact.number,
+                        head_sha: pr.fact.head_sha.clone(),
+                        decision,
+                        mutation: Some("held:queue_brake (merge-only re-admit)".to_owned()),
+                        error: None,
+                        blocked: super::blocked_on::Stall::default(),
+                        required_checks: Vec::new(),
+                    };
+                }
+                QueueBrakeAdmission::Allowed => {}
+            }
+        }
         // Every open PR on the base, owned or not, on every merge path:
         // an arm or queue entry whose current head the approval gate does
         // not admit is withdrawn before anything else acts on it. See

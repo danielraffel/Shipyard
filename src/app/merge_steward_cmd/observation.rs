@@ -1817,6 +1817,64 @@ pub(super) fn completed_merge_group_runs(
     Ok(runs)
 }
 
+/// Completed merge-group runs retained for the admission queue brake. Unlike
+/// the dwell diagnostic, this keeps every failed group in the bounded hour so
+/// two distinct queue refs can engage the brake.
+pub(super) fn queue_brake_merge_group_runs(
+    actions: &GitHubActions,
+    repo: &str,
+    base: &str,
+    since: DateTime<Utc>,
+    deadline: Option<Instant>,
+) -> Result<Vec<StewardRun>, String> {
+    let argv = vec![
+        "api".to_owned(),
+        completed_merge_group_runs_query(repo, since),
+    ];
+    let value = if let Some(deadline) = deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(Vec::new());
+        }
+        gh_json_timeout(actions, &argv, "completed merge-group runs", remaining)?
+    } else {
+        gh_json(actions, &argv, "completed merge-group runs")?
+    };
+    let rows = value
+        .get("workflow_runs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "completed merge-group response missing workflow_runs".to_owned())?;
+    let mut candidates = rows
+        .iter()
+        .filter(|row| {
+            row.get("event").and_then(Value::as_str) == Some("merge_group")
+                && row.get("status").and_then(Value::as_str) == Some("completed")
+                && row
+                    .get("head_branch")
+                    .and_then(Value::as_str)
+                    .is_some_and(|branch| merge_group_branch_matches_base(branch, base))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| {
+        right
+            .get("created_at")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .cmp(left.get("created_at").and_then(Value::as_str).unwrap_or(""))
+    });
+    let mut runs = Vec::new();
+    for row in candidates.into_iter().take(MAX_COMPLETED_MERGE_GROUP_RUNS) {
+        let mut run = parse_run(row)
+            .ok_or_else(|| "completed merge-group response contained malformed run".to_owned())?;
+        run.jobs = match deadline {
+            Some(deadline) => fetch_run_jobs_before(actions, repo, run.id, deadline)?,
+            None => fetch_run_jobs(actions, repo, run.id)?,
+        };
+        runs.push(run);
+    }
+    Ok(runs)
+}
+
 pub(super) fn completed_merge_group_runs_query(repo: &str, since: DateTime<Utc>) -> String {
     format!(
         "repos/{repo}/actions/runs?event=merge_group&status=completed&created=%3E{}&per_page=100",

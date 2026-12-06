@@ -276,6 +276,8 @@ fn run_with(fixture: &Fixture, mut ledger: StewardLedger) -> Outcome {
             None,
             None,
             None,
+            None,
+            crate::merge_steward::queue_brake::Mode::Off,
         );
     Outcome {
         report: reports[0].clone(),

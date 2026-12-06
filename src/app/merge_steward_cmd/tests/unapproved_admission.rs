@@ -449,6 +449,8 @@ fn run_poisoned(
             poison,
             None,
             None,
+            None,
+            crate::merge_steward::queue_brake::Mode::Off,
         );
     Outcome {
         unhealthy,

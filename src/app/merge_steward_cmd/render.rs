@@ -46,6 +46,9 @@ pub(super) fn render_report<W: Write>(
             }
         )
         .map_err(|error| io_failure(&error))?;
+        if let Some(brake) = &repo.queue_brake {
+            writeln!(stdout, "  brake={brake}").map_err(|error| io_failure(&error))?;
+        }
         if let Some(api) = &repo.api_calls {
             writeln!(
                 stdout,

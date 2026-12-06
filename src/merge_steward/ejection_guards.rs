@@ -98,6 +98,8 @@ pub const UNSTABLE_ADVISORY_CHECKS_KEY: &str = "unstable_advisory_checks";
 pub const REPAIR_UNSTABLE_REDS_KEY: &str = "repair_unstable_reds";
 /// `[auto_merge]` key naming the bots in [`EjectionGuards::adopt_bot_authors`].
 pub const ADOPT_BOT_AUTHORS_KEY: &str = "adopt_bot_authors";
+/// `[auto_merge.queue_brake] mode`.
+pub const QUEUE_BRAKE_KEY: &str = "queue_brake";
 
 /// What the steward does when the same required check fails the same way on
 /// many open pull requests (`[auto_merge] red_everywhere`).
@@ -147,6 +149,8 @@ impl RedEverywhereMode {
     reason = "each bool is one independent [auto_merge] switch read from the base config"
 )]
 pub struct EjectionGuards {
+    /// Repeated merge-group failure admission brake.
+    pub queue_brake: crate::merge_steward::queue_brake::Mode,
     /// Generated-path globs from the base config.
     pub generated_paths: Vec<String>,
     /// Defer an admission that shares a generated path with a queued entry.
@@ -230,6 +234,7 @@ impl EjectionGuards {
     #[must_use]
     pub fn for_base(merge_queue: bool) -> Self {
         Self {
+            queue_brake: crate::merge_steward::queue_brake::Mode::Off,
             generated_paths: Vec::new(),
             batch_guard: merge_queue,
             red_outranks_pending: merge_queue,
@@ -293,6 +298,7 @@ impl EjectionGuards {
                 .and_then(toml::Value::as_bool)
                 .unwrap_or(default)
         };
+        guards.queue_brake = crate::merge_steward::queue_brake::mode_from_table(table);
         if let Some(value) = section.get(UNSTABLE_ADVISORY_CHECKS_KEY) {
             guards.unstable_advisory_checks = parse_check_names(value);
             if guards.unstable_advisory_checks.is_none() {
