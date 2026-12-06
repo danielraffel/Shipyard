@@ -161,7 +161,14 @@ impl State {
 
     #[must_use]
     pub fn engaged(&self) -> bool {
-        !self.groups.is_empty()
+        // One failed group is only a record; the brake needs two distinct
+        // pull requests' groups.
+        self.groups
+            .iter()
+            .map(|group| group.pr_number)
+            .collect::<BTreeSet<_>>()
+            .len()
+            >= 2
     }
 
     /// Decide admission. The caller supplies the steward's authoritative
@@ -315,15 +322,15 @@ mod tests {
         let mut state = State {
             engagement_id: 9,
             required_check: "macos".into(),
-            groups: vec![group(1, "macos", 1)],
-            engaged_at: group(1, "macos", 1).concluded_at,
+            groups: vec![group(1, "macos", 1), group(2, "macos", 2)],
+            engaged_at: group(2, "macos", 2).concluded_at,
         };
         assert!(!state.release_marker(8, "8"));
         assert!(state.engaged());
         assert!(state.release_marker(9, "9"));
         assert!(!state.engaged());
-        state.groups = vec![group(1, "macos", 1)];
-        assert!(state.release_success("macos", group(2, "macos", 2).concluded_at));
+        state.groups = vec![group(1, "macos", 1), group(2, "macos", 2)];
+        assert!(state.release_success("macos", group(3, "macos", 3).concluded_at));
     }
 
     #[test]

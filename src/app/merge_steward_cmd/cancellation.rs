@@ -141,7 +141,9 @@ fn queue_brake_for_pass(
         deadline,
     )
     .unwrap_or_default();
-    for run in runs {
+    // The listing is newest first; the brake observes failures in the order
+    // they happened.
+    for run in runs.into_iter().rev() {
         let Ok(concluded_at) = DateTime::parse_from_rfc3339(&run.created_at) else {
             continue;
         };
@@ -675,18 +677,16 @@ pub(super) fn apply_repo_plan(
     }
     // The backstop acts only on pull requests the steward declines to own, so
     // it can never contend with the enqueue path above. See `native_arm`.
-    let (native_arm_status, native_arm_failed) = if queue_brake_state
-        .as_ref()
-        .is_some_and(queue_brake::State::engaged)
+    // Shadow mode never changes a decision: only `apply` holds the backstop.
+    let (native_arm_status, native_arm_failed) = if queue_brake_mode == queue_brake::Mode::Apply
+        && queue_brake_state
+            .as_ref()
+            .is_some_and(queue_brake::State::engaged)
         && args.arm_unqueued
     {
         (
             super::native_arm::NativeArmRepoStatus {
-                policy: if queue_brake_mode == queue_brake::Mode::Shadow {
-                    "would_brake: nothing armed this pass".to_owned()
-                } else {
-                    "held:queue_brake: nothing armed this pass".to_owned()
-                },
+                policy: "held:queue_brake: nothing armed this pass".to_owned(),
                 results: Vec::new(),
             },
             false,
@@ -1192,27 +1192,20 @@ pub(super) fn apply_pr_plans_with_poison(
                         required_checks: Vec::new(),
                     };
                 }
+                // Shadow mode logs what apply mode would do and changes no
+                // decision: the pull request proceeds exactly as with the
+                // brake off.
                 QueueBrakeAdmission::WouldHold => {
-                    return PrReport {
-                        number: pr.fact.number,
-                        head_sha: pr.fact.head_sha.clone(),
-                        decision,
-                        mutation: Some("would_brake".to_owned()),
-                        error: None,
-                        blocked: super::blocked_on::Stall::default(),
-                        required_checks: Vec::new(),
-                    };
+                    eprintln!(
+                        "would_brake: {}#{} (shadow, nothing held)",
+                        observation.repo, pr.fact.number
+                    );
                 }
                 QueueBrakeAdmission::WouldRefuseReadmit => {
-                    return PrReport {
-                        number: pr.fact.number,
-                        head_sha: pr.fact.head_sha.clone(),
-                        decision,
-                        mutation: Some("would_refuse_readmit".to_owned()),
-                        error: None,
-                        blocked: super::blocked_on::Stall::default(),
-                        required_checks: Vec::new(),
-                    };
+                    eprintln!(
+                        "would_refuse_readmit: {}#{} (shadow, nothing held)",
+                        observation.repo, pr.fact.number
+                    );
                 }
                 QueueBrakeAdmission::RefuseReadmit => {
                     return PrReport {

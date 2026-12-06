@@ -261,6 +261,8 @@ mod next_action;
 mod observation;
 mod poison_pause;
 #[cfg(unix)]
+mod queue_brake;
+#[cfg(unix)]
 mod recovery;
 #[cfg(unix)]
 mod retired_tables;
