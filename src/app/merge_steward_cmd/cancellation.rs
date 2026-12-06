@@ -326,6 +326,11 @@ pub(super) fn apply_repo_plan(
     let mut stall_lines = stall_pass.lines();
     stall_lines.extend(stall_pass.defect_fix.lines());
     if args.apply {
+        stall_lines.extend(super::merge_group_stall::settle_intents(
+            ledger,
+            &observation.repo,
+            &observation.merge_group_heads,
+        ));
         stall_lines.extend(super::merge_group_stall::retry_comments(
             ledger,
             &observation.repo,

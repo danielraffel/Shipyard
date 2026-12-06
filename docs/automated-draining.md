@@ -1028,7 +1028,10 @@ every rebuilt group dequeues one at most, and the rest read
 dequeue the steward saves an `intent` receipt in its ledger and appends the
 `defect-fix` line to `queue-removals.jsonl` (write-ahead); a pass that stops
 after the dequeue is settled by the next one from one re-read, without a
-second dequeue. A receipt or line that cannot be written stops the dequeue.
+second dequeue. An `intent` whose pull request is no longer queued at that
+group head by the next pass is settled from that pass's queue read
+(`settled: ...`, no comment, since the steward cannot tell its own dequeue
+from GitHub's). A receipt or line that cannot be written stops the dequeue.
 
 A head removed for a defect stays out. The ghapp queue-removal guard records
 every removal it allows in `$XDG_STATE_HOME/shipyard/queue-removals.jsonl`

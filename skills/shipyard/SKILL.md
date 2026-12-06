@@ -6507,7 +6507,9 @@ A doomed reported failure reads `merge_group_failed:<context>` (loop state
 `REPORTED_FAILURE_WINDOW_MINUTES` (`doomed_group_capped`), and saves an
 `intent` receipt (`Acts::save`) and the `queue-removals.jsonl` line before
 the dequeue; a resumed `intent` whose entry left the queue settles as
-`dequeued` without a second dequeue.
+`dequeued` without a second dequeue, and `settle_intents` settles an
+`intent` whose pull request is no longer queued at that group head
+(`settled: ...`, no comment).
 `[merge_queue] dequeue_doomed_groups` (`EjectionGuards::dequeue_doomed_groups`,
 default dry-run with a merge queue, typo keeps dry-run in
 `dequeue_doomed_groups_error`): `decide` dequeues doomed entries only, after a

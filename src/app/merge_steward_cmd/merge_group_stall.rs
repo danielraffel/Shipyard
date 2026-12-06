@@ -1304,7 +1304,8 @@ fn recent_reported_dequeue<'a>(
         key.starts_with(&prefix)
             && receipt.reported
             && receipt.context.as_deref() == Some(context)
-            && matches!(receipt.outcome.as_str(), "intent" | "dequeued")
+            && (matches!(receipt.outcome.as_str(), "intent" | "dequeued")
+                || receipt.outcome.starts_with("settled"))
             && DateTime::parse_from_rfc3339(&receipt.at).is_ok_and(|at| {
                 now - at.with_timezone(&Utc)
                     < chrono::Duration::minutes(REPORTED_FAILURE_WINDOW_MINUTES)
@@ -1616,6 +1617,47 @@ pub(super) fn removal_reason(failed: &FailedProducer) -> &'static str {
     } else {
         "merge group can never finish: a required context's producing run failed"
     }
+}
+
+/// Settle every `intent` receipt of `repo` whose entry has left the queue:
+/// a pass stopped between saving the intent and recording the outcome, and
+/// this pass's queue read (`queued`: pull request to merge group head) no
+/// longer has that pull request at that group head. Whether the steward's
+/// dequeue or GitHub removed it cannot be told apart, so no comment is
+/// posted; the `defect-fix` line written before the dequeue already holds
+/// the head. An entry still queued at that group head is left to
+/// [`decide`]. Returns report lines.
+pub(super) fn settle_intents(
+    ledger: &mut StewardLedger,
+    repo: &str,
+    queued: &BTreeMap<u64, String>,
+) -> Vec<String> {
+    let prefix = format!("{}#", repo.to_ascii_lowercase());
+    let mut lines = Vec::new();
+    for (key, receipt) in ledger
+        .doomed_dequeues
+        .iter_mut()
+        .filter(|(key, receipt)| key.starts_with(&prefix) && receipt.outcome == "intent")
+    {
+        let Some((pr, group)) = key
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.split_once('@'))
+            .and_then(|(pr, group)| Some((pr.parse::<u64>().ok()?, group)))
+        else {
+            continue;
+        };
+        if queued
+            .get(&pr)
+            .is_some_and(|now| now.eq_ignore_ascii_case(group))
+        {
+            continue;
+        }
+        "settled: the entry left the queue after the intent".clone_into(&mut receipt.outcome);
+        lines.push(format!(
+            "merge-group-stalled #{pr}: intent settled, the entry left the queue"
+        ));
+    }
+    lines
 }
 
 /// Retry the comment of a dequeue whose comment failed, once per pass, with

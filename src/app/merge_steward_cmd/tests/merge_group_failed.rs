@@ -971,3 +971,27 @@ fn the_grouping_strategy_is_read_from_the_evaluated_rules() {
         None
     );
 }
+
+/// (Fable 6) An `intent` whose entry has left the queue by the next pass (the
+/// pull request is no longer queued at that group head) is settled from that
+/// pass's queue read; one still queued there is left to `decide`.
+#[test]
+fn an_intent_whose_entry_left_the_queue_is_settled_next_pass() {
+    let key = merge_group_stall::receipt_key(REPO, 1031, &group(1031));
+    let intent = || merge_group_stall::Receipt {
+        at: "2026-12-06T05:10:30Z".to_owned(),
+        outcome: "intent".to_owned(),
+        commented: false,
+        comment: None,
+        context: Some("product-quality".to_owned()),
+        reported: true,
+    };
+    let mut ledger = StewardLedger::default();
+    ledger.doomed_dequeues.insert(key.clone(), intent());
+    let still = BTreeMap::from([(1031, group(1031))]);
+    assert!(merge_group_stall::settle_intents(&mut ledger, REPO, &still).is_empty());
+    assert_eq!(ledger.doomed_dequeues[&key].outcome, "intent");
+    let lines = merge_group_stall::settle_intents(&mut ledger, REPO, &BTreeMap::new());
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(ledger.doomed_dequeues[&key].outcome.starts_with("settled"));
+}
