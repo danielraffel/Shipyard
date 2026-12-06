@@ -30,6 +30,8 @@
 //! honoured. Malformed lines are skipped and counted, never an error.
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -155,6 +157,7 @@ pub(super) fn parse(text: &str) -> (Vec<Removal>, usize) {
 }
 
 /// Read the ledger at `path` and update the steward's cache.
+#[allow(dead_code)]
 pub(super) fn read(path: &Path, cache: &mut Cache, now: DateTime<Utc>) -> Reading {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
@@ -183,6 +186,123 @@ pub(super) fn read(path: &Path, cache: &mut Cache, now: DateTime<Utc>) -> Readin
         skipped,
         ..Reading::default()
     }
+}
+
+/// Read the removal ledger from every configured host. A queue-removal guard
+/// runs on the host that performed the dequeue, while the steward commonly
+/// runs elsewhere. Successful host ledgers are joined; an unreadable host is
+/// retained as an error so admission fails closed until that host is readable.
+pub(super) fn read_fleet(
+    global_dir: Option<&Path>,
+    local_path: &Path,
+    cache: &mut Cache,
+    now: DateTime<Utc>,
+) -> Reading {
+    let hosts = match global_dir {
+        Some(dir) => {
+            let config = match crate::config::LoadedConfig::load_machine_global_from_dir(
+                dir.to_path_buf(),
+            ) {
+                Ok(config) => config,
+                Err(error) => {
+                    return unreadable_cache(cache, now, format!("machine host config: {error}"));
+                }
+            };
+            match crate::capacity::parse_host_classes(&config.data) {
+                Ok(hosts) => hosts,
+                Err(error) => return unreadable_cache(cache, now, error),
+            }
+        }
+        None => Vec::new(),
+    };
+    let mut targets: Vec<Option<String>> = hosts.into_iter().map(|host| host.ssh).collect();
+    if !targets.iter().any(Option::is_none) {
+        targets.push(None);
+    }
+    targets.sort();
+    targets.dedup();
+
+    let mut removals = Vec::new();
+    let mut skipped = 0;
+    let mut errors = Vec::new();
+    for target in targets {
+        let result = match target.as_deref() {
+            None => std::fs::read_to_string(local_path)
+                .map(|text| (text, "local".to_owned()))
+                .or_else(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        Ok((String::new(), "local".to_owned()))
+                    } else {
+                        Err(error)
+                    }
+                })
+                .map_err(|error| format!("local ledger {}: {error}", local_path.display())),
+            Some(host) => read_remote(host),
+        };
+        match result {
+            Ok((text, host)) => {
+                let (mut found, bad) = parse(&text);
+                for removal in &mut found {
+                    removal.host.get_or_insert_with(|| host.clone());
+                }
+                removals.extend(found);
+                skipped += bad;
+            }
+            Err(error) => errors.push(error),
+        }
+    }
+
+    if errors.is_empty() {
+        cache.last_good_at = Some(now.to_rfc3339());
+        cache.removals = removals.clone();
+        Reading {
+            removals,
+            skipped,
+            ..Reading::default()
+        }
+    } else {
+        unreadable_cache(cache, now, errors.join("; "))
+    }
+}
+
+fn unreadable_cache(cache: &Cache, now: DateTime<Utc>, error: String) -> Reading {
+    let last_good_at = cache
+        .last_good_at
+        .as_deref()
+        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.with_timezone(&Utc));
+    Reading {
+        removals: cache.removals.clone(),
+        error: Some(error),
+        last_good_at,
+        fresh_error: last_good_at
+            .is_none_or(|at| now - at < Duration::minutes(FRESH_ERROR_MINUTES)),
+        ..Reading::default()
+    }
+}
+
+fn read_remote(host: &str) -> Result<(String, String), String> {
+    let mut command = Command::new("ssh");
+    command
+        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"])
+        .arg(host)
+        .arg("d=\"${XDG_STATE_HOME:-$HOME/.local/state}/shipyard\"; [ ! -f \"$d/queue-removals.jsonl\" ] || cat \"$d/queue-removals.jsonl\"");
+    command.stdin(Stdio::null());
+    let deadline = Instant::now() + StdDuration::from_secs(20);
+    let output =
+        crate::process::run_output_until(&mut command, deadline, "queue-removals ledger ssh")
+            .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "host {host}: ssh exited {}: {}",
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok((
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        host.to_owned(),
+    ))
 }
 
 impl Reading {
@@ -242,11 +362,11 @@ pub(super) fn refusal(removal: &Removal) -> (String, String) {
 /// `queue` (a queue-state timeline) happened after the last good read, so
 /// an unseen record could cover it.
 pub(super) fn unjudgeable(reading: &Reading, queue: &Value, head: &str) -> bool {
-    if !reading.fresh_error {
+    if reading.error.is_none() {
         return false;
     }
     let Some(last_good) = reading.last_good_at else {
-        return false;
+        return true;
     };
     // Every non-merge removal of the head, manual ones included.
     crate::head_approval::head_ejections(queue, head)

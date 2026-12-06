@@ -94,11 +94,29 @@ fn a_fresh_error_holds_only_a_head_removed_since_the_last_good_read() {
         fresh_error: false,
         ..reading
     };
-    assert!(!defect_fix_removals::unjudgeable(
+    assert!(defect_fix_removals::unjudgeable(
         &stale,
         &queue("2026-11-13T17:05:03Z"),
         &head
     ));
+}
+
+#[test]
+fn an_unreadable_configured_host_fails_closed_without_a_prior_good_read() {
+    let reading = Reading {
+        error: Some("host m5studio: unreachable".to_owned()),
+        fresh_error: true,
+        ..Reading::default()
+    };
+    let head = "e".repeat(40);
+    let queue = serde_json::json!({"data": {"repository": {"pullRequest": {
+        "timelineItems": {"nodes": [{
+            "__typename": "RemovedFromMergeQueueEvent",
+            "createdAt": "2026-12-06T14:55:49Z",
+            "beforeCommit": {"oid": head}
+        }]}
+    }}}});
+    assert!(defect_fix_removals::unjudgeable(&reading, &queue, &head));
 }
 
 /// The same hold for a removal in GitHub's real shape: `beforeCommit` is the

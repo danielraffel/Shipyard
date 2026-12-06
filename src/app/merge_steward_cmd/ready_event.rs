@@ -508,8 +508,12 @@ pub(super) fn admit_ready_event(
     // defect-fix removal blocks is refused inside the admission. The cached
     // last good read is the tick's to update.
     let mut removal_cache = ledger.removal_ledger.clone();
-    let defect_fix =
-        super::defect_fix_removals::read(&reads.defect_fix_ledger, &mut removal_cache, now);
+    let defect_fix = super::defect_fix_removals::read_fleet(
+        Some(&control.global_dir),
+        &reads.defect_fix_ledger,
+        &mut removal_cache,
+        now,
+    );
     // The base's merge groups again, under the lock: the reading above was
     // taken before it, and a pass that held the lock may have seen the base
     // turn poisoned since.
