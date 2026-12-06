@@ -1085,7 +1085,7 @@ fn a_live_claim_check_labels_the_head_commit_trailer_as_metadata() {
     let note = outcome
         .notes
         .iter()
-        .find(|note| note.contains("head commit metadata for Generous-Corp/vellum#462"))
+        .find(|note| note.contains("metadata of the head commit Generous-Corp/vellum#462"))
         .unwrap_or_else(|| panic!("{:?}", outcome.notes));
     assert!(note.contains("not proof of who pushed"), "{note}");
     assert!(

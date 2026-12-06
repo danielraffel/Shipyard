@@ -300,7 +300,7 @@ def _open_fence(text: str) -> str | None:
         mark = match.group(1)
         if opened is None:
             opened = mark
-        elif mark[0] == opened[0] and len(mark) >= len(opened) and not line.strip(mark[0]):
+        elif mark[0] == opened[0] and len(mark) >= len(opened) and not line.strip().strip(mark[0]):
             opened = None
     return opened
 

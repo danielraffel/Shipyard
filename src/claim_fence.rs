@@ -435,7 +435,7 @@ fn judge(
     for (repo, pr) in examined {
         if let Some(metadata) = head_commit_identity(io, &repo, pr) {
             notes.push(format!(
-                "claim-fence: head commit metadata for {repo}#{pr} (a trailer the committing session wrote, not proof of who pushed): {metadata}"
+                "claim-fence: metadata of the head commit {repo}#{pr} has on GitHub now, before this push lands (a trailer the committing session wrote, not proof of who pushed): {metadata}"
             ));
         }
     }

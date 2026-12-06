@@ -1912,6 +1912,15 @@ class GhappStampWiring(unittest.TestCase):
             with self.subTest(field=text), self.assertRaises(ValueError):
                 stamp.rewrite(["api", "repos/o/r/pulls/5/reviews", "-f", text, "-f", "body=x"])
 
+    def test_a_closing_fence_may_carry_trailing_spaces_or_indent(self) -> None:
+        # The marker is not wrapped in a second fence when the first one closes.
+        for body in ("see:\n```\ncode\n```  ", "x\n~~~\ncode\n   ~~~\t"):
+            with self.subTest(body=body):
+                out = stamp.stamped(body, comment=True)
+                assert out is not None
+                self.assertEqual(out.count("```") + out.count("~~~"), 2, out)
+                self.assertTrue(out.endswith(stamp.identity()), out)
+
     def test_a_graphql_input_file_needs_a_string_query(self) -> None:
         # 1995-r3-f2: an input with no string query would stay unpinned.
         with tempfile.TemporaryDirectory() as scratch:

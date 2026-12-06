@@ -64,6 +64,29 @@ class IdentityStampTests(unittest.TestCase):
                                                            if k not in {"CLAUDE_CODE_SESSION_ID", "SHIPYARD_AGENT_ID"}}, check=True)
             self.assertNotIn("Agent-Identity:", plain.read_text())
 
+    def test_commit_hook_replaces_an_older_identity_and_skips_an_unreadable_value(self) -> None:
+        hook = ROOT / ".githooks" / "prepare-commit-msg"
+        env = os.environ.copy()
+        for name in ("SHIPYARD_STAMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
+                     "CODEX_COMPANION_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID",
+                     "SHIPYARD_AGENT_ID", "SHIPYARD_PROVIDER"):
+            env.pop(name, None)
+        with tempfile.TemporaryDirectory() as directory:
+            message = pathlib.Path(directory) / "message"
+            for session in ("session-1", "session-2"):
+                env.update({"CLAUDE_CODE_SESSION_ID": session, "SHIPYARD_AGENT_ID": "agent-1"})
+                if not message.exists():
+                    message.write_text("Subject\n")
+                subprocess.run([str(hook), str(message)], env=env, check=True)
+            text = message.read_text()
+            self.assertEqual(text.count("Agent-Identity:"), 1, text)
+            self.assertIn("session=session-2", text)
+            bad = pathlib.Path(directory) / "bad"
+            bad.write_text("Subject\n")
+            env.update({"SHIPYARD_AGENT_ID": "agent one"})
+            subprocess.run([str(hook), str(bad)], env=env, check=True)
+            self.assertNotIn("Agent-Identity:", bad.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,7 +18,17 @@ else
 fi
 agent="${agent:-unknown}"
 session="${session:-unattributed}"
+# The reader accepts only plain tokens (letters, digits and `._:@/-`, at most
+# 128 bytes); a value outside that would write a trailer nobody can read.
+for value in "$agent" "$session" "$host" "$provider"; do
+    if [[ ! "$value" =~ ^[A-Za-z0-9._:@/-]{1,128}$ ]]; then
+        exit 0
+    fi
+done
 trailer="Agent-Identity: agent=${agent} session=${session} host=${host} provider=${provider}"
-if ! git interpret-trailers --parse "$message_file" | grep -Fqx "$trailer"; then
-    git interpret-trailers --in-place --where before --trailer "$trailer" "$message_file"
+# One identity per commit: an amend by another session replaces the old trailer.
+if ! git interpret-trailers --parse "$message_file" | grep -Fqx "$trailer" \
+        || [[ "$(git interpret-trailers --parse "$message_file" | grep -c '^Agent-Identity:')" != 1 ]]; then
+    git interpret-trailers --in-place --where before --if-exists replace --if-missing add \
+        --trailer "$trailer" "$message_file"
 fi
