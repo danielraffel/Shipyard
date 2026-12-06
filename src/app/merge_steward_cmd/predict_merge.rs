@@ -29,25 +29,48 @@ struct PredictConfig {
 struct MergeQueueConfig {
     #[serde(default)]
     predict_checks: Vec<PredictCheck>,
+    /// `shadow` (default) records a would-refuse; `enforce` refuses.
+    #[serde(default)]
+    predict_mode: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Outcome {
     Pass,
-    Refuse { name: String, detail: String },
+    Refuse {
+        name: String,
+        detail: String,
+        /// False in shadow mode: record, do not refuse.
+        enforce: bool,
+    },
     Warning(String),
     Disabled,
 }
 
 pub(super) type Cache = HashMap<(String, String), Outcome>;
 
-fn config(cwd: &Path) -> Result<Vec<PredictCheck>, String> {
+/// The local checkout of `repo` this steward runs in, when there is one: the
+/// current directory, if its `origin` names `repo`. Without one the prediction
+/// cannot run and admission proceeds as before.
+pub(super) fn local_root(repo: &str) -> Option<PathBuf> {
+    let root = std::env::current_dir().ok()?;
+    let origin = run_git(&root, &["remote", "get-url", "origin"]).ok()?;
+    let origin = origin.trim_end_matches(".git");
+    (origin.ends_with(&format!("/{repo}")) || origin.ends_with(&format!(":{repo}"))).then_some(root)
+}
+
+fn config(cwd: &Path) -> Result<(Vec<PredictCheck>, bool), String> {
     let path = cwd.join(".shipyard/config.toml");
     let text =
         fs::read_to_string(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
     let parsed: PredictConfig =
         toml::from_str(&text).map_err(|e| format!("invalid predict_checks config: {e}"))?;
-    Ok(parsed.merge_queue.predict_checks)
+    let enforce = match parsed.merge_queue.predict_mode.as_str() {
+        "" | "shadow" => false,
+        "enforce" => true,
+        other => return Err(format!("unknown predict_mode `{other}`")),
+    };
+    Ok((parsed.merge_queue.predict_checks, enforce))
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
@@ -88,7 +111,8 @@ fn check_tree(tree: &Path, check: &PredictCheck) -> Outcome {
                 .unwrap_or_default();
             Outcome::Refuse {
                 name: check.name.clone(),
-                detail: format!("exit {}; {}", status, output),
+                detail: format!("exit {status}; {output}"),
+                enforce: true,
             }
         }
         Ok(None) => {
@@ -112,8 +136,8 @@ pub(super) fn evaluate(cwd: &Path, head: &str, base: &str, cache: &mut Cache) ->
     if let Some(outcome) = cache.get(&key) {
         return outcome.clone();
     }
-    let checks = match config(cwd) {
-        Ok(checks) => checks,
+    let (checks, enforce) = match config(cwd) {
+        Ok(parsed) => parsed,
         Err(error) => {
             let outcome = Outcome::Warning(error);
             cache.insert(key, outcome.clone());
@@ -156,9 +180,16 @@ pub(super) fn evaluate(cwd: &Path, head: &str, base: &str, cache: &mut Cache) ->
             )));
         }
         for check in &checks {
-            match check_tree(&tree, check) {
-                Outcome::Pass => continue,
-                other => return Ok(other),
+            if let other @ (Outcome::Refuse { .. } | Outcome::Warning(_)) = check_tree(&tree, check)
+            {
+                return Ok(match other {
+                    Outcome::Refuse { name, detail, .. } => Outcome::Refuse {
+                        name,
+                        detail,
+                        enforce,
+                    },
+                    other => other,
+                });
             }
         }
         Ok(Outcome::Pass)
@@ -167,7 +198,7 @@ pub(super) fn evaluate(cwd: &Path, head: &str, base: &str, cache: &mut Cache) ->
         cwd,
         &["worktree", "remove", "--force", tree.to_str().unwrap_or("")],
     );
-    let outcome = result.unwrap_or_else(|error| Outcome::Warning(error));
+    let outcome = result.unwrap_or_else(Outcome::Warning);
     cache.insert(key, outcome.clone());
     outcome
 }

@@ -95,6 +95,11 @@ pub(super) struct NativeArmResult {
     /// A real failure, as opposed to a refusal that is agreement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) error: Option<String>,
+    /// `would_refuse_predicted_merge_failure:<name>` when the merged-base
+    /// prediction would have refused this head but ran in shadow mode, so the
+    /// candidate went on to be judged and armed as usual.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) predicted: Option<String>,
 }
 
 /// Whether the steward itself will never act on this pull request, making it
@@ -293,6 +298,7 @@ pub(super) fn apply_native_arm_backstop_under<A: ArmAuthority>(
     let mut results = Vec::new();
     let mut carried = super::carried_commits::PassCache::default();
     let mut prediction_cache = super::predict_merge::Cache::default();
+    let predict_root = super::predict_merge::local_root(&observation.repo);
     for pr in &candidates {
         if authority
             .as_ref()
@@ -310,6 +316,7 @@ pub(super) fn apply_native_arm_backstop_under<A: ArmAuthority>(
             &mut carried,
             &mut prediction_cache,
             observation.base_sha.as_deref(),
+            predict_root.as_deref(),
             autonomy,
         );
         unhealthy |= result.error.is_some();
@@ -345,6 +352,7 @@ fn held_by_uncertainty(pr: &ObservedPr) -> NativeArmResult {
                 .to_owned(),
         }),
         error: None,
+        predicted: None,
     }
 }
 
@@ -444,6 +452,7 @@ fn required_green_despite_blocked(
 
 /// Confirm one candidate authoritatively, then arm it when `apply`.
 #[allow(clippy::too_many_lines)] // One candidate, in order; each check is a call.
+#[allow(clippy::too_many_arguments)] // Each input is a distinct pass-level handle.
 fn consider_candidate(
     actions: &GitHubActions,
     repo: &str,
@@ -453,37 +462,54 @@ fn consider_candidate(
     carried: &mut super::carried_commits::PassCache,
     prediction_cache: &mut super::predict_merge::Cache,
     base_sha: Option<&str>,
+    predict_root: Option<&Path>,
+    autonomy: Option<&super::autonomy_pass::Control>,
+) -> NativeArmResult {
+    let number = pr.fact.number;
+    let head_sha = pr.fact.head_sha.clone();
+    let mut predicted = None;
+    if let Some(base_sha) = base_sha
+        && let Some(root) = predict_root
+        && let super::predict_merge::Outcome::Refuse {
+            name,
+            detail,
+            enforce,
+        } = super::predict_merge::evaluate(root, &head_sha, base_sha, prediction_cache)
+    {
+        if enforce {
+            return NativeArmResult {
+                number,
+                head_sha,
+                outcome: "skipped".to_owned(),
+                skip: Some(ArmSkip::Unknown {
+                    detail: format!("predicted_merge_failure:{name}: {detail}"),
+                }),
+                error: None,
+                predicted: None,
+            };
+        }
+        predicted = Some(format!("would_refuse_predicted_merge_failure:{name}"));
+    }
+    let mut result = consider_candidate_judged(actions, repo, base, pr, apply, carried, autonomy);
+    result.predicted = predicted;
+    result
+}
+
+/// The candidate's queue-state, approval and arm judgement, once the
+/// merged-base prediction has let it through.
+#[allow(clippy::too_many_lines)] // One candidate, in order; each check is a call.
+fn consider_candidate_judged(
+    actions: &GitHubActions,
+    repo: &str,
+    base: &str,
+    pr: &ObservedPr,
+    apply: bool,
+    carried: &mut super::carried_commits::PassCache,
     autonomy: Option<&super::autonomy_pass::Control>,
 ) -> NativeArmResult {
     let clamped = autonomy.is_some_and(super::autonomy_pass::Control::clamped);
     let number = pr.fact.number;
     let head_sha = pr.fact.head_sha.clone();
-    if let Some(base_sha) = base_sha {
-        match super::predict_merge::evaluate(Path::new("."), &head_sha, base_sha, prediction_cache)
-        {
-            super::predict_merge::Outcome::Refuse { name, detail } => {
-                if !apply {
-                    return NativeArmResult {
-                        number,
-                        head_sha,
-                        outcome: format!("would_refuse_predicted_merge_failure:{name}"),
-                        skip: None,
-                        error: Some(detail),
-                    };
-                }
-                return NativeArmResult {
-                    number,
-                    head_sha,
-                    outcome: "skipped".to_owned(),
-                    skip: Some(ArmSkip::Unknown {
-                        detail: format!("predicted_merge_failure:{name}: {detail}"),
-                    }),
-                    error: None,
-                };
-            }
-            _ => {}
-        }
-    }
     let queue = match read_queue_state(actions, repo, number) {
         Ok(value) => value,
         Err(detail) => {
@@ -499,6 +525,7 @@ fn consider_candidate(
                 error: Some(format!(
                     "PR #{number} merge-queue state unreadable; refusing to arm blind: {detail}"
                 )),
+                predicted: None,
             };
         }
     };
@@ -567,6 +594,7 @@ fn consider_candidate(
                         error: Some(format!(
                             "PR #{number} head approval unreadable; refusing to arm blind: {detail}"
                         )),
+                        predicted: None,
                     };
                 }
             }
@@ -580,6 +608,7 @@ fn consider_candidate(
             outcome: "skipped".to_owned(),
             skip: Some(skip),
             error: None,
+            predicted: None,
         },
         ArmVerdict::Arm if !apply => NativeArmResult {
             number,
@@ -592,6 +621,7 @@ fn consider_candidate(
             .to_owned(),
             skip: None,
             error: None,
+            predicted: None,
         },
         ArmVerdict::Arm => {
             // A clamp written since the pass started stops a re-enqueue.
@@ -606,6 +636,7 @@ fn consider_candidate(
                         detail: format!("autonomy clamp: {why}"),
                     }),
                     error: None,
+                    predicted: None,
                 };
             }
             arm(actions, number, head_sha, &pr.node_id, same_head)
@@ -638,6 +669,7 @@ fn tier_verdict(
             error: Some(format!(
                 "PR #{number} test tier unreadable; refusing to arm blind: {detail}"
             )),
+            predicted: None,
         })),
     }
 }
@@ -668,6 +700,7 @@ fn same_head_verdict(
             outcome: "skipped".to_owned(),
             skip: Some(ArmSkip::Unknown { detail }),
             error,
+            predicted: None,
         })
     };
     let queue_head = queue
@@ -742,6 +775,7 @@ fn arm(
                 detail: "pull request node ID unavailable".to_owned(),
             }),
             error: None,
+            predicted: None,
         };
     }
     // Always bound to the head this pass observed and validated: the `ghapp`
@@ -764,6 +798,7 @@ fn arm(
             }),
             head_sha,
             error: None,
+            predicted: None,
         };
     }
     let args = arm_mutation_args_at_head(node_id, &head_sha);
@@ -779,6 +814,7 @@ fn arm(
             head_sha,
             skip: None,
             error: None,
+            predicted: None,
         },
         Ok(raw) => NativeArmResult {
             number,
@@ -789,6 +825,7 @@ fn arm(
                 "PR #{number} arm request returned no armed pull request: {}",
                 first_graphql_error(&raw).unwrap_or_else(|| "no errors reported".to_owned())
             )),
+            predicted: None,
         },
         Err(error) => {
             let detail = error.to_string();
@@ -803,6 +840,7 @@ fn arm(
                         detail: format!("queue-arm guard declined it: {detail}"),
                     }),
                     error: None,
+                    predicted: None,
                 }
             } else {
                 NativeArmResult {
@@ -811,6 +849,7 @@ fn arm(
                     outcome: "skipped".to_owned(),
                     skip: None,
                     error: Some(format!("PR #{number} could not be armed: {detail}")),
+                    predicted: None,
                 }
             }
         }

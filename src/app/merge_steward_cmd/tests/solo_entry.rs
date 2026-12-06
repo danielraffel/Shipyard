@@ -1577,6 +1577,7 @@ fn the_backstops_arms_are_recorded_only_for_a_configured_repository() {
         outcome: outcome.to_owned(),
         skip: None,
         error: None,
+        predicted: None,
     };
     let observation = observation_with(vec![
         product_pr(),

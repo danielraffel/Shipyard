@@ -1581,3 +1581,122 @@ fn a_clamp_written_mid_pass_stops_the_backstop_re_arm() {
     let calls = std::fs::read_to_string(temp.path().join("calls.log")).expect("log");
     assert!(!calls.contains("enablePullRequestAutoMerge"), "{calls}");
 }
+
+// ---------------------------------------------------------------------------
+// Merged-base prediction at the candidate hook
+// ---------------------------------------------------------------------------
+
+/// A checkout where `main` forbids a file that the head branch's own tree
+/// never trips over: the head passes `test ! -e forbidden` alone and fails once
+/// merged with a base that has since gained `forbidden`. Returns the checkout
+/// root and the current base sha.
+#[cfg(unix)]
+fn merged_failure_checkout(temp: &tempfile::TempDir, config: &str) -> (std::path::PathBuf, String) {
+    fn git(root: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.email=a@b", "-c", "user.name=a"])
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+    let root = temp.path().join("checkout");
+    std::fs::create_dir_all(root.join(".shipyard")).expect("dirs");
+    git(&root, &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join(".shipyard/config.toml"), config).expect("config");
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "base"]);
+    git(&root, &["checkout", "-q", "-b", "feature"]);
+    std::fs::write(root.join("feature"), "x").expect("feature");
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "head"]);
+    git(&root, &["checkout", "-q", "main"]);
+    std::fs::write(root.join("forbidden"), "x").expect("forbidden");
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "base moves"]);
+    let base = git(&root, &["rev-parse", "main"]);
+    let head = git(&root, &["rev-parse", "feature"]);
+    // The head the fake `gh` and the PR row both name.
+    std::fs::write(temp.path().join("head"), &head).expect("head");
+    (root, base)
+}
+
+#[cfg(unix)]
+fn consider_with_prediction(config: &str) -> (super::NativeArmResult, String) {
+    let temp = tempfile::tempdir().expect("temp");
+    let (root, base) = merged_failure_checkout(&temp, config);
+    let head = std::fs::read_to_string(temp.path().join("head")).expect("head");
+    let log = temp.path().join("calls.log");
+    let script = never_armed_then_arms(&log.display().to_string()).replace(&"a".repeat(40), &head);
+    let actions = fake_gh(&temp, &script);
+    let pr = pr_row(&serde_json::json!({ "headRefOid": head }));
+    let result = super::consider_candidate(
+        &actions,
+        "owner/repo",
+        "main",
+        &pr,
+        true,
+        &mut crate::app::merge_steward_cmd::carried_commits::PassCache::default(),
+        &mut crate::app::merge_steward_cmd::predict_merge::Cache::default(),
+        Some(&base),
+        Some(&root),
+        None,
+    );
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    (result, calls)
+}
+
+#[cfg(unix)]
+const FAILS_MERGED: &str = "[merge_queue]\npredict_checks=[{name='no-forbidden',command='test ! -e forbidden',timeout_secs=20}]\n";
+
+#[cfg(unix)]
+#[test]
+fn enforce_refuses_a_head_that_fails_merged_with_base_and_arms_nothing() {
+    let (result, calls) =
+        consider_with_prediction(&format!("{FAILS_MERGED}predict_mode='enforce'\n"));
+    assert_eq!(result.outcome, "skipped", "{result:?}");
+    let detail = format!("{:?}", result.skip);
+    assert!(
+        detail.contains("predicted_merge_failure:no-forbidden"),
+        "{detail}"
+    );
+    assert!(!calls.contains("enablePullRequestAutoMerge"), "{calls}");
+}
+
+#[cfg(unix)]
+#[test]
+fn shadow_records_the_would_refuse_and_still_arms() {
+    for config in [
+        FAILS_MERGED.to_owned(),
+        format!("{FAILS_MERGED}predict_mode='shadow'\n"),
+    ] {
+        let (result, calls) = consider_with_prediction(&config);
+        assert_eq!(result.outcome, "armed", "{result:?}");
+        assert_eq!(
+            result.predicted.as_deref(),
+            Some("would_refuse_predicted_merge_failure:no-forbidden")
+        );
+        assert!(calls.contains("enablePullRequestAutoMerge"), "{calls}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_passing_check_arms_with_no_record() {
+    let config = "[merge_queue]\npredict_mode='enforce'\npredict_checks=[{name='ok',command='true',timeout_secs=20}]\n";
+    let (result, _) = consider_with_prediction(config);
+    assert_eq!(result.outcome, "armed", "{result:?}");
+    assert_eq!(result.predicted, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_check_that_times_out_still_arms_even_under_enforce() {
+    let config = "[merge_queue]\npredict_mode='enforce'\npredict_checks=[{name='slow',command='sleep 30',timeout_secs=1}]\n";
+    let (result, calls) = consider_with_prediction(config);
+    assert_eq!(result.outcome, "armed", "{result:?}");
+    assert_eq!(result.predicted, None);
+    assert!(calls.contains("enablePullRequestAutoMerge"), "{calls}");
+}

@@ -17,7 +17,10 @@ platforms = ["macos", "linux", "windows"]
 # Cheap checks run against the exact tree produced by merging a candidate with
 # the current base before native auto-merge can enqueue it.  A failed command
 # refuses admission; timeout, crash, and merge-conflict results remain warnings.
+# predict_mode: "shadow" (default) records would_refuse_predicted_merge_failure:<name>
+# and still arms; "enforce" refuses the head.
 [merge_queue]
+predict_mode = "shadow"
 predict_checks = [
   { name = "format", command = "cargo fmt --all --check", timeout_secs = 120 },
 ]
