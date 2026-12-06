@@ -104,7 +104,7 @@ fn resolve_repo(
 }
 
 fn validate_sha(head: &str) -> Result<(), CliFailure> {
-    if head.len() != 40 || !head.chars().all(|ch| ch.is_ascii_hexdigit()) {
+    if head.len() != 40 && head.len() != 64 || !head.chars().all(|ch| ch.is_ascii_hexdigit()) {
         return Err(CliFailure::new(
             2,
             format!("--head must be a full 40-character commit sha, not {head:?}"),
@@ -135,7 +135,7 @@ fn live_pull(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim();
-    if live.len() != 40 || !live.chars().all(|ch| ch.is_ascii_hexdigit()) {
+    if live.len() != 40 && live.len() != 64 || !live.chars().all(|ch| ch.is_ascii_hexdigit()) {
         return Err(CliFailure::new(2, format!("PR #{pr} has no readable head")));
     }
     let base = pull

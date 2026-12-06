@@ -163,7 +163,7 @@ pub(super) fn run<W: Write>(
         return Err(CliFailure::new(2, "--decision applies to --release-hold"));
     }
     if let Some(head) = &args.head
-        && !(head.len() == 40 && head.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        && !valid_head(head)
     {
         return Err(CliFailure::new(
             2,
@@ -191,6 +191,10 @@ pub(super) fn run<W: Write>(
         return Ok(ExitCode::SUCCESS);
     }
     act_and_audit(io, target, &decision, actor, args.json, stdout)
+}
+
+fn valid_head(head: &str) -> bool {
+    crate::object_id::is_full_object_id(head)
 }
 
 /// Perform the decided act, bound to its head, then audit it once: one

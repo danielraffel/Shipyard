@@ -60,7 +60,7 @@ fn fast_forward_adoption_with(
 }
 
 fn is_full_sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn git_is_ancestor(cwd: &Path, ancestor: &str, descendant: &str) -> bool {

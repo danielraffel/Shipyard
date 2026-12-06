@@ -88,14 +88,14 @@ AGENT_ENV = "SHIPYARD_AGENT_ID"
 # Same pattern as queue-arm-guard's _MARKER and src/head_approval.rs marker_verdict.
 # Used only when queue-arm-guard's own marker_verdict cannot be loaded.
 _MARKER = re.compile(
-    r"^[ \t]*(?:reviewed:[ \t]*([0-9a-f]{40})"
-    r"|verdict:[ \t]*(APPROVE|HOLD)[ \t]+head:[ \t]*([0-9a-f]{40}))[ \t]*$"
+    r"^[ \t]*(?:reviewed:[ \t]*((?:[0-9a-f]{64}|[0-9a-f]{40}))"
+    r"|verdict:[ \t]*(APPROVE|HOLD)[ \t]+head:[ \t]*((?:[0-9a-f]{64}|[0-9a-f]{40})))[ \t]*$"
 )
 # Same pattern as queue-arm-guard's _RULING: the adversary's ruling, stamped so
 # must-review can trust who ruled, and a verdict to no guard. Used only when
 # queue-arm-guard's own marker_ruling cannot be loaded.
 _RULING = re.compile(
-    r"^[ \t]*adversarial-ruling:[ \t]*(OK|FIX-FIRST|BLOCK)[ \t]+head:[ \t]*([0-9a-f]{40})[ \t]*$"
+    r"^[ \t]*adversarial-ruling:[ \t]*(OK|FIX-FIRST|BLOCK)[ \t]+head:[ \t]*((?:[0-9a-f]{64}|[0-9a-f]{40}))[ \t]*$"
 )
 # Any stamp already in a body, whole line or inline. The stamper replaces it:
 # the arm guard checks the stamp's host against the `session:` line, so a

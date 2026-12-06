@@ -23,6 +23,8 @@ import time
 from contextlib import contextmanager
 from typing import Any, Sequence
 
+from git_object_id import is_full_object_id
+
 try:
     import merge_receipt_handoff as receipt_handoff
 except ModuleNotFoundError:  # pragma: no cover - direct managed script has a sibling module
@@ -593,8 +595,7 @@ def consume_authenticated_strata(card: dict[str, Any], *, repo: str | None = Non
         card["missing_strata"] = list(REQUIRED_STRATA)
         card["provenance_status"] = "unverified_organic_input"
         return card
-    if payload.get("unit") != "job" or not isinstance(payload.get("source_head"), str) \
-            or not re.fullmatch(r"[0-9a-fA-F]{40}", payload["source_head"]) \
+    if payload.get("unit") != "job" or not is_full_object_id(payload.get("source_head")) \
             or not isinstance(payload.get("generated_at"), str):
         card["strata"] = unavailable
         card["missing_strata"] = list(REQUIRED_STRATA)

@@ -407,7 +407,7 @@ static USES_LINE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid uses regex")
 });
 static SHA_REF: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[0-9a-f]{40}$").expect("valid sha regex"));
+    LazyLock::new(|| Regex::new(r"^(?:[0-9a-f]{64}|[0-9a-f]{40})$").expect("valid sha regex"));
 static EXACT_TAG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^v?\d+\.\d+\.\d+$").expect("valid tag regex"));
 static VERSION_COMMENT: LazyLock<Regex> =

@@ -378,7 +378,7 @@ pub fn base_tip(run_gh: RunGh<'_>, repo: &str, base: &str) -> Result<String, Str
         ".object.sha",
     ))?;
     let tip = tip.trim().to_ascii_lowercase();
-    if tip.len() != 40 {
+    if tip.len() != 40 && tip.len() != 64 {
         return Err(format!("the tip of {base} is unreadable"));
     }
     Ok(tip)
@@ -1621,7 +1621,7 @@ pub fn build_commits(
         ])
         .map_err(|error| format!("member #{pr} does not merge cleanly: {error}"))?;
         let tree = tree.lines().next().unwrap_or_default().trim().to_owned();
-        if tree.len() != 40 {
+        if tree.len() != 40 && tree.len() != 64 {
             return Err(format!("member #{pr} does not merge cleanly"));
         }
         let message = format!("Merge #{pr} into the rollup\n\n{NOTICE_PREFIX} #{pr}@{head}\n");

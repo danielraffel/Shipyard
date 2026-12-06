@@ -5,7 +5,7 @@ use serde_json::json;
 
 use super::{
     Candidate, Carried, CommitList, Judgement, OpenPr, PassCache, carried, decide,
-    live_head_matches, refusal_with,
+    live_head_matches, provable_fields, refusal_with,
 };
 
 // The 2026-11-01 incident: #11361 (t2) held at 883bb3f6; #11369 (t8) merged t3,
@@ -18,6 +18,35 @@ const ON_BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 fn set(shas: &[&str]) -> BTreeSet<String> {
     shas.iter().map(|sha| (*sha).to_owned()).collect()
+}
+
+#[test]
+fn a_sha256_head_does_not_prove_a_non_open_pull_request() {
+    let head = "a".repeat(64);
+    assert!(provable_fields(
+        Some("OPEN"),
+        Some(false),
+        Some(false),
+        "head",
+        "main",
+        &head
+    ));
+    assert!(!provable_fields(
+        Some("CLOSED"),
+        Some(false),
+        Some(false),
+        "head",
+        "main",
+        &head
+    ));
+    assert!(!provable_fields(
+        Some("OPEN"),
+        Some(false),
+        Some(false),
+        "head",
+        "main",
+        &format!("{}x", "a".repeat(39))
+    ));
 }
 
 fn open(number: u64, head_ref: &str, base_ref: &str, head: &str, shas: &[&str]) -> OpenPr {

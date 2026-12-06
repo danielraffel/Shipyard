@@ -1579,7 +1579,7 @@ fn digest_lines(lines: &[String]) -> String {
 }
 
 fn valid_sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn valid_repo(value: &str) -> bool {

@@ -286,7 +286,7 @@ pub(crate) fn is_login(value: &str) -> bool {
 /// A commit sha as GitHub's REST API answers it: 40 lowercase hex.
 #[must_use]
 pub(crate) fn is_api_sha(value: &str) -> bool {
-    value.len() == 40
+    (value.len() == 40 || value.len() == 64)
         && value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -1573,7 +1573,7 @@ fn python_lines(body: &str) -> impl DoubleEndedIterator<Item = &str> {
 
 fn marker_verdict(body: &str) -> Option<(Verdict, String)> {
     let pattern = Regex::new(
-        r"^[ \t]*(?:reviewed:[ \t]*([0-9a-f]{40})|verdict:[ \t]*(APPROVE|HOLD)[ \t]+head:[ \t]*([0-9a-f]{40}))[ \t]*$",
+        r"^[ \t]*(?:reviewed:[ \t]*((?:[0-9a-f]{64}|[0-9a-f]{40}))|verdict:[ \t]*(APPROVE|HOLD)[ \t]+head:[ \t]*((?:[0-9a-f]{64}|[0-9a-f]{40})))[ \t]*$",
     )
     .expect("marker pattern compiles");
     let line = python_lines(body)

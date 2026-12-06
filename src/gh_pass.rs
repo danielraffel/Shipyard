@@ -461,7 +461,7 @@ fn api_endpoint(args: &[String]) -> Option<(&str, bool)> {
 }
 
 fn is_full_sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Whether one pass may reuse a successful answer to `args`. See the module

@@ -372,7 +372,7 @@ fn detect_repo_slug(cwd: &Path) -> Option<String> {
 }
 
 fn valid_sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[allow(clippy::too_many_lines)]

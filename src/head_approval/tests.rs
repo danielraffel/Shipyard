@@ -5164,3 +5164,27 @@ fn shipyards_own_config_counts_no_owner_login_approval() {
         }
     });
 }
+
+#[test]
+fn full_object_id_markers_accept_sha256_and_reject_sha1_prefixes() {
+    let sha256 = "a".repeat(64);
+    assert_eq!(
+        super::marker_verdict(&format!("reviewed:{sha256}")),
+        Some((super::Verdict::Approve, sha256.clone()))
+    );
+    let prefix = &sha256[..40];
+    assert_eq!(
+        super::marker_verdict(&format!("reviewed:{prefix}")),
+        Some((super::Verdict::Approve, prefix.to_owned()))
+    );
+    assert!(super::marker_names_head(
+        &format!("reviewed:{sha256}"),
+        &sha256
+    ));
+    assert!(!super::marker_names_head(
+        &format!("reviewed:{prefix}"),
+        &sha256
+    ));
+    assert!(super::is_api_sha(&sha256));
+    assert!(super::is_api_sha(prefix));
+}

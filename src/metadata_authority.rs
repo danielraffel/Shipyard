@@ -536,7 +536,7 @@ fn canonical_repository(repository: &str) -> String {
 }
 
 fn valid_sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn digest_json<T: Serialize + ?Sized>(value: &T) -> String {
