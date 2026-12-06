@@ -313,13 +313,19 @@ fn claim_identity(body: &str) -> Option<ClaimIdentity> {
     let marker = body
         .lines()
         .find(|line| line.trim_start().starts_with("<!-- shipyard-identity:"))?;
-    let fields: std::collections::BTreeMap<_, _> = marker
+    let mut fields = std::collections::BTreeMap::new();
+    for (key, value) in marker
         .trim()
         .trim_start_matches("<!-- shipyard-identity:")
         .trim_end_matches("-->")
         .split_whitespace()
         .filter_map(|field| field.split_once('='))
-        .collect();
+    {
+        // A key given twice is a forged or garbled marker: no identity.
+        if fields.insert(key, value).is_some() {
+            return None;
+        }
+    }
     Some(ClaimIdentity {
         agent: fields.get("agent")?.to_string(),
         session: fields.get("session")?.to_string(),
@@ -644,5 +650,21 @@ mod tests {
                 provider: "codex".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn a_marker_with_a_repeated_key_names_no_identity() {
+        for marker in [
+            "<!-- shipyard-identity: agent=a session=s host=h provider=p provider=victim -->",
+            "<!-- shipyard-identity: agent=a agent=victim session=s host=h provider=p -->",
+        ] {
+            let body = format!("{marker}\nrepair-claim: a until 2099-01-01T00:00Z");
+            let comments = [ClaimComment {
+                id: 18,
+                at: "2026-12-05T20:00:00Z",
+                body: &body,
+            }];
+            assert_eq!(held_claims(&comments)[0].identity, None, "{marker}");
+        }
     }
 }

@@ -2022,6 +2022,16 @@ ghapp_compute_identity() {
         ghapp_identity_provider="${ghapp_identity_provider:-unknown}"
     fi
     host="$(/bin/hostname)"
+    # A value outside the stamper's character class would let an environment
+    # variable spell a second marker. The stamper refuses it, and nothing the
+    # wrapper checks may treat the resulting text as its own.
+    local value_class='^[A-Za-z0-9._:@/-]+$'
+    for value in "$ghapp_identity_session" "$ghapp_identity_agent" "$ghapp_identity_provider" "${host%%.*}"; do
+        if [[ ! "$value" =~ $value_class ]]; then
+            ghapp_identity_stamp=""
+            return 0
+        fi
+    done
     ghapp_identity_stamp="<!-- shipyard-identity: agent=${ghapp_identity_agent} session=${ghapp_identity_session} host=${host%%.*} provider=${ghapp_identity_provider} -->"
 }
 ghapp_identity_stamp=""
@@ -2094,7 +2104,7 @@ ghapp_stamp_text_refusal() {
             text="${text/"$own"/}"
             own=""
         fi
-        if [[ "$text" == *"$ghapp_identity_stamp"* ]]; then
+        if [[ -n "$ghapp_identity_stamp" && "$text" == *"$ghapp_identity_stamp"* ]]; then
             text="${text/"$ghapp_identity_stamp"/}"
         fi
         if [[ "$mode" == verdict ]]; then
@@ -2135,52 +2145,46 @@ ghapp_comment_write=0
 case "${1:-} ${2:-}" in
     "pr comment"|"issue comment"|"pr review"|"pr close"|"issue close") ghapp_comment_write=1 ;;
     "api "*)
-        # An `api` call writes a comment only when it names a comment endpoint
-        # and sends a body: a POST, PATCH or PUT, or a request with a field or
-        # input and no method of its own. A read of the same endpoint is not
-        # refused when the stamper is unavailable.
-        ghapp_comment_endpoint=0
-        ghapp_graphql_comment=0
+        # Every `api` write needs the stamper's answer: it stamps a comment
+        # and refuses a write it cannot vouch for. A write is a POST, PUT,
+        # PATCH or DELETE, or a request with a body flag and no method of its
+        # own. A GraphQL request is a write when it names a mutation or reads
+        # its query from a file; a plain query is a read and needs no answer.
+        ghapp_sends_body=0
         ghapp_is_graphql=0
         ghapp_file_ref=0
-        ghapp_sends_body=0
+        ghapp_mutation=0
         ghapp_method=""
         ghapp_previous=""
         for ghapp_argument in "${@:2}"; do
             case "$ghapp_previous" in
                 -X|--method) ghapp_method="$ghapp_argument" ;;
             esac
-            # A GraphQL comment mutation is refused by the stamper; when the
-            # stamper is unavailable it must not post either.
-            if [[ "$ghapp_argument" =~ [Mm][Uu][Tt][Aa][Tt][Ii][Oo][Nn] && \
-                  "$ghapp_argument" =~ (add|update|delete|submit|resolve|unresolve|minimize|unminimize)(Pull\ ?Request)?(Review|Comment|Thread|Reply) ]]; then
-                ghapp_graphql_comment=1
-            fi
-            case "$ghapp_argument" in
-                graphql|*/graphql) ghapp_is_graphql=1 ;;
-                *=@*|--input|--input=*) ghapp_file_ref=1 ;;
-            esac
             case "$ghapp_argument" in
                 --method=*) ghapp_method="${ghapp_argument#--method=}" ;;
                 -X?*) ghapp_method="${ghapp_argument#-X}" ;;
                 -f|-F|--field|--raw-field|--input|-f?*|-F?*|--field=*|--raw-field=*|--input=*)
                     ghapp_sends_body=1 ;;
-                *repos/*/*/issues/*/comments*|*repos/*/*/issues/comments/*|*repos/*/*/pulls/*/comments*|*repos/*/*/pulls/comments/*|*repos/*/*/pulls/*/reviews*)
-                    ghapp_comment_endpoint=1 ;;
             esac
+            case "$ghapp_argument" in
+                graphql|*/graphql) ghapp_is_graphql=1 ;;
+                *=@*|--input|--input=*) ghapp_file_ref=1 ;;
+            esac
+            if [[ "$ghapp_argument" =~ [Mm][Uu][Tt][Aa][Tt][Ii][Oo][Nn] ]]; then
+                ghapp_mutation=1
+            fi
             ghapp_previous="$ghapp_argument"
         done
-        if [[ "$ghapp_comment_endpoint" == 1 ]]; then
-            case "$ghapp_method" in
-                [Pp][Oo][Ss][Tt]|[Pp][Aa][Tt][Cc][Hh]|[Pp][Uu][Tt]) ghapp_comment_write=1 ;;
-                "") ghapp_comment_write="$ghapp_sends_body" ;;
-            esac
+        case "$ghapp_method" in
+            [Pp][Oo][Ss][Tt]|[Pp][Aa][Tt][Cc][Hh]|[Pp][Uu][Tt]|[Dd][Ee][Ll][Ee][Tt][Ee])
+                ghapp_comment_write=1 ;;
+            "") ghapp_comment_write="$ghapp_sends_body" ;;
+        esac
+        if [[ "$ghapp_is_graphql" == 1 ]]; then
+            ghapp_comment_write=0
+            [[ "$ghapp_mutation$ghapp_file_ref" == 00 ]] || ghapp_comment_write=1
         fi
-        # A GraphQL request that reads its query from a file is judged by the
-        # stamper, which opens the file.
-        [[ "$ghapp_is_graphql$ghapp_file_ref" != 11 ]] || ghapp_graphql_comment=1
-        [[ "$ghapp_graphql_comment" == 0 ]] || ghapp_comment_write=1
-        unset ghapp_is_graphql ghapp_file_ref ghapp_graphql_comment ghapp_comment_endpoint ghapp_sends_body ghapp_method ghapp_previous
+        unset ghapp_is_graphql ghapp_file_ref ghapp_mutation ghapp_sends_body ghapp_method ghapp_previous
         ;;
 esac
 if [[ "$ghapp_stamp_check" == 1 ]]; then
@@ -2250,6 +2254,20 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
     # now, loudly, so every comment write carries identity.
     if [[ -x "$guards/verdict-session-stamp" && "$ghapp_comment_write" == 1 && "$ghapp_answered" == 0 ]]; then
         [[ -z "$ghapp_stdin_file" ]] || /bin/rm -f -- "$ghapp_stdin_file"
+        # Say why when the stamper refused (a short second run, stderr only).
+        ghapp_why_file="$(/usr/bin/mktemp "${TMPDIR:-/tmp}/ghapp-why.XXXXXX")" || ghapp_why_file=""
+        if [[ -n "$ghapp_why_file" ]]; then
+            ( SHIPYARD_STAMP_DEADLINE_SECONDS=2 PATH="$trusted_path" \
+                exec "$guards/verdict-session-stamp" "$@" 2>"$ghapp_why_file" >/dev/null </dev/null ) &
+            ghapp_why_pid=$!
+            for ghapp_wait in 1 2 3 4 5 6; do
+                kill -0 "$ghapp_why_pid" 2>/dev/null || break
+                /bin/sleep 0.5
+            done
+            kill "$ghapp_why_pid" 2>/dev/null || true
+            /usr/bin/head -c 600 "$ghapp_why_file" >&2
+            /bin/rm -f -- "$ghapp_why_file"
+        fi
         echo "ghapp: refused: the comment identity stamper did not answer within" \
             "${ghapp_stamp_deadline}s (timed out or failed);" \
             "comment NOT posted, retry." >&2

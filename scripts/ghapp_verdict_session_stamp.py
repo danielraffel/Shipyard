@@ -318,33 +318,17 @@ def _rewrite_field(args: list[str], comment: bool = False) -> bool:
                 args[i:i + 2] = ["--raw-field", "body=" + new]
                 changed = True
     for i, arg in enumerate(args):
-        for flag in ("--field=", "--raw-field=", "-f", "-F"):
+        for flag in ("--field=", "--raw-field="):
             if arg.startswith(flag + "body="):
-                body = _field_body(flag.rstrip("=") if flag.startswith("--") else flag, arg[len(flag):])
+                body = _field_body(flag[:-1], arg[len(flag):])
                 new = stamped(body, comment=comment) if body is not None else None
                 if new is not None:
                     args[i] = "--raw-field=body=" + new
-                    if not flag.startswith("--"):
-                        args[i:i + 1] = ["--raw-field", "body=" + new]
                     changed = True
     return changed
 
 
-def _refuse_unparsed_shapes(args: list[str]) -> None:
-    """Request shapes the stamper cannot stamp are refused, not posted."""
-    for i, arg in enumerate(args):
-        value = ""
-        if arg in ("-f", "-F", "--field", "--raw-field") and i + 1 < len(args):
-            value = args[i + 1]
-        elif arg.startswith(("--field=", "--raw-field=")):
-            value = arg.split("=", 1)[1]
-        elif arg[:2] in ("-f", "-F") and len(arg) > 2 and not arg.startswith("--"):
-            value = arg[2:]
-        if re.match(r"^comments\[", value):
-            raise ValueError("a review's `comments[]` bodies cannot be stamped; post them as comments")
-
-
-def _rewrite_input(args: list[str], comment: bool = False) -> bool:
+def _rewrite_input(args: list[str], comment: bool = False, issue_endpoint: bool = False) -> bool:
     for i, arg in enumerate(args):
         if arg == "--input" and i + 1 < len(args):
             path, span = args[i + 1], 2
@@ -353,11 +337,17 @@ def _rewrite_input(args: list[str], comment: bool = False) -> bool:
         else:
             continue
         if path == "-":
-            return False
+            raise ValueError("--input - is not stampable; ghapp spools stdin first")
         with open(path, encoding="utf-8", errors=BODY_ERRORS) as handle:
             payload = json.load(handle)
-        if not isinstance(payload, dict) or not isinstance(payload.get("body"), str):
+        if not isinstance(payload, dict):
+            raise ValueError("--input must be a JSON object")
+        if any("=" in str(key) for key in payload) or "comments" in payload:
+            raise ValueError("--input has a `comments` key or a key containing `=`")
+        if "body" not in payload:
             return False
+        if not isinstance(payload["body"], str):
+            raise ValueError("--input body is not a string")
         new = stamped(payload["body"], comment=comment)
         if new is None:
             return False
@@ -366,10 +356,8 @@ def _rewrite_input(args: list[str], comment: bool = False) -> bool:
         # A review or review comment needs its other keys (`event`, `path`,
         # `line`), so scalars become fields and anything nested is refused
         # rather than posted as a different request.
-        if any("=" in str(key) for key in payload):
-            raise ValueError("--input has a key containing `=`")
         fields = ["--raw-field", "body=" + new]
-        if not any(_ISSUE_COMMENT_ENDPOINT.match(api_path(arg)) for arg in args):
+        if not issue_endpoint:
             for key, value in payload.items():
                 if key == "body":
                     continue
@@ -390,6 +378,11 @@ def _rewrite_command(out: list[str], text_flags: tuple[str, ...],
                      file_flags: tuple[str, ...], comment: bool = True) -> None:
     """Every comment text in a pull-request or issue command, stamped or
     stripped in place; a text file becomes the first text option."""
+    for arg in out:
+        for flag in (*text_flags, *file_flags):
+            if not flag.startswith("--") and arg.startswith(flag) and len(arg) > len(flag):
+                raise ValueError(f"attached option {arg[:3]!r}: write the text option and its "
+                                 "value as two arguments")
     i = 0
     while i < len(out):
         arg, value, span, is_file = out[i], None, 0, False
@@ -420,51 +413,196 @@ def _rewrite_command(out: list[str], text_flags: tuple[str, ...],
         i += span
 
 
-_GRAPHQL_COMMENT = re.compile(
-    r"(?:add|update|delete|submit|resolve|unresolve|minimize|unminimize)"
-    r"(?:Pull ?Request)?(?:Review|Comment|Thread|Reply)|addDiscussion|updateDiscussion|"
-    r"createCommitComment|updateCommitComment", re.IGNORECASE)
+_VALUE_LONG = {"--method", "--field", "--raw-field", "--header", "--input", "--jq",
+               "--template", "--preview", "--hostname", "--cache"}
+_VALUE_SHORT = {"-X", "-f", "-F", "-H", "-q", "-t", "-p"}
+_BODY_FLAGS = {"-f", "-F", "--field", "--raw-field", "--input"}
+_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
-def _refuse_graphql_comment(args: list[str]) -> None:
-    """A GraphQL comment mutation carries no stamp, so it is refused."""
-    texts = list(args)
-    for i, arg in enumerate(args):
-        path = ""
-        if arg == "--input" and i + 1 < len(args):
-            path = args[i + 1]
-        elif arg.startswith("--input="):
-            path = arg[len("--input="):]
-        elif "=@" in arg:
-            path = arg.split("=@", 1)[1]
-        elif i and args[i - 1] in ("-F", "--field") and arg.startswith("@"):
-            path = arg[1:]
-        if path and path != "-" and os.path.isfile(path):
-            with open(path, encoding="utf-8", errors=BODY_ERRORS) as handle:
-                texts.append(handle.read())
-    if any("mutation" in text.lower() and _GRAPHQL_COMMENT.search(text) for text in texts):
-        raise ValueError("a GraphQL comment mutation cannot carry an identity stamp; "
-                         "use `gh pr comment` or the REST comment endpoint")
+class ApiCall:
+    """An `api` request as gh reads it: its endpoint, method, fields and inputs."""
+
+    def __init__(self, args: list[str]) -> None:
+        self.endpoint = ""
+        self.method = ""
+        self.body_flags = 0
+        self.inputs: list[str] = []
+        self.texts: list[str] = []  # field values, for GraphQL
+        self.files: list[str] = []  # files named by `=@path` or `--input`
+        i = 1
+        while i < len(args):
+            arg = args[i]
+            flag, value, span = arg, "", 1
+            if arg.startswith("--") and len(arg) > 2:
+                flag, equals, value = arg.partition("=")
+                if flag in _VALUE_LONG and not equals:
+                    if i + 1 >= len(args):
+                        raise ValueError(f"{flag} needs a value")
+                    value, span = args[i + 1], 2
+                elif flag not in _VALUE_LONG:
+                    i += 1
+                    continue
+            elif arg.startswith("-") and len(arg) > 1:
+                flag = arg[:2]
+                if flag not in _VALUE_SHORT:
+                    i += 1
+                    continue
+                if flag in ("-f", "-F") and len(arg) > 2:
+                    raise ValueError(f"attached option {arg[:3]!r}: write `{flag} key=value` "
+                                     "as two arguments")
+                value = arg[2:]
+                if not value:
+                    if i + 1 >= len(args):
+                        raise ValueError(f"{flag} needs a value")
+                    value, span = args[i + 1], 2
+            else:
+                if not self.endpoint:
+                    self.endpoint = arg
+                i += 1
+                continue
+            if flag in ("-X", "--method"):
+                self.method = value.upper()
+            if flag in _BODY_FLAGS:
+                self.body_flags += 1
+            if flag == "--input":
+                self.inputs.append(value)
+                self.files.append(value)
+            elif flag in ("-f", "-F", "--field", "--raw-field"):
+                self.texts.append(value)
+                if flag in ("-F", "--field") and "=@" in value:
+                    self.files.append(value.split("=@", 1)[1])
+            i += span
+
+    @property
+    def write(self) -> bool:
+        if self.method:
+            return self.method in _WRITE_METHODS
+        return self.body_flags > 0
+
+
+_REPO = r"repos/[^/]+/[^/]+/"
+# Writes that reach no comment text, enumerated from what the fleet sends.
+# A write to a path in neither this list nor the stamped list is refused.
+_NON_COMMENT_WRITES = tuple(re.compile(pattern) for pattern in (
+    r"^repos/[^/]+/[^/]+$",
+    _REPO + r"(?:labels|milestones)(?:/[^/]+)?$",
+    _REPO + r"issues(?:/[0-9]+(?:/(?:labels|assignees|lock|reactions)(?:/[^/]+)?)?)?$",
+    _REPO + r"pulls(?:/[0-9]+(?:/(?:merge|requested_reviewers|update-branch))?)?$",
+    _REPO + r"statuses/[^/]+$",
+    _REPO + r"check-(?:runs|suites)(?:/[0-9]+(?:/rerequest)?)?$",
+    _REPO + r"git/(?:refs|trees|commits|blobs|tags)(?:/.+)?$",
+    _REPO + r"contents/.+$",
+    _REPO + r"actions/.+$",
+    _REPO + r"(?:dispatches|merges|merge-upstream|forks|topics|pages|autolinks|keys)$",
+    _REPO + r"(?:releases|hooks|rulesets|environments|collaborators|deployments)(?:/.+)?$",
+    _REPO + r"branches/[^/]+(?:/.+)?$",
+    _REPO + r"(?:code-scanning|dependabot|secret-scanning|properties)/.+$",
+    r"^(?:orgs|enterprises)/[^/]+/.+$",
+    r"^user(?:/.+)?$",
+    r"^app(?:/.+)?$",
+    r"^installation(?:/.+)?$",
+    r"^applications/[^/]+/.+$",
+))
+# Words that make a path a comment surface no stamp reaches.
+_COMMENT_SURFACE = re.compile(r"comments|reviews|dismissals|discussions|replies|events",
+                              re.IGNORECASE)
+_ALLOWED_MUTATIONS = {"enablePullRequestAutoMerge", "disablePullRequestAutoMerge",
+                      "enqueuePullRequest", "dequeuePullRequest", "mergePullRequest"}
+_MUTATION_WORD = re.compile(r"\bmutation\b", re.IGNORECASE)
+_MUTATION_ROOT = re.compile(r"(\w+)\s*\(\s*input\s*:")
+_COMMENT_WORDS = re.compile(r"comment|review|thread|reply|discussion|message|note", re.IGNORECASE)
+
+
+def api_endpoint(endpoint: str) -> str:
+    """The endpoint as GitHub routes it, with `repositories/<id>` spelled as
+    `repos/<owner>/<repo>`; an endpoint that hides its route is an error."""
+    path = api_path(endpoint)
+    if "%" in path or "//" in path or any(part in (".", "..") for part in path.split("/")):
+        raise ValueError(f"endpoint {endpoint!r} hides its route")
+    return re.sub(r"^repositories/[0-9]+(?=/|$)", "repos/_/_", path)
+
+
+def _graphql_texts(call: ApiCall, args: list[str]) -> list[str]:
+    texts = [*call.texts, *args]
+    for path in call.files:
+        if path == "-" or not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8", errors=BODY_ERRORS) as handle:
+            raw = handle.read()
+        texts.append(raw)
+        if path in call.inputs:
+            try:
+                payload = json.loads(raw)
+            except ValueError as error:
+                raise ValueError(f"--input {path} is not JSON: {error}") from error
+            stack = [payload]
+            while stack:
+                item = stack.pop()
+                if isinstance(item, str):
+                    texts.append(item)
+                elif isinstance(item, dict):
+                    stack.extend([*item.keys(), *item.values()])
+                elif isinstance(item, list):
+                    stack.extend(item)
+    return texts
+
+
+def _check_graphql(call: ApiCall, args: list[str]) -> None:
+    """A query passes. A mutation passes only when every root field is one
+    of the non-comment mutations the fleet sends, and no comment, review,
+    thread or reply is named anywhere in it."""
+    for text in _graphql_texts(call, args):
+        if not _MUTATION_WORD.search(text):
+            continue
+        roots = _MUTATION_ROOT.findall(text)
+        rest = text
+        for name in _ALLOWED_MUTATIONS:
+            rest = rest.replace(name, "")
+        if not roots or any(root not in _ALLOWED_MUTATIONS for root in roots) \
+                or _COMMENT_WORDS.search(rest):
+            raise ValueError("this GraphQL mutation is not on the stamper's allowlist "
+                             f"({', '.join(sorted(_ALLOWED_MUTATIONS))}); comments cannot carry "
+                             "an identity stamp through GraphQL")
+
+
+def _rewrite_api(out: list[str]) -> list[str]:
+    call = ApiCall(out)
+    if len(call.inputs) > 1:
+        raise ValueError("more than one --input")
+    if not call.write:
+        return out
+    path = api_endpoint(call.endpoint)
+    if path == "graphql":
+        _check_graphql(call, out)
+        return out
+    if _COMMENT_ENDPOINT.match(path):
+        if call.method == "DELETE" and not call.body_flags:
+            return out
+        for text in call.texts:
+            if re.match(r"^comments\[", text):
+                raise ValueError("a review's `comments[]` bodies cannot be stamped; "
+                                 "post them as comments")
+        _rewrite_field(out, comment=True)
+        _rewrite_input(out, comment=True, issue_endpoint=bool(_ISSUE_COMMENT_ENDPOINT.match(path)))
+        return out
+    if (not path.startswith("repos/") and _COMMENT_SURFACE.search(path)) \
+            or not any(rule.match(path) for rule in _NON_COMMENT_WRITES):
+        raise ValueError(f"an `api` write to {path!r} is not on the stamper's allowlist "
+                         "(scripts/ghapp_verdict_session_stamp.py _NON_COMMENT_WRITES); add the "
+                         "endpoint there if it posts no comment text")
+    return out
 
 
 def rewrite(args: list[str]) -> list[str]:
     """``args`` with every comment body stamped (a verdict) or stripped of
-    stamps; unchanged otherwise."""
+    stamps; unchanged otherwise. A write it cannot vouch for is an error."""
     out = list(args)
     if len(out) >= 2 and (out[0], out[1]) in COMMENT_COMMANDS:
         _rewrite_command(out, *COMMENT_COMMANDS[(out[0], out[1])], comment=True)
         return out
     if out and out[0] == "api":
-        if "graphql" in (api_path(arg) for arg in out[1:] if not arg.startswith("-")):
-            _refuse_graphql_comment(out)
-        if not any(_COMMENT_ENDPOINT.match(api_path(arg))
-                   for arg in out[1:] if not arg.startswith("-")):
-            return out
-        # Both: gh sends `--input` as the request body and the fields as the
-        # query, so a clean field must not hide a stamped input.
-        _refuse_unparsed_shapes(out)
-        _rewrite_field(out, comment=True)
-        _rewrite_input(out, comment=True)
+        return _rewrite_api(out)
     return out
 
 

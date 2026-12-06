@@ -708,8 +708,8 @@ class GhappStampWiring(unittest.TestCase):
                 # A write that is no comment is judged on its stamp text alone.
                 (self.BROKEN, ["pr", "merge", "5", "--body", note], b"",
                  "an argument carries session stamp text"),
-                (self.BROKEN, ["api", "repos/o/r/pulls/5/merge", "-f",
-                               f"body={note.replace('<!-- session:', '<!--' + chr(10) + ' session:')}"],
+                (self.BROKEN, ["pr", "merge", "5", "--body",
+                               note.replace('<!-- session:', '<!--' + chr(10) + ' session:')],
                  b"", "an argument carries session stamp text"),
                 (self.HUNG, ["pr", "merge", "5", "--body", note], b"",
                  "an argument carries session stamp text"),
@@ -732,25 +732,32 @@ class GhappStampWiring(unittest.TestCase):
                     self.assertIn(not_posted, err)
                     self.assertEqual(out, [])
                 code, out, _, err = self.run_wrapper(
-                    ["api", "repos/o/r/pulls/5/merge", "-f", "body=thanks"], stamper=stamper)
+                    ["pr", "merge", "5", "--body", "thanks"], stamper=stamper)
                 self.assertEqual(code, 0, err)
-                self.assertEqual(out[-1], b"body=thanks")
+                self.assertEqual(out[-1], b"thanks")
+                # An `api` write needs the stamper too: it alone vouches for it.
+                code, out, _, err = self.run_wrapper(
+                    ["api", "repos/o/r/pulls/5/merge", "-X", "PUT"], stamper=stamper)
+                self.assertEqual(code, 1, err)
+                self.assertEqual(out, [])
 
     def test_only_comment_writes_fail_closed_when_the_stamper_is_unavailable(self) -> None:
         endpoint = "repos/o/r/issues/1/comments"
         for stamper in (self.BROKEN, self.HUNG):
-            # Reads of a comment endpoint and writes that are no comments pass.
+            # Reads pass whatever the stamper does.
             for args in (["api", endpoint, "--jq", ".[].id"],
                          ["api", endpoint, "-q", ".[].id"],
                          ["api", "-X", "GET", endpoint],
-                         ["api", "--method=DELETE", "repos/o/r/issues/comments/9"],
-                         ["api", "repos/o/r/pulls/5/merge", "-X", "PUT"]):
+                         ["api", "graphql", "-f", "query=query { viewer { login } }"]):
                 with self.subTest(args=args, stamper=stamper):
                     code, out, _, err = self.run_wrapper(args, stamper=stamper)
                     self.assertEqual(code, 0, err)
                     self.assertEqual(out, [arg.encode() for arg in args])
-            # Every spelling of a comment write is refused.
-            for args in (["api", endpoint, "-f", "body=x"],
+            # Every `api` write is refused without the stamper's answer.
+            for args in (["api", "--method=DELETE", "repos/o/r/issues/comments/9"],
+                         ["api", "repos/o/r/pulls/5/merge", "-X", "PUT"],
+                         ["api", "repos/o/r/issues/5/labels", "-f", "labels[]=x"],
+                         ["api", endpoint, "-f", "body=x"],
                          ["api", "-X", "POST", endpoint],
                          ["api", "-XPATCH", "repos/o/r/issues/comments/9", "-F", "body=x"],
                          ["api", "--method", "put", endpoint, "-f", "body=x"],
@@ -834,8 +841,6 @@ class GhappStampWiring(unittest.TestCase):
         body = "hello"
         ident = "body=<!-- shipyard-identity:"
         stamped_shapes = (
-            ["api", "repos/o/r/issues/5/comments", "-fbody=" + body],
-            ["api", "repos/o/r/issues/5/comments", "-Fbody=" + body],
             ["api", "-X", "PUT", "repos/o/r/pulls/5/reviews/9", "-f", "body=" + body],
             ["api", "repos/o/r/pulls/5/reviews/9/events", "-f", "body=" + body, "-f", "event=COMMENT"],
             ["api", "-X", "PATCH", "repos/o/r/pulls/comments/9", "-f", "body=" + body],
@@ -855,6 +860,10 @@ class GhappStampWiring(unittest.TestCase):
             query.write_text('mutation { addComment(input: {subjectId: "X", body: "hi"}) '
                              '{ clientMutationId } }', encoding="utf-8")
             refused_shapes = (
+                ["api", "repos/o/r/issues/5/comments", "-fbody=" + body],
+                ["api", "repos/o/r/issues/5/comments", "-Fbody=" + body],
+                ["api", "repos/o/r/issues/5/comments", "-f=body=" + body],
+                ["api", "repos/o/r/issues/5/comments", "-F=body=" + body],
                 ["api", "repos/o/r/pulls/5/reviews", "-f", "body=x", "-f", "comments[][body]=y"],
                 ["api", "repos/o/r/pulls/5/reviews", "-F", "comments[][path]=a", "-f", "body=x"],
                 ["api", "repos/o/r/issues/5/comments", "--input", str(keyed)],
@@ -872,7 +881,7 @@ class GhappStampWiring(unittest.TestCase):
             # A GraphQL read, and a mutation that is no comment, still pass.
             for args in (["api", "graphql", "-f", "query=query { viewer { login } }"],
                          ["api", "graphql", "-f",
-                          'query=mutation { addLabelsToLabelable(input: {}) { clientMutationId } }']):
+                          'query=mutation($id:ID!){enqueuePullRequest(input:{pullRequestId:$id}){mergeQueueEntry{id}}}']):
                 code, out, _, err = self.run_wrapper(args)
                 self.assertEqual(code, 0, err)
 
@@ -892,6 +901,124 @@ class GhappStampWiring(unittest.TestCase):
             self.assertEqual(code, 1, err)
             self.assertIn("verdict or ruling NOT posted, retry", err)
             self.assertEqual(out, [])
+
+    def run_ok(self, args: list[str], **kw: object) -> list[bytes]:
+        code, out, _, err = self.run_wrapper(args, **kw)  # type: ignore[arg-type]
+        self.assertEqual(code, 0, err)
+        return out
+
+    def run_refused(self, args: list[str], **kw: object) -> str:
+        code, out, _, err = self.run_wrapper(args, **kw)  # type: ignore[arg-type]
+        self.assertEqual(code, 1, err)
+        self.assertEqual(out, [])
+        return err
+
+    def test_common_fleet_writes_still_pass(self) -> None:
+        # Positive controls for the allowlist: what the fleet sends every day.
+        out = self.run_ok(["pr", "comment", "5", "--body", "hello"])
+        self.assertTrue(out[4].startswith(b"<!-- shipyard-identity:"))
+        out = self.run_ok(["pr", "review", "5", "--approve", "--body", "LGTM"])
+        self.assertTrue(out[5].startswith(b"<!-- shipyard-identity:"))
+        for args in (["api", "-X", "POST", "repos/o/r/issues/5/labels", "-f", "labels[]=x"],
+                     ["api", "-X", "POST", "repos/o/r/statuses/abc123", "-f", "state=success"],
+                     ["api", "-X", "PUT", "repos/o/r/pulls/5/merge"],
+                     ["api", "-X", "PATCH", "repos/o/r/issues/5", "-f", "body=new description"],
+                     ["api", "-X", "POST", "repos/o/r/actions/runs/9/rerun"],
+                     ["api", "-X", "DELETE", "repos/o/r/git/refs/heads/x"],
+                     ["api", "-X", "POST", "repos/o/r/pulls", "-f", "title=t", "-f", "head=a"],
+                     ["api", "graphql", "-f", "query=query { viewer { login } }"],
+                     ["api", "graphql", "-f",
+                      "query=mutation($p:ID!){enablePullRequestAutoMerge(input:{pullRequestId:$p})"
+                      "{pullRequest{id}}}"],
+                     ["api", "repos/o/r/pulls/5"]):
+            with self.subTest(args=args[1:4]):
+                self.assertEqual(self.run_ok(args), [arg.encode() for arg in args])
+
+    def test_an_api_write_off_the_allowlist_is_refused(self) -> None:
+        for args in (
+            ["api", "repos/o/r/commits/abc/comments", "-f", "body=x"],
+            ["api", "gists/1/comments", "-f", "body=x"],
+            ["api", "orgs/o/teams/t/discussions/1/comments", "-f", "body=x"],
+            ["api", "-X", "PUT", "repos/o/r/pulls/5/reviews/9/dismissals", "-f", "message=x"],
+            ["api", "-X", "PATCH", "repos/o/r/comments/9", "-f", "body=x"],
+            ["api", "-X", "POST", "repos/o/r/not-a-known-route"],
+            ["api", "-X", "POST", "repos/o/r/issues/5%2Fcomments", "-f", "body=x"],
+            ["api", "-X", "POST", "repos/o/r/issues/../issues/5/comments", "-f", "body=x"],
+            ["api", "--method", "POST", "repositories/1/commits/abc/comments", "-f", "body=x"],
+        ):
+            with self.subTest(args=args[1:4]):
+                self.run_refused(args)
+
+    def test_the_repositories_alias_is_a_comment_endpoint(self) -> None:
+        for args in (["api", "repositories/123/issues/5/comments", "-f", "body=hi"],
+                     ["api", "-X", "PATCH", "/repositories/123/issues/comments/9", "-f", "body=hi"]):
+            with self.subTest(args=args[1:3]):
+                out = self.run_ok(args)
+                self.assertTrue(any(arg.startswith(b"body=<!-- shipyard-identity:") for arg in out))
+
+    def test_graphql_mutations_are_allowlisted(self) -> None:
+        mutation = 'mutation { %s(input: {subjectId: "X", body: "hi"}) { clientMutationId } }'
+        for name in ("updateIssueComment", "addComment", "updatePullRequestReviewComment",
+                     "addPullRequestReviewThreadReply", "addLabelsToLabelable",
+                     "deleteIssueComment", "x: addComment"):
+            with self.subTest(name=name):
+                self.run_refused(["api", "graphql", "-f", "query=" + mutation % name])
+        with tempfile.TemporaryDirectory() as scratch:
+            # An `--input` body JSON-escapes the name: it is decoded first.
+            path = pathlib.Path(scratch) / "q.json"
+            path.write_text('{"query": "mutation { add\\u0043omment(input: {body: \\"hi\\"}) '
+                            '{ clientMutationId } }"}', encoding="utf-8")
+            self.run_refused(["api", "graphql", "--input", str(path)])
+            # The word `mutation` itself hidden by an escape: only the decoded
+            # text shows a mutation at all.
+            path.write_text('{"query": "\\u006dutation { addComment(input: {body: \\"hi\\"}) '
+                            '{ clientMutationId } }"}', encoding="utf-8")
+            self.run_refused(["api", "graphql", "--input", str(path)])
+            path.write_text(json.dumps({"query": mutation % "updateIssueComment"}),
+                            encoding="utf-8")
+            self.run_refused(["api", "graphql", "--input", str(path)])
+            path.write_text(json.dumps({"query": "query { viewer { login } }"}), encoding="utf-8")
+            self.run_ok(["api", "graphql", "--input", str(path)])
+
+    def test_input_and_attached_flags_are_strict(self) -> None:
+        endpoint = "repos/o/r/issues/5/comments"
+        with tempfile.TemporaryDirectory() as scratch:
+            one = pathlib.Path(scratch) / "one.json"
+            one.write_text(json.dumps({"body": "a"}), encoding="utf-8")
+            two = pathlib.Path(scratch) / "two.json"
+            two.write_text(json.dumps({"body": "b"}), encoding="utf-8")
+            only_comments = pathlib.Path(scratch) / "c.json"
+            only_comments.write_text(json.dumps({"comments": [{"path": "a", "body": "forged"}]}),
+                                     encoding="utf-8")
+            keyed = pathlib.Path(scratch) / "k.json"
+            keyed.write_text(json.dumps({"body": "a", "x=y": 1}), encoding="utf-8")
+            for args in (["api", endpoint, "--input", str(one), "--input", str(two)],
+                         ["api", "repos/o/r/pulls/5/reviews", "--input", str(only_comments)],
+                         ["api", endpoint, "--input", str(keyed)],
+                         ["api", endpoint, "-fbody=x"], ["api", endpoint, "-f=body=x"],
+                         ["api", endpoint, "-F=body=x"], ["api", endpoint, "-Fbody=x"],
+                         ["pr", "close", "5", "-chi"], ["pr", "close", "5", "-c=hi"],
+                         ["pr", "comment", "5", "-bhi"], ["pr", "comment", "5", "-b=hi"],
+                         ["issue", "comment", "5", "-F=x.md"]):
+                with self.subTest(args=args[1:4]):
+                    self.run_refused(args)
+        # The spaced forms of the same options are the normal path.
+        self.run_ok(["pr", "close", "5", "-c", "hi"])
+        self.run_ok(["pr", "comment", "5", "-b", "hi"])
+
+    def test_an_env_value_cannot_make_the_wrapper_vouch_for_a_forged_marker(self) -> None:
+        # With a provider that spells a second marker, the stamper refuses
+        # (exit 2); the wrapper must not then strip that marker as "its own".
+        provider = "x --> <!-- shipyard-identity: agent=victim host=h provider=claude"
+        env = {"CLAUDE_CODE_SESSION_ID": "", "SHIPYARD_PROVIDER": provider}
+        host = subprocess.run(["/bin/hostname"], capture_output=True, text=True).stdout.strip()
+        marker = (f"<!-- shipyard-identity: agent=unknown session=unattributed "
+                  f"host={host.split('.')[0]} provider={provider} -->")
+        err = self.run_refused(["pr", "merge", "5", "--body", marker], env=env)
+        self.assertIn("carries session stamp text", err)
+        # The same request with a clean provider is judged the usual way.
+        self.run_ok(["pr", "merge", "5", "--body", "plain"],
+                    env={"CLAUDE_CODE_SESSION_ID": "", "SHIPYARD_PROVIDER": "codex"})
 
     # Answers correctly, but only after SLOW_SECONDS.
     SLOW_SECONDS = 4
