@@ -307,6 +307,12 @@ pub(super) fn judge_failed(
         .and_then(|result| result.at);
     let waits_on = match ahead {
         None => Some("the entries ahead could not all be read".to_owned()),
+        // At the front nothing ahead shows the failure is this entry's own
+        // rather than the base's or a flake's; the base-health rules own a
+        // red base, and GitHub settles a failed front entry itself.
+        Some([]) => {
+            Some("it is at the front of the queue, with no entry ahead to compare".to_owned())
+        }
         Some(ahead) => ahead.iter().find_map(|entry| match entry.results {
             None => Some(format!("#{} ahead has no readable merge group", entry.pr)),
             Some(results) if failed_required(results, std::slice::from_ref(rule)).is_some() => {
@@ -1006,7 +1012,14 @@ pub(super) fn annotate(pass: &StallPass, reports: &mut [PrReport]) {
             ..
         }) = pass.entries.get(&report.number)
         {
-            annotate_failed(report, failed, *since, waits_on.as_deref(), group_sha);
+            annotate_failed(
+                pass.mode,
+                report,
+                failed,
+                *since,
+                waits_on.as_deref(),
+                group_sha,
+            );
             continue;
         }
         let Some(entry) = pass.stalled(report.number) else {
@@ -1040,15 +1053,45 @@ pub(super) fn annotate(pass: &StallPass, reports: &mut [PrReport]) {
         });
         // The row read `queued` ("nothing to do") before this pass found the
         // group can never finish.
-        report.blocked.next_action = Some(super::next_action::NextAction {
-            actor: super::next_action::Actor::Steward,
-            action: format!(
-                "The merge group {} can never finish: `{}` will never report. The steward removes this entry from the queue (`dequeue_doomed_groups`); once it has left the queue, fix the failing workflow and push once. Do not push while it is queued: GitHub refuses the push.",
+        report.blocked.next_action = Some(leave_queue(
+            pass.mode,
+            doomed.is_some(),
+            &format!(
+                "The merge group {} can never finish: `{}` will never report.",
                 short(&entry.group_sha),
                 missing.join(",")
             ),
-            stop: false,
-        });
+            "the failing workflow",
+        ));
+    }
+}
+
+/// The next action of a row whose group can never finish: who takes it out
+/// of the queue in this mode, and never a push while it is queued (GitHub
+/// refuses one with GH006).
+fn leave_queue(
+    mode: PoisonHold,
+    doomed: bool,
+    what: &str,
+    fix: &str,
+) -> super::next_action::NextAction {
+    let (actor, how) = if doomed && mode == PoisonHold::On {
+        (
+            super::next_action::Actor::Steward,
+            "The steward removes this entry from the queue on its next pass (`dequeue_doomed_groups = \"on\"`).",
+        )
+    } else {
+        (
+            super::next_action::Actor::Operator,
+            "The steward only reports this here (it dequeues only a doomed group, under `dequeue_doomed_groups = \"on\"`): the entry leaves the queue when GitHub ejects its group or a reviewer posts a HOLD at this head.",
+        )
+    };
+    super::next_action::NextAction {
+        actor,
+        action: format!(
+            "{what} {how} Once it has left the queue, fix {fix} and push once; do not push while it is queued: GitHub refuses the push."
+        ),
+        stop: false,
     }
 }
 
@@ -1057,6 +1100,7 @@ pub(super) fn annotate(pass: &StallPass, reports: &mut [PrReport]) {
 /// Waiting on an entry ahead: the row keeps its token, and its next action
 /// no longer says there is nothing to do.
 fn annotate_failed(
+    mode: PoisonHold,
     report: &mut PrReport,
     failed: &FailedProducer,
     since: Option<DateTime<Utc>>,
@@ -1094,16 +1138,16 @@ fn annotate_failed(
         failed.conclusion,
         short(group_sha)
     ));
-    report.blocked.next_action = Some(super::next_action::NextAction {
-        actor: super::next_action::Actor::Repair,
-        action: format!(
-            "The merge group {} failed the required check `{}` and every entry ahead passed it, so this entry can never merge. The steward removes it from the queue (`dequeue_doomed_groups`); once it has left the queue, fix `{}` against the current base and push once. Do not push while it is queued: GitHub refuses the push.",
+    report.blocked.next_action = Some(leave_queue(
+        mode,
+        true,
+        &format!(
+            "The merge group {} failed the required check `{}` and every entry ahead passed it, so this entry can never merge.",
             short(group_sha),
-            failed.context,
             failed.context
         ),
-        stop: false,
-    });
+        &format!("`{}` against the current base", failed.context),
+    ));
 }
 
 /// One dequeue decision, kept so it happens once per (PR, group head).
@@ -1169,11 +1213,13 @@ pub(super) trait Acts {
     /// Re-read the entry: (PR head, merge-group head) as GitHub sees them
     /// now, `None` for the group head when the PR is not queued.
     fn reread(&self, pr: &ObservedPr) -> Result<(String, Option<String>), String>;
-    /// Dequeue under the mutation guard, with the audit. `Ok(Some(..))`
+    /// Dequeue under the mutation guard, with the audit; `reason` is the
+    /// queue-removals ledger note. `Ok(Some(..))`
     /// when the dequeue landed but something after it (the audit) failed.
     fn dequeue(
         &self,
         pr: &ObservedPr,
+        reason: &str,
         ledger: &mut StewardLedger,
     ) -> Result<Option<String>, String>;
     /// Post the comment.
@@ -1260,7 +1306,7 @@ pub(super) fn decide(
                 None,
             )
         }
-        Ok(_) => match acts.dequeue(pr, ledger) {
+        Ok(_) => match acts.dequeue(pr, removal_reason(failed), ledger) {
             Ok(warning) => ("dequeued".to_owned(), warning),
             Err(error) => (format!("failed: {error}"), Some(error)),
         },
@@ -1297,6 +1343,16 @@ pub(super) fn decide(
         )),
         error.or_else(|| (outcome != "dequeued").then_some(outcome)),
     ))
+}
+
+/// The queue-removals ledger note for a doomed dequeue, which the repair
+/// lane reads in `defect_fix_removed` details.
+pub(super) fn removal_reason(failed: &FailedProducer) -> &'static str {
+    if failed.reported {
+        "merge group can never merge: a required context concluded failing and every entry ahead passed it"
+    } else {
+        "merge group can never finish: a required context's producing run failed"
+    }
 }
 
 /// Retry the comment of a dequeue whose comment failed, once per pass, with
@@ -1352,6 +1408,7 @@ impl Acts for NoActs {
     fn dequeue(
         &self,
         _pr: &ObservedPr,
+        _reason: &str,
         _ledger: &mut StewardLedger,
     ) -> Result<Option<String>, String> {
         Err("no mutation control".to_owned())
@@ -1414,6 +1471,7 @@ impl Acts for GitHubActs<'_, '_> {
     fn dequeue(
         &self,
         pr: &ObservedPr,
+        reason: &str,
         ledger: &mut StewardLedger,
     ) -> Result<Option<String>, String> {
         let guard = super::acquire_pr_mutation_guard(
@@ -1437,7 +1495,7 @@ impl Acts for GitHubActs<'_, '_> {
                 &self.context.observation.repo,
                 pr.fact.number,
                 &pr.fact.head_sha,
-                "merge group can never finish: a required context's producing run failed",
+                reason,
                 Utc::now(),
             )
             .err()

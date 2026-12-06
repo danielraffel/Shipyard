@@ -930,8 +930,9 @@ on some bases) and blocks every entry behind it.
 
 Each pass, for every queue entry whose group head has no workflow run of any
 event still active, the steward reads the group's runs, check runs and
-statuses (three reads per such entry when each listing fits one page; none for
-an entry whose group is still building) through the shared check-run selector
+statuses (three reads per such entry when each listing fits one page; an
+entry whose group is still building gets only the two reads of the failed
+required context rule below, none under `off`) through the shared check-run selector
 (see [One check-run selector](#one-check-run-selector)), up to five pages
 each. Only the group's own `event=merge_group` workflow runs can be a failed
 producer, so a later `push` run on the same commit never dooms the group.
@@ -968,7 +969,9 @@ app its rule names, must conclude `failure`, `timed_out`, `startup_failure`,
 `action_required` or (a status) `error`, with nothing of that name passing;
 `cancelled` does not count. A group with a run still going gets a light
 reading for this, two reads (its check runs and its statuses), none under
-`off`. When an entry ahead failed the same context too, has not passed it
+`off`. The entry at the front of the queue is never doomed this way: with
+nothing ahead to compare, a red base or a flake would read as its own
+failure. When an entry ahead failed the same context too, has not passed it
 yet, or could not be read, the blame goes to that earlier entry: the later
 one is not dequeued, its row keeps its token with a `blocked_detail` naming
 the earlier entry, and the line reads `merge-group-failed`. A failing check

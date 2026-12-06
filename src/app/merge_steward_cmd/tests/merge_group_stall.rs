@@ -300,6 +300,7 @@ impl Acts for FakeActs {
     fn dequeue(
         &self,
         _pr: &ObservedPr,
+        _reason: &str,
         _ledger: &mut StewardLedger,
     ) -> Result<Option<String>, String> {
         *self.dequeued.borrow_mut() += 1;
@@ -1258,9 +1259,10 @@ impl Acts for ClampedActs {
     fn dequeue(
         &self,
         pr: &ObservedPr,
+        reason: &str,
         ledger: &mut StewardLedger,
     ) -> Result<Option<String>, String> {
-        self.0.dequeue(pr, ledger)
+        self.0.dequeue(pr, reason, ledger)
     }
     fn comment(&self, pr: u64, body: &str) -> Result<(), String> {
         self.0.comment(pr, body)

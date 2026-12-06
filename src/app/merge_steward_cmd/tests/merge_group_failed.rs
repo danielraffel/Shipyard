@@ -162,6 +162,7 @@ fn group(number: u64) -> String {
 struct Recorder {
     group: String,
     dequeued: RefCell<Vec<u64>>,
+    reasons: RefCell<Vec<String>>,
     comments: RefCell<Vec<String>>,
 }
 
@@ -170,6 +171,7 @@ impl Recorder {
         Self {
             group,
             dequeued: RefCell::default(),
+            reasons: RefCell::default(),
             comments: RefCell::default(),
         }
     }
@@ -182,9 +184,11 @@ impl Acts for Recorder {
     fn dequeue(
         &self,
         pr: &ObservedPr,
+        reason: &str,
         _ledger: &mut StewardLedger,
     ) -> Result<Option<String>, String> {
         self.dequeued.borrow_mut().push(pr.fact.number);
+        self.reasons.borrow_mut().push(reason.to_owned());
         Ok(None)
     }
     fn comment(&self, _pr: u64, body: &str) -> Result<(), String> {
@@ -292,6 +296,11 @@ fn replay_pr_1031_is_doomed_at_05_10_before_its_gpu_job_started() {
         Some("doomed_group_dequeued:product-quality:ab8626df1042")
     );
     assert_eq!(*acts.dequeued.borrow(), vec![1031]);
+    assert!(
+        acts.reasons.borrow()[0].contains("concluded failing"),
+        "{:?}",
+        acts.reasons.borrow()
+    );
     let comments = acts.comments.borrow();
     assert_eq!(comments.len(), 1);
     assert!(
@@ -314,10 +323,77 @@ fn replay_pr_1031_row_no_longer_says_nothing_to_do() {
     assert!(!next.action.contains("Nothing to do"), "{}", next.action);
     assert!(next.action.contains("product-quality"), "{}", next.action);
     assert!(
-        next.action.contains("Do not push while it is queued"),
+        next.action.contains("do not push while it is queued"),
         "{}",
         next.action
     );
+    // Dry run: the steward only reports, so the row does not promise a
+    // dequeue that never comes.
+    assert!(next.action.contains("only reports"), "{}", next.action);
+    assert!(
+        !next.action.contains("removes this entry"),
+        "{}",
+        next.action
+    );
+
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let mut reports = vec![queued_row(1031)];
+    merge_group_stall::annotate(&pass, &mut reports);
+    let next = reports[0].blocked.next_action.as_ref().expect("next");
+    assert!(
+        next.action.contains("The steward removes this entry"),
+        "{}",
+        next.action
+    );
+    assert_eq!(
+        next.actor,
+        crate::app::merge_steward_cmd::next_action::Actor::Steward
+    );
+}
+
+/// (e) The front entry is never doomed by this rule: with #1022's own
+/// `product-quality` turned red, #1022 (position 1) is not dequeued and #1031
+/// now waits on it.
+#[test]
+fn the_front_entry_is_never_doomed_and_the_one_behind_waits_on_it() {
+    let reads = RefCell::new(Vec::new());
+    let inner = fixture_reader(&reads);
+    let red_front = |argv: &[String]| {
+        let answer = inner(argv)?;
+        if !argv
+            .join(" ")
+            .contains("f7e1732eea05ed37d66106824a62a4eb77120778/check-runs")
+        {
+            return Ok(answer);
+        }
+        let mut page: Value = serde_json::from_str(&answer).map_err(|e| e.to_string())?;
+        for run in page["check_runs"].as_array_mut().expect("runs") {
+            if run["name"] == "product-quality" {
+                run["conclusion"] = Value::from("failure");
+            }
+        }
+        Ok(page.to_string())
+    };
+    let pass = merge_group_stall::observe(
+        &red_front,
+        &observation(required_nine()),
+        PoisonHold::On,
+        &BTreeMap::new(),
+        at("2026-12-06T05:10:30Z"),
+    );
+    let Some(Verdict::Failed { waits_on, .. }) = pass.entries.get(&1022).map(|e| &e.verdict) else {
+        panic!("{:?}", pass.entries);
+    };
+    assert!(
+        waits_on
+            .as_deref()
+            .is_some_and(|why| why.contains("front of the queue")),
+        "{waits_on:?}"
+    );
+    assert!(pass.doomed(1022).is_none());
+    assert!(pass.doomed(1031).is_none(), "{:?}", pass.entries);
+    let acts = Recorder::new(group(1022));
+    assert!(decide(&pass, 1022, true, &acts).is_none());
 }
 
 /// (b) Negative control: #1022's own group passed `product-quality`; it is
