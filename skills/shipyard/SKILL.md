@@ -6526,7 +6526,11 @@ read, live head after revalidation) and drops the row from the native-arm
 backstop's reports; rows read `defect_fix_removed:<reason>`, actor repair.
 Rows never expire; a new head clears one, and a mistaken row is cleared by
 deleting its line on the host the refusal names (`from <host>`).
-Missing file = no record. A source that cannot be read keeps its own cached
+A missing local file retains cached local removals as an unreadable source;
+an explicitly readable empty file clears them. Directories and dangling
+symlinks are unreadable, never empty ledgers. Applying ready events persist
+the removal cache and per-source read times just as ticks do.
+A source that cannot be read keeps its own cached
 rows in `StewardLedger.removal_ledger` (per source; the others' rows are this
 pass's), keeps `error` set and does not advance `last_good_at`; for as long
 as the error lasts (no time limit), a head with a non-merge queue removal

@@ -31,7 +31,9 @@
 //! steward's own `dequeue_doomed_groups` act appends its removal to the
 //! local ledger ([`append`]), so it is honoured the same way.
 //!
-//! **An unreadable source.** A missing file is no record. A source that
+//! **An unreadable source.** A missing local file is no record only when
+//! there are no cached local removals. A dangling symlink is unreadable. A source
+//! that
 //! cannot be read (an unreachable host, an unreadable file, an answer
 //! without its markers, an unreadable host table) is logged in the pass
 //! report and never stalls the whole queue. The pass honours every row it
@@ -228,10 +230,20 @@ fn ssh_removals(target: &str) -> Result<String, String> {
         .map(|(_arms, removals)| removals)
 }
 
-fn read_local(path: &Path) -> Result<String, String> {
+fn read_local(path: &Path, cache: &Cache) -> Result<String, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && matches!(std::fs::symlink_metadata(path), Err(ref metadata_error)
+                    if metadata_error.kind() == std::io::ErrorKind::NotFound)
+                && !cache
+                    .removals
+                    .iter()
+                    .any(|row| row.host.as_deref() == Some(LOCAL)) =>
+        {
+            Ok(String::new())
+        }
         Err(error) => Err(format!("{}: {error}", path.display())),
     }
 }
@@ -253,7 +265,7 @@ pub(super) fn read_fleet_with(
     reader: HostReader<'_>,
 ) -> Reading {
     let remote: &[String] = targets.as_deref().unwrap_or(&[]);
-    let answers = std::iter::once((LOCAL.to_owned(), read_local(local_path)))
+    let answers = std::iter::once((LOCAL.to_owned(), read_local(local_path, cache)))
         .chain(read_hosts(remote, reader));
 
     let mut fresh = Vec::new();

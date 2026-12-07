@@ -52,9 +52,9 @@ fn read_script() -> String {
     format!(
         "d=\"${{XDG_STATE_HOME:-$HOME/.local/state}}/shipyard\"; \
          printf '{MARK}%s\\n' queue-arms; f=\"${{SHIPYARD_QUEUE_ARMS_LOG:-$d/queue-arms.jsonl}}\"; \
-         [ ! -f \"$f\" ] || cat \"$f\" || exit 1; \
+         if [ -e \"$f\" ] || [ -L \"$f\" ]; then cat \"$f\" || exit 1; fi; \
          printf '{MARK}%s\\n' queue-removals; f=\"${{GHAPP_QUEUE_REMOVAL_LOG:-$d/queue-removals.jsonl}}\"; \
-         [ ! -f \"$f\" ] || cat \"$f\" || exit 1; \
+         if [ -e \"$f\" ] || [ -L \"$f\" ]; then cat \"$f\" || exit 1; fi; \
          printf '{MARK}%s\\n' {END}"
     )
 }
@@ -408,5 +408,33 @@ mod tests {
             split_ledgers(&String::from_utf8_lossy(&output.stdout)).expect("every marker");
         assert!(arms.is_empty(), "no arms ledger is an empty one");
         assert_eq!(read, "{\"r\":1}\n");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn present_unreadable_ledger_paths_never_return_complete_empty_answers() {
+        let temp = tempfile::tempdir().expect("temp");
+        let directory = temp.path().join("directory");
+        std::fs::create_dir(&directory).expect("directory");
+        let dangling = temp.path().join("dangling");
+        std::os::unix::fs::symlink(temp.path().join("absent"), &dangling).expect("symlink");
+        let script = temp.path().join("read-ledgers");
+        crate::test_support::write_executable_script(
+            &script,
+            &format!("#!/bin/sh\n{}\n", read_script()),
+        );
+        for path in [&directory, &dangling] {
+            for variable in ["GHAPP_QUEUE_REMOVAL_LOG", "SHIPYARD_QUEUE_ARMS_LOG"] {
+                let output = std::process::Command::new(&script)
+                    .env("HOME", temp.path())
+                    .env("XDG_STATE_HOME", temp.path().join("state"))
+                    .env_remove("GHAPP_QUEUE_REMOVAL_LOG")
+                    .env_remove("SHIPYARD_QUEUE_ARMS_LOG")
+                    .env(variable, path)
+                    .output()
+                    .expect("script");
+                assert!(!output.status.success(), "{variable}: {}", path.display());
+                assert!(split_ledgers(&String::from_utf8_lossy(&output.stdout)).is_err());
+            }
+        }
     }
 }

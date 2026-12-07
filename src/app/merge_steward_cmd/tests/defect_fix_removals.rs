@@ -591,3 +591,37 @@ fn the_unjudged_hold_persists_past_thirty_minutes() {
         Some("defect_fix_ledger_unjudged")
     );
 }
+
+#[test]
+fn a_disappeared_local_ledger_keeps_known_removals_until_an_explicit_empty_read() {
+    let temp = tempfile::tempdir().expect("temp");
+    let path = temp.path().join("removals");
+    let mut cache = Cache::default();
+    let now = at("2026-12-06T10:00:00Z");
+    fs::write(
+        &path,
+        removal_line(7, &"a".repeat(40), &now.to_rfc3339(), "local"),
+    )
+    .expect("row");
+    read_local_only(&path, &mut cache, now);
+    let saved = cache.clone();
+    fs::remove_file(&path).expect("remove");
+    let missing = read_local_only(&path, &mut cache, now + chrono::Duration::minutes(1));
+    assert!(missing.error.is_some());
+    assert_eq!(cache, saved);
+    assert!(missing.blocking("owner/repo", 7, &"a".repeat(40)).is_some());
+    fs::write(&path, "").expect("explicit clear");
+    let cleared = read_local_only(&path, &mut cache, now + chrono::Duration::minutes(2));
+    assert!(cleared.error.is_none());
+    assert!(cleared.removals.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_local_ledger_is_unreadable_even_without_cached_rows() {
+    let temp = tempfile::tempdir().expect("temp");
+    let path = temp.path().join("removals");
+    std::os::unix::fs::symlink(temp.path().join("missing"), &path).expect("symlink");
+    let reading = read_local_only(&path, &mut Cache::default(), Utc::now());
+    assert!(reading.error.is_some());
+}
