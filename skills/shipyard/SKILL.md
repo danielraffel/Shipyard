@@ -3463,6 +3463,13 @@ fetches `origin/<branch>`, and cherry-picks (`-x`) the non-merge commits of
 starting commit.
 
 When local validation is required, normal `shipyard run`, `shipyard ship`, and
+`shipyard pr` records `deferred_targets` in repository-scoped ship state when
+`--skip-target` removes every selected target. This state has no dispatched
+runs and supplies no validation verdict. `shipyard ship --pr <n> --no-arm`
+from the PR checkout dispatches the eligible targets and replaces the deferred
+marker when execution begins. Use `shipyard ship-state show <n>` to read the
+stored skip reasons.
+
 `shipyard pr` submissions persist their resolved request and exact
 checkout/configuration provenance, ensure the matching-version daemon is live,
 and return after the daemon accepts durable ownership. (`shipyard pr` may

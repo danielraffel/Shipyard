@@ -64,7 +64,7 @@ fn select(toml: &str, requested: &[&str], skip: &[&str]) -> Result<Vec<String>, 
         .iter()
         .map(|name| (*name).to_owned())
         .collect::<Vec<_>>();
-    select_targets(resolved, &opt_in, &requested, &skip)
+    select_targets(resolved, &opt_in, &requested, &skip, false)
         .map(|targets| names(&targets).into_iter().map(ToOwned::to_owned).collect())
 }
 
@@ -279,6 +279,137 @@ fn ship_with_requested_opt_in_target_validates_it() {
     let output: serde_json::Value = serde_json::from_slice(&stdout).expect("json");
     assert_eq!(output["ship_state"]["evidence_snapshot"]["mac"], "pass");
     assert!(output.get("validation").is_none());
+}
+
+#[cfg(unix)]
+fn fake_pr_origin(repo: &std::path::Path, remote: &std::path::Path, ssh: &std::path::Path) {
+    fake_gh(
+        ssh,
+        &format!(
+            r#"
+for arg do
+    case "$arg" in
+        git-upload-pack\ *) exec git upload-pack '{}' ;;
+        git-receive-pack\ *) exec git receive-pack '{}' ;;
+    esac
+done
+exit 2
+"#,
+            remote.display(),
+            remote.display()
+        ),
+    );
+    super::test_support::git(
+        &["config", "core.sshCommand", &format!("'{}'", ssh.display())],
+        repo,
+    );
+    super::test_support::git(
+        &["remote", "set-url", "origin", "git@github.com:o/r.git"],
+        repo,
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_skipping_its_only_target_opens_and_records_deferred_validation() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    let remote = temp.path().join("remote.git");
+    seed_repo_with_local_origin(&repo, &remote);
+    let head = git_capture(&["rev-parse", "HEAD"], &repo);
+    fake_pr_origin(&repo, &remote, &temp.path().join("fake-ssh"));
+    let gh = temp.path().join("gh");
+    fake_gh(
+        &gh,
+        &format!(
+            r#"
+case "$1 $2" in
+    'pr list')
+        if [ -f '{created}' ]; then
+            echo '[{snapshot}]'
+        else
+            echo '[]'
+        fi ;;
+    'pr create')
+        git --git-dir='{remote}' rev-parse --verify refs/heads/feature/test >/dev/null || exit 3
+        if [ -f '{created}' ]; then exit 4; fi
+        touch '{created}'
+        echo 'https://github.com/o/r/pull/88' ;;
+    'pr view')
+        test -f '{created}' || exit 5
+        echo '{snapshot}' ;;
+    *) echo "unexpected gh args: $@" >&2; exit 2 ;;
+esac
+"#,
+            created = temp.path().join("created").display(),
+            remote = remote.display(),
+            snapshot = serde_json::json!({
+                "number": 88, "url": "https://github.com/o/r/pull/88",
+                "title": "New PR", "state": "OPEN", "headRefName": "feature/test",
+                "headRefOid": head, "baseRefName": "main",
+            }),
+        ),
+    );
+    let paths = RuntimePaths::current_with_overrides(
+        RuntimeMode::Isolated,
+        Some(temp.path().join("global")),
+        Some(temp.path().join("state")),
+    );
+    let config = config_from(
+        temp.path(),
+        &format!(
+            "{}\n[github.auth]\nambient_gh_binary = {}\n",
+            OPT_IN_MAC.replace("default = false", ""),
+            toml::Value::String(gh.to_string_lossy().into_owned())
+        ),
+    );
+    let run = || {
+        let mut args = ship_args(None, Some(gh.clone()));
+        args.skip_targets = vec!["mac".to_owned()];
+        args.invocation = ShipInvocation::PrCommand;
+        args.foreground = false;
+        args.merge_result = None;
+        args.arm_auto_merge = crate::app::cli::ArmRequest::Default;
+        let mut stdout = Vec::new();
+        let code = ship_command(args, &config, &repo, &paths, true, &mut stdout)
+            .expect("PR should open with deferred validation");
+        assert_eq!(code, ExitCode::SUCCESS);
+        serde_json::from_slice::<serde_json::Value>(&stdout).expect("JSON output")
+    };
+
+    let output = run();
+    assert!(temp.path().join("created").is_file());
+    assert_eq!(output["validation"], "deferred");
+    assert_eq!(output["dispatch"], "shipyard ship --pr 88 --no-arm");
+    let store =
+        crate::ship_state::ShipStateStore::new(paths.state_dir.join("ship")).expect("store");
+    let state = store.get_scoped("o/r", 88).expect("persisted ship state");
+    assert_eq!(state.head_sha, head);
+    let persisted = serde_json::to_value(&state).expect("serialize");
+    assert_eq!(
+        persisted["deferred_targets"]["mac"],
+        "explicitly skipped with --skip-target"
+    );
+    assert!(state.dispatched_runs.is_empty());
+    assert!(state.evidence_snapshot.is_empty());
+    assert!(!paths.state_dir.join("queue.json").exists());
+    assert_eq!(run()["validation"], "deferred");
+    assert_eq!(store.get_scoped("o/r", 88).as_ref(), Some(&state));
+    assert!(store.list_in_flight().is_empty());
+    assert_eq!(crate::watch::ship_terminal_verdict(&state), None);
+
+    let mut args = ship_args(Some(88), Some(gh.clone()));
+    args.merge_result = None;
+    args.leave_unarmed = true;
+    let code = ship_command(args, &config, &repo, &paths, true, &mut Vec::new())
+        .expect("dispatch deferred validation from the exact checkout");
+    assert_eq!(code, ExitCode::SUCCESS);
+    let validated = store.get_scoped("o/r", 88).expect("validated ship state");
+    assert!(!validated.is_deferred());
+    assert!(!validated.policy_signature.is_empty());
+    assert_eq!(validated.evidence_snapshot["mac"], "pass");
+    assert_eq!(run()["validation"], "already-tracked");
+    assert_eq!(store.get_scoped("o/r", 88).as_ref(), Some(&validated));
 }
 
 #[test]
