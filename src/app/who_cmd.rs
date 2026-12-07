@@ -26,6 +26,8 @@ const GITHUB_READ_TIMEOUT: Duration = Duration::from_mins(1);
 const HOST_READ_TIMEOUT_SECS: u64 = 20;
 /// Separates the two ledgers in a host's answer.
 const MARK: &str = "@@shipyard-who-ledger ";
+/// The marker name that closes a complete answer.
+const END: &str = "end";
 
 /// What the caller asked for.
 pub(super) struct WhoArgs {
@@ -40,21 +42,31 @@ struct HostRead {
     result: Result<(String, String), String>,
 }
 
-/// The shell that prints both ledgers on a host, each after a marker line.
+/// The shell that prints both ledgers on a host, each after a marker line,
+/// then an end marker. Each path is the one its guard writes:
+/// `$SHIPYARD_QUEUE_ARMS_LOG` (`scripts/ghapp_queue_arm_guard.py`) and
+/// `$GHAPP_QUEUE_REMOVAL_LOG` (`scripts/ghapp_queue_removal_guard.py`) when
+/// set and non-empty, else `${XDG_STATE_HOME:-$HOME/.local/state}/shipyard/`.
+/// An answer without every marker is an error, never an empty ledger.
 fn read_script() -> String {
     format!(
         "d=\"${{XDG_STATE_HOME:-$HOME/.local/state}}/shipyard\"; \
-         for f in queue-arms queue-removals; do printf '{MARK}%s\\n' \"$f\"; \
-         [ ! -f \"$d/$f.jsonl\" ] || cat \"$d/$f.jsonl\"; done"
+         printf '{MARK}%s\\n' queue-arms; f=\"${{SHIPYARD_QUEUE_ARMS_LOG:-$d/queue-arms.jsonl}}\"; \
+         [ ! -f \"$f\" ] || cat \"$f\" || exit 1; \
+         printf '{MARK}%s\\n' queue-removals; f=\"${{GHAPP_QUEUE_REMOVAL_LOG:-$d/queue-removals.jsonl}}\"; \
+         [ ! -f \"$f\" ] || cat \"$f\" || exit 1; \
+         printf '{MARK}%s\\n' {END}"
     )
 }
 
 fn split_ledgers(text: &str) -> Result<(String, String), String> {
     let mut arms = None;
     let mut removals = None;
+    let mut ended = false;
     let mut current: Option<&mut Option<String>> = None;
     for line in text.lines() {
         if let Some(name) = line.strip_prefix(MARK) {
+            ended = name.trim() == END;
             current = match name.trim() {
                 "queue-arms" => Some(&mut arms),
                 "queue-removals" => Some(&mut removals),
@@ -70,9 +82,9 @@ fn split_ledgers(text: &str) -> Result<(String, String), String> {
             buffer.push('\n');
         }
     }
-    match (arms, removals) {
-        (Some(arms), Some(removals)) => Ok((arms, removals)),
-        _ => Err("the host answered without both ledgers".to_owned()),
+    match (arms, removals, ended) {
+        (Some(arms), Some(removals), true) => Ok((arms, removals)),
+        _ => Err("the host answered without both ledgers and the end marker".to_owned()),
     }
 }
 
@@ -85,6 +97,17 @@ fn ssh_binary() -> std::path::PathBuf {
 }
 
 fn read_host(class: String, ssh: Option<&str>) -> HostRead {
+    let label = format!("ledger read on host class {class}");
+    HostRead {
+        result: read_ledgers(ssh, &label),
+        class,
+    }
+}
+
+/// Read a host's queue-arms and queue-removals ledgers, in that order: over
+/// `ssh` (`BatchMode`, 8 s connect, 20 s in all) when given, else on this
+/// host. Shared with the merge steward's defect-fix removal read.
+pub(super) fn read_ledgers(ssh: Option<&str>, label: &str) -> Result<(String, String), String> {
     let mut command = if let Some(host) = ssh {
         let mut command = Command::new(ssh_binary());
         command
@@ -99,8 +122,7 @@ fn read_host(class: String, ssh: Option<&str>) -> HostRead {
     };
     command.stdin(Stdio::null());
     let deadline = Instant::now() + Duration::from_secs(HOST_READ_TIMEOUT_SECS);
-    let label = format!("ledger read on host class {class}");
-    let result = crate::process::run_output_until(&mut command, deadline, &label)
+    crate::process::run_output_until(&mut command, deadline, label)
         .map_err(|error| error.to_string())
         .and_then(|output| {
             if output.status.success() {
@@ -112,8 +134,7 @@ fn read_host(class: String, ssh: Option<&str>) -> HostRead {
                     String::from_utf8_lossy(&output.stderr).trim()
                 ))
             }
-        });
-    HostRead { class, result }
+        })
 }
 
 /// Run `shipyard who`.
@@ -329,11 +350,13 @@ fn render_text<W: Write>(report: &Report<'_>, stdout: &mut W) -> Result<ExitCode
 
 #[cfg(test)]
 mod tests {
-    use super::{MARK, read_script, split_ledgers};
+    use super::{END, MARK, read_script, split_ledgers};
 
     #[test]
     fn a_hosts_answer_splits_into_its_two_ledgers() {
-        let text = format!("{MARK}queue-arms\n{{\"a\":1}}\n{{\"a\":2}}\n{MARK}queue-removals\n");
+        let text = format!(
+            "{MARK}queue-arms\n{{\"a\":1}}\n{{\"a\":2}}\n{MARK}queue-removals\n{MARK}{END}\n"
+        );
         let (arms, removals) = split_ledgers(&text).expect("split");
         assert_eq!(arms.lines().count(), 2);
         assert!(removals.is_empty());
@@ -341,6 +364,10 @@ mod tests {
             split_ledgers("{\"a\":1}\n").is_err(),
             "no markers is not two empty ledgers"
         );
+        // A cut-off answer (no end marker) is an error, not an empty or
+        // partial removals ledger.
+        let cut = format!("{MARK}queue-arms\n{MARK}queue-removals\n{{\"a\":1}}\n");
+        assert!(split_ledgers(&cut).is_err());
     }
 
     #[test]
@@ -349,8 +376,37 @@ mod tests {
         // here its text is pinned to the paths queue-arm-guard writes.
         let script = read_script();
         assert!(script.contains("${XDG_STATE_HOME:-$HOME/.local/state}/shipyard"));
-        assert!(script.contains("for f in queue-arms queue-removals;"));
-        assert!(script.contains(&format!("printf '{MARK}%s\\n'")));
-        assert!(script.contains("cat \"$d/$f.jsonl\""));
+        assert!(script.contains("${SHIPYARD_QUEUE_ARMS_LOG:-$d/queue-arms.jsonl}"));
+        assert!(script.contains("${GHAPP_QUEUE_REMOVAL_LOG:-$d/queue-removals.jsonl}"));
+        assert!(script.contains(&format!("printf '{MARK}%s\\n' {END}")));
+        assert!(script.contains("cat \"$f\""));
+    }
+
+    /// The script itself, run by a POSIX shell as the remote login shell
+    /// runs it: it honours each guard's log variable and prints every
+    /// marker. A missing file is an empty ledger.
+    #[cfg(unix)]
+    #[test]
+    fn the_read_script_honours_the_guards_log_variables() {
+        let temp = tempfile::tempdir().expect("temp");
+        let removals = temp.path().join("custom-removals.jsonl");
+        std::fs::write(&removals, "{\"r\":1}\n").expect("removals");
+        let script = temp.path().join("read-ledgers");
+        crate::test_support::write_executable_script(
+            &script,
+            &format!("#!/bin/sh\n{}\n", read_script()),
+        );
+        let output = std::process::Command::new(&script)
+            .env("HOME", temp.path())
+            .env("XDG_STATE_HOME", temp.path().join("state"))
+            .env("GHAPP_QUEUE_REMOVAL_LOG", &removals)
+            .env_remove("SHIPYARD_QUEUE_ARMS_LOG")
+            .output()
+            .expect("sh");
+        assert!(output.status.success());
+        let (arms, read) =
+            split_ledgers(&String::from_utf8_lossy(&output.stdout)).expect("every marker");
+        assert!(arms.is_empty(), "no arms ledger is an empty one");
+        assert_eq!(read, "{\"r\":1}\n");
     }
 }
