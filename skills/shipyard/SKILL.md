@@ -184,6 +184,29 @@ as `hold-condition:` lines so it can be released this way. Gotcha:
 `docs/advance.md` lands; the refusal changes nothing. Defect dequeues keep
 their own path. Full reference: `docs/advance.md`.
 
+## Structured holds lift themselves: `shipyard hold`
+
+Do not place a `shipyard:hold` by hand when you know what ends it. `shipyard
+hold OWNER/REPO#N --until <cond> --reason "<text>" [--placer ID] [--dry-run]`
+adds the label and posts one marker comment, `shipyard-hold: until=<cond>
+reason="<text>" placer=<id>`, through the steward's GitHub client. Conditions:
+`merged:OWNER/REPO#M` (lift once #M merges into its default branch),
+`head-changed[:SHA]` (lift once the head moves; no SHA means the live head,
+and a SHA that is not the live head is refused) and
+`superseded-by:OWNER/REPO#M` (report-only: `would_close`, nothing is
+closed). Each steward pass lists the held pull requests once, rereads one
+only when its `updatedAt` moved or 30 minutes passed, and records
+`structured_hold` on the row (`kind` manual or structured, the condition,
+`outcome` such as `would_lift:<cond>`); the m3 summary line adds `holds=`.
+`[auto_merge] structured_holds` is `shadow` by default and `enforce` lifts
+(audit comment, then label removal, under the mutation guard, at most 5 per
+pass, terminal after 3 failed attempts). Only a trusted comment outside a
+code block, not minimized, posted no earlier than 15 minutes before the label
+was last added and not before it was last removed counts; the newest such
+marker decides, and a newer malformed one makes the hold manual. A label with
+no marker is a manual hold, as before. Full reference:
+`docs/structured-holds.md`.
+
 ## An empty diff is never admitted: `empty_diff`
 
 The steward refuses a pull request that has commits but changes no files against its base (GitHub

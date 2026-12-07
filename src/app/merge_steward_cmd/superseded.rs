@@ -61,7 +61,7 @@ pub(super) const MENTION_BATCH: usize = 10;
 /// Cached verdicts are dropped after this long without a check.
 const FORGET_AFTER: Duration = Duration::days(3);
 /// The only GitHub App identity that the steward treats as a fleet author.
-const FLEET_APP_LOGINS: &[&str] = &["shipyard-local"];
+pub(super) const FLEET_APP_LOGINS: &[&str] = &["shipyard-local"];
 
 /// The deterministic evidence that a pull request's change already landed.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

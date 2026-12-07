@@ -82,6 +82,11 @@ pub(super) struct Stall {
     /// changes `blocked_on`; `repair_skip` is set under enforce.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub red_everywhere: Option<super::red_everywhere::RowMark>,
+    /// A `shipyard:hold` label's kind (manual or structured), its condition
+    /// and what the pass did or would do about it
+    /// ([`super::structured_holds`]). Never changes `blocked_on`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured_hold: Option<super::structured_holds::Row>,
 }
 
 /// The HOLD behind a `held` token.
@@ -1045,6 +1050,7 @@ fn approval_blocked(blocker: &ApprovalBlocker, green_since: Option<String>) -> (
             superseded: None,
             red_everywhere: None,
             loop_state: None,
+            structured_hold: None,
         },
         hint,
     )
@@ -1319,6 +1325,7 @@ fn dated(
             superseded: None,
             red_everywhere: None,
             loop_state: None,
+            structured_hold: None,
         },
         hint,
     )
