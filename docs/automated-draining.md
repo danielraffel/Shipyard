@@ -1420,6 +1420,18 @@ merges, closes or moves to a new head.
 No act arms, enqueues, merges, updates a branch or approves; the act interface
 has no method that could.
 
+Reviewer HOLDs also carry a report-only repair clock. Rows with
+`blocked_on = held:review-verdict` reuse `since` when its `since_source` is
+`hold_posted` and expose `hold_age_minutes`, `hold_push_since`, and
+`stale_hold` in `dwell.fleet_rows`. The per-repository summary prints
+`hold_age_max=#<pr>:<minutes>` and `holds_over_60_no_push`. Once a HOLD is over
+60 minutes with no repair push or `repaired:` comment, `next_action` names the
+author or claim holder and points at the HOLD plus `shipyard repair-check`; a
+merge-only push is still recorded as a push but does not satisfy the repair
+instruction. HOLDs over 120 minutes are listed in `stale_holds` so drain-watch
+consumers cannot overlook them. This is routing and reporting only: it adds no
+admission refusal.
+
 **Ranking.** The same pass ranks every open pull request by closeness to
 mergeable: stack bases (pull requests others are stacked on or carry) that are
 themselves approved, then approved and green, approved with checks

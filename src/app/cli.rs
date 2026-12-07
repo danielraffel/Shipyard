@@ -621,7 +621,8 @@ pub(super) enum Command {
     ///
     /// Reads the snapshot the merge steward's last `--apply` pass wrote
     /// (`<state>/steward-dwell/<repo>.json`); never reads GitHub. Limits come
-    /// from `[auto_merge.dwell]` in the base's `.shipyard/config.toml`.
+    /// from `[auto_merge.dwell]` in the base's `.shipyard/config.toml`. The
+    /// report also shows reviewer HOLD age, stale HOLDs and repair routing.
     /// Without `--repo`, every repository the steward wrote a snapshot for.
     Overdue {
         /// Exact OWNER/REPO.

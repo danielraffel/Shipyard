@@ -84,7 +84,7 @@ pub(super) fn render_report<W: Write>(
         if let Some(dwell) = &repo.dwell {
             writeln!(
                 stdout,
-                "  dwell: tracked={} overdue={} escalations_new={} act_mode={:?} next={}",
+                "  dwell: tracked={} overdue={} escalations_new={} act_mode={:?} next={}{} holds_over_60_no_push={}",
                 dwell.tracked,
                 dwell.overdue.len(),
                 dwell.escalations_new,
@@ -94,9 +94,27 @@ pub(super) fn render_report<W: Write>(
                     .iter()
                     .map(|row| format!("#{}", row.number))
                     .collect::<Vec<_>>()
-                    .join(",")
+                    .join(","),
+                dwell
+                    .hold_age_max
+                    .as_deref()
+                    .map_or(String::new(), |age| format!(" hold_age_max={age}")),
+                dwell.holds_over_60_no_push,
             )
             .map_err(|error| io_failure(&error))?;
+            if !dwell.stale_holds.is_empty() {
+                writeln!(
+                    stdout,
+                    "  stale_hold: {}",
+                    dwell
+                        .stale_holds
+                        .iter()
+                        .map(|number| format!("#{number}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+                .map_err(|error| io_failure(&error))?;
+            }
         }
         for row in &repo.ci_health {
             writeln!(stdout, "  overdue: {} {}", row.condition, row.detail)

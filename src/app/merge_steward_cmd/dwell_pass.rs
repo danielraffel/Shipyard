@@ -67,6 +67,16 @@ pub(super) struct DwellRepoReport {
     pub next_to_admit: Vec<Ranked>,
     /// Compact census for read-only fleet reporting, including rows outside the top five.
     pub fleet_rows: Vec<Value>,
+    /// Oldest reviewer HOLD in this repository, formatted for the tick
+    /// summary as `#<pr>:<minutes>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold_age_max: Option<String>,
+    /// Reviewer HOLDs older than 60 minutes with no repair push/comment seen.
+    pub holds_over_60_no_push: usize,
+    /// Pull requests whose reviewer HOLD has exceeded the 120-minute stale
+    /// threshold.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_holds: Vec<u64>,
     /// Every ranked pull request, closest first: the order the next pass
     /// evaluates admission candidates in.
     pub ranking: Vec<u64>,
@@ -357,6 +367,9 @@ pub(super) fn run(
         rank_inputs.iter().map(|row| (row.number, row)).collect();
     let reports_by_number: BTreeMap<u64, &PrReport> =
         reports.iter().map(|row| (row.number, row)).collect();
+    let mut hold_age_max: Option<(u64, i64)> = None;
+    let mut holds_over_60_no_push = 0usize;
+    let mut stale_holds = Vec::new();
     report.fleet_rows = observation
         .prs
         .iter()
@@ -367,6 +380,29 @@ pub(super) fn run(
             let rank_input = inputs_by_number.get(&number);
             let blocked_on = report_row.map_or("unknown", |row| row.blocked.blocked_on.as_str());
             let next = report_row.and_then(|row| row.blocked.next_action.as_ref());
+            let hold_age = report_row.and_then(|row| hold_age_minutes(&row.blocked, input.now));
+            let push_since = report_row.is_some_and(|row| hold_push_since(row));
+            if let Some(minutes) = hold_age {
+                if hold_age_max.is_none_or(|(_, oldest)| minutes > oldest) {
+                    hold_age_max = Some((number, minutes));
+                }
+                if minutes > 60 && !push_since {
+                    holds_over_60_no_push += 1;
+                }
+                if minutes > 120 {
+                    stale_holds.push(number);
+                }
+            }
+            let routed_next = report_row.and_then(|row| {
+                hold_age.filter(|age| *age > 60).map(|_| {
+                    hold_next_action(
+                        observation.repo.as_str(),
+                        number,
+                        pr,
+                        &row.blocked,
+                    )
+                })
+            });
             let age_minutes = state
                 .entries
                 .get(&number)
@@ -380,8 +416,11 @@ pub(super) fn run(
                 "blocked_on": blocked_on,
                 "owner": pr.owner.as_deref().or(pr.fact.author.as_deref()),
                 "age_minutes": age_minutes,
+                "hold_age_minutes": hold_age,
+                "hold_push_since": hold_age.map(|_| push_since),
+                "stale_hold": hold_age.is_some_and(|minutes| minutes > 120),
                 "state": state.entries.get(&number).map(|entry| entry.state),
-                "next_action": next,
+                "next_action": routed_next.or_else(|| next.cloned()),
                 "tier": ranked_row.map(|row| row.tier),
                 "approved_green": rank_input.is_some_and(|row| row.approved && row.others == OthersState::Green && !row.blocked_hard),
                 "red": rank_input.is_some_and(|row| row.others == OthersState::Red),
@@ -390,6 +429,9 @@ pub(super) fn run(
             })
         })
         .collect();
+    report.hold_age_max = hold_age_max.map(|(number, minutes)| format!("#{number}:{minutes}"));
+    report.holds_over_60_no_push = holds_over_60_no_push;
+    report.stale_holds = stale_holds;
     state.admission_rank.clone_from(&report.ranking);
 
     let rows = dwell::overdue(&state, input.dwell_policy, input.now);
@@ -667,6 +709,76 @@ fn sightings(reports: &[PrReport], stacked: &[OpenPr]) -> (Vec<Sighting>, BTreeS
         since: None,
     }));
     (out, skipped)
+}
+
+/// Age of a reviewer HOLD, using the authoritative HOLD timestamp already
+/// attached by `blocked_on`. Other blocked states must not enter this clock.
+pub(super) fn hold_age_minutes(
+    blocked: &super::blocked_on::Stall,
+    now: DateTime<Utc>,
+) -> Option<i64> {
+    if blocked.blocked_on != "held:review-verdict" || blocked.since_source != Some("hold_posted") {
+        return None;
+    }
+    blocked
+        .since
+        .as_deref()
+        .and_then(|since| DateTime::parse_from_rfc3339(since).ok())
+        .map(|since| (now - since.with_timezone(&Utc)).num_minutes().max(0))
+}
+
+/// Whether the current steward row records a repair push/comment after the
+/// HOLD. A merge-only mutation is intentionally still a push: the routed
+/// action below tells the owner to run `shipyard repair-check`.
+pub(super) fn hold_push_since(report: &PrReport) -> bool {
+    report.mutation.as_deref().is_some_and(|mutation| {
+        mutation.split([',', ';']).any(|part| {
+            let lower = part.trim().to_ascii_lowercase();
+            lower.starts_with("push") || lower.starts_with("pushed") || lower.contains("repaired:")
+        })
+    })
+}
+
+fn hold_next_action(
+    repo: &str,
+    number: u64,
+    pr: &ObservedPr,
+    blocked: &super::blocked_on::Stall,
+) -> NextAction {
+    let owner = pr
+        .owner
+        .as_deref()
+        .or(pr.fact.author.as_deref())
+        .or_else(|| blocked.held_by.as_ref().map(|held| held.holder.as_str()))
+        .unwrap_or("the PR owner");
+    let link = blocked
+        .held_by
+        .as_ref()
+        .and_then(|held| held.id)
+        .map_or_else(
+            || format!("https://github.com/{repo}/pull/{number}"),
+            |id| {
+                let anchor = if blocked
+                    .held_by
+                    .as_ref()
+                    .is_some_and(|held| held.record == "review")
+                {
+                    "pullrequestreview"
+                } else {
+                    "issuecomment"
+                };
+                format!("https://github.com/{repo}/pull/{number}#{anchor}-{id}")
+            },
+        );
+    NextAction {
+        actor: super::next_action::Actor::Repair,
+        action: format!(
+            "{owner}: repair the HOLD findings ({link}) or post dispute: <reason>. A merge-only \
+             push does not address the findings; run `shipyard repair-check --repo {repo} --pr \
+             {number}` before pushing and comment `repaired: <what> at <sha>`."
+        ),
+        stop: false,
+    }
 }
 
 pub(super) fn is_failed_merge_group_job(job: &StewardJob) -> bool {
@@ -1247,6 +1359,9 @@ pub(super) fn write_snapshot(
         "overdue": report.overdue,
         "next_to_admit": report.next_to_admit,
         "fleet_rows": report.fleet_rows,
+        "hold_age_max": report.hold_age_max,
+        "holds_over_60_no_push": report.holds_over_60_no_push,
+        "stale_holds": report.stale_holds,
         "ranking": report.ranking,
         "stack_listing": report.stack_listing,
         "api_calls": api_calls.map_or(Value::Null, |api| serde_json::json!({

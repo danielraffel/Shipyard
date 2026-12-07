@@ -17,6 +17,57 @@ fn now() -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
+#[test]
+fn reviewer_hold_age_uses_hold_posted_timestamp() {
+    let blocked = Stall {
+        blocked_on: "held:review-verdict".to_owned(),
+        since: Some(ago(75)),
+        since_source: Some("hold_posted"),
+        ..Stall::default()
+    };
+    assert_eq!(dwell_pass::hold_age_minutes(&blocked, now()), Some(75));
+}
+
+#[test]
+fn push_after_hold_clears_no_push_counter_but_merge_only_still_routes_repair_check() {
+    let mut row = report(1, "held:review-verdict", Some(121));
+    row.blocked.since_source = Some("hold_posted");
+    row.mutation = Some("pushed_merge_main".to_owned());
+    assert!(dwell_pass::hold_push_since(&row));
+    assert_eq!(dwell_pass::hold_age_minutes(&row.blocked, now()), Some(121));
+}
+
+#[test]
+fn stale_hold_is_marked_and_routed_in_fleet_rows() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut row = report(1, "held:review-verdict", Some(121));
+    row.blocked.since_source = Some("hold_posted");
+    row.blocked.held_by = Some(crate::app::merge_steward_cmd::blocked_on::HeldBy {
+        holder: "reviewer".to_owned(),
+        record: "comment",
+        id: Some(7),
+    });
+    let pass = pass(
+        &temp,
+        vec![pr(1, Some("SUCCESS"), Some("FAILURE"), &[])],
+        vec![row],
+    );
+    let mut ledger = established();
+    let report = pass.run(&mut ledger, &FakeActs::default());
+    assert_eq!(report.hold_age_max.as_deref(), Some("#1:121"));
+    assert_eq!(report.holds_over_60_no_push, 1);
+    assert_eq!(report.stale_holds, vec![1]);
+    let row = &report.fleet_rows[0];
+    assert_eq!(row["hold_age_minutes"], 121);
+    assert_eq!(row["stale_hold"], true);
+    assert!(
+        row["next_action"]["action"]
+            .as_str()
+            .unwrap()
+            .contains("shipyard repair-check")
+    );
+}
+
 fn ago(minutes: i64) -> String {
     (now() - chrono::Duration::minutes(minutes)).to_rfc3339()
 }

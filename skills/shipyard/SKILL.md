@@ -151,6 +151,15 @@ in the same pass, so a pass with no admission candidate holds stacked entries
 (`stack_listing: not_read_this_pass`) rather than reading GitHub again. Full
 reference: `docs/automated-draining.md`, "Dwell-time limits".
 
+For a `held:review-verdict` row, the dwell snapshot also reports the age from
+the HOLD comment (`since_source: hold_posted`). `hold_age_max` and
+`holds_over_60_no_push` appear on each repository; fleet rows carry
+`hold_age_minutes`, `hold_push_since`, and `stale_hold`. A HOLD older than 60
+minutes with no repair push or `repaired:` comment routes the named author or
+claim holder to repair the findings or post `dispute:` and points to
+`shipyard repair-check`; a merge-only push does not address the findings.
+After 120 minutes it is included in `stale_holds` for drain-watch consumers.
+
 ### Per-repository CI-health overdue rows
 
 Each steward tick also probes the default branch for a billing-block annotation
