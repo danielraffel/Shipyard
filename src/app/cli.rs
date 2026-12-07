@@ -1090,7 +1090,8 @@ pub(super) enum Command {
         /// run only after it is retargeted onto the base.
         #[arg(long = "stacked-on", value_name = "PR")]
         stacked_on: Option<u64>,
-        /// Skip a target after preflight.
+        /// Skip a validation target. If every selected target is skipped,
+        /// open the PR with validation deferred and print how to dispatch later.
         #[arg(long = "skip-target")]
         skip_targets: Vec<String>,
         /// Also validate this opt-in target (`default = false`). Repeatable.

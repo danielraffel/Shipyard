@@ -331,6 +331,22 @@ To add a note to a PR body (a proxy reading, a follow-up), use
 once, after the attribution line and before the `<!-- whence` block; the same
 text again is a no-op.
 
+## Defer all validation when opening a PR
+
+When explicit `--skip-target` flags remove every selected target,
+`shipyard pr` still pushes and opens or finds the PR. The ship state records
+the exact PR head and each skipped target with its `--skip-target` reason.
+Shipyard starts no validation, native arm, or steward handoff for that
+invocation. When the targets are available, run the printed command from the
+PR checkout, for example `shipyard ship --pr 42 --no-arm`. If a ship is already
+tracking validation, its state is preserved.
+
+For a background invocation, redirect stdin from `/dev/null` to give
+configured hooks that inherit stdin immediate EOF. Shipyard supplies the
+generated title, body, base, and head to `gh pr create` and captures the
+child's output with closed stdin. Git credentials, SSH, and repository-defined
+hooks follow their configured behavior.
+
 ## `shipyard pr` arms auto-merge; you no longer do it by hand
 
 `ship` arms GitHub-native auto-merge (merge method **MERGE**) as soon as it
