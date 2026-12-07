@@ -266,6 +266,8 @@ mod recovery;
 mod retired_tables;
 mod scheduling_loop;
 mod solo_entry;
+#[cfg(unix)]
+mod structured_holds;
 mod superseded;
 #[cfg(unix)]
 mod transient_rerun;

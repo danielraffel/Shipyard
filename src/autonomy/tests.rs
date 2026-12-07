@@ -446,6 +446,7 @@ infra_only_same_head_retry = true
 repair_unstable_reds = true
 adopt_bot_authors = ["dependabot"]
 mq_stall_recover = "shadow"
+structured_holds = "enforce"
 [auto_merge.dwell]
 act = "apply"
 [merge_queue]

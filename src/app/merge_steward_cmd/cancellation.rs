@@ -338,6 +338,7 @@ pub(super) fn apply_repo_plan(
         .superseded_rate_limit
         .take()
         .map(|error| format!("superseded check stopped: {error}"));
+    let structured_hold_rate_limit = ledger.structured_hold_rate_limit.take();
     let base_poison_report = base_poison.as_ref().map(|poison| {
         // The fast-track mutates (it cancels other runs and starts a review),
         // so it runs only under `merge_group_hold = "on"`; dry-run reports.
@@ -895,6 +896,7 @@ pub(super) fn apply_repo_plan(
                 .chain(wedge_reconcile_error)
                 .chain(wedge_observation_error)
                 .chain(superseded_rate_limit)
+                .chain(structured_hold_rate_limit)
                 .chain(mq_stall_errors)
                 .chain(bot_adoption_errors)
                 .collect(),
@@ -1341,6 +1343,25 @@ pub(super) fn apply_pr_plans_with_poison(
         .map(|(_, report)| report)
         .collect::<Vec<_>>();
     super::pass_budget::record_deferred(ledger, &observation.repo, &reports);
+    // Structured holds: one read per held pull request, and under enforce
+    // the lift or close its met condition asks for. Attached after
+    // `blocked_on` fills each row. See `structured_holds`.
+    let structured_holds = {
+        let stop = || budget.exhausted().is_some();
+        super::structured_holds::run(
+            actions,
+            &observation.repo,
+            &observation.prs,
+            policy,
+            args.apply,
+            mutation_context.as_ref(),
+            &mut ledger.structured_holds,
+            &stop,
+        )
+    };
+    ledger
+        .structured_hold_rate_limit
+        .clone_from(&structured_holds.rate_limit);
     let listing = mutation_context
         .as_ref()
         .and_then(|context| context.carried_commits.borrow_mut().take_open());
@@ -1370,6 +1391,7 @@ pub(super) fn apply_pr_plans_with_poison(
         !args.apply,
         &mut reports,
     );
+    unhealthy |= super::structured_holds::attach(&structured_holds, &mut reports);
     // A red row whose checks ran on a long-stale merge ref, on an approved
     // head, reads `stale_merge_ref`; the dwell pass retriggers it.
     super::stale_merge_ref::annotate(actions, observation, policy, ledger, &mut reports);

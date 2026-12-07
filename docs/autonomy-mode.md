@@ -41,7 +41,7 @@ is the one list the mode, `status` and the host off switch work from.
 |---|---|---|---|
 | A. Safety and restrictions | The unapproved-admission sweep and stale-arm disarm, the hold-label withdrawal (a held pull request still queued or armed is dequeued and disarmed), `unapproved_dequeue`, the reviewer, the approval keys, hold labels, guards, `merge_queue/HOLD`, the claim fence, `[base_health] merge_group_hold`, `red_everywhere`, and the admission guards `generated_path_batch_guard`, `red_check_outranks_pending`, `infra_only_same_head_retry` | never sets | never lowers |
 | B. Landing | Merge or enqueue of the exact approved green head, `--arm-unqueued`, `solo_entry`, `[base_health] auto_jump` | never sets | `off` leaves it running |
-| C. Autonomous acts | The writing dwell acts, `flake_requeue`, `environment_requeue`, `dequeue_doomed_groups`, the `[base_health]` triage acts and `merge_group_pause`, `mq_stall_recover`, `pr_stall_recover`, `adopt_bot_authors`, `--infra-rerun`, `--max-transient-reruns`, capacity preemption and coalescing | presets only | forces to shadow, report, dry-run or off |
+| C. Autonomous acts | The writing dwell acts, `flake_requeue`, `environment_requeue`, `dequeue_doomed_groups`, the `[base_health]` triage acts and `merge_group_pause`, `mq_stall_recover`, `pr_stall_recover`, `adopt_bot_authors`, `structured_holds`, `--infra-rerun`, `--max-transient-reruns`, capacity preemption and coalescing | presets only | forces to shadow, report, dry-run or off |
 | D. Signals | Escalations, `repair_unstable_reds` routing, `notify_fix_pr`, `--wake-owner`, the relay, invariants | never sets | never lowers |
 
 A clamp lowers actions, never restrictions: `merge_group_hold = "on"` and
