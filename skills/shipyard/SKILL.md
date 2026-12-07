@@ -6878,3 +6878,13 @@ steward's own `--jq` projections are evaluated (`ALLOWED_FILTERS` in
 that cannot be matched exactly (floats, integers above 2^53, an error inside
 `//`) runs through `gh` unchanged. A new filter needs an entry in the list and
 a recorded `gh` comparison in `fixtures/gh_paged_commits.json`.
+# Silent PR stall classifier
+
+The steward tick includes a shadow-first `stall_classifier` pass. It reads the
+tick JSON and local ledgers only, reports one row per stalled PR, and adds a
+`stalls=<class>:<count>,...` field to the tick summary. The supported classes are
+quarantine false positives and long quarantines, abandoned or unnoticed HOLDs,
+unowned red CI, HOLD loops, and merged stack bases. Actions default to `shadow`;
+an explicit `SHIPYARD_STALL_CLASSIFIER_<CLASS>=apply` records a repair dispatch
+locally. The classifier never runs PR code or performs admission, review, queue,
+merge or verdict writes. See `docs/stall-classifier.md`.

@@ -243,6 +243,15 @@ steward_one() {
     # Printed only when non-empty; an older binary or `off` prints none.
     holds=$(jq -r '[.repos[]?.prs[]? | select(.structured_hold != null) | . as $pr | .structured_hold | "#\($pr.number):\(.kind)" + (if .condition then ":" + .condition else "" end) + ":" + (.outcome | split(":")[0]) | gsub("[[:space:][:cntrl:];=,]+";"_")] | join(",")' "$out" 2>/dev/null || true)
     echo "$stamp $repo rc=$rc $counts took=${took}s ver=$steward_ver launcher=$launcher_path invariants=$invariants red_everywhere=$red_everywhere recovery_store=$recovery_store${oldest:+ oldest=$oldest}${mq_stall:+ mq_stall=$mq_stall}${pr_stall:+ pr_stall=$pr_stall}${stall_act:+ stall_act=$stall_act}${stall_error:+ stall_error=$stall_error}${advisory_not_green:+ advisory_not_green=$advisory_not_green}${holds:+ holds=$holds}" >> "$log_dir/summary.log"
+    # Stall classifier is a read-only, shadow-first census. It consumes this
+    # exact tick and writes only local evidence/dispatch intent; it never runs
+    # PR code or performs admission/review effects.
+    stall_classifier="${SHIPYARD_STALL_CLASSIFIER_SCRIPT:-$clones/deploy/Shipyard/tools/metrics/stall_classifier.py}"
+    if [ "${SHIPYARD_STALL_CLASSIFIER:-on}" != off ] && [ -f "$stall_classifier" ]; then
+      /usr/bin/python3 -I "$stall_classifier" --tick "$out" --summary "$log_dir/summary.log" \
+        --state-dir "${SHIPYARD_STALL_CLASSIFIER_STATE:-$HOME/.local/share/shipyard-steward/stall-classifier}" \
+        >/dev/null 2>>"$log_dir/stall-classifier.err" || true
+    fi
   elif grep -q "another steward apply pass is already running" "$out.err" 2>/dev/null; then
     echo "$stamp $repo skipped=lock_busy" >> "$log_dir/summary.log"
   else
