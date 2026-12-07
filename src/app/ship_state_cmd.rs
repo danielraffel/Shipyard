@@ -278,6 +278,9 @@ pub(super) fn ship_state_show<W: Write>(
     )?;
     writeln!(stdout, "  head_sha:       {}", state.head_sha)?;
     writeln!(stdout, "  policy:         {}", state.policy_signature)?;
+    for (target, reason) in &state.deferred_targets {
+        writeln!(stdout, "  deferred:       {target} ({reason})")?;
+    }
     writeln!(stdout, "  evidence:       {:?}", state.evidence_snapshot)?;
     writeln!(
         stdout,
