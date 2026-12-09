@@ -1386,7 +1386,8 @@ fn rejudge(acts: &dyn Acts, entry: &Entry, failed: &FailedProducer) -> Option<St
             waits_on: None,
             failed: now,
             ..
-        }) if now.run_id == failed.run_id => None,
+        }) if now.run_id == failed.run_id => (!acts.queue_prefix_matches(entry))
+            .then(|| "queue entries changed or could not be read".to_owned()),
         Some(Verdict::Failed {
             waits_on: None,
             failed: now,
@@ -1470,6 +1471,9 @@ pub(super) trait Acts {
         Err("no reader".to_owned())
     }
     /// Save the steward ledger now (the write-ahead intent).
+    fn queue_prefix_matches(&self, _entry: &Entry) -> bool {
+        false
+    }
     fn save(&self, _ledger: &StewardLedger) -> Result<(), String> {
         Err("no ledger path".to_owned())
     }
@@ -1569,6 +1573,9 @@ pub(super) fn decide(
     };
     // Bound to the exact PR head and group head this pass judged.
     let reread = acts.reread(pr);
+    if resumed && let Err(error) = &reread {
+        return not_dequeued(error.clone());
+    }
     let settled = match &reread {
         // The saved intent's dequeue landed before the pass stopped.
         Ok((head, None)) if resumed && head.eq_ignore_ascii_case(&entry.pr_head) => true,
@@ -1681,20 +1688,17 @@ pub(super) fn removal_reason(failed: &FailedProducer) -> &'static str {
     }
 }
 
-/// Settle every `intent` receipt of `repo` whose entry has left the queue:
-/// a pass stopped between saving the intent and recording the outcome, and
-/// this pass's queue read (`queued`: pull request to merge group head) no
-/// longer has that pull request at that group head. Whether the steward's
-/// dequeue or GitHub removed it cannot be told apart, so no comment is
-/// posted; the `defect-fix` line written before the dequeue already holds
-/// the head. An entry still queued at that group head is left to
-/// [`decide`]. Returns report lines.
+/// Settle a saved intent when the queue proves its group has gone.
+/// A queued entry with an unreadable group head leaves the intent pending.
+/// The removal ledger already holds the head, so settlement adds no comment.
 pub(super) fn settle_intents(
     ledger: &mut StewardLedger,
-    repo: &str,
-    queued: &BTreeMap<u64, String>,
+    observation: &RepoObservation,
 ) -> Vec<String> {
-    let prefix = format!("{}#", repo.to_ascii_lowercase());
+    if !observation.merge_queue {
+        return Vec::new();
+    }
+    let prefix = format!("{}#", observation.repo.to_ascii_lowercase());
     let mut lines = Vec::new();
     for (key, receipt) in ledger
         .doomed_dequeues
@@ -1708,10 +1712,11 @@ pub(super) fn settle_intents(
         else {
             continue;
         };
-        if queued
-            .get(&pr)
-            .is_some_and(|now| now.eq_ignore_ascii_case(group))
-        {
+        let still_queued = observation.merge_group_heads.get(&pr).map_or_else(
+            || observation.merge_group_enqueued_at.contains_key(&pr),
+            |now| now.eq_ignore_ascii_case(group),
+        );
+        if still_queued {
             continue;
         }
         "settled: the entry left the queue after the intent".clone_into(&mut receipt.outcome);
@@ -1785,6 +1790,19 @@ impl Acts for NoActs {
     }
 }
 
+pub(super) fn live_queue_group(node: &Value) -> Result<Option<String>, String> {
+    match node.get("mergeQueueEntry") {
+        Some(Value::Null) => Ok(None),
+        Some(entry) => entry
+            .pointer("/headCommit/oid")
+            .and_then(Value::as_str)
+            .filter(|oid| crate::object_id::is_full_object_id(oid))
+            .map(|oid| Some(oid.to_owned()))
+            .ok_or_else(|| "queued entry has no valid group head".to_owned()),
+        None => Err("mergeQueueEntry missing from the reply".to_owned()),
+    }
+}
+
 /// The steward's GitHub acts.
 pub(super) struct GitHubActs<'a, 'b> {
     pub(super) context: &'a MutationApplyContext<'b>,
@@ -1802,6 +1820,26 @@ impl Acts for GitHubActs<'_, '_> {
             &self.context.observation.repo,
             sha,
         )
+    }
+
+    fn queue_prefix_matches(&self, entry: &Entry) -> bool {
+        let observation = self.context.observation;
+        let Ok((true, positions, heads, _)) = super::observation::merge_queue_snapshot(
+            self.context.actions,
+            &observation.repo,
+            &observation.base,
+        ) else {
+            return false;
+        };
+        let matches = |pr, position, head: &String| {
+            positions.get(&pr) == Some(&position) && heads.get(&pr) == Some(head)
+        };
+        let position = entry.ahead.len() as u64 + 1;
+        matches(entry.pr, position, &entry.group_sha)
+            && positions.values().filter(|p| **p <= position).count() == entry.ahead.len() + 1
+            && (1..)
+                .zip(&entry.ahead)
+                .all(|(position, ahead)| matches(ahead.pr, position, &ahead.group_sha))
     }
 
     fn save(&self, ledger: &StewardLedger) -> Result<(), String> {
@@ -1846,11 +1884,7 @@ impl Acts for GitHubActs<'_, '_> {
             .and_then(Value::as_str)
             .ok_or_else(|| "no headRefOid".to_owned())?
             .to_owned();
-        let group = node
-            .pointer("/mergeQueueEntry/headCommit/oid")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        Ok((head, group))
+        Ok((head, live_queue_group(node)?))
     }
 
     fn dequeue(

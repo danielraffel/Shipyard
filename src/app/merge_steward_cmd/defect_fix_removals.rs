@@ -321,5 +321,8 @@ fn append_reason(
         .append(true)
         .open(path)
         .map_err(|error| error.to_string())?;
-    writeln!(file, "{line}").map_err(|error| error.to_string())
+    writeln!(file, "{line}")
+        .and_then(|()| crate::durable_file::sync_file(&file))
+        .and_then(|()| crate::durable_file::sync_parent_directory(path))
+        .map_err(|error| error.to_string())
 }

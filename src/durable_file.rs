@@ -24,7 +24,7 @@ pub(crate) fn syncs_on_this_thread() -> usize {
     SYNCS.with(std::cell::Cell::get)
 }
 
-fn sync(file: &File) -> io::Result<()> {
+pub(crate) fn sync_file(file: &File) -> io::Result<()> {
     #[cfg(test)]
     SYNCS.with(|count| count.set(count.get() + 1));
     file.sync_all()
@@ -42,7 +42,7 @@ pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        sync(&File::open(parent)?)?;
+        sync_file(&File::open(parent)?)?;
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -71,7 +71,7 @@ pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;
-    sync(temp.as_file())?;
+    sync_file(temp.as_file())?;
     temp.persist(path).map_err(|error| error.error)?;
     sync_parent_directory(path)
 }

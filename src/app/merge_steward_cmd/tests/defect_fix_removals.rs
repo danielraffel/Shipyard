@@ -153,6 +153,7 @@ fn a_defect_fix_removal_refuses_re_enqueue_of_that_head_and_a_new_head_proceeds(
     let mut observation = observation_for(pr.clone(), true);
     observation.repo = "Generous-Corp/vellum".to_owned();
     let ledger_file = temp.path().join("queue-removals.jsonl");
+    let syncs = crate::durable_file::syncs_on_this_thread();
     defect_fix_removals::append(
         &ledger_file,
         "Generous-Corp/vellum",
@@ -162,6 +163,7 @@ fn a_defect_fix_removal_refuses_re_enqueue_of_that_head_and_a_new_head_proceeds(
         at("2026-11-13T17:05:03Z"),
     )
     .expect("append");
+    assert_eq!(crate::durable_file::syncs_on_this_thread() - syncs, 2);
     let mut cache = Cache::default();
     let reading = defect_fix_removals::read(&ledger_file, &mut cache, at("2026-11-13T17:05:43Z"));
     let control = mutation_control(&temp, "studio", "studio");

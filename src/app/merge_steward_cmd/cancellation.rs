@@ -328,8 +328,7 @@ pub(super) fn apply_repo_plan(
     if args.apply {
         stall_lines.extend(super::merge_group_stall::settle_intents(
             ledger,
-            &observation.repo,
-            &observation.merge_group_heads,
+            observation,
         ));
         stall_lines.extend(super::merge_group_stall::retry_comments(
             ledger,

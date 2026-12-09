@@ -189,6 +189,8 @@ struct Recorder {
     /// Ledger snapshots at each save.
     saves: RefCell<Vec<Value>>,
     save_fails: bool,
+    reread_error: Option<&'static str>,
+    queue_changed: bool,
     /// A host autonomy clamp read at act time.
     clamp: Option<String>,
     /// The dequeue lands, then the pass stops (panics) before returning.
@@ -219,6 +221,8 @@ impl Recorder {
             comments: RefCell::default(),
             saves: RefCell::default(),
             save_fails: false,
+            reread_error: None,
+            queue_changed: false,
             clamp: None,
             crash_after_dequeue: false,
             results: RefCell::new(results),
@@ -231,6 +235,9 @@ impl Acts for Recorder {
         self.clamp.clone()
     }
     fn reread(&self, pr: &ObservedPr) -> Result<(String, Option<String>), String> {
+        if let Some(error) = self.reread_error {
+            return Err(error.to_owned());
+        }
         Ok((pr.fact.head_sha.clone(), self.queued.borrow().clone()))
     }
     fn read_results(&self, sha: &str) -> Result<Vec<merge_group_stall::ContextResult>, String> {
@@ -239,6 +246,9 @@ impl Acts for Recorder {
             .get(sha)
             .cloned()
             .ok_or_else(|| format!("unexpected group {sha}"))
+    }
+    fn queue_prefix_matches(&self, _entry: &merge_group_stall::Entry) -> bool {
+        !self.queue_changed
     }
     fn save(&self, ledger: &StewardLedger) -> Result<(), String> {
         self.saves
@@ -694,6 +704,16 @@ fn action_required_is_not_a_reported_failure() {
 /// lands between the pass's reading and the act: nothing is dequeued and
 /// nothing is recorded, so a later pass decides again.
 #[test]
+fn a_changed_queue_prefix_refuses_the_dequeue() {
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let mut acts = Recorder::new(group(1031));
+    acts.queue_changed = true;
+    let report = decide(&pass, 1031, true, &acts).expect("decided");
+    assert!(acts.dequeued.borrow().is_empty(), "{report:?}");
+    assert!(acts.saves.borrow().is_empty());
+}
+
+#[test]
 fn a_rerun_between_observe_and_decide_refuses_the_dequeue() {
     for rerun in [
         result(
@@ -886,6 +906,21 @@ fn the_intent_is_saved_before_the_dequeue_and_a_crash_after_it_settles() {
     // The next pass starts from the saved ledger.
     let mut ledger = saved;
     acts.crash_after_dequeue = false;
+    acts.reread_error = Some("missing group head");
+    let unread = decide_at(
+        &pass,
+        1031,
+        true,
+        &acts,
+        &mut ledger,
+        "2026-12-06T05:12:00Z",
+    )
+    .expect("decided");
+    assert_eq!(unread.error.as_deref(), Some("missing group head"));
+    assert_eq!(ledger.doomed_dequeues[&key].outcome, "intent");
+    assert!(acts.comments.borrow().is_empty());
+    acts.reread_error = None;
+
     let settled = decide_at(
         &pass,
         1031,
@@ -978,9 +1013,28 @@ fn the_grouping_strategy_is_read_from_the_evaluated_rules() {
     );
 }
 
-/// (Fable 6) An `intent` whose entry has left the queue by the next pass (the
-/// pull request is no longer queued at that group head) is settled from that
-/// pass's queue read; one still queued there is left to `decide`.
+#[test]
+fn live_queue_read_requires_explicit_absence() {
+    use serde_json::json;
+    let head = group(1031);
+    for unread in [
+        json!({}),
+        json!({"mergeQueueEntry": {"headCommit": null}}),
+        json!({"mergeQueueEntry": {"headCommit": {"oid": "1234"}}}),
+    ] {
+        assert!(
+            merge_group_stall::live_queue_group(&unread).is_err(),
+            "{unread}"
+        );
+    }
+    assert_eq!(
+        merge_group_stall::live_queue_group(&json!({"mergeQueueEntry": null})),
+        Ok(None)
+    );
+    let queued = json!({"mergeQueueEntry": {"headCommit": {"oid": head}}});
+    assert_eq!(merge_group_stall::live_queue_group(&queued), Ok(Some(head)));
+}
+
 #[test]
 fn an_intent_whose_entry_left_the_queue_is_settled_next_pass() {
     let key = merge_group_stall::receipt_key(REPO, 1031, &group(1031));
@@ -994,10 +1048,19 @@ fn an_intent_whose_entry_left_the_queue_is_settled_next_pass() {
     };
     let mut ledger = StewardLedger::default();
     ledger.doomed_dequeues.insert(key.clone(), intent());
-    let still = BTreeMap::from([(1031, group(1031))]);
-    assert!(merge_group_stall::settle_intents(&mut ledger, REPO, &still).is_empty());
+    let mut queue = observation(required_nine());
+    queue
+        .merge_group_enqueued_at
+        .insert(1031, "2026-12-06T05:02:45Z".to_owned());
+    assert!(merge_group_stall::settle_intents(&mut ledger, &queue).is_empty());
+    queue.merge_group_heads.remove(&1031);
+    assert!(merge_group_stall::settle_intents(&mut ledger, &queue).is_empty());
+    queue.merge_group_enqueued_at.clear();
+    queue.merge_queue = false;
+    assert!(merge_group_stall::settle_intents(&mut ledger, &queue).is_empty());
     assert_eq!(ledger.doomed_dequeues[&key].outcome, "intent");
-    let lines = merge_group_stall::settle_intents(&mut ledger, REPO, &BTreeMap::new());
+    queue.merge_queue = true;
+    let lines = merge_group_stall::settle_intents(&mut ledger, &queue);
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(ledger.doomed_dequeues[&key].outcome.starts_with("settled"));
 }
