@@ -34,6 +34,51 @@ fn the_guard_ledger_is_parsed_defect_fix_only_and_malformed_lines_counted() {
 }
 
 #[test]
+fn a_correlated_void_preserves_an_independent_removal() {
+    let temp = tempfile::tempdir().expect("temp");
+    let path = temp.path().join("queue-removals.jsonl");
+    let head = "a".repeat(40);
+    defect_fix_removals::append_intent(
+        &path,
+        "o/r",
+        7,
+        &head,
+        "provisional",
+        at("2026-12-06T05:10:30Z"),
+        "intent-7",
+    )
+    .expect("provisional");
+    defect_fix_removals::append(
+        &path,
+        "o/r",
+        7,
+        &head,
+        "independent",
+        at("2026-12-06T05:10:31Z"),
+    )
+    .expect("independent");
+    defect_fix_removals::append_void_intent(
+        &path,
+        "o/r",
+        7,
+        &head,
+        "survived",
+        at("2026-12-06T05:10:32Z"),
+        "intent-7",
+    )
+    .expect("void");
+    let mut cache = Cache::default();
+    let reading = defect_fix_removals::read(&path, &mut cache, at("2026-12-06T05:10:33Z"));
+    assert_eq!(
+        reading
+            .blocking("o/r", 7, &head)
+            .and_then(|removal| removal.note.as_deref()),
+        Some("independent")
+    );
+    assert_eq!(reading.removals.len(), 3);
+}
+
+#[test]
 fn a_missing_ledger_is_no_record_and_an_unreadable_one_keeps_the_last_good_read() {
     let temp = tempfile::tempdir().expect("temp");
     let mut cache = Cache::default();

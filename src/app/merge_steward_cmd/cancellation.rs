@@ -329,6 +329,19 @@ pub(super) fn apply_repo_plan(
         stall_lines.extend(super::merge_group_stall::settle_intents(
             ledger,
             observation,
+            &|pr| super::pr_mutations::read_pr_queue_state_strict(actions, observation, pr),
+            &|pr, head, intent| {
+                super::defect_fix_removals::append_void_intent(
+                    &super::defect_fix_removals::ledger_path(),
+                    &observation.repo,
+                    pr,
+                    head,
+                    "the exact queue entry survived the dequeue",
+                    chrono::Utc::now(),
+                    intent,
+                )
+            },
+            chrono::Utc::now(),
         ));
         stall_lines.extend(super::merge_group_stall::retry_comments(
             ledger,

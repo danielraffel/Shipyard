@@ -275,7 +275,7 @@ fn doomed_pass(mode: PoisonHold) -> StallPass {
 }
 
 struct FakeActs {
-    reread: Result<(String, Option<String>), String>,
+    reread: Result<(String, Option<(String, String)>), String>,
     dequeue: Result<Option<String>, String>,
     comment: Result<(), String>,
     dequeued: RefCell<u32>,
@@ -285,7 +285,10 @@ struct FakeActs {
 impl FakeActs {
     fn ok(head: &str) -> Self {
         Self {
-            reread: Ok((head.to_owned(), Some(GROUP.to_owned()))),
+            reread: Ok((
+                head.to_owned(),
+                Some(("entry-406".to_owned(), GROUP.to_owned())),
+            )),
             dequeue: Ok(None),
             comment: Ok(()),
             dequeued: RefCell::new(0),
@@ -295,7 +298,7 @@ impl FakeActs {
 }
 
 impl Acts for FakeActs {
-    fn reread(&self, _pr: &ObservedPr) -> Result<(String, Option<String>), String> {
+    fn reread(&self, _pr: &ObservedPr) -> Result<(String, Option<(String, String)>), String> {
         self.reread.clone()
     }
     fn save(&self, _ledger: &StewardLedger) -> Result<(), String> {
@@ -305,6 +308,7 @@ impl Acts for FakeActs {
         &self,
         _pr: &ObservedPr,
         _reason: &str,
+        _intent_id: &str,
         _ledger: &mut StewardLedger,
     ) -> Result<Option<String>, String> {
         *self.dequeued.borrow_mut() += 1;
@@ -446,7 +450,10 @@ fn a_moved_head_or_group_or_a_failed_reread_never_dequeues_and_a_failure_retries
     );
     assert_eq!(*moved.dequeued.borrow(), 0);
     let mut ledger = StewardLedger::default();
-    moved.reread = Ok((pr.fact.head_sha.clone(), Some("c".repeat(40))));
+    moved.reread = Ok((
+        pr.fact.head_sha.clone(),
+        Some(("entry-406".to_owned(), "c".repeat(40))),
+    ));
     let report = merge_group_stall::decide(
         &pass,
         true,
@@ -716,6 +723,9 @@ fn a_receipt_without_its_comment_text_is_not_retried_generically() {
             comment: None,
             context: None,
             reported: false,
+            head: None,
+            intent_id: None,
+            entry_id: None,
         },
     );
     let lines = merge_group_stall::retry_comments(&mut ledger, REPO, &|_, _| {
@@ -1260,7 +1270,7 @@ fn a_run_without_a_workflow_key_is_never_superseded() {
 struct ClampedActs(FakeActs);
 
 impl Acts for ClampedActs {
-    fn reread(&self, pr: &ObservedPr) -> Result<(String, Option<String>), String> {
+    fn reread(&self, pr: &ObservedPr) -> Result<(String, Option<(String, String)>), String> {
         self.0.reread(pr)
     }
     fn save(&self, ledger: &StewardLedger) -> Result<(), String> {
@@ -1270,9 +1280,10 @@ impl Acts for ClampedActs {
         &self,
         pr: &ObservedPr,
         reason: &str,
+        intent_id: &str,
         ledger: &mut StewardLedger,
     ) -> Result<Option<String>, String> {
-        self.0.dequeue(pr, reason, ledger)
+        self.0.dequeue(pr, reason, intent_id, ledger)
     }
     fn comment(&self, pr: u64, body: &str) -> Result<(), String> {
         self.0.comment(pr, body)

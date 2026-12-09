@@ -69,7 +69,10 @@
 //! the dequeue the entry is read again: a different PR head, a different group
 //! head, or no entry at all refuses the act. Once per (pull request, group
 //! head): the decision is kept in the steward ledger. Dequeue only, never
-//! close. `dry-run` reports `would_dequeue_doomed_group`.
+//! close. A saved intent remains pending after an uncertain response until a
+//! bounded live timeline names the exact removal. An unchanged entry can
+//! void only that intent's provisional ledger line. `dry-run` reports
+//! `would_dequeue_doomed_group`.
 
 use std::collections::BTreeMap;
 
@@ -1329,6 +1332,12 @@ pub(super) struct Receipt {
     /// The context reported a failing conclusion (not a missing context).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) reported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) intent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) entry_id: Option<String>,
 }
 
 /// The reported-failure dequeue of `context` in `repo` that landed inside the
@@ -1344,10 +1353,8 @@ fn recent_reported_dequeue<'a>(
         key.starts_with(&prefix)
             && receipt.reported
             && receipt.context.as_deref() == Some(context)
-            // Only a dequeue that landed: `dequeued`, or an intent settled
-            // because its entry left the queue. An intent still pending, or a
-            // dequeue that failed or was refused, removed nothing.
-            && (receipt.outcome == "dequeued" || receipt.outcome.starts_with("settled"))
+            // Only a confirmed dequeue consumes the context window.
+            && receipt.outcome == "dequeued"
             && DateTime::parse_from_rfc3339(&receipt.at).is_ok_and(|at| {
                 now - at.with_timezone(&Utc)
                     < chrono::Duration::minutes(REPORTED_FAILURE_WINDOW_MINUTES)
@@ -1448,9 +1455,8 @@ Nothing else changed: the pull request is still open and its head `{head}` is un
 
 /// The acts the dequeue needs, kept apart so the decision is testable.
 pub(super) trait Acts {
-    /// Re-read the entry: (PR head, merge-group head) as GitHub sees them
-    /// now, `None` for the group head when the PR is not queued.
-    fn reread(&self, pr: &ObservedPr) -> Result<(String, Option<String>), String>;
+    /// Re-read the PR head and the queue entry's stable ID and group head.
+    fn reread(&self, pr: &ObservedPr) -> Result<(String, Option<(String, String)>), String>;
     /// Dequeue under the mutation guard, with the audit; `reason` is the
     /// queue-removals ledger note. `Ok(Some(..))`
     /// when the dequeue landed but something after it (the audit) failed.
@@ -1458,6 +1464,7 @@ pub(super) trait Acts {
         &self,
         pr: &ObservedPr,
         reason: &str,
+        intent_id: &str,
         ledger: &mut StewardLedger,
     ) -> Result<Option<String>, String>;
     /// Post the comment.
@@ -1506,12 +1513,20 @@ pub(super) fn decide(
         required_checks: Vec::new(),
     };
     let key = receipt_key(repo, pr.fact.number, &entry.group_sha);
-    // An `intent` left by a pass that stopped between saving it and
-    // recording the outcome is settled below from one re-read.
+    // A saved intent needs its own live timeline reconciliation.
     let resumed = ledger
         .doomed_dequeues
         .get(&key)
         .is_some_and(|done| done.outcome == "intent");
+    if resumed {
+        return Some(not_dequeued_report(
+            pr,
+            decision,
+            failed,
+            entry,
+            "saved dequeue intent awaits timeline reconciliation",
+        ));
+    }
     if let Some(done) = ledger.doomed_dequeues.get(&key)
         && !done.outcome.starts_with("failed")
         && !resumed
@@ -1573,34 +1588,25 @@ pub(super) fn decide(
     };
     // Bound to the exact PR head and group head this pass judged.
     let reread = acts.reread(pr);
-    if resumed && let Err(error) = &reread {
-        return not_dequeued(error.clone());
-    }
-    let settled = match &reread {
-        // The saved intent's dequeue landed before the pass stopped.
-        Ok((head, None)) if resumed && head.eq_ignore_ascii_case(&entry.pr_head) => true,
-        _ => false,
-    };
     let (outcome, error) = match reread {
-        _ if settled => ("dequeued".to_owned(), None),
         Err(error) => (format!("failed: re-read: {error}"), Some(error)),
         Ok((head, _)) if !head.eq_ignore_ascii_case(&entry.pr_head) => {
             (format!("refused: head moved to {}", short(&head)), None)
         }
-        Ok((_, group))
-            if !group
-                .as_deref()
-                .is_some_and(|group| group.eq_ignore_ascii_case(&entry.group_sha)) =>
+        Ok((_, ref live))
+            if !live
+                .as_ref()
+                .is_some_and(|(_, group)| group.eq_ignore_ascii_case(&entry.group_sha)) =>
         {
             (
                 format!(
                     "refused: merge group is now {}",
-                    group.as_deref().map_or("absent", short)
+                    live.as_ref().map_or("absent", |(_, group)| short(group))
                 ),
                 None,
             )
         }
-        Ok(_) => {
+        Ok((_, Some((entry_id, _)))) => {
             // A reported failure is read again: a re-run since the pass read
             // the group, or an entry ahead that changed, refuses the act and
             // records nothing, so a later pass decides again.
@@ -1617,22 +1623,42 @@ pub(super) fn decide(
                     at: now.to_rfc3339(),
                     outcome: "intent".to_owned(),
                     commented: false,
-                    comment: None,
+                    comment: Some(comment_body(entry, failed)),
                     context: Some(failed.context.clone()),
                     reported: failed.reported,
+                    head: Some(entry.pr_head.clone()),
+                    intent_id: Some(format!(
+                        "{key}:{}",
+                        now.timestamp_nanos_opt().unwrap_or_default()
+                    )),
+                    entry_id: Some(entry_id),
                 },
             );
             if let Err(save) = acts.save(ledger) {
                 ledger.doomed_dequeues.remove(&key);
                 return not_dequeued(format!("intent not saved, nothing dequeued: {save}"));
             }
-            match acts.dequeue(pr, removal_reason(failed), ledger) {
+            let intent_id = ledger.doomed_dequeues[&key]
+                .intent_id
+                .as_deref()
+                .expect("new intent has correlation")
+                .to_owned();
+            match acts.dequeue(pr, removal_reason(failed), &intent_id, ledger) {
                 Ok(warning) => ("dequeued".to_owned(), warning),
                 Err(error) => (format!("failed: {error}"), Some(error)),
             }
         }
+        Ok((_, None)) => ("refused: merge group is now absent".to_owned(), None),
     };
     let body = comment_body(entry, failed);
+    if outcome.starts_with("failed:")
+        && ledger
+            .doomed_dequeues
+            .get(&key)
+            .is_some_and(|receipt| receipt.outcome == "intent")
+    {
+        return not_dequeued(error.unwrap_or(outcome));
+    }
     let mut receipt = Receipt {
         at: ledger
             .doomed_dequeues
@@ -1644,6 +1670,15 @@ pub(super) fn decide(
         comment: (outcome == "dequeued").then(|| body.clone()),
         context: Some(failed.context.clone()),
         reported: failed.reported,
+        head: Some(entry.pr_head.clone()),
+        intent_id: ledger
+            .doomed_dequeues
+            .get(&key)
+            .and_then(|done| done.intent_id.clone()),
+        entry_id: ledger
+            .doomed_dequeues
+            .get(&key)
+            .and_then(|done| done.entry_id.clone()),
     };
     let mut error = error;
     if outcome == "dequeued" {
@@ -1672,10 +1707,26 @@ pub(super) fn decide(
     ))
 }
 
-/// Whether a failed dequeue is confirmed to have removed nothing: the
-/// re-read after it still finds the pull request in the queue.
-pub(super) fn void_after_failed_dequeue(reread: &Result<(String, Option<String>), String>) -> bool {
-    matches!(reread, Ok((_, Some(_))))
+fn not_dequeued_report(
+    pr: &ObservedPr,
+    decision: &StewardDecision,
+    failed: &FailedProducer,
+    entry: &Entry,
+    why: &str,
+) -> PrReport {
+    PrReport {
+        number: pr.fact.number,
+        head_sha: pr.fact.head_sha.clone(),
+        decision: decision.clone(),
+        mutation: Some(format!(
+            "doomed_group_not_dequeued:{}:{}",
+            failed.context,
+            short(&entry.group_sha)
+        )),
+        error: Some(why.to_owned()),
+        blocked: super::blocked_on::Stall::default(),
+        required_checks: Vec::new(),
+    }
 }
 
 /// The queue-removals ledger note for a doomed dequeue, which the repair
@@ -1688,12 +1739,14 @@ pub(super) fn removal_reason(failed: &FailedProducer) -> &'static str {
     }
 }
 
-/// Settle a saved intent when the queue proves its group has gone.
-/// A queued entry with an unreadable group head leaves the intent pending.
-/// The removal ledger already holds the head, so settlement adds no comment.
+/// Reconcile a saved intent against a bounded live timeline read. An old
+/// receipt without a head or correlation stays pending for manual recovery.
 pub(super) fn settle_intents(
     ledger: &mut StewardLedger,
     observation: &RepoObservation,
+    read: &dyn Fn(u64) -> Result<Value, String>,
+    void: &dyn Fn(u64, &str, &str) -> Result<(), String>,
+    now: DateTime<Utc>,
 ) -> Vec<String> {
     if !observation.merge_queue {
         return Vec::new();
@@ -1712,19 +1765,122 @@ pub(super) fn settle_intents(
         else {
             continue;
         };
-        let still_queued = observation.merge_group_heads.get(&pr).map_or_else(
-            || observation.merge_group_enqueued_at.contains_key(&pr),
-            |now| now.eq_ignore_ascii_case(group),
-        );
-        if still_queued {
+        let (Some(head), Some(intent_id), Some(entry_id)) = (
+            receipt.head.as_deref(),
+            receipt.intent_id.as_deref(),
+            receipt.entry_id.as_deref(),
+        ) else {
+            lines.push(format!(
+                "merge-group-stalled #{pr}: saved intent lacks exact recovery identity"
+            ));
             continue;
+        };
+        let queue = match read(pr) {
+            Ok(queue) => queue,
+            Err(error) => {
+                lines.push(format!(
+                    "merge-group-stalled #{pr}: intent pending, queue read failed: {error}"
+                ));
+                continue;
+            }
+        };
+        let result = classify_intent(&queue, group, head, entry_id, &receipt.at, now);
+        match result {
+            IntentEvidence::Removed => {
+                "dequeued".clone_into(&mut receipt.outcome);
+                lines.push(format!("merge-group-stalled #{pr}: exact dequeue confirmed"));
+            }
+            IntentEvidence::Survived => match void(pr, head, intent_id) {
+                Ok(()) => {
+                    "failed: exact entry survived dequeue".clone_into(&mut receipt.outcome);
+                    lines.push(format!("merge-group-stalled #{pr}: exact entry survived; provisional removal voided"));
+                }
+                Err(error) => lines.push(format!("merge-group-stalled #{pr}: intent pending, provisional removal could not be voided: {error}")),
+            },
+            IntentEvidence::Unknown(why) => lines.push(format!("merge-group-stalled #{pr}: intent pending: {why}")),
         }
-        "settled: the entry left the queue after the intent".clone_into(&mut receipt.outcome);
-        lines.push(format!(
-            "merge-group-stalled #{pr}: intent settled, the entry left the queue"
-        ));
     }
     lines
+}
+
+enum IntentEvidence {
+    Removed,
+    Survived,
+    Unknown(String),
+}
+
+fn classify_intent(
+    queue: &Value,
+    group: &str,
+    head: &str,
+    entry_id: &str,
+    since: &str,
+    now: DateTime<Utc>,
+) -> IntentEvidence {
+    let Some(pr) = queue.pointer("/data/repository/pullRequest") else {
+        return IntentEvidence::Unknown("pull request missing from queue read".to_owned());
+    };
+    if queue.get("errors").is_some() {
+        return IntentEvidence::Unknown("queue read has errors".to_owned());
+    }
+    let Some(nodes) = pr.pointer("/timelineItems/nodes").and_then(Value::as_array) else {
+        return IntentEvidence::Unknown("removal timeline unreadable".to_owned());
+    };
+    let Some(truncated) = pr
+        .pointer("/timelineItems/pageInfo/hasPreviousPage")
+        .and_then(Value::as_bool)
+    else {
+        return IntentEvidence::Unknown("removal timeline completeness unreadable".to_owned());
+    };
+    let Some(since) = DateTime::parse_from_rfc3339(since)
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
+    else {
+        return IntentEvidence::Unknown("intent timestamp unreadable".to_owned());
+    };
+    if nodes.iter().any(|node| {
+        node.get("__typename").and_then(Value::as_str) == Some("RemovedFromMergeQueueEvent")
+            && node.get("reason").and_then(Value::as_str) == Some("manual")
+            && node.pointer("/actor/login").and_then(Value::as_str) == Some("shipyard-local[bot]")
+            && node
+                .pointer("/beforeCommit/oid")
+                .and_then(Value::as_str)
+                .is_some_and(|oid| oid.eq_ignore_ascii_case(group))
+            && node
+                .pointer("/beforeCommit/parents/nodes/1/oid")
+                .and_then(Value::as_str)
+                .is_some_and(|oid| oid.eq_ignore_ascii_case(head))
+            && node
+                .get("createdAt")
+                .and_then(Value::as_str)
+                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                .is_some_and(|at| at.with_timezone(&Utc) >= since)
+    }) {
+        return IntentEvidence::Removed;
+    }
+    if truncated {
+        return IntentEvidence::Unknown("removal timeline is truncated".to_owned());
+    }
+    if !pr
+        .get("headRefOid")
+        .and_then(Value::as_str)
+        .is_some_and(|oid| oid.eq_ignore_ascii_case(head))
+    {
+        return IntentEvidence::Unknown("PR head changed without a matching removal".to_owned());
+    }
+    let queued = pr.get("isInMergeQueue").and_then(Value::as_bool);
+    let current = pr.pointer("/mergeQueueEntry/id").and_then(Value::as_str);
+    if queued == Some(true)
+        && current == Some(entry_id)
+        && now - since >= chrono::Duration::seconds(30)
+    {
+        IntentEvidence::Survived
+    } else {
+        IntentEvidence::Unknown(
+            "no matching removal; current queue state does not prove the exact entry survived"
+                .to_owned(),
+        )
+    }
 }
 
 /// Retry the comment of a dequeue whose comment failed, once per pass, with
@@ -1774,13 +1930,14 @@ pub(super) fn retry_comments(
 pub(super) struct NoActs;
 
 impl Acts for NoActs {
-    fn reread(&self, _pr: &ObservedPr) -> Result<(String, Option<String>), String> {
+    fn reread(&self, _pr: &ObservedPr) -> Result<(String, Option<(String, String)>), String> {
         Err("no mutation control".to_owned())
     }
     fn dequeue(
         &self,
         _pr: &ObservedPr,
         _reason: &str,
+        _intent_id: &str,
         _ledger: &mut StewardLedger,
     ) -> Result<Option<String>, String> {
         Err("no mutation control".to_owned())
@@ -1801,6 +1958,37 @@ pub(super) fn live_queue_group(node: &Value) -> Result<Option<String>, String> {
             .ok_or_else(|| "queued entry has no valid group head".to_owned()),
         None => Err("mergeQueueEntry missing from the reply".to_owned()),
     }
+}
+
+fn live_queue_entry(node: &Value) -> Result<Option<(String, String)>, String> {
+    let Some(group) = live_queue_group(node)? else {
+        return Ok(None);
+    };
+    let id = node
+        .pointer("/mergeQueueEntry/id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "queued entry has no stable ID".to_owned())?;
+    Ok(Some((id.to_owned(), group)))
+}
+
+pub(super) fn live_queue_identity(
+    value: &Value,
+) -> Result<(String, Option<(String, String)>), String> {
+    if let Some(errors) = value.get("errors").filter(|errors| !errors.is_null()) {
+        return Err(format!("queue re-read has GraphQL errors: {errors}"));
+    }
+    let node = value
+        .pointer("/data/repository/pullRequest")
+        .filter(|node| node.is_object())
+        .ok_or_else(|| "pull request not in the answer".to_owned())?;
+    let head = node
+        .get("headRefOid")
+        .and_then(Value::as_str)
+        .filter(|oid| crate::object_id::is_full_object_id(oid))
+        .ok_or_else(|| "no valid headRefOid".to_owned())?
+        .to_owned();
+    Ok((head, live_queue_entry(node)?))
 }
 
 /// The steward's GitHub acts.
@@ -1853,12 +2041,12 @@ impl Acts for GitHubActs<'_, '_> {
             .and_then(super::autonomy_pass::Control::clamped_now)
     }
 
-    fn reread(&self, pr: &ObservedPr) -> Result<(String, Option<String>), String> {
+    fn reread(&self, pr: &ObservedPr) -> Result<(String, Option<(String, String)>), String> {
         let repo = &self.context.observation.repo;
         let (owner, name) = repo
             .split_once('/')
             .ok_or_else(|| format!("repository `{repo}` is not OWNER/REPO"))?;
-        let query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid mergeQueueEntry{headCommit{oid}}}}}";
+        let query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid mergeQueueEntry{id headCommit{oid}}}}}";
         let raw = self
             .context
             .actions
@@ -1876,21 +2064,14 @@ impl Acts for GitHubActs<'_, '_> {
             ])
             .map_err(|error| error.to_string())?;
         let value: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
-        let node = value
-            .pointer("/data/repository/pullRequest")
-            .ok_or_else(|| "pull request not in the answer".to_owned())?;
-        let head = node
-            .get("headRefOid")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "no headRefOid".to_owned())?
-            .to_owned();
-        Ok((head, live_queue_group(node)?))
+        live_queue_identity(&value)
     }
 
     fn dequeue(
         &self,
         pr: &ObservedPr,
         reason: &str,
+        intent_id: &str,
         ledger: &mut StewardLedger,
     ) -> Result<Option<String>, String> {
         let guard = super::acquire_pr_mutation_guard(
@@ -1904,13 +2085,14 @@ impl Acts for GitHubActs<'_, '_> {
         // that stops after the dequeue never re-admits this head. A record
         // that cannot be written stops the dequeue; one left for a dequeue
         // that then failed only holds a head that is still queued.
-        if let Err(error) = super::defect_fix_removals::append(
+        if let Err(error) = super::defect_fix_removals::append_intent(
             &super::defect_fix_removals::ledger_path(),
             &self.context.observation.repo,
             pr.fact.number,
             &pr.fact.head_sha,
             reason,
             Utc::now(),
+            intent_id,
         ) {
             let refused = format!("queue-removals ledger not written, nothing dequeued: {error}");
             return match guard.finish("doomed_group_dequeue_failed") {
@@ -1925,27 +2107,6 @@ impl Acts for GitHubActs<'_, '_> {
             ledger,
             DEQUEUE_AUDIT,
         );
-        // A dequeue that failed while the entry is confirmed still queued
-        // removed nothing: retract the line written ahead of it, so the head
-        // is not barred. An unreadable or emptied entry keeps the line.
-        let result = match result {
-            Err(error) if void_after_failed_dequeue(&self.reread(pr)) => {
-                match super::defect_fix_removals::append_void(
-                    &super::defect_fix_removals::ledger_path(),
-                    &self.context.observation.repo,
-                    pr.fact.number,
-                    &pr.fact.head_sha,
-                    "the doomed-group dequeue failed and the entry is still queued",
-                    Utc::now(),
-                ) {
-                    Ok(()) => Err(error),
-                    Err(void) => Err(format!(
-                        "{error}; the queue-removals line could not be voided: {void}"
-                    )),
-                }
-            }
-            result => result,
-        };
         let outcome = if result.is_ok() {
             "doomed_group_dequeued"
         } else {

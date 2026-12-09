@@ -57,6 +57,8 @@ pub(super) struct Removal {
     pub(super) note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) intent: Option<String>,
     /// A `defect-fix-void` line: it cancels the earlier removals of this head.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) void: bool,
@@ -155,6 +157,7 @@ pub(super) fn parse(text: &str) -> (Vec<Removal>, usize) {
                 at: at.clone(),
                 note: text(&value, "note"),
                 host: text(&value, "host"),
+                intent: text(&value, "intent"),
                 void,
             });
         }
@@ -195,18 +198,31 @@ pub(super) fn read(path: &Path, cache: &mut Cache, now: DateTime<Utc>) -> Readin
 
 impl Reading {
     /// The `defect-fix` removal that blocks this exact head, if any.
-    /// The latest line for the head decides: a `defect-fix-void` after the
-    /// removal retracts it.
+    /// A correlated void retracts only its own provisional removal. Old
+    /// uncorrelated lines keep their latest-line behavior.
     pub(super) fn blocking(&self, repo: &str, pr: u64, head: &str) -> Option<&Removal> {
-        self.removals
-            .iter()
-            .rev()
-            .find(|removal| {
-                removal.repo.eq_ignore_ascii_case(repo)
-                    && removal.pr == pr
-                    && removal.head.eq_ignore_ascii_case(head)
-            })
-            .filter(|removal| !removal.void)
+        let mut voided = std::collections::HashSet::new();
+        let mut legacy_void = false;
+        for removal in self.removals.iter().rev().filter(|removal| {
+            removal.repo.eq_ignore_ascii_case(repo)
+                && removal.pr == pr
+                && removal.head.eq_ignore_ascii_case(head)
+        }) {
+            if removal.void {
+                if let Some(intent) = &removal.intent {
+                    voided.insert(intent.as_str());
+                } else {
+                    legacy_void = true;
+                }
+            } else if let Some(intent) = &removal.intent {
+                if !voided.contains(intent.as_str()) {
+                    return Some(removal);
+                }
+            } else if !legacy_void {
+                return Some(removal);
+            }
+        }
+        None
     }
 
     /// Report lines.
@@ -271,6 +287,7 @@ pub(super) fn unjudgeable(reading: &Reading, queue: &Value, head: &str) -> bool 
 }
 
 /// Append the steward's own `defect-fix` removal, in the guard's format.
+#[cfg(test)]
 pub(super) fn append(
     path: &Path,
     repo: &str,
@@ -279,22 +296,43 @@ pub(super) fn append(
     note: &str,
     now: DateTime<Utc>,
 ) -> Result<(), String> {
-    append_reason(path, DEFECT_FIX, repo, pr, head, note, now)
+    append_reason(path, DEFECT_FIX, repo, pr, head, note, now, None)
 }
 
-/// Retract the steward's own `defect-fix` line for a head whose dequeue
-/// failed while the entry stayed queued.
-pub(super) fn append_void(
+pub(super) fn append_intent(
     path: &Path,
     repo: &str,
     pr: u64,
     head: &str,
     note: &str,
     now: DateTime<Utc>,
+    intent: &str,
 ) -> Result<(), String> {
-    append_reason(path, DEFECT_FIX_VOID, repo, pr, head, note, now)
+    append_reason(path, DEFECT_FIX, repo, pr, head, note, now, Some(intent))
 }
 
+pub(super) fn append_void_intent(
+    path: &Path,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    note: &str,
+    now: DateTime<Utc>,
+    intent: &str,
+) -> Result<(), String> {
+    append_reason(
+        path,
+        DEFECT_FIX_VOID,
+        repo,
+        pr,
+        head,
+        note,
+        now,
+        Some(intent),
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // One ledger line's path, identity, note, time and correlation.
 fn append_reason(
     path: &Path,
     reason: &str,
@@ -303,6 +341,7 @@ fn append_reason(
     head: &str,
     note: &str,
     now: DateTime<Utc>,
+    intent: Option<&str>,
 ) -> Result<(), String> {
     use std::io::Write as _;
     if let Some(parent) = path.parent() {
@@ -313,6 +352,7 @@ fn append_reason(
         "reason": reason,
         "note": note,
         "host": "shipyard-merge-steward",
+        "intent": intent,
         "fix_pr": null,
         "targets": [{"repo": repo, "pr": pr, "head": head}],
     });
