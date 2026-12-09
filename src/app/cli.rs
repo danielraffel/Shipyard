@@ -3823,6 +3823,9 @@ pub(super) enum GuardsCommand {
         /// Report what would change without writing.
         #[arg(long = "dry-run")]
         dry_run: bool,
+        /// Keep the shared stamper for older installed wrapper generations.
+        #[arg(long = "preserve-shared-stamper")]
+        preserve_shared_stamper: bool,
         /// Turn review-before-arm off on this host, with the reason recorded
         /// in `review-before-arm.opt-out` and `switches.jsonl`. Later
         /// installs leave it off until `--opt-in-review-before-arm`.

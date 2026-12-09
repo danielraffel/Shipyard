@@ -5516,13 +5516,14 @@ def resolve_merge_pr(args: list[str]) -> tuple[str, str, int]:
 def graphql_variables(args: list[str]) -> dict[str, Any]:
     parser = _require_parser()
     variables: dict[str, Any] = {}
-    for value in parser.option_values(args, {"-f", "-F", "--field", "--raw-field"}):
+    for flag, value in parser.field_options(args):
         key, separator, raw = value.partition("=")
         if not separator or key == "query":
             continue
-        if raw == "@-":
+        typed = flag in ("-F", "--field")
+        if typed and raw == "@-":
             raise GuardError("cannot inspect a GraphQL variable read from stdin")
-        if raw.startswith("@"):
+        if typed and raw.startswith("@"):
             try:
                 raw = pathlib.Path(raw[1:]).read_text(encoding="utf-8").strip()
             except OSError as error:

@@ -145,6 +145,15 @@ class VerdictHoldHook(unittest.TestCase):
         self.assertIn("dequeuePullRequest", mutations[0])
         self.assertEqual(self.holds()[0]["action"], "dequeued")
 
+    def test_rest_review_submission_dequeues_the_exact_head(self) -> None:
+        args = ["api", "repos/o/r/pulls/7/reviews/9/events", "-X", "POST",
+                "--raw-field", f"body=verdict: HOLD head:{HEAD}",
+                "--raw-field", "event=REQUEST_CHANGES"]
+        result = self.run_hook(args, self.state(armed=True, queued=True))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.holds()[0]["action"], "dequeued")
+        self.assertEqual(len([call for call in self.logged() if "dequeuePullRequest" in call]), 1)
+
     def test_a_hold_on_an_older_head_touches_nothing(self) -> None:
         result = self.run_hook(self.comment(f"verdict: HOLD head:{OLD}"),
                                self.state(armed=True, queued=True))

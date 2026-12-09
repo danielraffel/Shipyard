@@ -10,10 +10,32 @@ use std::process::ExitCode;
 use super::CliFailure;
 use super::cli::GuardsCommand;
 use crate::ghapp_guards::{
-    FLEET_NOTE, GuardState, SwitchState, audit, audit_review_switch, default_guards_dir, install,
-    opt_in_review, opt_out_review,
+    FLEET_NOTE, GuardState, InstallAction, SwitchState, audit, audit_review_switch,
+    default_guards_dir, install, install_preserving_shared_stamper, opt_in_review, opt_out_review,
 };
 use crate::output::write_json_envelope;
+
+fn install_selected(
+    dir: &std::path::Path,
+    dry_run: bool,
+    preserve: bool,
+) -> Result<Vec<InstallAction>, String> {
+    if preserve {
+        install_preserving_shared_stamper(dir, dry_run)
+    } else {
+        install(dir, dry_run)
+    }
+}
+
+fn check_install_actions(actions: &[InstallAction]) -> Result<ExitCode, CliFailure> {
+    if actions.iter().any(|action| action.action == "refused") {
+        return Err(CliFailure::new(
+            1,
+            "refused to overwrite a guard that is not a regular file; inspect it by hand",
+        ));
+    }
+    Ok(ExitCode::SUCCESS)
+}
 
 pub(super) fn guards_command<W: Write>(
     command: GuardsCommand,
@@ -65,6 +87,7 @@ pub(super) fn guards_command<W: Write>(
         GuardsCommand::Install {
             dir,
             dry_run,
+            preserve_shared_stamper,
             opt_out_review: opt_out_reason,
             opt_in_review: opt_in,
         } => {
@@ -79,7 +102,8 @@ pub(super) fn guards_command<W: Write>(
             } else if opt_in {
                 opt_in_review(&dir).map_err(|error| CliFailure::new(1, error))?;
             }
-            let actions = install(&dir, dry_run).map_err(|error| CliFailure::new(1, error))?;
+            let actions = install_selected(&dir, dry_run, preserve_shared_stamper)
+                .map_err(|error| CliFailure::new(1, error))?;
             if json {
                 let mut data = BTreeMap::new();
                 data.insert("dir".to_owned(), serde_json::json!(dir));
@@ -110,13 +134,7 @@ pub(super) fn guards_command<W: Write>(
                 }
                 writeln!(stdout, "{FLEET_NOTE}").map_err(io)?;
             }
-            if actions.iter().any(|action| action.action == "refused") {
-                return Err(CliFailure::new(
-                    1,
-                    "refused to overwrite a guard that is not a regular file; inspect it by hand",
-                ));
-            }
-            Ok(ExitCode::SUCCESS)
+            check_install_actions(&actions)
         }
     }
 }
@@ -165,6 +183,7 @@ mod tests {
             GuardsCommand::Install {
                 dir: Some(dir.to_path_buf()),
                 dry_run: false,
+                preserve_shared_stamper: false,
                 opt_out_review: opt_out.map(str::to_owned),
                 opt_in_review: opt_in,
             },

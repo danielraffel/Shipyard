@@ -534,13 +534,13 @@ class GhappStampWiring(unittest.TestCase):
                     args: list[str] | None = None) -> list[str]:
         ghapp = (SCRIPT.parent / "ghapp").read_text(encoding="utf-8")
         start = ghapp.index("ghapp_stamp_pattern=")
-        end = ghapp.index("\nfi\n", ghapp.index('if [[ -x "$guards/verdict-session-stamp"')) + 4
+        end = ghapp.index("\nfi\n", ghapp.index('if [[ -x "$stamper"')) + 4
         with tempfile.TemporaryDirectory() as scratch:
             guards = pathlib.Path(scratch)
             stamper = guards / "verdict-session-stamp"
             stamper.write_text(stamper_body, encoding="utf-8")
             stamper.chmod(0o755)
-            script = ("set -euo pipefail\nguards=\"$1\"; shift\ntrusted_path=/usr/bin:/bin\n"
+            script = ("set -euo pipefail\nguards=\"$1\"; shift\ntrusted_path=/usr/bin:/bin\nstamper=\"$guards/verdict-session-stamp\"\n"
                       + ghapp[start:end] + 'printf "%s\\0" "$@"\n')
             result = subprocess.run(
                 ["/bin/bash", "-c", script, "ghapp", str(guards),
@@ -555,14 +555,14 @@ class GhappStampWiring(unittest.TestCase):
         on ``args`` with ``stdin``: (arguments after it, what gh's stdin reads)."""
         ghapp = (SCRIPT.parent / "ghapp").read_text(encoding="utf-8")
         start = ghapp.index("ghapp_stamp_pattern=")
-        end = ghapp.index("\nfi\n", ghapp.index('if [[ -x "$guards/verdict-session-stamp"')) + 4
+        end = ghapp.index("\nfi\n", ghapp.index('if [[ -x "$stamper"')) + 4
         with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as tmp:
             guards = pathlib.Path(scratch)
             for source, name in ((SCRIPT, "verdict-session-stamp"), (ARM, "queue-arm-guard")):
                 (guards / name).write_bytes(source.read_bytes())
                 (guards / name).chmod(0o755)
             script = ("set -euo pipefail\nguards=\"$1\"; shift\n"
-                      f"trusted_path={os.path.dirname(sys.executable)}:/usr/bin:/bin\n"
+                      f"trusted_path={os.path.dirname(sys.executable)}:/usr/bin:/bin\nstamper=\"$guards/verdict-session-stamp\"\n"
                       + ghapp[start:end] + 'printf "%s\\0" "$@"\nprintf "STDIN\\0"\n/bin/cat\n')
             result = subprocess.run(
                 ["/bin/bash", "-c", script, "ghapp", str(guards), *args], input=stdin,
@@ -630,7 +630,7 @@ class GhappStampWiring(unittest.TestCase):
         code, arguments after it, what gh's stdin reads, stderr)."""
         ghapp = (SCRIPT.parent / "ghapp").read_text(encoding="utf-8")
         start = ghapp.index("ghapp_stamp_pattern=")
-        end = ghapp.index("\nfi\n", ghapp.index('if [[ -x "$guards/verdict-session-stamp"')) + 4
+        end = ghapp.index("\nfi\n", ghapp.index('if [[ -x "$stamper"')) + 4
         with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as tmp:
             guards = pathlib.Path(scratch)
             if stamper is None:
@@ -642,7 +642,7 @@ class GhappStampWiring(unittest.TestCase):
             if missing:
                 (guards / "verdict-session-stamp").unlink()
             script = ("set -euo pipefail\nguards=\"$1\"; shift\n"
-                      f"trusted_path={os.path.dirname(sys.executable)}:/usr/bin:/bin\n"
+                      f"trusted_path={os.path.dirname(sys.executable)}:/usr/bin:/bin\nstamper=\"$guards/verdict-session-stamp\"\n"
                       + ghapp[start:end] + 'printf "%s\\0" "$@"\nprintf "STDIN\\0"\n/bin/cat\n')
             result = subprocess.run(
                 ["/bin/bash", "-c", script, "ghapp", str(guards), *args], input=stdin,
@@ -1635,12 +1635,12 @@ class GhappStampWiring(unittest.TestCase):
                     env={"OWN_BODY": body, "OWN_LINE": line})
                 self.assertEqual(code, 1 if refused else 0, err)
 
-    def test_the_rewritten_arguments_replace_the_originals(self) -> None:
-        out = self.run_snippet(
+    def test_a_response_cannot_rewrite_an_unmodeled_body(self) -> None:
+        changed = (
             "#!/bin/sh\nprintf 'SHIPYARD-STAMP-V3\\0pr\\0comment\\0'\n"
             "printf '5\\0--body\\0stamped body\\0SHIPYARD-STAMP-OWN\\0\\0SHIPYARD-STAMP-IDENT"
             "\\0-\\0SHIPYARD-STAMP-END\\0'\n")
-        self.assertEqual(out, ["pr", "comment", "5", "--body", "stamped body"])
+        self.run_refused(self.NOT_A_COMMENT, stamper=changed)
 
     def test_without_both_sentinels_the_originals_stand(self) -> None:
         truncated = "#!/bin/sh\nprintf 'SHIPYARD-STAMP-V3\\0pr\\0comment\\0'\n"

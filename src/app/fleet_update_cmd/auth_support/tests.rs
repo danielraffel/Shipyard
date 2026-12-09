@@ -167,6 +167,13 @@ impl Fixture {
         let mut lines = vec![
             "#!/bin/sh".to_owned(),
             "set -eu".to_owned(),
+            format!(
+                "if [ \"$1\" = guards ]; then /bin/cp {} \"$4/verdict-session-stamp\"; exit 0; fi",
+                shlex_quote(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/scripts/ghapp_verdict_session_stamp.py"
+                ))
+            ),
             "test \"$1\" = --mode".to_owned(),
             "test \"$2\" = shipyard".to_owned(),
             "test \"$3\" = --global-dir".to_owned(),
@@ -362,7 +369,12 @@ fn legacy_pair_is_migrated_helper_first_to_exact_private_files() {
     std::fs::set_permissions(&fixture.wrapper, std::fs::Permissions::from_mode(0o755))
         .expect("mode");
 
-    assert!(fixture.run(RunOptions::default()).success());
+    let output = fixture.run_output(RunOptions::default());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(
         std::fs::read(&fixture.helper).expect("helper"),
         b"new helper\n"

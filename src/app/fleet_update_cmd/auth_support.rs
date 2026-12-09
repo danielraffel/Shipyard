@@ -466,6 +466,14 @@ auth_validate_recovery_generation() {{
     test ! -e "$auth_generation_dir_check/pr-close-guard"
     test ! -L "$auth_generation_dir_check/pr-close-guard"
   fi
+  if /usr/bin/grep -q '^stamper_sha256=' "$auth_generation_manifest_check"; then
+    auth_stamper_check="$auth_generation_dir_check/verdict-session-stamp"
+    test -f "$auth_stamper_check"; test ! -L "$auth_stamper_check"
+    test "$(/usr/bin/stat -f '%u' "$auth_stamper_check")" = "$(/usr/bin/id -u)"
+    test "$(/usr/bin/stat -f '%Lp' "$auth_stamper_check")" = 700
+    test "$(auth_manifest_value "$auth_generation_manifest_check" stamper_mode)" = 700
+    test "$(/usr/bin/shasum -a 256 "$auth_stamper_check" | /usr/bin/awk '{{print $1}}')" = "$(auth_manifest_value "$auth_generation_manifest_check" stamper_sha256)"
+  fi
   auth_companion_sha_check="$(auth_manifest_value "$auth_generation_manifest_check" companion_sha256)"
   if [ "$auth_recovery_companion_required" = 1 ]; then
     auth_companion_path_check="$auth_generation_dir_check/shipyard-workstream-provider"
@@ -1114,10 +1122,16 @@ case "$auth_identity_out" in
     auth_release_after_failure {activation_refused_exit}
     ;;
 esac
+/bin/mkdir "$auth_generation_stage/guard-bundle"
+"$auth_generation_stage/shipyard" guards install --dir "$auth_generation_stage/guard-bundle" >/dev/null
+/bin/cp "$auth_generation_stage/guard-bundle/verdict-session-stamp" "$auth_generation_stage/verdict-session-stamp"
+/bin/chmod 700 "$auth_generation_stage/verdict-session-stamp"
+/bin/rm -r "$auth_generation_stage/guard-bundle"
 auth_stage_helper_digest="$(/usr/bin/shasum -a 256 "$auth_generation_stage/shipyard-github-app-token" | /usr/bin/awk '{{print $1}}')"
 auth_stage_wrapper_digest="$(/usr/bin/shasum -a 256 "$auth_generation_stage/ghapp" | /usr/bin/awk '{{print $1}}')"
 auth_stage_trampoline_digest="$(/usr/bin/shasum -a 256 "$auth_generation_stage/ghapp.public-trampoline" | /usr/bin/awk '{{print $1}}')"
 auth_stage_close_guard_digest="$(/usr/bin/shasum -a 256 "$auth_generation_stage/pr-close-guard" | /usr/bin/awk '{{print $1}}')"
+auth_stage_stamper_digest="$(/usr/bin/shasum -a 256 "$auth_generation_stage/verdict-session-stamp" | /usr/bin/awk '{{print $1}}')"
 auth_stage_binary_digest="$(/usr/bin/shasum -a 256 "$auth_generation_stage/shipyard" | /usr/bin/awk '{{print $1}}')"
 test "$auth_stage_helper_digest" = "$auth_helper_digest"
 test "$auth_stage_wrapper_digest" = "$auth_wrapper_digest"
@@ -1142,6 +1156,7 @@ auth_generation_seed="$auth_generation_stage/generation.seed"
   "wrapper_sha256=$auth_stage_wrapper_digest" \
   "public_trampoline_sha256=$auth_stage_trampoline_digest" \
   "close_guard_sha256=$auth_stage_close_guard_digest" \
+  "stamper_sha256=$auth_stage_stamper_digest" \
   "binary_sha256=$auth_stage_binary_digest" \
   "companion_sha256=$auth_stage_companion_digest" \
   "context_template_sha256=$auth_context_template_digest" > "$auth_generation_seed"
@@ -1170,6 +1185,8 @@ auth_generation_manifest="$auth_generation_stage/generation.manifest"
   'public_trampoline_mode=700' \
   "close_guard_sha256=$auth_stage_close_guard_digest" \
   'close_guard_mode=700' \
+  "stamper_sha256=$auth_stage_stamper_digest" \
+  'stamper_mode=700' \
   "binary_sha256=$auth_stage_binary_digest" \
   'binary_mode=700' \
   "companion_sha256=$auth_stage_companion_digest" \
@@ -1234,7 +1251,7 @@ if [ -e "$auth_generation" ] || [ -L "$auth_generation" ]; then
   test "$(/usr/bin/stat -f '%Lp' "$auth_generation")" = 700
   /usr/bin/cmp -s "$auth_generation/generation.seed" "$auth_generation_stage/generation.seed"
   /usr/bin/cmp -s "$auth_generation/generation.manifest" "$auth_generation_stage/generation.manifest"
-  for auth_member in shipyard-github-app-token ghapp ghapp.public-trampoline pr-close-guard shipyard generation.seed generation.manifest; do
+  for auth_member in shipyard-github-app-token ghapp ghapp.public-trampoline pr-close-guard verdict-session-stamp shipyard generation.seed generation.manifest; do
     test -f "$auth_generation/$auth_member"
     test ! -L "$auth_generation/$auth_member"
     test "$(/usr/bin/stat -f '%u' "$auth_generation/$auth_member")" = "$(/usr/bin/id -u)"

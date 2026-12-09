@@ -14,8 +14,9 @@ thread="$(trimmed_env CODEX_THREAD_ID)"
 codex="$(trimmed_env CODEX_SESSION_ID)"
 session="$(trimmed_env SHIPYARD_STAMP_SESSION_ID)"
 session="${session:-${claude:-${companion:-${thread:-$codex}}}}"
-agent="${SHIPYARD_AGENT_ID:-}"
-if [[ -z "$session" && -z "$agent" && -z "${SHIPYARD_PROVIDER:-}" ]]; then
+agent="$(trimmed_env SHIPYARD_AGENT_ID)"
+fallback_provider="$(trimmed_env SHIPYARD_PROVIDER)"
+if [[ -z "$session" && -z "$agent" && -z "$fallback_provider" ]]; then
     exit 0
 fi
 host="$(/bin/hostname | cut -d. -f1)"
@@ -24,7 +25,7 @@ if [[ -n "$claude" ]]; then
 elif [[ -n "$companion$thread$codex" ]]; then
     provider=codex
 else
-    provider="${SHIPYARD_PROVIDER:-unknown}"
+    provider="${fallback_provider:-unknown}"
 fi
 agent="${agent:-unknown}"
 session="${session:-unattributed}"

@@ -2,8 +2,7 @@
 //!
 //! `scripts/ghapp` runs `queue-removal-guard`, `queue-arm-guard`,
 //! `branch-refresh-guard`, `merge-guard`, `verdict-hold-hook`,
-//! `verdict-session-stamp`, `reviewer-claim-guard` and
-//! `verdict-contradiction-guard` from
+//! `reviewer-claim-guard` and `verdict-contradiction-guard` from
 //! `$SHIPYARD_GHAPP_GUARDS_DIR` (default `~/.config/shipyard/guards`) when they
 //! are present and executable. Nothing else puts them there, so a host keeps
 //! whatever copy somebody placed by hand, possibly months stale. This module
@@ -15,6 +14,8 @@
 //! `pr-close-guard` is deliberately not managed here: it is a mandatory,
 //! release-matched member of the authenticated `ghapp` generation and is
 //! published by `shipyard fleet update`.
+//! Installed generation wrappers also use a release-matched
+//! `verdict-session-stamp`. The shared copy remains for older wrappers.
 //!
 //! The arm and branch-refresh guards load their request parser from the
 //! removal guard sitting next to them, so all three are installed together.
@@ -371,6 +372,22 @@ pub struct InstallAction {
 /// Returns an error when the directory cannot be created or a file cannot be
 /// written; guards already replaced stay replaced.
 pub fn install(dir: &Path, dry_run: bool) -> Result<Vec<InstallAction>, String> {
+    install_inner(dir, dry_run, false)
+}
+
+/// Install guards while retaining a shared stamper used by older wrappers.
+pub fn install_preserving_shared_stamper(
+    dir: &Path,
+    dry_run: bool,
+) -> Result<Vec<InstallAction>, String> {
+    install_inner(dir, dry_run, true)
+}
+
+fn install_inner(
+    dir: &Path,
+    dry_run: bool,
+    preserve_shared_stamper: bool,
+) -> Result<Vec<InstallAction>, String> {
     let audits = audit(dir);
     if !dry_run {
         fs::create_dir_all(dir)
@@ -378,6 +395,19 @@ pub fn install(dir: &Path, dry_run: bool) -> Result<Vec<InstallAction>, String> 
     }
     let mut actions = Vec::new();
     for (guard, audit) in MANAGED_GUARDS.iter().zip(audits) {
+        if preserve_shared_stamper
+            && guard.name == "verdict-session-stamp"
+            && matches!(audit.state, GuardState::Current | GuardState::Stale { .. })
+            && fs::metadata(&audit.path).is_ok_and(|metadata| is_executable(&metadata))
+        {
+            actions.push(InstallAction {
+                name: guard.name.to_owned(),
+                path: audit.path,
+                action: "preserved".to_owned(),
+                detail: Some("older wrapper generations use the shared copy".to_owned()),
+            });
+            continue;
+        }
         let (action, detail) = match &audit.state {
             GuardState::Current => ("unchanged", None),
             GuardState::Missing => ("installed", None),
@@ -522,6 +552,48 @@ mod tests {
         for consumer in ["queue-arm-guard", "branch-refresh-guard"] {
             assert!(names[1..].contains(&consumer), "{consumer} is not managed");
         }
+    }
+
+    #[test]
+    fn refresh_preserves_an_existing_shared_stamper_but_a_private_export_is_current() {
+        let temp = tempfile::tempdir().expect("temp");
+        let shared = temp.path().join("shared");
+        fs::create_dir(&shared).expect("shared dir");
+        let legacy = b"#!/bin/sh\nprintf 'SHIPYARD-STAMP-V2\\0'\n";
+        fs::write(shared.join("verdict-session-stamp"), legacy).expect("legacy stamper");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                shared.join("verdict-session-stamp"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .expect("legacy mode");
+        }
+        let actions = install_preserving_shared_stamper(&shared, false).expect("refresh");
+        assert_eq!(
+            actions
+                .iter()
+                .find(|row| row.name == "verdict-session-stamp")
+                .unwrap()
+                .action,
+            "preserved"
+        );
+        assert_eq!(
+            fs::read(shared.join("verdict-session-stamp")).unwrap(),
+            legacy
+        );
+
+        let private = temp.path().join("private");
+        install(&private, false).expect("private export");
+        let current = MANAGED_GUARDS
+            .iter()
+            .find(|row| row.name == "verdict-session-stamp")
+            .unwrap();
+        assert_eq!(
+            fs::read(private.join("verdict-session-stamp")).unwrap(),
+            current.contents
+        );
     }
 
     #[cfg(unix)]

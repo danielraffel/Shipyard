@@ -79,7 +79,8 @@ impl Fixture {
         Self::write_executable(
             &binary_source,
             format!(
-                "#!/usr/bin/python3\nimport json,sys\nif 'auth' in sys.argv:\n w=sys.argv[sys.argv.index('--wrapper')+1]; r=sys.argv[sys.argv.index('--repo')+1]; print(json.dumps({{'schema_version':1,'command':'auth.helper-argv','wrapper':w,'repo':r,'credential_argv':['--app-id','123','--private-key',{:?}]}}))\nelse: print(json.dumps({{'schema_version':1,'command':'daemon:refresh'}}))\n",
+                "#!/usr/bin/python3\nimport json,shutil,sys\nif sys.argv[1:3] == ['guards','install']:\n shutil.copyfile({:?},sys.argv[4]+'/verdict-session-stamp'); sys.exit()\nif 'auth' in sys.argv:\n w=sys.argv[sys.argv.index('--wrapper')+1]; r=sys.argv[sys.argv.index('--repo')+1]; print(json.dumps({{'schema_version':1,'command':'auth.helper-argv','wrapper':w,'repo':r,'credential_argv':['--app-id','123','--private-key',{:?}]}}))\nelse: print(json.dumps({{'schema_version':1,'command':'daemon:refresh'}}))\n",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/ghapp_verdict_session_stamp.py"),
                 private_key.display().to_string()
             )
             .as_bytes(),

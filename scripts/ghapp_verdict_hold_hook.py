@@ -72,6 +72,7 @@ SHA = re.compile(r"(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{40})")
 COMMENTS_PATH = re.compile(r"^repos/([^/]+/[^/]+)/issues/(\d+)/comments$")
 COMMENT_PATH = re.compile(r"^repos/([^/]+/[^/]+)/issues/comments/(\d+)$")
 REVIEWS_PATH = re.compile(r"^repos/([^/]+/[^/]+)/pulls/(\d+)/reviews$")
+REVIEW_SUBMISSION_PATH = re.compile(r"^repos/([^/]+/[^/]+)/pulls/(\d+)/reviews/\d+/events$")
 PULL_URL = re.compile(r"^https?://github\.com/([^/]+/[^/]+)/pull/(\d+)(?:[/?#].*)?$")
 ISSUE_URL = re.compile(r"/repos/([^/]+/[^/]+)/issues/(\d+)$")
 STATE_QUERY = (
@@ -250,10 +251,16 @@ def _graphql_hold(args: list[str]) -> dict[str, Any] | None:
     data = _input_json(args)
     if data and isinstance(data.get("variables"), dict):
         variables.update(data["variables"])
-    for value in PARSER.option_values(args, {"-f", "-F", "--field", "--raw-field"}):
-        key, _, text = value.partition("=")
-        if key != "query":
-            variables[key] = _read(text[1:]) if text.startswith("@") else text
+    for index, arg in enumerate(args):
+        flag = arg.partition("=")[0] if arg.startswith("--") else arg[:2]
+        if flag not in ("-f", "-F", "--field", "--raw-field"):
+            continue
+        values = PARSER.option_values(args[index:index + 2], {flag})
+        if values:
+            key, _, text = values[0].partition("=")
+            if key != "query":
+                variables[key] = (_read(text[1:]) if flag in ("-F", "--field")
+                                  and text.startswith("@") else text)
 
     def inline(name: str) -> str | None:
         match = re.search(r"\b" + name + r'\s*:\s*"((?:[^"\\]|\\.)*)"', document)
@@ -295,7 +302,7 @@ def posted_hold(args: list[str]) -> dict[str, Any] | None:
     path, _ = PARSER.api_target(args)
     if path == "graphql":
         return _graphql_hold(args)
-    for pattern in (COMMENTS_PATH, COMMENT_PATH, REVIEWS_PATH):
+    for pattern in (COMMENTS_PATH, COMMENT_PATH, REVIEWS_PATH, REVIEW_SUBMISSION_PATH):
         match = pattern.match(path)
         if not match:
             continue
@@ -304,7 +311,7 @@ def posted_hold(args: list[str]) -> dict[str, Any] | None:
         if body is None and data:
             body = data.get("body")
         head = hold_head(body)
-        if pattern is REVIEWS_PATH and head is None:
+        if pattern in (REVIEWS_PATH, REVIEW_SUBMISSION_PATH) and head is None:
             event = (data or {}).get("event") or _field(args, "event")
             if event == "REQUEST_CHANGES":
                 commit = (data or {}).get("commit_id") or _field(args, "commit_id")

@@ -66,6 +66,18 @@ class IdentityStampTests(unittest.TestCase):
                                                            if k not in {"CODEX_THREAD_ID", "SHIPYARD_AGENT_ID"}}, check=True)
             self.assertNotIn("Agent-Identity:", plain.read_text())
 
+    def test_commit_hook_trims_agent_and_fallback_provider_like_the_stamper(self) -> None:
+        hook = ROOT / ".githooks" / "prepare-commit-msg"
+        with tempfile.TemporaryDirectory() as directory:
+            message = pathlib.Path(directory) / "message"
+            message.write_text("Subject\n")
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                   "SHIPYARD_STAMP_SESSION_ID": " session-1 ",
+                   "SHIPYARD_AGENT_ID": " agent-1 ", "SHIPYARD_PROVIDER": " codex "}
+            subprocess.run([str(hook), str(message)], env=env, check=True)
+            self.assertIn("Agent-Identity: agent=agent-1 session=session-1 ", message.read_text())
+            self.assertIn("provider=codex", message.read_text())
+
     def test_commit_hook_replaces_an_older_identity_and_skips_an_unreadable_value(self) -> None:
         hook = ROOT / ".githooks" / "prepare-commit-msg"
         env = os.environ.copy()

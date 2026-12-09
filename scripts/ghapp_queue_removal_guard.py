@@ -39,11 +39,25 @@ def option_values(args: list[str], names: set[str]) -> list[str]:
     return values
 
 
-def query_value(value: str) -> str:
+def field_options(args: list[str]) -> list[tuple[str, str]]:
+    fields: list[tuple[str, str]] = []
+    for index, arg in enumerate(args):
+        for flag in ("-f", "-F", "--field", "--raw-field"):
+            if arg == flag and index + 1 < len(args):
+                fields.append((flag, args[index + 1]))
+                break
+            if arg.startswith(flag + "=") or (len(flag) == 2 and arg.startswith(flag)
+                                               and len(arg) > 2):
+                fields.append((flag, arg[len(flag):].removeprefix("=")))
+                break
+    return fields
+
+
+def query_value(value: str, typed: bool = True) -> str:
     query = value.removeprefix("query=")
-    if query == "@-":
+    if typed and query == "@-":
         raise GuardError("cannot inspect a GraphQL body read from stdin")
-    if query.startswith("@"):
+    if typed and query.startswith("@"):
         try:
             return pathlib.Path(query[1:]).read_text(encoding="utf-8")
         except OSError as error:
@@ -53,8 +67,8 @@ def query_value(value: str) -> str:
 
 def graphql_document(args: list[str]) -> str:
     documents = [
-        query_value(value)
-        for value in option_values(args, {"-f", "-F", "--field", "--raw-field"})
+        query_value(value, flag in ("-F", "--field"))
+        for flag, value in field_options(args)
         if value.startswith("query=")
     ]
     inputs = option_values(args, {"--input"})
@@ -348,13 +362,14 @@ def _merge_target(args: list[str]) -> dict[str, str]:
 
 def _graphql_variables(args: list[str]) -> dict[str, Any]:
     variables: dict[str, Any] = {}
-    for value in option_values(args, {"-f", "-F", "--field", "--raw-field"}):
+    for flag, value in field_options(args):
         key, separator, raw = value.partition("=")
         if not separator or key == "query":
             continue
-        if raw == "@-":
+        typed = flag in ("-F", "--field")
+        if typed and raw == "@-":
             raise GuardError("cannot inspect a GraphQL variable read from stdin")
-        if raw.startswith("@"):
+        if typed and raw.startswith("@"):
             try:
                 raw = pathlib.Path(raw[1:]).read_text(encoding="utf-8").strip()
             except OSError as error:
