@@ -1670,6 +1670,18 @@ class GhappWrapperTests(unittest.TestCase):
                 self.assertIn("stamper response does not match", result.stderr)
                 self.assertFalse(self.gh_log.exists())
 
+    def test_typed_content_preserves_text_after_colon_within_a_word(self) -> None:
+        self.environment["GH_REPO"] = "owner/repo"
+        self.use_real_stamper()
+        for endpoint, field in (
+            ("repos/owner/repo/issues/5/comments", "body=scope:repository"),
+            ("graphql", 'query=query { r:repository(owner:"owner", name:"repo") { id } }'),
+        ):
+            with self.subTest(field=field):
+                result = self.run_wrapper("api", endpoint, "-F", field)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(field, self.gh_log.read_text())
+
     def test_attribution_can_stamp_a_whitespace_only_comment(self) -> None:
         self.use_real_stamper()
         result = self.run_wrapper("api", "repos/owner/repo/issues/5/comments",

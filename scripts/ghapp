@@ -2517,8 +2517,7 @@ def api(args, outgoing):
                 api_content_modes[outgoing][key].append(mode)
             if key in ('body', 'query') and mode == 'typed' and (
                     item.startswith('@')
-                    or any(token in item for token in ('{owner}', '{repo}', '{branch}',
-                                                      ':owner', ':repo', ':branch'))
+                    or re.search(r'\{(?:owner|repo|branch)\}|:(?:owner|repo|branch)\b', item, re.ASCII)
                     or item in ('true', 'false', 'null')
                     or re.fullmatch(r'[+-]?[0-9]+', item) and -(1 << 63) <= int(item) < (1 << 63)):
                 result.append(('field', key, 'typed', item))
