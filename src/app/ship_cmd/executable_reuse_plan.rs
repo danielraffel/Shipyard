@@ -199,7 +199,9 @@ pub(crate) fn bindable_records(
                 .map(str::to_owned)
         })
         .ok_or_else(|| "the base configuration names no [project].repository".to_owned())?;
-    let policy = crate::changed_surface::policy_from_base(&config, target, read_text)?;
+    let policy = super::super::changed_surface_cmd::policy_from_git_base(
+        cwd, &base_sha, &config, target, read_text,
+    )?;
     let reuse = policy
         .executable_reuse
         .as_ref()

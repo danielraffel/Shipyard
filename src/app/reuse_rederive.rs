@@ -25,7 +25,7 @@ use crate::changed_surface::executable_reuse::{
     compare_rederivation, derivation_copy, materialize, record_digest,
 };
 use crate::changed_surface::trial::{REDERIVATION_RECEIPT_PREFIX, TrialIdentity, result_directory};
-use crate::changed_surface::{KEYED_BOUNDED_SHADOW, KEYED_FULL_SHADOW, policy_from_base};
+use crate::changed_surface::{KEYED_BOUNDED_SHADOW, KEYED_FULL_SHADOW};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_mins(10);
 const MAX_COMMAND_OUTPUT: u64 = 1024 * 1024;
@@ -535,13 +535,19 @@ fn judge(
     )?;
     let config =
         String::from_utf8(config).map_err(|_| "the base configuration is not UTF-8".to_owned())?;
-    let policy = policy_from_base(&config, &plan.target, |path| {
-        git_bytes(checkout, &["show", &format!("{}:{path}", plan.base_sha)]).and_then(|bytes| {
-            String::from_utf8(bytes)
-                .map(|text| text.trim().to_owned())
-                .map_err(|_| format!("{path} is not UTF-8"))
-        })
-    })?;
+    let policy = super::changed_surface_cmd::policy_from_git_base(
+        checkout,
+        &plan.base_sha,
+        &config,
+        &plan.target,
+        |path| {
+            git_bytes(checkout, &["show", &format!("{}:{path}", plan.base_sha)]).and_then(|bytes| {
+                String::from_utf8(bytes)
+                    .map(|text| text.trim().to_owned())
+                    .map_err(|_| format!("{path} is not UTF-8"))
+            })
+        },
+    )?;
     if crate::changed_surface::policy_digest(&policy) != plan.policy_digest {
         return Ok(Verdict::refuse(
             "the base policy no longer has the digest the plan bound",
@@ -1423,7 +1429,9 @@ supported_build_types = ["debug"]
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-qm", "base"]);
         let base = git(&repo, &["rev-parse", "HEAD"]);
-        let policy = policy_from_base(CONFIG, "mac", |_| Err("none".to_owned())).expect("policy");
+        let policy =
+            crate::changed_surface::policy_from_base(CONFIG, "mac", |_| Err("none".to_owned()))
+                .expect("policy");
         let reuse = policy.executable_reuse.clone().expect("reuse");
         let code = derivation_copy(&reuse, |path| {
             git_bytes(&repo, &["show", &format!("{base}:{path}")])

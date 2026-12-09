@@ -513,10 +513,7 @@ impl SelectionReceipt {
     }
 }
 
-/// Parse and validate a base-owned selector declaration from tracked TOML.
-///
-/// A declaration that names a `families_file` cannot be read this way; use
-/// [`policy_from_base`] with a reader bound to the same authenticated commit.
+/// Parse and validate a base-owned selector declaration with inline families.
 pub fn policy_from_toml(contents: &str, target: &str) -> Result<ChangedSurfacePolicy, String> {
     policy_from_base(contents, target, |path| {
         Err(format!(
@@ -525,17 +522,26 @@ pub fn policy_from_toml(contents: &str, target: &str) -> Result<ChangedSurfacePo
     })
 }
 
-/// Parse and validate a base-owned selector declaration, reading an optional
-/// `families_file` through `read_base_file`, which must return that file's
-/// bytes at the same authenticated commit as `contents`.
-///
-/// The file holds only `[[families]]` tables. They are appended to any inline
-/// families, and the file's path joins `policy_paths`, so a change to it
-/// selects the full suite exactly like a change to the config itself.
+/// Parse a selector declaration with a single-file reader bound to the base.
 pub fn policy_from_base(
     contents: &str,
     target: &str,
     read_base_file: impl Fn(&str) -> Result<String, String>,
+) -> Result<ChangedSurfacePolicy, String> {
+    policy_from_base_with_shards(contents, target, read_base_file, |path| {
+        Err(format!(
+            "families_dir {path:?} needs a reader bound to the authenticated base"
+        ))
+    })
+}
+
+/// Parse a selector declaration with readers bound to the commit that supplied
+/// `contents`. The directory reader returns shards in path order.
+pub(crate) fn policy_from_base_with_shards(
+    contents: &str,
+    target: &str,
+    read_base_file: impl Fn(&str) -> Result<String, String>,
+    read_base_dir: impl Fn(&str) -> Result<Vec<(String, String)>, String>,
 ) -> Result<ChangedSurfacePolicy, String> {
     let root = contents
         .parse::<toml::Table>()
@@ -553,7 +559,11 @@ pub fn policy_from_base(
             )
         })?;
     if let Some(table) = value.as_table_mut() {
+        if table.contains_key("families_dir") && table.contains_key("families_file") {
+            return Err("declare only one of families_file and families_dir".to_owned());
+        }
         merge_families_file(table, read_base_file)?;
+        merge_families_dir(table, read_base_dir)?;
     }
     let mut policy: ChangedSurfacePolicy = value
         .try_into()
@@ -588,17 +598,60 @@ fn merge_families_file(
         ));
     }
     let contents = read_base_file(&path)?;
-    let file: FamiliesFile = toml::from_str(&contents)
-        .map_err(|error| format!("invalid families_file {path:?}: {error}"))?;
-    if file.families.is_empty() {
-        return Err(format!("families_file {path:?} declares no families"));
+    let families = parse_families_file("families_file", &path, &contents)?;
+    append_families(selection, path, families)
+}
+
+fn merge_families_dir(
+    selection: &mut toml::Table,
+    read_base_dir: impl Fn(&str) -> Result<Vec<(String, String)>, String>,
+) -> Result<(), String> {
+    let Some(value) = selection.remove("families_dir") else {
+        return Ok(());
+    };
+    let path = value
+        .as_str()
+        .ok_or_else(|| "families_dir must be a string".to_owned())?;
+    if !valid_families_source_path(path) || path.contains('\0') {
+        return Err(format!(
+            "families_dir {path:?} must be a relative directory under .shipyard/"
+        ));
     }
+    let shards = read_base_dir(path)?;
+    if shards.is_empty() {
+        return Err(format!("families_dir {path:?} contains no TOML shards"));
+    }
+    let mut families = Vec::new();
+    for (shard, contents) in shards {
+        families.extend(parse_families_file("families shard", &shard, &contents)?);
+    }
+    append_families(selection, format!("{}/**", Pattern::escape(path)), families)
+}
+
+fn parse_families_file(
+    label: &str,
+    path: &str,
+    contents: &str,
+) -> Result<Vec<toml::Value>, String> {
+    let file: FamiliesFile =
+        toml::from_str(contents).map_err(|error| format!("invalid {label} {path:?}: {error}"))?;
+    if file.families.is_empty() {
+        return Err(format!("{label} {path:?} declares no families"));
+    }
+    Ok(file.families)
+}
+
+fn append_families(
+    selection: &mut toml::Table,
+    path: String,
+    source_families: Vec<toml::Value>,
+) -> Result<(), String> {
     let families = selection
         .entry("families")
         .or_insert_with(|| toml::Value::Array(Vec::new()))
         .as_array_mut()
         .ok_or_else(|| "families must be an array of tables".to_owned())?;
-    families.extend(file.families);
+    families.extend(source_families);
     let policy_paths = selection
         .entry("policy_paths")
         .or_insert_with(|| toml::Value::Array(Vec::new()))
@@ -614,10 +667,14 @@ fn merge_families_file(
 }
 
 fn valid_families_file_path(path: &str) -> bool {
-    path.starts_with(".shipyard/")
+    valid_families_source_path(path)
         && std::path::Path::new(path)
             .extension()
             .is_some_and(|extension| extension == "toml")
+}
+
+fn valid_families_source_path(path: &str) -> bool {
+    path.starts_with(".shipyard/")
         && path
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != "..")
@@ -2151,6 +2208,32 @@ mod tests {
                 "accepted families file {file:?}"
             );
         }
+    }
+
+    #[test]
+    fn families_dir_policy_path_covers_nested_additions() {
+        let config = FAMILIES_CONFIG.replace(
+            "families_file = \".shipyard/changed-surface-families.toml\"",
+            "families_dir = \".shipyard/changed-surface-families\"",
+        );
+        let policy = policy_from_base_with_shards(
+            &config,
+            "mac",
+            |_| panic!("unexpected file read"),
+            |dir| {
+                Ok(vec![(
+                    format!("{dir}/registry.toml"),
+                    FAMILIES_FILE.to_owned(),
+                )])
+            },
+        )
+        .expect("policy");
+        let changed = input(&[".shipyard/changed-surface-families/nested/new.toml"]);
+        let receipt = plan_selection(&changed, Ok(policy)).expect("receipt");
+        assert_eq!(
+            receipt.fallback_reason,
+            Some(FallbackReason::SelectorPolicyChanged)
+        );
     }
 
     fn behind(paths: &[&str]) -> ExactHeadInput {

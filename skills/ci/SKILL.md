@@ -3480,10 +3480,13 @@ after that boundary, missing/malformed policy, stale or mismatched base
 provenance, incomplete/mismatched diffs, unmapped paths, and head-side
 policy/schema/test-topology changes force a full-suite receipt.
 
-Generated families may live in `families_file = ".shipyard/<name>.toml"`
-(only `[[families]]` tables), read from the authenticated base commit and
-appended to inline families; editing that file selects the full suite, and a
-merge conflict in it is resolved by regenerating it.
+Set `families_file = ".shipyard/<name>.toml"` or
+`families_dir = ".shipyard/<name>"` to load generated families from the
+authenticated base. A directory holds regular TOML shards with only
+`[[families]]` tables. Shipyard appends families in shard path order and
+rejects duplicate names. Remove the matching legacy file when switching the
+selector to a directory. The file path and the recursive directory glob
+trigger the full suite when their respective source is active.
 
 A head behind its recorded base (merge base a strict ancestor of `pr_base_sha`)
 is planned against that merge base rather than refused with

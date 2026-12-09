@@ -13,12 +13,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::CliFailure;
+use super::{CliFailure, reuse_rederive::git_bytes};
 use crate::changed_surface::{
     BuildType, ChangedSurfacePolicy, ExactHeadInput, MergeBasePlan, ObservationStatus,
     PlannedSuite, ProtectedRefStatus, SecondaryProof, SelectionReceipt, StaleBaseShadowInput,
     StaleBaseShadowReceipt, plan_selection, plan_stale_base_shadow, policy_digest,
-    policy_from_base,
+    policy_from_base_with_shards,
 };
 use crate::config::LoadedConfig;
 use crate::evidence::EvidenceStore;
@@ -72,9 +72,13 @@ pub(crate) fn observe_stale_base_shadow(
     let live_policy = live_config
         .map_err(|error| error.message)
         .and_then(|contents| {
-            policy_from_base(&contents, &exact.target, |path| {
-                read_base_file(cwd, &exact.protected_ref_sha, path)
-            })
+            policy_from_git_base(
+                cwd,
+                &exact.protected_ref_sha,
+                &contents,
+                &exact.target,
+                |path| read_base_file(cwd, &exact.protected_ref_sha, path),
+            )
         });
     let (protected_base_delta_paths, protected_base_delta_complete) = git_nul_paths(
         cwd,
@@ -420,7 +424,7 @@ pub(crate) fn observe_changed_surface_plan(
             |contents| format!("{:x}", Sha256::digest(contents.as_bytes())),
         );
         let policy = config.map_err(|error| error.message).and_then(|contents| {
-            policy_from_base(&contents, &args.target, |path| {
+            policy_from_git_base(cwd, base, &contents, &args.target, |path| {
                 read_base_file(cwd, base, path)
             })
         });
@@ -850,6 +854,104 @@ pub(crate) fn merge_base_behind_recorded(
         .map(ToOwned::to_owned)
 }
 
+pub(crate) fn policy_from_git_base(
+    cwd: &Path,
+    sha: &str,
+    contents: &str,
+    target: &str,
+    read_file: impl Fn(&str) -> Result<String, String>,
+) -> Result<ChangedSurfacePolicy, String> {
+    policy_from_base_with_shards(
+        contents,
+        target,
+        |path| {
+            let contents = read_file(path)?;
+            if let Some(dir) = path.strip_suffix(".toml")
+                && base_path_mode(cwd, sha, dir)?.as_deref() == Some("040000")
+            {
+                return Err(mixed_families_sources(path, dir));
+            }
+            Ok(contents)
+        },
+        |path| read_base_families_dir(cwd, sha, path),
+    )
+}
+
+fn mixed_families_sources(file: &str, dir: &str) -> String {
+    format!("both families_file {file:?} and families_dir {dir:?} exist in the authenticated base")
+}
+
+fn base_path_mode(cwd: &Path, sha: &str, path: &str) -> Result<Option<String>, String> {
+    let entry = git_bytes(
+        cwd,
+        &[
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            sha,
+            "--",
+            path,
+        ],
+    )?;
+    if entry.is_empty() {
+        return Ok(None);
+    }
+    let mode = entry.split(|byte| *byte == b' ').next().unwrap_or_default();
+    String::from_utf8(mode.to_vec())
+        .map(Some)
+        .map_err(|_| format!("invalid tree entry for {path:?}"))
+}
+
+fn read_base_families_dir(
+    cwd: &Path,
+    sha: &str,
+    path: &str,
+) -> Result<Vec<(String, String)>, String> {
+    if base_path_mode(cwd, sha, path)?.as_deref() != Some("040000") {
+        return Err(format!(
+            "families_dir {path:?} is not a directory in the authenticated base"
+        ));
+    }
+    let legacy = format!("{path}.toml");
+    if base_path_mode(cwd, sha, &legacy)?.is_some() {
+        return Err(mixed_families_sources(&legacy, path));
+    }
+    let tree = git_bytes(
+        cwd,
+        &["ls-tree", "-z", "--full-tree", &format!("{sha}:{path}")],
+    )?;
+    let tree = std::str::from_utf8(&tree)
+        .map_err(|_| format!("families_dir {path:?} has an entry with a non-UTF-8 name"))?;
+    let mut shards = Vec::new();
+    for entry in tree.split_terminator('\0') {
+        let (metadata, name) = entry
+            .split_once('\t')
+            .ok_or_else(|| format!("invalid tree entry in families_dir {path:?}"))?;
+        let (kind, oid) = metadata
+            .rsplit_once(' ')
+            .ok_or_else(|| format!("invalid tree entry in families_dir {path:?}"))?;
+        if !matches!(kind, "100644 blob" | "100755 blob") {
+            return Err(format!(
+                "families_dir entry {path}/{name} is not a regular file"
+            ));
+        }
+        if name.rsplit_once('.').is_some_and(|(_, ext)| ext == "toml") {
+            shards.push((format!("{path}/{name}"), oid));
+        }
+    }
+    shards.sort_unstable();
+    shards
+        .into_iter()
+        .map(|(shard, oid)| {
+            let bytes = git_bytes(cwd, &["cat-file", "blob", oid])?;
+            let contents = String::from_utf8(bytes)
+                .map_err(|_| format!("families shard {shard:?} is not UTF-8"))?;
+            Ok((shard, contents))
+        })
+        .collect()
+}
+
 /// A tracked file's bytes at an authenticated commit, for a selector
 /// declaration's `families_file`.
 pub(crate) fn read_base_file(cwd: &Path, sha: &str, path: &str) -> Result<String, String> {
@@ -1127,6 +1229,189 @@ mod tests {
             super::merge_base_behind_recorded(cwd, None, &recorded),
             None
         );
+    }
+
+    const FAMILIES_DIR: &str = ".shipyard/families";
+    const FAMILIES_DIR_DECLARATION: &str = "families_dir = \".shipyard/families\"";
+
+    fn family(name: &str) -> String {
+        format!(
+            r#"
+            [[families]]
+            name = "{name}"
+            paths = ["src/{name}/**"]
+            tests = ["{name} test"]
+            supported_build_types = ["debug"]
+            "#
+        )
+    }
+
+    fn families_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let temp = tempfile::tempdir().expect("tempdir");
+        git_bytes(temp.path(), &["init", "-q"]).expect("git init");
+        git_bytes(temp.path(), &["config", "user.name", "Shipyard Test"]).expect("git name");
+        git_bytes(
+            temp.path(),
+            &["config", "user.email", "shipyard@example.invalid"],
+        )
+        .expect("git email");
+        git_bytes(temp.path(), &["config", "commit.gpgsign", "false"]).expect("git signing");
+        for (path, contents) in files {
+            let path = temp.path().join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            fs::write(path, contents).expect("fixture");
+        }
+        git_bytes(temp.path(), &["add", "."]).expect("stage");
+        git_bytes(temp.path(), &["commit", "-qm", "base"]).expect("commit");
+        temp
+    }
+
+    fn families_policy(
+        cwd: &Path,
+        base: &str,
+        declaration: &str,
+    ) -> Result<ChangedSurfacePolicy, String> {
+        let config = format!(
+            r#"
+            [targets.mac]
+            validation_build_type = "debug"
+
+            [targets.mac.changed_surface_selection]
+            schema_version = 1
+            full_test_count = 10
+            build_type = "debug"
+            baseline_tests = ["smoke"]
+            test_topology_paths = ["tests/**"]
+            {declaration}
+            "#
+        );
+        policy_from_git_base(cwd, base, &config, "mac", |path| {
+            read_base_file(cwd, base, path)
+        })
+    }
+
+    #[test]
+    fn families_dir_matches_the_legacy_file_in_base_path_order() {
+        let alpha = family("alpha");
+        let zeta = family("zeta");
+        let repo = families_repo(&[
+            (".shipyard/families/z.toml", &zeta),
+            (".shipyard/families/a.toml", &alpha),
+            (".shipyard/families/README.md", "ignored"),
+            (".shipyard/equivalent.toml", &format!("{alpha}{zeta}")),
+        ]);
+        let cwd = repo.path();
+        let base = git_required(cwd, &["rev-parse", "HEAD"], "test base").expect("base");
+        fs::remove_file(cwd.join(".shipyard/families/a.toml")).expect("remove shard");
+        fs::write(cwd.join(".shipyard/families/b.toml"), family("beta")).expect("new shard");
+        git_bytes(cwd, &["add", "."]).expect("stage changes");
+        git_bytes(cwd, &["commit", "-qm", "head"]).expect("commit changes");
+        fs::write(cwd.join(".shipyard/families/z.toml"), "invalid checkout").expect("edit shard");
+
+        let sharded =
+            families_policy(cwd, &base, FAMILIES_DIR_DECLARATION).expect("sharded policy");
+        let legacy = families_policy(cwd, &base, "families_file = \".shipyard/equivalent.toml\"")
+            .expect("legacy policy");
+        assert_eq!(sharded.families, legacy.families);
+        assert_eq!(sharded.selector_policy_paths(), [".shipyard/families/**"]);
+    }
+
+    #[test]
+    fn families_dir_rejects_duplicate_family_names() {
+        let family = family("duplicate");
+        let repo = families_repo(&[
+            (".shipyard/families/a.toml", &family),
+            (".shipyard/families/b.toml", &family),
+        ]);
+        let error = families_policy(repo.path(), "HEAD", FAMILIES_DIR_DECLARATION)
+            .expect_err("duplicate family");
+        assert!(
+            error.contains("family names must be nonempty and unique"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn families_dir_and_file_cannot_both_be_declared() {
+        let repo = families_repo(&[
+            (".shipyard/families/a.toml", &family("sharded")),
+            (".shipyard/other.toml", &family("legacy")),
+        ]);
+        let declaration =
+            format!("{FAMILIES_DIR_DECLARATION}\nfamilies_file = \".shipyard/other.toml\"");
+        let error =
+            families_policy(repo.path(), "HEAD", &declaration).expect_err("dual declaration");
+        assert_eq!(error, "declare only one of families_file and families_dir");
+    }
+
+    #[test]
+    fn families_dir_and_its_legacy_file_cannot_coexist_in_base() {
+        let family = family("sample");
+        let repo = families_repo(&[
+            (".shipyard/families/a.toml", &family),
+            (".shipyard/families.toml", &family),
+        ]);
+        for declaration in [
+            FAMILIES_DIR_DECLARATION,
+            "families_file = \".shipyard/families.toml\"",
+        ] {
+            let error =
+                families_policy(repo.path(), "HEAD", declaration).expect_err("mixed sources");
+            assert!(error.contains("exist in the authenticated base"), "{error}");
+        }
+    }
+
+    #[test]
+    fn families_dir_requires_a_toml_shard() {
+        let repo = families_repo(&[(".shipyard/families/README.md", "ignored")]);
+        let declaration = format!(
+            r#"{FAMILIES_DIR_DECLARATION}
+            [[targets.mac.changed_surface_selection.families]]
+            name = "inline"
+            paths = ["src/inline/**"]
+            tests = ["inline test"]
+            supported_build_types = ["debug"]"#
+        );
+        let error = families_policy(repo.path(), "HEAD", &declaration).expect_err("no TOML shards");
+        assert!(error.contains("contains no TOML shards"), "{error}");
+    }
+
+    #[test]
+    fn families_dir_rejects_non_regular_entries() {
+        let repo = families_repo(&[
+            (".shipyard/families/a.toml", &family("sample")),
+            (".shipyard/families/other", &family("other")),
+        ]);
+        let cwd = repo.path();
+        let base = git_required(cwd, &["rev-parse", "HEAD"], "test base").expect("base");
+        let blob = git_required(
+            cwd,
+            &["rev-parse", "HEAD:.shipyard/families/other"],
+            "test blob",
+        )
+        .expect("blob");
+        for (mode, oid, path) in [
+            ("120000", &blob, ".shipyard/families/link.toml"),
+            ("160000", &base, ".shipyard/families/submodule"),
+            ("100644", &blob, ".shipyard/families/nested/a.toml"),
+        ] {
+            git_bytes(
+                cwd,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("{mode},{oid},{path}"),
+                ],
+            )
+            .expect("stage non-regular entry");
+            git_bytes(cwd, &["commit", "-qm", "invalid entry"]).expect("commit entry");
+            let error = families_policy(cwd, "HEAD", FAMILIES_DIR_DECLARATION)
+                .expect_err("non-regular entry");
+            assert!(error.contains("is not a regular file"), "{error}");
+            assert!(error.contains(FAMILIES_DIR), "{error}");
+            git_bytes(cwd, &["update-index", "--force-remove", path]).expect("remove entry");
+        }
     }
 
     #[test]
