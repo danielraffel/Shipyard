@@ -30,8 +30,10 @@ Repair lanes can run `shipyard repair-check --pr N --repo OWNER/REPO` before
 posting `repaired:`. It reads the latest `shipyard-local[bot]` HOLD, compares
 that exact head with the current PR head, and reports each finding as
 `ADDRESSED`, `ANSWERED`, or `OPEN`. Use repeatable `--answer ID=REASON` for a
-finding that is resolved by an explanation. The command is read-only and exits
-1 while any finding remains open, or 2 when GitHub evidence is unreadable.
+finding that is resolved by an explanation. When verifying a linked HOLD,
+pass `--expect-hold-comment ID`. The read-only command exits 1 while any
+finding remains open, or 2 when the evidence is unreadable or the expected
+comment is unavailable.
 
 After merging the base into a PR branch, run `shipyard merge-check` (local,
 read-only) before pushing: `shipyard merge-check --base origin/main` with
@@ -152,13 +154,20 @@ in the same pass, so a pass with no admission candidate holds stacked entries
 reference: `docs/automated-draining.md`, "Dwell-time limits".
 
 For a `held:review-verdict` row, the dwell snapshot also reports the age from
-the HOLD comment (`since_source: hold_posted`). `hold_age_max` and
+the verified HOLD posting time (`since_source: hold_posted`). A ledger first
+sighting uses `hold_first_seen` and does not start the repair clock. `hold_age_max` and
 `holds_over_60_no_push` appear on each repository; fleet rows carry
-`hold_age_minutes`, `hold_push_since`, and `stale_hold`. A HOLD older than 60
-minutes with no repair push or `repaired:` comment routes the named author or
-claim holder to repair the findings or post `dispute:` and points to
-`shipyard repair-check`; a merge-only push does not address the findings.
-After 120 minutes it is included in `stale_holds` for drain-watch consumers.
+`hold_age_minutes`, `hold_push_since`, and `stale_hold`. Activity means a
+different observed head or a newer, unedited `repaired: <what> at <sha>`
+comment naming the held head. Timing-only evidence leaves `hold_push_since` null
+and excludes the row from `holds_over_60_no_push`. After 60 minutes, fleet and
+overdue rows route the owner to repair the findings or post `dispute:`. Fix the
+findings, run the gates, push once, and verify the findings against the pushed
+head before commenting.
+Use the routed `shipyard repair-check` command with `--expect-hold-comment` when
+shown. Verify formal reviews and other unsupported records manually using
+the linked HOLD. After 120 minutes, drain-watch includes the instruction from
+the marked overdue row.
 
 ### Per-repository CI-health overdue rows
 

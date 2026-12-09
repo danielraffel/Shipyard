@@ -1168,6 +1168,71 @@ fn a_hold_status_routes_to_the_repair_lane() {
     assert!(next.action.contains("push once"), "{next:?}");
 }
 
+#[cfg(unix)]
+#[test]
+fn unread_gate_dates_status_hold_from_posting_time() {
+    use crate::app::merge_steward_cmd::dwell_pass::hold_age_minutes;
+
+    let temp = tempfile::tempdir().unwrap();
+    let actions = fake_gh(&temp, "# CONFIG_ERROR\nexit 1");
+    let policy = app_bound_policy(&["macos", "review-verdict"]);
+    let now = "2026-11-11T11:30:00Z".parse().unwrap();
+    for (posted, source, time, age) in [
+        (
+            ", posted 2026-11-11T06:40:00Z); push a new head t…",
+            "hold_posted",
+            "2026-11-11T06:40:00Z",
+            Some(290),
+        ),
+        (")", "check_completed", "2026-11-11T11:25:01Z", None),
+        (
+            ", posted 2026-11-11T06:…",
+            "check_completed",
+            "2026-11-11T11:25:01Z",
+            None,
+        ),
+    ] {
+        let mut pr = pr_with(
+            969,
+            &[],
+            "CLEAN",
+            &json!([app_check(
+                "macos",
+                "COMPLETED",
+                Some("SUCCESS"),
+                "2026-11-11T11:20:00Z"
+            ),]),
+        );
+        pr.fact.checks.push(review_status(Some(&format!(
+            "a HOLD naming head aaaaaaaaaaaa makes it un-approvable (held by infra-review2 at comment 7{posted}"
+        ))));
+        let mut reports = [PrReport {
+            number: 969,
+            head_sha: HEAD.to_owned(),
+            decision: classify_pr(&pr.fact, &policy, &BTreeMap::new()),
+            mutation: None,
+            error: None,
+            blocked: Stall::default(),
+            required_checks: Vec::new(),
+        }];
+        blocked_on::annotate(
+            &actions,
+            &observation_for(pr, true),
+            &policy,
+            &StewardLedger::default(),
+            &BTreeMap::new(),
+            false,
+            &mut reports,
+        );
+        let blocked = &reports[0].blocked;
+        assert_eq!(blocked.blocked_on, "held:review-verdict");
+        assert_eq!(blocked.since_source, Some(source));
+        assert_eq!(blocked.since.as_deref(), Some(time));
+        assert_eq!(hold_age_minutes(blocked, now), age);
+        assert!(blocked.hold_activity.is_none());
+    }
+}
+
 #[test]
 fn awaiting_verdict_statuses_route_to_the_reviewer() {
     let policy = app_bound_policy(&["macos", "review-verdict"]);
@@ -1484,7 +1549,7 @@ fn a_reports_gate_read_writes_no_carry_log() {
         "mergeQueueEntry": null, "autoMergeRequest": null,
         "timelineItems": {"pageInfo": {"hasPreviousPage": false}, "nodes": []}}}}});
     let ledger = StewardLedger::default();
-    let (gate, blocker) = crate::head_approval::with_guards_dir(guards.path(), || {
+    let (gate, blocker, _) = crate::head_approval::with_guards_dir(guards.path(), || {
         crate::head_approval::with_host_review_default(true, || {
             crate::app::merge_steward_cmd::pr_mutations::report_gate_with(
                 &run_gh,
@@ -2298,7 +2363,7 @@ fn an_unstable_hold_names_the_check_that_holds_it() {
 /// gate read after the HOLD comment is gone (a pull request's token can
 /// delete it). Control: the same read with an empty ledger admits the head.
 #[test]
-fn the_gate_refuses_a_head_the_steward_ledger_holds() {
+fn the_gate_restores_verified_hold_time_and_accepts_legacy_ledger_rows() {
     use crate::head_approval::tests::{History, by_default};
     let history = History::new(false);
     let head = history.rebase(|history| history.write("more.txt", b"more base\n"), |_| {});
@@ -2332,29 +2397,70 @@ fn the_gate_refuses_a_head_the_steward_ledger_holds() {
     };
     let mut ledger = StewardLedger::default();
     assert!(gate(&ledger).0.allows(), "control: the comments admit it");
-    let hold_read = crate::app::merge_steward_cmd::blocked_on::GateRecord::new(
+    let posted = "2026-11-24T01:00:00Z";
+    let seen = "2026-11-24T03:00:00+00:00";
+    let now = "2026-11-24T04:00:00Z".parse().unwrap();
+    let hold_read = blocked_on::GateRecord::new(
         &head,
         Some(ApprovalBlocker::Held {
             holder: "infra-review2".to_owned(),
             record: "comment",
             id: Some(1),
-            at: Some("2026-11-24T01:00:00Z".to_owned()),
+            at: Some(posted.to_owned()),
         }),
         &Value::Null,
         false,
     );
-    crate::app::merge_steward_cmd::held_ledger::record(
+    super::super::held_ledger::record(
         &mut ledger,
         "danielraffel/tartci",
         &BTreeMap::from([(7, hold_read)]),
-        chrono::Utc::now(),
+        seen.parse().unwrap(),
     );
-    let (refused, blocker) = gate(&ledger);
-    assert!(!refused.allows(), "{refused:?}");
-    assert!(
-        matches!(blocker, Some(ApprovalBlocker::Held { .. })),
-        "{blocker:?}"
-    );
+    let path = guards.path().join("steward.json");
+    save_ledger(&path, &ledger).unwrap();
+    let restarted = load_ledger(&path).unwrap();
+    let legacy: StewardLedger = serde_json::from_value(json!({
+        "held_heads": {"danielraffel/tartci#7": {(&head): seen}}
+    }))
+    .unwrap();
+    for (ledger, source, timestamp, age) in [
+        (restarted, "hold_posted", posted, Some(180)),
+        (legacy, "hold_first_seen", seen, None),
+    ] {
+        let (refused, blocker, hold) = gate(&ledger);
+        assert!(!refused.allows(), "{refused:?}");
+        assert!(
+            matches!(&blocker, Some(ApprovalBlocker::Held { .. })),
+            "{blocker:?}"
+        );
+        let (mut stalled, _) = row(
+            &pr,
+            Some("waiting_head_approval"),
+            GateRead::Refused(blocker.as_ref().unwrap()),
+        );
+        let mut observed_queue = queue.clone();
+        let observed_activity = (source == "hold_posted").then_some(true);
+        if observed_activity.is_some() {
+            observed_queue["data"]["repository"]["pullRequest"]["headRefOid"] =
+                json!("b".repeat(40));
+        }
+        blocked_on::GateRecord::new(&head, blocker, &observed_queue, false)
+            .with_hold(hold)
+            .annotate_hold(&mut stalled);
+        assert_eq!(stalled.since.as_deref(), Some(timestamp));
+        assert_eq!(stalled.since_source, Some(source));
+        let activity = stalled.hold_activity.as_ref().unwrap();
+        assert_eq!(activity.repair_commented, None);
+        assert_eq!(
+            super::super::dwell_pass::hold_push_since(&pr, &stalled),
+            observed_activity
+        );
+        assert_eq!(
+            super::super::dwell_pass::hold_age_minutes(&stalled, now),
+            age
+        );
+    }
 }
 
 /// The steward's own rows carry the apply-derived advice: `annotate` swaps a

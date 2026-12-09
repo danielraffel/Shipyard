@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use super::{
     ApprovalPolicy, EDITED_REFUSAL, HeadGate, Verdict, app_approval_refusal_reason,
-    approver_allowed, comment_edited, head_hold, hold_signer, is_fleet_author, login,
+    approver_allowed, at, comment_edited, head_hold, hold_signer, is_fleet_author, login,
     marker_verdict, normalized_login, reviewer_allowed,
 };
 
@@ -124,6 +124,15 @@ impl ApprovalBlocker {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HoldEvidence {
+    pub head: String,
+    /// Whether the gate saw a repair comment. Absent for ledger-only HOLDs.
+    pub repair_commented: Option<bool>,
+    pub repair_check_comment: Option<u64>,
+    pub ledger_posted_at: Option<String>,
+}
+
 /// The review and comment records the gate judged.
 pub(super) struct Records<'a> {
     /// The head being judged.
@@ -143,6 +152,7 @@ pub(super) fn diagnose(
     records: &Records<'_>,
     policy: &ApprovalPolicy,
     author: Option<&str>,
+    hold_evidence: &mut Option<HoldEvidence>,
 ) -> Option<ApprovalBlocker> {
     match gate {
         HeadGate::NotRequired | HeadGate::Approved { .. } => None,
@@ -152,7 +162,7 @@ pub(super) fn diagnose(
         HeadGate::EjectionCap { ejections, .. } => Some(ApprovalBlocker::EjectionCap {
             at: ejections.last().and_then(|ejection| ejection.at.clone()),
         }),
-        HeadGate::NotApproved { .. } => Some(not_approved(records, policy, author)),
+        HeadGate::NotApproved { .. } => Some(not_approved(records, policy, author, hold_evidence)),
         HeadGate::BaseChanged { change, .. } => Some(ApprovalBlocker::Void {
             reason: super::base_change::BASE_CHANGED,
             detail: format!(
@@ -176,17 +186,37 @@ pub(super) fn not_approved(
     records: &Records<'_>,
     policy: &ApprovalPolicy,
     author: Option<&str>,
+    hold_evidence: &mut Option<HoldEvidence>,
 ) -> ApprovalBlocker {
     let head = records.head;
     if let Some(hold) = head_hold(head, records.reviews, records.comments, policy, author) {
+        let id = hold.get("id").and_then(Value::as_u64);
+        let is_review = hold.get("state").is_some();
+        let repair_check_comment = id.filter(|id| {
+            *id > 0
+                && !is_review
+                && login(hold) == Some(crate::repair_check::VERDICT_BOT)
+                && matches!(super::comment_edit_stamps(hold), Ok(Some((created, updated)))
+                    if created == updated)
+                && hold
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .is_some_and(|body| {
+                        crate::repair_check::verdict_trailer(body)
+                            .is_some_and(|(verdict, named)| verdict == "HOLD" && named == head)
+                            && !crate::repair_check::parse_findings(body).is_empty()
+                    })
+        });
+        *hold_evidence = Some(HoldEvidence {
+            head: head.to_owned(),
+            repair_commented: Some(has_repair_comment(head, hold, records.all_comments)),
+            repair_check_comment,
+            ledger_posted_at: None,
+        });
         return ApprovalBlocker::Held {
             holder: hold_signer(hold),
-            record: if hold.get("state").is_some() {
-                "review"
-            } else {
-                "comment"
-            },
-            id: hold.get("id").and_then(Value::as_u64),
+            record: if is_review { "review" } else { "comment" },
+            id,
             at: at_text(hold),
         };
     }
@@ -236,6 +266,28 @@ pub(super) fn not_approved(
         };
     }
     ApprovalBlocker::NoVerdict
+}
+
+fn has_repair_comment(head: &str, hold: &Value, comments: &[Value]) -> bool {
+    let Some(posted) = at(hold) else { return false };
+    comments.iter().any(|comment| {
+        comment
+            .get("body")
+            .and_then(Value::as_str)
+            .and_then(repair_comment_head)
+            .is_some_and(|named| named.eq_ignore_ascii_case(head))
+            && matches!(super::comment_edit_stamps(comment), Ok(Some((created, updated)))
+                if created == updated && created > posted)
+    })
+}
+
+fn repair_comment_head(body: &str) -> Option<&str> {
+    let (marker, repair) = body.trim_start().lines().next()?.split_once(':')?;
+    let (description, head) = repair.trim().rsplit_once(" at ")?;
+    (marker.trim_end().eq_ignore_ascii_case("repaired")
+        && !description.trim().is_empty()
+        && crate::object_id::is_full_object_id(head))
+    .then_some(head)
 }
 
 /// Why an approval record does not count, with a stable token.

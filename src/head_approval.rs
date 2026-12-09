@@ -114,6 +114,7 @@ pub mod trusted_signal;
 
 pub use base_change::BaseChange;
 pub use blocker::ApprovalBlocker;
+pub(crate) use blocker::HoldEvidence;
 pub use rebase::{
     CarryRecord, REBASE_CARRY_ENV, REBASE_CARRY_FILE, REBASE_CARRY_LOG, patch_id, rebase_carry,
     rebase_carry_enabled,
@@ -3012,7 +3013,7 @@ pub fn evaluate_with_policy_for_author_with_events(
     author: Option<&str>,
 ) -> Result<(HeadGate, Vec<String>), String> {
     evaluate_events(run_gh, repo, pr, head, policy, queue, author, true)
-        .map(|(gate, events, _)| (gate, events))
+        .map(|(gate, events, _, _)| (gate, events))
 }
 
 /// [`evaluate_with_policy_for_author_with_events`], also naming why a refused
@@ -3027,6 +3028,26 @@ pub fn evaluate_with_policy_for_author_with_diagnosis(
     queue: &Value,
     author: Option<&str>,
 ) -> Result<(HeadGate, Vec<String>, Option<ApprovalBlocker>), String> {
+    evaluate_with_hold_evidence(run_gh, repo, pr, head, policy, queue, author)
+        .map(|(gate, events, blocker, _)| (gate, events, blocker))
+}
+
+pub(crate) type GateEvaluation = (
+    HeadGate,
+    Vec<String>,
+    Option<ApprovalBlocker>,
+    Option<HoldEvidence>,
+);
+
+pub(crate) fn evaluate_with_hold_evidence(
+    run_gh: RunGh<'_>,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    policy: &ApprovalPolicy,
+    queue: &Value,
+    author: Option<&str>,
+) -> Result<GateEvaluation, String> {
     evaluate_events(run_gh, repo, pr, head, policy, queue, author, true)
 }
 
@@ -3042,17 +3063,20 @@ fn evaluate_events(
     queue: &Value,
     author: Option<&str>,
     rollups: bool,
-) -> Result<(HeadGate, Vec<String>, Option<ApprovalBlocker>), String> {
-    let (gate, events, blocker) =
+) -> Result<GateEvaluation, String> {
+    let (gate, events, blocker, mut hold) =
         evaluate_events_by_source(run_gh, repo, pr, head, policy, queue, author, rollups)?;
     let gate = trusted_signal::apply(run_gh, repo, pr, head, &policy.trusted_signals, gate)?;
     let blocker = match &gate {
-        HeadGate::UntrustedSignal { detail, .. } => Some(ApprovalBlocker::AdmissionMissing {
-            detail: detail.clone(),
-        }),
+        HeadGate::UntrustedSignal { detail, .. } => {
+            hold = None;
+            Some(ApprovalBlocker::AdmissionMissing {
+                detail: detail.clone(),
+            })
+        }
         _ => blocker,
     };
-    Ok((gate, events, blocker))
+    Ok((gate, events, blocker, hold))
 }
 
 /// [`evaluate_events`] before the trusted signals are required.
@@ -3066,12 +3090,13 @@ fn evaluate_events_by_source(
     queue: &Value,
     author: Option<&str>,
     rollups: bool,
-) -> Result<(HeadGate, Vec<String>, Option<ApprovalBlocker>), String> {
+) -> Result<GateEvaluation, String> {
     if let Some(outcome) = guard::evaluate(run_gh, repo, head, &policy.source, queue, false)? {
-        return Ok(outcome);
+        let (gate, events, blocker) = outcome;
+        return Ok((gate, events, blocker, None));
     }
     if !policy.required {
-        return Ok((HeadGate::NotRequired, Vec::new(), None));
+        return Ok((HeadGate::NotRequired, Vec::new(), None, None));
     }
     let author = pr_author(run_gh, repo, pr, policy, author)?;
     let author = author.as_deref();
@@ -3133,9 +3158,8 @@ fn evaluate_events_by_source(
     } else {
         gate
     };
-    let allowed_by_comments = gate.allows();
-    let gate = edit_checked(run_gh, head, &comments, gate)?;
-    let edited_away = allowed_by_comments && !gate.allows();
+    let (allowed, gate) = (gate.allows(), edit_checked(run_gh, head, &comments, gate)?);
+    let edited_away = allowed && !gate.allows();
     let gate = match (gate, voided) {
         // A HOLD is reported as a HOLD: only a new head moves it.
         (HeadGate::NotApproved { head }, Some(change))
@@ -3145,6 +3169,7 @@ fn evaluate_events_by_source(
         }
         (gate, _) => gate,
     };
+    let mut hold = None;
     let blocker = blocker::diagnose(
         &gate,
         &blocker::Records {
@@ -3155,8 +3180,10 @@ fn evaluate_events_by_source(
         },
         policy,
         author,
+        &mut hold,
     );
     let blocker = if edited_away {
+        hold = None;
         Some(ApprovalBlocker::Excluded {
             reason: "edited",
             detail: format!("{EDITED_REFUSAL} (GraphQL `lastEditedAt`)"),
@@ -3166,7 +3193,7 @@ fn evaluate_events_by_source(
     } else {
         blocker
     };
-    Ok((gate, events, blocker))
+    Ok((gate, events, blocker, hold))
 }
 
 /// One rollup member's gate ([`crate::rollup`]): this rule at its own exact
@@ -3185,7 +3212,7 @@ pub(crate) fn evaluate_member(
     let mut policy = policy.clone();
     policy.dry_run = true;
     evaluate_events(run_gh, repo, pr, head, &policy, &Value::Null, None, false)
-        .map(|(gate, _, _)| gate)
+        .map(|(gate, _, _, _)| gate)
 }
 
 /// `gate`, or the acceptance of a rollup ([`crate::rollup::guard_accept`])

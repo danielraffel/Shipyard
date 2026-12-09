@@ -4,6 +4,15 @@ use regex::Regex;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+pub(crate) const VERDICT_BOT: &str = "shipyard-local[bot]";
+
+pub(crate) fn verdict_trailer(body: &str) -> Option<(&str, &str)> {
+    let last = body.lines().rev().find(|line| !line.trim().is_empty())?;
+    let rest = last.trim().strip_prefix("verdict: ")?;
+    let (verdict, head) = rest.split_once(" head:")?;
+    Some((verdict.trim(), head.split_whitespace().next()?))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Finding {
     pub id: String,

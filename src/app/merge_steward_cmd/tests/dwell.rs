@@ -10,6 +10,7 @@ use crate::merge_steward::dwell::{ActMode, Disposition, DwellPolicy, DwellState}
 use crate::merge_steward::next_admit::Tier;
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const REPAIR_HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 fn now() -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-11-09T12:00:00Z")
@@ -29,17 +30,57 @@ fn reviewer_hold_age_uses_hold_posted_timestamp() {
 }
 
 #[test]
-fn push_after_hold_clears_no_push_counter_but_merge_only_still_routes_repair_check() {
+fn hold_push_evidence_uses_the_observed_head_across_passes() {
+    let temp = tempfile::tempdir().unwrap();
     let mut row = report(1, "held:review-verdict", Some(121));
     row.blocked.since_source = Some("hold_posted");
+    row.blocked.hold_activity = Some(crate::app::merge_steward_cmd::blocked_on::HoldActivity {
+        head: HEAD.to_owned(),
+        repair_commented: Some(false),
+        repair_check_comment: None,
+        live_head: None,
+    });
     row.mutation = Some("pushed_merge_main".to_owned());
-    assert!(dwell_pass::hold_push_since(&row));
-    assert_eq!(dwell_pass::hold_age_minutes(&row.blocked, now()), Some(121));
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, Some("SUCCESS"), Some("FAILURE"), &[])],
+        vec![row],
+    );
+    let mut ledger = established();
+    let acts = FakeActs::default();
+    let mut evidence = Vec::new();
+    for (head, live_head, repair_commented) in [
+        (HEAD, Some(HEAD), Some(false)),
+        (HEAD, Some(REPAIR_HEAD), None),
+        (REPAIR_HEAD, None, Some(false)),
+        (HEAD, Some(HEAD), Some(true)),
+        (HEAD, Some(HEAD), None),
+    ] {
+        pass.observation.prs[0].fact.head_sha = head.to_owned();
+        let activity = pass.reports[0].blocked.hold_activity.as_mut().unwrap();
+        activity.live_head = live_head.map(str::to_owned);
+        activity.repair_commented = repair_commented;
+        let dwell = pass.run(&mut ledger, &acts);
+        evidence.push((
+            dwell.fleet_rows[0]["hold_push_since"].clone(),
+            dwell.holds_over_60_no_push,
+        ));
+        pass.reports[0].mutation = None;
+        pass.now += chrono::Duration::minutes(5);
+    }
+    assert_eq!(
+        evidence,
+        vec![
+            (json!(false), 1),
+            (json!(true), 0),
+            (json!(true), 0),
+            (json!(true), 0),
+            (json!(null), 0),
+        ]
+    );
 }
 
-#[test]
-fn stale_hold_is_marked_and_routed_in_fleet_rows() {
-    let temp = tempfile::tempdir().unwrap();
+fn stale_hold_pass(temp: &tempfile::TempDir) -> Pass<'_> {
     let mut row = report(1, "held:review-verdict", Some(121));
     row.blocked.since_source = Some("hold_posted");
     row.blocked.held_by = Some(crate::app::merge_steward_cmd::blocked_on::HeldBy {
@@ -47,24 +88,90 @@ fn stale_hold_is_marked_and_routed_in_fleet_rows() {
         record: "comment",
         id: Some(7),
     });
-    let pass = pass(
-        &temp,
+    pass(
+        temp,
         vec![pr(1, Some("SUCCESS"), Some("FAILURE"), &[])],
         vec![row],
-    );
+    )
+}
+
+#[test]
+fn stale_hold_with_unknown_activity_keeps_its_age_and_route() {
+    let temp = tempfile::tempdir().unwrap();
+    let pass = stale_hold_pass(&temp);
     let mut ledger = established();
     let report = pass.run(&mut ledger, &FakeActs::default());
     assert_eq!(report.hold_age_max.as_deref(), Some("#1:121"));
-    assert_eq!(report.holds_over_60_no_push, 1);
+    assert_eq!(report.holds_over_60_no_push, 0);
     assert_eq!(report.stale_holds, vec![1]);
     let row = &report.fleet_rows[0];
     assert_eq!(row["hold_age_minutes"], 121);
+    assert_eq!(row["hold_push_since"], Value::Null);
     assert_eq!(row["stale_hold"], true);
-    assert!(
-        row["next_action"]["action"]
+    assert_eq!(row["next_action"]["actor"], "repair");
+}
+
+#[test]
+fn reviewer_hold_verification_uses_its_exact_record_after_one_push() {
+    let temp = tempfile::tempdir().unwrap();
+    for (record, link, supported) in [
+        ("comment", "issuecomment-7", true),
+        ("review", "pullrequestreview-7", false),
+        ("comment", "issuecomment-7", false),
+    ] {
+        let mut pass = stale_hold_pass(&temp);
+        let blocked = &mut pass.reports[0].blocked;
+        blocked.held_by.as_mut().unwrap().record = record;
+        blocked.hold_activity = Some(crate::app::merge_steward_cmd::blocked_on::HoldActivity {
+            head: HEAD.to_owned(),
+            repair_commented: Some(false),
+            repair_check_comment: supported.then_some(7),
+            live_head: None,
+        });
+        let report = pass.run(&mut established(), &FakeActs::default());
+        let action = report.fleet_rows[0]["next_action"]["action"]
             .as_str()
-            .unwrap()
-            .contains("shipyard repair-check")
+            .unwrap();
+        let push = action.find("push once").unwrap();
+        let check = if supported {
+            action.find("shipyard repair-check --repo owner/repo --pr 1 --expect-hold-comment 7")
+        } else {
+            assert!(!action.contains("repair-check"), "{action}");
+            action.find("verify each finding in the linked HOLD")
+        }
+        .unwrap();
+        let comment = action.find("repaired:").unwrap();
+        assert!(action.contains(link), "{action}");
+        assert!(push < check && check < comment, "{action}");
+        assert_eq!(action.matches("push once").count(), 1);
+    }
+}
+
+#[test]
+fn stale_hold_action_and_marker_reach_the_overdue_feed() {
+    let temp = tempfile::tempdir().unwrap();
+    let pass = stale_hold_pass(&temp);
+    let mut ledger = established();
+    let acts = FakeActs::default();
+    let report = pass.run(&mut ledger, &acts);
+    let repeated = pass.run(&mut ledger, &acts);
+    assert_eq!(repeated.escalations_new, 0);
+    let feed =
+        std::fs::read_to_string(temp.path().join("state/steward-dwell/overdue.jsonl")).unwrap();
+    let records: Vec<Value> = feed
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record["pr"], 1);
+    assert_eq!(record["state"], "held");
+    assert_eq!(record["head"], HEAD);
+    assert_eq!(record["stale_hold"], true);
+    assert_eq!(record["next_action"], report.fleet_rows[0]["next_action"]);
+    assert_eq!(
+        serde_json::to_value(&report).unwrap()["overdue"][0],
+        *record
     );
 }
 

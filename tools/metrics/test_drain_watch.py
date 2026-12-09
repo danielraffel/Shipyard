@@ -168,6 +168,104 @@ class DetectionTests(Base):
         _, _, f = self.run_once()
         self.assertEqual([(x["kind"], x["detail"].split(":")[1].strip()) for x in f], [("stale_hold", "#7")])
 
+    def test_stale_reviewer_hold_emits_one_alert_with_the_overdue_action(self):
+        old = (NOW - dt.timedelta(minutes=121)).isoformat()
+        head = "a" * 40
+        action = ("owner: push once, then run shipyard repair-check --repo acme/repo"
+                  " --pr 7 --expect-hold-comment 42")
+        tick = {"repos": [{
+            "repo": REPO, "errors": [], "required_contexts": ["review-verdict"],
+            "prs": [{"number": 7, "head_sha": head, "blocked_on": "held:review-verdict",
+                     "since": old, "since_source": "hold_posted",
+                     "next_action": {"actor": "repair", "action": "generic repair", "stop": False}}],
+            "dwell": {"stale_holds": [7], "overdue": [{
+                "kind": "overdue", "repo": REPO, "pr": 7, "head": head, "state": "held",
+                "blocked_on": "held:review-verdict", "entered_at": old, "age_minutes": 121,
+                "stale_hold": True, "next_action": {"actor": "repair", "action": action, "stop": False},
+            }]},
+        }]}
+        (self.log / f"acme_repo-{stamp(NOW)}.json").write_text(json.dumps(tick))
+        for _ in range(2):
+            _, _, findings = self.run_once()
+            self.assertEqual([f["key"] for f in findings], [f"stale_hold:{REPO}"])
+            self.assertIn(action, findings[0]["evidence"][0])
+        self.assertEqual(len(self.summary()), 1)
+        issues = self.store()["issues"]
+        self.assertEqual(len(issues), 1)
+        self.assertIn(action, issues[0]["body"])
+
+        later = NOW + dt.timedelta(minutes=1)
+        new_head = "b" * 40
+        new_action = ("owner: push once, then run shipyard repair-check --repo acme/repo"
+                      " --pr 8 --expect-hold-comment 43")
+        repo = tick["repos"][0]
+        repo["prs"][0].update(number=8, head_sha=new_head)
+        repo["dwell"]["stale_holds"] = [8]
+        overdue = repo["dwell"]["overdue"][0]
+        overdue.update(pr=8, head=new_head)
+        overdue["next_action"]["action"] = new_action
+        (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps(tick))
+
+        self.run_once(later)
+        self.assertEqual(len(self.summary()), 1)
+        updated, = self.store()["issues"]
+        self.assertEqual(updated["number"], issues[0]["number"])
+        self.assertIn("PR(s) with overdue HOLDs: #8", updated["body"])
+        self.assertIn(new_action, updated["body"])
+        self.assertNotIn(action, updated["body"])
+
+    def test_a_missing_stale_hold_does_not_retry_an_obsolete_issue_write(self):
+        key = f"stale_hold:{REPO}"
+        pending = dict(kind="stale_hold", repo=REPO, lane="-", key=key,
+                       detail="old HOLD", evidence=["verify the old HOLD"])
+        state = {"findings": {key: {"first_seen": NOW.isoformat(), "runs": 2,
+                                   "absent": 0, "issue": None, "pending": pending}}}
+        Path(self.args.state).write_text(json.dumps(state))
+        self.tick(NOW, [])
+        self.run_once()
+        self.assertNotIn("pending", self.state()["findings"][key])
+        self.assertEqual(self.store().get("issues", []), [])
+
+    def test_an_unreadable_newest_tick_preserves_the_alarm_without_writing_the_issue(self):
+        key = f"stale_hold:{REPO}"
+        pending = dict(kind="stale_hold", repo=REPO, lane="-", key=key,
+                       detail="old HOLD", evidence=["verify the old HOLD"])
+        state = {"findings": {key: {"first_seen": NOW.isoformat(), "runs": 2,
+                                   "absent": 0, "occurrences": 2, "issue": None, "pending": pending}}}
+        self.tick(NOW - dt.timedelta(minutes=1), [
+            (7, "a" * 40, "held:review-verdict", "repair", NOW - dt.timedelta(hours=3)),
+        ])
+        error = json.dumps({"repos": [{"repo": REPO, "prs": [], "errors": ["HTTP 503"]}]})
+        for contents in (error, "", '{"repos": []}'):
+            with self.subTest(contents=contents):
+                Path(self.args.state).write_text(json.dumps(state))
+                (self.log / f"acme_REPO-{stamp(NOW)}.json").write_text(contents)
+                _, _, findings = self.run_once()
+                self.assertEqual([finding["key"] for finding in findings], [key])
+                self.assertNotIn("pending", self.state()["findings"][key])
+                self.assertEqual(self.store().get("issues", []), [])
+
+    def test_stale_hold_issue_survives_a_sustained_read_outage(self):
+        self.tick(NOW, [(7, "a" * 40, "held:review-verdict", "repair", NOW - dt.timedelta(hours=3))])
+        self.run_once()
+        self.run_once()
+        for minute in (31, 32, 33):
+            later = NOW + dt.timedelta(minutes=minute)
+            (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps({
+                "repos": [{"repo": REPO, "errors": ["HTTP 503"]}],
+            }))
+            self.run_once(later)
+        self.assertEqual(self.store()["issues"][0]["state"], "open")
+        for minute in (34, 35, 36):
+            later = NOW + dt.timedelta(minutes=minute)
+            (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps({
+                "repos": [{"repo": REPO, "prs": [
+                    {"number": 7, "error_kind": "read", "error": "HTTP 503"},
+                ]}],
+            }))
+            self.run_once(later)
+        self.assertEqual(self.store()["issues"][0]["state"], "open")
+
     def test_merge_group_stalled_rows_are_found(self):
         self.tick(NOW, [(406, "h", "merge_group_stalled:framework-trusted-verify", "steward", NOW - dt.timedelta(minutes=65)),
                         (411, "i", "queued", "steward", NOW - dt.timedelta(minutes=10))])

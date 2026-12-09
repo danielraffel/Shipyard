@@ -140,6 +140,8 @@ pub(crate) struct OverdueRecord {
     /// The steward's next action for the row, when the census classified it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_action: Option<NextAction>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stale_hold: bool,
     /// Who should move it.
     pub owner: OwnerRef,
     /// The mechanical act, if any, and what became of it.
@@ -369,7 +371,7 @@ pub(super) fn run(
         reports.iter().map(|row| (row.number, row)).collect();
     let mut hold_age_max: Option<(u64, i64)> = None;
     let mut holds_over_60_no_push = 0usize;
-    let mut stale_holds = Vec::new();
+    let mut hold_routes = BTreeMap::new();
     report.fleet_rows = observation
         .prs
         .iter()
@@ -381,16 +383,16 @@ pub(super) fn run(
             let blocked_on = report_row.map_or("unknown", |row| row.blocked.blocked_on.as_str());
             let next = report_row.and_then(|row| row.blocked.next_action.as_ref());
             let hold_age = report_row.and_then(|row| hold_age_minutes(&row.blocked, input.now));
-            let push_since = report_row.is_some_and(|row| hold_push_since(row));
+            let push_since = hold_age
+                .and(report_row)
+                .and_then(|row| hold_push_since(pr, &row.blocked));
+            let stale_hold = hold_age.is_some_and(|minutes| minutes > 120);
             if let Some(minutes) = hold_age {
                 if hold_age_max.is_none_or(|(_, oldest)| minutes > oldest) {
                     hold_age_max = Some((number, minutes));
                 }
-                if minutes > 60 && !push_since {
+                if minutes > 60 && push_since == Some(false) {
                     holds_over_60_no_push += 1;
-                }
-                if minutes > 120 {
-                    stale_holds.push(number);
                 }
             }
             let routed_next = report_row.and_then(|row| {
@@ -403,6 +405,10 @@ pub(super) fn run(
                     )
                 })
             });
+            if let Some(action) = &routed_next {
+                hold_routes.insert(number, (stale_hold, action.clone()));
+            }
+            let next = routed_next.as_ref().or(next);
             let age_minutes = state
                 .entries
                 .get(&number)
@@ -417,10 +423,10 @@ pub(super) fn run(
                 "owner": pr.owner.as_deref().or(pr.fact.author.as_deref()),
                 "age_minutes": age_minutes,
                 "hold_age_minutes": hold_age,
-                "hold_push_since": hold_age.map(|_| push_since),
-                "stale_hold": hold_age.is_some_and(|minutes| minutes > 120),
+                "hold_push_since": push_since,
+                "stale_hold": stale_hold,
                 "state": state.entries.get(&number).map(|entry| entry.state),
-                "next_action": routed_next.or_else(|| next.cloned()),
+                "next_action": next,
                 "tier": ranked_row.map(|row| row.tier),
                 "approved_green": rank_input.is_some_and(|row| row.approved && row.others == OthersState::Green && !row.blocked_hard),
                 "red": rank_input.is_some_and(|row| row.others == OthersState::Red),
@@ -431,7 +437,10 @@ pub(super) fn run(
         .collect();
     report.hold_age_max = hold_age_max.map(|(number, minutes)| format!("#{number}:{minutes}"));
     report.holds_over_60_no_push = holds_over_60_no_push;
-    report.stale_holds = stale_holds;
+    report.stale_holds = hold_routes
+        .iter()
+        .filter_map(|(&number, (stale, _))| stale.then_some(number))
+        .collect();
     state.admission_rank.clone_from(&report.ranking);
 
     let rows = dwell::overdue(&state, input.dwell_policy, input.now);
@@ -520,13 +529,20 @@ pub(super) fn run(
                     0
                 }
             });
-            overdue_record(
+            let mut record = overdue_record(
                 input,
                 by_number.get(&row.overdue.number).copied(),
                 row,
                 escalated_level,
                 outcomes.get(&row.overdue.number).cloned(),
-            )
+            );
+            if record.state == DwellState::Held
+                && let Some((stale, action)) = hold_routes.get(&record.pr)
+            {
+                record.stale_hold = *stale;
+                record.next_action = Some(action.clone());
+            }
+            record
         })
         .collect();
     // Approved, required-green, still unmerged: alerted once per head past
@@ -727,15 +743,13 @@ pub(super) fn hold_age_minutes(
         .map(|since| (now - since.with_timezone(&Utc)).num_minutes().max(0))
 }
 
-/// Whether the current steward row records a repair push/comment after the
-/// HOLD. A merge-only mutation is intentionally still a push: the routed
-/// action below tells the owner to run `shipyard repair-check`.
-pub(super) fn hold_push_since(report: &PrReport) -> bool {
-    report.mutation.as_deref().is_some_and(|mutation| {
-        mutation.split([',', ';']).any(|part| {
-            let lower = part.trim().to_ascii_lowercase();
-            lower.starts_with("push") || lower.starts_with("pushed") || lower.contains("repaired:")
-        })
+pub(super) fn hold_push_since(pr: &ObservedPr, blocked: &super::blocked_on::Stall) -> Option<bool> {
+    blocked.hold_activity.as_ref().and_then(|activity| {
+        let observed = activity.live_head.as_deref().unwrap_or(&pr.fact.head_sha);
+        let changed = crate::object_id::is_full_object_id(&activity.head)
+            && crate::object_id::is_full_object_id(observed)
+            && !observed.eq_ignore_ascii_case(&activity.head);
+        changed.then_some(true).or(activity.repair_commented)
     })
 }
 
@@ -770,12 +784,29 @@ fn hold_next_action(
                 format!("https://github.com/{repo}/pull/{number}#{anchor}-{id}")
             },
         );
+    let verification = blocked
+        .hold_activity
+        .as_ref()
+        .and_then(|activity| activity.repair_check_comment)
+        .map_or_else(
+            || {
+                if blocked.held_by.as_ref().and_then(|held| held.id).is_some() {
+                    "After the push, verify each finding in the linked HOLD against the pushed head."
+                } else {
+                    "After the push, locate the original HOLD on the pull request and verify each finding against the pushed head."
+                }.to_owned()
+            },
+            |id| format!(
+                "After the push, run `shipyard repair-check --repo {repo} --pr {number} --expect-hold-comment {id}`. If it cannot verify that comment, verify the linked HOLD manually."
+            ),
+        );
     NextAction {
         actor: super::next_action::Actor::Repair,
         action: format!(
-            "{owner}: repair the HOLD findings ({link}) or post dispute: <reason>. A merge-only \
-             push does not address the findings; run `shipyard repair-check --repo {repo} --pr \
-             {number}` before pushing and comment `repaired: <what> at <sha>`."
+            "{owner}, see the HOLD at {link}. Fix the findings, run the gates, and push once. \
+             {verification} \
+             If all findings are addressed or answered, comment `repaired: <what> at <sha>`. \
+             To contest a finding, comment `dispute: <reason>`."
         ),
         stop: false,
     }
@@ -1093,6 +1124,7 @@ fn overdue_record(
         level: row.overdue.level,
         escalated_level,
         next_action: report.and_then(|report| report.blocked.next_action.clone()),
+        stale_hold: false,
         owner,
         act: row.act.clone(),
         act_outcome,
@@ -1645,8 +1677,8 @@ impl DwellActs for GitHubDwellActs<'_> {
             Err(error) => {
                 return ActOutcome::Deferred(format!("approval gate unreadable: {error}"));
             }
-            Ok((crate::head_approval::HeadGate::Approved { .. }, _, None)) => {}
-            Ok((gate, _, _)) => {
+            Ok((crate::head_approval::HeadGate::Approved { .. }, _, None, ..)) => {}
+            Ok((gate, ..)) => {
                 return ActOutcome::Refused(format!(
                     "the head is no longer approved: {}",
                     gate.explain()
@@ -1678,7 +1710,7 @@ impl DwellActs for GitHubDwellActs<'_> {
             Err(error) => {
                 return ActOutcome::Deferred(format!("approval gate unreadable: {error}"));
             }
-            Ok((gate, _, blocker)) => {
+            Ok((gate, _, blocker, ..)) => {
                 if let Err(why) = gate_allows_rerun(&gate, blocker.as_ref()) {
                     return ActOutcome::Refused(why);
                 }

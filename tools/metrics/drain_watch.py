@@ -10,7 +10,7 @@ finding persists. See docs/drain-watch.md.
 Kinds:
   drain_stall    actionable PRs wait (for 2 h or more) while none of the repository's PRs
                  merged in the last 2 h
-  stale_hold     a held PR row with the same head for 45 min or more
+  stale_hold     an overdue HOLD, with repair guidance from the steward's report
   merge_group_stalled
                  a queued PR row whose merge group can never finish (the steward's
                  `merge_group_stalled:<context>` token: every run done, a required
@@ -203,6 +203,7 @@ def recent_ticks(log_dir, now, span):
     """{repo: [(t, rows|None)]} from live tick files newer than now-span."""
     start = now - span
     per_repo = {}
+    unreadable = {}
     try:
         names = os.listdir(log_dir)
     except OSError:
@@ -218,14 +219,19 @@ def recent_ticks(log_dir, now, span):
             with open(os.path.join(log_dir, name), "rb") as fh:
                 d = json.loads(fh.read())
             repos = d["repos"]
+            if not isinstance(repos, list) or not repos:
+                raise ValueError("tick must contain repository results")
         except Exception:
+            unreadable.setdefault(name[:m.start()].casefold(), []).append((t, None))
             continue
         for r in repos:
-            if "prs" not in r or r.get("errors"):
-                per_repo.setdefault(r["repo"], []).append((t, None))
+            if not isinstance(r.get("prs"), list) or r.get("errors"):
+                per_repo.setdefault(r["repo"], [])
+                unreadable.setdefault(r["repo"].replace("/", "_").casefold(), []).append((t, None))
                 continue
             stuck = {}
             base_stalled = []
+            stale_holds = {}
             dwell = r.get("dwell") if isinstance(r.get("dwell"), dict) else {}
             for o in dwell.get("overdue") or []:
                 if isinstance(o, dict) and o.get("state") == "approved_stuck" and isinstance(o.get("pr"), int):
@@ -235,15 +241,22 @@ def recent_ticks(log_dir, now, span):
                     base_stalled.append({"head": str(o.get("base_head") or o.get("head") or "?"),
                                          "pr": o.get("pr"), "age": o.get("age_minutes"),
                                          "failed_job": o.get("failed_job") or "unknown"})
+                if (isinstance(o, dict) and o.get("state") == "held"
+                        and o.get("stale_hold") is True and isinstance(o.get("pr"), int)):
+                    stale_holds[o["pr"]] = o
             rows = {}
             for p in r["prs"]:
                 na = p.get("next_action") or {}
+                stale = stale_holds.get(p["number"])
+                if stale and (stale.get("head") != p.get("head_sha")
+                              or stale.get("blocked_on") != p.get("blocked_on")):
+                    stale = None
                 rows[p["number"]] = {"head": p.get("head_sha"), "token": p.get("blocked_on") or "unknown",
                                      "actor": na.get("actor"), "stop": bool(na.get("stop")),
                                      "since": parse_iso(p.get("since")), "deferred": read_deferred(p),
                                      "loop": (p.get("loop") or {}).get("state") if isinstance(p.get("loop"), dict) else None,
                                      "required": [c for c in (r.get("required_contexts") or []) if isinstance(c, str)],
-                                     "stuck": stuck.get(p["number"])}
+                                     "stuck": stuck.get(p["number"]), "stale_hold": stale}
             rows["_base_stalled"] = base_stalled
             rows["_held"] = held_summary(r)
             bo = dwell.get("base_observed")
@@ -253,7 +266,8 @@ def recent_ticks(log_dir, now, span):
             enabled = dwell.get("base_stalled_enabled")
             rows["_base_enabled"] = enabled if isinstance(enabled, bool) else None
             per_repo.setdefault(r["repo"], []).append((t, rows))
-    for v in per_repo.values():
+    for repo, v in per_repo.items():
+        v.extend(unreadable.get(repo.replace("/", "_").casefold(), []))
         v.sort(key=lambda x: x[0])
     return per_repo
 
@@ -321,14 +335,16 @@ def check_stale_hold(per_repo, now, sup=None):
     out = []
     for repo, ticks in per_repo.items():
         t_last, rows = latest_valid(ticks)
-        if rows is None or now - t_last > dt.timedelta(minutes=30):
+        if rows is None or now - t_last > TICK_FRESH:
             continue
+        latest_tick_readable = ticks[-1][1] is not None
         old = []
         for pr, o in rows.items():
             if not isinstance(pr, int):
                 continue
-            if (o["deferred"] or not (o["token"] == "held" or o["token"].startswith("held:")) or not o["since"]
-                    or t_last - o["since"] < STALE_HOLD):
+            if o["deferred"] or not (o["token"] == "held" or o["token"].startswith("held:")):
+                continue
+            if not o["stale_hold"] and (not o["since"] or t_last - o["since"] < STALE_HOLD):
                 continue
             why = no_page_reason(o, t_last)
             if why:
@@ -336,9 +352,19 @@ def check_stale_hold(per_repo, now, sup=None):
             else:
                 old.append(pr)
         if old:
+            listed = sorted(old, key=lambda pr: (not rows[pr]["stale_hold"], pr))[:5]
+            evidence = []
+            for pr in listed:
+                row = rows[pr]
+                stale = row["stale_hold"] or {}
+                since = row["since"] or parse_iso(stale.get("entered_at"))
+                line = f"{repo}#{pr} {row['token']} since {since.isoformat() if since else 'unknown'}"
+                action = (stale.get("next_action") or {}).get("action") if latest_tick_readable else None
+                evidence.append(f"{line}. {action}" if action else line)
             out.append(dict(kind="stale_hold", repo=repo, lane="-", key=f"stale_hold:{repo}",
-                            detail=f"{len(old)} held PR(s) 45m+ with no new head: " + ",".join(f"#{n}" for n in sorted(old)[:5]),
-                            evidence=[f"{repo}#{n} {rows[n]['token']} since {rows[n]['since'].isoformat()}" for n in sorted(old)[:5]]))
+                            detail=f"{len(old)} PR(s) with overdue HOLDs: " + ",".join(f"#{n}" for n in listed),
+                            evidence=evidence, latest_tick_readable=latest_tick_readable,
+                            hold_prs=old))
     return out
 
 
@@ -404,7 +430,7 @@ def check_stuck_approved(per_repo, now):
     return out
 
 
-BASE_TICK_FRESH = dt.timedelta(minutes=30)
+TICK_FRESH = dt.timedelta(minutes=30)
 
 
 def check_base_stalled(per_repo, now):
@@ -412,7 +438,7 @@ def check_base_stalled(per_repo, now):
     out = []
     for repo, ticks in per_repo.items():
         t_last, rows = latest_valid(ticks)
-        if rows is None or now - t_last > BASE_TICK_FRESH:
+        if rows is None or now - t_last > TICK_FRESH:
             continue
         for item in rows.get("_base_stalled", []):
             head = item.get("head") or "?"
@@ -485,7 +511,7 @@ def check_base_held(per_repo, now):
     out = []
     for repo, ticks in per_repo.items():
         t_last, start, held = held_since(ticks)
-        if held is None or now - t_last > BASE_TICK_FRESH or t_last - start < BASE_HELD:
+        if held is None or now - t_last > TICK_FRESH or t_last - start < BASE_HELD:
             continue
         age = int((t_last - start).total_seconds() // 60)
         ctx = ",".join(held["contexts"]) or "unknown"
@@ -722,6 +748,12 @@ def collect(a, now, state):
     f += check_base_stalled(per_repo, now)
     f += check_base_held(per_repo, now)
     state["_stuck_open"] = stuck_open(per_repo, now)
+    state["_hold_deferred_prs"] = {
+        repo: {pr for pr, row in rows.items() if isinstance(pr, int) and row["deferred"]}
+        for repo, ticks in per_repo.items()
+        for t_last, rows in ticks[-1:]
+        if rows is not None and now - t_last <= TICK_FRESH
+    }
     current_base = {finding["key"] for finding in f if finding.get("kind") == "base_stalled"}
     # An absent base finding is authoritative only for a fresh, readable tick.
     # Preserve the prior alarm for repositories whose newest observation is
@@ -734,7 +766,7 @@ def collect(a, now, state):
         # fall back to an older valid row.
         ticks = per_repo.get(repo, [])
         t_last, rows = ticks[-1] if ticks else (None, None)
-        if rows is None or now - t_last > BASE_TICK_FRESH:
+        if rows is None or now - t_last > TICK_FRESH:
             current_base.add(key)
             continue
         # A fresh tick clears the alarm only on affirmative evidence: it observed
@@ -759,7 +791,7 @@ def collect(a, now, state):
             continue
         ticks = per_repo.get(key[len("base_held:"):], [])
         t_last, rows = ticks[-1] if ticks else (None, None)
-        if rows is None or now - t_last > BASE_TICK_FRESH or rows.get("_held"):
+        if rows is None or now - t_last > TICK_FRESH or rows.get("_held"):
             current_base.add(key)
     state["_base_open"] = current_base
     f += check_stuck_claims(per_repo, a.runner_dir, now, sup)
@@ -804,7 +836,20 @@ def run(a, now=None, issues=None):
             lines.append(f"{stamp} drain-watch kind={f['kind']} repo={f['repo']} lane={f['lane']} "
                          f"detail={f['detail'].replace(' ', '_')} first_seen={st['first_seen']} count={st['runs']}")
         st["detail"] = f["detail"]  # the newest reading; fleet alerts show it first
-        st["evidence"] = (st.get("evidence", []) + [e for e in f["evidence"] if e not in st.get("evidence", [])])[:6]
+        current_evidence = f["evidence"]
+        if f["kind"] == "stale_hold":
+            if st.get("evidence") != current_evidence[:6]:
+                st["issue_updated"] = 0
+            st["evidence"] = current_evidence[:6]
+            if f["latest_tick_readable"]:
+                deferred = state["_hold_deferred_prs"].get(f["repo"], set())
+                held = deferred.intersection(st.get("hold_prs", []))
+                st["hold_prs"] = sorted(held.union(f["hold_prs"]))
+            else:
+                st.setdefault("hold_prs", f["hold_prs"])
+        else:
+            previous = st.get("evidence", [])
+            st["evidence"] = (previous + [e for e in current_evidence if e not in previous])[:6]
     # File or refresh issues. A finding whose issue call failed stays `pending` in the
     # state with its evidence and is retried on later runs even if its log lines are
     # gone (the log offset has already moved past them).
@@ -814,6 +859,9 @@ def run(a, now=None, issues=None):
             continue
         pending = st.get("pending")
         f = current.get(key)
+        if key.startswith("stale_hold:") and (f is None or not f["latest_tick_readable"]):
+            st.pop("pending", None)
+            continue
         if f is None and pending is None:
             continue
         f = dict(f or pending, evidence=st.get("evidence") or (pending or f)["evidence"])
@@ -832,12 +880,17 @@ def run(a, now=None, issues=None):
             lines.append(f"{stamp} drain-watch ERROR issue {key}: {str(exc)[:100]}")
     stuck_repos, stuck_keys = state.pop("_stuck_open", (set(), set()))
     base_open = state.pop("_base_open", set())
+    hold_deferred_prs = state.pop("_hold_deferred_prs", {})
     for key in list(findings_state):
         if key in seen:
             continue
         st = findings_state[key]
         stuck = key.startswith("stuck_approved:")
         base = key.startswith(("base_stalled:", "base_held:"))
+        if key.startswith("stale_hold:"):
+            deferred = hold_deferred_prs.get(key.removeprefix("stale_hold:"))
+            if deferred is None or not deferred.isdisjoint(st.get("hold_prs", deferred)):
+                continue
         if stuck:
             # Cleared only on evidence the PR merged, closed or moved: absent from a
             # fresh tick of its repository, or there at another head. A missing row

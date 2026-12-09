@@ -47,10 +47,21 @@ fn judge(
     comments: &[Value],
     author: Option<&str>,
 ) -> Option<ApprovalBlocker> {
+    judge_with_hold(policy, head, reviews, comments, author).0
+}
+
+fn judge_with_hold(
+    policy: &ApprovalPolicy,
+    head: &str,
+    reviews: &[Value],
+    comments: &[Value],
+    author: Option<&str>,
+) -> (Option<ApprovalBlocker>, Option<super::HoldEvidence>) {
     let queue = json!({"data": {"repository": {"pullRequest": {
         "timelineItems": {"nodes": []}}}}});
     let gate = decide_for_author(policy, head, reviews, comments, &queue, false, author);
-    diagnose(
+    let mut hold = None;
+    let blocker = diagnose(
         &gate,
         &Records {
             head,
@@ -60,12 +71,112 @@ fn judge(
         },
         policy,
         author,
-    )
+        &mut hold,
+    );
+    (blocker, hold)
 }
 
 fn fleet(at: &str, body: &str) -> Value {
     json!({"id": 7, "login": "shipyard-local[bot]", "type": "Bot", "association": "CONTRIBUTOR",
            "at": at, "body": body})
+}
+
+#[test]
+fn repair_comment_must_name_the_held_head_and_be_posted_after_the_hold() {
+    let policy = by_default("Generous-Corp/pulp");
+    let posted = "2026-10-31T10:00:00Z";
+    let later = "2026-10-31T10:01:00Z";
+    let hold = fleet(
+        posted,
+        &format!("reviewer: infra-review2\nverdict: HOLD head:{HEAD}"),
+    );
+    let matching = format!("repaired: fix the race at {HEAD}");
+    let unrelated = format!("repaired: fix the race at {OLD_HEAD}");
+    let mention = format!("The plan says {matching}");
+    for (body, created, updated, expected) in [
+        (
+            matching.as_str(),
+            "2026-10-31T09:59:59Z",
+            "2026-10-31T09:59:59Z",
+            false,
+        ),
+        (matching.as_str(), posted, posted, false),
+        (unrelated.as_str(), later, later, false),
+        (mention.as_str(), later, later, false),
+        (matching.as_str(), later, "2026-10-31T10:02:00Z", false),
+        (matching.as_str(), later, later, true),
+    ] {
+        let comment =
+            json!({"at": created, "updated_at": updated, "body": body, "login": "author"});
+        let (blocker, activity) =
+            judge_with_hold(&policy, HEAD, &[], &[hold.clone(), comment], Some("author"));
+        assert!(
+            matches!(blocker, Some(ApprovalBlocker::Held { .. }))
+                && activity.is_some_and(
+                    |hold| hold.head == HEAD && hold.repair_commented == Some(expected)
+                ),
+            "{body:?} at {created}, updated {updated}: {blocker:?}"
+        );
+    }
+}
+
+#[test]
+fn held_report_identifies_only_comments_repair_check_can_read() {
+    let policy = by_default("Generous-Corp/pulp");
+    let posted = "2026-10-31T10:00:00Z";
+    let body = format!("FINDINGS:\n- f1 | a.rs:3 | fix the check\nverdict: HOLD head:{HEAD}");
+    let mut comment = fleet(posted, &body);
+    comment["updated_at"] = json!(posted);
+
+    let review = json!({"id": 8, "login": "reviewer", "type": "User",
+        "association": "MEMBER", "state": "CHANGES_REQUESTED", "commit_id": HEAD,
+        "at": posted, "body": body});
+    let mut other_comment = comment.clone();
+    other_comment["login"] = json!("reviewer");
+    other_comment["type"] = json!("User");
+    other_comment["association"] = json!("MEMBER");
+    for (reviews, comments, record, checked) in [
+        (vec![], vec![comment.clone()], "comment", Some(7)),
+        (vec![review], vec![comment], "review", None),
+        (vec![], vec![other_comment], "comment", None),
+    ] {
+        let records = |values: &[Value]| {
+            values
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let read = |args: &[String]| {
+            if args.iter().any(|arg| arg.ends_with("/pulls/7/reviews")) {
+                Ok(records(&reviews))
+            } else if args.iter().any(|arg| arg.ends_with("/issues/7/comments")) {
+                Ok(records(&comments))
+            } else if args
+                .iter()
+                .any(|arg| arg == &format!("repos/Generous-Corp/pulp/commits/{HEAD}"))
+            {
+                Ok("2026-10-31T09:00:00Z".to_owned())
+            } else {
+                panic!("unexpected read: {args:?}");
+            }
+        };
+        let (gate, _, blocker, evidence) = crate::head_approval::evaluate_with_hold_evidence(
+            &read,
+            "Generous-Corp/pulp",
+            7,
+            HEAD,
+            &policy,
+            &Value::Null,
+            Some("author"),
+        )
+        .unwrap();
+        assert!(!gate.allows(), "{gate:?}");
+        assert!(
+            matches!(blocker, Some(ApprovalBlocker::Held { record: kind, .. }) if kind == record)
+        );
+        assert_eq!(evidence.unwrap().repair_check_comment, checked);
+    }
 }
 
 /// Generous-Corp/pulp#11175 sat 3.9 h reported as "waiting for approval"
@@ -209,6 +320,7 @@ fn an_approval_older_than_the_head_commit_is_named() {
         },
         &policy,
         None,
+        &mut None,
     );
     assert_eq!(blocker.token(), "approval_excluded:predates_head");
     assert_eq!(blocker.since(), Some("2026-10-31T09:00:00Z"));
@@ -253,7 +365,7 @@ fn approved_and_not_required_heads_have_no_blocker() {
     };
     let policy = by_default("Generous-Corp/pulp");
     assert_eq!(
-        diagnose(&HeadGate::NotRequired, &records, &policy, None),
+        diagnose(&HeadGate::NotRequired, &records, &policy, None, &mut None),
         None
     );
 }
@@ -279,6 +391,7 @@ fn ejection_cap_and_self_approval_map_to_their_own_tokens() {
         &records,
         &policy,
         None,
+        &mut None,
     )
     .expect("refused");
     assert_eq!(cap.token(), "ejection_cap");
@@ -291,6 +404,7 @@ fn ejection_cap_and_self_approval_map_to_their_own_tokens() {
         &records,
         &policy,
         None,
+        &mut None,
     )
     .expect("refused");
     assert_eq!(own.token(), "approval_excluded:self_approved");

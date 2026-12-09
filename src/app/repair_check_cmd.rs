@@ -19,12 +19,13 @@ const READ_TIMEOUT: Duration = Duration::from_mins(1);
 pub(super) struct RepairCheckArgs {
     pub(super) pr: u64,
     pub(super) repo: Option<String>,
+    pub(super) expect_hold_comment: Option<u64>,
     pub(super) answers: Vec<String>,
     pub(super) comment_body: bool,
 }
 
 pub(super) fn repair_check_command<W: Write>(
-    args: RepairCheckArgs,
+    args: &RepairCheckArgs,
     mode: RuntimeMode,
     cwd: &Path,
     json_output: bool,
@@ -34,7 +35,9 @@ pub(super) fn repair_check_command<W: Write>(
         .map_err(|error| CliFailure::new(2, format!("config error: {error}")))?;
     let repo = args
         .repo
+        .as_deref()
         .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
         .or_else(|| crate::landability::gate::resolve_repo(&config, cwd))
         .ok_or_else(|| CliFailure::new(2, "No repo detected. Pass --repo OWNER/REPO."))?;
     let actions = GitHubActions::from_loaded_config(cwd, &config).with_repo_override(&repo);
@@ -48,29 +51,53 @@ pub(super) fn repair_check_command<W: Write>(
             CliFailure::new(2, format!("repair-check JSON failed for {path}: {error}"))
         })
     };
+    repair_check_with(&read, &repo, args, json_output, stdout)
+}
+
+fn repair_check_with<W: Write>(
+    read: &impl Fn(String) -> Result<Value, CliFailure>,
+    repo: &str,
+    args: &RepairCheckArgs,
+    json_output: bool,
+    stdout: &mut W,
+) -> Result<ExitCode, CliFailure> {
     let pull = read(format!("repos/{repo}/pulls/{}", args.pr))?;
     let current_head = pull
         .pointer("/head/sha")
         .and_then(Value::as_str)
         .ok_or_else(|| CliFailure::new(2, "PR has no readable head sha"))?
         .to_owned();
-    let comments = read_comments(&read, &repo, args.pr)?;
-    if let Some(id) = edited_latest_verdict(&comments) {
+    let comments = read_comments(read, repo, args.pr)?;
+    let hold = latest_hold(&comments);
+    if let Some(id) = edited_latest_verdict(&comments)
+        .or_else(|| hold.and_then(|(_, _, comment)| unreadable_verdict_id(comment)))
+    {
         return Err(CliFailure::new(
             2,
             format!(
-                "the newest bot verdict (comment {id}) was edited after it was posted, so its \
+                "a bot verdict (comment {id}) was edited after it was posted, so its \
                  text is not the reviewer's; refusing to judge the HOLD from it"
             ),
         ));
     }
-    let Some((hold_head, hold_body)) = latest_hold(&comments) else {
+    if let Some(expected) = args.expect_hold_comment
+        && hold.and_then(|(_, _, comment)| comment.get("id").and_then(Value::as_u64))
+            != Some(expected)
+    {
+        return Err(CliFailure::new(
+            2,
+            format!(
+                "the latest open HOLD is not issue comment {expected}. Verify the linked HOLD manually"
+            ),
+        ));
+    }
+    let Some((hold_head, hold_body, _)) = hold else {
         return render_no_hold(json_output, stdout);
     };
     let compare = read(format!("repos/{repo}/compare/{hold_head}...{current_head}"))?;
     let changed = compare_files(&compare)?;
     let answers = parse_answers(&args.answers)?;
-    let results = check_hold(&hold_body, &changed, &answers)?;
+    let results = check_hold(hold_body, &changed, &answers)?;
     render(&results, json_output, args.comment_body, stdout)
 }
 
@@ -124,22 +151,11 @@ fn read_comments(
 /// verdict with no readable `created_at` is refused too, because the newest
 /// verdict cannot be chosen past it.
 fn edited_latest_verdict(comments: &[Value]) -> Option<u64> {
-    let id = |comment: &Value| {
-        comment
-            .get("id")
-            .and_then(Value::as_u64)
-            .unwrap_or_default()
-    };
-    let time = |comment: &Value, key: &str| {
-        comment
-            .get(key)
-            .and_then(Value::as_str)
-            .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
-    };
     let verdicts: Vec<&Value> = comments
         .iter()
         .filter(|comment| {
-            comment.pointer("/user/login").and_then(Value::as_str) == Some("shipyard-local[bot]")
+            comment.pointer("/user/login").and_then(Value::as_str)
+                == Some(repair_check::VERDICT_BOT)
                 && comment
                     .get("body")
                     .and_then(Value::as_str)
@@ -147,8 +163,11 @@ fn edited_latest_verdict(comments: &[Value]) -> Option<u64> {
                     .is_some_and(|last| last.trim().starts_with("verdict: "))
         })
         .collect();
-    if let Some(unreadable) = verdicts.iter().find(|c| time(c, "created_at").is_none()) {
-        return Some(id(unreadable));
+    if let Some(unreadable) = verdicts
+        .iter()
+        .find(|c| verdict_time(c, "created_at").is_none())
+    {
+        return unreadable_verdict_id(unreadable);
     }
     // The same choice `latest_hold` makes: the newest by `created_at`.
     let newest = verdicts.into_iter().max_by(|a, b| {
@@ -160,37 +179,50 @@ fn edited_latest_verdict(comments: &[Value]) -> Option<u64> {
         };
         at(a).cmp(&at(b))
     })?;
-    let created = time(newest, "created_at");
-    let updated = time(newest, "updated_at");
-    (created.is_none() || updated != created).then(|| id(newest))
+    unreadable_verdict_id(newest)
+}
+
+fn verdict_time(comment: &Value, key: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    comment
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+}
+
+fn unreadable_verdict_id(comment: &Value) -> Option<u64> {
+    let created = verdict_time(comment, "created_at");
+    let updated = verdict_time(comment, "updated_at");
+    (created.is_none() || updated != created).then(|| {
+        comment
+            .get("id")
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+    })
 }
 
 /// The newest bot verdict decides: a HOLD followed by an APPROVE (or any later
 /// verdict) is not open. The verdict is read from the comment's last non-blank
 /// line, the trailer the runner appends, so a verdict-shaped line quoted inside
 /// the summary or a finding is ignored.
-fn latest_hold(comments: &[Value]) -> Option<(String, String)> {
-    let (_, verdict, head, body) = comments
+fn latest_hold(comments: &[Value]) -> Option<(&str, &str, &Value)> {
+    let (_, verdict, head, body, comment) = comments
         .iter()
         .filter_map(|comment| {
-            if comment.pointer("/user/login").and_then(Value::as_str) != Some("shipyard-local[bot]")
+            if comment.pointer("/user/login").and_then(Value::as_str)
+                != Some(repair_check::VERDICT_BOT)
             {
                 return None;
             }
             let body = comment.get("body").and_then(Value::as_str)?;
-            let last = body.lines().rev().find(|line| !line.trim().is_empty())?;
-            let rest = last.trim().strip_prefix("verdict: ")?;
-            let (verdict, head) = rest.split_once(" head:")?;
-            let head = head.split_whitespace().next()?.to_owned();
+            let (verdict, head) = repair_check::verdict_trailer(body)?;
             let created = comment
                 .get("created_at")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            Some((created, verdict.trim().to_owned(), head, body.to_owned()))
+                .unwrap_or_default();
+            Some((created, verdict, head, body, comment))
         })
-        .max_by(|a, b| a.0.cmp(&b.0))?;
-    (verdict == "HOLD").then_some((head, body))
+        .max_by_key(|record| record.0)?;
+    (verdict == "HOLD").then_some((head, body, comment))
 }
 
 fn compare_files(value: &Value) -> Result<Vec<ChangedFile>, CliFailure> {
@@ -384,10 +416,7 @@ mod tests {
             serde_json::json!({"user":{"login":"someone"},"created_at":"2026-01-03T00:00:00Z","body":"verdict: HOLD head:forged"}),
             serde_json::json!({"user":{"login":"shipyard-local[bot]"},"created_at":"2026-01-02T00:00:00Z","body":"verdict: HOLD head:new"}),
         ];
-        assert_eq!(
-            latest_hold(&comments).map(|(head, _)| head),
-            Some("new".to_owned())
-        );
+        assert_eq!(latest_hold(&comments).map(|(head, _, _)| head), Some("new"));
     }
 
     #[test]
@@ -405,6 +434,90 @@ mod tests {
             serde_json::json!({"user":{"login":"shipyard-local[bot]"},"created_at":"2026-01-01T00:00:00Z","body":"summary quotes verdict: HOLD head:fake\nverdict: HOLD head:fake2\nmore text after"}),
         ];
         assert_eq!(latest_hold(&comments), None);
+    }
+
+    #[test]
+    fn expected_hold_comment_refuses_missing_and_different_records() {
+        use serde_json::json;
+
+        let old = "a".repeat(40);
+        let head = "b".repeat(40);
+        let mut args = RepairCheckArgs {
+            pr: 7,
+            repo: None,
+            expect_hold_comment: Some(42),
+            answers: Vec::new(),
+            comment_body: false,
+        };
+        let hold = json!({"id": 42, "user": {"login": repair_check::VERDICT_BOT},
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+            "body": format!("FINDINGS:\n- f1 | a.rs:3 | fix the check\nverdict: HOLD head:{old}")});
+        let mut other = hold.clone();
+        other["id"] = json!(43);
+        let read_with = |comments: Value| {
+            let old = &old;
+            let head = &head;
+            move |path: String| match path.as_str() {
+                "repos/owner/repo/pulls/7" => Ok(json!({"head": {"sha": head}})),
+                "repos/owner/repo/issues/7/comments?per_page=100&page=1" => Ok(comments.clone()),
+                _ if path == format!("repos/owner/repo/compare/{old}...{head}") => {
+                    Ok(json!({"files": [{"filename": "a.rs",
+                        "patch": "@@ -1,4 +1,4 @@\n one\n two\n-old\n+fixed\n four"}]}))
+                }
+                _ => panic!("unexpected read: {path}"),
+            }
+        };
+        assert_eq!(
+            repair_check_with(
+                &read_with(json!([hold])),
+                "owner/repo",
+                &args,
+                true,
+                &mut Vec::new()
+            )
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        for comments in [json!([]), json!([other])] {
+            let error = repair_check_with(
+                &read_with(comments),
+                "owner/repo",
+                &args,
+                true,
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, 2);
+            assert!(error.message().contains("issue comment 42"));
+        }
+        let mut edited = hold.clone();
+        edited["updated_at"] = json!("2026-11-11T09:01:00Z");
+        let malformed = json!({
+            "id": 44, "user": {"login": repair_check::VERDICT_BOT},
+            "created_at": "2026-11-11T09:02:00Z", "updated_at": "2026-11-11T09:02:00Z",
+            "body": "verdict: malformed",
+        });
+        let error = repair_check_with(
+            &read_with(json!([edited, malformed])),
+            "owner/repo",
+            &args,
+            true,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.message().contains("comment 42") && error.message().contains("edited"));
+        args.expect_hold_comment = None;
+        assert_eq!(
+            repair_check_with(
+                &read_with(json!([])),
+                "owner/repo",
+                &args,
+                true,
+                &mut Vec::new()
+            )
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
     }
 
     #[test]

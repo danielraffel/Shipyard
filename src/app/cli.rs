@@ -594,6 +594,9 @@ pub(super) enum Command {
         /// Exact OWNER/REPO.
         #[arg(long)]
         repo: Option<String>,
+        /// Require the latest open HOLD to be this issue comment.
+        #[arg(long)]
+        expect_hold_comment: Option<u64>,
         /// Answer a finding without changing code. Repeatable.
         #[arg(long = "answer", value_name = "ID=REASON")]
         answers: Vec<String>,
