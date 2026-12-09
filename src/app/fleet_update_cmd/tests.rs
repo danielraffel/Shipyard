@@ -1310,8 +1310,6 @@ fn fleet_plan_refuses_pre_atomic_generation_targets_before_rendering() {
 #[cfg(target_os = "macos")]
 #[test]
 fn real_auth_transaction_publishes_the_atomic_generation_contract() {
-    use sha2::{Digest, Sha256};
-
     let temp = tempfile::tempdir().expect("transaction home");
     let bin = temp.path().join(".local/bin");
     let helper_dir = temp.path().join(".config/shipyard/bin");
@@ -1356,14 +1354,10 @@ fn real_auth_transaction_publishes_the_atomic_generation_contract() {
         .as_bytes(),
     );
 
-    let digest = |path: &Path| {
-        let bytes = std::fs::read(path).expect("digest input");
-        format!("{:x}", Sha256::digest(bytes))
-    };
     let mut authority = test_release_authority("v0.137.0");
-    authority.auth_helper.sha256 = digest(&helper_source);
-    authority.auth_wrapper.sha256 = digest(&wrapper_source);
-    authority.pr_close_guard.sha256 = digest(&close_guard_source);
+    authority.auth_helper.sha256 = auth_fixture_digest(&helper_source);
+    authority.auth_wrapper.sha256 = auth_fixture_digest(&wrapper_source);
+    authority.pr_close_guard.sha256 = auth_fixture_digest(&close_guard_source);
     let install_binary = format!(
         "/bin/cp {} \"$auth_generation_stage/shipyard\"; /bin/chmod 700 \"$auth_generation_stage/shipyard\"; /bin/cp \"$auth_generation_stage/shipyard\" \"$auth_generation_stage/{COMPANION_BINARY_NAME}\"",
         shlex_quote(&binary_source.display().to_string())
@@ -1397,28 +1391,33 @@ fn real_auth_transaction_publishes_the_atomic_generation_contract() {
         .expect("real auth transaction");
     assert!(status.success());
 
+    assert_installed_auth_generation(&wrapper, &binary, &helper);
+}
+
+#[cfg(target_os = "macos")]
+fn assert_installed_auth_generation(wrapper: &Path, binary: &Path, helper: &Path) {
     assert!(!wrapper.is_symlink());
     let wrapper_target = std::fs::read_link(wrapper.with_extension("shipyard-generation"))
         .expect("wrapper generation selector");
     let generation = wrapper_target.parent().expect("generation directory");
     assert_eq!(
-        std::fs::read(&wrapper).expect("stable public trampoline"),
+        std::fs::read(wrapper).expect("stable public trampoline"),
         std::fs::read(generation.join("ghapp.public-trampoline"))
             .expect("generation public trampoline")
     );
     assert_eq!(
-        std::fs::read_link(&binary).expect("binary selector"),
+        std::fs::read_link(binary).expect("binary selector"),
         generation.join("shipyard")
     );
     assert_eq!(
-        std::fs::read_link(&helper).expect("helper selector"),
+        std::fs::read_link(helper).expect("helper selector"),
         generation.join("shipyard-github-app-token")
     );
     let manifest = std::fs::read_to_string(generation.join("generation.manifest"))
         .expect("generation manifest");
     assert_eq!(manifest.lines().count(), 19);
     assert!(generation.join("pr-close-guard").is_file());
-    let stamper_digest = digest(&generation.join("verdict-session-stamp"));
+    let stamper_digest = auth_fixture_digest(&generation.join("verdict-session-stamp"));
     assert!(
         manifest
             .lines()
@@ -1429,6 +1428,13 @@ fn real_auth_transaction_publishes_the_atomic_generation_contract() {
             .lines()
             .any(|line| line == "generation_contract=auth-selector-v2")
     );
+}
+
+#[cfg(target_os = "macos")]
+fn auth_fixture_digest(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).expect("digest input");
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 /// Scripted host side effects for [`apply_plans`].

@@ -2923,6 +2923,8 @@ class GhappWrapperTests(unittest.TestCase):
                     self.environment["SHIPYARD_GHAPP_PYTHON_BINARY"] = override
                 result = self.run_wrapper("api", "repos/o/r")
                 self.assertEqual(result.returncode, 0, result.stderr)
+                escaped = self.run_wrapper("api", "repos/o/r", "-X", "GET", "-f", r"filter=\u0061")
+                self.assertEqual(escaped.returncode, 0, escaped.stderr)
 
     def test_dead_python_override_fails_loudly_and_prints_the_cause(self) -> None:
         """End-to-end: the shipped wrapper, with a dead interpreter pinned."""

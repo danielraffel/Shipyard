@@ -2051,7 +2051,7 @@ ghapp_text_has_stamp() {
         *'\u'*|*'\U'*|*'&#'*|*'&'[Ll][Tt]*) ;;
         *) return 1 ;;
     esac
-    [[ "$(printf '%s' "$1" | PATH="$trusted_path" python3 -I -c '
+    [[ "$(printf '%s' "$1" | PATH="$trusted_path" "$python_binary" -I -c '
 import html, re, sys
 text = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
 for _ in range(4):
