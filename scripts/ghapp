@@ -870,6 +870,7 @@ fi
 grammar_pending_option=""
 grammar_options_ended=0
 grammar_api_help=0
+grammar_api_help_error=0
 grammar_argument_count="${#grammar_arguments[@]}"
 grammar_argument_index=0
 while [[ "$grammar_argument_index" -lt "$grammar_argument_count" ]]; do
@@ -914,7 +915,15 @@ while [[ "$grammar_argument_index" -lt "$grammar_argument_count" ]]; do
     if [[ "$command_name" == api ]]; then
         case "$argument" in
             --help|-h) grammar_api_help=1; continue ;;
-            --help=*) grammar_api_help=0 ;;
+            --help=*|-h=*)
+                # pflag uses strconv.ParseBool and stops at the first invalid value.
+                case "${argument#*=}" in
+                    1|t|T|true|TRUE|True) grammar_api_help=1 ;;
+                    0|f|F|false|FALSE|False) grammar_api_help=0 ;;
+                    *) grammar_api_help_error=1 ;;
+                esac
+                continue
+                ;;
         esac
     fi
     if cli_boolean_option "$command_name" "${2:-}" "$argument"; then
@@ -945,10 +954,10 @@ if [[ -n "$grammar_pending_option" ]]; then
     echo "ghapp: $grammar_pending_option requires a value" >&2
     exit 1
 fi
-if [[ "$grammar_api_help" == 1 ]]; then
+if [[ "$grammar_api_help" == 1 || "$grammar_api_help_error" == 1 ]]; then
     resolve_native_gh_binary
     unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
-    exec "$gh_binary" api --help
+    exec "$gh_binary" "$@"
 fi
 
 # `attestation verify` checks a local Sigstore bundle against an artifact. With

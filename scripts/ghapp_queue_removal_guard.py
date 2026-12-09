@@ -29,6 +29,8 @@ _API_VALUES = {
     "-q", "--jq", "-X", "--method", "-p", "--preview", "-f", "--raw-field",
     "-t", "--template",
 }
+_GO_TRUE = {"1", "t", "T", "true", "TRUE", "True"}
+_GO_FALSE = {"0", "f", "F", "false", "FALSE", "False"}
 _FIELDS = {"-f", "-F", "--field", "--raw-field"}
 _PR_BODY_VALUES = {"-b", "--body", "-F", "--body-file", "-R", "--repo"}
 _PR_REVIEW_ACTIONS = {"-a", "--approve", "-c", "--comment", "-r", "--request-changes"}
@@ -71,8 +73,14 @@ def _arguments(args: tuple[str, ...], extra: frozenset[str] = frozenset()) -> tu
                 else:
                     raise GuardError(f"unmodeled PR option {arg}")
             if api:
-                if arg in ("-h", "--help"):
-                    parsed.append((arg, ""))
+                if flag in ("-h", "--help"):
+                    if not equals or value in _GO_TRUE:
+                        value = "true"
+                    elif value in _GO_FALSE:
+                        value = "false"
+                    else:
+                        value = ""
+                    parsed.append((flag, value))
                 elif arg not in {"-i", "--include", "--paginate", "--silent", "--slurp",
                                  "--verbose", "--allow-escape-sequences"}:
                     raise GuardError(f"unmodeled api option {arg}")

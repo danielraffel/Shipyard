@@ -357,6 +357,34 @@ class VerdictHoldHook(unittest.TestCase):
                 self.assertEqual(self.logged(), [])
                 self.assertEqual(self.holds(), [])
 
+    def test_api_help_and_invalid_help_values_skip_hold_detection(self) -> None:
+        endpoint = "repos/o/r/issues/7/comments"
+        for flags in (["--help=False", "--help=TRUE"], ["--help=0", "-h=t"],
+                      ["--help=TrUe", "--help=false"], ["-h=", "--help"], ["--help="]):
+            with self.subTest(flags=flags):
+                result = self.run_hook(
+                    ["api", endpoint, "--input", str(self.root / "absent"), *flags],
+                    self.state(armed=True),
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(self.logged(), [])
+                self.assertEqual(self.holds(), [])
+
+    def test_api_false_help_and_help_operands_leave_hold_detection_active(self) -> None:
+        endpoint = "repos/o/r/issues/7/comments"
+        fields = ["-f", f"body=verdict: HOLD head:{HEAD}"]
+        for flags in (["--help=true", "--help=0"], ["--help", "-h=F"], ["--jq", "-h"]):
+            with self.subTest(flags=flags):
+                self.calls.unlink(missing_ok=True)
+                result = self.run_hook(
+                    ["api", endpoint, *fields, *flags], self.state(queued=True),
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("dequeued", result.stderr)
+                self.assertEqual(sum("dequeuePullRequest" in call for call in self.logged()), 1)
+                self.assertEqual(self.holds()[-1]["hold_head"], HEAD)
+
     def test_review_action_and_selector_use_parsed_options(self) -> None:
         for argv in (["8", "--comment", "--body", "-r"],
                      ["--comment", "--body", "Looks good.", "--", "--request-changes"]):

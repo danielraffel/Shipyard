@@ -589,19 +589,78 @@ class GhappWrapperTests(unittest.TestCase):
 
     def test_api_help_runs_without_inputs_or_app_token(self) -> None:
         self.gh.write_text(
-            "#!/bin/sh\n"
-            "[ \"$*\" = 'api --help' ] || exit 91\n"
-            "printf 'API help\\n'\n",
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "with open(os.environ['GH_LOG'], 'w') as log:\n"
+            "    json.dump(sys.argv[1:], log)\n"
+            "tokens = {k: os.environ[k] for k in ('GH_TOKEN', 'GITHUB_TOKEN',\n"
+            "          'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN') if k in os.environ}\n"
+            "with open(os.environ['GH_ENV_LOG'], 'w') as log:\n"
+            "    json.dump(tokens, log)\n"
+            "for arg in sys.argv[2:]:\n"
+            "    if arg in ('--paginate=invalid', '--help=TrUe', '--help=', '-h=invalid'):\n"
+            "        sys.exit('invalid boolean: ' + arg)\n"
+            "print('API help' if not tokens else 'authenticated API')\n",
             encoding="utf-8",
         )
-        for args in (["--help"], ["-h", "graphql", "--input", "absent.json"],
-                     ["repos/o/r/issues/5/comments", "-F", "body=@absent.txt", "--help"]):
+        self.environment.update(dict.fromkeys(
+            ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"),
+            "ambient_fixture",
+        ))
+        endpoint = "repos/o/r/issues/5/comments"
+        cases = [
+            (["--help"], "", False),
+            (["-h", "graphql", "--input", "absent file.json"], "", False),
+            ([endpoint, "-F", "body=@absent file.txt", "--help"], "", False),
+            ([endpoint, "--help=false", "--help=true"], "", False),
+            ([endpoint, "--help=true", "--help=false"], "", True),
+            ([endpoint, "--help=false", "-h=T"], "", False),
+            ([endpoint, "-h", "-h=0"], "", True),
+            ([endpoint, "--help=T", "--", "--help=false"], "", False),
+            ([endpoint, "--jq=-h"], "", True),
+            ([endpoint, "--help", "--paginate=invalid"], "--paginate=invalid", False),
+            ([endpoint, "--help=TrUe", "--help=false"], "--help=TrUe", False),
+            ([endpoint, "--help=", "-h"], "--help=", False),
+            ([endpoint, "-h=invalid"], "-h=invalid", False),
+        ]
+        cases.extend(([endpoint, f"--help={value}"], "", False)
+                     for value in ("1", "t", "T", "true", "TRUE", "True"))
+        cases.extend(([endpoint, "--help", f"--help={value}"], "", True)
+                     for value in ("0", "f", "F", "false", "FALSE", "False"))
+        for args, invalid, authenticated in cases:
             with self.subTest(args=args):
-                result = self.run_wrapper("api", *args, timeout=5)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, "API help\n")
-                self.assertFalse(self.helper_log.exists())
-                self.assertFalse(self.guard_log.exists())
+                for log in (self.helper_log, self.guard_log, self.gh_log, self.gh_env_log):
+                    log.unlink(missing_ok=True)
+                result = self.run_wrapper("api", *args, timeout=20)
+                self.assertEqual(result.returncode, int(bool(invalid)), result.stderr)
+                self.assertTrue(self.gh_log.is_file(), result.stderr)
+                self.assertEqual(json.loads(self.gh_log.read_text()), ["api", *args])
+                tokens = json.loads(self.gh_env_log.read_text())
+                self.assertEqual(self.helper_log.exists(), authenticated)
+                if authenticated:
+                    self.assertTrue(self.guard_log.exists())
+                    self.assertEqual(tokens, {"GH_TOKEN": "ghs_private_fixture"})
+                    self.assertEqual(result.stdout, "authenticated API\n")
+                else:
+                    self.assertFalse(self.guard_log.exists())
+                    self.assertEqual(tokens, {})
+                    if invalid:
+                        self.assertEqual(result.stderr, f"invalid boolean: {invalid}\n")
+                    else:
+                        self.assertEqual(result.stdout, "API help\n")
+
+    def test_api_help_still_checks_the_privileged_grammar(self) -> None:
+        result = self.run_wrapper("api", "--help=true", "--unknown-option")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("outside privileged grammar", result.stderr)
+        self.assertFalse(self.helper_log.exists())
+        self.assertFalse(self.gh_log.exists())
+
+    def test_api_help_after_end_of_options_does_not_override_operand_validation(self) -> None:
+        result = self.run_wrapper("api", "repos/o/r/issues", "--", "--help")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected one API endpoint", result.stderr)
+        self.assertFalse(self.gh_log.exists())
 
     def test_token_mode_rejects_api_host_override_before_helper(self) -> None:
         self.environment["GITHUB_API_URL"] = "https://attacker.example"
