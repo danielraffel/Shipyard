@@ -1075,6 +1075,10 @@ pub(super) fn parse_check(value: &Value) -> Option<StewardCheck> {
                 .get("detailsUrl")
                 .and_then(Value::as_str)
                 .and_then(run_id_from_url),
+            completed_at: value
+                .get("completedAt")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             observed_at: value
                 .get("completedAt")
                 .and_then(Value::as_str)
@@ -1110,6 +1114,7 @@ pub(super) fn parse_check(value: &Value) -> Option<StewardCheck> {
                     .get("targetUrl")
                     .and_then(Value::as_str)
                     .and_then(run_id_from_url),
+                completed_at: None,
                 observed_at: value
                     .get("createdAt")
                     .and_then(Value::as_str)
@@ -1646,6 +1651,10 @@ pub(crate) fn parse_rest_check(value: &Value) -> Option<StewardCheck> {
             .get("details_url")
             .and_then(Value::as_str)
             .and_then(run_id_from_url),
+        completed_at: value
+            .get("completed_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         observed_at: value
             .get("completed_at")
             .and_then(Value::as_str)
@@ -1692,6 +1701,7 @@ pub(crate) fn parse_rest_status(value: &Value) -> Option<StewardCheck> {
             .get("target_url")
             .and_then(Value::as_str)
             .and_then(run_id_from_url),
+        completed_at: None,
         observed_at: value
             .get("updated_at")
             .and_then(Value::as_str)

@@ -403,6 +403,19 @@ pub(super) fn run(
     observe(mode, observation, reds, ledger, now_epoch).annotate(reports, &BTreeMap::new())
 }
 
+/// The shared check and an independent failure need separate diagnoses.
+pub(super) fn independent_advice(mark: &RowMark, repo: &str, number: u64) -> String {
+    let check = &mark.check;
+    let base = if mark.base == BaseCheck::Red {
+        format!("The base also fails {check}.")
+    } else {
+        format!("Base health is unknown for {check}.")
+    };
+    format!(
+        "{base} Diagnose the independent failures with `shipyard diagnose --pr {number} --repo {repo}`."
+    )
+}
+
 /// The row's next action while it is in an episode.
 pub(super) fn advice(mark: &RowMark) -> String {
     let what = mark.test.as_deref().map_or_else(

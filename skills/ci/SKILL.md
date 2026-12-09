@@ -43,6 +43,13 @@ retention and manual cause/private-corpus collection remain separate.
 
 ## Overdue pull requests and what lands next: `shipyard overdue`, `shipyard next`
 
+`shipyard wait pr --state actionable` shows a one-hour repair deadline for a dated
+HOLD or required CI failure at the current head. After it passes, the next
+action starts with `repair-deadline-exceeded`. `shipyard pr` checks older open PRs from
+the same session on the target base. It prints overdue HOLDs and required
+failures before opening the PR. Check whether a required failure also affects
+the base before pushing a repair.
+
 A required check that went red for an infrastructure reason (a lost runner, a
 checkout or `Install … dependencies` step, a package-mirror or GitHub 5xx, a
 dependency or provenance fetch that timed out) is re-run by the steward on its

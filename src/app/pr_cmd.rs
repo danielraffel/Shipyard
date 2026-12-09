@@ -494,7 +494,7 @@ pub(super) fn pr_command<W: Write>(
         .map_or_else(|| PathBuf::from("python3"), Path::to_path_buf);
 
     warn_missing_release_bot_token(&mut messages, cwd, config);
-    print_fold_suggestions(&mut messages, cwd, config, &args.base);
+    print_open_pr_advice(&mut messages, cwd, config, &args.base, runtime_paths);
     if let Some(gates) = &gates {
         run_skill_sync(&mut messages, &python, gates, &repo_root, &args.base)?;
         // Version numbers are assigned by the single writer after the merge.
@@ -948,29 +948,60 @@ fn warn_missing_release_bot_token<W: Write>(stdout: &mut W, cwd: &Path, config: 
     }
 }
 
-/// Name open pull requests from this agent session that could ship with this
-/// one. Advisory: any failure prints one line and the command continues.
-fn print_fold_suggestions<W: Write>(stdout: &mut W, cwd: &Path, config: &LoadedConfig, base: &str) {
-    let Some(session) = pr_fold::current_session(|name| std::env::var(name).ok()) else {
-        return;
-    };
-    let lines = match fold_suggestions(cwd, config, base, &session) {
-        Ok(suggestions) => pr_fold::render(&suggestions),
-        Err(error) => vec![format!("▸ Fold check skipped: {error}")],
-    };
-    for line in lines {
-        let _ = writeln!(stdout, "{line}");
-    }
-}
-
-fn fold_suggestions(
+/// Diagnose the current agent's open pull requests before opening another.
+fn print_open_pr_advice<W: Write>(
+    messages: &mut W,
     cwd: &Path,
     config: &LoadedConfig,
     base: &str,
+    paths: &RuntimePaths,
+) {
+    let Some(session) = pr_fold::current_session(|name| std::env::var(name).ok()) else {
+        return;
+    };
+    let mut warn = |line: &str| {
+        let _ = writeln!(messages, "{line}");
+    };
+    if let Err(error) = open_pr_advice(cwd, config, base, paths, &session, &mut warn) {
+        warn(&format!("▸ Open PR check skipped: {error}"));
+    }
+}
+
+fn open_pr_advice(
+    cwd: &Path,
+    config: &LoadedConfig,
+    base: &str,
+    paths: &RuntimePaths,
     session: &str,
-) -> Result<Vec<pr_fold::FoldSuggestion>, String> {
+    warn: &mut impl FnMut(&str),
+) -> Result<(), String> {
     let repo = detect_repo_from_remote(cwd, None).ok_or("no GitHub origin remote")?;
     let branch = git_output(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let actions = crate::cloud::GitHubActions::from_loaded_config(cwd, config);
+    let read = |path: String| -> Result<Value, String> {
+        let raw = actions
+            .run_gh(&["api".to_owned(), path])
+            .map_err(|error| error.to_string())?;
+        serde_json::from_str(&raw).map_err(|error| error.to_string())
+    };
+    let endpoint = format!("repos/{repo}/pulls?state=open&base={base}&per_page=100");
+    let raw = actions
+        .run_gh_with_timeout(
+            &[
+                "api".to_owned(),
+                endpoint,
+                "--paginate".to_owned(),
+                "--slurp".to_owned(),
+            ],
+            std::time::Duration::from_secs(15),
+        )
+        .map_err(|error| error.to_string())?;
+    let pages: Vec<Value> = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    if pages.iter().any(|page| !page.is_array()) {
+        return Err("open PR list is not an array of pages".to_owned());
+    }
+    let open: Vec<_> = pages.iter().flat_map(pr_fold::parse_open_prs).collect();
+    warn_overdue_repairs(&actions, &repo, base, paths, &open, session, warn);
     let noise: Vec<String> = config
         .get(pr_fold::NOISE_CONFIG_KEY)
         .and_then(toml::Value::as_array)
@@ -995,18 +1026,8 @@ fn fold_suggestions(
     )?;
     let here = pr_fold::families(diff.lines(), &noise);
     if here.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let actions = crate::cloud::GitHubActions::from_loaded_config(cwd, config);
-    let read = |path: String| -> Result<Value, String> {
-        let raw = actions
-            .run_gh(&["api".to_owned(), path])
-            .map_err(|error| error.to_string())?;
-        serde_json::from_str(&raw).map_err(|error| error.to_string())
-    };
-    let open = pr_fold::parse_open_prs(&read(format!(
-        "repos/{repo}/pulls?state=open&base={base}&per_page=100"
-    ))?);
     let candidates = pr_fold::session_candidates(&open, session, &branch, chrono::Utc::now());
     let mut with_families = Vec::new();
     for pr in candidates {
@@ -1022,7 +1043,82 @@ fn fold_suggestions(
             .collect();
         with_families.push((pr, pr_fold::families(names, &noise)));
     }
-    Ok(pr_fold::suggestions(&here, &with_families))
+    for line in pr_fold::render(&pr_fold::suggestions(&here, &with_families)) {
+        warn(&line);
+    }
+    Ok(())
+}
+
+fn repair_deadline_candidates<'a>(
+    open: &'a [pr_fold::OpenPr],
+    session: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<&'a pr_fold::OpenPr> {
+    let mut older: Vec<_> = open
+        .iter()
+        .filter(|pr| pr.session.as_deref() == Some(session))
+        .filter(|pr| now - pr.created_at > chrono::Duration::hours(1))
+        .collect();
+    older.sort_by_key(|pr| (pr.created_at, pr.number));
+    older.dedup_by_key(|pr| pr.number);
+    older
+}
+
+fn warn_overdue_repairs(
+    actions: &crate::cloud::GitHubActions,
+    repo: &str,
+    base: &str,
+    paths: &RuntimePaths,
+    open: &[pr_fold::OpenPr],
+    session: &str,
+    warn: &mut impl FnMut(&str),
+) {
+    for pr in repair_deadline_candidates(open, session, chrono::Utc::now()) {
+        match super::merge_steward_cmd::pr_next_action_snapshot_for_base(
+            actions,
+            &paths.state_dir,
+            &paths.global_dir,
+            repo,
+            pr.number,
+            Some(base),
+        ) {
+            Ok(snapshot) => {
+                if let Some(warning) = repair_deadline_warning(repo, pr.number, &snapshot) {
+                    warn(&warning);
+                }
+            }
+            Err(_) => warn(&format!(
+                "▸ Repair deadline unavailable for https://github.com/{repo}/pull/{}.",
+                pr.number
+            )),
+        }
+    }
+}
+
+pub(super) fn repair_deadline_warning(repo: &str, number: u64, snapshot: &Value) -> Option<String> {
+    use super::merge_steward_cmd::next_action::REPAIR_DEADLINE_EXCEEDED;
+
+    let action = snapshot.pointer("/next_action/action")?.as_str()?;
+    if snapshot.get("state")?.as_str()? != "OPEN" || !action.starts_with(REPAIR_DEADLINE_EXCEEDED) {
+        return None;
+    }
+    let has_base_diagnosis = snapshot
+        .pointer("/red_everywhere/base")
+        .and_then(Value::as_str)
+        .is_some();
+    let base_advice = if !has_base_diagnosis
+        && snapshot
+            .get("blocked_on")
+            .and_then(Value::as_str)
+            .is_some_and(|token| token.starts_with("required_failed:"))
+    {
+        " Before pushing, check whether the base shares the failure."
+    } else {
+        ""
+    };
+    Some(format!(
+        "▸ https://github.com/{repo}/pull/{number} {action}{base_advice}"
+    ))
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1141,6 +1237,51 @@ mod tests {
     use crate::identity::RuntimeMode;
 
     use super::*;
+
+    #[test]
+    fn repair_deadline_warning_checks_all_older_matching_prs() {
+        let now = "2026-11-01T10:00:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        let open: Vec<_> = (1..=6)
+            .rev()
+            .map(|number| pr_fold::OpenPr {
+                number,
+                branch: format!("branch-{number}"),
+                created_at: now - chrono::Duration::minutes(if number == 5 { 30 } else { 120 }),
+                session: Some(if number == 6 { "other" } else { "session" }.to_owned()),
+            })
+            .collect();
+        let candidates = repair_deadline_candidates(&open, "session", now);
+        assert_eq!(
+            candidates.iter().map(|pr| pr.number).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn repair_deadline_warning_only_names_an_overdue_open_pr() {
+        let overdue = serde_json::json!({
+            "state": "OPEN",
+            "next_action": {"action": "repair-deadline-exceeded (due 2026-11-01T11:00:00Z). Fix it."}
+        });
+        let warning = repair_deadline_warning("owner/repo", 42, &overdue).expect("warning");
+        assert!(warning.contains("https://github.com/owner/repo/pull/42"));
+        assert!(warning.contains("Fix it."));
+        let mut ci = overdue.clone();
+        ci["blocked_on"] = Value::from("required_failed:macos");
+        let warning = repair_deadline_warning("owner/repo", 42, &ci).expect("CI warning");
+        assert!(warning.contains("check whether the base shares the failure"));
+        assert!(warning.contains("Fix it."));
+        for (state, action) in [
+            ("MERGED", "repair-deadline-exceeded"),
+            ("OPEN", "Repair due 2026-11-01T11:00:00Z."),
+            ("OPEN", "CI is running."),
+        ] {
+            let row = serde_json::json!({"state": state, "next_action": {"action": action}});
+            assert!(repair_deadline_warning("owner/repo", 42, &row).is_none());
+        }
+    }
 
     #[test]
     fn normalize_base_strips_origin_prefix() {

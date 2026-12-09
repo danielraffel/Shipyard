@@ -776,6 +776,7 @@ fn review_status(description: Option<&str>) -> StewardCheck {
         status: "COMPLETED".to_owned(),
         conclusion: Some("FAILURE".to_owned()),
         run_id: None,
+        completed_at: None,
         observed_at: Some("2026-11-11T11:25:01Z".to_owned()),
         check_id: Some(7),
         description: description.map(str::to_owned),
@@ -908,6 +909,7 @@ fn a_pending_review_verdict_under_a_failed_check_run_waits_on_the_reviewer() {
         status: "IN_PROGRESS".to_owned(),
         conclusion: None,
         run_id: None,
+        completed_at: None,
         observed_at: Some("2026-11-03T10:00:00Z".to_owned()),
         check_id: Some(5),
         description: None,
@@ -989,6 +991,7 @@ fn a_failed_macos_check_is_not_hidden_by_a_pending_review_verdict() {
         status: "IN_PROGRESS".to_owned(),
         conclusion: None,
         run_id: None,
+        completed_at: None,
         observed_at: Some("2026-11-03T10:00:00Z".to_owned()),
         check_id: Some(5),
         description: None,
@@ -2046,12 +2049,14 @@ fn a_hold_on_release_path_review_is_held_not_required_failed() {
             "2026-11-13T20:00:00Z"
         )]),
     );
+    pr.fact.created_at = Some("2026-11-16T19:00:00Z".to_owned());
     pr.fact.checks.push(status(
         "release-path-review",
         ".github/workflows/release-path-review-trigger.yml and 6 more: a HOLD names head aaaaaaaaaaaa (comment 6926025881)",
     ));
     let stall = classify_failed(&pr, &policy, &["release-path-review (app_id=15368)"]);
     assert_eq!(stall.blocked_on, "held:release-path-review");
+    assert_eq!(stall.since_source, Some("check_completed"));
     let held_by = stall.held_by.clone().expect("held_by");
     assert_eq!(
         (held_by.record, held_by.id),
@@ -2070,6 +2075,10 @@ fn a_hold_on_release_path_review_is_held_not_required_failed() {
     assert_eq!(
         next.actor,
         crate::app::merge_steward_cmd::next_action::Actor::Repair
+    );
+    assert!(
+        next.action.starts_with("repair-deadline-exceeded"),
+        "{next:?}"
     );
     assert!(next.action.contains("fix what it names"), "{}", next.action);
     // A HOLD naming another head is not this head's HOLD (fail closed).
@@ -2421,13 +2430,27 @@ root = "test/ctest_script_inputs"
             false,
             &mut reports,
         );
+        if let Some(action) = reports[0].blocked.next_action.as_mut() {
+            super::super::next_action::date_required_red(action, &pr.fact, &policy, |_| false);
+            assert!(action.action.starts_with("repair-deadline-exceeded"));
+        }
         reports.remove(0).blocked
     };
     let drift = run("script-inputs-expected");
     assert_eq!(drift.blocked_on, "required_failed:macos");
+    let mut snapshot = serde_json::to_value(&drift).expect("snapshot");
+    snapshot["state"] = Value::from("OPEN");
+    let warning = crate::app::pr_cmd::repair_deadline_warning("owner/repo", 77, &snapshot)
+        .expect("derived-file warning");
+    assert!(
+        warning.contains("shipyard apply-derived --pr 77 --push"),
+        "{warning}"
+    );
     let action = drift.next_action.expect("next action").action;
     assert!(
-        action.starts_with("Derived-file drift only: run `shipyard apply-derived --pr 77 --push`"),
+        action.starts_with("repair-deadline-exceeded")
+            && action
+                .contains("Derived-file drift only: run `shipyard apply-derived --pr 77 --push`"),
         "{action}"
     );
     let other = run("ctest-logs-macos");
@@ -2705,6 +2728,7 @@ fn a_pending_status_no_rule_requires_does_not_hide_a_check_that_never_ran() {
         status: "IN_PROGRESS".to_owned(),
         conclusion: None,
         run_id: None,
+        completed_at: None,
         observed_at: Some("2026-11-29T01:06:00Z".to_owned()),
         check_id: Some(10),
         description: None,

@@ -741,7 +741,7 @@ fn review_gates_waiting(
         .iter()
         .find_map(|label| review_status_hold(facts.pr, policy, label))
     {
-        let since = latest_check_time(facts.pr, policy, contexts);
+        let since = held.at;
         let (mut stall, hint) = dated(
             format!("held:{}", held.context),
             since,
@@ -764,6 +764,7 @@ fn review_gates_waiting(
 /// A HOLD a non-approval review status names at the current head.
 struct StatusHold {
     context: String,
+    at: Option<String>,
     description: String,
     held_by: Option<HeldBy>,
 }
@@ -784,11 +785,11 @@ fn review_status_hold(
     {
         return None;
     }
-    let app_id = policy
+    let required = policy
         .required_checks
         .iter()
-        .find(|required| required.context.eq_ignore_ascii_case(context))
-        .and_then(|required| required.app_id)?;
+        .find(|required| required.label() == label)?;
+    let app_id = required.app_id?;
     if pr.checks.iter().any(|check| {
         check.source == crate::merge_steward::StewardCheckSource::CheckRun
             && check.name.eq_ignore_ascii_case(context)
@@ -821,6 +822,8 @@ fn review_status_hold(
     });
     Some(StatusHold {
         context: context.to_owned(),
+        at: selected_required_check(&pr.checks, required)
+            .and_then(|check| check.observed_at.clone()),
         description: description.to_owned(),
         held_by,
     })
@@ -1558,26 +1561,24 @@ pub(super) fn annotate(
         }
         fill_since(actions, &observation.repo, pr, &hint, &mut blocked);
         settle_fresh_head(&mut blocked, &pr.fact, Utc::now());
-        blocked.next_action = Some(super::next_action::for_row(
-            &super::next_action::RowContext {
-                repo: &observation.repo,
-                base: &observation.base,
-                pr: &pr.fact,
-                policy,
-                error: report.error.as_deref(),
-            },
-            &blocked,
-        ));
-        let read = |args: &[String]| actions.run_gh(args).map_err(|error| error.to_string());
-        if let Some(advice) = super::derived_drift::advice(
-            &read,
-            &observation.repo,
-            &pr.fact,
+        let context = super::next_action::RowContext {
+            repo: &observation.repo,
+            base: &observation.base,
+            pr: &pr.fact,
             policy,
-            &blocked.blocked_on,
-        ) {
-            blocked.next_action = Some(advice);
-        }
+            error: report.error.as_deref(),
+        };
+        let read = |args: &[String]| actions.run_gh(args).map_err(|error| error.to_string());
+        blocked.next_action = Some(
+            super::derived_drift::advice(
+                &read,
+                &observation.repo,
+                &pr.fact,
+                policy,
+                &blocked.blocked_on,
+            )
+            .unwrap_or_else(|| super::next_action::for_row(&context, &blocked)),
+        );
         report.blocked = blocked;
     }
 }

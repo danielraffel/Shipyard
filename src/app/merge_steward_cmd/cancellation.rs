@@ -706,6 +706,7 @@ pub(super) fn apply_repo_plan(
             })
             .collect();
     let red_everywhere_status = red_everywhere_pass.annotate(&mut reports, &red_everywhere_base);
+    annotate_required_red_deadlines(observation, &policy, ledger, &mut reports);
     // Flake-classified ejections decided by the enqueue path above, each
     // signature's root cause, and (under apply) its one issue.
     let flake_requeue_status = super::flake_requeue::finish(
@@ -1420,6 +1421,90 @@ pub(super) fn apply_pr_plans_with_poison(
         );
     }
     (reports, unhealthy, listing)
+}
+
+pub(super) fn annotate_required_red_deadlines(
+    observation: &RepoObservation,
+    policy: &StewardPolicy,
+    ledger: &StewardLedger,
+    reports: &mut [PrReport],
+) {
+    let now_epoch = Utc::now().timestamp();
+    for report in reports {
+        let Some(red) = report.blocked.blocked_on.strip_prefix("required_failed:") else {
+            continue;
+        };
+        let shared = report
+            .blocked
+            .red_everywhere
+            .as_ref()
+            .filter(|mark| mark.base != super::red_everywhere::BaseCheck::Green);
+        let base_check = shared
+            .filter(|mark| mark.base == super::red_everywhere::BaseCheck::Red)
+            .map(|mark| mark.check.as_str());
+        let Some(observed) = observation
+            .prs
+            .iter()
+            .find(|row| row.fact.number == report.number && row.fact.head_sha == report.head_sha)
+        else {
+            continue;
+        };
+        let retry_owned = |name: &str| {
+            let Some(check_id) = policy
+                .required_checks
+                .iter()
+                .find(|required| required.context == name)
+                .and_then(|required| {
+                    crate::merge_steward::selected_required_check(&observed.fact.checks, required)
+                })
+                .and_then(|check| check.check_id)
+            else {
+                return false;
+            };
+            let key = super::infra_rerun::record_key(
+                &observation.repo,
+                report.number,
+                &report.head_sha,
+                name,
+            );
+            super::infra_rerun::recorded_retry(ledger.infra_reruns.get(&key), check_id, now_epoch)
+        };
+        let has_independent_failure = |shared_check: &str| {
+            red.split(',').any(|check| {
+                check != shared_check
+                    && !retry_owned(check)
+                    && policy.required_checks.iter().any(|required| {
+                        required.context == check
+                            && super::next_action::author_red_check(
+                                &observed.fact,
+                                policy,
+                                required,
+                            )
+                    })
+            })
+        };
+        if base_check.is_some_and(|check| !has_independent_failure(check)) {
+            continue;
+        }
+        if base_check.is_none()
+            && !red.is_empty()
+            && report.blocked.held_by.is_none()
+            && red.split(',').all(retry_owned)
+        {
+            report.blocked.next_action = Some(super::next_action::NextAction::infra_rerun());
+        } else if let Some(next) = &mut report.blocked.next_action {
+            if let Some(mark) = shared.filter(|mark| has_independent_failure(&mark.check)) {
+                next.action = super::red_everywhere::independent_advice(
+                    mark,
+                    &observation.repo,
+                    report.number,
+                );
+            }
+            super::next_action::date_required_red(next, &observed.fact, policy, |name| {
+                Some(name) == base_check || retry_owned(name)
+            });
+        }
+    }
 }
 
 fn provenance_blocked_report(

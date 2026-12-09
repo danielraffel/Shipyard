@@ -34,6 +34,7 @@ fn failed(name: &str, run_id: u64) -> StewardCheck {
         status: "COMPLETED".to_owned(),
         conclusion: Some("FAILURE".to_owned()),
         run_id: Some(run_id),
+        completed_at: None,
         observed_at: None,
         check_id: Some(run_id * 10),
         description: None,
@@ -389,6 +390,7 @@ fn status_failed(name: &str) -> StewardCheck {
         status: "COMPLETED".to_owned(),
         conclusion: Some("FAILURE".to_owned()),
         run_id: None,
+        completed_at: None,
         observed_at: None,
         check_id: None,
         description: None,
@@ -788,6 +790,56 @@ fn shared_failure_with_an_unreadable_base_keeps_the_cautious_text() {
 }
 
 #[test]
+fn a_shared_red_deadline_keeps_the_base_diagnosis() {
+    use crate::app::merge_steward_cmd::cancellation::annotate_required_red_deadlines;
+    use crate::merge_steward::StewardPolicy;
+
+    let mut obs = three_red_prs();
+    obs.prs[0].fact.checks[0].completed_at = Some("2026-11-01T10:00:00Z".to_owned());
+    let policy = StewardPolicy {
+        merge_queue: true,
+        native_auto_merge: true,
+        approval_context: "review-verdict".to_owned(),
+        required_checks: obs.required_checks.clone(),
+        opt_out_label: String::new(),
+        provenance_blocking_labels: Vec::new(),
+        managed_label: None,
+        handoff_context: String::new(),
+        max_transient_reruns: 0,
+        ejection_guards: crate::merge_steward::EjectionGuards::default(),
+    };
+    for (base, has_deadline) in [(BaseCheck::Red, false), (BaseCheck::Unknown, true)] {
+        let mut row = row_with_base(Some(base));
+        annotate_required_red_deadlines(
+            &obs,
+            &policy,
+            &StewardLedger::default(),
+            std::slice::from_mut(&mut row),
+        );
+        let mut snapshot = serde_json::to_value(&row).expect("snapshot");
+        snapshot["state"] = serde_json::Value::from("OPEN");
+        let warning = crate::app::pr_cmd::repair_deadline_warning(&obs.repo, row.number, &snapshot);
+        if has_deadline {
+            let warning = warning.expect("overdue shared red warning");
+            assert!(warning.contains("do not repair this PR"), "{warning}");
+            assert!(
+                warning.contains("Base health could not be read"),
+                "{warning}"
+            );
+        } else {
+            assert!(warning.is_none());
+        }
+        let action = row.blocked.next_action.expect("next action").action;
+        assert_eq!(
+            action.starts_with("repair-deadline-exceeded"),
+            has_deadline,
+            "{action}"
+        );
+        assert!(action.contains("do not repair this PR"), "{action}");
+    }
+}
+
+#[test]
 fn only_a_read_completed_passing_verdict_is_green() {
     use crate::base_health::fix_first::TipReading;
     let at = Some(chrono::DateTime::from_timestamp(T0, 0).expect("time"));
@@ -807,4 +859,20 @@ fn only_a_read_completed_passing_verdict_is_green() {
         BaseCheck::from_tip(&tip(false, at, Some("boom"))),
         BaseCheck::Unknown
     );
+}
+
+#[test]
+fn mixed_failure_advice_keeps_unknown_base_health_explicit() {
+    let mut mark = RowMark {
+        check: "macos".to_owned(),
+        test: None,
+        prs: 3,
+        repair_skip: false,
+        base: BaseCheck::Unknown,
+    };
+    let unknown = independent_advice(&mark, "owner/repo", 42);
+    assert!(unknown.contains("Base health is unknown for macos"));
+    assert!(unknown.contains("shipyard diagnose --pr 42 --repo owner/repo"));
+    mark.base = BaseCheck::Red;
+    assert!(independent_advice(&mark, "owner/repo", 42).contains("The base also fails macos"));
 }

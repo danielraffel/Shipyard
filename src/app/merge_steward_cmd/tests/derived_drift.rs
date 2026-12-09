@@ -56,6 +56,7 @@ fn check(name: &str, conclusion: &str, job: u64) -> StewardCheck {
         status: "COMPLETED".to_owned(),
         conclusion: Some(conclusion.to_owned()),
         run_id: Some(500),
+        completed_at: None,
         observed_at: None,
         check_id: Some(job),
         description: None,

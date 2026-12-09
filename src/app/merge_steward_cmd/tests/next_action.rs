@@ -58,17 +58,26 @@ esac
 }
 
 fn read_snapshot(temp: &tempfile::TempDir, body: &str) -> (Value, String) {
+    read_snapshot_for_base(temp, body, None)
+}
+
+fn read_snapshot_for_base(
+    temp: &tempfile::TempDir,
+    body: &str,
+    expected_base: Option<&str>,
+) -> (Value, String) {
     let log = temp.path().join("calls");
     let actions = fake_gh(temp, body);
     let state_dir = temp.path().join("state");
     fs::create_dir_all(&state_dir).expect("state dir");
     let snapshot = crate::head_approval::with_host_review_default(true, || {
-        pr_next_action_snapshot(
+        super::super::pr_next_action_snapshot_for_base(
             &actions,
             &state_dir,
             &temp.path().join("global"),
             "owner/repo",
             42,
+            expected_base,
         )
     })
     .expect("snapshot");
@@ -127,11 +136,50 @@ fn a_dry_run_reads_the_machine_global_quarantine_file() {
 
 #[cfg(unix)]
 #[test]
+fn a_retargeted_pr_does_not_produce_advice_for_its_old_base() {
+    let temp = tempfile::tempdir().expect("temp");
+    let body = script(
+        &temp.path().join("calls"),
+        &pr_row("OPEN", "release", "CLEAN", 3, &green_rollup()),
+        "",
+        "",
+    );
+    let (snapshot, calls) = read_snapshot_for_base(&temp, &body, Some("main"));
+    assert!(crate::app::pr_cmd::repair_deadline_warning("owner/repo", 42, &snapshot).is_none());
+    assert!(!calls.contains("rules/branches/release"), "{calls}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_overdue_hold_on_a_selected_release_base_produces_pre_pr_advice() {
+    let temp = tempfile::tempdir().expect("temp");
+    let log = temp.path().join("calls");
+    let at = (chrono::Utc::now() - chrono::Duration::minutes(61)).to_rfc3339();
+    let hold = format!(
+        r#"{{"id":6544000001,"login":"shipyard-review[bot]","type":"Bot","at":"{at}","body":"verdict: HOLD head:{HEAD}","performed_via_github_app_id":99}}"#
+    );
+    let body = script(
+        &log,
+        &pr_row("OPEN", "release", "CLEAN", 3, &green_rollup()),
+        &hold,
+        "",
+    )
+    .replace("rules/branches/main", "rules/branches/release")
+    .replace("branches/main/protection", "branches/release/protection");
+    let (snapshot, calls) = read_snapshot_for_base(&temp, &body, Some("release"));
+    let warning = crate::app::pr_cmd::repair_deadline_warning("owner/repo", 42, &snapshot)
+        .unwrap_or_else(|| panic!("no deadline warning: {snapshot:#}\n{calls}"));
+    assert!(warning.contains("repair-deadline-exceeded"), "{warning}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_hold_at_the_exact_head_is_the_repair_lanes_move_with_the_record_linked() {
     let temp = tempfile::tempdir().expect("temp");
     let log = temp.path().join("calls");
+    let at = (chrono::Utc::now() - chrono::Duration::minutes(61)).to_rfc3339();
     let hold = format!(
-        r#"{{"id":6544000001,"login":"shipyard-review[bot]","type":"Bot","at":"2026-11-01T10:10:00Z","body":"verdict: HOLD head:{HEAD}","performed_via_github_app_id":99}}"#
+        r#"{{"id":6544000001,"login":"shipyard-review[bot]","type":"Bot","at":"{at}","body":"verdict: HOLD head:{HEAD}","performed_via_github_app_id":99}}"#
     );
     let body = script(
         &log,
@@ -150,6 +198,7 @@ fn a_hold_at_the_exact_head_is_the_repair_lanes_move_with_the_record_linked() {
     let action = snapshot["next_action"]["action"]
         .as_str()
         .expect("action text");
+    assert!(action.starts_with("repair-deadline-exceeded"), "{action}");
     assert!(action.contains("HOLD by shipyard-review[bot]"), "{action}");
     assert!(
         action.contains("https://github.com/owner/repo/pull/42#issuecomment-6544000001"),
@@ -213,9 +262,28 @@ fn a_failed_required_check_names_the_check() {
     let action = snapshot["next_action"]["action"]
         .as_str()
         .expect("action text");
+    assert!(action.starts_with("repair-deadline-exceeded (due 2026-11-01T11:00:00Z)"));
     assert!(
         action.contains("shipyard diagnose --pr 42 --repo owner/repo"),
         "{action}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_check_without_a_completion_time_has_no_repair_deadline() {
+    let temp = tempfile::tempdir().expect("temp");
+    let log = temp.path().join("calls");
+    let macos = check("macos", "FAILURE", "2026-11-01T10:00:00Z")
+        .replace(r#""completedAt":"2026-11-01T10:00:00Z","#, "");
+    let body = script(&log, &pr_row("OPEN", "main", "CLEAN", 3, &macos), "", "");
+    let (snapshot, _) = read_snapshot(&temp, &body);
+    assert!(
+        snapshot["next_action"]["action"]
+            .as_str()
+            .is_some_and(|action| action.contains("shipyard diagnose")
+                && !action.contains("deadline-exceeded")),
+        "{snapshot:#}"
     );
 }
 
