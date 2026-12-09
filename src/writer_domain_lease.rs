@@ -626,11 +626,17 @@ mod tests {
 
     #[test]
     fn pr_diagnostics_never_bypass_protected_stderr() {
-        let (ship_entry_point, _) = include_str!("app/ship_cmd.rs")
+        let read = |relative: &str| {
+            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative))
+                .expect("Shipyard source")
+        };
+        let ship_source = read("src/app/ship_cmd.rs");
+        let pr_source = read("src/app/pr_cmd.rs");
+        let (ship_entry_point, _) = ship_source
             .split_once("fn record_deferred_ship")
             .expect("ship command and its deferred-recording helper");
         for (name, source) in [
-            ("pr preparation", include_str!("app/pr_cmd.rs")),
+            ("pr preparation", pr_source.as_str()),
             ("ship command", ship_entry_point),
         ] {
             assert!(
