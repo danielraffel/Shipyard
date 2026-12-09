@@ -753,7 +753,7 @@ fn repo_slug(cwd: &Path) -> Result<String, PrError> {
 /// Minimal percent-encoder for query-string values used by REST fallbacks.
 /// Encodes the characters `gh api` needs us to escape (`:` `/` `?` `&` `=` `#`
 /// and spaces) so query parameters survive without pulling in a dependency.
-fn url_encode(value: &str) -> String {
+pub(crate) fn url_encode(value: &str) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {

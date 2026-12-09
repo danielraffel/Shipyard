@@ -43,6 +43,15 @@ retention and manual cause/private-corpus collection remain separate.
 
 ## Overdue pull requests and what lands next: `shipyard overdue`, `shipyard next`
 
+`shipyard wait pr --state actionable` shows a one-hour repair deadline when its
+next action names a dated review HOLD on the current head. After the deadline,
+the action starts with `repair-deadline-exceeded`. When opening a PR against the
+default branch, `shipyard pr` warns about these overdue HOLDs on open PRs from
+the same session. The open-PR advisory shares a 15-second GitHub read budget
+across listing, deadline checks and fold suggestions. It reports when either
+scan leaves matching PRs unchecked. Follow the existing CI, stack and release guidance for those
+cases.
+
 A required check that went red for an infrastructure reason (a lost runner, a
 checkout or `Install … dependencies` step, a package-mirror or GitHub 5xx, a
 dependency or provenance fetch that timed out) is re-run by the steward on its
@@ -301,7 +310,7 @@ session (`WHENCE_SESSION_ID`, else `CLAUDE_CODE_SESSION_ID`, `CODEX_SESSION_ID`,
 requests whose `whence` block carries the same `prov.session`, opened in the
 last 6 h, that share a directory family (first two path components, minus
 gate-forced paths in `pr.fold.noise_paths`) with this branch. It is advisory
-and prints one "Fold check skipped" line on any read failure. Each separate PR
+and reports when it cannot start or complete the scan. Each separate PR
 pays its own PR-head and merge-group gate run; over one measured week, 85 of
 177 session-stamped Pulp PRs had such a sibling open.
 
@@ -3974,11 +3983,15 @@ over after 30s and is not by itself a wedge.
 
 When the user says "push a PR", "ship this", "ship it", "we're done", "merge this", or "push it" — run `shipyard pr` (or the `/pr` slash command — see `commands/pr.md`). It wraps `shipyard ship` with the skill-sync and read-only version gates before handing off to the push/PR/validate/merge flow.
 
+After pushing and before opening a new PR, `shipyard pr` warns about changed text files whose GitHub compare entries lack the per-file patch the fleet reviewer needs, and lists them in `--json` as `no_patch_files`.
+The fleet reviewer reconciles each file's patch, so an omission usually blocks its verdict.
+Use `--refuse-no-patch` to stop PR creation when the check finds such a file. An unavailable, capped, or incomplete Compare response emits a coverage warning.
+
 The orchestration, in order:
 
 1. `skill_sync_check.py --mode=report` — hard-fails if a mapped path was touched without a `SKILL.md` update or a `Skill-Update:` trailer on the tip commit.
 2. `version_bump_check.py --mode=report` rejects version-file edits (dependency and feature edits in `Cargo.toml` and `Cargo.lock` pass), and version-at-land assigns both surfaces after merge.
-3. `git commit` + `gh pr create` + `shipyard ship`.
+3. Push the branch, check GitHub compare for missing patches, then create the PR.
 4. If `[pr.provenance]` is configured, run its exact argv with the submitting session's environment. A required hook must succeed before any durable handoff or validation dispatch.
 5. With `[merge_steward].auto_handoff = true` on the protected base branch or explicit `--workstream-id`, write the exact-head server receipt and managed label immediately after provenance, before validation begins. The PR branch cannot enable the project default. The fallback workstream is `OWNER/REPO#PR` and the fallback context is the PR URL; `--no-steward-handoff` is an explicit override.
 6. On merge, `.github/workflows/auto-release.yml` tags the CLI bump as `v<x.y.z>`. The existing tag-triggered `release.yml` builds the 5-platform binaries and publishes the GitHub Release.

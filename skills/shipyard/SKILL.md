@@ -90,6 +90,12 @@ non-main reviewer path exists (fleet-handbook PR 140, parked).
 `shipyard pr --base release/...` prints this before opening and proceeds
 without `--stacked-on`.
 
+Before opening, `shipyard pr` warns about any changed text file GitHub gives
+no per-file patch for. The fleet reviewer reconciles each file's patch, so an
+omission usually blocks its verdict. Generate large files at build time or
+split them. `--refuse-no-patch` stops PR creation when the check finds such a
+file. An unavailable, capped, or incomplete Compare response warns about coverage.
+
 ## PR stacking and admission
 
 `shipyard pr` requires `--stacked-on <n>` for a non-default base that is not
@@ -135,6 +141,15 @@ in place if an owner takes it.
 The off switch is a host clamp, on the steward host: `shipyard autonomy off --repo OWNER/REPO --reason "..."` (or `--all`, which also writes the fleet clamp `_all` so repositories added later start clamped) writes `<state>/autonomy/<owner>__<repo>.clamp.json` and a row in `switch.jsonl`, with no GitHub read. From each repository's next steward pass, every group C act is forced to shadow, report, dry-run or off, explicit base keys included (`flake_requeue = "apply"` reads as shadow, `environment_requeue` as off, `--infra-rerun` as shadow); groups A, B and D are untouched, so the sweep, the disarm, holds, landing and signals keep running. The steward re-reads the clamp before each dwell act and each removal, cancel and re-enqueue write (including the `--arm-unqueued` re-arm of an ejected head); infra and transient re-runs keep the pass-start read, and reads that settle an unknown outcome always run. `off` and `resume` run only on the host `[merge_queue] mutation_machine` names and exit 1 elsewhere. Deleting the file does not lift it (the steward binds it at the highest base epoch it has read, never on a pass that read no epoch, and reports `autonomy_clamp_missing`); `shipyard autonomy resume --repo OWNER/REPO --reason "..."` (`--all --yes`; alias `clear`) lifts every manual clamp in that scope, and a higher base `[autonomy] epoch` lifts any. `off` and `resume` hold an exclusive `switch.lock` in that directory, so they never interleave: an `off` sent during a `resume` waits for it and stays in force. A malformed clamp means off. For a repository whose base mode is not off, an open issue labelled `autonomy:off` clamps the pass too. Never use `fleet-repos.txt`, `merge-queue hold` or booting out the tick as an off switch: they stop the sweep and the reviewer. Release workflows and tartci host agents are outside the clamp.
 
 ## Overdue pull requests and what lands next: `shipyard overdue`, `shipyard next`
+
+`shipyard wait pr --state actionable` shows a one-hour repair deadline when its
+next action names a dated review HOLD on the current head. After the deadline,
+the action starts with `repair-deadline-exceeded`. When opening a PR against the
+default branch, `shipyard pr` warns about these overdue HOLDs on open PRs from
+the same session. The open-PR advisory shares a 15-second GitHub read budget
+across listing, deadline checks and fold suggestions. It reports when either
+scan leaves matching PRs unchecked. Follow the existing CI, stack and release guidance for those
+cases.
 
 `shipyard fleet-report [--format md|json] [--hosts-file PATH]` combines the
 steward's per-repository snapshots into one read-only page. It lists all PRs
@@ -3476,7 +3491,7 @@ from (`WHENCE_SESSION_ID`, then `CLAUDE_CODE_SESSION_ID`, `CODEX_SESSION_ID`,
 shared first-two-component directory families with `pr.fold.noise_paths`
 removed (default `.claude-plugin`, `.agents/skills`, `skills`, `planning`,
 because the version and skill gates force every change to touch them). It is
-advisory; a read failure prints one "Fold check skipped" line.
+advisory and reports when it cannot start or complete the scan.
 `src/app/pr_cmd/fold.rs` owns `shipyard pr --fold <branch>`: it runs before
 trailers and gates, requires a clean tracked tree, resolves a local branch or
 fetches `origin/<branch>`, and cherry-picks (`-x`) the non-merge commits of

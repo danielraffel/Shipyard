@@ -12,6 +12,7 @@
 //! waits. `stop` is true when the caller may end its session: the owner must
 //! act, or the pull request is merged or closed.
 
+use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
 use super::blocked_on::Stall;
@@ -305,7 +306,43 @@ pub(super) fn for_row(context: &RowContext<'_>, stall: &Stall) -> NextAction {
             next.action
         );
     }
+    if kind == "held"
+        && stall.since_source == Some("hold_posted")
+        && let Some(start) = stall.since.as_deref().and_then(parse_timestamp)
+    {
+        add_repair_deadline(&mut next, start, context.pr.created_at.as_deref());
+    }
     next
+}
+
+fn parse_timestamp(stamp: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(stamp)
+        .ok()
+        .map(|at| at.to_utc())
+}
+
+fn add_repair_deadline(next: &mut NextAction, start: DateTime<Utc>, opened: Option<&str>) {
+    let start = opened
+        .and_then(parse_timestamp)
+        .map_or(start, |opened| start.max(opened));
+    if let Some(deadline) = start.checked_add_signed(Duration::hours(1)) {
+        next.action = format!(
+            "{} {}",
+            repair_deadline_notice(deadline, Utc::now()),
+            next.action
+        );
+    }
+}
+
+pub(crate) const REPAIR_DEADLINE_EXCEEDED: &str = "repair-deadline-exceeded";
+
+fn repair_deadline_notice(deadline: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let at = deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    if now > deadline {
+        format!("{REPAIR_DEADLINE_EXCEEDED} (due {at}).")
+    } else {
+        format!("Repair due {at}.")
+    }
 }
 
 /// The tokens the caller moves: it acts (`author`) or stops (`owner`).
@@ -828,6 +865,17 @@ mod tests {
     use super::*;
     use crate::app::merge_steward_cmd::blocked_on::HeldBy;
     use crate::merge_steward::{DEFAULT_APPROVAL_CONTEXT, RequiredCheck};
+
+    #[test]
+    fn a_repair_is_overdue_only_after_its_deadline() {
+        let due = "2026-11-01T11:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        assert!(repair_deadline_notice(due, due).starts_with("Repair due"));
+        assert!(repair_deadline_notice(due, due - Duration::minutes(1)).starts_with("Repair due"));
+        assert!(
+            repair_deadline_notice(due, due + Duration::minutes(1))
+                .starts_with(REPAIR_DEADLINE_EXCEEDED)
+        );
+    }
 
     fn policy(merge_queue: bool) -> StewardPolicy {
         StewardPolicy {

@@ -1090,6 +1090,9 @@ pub(super) enum Command {
         /// run only after it is retargeted onto the base.
         #[arg(long = "stacked-on", value_name = "PR")]
         stacked_on: Option<u64>,
+        /// Refuse to open a PR when GitHub withholds a per-file patch needed for review.
+        #[arg(long = "refuse-no-patch")]
+        refuse_no_patch: bool,
         /// Skip a validation target. If every selected target is skipped,
         /// open the PR with validation deferred and print how to dispatch later.
         #[arg(long = "skip-target")]
@@ -5735,6 +5738,20 @@ mod tests {
         assert_eq!(source_run_id, 33_439_971_439);
         assert_eq!(min_age_minutes, 45);
         assert!(!apply);
+    }
+
+    #[test]
+    fn pr_refuses_missing_patches_only_when_requested() {
+        for (args, expected) in [
+            (vec!["shipyard", "pr"], false),
+            (vec!["shipyard", "pr", "--refuse-no-patch"], true),
+        ] {
+            let cli = Cli::try_parse_from(args).expect("parse PR options");
+            assert!(matches!(
+                cli.command,
+                Command::Pr { refuse_no_patch, .. } if refuse_no_patch == expected
+            ));
+        }
     }
 
     /// Arming must be the DEFAULT on every route into `ship`, and `--no-arm`

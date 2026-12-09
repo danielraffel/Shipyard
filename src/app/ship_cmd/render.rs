@@ -5,11 +5,12 @@ use serde_json::{Value, json};
 use super::post_validation::{
     render_green_pending_merge_readiness, render_green_validation_state_missing,
 };
-use super::{AppliedStewardHandoff, CliFailure, RenderedDiagnostics, ShipRenderState, fields};
+use super::{AppliedStewardHandoff, CliFailure, RenderedDiagnostics, ShipRenderState, fields_with};
 use crate::diagnostics::FailureKind;
 use crate::output::write_json_envelope;
 use crate::pr_next_steps::NextSteps;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_json<W: Write>(
     stdout: &mut W,
     pr: u64,
@@ -18,6 +19,7 @@ pub(super) fn render_json<W: Write>(
     diagnostics: &[RenderedDiagnostics],
     steward_handoff: Option<&AppliedStewardHandoff>,
     next_steps: Option<&NextSteps>,
+    patch_fields: &[(&'static str, Value)],
 ) -> Result<(), CliFailure> {
     let merged = state.merged();
     // Only the flaky-required wedge carries recovery contexts; every other
@@ -47,47 +49,50 @@ pub(super) fn render_json<W: Write>(
     write_json_envelope(
         stdout,
         "ship",
-        fields([
-            ("pr", Value::from(pr)),
-            ("merged", Value::Bool(merged)),
-            // `merged:false` alone cannot tell a caller whether validation failed
-            // or validation passed and only the merge call broke. These two do.
-            ("status", Value::from(state.status())),
-            (
-                "merge_error",
-                state.merge_error().map_or(Value::Null, Value::from),
-            ),
-            ("run", outcome.job.to_json_value()),
-            ("ship_state", json!(outcome.ship_state)),
-            (
-                "resumed_existing_state",
-                Value::Bool(outcome.resumed_existing_state),
-            ),
-            // Foreground callers classify merge readiness after validation,
-            // so the final render state is authoritative even when the
-            // execution outcome predates that classification.
-            ("post_validation", json!(state.queued_disposition())),
-            ("diagnostics", Value::Array(diag_payload)),
-            (
-                "next_steps",
-                next_steps.map_or(Value::Null, NextSteps::to_json),
-            ),
-            ("flaky_required_recovery", Value::Array(flaky_recovery)),
-            (
-                "steward_handoff",
-                steward_handoff.map_or(Value::Null, |receipt| {
-                    json!({
-                        "context": "shipyard/steward-handoff",
-                        "state": "success",
-                        "head": receipt.head,
-                        "workstream_id": receipt.workstream_id,
-                        "context_url": receipt.context_url,
-                        "monitoring_transferred": receipt.monitoring_transferred,
-                        "wake_consumer_available": receipt.monitoring_transferred,
-                    })
-                }),
-            ),
-        ]),
+        fields_with(
+            patch_fields,
+            [
+                ("pr", Value::from(pr)),
+                ("merged", Value::Bool(merged)),
+                // `merged:false` alone cannot tell a caller whether validation failed
+                // or validation passed and only the merge call broke. These two do.
+                ("status", Value::from(state.status())),
+                (
+                    "merge_error",
+                    state.merge_error().map_or(Value::Null, Value::from),
+                ),
+                ("run", outcome.job.to_json_value()),
+                ("ship_state", json!(outcome.ship_state)),
+                (
+                    "resumed_existing_state",
+                    Value::Bool(outcome.resumed_existing_state),
+                ),
+                // Foreground callers classify merge readiness after validation,
+                // so the final render state is authoritative even when the
+                // execution outcome predates that classification.
+                ("post_validation", json!(state.queued_disposition())),
+                ("diagnostics", Value::Array(diag_payload)),
+                (
+                    "next_steps",
+                    next_steps.map_or(Value::Null, NextSteps::to_json),
+                ),
+                ("flaky_required_recovery", Value::Array(flaky_recovery)),
+                (
+                    "steward_handoff",
+                    steward_handoff.map_or(Value::Null, |receipt| {
+                        json!({
+                            "context": "shipyard/steward-handoff",
+                            "state": "success",
+                            "head": receipt.head,
+                            "workstream_id": receipt.workstream_id,
+                            "context_url": receipt.context_url,
+                            "monitoring_transferred": receipt.monitoring_transferred,
+                            "wake_consumer_available": receipt.monitoring_transferred,
+                        })
+                    }),
+                ),
+            ],
+        ),
     )
     .map_err(|error| CliFailure::new(1, error.to_string()))
 }
