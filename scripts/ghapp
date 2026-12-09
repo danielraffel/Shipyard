@@ -2184,6 +2184,8 @@ ghapp_parse_api_request() {
     ghapp_api_endpoints=0
     ghapp_file_index=0
     ghapp_file_count=0
+    ghapp_api_has_input=0
+    ghapp_api_has_field=0
     for argument in "${@:2}"; do
         index=$((index + 1))
         if [[ -n "$next" ]]; then
@@ -2222,9 +2224,10 @@ ghapp_parse_api_request() {
         esac
         case "$flag" in
             -X|--method) method="$value" ;;
-            --input) has_fields=1; ghapp_api_mutable=1; ghapp_api_plain_query=0 ;;
+            --input) has_fields=1; ghapp_api_has_input=1; ghapp_api_mutable=1; ghapp_api_plain_query=0 ;;
             -f|--raw-field|-F|--field)
                 has_fields=1
+                ghapp_api_has_field=1
                 if [[ "$flag" == -F || "$flag" == --field ]]; then
                     case "${value#*=}" in
                         *'{owner}'*|*'{repo}'*|*'{branch}'*) ghapp_api_mutable=1 ;;
@@ -2324,13 +2327,18 @@ ghapp_response_shape() {
     }
     /usr/bin/printf '%s\0' "${ghapp_original_args[@]}" > "$original_file"
     /usr/bin/printf '%s\0' "$@" > "$outgoing_file"
-    PATH="$trusted_path" "$python_binary" -I - "$original_file" "$outgoing_file" "$ghapp_snapshot" "$ghapp_own_stamp" "$ghapp_legacy_stamp" "$ghapp_identity_stamp" "$ghapp_ident" <<'PY'
+    PATH="$trusted_path" "$python_binary" -I - "$original_file" "$outgoing_file" "$ghapp_snapshot" "$ghapp_own_stamp" "$ghapp_legacy_stamp" "$ghapp_identity_stamp" "$ghapp_ident" \
+        3< <(builtin printf '%s' "$ghapp_frozen_input") <<'PY'
+import base64
 import json
 import pathlib
 import re
 import sys
 
 snapshot, own, legacy, identity, ident = sys.argv[3:]
+with open(3, 'rb') as frozen:
+    snapshot_body = base64.b64decode(frozen.read()).decode('utf-8', errors='surrogateescape')
+snapshot_body = snapshot_body.replace('\r\n', '\n').replace('\r', '\n')
 bodies = []
 original_bodies = []
 outgoing_bodies = []
@@ -2389,9 +2397,6 @@ def attribution(text):
         candidates.append(identity + '\n' + text)
     return tuple(candidates)
 
-def read_body(path):
-    return pathlib.Path(path).read_text(encoding='utf-8', errors='surrogateescape')
-
 def body(value, outgoing):
     if not isinstance(value, str):
         raise ValueError('nonstring body')
@@ -2439,7 +2444,7 @@ def fields(args, outgoing):
             if arg in ('--body-file', '-F'):
                 if outgoing or not snapshot or args[i + 1] != snapshot:
                     raise ValueError('mutable comment body')
-                result.append(body(read_body(snapshot), outgoing))
+                result.append(body(snapshot_body, outgoing))
                 i += 2
                 continue
             result.append(body(args[i + 1], outgoing))
@@ -2484,7 +2489,7 @@ def api(args, outgoing):
             if outgoing or not snapshot or value != snapshot:
                 result.append((flag, value))
                 continue
-            payload = json.loads(read_body(snapshot))
+            payload = json.loads(snapshot_body)
             if not isinstance(payload, dict):
                 raise ValueError('nonobject input')
             for key, item in payload.items():
@@ -2504,7 +2509,7 @@ def api(args, outgoing):
             mode = 'typed' if flag in ('-F', '--field') else 'raw'
             if (not outgoing and snapshot and key in ('body', 'query')
                     and mode == 'typed' and item == '@' + snapshot):
-                item = read_body(snapshot)
+                item = snapshot_body
             result.append(body(item, outgoing) if key == 'body' else (key, item) if key == 'query'
                           else ('field', key, mode, item))
         else:
@@ -2621,6 +2626,10 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
             echo "ghapp: refused: use one API input file" >&2
             exit 1
         fi
+        if [[ "$ghapp_api_has_input$ghapp_api_has_field" == 11 ]]; then
+            echo "ghapp: refused: guarded requests cannot combine --input with field flags" >&2
+            exit 1
+        fi
         ghapp_snapshot_input=1
     fi
     ghapp_previous=""
@@ -2675,6 +2684,11 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
         fi
     fi
     ghapp_original_args=("$@")
+    ghapp_frozen_input=""
+    if [[ -n "$ghapp_snapshot" ]]; then
+        # The stamper receives the pathname. Keep an independent copy for verification.
+        ghapp_frozen_input="$(/usr/bin/base64 <"$ghapp_snapshot")" || exit 1
+    fi
     ghapp_own_stamp=""
     ghapp_answered=0
     ghapp_response_invalid=0
@@ -2877,7 +2891,7 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
         /bin/rm -f -- "$ghapp_snapshot"
     fi
     [[ -z "$ghapp_snapshot$ghapp_stdin_file" ]] || trap - EXIT
-    unset ghapp_stamped ghapp_stamp_item ghapp_stamp_count ghapp_stdin_file ghapp_args \
+    unset ghapp_stamped ghapp_stamp_item ghapp_stamp_count ghapp_stdin_file ghapp_args ghapp_frozen_input \
         ghapp_previous ghapp_index ghapp_arg ghapp_new ghapp_restore ghapp_own_stamp \
         ghapp_stamp_reason ghapp_answered ghapp_stamp_deadline
 fi

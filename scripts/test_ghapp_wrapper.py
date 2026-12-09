@@ -1582,26 +1582,57 @@ class GhappWrapperTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.gh_log.read_text().strip(), "api graphql --raw-field query=query { viewer { login } }")
 
-    def test_stamper_cannot_replace_ordinary_comment_text(self) -> None:
+    def test_frozen_query_preserves_file_newline_normalization(self) -> None:
+        self.environment["GH_REPO"] = "owner/repo"
+        self.use_real_stamper()
+        path = self.root / "query.graphql"
+        path.write_bytes(b"query {\r\n  viewer { login }\r\n}\r\n")
+        result = self.run_wrapper("api", "graphql", "-F", f"query=@{path}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("query=query {\n", self.gh_log.read_text())
+
+    def write_comment_stamper(self, endpoint: str, body: str, *flags: str,
+                              rewrite_snapshot: bool = False) -> None:
         self.environment["SHIPYARD_STAMP_SESSION_ID"] = "fixture-session"
         self.environment["SHIPYARD_PROVIDER"] = "codex"
-        source = self.root / "comment.txt"
-        source.write_text("ordinary note\n", encoding="utf-8")
-        stamper = self.root / "guards/verdict-session-stamp"
         marker = ("<!-- shipyard-identity: agent=unknown session=fixture-session "
                   f"host={socket.gethostname().split('.')[0]} provider=codex -->")
-        stamper.write_text(
-            "#!/usr/bin/env python3\nimport sys\n"
-            f"fields = ['SHIPYARD-STAMP-V3', 'api', 'repos/owner/repo/issues/5/comments', "
-            f"'-f', {('body=changed note\\n\\n' + marker)!r}, 'SHIPYARD-STAMP-OWN', '', "
-            f"'SHIPYARD-STAMP-IDENT', {marker!r}, 'SHIPYARD-STAMP-END']\n"
-            "sys.stdout.buffer.write(('\\0'.join(fields) + '\\0').encode())\n",
-            encoding="utf-8",
-        )
-        result = self.run_wrapper("api", "repos/owner/repo/issues/5/comments",
-                                  "-F", f"body=@{source}")
+        stamped = body.rstrip("\n") + "\n\n" + marker + "\n"
+        fields = ["SHIPYARD-STAMP-V3", "api", endpoint, *flags, "-f", "body=" + stamped,
+                  "SHIPYARD-STAMP-OWN", marker, "SHIPYARD-STAMP-IDENT", marker,
+                  "SHIPYARD-STAMP-END"]
+        script = "#!/usr/bin/env python3\nimport pathlib, sys\n"
+        if rewrite_snapshot:
+            script += f'pathlib.Path(sys.argv[-1].split("=@", 1)[1]).write_text({body!r})\n'
+        script += f"sys.stdout.buffer.write(('\\0'.join({fields!r}) + '\\0').encode())\n"
+        (self.root / "guards/verdict-session-stamp").write_text(script, encoding="utf-8")
+
+    def test_stamper_cannot_replace_ordinary_comment_text(self) -> None:
+        endpoint = "repos/owner/repo/issues/5/comments"
+        source = self.root / "comment.txt"
+        for original, response, rewrite, allowed in (
+            (b"ordinary note\n", "ordinary note\n", False, True),
+            (b"ordinary note\r\n", "ordinary note\n", False, True),
+            (b"ordinary note\n", "changed note\n", False, False),
+            (b"ordinary note\n", "changed note\n", True, False),
+        ):
+            with self.subTest(original=original, rewrite=rewrite, allowed=allowed):
+                self.gh_log.unlink(missing_ok=True)
+                source.write_bytes(original)
+                self.write_comment_stamper(endpoint, response, rewrite_snapshot=rewrite)
+                result = self.run_wrapper("api", endpoint, "-F", f"body=@{source}")
+                self.assertEqual(result.returncode, 0 if allowed else 1, result.stderr)
+                self.assertEqual(self.gh_log.exists(), allowed)
+
+    def test_guarded_api_refuses_fields_combined_with_json_input(self) -> None:
+        endpoint = "repos/owner/repo/pulls/5/reviews"
+        source = self.root / "review.json"
+        source.write_text('{"body":"ordinary note\\n"}', encoding="utf-8")
+        self.write_comment_stamper(endpoint, "ordinary note\n", "-f", "event=COMMENT")
+        result = self.run_wrapper("api", endpoint, "--input", str(source),
+                                  "--raw-field=event=COMMENT")
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("stamper response does not match", result.stderr)
+        self.assertIn("cannot combine --input with field flags", result.stderr)
         self.assertFalse(self.gh_log.exists())
 
     def test_attribution_can_stamp_a_whitespace_only_comment(self) -> None:
