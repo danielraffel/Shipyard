@@ -3,25 +3,34 @@
 set -euo pipefail
 message_file="${1:?commit message file is required}"
 
-session="${SHIPYARD_STAMP_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${CODEX_COMPANION_SESSION_ID:-${CODEX_THREAD_ID:-${CODEX_SESSION_ID:-}}}}}"
+trimmed_env() {
+    local value="${!1:-}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    printf '%s' "${value%"${value##*[![:space:]]}"}"
+}
+claude="$(trimmed_env CLAUDE_CODE_SESSION_ID)"
+companion="$(trimmed_env CODEX_COMPANION_SESSION_ID)"
+thread="$(trimmed_env CODEX_THREAD_ID)"
+codex="$(trimmed_env CODEX_SESSION_ID)"
+session="$(trimmed_env SHIPYARD_STAMP_SESSION_ID)"
+session="${session:-${claude:-${companion:-${thread:-$codex}}}}"
 agent="${SHIPYARD_AGENT_ID:-}"
 if [[ -z "$session" && -z "$agent" && -z "${SHIPYARD_PROVIDER:-}" ]]; then
     exit 0
 fi
 host="$(/bin/hostname | cut -d. -f1)"
-if [[ -n "${CLAUDE_CODE_SESSION_ID:-}" ]]; then
+if [[ -n "$claude" ]]; then
     provider=claude
-elif [[ -n "${CODEX_THREAD_ID:-}${CODEX_SESSION_ID:-}${CODEX_COMPANION_SESSION_ID:-}" ]]; then
+elif [[ -n "$companion$thread$codex" ]]; then
     provider=codex
 else
     provider="${SHIPYARD_PROVIDER:-unknown}"
 fi
 agent="${agent:-unknown}"
 session="${session:-unattributed}"
-# The reader accepts only plain tokens (letters, digits and `._:@/-`, at most
-# 128 bytes); a value outside that would write a trailer nobody can read.
+# Use the same token characters as the claim reader.
 for value in "$agent" "$session" "$host" "$provider"; do
-    if [[ ! "$value" =~ ^[A-Za-z0-9._:@/-]{1,128}$ ]]; then
+    if [[ ! "$value" =~ ^[A-Za-z0-9._:@/-]+$ ]]; then
         exit 0
     fi
 done

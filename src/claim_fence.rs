@@ -370,11 +370,6 @@ fn judge(
                 Err(reason) => return Fence::FailOpen(reason),
             };
             let held = held_claims_in_records(&comments);
-            // The head-commit diagnostic only annotates a claim: with none
-            // held there is nothing to attribute, so spend no reads on it.
-            if !held.is_empty() {
-                examined.push((repo.to_owned(), pr));
-            }
             for claim in held
                 .iter()
                 .filter(|claim| crate::work_claim::claim_expiry(&claim.until).is_none())
@@ -394,6 +389,9 @@ fn judge(
                 .iter()
                 .filter(|claim| claim.live_at(io.now, Some(lifetime)))
                 .collect();
+            if !live.is_empty() {
+                examined.push((repo.to_owned(), pr));
+            }
             for record in env
                 .records
                 .iter()

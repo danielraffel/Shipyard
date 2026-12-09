@@ -52,16 +52,18 @@ class IdentityStampTests(unittest.TestCase):
                          "CODEX_COMPANION_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID",
                          "SHIPYARD_AGENT_ID", "SHIPYARD_PROVIDER"):
                 env.pop(name, None)
-            env.update({"CLAUDE_CODE_SESSION_ID": "session-1", "SHIPYARD_AGENT_ID": "agent-1"})
+            env.update({"SHIPYARD_STAMP_SESSION_ID": " \t", "CLAUDE_CODE_SESSION_ID": " ",
+                        "CODEX_THREAD_ID": "session-1", "SHIPYARD_AGENT_ID": "agent-1"})
             subprocess.run([str(hook), str(message)], env=env, check=True)
             text = message.read_text()
             self.assertIn("Agent-Identity: agent=agent-1 session=session-1", text)
+            self.assertIn("provider=codex", text)
             self.assertTrue(text.rstrip().endswith("Co-Authored-By: Codex <noreply@openai.com>"))
 
             plain = pathlib.Path(directory) / "plain"
             plain.write_text("Subject\n")
             subprocess.run([str(hook), str(plain)], env={k: v for k, v in env.items()
-                                                           if k not in {"CLAUDE_CODE_SESSION_ID", "SHIPYARD_AGENT_ID"}}, check=True)
+                                                           if k not in {"CODEX_THREAD_ID", "SHIPYARD_AGENT_ID"}}, check=True)
             self.assertNotIn("Agent-Identity:", plain.read_text())
 
     def test_commit_hook_replaces_an_older_identity_and_skips_an_unreadable_value(self) -> None:
@@ -73,14 +75,15 @@ class IdentityStampTests(unittest.TestCase):
             env.pop(name, None)
         with tempfile.TemporaryDirectory() as directory:
             message = pathlib.Path(directory) / "message"
-            for session in ("session-1", "session-2"):
+            long_session = "s" * 129
+            for session in ("session-1", long_session):
                 env.update({"CLAUDE_CODE_SESSION_ID": session, "SHIPYARD_AGENT_ID": "agent-1"})
                 if not message.exists():
                     message.write_text("Subject\n")
                 subprocess.run([str(hook), str(message)], env=env, check=True)
             text = message.read_text()
             self.assertEqual(text.count("Agent-Identity:"), 1, text)
-            self.assertIn("session=session-2", text)
+            self.assertIn(f"session={long_session} ", text)
             bad = pathlib.Path(directory) / "bad"
             bad.write_text("Subject\n")
             env.update({"SHIPYARD_AGENT_ID": "agent one"})

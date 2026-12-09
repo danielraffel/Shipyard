@@ -293,6 +293,7 @@ def attributed(body: str) -> bool:
 _BODIES = [0]  # comment texts stamped by this run (see main)
 _CARRIED = [0]  # of those, the ones holding exactly one identity marker
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_HOLD_HOOK_LINE = re.compile(r"\s*verdict:\s*HOLD\s+head:\s*(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{40})\s*")
 
 
 def _open_fence(text: str) -> str | None:
@@ -332,9 +333,13 @@ def stamped(body: str, comment: bool = False) -> str | None:
         or attributed(clean)
     if not verdictish and not comment:
         return clean if clean != body else None
+    lines = clean.splitlines()
+    index = max((i for i, line in enumerate(lines) if line.strip()), default=len(lines))
+    # The HOLD hook reads the final line and accepts uppercase heads.
+    hook_hold = index < len(lines) and _HOLD_HOOK_LINE.fullmatch(lines[index]) is not None
     if comment:
         _BODIES[0] += 1
-    if comment and not verdictish:
+    if comment and not verdictish and not hook_hold:
         text = clean.rstrip("\r\n")
         opened = _open_fence(text)
         if opened is not None:
@@ -343,13 +348,12 @@ def stamped(body: str, comment: bool = False) -> str | None:
         sep = "\n\n" if text else ""
         return _count_identity(text + sep + identity()
                                + ("\n" if clean[-1:] in ("\n", "\r") else ""))
-    lines = clean.splitlines()
-    index = max((i for i, line in enumerate(lines) if line.strip()), default=len(lines))
     # A body that was only stamp text is empty now; the markers stand alone.
     markers = []
     if comment:
         markers.append(identity())
-    markers.append(stamp())
+    if verdictish:
+        markers.append(stamp())
     out = "\n".join([*lines[:index], *markers, *lines[index:]])
     if clean[-1:] in ("\n", "\r"):
         out += "\n"
@@ -797,7 +801,7 @@ def _pin_graphql_document(args: list[str], document: str) -> None:
         i += 2 if arg.startswith("-") and arg in _VALUE_LONG | _VALUE_SHORT else 1
 
 
-def _check_graphql(call: ApiCall, args: list[str]) -> None:
+def _check_graphql(call: ApiCall, args: list[str], marker: str | None = None) -> None:
     """Judge a GraphQL request by its operation type. A query passes, whatever
     words its arguments hold. A mutation passes when every root field is one
     the fleet sends: the queue mutations, `removeLabelsFromLabelable`,
@@ -833,11 +837,21 @@ def _check_graphql(call: ApiCall, args: list[str]) -> None:
                         or len(re.findall(r"\bbody\s*:", arguments)) != 1:
                     raise ValueError("addComment passes only as the one root field, with "
                                      "`body:$body` in a literal input")
-                if not _rewrite_field(args, comment=True):
-                    raise ValueError("addComment needs its `body` sent as a field")
+                if marker is None:
+                    if not _rewrite_field(args, comment=True):
+                        raise ValueError("addComment needs its `body` sent as a field")
+                else:
+                    bodies = [text for _, text in call.fields
+                              if text.partition("=")[0].split("[", 1)[0] == "body"]
+                    if marker != identity() or len(bodies) != 1 or not bodies[0].startswith("body=") \
+                            or bodies[0][5:].splitlines().count(marker) != 1:
+                        raise ValueError("addComment's body must carry the comment identity marker")
+                    return
                 continue
             raise ValueError(f"GraphQL mutation {name} is not on the stamper's allowlist")
         _pin_graphql_document(args, document)
+    if marker is not None and marker != NO_BODY:
+        raise ValueError("the request does not send an addComment body")
 
 
 # Options that shape no request body: an output filter, a header, a cache
@@ -845,12 +859,9 @@ def _check_graphql(call: ApiCall, args: list[str]) -> None:
 _ATTACHED_READ_FLAGS = ("--jq", "--template", "--header", "--cache", "--hostname", "--preview")
 
 
-def _split_attached_filters(args: list[str]) -> list[str]:
-    """``args`` with an attached long output filter (`--jq=.x`,
-    `--template=...`) as two arguments. The filter is never sent, so the
-    wrapper admits that spelling on any `api` request; the strict flag
-    grammar is for the options that shape what is sent. A value that
-    follows a flag that takes one is never split."""
+def _normalize_api_options(args: list[str], rest_read: bool = False) -> list[str]:
+    """Split attached options into a flag and a value. REST reads also
+    accept attached request options. Leave each option's value untouched."""
     out: list[str] = []
     take_value = False
     for arg in args:
@@ -859,7 +870,11 @@ def _split_attached_filters(args: list[str]) -> list[str]:
             take_value = False
             continue
         flag, equals, value = arg.partition("=")
-        if equals and flag in _ATTACHED_READ_FLAGS:
+        if rest_read and arg.startswith("-") and not arg.startswith("--") and len(arg) > 2:
+            if arg[:2] in _VALUE_SHORT:
+                flag, equals, value = arg[:2], "=", arg[2:].removeprefix("=")
+        if equals and (flag in _ATTACHED_READ_FLAGS or
+                       (rest_read and flag in _VALUE_LONG | _VALUE_SHORT)):
             out.extend([flag, value])
             continue
         out.append(arg)
@@ -868,7 +883,15 @@ def _split_attached_filters(args: list[str]) -> list[str]:
 
 
 def _rewrite_api(out: list[str]) -> list[str]:
-    out[:] = _split_attached_filters(out)
+    candidate = _normalize_api_options(out, rest_read=True)
+    try:
+        read = ApiCall(candidate)
+    except ValueError:
+        read = None
+    if read is not None and not read.write and len(read.inputs) <= 1 \
+            and api_path(read.endpoint) != "graphql":
+        return candidate
+    out[:] = _normalize_api_options(out)
     call = ApiCall(out)
     if len(call.inputs) > 1:
         raise ValueError("more than one --input")
@@ -931,6 +954,17 @@ def main(args: list[str]) -> int:
     try:
         _BODIES[0] = 0
         _CARRIED[0] = 0
+        if args[:1] == ["--verify-graphql-comment"]:
+            try:
+                marker, *outgoing = args[1:]
+                call = ApiCall(outgoing)
+                if call.files or api_path(call.endpoint) != "graphql":
+                    return 2
+                _check_graphql(call, outgoing, marker)
+            except ValueError:
+                return 2
+            print("SHIPYARD-STAMP-VERIFIED")
+            return 0
         try:
             result = rewrite(args)
         except Exception as error:  # noqa: BLE001 - a request it cannot vouch for is refused

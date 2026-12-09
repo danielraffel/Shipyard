@@ -312,7 +312,6 @@ pub(crate) struct ClaimIdentity {
 /// A value in an identity marker: the characters ghapp's stamper writes.
 fn identity_token(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= 128
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._:@/-".contains(&b))
@@ -354,10 +353,13 @@ fn claim_identity(comment: &ClaimComment<'_>) -> Option<ClaimIdentity> {
     if comment.edited || !comment.fleet_bot {
         return None;
     }
-    let mut markers = comment
-        .body
-        .lines()
-        .filter(|line| line.to_ascii_lowercase().contains("shipyard-identity"));
+    let mut markers = comment.body.lines().filter(|line| {
+        line.trim_start().strip_prefix("<!--").is_some_and(|text| {
+            text.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("shipyard-identity:")
+        })
+    });
     let line = markers.next()?;
     if markers.next().is_some() {
         return None;
@@ -701,6 +703,25 @@ mod tests {
                 provider: "codex".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn ordinary_prose_does_not_count_as_an_identity_marker() {
+        let comment = ClaimComment {
+            id: 17,
+            at: "2026-12-05T20:00:00Z",
+            body: "<!-- shipyard-identity: agent=a session=s host=h provider=p -->\nrepair-claim: a until 2099-01-01T00:00Z\nThe shipyard-identity marker belongs above the claim.",
+            edited: false,
+            fleet_bot: true,
+        };
+        assert!(claim_identity(&comment).is_some());
+    }
+
+    #[test]
+    fn identity_accepts_long_tokens_supported_by_the_stamper() {
+        let session = "s".repeat(129);
+        let fields = format!("agent=a session={session} host=h provider=p");
+        assert_eq!(parse_identity_fields(&fields).unwrap().session, session);
     }
 
     #[test]

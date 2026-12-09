@@ -431,12 +431,13 @@ metadata", read from the final trailer paragraph in the canonical form, and
 only after every claim decision for the push is made, so those optional reads
 never spend the time a later ref's check needs.
 
-A claim's identity marker counts only when it is the canonical marker on a
-line of its own, appears once, and sits on a comment that was never edited
-(an edit keeps the author, so the marker may be anyone's text). Any other
-marker is "unknown". Comment writes need the stamper's versioned (`V3`)
-answer carrying the marker; a missing, non-executable or older stamper refuses
-the write.
+The fence displays a claim's identity marker when it appears once in
+canonical form on its own line, GitHub reports equal creation and update
+timestamps, and the author has type `Bot` and login `shipyard-local[bot]` or
+`shipyard-review[bot]`. GitHub timestamps have one-second resolution, so
+the display labels the marker as unverified comment text. Other markers
+are treated as unknown. Comment writes require a versioned (`V3`)
+stamper response carrying the marker.
 
 ## Rollback
 

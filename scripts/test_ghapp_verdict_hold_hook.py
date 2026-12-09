@@ -20,16 +20,16 @@ HERE = pathlib.Path(__file__).resolve().parent
 HOOK = HERE / "ghapp_verdict_hold_hook.py"
 
 
-def _load_hook():
+def _load_script(path):
     import importlib.util
-    spec = importlib.util.spec_from_file_location("ghapp_verdict_hold_hook", HOOK)
+    spec = importlib.util.spec_from_file_location(path.stem, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-hook = _load_hook()
+hook = _load_script(HOOK)
 REMOVAL = HERE / "ghapp_queue_removal_guard.py"
 HEAD = "a" * 40
 OLD = "b" * 40
@@ -217,7 +217,7 @@ class VerdictHoldHook(unittest.TestCase):
                                       "body": "see inline"}), encoding="utf-8")
         forms = [
             ["api", "-X", "POST", "repos/o/r/issues/7/comments", "-f",
-             f"body=verdict: HOLD head:{HEAD}"],
+             f"body=@reviewer Holding.\nverdict: HOLD head:{HEAD}"],
             ["api", "repos/o/r/issues/7/comments", "-F", f"body=@{body_file}"],
             ["pr", "comment", "7", "--repo", "o/r", "--body-file", str(body_file)],
             ["pr", "comment", "7", "--body", f"verdict: HOLD head:{HEAD}"],
@@ -295,10 +295,14 @@ class VerdictHoldHook(unittest.TestCase):
 
 class HoldHeadWidths(unittest.TestCase):
     def test_uppercase_40_and_64_hex_hold_heads_are_recognised_and_lowered(self) -> None:
+        stamper = _load_script(HERE / "ghapp_verdict_session_stamp.py")
         for width in (40, 64):
             head = "AB" * (width // 2)
             body = f"reason\nverdict: HOLD head: {head}"
             self.assertEqual(hook.hold_head(body), head.lower())
+            stamped = stamper.stamped(body, comment=True)
+            self.assertEqual(hook.hold_head(stamped), head.lower())
+            self.assertIsNone(stamper.marker_verdict(stamped))
 
     def test_hold_heads_of_any_other_width_are_rejected(self) -> None:
         for width in (41, 63, 65):

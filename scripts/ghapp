@@ -1783,16 +1783,10 @@ if [[ ( "${1:-}" == "pr" || "${1:-}" == "issue" ) && "${2:-}" == "close" ]]; the
     fi
 fi
 
-# Guards must prove live state with the exact App token that will execute the
-# command. They still run before native gh, so a refusal remains authoritative.
-if [[ "${1:-}" == "pr" && "${2:-}" == "merge" && -x "$guards/merge-guard" ]]; then
-    PATH="$trusted_path" "$guards/merge-guard" "$@" || exit 1
-fi
 if [[ ! -f "$close_guard" || ! -x "$close_guard" ]]; then
     echo "ghapp: required PR-close guard is unavailable" >&2
     exit 1
 fi
-PATH="$trusted_path" "$close_guard" "${guard_arguments[@]}" || exit 1
 
 # Whether this request can land a pull request (arm, enqueue, merge) or take
 # one out of the queue (dequeue, disarm). Prints `landing`, `removal`, both,
@@ -1952,11 +1946,6 @@ ghapp_queue_mutation_kinds() {
 ghapp_guard_usable() {
     [[ -f "$1" && -r "$1" && -x "$1" ]]
 }
-# The guards judge the request they are handed. For an `api` request they run
-# a second time when the stamper changed it (a typed GraphQL query read from a
-# caller-owned file, or an `--input`, becomes an inline field): once on the
-# caller's request and once on the final request gh will send, so no guard
-# approves bytes that gh then reads differently.
 ghapp_run_queue_guards() {
     local kinds
     kinds="$(ghapp_queue_mutation_kinds "$@")"
@@ -1985,8 +1974,6 @@ ghapp_run_queue_guards() {
         PATH="$trusted_path" "$guards/branch-refresh-guard" "$@" || exit 1
     fi
 }
-ghapp_pre_guard_args=("$@")
-ghapp_run_queue_guards "$@"
 # A verdict comment gets a `<!-- session: <host>/<session>[ agent: <id>] -->`
 # line above its marker from the verdict-session-stamp guard, so
 # queue-arm-guard can tell which session approved. The stamp is the only
@@ -2146,6 +2133,104 @@ ghapp_stamp_text_refusal() {
     return 0
 }
 
+# Parse API options before stamping for the unavailable-stamper fallback, and
+# again on the outgoing arguments for identity and dispatch checks.
+ghapp_parse_api_request() {
+    local endpoint="" method="" next="" argument flag value ended=0
+    ghapp_api_write=0
+    ghapp_api_mutable=0
+    ghapp_api_uncertain=0
+    ghapp_api_query=""
+    ghapp_api_queries=0
+    ghapp_api_plain_query=1
+    ghapp_api_body=""
+    ghapp_api_bodies=0
+    ghapp_api_event=""
+    local has_fields=0 raw_body_at=0
+    for argument in "${@:2}"; do
+        if [[ -n "$next" ]]; then
+            flag="$next"
+            value="$argument"
+            next=""
+        elif [[ "$ended" == 1 ]]; then
+            [[ -n "$endpoint" ]] || endpoint="$argument"
+            continue
+        else
+            case "$argument" in
+                --) ended=1; continue ;;
+                -X|--method|-f|--raw-field|-F|--field|--input|-H|--header|\
+                --jq|-q|--template|-t|--preview|-p|--hostname|--cache)
+                    next="$argument"; continue ;;
+                --*=*) flag="${argument%%=*}"; value="${argument#*=}" ;;
+                -[XfFHqtp]?*) flag="${argument:0:2}"; value="${argument:2}"; value="${value#=}" ;;
+                -i|--include|--paginate|--silent|--slurp|--verbose|--allow-escape-sequences|-h|--help) continue ;;
+                -*) ghapp_api_uncertain=1; continue ;;
+                *) [[ -n "$endpoint" ]] || endpoint="$argument"; continue ;;
+            esac
+        fi
+        case "$flag" in
+            -X|--method) method="$value" ;;
+            --input) has_fields=1; ghapp_api_mutable=1; ghapp_api_plain_query=0 ;;
+            -f|--raw-field|-F|--field)
+                has_fields=1
+                if [[ "$flag" == -F || "$flag" == --field ]]; then
+                    case "${value#*=}" in
+                        *'{owner}'*|*'{repo}'*|*'{branch}'*) ghapp_api_mutable=1 ;;
+                    esac
+                fi
+                case "$flag:$value" in
+                    -f:body=@*|--raw-field:body=@*) raw_body_at=1 ;;
+                    *) [[ "${value#*=}" != @* ]] || ghapp_api_mutable=1 ;;
+                esac
+                case "$value" in
+                    query=*)
+                        ghapp_api_queries=$((ghapp_api_queries + 1))
+                        ghapp_api_query="${value#query=}"
+                        [[ "$flag" == -f || "$flag" == --raw-field ]] || ghapp_api_plain_query=0
+                        case "$ghapp_api_query" in
+                            @*|*[Mm][Uu][Tt][Aa][Tt][Ii][Oo][Nn]*|*'\'[uU]*|*'"""'*)
+                                ghapp_api_plain_query=0 ;;
+                            query*|"{"*|" "*|$'\t'*) ;;
+                            *) ghapp_api_plain_query=0 ;;
+                        esac ;;
+                    event=*) ghapp_api_event="${value#event=}" ;;
+                    body=*)
+                        ghapp_api_bodies=$((ghapp_api_bodies + 1))
+                        ghapp_api_body="${value#body=}" ;;
+                esac ;;
+            -H|--header|--jq|-q|--template|-t|--preview|-p|--hostname|--cache) ;;
+            *) ghapp_api_uncertain=1 ;;
+        esac
+    done
+    [[ -z "$next" ]] || ghapp_api_uncertain=1
+    ghapp_route="${endpoint%%#*}"
+    [[ "$ghapp_route" != *\?* ]] || ghapp_api_uncertain=1
+    ghapp_route="${ghapp_route%%\?*}"
+    ghapp_route="${ghapp_route#https://*/api/v3/}"
+    ghapp_route="${ghapp_route#https://api.github.com/}"
+    while [[ "$ghapp_route" == /* ]]; do ghapp_route="${ghapp_route#/}"; done
+    while [[ "$ghapp_route" == */ ]]; do ghapp_route="${ghapp_route%/}"; done
+    # The GraphQL guards can open raw variables as files. REST guards do not
+    # read the raw body, which can start with a literal mention.
+    if [[ "$ghapp_route" == graphql && "$raw_body_at" == 1 ]]; then
+        ghapp_api_mutable=1
+    fi
+    case "$method" in
+        "") ghapp_api_write="$has_fields" ;;
+        [Gg][Ee][Tt]) ;;
+        *) ghapp_api_write=1 ;;
+    esac
+}
+
+ghapp_verify_graphql_comment() {
+    local answer
+    IFS= read -r -t "$ghapp_stamp_deadline" answer < <(
+        exec </dev/null 2>/dev/null
+        SHIPYARD_STAMP_DEADLINE_SECONDS="$ghapp_stamp_deadline" PATH="$trusted_path" \
+            "$guards/verdict-session-stamp" --verify-graphql-comment "$@" || true
+    ) && [[ "$answer" == SHIPYARD-STAMP-VERIFIED ]]
+}
+
 case "${1:-} ${2:-}" in
     "pr create"|"pr edit"|"issue create"|"issue edit"|" ") ghapp_stamp_check=0 ;;
     *) ghapp_stamp_check=1 ;;
@@ -2155,94 +2240,23 @@ case "${1:-} ${2:-}" in
     "pr comment"|"issue comment"|"pr review"|"pr close"|"issue close"|"pr reopen"|"issue reopen")
         ghapp_comment_write=1 ;;
     "api "*)
-        # When the stamper gives no answer at all, an `api` write is refused
-        # unless its ROUTE is one of the busy, comment-free paths below
-        # (labels, statuses, reruns, merges, git data), so the steward does not
-        # stall on the stamper's health. Only the parsed endpoint and method
-        # decide that: never a field value, a payload or an output filter. A
-        # request whose endpoint cannot be read with certainty is a comment
-        # write. When the stamper does answer, it judges every request, and a
-        # refusal always stands.
-        ghapp_sends_body=0
-        ghapp_endpoint=""
-        ghapp_method=""
-        ghapp_uncertain=0
-        ghapp_query_fields=0
-        ghapp_query_plain=1
-        ghapp_next=""
-        for ghapp_argument in "${@:2}"; do
-            case "$ghapp_next" in
-                method) ghapp_method="$ghapp_argument"; ghapp_next=""; continue ;;
-                body|typedbody) ghapp_sends_body=1
-                      case "$ghapp_argument" in
-                          query=*) ghapp_query_fields=$((ghapp_query_fields + 1))
-                              ghapp_query_value="${ghapp_argument#query=}"
-                              # Only a raw (-f) query is immutable text. A typed
-                              # (-F) query is read from a file or has `{owner}`
-                              # placeholders expanded by gh after this
-                              # classification, so it is never plain.
-                              [[ "$ghapp_next" == typedbody ]] && ghapp_query_plain=0
-                              case "$ghapp_query_value" in
-                                  @*) ghapp_query_plain=0 ;;
-                                  *[Mm][Uu][Tt][Aa][Tt][Ii][Oo][Nn]*|*'\'[uU]*|*'"""'*) ghapp_query_plain=0 ;;
-                              esac
-                              case "$ghapp_query_value" in
-                                  query*|"{"*|" "*|"	"*) ;;
-                                  *) ghapp_query_plain=0 ;;
-                              esac ;;
-                      esac
-                      ghapp_next=""
-                      continue ;;
-                input) ghapp_sends_body=1; ghapp_query_plain=0; ghapp_next=""; continue ;;
-                skip) ghapp_next=""; continue ;;
-            esac
-            case "$ghapp_argument" in
-                -X|--method) ghapp_next=method ;;
-                -f|--raw-field) ghapp_next=body ;;
-                -F|--field) ghapp_next=typedbody ;;
-                --input) ghapp_next=input ;;
-                -H|--header|--jq|-q|--template|-t|--preview|-p|--hostname|--cache) ghapp_next=skip ;;
-                -i|--include|--paginate|--silent|--slurp|--verbose|-h|--help) ;;
-                --method=*) ghapp_method="${ghapp_argument#--method=}" ;;
-                -X?*) ghapp_method="${ghapp_argument#-X}" ;;
-                -f?*|-F?*|--field=*|--raw-field=*|--input=*) ghapp_sends_body=1; ghapp_query_plain=0 ;;
-                --jq=*|--header=*|--template=*|--preview=*|--hostname=*|--cache=*|-q?*|-H?*|-t?*|-p?*) ;;
-                -*) ghapp_uncertain=1 ;;
-                *) [[ -n "$ghapp_endpoint" ]] || ghapp_endpoint="$ghapp_argument" ;;
-            esac
-        done
-        [[ -z "$ghapp_next" ]] || ghapp_uncertain=1
-        ghapp_route="${ghapp_endpoint%%#*}"
-        ghapp_route_query="${ghapp_route#*\?}"
-        [[ "$ghapp_route_query" != "$ghapp_route" ]] && ghapp_uncertain=1
-        ghapp_route="${ghapp_route%%\?*}"
-        ghapp_route="${ghapp_route#https://*/api/v3/}"
-        ghapp_route="${ghapp_route#/}"
-        ghapp_route="${ghapp_route%/}"
-        case "$ghapp_method" in
-            "") [[ "$ghapp_sends_body" == 1 ]] && ghapp_comment_write=1 || ghapp_comment_write=0 ;;
-            [Gg][Ee][Tt]) ghapp_comment_write=0 ;;
-            *) ghapp_comment_write=1 ;;
-        esac
+        ghapp_parse_api_request "$@"
         if [[ "$ghapp_route" == graphql ]]; then
-            # A query (one inline field that reads as one, with no file, escape
-            # or block string) is no write; anything else is judged by the
-            # stamper alone.
             ghapp_comment_write=1
-            if [[ "$ghapp_query_fields" == 1 && "$ghapp_query_plain" == 1 && "$ghapp_uncertain" == 0 ]]; then
+            if [[ "$ghapp_api_queries" == 1 && "$ghapp_api_plain_query" == 1 &&
+                  "$ghapp_api_uncertain" == 0 ]]; then
                 ghapp_comment_write=0
             fi
-        elif [[ "$ghapp_comment_write" == 1 ]]; then
+        else
+            ghapp_comment_write="$ghapp_api_write"
             case "$ghapp_route" in
                 *%*|*..*|*//*) ;;
                 repos/*/*/labels|repos/*/*/labels/*|repos/*/*/issues/*/labels|repos/*/*/issues/*/labels/*|\
                 repos/*/*/statuses/*|repos/*/*/actions/*|repos/*/*/git/*|repos/*/*/pulls/*/merge|\
                 repos/*/*/check-runs|repos/*/*/check-runs/*|repos/*/*/dispatches|repos/*/*/merges)
-                    [[ "$ghapp_uncertain" == 1 ]] || ghapp_comment_write=0 ;;
+                    [[ "$ghapp_api_uncertain" == 1 ]] || ghapp_comment_write=0 ;;
             esac
         fi
-        unset ghapp_sends_body ghapp_method ghapp_next ghapp_endpoint ghapp_route_query \
-            ghapp_uncertain ghapp_query_fields ghapp_query_plain ghapp_query_value ghapp_argument
         ;;
 esac
 if [[ "$ghapp_stamp_check" == 1 ]]; then
@@ -2318,6 +2332,24 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
             else
                 set --
             fi
+            if [[ "${1:-}" == api ]]; then
+                ghapp_parse_api_request "$@"
+                ghapp_graphql_comment='(^|[^_a-zA-Z0-9])addComment([^_a-zA-Z0-9]|$)'
+                ghapp_rest_comment='^(repos/[^/]+/[^/]+|repositories/[0-9]+)/(issues/([0-9]+/comments|comments/[0-9]+)|pulls/([0-9]+/(comments|reviews)(/.*)?|comments/[0-9]+))$'
+                if [[ "$ghapp_route" == graphql && "$ghapp_api_plain_query" == 0 &&
+                      "$ghapp_api_query" =~ $ghapp_graphql_comment ]]; then
+                    ghapp_comment_write=1
+                    ghapp_verify_graphql_comment "$ghapp_ident" "$@" || ghapp_answered=0
+                elif [[ "$ghapp_api_write" == 1 && "$ghapp_route" =~ $ghapp_rest_comment &&
+                        ( "$ghapp_api_bodies" != 0 || "$ghapp_api_event" == COMMENT ||
+                          "$ghapp_api_event" == REQUEST_CHANGES ) ]]; then
+                    ghapp_comment_write=1
+                    if [[ "$ghapp_api_bodies" != 1 || "$ghapp_ident" == "-" ||
+                          "$ghapp_api_body" != *"$ghapp_ident"* ]]; then
+                        ghapp_answered=0
+                    fi
+                fi
+            fi
             # The identity the stamper reports must be on the outgoing request
             # and must be the one this run computed.
             if [[ "$ghapp_ident" != "-" ]]; then
@@ -2355,16 +2387,7 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
             # opens gh's editor and posts text the stamper never saw, so it
             # is no answer either, except the two that take no text.
             if [[ "$ghapp_ident" == "-" && "$ghapp_comment_write" == 1 ]]; then
-                if [[ "${1:-}" == api ]]; then
-                    case "${ghapp_route:-}" in
-                        *[Cc][Oo][Mm][Mm][Ee][Nn][Tt]*|*[Rr][Ee][Vv][Ii][Ee][Ww]*|*[Rr][Ee][Pp][Ll][Ii]*|*[Dd][Ii][Ss][Mm][Ii][Ss][Ss]*|*%*)
-                            for ghapp_arg in "$@"; do
-                                case "$ghapp_arg" in
-                                    -f|-F|--field|--raw-field|--input) ghapp_answered=0 ;;
-                                esac
-                            done ;;
-                    esac
-                else
+                if [[ "${1:-}" != api ]]; then
                     ghapp_text_free=0
                     ghapp_has_body=0
                     for ghapp_arg in "$@"; do
@@ -2407,6 +2430,21 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
             "verdict or ruling NOT posted, retry." >&2
         exit 1
     fi
+    if [[ "${1:-}" == api ]]; then
+        ghapp_parse_api_request "$@"
+        # The stamper may inline a query or a comment body. Refuse any
+        # remaining file reference or late expansion on a guarded route.
+        # Some guards interpret even raw values beginning with @ as paths.
+        ghapp_guarded_rest='^(repos/[^/]+/[^/]+|repositories/[0-9]+)/(pulls|issues)/([0-9]+($|/)|comments/)'
+        if [[ "$ghapp_route" == graphql ||
+              ( "$ghapp_api_write" == 1 && "$ghapp_route" =~ $ghapp_guarded_rest ) ]]; then
+            if [[ "$ghapp_api_mutable" == 1 || "$ghapp_route" == *'{'* ]]; then
+                [[ -z "$ghapp_stdin_file" ]] || /bin/rm -f -- "$ghapp_stdin_file"
+                echo "ghapp: refused: guarded API requests require inline fields and a resolved endpoint" >&2
+                exit 1
+            fi
+        fi
+    fi
     if ! ghapp_stamp_reason="$(ghapp_stamp_text_refusal stamp "$ghapp_own_stamp" "$@")"; then
         [[ -z "$ghapp_stdin_file" ]] || /bin/rm -f -- "$ghapp_stdin_file"
         echo "ghapp: refused: $ghapp_stamp_reason; only ghapp's stamper writes a" \
@@ -2433,72 +2471,6 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
     unset ghapp_stamped ghapp_stamp_item ghapp_stamp_count ghapp_stdin_file ghapp_args \
         ghapp_previous ghapp_index ghapp_arg ghapp_new ghapp_restore ghapp_own_stamp \
         ghapp_stamp_reason ghapp_answered ghapp_stamp_deadline
-fi
-unset ghapp_stamp_check ghapp_route
-if [[ "${1:-}" == api ]]; then
-    ghapp_final_args=("$@")
-    # Only when the stamper pinned a caller-owned source (a typed query read
-    # from a file, or an `--input`): any other rewrite leaves the bytes the
-    # guards judged, and a second pass would spend a one-shot internal
-    # authorization the first pass consumed.
-    ghapp_pinned=0
-    ghapp_previous_arg=""
-    for ghapp_arg in "${ghapp_pre_guard_args[@]}"; do
-        case "$ghapp_previous_arg|$ghapp_arg" in
-            "-F|query="*|"--field|query="*) ghapp_pinned=1 ;;
-        esac
-        case "$ghapp_arg" in
-            --input|--input=*) ghapp_pinned=1 ;;
-        esac
-        ghapp_previous_arg="$ghapp_arg"
-    done
-    if [[ "$ghapp_pinned" == 1 && \
-          "$(printf '%s\0' "${ghapp_pre_guard_args[@]}")" != "$(printf '%s\0' "${ghapp_final_args[@]}")" ]]; then
-        ghapp_run_queue_guards "$@"
-    fi
-    unset ghapp_pinned ghapp_previous_arg ghapp_arg
-    unset ghapp_final_args
-fi
-unset ghapp_pre_guard_args
-
-# When the protected base enables durable reviewer claims, a verdict must be
-# published only by the reviewer that currently owns the exact-head claim.
-# This runs after the stamper has rewritten the body and before native gh sees
-# it. The guard is optional for older installations; `shipyard guards install`
-# installs the exact copy bundled with this release.
-if [[ -x "$guards/reviewer-claim-guard" ]]; then
-    PATH="$trusted_path" SHIPYARD_GHAPP_SHIPYARD_BINARY="$shipyard_binary" \
-        "$guards/reviewer-claim-guard" "$@" || exit 1
-fi
-# A HOLD makes its head un-approvable, so an APPROVE of a held head would only
-# make the pull request look approved. This guard refuses that APPROVE, and a
-# verdict contradicting the same session's opposite verdict on the same head
-# within ten minutes. It reads the final, stamped request. Optional for older
-# installations, like the reviewer-claim guard.
-if [[ -x "$guards/verdict-contradiction-guard" ]]; then
-    PATH="$trusted_path" "$guards/verdict-contradiction-guard" "$@" || exit 1
-fi
-# Optional, and never a refusal. It runs after every refusing guard (the
-# contradiction guard can refuse a HOLD), so a refused HOLD never disarms: before a `verdict: HOLD head:<sha>` comment or
-# a REQUEST_CHANGES review posts, it dequeues or disarms that pull request when
-# it is queued or armed at exactly that head (only on a host that turns
-# `hold-disarms` on). A HOLD on an already-armed head otherwise merged anyway.
-if [[ -x "$guards/verdict-hold-hook" ]]; then
-    PATH="$trusted_path" "$guards/verdict-hold-hook" "$@" || true
-fi
-
-if [[ "${1:-}" == "release" && "${2:-}" == "upload" && \
-      -n "${release_upload_stage_dir:-}" ]]; then
-    release_upload_args=(release upload "$release_upload_canonical_tag" \
-        "${release_upload_staged_assets[@]}" --repo "$repo")
-    if [[ "${release_upload_replace_existing:-0}" == 1 ]]; then
-        # The public grammar does not expose native `--clobber`. This explicit
-        # release-only capability is admitted only after the same exact-tag,
-        # explicit-repository, regular-file staging checks above.
-        release_upload_args+=(--clobber)
-    fi
-    "$gh_binary" "${release_upload_args[@]}"
-    exit 0
 fi
 
 # Output that can carry terminal escape sequences is printed with them
@@ -2539,6 +2511,57 @@ if [[ "$ghapp_sanitize" == 1 && ( "${1:-}" == "api" || "${1:-} ${2:-}" == "pr di
             set -- pr diff --allow-escape-sequences "${@:3}"
         fi
     fi
+fi
+
+# Authorize the final request with the token native gh will use.
+if [[ "${1:-}" == "pr" && "${2:-}" == "merge" && -x "$guards/merge-guard" ]]; then
+    PATH="$trusted_path" "$guards/merge-guard" "$@" || exit 1
+fi
+if [[ "${1:-}" == api ]]; then
+    guard_arguments=("$@")
+fi
+unset ghapp_stamp_check ghapp_route
+PATH="$trusted_path" "$close_guard" "${guard_arguments[@]}" || exit 1
+ghapp_run_queue_guards "$@"
+
+# When the protected base enables durable reviewer claims, a verdict must be
+# published only by the reviewer that currently owns the exact-head claim.
+# This runs after the stamper has rewritten the body and before native gh sees
+# it. The guard is optional for older installations; `shipyard guards install`
+# installs the exact copy bundled with this release.
+if [[ -x "$guards/reviewer-claim-guard" ]]; then
+    PATH="$trusted_path" SHIPYARD_GHAPP_SHIPYARD_BINARY="$shipyard_binary" \
+        "$guards/reviewer-claim-guard" "$@" || exit 1
+fi
+# A HOLD makes its head un-approvable, so an APPROVE of a held head would only
+# make the pull request look approved. This guard refuses that APPROVE, and a
+# verdict contradicting the same session's opposite verdict on the same head
+# within ten minutes. It reads the final, stamped request. Optional for older
+# installations, like the reviewer-claim guard.
+if [[ -x "$guards/verdict-contradiction-guard" ]]; then
+    PATH="$trusted_path" "$guards/verdict-contradiction-guard" "$@" || exit 1
+fi
+# Optional, and never a refusal. It runs after every refusing guard (the
+# contradiction guard can refuse a HOLD), so a refused HOLD never disarms: before a `verdict: HOLD head:<sha>` comment or
+# a REQUEST_CHANGES review posts, it dequeues or disarms that pull request when
+# it is queued or armed at exactly that head (only on a host that turns
+# `hold-disarms` on). A HOLD on an already-armed head otherwise merged anyway.
+if [[ -x "$guards/verdict-hold-hook" ]]; then
+    PATH="$trusted_path" "$guards/verdict-hold-hook" "$@" || true
+fi
+
+if [[ "${1:-}" == "release" && "${2:-}" == "upload" && \
+      -n "${release_upload_stage_dir:-}" ]]; then
+    release_upload_args=(release upload "$release_upload_canonical_tag" \
+        "${release_upload_staged_assets[@]}" --repo "$repo")
+    if [[ "${release_upload_replace_existing:-0}" == 1 ]]; then
+        # The public grammar does not expose native `--clobber`. This explicit
+        # release-only capability is admitted only after the same exact-tag,
+        # explicit-repository, regular-file staging checks above.
+        release_upload_args+=(--clobber)
+    fi
+    "$gh_binary" "${release_upload_args[@]}"
+    exit 0
 fi
 
 ghapp_neutralize_file() {

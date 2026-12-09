@@ -1095,6 +1095,18 @@ fn a_live_claim_check_labels_the_head_commit_trailer_as_metadata() {
 }
 
 #[test]
+fn an_expired_claim_skips_head_commit_diagnostics() {
+    let github = FakeGitHub::new(&[(1, "2026-11-16T18:17:00Z", INCIDENT)]);
+    let (outcome, _) = run(&github, &on(Some("team-lead")), at(23, 0));
+    assert_eq!(outcome.fence, Fence::Allow);
+    assert_eq!(
+        github.calls.get(),
+        2,
+        "only the PR list and comments are read"
+    );
+}
+
+#[test]
 fn only_a_real_trailer_is_a_head_commit_identity() {
     let id = "agent=a session=s host=h provider=p";
     let want = Some(format!("Agent-Identity: {id}"));

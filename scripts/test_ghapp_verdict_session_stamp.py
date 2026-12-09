@@ -609,18 +609,17 @@ class GhappStampWiring(unittest.TestCase):
                 self.assertEqual(rest, b"", "nothing is left for gh to read")
 
     def test_a_stdin_body_the_stamper_leaves_alone_still_reaches_gh(self) -> None:
-        # A request the stamper takes no part in is spooled for the stamp
-        # check, then handed back untouched.
         note = b"a plain note\r\n"
-        for args, expected in (
-            (["api", "repos/o/r/pulls/5/merge", "--input", "-"],
-             ["api", "repos/o/r/pulls/5/merge", "--input", "-"]),
-            (["pr", "merge", "5", "--body-file", "-"], ["pr", "merge", "5", "--body-file", "-"]),
-        ):
-            with self.subTest(args=args):
-                out, rest = self.run_ghapp(args, note)
-                self.assertEqual(out, expected)
-                self.assertEqual(rest, note)
+        args = ["pr", "merge", "5", "--body-file", "-"]
+        out, rest = self.run_ghapp(args, note)
+        self.assertEqual(out, args)
+        self.assertEqual(rest, note)
+
+    def test_rest_merge_rejects_json_from_stdin(self) -> None:
+        args = ["api", "repos/o/r/pulls/5/merge", "--input", "-"]
+        code, out, _, err = self.run_wrapper(args, stdin=b'{"sha":"fixture"}')
+        self.assertEqual((code, out), (1, []), err)
+        self.assertIn("guarded API requests require inline fields", err)
 
     def run_wrapper(self, args: list[str], *, stamper: str | None = None,
                     stdin: bytes = b"", env: dict[str, str] | None = None,
@@ -1476,7 +1475,8 @@ class GhappStampWiring(unittest.TestCase):
                 with self.subTest(args=args[3:]):
                     code, out, _, err = self.run_wrapper(args, stdin=stdin)
                     self.assertEqual(code, 1 if refused else 0, err)
-                    self.assertRegex(err, "carries session stamp text|may not mix --input")
+                    self.assertRegex(err, "carries session stamp text|may not mix --input|"
+                                     "guarded API requests require inline fields")
                     self.assertTrue(refused)
 
     def test_a_comment_endpoint_however_spelled_is_a_comment(self) -> None:
@@ -1943,50 +1943,6 @@ class GhappStampWiring(unittest.TestCase):
             out = stamp.rewrite(["api", "graphql", "--input", str(path)])
             self.assertNotIn("--input", out)
             self.assertIn("query=query { viewer { login } }", out)
-
-    def test_the_queue_guards_run_again_on_the_request_gh_will_send(self) -> None:
-        # 1995-r3-f2: a guard that approved a caller-owned file's bytes must
-        # also judge the final request, in which the file is pinned inline.
-        ghapp = (SCRIPT.parent / "ghapp").read_text(encoding="utf-8")
-        start = ghapp.index("ghapp_guard_usable() {")
-        mid = ghapp.index('ghapp_run_queue_guards "$@"\n', start) + len('ghapp_run_queue_guards "$@"\n')
-        again = ghapp.index('if [[ "${1:-}" == api ]]; then\n    ghapp_final_args', mid)
-        end = ghapp.index("unset ghapp_pre_guard_args\n", again) + len("unset ghapp_pre_guard_args\n")
-        with tempfile.TemporaryDirectory() as scratch:
-            guards = pathlib.Path(scratch)
-            log = guards / "log"
-            for name in ("queue-removal-guard", "queue-arm-guard", "branch-refresh-guard"):
-                (guards / name).write_text(
-                    f'#!/bin/sh\necho "{name} $*" >> "{log}"\n', encoding="utf-8")
-                (guards / name).chmod(0o755)
-            script = ("set -euo pipefail\nguards=\"$1\"; shift\ntrusted_path=/usr/bin:/bin\n"
-                      "ghapp_queue_mutation_kinds() { :; }\n"
-                      + ghapp[start:mid]
-                      + 'if [[ "$1" == api ]]; then set -- api graphql --raw-field "query=pinned"; fi\n'
-                      + ghapp[again:end])
-            subprocess.run(["/bin/bash", "-c", script, "ghapp", str(guards), "api", "graphql",
-                            "--input", "q.json"], check=True, capture_output=True)
-            lines = log.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines), 6, lines)
-            self.assertIn("query=pinned", lines[-1])
-            self.assertIn("--input", lines[0])
-            # An unchanged request is judged once.
-            log.unlink()
-            script = script.replace('if [[ "$1" == api ]]; then set -- api graphql --raw-field "query=pinned"; fi\n', "")
-            subprocess.run(["/bin/bash", "-c", script, "ghapp", str(guards), "api", "graphql",
-                            "-f", "query=x"], check=True, capture_output=True)
-            self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 3)
-            # A rewrite that pins no caller-owned source (an attached filter
-            # split in two) never spends a second one-shot authorization.
-            log.unlink()
-            script2 = script.replace('"api", "graphql"', '"api", "graphql"')
-            subprocess.run(["/bin/bash", "-c", script2.replace(
-                'ghapp_run_queue_guards "$@"\nif [[ "${1:-}" == api ]]; then',
-                'ghapp_run_queue_guards "$@"\nset -- api graphql -f query=x --jq .a\nif [[ "${1:-}" == api ]]; then', 1),
-                "ghapp", str(guards), "api", "graphql", "-f", "query=x", "--jq=.a"],
-                check=True, capture_output=True)
-            self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 3)
-
 
 if __name__ == "__main__":
     unittest.main()

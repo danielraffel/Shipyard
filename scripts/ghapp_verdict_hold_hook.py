@@ -166,10 +166,14 @@ def _read(path: str) -> str:
 
 
 def _field(args: list[str], name: str) -> str | None:
-    for value in PARSER.option_values(args, {"-f", "-F", "--field", "--raw-field"}):
-        if value.startswith(f"{name}="):
-            text = value[len(name) + 1:]
-            return _read(text[1:]) if text.startswith("@") else text
+    for index, arg in enumerate(args):
+        flag = arg.partition("=")[0] if arg.startswith("--") else arg[:2]
+        if flag not in ("-f", "-F", "--field", "--raw-field"):
+            continue
+        values = PARSER.option_values(args[index:index + 2], {flag})
+        if values and values[0].startswith(f"{name}="):
+            text = values[0][len(name) + 1:]
+            return _read(text[1:]) if flag in ("-F", "--field") and text.startswith("@") else text
     return None
 
 
