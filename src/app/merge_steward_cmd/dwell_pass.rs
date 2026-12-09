@@ -285,6 +285,8 @@ pub(super) fn page_lead(
     )
 }
 
+pub(super) type MarkerSocketAllowed<'a> = dyn Fn(&str) -> Result<bool, String> + 'a;
+
 /// Everything one repository's dwell step reads.
 pub(super) struct DwellInput<'a> {
     pub observation: &'a RepoObservation,
@@ -303,7 +305,7 @@ pub(super) struct DwellInput<'a> {
     /// Live PR read for a capped direct page candidate, after native arming.
     pub read_page_pr: &'a dyn Fn(u64) -> Result<Value, String>,
     /// Apply the relay's configured socket allowlist to body markers.
-    pub marker_socket_allowed: &'a dyn Fn(&str) -> Result<bool, String>,
+    pub marker_socket_allowed: &'a MarkerSocketAllowed<'a>,
     pub now: DateTime<Utc>,
     /// Shared deadline for GitHub-writing acts and relay operations.
     pub deadline: Option<Instant>,
@@ -723,10 +725,10 @@ pub(super) fn run(
             }
         }
         report.overdue.extend(owner_notices);
-        state.owner_relay_pages = owner_pages;
         state
             .probed_lead_pages
-            .retain(|page| pending.contains(page));
+            .retain(|page| pending.contains(page) || owner_pages.contains(page));
+        state.owner_relay_pages = owner_pages;
         state.pending_lead_pages = pending;
     }
     ledger.dwell.insert(repo_key.clone(), state);
@@ -816,14 +818,16 @@ fn page_escalations(
         let key = page_key(row);
         let range = page_levels(&key, u32::MAX);
         if pending.range(range.clone()).next().is_none()
-            && row.owner.role == "author"
-            && state
-                .owner_relay_pages
-                .range(range.clone())
-                .next()
-                .is_some()
+            && let Some(page) = state.owner_relay_pages.range(range.clone()).next()
         {
-            replays.push((index, key));
+            let row_index = if page.level == row.level {
+                index
+            } else {
+                let row_index = rows.len() + retries.len();
+                retries.push(retry_row(row, page.level));
+                row_index
+            };
+            replays.push((row_index, page.clone()));
         }
         for page in pending.range(range) {
             if page.level == row.level {
@@ -843,18 +847,22 @@ fn page_escalations(
         .probed_lead_pages;
     // Keep the normal ranking within each group, but let every pending page
     // get a probe before another sweep starts.
-    if pages.iter().all(|(_, page)| probed.contains(page)) {
+    if pages
+        .iter()
+        .chain(&replays)
+        .all(|(_, page)| probed.contains(page))
+    {
         probed.clear();
     }
-    pages.sort_by_key(|(_, page)| probed.contains(page));
-    let mut routes = Routes::new();
-    let mut owner_reads = BTreeMap::new();
-    for (index, (row_index, page, replay)) in pages
+    let mut candidates: Vec<_> = pages
         .into_iter()
         .map(|(row, page)| (row, page, false))
         .chain(replays.into_iter().map(|(row, page)| (row, page, true)))
-        .enumerate()
-    {
+        .collect();
+    candidates.sort_by_key(|(_, page, replay)| (probed.contains(page), *replay));
+    let mut routes = Routes::new();
+    let mut owner_reads = BTreeMap::new();
+    for (index, (row_index, page, replay)) in candidates.into_iter().enumerate() {
         if index >= MAX_PAGES_PER_PASS {
             rows[row_index].page_undelivered = Some("page_deferred".to_owned());
             rows[row_index].page_state = Some("deferred");
@@ -871,7 +879,7 @@ fn page_escalations(
         let owner = owner_reads
             .entry((rows[row_index].pr, live_head.to_owned()))
             .or_insert_with(|| read_page_owner(input, rows[row_index].pr, live_head));
-        if can_probe && !replay {
+        if can_probe {
             ledger
                 .dwell
                 .get_mut(repo_key)
@@ -889,8 +897,21 @@ fn page_escalations(
                 rows[row_index].page_undelivered = Some(reason.clone());
                 continue;
             }
-            Ok(None) if replay => continue,
-            Ok(None) => {}
+            Ok(None) => {
+                let state = ledger
+                    .dwell
+                    .get_mut(repo_key)
+                    .expect("dwell state inserted");
+                let restored: Vec<_> = state
+                    .owner_relay_pages
+                    .range(page_levels(&page, u32::MAX))
+                    .cloned()
+                    .collect();
+                for notice in restored {
+                    state.owner_relay_pages.remove(&notice);
+                    state.pending_lead_pages.insert(notice);
+                }
+            }
         }
         let row = &mut rows[row_index];
         let result = page_escalation(input, ledger, repo_key, row, &page, &mut routes);
@@ -933,12 +954,11 @@ fn read_page_owner(
         .and_then(|dir| owner_registry::load(dir, &input.observation.repo, number))
         .filter(|record| record.source != Source::BodyMarker);
     let mut marker = owner_registry::parse_marker(&input.observation.repo, number, body);
-    if let Some(record) = &mut marker {
-        if let Some(socket) = &record.cmux_socket
-            && !(input.marker_socket_allowed)(socket)?
-        {
-            record.cmux_socket = None;
-        }
+    if let Some(record) = &mut marker
+        && let Some(socket) = &record.cmux_socket
+        && !(input.marker_socket_allowed)(socket)?
+    {
+        record.cmux_socket = None;
     }
     Ok(marker
         .map(|marker| owner_registry::reconcile_marker(local.clone(), marker, input.now))

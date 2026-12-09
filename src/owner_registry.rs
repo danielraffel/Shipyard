@@ -449,8 +449,7 @@ pub(crate) fn newest(current: Option<OwnerRecord>, candidate: OwnerRecord) -> Ow
     }
 }
 
-/// Resolve a freshly observed marker against the local record. A future date
-/// cannot outrank a real registration, and the local record wins a tie.
+/// Active local registrations take precedence over PR body text.
 pub(crate) fn reconcile_marker(
     current: Option<OwnerRecord>,
     mut marker: OwnerRecord,
@@ -459,10 +458,11 @@ pub(crate) fn reconcile_marker(
     if marker.registered_at > now {
         marker.registered_at = DateTime::<Utc>::MIN_UTC;
     }
-    newest(
-        current.filter(|record| record.source != Source::BodyMarker),
-        marker,
-    )
+    let local = current.filter(|record| record.source != Source::BodyMarker);
+    match local {
+        Some(record) if !record.released => record,
+        _ => newest(local, marker),
+    }
 }
 
 /// GraphQL: one pull request's node id and body.

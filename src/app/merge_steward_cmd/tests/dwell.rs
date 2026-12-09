@@ -163,7 +163,7 @@ struct Pass<'a> {
     deadline: Option<std::time::Instant>,
     census: Option<&'a dyn Fn(DateTime<Utc>) -> Vec<StewardRun>>,
     read_page_pr: Option<&'a dyn Fn(u64) -> Result<Value, String>>,
-    marker_socket_allowed: Option<&'a dyn Fn(&str) -> Result<bool, String>>,
+    marker_socket_allowed: Option<&'a dwell_pass::MarkerSocketAllowed<'a>>,
     autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control,
 }
 
@@ -1193,14 +1193,15 @@ fn removed_or_released_body_marker_restores_direct_lead_page() {
         .unwrap();
         crate::owner_registry::save(&temp.path().join("state"), &old_marker).unwrap();
         *current.borrow_mut() = body.to_owned();
-        pass.now += chrono::Duration::minutes(120);
+        pass.now += chrono::Duration::minutes(1);
         let second =
             pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
         assert!(
             second
                 .overdue
                 .iter()
-                .any(|row| row.level == 4 && row.page_state == Some("delivered"))
+                .any(|row| row.level == first.overdue[0].level
+                    && row.page_state == Some("delivered"))
         );
     }
 }
@@ -2153,7 +2154,7 @@ fn level_one_base_page_checks_waiting_pr_head_and_keeps_base_incident_key() {
     let mut queued = pr(1, Some("SUCCESS"), Some("SUCCESS"), &[]);
     queued.fact.queue_position = Some(0);
     let mut pass = pass(&temp, vec![queued], vec![report(1, "queued", None)]);
-    let base = "a".repeat(40);
+    let base = "b".repeat(40);
     pass.observation.base_sha = Some(base.clone());
     pass.dwell_policy.page_lead_from_level = 1;
     let mut ledger = established();

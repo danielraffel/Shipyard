@@ -196,7 +196,7 @@ fn check_marker_socket(record: &mut OwnerRecord, config: &RelayConfig) {
 
 /// Adopt the owner a body marker names. The marker is text anyone who can
 /// edit the body wrote: its time is clamped to now, its socket kept only
-/// when it is a configured one, and a store record on this host wins a tie.
+/// when it is a configured one. An active local registration takes precedence.
 /// A marker-sourced owner is re-read every pass, so fixing the body fixes it.
 fn adopt_marker(
     tracked: &mut Tracked,
