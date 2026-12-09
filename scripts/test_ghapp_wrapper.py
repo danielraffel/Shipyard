@@ -1506,6 +1506,8 @@ class GhappWrapperTests(unittest.TestCase):
              ("api", "graphql", "-f", "query=query($id:ID!){node(id:$id){id}}", "-f", "id=two")),
             (("api", "repos/owner/repo/issues/5/labels", "-X", "POST", "-f", "name=one"),
              ("api", "repos/owner/repo/issues/5/labels", "-X", "POST", "-f", "name=two")),
+            (("api", "repos/owner/repo/issues/5/labels", "-X", "POST", "-F", "name=1"),
+             ("api", "repos/owner/repo/issues/5/labels", "-X", "POST", "-f", "name=1")),
         ):
             with self.subTest(original=original):
                 stamper.write_text(
