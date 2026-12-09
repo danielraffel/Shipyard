@@ -2327,7 +2327,7 @@ ghapp_response_shape() {
     }
     /usr/bin/printf '%s\0' "${ghapp_original_args[@]}" > "$original_file"
     /usr/bin/printf '%s\0' "$@" > "$outgoing_file"
-    PATH="$trusted_path" "$python_binary" -I - "$original_file" "$outgoing_file" "$ghapp_snapshot" "$ghapp_own_stamp" "$ghapp_legacy_stamp" "$ghapp_identity_stamp" "$ghapp_ident" \
+    PATH="$trusted_path" "$python_binary" -I - "$original_file" "$outgoing_file" "$ghapp_snapshot" "$ghapp_own_stamp" "$ghapp_legacy_stamp" "$ghapp_identity_stamp" "$ghapp_ident" "$ghapp_original_route" \
         3< <(builtin printf '%s' "$ghapp_frozen_input") <<'PY'
 import base64
 import json
@@ -2335,7 +2335,7 @@ import pathlib
 import re
 import sys
 
-snapshot, own, legacy, identity, ident = sys.argv[3:]
+snapshot, own, legacy, identity, ident, original_route = sys.argv[3:]
 with open(3, 'rb') as frozen:
     snapshot_body = base64.b64decode(frozen.read()).decode('utf-8', errors='surrogateescape')
 snapshot_body = snapshot_body.replace('\r\n', '\n').replace('\r', '\n')
@@ -2513,6 +2513,9 @@ def api(args, outgoing):
             if (not outgoing and snapshot and key in ('body', 'query')
                     and mode == 'typed' and item == '@' + snapshot):
                 item, mode = snapshot_body, 'raw'
+            if key == 'query' and not outgoing and original_route == 'graphql':
+                # The stamper pins the judged GraphQL document as raw text.
+                mode = 'raw'
             if key in ('body', 'query'):
                 api_content_modes[outgoing][key].append(mode)
             if key in ('body', 'query') and mode == 'typed' and (
