@@ -167,6 +167,8 @@ pub(crate) enum RelayEvent {
     Overdue {
         state: String,
         head: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_head: Option<String>,
         level: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         entered_at: Option<DateTime<Utc>>,
@@ -238,8 +240,12 @@ impl RelayEvent {
                 )
             }
             Self::Overdue {
-                state, head, level, ..
-            } => format!("{head}:{state}:{level}"),
+                state,
+                head,
+                base_head,
+                level,
+                ..
+            } => format!("{}:{state}:{level}", base_head.as_ref().unwrap_or(head)),
         };
         format!("{repo}#{pr}:{}:{detail}", self.name())
     }
@@ -972,9 +978,22 @@ pub(crate) fn steward_overdue(report: &Value) -> OverdueNotices {
         ) else {
             continue;
         };
+        let (head, base_head) = if state == "base_stalled" {
+            let Some(waiting_head) = row
+                .get("observed_pr_head")
+                .and_then(Value::as_str)
+                .filter(|head| crate::object_id::is_full_object_id(head))
+            else {
+                continue;
+            };
+            (waiting_head, Some(head.to_owned()))
+        } else {
+            (head, None)
+        };
         let event = RelayEvent::Overdue {
             state: state.to_owned(),
             head: head.to_owned(),
+            base_head,
             level: u32::try_from(level).unwrap_or(u32::MAX),
             entered_at: row.get("entered_at").and_then(|at| {
                 DateTime::parse_from_rfc3339(at.as_str()?)
@@ -1011,6 +1030,7 @@ impl OverdueNotices {
         let RelayEvent::Overdue {
             state,
             head,
+            base_head,
             level,
             entered_at,
             ..
@@ -1018,10 +1038,11 @@ impl OverdueNotices {
         else {
             return false;
         };
-        self.managed.get(&pr).is_some_and(|pages| {
+        let (number, incident_head) = base_head.as_ref().map_or((pr, head), |base| (0, base));
+        self.managed.get(&number).is_some_and(|pages| {
             pages.iter().any(|page| {
                 page.state.key() == state
-                    && page.head == *head
+                    && page.head == *incident_head
                     && page.level == *level
                     // Reports and queues from before dwell timestamps used this shorter key.
                     && entered_at.is_none_or(|at| page.entered_at == at)

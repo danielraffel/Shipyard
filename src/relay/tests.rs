@@ -2158,6 +2158,7 @@ fn overdue_event(head: &str, level: u32) -> RelayEvent {
     RelayEvent::Overdue {
         state: "dirty".to_owned(),
         head: head.to_owned(),
+        base_head: None,
         level,
         entered_at: None,
         age_minutes: 45,
@@ -2197,6 +2198,29 @@ fn a_steward_overdue_row_reaches_the_owner_once_per_level_at_the_current_head() 
     h.overdue.insert(7, vec![overdue_event(HEAD_A, 2)]);
     h.pass(60, Mode::Send);
     assert_eq!(h.cmux.sends().len(), 2);
+}
+
+#[test]
+fn a_base_incident_reaches_the_waiting_owner_at_its_observed_pr_head() {
+    let pr = Pr::open(7);
+    let mut h = Harness::new(
+        &[pr],
+        FakeCmux::with(&[("m5", "/tmp/cmux-nightly.sock", "S")]),
+    );
+    h.own(&owner(7, "m5", "S"));
+    let report = |waiting_head| {
+        json!({"repos": [{"dwell": {"overdue": [{
+            "pr": 7, "state": "base_stalled", "head": "c".repeat(40),
+            "observed_pr_head": waiting_head, "level": 1, "escalated_level": 1,
+            "owner": {"role": "author"},
+        }]}}]})
+    };
+    h.steward_report = Some(report(HEAD_B));
+    h.pass(0, Mode::Send);
+    assert!(h.cmux.sends().is_empty());
+    h.steward_report = Some(report(HEAD_A));
+    h.pass(1, Mode::Send);
+    assert_eq!(h.cmux.sends().len(), 1);
 }
 
 #[test]

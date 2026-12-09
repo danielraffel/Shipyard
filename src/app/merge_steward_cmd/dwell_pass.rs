@@ -127,7 +127,7 @@ pub(crate) struct OverdueRecord {
     /// The head.
     pub head: String,
     /// Waiting PR head for a base incident; `head` remains the base key.
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_pr_head: Option<String>,
     /// When it entered the state.
     pub entered_at: DateTime<Utc>,
