@@ -210,6 +210,47 @@ fn read_all(
     ))
 }
 
+pub(crate) fn workflow_is_active_on(sha: &str, head: &str, status: &str) -> bool {
+    head.eq_ignore_ascii_case(sha) && !status.eq_ignore_ascii_case("completed")
+}
+
+/// Read active workflow runs on this commit across all events.
+pub(crate) fn has_active_workflow(
+    gh: &GhReader<'_>,
+    repo: &str,
+    sha: &str,
+) -> Result<bool, String> {
+    let path = format!("repos/{repo}/actions/runs?head_sha={sha}&per_page={RUN_PAGE}");
+    let rows = read_all(
+        gh,
+        &|page| {
+            if page == 1 {
+                path.clone()
+            } else {
+                format!("{path}&page={page}")
+            }
+        },
+        "workflow_runs",
+        MAX_RUN_PAGES,
+        RUN_PAGE,
+        &format!("workflow runs of {sha}"),
+    )?;
+    let mut active = false;
+    for row in rows {
+        let head = row
+            .get("head_sha")
+            .and_then(Value::as_str)
+            .filter(|head| crate::object_id::is_full_object_id(&head.to_ascii_lowercase()))
+            .ok_or_else(|| "workflow run has an unreadable head SHA".to_owned())?;
+        let status = row
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        active |= workflow_is_active_on(sha, head, status);
+    }
+    Ok(active)
+}
+
 /// The workflow runs of `event` on `sha`, with their check suites.
 ///
 /// GitHub's filters are re-checked, so another commit's or another event's

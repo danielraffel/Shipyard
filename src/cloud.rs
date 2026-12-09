@@ -200,6 +200,7 @@ pub struct RunMetadata {
 pub struct GitHubError {
     message: String,
     before_spawn: bool,
+    command_exited: bool,
 }
 
 impl GitHubError {
@@ -207,6 +208,7 @@ impl GitHubError {
         Self {
             message: message.into(),
             before_spawn: false,
+            command_exited: false,
         }
     }
 
@@ -223,13 +225,19 @@ impl GitHubError {
         self.before_spawn
     }
 
+    pub(crate) fn command_exited(&self) -> bool {
+        self.command_exited
+    }
+
     fn command_failed(args: &[String], status: Option<i32>, stderr: &[u8]) -> Self {
         let stderr = String::from_utf8_lossy(stderr).trim().to_owned();
-        let status = status.map_or_else(|| "signal".to_owned(), |code| code.to_string());
-        Self::new(format!(
-            "gh {} failed with status {status}: {stderr}",
+        let code = status.map_or_else(|| "signal".to_owned(), |code| code.to_string());
+        let mut error = Self::new(format!(
+            "gh {} failed with status {code}: {stderr}",
             args.join(" ")
-        ))
+        ));
+        error.command_exited = status.is_some();
+        error
     }
 }
 

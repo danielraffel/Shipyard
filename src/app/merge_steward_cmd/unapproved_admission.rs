@@ -617,15 +617,17 @@ pub(super) fn dequeue_under_guard(
     audit: &str,
 ) -> Result<(), String> {
     dequeue_with_receipt(context, pr, head, ledger, audit, None).map_err(|error| match error {
-        DequeueWriteError::BeforeSpawn(detail) | DequeueWriteError::OutcomeUnknown(detail) => {
-            detail
-        }
+        DequeueWriteError::BeforeSpawn(detail)
+        | DequeueWriteError::OutcomeUnknown { detail, .. } => detail,
     })
 }
 
 pub(super) enum DequeueWriteError {
     BeforeSpawn(String),
-    OutcomeUnknown(String),
+    OutcomeUnknown {
+        detail: String,
+        transport_completed: bool,
+    },
 }
 
 pub(super) fn dequeue_with_receipt(
@@ -658,11 +660,18 @@ pub(super) fn dequeue_with_receipt(
             if error.is_before_spawn() {
                 DequeueWriteError::BeforeSpawn(detail)
             } else {
-                DequeueWriteError::OutcomeUnknown(detail)
+                DequeueWriteError::OutcomeUnknown {
+                    detail,
+                    transport_completed: error.command_exited(),
+                }
             }
         })?;
-    check_dequeue_response(&raw, pr.fact.number, expected_entry)
-        .map_err(DequeueWriteError::OutcomeUnknown)?;
+    check_dequeue_response(&raw, pr.fact.number, expected_entry).map_err(|detail| {
+        DequeueWriteError::OutcomeUnknown {
+            detail,
+            transport_completed: true,
+        }
+    })?;
     record_audit(
         ledger,
         &context.observation.repo,

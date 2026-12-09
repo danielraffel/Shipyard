@@ -70,8 +70,8 @@
 //! head, or no entry at all refuses the act. Once per (pull request, group
 //! head): the decision is kept in the steward ledger. Dequeue only, never
 //! close. A saved intent remains pending after an uncertain response until a
-//! bounded live timeline names the exact removal. An unchanged entry can
-//! void only that intent's provisional ledger line. `dry-run` reports
+//! live read proves the exact entry survived the dispatch window. Survival
+//! voids only that intent's provisional ledger line. `dry-run` reports
 //! `would_dequeue_doomed_group`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -954,8 +954,7 @@ fn read_queue(
         // dispatched run on the queue branch can still post a required
         // context. A context that already failed is read either way.
         let active = observation.runs.iter().any(|run| {
-            run.head_sha.eq_ignore_ascii_case(group_sha)
-                && !run.status.eq_ignore_ascii_case("completed")
+            check_selector::workflow_is_active_on(group_sha, &run.head_sha, &run.status)
         });
         if active {
             if mode == PoisonHold::Off {
@@ -1561,6 +1560,9 @@ fn annotate_failed(
 pub(super) struct Receipt {
     /// RFC 3339.
     pub(super) at: String,
+    /// The local dequeue transport had returned by this time (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) dispatch_completed_at: Option<String>,
     /// `intent` (saved before the dequeue), `void_pending` (refused with
     /// provisional cleanup due), `dequeued`,
     /// `refused: ...` or `failed: ...`.
@@ -1721,7 +1723,10 @@ pub(super) struct DequeueTarget<'a> {
 pub(super) enum DequeueError {
     Refused(String),
     RefusedWithRemoval(String),
-    Ambiguous(String),
+    Ambiguous {
+        error: String,
+        dispatch_completed_at: Option<DateTime<Utc>>,
+    },
 }
 
 /// The acts the dequeue needs, kept apart so the decision is testable.
@@ -1760,6 +1765,9 @@ pub(super) trait Acts {
     }
     fn read_group(&self, _sha: &str, _required: &[RequiredCheck]) -> Result<GroupFacts, String> {
         Err("no group reader".to_owned())
+    }
+    fn has_active_workflow(&self, _sha: &str) -> Result<bool, String> {
+        Err("no workflow reader".to_owned())
     }
     fn queue_prefix_matches(&self, _entry: &Entry, _entry_id: &str) -> bool {
         false
@@ -1930,6 +1938,7 @@ pub(super) fn decide(
                 key.clone(),
                 Receipt {
                     at: now.to_rfc3339(),
+                    dispatch_completed_at: None,
                     outcome: "intent".to_owned(),
                     commented: false,
                     comment: Some(comment_body(entry, failed)),
@@ -1958,7 +1967,17 @@ pub(super) fn decide(
                 ledger,
             ) {
                 Ok(warning) => ("dequeued".to_owned(), warning),
-                Err(DequeueError::Ambiguous(error)) => (format!("failed: {error}"), Some(error)),
+                Err(DequeueError::Ambiguous {
+                    mut error,
+                    dispatch_completed_at,
+                }) => {
+                    if let Some(completed) = dispatch_completed_at
+                        && let Err(save) = save_dispatch_completion(acts, ledger, &key, completed)
+                    {
+                        let _ = write!(error, "; dispatch completion not saved: {save}");
+                    }
+                    return not_dequeued(error);
+                }
                 Err(refusal) => {
                     let (error, pending_void) = match refusal {
                         DequeueError::Refused(error) => (error, false),
@@ -1971,7 +1990,7 @@ pub(super) fn decide(
                                 true,
                             ),
                         },
-                        DequeueError::Ambiguous(_) => {
+                        DequeueError::Ambiguous { .. } => {
                             unreachable!("ambiguous dequeue handled above")
                         }
                     };
@@ -1998,20 +2017,13 @@ pub(super) fn decide(
         Ok((_, None)) => ("refused: merge group is now absent".to_owned(), None),
     };
     let body = comment_body(entry, failed);
-    if outcome.starts_with("failed:")
-        && ledger
-            .doomed_dequeues
-            .get(&key)
-            .is_some_and(|receipt| receipt.outcome == "intent")
-    {
-        return not_dequeued(error.unwrap_or(outcome));
-    }
     let mut receipt = Receipt {
         at: ledger
             .doomed_dequeues
             .get(&key)
             .filter(|done| done.outcome == "intent")
             .map_or_else(|| now.to_rfc3339(), |done| done.at.clone()),
+        dispatch_completed_at: None,
         outcome: outcome.clone(),
         commented: false,
         comment: (outcome == "dequeued").then(|| body.clone()),
@@ -2103,6 +2115,25 @@ pub(super) fn removal_reason(failed: &FailedProducer) -> &'static str {
     }
 }
 
+fn save_dispatch_completion(
+    acts: &dyn Acts,
+    ledger: &mut StewardLedger,
+    key: &str,
+    completed: DateTime<Utc>,
+) -> Result<(), String> {
+    let receipt = ledger.doomed_dequeues.get_mut(key).expect("saved intent");
+    receipt.dispatch_completed_at = Some(completed.to_rfc3339());
+    if let Err(error) = acts.save(ledger) {
+        ledger
+            .doomed_dequeues
+            .get_mut(key)
+            .expect("saved intent")
+            .dispatch_completed_at = None;
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Reconcile a saved intent against a bounded live timeline read. An old
 /// receipt without a head or correlation stays pending for manual recovery.
 pub(super) fn settle_intents(
@@ -2121,10 +2152,10 @@ pub(super) fn settle_intents(
     for (key, receipt) in ledger.doomed_dequeues.iter_mut().filter(|(key, receipt)| {
         key.starts_with(&prefix) && matches!(receipt.outcome.as_str(), "intent" | "void_pending")
     }) {
-        let Some((pr, group)) = key
+        let Some(pr) = key
             .strip_prefix(&prefix)
             .and_then(|rest| rest.split_once('@'))
-            .and_then(|(pr, group)| Some((pr.parse::<u64>().ok()?, group)))
+            .and_then(|(pr, _)| pr.parse::<u64>().ok())
         else {
             continue;
         };
@@ -2165,7 +2196,7 @@ pub(super) fn settle_intents(
                 continue;
             }
         };
-        let result = classify_intent(&queue, group, head, entry_id, &receipt.at, now);
+        let result = classify_intent(&queue, head, entry_id, receipt, now);
         match result {
             IntentEvidence::Survived => match void(pr, head, intent_id) {
                 Ok(()) => {
@@ -2187,10 +2218,9 @@ enum IntentEvidence {
 
 fn classify_intent(
     queue: &Value,
-    _group: &str,
     head: &str,
     entry_id: &str,
-    since: &str,
+    receipt: &Receipt,
     now: DateTime<Utc>,
 ) -> IntentEvidence {
     let Some(pr) = queue.pointer("/data/repository/pullRequest") else {
@@ -2208,7 +2238,7 @@ fn classify_intent(
     else {
         return IntentEvidence::Unknown("removal timeline completeness unreadable".to_owned());
     };
-    let Some(since) = DateTime::parse_from_rfc3339(since)
+    let Some(prepared) = DateTime::parse_from_rfc3339(&receipt.at)
         .ok()
         .map(|at| at.with_timezone(&Utc))
     else {
@@ -2228,9 +2258,18 @@ fn classify_intent(
     }
     let queued = pr.get("isInMergeQueue").and_then(Value::as_bool);
     let current = pr.pointer("/mergeQueueEntry/id").and_then(Value::as_str);
+    let Some(completed) = receipt
+        .dispatch_completed_at
+        .as_deref()
+        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.with_timezone(&Utc))
+        .filter(|completed| *completed >= prepared && *completed <= now)
+    else {
+        return IntentEvidence::Unknown("dispatch completion time is unknown".to_owned());
+    };
     if queued == Some(true)
         && current == Some(entry_id)
-        && now - since >= chrono::Duration::seconds(30)
+        && now - completed >= chrono::Duration::seconds(30)
     {
         IntentEvidence::Survived
     } else {
@@ -2443,6 +2482,11 @@ pub(super) fn guarded_dequeue_refusal(
             target.failed.context
         ));
     }
+    match acts.has_active_workflow(&target.entry.group_sha) {
+        Ok(false) => {}
+        Ok(true) => return Some("guarded group still has an active workflow run".to_owned()),
+        Err(error) => return Some(format!("guarded active workflow read failed: {error}")),
+    }
     let live = acts.reread(pr);
     (!matches_guarded_entry(&live, &target.entry.pr_head, expected))
         .then(|| format!("final guarded queue identity changed or could not be read: {live:?}"))
@@ -2504,6 +2548,15 @@ impl Acts for GitHubActs<'_, '_> {
             &self.context.observation.repo,
             sha,
             required,
+        )
+    }
+
+    fn has_active_workflow(&self, sha: &str) -> Result<bool, String> {
+        let actions = self.context.actions.clone().without_read_caches();
+        check_selector::has_active_workflow(
+            &|argv| actions.run_gh(argv).map_err(|error| error.to_string()),
+            &self.context.observation.repo,
+            sha,
         )
     }
 
@@ -2685,9 +2738,14 @@ pub(super) fn dequeue_dispatch_result(
         Err(DequeueWriteError::BeforeSpawn(error)) => {
             Err(DequeueError::RefusedWithRemoval(detail(error)))
         }
-        Err(DequeueWriteError::OutcomeUnknown(error)) => {
-            Err(DequeueError::Ambiguous(detail(error)))
-        }
+        Err(DequeueWriteError::OutcomeUnknown {
+            detail: error,
+            transport_completed,
+        }) => Err(DequeueError::Ambiguous {
+            error: detail(error),
+            // A transport that may still be running gives no bound on dispatch.
+            dispatch_completed_at: transport_completed.then(Utc::now),
+        }),
     }
 }
 
@@ -2774,29 +2832,33 @@ mod safety_tests {
             }]}
         }}}});
         assert!(matches!(
-            classify_intent(&queue, GROUP, HEAD, "entry-a", &now.to_rfc3339(), now),
+            classify_intent(&queue, HEAD, "entry-a", &intent_receipt(now), now),
             IntentEvidence::Unknown(_)
         ));
+    }
+
+    fn intent_receipt(now: DateTime<Utc>) -> Receipt {
+        Receipt {
+            at: now.to_rfc3339(),
+            dispatch_completed_at: None,
+            outcome: "intent".to_owned(),
+            commented: false,
+            comment: None,
+            context: Some("required".to_owned()),
+            reported: true,
+            head: Some(HEAD.to_owned()),
+            intent_id: Some("intent-a".to_owned()),
+            entry_id: Some("entry-a".to_owned()),
+        }
     }
 
     #[test]
     fn an_unresolved_dispatch_reserves_the_context_window_after_restart() {
         let now = Utc::now();
         let mut ledger = StewardLedger::default();
-        ledger.doomed_dequeues.insert(
-            receipt_key("o/r", 1, GROUP),
-            Receipt {
-                at: now.to_rfc3339(),
-                outcome: "intent".to_owned(),
-                commented: false,
-                comment: None,
-                context: Some("required".to_owned()),
-                reported: true,
-                head: Some(HEAD.to_owned()),
-                intent_id: Some("intent-a".to_owned()),
-                entry_id: Some("entry-a".to_owned()),
-            },
-        );
+        ledger
+            .doomed_dequeues
+            .insert(receipt_key("o/r", 1, GROUP), intent_receipt(now));
         let restarted: StewardLedger =
             serde_json::from_value(serde_json::to_value(&ledger).expect("save")).expect("restart");
         assert!(recent_reported_dequeue(&restarted, "o/r", "required", now).is_some());

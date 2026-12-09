@@ -1030,6 +1030,8 @@ failed context, run and conclusion. It retries an unposted comment from that
 receipt. The pull request stays open. `dry-run` reports `would_dequeue_doomed_group:<context>:<group>`.
 
 Under the guard, the steward re-reads the required check and App binding.
+A missing context also requires a fresh workflow listing across all events on
+the group SHA. Any active run defers the dequeue even before it posts checks.
 A reported failure also requires live `ALLGREEN` grouping. The steward
 re-reads the failing context and every entry ahead, then verifies the queue
 prefix. A policy change, a rerun, or a changed entry produces
@@ -1053,8 +1055,10 @@ any provisional removal is voided and the refusal is saved. If the steward
 stops after saving the void, `settle_intents` releases the reservation from
 that exact correlation on restart. For an ambiguous dispatch without a void,
 `settle_intents` looks for the same stable entry ID and PR head still queued
-after 30 seconds, with a readable, complete timeline. The group SHA can
-change while the entry survives. Once survival is proved,
+at least 30 seconds after the recorded transport completion, with a readable,
+complete timeline. A legacy intent or an interrupted dispatch without a
+durable completion time stays pending. The group SHA can change while the
+entry survives. Once survival is proved,
 `append_void_intent` writes a correlated `defect-fix-void`. Queue absence,
 a replacement entry, unreadable evidence, or a manual removal by the shared
 App leaves the dispatch reserved. An uncorrelated or

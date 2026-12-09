@@ -213,8 +213,9 @@ struct Recorder {
     dequeue_error: Option<&'static str>,
     crash_during_comment: bool,
     replace_during_guard: bool,
-    replace_during_group_read: bool,
+    replace_during_workflow_read: bool,
     group_read: std::cell::Cell<bool>,
+    workflow_read: std::cell::Cell<bool>,
     group_change: AbsentGroupChange,
     policy_read: std::cell::Cell<bool>,
     guarded: std::cell::Cell<bool>,
@@ -262,8 +263,9 @@ impl Recorder {
             dequeue_error: None,
             crash_during_comment: false,
             replace_during_guard: false,
-            replace_during_group_read: false,
+            replace_during_workflow_read: false,
             group_read: std::cell::Cell::new(false),
+            workflow_read: std::cell::Cell::new(false),
             group_change: AbsentGroupChange::Unchanged,
             policy_read: std::cell::Cell::new(false),
             guarded: std::cell::Cell::new(false),
@@ -294,7 +296,7 @@ impl Acts for Recorder {
         if let Some(error) = self.reread_error {
             return Err(error.to_owned());
         }
-        let id = if self.replace_during_group_read && self.group_read.get() {
+        let id = if self.replace_during_workflow_read && self.workflow_read.get() {
             "replacement-entry"
         } else {
             self.entry_id
@@ -325,6 +327,15 @@ impl Acts for Recorder {
         let reader = absent_group_reader(501, Some(41), self.group_change, &reads);
         let result = merge_group_stall::read_group(&reader, self.repo, sha, required);
         self.group_read.set(true);
+        result
+    }
+    fn has_active_workflow(&self, sha: &str) -> Result<bool, String> {
+        assert!(self.guarded.get() && self.group_read.get());
+        assert_eq!(sha, self.group);
+        let reads = RefCell::new(Vec::new());
+        let reader = absent_group_reader(501, Some(41), self.group_change, &reads);
+        let result = crate::check_selector::has_active_workflow(&reader, self.repo, sha);
+        self.workflow_read.set(true);
         result
     }
     fn queue_prefix_matches(&self, entry: &merge_group_stall::Entry, expected_id: &str) -> bool {
@@ -443,7 +454,10 @@ impl Acts for Recorder {
             "the pass stops after the dequeue landed"
         );
         if let Some(error) = self.dequeue_error {
-            return Err(merge_group_stall::DequeueError::Ambiguous(error.to_owned()));
+            return Err(merge_group_stall::DequeueError::Ambiguous {
+                error: error.to_owned(),
+                dispatch_completed_at: None,
+            });
         }
         let _ = &self.group;
         Ok(None)
@@ -1294,6 +1308,7 @@ fn an_unattributed_absence_keeps_the_intent() {
     let key = merge_group_stall::receipt_key(REPO, 1031, &group(1031));
     let intent = || merge_group_stall::Receipt {
         at: "2026-12-06T05:10:30Z".to_owned(),
+        dispatch_completed_at: Some("2026-12-06T05:10:31Z".to_owned()),
         outcome: "intent".to_owned(),
         commented: false,
         comment: None,
@@ -1374,6 +1389,7 @@ fn saved_intent() -> (StewardLedger, String) {
         key.clone(),
         merge_group_stall::Receipt {
             at: "2026-12-06T05:10:30Z".to_owned(),
+            dispatch_completed_at: Some("2026-12-06T05:10:31Z".to_owned()),
             outcome: "intent".to_owned(),
             commented: false,
             comment: None,
@@ -1694,6 +1710,7 @@ fn an_error_after_dispatch_retains_the_saved_intent() {
 fn landed(at: &str) -> merge_group_stall::Receipt {
     merge_group_stall::Receipt {
         at: at.to_owned(),
+        dispatch_completed_at: None,
         outcome: "dequeued".to_owned(),
         commented: true,
         comment: None,
@@ -2276,6 +2293,114 @@ fn wire_recorder(body: &str, expired: bool) -> Recorder {
 
 #[cfg(unix)]
 #[test]
+fn lost_ack_after_slow_preparation_preserves_the_dispatch_window_on_restart() {
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let mut acts = wire_recorder("echo lost acknowledgement >&2; exit 1", false);
+    let dir = &acts.wire.as_ref().unwrap().0;
+    let ledger_path = dir.path().join("ledger.json");
+    let calls = dir.path().join("calls");
+    acts.ledger_override = Some(ledger_path.clone());
+    let prepared = Utc::now() - chrono::Duration::minutes(2);
+    let report = decide_at(
+        &pass,
+        1031,
+        true,
+        &acts,
+        &mut StewardLedger::default(),
+        &prepared.to_rfc3339(),
+    )
+    .unwrap();
+    assert!(report.error.unwrap().contains("lost acknowledgement"));
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "dispatch\n");
+
+    let mut restarted = super::super::load_ledger(&ledger_path).unwrap();
+    let key = merge_group_stall::receipt_key(REPO, 1031, &group(1031));
+    let completed = at(restarted.doomed_dequeues[&key]
+        .dispatch_completed_at
+        .as_deref()
+        .unwrap());
+    assert!(completed - prepared >= chrono::Duration::seconds(30));
+    let live = intent_queue(Some(&group(1031)), &[]);
+    let observation = observation(required_nine());
+    let early = completed + chrono::Duration::seconds(1);
+    let lines = merge_group_stall::settle_intents(
+        &mut restarted,
+        &observation,
+        &|_| Ok(live.clone()),
+        &Reading::default(),
+        &|_, _, _| panic!("prepare time cannot release the dispatch fence"),
+        early,
+    );
+    assert!(lines[0].contains("intent pending"), "{lines:?}");
+    let retry = decide_at(
+        &pass,
+        1031,
+        true,
+        &acts,
+        &mut restarted,
+        &early.to_rfc3339(),
+    )
+    .unwrap();
+    assert!(
+        retry
+            .error
+            .unwrap()
+            .contains("awaits timeline reconciliation")
+    );
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "dispatch\n");
+
+    let lines = merge_group_stall::settle_intents(
+        &mut restarted,
+        &observation,
+        &|_| Ok(live.clone()),
+        &Reading::default(),
+        &|number, head, intent| {
+            assert_eq!(number, 1031);
+            assert_eq!(head, pr(1031).fact.head_sha);
+            acts.void_removal(&pr(1031), intent)
+        },
+        completed + chrono::Duration::seconds(30),
+    );
+    assert!(lines[0].contains("provisional removal voided"), "{lines:?}");
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "dispatch\n");
+}
+
+#[test]
+fn unknown_dispatch_completion_time_keeps_the_intent() {
+    let queue = observation(required_nine());
+    let live = intent_queue(Some(&group(1031)), &[]);
+    for completed in [
+        None,
+        Some("unreadable"),
+        Some("2026-12-06T05:10:29Z"),
+        Some("2026-12-06T05:12:01Z"),
+    ] {
+        let (mut ledger, key) = saved_intent();
+        ledger
+            .doomed_dequeues
+            .get_mut(&key)
+            .unwrap()
+            .dispatch_completed_at = completed.map(str::to_owned);
+        let mut restarted: StewardLedger =
+            serde_json::from_value(serde_json::to_value(&ledger).unwrap()).unwrap();
+        let lines = merge_group_stall::settle_intents(
+            &mut restarted,
+            &queue,
+            &|_| Ok(live.clone()),
+            &Reading::default(),
+            &|_, _, _| panic!("unknown dispatch time cannot release the fence"),
+            at("2026-12-06T05:12:00Z"),
+        );
+        assert!(
+            lines[0].contains("dispatch completion time is unknown"),
+            "{lines:?}"
+        );
+        assert_eq!(restarted.doomed_dequeues[&key].outcome, "intent");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn mismatched_dequeue_stays_unconfirmed_in_admission_and_annotation_after_restart() {
     use super::super::{defect_fix_removals, next_action::Actor, pr_mutations};
 
@@ -2775,6 +2900,8 @@ enum AbsentGroupChange {
     Unchanged,
     PassingCheck,
     ActiveRun,
+    ActivePush,
+    UnreadableAllEvents,
     NewAttempt,
     UnreadableAttempt,
     UnreadableRuns,
@@ -2791,6 +2918,21 @@ fn absent_group_reader(
     let group = group(1031);
     move |argv: &[String]| {
         if argv[1].contains("actions/runs?head_sha=") && argv[1].contains(&group) {
+            if !argv[1].contains("&event=") {
+                if matches!(change, AbsentGroupChange::UnreadableAllEvents) {
+                    return Ok(json!({"total_count":1,"workflow_runs":[]}).to_string());
+                }
+                let status = if matches!(change, AbsentGroupChange::ActivePush) {
+                    "waiting"
+                } else {
+                    "completed"
+                };
+                return Ok(json!({"total_count":2,"workflow_runs":[
+                    {"id": 1600, "head_sha": group, "event": "push", "status": status},
+                    {"id": 1700, "head_sha": "e".repeat(40), "event": "push", "status": "queued"}
+                ]})
+                .to_string());
+            }
             if matches!(change, AbsentGroupChange::UnreadableRuns) {
                 return Err("workflow listing unavailable".to_owned());
             }
@@ -3030,6 +3172,19 @@ fn absent_context_fallback_refuses_an_active_producer() {
 }
 
 #[test]
+fn absent_context_fallback_refuses_a_new_push_run_without_check_runs() {
+    assert_absent_group_change_refused(AbsentGroupChange::ActivePush, "active workflow run");
+}
+
+#[test]
+fn absent_context_fallback_refuses_an_incomplete_all_event_listing() {
+    assert_absent_group_change_refused(
+        AbsentGroupChange::UnreadableAllEvents,
+        "guarded active workflow read failed",
+    );
+}
+
+#[test]
 fn absent_context_fallback_refuses_a_new_attempt_with_the_same_run_id() {
     assert_absent_group_change_refused(AbsentGroupChange::NewAttempt, "failed producer changed");
 }
@@ -3059,11 +3214,11 @@ fn absent_context_fallback_refuses_a_now_dependent_producer() {
 }
 
 #[test]
-fn missing_context_refuses_same_group_replacement_during_guarded_group_read() {
+fn missing_context_checks_queue_identity_after_the_active_workflow_read() {
     let (pass, rules) = reported_and_absent_pass(501, Some(41));
     let mut acts = Recorder::new(group(1031));
     acts.policy.1 = rules;
-    acts.replace_during_group_read = true;
+    acts.replace_during_workflow_read = true;
     let error =
         assert_absent_fallback_refused(&acts, &pass, "final guarded queue identity changed");
     assert!(error.contains("replacement-entry"), "{error}");

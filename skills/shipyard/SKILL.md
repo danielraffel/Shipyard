@@ -6521,8 +6521,9 @@ hit with no other eligible context or an autonomy clamp is reported as
 `merge_group_failed:<context>` with a "left to GitHub's ejection" next
 action. `settle_intents` releases an ambiguous dispatch only when a complete
 timeline and a fresh queue read show the exact entry ID and PR head still
-queued after 30 seconds. The group SHA may change. Queue absence,
-replacement, or unreadable evidence leaves the intent reserved.
+queued at least 30 seconds after durable transport completion. A missing or
+unreadable completion time keeps the intent pending. The group SHA may change.
+Queue absence, replacement, or unreadable evidence leaves the intent reserved.
 `append_void_intent` writes a correlated `defect-fix-void`, which releases
 only its own provisional line. On restart, `settle_intents` can release the
 reservation from the durable void even if the refusal receipt was never saved.
@@ -6541,7 +6542,8 @@ and App binding. An absent context requires the same full set of required
 check and App bindings used to decide whether its producer was independent.
 The guard rereads the group's checks, statuses, and workflow runs without
 caches. The context must remain absent, with the same independent failed
-producer and run attempt.
+producer and run attempt. The guard also checks for active workflow runs
+across all events on the group SHA before its final queue read.
 A reported failure also requires live `ALLGREEN` grouping,
 a fresh result, and the same queue prefix. Each path checks the entry identity
 again after its policy and result reads, then calls the shared guarded dequeue

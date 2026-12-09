@@ -724,6 +724,7 @@ fn a_receipt_without_its_comment_text_is_not_retried_generically() {
     ledger.doomed_dequeues.insert(
         merge_group_stall::receipt_key(REPO, 406, GROUP),
         merge_group_stall::Receipt {
+            dispatch_completed_at: None,
             at: "2026-11-13T17:05:03Z".to_owned(),
             outcome: "dequeued".to_owned(),
             commented: false,
