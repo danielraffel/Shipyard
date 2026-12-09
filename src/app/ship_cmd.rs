@@ -53,6 +53,7 @@ use crate::ship::{
 };
 use crate::ship_state::{ShipState, ShipStateStore};
 use crate::warm_pool::{WarmPool, default_pool_path};
+use crate::writer_domain_lease::LeasedStderr;
 
 // A CLI argument bag: one bool per user-facing flag is the shape the
 // command line already has, and grouping them into sub-structs would
@@ -282,19 +283,27 @@ pub(super) fn ship_command<W: Write>(
                     Some(stub) => crate::cloud::GitHubActions::hermetic_for_tests(cwd, stub),
                     None => actions,
                 };
+                let pushed_head = origin_branch_sha(cwd, &branch).ok_or_else(|| {
+                    CliFailure::new(1, format!("could not confirm origin/{branch} after push"))
+                })?;
+                let mut warn = |warning: &str| {
+                    if json_mode {
+                        let _ = crate::writer_domain_lease::write_stderr(format_args!("{warning}"));
+                    } else {
+                        let _ = writeln!(stdout, "{warning}");
+                    }
+                };
+                if pushed_head != sha {
+                    warn(&format!(
+                        "warning: origin/{branch} resolves to {pushed_head}; checking per-file patches at that head instead of the preflight head {sha}."
+                    ));
+                }
                 let (files, complete) = super::pr_cmd::check_pr_patches(
                     &repo,
                     &args.base,
-                    &sha,
+                    &pushed_head,
                     |gh_args| actions.run_gh(gh_args).map_err(|error| error.to_string()),
-                    |warning| {
-                        if json_mode {
-                            let _ =
-                                crate::writer_domain_lease::write_stderr(format_args!("{warning}"));
-                        } else {
-                            let _ = writeln!(stdout, "{warning}");
-                        }
-                    },
+                    warn,
                 );
                 let refuse =
                     refuse_no_patch && files.as_array().is_some_and(|files| !files.is_empty());
@@ -318,6 +327,12 @@ pub(super) fn ship_command<W: Write>(
                     return Err(CliFailure::new(
                         2,
                         "--refuse-no-patch: GitHub withheld required per-file patches. No pull request was created.",
+                    ));
+                }
+                if pushed_head != sha {
+                    return Err(CliFailure::new(
+                        1,
+                        "the pushed head changed after preflight; rerun from the pushed checkout before opening a PR",
                     ));
                 }
             }
@@ -362,7 +377,7 @@ pub(super) fn ship_command<W: Write>(
         }
     }
     if matches!(args.invocation, ShipInvocation::PrCommand { .. }) {
-        let mut progress = std::io::stderr();
+        let mut progress = LeasedStderr;
         let mut messages: &mut dyn Write = if json_mode { &mut progress } else { stdout };
         run_pr_provenance_hook(
             config,

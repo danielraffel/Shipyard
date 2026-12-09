@@ -3975,7 +3975,8 @@ over after 30s and is not by itself a wedge.
 When the user says "push a PR", "ship this", "ship it", "we're done", "merge this", or "push it" — run `shipyard pr` (or the `/pr` slash command — see `commands/pr.md`). It wraps `shipyard ship` with the skill-sync and read-only version gates before handing off to the push/PR/validate/merge flow.
 
 After pushing and before opening a new PR, `shipyard pr` warns about changed text files whose GitHub compare entries lack the per-file patch the fleet reviewer needs, and lists them in `--json` as `no_patch_files`.
-Use `--refuse-no-patch` to stop PR creation when the check finds such a file, while an unavailable or capped comparison emits a coverage warning.
+The fleet reviewer reconciles each file's patch, so an omission usually blocks its verdict.
+Use `--refuse-no-patch` to stop PR creation when the check finds such a file. An unavailable, capped, or incomplete Compare response emits a coverage warning.
 
 The orchestration, in order:
 

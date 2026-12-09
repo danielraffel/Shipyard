@@ -15,6 +15,7 @@ use crate::gh::{GhAuthPolicy, GhClient, GhSupervision};
 use crate::paths::RuntimePaths;
 use crate::pr_fold;
 use crate::pr_next_steps::NextSteps;
+use crate::writer_domain_lease::LeasedStderr;
 
 mod fold;
 
@@ -408,7 +409,7 @@ pub(super) fn pr_command<W: Write>(
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
     // Keep PR preparation messages out of the JSON envelope from ship.
-    let mut progress = std::io::stderr();
+    let mut progress = LeasedStderr;
     let mut messages: &mut dyn Write = if json_mode { &mut progress } else { stdout };
     // `clone_into(&mut args.base)` would alias-violate because the source
     // slice points INTO args.base; introduce a temporary to decouple.
@@ -666,12 +667,12 @@ fn run_skill_sync<W: Write>(
         .arg(&gates.versioning_config)
         .arg("--mode=report")
         .current_dir(repo_root)
-        .stderr(Stdio::inherit())
         .output()
         .map_err(|error| CliFailure::new(1, format!("failed to run skill-sync gate: {error}")))?;
     stdout
         .write_all(&skill_output.stdout)
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    let _ = LeasedStderr.write_all(&skill_output.stderr);
     if !skill_output.status.success() {
         return Err(CliFailure::new(
             status_code(skill_output.status.code()),
@@ -704,9 +705,7 @@ fn run_version_bump<W: Write>(
             .write_all(&version_output.stdout)
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
     }
-    if !version_output.stderr.is_empty() {
-        eprint!("{}", String::from_utf8_lossy(&version_output.stderr));
-    }
+    let _ = LeasedStderr.write_all(&version_output.stderr);
     if !version_output.status.success() {
         return Err(CliFailure::new(
             status_code(version_output.status.code()),
@@ -1036,24 +1035,24 @@ struct NoPatchFile<'a> {
 /// Flag a missing or null patch only when GitHub supplies a status and all
 /// three line counts. Removed files are exempt. Zero changes, additions, and
 /// deletions on an added or modified file are treated as binary.
-fn no_patch_file(file: &Value) -> Option<NoPatchFile<'_>> {
+fn no_patch_file(file: &Value) -> Result<Option<NoPatchFile<'_>>, ()> {
     if !matches!(file.get("patch"), None | Some(Value::Null)) {
-        return None;
+        return Ok(None);
     }
-    let status = file.get("status")?.as_str()?;
-    let changes = file.get("changes")?.as_u64()?;
-    let additions = file.get("additions")?.as_u64()?;
-    let deletions = file.get("deletions")?.as_u64()?;
+    let status = file.get("status").and_then(Value::as_str).ok_or(())?;
+    let changes = file.get("changes").and_then(Value::as_u64).ok_or(())?;
+    let additions = file.get("additions").and_then(Value::as_u64).ok_or(())?;
+    let deletions = file.get("deletions").and_then(Value::as_u64).ok_or(())?;
     if status == "removed"
         || (matches!(status, "added" | "modified") && (changes, additions, deletions) == (0, 0, 0))
     {
-        return None;
+        return Ok(None);
     }
-    Some(NoPatchFile {
-        filename: file.get("filename")?.as_str()?,
+    Ok(Some(NoPatchFile {
+        filename: file.get("filename").and_then(Value::as_str).ok_or(())?,
         additions,
         deletions,
-    })
+    }))
 }
 
 pub(super) fn check_pr_patches(
@@ -1091,14 +1090,27 @@ pub(super) fn check_pr_patches(
             "warning: GitHub compare returned the 300-file cap; the per-file patch check could not see all changed files.",
         );
     }
-    let missing: Vec<_> = files.iter().filter_map(no_patch_file).collect();
+    let mut unclassified = 0;
+    let mut missing = Vec::new();
+    for file in files {
+        match no_patch_file(file) {
+            Ok(Some(finding)) => missing.push(finding),
+            Ok(None) => {}
+            Err(()) => unclassified += 1,
+        }
+    }
+    if unclassified != 0 {
+        warn(&format!(
+            "warning: GitHub compare omitted required fields for {unclassified} patchless file(s); the per-file patch check has partial coverage."
+        ));
+    }
     for file in &missing {
         warn(&format!(
-            "warning: {:?} (+{}/-{}): GitHub returns no per-file patch for this file, so the fleet reviewer cannot verify the diff and will post no verdict. Generate the file at build time or split it.",
+            "warning: {:?} (+{}/-{}): GitHub returns no per-file patch for this file, which usually blocks the fleet reviewer from verifying the diff and issuing a verdict. Generate the file at build time or split it.",
             file.filename, file.additions, file.deletions
         ));
     }
-    (serde_json::json!(missing), complete)
+    (serde_json::json!(missing), complete && unclassified == 0)
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> Result<String, String> {
@@ -1148,20 +1160,22 @@ mod tests {
             "filename":"text.txt", "status":"modified", "changes":1,
             "additions":0, "deletions":1, "patch":null
         });
-        let flagged = no_patch_file(&file).expect("null text patch");
+        let flagged = no_patch_file(&file)
+            .expect("known fields")
+            .expect("null text patch");
         assert_eq!(
             (flagged.filename, flagged.additions, flagged.deletions),
             ("text.txt", 0, 1)
         );
         file.as_object_mut().expect("file object").remove("changes");
-        assert!(no_patch_file(&file).is_none());
+        assert!(no_patch_file(&file).is_err());
         file["changes"] = Value::from(0);
         assert!(
-            no_patch_file(&file).is_some(),
+            no_patch_file(&file).expect("known fields").is_some(),
             "all three counts must be zero"
         );
         file["deletions"] = Value::from(0);
-        assert!(no_patch_file(&file).is_none());
+        assert!(no_patch_file(&file).expect("known fields").is_none());
     }
 
     fn pr_args() -> PrCommandArgs {

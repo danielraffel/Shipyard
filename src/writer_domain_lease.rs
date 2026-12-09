@@ -166,6 +166,20 @@ pub(crate) fn write_stderr(arguments: std::fmt::Arguments<'_>) -> io::Result<()>
     write_diagnostic_with_lease(arguments, lease, &mut stderr)
 }
 
+/// Write captured command output to stderr under the same fence as diagnostics.
+pub(crate) struct LeasedStderr;
+
+impl Write for LeasedStderr {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let _lease = acquire_for_protected_stdio()?;
+        unlocked_stderr()?.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A handle on the process stderr that does not take Rust's stderr lock.
 fn unlocked_stderr() -> io::Result<File> {
     #[cfg(unix)]
@@ -605,6 +619,28 @@ mod tests {
                 assert!(
                     !source.contains(raw_macro),
                     "{name} must route {raw_macro} diagnostics through writer_domain_lease::write_stderr"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pr_diagnostics_never_bypass_protected_stderr() {
+        let (ship_entry_point, _) = include_str!("app/ship_cmd.rs")
+            .split_once("fn record_deferred_ship")
+            .expect("ship command and its deferred-recording helper");
+        for (name, source) in [
+            ("pr preparation", include_str!("app/pr_cmd.rs")),
+            ("ship command", ship_entry_point),
+        ] {
+            assert!(
+                source.contains("let mut progress = LeasedStderr;"),
+                "{name} must select lease-aware stderr for JSON diagnostics"
+            );
+            for bypass in ["stderr()", "Stdio::inherit()", "eprint!", "eprintln!"] {
+                assert!(
+                    !source.contains(bypass),
+                    "PR diagnostics must use lease-aware stderr; found {bypass}"
                 );
             }
         }

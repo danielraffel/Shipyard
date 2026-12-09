@@ -314,6 +314,7 @@ fn run_pr_patch_check(
     files: Option<Vec<serde_json::Value>>,
     refuse_no_patch: bool,
     json: bool,
+    remote_drifts: bool,
 ) -> (Result<ExitCode, super::CliFailure>, bool, String) {
     let temp = tempfile::tempdir().expect("tempdir");
     let repo = temp.path().join("repo");
@@ -321,6 +322,22 @@ fn run_pr_patch_check(
     let created = temp.path().join("created");
     seed_repo_with_local_origin(&repo, &remote);
     let head = git_capture(&["rev-parse", "HEAD"], &repo);
+    let (compare_head, drift) = if remote_drifts {
+        super::test_support::git(
+            &["commit", "-q", "--allow-empty", "-m", "Remote drift"],
+            &repo,
+        );
+        let advanced = git_capture(&["rev-parse", "HEAD"], &repo);
+        super::test_support::git(&["push", "origin", "HEAD:refs/heads/advanced"], &repo);
+        super::test_support::git(&["reset", "--hard", &head], &repo);
+        let drift = format!(
+            "git --git-dir='{}' update-ref refs/heads/feature/test {advanced} || exit 8",
+            remote.display()
+        );
+        (advanced, drift)
+    } else {
+        (head, String::new())
+    };
     fake_pr_origin(&repo, &remote, &temp.path().join("fake-ssh"));
     let compare = temp.path().join("compare.json");
     if let Some(files) = files {
@@ -333,10 +350,12 @@ fn run_pr_patch_check(
         &format!(
             r#"
 case "$1 $2" in
-    'api repos/o/r/compare/main...{head}?per_page=1&page=1')
-        test "$(git --git-dir='{remote}' rev-parse refs/heads/feature/test)" = '{head}' || exit 9
+    'api repos/o/r/compare/main...{compare_head}?per_page=1&page=1')
+        test "$(git --git-dir='{remote}' rev-parse refs/heads/feature/test)" = '{compare_head}' || exit 9
         cat '{compare}' ;;
-    'pr list') echo '[]' ;;
+    'pr list')
+        {drift}
+        echo '[]' ;;
     'pr create')
         touch '{created}'
         echo 'https://github.com/o/r/pull/88' ;;
@@ -350,7 +369,7 @@ esac
             snapshot = serde_json::json!({
                 "number": 88, "url": "https://github.com/o/r/pull/88",
                 "title": "New PR", "state": "OPEN", "headRefName": "feature/test",
-                "headRefOid": head, "baseRefName": "main",
+                "headRefOid": compare_head, "baseRefName": "main",
             }),
         ),
     );
@@ -395,17 +414,22 @@ fn compare_patch_fixture() -> Vec<serde_json::Value> {
 #[test]
 #[cfg(unix)]
 fn pr_patch_check_warns_and_creates_by_default() {
-    let (code, created, output) = run_pr_patch_check(Some(compare_patch_fixture()), false, false);
+    let (code, created, output) =
+        run_pr_patch_check(Some(compare_patch_fixture()), false, false, false);
     assert_eq!(code.expect("create with warning"), ExitCode::SUCCESS);
     assert!(created);
     assert!(output.contains("ledger.tsv\" (+2167/-0)"), "{output}");
-    assert!(output.contains("will post no verdict"), "{output}");
+    assert!(
+        output.contains("usually blocks the fleet reviewer"),
+        "{output}"
+    );
     assert_eq!(
         output.matches("GitHub returns no per-file patch").count(),
         1
     );
 
-    let (code, created, output) = run_pr_patch_check(Some(compare_patch_fixture()), false, true);
+    let (code, created, output) =
+        run_pr_patch_check(Some(compare_patch_fixture()), false, true, false);
     assert_eq!(code.expect("create with JSON findings"), ExitCode::SUCCESS);
     assert!(created);
     let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
@@ -420,7 +444,8 @@ fn pr_patch_check_warns_and_creates_by_default() {
 #[test]
 #[cfg(unix)]
 fn pr_patch_check_refuses_and_lists_only_the_text_file_in_json() {
-    let (code, created, output) = run_pr_patch_check(Some(compare_patch_fixture()), true, true);
+    let (code, created, output) =
+        run_pr_patch_check(Some(compare_patch_fixture()), true, true, false);
     assert_eq!(code.expect_err("strict patch check must refuse").code, 2);
     assert!(!created, "the PR create call must never happen");
     let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
@@ -443,7 +468,7 @@ fn pr_patch_check_reports_the_compare_file_cap() {
             })
         })
         .collect();
-    let (code, created, output) = run_pr_patch_check(Some(files), true, false);
+    let (code, created, output) = run_pr_patch_check(Some(files), true, false, false);
     assert_eq!(
         code.expect("create with partial coverage"),
         ExitCode::SUCCESS
@@ -457,8 +482,50 @@ fn pr_patch_check_reports_the_compare_file_cap() {
 
 #[test]
 #[cfg(unix)]
+fn pr_patch_check_reports_partial_coverage_for_unclassifiable_rows() {
+    let files = vec![serde_json::json!({
+        "filename":"unknown.txt","status":"modified","additions":2,"deletions":0
+    })];
+    let (code, created, output) = run_pr_patch_check(Some(files.clone()), true, true, false);
+    assert_eq!(
+        code.expect("create with partial coverage"),
+        ExitCode::SUCCESS
+    );
+    assert!(created);
+    let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
+    assert_eq!(output["no_patch_check_complete"], false);
+    assert_eq!(output["no_patch_files"], serde_json::json!([]));
+
+    let (_, _, output) = run_pr_patch_check(Some(files), true, false, false);
+    assert!(
+        output.contains("patch check has partial coverage"),
+        "{output}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_uses_the_remote_head_after_push() {
+    let (code, created, output) =
+        run_pr_patch_check(Some(compare_patch_fixture()), true, false, true);
+    assert_eq!(code.expect_err("advanced head has a missing patch").code, 2);
+    assert!(!created);
+    assert!(
+        output.contains("checking per-file patches at that head"),
+        "{output}"
+    );
+    assert!(output.contains("ledger.tsv"), "{output}");
+
+    let (code, created, output) = run_pr_patch_check(Some(Vec::new()), false, false, true);
+    let error = code.expect_err("advanced head needs fresh preflight before PR creation");
+    assert!(error.message.contains("pushed head changed"), "{output}");
+    assert!(!created);
+}
+
+#[test]
+#[cfg(unix)]
 fn pr_patch_check_read_error_warns_and_creates_even_with_refusal_enabled() {
-    let (code, created, output) = run_pr_patch_check(None, true, false);
+    let (code, created, output) = run_pr_patch_check(None, true, false, false);
     assert_eq!(code.expect("create after read failure"), ExitCode::SUCCESS);
     assert!(created);
     assert!(
