@@ -90,6 +90,11 @@ non-main reviewer path exists (fleet-handbook PR 140, parked).
 `shipyard pr --base release/...` prints this before opening and proceeds
 without `--stacked-on`.
 
+Before opening, `shipyard pr` warns about any changed text file GitHub gives
+no per-file patch for (a large generated file): the fleet reviewer cannot
+verify such a diff and posts no verdict. Generate the file at build time or
+split it. `--refuse-no-patch` stops before the PR is created.
+
 ## PR stacking and admission
 
 `shipyard pr` requires `--stacked-on <n>` for a non-default base that is not
