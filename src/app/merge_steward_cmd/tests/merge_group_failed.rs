@@ -329,12 +329,12 @@ impl Acts for Recorder {
         self.group_read.set(true);
         result
     }
-    fn has_active_workflow(&self, sha: &str) -> Result<bool, String> {
+    fn read_workflows(&self, sha: &str) -> Result<Vec<Value>, String> {
         assert!(self.guarded.get() && self.group_read.get());
         assert_eq!(sha, self.group);
         let reads = RefCell::new(Vec::new());
         let reader = absent_group_reader(501, Some(41), self.group_change, &reads);
-        let result = crate::check_selector::has_active_workflow(&reader, self.repo, sha);
+        let result = crate::check_selector::workflow_runs_on_head(&reader, self.repo, sha);
         self.workflow_read.set(true);
         result
     }
@@ -2901,6 +2901,7 @@ enum AbsentGroupChange {
     PassingCheck,
     ActiveRun,
     ActivePush,
+    RecoveredInAllEvents,
     UnreadableAllEvents,
     NewAttempt,
     UnreadableAttempt,
@@ -2927,7 +2928,11 @@ fn absent_group_reader(
                 } else {
                     "completed"
                 };
-                return Ok(json!({"total_count":2,"workflow_runs":[
+                let recovered = matches!(change, AbsentGroupChange::RecoveredInAllEvents);
+                return Ok(json!({"total_count":3,"workflow_runs":[
+                    {"id": 1400, "head_sha": group, "event": "merge_group", "status": "completed",
+                     "run_attempt": if recovered { 2 } else { 1 }, "check_suite_id": absent_suite,
+                     "workflow_id": absent_workflow, "conclusion": if recovered { "success" } else { "failure" }},
                     {"id": 1600, "head_sha": group, "event": "push", "status": status},
                     {"id": 1700, "head_sha": "e".repeat(40), "event": "push", "status": "queued"}
                 ]})
@@ -3174,6 +3179,14 @@ fn absent_context_fallback_refuses_an_active_producer() {
 #[test]
 fn absent_context_fallback_refuses_a_new_push_run_without_check_runs() {
     assert_absent_group_change_refused(AbsentGroupChange::ActivePush, "active workflow run");
+}
+
+#[test]
+fn absent_context_fallback_refuses_a_recovered_producer_in_the_final_run_listing() {
+    assert_absent_group_change_refused(
+        AbsentGroupChange::RecoveredInAllEvents,
+        "failed producer changed in the guarded workflow listing",
+    );
 }
 
 #[test]

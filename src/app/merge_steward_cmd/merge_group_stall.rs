@@ -1766,7 +1766,7 @@ pub(super) trait Acts {
     fn read_group(&self, _sha: &str, _required: &[RequiredCheck]) -> Result<GroupFacts, String> {
         Err("no group reader".to_owned())
     }
-    fn has_active_workflow(&self, _sha: &str) -> Result<bool, String> {
+    fn read_workflows(&self, _sha: &str) -> Result<Vec<Value>, String> {
         Err("no workflow reader".to_owned())
     }
     fn queue_prefix_matches(&self, _entry: &Entry, _entry_id: &str) -> bool {
@@ -2466,26 +2466,43 @@ pub(super) fn guarded_dequeue_refusal(
         Err(error) => return Some(format!("guarded group re-read failed: {error}")),
     };
     // GitHub keeps the workflow run ID across reruns.
-    let identified_attempt = target
+    let Some(attempt) = target
         .failed
         .producer_run
-        .as_ref()
-        .is_some_and(|run| run.id > 0 && run.suite_id.is_some() && run.attempt.is_some());
-    if !identified_attempt
-        || !matches!(
-            judge(&facts, target.observed_required, target.producers, None, Utc::now()),
-            Verdict::Stalled { doomed: Some(ref failed), .. } if failed == target.failed
-        )
-    {
+        .as_deref()
+        .filter(|run| run.id > 0 && run.suite_id.is_some() && run.attempt.is_some())
+    else {
+        return Some("guarded failed producer attempt could not be verified".to_owned());
+    };
+    if !matches!(
+        judge(&facts, target.observed_required, target.producers, None, Utc::now()),
+        Verdict::Stalled { doomed: Some(ref failed), .. } if failed == target.failed
+    ) {
         return Some(format!(
             "guarded absent context or its failed producer changed or could not be verified for `{}`",
             target.failed.context
         ));
     }
-    match acts.has_active_workflow(&target.entry.group_sha) {
-        Ok(false) => {}
-        Ok(true) => return Some("guarded group still has an active workflow run".to_owned()),
+    let workflows = match acts.read_workflows(&target.entry.group_sha) {
+        Ok(workflows) => workflows,
         Err(error) => return Some(format!("guarded active workflow read failed: {error}")),
+    };
+    if workflows.iter().any(|run| {
+        !run["status"]
+            .as_str()
+            .is_some_and(|status| status.eq_ignore_ascii_case("completed"))
+    }) {
+        return Some("guarded group still has an active workflow run".to_owned());
+    }
+    if !workflows.iter().any(|run| {
+        run["event"].as_str() == Some(CheckEvent::MergeGroup.as_str())
+            && run["id"].as_u64() == Some(attempt.id)
+            && run["run_attempt"].as_u64() == attempt.attempt
+            && run["check_suite_id"].as_u64() == attempt.suite_id
+            && run["workflow_id"].as_u64() == attempt.workflow_id
+            && run["conclusion"].as_str() == attempt.conclusion.as_deref()
+    }) {
+        return Some("failed producer changed in the guarded workflow listing".to_owned());
     }
     let live = acts.reread(pr);
     (!matches_guarded_entry(&live, &target.entry.pr_head, expected))
@@ -2551,9 +2568,9 @@ impl Acts for GitHubActs<'_, '_> {
         )
     }
 
-    fn has_active_workflow(&self, sha: &str) -> Result<bool, String> {
+    fn read_workflows(&self, sha: &str) -> Result<Vec<Value>, String> {
         let actions = self.context.actions.clone().without_read_caches();
-        check_selector::has_active_workflow(
+        check_selector::workflow_runs_on_head(
             &|argv| actions.run_gh(argv).map_err(|error| error.to_string()),
             &self.context.observation.repo,
             sha,
