@@ -1026,7 +1026,7 @@ jobs:
           TAG_PATTERN: "{tag_pattern}"
         run: |
           set -euo pipefail
-          if ! [[ "$HEAD_SHA" =~ ^[0-9a-f]{{40}}$ ]]; then
+          if ! [[ "$HEAD_SHA" =~ ^([0-9a-f]{{64}}|[0-9a-f]{{40}})$ ]]; then
             echo "::error::run head $HEAD_SHA is not a commit SHA" >&2
             exit 1
           fi

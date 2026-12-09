@@ -482,6 +482,13 @@ class CiMatrixTests(unittest.TestCase):
                 workflow.count("if: runner.environment == 'github-hosted'"), expected
             )
 
+    def test_ci_runs_both_installer_shell_tests(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        workflow = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        step = workflow.split("- name: Run packaging helper tests", 1)[1].split("- name:", 1)[0]
+        for script in ("test_install_baseline_collector.sh", "test_install_merge_receipt_handoff.sh"):
+            self.assertIn(f"bash scripts/{script}", step)
+
     def test_ci_rust_tests_do_not_inherit_runner_shipyard_configuration(self) -> None:
         root = Path(__file__).resolve().parents[1]
         workflow = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")

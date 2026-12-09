@@ -358,6 +358,7 @@ pub(super) fn annotate_carried_refusals(status: &NativeArmRepoStatus, reports: &
             report.blocked = super::blocked_on::Stall {
                 blocked_on: blocked_on.clone(),
                 blocked_detail: Some(detail.clone()),
+                structured_hold: report.blocked.structured_hold.take(),
                 ..super::blocked_on::Stall::default()
             };
         }
@@ -707,7 +708,9 @@ fn arm(
     // makes the guard step aside, and its second opinion is wanted. Its
     // refusals are honoured, never overridden, and Shipyard never sets
     // `GHAPP_ALLOW_QUEUE_REARM`.
-    if head_sha.len() != 40 || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if head_sha.len() != 40 && head_sha.len() != 64
+        || !head_sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return NativeArmResult {
             number,
             outcome: "skipped".to_owned(),

@@ -458,7 +458,7 @@ fn parse_queue_ref(reference: &str, base_branch: &str) -> Result<QueueIdentity, 
         .parse::<i64>()
         .map_err(|_| "merge-group queue ref has an invalid PR number".to_owned())?;
     if pr <= 0
-        || suffix.len() != 40
+        || suffix.len() != 40 && suffix.len() != 64
         || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
         || suffix.chars().any(|ch| ch.is_ascii_uppercase())
         || suffix.chars().all(|ch| ch == '0')
@@ -485,7 +485,7 @@ fn nonempty<'a>(value: &'a str, label: &str) -> Result<&'a str, String> {
 }
 
 fn valid_sha(value: &str, label: &str) -> Result<(), String> {
-    if value.len() != 40
+    if value.len() != 40 && value.len() != 64
         || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
         || value.chars().any(|ch| ch.is_ascii_uppercase())
         || value.chars().all(|ch| ch == '0')

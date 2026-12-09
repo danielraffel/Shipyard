@@ -17,6 +17,54 @@ const HEAD_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const BASE_1: &str = "1111111111111111111111111111111111111111";
 const BASE_2: &str = "2222222222222222222222222222222222222222";
 
+#[test]
+fn verdict_regex_accepts_complete_sha1_and_sha256_ids_only() {
+    let re = super::verdict_regex();
+    assert!(re.is_match(&format!("verdict: APPROVE head:{}", "a".repeat(40))));
+    assert!(re.is_match(&format!("verdict: APPROVE head:{}", "b".repeat(64))));
+    for value in [
+        "a".repeat(41),
+        "a".repeat(63),
+        format!("{}g", "a".repeat(39)),
+    ] {
+        assert!(!re.is_match(&format!("verdict: APPROVE head:{value}")));
+    }
+}
+
+#[test]
+fn verdict_prefix_does_not_match_a_known_longer_head() {
+    let full = "a".repeat(64);
+    let prefix = &full[..40];
+    let pr = json!({
+        "comments": {"nodes": [{
+            "body": format!("verdict: APPROVE head:{prefix}"),
+            "authorAssociation": "MEMBER",
+            "author": {"__typename": "User", "login": "reviewer"}
+        }]}
+    });
+    assert!(super::scan_comments(&pr, &full).0.is_none());
+}
+
+#[test]
+fn verdict_regex_requires_a_complete_id_boundary() {
+    let re = super::verdict_regex();
+    for width in [40, 64] {
+        let id = "a".repeat(width);
+        for suffix in ["\n", " ", ""] {
+            assert!(
+                re.is_match(&format!("verdict: APPROVE head:{id}{suffix}")),
+                "accepted ID should match: {width}{suffix:?}"
+            );
+        }
+        for suffix in ["g", "0"] {
+            assert!(
+                !re.is_match(&format!("verdict: APPROVE head:{id}{suffix}")),
+                "malformed ID should not match: {width}{suffix:?}"
+            );
+        }
+    }
+}
+
 fn at(minute: i64) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 11, 9, 12, 0, 0).unwrap() + chrono::Duration::minutes(minute)
 }

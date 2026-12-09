@@ -331,6 +331,22 @@ To add a note to a PR body (a proxy reading, a follow-up), use
 once, after the attribution line and before the `<!-- whence` block; the same
 text again is a no-op.
 
+## Defer all validation when opening a PR
+
+When explicit `--skip-target` flags remove every selected target,
+`shipyard pr` still pushes and opens or finds the PR. The ship state records
+the exact PR head and each skipped target with its `--skip-target` reason.
+Shipyard starts no validation, native arm, or steward handoff for that
+invocation. When the targets are available, run the printed command from the
+PR checkout, for example `shipyard ship --pr 42 --no-arm`. If a ship is already
+tracking validation, its state is preserved.
+
+For a background invocation, redirect stdin from `/dev/null` to give
+configured hooks that inherit stdin immediate EOF. Shipyard supplies the
+generated title, body, base, and head to `gh pr create` and captures the
+child's output with closed stdin. Git credentials, SSH, and repository-defined
+hooks follow their configured behavior.
+
 ## `shipyard pr` arms auto-merge; you no longer do it by hand
 
 `ship` arms GitHub-native auto-merge (merge method **MERGE**) as soon as it
@@ -461,9 +477,9 @@ was submitted on. A comment works too, but only its last non-empty line is read,
 and it must name the full current head:
 
 ```
-verdict: APPROVE head:<40-hex sha>
-verdict: HOLD head:<40-hex sha>
-reviewed:<40-hex sha>
+verdict: APPROVE head:<40- or 64-hex sha>
+verdict: HOLD head:<40- or 64-hex sha>
+reviewed:<40- or 64-hex sha>
 ```
 
 `reviewed:` is an alias for APPROVE. The latest verdict on the current head
@@ -702,6 +718,19 @@ queued or armed at exactly that sha, it dequeues or disarms it through the real
 guards directory (or `SHIPYARD_HOLD_DISARMS=1`). If it prints "could not take
 … out of the landing path", the HOLD still posted: check `autoMergeRequest`
 and `headRefOid` yourself and ask the steward to disarm or dequeue.
+
+## Hold a PR with a condition, not a reminder: `shipyard hold`
+
+To keep a pull request out of admission until something happens, run
+`shipyard hold OWNER/REPO#N --until <cond> --reason "<text>"` instead of
+adding `shipyard:hold` by hand. It adds the label and posts a
+`shipyard-hold: until=<cond> reason="..." placer=<id>` marker. The steward
+lifts the hold once `merged:OWNER/REPO#M` merges or `head-changed[:SHA]`
+moves (shadow by default: it reports `would_lift` until the base sets
+`[auto_merge] structured_holds = "enforce"`). `superseded-by:OWNER/REPO#M`
+is report-only (`would_close`); nothing is closed. A bare label stays a manual hold. See
+`docs/structured-holds.md`.
+
 ## The merge path arms native auto-merge; it never enqueues
 
 `shipyard auto-merge` / `ship` admit a PR to a merge queue by arming native
@@ -4850,6 +4879,10 @@ reports. Exit 0 pass/skip, 1 canary failed, 2 infrastructure error (clone,
 tags, an unreadable issue list: never opens an issue). `--daily` stamps the UTC
 day per repo (errors retry hourly). The steward tick runs it detached for every
 fleet repo with `--daily --apply`; `SHIPYARD_RELEASE_CANARY=off` disables that.
+
+## SHA-256 repositories
+
+GitHub can create a repository with SHA-256 object IDs (REST create-repository `hash_algorithm: sha256`), and an existing repository can't be converted. Shipyard accepts a full commit ID of 40 hex characters (SHA-1) or 64 (SHA-256), lowercase in what it writes, everywhere it reads one: verdict and `reviewed:` lines, exact-head approval, ship state, receipts and wait targets. A 41–63 character string is never a full ID. Uppercase input is lowered where the old SHA-1 path lowered it.
 
 ## Skill-sync gotcha
 

@@ -75,7 +75,7 @@ NOW_ENV = "SHIPYARD_VERDICT_GUARD_NOW"  # tests: an ISO-8601 UTC time
 SESSION_ENVS = ("SHIPYARD_STAMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
                 "CODEX_COMPANION_SESSION_ID")
 AGENT_ENV = "SHIPYARD_AGENT_ID"
-SHA = re.compile(r"^[0-9a-fA-F]{40}$")
+SHA = re.compile(r"^(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{40})$")
 # Fields that can carry a verdict, its event or its GraphQL document.
 VERDICT_KEYS = {"body", "query", "event", "input", "commit_id"}
 FIELD_FLAGS = {"-f", "-F", "--field", "--raw-field"}

@@ -186,6 +186,29 @@ as `hold-condition:` lines so it can be released this way. Gotcha:
 `docs/advance.md` lands; the refusal changes nothing. Defect dequeues keep
 their own path. Full reference: `docs/advance.md`.
 
+## Structured holds lift themselves: `shipyard hold`
+
+Do not place a `shipyard:hold` by hand when you know what ends it. `shipyard
+hold OWNER/REPO#N --until <cond> --reason "<text>" [--placer ID] [--dry-run]`
+adds the label and posts one marker comment, `shipyard-hold: until=<cond>
+reason="<text>" placer=<id>`, through the steward's GitHub client. Conditions:
+`merged:OWNER/REPO#M` (lift once #M merges into its default branch),
+`head-changed[:SHA]` (lift once the head moves; no SHA means the live head,
+and a SHA that is not the live head is refused) and
+`superseded-by:OWNER/REPO#M` (report-only: `would_close`, nothing is
+closed). Each steward pass lists the held pull requests once, rereads one
+only when its `updatedAt` moved or 30 minutes passed, and records
+`structured_hold` on the row (`kind` manual or structured, the condition,
+`outcome` such as `would_lift:<cond>`); the m3 summary line adds `holds=`.
+`[auto_merge] structured_holds` is `shadow` by default and `enforce` lifts
+(audit comment, then label removal, under the mutation guard, at most 5 per
+pass, terminal after 3 failed attempts). Only a trusted comment outside a
+code block, not minimized, posted no earlier than 15 minutes before the label
+was last added and not before it was last removed counts; the newest such
+marker decides, and a newer malformed one makes the hold manual. A label with
+no marker is a manual hold, as before. Full reference:
+`docs/structured-holds.md`.
+
 ## An empty diff is never admitted: `empty_diff`
 
 The steward refuses a pull request that has commits but changes no files against its base (GitHub
@@ -3442,6 +3465,13 @@ fetches `origin/<branch>`, and cherry-picks (`-x`) the non-merge commits of
 starting commit.
 
 When local validation is required, normal `shipyard run`, `shipyard ship`, and
+`shipyard pr` records `deferred_targets` in repository-scoped ship state when
+`--skip-target` removes every selected target. This state has no dispatched
+runs and supplies no validation verdict. `shipyard ship --pr <n> --no-arm`
+from the PR checkout dispatches the eligible targets and replaces the deferred
+marker when execution begins. Use `shipyard ship-state show <n>` to read the
+stored skip reasons.
+
 `shipyard pr` submissions persist their resolved request and exact
 checkout/configuration provenance, ensure the matching-version daemon is live,
 and return after the daemon accepts durable ownership. (`shipyard pr` may
@@ -6815,6 +6845,10 @@ configured `command` (`{next_version}` / `{next_tag}` placeholders) runs on a
 clean clone of `main`; a failure opens or edits one `release canary: vX.Y.Z
 would fail` issue and a later pass closes it. The steward tick runs it daily per
 fleet repo. Full config and exit codes are in the `ci` skill.
+
+## SHA-256 repositories
+
+New repositories may use SHA-256 object IDs (64 hex characters); existing ones stay SHA-1. Every Shipyard command that takes or prints a commit ID accepts both lengths, and the helper scripts it installs (`git_object_id.py`) are copied next to every script that imports them. Pass full IDs; a 41–63 character value is rejected rather than treated as an abbreviation of a 64-character ID.
 
 ## Skill-sync gotcha
 

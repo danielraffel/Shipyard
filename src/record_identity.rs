@@ -27,9 +27,9 @@ pub(crate) fn canonical_repository_slug(value: &str) -> String {
     value.trim().to_ascii_lowercase()
 }
 
-/// Whether `value` is an exact lowercase SHA-1 object identity.
+/// Whether `value` is an exact lowercase Git object identity (SHA-1 or SHA-256).
 pub(crate) fn is_exact_lower_hex_sha1(value: &str) -> bool {
-    is_lower_hex_of_length(value, 40)
+    is_lower_hex_of_length(value, 40) || is_lower_hex_of_length(value, 64)
 }
 
 fn is_lower_hex_of_length(value: &str, length: usize) -> bool {
@@ -71,7 +71,11 @@ mod tests {
     #[test]
     fn exact_sha_helpers_reject_case_and_length_ambiguity() {
         assert!(is_exact_lower_hex_sha1(&"a".repeat(40)));
-        assert!(!is_exact_lower_hex_sha1(&"a".repeat(64)));
+        assert!(is_exact_lower_hex_sha1(&"a".repeat(64)));
+        for width in [41, 63, 65] {
+            assert!(!is_exact_lower_hex_sha1(&"a".repeat(width)));
+        }
+        assert!(!is_exact_lower_hex_sha1(&"A".repeat(64)));
         assert!(!is_exact_lower_hex_sha1(&"A".repeat(40)));
         assert!(!is_exact_lower_hex_sha1(&"g".repeat(40)));
         assert!(!is_exact_lower_hex_sha1(&"a".repeat(39)));

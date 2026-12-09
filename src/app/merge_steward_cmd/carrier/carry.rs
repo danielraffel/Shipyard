@@ -147,7 +147,7 @@ fn merge_tree(clone: &Path, base: &str, head: &str) -> Result<String, String> {
     tree.lines()
         .next()
         .map(str::trim)
-        .filter(|tree| tree.len() == 40 && tree.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .filter(|tree| crate::object_id::is_full_object_id(tree))
         .map(str::to_owned)
         .ok_or_else(|| "merge-tree did not produce a tree".to_owned())
 }
@@ -271,6 +271,33 @@ pub(super) fn poll_pause() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_tree_accepts_sha256_repository() {
+        let directory = tempfile::tempdir().unwrap();
+        let clone = directory.path();
+        git(clone, &["init", "--object-format=sha256"]).unwrap();
+        git(
+            clone,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        )
+        .unwrap();
+        let expected = git(clone, &["rev-parse", "HEAD^{tree}"]).unwrap();
+        let tree = merge_tree(clone, "HEAD", "HEAD").unwrap();
+        assert_eq!(tree.len(), 64);
+        assert_eq!(tree, expected.trim());
+    }
 
     #[test]
     fn origin_urls_name_their_repository() {

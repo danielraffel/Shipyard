@@ -75,6 +75,22 @@ Failed verdicts (`STATE_VERDICT_FAIL`), refused merges, and merge
 attempts that hit a GhError all leave the active file in place for
 inspection. `shipyard cleanup --ship-state` ages these out (see T12).
 
+### Deferred validation
+
+When `shipyard pr --skip-target` removes every selected target, it verifies
+the open PR's repository, branch, base, and head, then saves the skipped
+targets and reasons under the scoped PR lock. The state has no queue owner,
+dispatched runs, evidence, or validation policy yet. Repeat runs reuse the
+same PR and deferred record. A state already tracking validation takes
+precedence over a later all-skips invocation.
+
+Deferred state is visible through `ship-state show`. `watch` reports
+`validation-deferred` and exits 3, and the orphan sweep excludes the state
+from in-flight work. To dispatch validation, run the printed
+`shipyard ship --pr <n> --no-arm` from the matching checkout. When a worker
+begins validation, it binds the selected policy and clears the deferred
+marker under the scoped lock.
+
 ### Durable saves
 
 Every ship-state save, including the legacy `<pr>.json` mirror, goes through
@@ -119,6 +135,7 @@ real ship-state write from overlapping that audit.
 | `head_sha`          | PR head SHA at dispatch. Drift vs this value refuses resume.                        |
 | `policy_signature`  | SHA-256[:16] of (required_platforms, target_names, mode) at dispatch. Drift refuses resume. |
 | `dispatched_runs`   | List of `DispatchedRun`. Upsert key is `(target, run_id)`, not just `target` — a single target can hold multiple rows if a new run id was issued (e.g. from a peer dispatch under the same state). Phase B should either add deduplication logic or document the multi-row invariant. |
+| `deferred_targets`  | Map of target names to skip reasons while an opened PR waits for explicit validation dispatch. Older records default to an empty map. |
 | `evidence_snapshot` | `{target: "pass" | "fail"}` written by `_update_ship_state_from_job` (cli.py:4576). No other values are ever written by the normal path — `"pending"` is accepted by `_ship_terminal_verdict` but never produced. |
 | `attempt`           | Monotonic attempt counter bumped on `--no-resume`; the value is carried into the replacement state so old attempts do not reattach. |
 | `reviewer_claim_epoch` | Monotonic fence for reviewer ownership claims. It advances on claim and revocation, and also when an attempt is replaced, so a late verdict cannot reuse an older claim epoch. Defaults to `0` for legacy state. The fence is effectively per host and per reviewer name: `shipyard reviewer-claim validate` compares this state's epoch with itself, the client guard keys on `SHIPYARD_AGENT_ID`, and a fresh ship-state resets the epoch to `0`, so claims on different hosts do not fence each other. |
@@ -358,7 +375,7 @@ document:
   or the fleet author App `shipyard-local[bot]`, and listing that App is
   refused when the policy is read. An approval is an `APPROVED` review whose
   `commit_id` is the head, or a comment whose last non-empty line is
-  `verdict: APPROVE head:<40-hex>` or `reviewed:<40-hex>` naming the head and
+  `verdict: APPROVE head:<sha>` or `reviewed:<sha>` (a full 40- or 64-hex commit ID) naming the head and
   posted after the head commit. Only verdicts naming the current head count,
   and the latest of them decides: `verdict: HOLD head:<sha>` or a
   `CHANGES_REQUESTED` review on the head blocks an earlier approval, while a
@@ -565,7 +582,7 @@ authoritative even when an unrelated hosted check has a similar target name.
   command is observed by the next idle heartbeat.
   A running PR validation also re-reads `headRefOid` through the delayed
   worker's proven command-auth configuration at most once per minute. A
-  different valid 40-hex head durably requests cancellation and terminates the
+  different valid full head (40 or 64 hex) durably requests cancellation and terminates the
   process tree through the same callback path. Auth/network errors, missing
   fields, and malformed SHAs do not manufacture cancellation; the final merge
   boundary still performs its independent exact-head check.

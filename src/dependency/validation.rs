@@ -126,7 +126,20 @@ pub(super) fn version_tuple(value: &str) -> Result<(u64, u64, u64), String> {
 }
 
 pub(super) fn validate_git_sha(value: &str, label: &str) -> Result<(), String> {
-    validate_hex(value, label, 40)
+    validate_git_object_id(value, label)
+}
+
+pub(super) fn validate_git_object_id(value: &str, label: &str) -> Result<(), String> {
+    if (value.len() != 40 && value.len() != 64)
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(format!(
+            "{label} must be a 40- or 64-character lowercase hexadecimal object ID"
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn validate_sha256(value: &str, label: &str) -> Result<(), String> {
