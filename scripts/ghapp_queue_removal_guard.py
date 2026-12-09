@@ -70,9 +70,12 @@ def _arguments(args: tuple[str, ...], extra: frozenset[str] = frozenset()) -> tu
                     parsed.append(("", arg))
                 else:
                     raise GuardError(f"unmodeled PR option {arg}")
-            if api and arg not in {"-i", "--include", "--paginate", "--silent", "--slurp",
-                                   "--verbose", "--allow-escape-sequences", "-h", "--help"}:
-                raise GuardError(f"unmodeled api option {arg}")
+            if api:
+                if arg in ("-h", "--help"):
+                    parsed.append((arg, ""))
+                elif arg not in {"-i", "--include", "--paginate", "--silent", "--slurp",
+                                 "--verbose", "--allow-escape-sequences"}:
+                    raise GuardError(f"unmodeled api option {arg}")
             continue
         else:
             flag, value = "", arg

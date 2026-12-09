@@ -695,6 +695,17 @@ class GhappStampWiring(unittest.TestCase):
         self.assertEqual((code, out), (1, []), err)
         self.assertIn("guarded API requests require inline fields", err)
 
+    def test_guarded_api_fallback_bounds_typed_stdin(self) -> None:
+        data = b"x" * (1024 * 1024 + 1)
+        for endpoint in ("repos/o/r/pulls/5/merge", "graphql"):
+            for field in (["-F", "note=@-"], ["--field", "note=@-"]):
+                with self.subTest(endpoint=endpoint, field=field):
+                    code, out, _, err = self.run_wrapper(
+                        ["api", endpoint, *field], stdin=data, stamper=self.BROKEN,
+                    )
+                    self.assertEqual((code, out), (1, []), err)
+                    self.assertIn("API input exceeds 1 MiB", err)
+
     def run_wrapper(self, args: list[str], *, stamper: str | None = None,
                     stdin: bytes = b"", env: dict[str, str] | None = None,
                     mode: int = 0o755, missing: bool = False

@@ -330,7 +330,9 @@ class VerdictHoldHook(unittest.TestCase):
         ):
             wrong_write = "PATCH" if write_method == "POST" else "POST"
             for args in (["-X", "GET", *fields], ["-X", wrong_write, *fields],
-                         ["-X", write_method, "--method=GET", "--input", str(self.root / "absent")]):
+                         ["-X", write_method, "--method=GET", "--input", str(self.root / "absent")],
+                         ["-X", write_method, *fields, "--help"],
+                         ["-X", write_method, "-h", "--input", str(self.root / "absent")]):
                 with self.subTest(endpoint=endpoint, args=args):
                     self.calls.unlink(missing_ok=True)
                     result = self.run_hook(["api", endpoint, *args], self.state(armed=True))
@@ -344,6 +346,16 @@ class VerdictHoldHook(unittest.TestCase):
             ])
             resolve.assert_not_called()
             self.assertIsNone(target)
+
+    def test_pr_non_posting_forms_skip_body_files(self) -> None:
+        for command, flags in (("comment", ["--help"]), ("comment", ["--delete-last"]),
+                               ("comment", ["--web"]), ("review", ["-r", "-h"])):
+            with self.subTest(command=command, flags=flags):
+                result = self.run_hook(["pr", command, *flags, "--body-file",
+                                        str(self.root / "absent")], self.state(armed=True))
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(self.logged(), [])
+                self.assertEqual(self.holds(), [])
 
     def test_review_action_and_selector_use_parsed_options(self) -> None:
         for argv in (["8", "--comment", "--body", "-r"],

@@ -869,6 +869,7 @@ else
 fi
 grammar_pending_option=""
 grammar_options_ended=0
+grammar_api_help=0
 grammar_argument_count="${#grammar_arguments[@]}"
 grammar_argument_index=0
 while [[ "$grammar_argument_index" -lt "$grammar_argument_count" ]]; do
@@ -910,6 +911,12 @@ while [[ "$grammar_argument_index" -lt "$grammar_argument_count" ]]; do
             continue
             ;;
     esac
+    if [[ "$command_name" == api ]]; then
+        case "$argument" in
+            --help|-h) grammar_api_help=1; continue ;;
+            --help=*) grammar_api_help=0 ;;
+        esac
+    fi
     if cli_boolean_option "$command_name" "${2:-}" "$argument"; then
         continue
     fi
@@ -937,6 +944,11 @@ done
 if [[ -n "$grammar_pending_option" ]]; then
     echo "ghapp: $grammar_pending_option requires a value" >&2
     exit 1
+fi
+if [[ "$grammar_api_help" == 1 ]]; then
+    resolve_native_gh_binary
+    unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+    exec "$gh_binary" api --help
 fi
 
 # `attestation verify` checks a local Sigstore bundle against an artifact. With
@@ -2468,6 +2480,7 @@ case "${1:-} ${2:-}" in
     *) ghapp_stamp_check=1 ;;
 esac
 ghapp_comment_write=0
+ghapp_guarded_rest='^(repos/[^/]+/[^/]+|repositories/[0-9]+)/(pulls|issues)/([0-9]+($|/)|comments/)'
 case "${1:-} ${2:-}" in
     "pr comment"|"issue comment"|"pr review"|"pr close"|"issue close"|"pr reopen"|"issue reopen")
         ghapp_comment_write=1 ;;
@@ -2560,7 +2573,12 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
                 ghapp_stdin_file="$(/usr/bin/mktemp "${TMPDIR:-/tmp}/ghapp-stdin.XXXXXX")"
                 trap '/bin/rm -f -- "$ghapp_stdin_file"' EXIT
                 if [[ "$1" == api ]]; then
-                    /bin/cat >"$ghapp_stdin_file" || exit 1
+                    if [[ "$ghapp_route" == graphql ||
+                          ( "$ghapp_api_write" == 1 && "$ghapp_route" =~ $ghapp_guarded_rest ) ]]; then
+                        ghapp_capture_input - API >"$ghapp_stdin_file" || exit 1
+                    else
+                        /bin/cat >"$ghapp_stdin_file" || exit 1
+                    fi
                 else
                     ghapp_capture_input - CLI >"$ghapp_stdin_file" || exit 1
                 fi
@@ -2753,7 +2771,6 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
         # The stamper may inline a query or a comment body. Refuse any
         # remaining file reference or late expansion on a guarded route.
         # Some guards interpret even raw values beginning with @ as paths.
-        ghapp_guarded_rest='^(repos/[^/]+/[^/]+|repositories/[0-9]+)/(pulls|issues)/([0-9]+($|/)|comments/)'
         if [[ "$ghapp_route" == graphql ||
               ( "$ghapp_api_write" == 1 && "$ghapp_route" =~ $ghapp_guarded_rest ) ]]; then
             if [[ "$ghapp_api_mutable" == 1 || "$ghapp_route" == *'{'* ]]; then

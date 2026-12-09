@@ -587,6 +587,22 @@ class GhappWrapperTests(unittest.TestCase):
         self.assertNotIn("--cache-dir", helper_args)
         self.assertIn("--repo danielraffel/Shipyard", helper_args)
 
+    def test_api_help_runs_without_inputs_or_app_token(self) -> None:
+        self.gh.write_text(
+            "#!/bin/sh\n"
+            "[ \"$*\" = 'api --help' ] || exit 91\n"
+            "printf 'API help\\n'\n",
+            encoding="utf-8",
+        )
+        for args in (["--help"], ["-h", "graphql", "--input", "absent.json"],
+                     ["repos/o/r/issues/5/comments", "-F", "body=@absent.txt", "--help"]):
+            with self.subTest(args=args):
+                result = self.run_wrapper("api", *args, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "API help\n")
+                self.assertFalse(self.helper_log.exists())
+                self.assertFalse(self.guard_log.exists())
+
     def test_token_mode_rejects_api_host_override_before_helper(self) -> None:
         self.environment["GITHUB_API_URL"] = "https://attacker.example"
 

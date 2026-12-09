@@ -282,6 +282,8 @@ def posted_hold(args: list[str]) -> dict[str, Any] | None:
         return _pr_command(args)
     if args[:1] != ["api"]:
         return None
+    if PARSER.option_values(args, {"-h", "--help"}):
+        return None
     methods = PARSER.option_values(args, {"-X", "--method"})
     method = methods[-1].upper() if methods else (
         "POST" if PARSER.field_options(args) or PARSER.option_values(args, {"--input"}) else "GET"
