@@ -2342,6 +2342,7 @@ snapshot_body = snapshot_body.replace('\r\n', '\n').replace('\r', '\n')
 bodies = []
 original_bodies = []
 outgoing_bodies = []
+api_content_modes = ({'body': [], 'query': []}, {'body': [], 'query': []})
 verdict = re.compile(
     r'[ \t]*(?:reviewed:[ \t]*|(?:verdict:[ \t]*(APPROVE|HOLD)|'
     r'adversarial-ruling:[ \t]*(OK|FIX-FIRST|BLOCK))[ \t]+head:[ \t]*)'
@@ -2493,6 +2494,8 @@ def api(args, outgoing):
             if not isinstance(payload, dict):
                 raise ValueError('nonobject input')
             for key, item in payload.items():
+                if key in ('body', 'query'):
+                    api_content_modes[outgoing][key].append('raw')
                 if key == 'body':
                     result.append(body(item, outgoing))
                 elif key == 'query':
@@ -2510,9 +2513,12 @@ def api(args, outgoing):
             if (not outgoing and snapshot and key in ('body', 'query')
                     and mode == 'typed' and item == '@' + snapshot):
                 item, mode = snapshot_body, 'raw'
+            if key in ('body', 'query'):
+                api_content_modes[outgoing][key].append(mode)
             if key in ('body', 'query') and mode == 'typed' and (
                     item.startswith('@')
-                    or any(token in item for token in ('{owner}', '{repo}', '{branch}'))
+                    or any(token in item for token in ('{owner}', '{repo}', '{branch}',
+                                                      ':owner', ':repo', ':branch'))
                     or item in ('true', 'false', 'null')
                     or re.fullmatch(r'[+-]?[0-9]+', item) and -(1 << 63) <= int(item) < (1 << 63)):
                 result.append(('field', key, 'typed', item))
@@ -2534,6 +2540,11 @@ try:
         snapshot = ""
     if normalize(original, False) != normalize(outgoing, True):
         raise ValueError('option rewrite')
+    for key, before in api_content_modes[0].items():
+        after = api_content_modes[1][key]
+        if len(before) != len(after) or any(
+                source == 'raw' and sent != 'raw' for source, sent in zip(before, after)):
+            raise ValueError('raw API content field became typed')
     if len(original_bodies) != len(outgoing_bodies) or any(
             not any(strip_stamps(actual) == strip_stamps(candidate)
                     for candidate in attribution(expected))

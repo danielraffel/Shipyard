@@ -1654,7 +1654,8 @@ class GhappWrapperTests(unittest.TestCase):
         endpoint = "repos/owner/repo/issues"
         source = self.root / "fixture.txt"
         source.write_text("fixture bytes", encoding="utf-8")
-        for value in (f"@{source}", "Concerning {owner}/{repo} on {branch}"):
+        for value in (f"@{source}", "Concerning {owner}/{repo} on {branch}",
+                      "Concerning :owner/:repo on :branch", "Literal issue description"):
             with self.subTest(value=value):
                 self.gh_log.unlink(missing_ok=True)
                 fields = ["SHIPYARD-STAMP-V3", "api", endpoint, "-X", "POST", "-F", f"body={value}",
