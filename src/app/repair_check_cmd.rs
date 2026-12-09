@@ -357,6 +357,26 @@ fn compare_files(value: &Value) -> Result<Vec<ChangedFile>, CliFailure> {
                     format!("compare file {name} has an incomplete or malformed patch"),
                 )
             })?;
+            // A response cut between hunks (or an empty patch) still parses, so
+            // the added and removed lines must match GitHub's per-file totals.
+            let counted = |prefix: char| {
+                patch
+                    .lines()
+                    .filter(|line| line.starts_with(prefix))
+                    .count() as u64
+            };
+            for (key, prefix) in [("additions", '+'), ("deletions", '-')] {
+                if file
+                    .get(key)
+                    .and_then(Value::as_u64)
+                    .is_some_and(|total| total != counted(prefix))
+                {
+                    return Err(CliFailure::new(
+                        2,
+                        format!("compare file {name} patch does not match its reported {key}"),
+                    ));
+                }
+            }
             Ok(ChangedFile {
                 name: name.to_owned(),
                 hunks,
@@ -1034,6 +1054,13 @@ mod tests {
         let truncated = files(serde_json::json!({"filename": "a.rs", "changes": 3,
             "patch": "@@ -1,40 +1,40 @@\n one\n-two"}));
         assert_eq!(compare_files(&truncated).expect_err("truncated").code, 2);
+        // A patch cut between hunks disagrees with the reported totals.
+        let cut = files(serde_json::json!({"filename": "a.rs", "changes": 4,
+            "additions": 2, "deletions": 2, "patch": "@@ -1,2 +1,2 @@\n-a\n+b"}));
+        assert_eq!(compare_files(&cut).expect_err("cut").code, 2);
+        let empty = files(serde_json::json!({"filename": "a.rs", "changes": 4,
+            "additions": 2, "deletions": 2, "patch": ""}));
+        assert_eq!(compare_files(&empty).expect_err("empty").code, 2);
         // A pure rename has no patch and no changed lines.
         let renamed = files(serde_json::json!({"filename": "b.rs", "changes": 0}));
         assert!(compare_files(&renamed).expect("rename")[0].hunks.is_empty());

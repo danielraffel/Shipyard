@@ -142,6 +142,11 @@ pub(crate) fn parse_hunks(patch: &str) -> Option<Vec<Hunk>> {
     // (old lines still expected, new lines still expected)
     let mut remaining: Option<(u32, u32)> = None;
     for line in patch.lines() {
+        // `\ No newline at end of file` follows the body line it qualifies,
+        // including the line that completes a hunk.
+        if line.starts_with('\\') && remaining.is_some() {
+            continue;
+        }
         if let Some((old, new)) = remaining.as_mut() {
             if *old > 0 || *new > 0 {
                 match line.chars().next() {
@@ -440,6 +445,12 @@ mod tests {
             evaluate(&[finding(60)], &changed, &BTreeMap::new())[0].status,
             Status::Open
         );
+    }
+
+    #[test]
+    fn no_newline_marker_after_the_last_body_line_is_valid() {
+        let patch = "@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+c\n\\ No newline at end of file";
+        assert_eq!(parse_hunks(patch).expect("valid patch").len(), 1);
     }
 
     #[test]
