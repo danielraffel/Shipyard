@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -33,8 +34,9 @@ class Stamp(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "sess-A"}, clear=False)
         patcher.start()
         self.addCleanup(patcher.stop)
-        os.environ.pop("CODEX_COMPANION_SESSION_ID", None)
-        os.environ.pop("SHIPYARD_AGENT_ID", None)
+        for name in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_COMPANION_SESSION_ID",
+                     "SHIPYARD_STAMP_SESSION_ID", "SHIPYARD_AGENT_ID"):
+            os.environ.pop(name, None)
 
     def test_a_verdict_body_gets_the_stamp_above_its_marker(self) -> None:
         out = stamp.stamped(VERDICT)
@@ -561,7 +563,7 @@ class GhappOwnerMarker(unittest.TestCase):
         ghapp = (SCRIPT.parent / "ghapp").read_text(encoding="utf-8")
         start = ghapp.index("ghapp_stamp_pattern=")
         end = ghapp.index("# A verdict marker anywhere in a body")
-        script = ('trusted_path=/usr/bin:/bin\n' + ghapp[start:end]
+        script = (f'python_binary={shlex.quote(sys.executable)}\ntrusted_path=/usr/bin:/bin\n' + ghapp[start:end]
                   + 'ghapp_text_has_stamp "$1" && echo stamp || echo clean\n')
         out = subprocess.run(["/bin/bash", "-c", script, "ghapp", text], capture_output=True,
                              check=True, timeout=30,
@@ -604,6 +606,7 @@ class GhappStampWiring(unittest.TestCase):
             stamper.write_text(stamper_body, encoding="utf-8")
             stamper.chmod(0o755)
             script = ("set -euo pipefail\nguards=\"$1\"; shift\ntrusted_path=/usr/bin:/bin\nstamper=\"$guards/verdict-session-stamp\"\n"
+                      + f"python_binary={shlex.quote(sys.executable)}\n"
                       + ghapp[start:end] + 'printf "%s\\0" "$@"\n')
             result = subprocess.run(
                 ["/bin/bash", "-c", script, "ghapp", str(guards),
@@ -626,6 +629,7 @@ class GhappStampWiring(unittest.TestCase):
                 (guards / name).chmod(0o755)
             script = ("set -euo pipefail\nguards=\"$1\"; shift\n"
                       f"trusted_path={os.path.dirname(sys.executable)}:/usr/bin:/bin\nstamper=\"$guards/verdict-session-stamp\"\n"
+                      + f"python_binary={shlex.quote(sys.executable)}\n"
                       + ghapp[start:end] + 'printf "%s\\0" "$@"\nprintf "STDIN\\0"\n/bin/cat\n')
             result = subprocess.run(
                 ["/bin/bash", "-c", script, "ghapp", str(guards), *args], input=stdin,
@@ -706,6 +710,7 @@ class GhappStampWiring(unittest.TestCase):
                 (guards / "verdict-session-stamp").unlink()
             script = ("set -euo pipefail\nguards=\"$1\"; shift\n"
                       f"trusted_path={os.path.dirname(sys.executable)}:/usr/bin:/bin\nstamper=\"$guards/verdict-session-stamp\"\n"
+                      + f"python_binary={shlex.quote(sys.executable)}\n"
                       + ghapp[start:end] + 'printf "%s\\0" "$@"\nprintf "STDIN\\0"\n/bin/cat\n')
             result = subprocess.run(
                 ["/bin/bash", "-c", script, "ghapp", str(guards), *args], input=stdin,

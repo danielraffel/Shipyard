@@ -415,6 +415,48 @@ fn v3_recovery_refuses_a_target_generation_missing_its_guard() {
 }
 
 #[test]
+fn recovery_refuses_unpaired_stamper_members() {
+    let fixture = Fixture::new();
+    let script = fixture.script();
+    assert!(fixture.run(&script).success());
+    let selected =
+        std::fs::read_link(fixture.wrapper.with_extension("shipyard-generation")).unwrap();
+    let generation = selected.parent().unwrap();
+    let manifest = generation.join("generation.manifest");
+    let complete = std::fs::read_to_string(&manifest).unwrap();
+    let start = script.find("auth_manifest_value() {").unwrap();
+    let end = script.find("auth_cleanup_markers() {").unwrap();
+    let validate = |contents: &str| {
+        std::fs::write(&manifest, contents).unwrap();
+        let sha = digest(contents.as_bytes());
+        fixture.run(&format!(
+            "auth_generation_root={}\nauth_recovery_companion_required=1\nauth_recovery_resolver_required=1\n{}\nauth_validate_recovery_generation {} {} {} target {} 1",
+            shlex_quote(&generation.parent().unwrap().display().to_string()),
+            &script[start..end],
+            generation.file_name().unwrap().to_str().unwrap(),
+            shlex_quote(&selected.display().to_string()),
+            sha,
+            fixture.authority.identity_sha256,
+        )).success()
+    };
+    assert!(validate(&complete));
+    let mode_only = complete
+        .lines()
+        .filter(|line| !line.starts_with("stamper_sha256="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!validate(&mode_only));
+    let legacy = mode_only
+        .lines()
+        .filter(|line| !line.starts_with("stamper_mode="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!validate(&legacy));
+    std::fs::remove_file(generation.join("verdict-session-stamp")).unwrap();
+    assert!(validate(&legacy));
+}
+
+#[test]
 fn unknown_live_selector_refuses_without_touching_projections_or_journal() {
     let fixture = Fixture::new();
     let script = fixture.script();

@@ -286,6 +286,12 @@ fn auth_support(verified: bool) -> AuthSupportEvidence {
                 0o700,
             ),
             close_guard: generation_member(&generation_dir, "pr-close-guard", '0', 0o700),
+            stamper: Some(generation_member(
+                &generation_dir,
+                "verdict-session-stamp",
+                '1',
+                0o700,
+            )),
             binary: generation_member(&generation_dir, "shipyard", 'a', 0o700),
             companion: Some(generation_member(
                 &generation_dir,
@@ -390,9 +396,29 @@ fn remote_evidence_is_typed_and_proves_repo_preservation() {
         "SHIPYARD_FLEET_GENERATION_CONTRACT=auth-selector-v1",
         "SHIPYARD_FLEET_GENERATION_CONTRACT=auth-selector-v2",
     );
+    assert!(
+        parse_remote_evidence(&plan, stdout.as_bytes()).is_err(),
+        "missing stamper marker"
+    );
+    let stdout = format!(
+        "{stdout}{REMOTE_GENERATION_STAMPER_SHA_PREFIX}{}\n",
+        "1".repeat(64)
+    );
     let evidence = parse_remote_evidence(&plan, stdout.as_bytes()).expect("evidence");
     assert_eq!(evidence.daemon_pid, 4242);
     assert_eq!(evidence.configured_repos_preserved, Some(true));
+    assert_eq!(
+        evidence
+            .auth_support_after
+            .generation
+            .as_ref()
+            .unwrap()
+            .stamper
+            .as_ref()
+            .unwrap()
+            .sha256,
+        "1".repeat(64)
+    );
     validate_evidence(&plan, &evidence).expect("valid evidence");
 }
 

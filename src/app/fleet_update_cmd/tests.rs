@@ -1645,6 +1645,12 @@ fn auth_support(verified: bool) -> AuthSupportEvidence {
                 0o700,
             ),
             close_guard: generation_member(&generation_dir, "pr-close-guard", '0', 0o700),
+            stamper: Some(generation_member(
+                &generation_dir,
+                "verdict-session-stamp",
+                '1',
+                0o700,
+            )),
             binary: generation_member(&generation_dir, "shipyard", 'a', 0o700),
             companion: Some(generation_member(
                 &generation_dir,

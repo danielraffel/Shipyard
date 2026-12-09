@@ -466,13 +466,15 @@ auth_validate_recovery_generation() {{
     test ! -e "$auth_generation_dir_check/pr-close-guard"
     test ! -L "$auth_generation_dir_check/pr-close-guard"
   fi
-  if /usr/bin/grep -q '^stamper_sha256=' "$auth_generation_manifest_check"; then
-    auth_stamper_check="$auth_generation_dir_check/verdict-session-stamp"
+  auth_stamper_check="$auth_generation_dir_check/verdict-session-stamp"
+  if /usr/bin/grep -Eq '^stamper_(sha256|mode)=' "$auth_generation_manifest_check"; then
     test -f "$auth_stamper_check"; test ! -L "$auth_stamper_check"
     test "$(/usr/bin/stat -f '%u' "$auth_stamper_check")" = "$(/usr/bin/id -u)"
     test "$(/usr/bin/stat -f '%Lp' "$auth_stamper_check")" = 700
     test "$(auth_manifest_value "$auth_generation_manifest_check" stamper_mode)" = 700
     test "$(/usr/bin/shasum -a 256 "$auth_stamper_check" | /usr/bin/awk '{{print $1}}')" = "$(auth_manifest_value "$auth_generation_manifest_check" stamper_sha256)"
+  else
+    test ! -e "$auth_stamper_check"; test ! -L "$auth_stamper_check"
   fi
   auth_companion_sha_check="$(auth_manifest_value "$auth_generation_manifest_check" companion_sha256)"
   if [ "$auth_recovery_companion_required" = 1 ]; then

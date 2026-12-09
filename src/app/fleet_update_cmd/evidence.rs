@@ -70,6 +70,8 @@ pub(super) struct GenerationEvidence {
     pub(super) wrapper: GenerationMemberEvidence,
     pub(super) public_trampoline: GenerationMemberEvidence,
     pub(super) close_guard: GenerationMemberEvidence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) stamper: Option<GenerationMemberEvidence>,
     pub(super) binary: GenerationMemberEvidence,
     pub(super) companion: Option<GenerationMemberEvidence>,
     pub(super) context: Option<GenerationMemberEvidence>,
@@ -98,6 +100,8 @@ pub(super) const REMOTE_GENERATION_PUBLIC_TRAMPOLINE_SHA_PREFIX: &str =
     "SHIPYARD_FLEET_GENERATION_PUBLIC_TRAMPOLINE_SHA256=";
 pub(super) const REMOTE_GENERATION_CLOSE_GUARD_SHA_PREFIX: &str =
     "SHIPYARD_FLEET_GENERATION_CLOSE_GUARD_SHA256=";
+pub(super) const REMOTE_GENERATION_STAMPER_SHA_PREFIX: &str =
+    "SHIPYARD_FLEET_GENERATION_STAMPER_SHA256=";
 pub(super) const REMOTE_GENERATION_BINARY_SHA_PREFIX: &str =
     "SHIPYARD_FLEET_GENERATION_BINARY_SHA256=";
 pub(super) const REMOTE_GENERATION_COMPANION_SHA_PREFIX: &str =
@@ -734,6 +738,7 @@ fn collect_local_generation(
         wrapper,
         public_trampoline,
         close_guard,
+        stamper,
         binary,
         companion,
         context,
@@ -1611,6 +1616,11 @@ fn generation_from_markers(
             REMOTE_GENERATION_CLOSE_GUARD_SHA_PREFIX,
             0o700,
         )?,
+        stamper: Some(member(
+            "verdict-session-stamp",
+            REMOTE_GENERATION_STAMPER_SHA_PREFIX,
+            0o700,
+        )?),
         binary: member("shipyard", REMOTE_GENERATION_BINARY_SHA_PREFIX, 0o700)?,
         companion: optional_member(
             COMPANION_BINARY_NAME,
@@ -2218,6 +2228,9 @@ fn validate_generation_evidence(
         0o700,
     )?;
     validate_member(&generation.close_guard, "pr-close-guard", 0o700)?;
+    if let Some(stamper) = &generation.stamper {
+        validate_member(stamper, "verdict-session-stamp", 0o700)?;
+    }
     validate_member(&generation.binary, "shipyard", 0o700)?;
     if generation.helper.sha256 != support.helper.sha256.as_deref().unwrap_or_default()
         || generation.wrapper.sha256 != support.wrapper.sha256.as_deref().unwrap_or_default()
