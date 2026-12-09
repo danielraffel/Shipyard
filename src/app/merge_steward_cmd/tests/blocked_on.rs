@@ -2093,6 +2093,92 @@ fn a_human_unmanaged_pr_or_a_loose_lookalike_keeps_the_handoff_advice() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn republishing_a_path_scoped_hold_preserves_the_original_deadline() {
+    let temp = tempfile::tempdir().expect("temp");
+    let actions = fake_gh(
+        &temp,
+        r#"
+case "$*" in
+  *"issues/comments/6926025881"*)
+    printf '%s' '{"id":6926025881,"issue_url":"https://api.github.com/repos/owner/repo/issues/462","created_at":"2026-11-16T19:10:00Z"}' ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac
+"#,
+    );
+    assert_path_hold_record_age(
+        &actions,
+        Some("2026-11-16T19:50:00Z"),
+        "2026-11-16T19:10:00Z",
+        true,
+    );
+    assert_path_hold_record_age(&actions, None, "2026-11-16T19:10:00Z", true);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_path_hold_record_keeps_the_observed_age() {
+    let temp = tempfile::tempdir().expect("temp");
+    let actions = fake_gh(&temp, "echo 'HTTP 404: Not Found' >&2; exit 1");
+    assert_path_hold_record_age(
+        &actions,
+        Some("2026-11-16T19:50:00Z"),
+        "2026-11-16T19:50:00Z",
+        false,
+    );
+}
+
+#[cfg(unix)]
+fn assert_path_hold_record_age(
+    actions: &GitHubActions,
+    observed_at: Option<&str>,
+    since: &str,
+    overdue: bool,
+) {
+    let policy = app_bound_policy(&["release-path-review"]);
+    let mut pr = pr_with(462, &[], "BLOCKED", &json!([]));
+    let mut hold = status(
+        "release-path-review",
+        "a HOLD names head aaaaaaaaaaaa (comment 6926025881)",
+    );
+    hold.observed_at = observed_at.map(str::to_owned);
+    pr.fact.checks.push(hold);
+    let observation = observation_for(pr.clone(), true);
+    let mut reports = vec![PrReport {
+        number: 462,
+        head_sha: pr.fact.head_sha.clone(),
+        decision: StewardDecision::RequiredFailed {
+            contexts: vec!["release-path-review (app_id=15368)".to_owned()],
+        },
+        mutation: None,
+        error: None,
+        blocked: Stall::default(),
+        required_checks: Vec::new(),
+    }];
+    blocked_on::annotate(
+        actions,
+        &observation,
+        &policy,
+        &StewardLedger::default(),
+        &BTreeMap::new(),
+        false,
+        &mut reports,
+    );
+    let blocked = &reports[0].blocked;
+    assert_eq!(blocked.since.as_deref(), Some(since));
+    let action = &blocked.next_action.as_ref().expect("repair action").action;
+    assert_eq!(
+        action.starts_with("repair-deadline-exceeded"),
+        overdue,
+        "{action}"
+    );
+    if !overdue {
+        assert_eq!(blocked.since_source, Some("check_completed"));
+        assert!(!action.starts_with("Repair due "), "{action}");
+    }
+}
+
 /// Vellum #462, #506, #508: `release-path-review` red with "a HOLD names head
 /// <sha> (comment <id>)" is the PR's own HOLD (`held:release-path-review`,
 /// the repair lane's move), never `required_failed` (which a base-level
@@ -2111,12 +2197,14 @@ fn a_hold_on_release_path_review_is_held_not_required_failed() {
             "2026-11-13T20:00:00Z"
         )]),
     );
+    pr.fact.created_at = Some("2026-11-16T19:00:00Z".to_owned());
     pr.fact.checks.push(status(
         "release-path-review",
         ".github/workflows/release-path-review-trigger.yml and 6 more: a HOLD names head aaaaaaaaaaaa (comment 6926025881)",
     ));
     let stall = classify_failed(&pr, &policy, &["release-path-review (app_id=15368)"]);
     assert_eq!(stall.blocked_on, "held:release-path-review");
+    assert_eq!(stall.since_source, Some("check_completed"));
     let held_by = stall.held_by.clone().expect("held_by");
     assert_eq!(
         (held_by.record, held_by.id),
@@ -2135,6 +2223,10 @@ fn a_hold_on_release_path_review_is_held_not_required_failed() {
     assert_eq!(
         next.actor,
         crate::app::merge_steward_cmd::next_action::Actor::Repair
+    );
+    assert!(
+        !next.action.contains("repair-deadline-exceeded"),
+        "{next:?}"
     );
     assert!(next.action.contains("fix what it names"), "{}", next.action);
     // A HOLD naming another head is not this head's HOLD (fail closed).

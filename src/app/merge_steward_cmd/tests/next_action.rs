@@ -58,17 +58,26 @@ esac
 }
 
 fn read_snapshot(temp: &tempfile::TempDir, body: &str) -> (Value, String) {
+    read_snapshot_for_base(temp, body, None)
+}
+
+fn read_snapshot_for_base(
+    temp: &tempfile::TempDir,
+    body: &str,
+    expected_base: Option<&str>,
+) -> (Value, String) {
     let log = temp.path().join("calls");
     let actions = fake_gh(temp, body);
     let state_dir = temp.path().join("state");
     fs::create_dir_all(&state_dir).expect("state dir");
     let snapshot = crate::head_approval::with_host_review_default(true, || {
-        pr_next_action_snapshot(
+        super::super::pr_next_action_snapshot_for_base(
             &actions,
             &state_dir,
             &temp.path().join("global"),
             "owner/repo",
             42,
+            expected_base,
         )
     })
     .expect("snapshot");
@@ -127,11 +136,27 @@ fn a_dry_run_reads_the_machine_global_quarantine_file() {
 
 #[cfg(unix)]
 #[test]
+fn a_retargeted_pr_does_not_produce_advice_for_its_old_base() {
+    let temp = tempfile::tempdir().expect("temp");
+    let body = script(
+        &temp.path().join("calls"),
+        &pr_row("OPEN", "release", "CLEAN", 3, &green_rollup()),
+        "",
+        "",
+    );
+    let (snapshot, calls) = read_snapshot_for_base(&temp, &body, Some("main"));
+    assert!(crate::app::pr_cmd::repair_deadline_warning("owner/repo", 42, &snapshot).is_none());
+    assert!(!calls.contains("rules/branches/release"), "{calls}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_hold_at_the_exact_head_is_the_repair_lanes_move_with_the_record_linked() {
     let temp = tempfile::tempdir().expect("temp");
     let log = temp.path().join("calls");
+    let at = (chrono::Utc::now() - chrono::Duration::minutes(61)).to_rfc3339();
     let hold = format!(
-        r#"{{"id":6544000001,"login":"shipyard-review[bot]","type":"Bot","at":"2026-11-01T10:10:00Z","body":"verdict: HOLD head:{HEAD}","performed_via_github_app_id":99}}"#
+        r#"{{"id":6544000001,"login":"shipyard-review[bot]","type":"Bot","at":"{at}","body":"verdict: HOLD head:{HEAD}","performed_via_github_app_id":99}}"#
     );
     let body = script(
         &log,
@@ -150,6 +175,7 @@ fn a_hold_at_the_exact_head_is_the_repair_lanes_move_with_the_record_linked() {
     let action = snapshot["next_action"]["action"]
         .as_str()
         .expect("action text");
+    assert!(action.starts_with("repair-deadline-exceeded"), "{action}");
     assert!(action.contains("HOLD by shipyard-review[bot]"), "{action}");
     assert!(
         action.contains("https://github.com/owner/repo/pull/42#issuecomment-6544000001"),
@@ -163,6 +189,101 @@ fn a_hold_at_the_exact_head_is_the_repair_lanes_move_with_the_record_linked() {
         !calls.contains("enqueuePullRequest") && !calls.contains("-X POST"),
         "a snapshot must not mutate:\n{calls}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn open_pr_advice_warns_about_a_current_counted_hold() {
+    let (lines, calls) = run_open_pr_advice("main");
+    assert!(calls.contains("pr view 42"), "{calls}");
+    assert!(
+        lines.iter().any(|line| {
+            line.contains("https://github.com/owner/repo/pull/42")
+                && line.contains("repair-deadline-exceeded")
+        }),
+        "{lines:?}\n{calls}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn open_pr_advice_skips_hold_snapshots_for_non_default_bases() {
+    let (lines, calls) = run_open_pr_advice("release");
+    assert!(!calls.contains("pr view 42"), "{lines:?}\n{calls}");
+}
+
+#[cfg(unix)]
+fn run_open_pr_advice(base: &str) -> (Vec<String>, String) {
+    let temp = tempfile::tempdir().expect("temp");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    git(&["init"]);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/owner/repo.git",
+    ]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Initial",
+    ]);
+    git(&["update-ref", &format!("refs/remotes/origin/{base}"), "HEAD"]);
+    let log = temp.path().join("calls");
+    let hold = format!(
+        r#"{{"id":6544000001,"login":"shipyard-review[bot]","type":"Bot","at":"2026-11-01T11:00:00Z","body":"verdict: HOLD head:{HEAD}","performed_via_github_app_id":99}}"#
+    );
+    let list = r#"
+  *"pulls?state=open"*) printf '%s' '[[{"number":42,"head":{"ref":"held-branch"},"base":{"repo":{"default_branch":"main"}},"created_at":"2026-11-01T10:00:00Z","body":"<!-- whence {\"prov\":{\"session\":\"advice-session\"}} -->"}]]' ;;
+"#;
+    let body = script(
+        &log,
+        &pr_row("OPEN", "main", "CLEAN", 3, &green_rollup()),
+        &hold,
+        list,
+    );
+    let actions = fake_gh(&temp, &body);
+    let config = crate::config::LoadedConfig {
+        data: toml::Table::new(),
+        global_dir: temp.path().join("global"),
+        project_dir: None,
+        local_dir: None,
+        local_overlay_source: crate::config::LocalOverlaySource::None,
+    };
+    let paths = crate::paths::RuntimePaths::for_platform(
+        crate::platform::Platform::current(),
+        temp.path(),
+        crate::identity::RuntimeMode::Shipyard,
+    );
+    fs::create_dir_all(&paths.state_dir).expect("state dir");
+    let mut lines = Vec::new();
+    crate::head_approval::with_host_review_default(true, || {
+        crate::app::pr_cmd::open_pr_advice(
+            actions,
+            temp.path(),
+            &config,
+            base,
+            &paths,
+            "advice-session",
+            &mut |line| lines.push(line.to_owned()),
+        )
+    })
+    .expect("advice");
+    (lines, fs::read_to_string(log).expect("calls"))
 }
 
 #[cfg(unix)]
@@ -216,6 +337,38 @@ fn a_failed_required_check_names_the_check() {
     assert!(
         action.contains("shipyard diagnose --pr 42 --repo owner/repo"),
         "{action}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_ordinary_red_with_a_hold_comment_keeps_the_ci_action() {
+    let temp = tempfile::tempdir().expect("temp");
+    let log = temp.path().join("calls");
+    let rollup = format!(
+        "{},{}",
+        check("macos", "FAILURE", "2026-11-01T10:00:00Z"),
+        check("review-verdict", "FAILURE", "2026-11-01T10:05:00Z")
+    );
+    let hold = format!(
+        r#"{{"id":6544000001,"login":"shipyard-review[bot]","type":"Bot","at":"2026-11-01T10:06:00Z","body":"verdict: HOLD head:{HEAD}","performed_via_github_app_id":99}}"#
+    );
+    let body = script(
+        &log,
+        &pr_row("OPEN", "main", "CLEAN", 3, &rollup),
+        &hold,
+        "",
+    );
+    let (snapshot, calls) = read_snapshot(&temp, &body);
+    assert_eq!(
+        snapshot["blocked_on"], "required_failed:macos,review-verdict",
+        "{snapshot:#}\n{calls}"
+    );
+    assert_eq!(snapshot["next_action"]["actor"], "author");
+    assert_eq!(
+        crate::app::pr_cmd::repair_deadline_warning("owner/repo", 42, &snapshot),
+        None,
+        "{snapshot:#}"
     );
 }
 

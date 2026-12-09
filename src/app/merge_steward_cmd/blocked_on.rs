@@ -794,7 +794,7 @@ fn review_gates_waiting(
         .iter()
         .find_map(|label| review_status_hold(facts.pr, policy, label))
     {
-        let since = latest_check_time(facts.pr, policy, contexts);
+        let since = held.at;
         let (mut stall, hint) = dated(
             format!("held:{}", held.context),
             since,
@@ -817,6 +817,7 @@ fn review_gates_waiting(
 /// A HOLD a non-approval review status names at the current head.
 struct StatusHold {
     context: String,
+    at: Option<String>,
     description: String,
     held_by: Option<HeldBy>,
 }
@@ -837,11 +838,11 @@ fn review_status_hold(
     {
         return None;
     }
-    let app_id = policy
+    let required = policy
         .required_checks
         .iter()
-        .find(|required| required.context.eq_ignore_ascii_case(context))
-        .and_then(|required| required.app_id)?;
+        .find(|required| required.label() == label)?;
+    let app_id = required.app_id?;
     if pr.checks.iter().any(|check| {
         check.source == crate::merge_steward::StewardCheckSource::CheckRun
             && check.name.eq_ignore_ascii_case(context)
@@ -874,6 +875,8 @@ fn review_status_hold(
     });
     Some(StatusHold {
         context: context.to_owned(),
+        at: selected_required_check(&pr.checks, required)
+            .and_then(|check| check.observed_at.clone()),
         description: description.to_owned(),
         held_by,
     })
@@ -1664,6 +1667,48 @@ fn dry_run_reads_gate(decision: &StewardDecision, policy: &StewardPolicy) -> boo
     }
 }
 
+fn counted_hold_time(
+    actions: &GitHubActions,
+    repo: &str,
+    pr: &ObservedPr,
+    hold: &HeldBy,
+) -> Option<String> {
+    let number = pr.fact.number;
+    let id = hold.id?;
+    let path = match hold.record {
+        "comment" => format!("repos/{repo}/issues/comments/{id}"),
+        "review" => format!("repos/{repo}/pulls/{number}/reviews/{id}"),
+        _ => return None,
+    };
+    let record = super::gh_json(actions, &["api".to_owned(), path], "counted HOLD record").ok()?;
+    if record.get("id")?.as_u64()? != id {
+        return None;
+    }
+    let field = if hold.record == "comment" {
+        let issue = format!("https://api.github.com/repos/{repo}/issues/{number}");
+        if !record
+            .get("issue_url")?
+            .as_str()?
+            .eq_ignore_ascii_case(&issue)
+        {
+            return None;
+        }
+        "created_at"
+    } else {
+        if !record
+            .get("commit_id")?
+            .as_str()?
+            .eq_ignore_ascii_case(&pr.fact.head_sha)
+        {
+            return None;
+        }
+        "submitted_at"
+    };
+    let at = record.get(field)?.as_str()?;
+    DateTime::parse_from_rfc3339(at).ok()?;
+    Some(at.to_owned())
+}
+
 fn fill_since(
     actions: &GitHubActions,
     repo: &str,
@@ -1671,6 +1716,16 @@ fn fill_since(
     hint: &SinceHint,
     blocked: &mut Stall,
 ) {
+    if blocked.blocked_on.starts_with("held:")
+        && blocked.since_source != Some("hold_posted")
+        && let Some(at) = blocked
+            .held_by
+            .as_ref()
+            .and_then(|hold| counted_hold_time(actions, repo, pr, hold))
+    {
+        blocked.since_source = Some("hold_posted");
+        blocked.since = Some(at);
+    }
     if blocked.since.is_some() {
         return;
     }

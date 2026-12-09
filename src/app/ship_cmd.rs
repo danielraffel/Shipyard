@@ -51,8 +51,9 @@ use crate::ship::{
     ShipExecutionRequest, ShipStores, drain_or_wait_ship, submit_ship, submit_ship_daemon,
     validate_ship_state_for_submission,
 };
-use crate::ship_state::ShipStateStore;
+use crate::ship_state::{ShipState, ShipStateStore};
 use crate::warm_pool::{WarmPool, default_pool_path};
+use crate::writer_domain_lease::{LeasedStderr, acquire_for_protected_stdio};
 
 // A CLI argument bag: one bool per user-facing flag is the shape the
 // command line already has, and grouping them into sub-structs would
@@ -116,7 +117,7 @@ pub(super) struct ShipCommandArgs {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ShipInvocation {
     Direct,
-    PrCommand,
+    PrCommand { refuse_no_patch: bool },
 }
 
 pub(super) struct ShipStewardHandoff {
@@ -172,18 +173,11 @@ pub(super) fn ship_command<W: Write>(
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
     let daemon_owned = !args.foreground && cfg!(unix);
-    validate_daemon_ship_submission(
-        daemon_owned,
-        args.merge_command.is_some()
-            || args.merge_result.is_some()
-            || args.pr_snapshot_file.is_some(),
-        config.get_str("github.auth.source"),
-    )?;
     let branch = git_required(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     // Capture the remote lease before local preflight and gates. The final
     // push must still name this exact head, otherwise a second repair lane can
     // spend the same merge work and race a first lane's push.
-    let expected_remote_head = origin_branch_sha(cwd, &branch).unwrap_or_else(|| "0".repeat(40));
+    let expected_remote_head = origin_branch_sha(cwd, &branch).unwrap_or_else(|_| "0".repeat(40));
     let sha = git_required(cwd, &["rev-parse", "HEAD"])?;
     let commit_subject =
         git_optional(cwd, &["log", "-1", "--format=%s", "HEAD"]).unwrap_or_default();
@@ -198,7 +192,7 @@ pub(super) fn ship_command<W: Write>(
         }
     };
     let preflight_dispatcher = ExecutorDispatcher::new(None);
-    let mut targets = prepare_ship_targets(
+    let (mut targets, skipped_targets) = prepare_ship_targets(
         config,
         cwd,
         runtime_paths,
@@ -208,6 +202,16 @@ pub(super) fn ship_command<W: Write>(
         stdout,
         !defer_native_preflight,
     )?;
+    let deferred = targets.is_empty() && !skipped_targets.is_empty();
+    if !deferred {
+        validate_daemon_ship_submission(
+            daemon_owned,
+            args.merge_command.is_some()
+                || args.merge_result.is_some()
+                || args.pr_snapshot_file.is_some(),
+            config.get_str("github.auth.source"),
+        )?;
+    }
     if should_auto_create_base(&args.base, args.auto_create_base) {
         maybe_auto_create_base_branch(cwd, &args.base, config, args.gh_command.as_deref());
     }
@@ -259,6 +263,7 @@ pub(super) fn ship_command<W: Write>(
         (None, true) => PrepushShadow::Declined,
         (None, false) => PrepushShadow::Disabled,
     };
+    let mut patch_check = None;
     let pr_context = resolve_pr_context(
         config,
         &args,
@@ -268,10 +273,88 @@ pub(super) fn ship_command<W: Write>(
             branch: &branch,
             head: &sha,
         },
-        &lane_policy,
         &expected_remote_head,
         prospective_push.as_mut(),
+        || {
+            if let ShipInvocation::PrCommand { refuse_no_patch } = args.invocation {
+                let actions = crate::cloud::GitHubActions::from_loaded_config(cwd, config);
+                #[cfg(all(test, unix))]
+                let actions = match args.gh_command.as_deref() {
+                    Some(stub) => crate::cloud::GitHubActions::hermetic_for_tests(cwd, stub),
+                    None => actions,
+                };
+                let pushed_head = origin_branch_sha(cwd, &branch).map_err(|error| {
+                    CliFailure::new(
+                        1,
+                        format!("branch {branch} was already pushed, but could not confirm origin/{branch}: {error}"),
+                    )
+                })?;
+                let mut warn = |warning: &str| {
+                    if json_mode {
+                        let _ = crate::writer_domain_lease::write_stderr(format_args!("{warning}"));
+                    } else if let Ok(_lease) = acquire_for_protected_stdio() {
+                        let _ = writeln!(stdout, "{warning}");
+                    }
+                };
+                if pushed_head != sha {
+                    warn(&format!(
+                        "warning: origin/{branch} resolves to {pushed_head}; checking per-file patches at that head instead of the preflight head {sha}."
+                    ));
+                }
+                let (files, complete) = super::pr_cmd::check_pr_patches(
+                    &repo,
+                    &args.base,
+                    &pushed_head,
+                    |gh_args| actions.run_gh(gh_args).map_err(|error| error.to_string()),
+                    warn,
+                );
+                let refuse =
+                    refuse_no_patch && files.as_array().is_some_and(|files| !files.is_empty());
+                patch_check = Some([
+                    ("no_patch_files", files),
+                    ("no_patch_check_complete", Value::Bool(complete)),
+                ]);
+                if refuse {
+                    if json_mode {
+                        let _lease = acquire_for_protected_stdio()
+                            .map_err(|error| CliFailure::new(1, error.to_string()))?;
+                        write_json_envelope(
+                            stdout,
+                            "ship",
+                            fields(
+                                [("status", Value::from("refused-no-patch"))]
+                                    .into_iter()
+                                    .chain(patch_check.iter().flatten().cloned()),
+                            ),
+                        )
+                        .map_err(|error| CliFailure::new(1, error.to_string()))?;
+                        stdout
+                            .flush()
+                            .map_err(|error| CliFailure::new(1, error.to_string()))?;
+                    }
+                    return Err(CliFailure::new(
+                        2,
+                        "--refuse-no-patch: GitHub withheld required per-file patches. No pull request was created.",
+                    ));
+                }
+                if pushed_head != sha {
+                    return Err(CliFailure::new(
+                        1,
+                        "the pushed head changed after preflight; rerun from the pushed checkout before opening a PR",
+                    ));
+                }
+            }
+            create_current_branch_pr(
+                config,
+                cwd,
+                args.gh_command.as_deref(),
+                &branch,
+                &args.base,
+                &lane_policy,
+            )
+        },
     )?;
+    let patch_fields = patch_check.as_ref().map_or(&[][..], |fields| &fields[..]);
     if let Some(prospective) = prospective_push.as_ref()
         && let Err(error) = prepush_changed_surface::verify_after_push(
             prospective,
@@ -301,11 +384,13 @@ pub(super) fn ship_command<W: Write>(
             .map_err(|write_error| CliFailure::new(1, write_error.to_string()))?;
         }
     }
-    if args.invocation == ShipInvocation::PrCommand {
+    if matches!(args.invocation, ShipInvocation::PrCommand { .. }) {
+        let mut progress = LeasedStderr;
+        let mut messages: &mut dyn Write = if json_mode { &mut progress } else { stdout };
         run_pr_provenance_hook(
             config,
             cwd,
-            stdout,
+            &mut messages,
             &repo,
             &branch,
             &pr_context.base_branch,
@@ -385,6 +470,54 @@ pub(super) fn ship_command<W: Write>(
             writeln!(stdout, "{line}").map_err(|error| CliFailure::new(1, error.to_string()))?;
         }
     }
+    if deferred {
+        let live = get_pr_checkout_status(
+            config,
+            cwd,
+            args.gh_command.as_deref(),
+            &pr_context.number.to_string(),
+        )
+        .map_err(|error| CliFailure::new(1, format!("verify deferred PR: {error}")))?;
+        let live_repo = pull_request_repo_slug(&live.info.url)
+            .ok_or_else(|| CliFailure::new(1, "deferred PR has no repository in its URL"))?;
+        validate_explicit_pr_checkout(
+            pr_context.number,
+            CheckoutIdentity {
+                repo: &repo,
+                branch: &branch,
+                head: &sha,
+            },
+            Some(&live_repo),
+            &live.info.branch,
+            &live.head_sha,
+        )?;
+        if live.info.number != pr_context.number
+            || live.info.state != "OPEN"
+            || live.info.base != pr_context.base_branch
+        {
+            return Err(CliFailure::new(
+                1,
+                "PR identity or open state changed before recording deferred validation",
+            ));
+        }
+        let mut state = ShipState::new(
+            pr_context.number,
+            repo,
+            branch,
+            pr_context.base_branch,
+            sha,
+            "",
+        );
+        state.pr_url = live.info.url;
+        state.pr_title = live.info.title;
+        state.commit_subject = commit_subject;
+        state.deferred_targets = skipped_targets
+            .into_iter()
+            .map(|target| (target, "explicitly skipped with --skip-target".to_owned()))
+            .collect();
+        return record_deferred_ship(state, runtime_paths, patch_fields, json_mode, stdout);
+    }
+
     // A delegated ship has no ordinary ShipState. Persist its exact identity
     // before touching GitHub, so a later merge observer can distinguish an
     // admitted delegated head from an unrelated native merge. If this write
@@ -506,6 +639,7 @@ pub(super) fn ship_command<W: Write>(
             pr_context.number,
             &prepush_shadow,
             args.next_steps.as_ref(),
+            patch_fields,
             json_mode,
             stdout,
         );
@@ -533,7 +667,8 @@ pub(super) fn ship_command<W: Write>(
                 json_mode,
                 stdout,
                 true,
-            )?;
+            )?
+            .0;
         }
         let mut stage_runner =
             |command: &str,
@@ -657,16 +792,19 @@ pub(super) fn ship_command<W: Write>(
             write_json_envelope(
                 stdout,
                 "ship",
-                fields([
-                    ("ship", job.to_json_value()),
-                    ("pr", Value::from(pr_context.number)),
-                    (
-                        "next_steps",
-                        args.next_steps
-                            .as_ref()
-                            .map_or(Value::Null, crate::pr_next_steps::NextSteps::to_json),
-                    ),
-                ]),
+                fields_with(
+                    patch_fields,
+                    [
+                        ("ship", job.to_json_value()),
+                        ("pr", Value::from(pr_context.number)),
+                        (
+                            "next_steps",
+                            args.next_steps
+                                .as_ref()
+                                .map_or(Value::Null, crate::pr_next_steps::NextSteps::to_json),
+                        ),
+                    ],
+                ),
             )
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
         } else {
@@ -737,6 +875,7 @@ pub(super) fn ship_command<W: Write>(
             &diagnostics,
             steward_handoff.as_ref(),
             args.next_steps.as_ref(),
+            patch_fields,
         )?;
     } else {
         render_human(
@@ -748,6 +887,108 @@ pub(super) fn ship_command<W: Write>(
         )?;
     }
     Ok(render_state.exit_code())
+}
+
+fn record_deferred_ship<W: Write>(
+    state: ShipState,
+    runtime_paths: &RuntimePaths,
+    patch_fields: &[(&'static str, Value)],
+    json_mode: bool,
+    stdout: &mut W,
+) -> Result<ExitCode, CliFailure> {
+    let store = ShipStateStore::new(runtime_paths.state_dir.join("ship"))
+        .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    let state_error = |error: &dyn std::fmt::Display| {
+        CliFailure::new(
+            1,
+            format!("record deferred validation for {}: {error}", state.pr_url),
+        )
+    };
+    let lock = store
+        .lock_pr_scoped(&state.repo, state.pr)
+        .map_err(|error| state_error(&error))?;
+    let existing = store.get_locked_scoped(&state.repo, state.pr, &lock);
+    let already_tracking = match existing {
+        Some(current) if !current.is_deferred() => true,
+        Some(mut current) => {
+            let identity_changed = current.head_sha != state.head_sha
+                || current.base_branch != state.base_branch
+                || current.branch != state.branch;
+            if identity_changed && !current.fence_reviewer_claim() {
+                return Err(state_error(&"reviewer claim epoch exhausted"));
+            }
+            if identity_changed || current.deferred_targets != state.deferred_targets {
+                current.head_sha.clone_from(&state.head_sha);
+                current.base_branch.clone_from(&state.base_branch);
+                current.branch.clone_from(&state.branch);
+                current.commit_subject.clone_from(&state.commit_subject);
+                current.pr_url.clone_from(&state.pr_url);
+                current.pr_title.clone_from(&state.pr_title);
+                current.deferred_targets.clone_from(&state.deferred_targets);
+                current.touch();
+                store
+                    .save_scoped_locked(&current, &lock)
+                    .map_err(|error| state_error(&error))?;
+            }
+            false
+        }
+        None => {
+            store
+                .save_scoped_locked(&state, &lock)
+                .map_err(|error| state_error(&error))?;
+            false
+        }
+    };
+    drop(lock);
+
+    let dispatch = format!("shipyard ship --pr {} --no-arm", state.pr);
+    (|| -> Result<(), Box<dyn std::error::Error>> {
+        if json_mode {
+            return write_json_envelope(
+                stdout,
+                "ship",
+                fields_with(
+                    patch_fields,
+                    [
+                        ("pr", Value::from(state.pr)),
+                        ("pr_url", Value::from(state.pr_url)),
+                        (
+                            "validation",
+                            Value::from(if already_tracking {
+                                "already-tracked"
+                            } else {
+                                "deferred"
+                            }),
+                        ),
+                        (
+                            "deferred_targets",
+                            serde_json::json!(state.deferred_targets),
+                        ),
+                        ("dispatch", Value::from(dispatch)),
+                    ],
+                ),
+            );
+        }
+        writeln!(stdout, "PR {}", state.pr_url)?;
+        for (target, reason) in &state.deferred_targets {
+            writeln!(stdout, "  {target}: {reason}")?;
+        }
+        if already_tracking {
+            writeln!(
+                stdout,
+                "Existing ship state preserved. No new validation dispatched."
+            )?;
+        } else {
+            writeln!(
+                stdout,
+                "Validation deferred. Run from this PR checkout when ready:"
+            )?;
+        }
+        writeln!(stdout, "  {dispatch}")?;
+        Ok(())
+    })()
+    .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Targets the pre-push shadow may take its selector policy from: every
@@ -819,6 +1060,7 @@ fn render_required_checks_delegation<W: Write>(
     pr: u64,
     prepush_shadow: &PrepushShadow,
     next_steps: Option<&crate::pr_next_steps::NextSteps>,
+    patch_fields: &[(&'static str, Value)],
     json_mode: bool,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
@@ -827,24 +1069,27 @@ fn render_required_checks_delegation<W: Write>(
         write_json_envelope(
             stdout,
             "ship",
-            fields([
-                ("pr", Value::from(pr)),
-                ("validation", Value::from("delegated")),
-                (
-                    "verdict_owner",
-                    Value::from(crate::opt_in_targets::VERDICT_OWNER),
-                ),
-                (
-                    "opt_in_targets",
-                    serde_json::to_value(&opt_in)
-                        .map_err(|error| CliFailure::new(1, error.to_string()))?,
-                ),
-                ("prepush_shadow", prepush_shadow.to_json()),
-                (
-                    "next_steps",
-                    next_steps.map_or(Value::Null, crate::pr_next_steps::NextSteps::to_json),
-                ),
-            ]),
+            fields_with(
+                patch_fields,
+                [
+                    ("pr", Value::from(pr)),
+                    ("validation", Value::from("delegated")),
+                    (
+                        "verdict_owner",
+                        Value::from(crate::opt_in_targets::VERDICT_OWNER),
+                    ),
+                    (
+                        "opt_in_targets",
+                        serde_json::to_value(&opt_in)
+                            .map_err(|error| CliFailure::new(1, error.to_string()))?,
+                    ),
+                    ("prepush_shadow", prepush_shadow.to_json()),
+                    (
+                        "next_steps",
+                        next_steps.map_or(Value::Null, crate::pr_next_steps::NextSteps::to_json),
+                    ),
+                ],
+            ),
         )
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
     } else {
@@ -965,7 +1210,7 @@ fn prepare_ship_targets<W: Write>(
     json_mode: bool,
     stdout: &mut W,
     perform_preflight: bool,
-) -> Result<Vec<ResolvedTarget>, CliFailure> {
+) -> Result<(Vec<ResolvedTarget>, Vec<String>), CliFailure> {
     let resolved = resolve_targets(config, ValidationMode::Full)
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
     let opt_in =
@@ -974,9 +1219,15 @@ fn prepare_ship_targets<W: Write>(
     // Skipping an opt-in target nobody requested changes nothing, so it is
     // not reported as a deliberate skip (a validation gap) either.
     skipped_targets.retain(|name| !opt_in.contains(name) || args.targets.contains(name));
-    let targets = select_targets(resolved, &opt_in, &args.targets, &args.skip_targets)?;
+    let targets = select_targets(
+        resolved,
+        &opt_in,
+        &args.targets,
+        &args.skip_targets,
+        matches!(args.invocation, ShipInvocation::PrCommand { .. }),
+    )?;
     if !perform_preflight {
-        return Ok(targets);
+        return Ok((targets, skipped_targets));
     }
     let mut preflight = collect_ship_preflight_with_options(
         config,
@@ -999,14 +1250,13 @@ fn prepare_ship_targets<W: Write>(
             "Target '{skipped}' deliberately skipped (--skip-target)."
         ));
     }
-    preflight.skipped_targets = skipped_targets;
     if !json_mode {
         for warning in &preflight.warnings {
             writeln!(stdout, "warning: {warning}")
                 .map_err(|error| CliFailure::new(1, error.to_string()))?;
         }
     }
-    Ok(targets)
+    Ok((targets, skipped_targets))
 }
 
 fn preflight_failure(error: &ShipPreflightError) -> CliFailure {
@@ -1025,15 +1275,15 @@ fn preflight_failure(error: &ShipPreflightError) -> CliFailure {
 ///
 /// The default set is every resolved target except the opt-in ones
 /// (`default = false`); `--target` adds opt-in targets back and `--skip-target`
-/// removes targets after that. An empty result is returned only when every
-/// target is opt-in and none was requested: the caller then delegates the
-/// verdict to the pull request's required checks. Emptying a non-empty default
-/// set with `--skip-target` stays an error, as it always was.
+/// removes targets after that. An empty selection delegates to required
+/// checks when all targets were opt-in. PR creation also accepts an empty
+/// selection produced by explicit skips and records deferred validation.
 fn select_targets(
     resolved: Vec<ResolvedTarget>,
     opt_in: &BTreeSet<String>,
     requested: &[String],
     skip_targets: &[String],
+    allow_all_skipped: bool,
 ) -> Result<Vec<ResolvedTarget>, CliFailure> {
     let known = resolved
         .iter()
@@ -1072,7 +1322,7 @@ fn select_targets(
         .into_iter()
         .filter(|target| !skip.contains(target.name.as_str()))
         .collect::<Vec<_>>();
-    if selected.is_empty() && !base_was_empty {
+    if selected.is_empty() && !base_was_empty && !allow_all_skipped {
         return Err(CliFailure::new(
             2,
             "No targets remain after --skip-target filtering.",
@@ -1125,7 +1375,7 @@ fn maybe_auto_create_base_branch(
         Some(false) => {}
         Some(true) | None => return,
     }
-    let Some(base_sha) = origin_branch_sha(cwd, "main") else {
+    let Ok(base_sha) = origin_branch_sha(cwd, "main") else {
         return;
     };
     let refspec = format!("{base_sha}:refs/heads/{base}");
@@ -1160,7 +1410,7 @@ fn origin_branch_exists(cwd: &Path, branch: &str) -> Option<bool> {
     Some(output.status.success())
 }
 
-fn origin_branch_sha(cwd: &Path, branch: &str) -> Option<String> {
+fn origin_branch_sha(cwd: &Path, branch: &str) -> Result<String, String> {
     let output = crate::supervised::git_supervised()
         .args([
             "ls-remote",
@@ -1170,12 +1420,21 @@ fn origin_branch_sha(cwd: &Path, branch: &str) -> Option<String> {
         ])
         .current_dir(cwd)
         .output()
-        .ok()?;
+        .map_err(|error| error.to_string())?;
     if !output.status.success() {
-        return None;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "git ls-remote exited with {}: {}",
+            output.status,
+            stderr.trim()
+        ));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout.split_whitespace().next().map(str::to_owned)
+    stdout
+        .split_whitespace()
+        .next()
+        .map(str::to_owned)
+        .ok_or_else(|| "git ls-remote returned no ref".to_owned())
 }
 
 struct ResolvedPrContext {
@@ -1228,9 +1487,9 @@ fn resolve_pr_context(
     args: &ShipCommandArgs,
     cwd: &Path,
     checkout: CheckoutIdentity<'_>,
-    lane_policy: &LanePolicy,
     expected_remote_head: &str,
     prospective_push: Option<&mut prepush_changed_surface::ProspectivePush>,
+    create: impl FnOnce() -> Result<PrInfo, CliFailure>,
 ) -> Result<ResolvedPrContext, CliFailure> {
     if let Some(number) = args.pr {
         if let Some(path) = args.pr_snapshot_file.as_deref() {
@@ -1306,19 +1565,7 @@ fn resolve_pr_context(
     )?;
     let info = find_pr_for_branch(config, cwd, args.gh_command.as_deref(), checkout.branch)
         .map_err(|error| CliFailure::new(1, error.to_string()))?
-        .map_or_else(
-            || {
-                create_current_branch_pr(
-                    config,
-                    cwd,
-                    args.gh_command.as_deref(),
-                    checkout.branch,
-                    &args.base,
-                    lane_policy,
-                )
-            },
-            Ok::<PrInfo, CliFailure>,
-        )?;
+        .map_or_else(create, Ok)?;
     if info.branch != checkout.branch {
         return Err(CliFailure::new(
             1,
@@ -1565,6 +1812,13 @@ fn fields(items: impl IntoIterator<Item = (&'static str, Value)>) -> BTreeMap<St
         .into_iter()
         .map(|(key, value)| (key.to_owned(), value))
         .collect()
+}
+
+fn fields_with<const N: usize>(
+    extra: &[(&'static str, Value)],
+    items: [(&'static str, Value); N],
+) -> BTreeMap<String, Value> {
+    fields(items.into_iter().chain(extra.iter().cloned()))
 }
 
 /// Label pull request `number` `stacked:<parent>` and say what happened. A

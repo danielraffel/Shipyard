@@ -740,7 +740,6 @@ exit 2
         ),
     );
     let config = loaded_config(temp.path());
-    let lane_policy = crate::lane_policy::resolve_lane_policy(&config, &repo);
     let args = ShipCommandArgs {
         allow_unserved_lanes: Vec::new(),
         allow_unreachable_triggers: Vec::new(),
@@ -778,9 +777,9 @@ exit 2
             branch: "feature/test",
             head: &head,
         },
-        &lane_policy,
         &"0".repeat(40),
         None,
+        || panic!("an explicit PR already exists"),
     )
     .expect("the exact live PR worktree remains supported");
 

@@ -225,7 +225,7 @@ fn foreground_json_uses_the_final_post_validation_state() {
         post_validation: None,
     };
     let mut output = Vec::new();
-    render_json(&mut output, 7751, &outcome, &state, &[], None, None).expect("render JSON");
+    render_json(&mut output, 7751, &outcome, &state, &[], None, None, &[]).expect("render JSON");
     let value: serde_json::Value = serde_json::from_slice(&output).expect("JSON envelope");
     assert_eq!(
         value
@@ -252,8 +252,17 @@ fn foreground_json_uses_the_final_post_validation_state() {
     };
     let steps = crate::pr_next_steps::NextSteps::unavailable("offline");
     output.clear();
-    render_json(&mut output, 7751, &outcome, &state, &[], None, Some(&steps))
-        .expect("render next steps");
+    render_json(
+        &mut output,
+        7751,
+        &outcome,
+        &state,
+        &[],
+        None,
+        Some(&steps),
+        &[],
+    )
+    .expect("render next steps");
     let value: Value = serde_json::from_slice(&output).expect("JSON envelope");
     assert_eq!(
         value.pointer("/next_steps/admission"),
@@ -275,6 +284,7 @@ fn foreground_json_uses_the_final_post_validation_state() {
         &[],
         Some(&transfer),
         None,
+        &[],
     )
     .expect("render transfer receipt");
     let value: Value = serde_json::from_slice(&output).expect("JSON envelope");
