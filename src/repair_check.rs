@@ -147,20 +147,20 @@ pub(crate) fn parse_hunks(patch: &str) -> Option<Vec<Hunk>> {
         if line.starts_with('\\') && remaining.is_some() {
             continue;
         }
-        if let Some((old, new)) = remaining.as_mut() {
-            if *old > 0 || *new > 0 {
-                match line.chars().next() {
-                    Some('\\') => {}
-                    Some('-') if *old > 0 => *old -= 1,
-                    Some('+') if *new > 0 => *new -= 1,
-                    Some(' ') | None if *old > 0 && *new > 0 => {
-                        *old -= 1;
-                        *new -= 1;
-                    }
-                    _ => return None,
+        if let Some((old, new)) = remaining.as_mut()
+            && (*old > 0 || *new > 0)
+        {
+            match line.chars().next() {
+                Some('\\') => {}
+                Some('-') if *old > 0 => *old -= 1,
+                Some('+') if *new > 0 => *new -= 1,
+                Some(' ') | None if *old > 0 && *new > 0 => {
+                    *old -= 1;
+                    *new -= 1;
                 }
-                continue;
+                _ => return None,
             }
+            continue;
         }
         if remaining.is_some_and(|(old, new)| old > 0 || new > 0) {
             return None;
@@ -208,7 +208,6 @@ pub(crate) fn evaluate(
             let addressed = match (finding.file.as_ref(), touched) {
                 // Without a file and line, a changed file proves nothing about
                 // this finding: it needs an explicit --answer.
-                (None, _) => false,
                 (Some(_), Some(item)) => match finding.line {
                     Some(line) => item.hunks.iter().any(|h| {
                         let end = h.old_start.saturating_add(h.old_count.saturating_sub(1));
@@ -216,7 +215,7 @@ pub(crate) fn evaluate(
                     }),
                     None => true,
                 },
-                (Some(_), None) => false,
+                (None, _) | (Some(_), None) => false,
             };
             let evidence = if addressed {
                 let matched = touched.and_then(|item| match finding.line {
