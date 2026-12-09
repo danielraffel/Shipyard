@@ -199,7 +199,7 @@ def stamp_of(t):
 
 
 # ------------------------------------------------------------------ ticks
-def recent_ticks(log_dir, now, span):
+def recent_ticks(log_dir, now, span, known_repos=()):
     """{repo: [(t, rows|None)]} from live tick files newer than now-span."""
     start = now - span
     per_repo = {}
@@ -266,6 +266,9 @@ def recent_ticks(log_dir, now, span):
             enabled = dwell.get("base_stalled_enabled")
             rows["_base_enabled"] = enabled if isinstance(enabled, bool) else None
             per_repo.setdefault(r["repo"], []).append((t, rows))
+    for repo in known_repos:
+        if repo.replace("/", "_").casefold() in unreadable:
+            per_repo.setdefault(repo, [])
     for repo, v in per_repo.items():
         v.extend(unreadable.get(repo.replace("/", "_").casefold(), []))
         v.sort(key=lambda x: x[0])
@@ -737,7 +740,10 @@ def save_state(path, s):
 
 def collect(a, now, state):
     # Enough history to date a hold past its bound, whatever the bound is set to.
-    per_repo = recent_ticks(a.log_dir, now, max(STALL_WINDOW, BASE_HELD) + dt.timedelta(minutes=30))
+    open_hold_repos = (key.removeprefix("stale_hold:") for key, finding in state.get("findings", {}).items()
+                       if key.startswith("stale_hold:") and finding.get("issue"))
+    span = max(STALL_WINDOW, BASE_HELD) + dt.timedelta(minutes=30)
+    per_repo = recent_ticks(a.log_dir, now, span, open_hold_repos)
     f = []
     sup = set()
     state["_sup_run"] = sup

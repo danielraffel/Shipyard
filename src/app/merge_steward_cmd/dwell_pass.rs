@@ -745,12 +745,21 @@ pub(super) fn hold_age_minutes(
 
 pub(super) fn hold_push_since(pr: &ObservedPr, blocked: &super::blocked_on::Stall) -> Option<bool> {
     blocked.hold_activity.as_ref().and_then(|activity| {
-        let observed = activity.live_head.as_deref().unwrap_or(&pr.fact.head_sha);
-        let changed = crate::object_id::is_full_object_id(&activity.head)
-            && crate::object_id::is_full_object_id(observed)
-            && !observed.eq_ignore_ascii_case(&activity.head);
-        changed.then_some(true).or(activity.repair_commented)
+        hold_head_moved(activity, &pr.fact.head_sha)
+            .then_some(true)
+            .or(activity.repair_commented)
     })
+}
+
+fn hold_head_moved(activity: &super::blocked_on::HoldActivity, listed_head: &str) -> bool {
+    let observed = activity
+        .live_head
+        .as_deref()
+        .filter(|head| crate::object_id::is_full_object_id(head))
+        .unwrap_or(listed_head);
+    crate::object_id::is_full_object_id(&activity.head)
+        && crate::object_id::is_full_object_id(observed)
+        && !observed.eq_ignore_ascii_case(&activity.head)
 }
 
 fn hold_next_action(
@@ -764,13 +773,11 @@ fn hold_next_action(
         .as_deref()
         .or(pr.fact.author.as_deref())
         .unwrap_or("the PR owner");
-    if blocked.hold_activity.as_ref().is_some_and(|activity| {
-        activity.live_head.as_deref().is_some_and(|live| {
-            crate::object_id::is_full_object_id(&activity.head)
-                && crate::object_id::is_full_object_id(live)
-                && !live.eq_ignore_ascii_case(&activity.head)
-        })
-    }) {
+    if blocked
+        .hold_activity
+        .as_ref()
+        .is_some_and(|activity| hold_head_moved(activity, &pr.fact.head_sha))
+    {
         return NextAction {
             actor: super::next_action::Actor::Repair,
             action: format!(

@@ -271,15 +271,18 @@ class DetectionTests(Base):
         self.run_once()
         issue = self.store()["issues"][0]
         self.assertIn(command, issue["body"])
-        later = NOW + dt.timedelta(minutes=31)
-        (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps({
-            "repos": [{"repo": REPO, "errors": ["HTTP 503"]}]}))
-        self.run_once(later)
-        updated = self.store()["issues"][0]
-        self.assertEqual(updated["number"], issue["number"])
-        self.assertIn("HOLD status could not be verified", updated["body"])
-        self.assertNotIn(command, updated["body"])
-        for minute in (34, 35, 36):
+        unavailable = json.dumps({"repos": [{"repo": REPO, "errors": ["HTTP 503"]}]})
+        for minute, content in ((31, unavailable), (240, "{")):
+            self.run_once()
+            self.assertIn(command, self.store()["issues"][0]["body"])
+            later = NOW + dt.timedelta(minutes=minute)
+            (self.log / f"acme_repo-{stamp(later)}.json").write_text(content)
+            self.run_once(later)
+            updated = self.store()["issues"][0]
+            self.assertEqual(updated["number"], issue["number"])
+            self.assertIn("HOLD status could not be verified", updated["body"])
+            self.assertNotIn(command, updated["body"])
+        for minute in (241, 242, 243):
             later = NOW + dt.timedelta(minutes=minute)
             (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps({
                 "repos": [{"repo": REPO, "prs": [

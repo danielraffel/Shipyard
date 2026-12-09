@@ -313,7 +313,7 @@ fn has_repair_comment(head: &str, hold: &Value, comments: &[Value], author: Opti
 }
 
 fn same_repair_claimant(claim: &Value, comment: &Value, who: &str) -> bool {
-    if !login(claim).is_some_and(|login| normalized_login(login) == normalized_login(who)) {
+    if login(claim).is_none_or(|login| normalized_login(login) != normalized_login(who)) {
         return false;
     }
     if !is_fleet_author(who) {
