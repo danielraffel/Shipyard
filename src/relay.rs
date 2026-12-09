@@ -30,6 +30,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::merge_steward::dwell::PendingLeadPage;
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -167,6 +168,8 @@ pub(crate) enum RelayEvent {
         state: String,
         head: String,
         level: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entered_at: Option<DateTime<Utc>>,
         #[serde(default)]
         age_minutes: i64,
         #[serde(default)]
@@ -924,13 +927,24 @@ pub(crate) fn steward_next_actions(report: &Value) -> BTreeMap<u64, (String, Str
 /// (failed checks, conflicts, HOLDs, stacks), at levels the steward has
 /// emitted. A row the steward is acting on this pass is left out: the act
 /// gets its chance before anyone is told.
-pub(crate) fn steward_overdue(report: &Value) -> BTreeMap<u64, Vec<RelayEvent>> {
-    let mut out: BTreeMap<u64, Vec<RelayEvent>> = BTreeMap::new();
-    let rows = report
+pub(crate) fn steward_overdue(report: &Value) -> OverdueNotices {
+    let mut out = OverdueNotices::default();
+    let repos = report
         .get("repos")
         .and_then(Value::as_array)
         .into_iter()
-        .flatten()
+        .flatten();
+    for repo in repos.clone() {
+        for page in ["pending_lead_pages", "attempted_lead_pages"]
+            .into_iter()
+            .filter_map(|field| repo.get("dwell")?.get(field)?.as_array())
+            .flatten()
+            .filter_map(|page| serde_json::from_value::<PendingLeadPage>(page.clone()).ok())
+        {
+            out.managed.entry(page.number).or_default().push(page);
+        }
+    }
+    let rows = repos
         .filter_map(|repo| repo.pointer("/dwell/overdue").and_then(Value::as_array))
         .flatten();
     for row in rows {
@@ -958,10 +972,15 @@ pub(crate) fn steward_overdue(report: &Value) -> BTreeMap<u64, Vec<RelayEvent>> 
         ) else {
             continue;
         };
-        out.entry(pr).or_default().push(RelayEvent::Overdue {
+        let event = RelayEvent::Overdue {
             state: state.to_owned(),
             head: head.to_owned(),
             level: u32::try_from(level).unwrap_or(u32::MAX),
+            entered_at: row.get("entered_at").and_then(|at| {
+                DateTime::parse_from_rfc3339(at.as_str()?)
+                    .ok()
+                    .map(|at| at.with_timezone(&Utc))
+            }),
             age_minutes: row.get("age_minutes").and_then(Value::as_i64).unwrap_or(0),
             limit_minutes: row
                 .get("limit_minutes")
@@ -973,9 +992,42 @@ pub(crate) fn steward_overdue(report: &Value) -> BTreeMap<u64, Vec<RelayEvent>> 
                 .and_then(Value::as_str)
                 .filter(|token| !token.is_empty())
                 .map(str::to_owned),
-        });
+        };
+        if !out.is_managed(pr, &event) {
+            out.events.entry(pr).or_default().push(event);
+        }
     }
     out
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct OverdueNotices {
+    pub(crate) events: BTreeMap<u64, Vec<RelayEvent>>,
+    managed: BTreeMap<u64, Vec<PendingLeadPage>>,
+}
+
+impl OverdueNotices {
+    fn is_managed(&self, pr: u64, event: &RelayEvent) -> bool {
+        let RelayEvent::Overdue {
+            state,
+            head,
+            level,
+            entered_at,
+            ..
+        } = event
+        else {
+            return false;
+        };
+        self.managed.get(&pr).is_some_and(|pages| {
+            pages.iter().any(|page| {
+                page.state.key() == state
+                    && page.head == *head
+                    && page.level == *level
+                    // Reports and queues from before dwell timestamps used this shorter key.
+                    && entered_at.is_none_or(|at| page.entered_at == at)
+            })
+        })
+    }
 }
 
 /// One delivery, as appended to the delivery log.

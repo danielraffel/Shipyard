@@ -104,7 +104,7 @@ pub(crate) fn steward_overdue(
     dir: Option<&Path>,
     repo: &str,
     max_age: Duration,
-) -> BTreeMap<u64, Vec<crate::relay::RelayEvent>> {
+) -> crate::relay::OverdueNotices {
     newest_steward_report(dir, repo, max_age)
         .map(|report| crate::relay::steward_overdue(&report))
         .unwrap_or_default()

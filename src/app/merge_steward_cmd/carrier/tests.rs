@@ -198,6 +198,7 @@ fn ejected_observation() -> RepoObservation {
                 checks,
                 created_at: None,
             },
+            body: None,
             check_rollup_maybe_truncated: false,
         }],
         runs: Vec::new(),

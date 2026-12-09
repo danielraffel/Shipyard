@@ -798,6 +798,7 @@ fn watchdog_observation() -> crate::app::merge_steward_cmd::RepoObservation {
             created_at: None,
         },
         owner: None,
+        body: None,
         check_rollup_maybe_truncated: false,
     };
     crate::app::merge_steward_cmd::RepoObservation {

@@ -34,6 +34,7 @@ fn stacked_q(base_ref: &str, stacked_on: Option<u64>) -> OpenPr {
         commits: CommitList::Complete(set(&[SHARED, Q_HEAD])),
         stacked_on,
         draft: Some(false),
+        body: None,
         provable: true,
     }
 }
@@ -49,6 +50,7 @@ fn parent(head_ref: &str) -> OpenPr {
         commits: CommitList::Complete(set(&[PARENT_HEAD])),
         stacked_on: None,
         draft: Some(false),
+        body: None,
         provable: true,
     }
 }

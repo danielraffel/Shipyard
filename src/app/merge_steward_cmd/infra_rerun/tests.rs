@@ -47,6 +47,7 @@ fn pr(number: u64, checks: Vec<StewardCheck>, labels: &[&str]) -> ObservedPr {
             checks,
             created_at: None,
         },
+        body: None,
         check_rollup_maybe_truncated: false,
     }
 }

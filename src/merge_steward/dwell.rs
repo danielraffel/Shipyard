@@ -539,6 +539,51 @@ pub struct DwellRepoState {
     /// Base heads for which an eligible PR has been observed.
     #[serde(default)]
     pub base_stalled: BTreeMap<String, BaseStalled>,
+    /// Lead pages waiting for a send attempt. Absent in older ledgers.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) pending_lead_pages: BTreeSet<PendingLeadPage>,
+    /// Lead attempts reserved before cmux starts, including ambiguous sends.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) attempted_lead_pages: BTreeSet<PendingLeadPage>,
+    /// Pending pages already probed in the current sweep.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) probed_lead_pages: BTreeSet<PendingLeadPage>,
+    /// Older pages transferred to the owner relay for the current dwell.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) owner_relay_pages: BTreeSet<PendingLeadPage>,
+}
+
+/// The identity of an emitted lead escalation.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub(crate) struct PendingLeadPage {
+    pub(crate) number: u64,
+    pub(crate) state: DwellState,
+    pub(crate) head: String,
+    pub(crate) entered_at: DateTime<Utc>,
+    pub(crate) level: u32,
+}
+
+impl PendingLeadPage {
+    /// Keep pending pages only while their original dwell is tracked.
+    pub(crate) fn is_tracked(&self, repo: &DwellRepoState) -> bool {
+        match self.state {
+            DwellState::BaseStalled => repo
+                .base_stalled
+                .get(&self.head)
+                .is_some_and(|entry| entry.first_seen == self.entered_at),
+            DwellState::ApprovedStuck => {
+                repo.stuck_approved.get(&self.number).is_some_and(|entry| {
+                    entry.head.eq_ignore_ascii_case(&self.head)
+                        && entry.first_eligible_at == self.entered_at
+                })
+            }
+            _ => repo.entries.get(&self.number).is_some_and(|entry| {
+                entry.state == self.state
+                    && entry.head.eq_ignore_ascii_case(&self.head)
+                    && entry.entered_at == self.entered_at
+            }),
+        }
+    }
 }
 
 /// Durable state for one unchanged base head.

@@ -537,7 +537,10 @@ pub(super) fn apply_repo_plan(
     let runner = crate::relay::transport::ProcessRunner {
         timeout: crate::app::relay_cmd::CMUX_TIMEOUT,
     };
-    let page_lead = |repo: &str, message: &str, routes: &mut crate::relay::transport::Routes| {
+    let page_lead = |repo: &str,
+                     message: &str,
+                     routes: &mut crate::relay::transport::Routes,
+                     guard: crate::relay::transport::SendGuard<'_>| {
         let config = relay
             .get_or_init(|| {
                 let dir = global_dir
@@ -548,23 +551,24 @@ pub(super) fn apply_repo_plan(
             })
             .as_ref()
             .map_err(Clone::clone)?;
-        super::dwell_pass::page_lead(config, &runner, repo, message, routes)
+        super::dwell_pass::page_lead(config, &runner, repo, message, routes, guard)
     };
-    let dwell_report = super::dwell_pass::run(
-        &super::dwell_pass::DwellInput {
-            observation,
-            policy: &policy,
-            dwell_policy: &dwell_policy,
-            listing: listing.as_deref(),
-            apply: args.apply,
-            ledger_path,
-            state_dir: mutation_control.map(|control| control.state_dir.as_path()),
-            page_lead: &page_lead,
-            now: Utc::now(),
-            deadline: args.pass_deadline,
-            completed_merge_group_runs: Some(&completed_merge_group_runs),
-            autonomy: &args.autonomy,
-        },
+    let dwell_input = super::dwell_pass::DwellInput {
+        observation,
+        policy: &policy,
+        dwell_policy: &dwell_policy,
+        listing: listing.as_deref(),
+        apply: args.apply,
+        ledger_path,
+        state_dir: mutation_control.map(|control| control.state_dir.as_path()),
+        page_lead: &page_lead,
+        now: Utc::now(),
+        deadline: args.pass_deadline,
+        completed_merge_group_runs: Some(&completed_merge_group_runs),
+        autonomy: &args.autonomy,
+    };
+    let mut dwell_report = super::dwell_pass::run(
+        &dwell_input,
         &reports,
         ledger,
         &super::dwell_pass::GitHubDwellActs {
@@ -666,6 +670,7 @@ pub(super) fn apply_repo_plan(
         ledger,
     );
     super::native_arm::annotate_carried_refusals(&native_arm_status, &mut reports);
+    super::dwell_pass::deliver_pages(&dwell_input, ledger, &mut dwell_report);
     // Infra reruns act on every open pull request, owned or not. A dry run
     // never writes, so it reports what an enforcing pass would re-run.
     let infra_mode = match args.infra_rerun {

@@ -24,6 +24,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -37,12 +38,13 @@ use super::{
 };
 use crate::merge_steward::dwell::{
     self, ActKind, ActMode, ActRecord, Actable, Disposition, DwellPolicy, DwellRepoState,
-    DwellState, Planned, Sighting,
+    DwellState, PendingLeadPage, Planned, Sighting,
 };
 use crate::merge_steward::next_admit::{self, OthersState, RankInput, Ranked};
 use crate::merge_steward::selected_required_check;
+use crate::owner_registry;
 use crate::relay::config::{Mode, RelayConfig};
-use crate::relay::transport::{CmuxRunner, Routes};
+use crate::relay::transport::{CmuxRunner, DEADLINE_SPENT, Routes, SendGuard};
 
 /// The feed and snapshot directory under the state directory.
 pub(crate) const DIR: &str = "steward-dwell";
@@ -67,6 +69,12 @@ pub(super) struct DwellRepoReport {
     pub tracked: usize,
     /// Every pull request past its limit, worst first.
     pub overdue: Vec<OverdueRecord>,
+    /// Pending escalations assigned to direct paging in this tick.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub pending_lead_pages: BTreeSet<PendingLeadPage>,
+    /// Direct lead attempts that the ordinary relay must not repeat.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub attempted_lead_pages: BTreeSet<PendingLeadPage>,
     /// The closest to mergeable, with the single thing each needs.
     pub next_to_admit: Vec<Ranked>,
     /// Compact census for read-only fleet reporting, including rows outside the top five.
@@ -151,10 +159,10 @@ pub(crate) struct OverdueRecord {
     /// The relay transport that accepted the page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page_delivered: Option<String>,
-    /// Why a new page could not be delivered.
+    /// Why the page did not reach its target this pass.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page_undelivered: Option<String>,
-    /// Durable phase of a lead-page attempt, including the pre-send phase.
+    /// Lead-page outcome for this pass.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page_state: Option<&'static str>,
     /// When this record was written.
@@ -241,7 +249,8 @@ pub(super) trait DwellActs {
     fn retrigger(&self, pr: &ObservedPr, ledger: &StewardLedger) -> ActOutcome;
 }
 
-pub(super) type LeadPage<'a> = dyn Fn(&str, &str, &mut Routes) -> Result<String, String> + 'a;
+pub(super) type LeadPage<'a> =
+    dyn Fn(&str, &str, &mut Routes, SendGuard<'_>) -> Result<String, String> + 'a;
 
 /// Deliver through the same configured target and cmux transport as the relay.
 pub(super) fn page_lead(
@@ -250,6 +259,7 @@ pub(super) fn page_lead(
     repo: &str,
     message: &str,
     routes: &mut Routes,
+    guard: SendGuard<'_>,
 ) -> Result<String, String> {
     if !config.enabled {
         return Err("relay disabled".to_owned());
@@ -261,13 +271,14 @@ pub(super) fn page_lead(
         .fallbacks(repo)
         .lead
         .ok_or_else(|| "no relay lead target configured".to_owned())?;
-    crate::relay::transport::send(
+    crate::relay::transport::send_before(
         runner,
         config,
         &crate::app::owner_cmd::local_host(config),
         &lead,
         message,
         routes,
+        guard,
     )
 }
 
@@ -287,8 +298,8 @@ pub(super) struct DwellInput<'a> {
     pub state_dir: Option<&'a Path>,
     pub page_lead: &'a LeadPage<'a>,
     pub now: DateTime<Utc>,
-    /// Past this instant no GitHub-writing act is taken (`--pass-budget-secs`).
-    pub deadline: Option<std::time::Instant>,
+    /// Shared deadline for GitHub-writing acts and relay operations.
+    pub deadline: Option<Instant>,
     /// Reads completed merge-group runs for the queue heads. Called only on
     /// the tick a base-stalled alarm first escalates with no failing job
     /// visible in the active runs.
@@ -649,88 +660,269 @@ pub(super) fn run(
             None,
         )
     }));
-    ledger.dwell.insert(repo_key, state);
-    if input.apply
-        && let Some(state_dir) = input.state_dir
-        && let Err(error) = append_feed(
-            state_dir,
-            report.overdue.iter_mut().filter_map(|row| {
-                if row.escalated && row.page_lead {
-                    row.page_state = Some("paging");
-                }
-                row.escalated.then_some(&*row)
-            }),
-        )
-    {
-        report.errors.push(error);
-    }
     if input.apply {
-        page_escalations(input, ledger, &mut report.overdue);
-        if let Some(state_dir) = input.state_dir
-            && let Err(error) = append_feed(
-                state_dir,
-                report
-                    .overdue
-                    .iter()
-                    .filter(|row| row.escalated && row.page_lead),
-            )
-        {
-            report.errors.push(error);
+        let mut pending = std::mem::take(&mut state.pending_lead_pages);
+        let attempted = std::mem::take(&mut state.attempted_lead_pages);
+        state.attempted_lead_pages = attempted
+            .into_iter()
+            .filter(|page| {
+                page.is_tracked(&state)
+                    || by_number
+                        .get(&page.number)
+                        .is_some_and(|report| report.head_sha.eq_ignore_ascii_case(&page.head))
+            })
+            .collect();
+        pending
+            .retain(|page| page.is_tracked(&state) && !state.attempted_lead_pages.contains(page));
+        let mut owner_pages = std::mem::take(&mut state.owner_relay_pages);
+        owner_pages.retain(|page| page.is_tracked(&state));
+        let mut owner_notices = Vec::new();
+        for row in &report.overdue {
+            let key = page_key(row);
+            if row.page_lead {
+                if row.escalated
+                    && !state.attempted_lead_pages.contains(&key)
+                    && !owner_pages.contains(&key)
+                {
+                    pending.insert(key);
+                }
+                continue;
+            }
+            if row.owner.role != "author" || matches!(row.act, Disposition::Act { .. }) {
+                continue;
+            }
+            if row.escalated_level >= row.level {
+                pending.remove(&key);
+            }
+            let older_level = row.escalated_level.min(row.level.saturating_sub(1));
+            if row.owner.route != "relay" || older_level == 0 {
+                continue;
+            }
+            let range = page_levels(&key, older_level);
+            let transferred: Vec<_> = pending.range(range.clone()).cloned().collect();
+            for page in transferred {
+                pending.remove(&page);
+                owner_pages.insert(page);
+            }
+            // Keep reporting transferred notices if the relay misses a tick.
+            for page in owner_pages.range(range) {
+                owner_notices.push(retry_row(row, page.level));
+            }
         }
+        report.overdue.extend(owner_notices);
+        state.owner_relay_pages = owner_pages;
+        state
+            .probed_lead_pages
+            .retain(|page| pending.contains(page));
+        state.pending_lead_pages = pending;
     }
+    ledger.dwell.insert(repo_key.clone(), state);
     report
 }
 
-fn page_escalations(input: &DwellInput<'_>, ledger: &StewardLedger, rows: &mut [OverdueRecord]) {
-    let mut routes = Routes::new();
-    let mut pages = rows
-        .iter_mut()
-        .filter(|row| row.escalated && row.page_lead)
-        .peekable();
-    if pages.peek().is_none() {
+fn page_key(row: &OverdueRecord) -> PendingLeadPage {
+    PendingLeadPage {
+        // The oldest waiting PR can change during a base-stalled incident.
+        number: if row.state == DwellState::BaseStalled {
+            0
+        } else {
+            row.pr
+        },
+        state: row.state,
+        head: row.head.clone(),
+        entered_at: row.entered_at,
+        level: row.level,
+    }
+}
+
+fn page_levels(key: &PendingLeadPage, max: u32) -> std::ops::RangeInclusive<PendingLeadPage> {
+    PendingLeadPage {
+        level: 1,
+        ..key.clone()
+    }..=PendingLeadPage {
+        level: max,
+        ..key.clone()
+    }
+}
+
+fn retry_row(row: &OverdueRecord, level: u32) -> OverdueRecord {
+    let mut retry = row.clone();
+    retry.level = level;
+    retry.escalated = false;
+    retry.escalation_deferred = false;
+    retry
+}
+
+pub(super) fn deliver_pages(
+    input: &DwellInput<'_>,
+    ledger: &mut StewardLedger,
+    report: &mut DwellRepoReport,
+) {
+    let repo_key = dwell_key(&input.observation.repo, &input.observation.base);
+    if input.apply {
+        if let Some(state_dir) = input.state_dir
+            && let Err(error) =
+                append_feed(state_dir, report.overdue.iter().filter(|row| row.escalated))
+        {
+            report.errors.push(error);
+        }
+        page_escalations(input, ledger, &repo_key, &mut report.overdue);
+    }
+    let state = &ledger.dwell[&repo_key];
+    if input.apply {
+        report.pending_lead_pages = report
+            .overdue
+            .iter()
+            .filter(|row| row.page_lead)
+            .map(page_key)
+            .filter(|page| state.pending_lead_pages.contains(page))
+            .collect();
+    }
+    report
+        .attempted_lead_pages
+        .clone_from(&state.attempted_lead_pages);
+}
+
+fn page_escalations(
+    input: &DwellInput<'_>,
+    ledger: &mut StewardLedger,
+    repo_key: &str,
+    rows: &mut Vec<OverdueRecord>,
+) {
+    let pending = &ledger.dwell[repo_key].pending_lead_pages;
+    if pending.is_empty() {
         return;
     }
-    // Save the emitted levels under the steward lock before handing off to
-    // cmux. An ambiguous send must never be repeated at that level.
-    let saved = super::save_ledger(input.ledger_path, ledger);
-    for (index, row) in pages.enumerate() {
+    let mut retries = Vec::new();
+    let mut pages = Vec::new();
+    for (index, row) in rows.iter().enumerate().filter(|(_, row)| row.page_lead) {
+        for page in pending.range(page_levels(&page_key(row), u32::MAX)) {
+            if page.level == row.level {
+                pages.push((index, page.clone()));
+            } else {
+                pages.push((rows.len() + retries.len(), page.clone()));
+                retries.push(retry_row(row, page.level));
+            }
+        }
+    }
+    rows.extend(retries);
+
+    let probed = &mut ledger
+        .dwell
+        .get_mut(repo_key)
+        .expect("dwell state inserted")
+        .probed_lead_pages;
+    // Keep the normal ranking within each group, but let every pending page
+    // get a probe before another sweep starts.
+    if pages.iter().all(|(_, page)| probed.contains(page)) {
+        probed.clear();
+    }
+    pages.sort_by_key(|(_, page)| probed.contains(page));
+    let mut routes = Routes::new();
+    for (index, (row_index, page)) in pages.into_iter().enumerate() {
+        let row = &mut rows[row_index];
         if index >= MAX_PAGES_PER_PASS {
             row.page_undelivered = Some("page_deferred".to_owned());
             row.page_state = Some("deferred");
             continue;
         }
-        let result = if let Err(error) = &saved {
-            Err(format!("escalation not persisted: {}", error.message))
-        } else if super::pass_budget::deadline_passed(input.deadline) {
-            Err("steward pass time budget spent".to_owned())
-        } else {
-            let next = row
-                .next_action
-                .as_ref()
-                .map_or("inspect the PR", |next| &next.action);
-            let raw_message = format!(
-                "{}#{} state={} over_minutes={} level={} next_action={}",
-                row.repo,
-                row.pr,
-                row.state.key(),
-                row.over_minutes,
-                row.level,
-                next.split_whitespace().collect::<Vec<_>>().join(" "),
-            );
-            let message = sanitize_page_message(&raw_message);
-            (input.page_lead)(&row.repo, &message, &mut routes)
-        };
+        if !super::pass_budget::deadline_passed(input.deadline) {
+            ledger
+                .dwell
+                .get_mut(repo_key)
+                .expect("dwell state inserted")
+                .probed_lead_pages
+                .insert(page.clone());
+        }
+        let result = page_escalation(input, ledger, repo_key, row, &page, &mut routes);
         match result {
             Ok(transport) => {
                 row.page_delivered = Some(transport);
                 row.page_state = Some("delivered");
             }
             Err(reason) => {
+                row.page_state = Some(if reason == DEADLINE_SPENT {
+                    "deferred"
+                } else {
+                    "undelivered"
+                });
                 row.page_undelivered = Some(reason);
-                row.page_state = Some("undelivered");
             }
         }
     }
+}
+
+fn page_escalation(
+    input: &DwellInput<'_>,
+    ledger: &mut StewardLedger,
+    repo_key: &str,
+    row: &OverdueRecord,
+    page: &PendingLeadPage,
+    routes: &mut Routes,
+) -> Result<String, String> {
+    if super::pass_budget::deadline_passed(input.deadline) {
+        return Err(DEADLINE_SPENT.to_owned());
+    }
+    let next = row
+        .next_action
+        .as_ref()
+        .map_or("inspect the PR", |next| &next.action);
+    let message = sanitize_page_message(&format!(
+        "{}#{} state={} over_minutes={} level={} next_action={}",
+        row.repo,
+        row.pr,
+        row.state.key(),
+        row.over_minutes,
+        page.level,
+        next.split_whitespace().collect::<Vec<_>>().join(" "),
+    ));
+    let set_pending = |ledger: &mut StewardLedger, pending| {
+        let state = ledger
+            .dwell
+            .get_mut(repo_key)
+            .expect("dwell state inserted");
+        if pending {
+            state.pending_lead_pages.insert(page.clone());
+            state.attempted_lead_pages.remove(page);
+        } else {
+            state.pending_lead_pages.remove(page);
+            state.attempted_lead_pages.insert(page.clone());
+        }
+    };
+    let mut reserved = false;
+    let result = (input.page_lead)(
+        &row.repo,
+        &message,
+        routes,
+        SendGuard {
+            deadline: input.deadline,
+            before_send: &mut || {
+                // A missing acknowledgement must never cause a second send.
+                set_pending(ledger, false);
+                super::ledger::try_save_ledger(input.ledger_path, ledger).map_err(|error| {
+                    set_pending(ledger, true);
+                    format!("page attempt not persisted: {}", error.message)
+                })?;
+                reserved = true;
+                Ok(())
+            },
+        },
+    );
+    if reserved
+        && result
+            .as_ref()
+            .is_err_and(|reason| reason == DEADLINE_SPENT)
+    {
+        // The relay returned before launching the send.
+        set_pending(ledger, true);
+        if let Err(error) = super::ledger::try_save_ledger(input.ledger_path, ledger) {
+            return Err(format!(
+                "could not persist deferred page: {}",
+                error.message
+            ));
+        }
+    }
+    result
 }
 
 pub(super) fn sanitize_page_message(message: &str) -> String {
@@ -1070,21 +1262,33 @@ fn overdue_record(
 ) -> OverdueRecord {
     let number = row.overdue.number;
     let role = row.overdue.state.escalation_role();
-    let author = input
+    let observed = input
         .observation
         .prs
         .iter()
-        .find(|pr| pr.fact.number == number)
-        .and_then(|pr| pr.fact.author.clone());
+        .find(|pr| pr.fact.number == number);
+    let author = observed.and_then(|pr| pr.fact.author.clone());
     let threshold = input.dwell_policy.page_lead_from_level;
     let page_eligible = threshold > 0 && row.overdue.level >= threshold;
-    // Author states still route to their owning session. Other feed rows
-    // qualify for a lead page only if there is no active owner record.
     let registered = if role == "author" || page_eligible {
-        input.state_dir.and_then(|dir| {
-            crate::owner_registry::load(dir, &input.observation.repo, number)
-                .filter(|record| !record.released)
-        })
+        let repo = &input.observation.repo;
+        let local = input
+            .state_dir
+            .and_then(|dir| owner_registry::load(dir, repo, number));
+        let body = observed.and_then(|pr| pr.body.as_deref()).or_else(|| {
+            input
+                .listing?
+                .iter()
+                .find(|pr| pr.number == number && pr.head_sha == row.overdue.head)?
+                .body
+                .as_deref()
+        });
+        let marker = body.and_then(|body| owner_registry::parse_marker(repo, number, body));
+        match marker {
+            Some(marker) => Some(owner_registry::reconcile_marker(local, marker, input.now)),
+            None => local,
+        }
+        .filter(|record| !record.released)
     } else {
         None
     };
@@ -1821,6 +2025,7 @@ impl DwellActs for GitHubDwellActs<'_> {
                 created_at: None,
             },
             owner: None,
+            body: None,
             check_rollup_maybe_truncated: false,
         };
         self.guarded(

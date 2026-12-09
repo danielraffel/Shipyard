@@ -60,6 +60,7 @@ fn open(number: u64, head_ref: &str, base_ref: &str, head: &str, shas: &[&str]) 
         commits: CommitList::Complete(set(shas)),
         stacked_on: None,
         draft: Some(false),
+        body: None,
         provable: true,
     }
 }

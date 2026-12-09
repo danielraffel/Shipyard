@@ -29,6 +29,7 @@ fn managed_pr(head: &str) -> ObservedPr {
             }],
             created_at: None,
         },
+        body: None,
         check_rollup_maybe_truncated: false,
     }
 }

@@ -1387,10 +1387,12 @@ is acting on this pass are omitted from the ordinary owner relay.
 
 For a feed escalation with no active owner record, the steward pages the
 machine's `[relay.repo."OWNER/REPO"].lead` at level 3 and higher by default.
-It saves the emitted level before sending one line through the relay's cmux
-transport. If the relay is in shadow mode, disabled, missing a lead target, or
-cannot deliver, the overdue feed and tick summary record `page_undelivered`
-with the reason. A delivery is attempted at most once per emitted level.
+The escalation goes to the feed once. The ledger keeps the lead page pending
+while the dwell is tracked and no send has been attempted. A later pass can
+deliver a page deferred by the page cap or pass deadline. Socket probes and the
+send share that deadline. The steward records the attempt before starting the
+send, so a missing acknowledgement cannot trigger a second send. The tick
+snapshot records delivery or the reason the page was deferred or undelivered.
 
 The GitHub-writing acts ship in `shadow`: they are reported as
 `would_act` and escalate until the base sets `act = "apply"`.

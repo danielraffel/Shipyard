@@ -408,7 +408,13 @@ impl FakeCmux {
 }
 
 impl CmuxRunner for FakeCmux {
-    fn run(&self, route: &HostRoute, args: &[String], stdin: Option<&str>) -> CmuxResult {
+    fn run(
+        &self,
+        route: &HostRoute,
+        args: &[String],
+        stdin: Option<&str>,
+        _deadline: Option<std::time::Instant>,
+    ) -> CmuxResult {
         self.calls
             .borrow_mut()
             .push((route.name.clone(), args.to_vec(), stdin.map(str::to_owned)));
@@ -421,6 +427,7 @@ impl CmuxRunner for FakeCmux {
             Some("read-screen" | "agent") => rest[2].clone(),
             _ => {
                 return CmuxResult {
+                    deadline_before_launch: false,
                     ok: false,
                     output: "unknown".to_owned(),
                 };
@@ -431,6 +438,7 @@ impl CmuxRunner for FakeCmux {
             .contains(&(route.name.clone(), socket, surface));
         let ok = exists && !(rest[0] == "agent" && self.refuse_send);
         CmuxResult {
+            deadline_before_launch: false,
             ok,
             output: if ok {
                 String::new()
@@ -754,6 +762,7 @@ struct Harness {
     log: Vec<Value>,
     steward: BTreeMap<u64, (String, String)>,
     overdue: BTreeMap<u64, Vec<RelayEvent>>,
+    steward_report: Option<Value>,
     /// `Some` runs the ready admission hook and records each call.
     admissions: Option<Admissions>,
 }
@@ -769,6 +778,7 @@ impl Harness {
             log: Vec::new(),
             steward: BTreeMap::new(),
             overdue: BTreeMap::new(),
+            steward_report: None,
             admissions: None,
         }
     }
@@ -783,7 +793,14 @@ impl Harness {
         let steward_map = self.steward.clone();
         let steward = move |_: &str| steward_map.clone();
         let overdue_map = self.overdue.clone();
-        let steward_overdue = move |_: &str| overdue_map.clone();
+        let report = self.steward_report.clone();
+        let steward_overdue = move |_: &str| match &report {
+            Some(report) => super::steward_overdue(report),
+            None => OverdueNotices {
+                events: overdue_map.clone(),
+                ..OverdueNotices::default()
+            },
+        };
         let admissions = self.admissions.clone();
         let admit = move |repo: &str, pr: u64, head: &str, base: &str| {
             if let Some(calls) = admissions.as_ref() {
@@ -1210,7 +1227,7 @@ fn a_recorded_day_replays_into_the_expected_deliveries() {
             Ok(json!({"data": {"repository": repository}}).to_string())
         };
         let steward = |_: &str| BTreeMap::new();
-        let steward_overdue = |_: &str| BTreeMap::new();
+        let steward_overdue = |_: &str| OverdueNotices::default();
         let input = PassInput {
             config: &h.config,
             repos: &repos,
@@ -1752,6 +1769,97 @@ fn an_unowned_overdue_notice_waits_inside_the_rate_limit_window() {
 }
 
 #[test]
+fn a_direct_lead_page_fences_relay_in_either_order() {
+    for direct_first in [false, true] {
+        let mut unowned = Pr::open(543);
+        unowned.comments.push(verdict("HOLD", HEAD_A));
+        let mut h = unowned_harness(&unowned, true);
+        h.gh.set(Pr::open(7));
+        h.own(&owner(7, "m5", "S"));
+        h.gh.set(Pr::open(8));
+        h.gh.open_bodies
+            .borrow_mut()
+            .insert(8, owner_registry::render_marker(&owner(8, "m5", "REMOTE")));
+        h.cmux = FakeCmux::with(&[
+            ("m1", "", "LEAD"),
+            ("m5", "/tmp/cmux-nightly.sock", "S"),
+            ("m5", "/tmp/cmux-nightly.sock", "REMOTE"),
+        ]);
+        h.pass(0, Mode::Send);
+        assert_eq!(h.deliveries().len(), 1);
+
+        let row = |pr, level, route, page_lead| {
+            json!({
+                "pr": pr, "state": "dirty", "head": HEAD_A, "level": level,
+                "entered_at": at(0), "escalated_level": level,
+                "age_minutes": 120, "limit_minutes": 30,
+                "owner": {"role": "author", "route": route}, "page_lead": page_lead,
+                "act": {"disposition": "no_act"}
+            })
+        };
+        // Exercise a notice already queued while the relay was rate-limited.
+        h.steward_report = Some(json!({"repos": [{"dwell": {
+            "overdue": [row(543_u64, 3_u32, "feed", false)]
+        }}]}));
+        h.pass(1, Mode::Send);
+        assert_eq!(h.deliveries().len(), 1);
+        assert!(h.state.prs.values().any(|pr| {
+            pr.pending
+                .iter()
+                .any(|event| matches!(event, RelayEvent::Overdue { level: 3, .. }))
+        }));
+
+        let page = json!({
+            "number": 543, "head": HEAD_A, "state": "dirty", "level": 3, "entered_at": at(0)
+        });
+        let mut dwell = json!({
+            "overdue": [
+                row(543, 3, "feed", true), row(543, 2, "feed", false),
+                row(7, 3, "relay", false), row(8, 3, "relay", false)
+            ]
+        });
+        let field = if direct_first {
+            "attempted_lead_pages"
+        } else {
+            "pending_lead_pages"
+        };
+        dwell[field] = json!([page]);
+        h.steward_report = Some(json!({"repos": [{"dwell": dwell}]}));
+        h.pass(10, Mode::Send);
+        let deliveries = h.deliveries();
+        assert_eq!(deliveries.len(), 4, "{deliveries:?}");
+        for pr in [7, 8] {
+            assert!(
+                deliveries
+                    .iter()
+                    .any(|record| record["pr"] == pr && record["tier"] == "owner")
+            );
+        }
+        let lead = deliveries
+            .iter()
+            .find(|record| {
+                record["pr"] == 543
+                    && record["events"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|event| event["level"] == 2)
+            })
+            .unwrap();
+        assert_eq!(lead["tier"], "lead");
+        assert_eq!(lead["events"].as_array().unwrap().len(), 1);
+        assert_eq!(h.cmux.sends().len(), 4);
+
+        // The pending page becomes an attempt after the relay-first pass.
+        dwell["attempted_lead_pages"] = json!([page]);
+        dwell["pending_lead_pages"] = json!([]);
+        h.steward_report = Some(json!({"repos": [{"dwell": dwell}]}));
+        h.pass(20, Mode::Send);
+        assert_eq!(h.cmux.sends().len(), 4);
+    }
+}
+
+#[test]
 fn a_red_check_delivered_to_the_owner_is_not_resent_to_the_lead_when_the_marker_goes() {
     let pr = Pr::open(543);
     let mut h = Harness::new(
@@ -1860,7 +1968,7 @@ fn each_delivery_is_persisted_before_the_next_one_is_sent() {
     let repos = vec![REPO.to_owned()];
     let gh = |args: &[String]| h.gh.run(args);
     let steward = |_: &str| BTreeMap::new();
-    let steward_overdue = |_: &str| BTreeMap::new();
+    let steward_overdue = |_: &str| OverdueNotices::default();
     let input = PassInput {
         config: &h.config,
         repos: &repos,
@@ -2023,6 +2131,7 @@ fn overdue_event(head: &str, level: u32) -> RelayEvent {
         state: "dirty".to_owned(),
         head: head.to_owned(),
         level,
+        entered_at: None,
         age_minutes: 45,
         limit_minutes: 30,
         blocked_on: None,
@@ -2076,7 +2185,7 @@ fn steward_overdue_relays_only_emitted_author_levels_not_being_acted_on() {
         row(10, "needs_review", "reviewer", 1, 1, "no_act"),
         row(11, "dirty", "author", 2, 1, "no_act"),
     ]}}]});
-    let rows = steward_overdue(&report);
+    let rows = steward_overdue(&report).events;
     assert_eq!(
         rows.keys().copied().collect::<Vec<_>>(),
         vec![7, 9],
@@ -2109,9 +2218,9 @@ fn steward_overdue_keeps_author_notice_when_lead_page_was_not_delivered() {
         value
     };
     let pending = steward_overdue(&json!({"repos": [{"dwell": {"overdue": [row(false)]}}]}));
-    assert!(pending.contains_key(&7));
+    assert!(pending.events.contains_key(&7));
     let delivered = steward_overdue(&json!({"repos": [{"dwell": {"overdue": [row(true)]}}]}));
-    assert!(!delivered.contains_key(&7));
+    assert!(!delivered.events.contains_key(&7));
 }
 
 #[test]
@@ -2352,14 +2461,15 @@ fn an_approved_stuck_row_is_relayed_with_its_blocking_reason() {
     };
     let rows =
         steward_overdue(&json!({"repos": [{"dwell": {"overdue": [row("merge_state:UNSTABLE")]}}]}));
-    let event = &rows[&69][0];
+    let event = &rows.events[&69][0];
     assert_eq!(
         event.describe(),
         "overdue: approved_stuck for 75 min (limit 60 min); blocked on merge_state:UNSTABLE"
     );
     let other = &steward_overdue(
         &json!({"repos": [{"dwell": {"overdue": [row("excluded_label:owner-decision")]}}]}),
-    )[&69][0];
+    )
+    .events[&69][0];
     assert_eq!(event.key(REPO, 69), other.key(REPO, 69));
     assert_eq!(
         event.key(REPO, 69),

@@ -97,6 +97,7 @@ struct ObservedPr {
     /// `None` when the observation could not decide the owner; resolved on
     /// demand by `observation::hydrate_owner`.
     owner: Option<String>,
+    body: Option<String>,
     check_rollup_maybe_truncated: bool,
 }
 

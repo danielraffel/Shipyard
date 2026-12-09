@@ -86,7 +86,7 @@ pub(crate) struct RelayState {
 pub(crate) type StewardActions<'a> = dyn Fn(&str) -> BTreeMap<u64, (String, String)> + 'a;
 
 /// The steward's overdue rows per pull request, as relay events, for a repo.
-pub(crate) type StewardOverdue<'a> = dyn Fn(&str) -> BTreeMap<u64, Vec<RelayEvent>> + 'a;
+pub(crate) type StewardOverdue<'a> = dyn Fn(&str) -> super::OverdueNotices + 'a;
 
 /// Runs the steward's admission for one pull request an event made ready
 /// (repository, number, head, base) and returns the log record of what it
@@ -194,11 +194,6 @@ fn adopt_marker(
     config: &RelayConfig,
     now: DateTime<Utc>,
 ) {
-    // A marker dated in the future is forged or broken: it ranks as never
-    // registered, so it cannot outrank a real record by its date.
-    if record.registered_at > now {
-        record.registered_at = DateTime::<Utc>::MIN_UTC;
-    }
     if record
         .cmux_socket
         .as_ref()
@@ -206,12 +201,11 @@ fn adopt_marker(
     {
         record.cmux_socket = None;
     }
-    match tracked.owner.take() {
-        Some(current) if current.source != owner_registry::Source::BodyMarker => {
-            tracked.owner = Some(owner_registry::newest(Some(current), record));
-        }
-        _ => tracked.owner = Some(record),
-    }
+    tracked.owner = Some(owner_registry::reconcile_marker(
+        tracked.owner.take(),
+        record,
+        now,
+    ));
 }
 
 #[allow(clippy::too_many_lines)]
@@ -349,6 +343,7 @@ fn run_repo(
         // Overdue rows are the steward's, at this exact head; the rest are
         // derived from the change since the last pass.
         let overdue_now = overdue
+            .events
             .get(number)
             .into_iter()
             .flatten()
@@ -454,9 +449,11 @@ fn run_repo(
             }
             tracked.pending.push(event);
         }
-        // An overdue notice for a head that has since moved is stale.
+        // A notice may have queued before the steward took responsibility for it.
         tracked.pending.retain(|event| match event {
-            RelayEvent::Overdue { head, .. } => *head == digest.head,
+            RelayEvent::Overdue { head, .. } => {
+                *head == digest.head && !overdue.is_managed(*number, event)
+            }
             _ => true,
         });
         let first_sighting = tracked.digest.is_none();
