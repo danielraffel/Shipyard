@@ -1036,8 +1036,10 @@ struct NoPatchFile<'a> {
 /// three line counts. Removed files are exempt. Zero changes, additions, and
 /// deletions on an added or modified file are treated as binary.
 fn no_patch_file(file: &Value) -> Result<Option<NoPatchFile<'_>>, ()> {
-    if !matches!(file.get("patch"), None | Some(Value::Null)) {
-        return Ok(None);
+    match file.get("patch") {
+        Some(Value::String(_)) => return Ok(None),
+        None | Some(Value::Null) => {}
+        Some(_) => return Err(()),
     }
     let status = file.get("status").and_then(Value::as_str).ok_or(())?;
     let changes = file.get("changes").and_then(Value::as_u64).ok_or(())?;
@@ -1101,7 +1103,7 @@ pub(super) fn check_pr_patches(
     }
     if unclassified != 0 {
         warn(&format!(
-            "warning: GitHub compare omitted required fields for {unclassified} patchless file(s); the per-file patch check has partial coverage."
+            "warning: GitHub compare returned {unclassified} file row(s) with malformed or missing patch metadata; the per-file patch check has partial coverage."
         ));
     }
     for file in &missing {
@@ -1176,6 +1178,30 @@ mod tests {
         );
         file["deletions"] = Value::from(0);
         assert!(no_patch_file(&file).expect("known fields").is_none());
+    }
+
+    #[test]
+    fn pr_patch_check_reports_a_non_string_patch_as_partial_coverage() {
+        let mut warnings = Vec::new();
+        let (files, complete) = check_pr_patches(
+            "o/r",
+            "main",
+            "head",
+            |_| {
+                Ok(serde_json::json!({
+                "files": [
+                    {"filename":"malformed.txt","status":"modified","changes":1,"additions":1,"deletions":0,"patch":7},
+                    {"filename":"normal.txt","status":"modified","changes":1,"additions":1,"deletions":0,"patch":"+new"}
+                ]
+            }).to_string())
+            },
+            |warning| warnings.push(warning.to_owned()),
+        );
+        assert!(!complete, "non-string patches must make coverage partial");
+        assert_eq!(files, serde_json::json!([]));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("1 file row(s)"), "{warnings:?}");
+        assert!(warnings[0].contains("partial coverage"), "{warnings:?}");
     }
 
     fn pr_args() -> PrCommandArgs {

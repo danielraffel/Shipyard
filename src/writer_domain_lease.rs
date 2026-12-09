@@ -681,6 +681,64 @@ mod tests {
     }
 
     #[test]
+    fn leased_stderr_waits_for_exclusive_audit_before_writing() {
+        const CHILD: &str = "SHIPYARD_TEST_LEASED_STDERR_CHILD";
+        const MESSAGE: &[u8] = b"protected stderr payload\n";
+        if std::env::var_os(CHILD).is_some() {
+            LeasedStderr
+                .write_all(MESSAGE)
+                .expect("leased stderr write");
+            return;
+        }
+
+        let home = tempfile::tempdir().expect("test home");
+        let paths = RuntimePaths::for_platform(
+            crate::platform::Platform::current(),
+            home.path(),
+            RuntimeMode::Shipyard,
+        );
+        fs::create_dir_all(&paths.state_dir).expect("state directory");
+        let sink = paths.state_dir.join("stderr.log");
+        let exclusive =
+            open_lock_file(&paths.state_dir.join(WRITER_DOMAIN_LOCK_NAME)).expect("audit lock");
+        FileExt::lock_exclusive(&exclusive).expect("exclusive audit");
+        let turnstile =
+            open_lock_file(&paths.state_dir.join(WRITER_DOMAIN_TURNSTILE_NAME)).expect("turnstile");
+
+        let mut child = Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", "writer_domain_lease::tests::leased_stderr_waits_for_exclusive_audit_before_writing"])
+            .env(CHILD, "1")
+            .env("SHIPYARD_TEST_HOME", home.path())
+            .env(PROTECTED_STDIO_PATH_ENV, &sink)
+            .stderr(File::create(&sink).expect("protected stderr sink"))
+            .spawn()
+            .expect("start stderr writer");
+
+        // The writer holds the turnstile while waiting for the domain. Observe
+        // that state before checking the sink so a slow spawn cannot pass.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let waiting = loop {
+            if child.try_wait().expect("writer status").is_some() || Instant::now() >= deadline {
+                break false;
+            }
+            match FileExt::try_lock_exclusive(&turnstile) {
+                Ok(()) => FileExt::unlock(&turnstile).expect("release probe lock"),
+                Err(error) if lock_is_contended(&error) => break true,
+                Err(error) => panic!("could not probe writer turnstile: {error}"),
+            }
+            thread::sleep(POLL_INTERVAL);
+        };
+        let while_exclusive = fs::read(&sink).expect("read protected sink during audit");
+        FileExt::unlock(&exclusive).expect("release exclusive audit");
+        let status = child.wait().expect("reap stderr writer");
+
+        assert_eq!(while_exclusive, b"", "stderr was written during the audit");
+        assert!(waiting, "stderr writer never waited in the turnstile");
+        assert!(status.success(), "stderr writer failed: {status}");
+        assert_eq!(fs::read(sink).expect("read released sink"), MESSAGE);
+    }
+
+    #[test]
     fn relative_dotdot_and_symlink_aliases_resolve_into_protected_root() {
         let temp = tempfile::tempdir().expect("tempdir");
         let home = temp.path().join("home");

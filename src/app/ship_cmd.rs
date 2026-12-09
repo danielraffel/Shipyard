@@ -53,7 +53,7 @@ use crate::ship::{
 };
 use crate::ship_state::{ShipState, ShipStateStore};
 use crate::warm_pool::{WarmPool, default_pool_path};
-use crate::writer_domain_lease::LeasedStderr;
+use crate::writer_domain_lease::{LeasedStderr, acquire_for_protected_stdio};
 
 // A CLI argument bag: one bool per user-facing flag is the shape the
 // command line already has, and grouping them into sub-structs would
@@ -177,7 +177,7 @@ pub(super) fn ship_command<W: Write>(
     // Capture the remote lease before local preflight and gates. The final
     // push must still name this exact head, otherwise a second repair lane can
     // spend the same merge work and race a first lane's push.
-    let expected_remote_head = origin_branch_sha(cwd, &branch).unwrap_or_else(|| "0".repeat(40));
+    let expected_remote_head = origin_branch_sha(cwd, &branch).unwrap_or_else(|_| "0".repeat(40));
     let sha = git_required(cwd, &["rev-parse", "HEAD"])?;
     let commit_subject =
         git_optional(cwd, &["log", "-1", "--format=%s", "HEAD"]).unwrap_or_default();
@@ -283,13 +283,16 @@ pub(super) fn ship_command<W: Write>(
                     Some(stub) => crate::cloud::GitHubActions::hermetic_for_tests(cwd, stub),
                     None => actions,
                 };
-                let pushed_head = origin_branch_sha(cwd, &branch).ok_or_else(|| {
-                    CliFailure::new(1, format!("could not confirm origin/{branch} after push"))
+                let pushed_head = origin_branch_sha(cwd, &branch).map_err(|error| {
+                    CliFailure::new(
+                        1,
+                        format!("branch {branch} was already pushed, but could not confirm origin/{branch}: {error}"),
+                    )
                 })?;
                 let mut warn = |warning: &str| {
                     if json_mode {
                         let _ = crate::writer_domain_lease::write_stderr(format_args!("{warning}"));
-                    } else {
+                    } else if let Ok(_lease) = acquire_for_protected_stdio() {
                         let _ = writeln!(stdout, "{warning}");
                     }
                 };
@@ -1367,7 +1370,7 @@ fn maybe_auto_create_base_branch(
         Some(false) => {}
         Some(true) | None => return,
     }
-    let Some(base_sha) = origin_branch_sha(cwd, "main") else {
+    let Ok(base_sha) = origin_branch_sha(cwd, "main") else {
         return;
     };
     let refspec = format!("{base_sha}:refs/heads/{base}");
@@ -1402,7 +1405,7 @@ fn origin_branch_exists(cwd: &Path, branch: &str) -> Option<bool> {
     Some(output.status.success())
 }
 
-fn origin_branch_sha(cwd: &Path, branch: &str) -> Option<String> {
+fn origin_branch_sha(cwd: &Path, branch: &str) -> Result<String, String> {
     let output = crate::supervised::git_supervised()
         .args([
             "ls-remote",
@@ -1412,12 +1415,21 @@ fn origin_branch_sha(cwd: &Path, branch: &str) -> Option<String> {
         ])
         .current_dir(cwd)
         .output()
-        .ok()?;
+        .map_err(|error| error.to_string())?;
     if !output.status.success() {
-        return None;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "git ls-remote exited with {}: {}",
+            output.status,
+            stderr.trim()
+        ));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout.split_whitespace().next().map(str::to_owned)
+    stdout
+        .split_whitespace()
+        .next()
+        .map(str::to_owned)
+        .ok_or_else(|| "git ls-remote returned no ref".to_owned())
 }
 
 struct ResolvedPrContext {

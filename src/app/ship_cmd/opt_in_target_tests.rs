@@ -316,6 +316,20 @@ fn run_pr_patch_check(
     json: bool,
     remote_drifts: bool,
 ) -> (Result<ExitCode, super::CliFailure>, bool, String) {
+    let mut stdout = Vec::new();
+    let (code, created) =
+        run_pr_patch_check_with_output(files, refuse_no_patch, json, remote_drifts, &mut stdout);
+    (code, created, String::from_utf8(stdout).expect("UTF-8"))
+}
+
+#[cfg(unix)]
+fn run_pr_patch_check_with_output(
+    files: Option<Vec<serde_json::Value>>,
+    refuse_no_patch: bool,
+    json: bool,
+    remote_drifts: bool,
+    stdout: &mut impl std::io::Write,
+) -> (Result<ExitCode, super::CliFailure>, bool) {
     let temp = tempfile::tempdir().expect("tempdir");
     let repo = temp.path().join("repo");
     let remote = temp.path().join("remote.git");
@@ -391,13 +405,8 @@ esac
     args.invocation = ShipInvocation::PrCommand { refuse_no_patch };
     args.merge_result = None;
     args.leave_unarmed = true;
-    let mut stdout = Vec::new();
-    let code = ship_command(args, &config, &repo, &paths, json, &mut stdout);
-    (
-        code,
-        created.is_file(),
-        String::from_utf8(stdout).expect("UTF-8"),
-    )
+    let code = ship_command(args, &config, &repo, &paths, json, stdout);
+    (code, created.is_file())
 }
 
 #[cfg(unix)]
@@ -409,6 +418,74 @@ fn compare_patch_fixture() -> Vec<serde_json::Value> {
         {"filename":"normal.txt","status":"modified","changes":2,"additions":1,"deletions":1,"patch":"@@ -1 +1 @@\n-old\n+new"},
         {"filename":"new.png","status":"added","changes":0,"additions":0,"deletions":0,"patch":null}
     ]"#).expect("fixture JSON")
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_leases_protected_stdout_for_human_warnings() {
+    use crate::writer_domain_lease::{
+        PROTECTED_STDIO_PATH_ENV, is_current_protected_path, thread_lease_depth,
+    };
+    use std::io::{self, Write};
+
+    #[derive(Default)]
+    struct WarningProbe(usize);
+
+    impl Write for WarningProbe {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn write_fmt(&mut self, args: std::fmt::Arguments<'_>) -> io::Result<()> {
+            if args
+                .to_string()
+                .contains("GitHub returns no per-file patch")
+            {
+                assert!(
+                    thread_lease_depth() > 0,
+                    "protected stdout warning lacked the writer lease"
+                );
+                self.0 += 1;
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const CHILD: &str = "SHIPYARD_TEST_PROTECTED_PATCH_STDOUT";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().expect("test home");
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", "app::ship_cmd::opt_in_target_tests::pr_patch_check_leases_protected_stdout_for_human_warnings"])
+            .env(CHILD, "1")
+            .env("SHIPYARD_TEST_HOME", home.path())
+            .env(PROTECTED_STDIO_PATH_ENV, home.path().join(".shipyard/pr.log"))
+            .output()
+            .expect("run test with protected stdout marker");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+
+    let path = std::env::var_os(PROTECTED_STDIO_PATH_ENV).expect("protected path");
+    assert!(is_current_protected_path(std::path::Path::new(&path)).expect("classify path"));
+    let mut stdout = WarningProbe::default();
+    let (code, created) = run_pr_patch_check_with_output(
+        Some(compare_patch_fixture()),
+        false,
+        false,
+        false,
+        &mut stdout,
+    );
+    assert_eq!(code.expect("create with warning"), ExitCode::SUCCESS);
+    assert!(created);
+    assert_eq!(stdout.0, 1, "expected a missing-patch warning");
 }
 
 #[test]
