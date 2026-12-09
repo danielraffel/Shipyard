@@ -53,6 +53,8 @@ fn run(
 ) -> GroupRun {
     GroupRun {
         id,
+        suite_id: None,
+        workflow_id: None,
         name: name.to_owned(),
         path: format!(".github/workflows/{path}"),
         status: status.to_owned(),
@@ -1241,6 +1243,8 @@ fn a_group_whose_workflows_never_started_is_reported_after_the_wait_and_never_do
 fn a_run_without_a_workflow_key_is_never_superseded() {
     let keyless = |id: u64, conclusion: &str| GroupRun {
         id,
+        suite_id: None,
+        workflow_id: None,
         name: String::new(),
         path: String::new(),
         status: "completed".to_owned(),

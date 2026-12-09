@@ -6514,7 +6514,8 @@ comment is retried until posted. Reconciliation runs before new acts.
 `NotLocated` (truncated log). `rejudge` refuses unless the newest failing
 result's id is `failed.run_id`. The cap counts recent confirmed dequeues
 and every unresolved intent. It applies to each context independently and
-leaves a missing context eligible when its independent producer failed. An
+leaves a missing context eligible when the check suite and workflow evidence
+identify a different producer from each reported required failure. An
 unresolved intent also fences the same queue entry across group rebuilds. A cap
 hit with no other eligible context or an autonomy clamp is reported as
 `merge_group_failed:<context>` with a "left to GitHub's ejection" next
@@ -6525,6 +6526,10 @@ replacement, or unreadable evidence leaves the intent reserved.
 `append_void_intent` writes a correlated `defect-fix-void`, which releases
 only its own provisional line. On restart, `settle_intents` can release the
 reservation from the durable void even if the refusal receipt was never saved.
+A saved dequeue receipt produces a correlated `defect-fix-confirmed` row
+in the shared removal ledger. The steward retries an unpublished confirmation
+on restart. This gives `shipyard who` the same attribution with
+`--ledger` and `--state-dir` overrides.
 A local spawn failure is definitive when the transport knows the command did
 not start.
 `[merge_queue] dequeue_doomed_groups` (`EjectionGuards::dequeue_doomed_groups`,

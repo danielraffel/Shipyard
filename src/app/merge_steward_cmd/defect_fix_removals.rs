@@ -35,6 +35,8 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::who::{DEFECT_FIX_CONFIRMED, removal_receipt_key};
+
 /// The removal reason this module honours.
 pub(super) const DEFECT_FIX: &str = "defect-fix";
 pub(super) const PENDING: &str = "defect_fix_removal_pending";
@@ -132,13 +134,17 @@ pub(super) fn parse(text: &str) -> (Vec<Removal>, usize) {
             skipped += 1;
             continue;
         };
-        if reason != DEFECT_FIX && reason != DEFECT_FIX_VOID {
+        if !matches!(
+            reason.as_str(),
+            DEFECT_FIX | DEFECT_FIX_VOID | DEFECT_FIX_CONFIRMED
+        ) {
             continue;
         }
         let void = reason == DEFECT_FIX_VOID;
         let intent =
             text(&value, "intent").filter(|intent| !intent.chars().any(char::is_whitespace));
-        if void && (intent.is_none() || DateTime::parse_from_rfc3339(&at).is_err()) {
+        let correlated_event = reason != DEFECT_FIX;
+        if correlated_event && (intent.is_none() || DateTime::parse_from_rfc3339(&at).is_err()) {
             skipped += 1;
             continue;
         }
@@ -156,7 +162,13 @@ pub(super) fn parse(text: &str) -> (Vec<Removal>, usize) {
                 skipped += 1;
                 continue;
             };
-            if void && (pr == 0 || !crate::object_id::is_full_object_id(&head)) {
+            if correlated_event && (pr == 0 || !crate::object_id::is_full_object_id(&head))
+                || reason == DEFECT_FIX_CONFIRMED
+                    && intent
+                        .as_deref()
+                        .and_then(|id| removal_receipt_key(id, &repo, pr))
+                        .is_none()
+            {
                 skipped += 1;
                 continue;
             }
@@ -222,11 +234,12 @@ impl Reading {
                 if let Some(intent) = &removal.intent {
                     voided.insert(intent.as_str());
                 }
-            } else if let Some(intent) = &removal.intent {
-                if !voided.contains(intent.as_str()) {
-                    return Some(removal);
-                }
-            } else {
+            } else if removal.reason == DEFECT_FIX
+                && removal
+                    .intent
+                    .as_deref()
+                    .is_none_or(|intent| !voided.contains(intent))
+            {
                 return Some(removal);
             }
         }
@@ -302,17 +315,16 @@ pub(super) fn refusal(removal: &Removal, ledger: &super::StewardLedger) -> (Stri
 }
 
 fn confirmed_intent(removal: &Removal, ledger: &super::StewardLedger, intent: &str) -> bool {
-    let Some((key, _)) = intent.rsplit_once(':') else {
+    let Some(key) = removal_receipt_key(intent, &removal.repo, removal.pr) else {
         return false;
     };
-    key.starts_with(&format!(
-        "{}#{}@",
-        removal.repo.to_ascii_lowercase(),
-        removal.pr
-    )) && ledger.doomed_dequeues.get(key).is_some_and(|receipt| {
+    ledger.doomed_dequeues.get(key).is_some_and(|receipt| {
         receipt.outcome == "dequeued"
             && receipt.intent_id.as_deref() == Some(intent)
-            && receipt.entry_id.as_ref().is_some_and(|id| !id.is_empty())
+            && receipt
+                .entry_id
+                .as_ref()
+                .is_some_and(|id| !id.trim().is_empty())
             && receipt
                 .head
                 .as_ref()
@@ -361,6 +373,66 @@ pub(super) fn append_intent(
     intent: &str,
 ) -> Result<(), String> {
     append_reason(path, DEFECT_FIX, repo, pr, head, note, now, Some(intent))
+}
+
+pub(super) fn append_confirmation(
+    path: &Path,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    now: DateTime<Utc>,
+    intent: &str,
+) -> Result<(), String> {
+    append_reason(
+        path,
+        DEFECT_FIX_CONFIRMED,
+        repo,
+        pr,
+        head,
+        "dequeue accepted",
+        now,
+        Some(intent),
+    )
+}
+
+/// Publish confirmations left in the steward ledger by a stopped pass.
+pub(super) fn reconcile_confirmations(
+    path: &Path,
+    repo: &str,
+    ledger: &super::StewardLedger,
+    reading: &Reading,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if reading.error.is_some() {
+        return lines;
+    }
+    let mut settled = std::collections::HashSet::new();
+    for removal in reading
+        .removals
+        .iter()
+        .rev()
+        .filter(|row| row.repo.eq_ignore_ascii_case(repo))
+    {
+        let Some(intent) = removal.intent.as_deref() else {
+            continue;
+        };
+        let key = (removal.pr, removal.head.as_str(), intent);
+        if removal.void || removal.reason == DEFECT_FIX_CONFIRMED {
+            settled.insert(key);
+        } else if !settled.contains(&key) && confirmed_intent(removal, ledger, intent) {
+            match append_confirmation(path, repo, removal.pr, &removal.head, now, intent) {
+                Ok(()) => {
+                    settled.insert(key);
+                }
+                Err(error) => lines.push(format!(
+                    "merge-group-stalled #{}: dequeue confirmation could not be published: {error}",
+                    removal.pr
+                )),
+            }
+        }
+    }
+    lines
 }
 
 pub(super) fn append_void_intent(
@@ -413,7 +485,7 @@ fn append_reason(
         .append(true)
         .open(path)
         .map_err(|error| error.to_string())?;
-    writeln!(file, "{line}")
+    file.write_all(format!("{line}\n").as_bytes())
         .and_then(|()| crate::durable_file::sync_file(&file))
         .and_then(|()| crate::durable_file::sync_parent_directory(path))
         .map_err(|error| error.to_string())

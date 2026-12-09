@@ -1039,8 +1039,9 @@ one confirmed reported-failure dequeue reserves the context per repository for
 reserves the context until it is reconciled. It also blocks another dispatch
 against the same queue entry across group rebuilds. A cap on a reported
 context leaves other eligible contexts available, including a missing context
-whose independent producer failed. An outage that fails the same context on every
-rebuilt group dequeues one at most, and the rest read
+whose producer failed. The check suite and workflow evidence must identify a
+different producer from each reported required failure. An outage that fails
+the same context on every rebuilt group dequeues one at most, and the rest read
 `doomed_group_capped:<context>:<group>` (not an error) with the row
 `merge_group_failed:<context>` and a next action that leaves them to GitHub's
 ejection. A host autonomy clamp that holds the dequeue reads the same way. Before the
@@ -1070,8 +1071,11 @@ enqueue, exact-head merge and native-arm backstop for X until the head changes
 (`defect_fix_removed:<reason>`, repair lane next). A provisional line holds
 admission as `defect_fix_removal_pending` until a matching confirmation or
 correlated void is available. For a steward dequeue, `shipyard who` requires
-a matching confirmation in that host's default steward ledger and excludes a
-correlated void. If the file cannot be read, the steward honours the last
+a matching `defect-fix-confirmed` row in the shared removal ledger or a
+legacy receipt in the host's default steward ledger. A correlated void
+excludes the attempt. The steward publishes confirmation after saving the
+accepted receipt and retries publication on restart. Both `--ledger` and
+`--state-dir` overrides use the shared removal ledger. If the file cannot be read, the steward honours the last
 good read from its ledger. For 30 minutes after that read, it also holds heads
 that have since left the queue
 (`defect_fix_removed:unjudged`); after that the error is only logged.

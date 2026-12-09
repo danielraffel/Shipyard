@@ -290,20 +290,28 @@ pub(super) fn apply_repo_plan(
         },
     );
     let mut stall_lines = stall_pass.lines();
+    let removal_path = super::defect_fix_removals::ledger_path();
     stall_lines.extend(reconcile_stall_removals(
         &mut stall_pass,
         ledger,
         args.apply,
-        &super::defect_fix_removals::ledger_path(),
+        &removal_path,
         |ledger, removals| {
-            super::merge_group_stall::settle_intents(
+            let mut lines = super::defect_fix_removals::reconcile_confirmations(
+                &removal_path,
+                &observation.repo,
+                ledger,
+                removals,
+                Utc::now(),
+            );
+            lines.extend(super::merge_group_stall::settle_intents(
                 ledger,
                 observation,
                 &|pr| super::pr_mutations::read_pr_queue_state_strict(actions, observation, pr),
                 removals,
                 &|pr, head, intent| {
                     super::defect_fix_removals::append_void_intent(
-                        &super::defect_fix_removals::ledger_path(),
+                        &removal_path,
                         &observation.repo,
                         pr,
                         head,
@@ -313,7 +321,8 @@ pub(super) fn apply_repo_plan(
                     )
                 },
                 Utc::now(),
-            )
+            ));
+            lines
         },
         Utc::now(),
     ));

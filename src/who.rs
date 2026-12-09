@@ -9,12 +9,14 @@
 //! `queue-removal-guard` appends each overridden removal to
 //! `queue-removals.jsonl`. This module joins those ledgers, read from every
 //! fleet host, to the pull request's timeline. A steward intent needs a
-//! matching confirmed receipt from the same host.
+//! matching confirmation from the shared ledger or a legacy steward receipt.
 //!
 //! The join key is repository + pull request + verb + head; time only breaks
 //! ties between entries that agree on the key. An event no ledger entry
 //! explains is reported `unattributed`, never guessed: a landing made with
 //! native `gh` rather than `ghapp` passes no guard and leaves no entry.
+
+use std::collections::HashSet;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
@@ -25,6 +27,8 @@ use serde_json::Value;
 const AFTER_SKEW_SECONDS: i64 = 120;
 /// A ledger entry this long before the event is not its cause.
 const BEFORE_WINDOW_SECONDS: i64 = 3600;
+
+pub(crate) const DEFECT_FIX_CONFIRMED: &str = "defect-fix-confirmed";
 
 /// One line from a host's ledger.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -83,9 +87,11 @@ pub(crate) fn parse_ledgers_with_receipts(
             Err(_) => skipped += 1,
         }
     }
-    let mut voided = std::collections::HashSet::new();
+    let mut voided = HashSet::new();
+    let mut confirmed = HashSet::new();
+    let mut attributed = HashSet::new();
     let removal_start = entries.len();
-    // A void only retracts an earlier row with the same correlation.
+    // Confirmations and voids apply to earlier provisional rows with the same correlation.
     for row in removal_rows.iter().rev() {
         let found = removal_entries(host, row);
         if found.is_empty() {
@@ -99,10 +105,18 @@ pub(crate) fn parse_ledgers_with_receipts(
                         voided.insert(key);
                     }
                 }
+                (Some(DEFECT_FIX_CONFIRMED), _) => {
+                    if let Some(key) = removal_correlation(row, &entry)
+                        && removal_receipt_key(key.0, &key.1, key.2).is_some()
+                    {
+                        confirmed.insert(key);
+                    }
+                }
                 (Some("defect-fix"), Some(_)) => {
                     if let Some(key) = removal_correlation(row, &entry)
                         && !voided.contains(&key)
-                        && confirmed_removal(&steward, &key)
+                        && (confirmed.contains(&key) || confirmed_removal(&steward, &key))
+                        && attributed.insert(key)
                     {
                         entries.push(entry);
                     }
@@ -183,20 +197,28 @@ fn removal_correlation<'a>(row: &'a Value, entry: &LedgerEntry) -> Option<Remova
         .then(|| (intent, repo, pr, head.to_owned()))
 }
 
+pub(crate) fn removal_receipt_key<'a>(intent: &'a str, repo: &str, pr: u64) -> Option<&'a str> {
+    let (key, nonce) = intent.rsplit_once(':')?;
+    let prefix = format!("{}#{pr}@", repo.to_ascii_lowercase());
+    (!nonce.is_empty()
+        && !intent.chars().any(char::is_whitespace)
+        && key
+            .strip_prefix(&prefix)
+            .is_some_and(crate::object_id::is_full_object_id))
+    .then_some(key)
+}
+
 fn confirmed_removal(steward: &Value, (intent, repo, pr, head): &RemovalCorrelation<'_>) -> bool {
-    let Some((key, _)) = intent.rsplit_once(':') else {
+    let Some(key) = removal_receipt_key(intent, repo, *pr) else {
         return false;
     };
-    let prefix = format!("{repo}#{pr}@");
     let Some(receipt) = steward
         .get("doomed_dequeues")
         .and_then(|receipts| receipts.get(key))
     else {
         return false;
     };
-    key.strip_prefix(&prefix)
-        .is_some_and(crate::object_id::is_full_object_id)
-        && receipt.get("outcome").and_then(Value::as_str) == Some("dequeued")
+    receipt.get("outcome").and_then(Value::as_str) == Some("dequeued")
         && receipt.get("intent_id").and_then(Value::as_str) == Some(*intent)
         && text(receipt, "entry_id").is_some_and(|id| !id.trim().is_empty())
         && receipt

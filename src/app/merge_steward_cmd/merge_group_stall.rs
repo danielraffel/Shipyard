@@ -121,6 +121,7 @@ pub(super) struct ContextResult {
     pub(super) id: u64,
     /// A status rather than a check run.
     pub(super) status: bool,
+    pub(super) suite_id: Option<u64>,
     /// Whether it has finished (a check run `completed`, a status not
     /// `pending`).
     pub(super) completed: bool,
@@ -134,6 +135,8 @@ pub(super) struct ContextResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GroupRun {
     pub(super) id: u64,
+    pub(super) suite_id: Option<u64>,
+    pub(super) workflow_id: Option<u64>,
     /// Workflow name.
     pub(super) name: String,
     /// Workflow file path.
@@ -417,6 +420,42 @@ fn superseded(run: &GroupRun, runs: &[GroupRun]) -> bool {
         })
 }
 
+/// An absent context can bypass a reported failure's cap only if its
+/// producer is independent of every required failure on this group.
+fn independent_producer(run: &GroupRun, facts: &GroupFacts, required: &[RequiredCheck]) -> bool {
+    required.iter().all(|rule| {
+        let newest = newest_results(&facts.results, rule);
+        newest.iter().flatten().any(|result| result_passed(result))
+            || newest
+                .iter()
+                .flatten()
+                .filter(|result| result_failed(result))
+                .all(|result| {
+                    let Some(suite) = result.suite_id else {
+                        return false;
+                    };
+                    if run.suite_id == Some(suite) {
+                        return false;
+                    }
+                    let mut producers = facts
+                        .runs
+                        .iter()
+                        .filter(|other| other.suite_id == Some(suite));
+                    let different_workflow =
+                        |other: &GroupRun| match (run.workflow_id, other.workflow_id) {
+                            (Some(left), Some(right)) => left != right,
+                            _ => {
+                                !run.path.is_empty()
+                                    && !other.path.is_empty()
+                                    && run.path != other.path
+                            }
+                        };
+                    producers.next().is_some_and(different_workflow)
+                        && producers.all(different_workflow)
+                })
+    })
+}
+
 /// Judge one group head from facts read this pass.
 pub(super) fn judge(
     facts: &GroupFacts,
@@ -477,7 +516,10 @@ pub(super) fn judge(
                         .is_some_and(|conclusion| FAILED.contains(&conclusion))
                         && !superseded(run, &facts.runs)
                 })
-                .find(|run| produces(run, &rule.context, producers))
+                .find(|run| {
+                    produces(run, &rule.context, producers)
+                        && independent_producer(run, facts, required)
+                })
                 .map(|run| FailedProducer {
                     context: rule.context.clone(),
                     run_id: run.id,
@@ -558,6 +600,14 @@ pub(super) fn read_group(
                 .get("id")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| "a workflow run had no id".to_owned())?,
+            suite_id: row
+                .get("check_suite_id")
+                .and_then(Value::as_u64)
+                .filter(|id| *id > 0),
+            workflow_id: row
+                .get("workflow_id")
+                .and_then(Value::as_u64)
+                .filter(|id| *id > 0),
             name: text("name").unwrap_or_default(),
             path: text("path").unwrap_or_default(),
             status: text("status").unwrap_or_default(),
@@ -667,6 +717,10 @@ fn check_result(row: &Value) -> Option<ContextResult> {
         app: check_app(row),
         id: row.get("id")?.as_u64()?,
         status: false,
+        suite_id: row
+            .pointer("/check_suite/id")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0),
         completed: text("status").is_some_and(|status| status.eq_ignore_ascii_case("completed")),
         conclusion: text("conclusion"),
         at: time(row.get("completed_at")),
@@ -685,6 +739,7 @@ fn status_result(row: &Value) -> Option<ContextResult> {
         ),
         id: row.get("id")?.as_u64()?,
         status: true,
+        suite_id: None,
         completed: !state.eq_ignore_ascii_case("pending"),
         conclusion: Some(state),
         at: time(row.get("updated_at")),
@@ -1670,6 +1725,9 @@ pub(super) trait Acts {
     fn void_removal(&self, _pr: &ObservedPr, _intent_id: &str) -> Result<(), String> {
         Err("no removal ledger path".to_owned())
     }
+    fn confirm_removal(&self, _pr: &ObservedPr, _intent_id: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// Post the comment.
     fn comment(&self, pr: u64, body: &str) -> Result<(), String>;
     /// Why a host autonomy clamp, re-read now, stops the dequeue.
@@ -1957,6 +2015,14 @@ pub(super) fn decide(
             return not_dequeued(format!(
                 "dequeue accepted, but its receipt could not be saved: {save}"
             ));
+        }
+        if let Some(intent_id) = receipt.intent_id.as_deref()
+            && let Err(publish) = acts.confirm_removal(pr, intent_id)
+        {
+            let line = format!(
+                "dequeued; confirmation could not be published (retried next pass): {publish}"
+            );
+            error = Some(error.map_or(line.clone(), |earlier| format!("{earlier}; {line}")));
         }
         match acts.comment(pr.fact.number, &body) {
             Ok(()) => receipt.commented = true,
@@ -2509,6 +2575,17 @@ impl Acts for GitHubActs<'_, '_> {
         dequeue_dispatch_result(result, guard.finish(outcome))
     }
 
+    fn confirm_removal(&self, pr: &ObservedPr, intent_id: &str) -> Result<(), String> {
+        super::defect_fix_removals::append_confirmation(
+            &super::defect_fix_removals::ledger_path(),
+            &self.context.observation.repo,
+            pr.fact.number,
+            &pr.fact.head_sha,
+            Utc::now(),
+            intent_id,
+        )
+    }
+
     fn void_removal(&self, pr: &ObservedPr, intent_id: &str) -> Result<(), String> {
         super::defect_fix_removals::append_void_intent(
             &super::defect_fix_removals::ledger_path(),
@@ -2588,6 +2665,7 @@ mod safety_tests {
             app: Some(app),
             id,
             status: false,
+            suite_id: None,
             completed: true,
             conclusion: Some(conclusion.to_owned()),
             at: None,

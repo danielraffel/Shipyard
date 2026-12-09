@@ -12,6 +12,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::*;
+use crate::app::merge_steward_cmd::defect_fix_removals::Reading;
 use crate::app::merge_steward_cmd::merge_group_stall::{self, Acts, StallPass, Verdict};
 use crate::base_health::PoisonHold;
 use crate::merge_steward::RequiredCheck;
@@ -218,6 +219,10 @@ struct Recorder {
     policy: (Option<String>, Vec<RequiredCheck>),
     #[cfg(unix)]
     wire: Option<(tempfile::TempDir, GitHubActions)>,
+    #[cfg(unix)]
+    ledger_override: Option<std::path::PathBuf>,
+    #[cfg(unix)]
+    confirmation_fails: bool,
     /// Group head -> check runs and statuses on the act-time re-read.
     results: RefCell<BTreeMap<String, Vec<merge_group_stall::ContextResult>>>,
 }
@@ -260,6 +265,10 @@ impl Recorder {
             policy: (Some("ALLGREEN".to_owned()), required_nine()),
             #[cfg(unix)]
             wire: None,
+            #[cfg(unix)]
+            ledger_override: None,
+            #[cfg(unix)]
+            confirmation_fails: false,
             results: RefCell::new(results),
         }
     }
@@ -317,11 +326,32 @@ impl Acts for Recorder {
             .borrow_mut()
             .push(serde_json::to_value(ledger).expect("ledger json"));
         if self.save_fails {
-            Err("disk full".to_owned())
-        } else {
-            Ok(())
+            return Err("disk full".to_owned());
         }
+        #[cfg(unix)]
+        if let Some(path) = &self.ledger_override {
+            super::super::save_ledger(path, ledger).map_err(|error| error.message().to_owned())?;
+        }
+        Ok(())
     }
+    #[cfg(unix)]
+    fn confirm_removal(&self, pr: &ObservedPr, intent_id: &str) -> Result<(), String> {
+        if self.confirmation_fails {
+            return Err("removal ledger unavailable".to_owned());
+        }
+        if let Some((dir, _)) = &self.wire {
+            super::super::defect_fix_removals::append_confirmation(
+                &dir.path().join("removals.jsonl"),
+                REPO,
+                pr.fact.number,
+                &pr.fact.head_sha,
+                at("2026-12-06T05:12:01Z"),
+                intent_id,
+            )?;
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     fn void_removal(&self, pr: &ObservedPr, intent_id: &str) -> Result<(), String> {
         let (dir, _) = self.wire.as_ref().expect("wire fixture");
@@ -742,6 +772,7 @@ fn result(
         app: Some(app),
         id,
         status: false,
+        suite_id: None,
         completed,
         conclusion: conclusion.map(str::to_owned),
         at: Some(at("2026-12-06T05:10:27Z")),
@@ -1076,7 +1107,7 @@ fn a_crash_after_dequeue_preserves_an_unattributable_intent() {
         &mut ledger,
         &observation,
         &|_| Err("missing group head".to_owned()),
-        &Default::default(),
+        &Reading::default(),
         &void,
         at("2026-12-06T05:12:00Z"),
     );
@@ -1088,7 +1119,7 @@ fn a_crash_after_dequeue_preserves_an_unattributable_intent() {
         &mut ledger,
         &observation,
         &|_| Ok(live.clone()),
-        &Default::default(),
+        &Reading::default(),
         &void,
         at("2026-12-06T05:15:00Z"),
     );
@@ -1260,7 +1291,7 @@ fn an_unattributed_absence_keeps_the_intent() {
             &mut ledger,
             &queue,
             &absent,
-            &Default::default(),
+            &Reading::default(),
             &void,
             at("2026-12-06T05:12:00Z")
         )
@@ -1273,7 +1304,7 @@ fn an_unattributed_absence_keeps_the_intent() {
             &mut ledger,
             &queue,
             &absent,
-            &Default::default(),
+            &Reading::default(),
             &void,
             at("2026-12-06T05:12:00Z")
         )
@@ -1287,7 +1318,7 @@ fn an_unattributed_absence_keeps_the_intent() {
             &mut ledger,
             &queue,
             &absent,
-            &Default::default(),
+            &Reading::default(),
             &void,
             at("2026-12-06T05:12:00Z")
         )
@@ -1299,7 +1330,7 @@ fn an_unattributed_absence_keeps_the_intent() {
         &mut ledger,
         &queue,
         &absent,
-        &Default::default(),
+        &Reading::default(),
         &void,
         at("2026-12-06T05:12:00Z"),
     );
@@ -1359,7 +1390,7 @@ fn same_entry_after_group_rebuild_voids_the_provisional_removal() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
-        &Default::default(),
+        &Reading::default(),
         &|number, head, intent| {
             voids
                 .borrow_mut()
@@ -1387,7 +1418,7 @@ fn new_entry_with_same_group_keeps_saved_intent() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
-        &Default::default(),
+        &Reading::default(),
         &|_, _, _| panic!("replacement entry cannot void"),
         at("2026-12-06T05:12:00Z"),
     );
@@ -1404,7 +1435,7 @@ fn same_entry_inside_grace_keeps_saved_intent() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
-        &Default::default(),
+        &Reading::default(),
         &|_, _, _| panic!("grace cannot void"),
         at("2026-12-06T05:10:59Z"),
     );
@@ -1426,7 +1457,7 @@ fn legacy_intent_without_entry_id_stays_pending() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
-        &Default::default(),
+        &Reading::default(),
         &|_, _, _| panic!("legacy intent cannot void"),
         at("2026-12-06T05:12:00Z"),
     );
@@ -1452,7 +1483,7 @@ fn rounded_event_before_fractional_intent_is_not_precise_removal_evidence() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
-        &Default::default(),
+        &Reading::default(),
         &|_, _, _| panic!("ambiguous time cannot void"),
         at("2026-12-06T05:12:00Z"),
     );
@@ -1470,7 +1501,7 @@ fn exact_entry_survival_voids_only_its_provisional_removal() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
-        &Default::default(),
+        &Reading::default(),
         &|number, head, intent| {
             voids
                 .borrow_mut()
@@ -1504,7 +1535,7 @@ fn matching_shared_app_removal_stays_ambiguous_after_readmission() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
-        &Default::default(),
+        &Reading::default(),
         &void,
         at("2026-12-06T05:12:00Z"),
     );
@@ -1524,7 +1555,7 @@ fn matching_shared_app_removal_and_new_head_stay_ambiguous() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
-        &Default::default(),
+        &Reading::default(),
         &|_, _, _| panic!("ambiguous removal cannot void"),
         at("2026-12-06T05:12:00Z"),
     );
@@ -1544,7 +1575,7 @@ fn unreadable_outcome_keeps_saved_intent() {
         &mut ledger,
         &queue,
         &|_| Err("HTTP 502".to_owned()),
-        &Default::default(),
+        &Reading::default(),
         &void,
         at("2026-12-06T05:12:00Z"),
     );
@@ -1577,7 +1608,7 @@ fn a_removal_with_the_wrong_identity_does_not_confirm_the_intent() {
             &mut ledger,
             &queue,
             &|_| Ok(live.clone()),
-            &Default::default(),
+            &Reading::default(),
             &|_, _, _| panic!("cannot void"),
             at("2026-12-06T05:12:00Z"),
         );
@@ -1597,7 +1628,7 @@ fn a_truncated_timeline_cannot_prove_survival() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
-        &Default::default(),
+        &Reading::default(),
         &|_, _, _| panic!("cannot void"),
         at("2026-12-06T05:12:00Z"),
     );
@@ -2012,7 +2043,7 @@ fn predispatch_refusal_does_not_reserve_context_after_entry_leaves() {
         &mut restarted,
         &observation(required_nine()),
         &|_| Ok(live.clone()),
-        &Default::default(),
+        &Reading::default(),
         &|_, _, _| panic!("no provisional removal"),
         at("2026-12-06T05:12:00Z"),
     );
@@ -2237,7 +2268,7 @@ fn mismatched_dequeue_stays_unconfirmed_in_admission_and_annotation_after_restar
         &mut restarted,
         &observation,
         &|_| Ok(intent_queue(None, &[matching_removal()])),
-        &Default::default(),
+        &Reading::default(),
         &|_, _, _| panic!("the ambiguous removal must stay fenced"),
         now,
     );
@@ -2355,7 +2386,7 @@ fn deadline_before_spawn_voids_removal_and_releases_context_after_restart() {
         &mut restarted,
         &observation,
         &|_| Ok(intent_queue(None, &[])),
-        &Default::default(),
+        &Reading::default(),
         &|_, _, _| panic!("the saved refusal has no remaining provisional removal"),
         now,
     );
@@ -2625,9 +2656,9 @@ fn restart_releases_only_the_durable_void_correlation_after_independent_removal(
     ] {
         let (removals, skipped) = defect_fix_removals::parse(&void);
         assert_eq!(skipped, 0);
-        let reading = defect_fix_removals::Reading {
+        let reading = Reading {
             removals,
-            ..Default::default()
+            ..Reading::default()
         };
         let mut restarted: StewardLedger =
             serde_json::from_value(serde_json::to_value(&ledger).unwrap()).unwrap();
@@ -2684,7 +2715,7 @@ fn a_rebuilt_group_cannot_dispatch_another_context_for_the_same_pending_entry() 
         &mut restarted,
         &observation(required_nine()),
         &|_| Ok(timeline.clone()),
-        &Default::default(),
+        &Reading::default(),
         &|_, _, _| panic!("truncated evidence cannot void the earlier intent"),
         at("2026-12-06T05:12:00Z"),
     );
@@ -2709,17 +2740,28 @@ fn a_rebuilt_group_cannot_dispatch_another_context_for_the_same_pending_entry() 
 
 const ABSENT_CONTEXT: &str = "independent-required";
 
-fn reported_and_absent_pass() -> (StallPass, Vec<RequiredCheck>) {
+fn reported_and_absent_pass(
+    absent_suite: u64,
+    absent_workflow: Option<u64>,
+) -> (StallPass, Vec<RequiredCheck>) {
     let reads = RefCell::new(Vec::new());
     let fixture = fixture_reader(&reads);
     let group = group(1031);
     let read = |argv: &[String]| {
         if argv[1].contains("actions/runs?head_sha=") && argv[1].contains(&group) {
-            return Ok(json!({"total_count": 1, "workflow_runs": [{
+            let mut runs = vec![json!({
                 "id": 1400, "name": ABSENT_CONTEXT, "head_sha": group, "event": "merge_group",
-                "check_suite_id": 500, "status": "completed", "conclusion": "failure"
-            }]})
-            .to_string());
+                "check_suite_id": absent_suite, "workflow_id": absent_workflow,
+                "status": "completed", "conclusion": "failure"
+            })];
+            if absent_suite != 500 {
+                runs.push(json!({
+                    "id": 1300, "name": "Quality", "head_sha": group, "event": "merge_group",
+                    "check_suite_id": 500, "workflow_id": 40,
+                    "status": "completed", "conclusion": "failure"
+                }));
+            }
+            return Ok(json!({"total_count": runs.len(), "workflow_runs": runs}).to_string());
         }
         let raw = fixture(argv)?;
         if argv[1].contains(&group) && argv[1].contains("/check-runs") {
@@ -2762,7 +2804,7 @@ fn reserve_reported_context() -> StewardLedger {
 
 #[test]
 fn capped_reported_context_leaves_the_independent_missing_producer_eligible() {
-    let (pass, rules) = reported_and_absent_pass();
+    let (pass, rules) = reported_and_absent_pass(501, Some(41));
     let mut acts = Recorder::new(group(1031));
     acts.policy.1 = rules;
 
@@ -2809,6 +2851,30 @@ fn capped_reported_context_leaves_the_independent_missing_producer_eligible() {
 }
 
 #[test]
+fn capped_reported_context_holds_without_an_independent_missing_producer() {
+    for (suite, workflow) in [(500, Some(40)), (501, Some(40)), (501, None)] {
+        let (pass, rules) = reported_and_absent_pass(suite, workflow);
+        let mut acts = Recorder::new(group(1031));
+        acts.policy.1 = rules;
+        let row = decide_at(
+            &pass,
+            1031,
+            true,
+            &acts,
+            &mut reserve_reported_context(),
+            "2026-12-06T05:12:00Z",
+        )
+        .unwrap();
+        assert_eq!(
+            row.mutation.as_deref(),
+            Some("doomed_group_capped:product-quality:ab8626df1042"),
+            "suite {suite}, workflow {workflow:?}"
+        );
+        assert!(acts.dequeued.borrow().is_empty());
+    }
+}
+
+#[test]
 fn missing_context_refuses_same_group_replacement_during_guarded_policy_read() {
     use merge_group_stall::{FailedProducer, Verdict};
 
@@ -2844,4 +2910,115 @@ fn missing_context_refuses_same_group_replacement_during_guarded_policy_read() {
         "{error}"
     );
     assert!(error.contains("replacement-entry"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn confirmed_dequeue_is_attributed_with_either_steward_ledger_override() {
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    for explicit_ledger in [true, false] {
+        let mut acts = wire_recorder(
+            r#"printf '%s' '{"data":{"dequeuePullRequest":{"mergeQueueEntry":{"id":"entry-1031"}}}}'"#,
+            false,
+        );
+        let (dir, _) = acts.wire.as_ref().unwrap();
+        let paths = crate::paths::RuntimePaths::current_with_overrides(
+            RuntimeMode::Shipyard,
+            None,
+            Some(dir.path().join("custom-state")),
+        );
+        let override_path = if explicit_ledger {
+            dir.path().join("custom-ledger.json")
+        } else {
+            paths.state_dir.join("merge-steward.json")
+        };
+        acts.ledger_override = Some(override_path.clone());
+        let row = decide(&pass, 1031, true, &acts).unwrap();
+        assert!(row.error.is_none(), "{row:?}");
+        let saved: StewardLedger =
+            serde_json::from_slice(&fs::read(override_path).unwrap()).unwrap();
+        assert_eq!(
+            saved.doomed_dequeues.values().next().unwrap().outcome,
+            "dequeued"
+        );
+        assert_eq!(
+            attributed_removals(&acts),
+            1,
+            "explicit ledger={explicit_ledger}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("calls")).unwrap(),
+            "dispatch\n"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn attributed_removals(acts: &Recorder) -> usize {
+    let (dir, _) = acts.wire.as_ref().unwrap();
+    let text = fs::read_to_string(dir.path().join("removals.jsonl")).unwrap();
+    let (entries, skipped) = crate::who::parse_ledgers("studio", "", &text);
+    assert_eq!(skipped, 0);
+    let event = crate::who::TimelineEvent {
+        kind: "RemovedFromMergeQueueEvent".to_owned(),
+        verb: "remove".to_owned(),
+        at: at("2026-12-06T05:12:00Z"),
+        actor: Some("shared-app".to_owned()),
+        head: Some(pr(1031).fact.head_sha),
+    };
+    if let Some(entry) = &crate::who::attribute(REPO, 1031, &[event], &entries)[0].entry {
+        assert_eq!(entry.host, "shipyard-merge-steward");
+        assert_eq!(entry.at, at("2026-12-06T05:10:30Z"));
+    }
+    entries.len()
+}
+
+#[cfg(unix)]
+#[test]
+fn restart_publishes_saved_confirmation_once_without_redispatch() {
+    use super::super::defect_fix_removals;
+
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let mut acts = wire_recorder(
+        r#"printf '%s' '{"data":{"dequeuePullRequest":{"mergeQueueEntry":{"id":"entry-1031"}}}}'"#,
+        false,
+    );
+    let (dir, _) = acts.wire.as_ref().unwrap();
+    let custom_ledger = dir.path().join("custom-ledger.json");
+    acts.ledger_override = Some(custom_ledger.clone());
+    acts.confirmation_fails = true;
+    let row = decide(&pass, 1031, true, &acts).unwrap();
+    assert!(row.mutation.unwrap().starts_with("doomed_group_dequeued:"));
+    assert!(
+        row.error
+            .unwrap()
+            .contains("confirmation could not be published")
+    );
+    assert_eq!(acts.comments.borrow().len(), 1);
+    assert_eq!(attributed_removals(&acts), 0);
+
+    let restarted: StewardLedger =
+        serde_json::from_slice(&fs::read(custom_ledger).unwrap()).unwrap();
+    let path = dir.path().join("removals.jsonl");
+    let now = at("2026-12-06T05:13:00Z");
+    let mut cache = defect_fix_removals::Cache::default();
+    for _ in 0..2 {
+        let reading = defect_fix_removals::read(&path, &mut cache, now);
+        assert!(
+            defect_fix_removals::reconcile_confirmations(&path, REPO, &restarted, &reading, now)
+                .is_empty()
+        );
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 2);
+    assert_eq!(attributed_removals(&acts), 1);
+    let reading = defect_fix_removals::read(&path, &mut cache, now);
+    let head = pr(1031).fact.head_sha;
+    assert_eq!(
+        reading.blocking(REPO, 1031, &head).unwrap().reason,
+        "defect-fix"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "dispatch\n"
+    );
 }
