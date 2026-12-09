@@ -995,7 +995,7 @@ fn assess_merge_group(
 pub fn live_failure_environment(
     run_gh: RunGh<'_>,
     repo: &str,
-    sha: &str,
+    _sha: &str,
     check: &str,
     job_id: u64,
     conclusion: &str,
@@ -1020,8 +1020,15 @@ pub fn live_failure_environment(
             step.step
         ));
     }
-    let verdict = verdict_from_evidence(sha, 1, evidence);
-    Ok(verdict.allowed.then_some(verdict.reason))
+    Ok(evidence
+        .iter()
+        .find(|step| {
+            matches!(
+                step.reading,
+                StepReading::Environment(_) | StepReading::Interruption(_)
+            )
+        })
+        .map(StepEvidence::render))
 }
 
 /// Read every failing required check's signature evidence into `evidence`,

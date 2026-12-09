@@ -528,10 +528,14 @@ pub(super) fn read_group(
     required: &[RequiredCheck],
 ) -> Result<GroupFacts, String> {
     let selected = check_selector::select_checks(run_gh, repo, sha, CheckEvent::MergeGroup)?;
-    if let Some(rule) = required
-        .iter()
-        .find(|rule| selected.unattributed_named(&rule.context, rule.app_id))
-    {
+    if let Some(rule) = required.iter().find(|rule| {
+        selected.unattributed_named(&rule.context, rule.app_id)
+            || (rule.app_id.is_some()
+                && selected.unattributed.iter().any(|row| {
+                    row.get("name").and_then(Value::as_str) == Some(&rule.context)
+                        && check_app(row).is_none()
+                }))
+    }) {
         return Err(format!(
             "a `{}` check run on {sha} has no readable check suite or integration; refusing to read the context as absent",
             rule.context
@@ -608,6 +612,7 @@ pub(super) fn read_group(
             ))
         })
         .collect();
+    validate_producers(&facts.results, required)?;
     Ok(facts)
 }
 
@@ -630,11 +635,32 @@ fn read_statuses(
     Ok(rows.clone())
 }
 
+fn validate_producers(results: &[ContextResult], required: &[RequiredCheck]) -> Result<(), String> {
+    if let Some(row) = results.iter().find(|row| {
+        row.app.is_none()
+            && required
+                .iter()
+                .any(|rule| rule.app_id.is_some() && rule.context == row.name)
+    }) {
+        return Err(format!(
+            "required context `{}` has unreadable producer identity",
+            row.name
+        ));
+    }
+    Ok(())
+}
+
+fn check_app(row: &Value) -> Option<u64> {
+    row.pointer("/app/id")
+        .and_then(Value::as_u64)
+        .filter(|id| *id > 0)
+}
+
 fn check_result(row: &Value) -> Option<ContextResult> {
     let text = |key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
     Some(ContextResult {
         name: text("name")?,
-        app: row.pointer("/app/id").and_then(Value::as_u64),
+        app: check_app(row),
         id: row.get("id")?.as_u64()?,
         status: false,
         completed: text("status").is_some_and(|status| status.eq_ignore_ascii_case("completed")),
@@ -670,6 +696,7 @@ pub(super) fn read_results(
     run_gh: &dyn Fn(&[String]) -> Result<String, String>,
     repo: &str,
     sha: &str,
+    required: &[RequiredCheck],
 ) -> Result<Vec<ContextResult>, String> {
     let checks = check_selector::commit_check_runs(run_gh, repo, sha)?;
     let mut results = checks
@@ -682,6 +709,7 @@ pub(super) fn read_results(
             .map(|row| status_result(row).ok_or_else(|| "malformed status result".to_owned()))
             .collect::<Result<Vec<_>, _>>()?,
     );
+    validate_producers(&results, required)?;
     Ok(results)
 }
 
@@ -851,7 +879,12 @@ fn read_queue(
             if mode == PoisonHold::Off {
                 continue;
             }
-            match read_results(run_gh, &observation.repo, group_sha) {
+            match read_results(
+                run_gh,
+                &observation.repo,
+                group_sha,
+                &observation.required_checks,
+            ) {
                 Ok(read) => {
                     results.insert(number, read);
                 }
@@ -935,28 +968,31 @@ pub(super) fn observe(
                     })
                     .collect::<Vec<_>>()
             });
-            if let Some(verdict) =
-                judge_failed(read, &observation.required_checks, ahead.as_deref())
-            {
-                // An entry ahead takes the blame for this context, but a
-                // producer that failed before posting another context
-                // still dooms the group on its own.
+            let mut waiting = None;
+            let candidate = observation.required_checks.iter().find_map(|rule| {
+                let verdict = judge_failed(read, std::slice::from_ref(rule), ahead.as_deref())?;
+                let verdict = vet_failed(run_gh, observation, mode, group_sha, verdict);
+                if matches!(verdict, Verdict::Failed { waits_on: None, .. }) {
+                    Some(verdict)
+                } else {
+                    waiting.get_or_insert(verdict);
+                    None
+                }
+            });
+            if let Some(verdict) = candidate.or_else(|| {
+                let waiting = waiting?;
                 let absent = full
                     .get(&number)
                     .map(|facts| judge(facts, &observation.required_checks, producers, None, now));
-                let verdict = match (verdict, absent) {
-                    (
-                        Verdict::Failed {
-                            waits_on: Some(_), ..
+                match absent {
+                    Some(
+                        stalled @ Verdict::Stalled {
+                            doomed: Some(_), ..
                         },
-                        Some(
-                            stalled @ Verdict::Stalled {
-                                doomed: Some(_), ..
-                            },
-                        ),
-                    ) => stalled,
-                    (verdict, _) => vet_failed(run_gh, observation, mode, group_sha, verdict),
-                };
+                    ) => Some(stalled),
+                    _ => Some(waiting),
+                }
+            }) {
                 let ahead = queued[..index]
                     .iter()
                     .filter_map(|(_, ahead)| {
@@ -1106,6 +1142,51 @@ pub(super) fn annotate_defect_fix(
 /// Mark stalled rows: `blocked_on` `merge_group_stalled:<context>`.
 pub(super) fn annotate(pass: &StallPass, reports: &mut [PrReport]) {
     for report in reports.iter_mut() {
+        let effect = report.mutation.as_deref().and_then(|mutation| {
+            mutation.split(',').find_map(|part| {
+                if part.starts_with("doomed_group_dequeued:")
+                    || part == "doomed_group_already_decided:dequeued"
+                {
+                    Some(true)
+                } else if part.starts_with("would_dequeue_doomed_group:")
+                    && !part.ends_with(":autonomy_clamp")
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(removed) = effect
+            && let Some((_, failed)) = pass.doomed(report.number)
+        {
+            let (token, detail, actor, action) = if removed {
+                (
+                    "defect_fix_removed:defect-fix".to_owned(),
+                    "Confirmed defect-fix dequeue",
+                    super::next_action::Actor::Repair,
+                    format!(
+                        "The steward removed this entry. Fix `{}` and push the repaired head.",
+                        failed.context
+                    ),
+                )
+            } else {
+                (
+                    format!("merge_group_failed:{}", failed.context),
+                    "Report-only decision for a doomed entry",
+                    super::next_action::Actor::Operator,
+                    "The steward reported a doomed entry. Wait for it to leave the queue before pushing a fix.".to_owned(),
+                )
+            };
+            report.blocked.blocked_on = token;
+            report.blocked.blocked_detail = Some(detail.to_owned());
+            report.blocked.next_action = Some(super::next_action::NextAction {
+                actor,
+                action,
+                stop: false,
+            });
+            continue;
+        }
         if report.mutation.as_deref().is_some_and(|mutation| {
             mutation
                 .split(',')
@@ -1353,7 +1434,8 @@ fn annotate_failed(
 pub(super) struct Receipt {
     /// RFC 3339.
     pub(super) at: String,
-    /// `intent` (written and saved before the dequeue), `dequeued`,
+    /// `intent` (saved before the dequeue), `void_pending` (refused with
+    /// provisional cleanup due), `dequeued`,
     /// `refused: ...` or `failed: ...`.
     pub(super) outcome: String,
     /// Whether the comment was posted.
@@ -1390,7 +1472,7 @@ fn recent_reported_dequeue<'a>(
         key.starts_with(&prefix)
             && receipt.reported
             && receipt.context.as_deref() == Some(context)
-            && (receipt.outcome == "intent"
+            && (matches!(receipt.outcome.as_str(), "intent" | "void_pending")
                 || (receipt.outcome == "dequeued"
                     && DateTime::parse_from_rfc3339(&receipt.at).is_ok_and(|at| {
                         now - at.with_timezone(&Utc)
@@ -1403,7 +1485,12 @@ fn recent_reported_dequeue<'a>(
 /// act, and judge once more: `None` when the group is still doomed, else why
 /// not. A re-run that passed, or is still going, since the pass read the
 /// group refuses the act.
-fn rejudge(acts: &dyn Acts, entry: &Entry, failed: &FailedProducer) -> Option<String> {
+fn rejudge(
+    acts: &dyn Acts,
+    entry: &Entry,
+    failed: &FailedProducer,
+    entry_id: &str,
+) -> Option<String> {
     let rule = RequiredCheck {
         context: failed.context.clone(),
         app_id: failed.app_id,
@@ -1430,15 +1517,20 @@ fn rejudge(acts: &dyn Acts, entry: &Entry, failed: &FailedProducer) -> Option<St
             waits_on: None,
             failed: now,
             ..
-        }) if now.run_id == failed.run_id => (!acts.queue_prefix_matches(entry))
-            .then(|| "queue entries changed or could not be read".to_owned()),
+        }) if now.run_id == failed.run_id
+            && now.status == failed.status
+            && now.conclusion == failed.conclusion =>
+        {
+            (!acts.queue_prefix_matches(entry, entry_id))
+                .then(|| "queue entries changed or could not be read".to_owned())
+        }
         Some(Verdict::Failed {
             waits_on: None,
             failed: now,
             ..
         }) => Some(format!(
-            "the failing `{}` result is now {}, not {} as judged",
-            failed.context, now.run_id, failed.run_id
+            "the failing `{}` result changed from {} ({}) to {} ({})",
+            failed.context, failed.run_id, failed.conclusion, now.run_id, now.conclusion
         )),
         Some(Verdict::Failed {
             waits_on: Some(why),
@@ -1496,6 +1588,13 @@ pub(super) struct DequeueTarget<'a> {
     pub(super) failed: &'a FailedProducer,
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum DequeueError {
+    Refused(String),
+    RefusedWithRemoval(String),
+    Ambiguous(String),
+}
+
 /// The acts the dequeue needs, kept apart so the decision is testable.
 pub(super) trait Acts {
     /// Re-read the PR head and the queue entry's stable ID and group head.
@@ -1510,7 +1609,10 @@ pub(super) trait Acts {
         reason: &str,
         intent_id: &str,
         ledger: &mut StewardLedger,
-    ) -> Result<Option<String>, String>;
+    ) -> Result<Option<String>, DequeueError>;
+    fn void_removal(&self, _pr: &ObservedPr, _intent_id: &str) -> Result<(), String> {
+        Err("no removal ledger path".to_owned())
+    }
     /// Post the comment.
     fn comment(&self, pr: u64, body: &str) -> Result<(), String>;
     /// Why a host autonomy clamp, re-read now, stops the dequeue.
@@ -1521,8 +1623,7 @@ pub(super) trait Acts {
     fn read_results(&self, _sha: &str) -> Result<Vec<ContextResult>, String> {
         Err("no reader".to_owned())
     }
-    /// Save the steward ledger now (the write-ahead intent).
-    fn queue_prefix_matches(&self, _entry: &Entry) -> bool {
+    fn queue_prefix_matches(&self, _entry: &Entry, _entry_id: &str) -> bool {
         false
     }
     fn save(&self, _ledger: &StewardLedger) -> Result<(), String> {
@@ -1561,7 +1662,7 @@ pub(super) fn decide(
     let resumed = ledger
         .doomed_dequeues
         .get(&key)
-        .is_some_and(|done| done.outcome == "intent");
+        .is_some_and(|done| matches!(done.outcome.as_str(), "intent" | "void_pending"));
     if resumed {
         return Some(not_dequeued_report(
             pr,
@@ -1655,7 +1756,7 @@ pub(super) fn decide(
             // the group, or an entry ahead that changed, refuses the act and
             // records nothing, so a later pass decides again.
             if failed.reported
-                && let Some(why) = rejudge(acts, entry, failed)
+                && let Some(why) = rejudge(acts, entry, failed, &entry_id)
             {
                 return not_dequeued(format!("re-read before the dequeue: {why}"));
             }
@@ -1692,7 +1793,39 @@ pub(super) fn decide(
                 ledger,
             ) {
                 Ok(warning) => ("dequeued".to_owned(), warning),
-                Err(error) => (format!("failed: {error}"), Some(error)),
+                Err(DequeueError::Ambiguous(error)) => (format!("failed: {error}"), Some(error)),
+                Err(refusal) => {
+                    let (error, pending_void) = match refusal {
+                        DequeueError::Refused(error) => (error, false),
+                        DequeueError::RefusedWithRemoval(error) => match acts
+                            .void_removal(pr, &intent_id)
+                        {
+                            Ok(()) => (error, false),
+                            Err(void) => (
+                                format!("{error}; provisional removal could not be voided: {void}"),
+                                true,
+                            ),
+                        },
+                        DequeueError::Ambiguous(_) => {
+                            unreachable!("ambiguous dequeue handled above")
+                        }
+                    };
+                    let receipt = ledger.doomed_dequeues.get_mut(&key).expect("saved intent");
+                    receipt.outcome = if pending_void {
+                        "void_pending".to_owned()
+                    } else {
+                        "failed: dequeue refused before dispatch".to_owned()
+                    };
+                    if let Err(save) = acts.save(ledger) {
+                        ledger
+                            .doomed_dequeues
+                            .get_mut(&key)
+                            .expect("saved intent")
+                            .outcome = "intent".to_owned();
+                        return not_dequeued(format!("{error}; refusal not saved: {save}"));
+                    }
+                    return not_dequeued(error);
+                }
             }
         }
         Ok((_, None)) => ("refused: merge group is now absent".to_owned(), None),
@@ -1729,6 +1862,15 @@ pub(super) fn decide(
     };
     let mut error = error;
     if outcome == "dequeued" {
+        let intent = ledger.doomed_dequeues.insert(key.clone(), receipt.clone());
+        if let Err(save) = acts.save(ledger) {
+            if let Some(intent) = intent {
+                ledger.doomed_dequeues.insert(key, intent);
+            }
+            return not_dequeued(format!(
+                "dequeue accepted, but its receipt could not be saved: {save}"
+            ));
+        }
         match acts.comment(pr.fact.number, &body) {
             Ok(()) => receipt.commented = true,
             Err(comment_error) => {
@@ -1800,11 +1942,9 @@ pub(super) fn settle_intents(
     }
     let prefix = format!("{}#", observation.repo.to_ascii_lowercase());
     let mut lines = Vec::new();
-    for (key, receipt) in ledger
-        .doomed_dequeues
-        .iter_mut()
-        .filter(|(key, receipt)| key.starts_with(&prefix) && receipt.outcome == "intent")
-    {
+    for (key, receipt) in ledger.doomed_dequeues.iter_mut().filter(|(key, receipt)| {
+        key.starts_with(&prefix) && matches!(receipt.outcome.as_str(), "intent" | "void_pending")
+    }) {
         let Some((pr, group)) = key
             .strip_prefix(&prefix)
             .and_then(|rest| rest.split_once('@'))
@@ -1822,6 +1962,17 @@ pub(super) fn settle_intents(
             ));
             continue;
         };
+        if receipt.outcome == "void_pending" {
+            match void(pr, head, intent_id) {
+                Ok(()) => {
+                    "failed: dequeue refused before dispatch".clone_into(&mut receipt.outcome)
+                }
+                Err(error) => lines.push(format!(
+                    "merge-group-stalled #{pr}: provisional removal could not be voided: {error}"
+                )),
+            }
+            continue;
+        }
         let queue = match read(pr) {
             Ok(queue) => queue,
             Err(error) => {
@@ -1964,8 +2115,8 @@ impl Acts for NoActs {
         _reason: &str,
         _intent_id: &str,
         _ledger: &mut StewardLedger,
-    ) -> Result<Option<String>, String> {
-        Err("no mutation control".to_owned())
+    ) -> Result<Option<String>, DequeueError> {
+        Err(DequeueError::Refused("no mutation control".to_owned()))
     }
     fn comment(&self, _pr: u64, _body: &str) -> Result<(), String> {
         Err("no mutation control".to_owned())
@@ -2040,11 +2191,19 @@ pub(super) fn guarded_dequeue_refusal(
         ));
     }
     if target.failed.reported
-        && let Some(error) = rejudge(acts, target.entry, target.failed)
+        && let Some(error) = rejudge(acts, target.entry, target.failed, target.entry_id)
     {
         return Some(format!("guarded check re-read before the dequeue: {error}"));
     }
     None
+}
+
+pub(super) fn matches_prefix_target(
+    entry: &Entry,
+    expected_id: &str,
+    live: Option<&(String, String)>,
+) -> bool {
+    live.is_some_and(|(id, head)| id == expected_id && head == &entry.pr_head)
 }
 
 /// The steward's GitHub acts.
@@ -2052,27 +2211,34 @@ pub(super) struct GitHubActs<'a, 'b> {
     pub(super) context: &'a MutationApplyContext<'b>,
 }
 
+pub(super) fn read_live_results(
+    actions: &crate::cloud::GitHubActions,
+    observation: &RepoObservation,
+    sha: &str,
+) -> Result<Vec<ContextResult>, String> {
+    let actions = actions.clone().with_read_cache(None);
+    read_results(
+        &|argv| actions.run_gh(argv).map_err(|error| error.to_string()),
+        &observation.repo,
+        sha,
+        &observation.required_checks,
+    )
+}
+
 impl Acts for GitHubActs<'_, '_> {
     fn read_results(&self, sha: &str) -> Result<Vec<ContextResult>, String> {
-        read_results(
-            &|argv: &[String]| {
-                self.context
-                    .actions
-                    .run_gh(argv)
-                    .map_err(|error| error.to_string())
-            },
-            &self.context.observation.repo,
-            sha,
-        )
+        read_live_results(self.context.actions, self.context.observation, sha)
     }
 
-    fn queue_prefix_matches(&self, entry: &Entry) -> bool {
+    fn queue_prefix_matches(&self, entry: &Entry, entry_id: &str) -> bool {
         let observation = self.context.observation;
-        let Ok((true, positions, heads, _)) = super::observation::merge_queue_snapshot(
-            self.context.actions,
-            &observation.repo,
-            &observation.base,
-        ) else {
+        let Ok(((true, positions, heads, _), identities)) =
+            super::observation::merge_queue_snapshot_with_identity(
+                self.context.actions,
+                &observation.repo,
+                &observation.base,
+            )
+        else {
             return false;
         };
         let matches = |pr, position, head: &String| {
@@ -2080,6 +2246,7 @@ impl Acts for GitHubActs<'_, '_> {
         };
         let position = entry.ahead.len() as u64 + 1;
         matches(entry.pr, position, &entry.group_sha)
+            && matches_prefix_target(entry, entry_id, identities.get(&entry.pr))
             && positions.values().filter(|p| **p <= position).count() == entry.ahead.len() + 1
             && (1..)
                 .zip(&entry.ahead)
@@ -2130,24 +2297,24 @@ impl Acts for GitHubActs<'_, '_> {
         reason: &str,
         intent_id: &str,
         ledger: &mut StewardLedger,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, DequeueError> {
         let guard = super::acquire_pr_mutation_guard(
             self.context.mutation_control,
             self.context.observation,
             pr,
             "runner steward dequeue a merge group that can never finish",
-        )?;
-        if let Some(refused) = guarded_dequeue_refusal(self, pr, &target) {
-            return match guard.finish("doomed_group_dequeue_failed") {
-                Ok(()) => Err(refused),
-                Err(audit) => Err(format!("{refused}; mutation audit also failed: {audit}")),
-            };
+        )
+        .map_err(DequeueError::Refused)?;
+        if pr.node_id.is_empty() {
+            let mut refused = format!("PR #{} node ID unavailable", pr.fact.number);
+            if let Err(audit) = guard.finish("doomed_group_dequeue_failed") {
+                refused.push_str(&format!("; mutation audit also failed: {audit}"));
+            }
+            return Err(DequeueError::Refused(refused));
         }
         // Write-ahead (contract A1): the removal is recorded where every
         // steward (and `shipyard who`) reads it before the dequeue, so a pass
-        // that stops after the dequeue never re-admits this head. A record
-        // that cannot be written stops the dequeue; one left for a dequeue
-        // that then failed only holds a head that is still queued.
+        // that stops after the dequeue never re-admits this head.
         if let Err(error) = super::defect_fix_removals::append_intent(
             &super::defect_fix_removals::ledger_path(),
             &self.context.observation.repo,
@@ -2158,17 +2325,26 @@ impl Acts for GitHubActs<'_, '_> {
             intent_id,
         ) {
             let refused = format!("queue-removals ledger not written, nothing dequeued: {error}");
-            return match guard.finish("doomed_group_dequeue_failed") {
-                Ok(()) => Err(refused),
-                Err(audit) => Err(format!("{refused}; mutation audit also failed: {audit}")),
-            };
+            return Err(DequeueError::RefusedWithRemoval(
+                match guard.finish("doomed_group_dequeue_failed") {
+                    Ok(()) => refused,
+                    Err(audit) => format!("{refused}; mutation audit also failed: {audit}"),
+                },
+            ));
         }
-        let result = super::unapproved_admission::dequeue_under_guard(
+        if let Some(mut refused) = guarded_dequeue_refusal(self, pr, &target) {
+            if let Err(audit) = guard.finish("doomed_group_dequeue_failed") {
+                refused.push_str(&format!("; mutation audit also failed: {audit}"));
+            }
+            return Err(DequeueError::RefusedWithRemoval(refused));
+        }
+        let result = super::unapproved_admission::dequeue_with_receipt(
             self.context,
             pr,
             &pr.fact.head_sha,
             ledger,
             DEQUEUE_AUDIT,
+            Some(target.entry_id),
         );
         let outcome = if result.is_ok() {
             "doomed_group_dequeued"
@@ -2176,14 +2352,26 @@ impl Acts for GitHubActs<'_, '_> {
             "doomed_group_dequeue_failed"
         };
         match (guard.finish(outcome), result) {
-            (Ok(()), result) => result.map(|()| None),
+            (Ok(()), result) => result.map(|()| None).map_err(DequeueError::Ambiguous),
             (Err(audit), Ok(())) => Ok(Some(format!(
                 "dequeued, but the mutation audit failed: {audit}"
             ))),
-            (Err(audit), Err(error)) => {
-                Err(format!("{error}; mutation audit also failed: {audit}"))
-            }
+            (Err(audit), Err(error)) => Err(DequeueError::Ambiguous(format!(
+                "{error}; mutation audit also failed: {audit}"
+            ))),
         }
+    }
+
+    fn void_removal(&self, pr: &ObservedPr, intent_id: &str) -> Result<(), String> {
+        super::defect_fix_removals::append_void_intent(
+            &super::defect_fix_removals::ledger_path(),
+            &self.context.observation.repo,
+            pr.fact.number,
+            &pr.fact.head_sha,
+            "dequeue refused before dispatch",
+            Utc::now(),
+            intent_id,
+        )
     }
 
     fn comment(&self, pr: u64, body: &str) -> Result<(), String> {
@@ -2322,7 +2510,7 @@ mod safety_tests {
                 Err(call)
             }
         };
-        assert!(read_results(&reader, "o/r", GROUP).is_err());
+        assert!(read_results(&reader, "o/r", GROUP, &[]).is_err());
     }
 
     #[test]

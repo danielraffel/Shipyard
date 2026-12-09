@@ -207,6 +207,9 @@ struct Recorder {
     /// The dequeue lands, then the pass stops (panics) before returning.
     crash_after_dequeue: bool,
     dequeue_error: Option<&'static str>,
+    crash_during_comment: bool,
+    replace_during_guard: bool,
+    guarded: std::cell::Cell<bool>,
     guarded_rerun: Option<merge_group_stall::ContextResult>,
     /// Group head -> check runs and statuses on the act-time re-read.
     results: RefCell<BTreeMap<String, Vec<merge_group_stall::ContextResult>>>,
@@ -222,7 +225,8 @@ impl Recorder {
             .iter()
             .map(|entry| {
                 let sha = entry["group_sha"].as_str().expect("sha").to_owned();
-                let read = merge_group_stall::read_results(&reader, REPO, &sha).expect("read");
+                let read = merge_group_stall::read_results(&reader, REPO, &sha, &required_nine())
+                    .expect("read");
                 (sha, read)
             })
             .collect();
@@ -239,6 +243,9 @@ impl Recorder {
             clamp: None,
             crash_after_dequeue: false,
             dequeue_error: None,
+            crash_during_comment: false,
+            replace_during_guard: false,
+            guarded: std::cell::Cell::new(false),
             guarded_rerun: None,
             results: RefCell::new(results),
         }
@@ -268,8 +275,18 @@ impl Acts for Recorder {
             .cloned()
             .ok_or_else(|| format!("unexpected group {sha}"))
     }
-    fn queue_prefix_matches(&self, _entry: &merge_group_stall::Entry) -> bool {
+    fn queue_prefix_matches(&self, entry: &merge_group_stall::Entry, expected_id: &str) -> bool {
+        let seen_id = if self.guarded.get() && self.replace_during_guard {
+            "replacement-entry"
+        } else {
+            "entry-1031"
+        };
         !self.queue_changed
+            && merge_group_stall::matches_prefix_target(
+                entry,
+                expected_id,
+                Some(&(seen_id.to_owned(), entry.pr_head.clone())),
+            )
     }
     fn save(&self, ledger: &StewardLedger) -> Result<(), String> {
         self.saves
@@ -288,16 +305,17 @@ impl Acts for Recorder {
         reason: &str,
         _intent_id: &str,
         _ledger: &mut StewardLedger,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, merge_group_stall::DequeueError> {
+        self.guarded.set(true);
         if let Some(rerun) = self.guarded_rerun.clone() {
             self.results
                 .borrow_mut()
                 .get_mut(&target.entry.group_sha)
                 .expect("guarded group")
                 .push(rerun);
-            if let Some(why) = merge_group_stall::guarded_dequeue_refusal(self, pr, &target) {
-                return Err(why);
-            }
+        }
+        if let Some(why) = merge_group_stall::guarded_dequeue_refusal(self, pr, &target) {
+            return Err(merge_group_stall::DequeueError::Refused(why));
         }
         self.dequeued.borrow_mut().push(pr.fact.number);
         self.reasons.borrow_mut().push(reason.to_owned());
@@ -307,12 +325,16 @@ impl Acts for Recorder {
             "the pass stops after the dequeue landed"
         );
         if let Some(error) = self.dequeue_error {
-            return Err(error.to_owned());
+            return Err(merge_group_stall::DequeueError::Ambiguous(error.to_owned()));
         }
         let _ = &self.group;
         Ok(None)
     }
     fn comment(&self, _pr: u64, body: &str) -> Result<(), String> {
+        assert!(
+            !self.crash_during_comment,
+            "controller stopped in comment transport"
+        );
         self.comments.borrow_mut().push(body.to_owned());
         Ok(())
     }
@@ -1781,4 +1803,302 @@ fn a_newer_failing_rerun_is_not_the_judged_result() {
         report.error
     );
     assert!(acts.dequeued.borrow().is_empty());
+}
+
+#[test]
+fn replacement_after_guarded_identity_read_is_refused() {
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let mut acts = Recorder::new(group(1031));
+    acts.replace_during_guard = true;
+    let report = decide(&pass, 1031, true, &acts).expect("decided");
+    assert!(acts.dequeued.borrow().is_empty(), "{report:?}");
+    assert!(report.error.unwrap().contains("queue entries changed"));
+}
+
+#[test]
+fn dequeue_receipt_must_name_the_verified_entry() {
+    let reply =
+        |id| json!({"data":{"dequeuePullRequest":{"mergeQueueEntry":{"id":id}}}}).to_string();
+    use crate::app::merge_steward_cmd::unapproved_admission::check_dequeue_response;
+    assert!(check_dequeue_response(&reply("entry-1031"), 1031, Some("entry-1031")).is_ok());
+    assert!(check_dequeue_response(&reply("replacement"), 1031, Some("entry-1031")).is_err());
+    assert!(check_dequeue_response(&reply("replacement"), 1031, None).is_ok());
+}
+
+#[test]
+fn malformed_required_producer_on_either_group_prevents_dequeue() {
+    for number in [1022, 1031] {
+        for app in [json!({"id":"15368"}), Value::Null, json!({"id":0})] {
+            let reads = RefCell::new(Vec::new());
+            let base = fixture_reader(&reads);
+            let sha = group(number);
+            let reader = |argv: &[String]| {
+                let raw = base(argv)?;
+                if !argv[1].contains(&format!("/commits/{sha}/check-runs")) {
+                    return Ok(raw);
+                }
+                let mut payload: Value = serde_json::from_str(&raw).unwrap();
+                let conclusion = if number == 1022 { "failure" } else { "success" };
+                payload["check_runs"].as_array_mut().unwrap().push(json!({
+                    "name":"product-quality", "id":999999999999u64,
+                    "app":app, "status":"completed", "conclusion":conclusion
+                }));
+                payload["total_count"] = json!(payload["check_runs"].as_array().unwrap().len());
+                Ok(payload.to_string())
+            };
+            let pass = merge_group_stall::observe(
+                &reader,
+                &observation(required_nine()),
+                PoisonHold::On,
+                &BTreeMap::new(),
+                at("2026-12-06T05:10:30Z"),
+            );
+            assert!(
+                pass.doomed(1031).is_none(),
+                "malformed producer on {number}"
+            );
+            assert!(pass.unread[&number].contains("producer identity"));
+        }
+    }
+}
+
+#[test]
+fn mixed_failing_steps_keep_environment_failure_out_of_dequeue() {
+    let data = fixture();
+    let job = &data["failing_job"];
+    let id = job["id"].as_u64().unwrap();
+    let mut job_body = job["job"].clone();
+    job_body["steps"].as_array_mut().unwrap().push(json!({
+        "number":99, "name":"second failure", "conclusion":"failure",
+        "started_at":"2026-12-06T05:11:00Z"
+    }));
+    let log = job["log"].as_str().unwrap().to_owned()
+        + "
+2026-12-06T05:11:00.0000000Z ##[group]Run npm install
+2026-12-06T05:11:00.0000000Z ##[endgroup]
+2026-12-06T05:11:01.0000000Z ##[error]curl: (6) Could not resolve host: registry.npmjs.org
+";
+    let reads = RefCell::new(Vec::new());
+    let base = reader_with_log(&reads, Some(log));
+    let reader = |argv: &[String]| {
+        if argv[1].ends_with(&format!("/actions/jobs/{id}")) {
+            Ok(job_body.to_string())
+        } else {
+            base(argv)
+        }
+    };
+    let pass = merge_group_stall::observe(
+        &reader,
+        &observation(required_nine()),
+        PoisonHold::On,
+        &BTreeMap::new(),
+        at("2026-12-06T05:12:00Z"),
+    );
+    assert!(pass.doomed(1031).is_none(), "{:?}", pass.entries[&1031]);
+    assert!(
+        matches!(&pass.entries[&1031].verdict, Verdict::Failed { waits_on: Some(why), .. }
+        if why.contains("environment failure") && why.contains("second failure")),
+        "{:?}",
+        pass.entries[&1031]
+    );
+}
+
+#[test]
+fn predispatch_refusal_does_not_reserve_context_after_entry_leaves() {
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let mut acts = Recorder::new(group(1031));
+    acts.replace_during_guard = true;
+    let mut ledger = StewardLedger::default();
+    let first = decide_at(
+        &pass,
+        1031,
+        true,
+        &acts,
+        &mut ledger,
+        "2026-12-06T05:10:30Z",
+    )
+    .unwrap();
+    assert!(first.error.is_some());
+    let mut restarted: StewardLedger =
+        serde_json::from_value(acts.saves.borrow().last().unwrap().clone()).unwrap();
+    let live = intent_queue(None, &[]);
+    merge_group_stall::settle_intents(
+        &mut restarted,
+        &observation(required_nine()),
+        &|_| Ok(live.clone()),
+        &|_, _, _| panic!("no provisional removal"),
+        at("2026-12-06T05:12:00Z"),
+    );
+    let mut later = pass.clone();
+    let mut entry = later.entries.remove(&1031).unwrap();
+    entry.pr = 1037;
+    entry.pr_head = pr(1037).fact.head_sha;
+    entry.group_sha = group(1037);
+    later.entries.insert(1037, entry);
+    let report = decide_at(
+        &later,
+        1037,
+        false,
+        &Recorder::new(group(1037)),
+        &mut restarted,
+        "2026-12-06T05:12:30Z",
+    )
+    .unwrap();
+    assert!(
+        report
+            .mutation
+            .unwrap()
+            .starts_with("would_dequeue_doomed_group:")
+    );
+}
+
+#[test]
+fn restart_during_comment_retries_from_confirmed_receipt() {
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let mut acts = Recorder::new(group(1031));
+    acts.crash_during_comment = true;
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decide(&pass, 1031, true, &acts)
+    }));
+    assert!(crashed.is_err());
+    let mut restarted: StewardLedger =
+        serde_json::from_value(acts.saves.borrow().last().unwrap().clone()).unwrap();
+    let key = merge_group_stall::receipt_key(REPO, 1031, &group(1031));
+    assert_eq!(restarted.doomed_dequeues[&key].outcome, "dequeued");
+    acts.crash_during_comment = false;
+    for _ in 0..2 {
+        merge_group_stall::retry_comments(&mut restarted, REPO, &|pr, body| acts.comment(pr, body));
+    }
+    assert_eq!(acts.comments.borrow().len(), 1);
+    let report = decide_at(
+        &pass,
+        1031,
+        true,
+        &acts,
+        &mut restarted,
+        "2026-12-06T05:12:00Z",
+    )
+    .unwrap();
+    assert_eq!(
+        report.mutation.as_deref(),
+        Some("doomed_group_already_decided:dequeued")
+    );
+    assert_eq!(*acts.dequeued.borrow(), vec![1031]);
+}
+
+#[test]
+fn waiting_required_context_does_not_hide_independent_failure() {
+    let reads = RefCell::new(Vec::new());
+    let base = fixture_reader(&reads);
+    let (own, ahead) = (group(1031), group(1022));
+    let reader = |argv: &[String]| {
+        if argv[1].contains("/statuses") && (argv[1].contains(&own) || argv[1].contains(&ahead)) {
+            let state = if argv[1].contains(&own) {
+                "failure"
+            } else {
+                "success"
+            };
+            return Ok(json!([{"context":"required-status", "state":state, "id":7}]).to_string());
+        }
+        base(argv)
+    };
+    let mut required = product_quality();
+    required.insert(
+        0,
+        RequiredCheck {
+            context: "required-status".to_owned(),
+            app_id: None,
+        },
+    );
+    let pass = merge_group_stall::observe(
+        &reader,
+        &observation(required),
+        PoisonHold::On,
+        &BTreeMap::new(),
+        at("2026-12-06T05:10:30Z"),
+    );
+    assert_eq!(
+        pass.doomed(1031).map(|(_, failed)| failed.context.as_str()),
+        Some("product-quality")
+    );
+}
+
+#[test]
+fn on_mode_annotation_uses_confirmed_or_report_only_outcome() {
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    for (apply, expected) in [
+        (true, "removed this entry"),
+        (false, "reported a doomed entry"),
+    ] {
+        let acts = Recorder::new(group(1031));
+        let report = decide(&pass, 1031, apply, &acts).unwrap();
+        let mut reports = [report];
+        merge_group_stall::annotate(&pass, &mut reports);
+        let action = &reports[0].blocked.next_action.as_ref().unwrap().action;
+        assert!(action.contains(expected), "{action}");
+    }
+}
+
+#[test]
+fn changed_conclusion_on_the_same_check_id_refuses_dispatch() {
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let acts = Recorder::new(group(1031));
+    {
+        let mut results = acts.results.borrow_mut();
+        let row = results
+            .get_mut(&group(1031))
+            .unwrap()
+            .iter_mut()
+            .find(|row| row.name == "product-quality")
+            .unwrap();
+        row.conclusion = Some("timed_out".to_owned());
+    }
+    let report = decide(&pass, 1031, true, &acts).unwrap();
+    assert!(acts.dequeued.borrow().is_empty(), "{report:?}");
+    assert!(report.error.unwrap().contains("timed_out"));
+}
+
+#[test]
+fn operator_docs_describe_exact_entry_survival_and_reservation() {
+    for guide in [
+        include_str!("../../../../docs/automated-draining.md"),
+        include_str!("../../../../skills/shipyard/SKILL.md"),
+    ] {
+        assert!(guide.contains("`settle_intents`"));
+        assert!(guide.contains("`append_void_intent`"));
+        assert!(!guide.contains("void_after_failed_dequeue"));
+        assert!(!guide.contains("a failed dequeue is retried next pass"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn guarded_result_read_bypasses_admission_cache() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let gh = dir.path().join("gh");
+    std::fs::write(&gh, r#"#!/bin/sh
+case "$2" in
+  */check-runs*) printf '%s' '{"total_count":1,"check_runs":[{"name":"product-quality","id":12,"status":"completed","conclusion":"success","app":{"id":15368}}]}' ;;
+  */statuses*) printf '%s' '[]' ;;
+  *) exit 91 ;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sha = group(1031);
+    let cache =
+        crate::cloud::ReadCache::new(dir.path().join("cache"), Duration::from_mins(3)).unwrap();
+    let args = vec![
+        "api".to_owned(),
+        format!("repos/{REPO}/commits/{sha}/check-runs?per_page=100&page=1"),
+    ];
+    let cached = r#"{"total_count":1,"check_runs":[{"name":"product-quality","id":11,"status":"completed","conclusion":"failure","app":{"id":15368}}]}"#;
+    cache.put(&args, cached);
+    assert_eq!(cache.get(&args).as_deref(), Some(cached));
+    let actions = GitHubActions::hermetic_for_tests(dir.path(), gh).with_read_cache(Some(cache));
+    let results =
+        merge_group_stall::read_live_results(&actions, &observation(product_quality()), &sha)
+            .unwrap();
+    assert_eq!(results[0].conclusion.as_deref(), Some("success"));
 }

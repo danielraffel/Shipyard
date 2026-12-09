@@ -276,7 +276,7 @@ fn doomed_pass(mode: PoisonHold) -> StallPass {
 
 struct FakeActs {
     reread: Result<(String, Option<(String, String)>), String>,
-    dequeue: Result<Option<String>, String>,
+    dequeue: Result<Option<String>, merge_group_stall::DequeueError>,
     comment: Result<(), String>,
     dequeued: RefCell<u32>,
     comments: RefCell<Vec<String>>,
@@ -311,7 +311,7 @@ impl Acts for FakeActs {
         _reason: &str,
         _intent_id: &str,
         _ledger: &mut StewardLedger,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, merge_group_stall::DequeueError> {
         *self.dequeued.borrow_mut() += 1;
         self.dequeue.clone()
     }
@@ -1284,7 +1284,7 @@ impl Acts for ClampedActs {
         reason: &str,
         intent_id: &str,
         ledger: &mut StewardLedger,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, merge_group_stall::DequeueError> {
         self.0.dequeue(pr, target, reason, intent_id, ledger)
     }
     fn comment(&self, pr: u64, body: &str) -> Result<(), String> {

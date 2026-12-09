@@ -491,7 +491,41 @@ fn merge_queue_snapshot_with_deadline(
 
 /// One page of a base branch's merge queue.
 pub(super) const MERGE_QUEUE_QUERY: &str = "query($owner:String!,$name:String!,$branch:String!,$cursor:String){repository(owner:$owner,name:$name){mergeQueue(branch:$branch){entries(first:100,after:$cursor){nodes{position enqueuedAt headCommit{oid} pullRequest{number}} pageInfo{hasNextPage endCursor}}}}}";
+const MERGE_QUEUE_QUERY_WITH_IDENTITY: &str = "query($owner:String!,$name:String!,$branch:String!,$cursor:String){repository(owner:$owner,name:$name){mergeQueue(branch:$branch){entries(first:100,after:$cursor){nodes{id position enqueuedAt headCommit{oid} pullRequest{number headRefOid}} pageInfo{hasNextPage endCursor}}}}}";
 const MERGE_QUEUE_QUERY_WITH_BASE: &str = "query($owner:String!,$name:String!,$branch:String!,$qualifiedBase:String!,$cursor:String){repository(owner:$owner,name:$name){ref(qualifiedName:$qualifiedBase){target{oid}} mergeQueue(branch:$branch){entries(first:100,after:$cursor){nodes{position enqueuedAt headCommit{oid} pullRequest{number}} pageInfo{hasNextPage endCursor}}}}}";
+
+type QueueIdentities = BTreeMap<u64, (String, String)>;
+
+pub(super) fn merge_queue_snapshot_with_identity(
+    actions: &GitHubActions,
+    repo: &str,
+    base: &str,
+) -> Result<(MergeQueueSnapshot, QueueIdentities), String> {
+    let mut identities = QueueIdentities::new();
+    let (snapshot, pages, _) = load_merge_queue_snapshot_once_inner(
+        actions,
+        repo,
+        base,
+        None,
+        MERGE_QUEUE_QUERY_WITH_IDENTITY,
+        Some(&mut identities),
+    )?;
+    if snapshot.0 && pages > 1 {
+        let mut confirmed = QueueIdentities::new();
+        let (confirmation, confirmed_pages, _) = load_merge_queue_snapshot_once_inner(
+            actions,
+            repo,
+            base,
+            None,
+            MERGE_QUEUE_QUERY_WITH_IDENTITY,
+            Some(&mut confirmed),
+        )?;
+        if confirmation != snapshot || confirmed_pages != pages || confirmed != identities {
+            return Err("merge queue identity changed during pagination".to_owned());
+        }
+    }
+    Ok((snapshot, identities))
+}
 
 fn load_merge_queue_snapshot_once(
     actions: &GitHubActions,
@@ -499,7 +533,7 @@ fn load_merge_queue_snapshot_once(
     base: &str,
     deadline: Option<Instant>,
 ) -> Result<(MergeQueueSnapshot, usize, Option<String>), String> {
-    load_merge_queue_snapshot_once_inner(actions, repo, base, deadline, MERGE_QUEUE_QUERY)
+    load_merge_queue_snapshot_once_inner(actions, repo, base, deadline, MERGE_QUEUE_QUERY, None)
 }
 
 fn load_merge_queue_snapshot_once_inner(
@@ -508,6 +542,7 @@ fn load_merge_queue_snapshot_once_inner(
     base: &str,
     deadline: Option<Instant>,
     query: &str,
+    mut identities: Option<&mut QueueIdentities>,
 ) -> Result<(MergeQueueSnapshot, usize, Option<String>), String> {
     // `gh api graphql` has no `--repo` flag. Scope the authenticated client
     // instead so repository-specific token helpers still receive provenance
@@ -587,7 +622,16 @@ fn load_merge_queue_snapshot_once_inner(
             }
             return Err("merge-queue response became unavailable during pagination".to_owned());
         }
-        append_merge_queue_nodes(queue, &mut positions, &mut heads, &mut enqueued)?;
+        if identities.is_some() && value.get("errors").is_some() {
+            return Err("merge-queue identity response has GraphQL errors".to_owned());
+        }
+        append_merge_queue_nodes(
+            queue,
+            &mut positions,
+            &mut heads,
+            &mut enqueued,
+            identities.as_deref_mut(),
+        )?;
         let Some(next_cursor) = merge_queue_next_cursor(queue)? else {
             return Ok(((true, positions, heads, enqueued), page, base_sha));
         };
@@ -611,7 +655,14 @@ fn load_merge_queue_snapshot_once_with_base(
     base: &str,
     deadline: Option<Instant>,
 ) -> Result<(MergeQueueSnapshot, usize, Option<String>), String> {
-    load_merge_queue_snapshot_once_inner(actions, repo, base, deadline, MERGE_QUEUE_QUERY_WITH_BASE)
+    load_merge_queue_snapshot_once_inner(
+        actions,
+        repo,
+        base,
+        deadline,
+        MERGE_QUEUE_QUERY_WITH_BASE,
+        None,
+    )
 }
 
 fn append_merge_queue_nodes(
@@ -619,6 +670,7 @@ fn append_merge_queue_nodes(
     positions: &mut BTreeMap<u64, u64>,
     heads: &mut BTreeMap<u64, String>,
     enqueued: &mut BTreeMap<u64, String>,
+    identities: Option<&mut QueueIdentities>,
 ) -> Result<(), String> {
     let nodes = queue
         .pointer("/entries/nodes")
@@ -627,6 +679,7 @@ fn append_merge_queue_nodes(
     if nodes.len() > 100 {
         return Err("merge-queue page exceeds the requested 100 entries".to_owned());
     }
+    let mut identities = identities;
     for node in nodes {
         let Some(number) = node.pointer("/pullRequest/number").and_then(Value::as_u64) else {
             return Err("merge-queue entry missing PR number".to_owned());
@@ -639,6 +692,19 @@ fn append_merge_queue_nodes(
         let Some(position) = node.get("position").and_then(Value::as_u64) else {
             return Err(format!("merge-queue PR #{number} missing position"));
         };
+        if let Some(identities) = identities.as_deref_mut() {
+            let id = node
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| format!("merge-queue PR #{number} missing entry ID"))?;
+            let pr_head = node
+                .pointer("/pullRequest/headRefOid")
+                .and_then(Value::as_str)
+                .filter(|head| is_full_sha(head))
+                .ok_or_else(|| format!("merge-queue PR #{number} missing PR head"))?;
+            identities.insert(number, (id.to_owned(), pr_head.to_owned()));
+        }
         positions.insert(number, position);
         let Some(enqueued_at) = node.get("enqueuedAt").and_then(Value::as_str) else {
             return Err(format!("merge-queue PR #{number} missing enqueuedAt"));

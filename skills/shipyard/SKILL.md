@@ -6515,18 +6515,22 @@ comment is retried until posted. Reconciliation runs before new acts.
 result's id is `failed.run_id`. The cap counts recent confirmed dequeues
 and every unresolved intent. A cap hit or an autonomy clamp is reported as
 `merge_group_failed:<context>` with a "left to GitHub's ejection" next
-action. A failed dequeue confirmed still queued (`void_after_failed_dequeue`)
-appends `defect-fix-void` (`defect_fix_removals::append_void`), and
-`Reading::blocking` applies a correlated void only to its own provisional
-line; malformed or uncorrelated voids cannot release independent removals.
+action. `settle_intents` releases an ambiguous dispatch only when a complete
+timeline and a fresh queue read show the exact entry ID and PR head still
+queued after 30 seconds. The group SHA may change. Queue absence,
+replacement, or unreadable evidence leaves the intent reserved.
+`append_void_intent` writes a correlated `defect-fix-void`, which releases
+only its own provisional line. A pre-dispatch refusal is eligible for a fresh
+decision once it is saved and any provisional line is voided.
 `[merge_queue] dequeue_doomed_groups` (`EjectionGuards::dequeue_doomed_groups`,
 default dry-run with a merge queue, typo keeps dry-run in
 `dequeue_doomed_groups_error`): `decide` dequeues doomed entries only, after a
 guarded read verifies the PR head, queue entry, and reported failure. It
-then calls `dequeue_under_guard` (audit `defect-fix`) and posts one comment.
-The ledger
-`doomed_dequeues` (`repo#pr@group`) makes it once per group head, failed
-outcomes retry, `retry_comments` reposts a failed comment.
+then calls the shared guarded dequeue writer (audit `defect-fix`). GitHub
+takes the PR node ID, so a replacement can still be removed after the final
+read. The returned entry ID must match before the steward saves a confirmed
+receipt. `retry_comments` works from that receipt after restart. See the
+[operator guide](../../docs/automated-draining.md) for the retry rules.
 `defect_fix_removals.rs`: reads `$XDG_STATE_HOME/shipyard/queue-removals.jsonl`
 (the ghapp queue-removal guard's ledger; `targets[{repo,pr,head}]`) once per
 pass into `StallPass.defect_fix`; a `defect-fix` removal of the exact head

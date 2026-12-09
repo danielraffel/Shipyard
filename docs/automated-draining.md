@@ -1014,12 +1014,18 @@ dequeue_doomed_groups = "dry-run"   # off | dry-run (default) | on
 
 Under `on` a doomed entry, and only a doomed one, is removed from the queue
 through the steward's guarded dequeue (audit `defect-fix`; it never counts
-toward the head's ejection cap), after a fresh read shows the same pull
-request head and the same group head still queued. One comment on the pull
-request names the context, the failed run (or check) and its conclusion. It happens once
-per pull request and group head; a failed dequeue is retried next pass, and
-a comment that failed is retried until posted. The pull request is never
-closed. `dry-run` reports `would_dequeue_doomed_group:<context>:<group>`.
+toward the head's ejection cap), after a guarded read verifies the pull request head, group head and stable
+queue entry ID. For a reported failure, the final queue-prefix read verifies
+that same identity after the required-result reads. GitHub's
+`DequeuePullRequestInput.id` accepts the pull request node ID and exposes no
+entry, head or group precondition. A replacement can still be removed between
+the final read and dispatch. The steward requires the returned queue entry ID
+to match before confirming the removal. A mismatch leaves the dispatch
+unresolved. See [GitHub's GraphQL input reference](https://docs.github.com/en/graphql/reference/input-objects#dequeuepullrequestinput).
+
+The steward saves the confirmed receipt before posting a comment with the
+failed context, run and conclusion. It retries an unposted comment from that
+receipt. The pull request stays open. `dry-run` reports `would_dequeue_doomed_group:<context>:<group>`.
 
 For a reported failure the act reads the failing context and every entry
 ahead again right before the dequeue and refuses (`doomed_group_not_dequeued`,
@@ -1036,12 +1042,15 @@ ejection. A host autonomy clamp that holds the dequeue reads the same way. Befor
 dequeue the steward saves an `intent` receipt in its ledger and appends the
 `defect-fix` line to `queue-removals.jsonl` (write-ahead); a pass that stops
 after the dequeue is reconciled on the next pass, without a second dequeue.
-An `intent` whose exact entry is no longer queued stays pending unless the
-removal can be attributed to this dispatch; a matching manual removal by the
-shared App alone is insufficient. A directly accepted mutation confirms the
-dequeue, and a confirmed dequeue retries its comment until posted. An
-ambiguous response reserves the reported context through restart. When a re-read proves the same entry survived, the steward appends a
-`defect-fix-void` correlated to that provisional removal. An uncorrelated or
+A pre-dispatch refusal releases the reservation once any provisional removal
+is voided and the refusal is saved. A later pass can evaluate a fresh
+candidate. An ambiguous dispatch reserves the context through restart.
+`settle_intents` looks for the same stable entry ID and PR head still queued
+after 30 seconds, with a readable, complete timeline. The group SHA can
+change while the entry survives. Once survival is proved,
+`append_void_intent` writes a correlated `defect-fix-void`. Queue absence,
+a replacement entry, unreadable evidence, or a manual removal by the shared
+App leaves the dispatch reserved. An uncorrelated or
 malformed void is ignored; a correlated void cannot release an independent
 removal for the same head.
 
