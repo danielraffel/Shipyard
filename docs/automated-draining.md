@@ -1427,22 +1427,25 @@ Reviewer HOLDs also carry a report-only repair clock. Rows with
 `stale_hold` in `dwell.fleet_rows`. The per-repository summary prints
 `hold_age_max=#<pr>:<minutes>` and `holds_over_60_no_push`. A different
 observed head or a newer, unedited `repaired: <what> at <sha>` comment from
-the PR author or a verified repair claimant naming the held head counts as
-activity. When the gate supplies only HOLD timing,
+the PR author or a verified direct claimant naming the held head counts as
+activity. The claim must have a readable expiry and predate the marker. When the gate supplies only HOLD timing,
 `hold_push_since` is null and the row is excluded from `holds_over_60_no_push`.
 The age is rounded down to whole minutes, so the strict `>60` and `>120`
-routes begin at 61 and 121 displayed minutes. Fleet and overdue rows then
-direct the owner to fix the findings,
-run the gates and push once if the live head still matches the HOLD. If it has
-moved, they direct the owner to inspect the current head and review status.
-For a supported issue comment, the action gives a `shipyard repair-check`
-command with `--expect-hold-comment`. It verifies the cited record and checks
-diff coverage near each finding. An Addressed result does not prove the defect
-is fixed. Validate each fix independently before posting `repaired:`.
-For a formal review or a comment the command cannot verify, verify the linked
-HOLD against the pushed head manually. After 120 minutes, matching overdue
-rows carry `stale_hold` and drain-watch includes the instruction in its HOLD
-alert.
+routes begin at 61 and 121 displayed minutes. Fleet and overdue rows give push
+instructions only for the exact open PR at the held head with an unchanged bot
+issue-comment HOLD and parseable findings. A moved head calls for inspecting
+the current head and review status. A formal review, edited comment, or missing
+evidence calls for verifying the original HOLD before deciding what to repair.
+
+The `shipyard repair-check --expect-hold-comment` diagnostic checks diff
+coverage near each finding. Its result identifies the checked issue comment
+and both full object IDs. Validate each fix independently and check for newer
+HOLDs, including formal reviews, before posting `repaired:`.
+
+After 120 minutes, matching overdue rows carry `stale_hold` and drain-watch
+includes the instruction in its HOLD alert. The `shipyard overdue` and
+`shipyard fleet-report` readers retire saved HOLD guidance after 30 minutes
+and when the snapshot time is unreadable or in the future.
 
 **Ranking.** The same pass ranks every open pull request by closeness to
 mergeable: stack bases (pull requests others are stacked on or carry) that are

@@ -183,6 +183,7 @@ impl GateRecord {
     /// Record one gate read of `head` with the queue state it read.
     #[must_use]
     pub fn new(
+        number: u64,
         head: &str,
         blocker: Option<ApprovalBlocker>,
         queue: &serde_json::Value,
@@ -209,6 +210,7 @@ impl GateRecord {
             observed_head: queue
                 .pointer("/data/repository/pullRequest")
                 .filter(|_| queue.get("errors").is_none_or(serde_json::Value::is_null))
+                .filter(|pr| pr.get("number").and_then(serde_json::Value::as_u64) == Some(number))
                 .filter(|pr| pr.get("state").and_then(serde_json::Value::as_str) == Some("OPEN"))
                 .and_then(|pr| pr.get("headRefOid"))
                 .and_then(serde_json::Value::as_str)
@@ -1567,9 +1569,11 @@ pub(super) fn annotate(
             && let Ok((_, queue, blocker, hold)) =
                 super::pr_mutations::read_head_gate_for_report(actions, observation, pr, ledger)
         {
+            let number = pr.fact.number;
+            let head = &pr.fact.head_sha;
             let discipline = policy.ejection_guards.infra_only_retry;
             let mut record =
-                GateRecord::new(&pr.fact.head_sha, blocker, &queue, discipline).with_hold(hold);
+                GateRecord::new(number, head, blocker, &queue, discipline).with_hold(hold);
             if let Some(ejection) = record.ejection.as_mut() {
                 ejection.retry = super::pr_mutations::same_head_retry_verdict(
                     actions,

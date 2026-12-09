@@ -20,6 +20,12 @@ reads local files only, takes its own lock, and exits 0 whatever happens;
 | `launcher_fallback` | The steward tick ran directly although ShipyardLauncher.app is activated on the host: a `launcher-fallback reason=<r> FINDING detail=<d>` line in `summary.log` newer than the last run's (15 minutes back on a first run). The tick writes one for every such fallback (the launcher not active after one retry of a `grant_unknown*` answer, a timed-out check, a failed exec, a script the launcher refused, a missing executable, a record a recheck demoted after finding the grant revoked), never when the record was never written or `SHIPYARD_STEWARD_LAUNCHER=off`. Running directly raises a privacy prompt per new Shipyard path, so one fallback is announced and a second consecutive one files the issue. | Tail of `summary.log`, last stamp in the state file |
 | `pass_fault` | New lines since the last run in `fleet-pass`, in the runner's own logs (`<lane>.log` and `<lane>.launchd.log`; the `*.last-output.txt` agent transcripts are not scanned) containing `PermissionError`, `Operation not permitted`, `command not found`, `getcwd`, `Unable to read current working directory`, `sr status timed out` or `Traceback`. Counted per signature and lane (the file name before the first dot, such as `repair-2`). | Offsets in the state file; a truncated or replaced file restarts at 0, a partial last line waits for its newline; the first ever run seeds at the end so history is not counted |
 
+For a HOLD alert with an uncertain create outcome, drain-watch looks up the
+issue by its marker before retrying. If the newest tick is missing or expired,
+or it deferred the affected PR, the issue keeps the unresolved status and
+replaces the old instructions. A fresh clear tick retires the instructions
+before the issue can close.
+
 A line with a leading ISO timestamp is attributed to that time, any other line
 to the preceding timestamped line (remembered per file across runs). A line
 attributed to a time before the last run (minus 15 minutes; 2 hours before now on a

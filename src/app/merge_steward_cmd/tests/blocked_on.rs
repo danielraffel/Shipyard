@@ -657,7 +657,7 @@ fn queue_8811() -> Value {
 fn an_ejected_head_reads_the_same_in_a_dry_run_and_an_apply_pass() {
     let mut pr = pr_with(11308, &[], "CLEAN", &green_rollup());
     pr.fact.head_sha = HEAD_8811.to_owned();
-    let record = blocked_on::GateRecord::new(HEAD_8811, None, &queue_8811(), false);
+    let record = blocked_on::GateRecord::new(8811, HEAD_8811, None, &queue_8811(), false);
     let ejection = record.ejection.as_ref().expect("same-head ejection");
     assert_eq!(ejection.reason, "failed_checks");
     let policy = queue_policy();
@@ -693,7 +693,7 @@ fn an_ejected_head_reads_the_same_in_a_dry_run_and_an_apply_pass() {
     );
     assert_eq!(refused.blocked_on, "ejected_same_head:failed_checks");
     // Control: the same queue answer for a different head is no ejection.
-    let other = blocked_on::GateRecord::new(HEAD, None, &queue_8811(), false);
+    let other = blocked_on::GateRecord::new(8811, HEAD, None, &queue_8811(), false);
     assert_eq!(other.ejection, None);
 }
 
@@ -704,7 +704,7 @@ fn an_ejected_head_reads_the_same_in_a_dry_run_and_an_apply_pass() {
 fn an_ejection_carries_the_retry_verdict_as_its_detail() {
     let mut pr = pr_with(11308, &[], "CLEAN", &green_rollup());
     pr.fact.head_sha = HEAD_8811.to_owned();
-    let record = blocked_on::GateRecord::new(HEAD_8811, None, &queue_8811(), false);
+    let record = blocked_on::GateRecord::new(8811, HEAD_8811, None, &queue_8811(), false);
     let mut ejection = record.ejection.clone().expect("same-head ejection");
     let policy = queue_policy();
     let decision = classify_pr(&pr.fact, &policy, &BTreeMap::new());
@@ -2401,6 +2401,7 @@ fn the_gate_restores_verified_hold_time_and_accepts_legacy_ledger_rows() {
     let seen = "2026-11-24T03:00:00+00:00";
     let now = "2026-11-24T04:00:00Z".parse().unwrap();
     let hold_read = blocked_on::GateRecord::new(
+        7,
         &head,
         Some(ApprovalBlocker::Held {
             holder: "infra-review2".to_owned(),
@@ -2445,7 +2446,7 @@ fn the_gate_restores_verified_hold_time_and_accepts_legacy_ledger_rows() {
             observed_queue["data"]["repository"]["pullRequest"]["headRefOid"] =
                 json!("b".repeat(40));
         }
-        blocked_on::GateRecord::new(&head, blocker, &observed_queue, false)
+        blocked_on::GateRecord::new(7, &head, blocker, &observed_queue, false)
             .with_hold(hold)
             .annotate_hold(&mut stalled);
         assert_eq!(stalled.since.as_deref(), Some(timestamp));
@@ -2467,16 +2468,16 @@ fn the_gate_restores_verified_hold_time_and_accepts_legacy_ledger_rows() {
 fn a_partial_queue_reply_cannot_verify_the_hold_head() {
     let head = "a".repeat(40);
     let queue = json!({
-        "data": {"repository": {"pullRequest": {"state": "OPEN", "headRefOid": head}}},
+        "data": {"repository": {"pullRequest": {"number": 7, "state": "OPEN", "headRefOid": head}}},
         "errors": [{"message": "queue state unavailable"}],
     });
     assert!(
-        blocked_on::GateRecord::new(&head, None, &queue, false)
+        blocked_on::GateRecord::new(7, &head, None, &queue, false)
             .observed_head
             .is_none()
     );
     assert_eq!(
-        blocked_on::GateRecord::new(&head, None, &json!({"data": queue["data"]}), false)
+        blocked_on::GateRecord::new(7, &head, None, &json!({"data": queue["data"]}), false)
             .observed_head
             .as_deref(),
         Some(head.as_str())

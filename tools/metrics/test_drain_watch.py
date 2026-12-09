@@ -278,6 +278,110 @@ class DetectionTests(Base):
         self.assertIn(command, issue["body"])
         return issue, tick, command
 
+    def test_lost_hold_issue_create_response_reconciles_on_restart(self):
+        key = f"stale_hold:{REPO}"
+        tick, command = self.actionable_hold_tick()
+        api = dw.Issues.api
+        for outcome in ("cleared", "expired"):
+            with self.subTest(outcome=outcome):
+                for path in self.log.glob("*.json"):
+                    path.unlink()
+                Path(self.args.state).unlink(missing_ok=True)
+                Path(str(self.ghapp) + ".store").unlink(missing_ok=True)
+                (self.log / f"acme_repo-{stamp(NOW)}.json").write_text(json.dumps(tick))
+                self.run_once()
+
+                def lose_acknowledgement(issues, *args):
+                    result = api(issues, *args)
+                    if args[0] == f"repos/{issues.repo}/issues" and "-f" in args:
+                        raise TimeoutError("create response lost")
+                    return result
+
+                with patch.object(dw.Issues, "api", autospec=True, side_effect=lose_acknowledgement):
+                    self.run_once()
+                self.assertIsNone(self.state()["findings"][key]["issue"])
+                self.assertIn("pending", self.state()["findings"][key])
+                issue, = self.store()["issues"]
+                self.assertIn(command, issue["body"])
+
+                later = NOW + dw.TICK_FRESH + dt.timedelta(seconds=1)
+                if outcome == "cleared":
+                    self.tick(later, [])
+                with patch.object(dw.Issues, "find", side_effect=TimeoutError):
+                    self.run_once(later)
+                self.assertIn("pending", self.state()["findings"][key])
+                self.run_once(later)
+                updated, = self.store()["issues"]
+                self.assertEqual(updated["number"], issue["number"])
+                self.assertNotIn(command, updated["body"])
+                self.assertNotIn("pending", self.state()["findings"][key])
+                expected = ("no overdue HOLDs" if outcome == "cleared"
+                            else "HOLD status could not be verified")
+                self.assertIn(expected, updated["body"])
+
+    def test_hold_create_intent_survives_exit_before_acknowledgement(self):
+        key = f"stale_hold:{REPO}"
+        tick, command = self.actionable_hold_tick()
+        (self.log / f"acme_repo-{stamp(NOW)}.json").write_text(json.dumps(tick))
+        log = self.fleet / "repair.log"
+        log.write_text("")
+        self.run_once()
+        offsets = self.state()["offsets"]
+        log.write_text("Traceback\n")
+        api = dw.Issues.api
+
+        def exit_after_create(issues, *args):
+            result = api(issues, *args)
+            if args[0] == f"repos/{issues.repo}/issues" and "-f" in args:
+                raise SystemExit(1)
+            return result
+
+        with patch.object(dw.Issues, "api", autospec=True, side_effect=exit_after_create):
+            with self.assertRaises(SystemExit):
+                self.run_once()
+        self.assertIn("pending", self.state()["findings"][key])
+        self.assertEqual(self.state()["offsets"], offsets)
+        later = NOW + dt.timedelta(minutes=1)
+        self.tick(later, [])
+        _, _, findings = self.run_once(later)
+        self.assertTrue(any(f["kind"] == "pass_fault" for f in findings))
+        updated, = self.store()["issues"]
+        self.assertNotIn(command, updated["body"])
+
+    def test_legacy_hold_issue_stays_unresolved_on_deferred_tick(self):
+        issue, _, command = self.open_actionable_hold_issue()
+        key = f"stale_hold:{REPO}"
+        state = self.state()
+        del state["findings"][key]["hold_prs"]
+        Path(self.args.state).write_text(json.dumps(state))
+        later = NOW + dt.timedelta(minutes=1)
+        self.tick(later, [(7, "a" * 40, "deferred_pass_budget", "steward", later)])
+        self.run_once(later)
+        updated, = self.store()["issues"]
+        self.assertEqual(updated["number"], issue["number"])
+        self.assertIn("HOLD status could not be verified", updated["body"])
+        self.assertNotIn(command, updated["body"])
+        self.assertEqual(self.state()["findings"][key]["absent"], 0)
+
+    def test_issue_marker_lookup_reads_past_first_page(self):
+        issues = dw.Issues(str(self.ghapp))
+        key = f"stale_hold:{REPO}"
+        prior = {"number": 105, "body": issues.marker(key)}
+        with patch.object(issues, "api", side_effect=[[{}] * 100, [prior]]) as api:
+            self.assertEqual(issues.find(key), prior)
+        self.assertEqual(api.call_count, 2)
+
+    def test_issue_marker_lookup_ignores_quoted_markers_and_pull_requests(self):
+        issues = dw.Issues(str(self.ghapp))
+        key = f"stale_hold:{REPO}"
+        marker = issues.marker(key)
+        with patch.object(issues, "api", return_value=[
+            {"number": 103, "body": f"Quoted alert:\n{marker}"},
+            {"number": 104, "body": marker, "pull_request": {}},
+            {"number": 105, "body": marker},
+        ]):
+            self.assertEqual(issues.find(key)["number"], 105)
+
     def test_existing_hold_issue_loses_push_command_during_repo_read_outage(self):
         issue, tick, command = self.open_actionable_hold_issue()
         unavailable = json.dumps({"repos": [{"repo": REPO, "errors": ["HTTP 503"]}]})

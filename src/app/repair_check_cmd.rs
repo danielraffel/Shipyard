@@ -62,11 +62,17 @@ fn repair_check_with<W: Write>(
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
     let pull = read(format!("repos/{repo}/pulls/{}", args.pr))?;
+    if pull.get("number").and_then(Value::as_u64) != Some(args.pr) {
+        return Err(CliFailure::new(
+            2,
+            "PR response does not name the requested PR",
+        ));
+    }
     let current_head = pull
         .pointer("/head/sha")
         .and_then(Value::as_str)
-        .ok_or_else(|| CliFailure::new(2, "PR has no readable head sha"))?
-        .to_owned();
+        .filter(|head| crate::object_id::is_full_object_id(head))
+        .ok_or_else(|| CliFailure::new(2, "PR head must be a full Git object ID"))?;
     let comments = read_comments(read, repo, args.pr)?;
     let hold = latest_hold(&comments);
     if let Some(id) = edited_latest_verdict(&comments)
@@ -91,14 +97,27 @@ fn repair_check_with<W: Write>(
             ),
         ));
     }
-    let Some((hold_head, hold_body, _)) = hold else {
+    let Some((hold_head, hold_body, comment)) = hold else {
         return render_no_hold(json_output, stdout);
     };
+    let comment_id = comment
+        .get("id")
+        .and_then(Value::as_u64)
+        .filter(|id| *id > 0)
+        .ok_or_else(|| CliFailure::new(2, "HOLD issue comment has no readable ID"))?;
+    if !crate::object_id::is_full_object_id(hold_head) {
+        return Err(CliFailure::new(2, "HOLD head must be a full Git object ID"));
+    }
     let compare = read(format!("repos/{repo}/compare/{hold_head}...{current_head}"))?;
     let changed = compare_files(&compare)?;
     let answers = parse_answers(&args.answers)?;
     let results = check_hold(hold_body, &changed, &answers)?;
-    render(&results, json_output, args.comment_body, stdout)
+    let checked = CheckedComment {
+        id: comment_id,
+        hold_head,
+        current_head,
+    };
+    render(&results, &checked, json_output, args.comment_body, stdout)
 }
 
 /// Parse a HOLD body and evaluate it; a HOLD with no parseable findings is an
@@ -273,22 +292,32 @@ fn parse_answers(values: &[String]) -> Result<BTreeMap<String, String>, CliFailu
         .collect()
 }
 
+const ISSUE_COMMENT_SCOPE: &str = "issue_comment";
+
 fn render_no_hold<W: Write>(json_output: bool, stdout: &mut W) -> Result<ExitCode, CliFailure> {
     if json_output {
         serde_json::to_writer(
             &mut *stdout,
-            &serde_json::json!({"findings": [], "message": "no open HOLD"}),
+            &serde_json::json!({"scope": ISSUE_COMMENT_SCOPE, "findings": [], "message": "no open bot issue-comment HOLD"}),
         )
         .map_err(|e| CliFailure::new(2, e.to_string()))?;
         writeln!(stdout).ok();
     } else {
-        writeln!(stdout, "no open HOLD").map_err(|e| CliFailure::new(2, e.to_string()))?;
+        writeln!(stdout, "no open bot issue-comment HOLD")
+            .map_err(|e| CliFailure::new(2, e.to_string()))?;
     }
     Ok(ExitCode::SUCCESS)
 }
 
+struct CheckedComment<'a> {
+    id: u64,
+    hold_head: &'a str,
+    current_head: &'a str,
+}
+
 fn render<W: Write>(
     results: &[FindingResult],
+    checked: &CheckedComment<'_>,
     json_output: bool,
     comment_body: bool,
     stdout: &mut W,
@@ -297,7 +326,14 @@ fn render<W: Write>(
     if json_output {
         serde_json::to_writer(
             &mut *stdout,
-            &serde_json::json!({"findings": results, "open": open}),
+            &serde_json::json!({
+                "scope": ISSUE_COMMENT_SCOPE,
+                "hold_comment_id": checked.id,
+                "hold_head": checked.hold_head,
+                "current_head": checked.current_head,
+                "findings": results,
+                "open": open,
+            }),
         )
         .map_err(|e| CliFailure::new(2, e.to_string()))?;
         writeln!(stdout).ok();
@@ -305,6 +341,12 @@ fn render<W: Write>(
         if comment_body {
             writeln!(stdout, "repaired:").ok();
         }
+        writeln!(
+            stdout,
+            "Checked issue comment {} against {}...{}. Check formal reviews separately.",
+            checked.id, checked.hold_head, checked.current_head
+        )
+        .map_err(|e| CliFailure::new(2, e.to_string()))?;
         writeln!(stdout, "| id | file:line | status | evidence |").ok();
         writeln!(stdout, "| --- | --- | --- | --- |").ok();
         for result in results {
@@ -458,7 +500,7 @@ mod tests {
             let old = &old;
             let head = &head;
             move |path: String| match path.as_str() {
-                "repos/owner/repo/pulls/7" => Ok(json!({"head": {"sha": head}})),
+                "repos/owner/repo/pulls/7" => Ok(json!({"number": 7, "head": {"sha": head}})),
                 "repos/owner/repo/issues/7/comments?per_page=100&page=1" => Ok(comments.clone()),
                 _ if path == format!("repos/owner/repo/compare/{old}...{head}") => {
                     Ok(json!({"files": [{"filename": "a.rs",
@@ -525,8 +567,8 @@ mod tests {
         use clap::CommandFactory;
         use serde_json::json;
 
-        let old = "a".repeat(40);
-        let head = "b".repeat(40);
+        let old = "a".repeat(64);
+        let head = "b".repeat(64);
         let comment = json!({"id": 42, "user": {"login": repair_check::VERDICT_BOT},
             "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
             "body": format!("FINDINGS:\n- f1 | a.rs:3 | fix the check\nverdict: HOLD head:{old}")});
@@ -549,7 +591,7 @@ mod tests {
         );
 
         let read = |path: String| match path.as_str() {
-            "repos/owner/repo/pulls/7" => Ok(json!({"head": {"sha": head}})),
+            "repos/owner/repo/pulls/7" => Ok(json!({"number": 7, "head": {"sha": head}})),
             "repos/owner/repo/issues/7/comments?per_page=100&page=1" => Ok(json!([comment])),
             _ if path == format!("repos/owner/repo/compare/{old}...{head}") => {
                 Ok(json!({"files": [{"filename": "a.rs",
@@ -564,10 +606,23 @@ mod tests {
             answers: Vec::new(),
             comment_body: false,
         };
+        let mut output = Vec::new();
         assert_eq!(
-            repair_check_with(&read, "owner/repo", &args, true, &mut Vec::new()).unwrap(),
+            repair_check_with(&read, "owner/repo", &args, true, &mut output).unwrap(),
             ExitCode::SUCCESS
         );
+        let result: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(result["scope"], "issue_comment");
+        assert_eq!(result["hold_comment_id"], 42);
+        assert_eq!(result["hold_head"], old);
+        assert_eq!(result["current_head"], head);
+        assert_eq!(result["open"], false);
+
+        let mut output = Vec::new();
+        repair_check_with(&read, "owner/repo", &args, false, &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains(&format!("Checked issue comment 42 against {old}...{head}.")));
+        assert!(text.contains("Check formal reviews separately."));
         let help = std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
@@ -590,6 +645,91 @@ mod tests {
     }
 
     #[test]
+    fn compare_requires_the_exact_pr_number_and_two_full_object_ids() {
+        use serde_json::json;
+
+        let args = RepairCheckArgs {
+            pr: 7,
+            repo: None,
+            expect_hold_comment: Some(42),
+            answers: Vec::new(),
+            comment_body: false,
+        };
+        let old = "a".repeat(64);
+        let head = "b".repeat(64);
+        for (pr, hold_head, current_head, wanted) in [
+            (json!(8), old.as_str(), head.as_str(), "requested PR"),
+            (Value::Null, old.as_str(), head.as_str(), "requested PR"),
+            (
+                json!(7),
+                old.as_str(),
+                "main",
+                "PR head must be a full Git object ID",
+            ),
+            (
+                json!(7),
+                old.as_str(),
+                &head[..12],
+                "PR head must be a full Git object ID",
+            ),
+            (
+                json!(7),
+                &old[..12],
+                head.as_str(),
+                "HOLD head must be a full Git object ID",
+            ),
+            (
+                json!(7),
+                "main",
+                head.as_str(),
+                "HOLD head must be a full Git object ID",
+            ),
+        ] {
+            let read = |path: String| match path.as_str() {
+                "repos/owner/repo/pulls/7" => {
+                    Ok(json!({"number": pr, "head": {"sha": current_head}}))
+                }
+                "repos/owner/repo/issues/7/comments?per_page=100&page=1" => Ok(json!([{
+                    "id": 42, "user": {"login": repair_check::VERDICT_BOT},
+                    "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                    "body": format!("FINDINGS:\n- f1 | a.rs:3 | fix the check\nverdict: HOLD head:{hold_head}"),
+                }])),
+                _ => panic!("unexpected read: {path}"),
+            };
+            let error =
+                repair_check_with(&read, "owner/repo", &args, true, &mut Vec::new()).unwrap_err();
+            assert_eq!(error.code, 2);
+            assert!(error.message().contains(wanted), "{}", error.message());
+        }
+    }
+
+    #[test]
+    fn compare_requires_a_readable_issue_comment_id() {
+        use serde_json::json;
+
+        let args = RepairCheckArgs {
+            pr: 7,
+            repo: None,
+            expect_hold_comment: None,
+            answers: Vec::new(),
+            comment_body: false,
+        };
+        let head = "a".repeat(40);
+        let read = |path: String| match path.as_str() {
+            "repos/owner/repo/pulls/7" => Ok(json!({"number": 7, "head": {"sha": head}})),
+            "repos/owner/repo/issues/7/comments?per_page=100&page=1" => Ok(json!([{
+                "user": {"login": repair_check::VERDICT_BOT},
+                "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                "body": format!("FINDINGS:\n- f1 | a.rs:3 | fix the check\nverdict: HOLD head:{head}"),
+            }])),
+            _ => panic!("unexpected read: {path}"),
+        };
+        let error =
+            repair_check_with(&read, "owner/repo", &args, true, &mut Vec::new()).unwrap_err();
+        assert!(error.message().contains("no readable ID"));
+    }
+
+    #[test]
     fn malformed_compare_is_an_error() {
         assert_eq!(
             compare_files(&serde_json::json!({}))
@@ -605,7 +745,18 @@ mod tests {
         let results = repair_check::evaluate(&findings, &[], &BTreeMap::new());
         let mut output = Vec::new();
         assert_eq!(
-            render(&results, false, false, &mut output).expect("render"),
+            render(
+                &results,
+                &CheckedComment {
+                    id: 1,
+                    hold_head: "old",
+                    current_head: "new"
+                },
+                false,
+                false,
+                &mut output
+            )
+            .expect("render"),
             ExitCode::from(1)
         );
     }
@@ -636,6 +787,6 @@ mod tests {
             render_no_hold(false, &mut output).expect("render"),
             ExitCode::SUCCESS
         );
-        assert!(String::from_utf8_lossy(&output).contains("no open HOLD"));
+        assert!(String::from_utf8_lossy(&output).contains("no open bot issue-comment HOLD"));
     }
 }

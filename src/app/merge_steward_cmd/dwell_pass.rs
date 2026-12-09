@@ -795,46 +795,26 @@ fn hold_next_action(
             stop: false,
         };
     }
-    let link = blocked
-        .held_by
-        .as_ref()
-        .and_then(|held| held.id)
-        .map_or_else(
-            || format!("https://github.com/{repo}/pull/{number}"),
-            |id| {
-                let anchor = if blocked
-                    .held_by
-                    .as_ref()
-                    .is_some_and(|held| held.record == "review")
-                {
-                    "pullrequestreview"
-                } else {
-                    "issuecomment"
-                };
-                format!("https://github.com/{repo}/pull/{number}#{anchor}-{id}")
-            },
-        );
-    let verification = blocked
+    let Some(id) = blocked
         .hold_activity
         .as_ref()
         .and_then(|activity| activity.repair_check_comment)
-        .map_or_else(
-            || {
-                if blocked.held_by.as_ref().and_then(|held| held.id).is_some() {
-                    "After the push, verify each finding in the linked HOLD against the pushed head."
-                } else {
-                    "After the push, locate the original HOLD on the pull request and verify each finding against the pushed head."
-                }.to_owned()
-            },
-            |id| format!(
-                "After the push, run `shipyard repair-check --repo {repo} --pr {number} --expect-hold-comment {id}` to check the cited issue comment against the diff. Verify each fix independently and check the pushed head for newer HOLDs, including formal reviews, before commenting."
+    else {
+        return NextAction {
+            actor: super::next_action::Actor::Repair,
+            action: format!(
+                "{owner}, verify the original HOLD and its findings on https://github.com/{repo}/pull/{number} before deciding what to repair."
             ),
-        );
+            stop: false,
+        };
+    };
+    let link = format!("https://github.com/{repo}/pull/{number}#issuecomment-{id}");
     NextAction {
         actor: super::next_action::Actor::Repair,
         action: format!(
             "{owner}, see the HOLD at {link}. Fix the findings, run the gates, and push once. \
-             {verification} \
+             After the push, run `shipyard repair-check --repo {repo} --pr {number} --expect-hold-comment {id}` to check the cited issue comment against the diff. \
+             Verify each fix independently and check the pushed head for newer HOLDs, including formal reviews, before commenting. \
              If each fix is validated and all findings are addressed or answered, comment `repaired: <what> at <sha>`. \
              To contest a finding, comment `dispute: <reason>`."
         ),

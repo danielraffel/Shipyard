@@ -212,6 +212,7 @@ pub(super) fn read_head_gate_with_queue_state(
     context.approval_blockers.borrow_mut().insert(
         pr.fact.number,
         super::blocked_on::GateRecord::new(
+            pr.fact.number,
             &pr.fact.head_sha,
             blocker,
             &queue,

@@ -203,7 +203,7 @@ pub(crate) fn claim_lines(body: &str) -> Vec<ClaimLine> {
     claim_acts(body)
         .into_iter()
         .filter_map(|act| match act {
-            ClaimAct::Claim { owner, until } => Some(ClaimLine { owner, until }),
+            ClaimAct::Claim { owner, until, .. } => Some(ClaimLine { owner, until }),
             ClaimAct::Release { .. } | ClaimAct::Take { .. } => None,
         })
         .collect()
@@ -242,6 +242,7 @@ enum ClaimAct {
     Claim {
         owner: String,
         until: String,
+        complete: bool,
     },
     /// `None`: a bare `repair-claim-released:`, which ends every earlier claim
     /// (as `repair_preclaim.py` reads it).
@@ -273,7 +274,14 @@ fn claim_acts(body: &str) -> Vec<ClaimAct> {
             let found = re.captures(line)?;
             let group = |index: usize| found.get(index).map(|m| m.as_str().to_owned());
             if let (Some(owner), Some(until)) = (group(1), group(2)) {
-                Some(ClaimAct::Claim { owner, until })
+                let complete = found
+                    .get(0)
+                    .is_some_and(|matched| line[matched.end()..].trim().is_empty());
+                Some(ClaimAct::Claim {
+                    owner,
+                    until,
+                    complete,
+                })
             } else if let Some(owner) = group(4) {
                 Some(ClaimAct::Take {
                     owner,
@@ -293,6 +301,8 @@ pub(crate) struct HeldClaim {
     pub(crate) until: String,
     /// The comment that put the claim in this owner's hands.
     pub(crate) comment_id: u64,
+    /// Whether the current holder posted a whole claim line with no trailing text.
+    pub(crate) direct: bool,
     /// When the claim itself was posted (a take keeps the original time).
     pub(crate) claimed_at: String,
     /// Order of the act that put it in these hands, oldest first.
@@ -343,13 +353,18 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
         for act in claim_acts(comment.body) {
             seq += 1;
             match act {
-                ClaimAct::Claim { owner, until } => {
+                ClaimAct::Claim {
+                    owner,
+                    until,
+                    complete,
+                } => {
                     held.insert(
                         owner.clone(),
                         HeldClaim {
                             owner,
                             until,
                             comment_id: comment.id,
+                            direct: complete,
                             claimed_at: comment.at.to_owned(),
                             seq,
                         },
@@ -366,6 +381,7 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
                             HeldClaim {
                                 owner,
                                 comment_id: comment.id,
+                                direct: false,
                                 seq,
                                 ..taken
                             },

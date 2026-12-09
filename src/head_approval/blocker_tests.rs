@@ -195,6 +195,77 @@ fn verified_repair_claimant_can_mark_a_hold_repaired() {
 }
 
 #[test]
+fn repair_claim_attribution_requires_a_direct_claim_with_readable_expiry() {
+    let policy = by_default("Generous-Corp/pulp");
+    let hold = fleet(
+        "2026-10-31T10:00:00Z",
+        &format!("verdict: HOLD head:{HEAD}"),
+    );
+    let identity = "<!-- session: m5/claim-session agent: repair-1 -->";
+    let marker = json!({"id": 10, "at": "2026-10-31T10:03:00Z",
+        "updated_at": "2026-10-31T10:03:00Z", "login": "shipyard-local[bot]", "type": "Bot",
+        "body": format!("repaired: fixed at {HEAD}\n{identity}")});
+    let claim = |id, at, body: &str| {
+        json!({"id": id, "at": at, "updated_at": at, "body": format!("{body}\n{identity}"),
+            "login": "shipyard-local[bot]", "type": "Bot"})
+    };
+    let direct = claim(
+        8,
+        "2026-10-31T10:01:00Z",
+        "repair-claim: repair-lane until 2026-10-31T11:00:00Z",
+    );
+    let invalid = claim(
+        8,
+        "2026-10-31T10:01:00Z",
+        "repair-claim: repair-lane until invalid",
+    );
+    let invalid_suffix = claim(
+        8,
+        "2026-10-31T10:01:00Z",
+        "repair-claim: repair-lane until 2026-10-31T11:00:00Zoops",
+    );
+    let expired = claim(
+        8,
+        "2026-10-31T10:01:00Z",
+        "repair-claim: repair-lane until 2026-10-31T10:02:00Z",
+    );
+    let tied = claim(
+        8,
+        "2026-10-31T10:03:00Z",
+        "repair-claim: repair-lane until 2026-10-31T11:00:00Z",
+    );
+    let mut original = claim(
+        8,
+        "2026-10-31T10:01:00Z",
+        "repair-claim: original-lane until 2026-10-31T11:00:00Z",
+    );
+    let take = claim(
+        9,
+        "2026-10-31T10:02:00Z",
+        "repair-claim-taken: repair-lane from original-lane",
+    );
+    let transfer = vec![original.clone(), take.clone()];
+    original["updated_at"] = json!("2026-10-31T10:01:30Z");
+    for (records, expected, reason) in [
+        (vec![direct], true, "direct"),
+        (vec![invalid], false, "invalid expiry"),
+        (vec![invalid_suffix], false, "invalid expiry suffix"),
+        (vec![expired], false, "expired"),
+        (vec![tied], false, "same timestamp"),
+        (transfer, false, "transfer"),
+        (vec![original, take], false, "transfer after edited origin"),
+    ] {
+        let records = [vec![hold.clone()], records, vec![marker.clone()]].concat();
+        let (_, evidence) = judge_with_hold(&policy, HEAD, &[], &records, Some("author"));
+        assert_eq!(
+            evidence.unwrap().repair_commented,
+            Some(expected),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
 fn held_report_identifies_only_comments_repair_check_can_read() {
     let policy = by_default("Generous-Corp/pulp");
     let posted = "2026-10-31T10:00:00Z";
@@ -205,6 +276,10 @@ fn held_report_identifies_only_comments_repair_check_can_read() {
     let review = json!({"id": 8, "login": "reviewer", "type": "User",
         "association": "MEMBER", "state": "CHANGES_REQUESTED", "commit_id": HEAD,
         "at": posted, "body": body});
+    let mut edited = comment.clone();
+    edited["updated_at"] = json!("2026-10-31T10:01:00Z");
+    let mut missing_stamp = comment.clone();
+    missing_stamp.as_object_mut().unwrap().remove("updated_at");
     let mut other_comment = comment.clone();
     other_comment["login"] = json!("reviewer");
     other_comment["type"] = json!("User");
@@ -213,6 +288,8 @@ fn held_report_identifies_only_comments_repair_check_can_read() {
         (vec![], vec![comment.clone()], "comment", Some(7)),
         (vec![review], vec![comment], "review", None),
         (vec![], vec![other_comment], "comment", None),
+        (vec![], vec![edited], "comment", None),
+        (vec![], vec![missing_stamp], "comment", None),
     ] {
         let records = |values: &[Value]| {
             values

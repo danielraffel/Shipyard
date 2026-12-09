@@ -114,47 +114,56 @@ fn stale_hold_with_unknown_activity_keeps_its_age_and_route() {
 #[test]
 fn reviewer_hold_verification_uses_its_exact_record_after_one_push() {
     let temp = tempfile::tempdir().unwrap();
-    for (record, link, supported) in [
-        ("comment", "issuecomment-7", true),
-        ("review", "pullrequestreview-7", false),
-        ("comment", "issuecomment-7", false),
-    ] {
+    let mut pass = stale_hold_pass(&temp);
+    pass.reports[0].blocked.hold_activity =
+        Some(crate::app::merge_steward_cmd::blocked_on::HoldActivity {
+            head: HEAD.to_owned(),
+            repair_commented: Some(false),
+            repair_check_comment: Some(7),
+            live_head: Some(HEAD.to_owned()),
+        });
+    let report = pass.run(&mut established(), &FakeActs::default());
+    let action = report.fleet_rows[0]["next_action"]["action"]
+        .as_str()
+        .unwrap();
+    let push = action.find("push once").unwrap();
+    let check = action
+        .find("shipyard repair-check --repo owner/repo --pr 1 --expect-hold-comment 7")
+        .unwrap();
+    let comment = action.find("repaired:").unwrap();
+    assert!(action.contains("https://github.com/owner/repo/pull/1#issuecomment-7"));
+    assert!(action.contains("cited issue comment against the diff"));
+    assert!(action.contains("Verify each fix independently"));
+    assert!(action.contains("newer HOLDs, including formal reviews"));
+    assert!(push < check && check < comment, "{action}");
+    assert_eq!(action.matches("push once").count(), 1);
+}
+
+#[test]
+fn hold_without_unchanged_comment_evidence_routes_to_manual_verification() {
+    let temp = tempfile::tempdir().unwrap();
+    for record in ["comment", "review"] {
         let mut pass = stale_hold_pass(&temp);
         let blocked = &mut pass.reports[0].blocked;
         blocked.held_by.as_mut().unwrap().record = record;
         blocked.hold_activity = Some(crate::app::merge_steward_cmd::blocked_on::HoldActivity {
             head: HEAD.to_owned(),
             repair_commented: Some(false),
-            repair_check_comment: supported.then_some(7),
+            repair_check_comment: None,
             live_head: Some(HEAD.to_owned()),
         });
         let report = pass.run(&mut established(), &FakeActs::default());
-        let action = report.fleet_rows[0]["next_action"]["action"]
-            .as_str()
-            .unwrap();
-        let push = action.find("push once").unwrap();
-        let check = if supported {
-            action.find("shipyard repair-check --repo owner/repo --pr 1 --expect-hold-comment 7")
-        } else {
+        let json = serde_json::to_value(&report).unwrap();
+        for row in [&report.fleet_rows[0], &json["overdue"][0]] {
+            let action = row["next_action"]["action"].as_str().unwrap();
+            assert!(
+                action.contains("verify the original HOLD and its findings"),
+                "{action}"
+            );
+            assert!(!action.contains("push once"), "{action}");
             assert!(!action.contains("repair-check"), "{action}");
-            action.find("verify each finding in the linked HOLD")
+            assert!(!action.contains("issuecomment-7"), "{action}");
         }
-        .unwrap();
-        let comment = action.find("repaired:").unwrap();
-        assert!(action.contains(link), "{action}");
-        if supported {
-            assert!(
-                action.contains("cited issue comment against the diff"),
-                "{action}"
-            );
-            assert!(action.contains("Verify each fix independently"), "{action}");
-            assert!(
-                action.contains("newer HOLDs, including formal reviews"),
-                "{action}"
-            );
-        }
-        assert!(push < check && check < comment, "{action}");
-        assert_eq!(action.matches("push once").count(), 1);
     }
 }
 
@@ -218,19 +227,28 @@ fn same_head_hold_routes_push_only_for_an_open_live_pr() {
     use crate::head_approval::HoldEvidence;
 
     let temp = tempfile::tempdir().unwrap();
-    for (state, push) in [
-        (json!("OPEN"), true),
-        (json!("CLOSED"), false),
-        (json!("MERGED"), false),
-        (Value::Null, false),
+    for (number, state, push) in [
+        (json!(1), json!("OPEN"), true),
+        (json!(2), json!("OPEN"), false),
+        (Value::Null, json!("OPEN"), false),
+        (json!(1), json!("CLOSED"), false),
+        (json!(1), json!("MERGED"), false),
+        (json!(1), Value::Null, false),
     ] {
         let mut pass = stale_hold_pass(&temp);
         let blocked = &mut pass.reports[0].blocked;
         blocked.blocked_detail = Some(HELD_DETAIL.to_owned());
         let queue = json!({"data": {"repository": {"pullRequest": {
-            "number": 1, "state": state, "headRefOid": HEAD
+            "number": number, "state": state, "headRefOid": HEAD
         }}}});
-        GateRecord::new(HEAD, None, &queue, false)
+        let mut queue = queue;
+        if number.is_null() {
+            queue["data"]["repository"]["pullRequest"]
+                .as_object_mut()
+                .unwrap()
+                .remove("number");
+        }
+        GateRecord::new(1, HEAD, None, &queue, false)
             .with_hold(Some(HoldEvidence {
                 head: HEAD.to_owned(),
                 repair_commented: Some(false),

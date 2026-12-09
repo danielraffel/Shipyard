@@ -32,8 +32,9 @@ that exact head with the current PR head, and reports each finding as
 `ADDRESSED`, `ANSWERED`, or `OPEN`. Use repeatable `--answer ID=REASON` for a
 finding that is resolved by an explanation. When verifying a linked HOLD,
 pass `--expect-hold-comment ID` to require the check to use that bot issue
-comment. Check the pushed head separately for formal
-reviews. The read-only command exits 1 while any
+comment. JSON reports the issue-comment scope, checked comment ID, and both
+full object IDs. Check the pushed head separately for formal reviews. The
+read-only command exits 1 while any
 finding remains open, or 2 when the evidence is unreadable or the expected
 comment is unavailable.
 
@@ -161,16 +162,19 @@ sighting uses `hold_first_seen` and does not start the repair clock. `hold_age_m
 `holds_over_60_no_push` appear on each repository; fleet rows carry
 `hold_age_minutes`, `hold_push_since`, and `stale_hold`. Activity means a
 different observed head or a newer, unedited `repaired: <what> at <sha>`
-comment naming the held head. Timing-only evidence leaves `hold_push_since` null
-and excludes the row from `holds_over_60_no_push`. After 60 minutes, fleet and
-overdue rows route the owner to repair the findings or post `dispute:`. Fix the
-findings, run the gates, push once, and verify the findings against the pushed
-head before commenting.
-Use the routed `shipyard repair-check` command with `--expect-hold-comment` when
-shown. Check the pushed head for newer HOLDs, including formal reviews, before
-commenting. Verify findings from formal reviews and other unsupported records
-using the linked HOLD. After 120 minutes, drain-watch includes the instruction from
-the marked overdue row.
+comment naming the held head counts as activity when it comes from the PR
+author or a verified direct claimant with readable expiry. Timing-only
+evidence leaves `hold_push_since` null and excludes the row from
+`holds_over_60_no_push`. After 60 minutes, the fleet and overdue views give
+push instructions only when the open PR's live head matches an unchanged bot
+issue-comment HOLD with parseable findings. For a formal review, an edited
+comment, or missing evidence, verify the original HOLD before deciding what to
+repair.
+Use `shipyard repair-check --expect-hold-comment` when the guidance cites it.
+Check the pushed head for newer HOLDs, including formal reviews, before
+commenting. After 120 minutes, drain-watch includes the instruction from the
+marked overdue row. Snapshot readers retire cached HOLD instructions after
+30 minutes or when the timestamp is unreadable or in the future.
 
 ### Per-repository CI-health overdue rows
 

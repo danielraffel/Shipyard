@@ -713,11 +713,17 @@ class Issues:
         return f"<!-- drain-watch:{key} -->"
 
     def find(self, key):
-        items = self.api(f"repos/{self.repo}/issues?labels={LABEL}&state=all&per_page=100")
-        for it in items if isinstance(items, list) else []:
-            if self.marker(key) in (it.get("body") or ""):
-                return it
-        return None
+        for page in range(1, 101):
+            items = self.api(f"repos/{self.repo}/issues?labels={LABEL}&state=all&per_page=100&page={page}")
+            if not isinstance(items, list):
+                raise RuntimeError("issue list response is not an array")
+            for it in items:
+                body = it.get("body") or ""
+                if "pull_request" not in it and body.partition("\n")[0] == self.marker(key):
+                    return it
+            if len(items) < 100:
+                return None
+        raise RuntimeError("issue lookup exceeded 100 pages")
 
     def body(self, f, st):
         ev = "\n".join(f"- {e}" for e in f["evidence"])
@@ -843,12 +849,31 @@ def run(a, now=None, issues=None):
     stamp = now.strftime("%Y%m%dT%H%M%SZ")
     state = load_state(a.state)
     findings_state = state.setdefault("findings", {})
+    lines, actions = [], []
+    issues = issues or Issues(a.ghapp)
+    unresolved_writes = set()
+    for key, st in findings_state.items():
+        if not key.startswith("stale_hold:") or not st.get("pending") or st.get("issue"):
+            continue
+        if a.dry_run:
+            actions.append(f"would look up pending issue for {key}")
+            unresolved_writes.add(key)
+            continue
+        try:
+            existing = issues.find(key)
+            if existing is not None:
+                st.update(issue=existing["number"], issue_updated=0)
+            else:
+                st.pop("pending")
+        except Exception as exc:
+            unresolved_writes.add(key)
+            lines.append(f"{stamp} drain-watch ERROR issue lookup {key}: {str(exc)[:100]}")
     findings = collect(a, now, state)
     holds = {f["key"]: f for f in findings if f["kind"] == "stale_hold"}
     for repo, deferred in state["_hold_deferred_prs"].items():
         key = f"stale_hold:{repo}"
         prior = findings_state.get(key, {})
-        unresolved = sorted(deferred.intersection(prior.get("hold_prs", [])))
+        unresolved = sorted(deferred.intersection(prior.get("hold_prs", deferred)))
         if not unresolved:
             continue
         hold = holds.get(key)
@@ -887,8 +912,6 @@ def run(a, now=None, issues=None):
             seen_sup.append(k)
             d = state.setdefault("suppressed", {}).setdefault(day, {})
             d[reason] = d.get(reason, 0) + 1
-    lines, actions = [], []
-    issues = issues or Issues(a.ghapp)
     for f in findings:
         st = findings_state.get(f["key"])
         new = st is None
@@ -911,10 +934,11 @@ def run(a, now=None, issues=None):
             st["evidence"] = current_evidence
             if f["latest_tick_readable"]:
                 deferred = state["_hold_deferred_prs"].get(f["repo"], set())
-                held = deferred.intersection(st.get("hold_prs", []))
+                held = deferred.intersection(st.get("hold_prs", deferred))
                 st["hold_prs"] = sorted(held.union(f["hold_prs"]))
             else:
-                st.setdefault("hold_prs", f["hold_prs"])
+                if f["hold_prs"]:
+                    st.setdefault("hold_prs", f["hold_prs"])
         else:
             previous = st.get("evidence", [])
             st["evidence"] = (previous + [e for e in current_evidence if e not in previous])[:6]
@@ -923,13 +947,12 @@ def run(a, now=None, issues=None):
     # gone (the log offset has already moved past them).
     current = {f["key"]: f for f in findings}
     for key, st in findings_state.items():
-        if st["runs"] < 2:
+        if st["runs"] < 2 or key in unresolved_writes:
             continue
         pending = st.get("pending")
         f = current.get(key)
         if key.startswith("stale_hold:"):
             if not st.get("issue") and (f is None or not f["latest_tick_readable"]):
-                st.pop("pending", None)
                 continue
             if f is None:
                 repo = key.removeprefix("stale_hold:")
@@ -951,6 +974,12 @@ def run(a, now=None, issues=None):
         if a.dry_run:
             actions.append(f"would file/update issue for {key}")
             continue
+        if key.startswith("stale_hold:") and not st.get("issue"):
+            st["pending"] = f
+            # Leave other findings and log offsets for the end-of-run checkpoint.
+            durable = load_state(a.state)
+            durable.setdefault("findings", {})[key] = st
+            save_state(a.state, durable)
         try:
             st["issue"] = issues.upsert(f, st)
             st["issue_updated"] = time.time()

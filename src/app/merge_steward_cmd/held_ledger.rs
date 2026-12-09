@@ -342,6 +342,7 @@ mod tests {
     /// A pass's gate read that found `head` held by a comment HOLD.
     fn held_gate(head: &str) -> super::super::blocked_on::GateRecord {
         super::super::blocked_on::GateRecord::new(
+            7,
             head,
             Some(ApprovalBlocker::Held {
                 holder: "pulp-review".to_owned(),

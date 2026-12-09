@@ -301,11 +301,14 @@ fn has_repair_comment(head: &str, hold: &Value, comments: &[Value], author: Opti
             .filter(|record| at(record).is_some_and(|time| time <= marked_at))
             .cloned()
             .collect();
-        crate::work_claim::live_claims_in_records(&prior, marked_at)
+        crate::work_claim::held_claims_in_records(&prior)
             .iter()
+            .filter(|claim| claim.direct && claim.comment_id > 0)
+            .filter(|claim| claim.expires(None).is_some_and(|until| until > marked_at))
             .any(|claim| {
                 prior.iter().any(|record| {
                     record.get("id").and_then(Value::as_u64) == Some(claim.comment_id)
+                        && at(record).is_some_and(|claimed_at| claimed_at < marked_at)
                         && same_repair_claimant(record, comment, who)
                 })
             })
