@@ -2897,6 +2897,33 @@ class GhappWrapperTests(unittest.TestCase):
                 self.assertEqual(self.guard_log.read_text().strip(), " ".join(command))
 
 
+    def test_api_binding_uses_the_python_that_passed_the_probe(self) -> None:
+        dead = self.bin / "python3"
+        dead.write_text(XCODE_LICENSE_SHIM, encoding="utf-8")
+        dead.chmod(0o755)
+        resolver = self.shipyard.read_text(encoding="utf-8")
+        self.shipyard.write_text(
+            resolver.replace("#!/usr/bin/env python3", f"#!{sys.executable}", 1),
+            encoding="utf-8",
+        )
+        wrapper = self.wrapper.read_text(encoding="utf-8")
+        self.assertIn('trusted_path="/opt/', wrapper)
+        wrapper = wrapper.replace('trusted_path="/opt/', f'trusted_path="{self.bin}:/opt/', 1)
+        candidates = "/opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3"
+        self.assertIn(candidates, wrapper)
+        self.wrapper.write_text(
+            wrapper.replace(candidates, f'"{dead}" "{sys.executable}"', 1),
+            encoding="utf-8",
+        )
+        for override in (sys.executable, None):
+            with self.subTest(override=override):
+                if override is None:
+                    self.environment.pop("SHIPYARD_GHAPP_PYTHON_BINARY", None)
+                else:
+                    self.environment["SHIPYARD_GHAPP_PYTHON_BINARY"] = override
+                result = self.run_wrapper("api", "repos/o/r")
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_dead_python_override_fails_loudly_and_prints_the_cause(self) -> None:
         """End-to-end: the shipped wrapper, with a dead interpreter pinned."""
         shim = self.root / "dead-python3"

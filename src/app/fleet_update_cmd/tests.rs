@@ -1344,7 +1344,17 @@ fn real_auth_transaction_publishes_the_atomic_generation_contract() {
         &close_guard_source,
         include_bytes!("../../../scripts/ghapp_pr_close_guard.py"),
     );
-    executable(&binary_source, b"#!/bin/sh\nexit 0\n");
+    executable(
+        &binary_source,
+        format!(
+            "#!/bin/sh\nif [ \"$1 $2\" = 'guards install' ]; then /bin/cp {} \"$4/verdict-session-stamp\"; fi\n",
+            shlex_quote(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/scripts/ghapp_verdict_session_stamp.py"
+            )),
+        )
+        .as_bytes(),
+    );
 
     let digest = |path: &Path| {
         let bytes = std::fs::read(path).expect("digest input");
@@ -1406,8 +1416,14 @@ fn real_auth_transaction_publishes_the_atomic_generation_contract() {
     );
     let manifest = std::fs::read_to_string(generation.join("generation.manifest"))
         .expect("generation manifest");
-    assert_eq!(manifest.lines().count(), 17);
+    assert_eq!(manifest.lines().count(), 19);
     assert!(generation.join("pr-close-guard").is_file());
+    let stamper_digest = digest(&generation.join("verdict-session-stamp"));
+    assert!(
+        manifest
+            .lines()
+            .any(|line| line == format!("stamper_sha256={stamper_digest}"))
+    );
     assert!(
         manifest
             .lines()

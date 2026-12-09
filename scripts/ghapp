@@ -2246,7 +2246,7 @@ ghapp_response_shape() {
     }
     /usr/bin/printf '%s\0' "${ghapp_original_args[@]}" > "$original_file"
     /usr/bin/printf '%s\0' "$@" > "$outgoing_file"
-    PATH="$trusted_path" python3 -I - "$original_file" "$outgoing_file" <<'PY'
+    PATH="$trusted_path" "$python_binary" -I - "$original_file" "$outgoing_file" <<'PY'
 import json
 import pathlib
 import sys
