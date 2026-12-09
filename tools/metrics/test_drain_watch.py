@@ -256,6 +256,29 @@ class DetectionTests(Base):
             }))
             self.run_once(later)
         self.assertEqual(self.store()["issues"][0]["state"], "open")
+
+    def test_existing_hold_issue_loses_push_command_during_repo_read_outage(self):
+        old = (NOW - dt.timedelta(minutes=121)).isoformat()
+        command = "push once, then run shipyard repair-check --repo acme/repo --pr 7"
+        tick = {"repos": [{"repo": REPO, "errors": [], "prs": [{
+            "number": 7, "head_sha": "a" * 40, "blocked_on": "held:review-verdict",
+            "since": old, "since_source": "hold_posted"}], "dwell": {
+            "stale_holds": [7], "overdue": [{"pr": 7, "head": "a" * 40,
+                "state": "held", "blocked_on": "held:review-verdict", "entered_at": old,
+                "stale_hold": True, "next_action": {"actor": "repair", "action": command}}]}}]}
+        (self.log / f"acme_repo-{stamp(NOW)}.json").write_text(json.dumps(tick))
+        self.run_once()
+        self.run_once()
+        issue = self.store()["issues"][0]
+        self.assertIn(command, issue["body"])
+        later = NOW + dt.timedelta(minutes=31)
+        (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps({
+            "repos": [{"repo": REPO, "errors": ["HTTP 503"]}]}))
+        self.run_once(later)
+        updated = self.store()["issues"][0]
+        self.assertEqual(updated["number"], issue["number"])
+        self.assertIn("HOLD status could not be verified", updated["body"])
+        self.assertNotIn(command, updated["body"])
         for minute in (34, 35, 36):
             later = NOW + dt.timedelta(minutes=minute)
             (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps({

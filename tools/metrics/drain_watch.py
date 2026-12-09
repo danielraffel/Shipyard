@@ -755,6 +755,9 @@ def collect(a, now, state):
         for t_last, rows in ticks[-1:]
         if rows is not None and now - t_last <= TICK_FRESH
     }
+    state["_hold_unreadable_repos"] = {
+        repo for repo, ticks in per_repo.items() if ticks and ticks[-1][1] is None
+    }
     current_base = {finding["key"] for finding in f if finding.get("kind") == "base_stalled"}
     # An absent base finding is authoritative only for a fresh, readable tick.
     # Preserve the prior alarm for repositories whose newest observation is
@@ -826,6 +829,19 @@ def run(a, now=None, issues=None):
                 f"[{repo}#{pr}](https://github.com/{repo}/pull/{pr}) HOLD status could not be verified."
                 for pr in unresolved
             )
+    for repo in state.pop("_hold_unreadable_repos"):
+        key = f"stale_hold:{repo}"
+        prior = findings_state.get(key, {})
+        if not prior.get("issue"):
+            continue
+        hold = holds.get(key)
+        if hold is None:
+            hold = dict(kind="stale_hold", repo=repo, lane="-", key=key,
+                        hold_prs=prior.get("hold_prs", []), occurrences=0)
+            findings.append(hold)
+        hold.update(detail="HOLD status could not be verified",
+                    evidence=["Repository read failed. Recheck the current head and HOLD before acting."],
+                    latest_tick_readable=False)
     seen = {f["key"] for f in findings}
     day = now.strftime("%Y-%m-%d")
     for k in ("pages", "suppressed", "suppressed_seen"):
@@ -878,7 +894,7 @@ def run(a, now=None, issues=None):
             continue
         pending = st.get("pending")
         f = current.get(key)
-        if key.startswith("stale_hold:") and (f is None or not f["latest_tick_readable"]):
+        if key.startswith("stale_hold:") and (f is None or not f["latest_tick_readable"]) and not st.get("issue"):
             st.pop("pending", None)
             continue
         if f is None and pending is None:

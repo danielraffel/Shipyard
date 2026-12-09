@@ -209,7 +209,7 @@ pub(super) fn not_approved(
         });
         *hold_evidence = Some(HoldEvidence {
             head: head.to_owned(),
-            repair_commented: Some(has_repair_comment(head, hold, records.all_comments)),
+            repair_commented: Some(has_repair_comment(head, hold, records.all_comments, author)),
             repair_check_comment,
             ledger_posted_at: None,
         });
@@ -268,17 +268,69 @@ pub(super) fn not_approved(
     ApprovalBlocker::NoVerdict
 }
 
-fn has_repair_comment(head: &str, hold: &Value, comments: &[Value]) -> bool {
+fn has_repair_comment(head: &str, hold: &Value, comments: &[Value], author: Option<&str>) -> bool {
     let Some(posted) = at(hold) else { return false };
     comments.iter().any(|comment| {
-        comment
+        let marker_matches = comment
             .get("body")
             .and_then(Value::as_str)
             .and_then(repair_comment_head)
-            .is_some_and(|named| named.eq_ignore_ascii_case(head))
-            && matches!(super::comment_edit_stamps(comment), Ok(Some((created, updated)))
-                if created == updated && created > posted)
+            .is_some_and(|named| named.eq_ignore_ascii_case(head));
+        if !marker_matches {
+            return false;
+        }
+        let Some(who) = login(comment).filter(|who| !who.is_empty()) else {
+            return false;
+        };
+        let Some(marked_at) = at(comment) else {
+            return false;
+        };
+        if marked_at <= posted
+            || !matches!(super::comment_edit_stamps(comment), Ok(Some((created, updated)))
+            if created == updated && created > posted)
+        {
+            return false;
+        }
+        if !is_fleet_author(who)
+            && author.is_some_and(|author| normalized_login(author) == normalized_login(who))
+        {
+            return true;
+        }
+        let prior: Vec<Value> = comments
+            .iter()
+            .filter(|record| at(record).is_some_and(|time| time <= marked_at))
+            .cloned()
+            .collect();
+        crate::work_claim::live_claims_in_records(&prior, marked_at)
+            .iter()
+            .any(|claim| {
+                prior.iter().any(|record| {
+                    record.get("id").and_then(Value::as_u64) == Some(claim.comment_id)
+                        && same_repair_claimant(record, comment, who)
+                })
+            })
     })
+}
+
+fn same_repair_claimant(claim: &Value, comment: &Value, who: &str) -> bool {
+    if !login(claim).is_some_and(|login| normalized_login(login) == normalized_login(who)) {
+        return false;
+    }
+    if !is_fleet_author(who) {
+        return claim
+            .get("association")
+            .and_then(Value::as_str)
+            .is_some_and(|association| super::TRUSTED_ASSOCIATIONS.contains(&association));
+    }
+    // The App login is shared by the lanes. Require the same stamped agent and session.
+    let identity = |record: &Value| {
+        let body = record.get("body")?.as_str()?;
+        super::stamped_identity(body).zip(super::stamped_session(body))
+    };
+    [claim, comment]
+        .iter()
+        .all(|record| record.get("type").and_then(Value::as_str) == Some("Bot"))
+        && identity(claim).is_some_and(|claimed| identity(comment) == Some(claimed))
 }
 
 fn repair_comment_head(body: &str) -> Option<&str> {

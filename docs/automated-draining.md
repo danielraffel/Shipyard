@@ -1426,13 +1426,19 @@ Reviewer HOLDs also carry a report-only repair clock. Rows with
 `hold_posted` and expose `hold_age_minutes`, `hold_push_since`, and
 `stale_hold` in `dwell.fleet_rows`. The per-repository summary prints
 `hold_age_max=#<pr>:<minutes>` and `holds_over_60_no_push`. A different
-observed head or a newer, unedited `repaired: <what> at <sha>` comment naming
-the held head counts as activity. When the gate supplies only HOLD timing,
+observed head or a newer, unedited `repaired: <what> at <sha>` comment from
+the PR author or a verified repair claimant naming the held head counts as
+activity. When the gate supplies only HOLD timing,
 `hold_push_since` is null and the row is excluded from `holds_over_60_no_push`.
-After 60 minutes, fleet and overdue rows direct the owner to fix the findings,
-run the gates and push once. For a supported issue comment, the action gives a
-`shipyard repair-check` command
-with `--expect-hold-comment` to verify the linked record before commenting.
+The age is rounded down to whole minutes, so the strict `>60` and `>120`
+routes begin at 61 and 121 displayed minutes. Fleet and overdue rows then
+direct the owner to fix the findings,
+run the gates and push once if the live head still matches the HOLD. If it has
+moved, they direct the owner to inspect the current head and review status.
+For a supported issue comment, the action gives a `shipyard repair-check`
+command with `--expect-hold-comment`. It verifies the cited record and checks
+diff coverage near each finding. An Addressed result does not prove the defect
+is fixed. Validate each fix independently before posting `repaired:`.
 For a formal review or a comment the command cannot verify, verify the linked
 HOLD against the pushed head manually. After 120 minutes, matching overdue
 rows carry `stale_hold` and drain-watch includes the instruction in its HOLD

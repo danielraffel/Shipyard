@@ -763,8 +763,22 @@ fn hold_next_action(
         .owner
         .as_deref()
         .or(pr.fact.author.as_deref())
-        .or_else(|| blocked.held_by.as_ref().map(|held| held.holder.as_str()))
         .unwrap_or("the PR owner");
+    if blocked.hold_activity.as_ref().is_some_and(|activity| {
+        activity.live_head.as_deref().is_some_and(|live| {
+            crate::object_id::is_full_object_id(&activity.head)
+                && crate::object_id::is_full_object_id(live)
+                && !live.eq_ignore_ascii_case(&activity.head)
+        })
+    }) {
+        return NextAction {
+            actor: super::next_action::Actor::Repair,
+            action: format!(
+                "{owner}, the live head moved since the HOLD on https://github.com/{repo}/pull/{number}. Inspect the current head and its review status before deciding what to repair."
+            ),
+            stop: false,
+        };
+    }
     let link = blocked
         .held_by
         .as_ref()
@@ -797,7 +811,7 @@ fn hold_next_action(
                 }.to_owned()
             },
             |id| format!(
-                "After the push, run `shipyard repair-check --repo {repo} --pr {number} --expect-hold-comment {id}`. If it cannot verify that comment, verify the linked HOLD manually."
+                "After the push, run `shipyard repair-check --repo {repo} --pr {number} --expect-hold-comment {id}` to check the cited record and diff coverage. Verify each fix independently before commenting."
             ),
         );
     NextAction {
@@ -805,7 +819,7 @@ fn hold_next_action(
         action: format!(
             "{owner}, see the HOLD at {link}. Fix the findings, run the gates, and push once. \
              {verification} \
-             If all findings are addressed or answered, comment `repaired: <what> at <sha>`. \
+             If each fix is validated and all findings are addressed or answered, comment `repaired: <what> at <sha>`. \
              To contest a finding, comment `dispute: <reason>`."
         ),
         stop: false,

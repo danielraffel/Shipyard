@@ -121,6 +121,60 @@ fn repair_comment_must_name_the_held_head_and_be_posted_after_the_hold() {
 }
 
 #[test]
+fn unrelated_commenter_cannot_mark_a_hold_repaired() {
+    let policy = by_default("Generous-Corp/pulp");
+    let hold = fleet(
+        "2026-10-31T10:00:00Z",
+        &format!("verdict: HOLD head:{HEAD}"),
+    );
+    let marker = json!({"id": 8, "at": "2026-10-31T10:02:00Z",
+        "updated_at": "2026-10-31T10:02:00Z", "body": format!("repaired: fixed at {HEAD}"),
+        "login": "bystander", "type": "User", "association": "NONE"});
+    let (_, evidence) = judge_with_hold(&policy, HEAD, &[], &[hold, marker], Some("author"));
+    assert_eq!(evidence.unwrap().repair_commented, Some(false));
+}
+
+#[test]
+fn verified_repair_claimant_can_mark_a_hold_repaired() {
+    let policy = by_default("Generous-Corp/pulp");
+    let hold = fleet(
+        "2026-10-31T10:00:00Z",
+        &format!("verdict: HOLD head:{HEAD}"),
+    );
+    let claim = json!({"id": 9, "at": "2026-10-31T10:01:00Z",
+        "body": "repair-claim: repair-lane until 2026-10-31T11:00:00Z\n<!-- session: m5/claim-session agent: repair-1 -->",
+        "login": "shipyard-local[bot]", "type": "Bot", "association": "NONE"});
+    let marker = json!({"id": 10, "at": "2026-10-31T10:02:00Z",
+        "updated_at": "2026-10-31T10:02:00Z",
+        "body": format!("repaired: fixed at {HEAD}\n<!-- session: m5/claim-session agent: repair-1 -->"),
+        "login": "shipyard-local[bot]", "type": "Bot", "association": "NONE"});
+    let (_, evidence) = judge_with_hold(
+        &policy,
+        HEAD,
+        &[],
+        &[hold.clone(), claim.clone(), marker.clone()],
+        Some("author"),
+    );
+    assert_eq!(evidence.unwrap().repair_commented, Some(true));
+    let mut wrong_session = marker.clone();
+    wrong_session["body"] = json!(format!(
+        "repaired: fixed at {HEAD}\n<!-- session: m5/another-session agent: repair-1 -->"
+    ));
+    let (_, evidence) = judge_with_hold(
+        &policy,
+        HEAD,
+        &[],
+        &[hold.clone(), claim.clone(), wrong_session],
+        Some("app/shipyard-local"),
+    );
+    assert_eq!(evidence.unwrap().repair_commented, Some(false));
+    let mut other = marker;
+    other["login"] = json!("bystander");
+    let (_, evidence) = judge_with_hold(&policy, HEAD, &[], &[hold, claim, other], Some("author"));
+    assert_eq!(evidence.unwrap().repair_commented, Some(false));
+}
+
+#[test]
 fn held_report_identifies_only_comments_repair_check_can_read() {
     let policy = by_default("Generous-Corp/pulp");
     let posted = "2026-10-31T10:00:00Z";

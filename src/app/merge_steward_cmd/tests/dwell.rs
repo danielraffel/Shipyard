@@ -142,6 +142,13 @@ fn reviewer_hold_verification_uses_its_exact_record_after_one_push() {
         .unwrap();
         let comment = action.find("repaired:").unwrap();
         assert!(action.contains(link), "{action}");
+        if supported {
+            assert!(
+                action.contains("cited record and diff coverage"),
+                "{action}"
+            );
+            assert!(action.contains("Verify each fix independently"), "{action}");
+        }
         assert!(push < check && check < comment, "{action}");
         assert_eq!(action.matches("push once").count(), 1);
     }
@@ -173,6 +180,42 @@ fn stale_hold_action_and_marker_reach_the_overdue_feed() {
         serde_json::to_value(&report).unwrap()["overdue"][0],
         *record
     );
+}
+
+#[test]
+fn moved_hold_head_withholds_push_in_fleet_and_overdue_actions() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = stale_hold_pass(&temp);
+    pass.reports[0].blocked.hold_activity =
+        Some(crate::app::merge_steward_cmd::blocked_on::HoldActivity {
+            head: HEAD.to_owned(),
+            repair_commented: Some(false),
+            repair_check_comment: Some(7),
+            live_head: Some(REPAIR_HEAD.to_owned()),
+        });
+    let report = pass.run(&mut established(), &FakeActs::default());
+    let value = serde_json::to_value(&report).unwrap();
+    for action in [
+        &report.fleet_rows[0]["next_action"]["action"],
+        &value["overdue"][0]["next_action"]["action"],
+    ] {
+        let action = action.as_str().unwrap();
+        assert!(action.contains("Inspect the current head"), "{action}");
+        assert!(!action.contains("push once"), "{action}");
+    }
+}
+
+#[test]
+fn missing_pr_owner_does_not_route_repair_to_reviewer() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = stale_hold_pass(&temp);
+    pass.observation.prs[0].owner = None;
+    pass.observation.prs[0].fact.author = None;
+    let report = pass.run(&mut established(), &FakeActs::default());
+    let action = report.fleet_rows[0]["next_action"]["action"]
+        .as_str()
+        .unwrap();
+    assert!(action.starts_with("the PR owner,"), "{action}");
 }
 
 fn ago(minutes: i64) -> String {
