@@ -35,7 +35,9 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::who::{DEFECT_FIX_CONFIRMED, removal_receipt_key};
+use crate::who::{
+    DEFECT_FIX_CONFIRMED, RemovalResolutions, exact_removal_correlation, removal_receipt_key,
+};
 
 /// The removal reason this module honours.
 pub(super) const DEFECT_FIX: &str = "defect-fix";
@@ -224,26 +226,52 @@ impl Reading {
     /// A void retracts only its own provisional removal. Uncorrelated
     /// removals remain in force regardless of subsequent malformed voids.
     pub(super) fn blocking(&self, repo: &str, pr: u64, head: &str) -> Option<&Removal> {
-        let mut voided = std::collections::HashSet::new();
+        self.blocking_with_confirmation(repo, pr, head)
+            .map(|(removal, _)| removal)
+    }
+
+    fn blocking_with_confirmation(
+        &self,
+        repo: &str,
+        pr: u64,
+        head: &str,
+    ) -> Option<(&Removal, bool)> {
+        let mut resolutions = RemovalResolutions::default();
         for removal in self.removals.iter().rev().filter(|removal| {
             removal.repo.eq_ignore_ascii_case(repo)
                 && removal.pr == pr
                 && removal.head.eq_ignore_ascii_case(head)
         }) {
-            if removal.void {
-                if let Some(intent) = &removal.intent {
-                    voided.insert(intent.as_str());
+            let key = removal.intent.as_deref().and_then(|intent| {
+                exact_removal_correlation(intent, &removal.repo, removal.pr, &removal.head)
+            });
+            if removal.reason == DEFECT_FIX && !removal.void {
+                if key.as_ref().is_none_or(|key| !resolutions.is_voided(key)) {
+                    return Some((
+                        removal,
+                        key.as_ref().is_some_and(|key| {
+                            resolutions.is_confirmed(key)
+                                && DateTime::parse_from_rfc3339(&removal.at).is_ok()
+                        }),
+                    ));
                 }
-            } else if removal.reason == DEFECT_FIX
-                && removal
-                    .intent
-                    .as_deref()
-                    .is_none_or(|intent| !voided.contains(intent))
-            {
-                return Some(removal);
+            } else if let Some(key) = key {
+                resolutions.record(&removal.reason, key);
             }
         }
         None
+    }
+
+    /// The admission refusal for this exact head, if any.
+    pub(super) fn refusal(
+        &self,
+        repo: &str,
+        pr: u64,
+        head: &str,
+        ledger: &super::StewardLedger,
+    ) -> Option<(String, String)> {
+        let (removal, confirmed) = self.blocking_with_confirmation(repo, pr, head)?;
+        Some(refusal(removal, confirmed, ledger))
     }
 
     /// A fresh, correlated void can settle an intent without a queue read.
@@ -286,8 +314,9 @@ impl Reading {
 }
 
 /// The refusal for an admission of `head`: `(token, detail)`.
-pub(super) fn refusal(removal: &Removal, ledger: &super::StewardLedger) -> (String, String) {
-    if let Some(intent) = removal.intent.as_deref()
+fn refusal(removal: &Removal, confirmed: bool, ledger: &super::StewardLedger) -> (String, String) {
+    if !confirmed
+        && let Some(intent) = removal.intent.as_deref()
         && !confirmed_intent(removal, ledger, intent)
     {
         return (
@@ -467,7 +496,10 @@ fn append_reason(
     now: DateTime<Utc>,
     intent: Option<&str>,
 ) -> Result<(), String> {
-    use std::io::Write as _;
+    use crate::durable_file::{line_tail_start, sync_file, sync_parent_directory};
+    use fs2::FileExt;
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
@@ -480,13 +512,33 @@ fn append_reason(
         "fix_pr": null,
         "targets": [{"repo": repo, "pr": pr, "head": head}],
     });
-    let mut file = std::fs::OpenOptions::new()
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    options.append(true);
+    let mut file = options
         .create(true)
-        .append(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
         .open(path)
         .map_err(|error| error.to_string())?;
-    file.write_all(format!("{line}\n").as_bytes())
-        .and_then(|()| crate::durable_file::sync_file(&file))
-        .and_then(|()| crate::durable_file::sync_parent_directory(path))
-        .map_err(|error| error.to_string())
+    // The manual removal guard takes the same inode lock.
+    let mut append = || -> std::io::Result<()> {
+        FileExt::lock_exclusive(&file)?;
+        if let Some(start) = line_tail_start(&mut file)? {
+            file.seek(SeekFrom::Start(start))?;
+            let mut tail = Vec::new();
+            file.read_to_end(&mut tail)?;
+            if serde_json::from_slice::<Value>(&tail).is_ok() {
+                file.write_all(b"\n")?;
+            } else {
+                file.set_len(start)?;
+            }
+        }
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(format!("{line}\n").as_bytes())?;
+        sync_file(&file)?;
+        sync_parent_directory(path)
+    };
+    append().map_err(|error| error.to_string())
 }

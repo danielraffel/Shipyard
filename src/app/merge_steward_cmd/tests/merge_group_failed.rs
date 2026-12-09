@@ -193,6 +193,7 @@ fn group(number: u64) -> String {
 
 #[allow(clippy::struct_excessive_bools)] // The fixture toggles independent failure points.
 struct Recorder {
+    repo: &'static str,
     group: String,
     entry_id: &'static str,
     /// The group head the re-read answers; `None` once dequeued.
@@ -243,6 +244,7 @@ impl Recorder {
             })
             .collect();
         Self {
+            repo: REPO,
             queued: RefCell::new(Some(group.clone())),
             group,
             entry_id: "entry-1031",
@@ -342,7 +344,7 @@ impl Acts for Recorder {
         if let Some((dir, _)) = &self.wire {
             super::super::defect_fix_removals::append_confirmation(
                 &dir.path().join("removals.jsonl"),
-                REPO,
+                self.repo,
                 pr.fact.number,
                 &pr.fact.head_sha,
                 at("2026-12-06T05:12:01Z"),
@@ -357,7 +359,7 @@ impl Acts for Recorder {
         let (dir, _) = self.wire.as_ref().expect("wire fixture");
         super::super::defect_fix_removals::append_void_intent(
             &dir.path().join("removals.jsonl"),
-            REPO,
+            self.repo,
             pr.fact.number,
             &pr.fact.head_sha,
             "dequeue refused before dispatch",
@@ -383,7 +385,7 @@ impl Acts for Recorder {
                 .push(rerun);
         }
         if let Some(why) =
-            merge_group_stall::guarded_dequeue_refusal(self, pr, &target, ledger, REPO)
+            merge_group_stall::guarded_dequeue_refusal(self, pr, &target, ledger, self.repo)
         {
             return Err(merge_group_stall::DequeueError::Refused(why));
         }
@@ -393,7 +395,7 @@ impl Acts for Recorder {
         if let Some((dir, actions)) = &self.wire {
             super::super::defect_fix_removals::append_intent(
                 &dir.path().join("removals.jsonl"),
-                REPO,
+                self.repo,
                 pr.fact.number,
                 &pr.fact.head_sha,
                 reason,
@@ -401,7 +403,8 @@ impl Acts for Recorder {
                 intent_id,
             )
             .expect("provisional removal");
-            let observation = observation(self.policy.1.clone());
+            let mut observation = observation(self.policy.1.clone());
+            observation.repo = self.repo.to_owned();
             let control = mutation_control(dir, "studio", "studio");
             let ledger_path = dir.path().join("ledger.json");
             let context = mutation_apply_context(actions, &observation, &ledger_path, &control);
@@ -461,7 +464,16 @@ fn decide_at(
     let decision = StewardDecision::Queued {
         position: pr.fact.queue_position.expect("position"),
     };
-    merge_group_stall::decide(pass, apply, REPO, &pr, &decision, ledger, acts, at(now))
+    merge_group_stall::decide(
+        pass,
+        apply,
+        acts.repo,
+        &pr,
+        &decision,
+        ledger,
+        acts,
+        at(now),
+    )
 }
 
 fn queued_row(number: u64) -> PrReport {
@@ -2851,6 +2863,45 @@ fn capped_reported_context_leaves_the_independent_missing_producer_eligible() {
 }
 
 #[test]
+fn absent_context_fallback_refuses_guarded_required_inventory_drift() {
+    let (pass, rules) = reported_and_absent_pass(501, Some(41));
+    let mut acts = Recorder::new(group(1031));
+    acts.policy.1 = rules.clone();
+    acts.policy.1.reverse();
+    acts.policy.1.push(rules[0].clone());
+    let attempt = |acts: &Recorder| {
+        decide_at(
+            &pass,
+            1031,
+            true,
+            acts,
+            &mut reserve_reported_context(),
+            "2026-12-06T05:12:00Z",
+        )
+        .unwrap()
+    };
+    let report = attempt(&acts);
+    assert!(report.error.is_none(), "{report:?}");
+    assert_eq!(*acts.dequeued.borrow(), [1031]);
+
+    let mut acts = Recorder::new(group(1031));
+    acts.policy.1 = rules;
+    acts.policy.1.push(RequiredCheck {
+        context: "other-required".to_owned(),
+        app_id: Some(ACTIONS),
+    });
+    let report = attempt(&acts);
+    assert!(
+        report
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("inventory changed")),
+        "{report:?}"
+    );
+    assert!(acts.dequeued.borrow().is_empty());
+}
+
+#[test]
 fn capped_reported_context_holds_without_an_independent_missing_producer() {
     for (suite, workflow) in [(500, Some(40)), (501, Some(40)), (501, None)] {
         let (pass, rules) = reported_and_absent_pass(suite, workflow);
@@ -2900,6 +2951,7 @@ fn missing_context_refuses_same_group_replacement_during_guarded_policy_read() {
         context: ABSENT_CONTEXT.to_owned(),
         app_id: Some(ACTIONS),
     });
+    pass.observed_required = acts.policy.1.iter().cloned().collect();
     acts.replace_during_policy = true;
     let row = decide(&pass, 1031, true, &acts).unwrap();
     assert!(acts.policy_read.get());
@@ -2945,6 +2997,43 @@ fn confirmed_dequeue_is_attributed_with_either_steward_ledger_override() {
             attributed_removals(&acts),
             1,
             "explicit ledger={explicit_ledger}"
+        );
+        let default_ledger = dir.path().join("different-state/merge-steward.json");
+        let reading = super::super::defect_fix_removals::read(
+            &dir.path().join("removals.jsonl"),
+            &mut super::super::defect_fix_removals::Cache::default(),
+            at("2026-12-06T05:15:00Z"),
+        );
+        let mut new_steward = super::super::ledger::load_ledger(&default_ledger).unwrap();
+        let pr = pr(1031);
+        let observation = observation(required_nine());
+        let control = mutation_control(dir, "studio", "studio");
+        let mut context = mutation_apply_context(
+            &acts.wire.as_ref().unwrap().1,
+            &observation,
+            &default_ledger,
+            &control,
+        );
+        context.defect_fix = Some(&reading);
+        let (mutation, error) = super::super::pr_mutations::mutate_pr_with_recovery(
+            &context,
+            &pr,
+            &queue_policy(),
+            &StewardDecision::ArmMergeQueue,
+            &mut new_steward,
+            false,
+        );
+        assert_eq!(mutation.as_deref(), Some("defect_fix_removed:defect-fix"));
+        assert!(error.is_none());
+        let mut reports = [PrReport {
+            decision: StewardDecision::ArmMergeQueue,
+            mutation,
+            ..queued_row(1031)
+        }];
+        merge_group_stall::annotate_defect_fix(&reading, REPO, &new_steward, &mut reports);
+        assert_eq!(
+            reports[0].blocked.next_action.as_ref().unwrap().actor,
+            super::super::next_action::Actor::Repair,
         );
         assert_eq!(
             fs::read_to_string(dir.path().join("calls")).unwrap(),
@@ -3020,5 +3109,85 @@ fn restart_publishes_saved_confirmation_once_without_redispatch() {
     assert_eq!(
         fs::read_to_string(dir.path().join("calls")).unwrap(),
         "dispatch\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_restarted_cross_repo_dequeue_survives_a_torn_confirmation_tail() {
+    use super::super::defect_fix_removals;
+    use crate::app::merge_steward_cmd::next_action::Actor;
+    use std::io::Write as _;
+
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let mut acts = wire_recorder(
+        r#"printf '%s' '{"data":{"dequeuePullRequest":{"mergeQueueEntry":{"id":"entry-1031"}}}}'"#,
+        false,
+    );
+    let (dir, _) = acts.wire.as_ref().unwrap();
+    let shared = dir.path().join("removals.jsonl");
+    let original = dir.path().join("original-ledger.json");
+    acts.ledger_override = Some(original.clone());
+    acts.confirmation_fails = true;
+    let first = decide(&pass, 1031, true, &acts).unwrap();
+    assert!(
+        first
+            .mutation
+            .unwrap()
+            .starts_with("doomed_group_dequeued:")
+    );
+    let preserved = fs::read(&shared).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&shared)
+        .unwrap()
+        .write_all(b"{\"reason\":\"defect-fix-confirmed\",\"note\":\"\xe2\x82")
+        .unwrap();
+
+    let mut restarted: StewardLedger =
+        serde_json::from_slice(&fs::read(original).unwrap()).unwrap();
+    acts.repo = "another/repo";
+    acts.ledger_override = Some(dir.path().join("restarted-ledger.json"));
+    acts.confirmation_fails = false;
+    let second = decide_at(
+        &pass,
+        1031,
+        true,
+        &acts,
+        &mut restarted,
+        "2026-12-06T05:14:00Z",
+    )
+    .unwrap();
+    assert!(
+        second
+            .mutation
+            .unwrap()
+            .starts_with("doomed_group_dequeued:")
+    );
+    let bytes = fs::read(&shared).unwrap();
+    assert!(bytes.starts_with(&preserved));
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let (entries, skipped) = crate::who::parse_ledgers("studio", "", text);
+    assert_eq!(skipped, 0);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].repo.as_deref(), Some(acts.repo));
+
+    let reading = defect_fix_removals::read(
+        &shared,
+        &mut defect_fix_removals::Cache::default(),
+        at("2026-12-06T05:15:00Z"),
+    );
+    let mut reports = [PrReport {
+        decision: StewardDecision::ArmMergeQueue,
+        ..queued_row(1031)
+    }];
+    merge_group_stall::annotate_defect_fix(&reading, acts.repo, &restarted, &mut reports);
+    assert_eq!(
+        reports[0].blocked.next_action.as_ref().unwrap().actor,
+        Actor::Repair
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "dispatch\ndispatch\n"
     );
 }

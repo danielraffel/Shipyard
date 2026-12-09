@@ -105,6 +105,86 @@ fn malformed_and_uncorrelated_voids_cannot_release_an_independent_removal() {
 }
 
 #[test]
+fn admission_and_who_agree_on_ordered_confirmation_and_voids() {
+    let head = "a".repeat(40);
+    let other_head = "c".repeat(40);
+    let intent = format!("o/r#7@{}:1", "b".repeat(40));
+    let other_intent = format!("o/r#7@{}:2", "b".repeat(40));
+    let row = |reason, repo, pr, head: &str, intent: &str| {
+        serde_json::json!({
+            "at": "2026-12-06T05:10:30Z",
+            "reason": reason,
+            "intent": intent,
+            "targets": [{"repo": repo, "pr": pr, "head": head}],
+        })
+        .to_string()
+    };
+    let provisional = row("defect-fix", "o/r", 7, &head, &intent);
+    let confirmed = row("defect-fix-confirmed", "O/R", 7, &head, &intent);
+    let voided = row("defect-fix-void", "O/R", 7, &head, &intent);
+    let verify = |rows: &[String], token, attributed| {
+        let text = rows.join("\n");
+        let reading = Reading {
+            removals: defect_fix_removals::parse(&text).0,
+            ..Reading::default()
+        };
+        let refusal = reading.refusal("o/r", 7, &head, &StewardLedger::default());
+        assert_eq!(refusal.as_ref().map(|(token, _)| token.as_str()), token);
+        assert_eq!(
+            crate::who::parse_ledgers("host", "", &text).0.len(),
+            attributed
+        );
+    };
+    let pending = Some(defect_fix_removals::PENDING);
+    verify(&[confirmed.clone(), provisional.clone()], pending, 0);
+    for mismatch in [
+        row("defect-fix-confirmed", "o/other", 7, &head, &intent),
+        row("defect-fix-confirmed", "o/r", 8, &head, &intent),
+        row("defect-fix-confirmed", "o/r", 7, &other_head, &intent),
+        row("defect-fix-confirmed", "o/r", 7, &head, &other_intent),
+    ] {
+        verify(&[provisional.clone(), mismatch], pending, 0);
+    }
+    verify(
+        &[provisional.clone(), confirmed.clone()],
+        Some("defect_fix_removed:defect-fix"),
+        1,
+    );
+    verify(&[provisional, voided, confirmed], None, 0);
+}
+
+#[test]
+fn concurrent_removal_appends_preserve_a_legacy_row_without_a_newline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("removals.jsonl");
+    let alias = dir.path().join("alias.jsonl");
+    let first = GUARD_LINES.lines().next().unwrap();
+    fs::write(&path, first).unwrap();
+    fs::hard_link(&path, &alias).unwrap();
+    let now = at("2026-12-06T05:10:30Z");
+    let head = "a".repeat(40);
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for pr in 1..=8 {
+            let log = if pr % 2 == 0 { &path } else { &alias };
+            let (barrier, head) = (&barrier, &head);
+            scope.spawn(move || {
+                barrier.wait();
+                defect_fix_removals::append(log, "o/r", pr, head, "defect", now).unwrap();
+            });
+        }
+    });
+    let raw = fs::read_to_string(path).unwrap();
+    assert_eq!(raw.lines().next(), Some(first));
+    let (rows, skipped) = defect_fix_removals::parse(&raw);
+    assert_eq!(skipped, 0);
+    assert_eq!(rows.len(), 9);
+    for pr in 1..=8 {
+        assert!(rows.iter().any(|row| row.repo == "o/r" && row.pr == pr));
+    }
+}
+
+#[test]
 fn a_missing_ledger_is_no_record_and_an_unreadable_one_keeps_the_last_good_read() {
     let temp = tempfile::tempdir().expect("temp");
     let mut cache = Cache::default();

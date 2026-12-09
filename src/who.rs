@@ -87,8 +87,7 @@ pub(crate) fn parse_ledgers_with_receipts(
             Err(_) => skipped += 1,
         }
     }
-    let mut voided = HashSet::new();
-    let mut confirmed = HashSet::new();
+    let mut resolutions = RemovalResolutions::default();
     let mut attributed = HashSet::new();
     let removal_start = entries.len();
     // Confirmations and voids apply to earlier provisional rows with the same correlation.
@@ -100,22 +99,15 @@ pub(crate) fn parse_ledgers_with_receipts(
         for entry in found.into_iter().rev() {
             let intent = row.get("intent").filter(|intent| !intent.is_null());
             match (row.get("reason").and_then(Value::as_str), intent) {
-                (Some("defect-fix-void"), _) => {
+                (Some(reason @ ("defect-fix-void" | DEFECT_FIX_CONFIRMED)), _) => {
                     if let Some(key) = removal_correlation(row, &entry) {
-                        voided.insert(key);
-                    }
-                }
-                (Some(DEFECT_FIX_CONFIRMED), _) => {
-                    if let Some(key) = removal_correlation(row, &entry)
-                        && removal_receipt_key(key.0, &key.1, key.2).is_some()
-                    {
-                        confirmed.insert(key);
+                        resolutions.record(reason, key);
                     }
                 }
                 (Some("defect-fix"), Some(_)) => {
                     if let Some(key) = removal_correlation(row, &entry)
-                        && !voided.contains(&key)
-                        && (confirmed.contains(&key) || confirmed_removal(&steward, &key))
+                        && !resolutions.is_voided(&key)
+                        && (resolutions.is_confirmed(&key) || confirmed_removal(&steward, &key))
                         && attributed.insert(key)
                     {
                         entries.push(entry);
@@ -183,18 +175,57 @@ fn removal_entries(host: &str, value: &Value) -> Vec<LedgerEntry> {
         .collect()
 }
 
-type RemovalCorrelation<'a> = (&'a str, String, u64, String);
+pub(crate) type RemovalCorrelation<'a> = (&'a str, String, u64, String);
+
+#[derive(Default)]
+pub(crate) struct RemovalResolutions<'a> {
+    voided: HashSet<RemovalCorrelation<'a>>,
+    confirmed: HashSet<RemovalCorrelation<'a>>,
+}
+
+impl<'a> RemovalResolutions<'a> {
+    // Both readers scan newest first. A void takes precedence over confirmation.
+    pub(crate) fn record(&mut self, reason: &str, key: RemovalCorrelation<'a>) {
+        match reason {
+            "defect-fix-void" => {
+                self.voided.insert(key);
+            }
+            DEFECT_FIX_CONFIRMED if removal_receipt_key(key.0, &key.1, key.2).is_some() => {
+                self.confirmed.insert(key);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn is_voided(&self, key: &RemovalCorrelation<'_>) -> bool {
+        self.voided.contains(key)
+    }
+
+    pub(crate) fn is_confirmed(&self, key: &RemovalCorrelation<'_>) -> bool {
+        self.confirmed.contains(key)
+    }
+}
+
+pub(crate) fn exact_removal_correlation<'a>(
+    intent: &'a str,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Option<RemovalCorrelation<'a>> {
+    (pr > 0
+        && crate::object_id::is_full_object_id(head)
+        && !intent.is_empty()
+        && !intent.chars().any(char::is_whitespace))
+    .then(|| (intent, repo.to_ascii_lowercase(), pr, head.to_owned()))
+}
 
 fn removal_correlation<'a>(row: &'a Value, entry: &LedgerEntry) -> Option<RemovalCorrelation<'a>> {
-    let intent = row.get("intent")?.as_str()?;
-    let pr = entry.pr.filter(|pr| *pr > 0)?;
-    let head = entry
-        .head
-        .as_deref()
-        .filter(|head| crate::object_id::is_full_object_id(head))?;
-    let repo = entry.repo.as_ref()?.to_ascii_lowercase();
-    (!intent.is_empty() && !intent.chars().any(char::is_whitespace))
-        .then(|| (intent, repo, pr, head.to_owned()))
+    exact_removal_correlation(
+        row.get("intent")?.as_str()?,
+        entry.repo.as_deref()?,
+        entry.pr?,
+        entry.head.as_deref()?,
+    )
 }
 
 pub(crate) fn removal_receipt_key<'a>(intent: &'a str, repo: &str, pr: u64) -> Option<&'a str> {

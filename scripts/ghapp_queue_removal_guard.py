@@ -12,7 +12,7 @@ import socket
 import subprocess
 import sys
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import parse_qs, unquote, urlsplit
 
 
@@ -458,11 +458,48 @@ def removal_log_path() -> pathlib.Path:
     return pathlib.Path(state) / "shipyard" / "queue-removals.jsonl"
 
 
+def repair_removal_log_tail(log: BinaryIO) -> None:
+    end = log.seek(0, os.SEEK_END)
+    if end == 0:
+        return
+    log.seek(end - 1)
+    if log.read(1) == b"\n":
+        return
+
+    start = 0
+    while end > 0:
+        offset = max(0, end - 8192)
+        log.seek(offset)
+        newline = log.read(end - offset).rfind(b"\n")
+        if newline >= 0:
+            start = offset + newline + 1
+            break
+        end = offset
+    log.seek(start)
+    try:
+        json.loads(log.read().decode("utf-8"))
+    except (ValueError, RecursionError):
+        log.truncate(start)
+    else:
+        log.write(b"\n")
+
+
 def append_removal_log(record: dict[str, Any]) -> pathlib.Path:
     path = removal_log_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as log:
-        log.write(json.dumps(record, sort_keys=True) + "\n")
+    with path.open("a+b") as log:
+        # The steward locks the same file while repairing and appending.
+        if os.name == "nt":
+            import msvcrt
+
+            log.seek(0)
+            msvcrt.locking(log.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(log.fileno(), fcntl.LOCK_EX)
+        repair_removal_log_tail(log)
+        log.write((json.dumps(record, sort_keys=True) + "\n").encode("utf-8"))
         log.flush()
         os.fsync(log.fileno())
     return path

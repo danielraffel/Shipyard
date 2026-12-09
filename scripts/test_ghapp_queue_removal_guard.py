@@ -72,6 +72,21 @@ def scratch_home(case: unittest.TestCase) -> str:
 
 
 class QueueRemovalGuardTests(unittest.TestCase):
+    def test_append_preserves_a_complete_tail_and_repairs_a_torn_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = pathlib.Path(temp) / "removals.jsonl"
+            path.write_bytes(b'{"first": true}')
+            with mock.patch.object(guard, "removal_log_path", return_value=path):
+                guard.append_removal_log({"second": True})
+                with path.open("ab") as log:
+                    log.write(b'{"torn": "\xe2\x82')
+                guard.append_removal_log({"third": True})
+            self.assertEqual(
+                [json.loads(line) for line in path.read_text().splitlines()],
+                [{"first": True}, {"second": True}, {"third": True}],
+            )
+
+
     def run_guard(self, args: list[str], **env: str) -> tuple[int, str]:
         stderr = io.StringIO()
         env = {"HOME": scratch_home(self), **env}

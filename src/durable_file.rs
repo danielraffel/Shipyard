@@ -7,7 +7,7 @@
 //! So the temporary file is synced before the rename and its directory after.
 
 use std::fs::{self, File};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 
 use serde::Serialize;
@@ -47,6 +47,33 @@ pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+/// Return the start of an unterminated line in a log locked by its writer.
+pub(crate) fn line_tail_start(file: &mut File) -> io::Result<Option<u64>> {
+    let mut end = file.seek(SeekFrom::End(0))?;
+    if end == 0 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    if last == *b"\n" {
+        return Ok(None);
+    }
+
+    let mut buffer = [0_u8; 8192];
+    while end > 0 {
+        let chunk_len = usize::try_from(end.min(buffer.len() as u64)).expect("bounded chunk");
+        let start = end - chunk_len as u64;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buffer[..chunk_len])?;
+        if let Some(index) = buffer[..chunk_len].iter().rposition(|byte| *byte == b'\n') {
+            return Ok(Some(start + index as u64 + 1));
+        }
+        end = start;
+    }
+    Ok(Some(0))
 }
 
 /// Replace `path` with `bytes` durably, creating its directory if needed.

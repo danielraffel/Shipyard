@@ -6528,15 +6528,18 @@ only its own provisional line. On restart, `settle_intents` can release the
 reservation from the durable void even if the refusal receipt was never saved.
 A saved dequeue receipt produces a correlated `defect-fix-confirmed` row
 in the shared removal ledger. The steward retries an unpublished confirmation
-on restart. This gives `shipyard who` the same attribution with
-`--ledger` and `--state-dir` overrides.
+on restart. Admission and `shipyard who` honor a later confirmation for the
+same repository, PR, head, and intent, including with `--ledger` and
+`--state-dir` overrides. A later correlated void still retracts the intent.
 A local spawn failure is definitive when the transport knows the command did
 not start.
 `[merge_queue] dequeue_doomed_groups` (`EjectionGuards::dequeue_doomed_groups`,
 default dry-run with a merge queue, typo keeps dry-run in
 `dequeue_doomed_groups_error`): `decide` dequeues doomed entries only, after a
 guarded read verifies the PR head, queue entry, and current required check
-and App binding. A reported failure also requires live `ALLGREEN` grouping,
+and App binding. An absent context requires the same full set of required
+check and App bindings used to decide whether its producer was independent.
+A reported failure also requires live `ALLGREEN` grouping,
 a fresh result, and the same queue prefix. Each path checks the entry identity
 again after its policy and result reads, then calls the shared guarded dequeue
 writer (audit `defect-fix`). GitHub
@@ -6554,9 +6557,9 @@ read, live head after revalidation) and drops the row from the native-arm
 backstop's reports. Confirmed rows read `defect_fix_removed:<reason>` with
 repair as the next actor. An unresolved intent reads
 `defect_fix_removal_pending` and keeps admission held for the steward.
-`shipyard who` uses correlated steward records only with a matching
-confirmation from that host's default steward ledger and excludes voided
-attempts.
+`shipyard who` also accepts a matching receipt from that host's default
+steward ledger. Both appenders lock the removal log and repair a torn final
+line before writing the next record.
 Missing file = no record; unreadable = honour `StewardLedger.removal_ledger`
 (last good read) and, within `FRESH_ERROR_MINUTES` (30) of it, hold a head
 whose latest queue removal is after that read (`defect_fix_ledger_unjudged`,

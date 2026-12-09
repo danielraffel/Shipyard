@@ -187,8 +187,14 @@ fn defect_fix_block(
     ledger: &StewardLedger,
 ) -> Option<String> {
     let reading = context.defect_fix?;
-    let removal = reading.blocking(&context.observation.repo, pr.fact.number, &pr.fact.head_sha)?;
-    Some(super::defect_fix_removals::refusal(removal, ledger).0)
+    reading
+        .refusal(
+            &context.observation.repo,
+            pr.fact.number,
+            &pr.fact.head_sha,
+            ledger,
+        )
+        .map(|(token, _)| token)
 }
 
 /// Read the exact-head approval gate for `pr`'s census head: reviewer policy,

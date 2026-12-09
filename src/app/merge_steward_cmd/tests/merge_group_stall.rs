@@ -261,6 +261,7 @@ fn doomed_pass(mode: PoisonHold) -> StallPass {
     );
     StallPass {
         mode,
+        observed_required: required().into_iter().collect(),
         entries: BTreeMap::from([(
             406,
             Entry {

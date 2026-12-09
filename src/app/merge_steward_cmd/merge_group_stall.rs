@@ -74,7 +74,7 @@
 //! void only that intent's provisional ledger line. `dry-run` reports
 //! `would_dequeue_doomed_group`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use chrono::{DateTime, Utc};
@@ -798,6 +798,8 @@ pub(super) struct AheadGroup {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub(super) struct StallPass {
     pub(super) mode: PoisonHold,
+    #[serde(skip)]
+    pub(super) observed_required: BTreeSet<RequiredCheck>,
     pub(super) entries: BTreeMap<u64, Entry>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) other_doomed: BTreeMap<u64, Vec<FailedProducer>>,
@@ -996,6 +998,7 @@ pub(super) fn observe(
 ) -> StallPass {
     let mut pass = StallPass {
         mode,
+        observed_required: observation.required_checks.iter().cloned().collect(),
         ..StallPass::default()
     };
     if !observation.merge_queue {
@@ -1202,7 +1205,7 @@ pub(super) fn annotate_defect_fix(
     ledger: &StewardLedger,
     reports: &mut [PrReport],
 ) {
-    use super::defect_fix_removals::{PENDING, refusal};
+    use super::defect_fix_removals::PENDING;
 
     for report in reports.iter_mut() {
         let mut tokens = report.mutation.as_deref().unwrap_or_default().split(',');
@@ -1211,14 +1214,14 @@ pub(super) fn annotate_defect_fix(
             || tokens.any(|part| {
                 part.starts_with("defect_fix_removed:") || part == "defect_fix_ledger_unjudged"
             });
-        let removal = reading.blocking(repo, report.number, &report.head_sha);
+        let refusal = reading.refusal(repo, report.number, &report.head_sha, ledger);
         let would_refuse =
-            matches!(report.decision, StewardDecision::ArmMergeQueue) && removal.is_some();
+            matches!(report.decision, StewardDecision::ArmMergeQueue) && refusal.is_some();
         if !refused && !would_refuse {
             continue;
         }
-        let (token, detail) = match removal {
-            Some(removal) => refusal(removal, ledger),
+        let (token, detail) = match refusal {
+            Some(refusal) => refusal,
             None if explicitly_pending => (
                 PENDING.to_owned(),
                 "Dequeue outcome unresolved. Admission is held pending reconciliation.".to_owned(),
@@ -1698,6 +1701,7 @@ pub(super) struct DequeueTarget<'a> {
     pub(super) entry_id: &'a str,
     pub(super) entry: &'a Entry,
     pub(super) failed: &'a FailedProducer,
+    observed_required: &'a BTreeSet<RequiredCheck>,
 }
 
 #[derive(Clone, Debug)]
@@ -1930,6 +1934,7 @@ pub(super) fn decide(
                     entry_id: &entry_id,
                     entry,
                     failed,
+                    observed_required: &pass.observed_required,
                 },
                 removal_reason(failed),
                 &intent_id,
@@ -2380,6 +2385,11 @@ pub(super) fn guarded_dequeue_refusal(
             "guarded required check binding changed for `{}`",
             target.failed.context
         ));
+    }
+    if !target.failed.reported
+        && required.into_iter().collect::<BTreeSet<_>>() != *target.observed_required
+    {
+        return Some("guarded required check inventory changed for the absent context".to_owned());
     }
     if target.failed.reported
         && !grouping
