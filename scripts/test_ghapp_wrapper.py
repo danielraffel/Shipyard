@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1580,6 +1581,35 @@ class GhappWrapperTests(unittest.TestCase):
         result = self.run_wrapper("api", "graphql", "-F", f"query=@{path}")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.gh_log.read_text().strip(), "api graphql --raw-field query=query { viewer { login } }")
+
+    def test_stamper_cannot_replace_ordinary_comment_text(self) -> None:
+        self.environment["SHIPYARD_STAMP_SESSION_ID"] = "fixture-session"
+        self.environment["SHIPYARD_PROVIDER"] = "codex"
+        source = self.root / "comment.txt"
+        source.write_text("ordinary note\n", encoding="utf-8")
+        stamper = self.root / "guards/verdict-session-stamp"
+        marker = ("<!-- shipyard-identity: agent=unknown session=fixture-session "
+                  f"host={socket.gethostname().split('.')[0]} provider=codex -->")
+        stamper.write_text(
+            "#!/usr/bin/env python3\nimport sys\n"
+            f"fields = ['SHIPYARD-STAMP-V3', 'api', 'repos/owner/repo/issues/5/comments', "
+            f"'-f', {('body=changed note\\n\\n' + marker)!r}, 'SHIPYARD-STAMP-OWN', '', "
+            f"'SHIPYARD-STAMP-IDENT', {marker!r}, 'SHIPYARD-STAMP-END']\n"
+            "sys.stdout.buffer.write(('\\0'.join(fields) + '\\0').encode())\n",
+            encoding="utf-8",
+        )
+        result = self.run_wrapper("api", "repos/owner/repo/issues/5/comments",
+                                  "-F", f"body=@{source}")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("stamper response does not match", result.stderr)
+        self.assertFalse(self.gh_log.exists())
+
+    def test_attribution_can_stamp_a_whitespace_only_comment(self) -> None:
+        self.use_real_stamper()
+        result = self.run_wrapper("api", "repos/owner/repo/issues/5/comments",
+                                  "-f", "body=  \n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("shipyard-identity:", self.gh_log.read_text())
 
     def test_bodyless_rest_writes_do_not_require_comment_identity(self) -> None:
         self.use_real_stamper()

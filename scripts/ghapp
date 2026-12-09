@@ -2332,12 +2332,62 @@ import sys
 
 snapshot, own, legacy, identity, ident = sys.argv[3:]
 bodies = []
+original_bodies = []
+outgoing_bodies = []
 verdict = re.compile(
     r'[ \t]*(?:reviewed:[ \t]*|(?:verdict:[ \t]*(APPROVE|HOLD)|'
     r'adversarial-ruling:[ \t]*(OK|FIX-FIRST|BLOCK))[ \t]+head:[ \t]*)'
     r'([a-f0-9]{40}|[a-f0-9]{64})[ \t]*'
 )
 hook_hold = re.compile(r'\s*verdict:\s*HOLD\s+head:\s*([a-fA-F0-9]{40}|[a-fA-F0-9]{64})\s*')
+session_stamp = re.compile(r'<!--\s*session\s*:.*?-->', re.DOTALL | re.IGNORECASE)
+identity_stamp = re.compile(r'<!--\s*shipyard-identity\s*:.*?-->', re.DOTALL | re.IGNORECASE)
+fence = re.compile(r'^ {0,3}(`{3,}|~{3,})')
+claim = re.compile(r'^\s*repair-claim-taken\s*:', re.MULTILINE | re.IGNORECASE)
+
+def strip_stamps(text):
+    while True:
+        lines = [line for line in text.split('\n')
+                 if not (session_stamp.search(line) and not session_stamp.sub('', line).strip())]
+        stripped = session_stamp.sub('', '\n'.join(lines))
+        stripped = identity_stamp.sub('', stripped)
+        if stripped == text:
+            return text
+        text = stripped
+
+def attribution(text):
+    clean = strip_stamps(text)
+    lines = clean.splitlines()
+    index = max((i for i, line in enumerate(lines) if line.strip()), default=len(lines))
+    final = lines[index] if index < len(lines) else ''
+    verdictish = verdict.fullmatch(final) or hook_hold.fullmatch(final) or claim.search(clean)
+    if not verdictish and identity:
+        text = clean.rstrip('\r\n')
+        opened = None
+        for line in text.splitlines():
+            match = fence.match(line)
+            if not match:
+                continue
+            mark = match.group(1)
+            if opened is None:
+                opened = mark
+            elif mark[0] == opened[0] and len(mark) >= len(opened) \
+                    and not line.strip().strip(mark[0]):
+                opened = None
+        if opened is not None:
+            text += '\n' + opened
+        transformed = text + ('\n\n' if text else '') + identity \
+            + ('\n' if clean[-1:] in ('\n', '\r') else '')
+        return (clean, transformed)
+    if not verdictish:
+        return (clean,)
+    markers = [marker for marker in (identity, legacy) if marker]
+    out = '\n'.join([*lines[:index], *markers, *lines[index:]])
+    transformed = out + ('\n' if clean[-1:] in ('\n', '\r') else '')
+    candidates = [transformed]
+    if identity:
+        candidates.append(identity + '\n' + text)
+    return tuple(candidates)
 
 def read_body(path):
     return pathlib.Path(path).read_text(encoding='utf-8', errors='surrogateescape')
@@ -2347,6 +2397,9 @@ def body(value, outgoing):
         raise ValueError('nonstring body')
     if outgoing:
         bodies.append(value)
+        outgoing_bodies.append(value)
+    else:
+        original_bodies.append(value)
     last = next((line for line in reversed(value.splitlines()) if line.strip()), '')
     if match := verdict.fullmatch(last):
         return ('body', match[1] or match[2] or 'APPROVE', match[3])
@@ -2469,6 +2522,11 @@ try:
         snapshot = ""
     if normalize(original, False) != normalize(outgoing, True):
         raise ValueError('option rewrite')
+    if len(original_bodies) != len(outgoing_bodies) or any(
+            not any(strip_stamps(actual) == strip_stamps(candidate)
+                    for candidate in attribution(expected))
+            for expected, actual in zip(original_bodies, outgoing_bodies)):
+        raise ValueError('body rewrite')
     expected = identity if ident != '-' else ''
     for text in bodies:
         lines = [line for line in text.splitlines() if line.strip()]
