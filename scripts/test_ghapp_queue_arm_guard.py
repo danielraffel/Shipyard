@@ -32,8 +32,9 @@ class ApiFieldAgreement(unittest.TestCase):
     def test_effective_api_help_controls_whether_the_arm_guard_classifies(self) -> None:
         endpoint = "repos/o/r/issues"
         for options, classifies in (
-            (["--help", "-h=F"], True),
-            (["-h=F", "--help"], False),
+            (["--help", "--help=F"], True),
+            (["--help=F", "--help"], False),
+            (["-h=F", "--help=false"], False),
             (["--help=invalid", "--help=false"], False),
             (["--jq", "--help"], True),
         ):

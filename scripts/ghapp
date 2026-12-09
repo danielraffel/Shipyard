@@ -915,7 +915,7 @@ while [[ "$grammar_argument_index" -lt "$grammar_argument_count" ]]; do
     if [[ "$command_name" == api ]]; then
         case "$argument" in
             --help|-h) grammar_api_help=1; continue ;;
-            --help=*|-h=*)
+            --help=*)
                 # pflag uses strconv.ParseBool and stops at the first invalid value.
                 case "${argument#*=}" in
                     1|t|T|true|TRUE|True) grammar_api_help=1 ;;
@@ -1313,7 +1313,7 @@ if [[ "${1:-}" == "api" ]]; then
             --hostname=*) set_route_host "${argument#--hostname=}" ;;
             --cache=*|-F*|--field=*|-H*|--header=*|--input=*|-q*|--jq=*|-X*|--method=*|-p*|--preview=*|-f*|--raw-field=*|-t*|--template=*) ;;
             -i|-i=*|--include|--include=*|--paginate|--paginate=*|--silent|--silent=*|\
-            --slurp|--slurp=*|--verbose|--verbose=*|-h|-h=*|--help|--help=*) ;;
+            --slurp|--slurp=*|--verbose|--verbose=*|-h|--help|--help=*) ;;
             --)
                 ;;
             -*)
@@ -2201,7 +2201,7 @@ ghapp_parse_api_request() {
                 --jq|-q|--template|-t|--preview|-p|--hostname|--cache)
                     next="$argument"; continue ;;
                 -i|-i=*|--include|--include=*|--paginate|--paginate=*|--silent|--silent=*|\
-                --slurp|--slurp=*|--verbose|--verbose=*|--allow-escape-sequences|-h|-h=*|--help|--help=*) continue ;;
+                --slurp|--slurp=*|--verbose|--verbose=*|--allow-escape-sequences|-h|--help|--help=*) continue ;;
                 --*=*) flag="${argument%%=*}"; value="${argument#*=}" ;;
                 -[XfFHqtp]?*) flag="${argument:0:2}"; value="${argument:2}"; value="${value#=}" ;;
                 -*) ghapp_api_uncertain=1; continue ;;

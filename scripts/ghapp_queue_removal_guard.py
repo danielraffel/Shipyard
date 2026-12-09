@@ -76,7 +76,9 @@ def _arguments(args: tuple[str, ...], extra: frozenset[str] = frozenset()) -> tu
                     raise GuardError(f"unmodeled PR option {arg}")
             if api:
                 if flag in ("-h", "--help"):
-                    if not equals or value in _GO_TRUE:
+                    if flag == "-h" and equals:
+                        value = ""
+                    elif not equals or value in _GO_TRUE:
                         value = "true"
                     elif value in _GO_FALSE:
                         value = "false"

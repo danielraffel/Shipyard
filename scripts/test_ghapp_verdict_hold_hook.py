@@ -374,7 +374,7 @@ class VerdictHoldHook(unittest.TestCase):
     def test_api_false_help_and_help_operands_leave_hold_detection_active(self) -> None:
         endpoint = "repos/o/r/issues/7/comments"
         fields = ["-f", f"body=verdict: HOLD head:{HEAD}"]
-        for flags in (["--help=true", "--help=0"], ["--help", "-h=F"], ["--jq", "-h"]):
+        for flags in (["--help=true", "--help=0"], ["--help", "--help=F"], ["--jq", "-h"]):
             with self.subTest(flags=flags):
                 self.calls.unlink(missing_ok=True)
                 result = self.run_hook(

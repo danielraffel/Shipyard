@@ -513,7 +513,7 @@ def _canonical(args: list[str], start: int, value_flags: frozenset[str] | set[st
             break
         option, separator, attached = arg.partition("=")
         if api_boolean_values and separator and option in boolean_flags:
-            if attached not in _API_BOOL_VALUES:
+            if option == "-h" or attached not in _API_BOOL_VALUES:
                 raise ValueError(f"{option} has an invalid boolean value")
             out.append((option, None))
             continue

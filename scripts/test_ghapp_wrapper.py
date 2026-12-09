@@ -598,7 +598,7 @@ class GhappWrapperTests(unittest.TestCase):
             "with open(os.environ['GH_ENV_LOG'], 'w') as log:\n"
             "    json.dump(tokens, log)\n"
             "for arg in sys.argv[2:]:\n"
-            "    if arg in ('--paginate=invalid', '--help=TrUe', '--help=', '-h=invalid'):\n"
+            "    if arg in ('--paginate=invalid', '--help=TrUe', '--help='):\n"
             "        sys.exit('invalid boolean: ' + arg)\n"
             "print('API help' if not tokens else 'authenticated API')\n",
             encoding="utf-8",
@@ -614,14 +614,13 @@ class GhappWrapperTests(unittest.TestCase):
             ([endpoint, "-F", "body=@absent file.txt", "--help"], "", False),
             ([endpoint, "--help=false", "--help=true"], "", False),
             ([endpoint, "--help=true", "--help=false"], "", True),
-            ([endpoint, "--help=false", "-h=T"], "", False),
-            ([endpoint, "-h", "-h=0"], "", True),
+            ([endpoint, "--help=false", "--help=T"], "", False),
+            ([endpoint, "-h", "--help=0"], "", True),
             ([endpoint, "--help=T", "--", "--help=false"], "", False),
             ([endpoint, "--jq=-h"], "", True),
             ([endpoint, "--help", "--paginate=invalid"], "--paginate=invalid", False),
             ([endpoint, "--help=TrUe", "--help=false"], "--help=TrUe", False),
             ([endpoint, "--help=", "-h"], "--help=", False),
-            ([endpoint, "-h=invalid"], "-h=invalid", False),
         ]
         cases.extend(([endpoint, f"--help={value}"], "", False)
                      for value in ("1", "t", "T", "true", "TRUE", "True"))
@@ -665,11 +664,20 @@ class GhappWrapperTests(unittest.TestCase):
     def test_api_explicit_false_help_before_endpoint_routes_to_its_repo(self) -> None:
         self.use_real_stamper()
         self.environment["GH_REPO"] = "ambient/wrong"
-        args = ("api", "-h=F", "repos/o/r/issues")
+        args = ("api", "--help=F", "repos/o/r/issues")
         result = self.run_wrapper(*args)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--repo o/r", self.helper_log.read_text())
         self.assertEqual(self.gh_log.read_text().strip(), " ".join(args))
+
+    def test_api_attached_short_help_stops_before_credentials(self) -> None:
+        for flags in (("-h=F",), ("--help", "-h=false"), ("-h=0", "--help=false")):
+            with self.subTest(flags=flags):
+                result = self.run_wrapper("api", *flags, "repos/o/r/issues")
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertIn("outside privileged grammar", result.stderr)
+                self.assertFalse(self.helper_log.exists())
+                self.assertFalse(self.gh_log.exists())
 
     def test_api_explicit_boolean_read_passes_both_queue_guards(self) -> None:
         self.use_real_stamper()
