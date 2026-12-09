@@ -163,6 +163,7 @@ struct Pass<'a> {
     deadline: Option<std::time::Instant>,
     census: Option<&'a dyn Fn(DateTime<Utc>) -> Vec<StewardRun>>,
     read_page_pr: Option<&'a dyn Fn(u64) -> Result<Value, String>>,
+    marker_socket_allowed: Option<&'a dyn Fn(&str) -> Result<bool, String>>,
     autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control,
 }
 
@@ -219,6 +220,7 @@ impl Pass<'_> {
             state_dir: Some(&state_dir),
             page_lead,
             read_page_pr: self.read_page_pr.unwrap_or(&|_| Ok(unowned_live_pr())),
+            marker_socket_allowed: self.marker_socket_allowed.unwrap_or(&|_| Ok(false)),
             now: self.now,
             deadline: self.deadline,
             completed_merge_group_runs: self.census,
@@ -260,6 +262,7 @@ fn pass(temp: &tempfile::TempDir, prs: Vec<ObservedPr>, reports: Vec<PrReport>) 
         deadline: None,
         census: None,
         read_page_pr: None,
+        marker_socket_allowed: None,
         autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
     }
 }
@@ -1130,6 +1133,128 @@ fn page_owner_read_is_capped_and_shared_across_pending_levels() {
 }
 
 #[test]
+fn body_marker_socket_is_checked_and_never_saved_as_a_local_registration() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "merge_state:DIRTY", Some(120))],
+    );
+    let read = |_| {
+        let mut live = unowned_live_pr();
+        live["body"] =
+            json!("<!-- shipyard-owner: host=m5 surface=surface:owner socket=/unchecked.sock -->");
+        Ok(live)
+    };
+    let checked = std::cell::Cell::new(false);
+    let socket = |value: &str| {
+        checked.set(true);
+        Ok(value == "/allowed.sock")
+    };
+    pass.read_page_pr = Some(&read);
+    pass.marker_socket_allowed = Some(&socket);
+    let result = pass.run_with_page(&mut established(), &FakeActs::default(), &|_, _, _, _| {
+        panic!("marker owner should receive the notice")
+    });
+    assert!(checked.get());
+    assert_eq!(result.overdue[0].owner.route, "relay");
+    assert!(crate::owner_registry::load(&temp.path().join("state"), "owner/repo", 1).is_none());
+}
+
+#[test]
+fn removed_or_released_body_marker_restores_direct_lead_page() {
+    for body in [
+        "",
+        "<!-- shipyard-owner: host=m5 surface=surface:owner released=true -->",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut pass = pass(
+            &temp,
+            vec![pr(1, None, None, &[])],
+            vec![report(1, "merge_state:DIRTY", Some(120))],
+        );
+        let current = std::cell::RefCell::new(
+            "<!-- shipyard-owner: host=m5 surface=surface:owner -->".to_owned(),
+        );
+        let read = |_| {
+            let mut live = unowned_live_pr();
+            live["body"] = json!(current.borrow().clone());
+            Ok(live)
+        };
+        pass.read_page_pr = Some(&read);
+        let page = |_: &str, _: &str, _: &mut Routes, _: SendGuard<'_>| Ok("cmux".to_owned());
+        let first = pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+        assert_eq!(first.overdue[0].owner.route, "relay");
+        let old_marker = crate::owner_registry::parse_marker(
+            "owner/repo",
+            1,
+            "<!-- shipyard-owner: host=m5 surface=surface:owner socket=/unchecked.sock -->",
+        )
+        .unwrap();
+        crate::owner_registry::save(&temp.path().join("state"), &old_marker).unwrap();
+        *current.borrow_mut() = body.to_owned();
+        pass.now += chrono::Duration::minutes(120);
+        let second =
+            pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
+        assert!(
+            second
+                .overdue
+                .iter()
+                .any(|row| row.level == 4 && row.page_state == Some("delivered"))
+        );
+    }
+}
+
+#[test]
+fn failed_owner_probes_rotate_without_clearing_pending_pages() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        (1..=6).map(|n| pr(n, None, None, &[])).collect(),
+        (1..=6).map(|n| report(n, "no_verdict", Some(80))).collect(),
+    );
+    let reads = RefCell::new(Vec::new());
+    let read = |number: u64| {
+        reads.borrow_mut().push(number);
+        if number < 6 {
+            Err("HTTP 502".to_owned())
+        } else {
+            Ok(unowned_live_pr())
+        }
+    };
+    pass.read_page_pr = Some(&read);
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    let first = pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+    assert_eq!(reads.borrow().as_slice(), &[1, 2, 3, 4, 5]);
+    assert_eq!(first.pending_lead_pages.len(), 6);
+    reads.borrow_mut().clear();
+    let second = pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
+    assert!(reads.borrow().contains(&6));
+    assert_eq!(second.pending_lead_pages.len(), 5);
+}
+
+#[test]
+fn null_rest_body_is_an_unowned_open_pr() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "no_verdict", Some(80))],
+    );
+    let read = |_| {
+        let mut live = unowned_live_pr();
+        live["body"] = Value::Null;
+        Ok(live)
+    };
+    pass.read_page_pr = Some(&read);
+    let page = |_: &str, _: &str, _: &mut Routes, _: SendGuard<'_>| Ok("cmux".to_owned());
+    let result = pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+    assert_eq!(result.overdue[0].page_state, Some("delivered"));
+}
+
+#[test]
 fn dwell_lead_older_pending_level_survives_a_new_escalation() {
     let temp = tempfile::tempdir().unwrap();
     let mut pass = pass(
@@ -1219,7 +1344,7 @@ fn dwell_lead_defers_to_a_new_owner_at_the_same_or_higher_level() {
             assert!(runner.calls.borrow().is_empty());
             pass.now += chrono::Duration::minutes(1);
         }
-        assert_eq!(owner_reads.get(), 1);
+        assert_eq!(owner_reads.get(), 2);
     }
 }
 
@@ -2020,6 +2145,31 @@ fn quota_deferred_base_alarm_does_not_read_census_until_capacity() {
                 && row.blocked_on == "base_stalled:macOS merge gate")
     );
     assert_eq!(reads.get(), 1);
+}
+
+#[test]
+fn level_one_base_page_checks_waiting_pr_head_and_keeps_base_incident_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut queued = pr(1, Some("SUCCESS"), Some("SUCCESS"), &[]);
+    queued.fact.queue_position = Some(0);
+    let mut pass = pass(&temp, vec![queued], vec![report(1, "queued", None)]);
+    let base = "a".repeat(40);
+    pass.observation.base_sha = Some(base.clone());
+    pass.dwell_policy.page_lead_from_level = 1;
+    let mut ledger = established();
+    pass.run(&mut ledger, &FakeActs::default());
+    pass.now += chrono::Duration::minutes(61);
+    let read = |_| Ok(unowned_live_pr());
+    pass.read_page_pr = Some(&read);
+    let page = |_: &str, _: &str, _: &mut Routes, _: SendGuard<'_>| Ok("cmux".to_owned());
+    let result = pass.run_with_page(&mut ledger, &FakeActs::default(), &page);
+    let base_row = result
+        .overdue
+        .iter()
+        .find(|row| row.state == DwellState::BaseStalled)
+        .unwrap();
+    assert_eq!(base_row.head, base);
+    assert_eq!(base_row.page_state, Some("delivered"));
 }
 
 #[test]

@@ -1781,6 +1781,26 @@ fn a_bounded_read_retry_never_outlives_the_deadline() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn slow_page_owner_read_uses_remaining_shared_deadline() {
+    let temp = tempfile::tempdir().expect("temp");
+    let actions = fake_gh(&temp, "sleep 30; printf '%s' '{\"body\":null}'");
+    let started = Instant::now();
+    let result = crate::app::merge_steward_cmd::cancellation::read_page_pr_before(
+        &actions,
+        "owner/repo",
+        1,
+        Some(started + Duration::from_secs(1)),
+    );
+    assert!(result.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 #[test]
 fn check_observation_retries_only_transient_http_with_bounded_backoff() {
     use crate::app::merge_steward_cmd::observation::retry_check_observation;

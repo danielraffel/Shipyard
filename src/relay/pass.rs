@@ -184,6 +184,16 @@ fn adopt_owner(tracked: &mut Tracked, candidate: OwnerRecord) {
     tracked.owner = Some(owner_registry::newest(tracked.owner.take(), candidate));
 }
 
+fn check_marker_socket(record: &mut OwnerRecord, config: &RelayConfig) {
+    if record
+        .cmux_socket
+        .as_ref()
+        .is_some_and(|socket| !config.sockets.contains(socket))
+    {
+        record.cmux_socket = None;
+    }
+}
+
 /// Adopt the owner a body marker names. The marker is text anyone who can
 /// edit the body wrote: its time is clamped to now, its socket kept only
 /// when it is a configured one, and a store record on this host wins a tie.
@@ -194,13 +204,7 @@ fn adopt_marker(
     config: &RelayConfig,
     now: DateTime<Utc>,
 ) {
-    if record
-        .cmux_socket
-        .as_ref()
-        .is_some_and(|socket| !config.sockets.contains(socket))
-    {
-        record.cmux_socket = None;
-    }
+    check_marker_socket(&mut record, config);
     tracked.owner = Some(owner_registry::reconcile_marker(
         tracked.owner.take(),
         record,
@@ -218,6 +222,9 @@ fn run_repo(
 ) -> Result<(), String> {
     // Owners registered on this host.
     for record in owner_registry::load_repo(input.state_dir, repo) {
+        if record.source == owner_registry::Source::BodyMarker {
+            continue;
+        }
         let entry = state
             .prs
             .entry(key(repo, record.pr))
@@ -227,6 +234,17 @@ fn run_repo(
                 ..Tracked::default()
             });
         adopt_owner(entry, record);
+    }
+    for tracked in state
+        .prs
+        .values_mut()
+        .filter(|tracked| tracked.repo == repo)
+    {
+        if let Some(owner) = &mut tracked.owner
+            && owner.source == owner_registry::Source::BodyMarker
+        {
+            check_marker_socket(owner, input.config);
+        }
     }
     let live: Vec<u64> = state
         .prs

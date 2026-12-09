@@ -18,6 +18,20 @@ use super::{
     },
 };
 
+pub(super) fn read_page_pr_before(
+    actions: &GitHubActions,
+    repo: &str,
+    number: u64,
+    deadline: Option<std::time::Instant>,
+) -> Result<serde_json::Value, String> {
+    super::observation::gh_json_before(
+        actions,
+        &["api".to_owned(), format!("repos/{repo}/pulls/{number}")],
+        "page owner",
+        deadline.unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(10)),
+    )
+}
+
 /// The admission policy a pass applies to `observation`: the repository's
 /// merge path and required checks, the pass's labels and approval context,
 /// and the base's ejection guards. Shared by the tick and the ready-on-event
@@ -563,13 +577,20 @@ pub(super) fn apply_repo_plan(
         state_dir: mutation_control.map(|control| control.state_dir.as_path()),
         page_lead: &page_lead,
         read_page_pr: &|number| {
-            let raw = actions
-                .run_gh(&[
-                    "api".to_owned(),
-                    format!("repos/{}/pulls/{number}", observation.repo),
-                ])
-                .map_err(|error| error.to_string())?;
-            serde_json::from_str(&raw).map_err(|error| error.to_string())
+            read_page_pr_before(actions, &observation.repo, number, args.pass_deadline)
+        },
+        marker_socket_allowed: &|socket| {
+            let config = relay
+                .get_or_init(|| {
+                    let dir = global_dir
+                        .or_else(|| mutation_control.map(|control| control.global_dir.as_path()))
+                        .ok_or_else(|| "no machine config directory".to_owned())?;
+                    crate::app::owner_cmd::machine_relay_config_from_dir(dir)
+                        .map_err(|error| error.message)
+                })
+                .as_ref()
+                .map_err(Clone::clone)?;
+            Ok(config.sockets.iter().any(|allowed| allowed == socket))
         },
         now: Utc::now(),
         deadline: args.pass_deadline,

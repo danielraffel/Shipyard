@@ -1537,6 +1537,29 @@ fn a_marker_cannot_outrank_by_a_future_time_or_name_an_unknown_socket() {
     assert!(h2.state.prs.values().next().unwrap().owner.is_none());
 }
 
+#[test]
+fn a_saved_body_marker_is_not_a_trusted_local_registration() {
+    let pr = Pr::open(5);
+    let mut h = Harness::new(
+        std::slice::from_ref(&pr),
+        FakeCmux::with(&[("m5", "/tmp/cmux-nightly.sock", "S")]),
+    );
+    let mut saved = owner(5, "m5", "S");
+    saved.source = Source::BodyMarker;
+    saved.cmux_socket = Some("/tmp/attacker.sock".to_owned());
+    h.own(&saved);
+    h.pass(0, Mode::Send);
+    assert!(h.state.prs.values().next().unwrap().owner.is_none());
+
+    h.gh.open_bodies
+        .borrow_mut()
+        .insert(5, owner_registry::render_marker(&saved));
+    h.pass(1, Mode::Send);
+    let current = h.state.prs.values().next().unwrap().owner.clone().unwrap();
+    assert_eq!(current.source, Source::BodyMarker);
+    assert_eq!(current.cmux_socket, None);
+}
+
 /// A harness whose repository has a lead on m1 and one open pull request
 /// that nobody registered (no marker, no stored record).
 fn unowned_harness(pr: &Pr, with_lead: bool) -> Harness {

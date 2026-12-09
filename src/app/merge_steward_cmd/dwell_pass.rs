@@ -42,7 +42,7 @@ use crate::merge_steward::dwell::{
 };
 use crate::merge_steward::next_admit::{self, OthersState, RankInput, Ranked};
 use crate::merge_steward::selected_required_check;
-use crate::owner_registry;
+use crate::owner_registry::{self, Source};
 use crate::relay::config::{Mode, RelayConfig};
 use crate::relay::transport::{CmuxRunner, DEADLINE_SPENT, Routes, SendGuard};
 
@@ -126,6 +126,9 @@ pub(crate) struct OverdueRecord {
     pub blocked_on: String,
     /// The head.
     pub head: String,
+    /// Waiting PR head for a base incident; `head` remains the base key.
+    #[serde(skip)]
+    pub observed_pr_head: Option<String>,
     /// When it entered the state.
     pub entered_at: DateTime<Utc>,
     /// Minutes in the state.
@@ -299,6 +302,8 @@ pub(super) struct DwellInput<'a> {
     pub page_lead: &'a LeadPage<'a>,
     /// Live PR read for a capped direct page candidate, after native arming.
     pub read_page_pr: &'a dyn Fn(u64) -> Result<Value, String>,
+    /// Apply the relay's configured socket allowlist to body markers.
+    pub marker_socket_allowed: &'a dyn Fn(&str) -> Result<bool, String>,
     pub now: DateTime<Utc>,
     /// Shared deadline for GitHub-writing acts and relay operations.
     pub deadline: Option<Instant>,
@@ -802,14 +807,25 @@ fn page_escalations(
     repo_key: &str,
     rows: &mut Vec<OverdueRecord>,
 ) {
-    let pending = &ledger.dwell[repo_key].pending_lead_pages;
-    if pending.is_empty() {
-        return;
-    }
+    let state = &ledger.dwell[repo_key];
+    let pending = &state.pending_lead_pages;
     let mut retries = Vec::new();
     let mut pages = Vec::new();
+    let mut replays = Vec::new();
     for (index, row) in rows.iter().enumerate().filter(|(_, row)| row.page_lead) {
-        for page in pending.range(page_levels(&page_key(row), u32::MAX)) {
+        let key = page_key(row);
+        let range = page_levels(&key, u32::MAX);
+        if pending.range(range.clone()).next().is_none()
+            && row.owner.role == "author"
+            && state
+                .owner_relay_pages
+                .range(range.clone())
+                .next()
+                .is_some()
+        {
+            replays.push((index, key));
+        }
+        for page in pending.range(range) {
             if page.level == row.level {
                 pages.push((index, page.clone()));
             } else {
@@ -833,18 +849,36 @@ fn page_escalations(
     pages.sort_by_key(|(_, page)| probed.contains(page));
     let mut routes = Routes::new();
     let mut owner_reads = BTreeMap::new();
-    for (index, (row_index, page)) in pages.into_iter().enumerate() {
+    for (index, (row_index, page, replay)) in pages
+        .into_iter()
+        .map(|(row, page)| (row, page, false))
+        .chain(replays.into_iter().map(|(row, page)| (row, page, true)))
+        .enumerate()
+    {
         if index >= MAX_PAGES_PER_PASS {
             rows[row_index].page_undelivered = Some("page_deferred".to_owned());
             rows[row_index].page_state = Some("deferred");
             continue;
         }
-        if !ledger.dwell[repo_key].pending_lead_pages.contains(&page) {
+        if !replay && !ledger.dwell[repo_key].pending_lead_pages.contains(&page) {
             continue;
         }
+        let live_head = rows[row_index]
+            .observed_pr_head
+            .as_deref()
+            .unwrap_or(&rows[row_index].head);
+        let can_probe = !super::pass_budget::deadline_passed(input.deadline);
         let owner = owner_reads
-            .entry((rows[row_index].pr, rows[row_index].head.clone()))
-            .or_insert_with(|| read_page_owner(input, rows[row_index].pr, &rows[row_index].head));
+            .entry((rows[row_index].pr, live_head.to_owned()))
+            .or_insert_with(|| read_page_owner(input, rows[row_index].pr, live_head));
+        if can_probe && !replay {
+            ledger
+                .dwell
+                .get_mut(repo_key)
+                .expect("dwell state inserted")
+                .probed_lead_pages
+                .insert(page.clone());
+        }
         match owner {
             Ok(Some(owner)) => {
                 transfer_page_to_owner(ledger, repo_key, rows, row_index, &page, owner);
@@ -855,17 +889,10 @@ fn page_escalations(
                 rows[row_index].page_undelivered = Some(reason.clone());
                 continue;
             }
+            Ok(None) if replay => continue,
             Ok(None) => {}
         }
         let row = &mut rows[row_index];
-        if !super::pass_budget::deadline_passed(input.deadline) {
-            ledger
-                .dwell
-                .get_mut(repo_key)
-                .expect("dwell state inserted")
-                .probed_lead_pages
-                .insert(page.clone());
-        }
         let result = page_escalation(input, ledger, repo_key, row, &page, &mut routes);
         match result {
             Ok(transport) => {
@@ -896,26 +923,27 @@ fn read_page_owner(
         (input.read_page_pr)(number).map_err(|error| format!("page owner unreadable: {error}"))?;
     live_pr_open_at_head(&live, head)
         .map_err(|error| format!("page no longer current: {error}"))?;
-    let body = live
-        .get("body")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "page owner body unreadable".to_owned())?;
+    let body = match live.get("body") {
+        Some(Value::String(body)) => body.as_str(),
+        Some(Value::Null) => "",
+        _ => return Err("page owner body unreadable".to_owned()),
+    };
     let local = input
         .state_dir
-        .and_then(|dir| owner_registry::load(dir, &input.observation.repo, number));
-    let owner = match owner_registry::parse_marker(&input.observation.repo, number, body) {
-        Some(marker) => Some(owner_registry::reconcile_marker(local, marker, input.now)),
-        None => local,
+        .and_then(|dir| owner_registry::load(dir, &input.observation.repo, number))
+        .filter(|record| record.source != Source::BodyMarker);
+    let mut marker = owner_registry::parse_marker(&input.observation.repo, number, body);
+    if let Some(record) = &mut marker {
+        if let Some(socket) = &record.cmux_socket
+            && !(input.marker_socket_allowed)(socket)?
+        {
+            record.cmux_socket = None;
+        }
     }
-    .filter(|record| !record.released);
-    if let Some(owner) = &owner {
-        let state_dir = input
-            .state_dir
-            .ok_or_else(|| "page owner store unavailable".to_owned())?;
-        owner_registry::save(state_dir, owner)
-            .map_err(|error| format!("page owner not persisted: {error}"))?;
-    }
-    Ok(owner)
+    Ok(marker
+        .map(|marker| owner_registry::reconcile_marker(local.clone(), marker, input.now))
+        .or(local)
+        .filter(|record| !record.released))
 }
 
 fn transfer_page_to_owner(
@@ -957,12 +985,18 @@ fn transfer_page_to_owner(
         row.page_undelivered = None;
     }
     let source = rows[row_index].clone();
-    for pending in transferred {
-        if !rows
-            .iter()
-            .any(|row| row.pr == number && row.head == head && row.level == pending.level)
-        {
-            rows.push(retry_row(&source, pending.level));
+    for notice in state
+        .owner_relay_pages
+        .range(page_levels(page, u32::MAX))
+        .take_while(|notice| notice.level <= source.escalated_level)
+    {
+        if !rows.iter().any(|row| {
+            row.pr == number
+                && row.state == source.state
+                && row.head == head
+                && row.level == notice.level
+        }) {
+            rows.push(retry_row(&source, notice.level));
         }
     }
 }
@@ -1390,7 +1424,7 @@ fn overdue_record(
         let local = input
             .state_dir
             .and_then(|dir| owner_registry::load(dir, repo, number));
-        local.filter(|record| !record.released)
+        local.filter(|record| record.source != Source::BodyMarker && !record.released)
     } else {
         None
     };
@@ -1423,6 +1457,11 @@ fn overdue_record(
         state: row.overdue.state,
         blocked_on: row.overdue.token.clone(),
         head: row.overdue.head.clone(),
+        observed_pr_head: if row.overdue.state == DwellState::BaseStalled {
+            observed.map(|pr| pr.fact.head_sha.clone())
+        } else {
+            None
+        },
         entered_at: row.overdue.entered_at,
         age_minutes: row.overdue.age_minutes,
         limit_minutes: row.overdue.limit_minutes,
