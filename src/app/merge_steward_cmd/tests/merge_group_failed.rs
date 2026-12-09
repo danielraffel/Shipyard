@@ -2913,6 +2913,62 @@ enum AbsentGroupChange {
     DependentProducer,
 }
 
+fn absent_group_all_events(
+    group: &str,
+    absent_suite: u64,
+    absent_workflow: Option<u64>,
+    change: AbsentGroupChange,
+) -> Value {
+    if matches!(change, AbsentGroupChange::UnreadableAllEvents) {
+        return json!({"total_count":1,"workflow_runs":[]});
+    }
+    let status = if matches!(change, AbsentGroupChange::ActivePush) {
+        "waiting"
+    } else {
+        "completed"
+    };
+    let recovered = matches!(change, AbsentGroupChange::RecoveredInAllEvents);
+    let mut failed = json!({
+        "id": 1400, "name": "Missing workflow", "head_sha": group, "event": "merge_group",
+        "path": format!(".github/workflows/{ABSENT_WORKFLOW_FILE}"),
+        "status": "completed", "run_attempt": if recovered { 2 } else { 1 },
+        "check_suite_id": absent_suite, "workflow_id": absent_workflow,
+        "conclusion": if recovered { "success" } else { "failure" }
+    });
+    let mut runs = vec![
+        failed.clone(),
+        json!({"id": 1600, "head_sha": group, "event": "push", "status": status}),
+        json!({"id": 1700, "head_sha": "e".repeat(40), "event": "push", "status": "queued"}),
+    ];
+    if matches!(
+        change,
+        AbsentGroupChange::NewSuccessfulRunInAllEvents
+            | AbsentGroupChange::MissingEventInAllEvents
+            | AbsentGroupChange::MissingPathInAllEvents
+            | AbsentGroupChange::MissingIdentityInAllEvents
+    ) {
+        failed["id"] = json!(1500);
+        failed["check_suite_id"] = json!(601);
+        failed["conclusion"] = json!("success");
+        let fields = failed.as_object_mut().unwrap();
+        match change {
+            AbsentGroupChange::MissingEventInAllEvents => {
+                fields.remove("event");
+            }
+            AbsentGroupChange::MissingPathInAllEvents => {
+                fields.remove("path");
+            }
+            AbsentGroupChange::MissingIdentityInAllEvents => {
+                fields.remove("path");
+                fields.remove("workflow_id");
+            }
+            _ => {}
+        }
+        runs.push(failed);
+    }
+    json!({"total_count": runs.len(), "workflow_runs": runs})
+}
+
 fn absent_group_reader(
     absent_suite: u64,
     absent_workflow: Option<u64>,
@@ -2924,54 +2980,10 @@ fn absent_group_reader(
     move |argv: &[String]| {
         if argv[1].contains("actions/runs?head_sha=") && argv[1].contains(&group) {
             if !argv[1].contains("&event=") {
-                if matches!(change, AbsentGroupChange::UnreadableAllEvents) {
-                    return Ok(json!({"total_count":1,"workflow_runs":[]}).to_string());
-                }
-                let status = if matches!(change, AbsentGroupChange::ActivePush) {
-                    "waiting"
-                } else {
-                    "completed"
-                };
-                let recovered = matches!(change, AbsentGroupChange::RecoveredInAllEvents);
-                let mut failed = json!({
-                    "id": 1400, "name": "Missing workflow", "head_sha": group, "event": "merge_group",
-                    "path": format!(".github/workflows/{ABSENT_WORKFLOW_FILE}"),
-                    "status": "completed", "run_attempt": if recovered { 2 } else { 1 },
-                    "check_suite_id": absent_suite, "workflow_id": absent_workflow,
-                    "conclusion": if recovered { "success" } else { "failure" }
-                });
-                let mut runs = vec![
-                    failed.clone(),
-                    json!({"id": 1600, "head_sha": group, "event": "push", "status": status}),
-                    json!({"id": 1700, "head_sha": "e".repeat(40), "event": "push", "status": "queued"}),
-                ];
-                if matches!(
-                    change,
-                    AbsentGroupChange::NewSuccessfulRunInAllEvents
-                        | AbsentGroupChange::MissingEventInAllEvents
-                        | AbsentGroupChange::MissingPathInAllEvents
-                        | AbsentGroupChange::MissingIdentityInAllEvents
-                ) {
-                    failed["id"] = json!(1500);
-                    failed["check_suite_id"] = json!(601);
-                    failed["conclusion"] = json!("success");
-                    let fields = failed.as_object_mut().unwrap();
-                    match change {
-                        AbsentGroupChange::MissingEventInAllEvents => {
-                            fields.remove("event");
-                        }
-                        AbsentGroupChange::MissingPathInAllEvents => {
-                            fields.remove("path");
-                        }
-                        AbsentGroupChange::MissingIdentityInAllEvents => {
-                            fields.remove("path");
-                            fields.remove("workflow_id");
-                        }
-                        _ => {}
-                    }
-                    runs.push(failed);
-                }
-                return Ok(json!({"total_count": runs.len(), "workflow_runs": runs}).to_string());
+                return Ok(
+                    absent_group_all_events(&group, absent_suite, absent_workflow, change)
+                        .to_string(),
+                );
             }
             if matches!(change, AbsentGroupChange::UnreadableRuns) {
                 return Err("workflow listing unavailable".to_owned());
