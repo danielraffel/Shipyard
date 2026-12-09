@@ -1051,6 +1051,25 @@ fn compatible_base(previous: Option<&str>, current: Option<&str>) -> bool {
         .is_none_or(|(previous, current)| previous == current)
 }
 
+fn report_page(row: &Value) -> Option<PendingLeadPage> {
+    let state = crate::merge_steward::dwell::DwellState::from_key(row.get("state")?.as_str()?)?;
+    Some(PendingLeadPage {
+        number: row.get("pr")?.as_u64()?,
+        state,
+        head: row.get("head")?.as_str()?.to_owned(),
+        base_ref: row
+            .get("base_ref")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        entered_at: row
+            .get("entered_at")
+            .and_then(Value::as_str)
+            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+            .map_or_else(|| DateTime::UNIX_EPOCH, |at| at.with_timezone(&Utc)),
+        level: u32::try_from(row.get("level")?.as_u64()?).unwrap_or(u32::MAX),
+    })
+}
+
 impl OverdueNotices {
     fn ingest(&mut self, row: &Value) {
         // Only the author's own states go to the owning session, and only a
@@ -1064,37 +1083,13 @@ impl OverdueNotices {
         if row.pointer("/act/disposition").and_then(Value::as_str) == Some("act")
             || row.pointer("/owner/role").and_then(Value::as_str) != Some("author")
         {
+            self.reconciled.extend(report_page(row));
             return;
         }
         if row.get("page_lead").and_then(Value::as_bool) == Some(true)
             && row.get("page_delivered").is_some()
         {
-            if let (Some(number), Some(state), Some(head), Some(level)) = (
-                row.get("pr").and_then(Value::as_u64),
-                row.get("state").and_then(Value::as_str),
-                row.get("head").and_then(Value::as_str),
-                row.get("level").and_then(Value::as_u64),
-            ) && let Some(state) = crate::merge_steward::dwell::DwellState::from_key(state)
-            {
-                self.delivered_pages.push(PendingLeadPage {
-                    number,
-                    state,
-                    head: head.to_owned(),
-                    base_ref: row
-                        .get("base_ref")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    entered_at: row
-                        .get("entered_at")
-                        .and_then(Value::as_str)
-                        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-                        .map_or_else(
-                            || DateTime::from_timestamp(0, 0).unwrap(),
-                            |at| at.with_timezone(&Utc),
-                        ),
-                    level: u32::try_from(level).unwrap_or(u32::MAX),
-                });
-            }
+            self.delivered_pages.extend(report_page(row));
             return;
         }
         if emitted < level {
@@ -1169,7 +1164,8 @@ impl OverdueNotices {
                         attempt.state == page.state
                             && attempt.head == page.head
                             && attempt.level == page.level
-                            && attempt.entered_at == page.entered_at
+                            && (attempt.entered_at == page.entered_at
+                                || attempt.entered_at == DateTime::UNIX_EPOCH)
                             && compatible_base(
                                 attempt.base_ref.as_deref(),
                                 page.base_ref.as_deref(),
@@ -1235,18 +1231,24 @@ impl OverdueNotices {
             return false;
         };
         let (number, incident_head) = base_head.as_ref().map_or((pr, head), |base| (0, base));
-        let has_page = |pages: &Vec<PendingLeadPage>| {
+        let has_page = |pages: &[PendingLeadPage], attempted: bool| {
             pages.iter().any(|page| {
                 page.state.key() == state
                     && page.head == *incident_head
                     && page.level == *level
                     && compatible_base(page.base_ref.as_deref(), base_ref.as_deref())
                     // Reports and queues from before dwell timestamps used this shorter key.
-                    && entered_at.is_none_or(|at| page.entered_at == at)
+                    && (entered_at.is_none_or(|at| page.entered_at == at)
+                        || attempted && page.entered_at == DateTime::UNIX_EPOCH)
             })
         };
-        self.attempted.get(&number).is_some_and(has_page)
-            || (self.pending.get(&number).is_some_and(has_page)
+        self.attempted
+            .get(&number)
+            .is_some_and(|pages| has_page(pages, true))
+            || (self
+                .pending
+                .get(&number)
+                .is_some_and(|pages| has_page(pages, false))
                 && event
                     .dwell_delivery_key("", pr)
                     .is_none_or(|key| !self.fallbacks.contains(&key)))

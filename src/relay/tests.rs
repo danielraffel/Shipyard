@@ -2367,6 +2367,48 @@ fn a_page_for_the_previous_base_does_not_hide_the_current_dwell() {
 }
 
 #[test]
+fn an_attempt_without_a_timestamp_fences_the_current_dwell() {
+    let report = json!({"repos": [{"dwell": {
+        "attempted_lead_pages": [{
+            "number": 7, "state": "dirty", "head": HEAD_A, "level": 3, "base_ref": "main"
+        }],
+        "overdue": [{
+            "pr": 7, "state": "dirty", "head": HEAD_A, "level": 3,
+            "base_ref": "main", "entered_at": at(0), "escalated_level": 3,
+            "owner": {"role": "author", "route": "relay"}, "act": {"disposition": "no_act"}
+        }]
+    }}]});
+    assert!(
+        !crate::relay::steward_overdue(&report)
+            .events
+            .contains_key(&7)
+    );
+}
+
+#[test]
+fn pending_lead_pages_stay_with_the_lead_for_other_owner_roles() {
+    for role in ["reviewer", "operator"] {
+        let report = json!({"repos": [{"dwell": {
+            "pending_lead_pages": [{
+                "number": 7, "state": "dirty", "head": HEAD_A, "level": 3,
+                "base_ref": "main", "entered_at": at(0)
+            }],
+            "overdue": [{
+                "pr": 7, "state": "dirty", "head": HEAD_A, "level": 3,
+                "base_ref": "main", "entered_at": at(0), "escalated_level": 3,
+                "owner": {"role": role, "route": "lead"}, "act": {"disposition": "no_act"}
+            }]
+        }}]});
+        assert!(
+            !crate::relay::steward_overdue(&report)
+                .events
+                .contains_key(&7),
+            "{role}"
+        );
+    }
+}
+
+#[test]
 fn a_legacy_pending_page_without_base_or_entry_metadata_stays_queued() {
     let report = json!({"repos": [{"dwell": {
         "pending_lead_pages": [{"number": 7, "state": "dirty", "head": HEAD_A, "level": 1}]
