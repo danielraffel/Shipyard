@@ -3974,11 +3974,14 @@ over after 30s and is not by itself a wedge.
 
 When the user says "push a PR", "ship this", "ship it", "we're done", "merge this", or "push it" — run `shipyard pr` (or the `/pr` slash command — see `commands/pr.md`). It wraps `shipyard ship` with the skill-sync and read-only version gates before handing off to the push/PR/validate/merge flow.
 
+After pushing and before opening a new PR, `shipyard pr` warns about changed text files whose GitHub compare entries lack the per-file patch the fleet reviewer needs, and lists them in `--json` as `no_patch_files`.
+Use `--refuse-no-patch` to stop PR creation when the check finds such a file, while an unavailable or capped comparison emits a coverage warning.
+
 The orchestration, in order:
 
 1. `skill_sync_check.py --mode=report` — hard-fails if a mapped path was touched without a `SKILL.md` update or a `Skill-Update:` trailer on the tip commit.
 2. `version_bump_check.py --mode=report` rejects version-file edits (dependency and feature edits in `Cargo.toml` and `Cargo.lock` pass), and version-at-land assigns both surfaces after merge.
-3. `git commit` + `gh pr create` + `shipyard ship`.
+3. Push the branch, check GitHub compare for missing patches, then create the PR.
 4. If `[pr.provenance]` is configured, run its exact argv with the submitting session's environment. A required hook must succeed before any durable handoff or validation dispatch.
 5. With `[merge_steward].auto_handoff = true` on the protected base branch or explicit `--workstream-id`, write the exact-head server receipt and managed label immediately after provenance, before validation begins. The PR branch cannot enable the project default. The fallback workstream is `OWNER/REPO#PR` and the fallback context is the PR URL; `--no-steward-handoff` is an explicit override.
 6. On merge, `.github/workflows/auto-release.yml` tags the CLI bump as `v<x.y.z>`. The existing tag-triggered `release.yml` builds the 5-platform binaries and publishes the GitHub Release.

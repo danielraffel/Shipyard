@@ -38,6 +38,7 @@ pub(super) struct PrCommandArgs {
     /// `--stacked-on <n>`: the author intends a pull request stacked on open
     /// pull request `n`, whose head branch is the non-default base.
     pub(super) stacked_on: Option<u64>,
+    pub(super) refuse_no_patch: bool,
     pub(super) skip_targets: Vec<String>,
     /// Opt-in targets to validate in addition to the default set.
     pub(super) targets: Vec<String>,
@@ -406,13 +407,16 @@ pub(super) fn pr_command<W: Write>(
     json_mode: bool,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
+    // Keep PR preparation messages out of the JSON envelope from ship.
+    let mut progress = std::io::stderr();
+    let mut messages: &mut dyn Write = if json_mode { &mut progress } else { stdout };
     // `clone_into(&mut args.base)` would alias-violate because the source
     // slice points INTO args.base; introduce a temporary to decouple.
     let normalized = normalize_base(&args.base).to_owned();
     args.base = normalized;
 
     // Before ANY side effect — no trailer, no bump, no push, no pull request.
-    stacked_base_guard(&args, config, cwd, stdout)?;
+    stacked_base_guard(&args, config, cwd, &mut messages)?;
     if let Some(parent) = args.stacked_on {
         verify_stacked_parent(config, cwd, parent, &args.base)?;
         let note = stacked_body_note(
@@ -452,14 +456,14 @@ pub(super) fn pr_command<W: Write>(
             .map_err(|error| CliFailure::new(2, format!("--fold: {error}")))?;
         for branch in folded {
             writeln!(
-                stdout,
+                messages,
                 "▸ Folded {}: {} commit(s) picked, {} already here, {} version bump(s) left behind",
                 branch.branch, branch.picked, branch.skipped_present, branch.skipped_bumps
             )
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
         }
         writeln!(
-            stdout,
+            messages,
             "▸ Close the folded branches' pull requests once this one merges; their commits ride here."
         )
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
@@ -470,7 +474,7 @@ pub(super) fn pr_command<W: Write>(
         let added = append_trailers_to_tip(cwd, &trailers)
             .map_err(|error| CliFailure::new(2, error.to_string()))?;
         for trailer in added {
-            writeln!(stdout, "▸ Added trailer: {trailer}")
+            writeln!(messages, "▸ Added trailer: {trailer}")
                 .map_err(|error| CliFailure::new(1, error.to_string()))?;
         }
     }
@@ -488,17 +492,17 @@ pub(super) fn pr_command<W: Write>(
         .as_deref()
         .map_or_else(|| PathBuf::from("python3"), Path::to_path_buf);
 
-    warn_missing_release_bot_token(stdout, cwd, config);
-    print_fold_suggestions(stdout, cwd, config, &args.base);
+    warn_missing_release_bot_token(&mut messages, cwd, config);
+    print_fold_suggestions(&mut messages, cwd, config, &args.base);
     if let Some(gates) = &gates {
-        run_skill_sync(stdout, &python, gates, &repo_root, &args.base)?;
+        run_skill_sync(&mut messages, &python, gates, &repo_root, &args.base)?;
         // Version numbers are assigned by the single writer after the merge.
         // Keep the gate as a read-only check so this command can never create a
         // competing version commit on an author branch.
-        run_version_bump(stdout, &python, gates, &repo_root, &args)?;
+        run_version_bump(&mut messages, &python, gates, &repo_root, &args)?;
     } else {
         writeln!(
-            stdout,
+            messages,
             "▸ Skill-sync and version-bump gates skipped: this repository sets validation.pr_gates = false"
         )
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
@@ -510,13 +514,9 @@ pub(super) fn pr_command<W: Write>(
     if args.explicit_arm
         && let Some(warning) = next_steps.arm_warning()
     {
-        if json_mode {
-            let _ = crate::writer_domain_lease::write_stderr(format_args!("{warning}"));
-        } else {
-            writeln!(stdout, "{warning}").map_err(|error| CliFailure::new(1, error.to_string()))?;
-        }
+        writeln!(messages, "{warning}").map_err(|error| CliFailure::new(1, error.to_string()))?;
     }
-    writeln!(stdout, "▸ Handing off to `shipyard ship`")
+    writeln!(messages, "▸ Handing off to `shipyard ship`")
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
     ship_command(
         ShipCommandArgs {
@@ -531,14 +531,16 @@ pub(super) fn pr_command<W: Write>(
             pr_snapshot_file: None,
             allow_unreachable_targets: args.allow_unreachable_targets,
             allow_fleet_epoch_drift: args.allow_fleet_epoch_drift,
-            allow_unserved_lanes: args.allow_unserved_lanes.clone(),
-            allow_unreachable_triggers: args.allow_unreachable_triggers.clone(),
+            allow_unserved_lanes: args.allow_unserved_lanes,
+            allow_unreachable_triggers: args.allow_unreachable_triggers,
             skip_landability: args.skip_landability,
             skip_targets: args.skip_targets,
             targets: args.targets,
             adopt_head: args.adopt_head,
             steward_handoff,
-            invocation: ShipInvocation::PrCommand,
+            invocation: ShipInvocation::PrCommand {
+                refuse_no_patch: args.refuse_no_patch,
+            },
             foreground: false,
             arm_auto_merge: args.arm_auto_merge,
             leave_unarmed: args.arm_auto_merge.leaves_unarmed(),
@@ -657,18 +659,22 @@ fn run_skill_sync<W: Write>(
 ) -> Result<(), CliFailure> {
     writeln!(stdout, "▸ Skill-sync check")
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
-    let skill_status = Command::new(python)
+    let skill_output = Command::new(python)
         .arg(&gates.skill_sync)
         .args(["--base", &format!("origin/{base}")])
         .arg("--config")
         .arg(&gates.versioning_config)
         .arg("--mode=report")
         .current_dir(repo_root)
-        .status()
+        .stderr(Stdio::inherit())
+        .output()
         .map_err(|error| CliFailure::new(1, format!("failed to run skill-sync gate: {error}")))?;
-    if !skill_status.success() {
+    stdout
+        .write_all(&skill_output.stdout)
+        .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    if !skill_output.status.success() {
         return Err(CliFailure::new(
-            status_code(skill_status.code()),
+            status_code(skill_output.status.code()),
             "skill-sync gate failed. Update the listed SKILL.md(s) or add a `Skill-Update: skip skill=<name> reason=\"...\"` trailer on the tip commit, then retry.",
         ));
     }
@@ -1020,6 +1026,81 @@ fn fold_suggestions(
     Ok(pr_fold::suggestions(&here, &with_families))
 }
 
+#[derive(Debug, serde::Serialize)]
+struct NoPatchFile<'a> {
+    filename: &'a str,
+    additions: u64,
+    deletions: u64,
+}
+
+/// Flag a missing or null patch only when GitHub supplies a status and all
+/// three line counts. Removed files are exempt. Zero changes, additions, and
+/// deletions on an added or modified file are treated as binary.
+fn no_patch_file(file: &Value) -> Option<NoPatchFile<'_>> {
+    if !matches!(file.get("patch"), None | Some(Value::Null)) {
+        return None;
+    }
+    let status = file.get("status")?.as_str()?;
+    let changes = file.get("changes")?.as_u64()?;
+    let additions = file.get("additions")?.as_u64()?;
+    let deletions = file.get("deletions")?.as_u64()?;
+    if status == "removed"
+        || (matches!(status, "added" | "modified") && (changes, additions, deletions) == (0, 0, 0))
+    {
+        return None;
+    }
+    Some(NoPatchFile {
+        filename: file.get("filename")?.as_str()?,
+        additions,
+        deletions,
+    })
+}
+
+pub(super) fn check_pr_patches(
+    repo: &str,
+    base: &str,
+    head: &str,
+    read: impl FnOnce(&[String]) -> Result<String, String>,
+    mut warn: impl FnMut(&str),
+) -> (Value, bool) {
+    // GitHub includes files only on the first compare page. Request a single
+    // commit on that page since paging retrieves commits, not more files.
+    let base = crate::required_check_policy::encode_path_segment(base);
+    let path = format!("repos/{repo}/compare/{base}...{head}?per_page=1&page=1");
+    let response = read(&["api".to_owned(), path])
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|error| error.to_string()));
+    let files = match response
+        .as_ref()
+        .map(|value| value.get("files").and_then(Value::as_array))
+    {
+        Ok(Some(files)) => files,
+        result => {
+            let detail = result
+                .err()
+                .map_or("response omitted the files array", String::as_str);
+            warn(&format!(
+                "warning: could not check GitHub per-file patches: {detail}"
+            ));
+            return (serde_json::json!([]), false);
+        }
+    };
+
+    let complete = files.len() < 300;
+    if !complete {
+        warn(
+            "warning: GitHub compare returned the 300-file cap; the per-file patch check could not see all changed files.",
+        );
+    }
+    let missing: Vec<_> = files.iter().filter_map(no_patch_file).collect();
+    for file in &missing {
+        warn(&format!(
+            "warning: {:?} (+{}/-{}): GitHub returns no per-file patch for this file, so the fleet reviewer cannot verify the diff and will post no verdict. Generate the file at build time or split it.",
+            file.filename, file.additions, file.deletions
+        ));
+    }
+    (serde_json::json!(missing), complete)
+}
+
 fn git_output(cwd: &Path, args: &[&str]) -> Result<String, String> {
     let output = crate::supervised::git_supervised()
         .args(args)
@@ -1061,6 +1142,28 @@ mod tests {
         assert_eq!(normalize_base("origin/"), "");
     }
 
+    #[test]
+    fn no_patch_file_requires_known_counts_and_accepts_null_patch() {
+        let mut file = serde_json::json!({
+            "filename":"text.txt", "status":"modified", "changes":1,
+            "additions":0, "deletions":1, "patch":null
+        });
+        let flagged = no_patch_file(&file).expect("null text patch");
+        assert_eq!(
+            (flagged.filename, flagged.additions, flagged.deletions),
+            ("text.txt", 0, 1)
+        );
+        file.as_object_mut().expect("file object").remove("changes");
+        assert!(no_patch_file(&file).is_none());
+        file["changes"] = Value::from(0);
+        assert!(
+            no_patch_file(&file).is_some(),
+            "all three counts must be zero"
+        );
+        file["deletions"] = Value::from(0);
+        assert!(no_patch_file(&file).is_none());
+    }
+
     fn pr_args() -> PrCommandArgs {
         PrCommandArgs {
             base: String::from("main"),
@@ -1071,6 +1174,7 @@ mod tests {
             skip_landability: false,
             stacked: false,
             stacked_on: None,
+            refuse_no_patch: false,
             skip_targets: Vec::new(),
             targets: Vec::new(),
             skip_bump: Vec::new(),

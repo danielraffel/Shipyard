@@ -309,6 +309,164 @@ exit 2
     );
 }
 
+#[cfg(unix)]
+fn run_pr_patch_check(
+    files: Option<Vec<serde_json::Value>>,
+    refuse_no_patch: bool,
+    json: bool,
+) -> (Result<ExitCode, super::CliFailure>, bool, String) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    let remote = temp.path().join("remote.git");
+    let created = temp.path().join("created");
+    seed_repo_with_local_origin(&repo, &remote);
+    let head = git_capture(&["rev-parse", "HEAD"], &repo);
+    fake_pr_origin(&repo, &remote, &temp.path().join("fake-ssh"));
+    let compare = temp.path().join("compare.json");
+    if let Some(files) = files {
+        std::fs::write(&compare, serde_json::json!({"files": files}).to_string())
+            .expect("compare fixture");
+    }
+    let gh = temp.path().join("gh");
+    fake_gh(
+        &gh,
+        &format!(
+            r#"
+case "$1 $2" in
+    'api repos/o/r/compare/main...{head}?per_page=1&page=1')
+        test "$(git --git-dir='{remote}' rev-parse refs/heads/feature/test)" = '{head}' || exit 9
+        cat '{compare}' ;;
+    'pr list') echo '[]' ;;
+    'pr create')
+        touch '{created}'
+        echo 'https://github.com/o/r/pull/88' ;;
+    'pr view') echo '{snapshot}' ;;
+    *) echo "unexpected gh args: $@" >&2; exit 2 ;;
+esac
+"#,
+            remote = remote.display(),
+            created = created.display(),
+            compare = compare.display(),
+            snapshot = serde_json::json!({
+                "number": 88, "url": "https://github.com/o/r/pull/88",
+                "title": "New PR", "state": "OPEN", "headRefName": "feature/test",
+                "headRefOid": head, "baseRefName": "main",
+            }),
+        ),
+    );
+    let paths = RuntimePaths::current_with_overrides(
+        RuntimeMode::Isolated,
+        Some(temp.path().join("global")),
+        Some(temp.path().join("state")),
+    );
+    let config = config_from(
+        temp.path(),
+        &format!(
+            "{}\n[github.auth]\nambient_gh_binary = {}\n",
+            OPT_IN_MAC.replace("default = false", ""),
+            toml::Value::String(gh.to_string_lossy().into_owned())
+        ),
+    );
+    let mut args = ship_args(None, Some(gh));
+    args.skip_targets = vec!["mac".to_owned()];
+    args.invocation = ShipInvocation::PrCommand { refuse_no_patch };
+    args.merge_result = None;
+    args.leave_unarmed = true;
+    let mut stdout = Vec::new();
+    let code = ship_command(args, &config, &repo, &paths, json, &mut stdout);
+    (
+        code,
+        created.is_file(),
+        String::from_utf8(stdout).expect("UTF-8"),
+    )
+}
+
+#[cfg(unix)]
+fn compare_patch_fixture() -> Vec<serde_json::Value> {
+    serde_json::from_str(r#"[
+        {"filename":"ledger.tsv","status":"added","changes":2167,"additions":2167,"deletions":0},
+        {"filename":"sound.wav","status":"modified","changes":0,"additions":0,"deletions":0},
+        {"filename":"removed.tsv","status":"removed","changes":9,"additions":0,"deletions":9},
+        {"filename":"normal.txt","status":"modified","changes":2,"additions":1,"deletions":1,"patch":"@@ -1 +1 @@\n-old\n+new"},
+        {"filename":"new.png","status":"added","changes":0,"additions":0,"deletions":0,"patch":null}
+    ]"#).expect("fixture JSON")
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_warns_and_creates_by_default() {
+    let (code, created, output) = run_pr_patch_check(Some(compare_patch_fixture()), false, false);
+    assert_eq!(code.expect("create with warning"), ExitCode::SUCCESS);
+    assert!(created);
+    assert!(output.contains("ledger.tsv\" (+2167/-0)"), "{output}");
+    assert!(output.contains("will post no verdict"), "{output}");
+    assert_eq!(
+        output.matches("GitHub returns no per-file patch").count(),
+        1
+    );
+
+    let (code, created, output) = run_pr_patch_check(Some(compare_patch_fixture()), false, true);
+    assert_eq!(code.expect("create with JSON findings"), ExitCode::SUCCESS);
+    assert!(created);
+    let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
+    assert_eq!(output["validation"], "deferred");
+    assert_eq!(output["no_patch_check_complete"], true);
+    assert_eq!(
+        output["no_patch_files"],
+        serde_json::json!([{"filename":"ledger.tsv","additions":2167,"deletions":0}]),
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_refuses_and_lists_only_the_text_file_in_json() {
+    let (code, created, output) = run_pr_patch_check(Some(compare_patch_fixture()), true, true);
+    assert_eq!(code.expect_err("strict patch check must refuse").code, 2);
+    assert!(!created, "the PR create call must never happen");
+    let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
+    assert_eq!(output["status"], "refused-no-patch");
+    assert_eq!(output["no_patch_check_complete"], true);
+    assert_eq!(
+        output["no_patch_files"],
+        serde_json::json!([{"filename":"ledger.tsv","additions":2167,"deletions":0}]),
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_reports_the_compare_file_cap() {
+    let files = (0..300)
+        .map(|i| {
+            serde_json::json!({
+                "filename":format!("file-{i}.txt"),"status":"added",
+                "changes":1,"additions":1,"deletions":0,"patch":"+content"
+            })
+        })
+        .collect();
+    let (code, created, output) = run_pr_patch_check(Some(files), true, false);
+    assert_eq!(
+        code.expect("create with partial coverage"),
+        ExitCode::SUCCESS
+    );
+    assert!(created);
+    assert!(
+        output.contains("could not see all changed files"),
+        "{output}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_read_error_warns_and_creates_even_with_refusal_enabled() {
+    let (code, created, output) = run_pr_patch_check(None, true, false);
+    assert_eq!(code.expect("create after read failure"), ExitCode::SUCCESS);
+    assert!(created);
+    assert!(
+        output.contains("could not check GitHub per-file patches"),
+        "{output}"
+    );
+}
+
 #[test]
 #[cfg(unix)]
 fn pr_skipping_its_only_target_opens_and_records_deferred_validation() {
@@ -324,6 +482,8 @@ fn pr_skipping_its_only_target_opens_and_records_deferred_validation() {
         &format!(
             r#"
 case "$1 $2" in
+    'api repos/o/r/compare/main...{head}?per_page=1&page=1')
+        echo '{{"files":[]}}' ;;
     'pr list')
         if [ -f '{created}' ]; then
             echo '[{snapshot}]'
@@ -366,7 +526,9 @@ esac
     let run = || {
         let mut args = ship_args(None, Some(gh.clone()));
         args.skip_targets = vec!["mac".to_owned()];
-        args.invocation = ShipInvocation::PrCommand;
+        args.invocation = ShipInvocation::PrCommand {
+            refuse_no_patch: false,
+        };
         args.foreground = false;
         args.merge_result = None;
         args.arm_auto_merge = crate::app::cli::ArmRequest::Default;
@@ -530,6 +692,7 @@ fn delegated_human_output_names_each_opt_in_target() {
         88,
         &super::PrepushShadow::Disabled,
         None,
+        &[],
         false,
         &mut out,
     )

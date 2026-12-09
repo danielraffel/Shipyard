@@ -116,7 +116,7 @@ pub(super) struct ShipCommandArgs {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ShipInvocation {
     Direct,
-    PrCommand,
+    PrCommand { refuse_no_patch: bool },
 }
 
 pub(super) struct ShipStewardHandoff {
@@ -262,6 +262,7 @@ pub(super) fn ship_command<W: Write>(
         (None, true) => PrepushShadow::Declined,
         (None, false) => PrepushShadow::Disabled,
     };
+    let mut patch_check = None;
     let pr_context = resolve_pr_context(
         config,
         &args,
@@ -271,10 +272,66 @@ pub(super) fn ship_command<W: Write>(
             branch: &branch,
             head: &sha,
         },
-        &lane_policy,
         &expected_remote_head,
         prospective_push.as_mut(),
+        || {
+            if let ShipInvocation::PrCommand { refuse_no_patch } = args.invocation {
+                let actions = crate::cloud::GitHubActions::from_loaded_config(cwd, config);
+                #[cfg(all(test, unix))]
+                let actions = match args.gh_command.as_deref() {
+                    Some(stub) => crate::cloud::GitHubActions::hermetic_for_tests(cwd, stub),
+                    None => actions,
+                };
+                let (files, complete) = super::pr_cmd::check_pr_patches(
+                    &repo,
+                    &args.base,
+                    &sha,
+                    |gh_args| actions.run_gh(gh_args).map_err(|error| error.to_string()),
+                    |warning| {
+                        if json_mode {
+                            let _ =
+                                crate::writer_domain_lease::write_stderr(format_args!("{warning}"));
+                        } else {
+                            let _ = writeln!(stdout, "{warning}");
+                        }
+                    },
+                );
+                let refuse =
+                    refuse_no_patch && files.as_array().is_some_and(|files| !files.is_empty());
+                patch_check = Some([
+                    ("no_patch_files", files),
+                    ("no_patch_check_complete", Value::Bool(complete)),
+                ]);
+                if refuse {
+                    if json_mode {
+                        write_json_envelope(
+                            stdout,
+                            "ship",
+                            fields(
+                                [("status", Value::from("refused-no-patch"))]
+                                    .into_iter()
+                                    .chain(patch_check.iter().flatten().cloned()),
+                            ),
+                        )
+                        .map_err(|error| CliFailure::new(1, error.to_string()))?;
+                    }
+                    return Err(CliFailure::new(
+                        2,
+                        "--refuse-no-patch: GitHub withheld required per-file patches. No pull request was created.",
+                    ));
+                }
+            }
+            create_current_branch_pr(
+                config,
+                cwd,
+                args.gh_command.as_deref(),
+                &branch,
+                &args.base,
+                &lane_policy,
+            )
+        },
     )?;
+    let patch_fields = patch_check.as_ref().map_or(&[][..], |fields| &fields[..]);
     if let Some(prospective) = prospective_push.as_ref()
         && let Err(error) = prepush_changed_surface::verify_after_push(
             prospective,
@@ -304,11 +361,13 @@ pub(super) fn ship_command<W: Write>(
             .map_err(|write_error| CliFailure::new(1, write_error.to_string()))?;
         }
     }
-    if args.invocation == ShipInvocation::PrCommand {
+    if matches!(args.invocation, ShipInvocation::PrCommand { .. }) {
+        let mut progress = std::io::stderr();
+        let mut messages: &mut dyn Write = if json_mode { &mut progress } else { stdout };
         run_pr_provenance_hook(
             config,
             cwd,
-            stdout,
+            &mut messages,
             &repo,
             &branch,
             &pr_context.base_branch,
@@ -433,7 +492,7 @@ pub(super) fn ship_command<W: Write>(
             .into_iter()
             .map(|target| (target, "explicitly skipped with --skip-target".to_owned()))
             .collect();
-        return record_deferred_ship(state, runtime_paths, json_mode, stdout);
+        return record_deferred_ship(state, runtime_paths, patch_fields, json_mode, stdout);
     }
 
     // A delegated ship has no ordinary ShipState. Persist its exact identity
@@ -557,6 +616,7 @@ pub(super) fn ship_command<W: Write>(
             pr_context.number,
             &prepush_shadow,
             args.next_steps.as_ref(),
+            patch_fields,
             json_mode,
             stdout,
         );
@@ -709,16 +769,19 @@ pub(super) fn ship_command<W: Write>(
             write_json_envelope(
                 stdout,
                 "ship",
-                fields([
-                    ("ship", job.to_json_value()),
-                    ("pr", Value::from(pr_context.number)),
-                    (
-                        "next_steps",
-                        args.next_steps
-                            .as_ref()
-                            .map_or(Value::Null, crate::pr_next_steps::NextSteps::to_json),
-                    ),
-                ]),
+                fields_with(
+                    patch_fields,
+                    [
+                        ("ship", job.to_json_value()),
+                        ("pr", Value::from(pr_context.number)),
+                        (
+                            "next_steps",
+                            args.next_steps
+                                .as_ref()
+                                .map_or(Value::Null, crate::pr_next_steps::NextSteps::to_json),
+                        ),
+                    ],
+                ),
             )
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
         } else {
@@ -789,6 +852,7 @@ pub(super) fn ship_command<W: Write>(
             &diagnostics,
             steward_handoff.as_ref(),
             args.next_steps.as_ref(),
+            patch_fields,
         )?;
     } else {
         render_human(
@@ -805,6 +869,7 @@ pub(super) fn ship_command<W: Write>(
 fn record_deferred_ship<W: Write>(
     state: ShipState,
     runtime_paths: &RuntimePaths,
+    patch_fields: &[(&'static str, Value)],
     json_mode: bool,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
@@ -859,23 +924,26 @@ fn record_deferred_ship<W: Write>(
             return write_json_envelope(
                 stdout,
                 "ship",
-                fields([
-                    ("pr", Value::from(state.pr)),
-                    ("pr_url", Value::from(state.pr_url)),
-                    (
-                        "validation",
-                        Value::from(if already_tracking {
-                            "already-tracked"
-                        } else {
-                            "deferred"
-                        }),
-                    ),
-                    (
-                        "deferred_targets",
-                        serde_json::json!(state.deferred_targets),
-                    ),
-                    ("dispatch", Value::from(dispatch)),
-                ]),
+                fields_with(
+                    patch_fields,
+                    [
+                        ("pr", Value::from(state.pr)),
+                        ("pr_url", Value::from(state.pr_url)),
+                        (
+                            "validation",
+                            Value::from(if already_tracking {
+                                "already-tracked"
+                            } else {
+                                "deferred"
+                            }),
+                        ),
+                        (
+                            "deferred_targets",
+                            serde_json::json!(state.deferred_targets),
+                        ),
+                        ("dispatch", Value::from(dispatch)),
+                    ],
+                ),
             );
         }
         writeln!(stdout, "PR {}", state.pr_url)?;
@@ -969,6 +1037,7 @@ fn render_required_checks_delegation<W: Write>(
     pr: u64,
     prepush_shadow: &PrepushShadow,
     next_steps: Option<&crate::pr_next_steps::NextSteps>,
+    patch_fields: &[(&'static str, Value)],
     json_mode: bool,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
@@ -977,24 +1046,27 @@ fn render_required_checks_delegation<W: Write>(
         write_json_envelope(
             stdout,
             "ship",
-            fields([
-                ("pr", Value::from(pr)),
-                ("validation", Value::from("delegated")),
-                (
-                    "verdict_owner",
-                    Value::from(crate::opt_in_targets::VERDICT_OWNER),
-                ),
-                (
-                    "opt_in_targets",
-                    serde_json::to_value(&opt_in)
-                        .map_err(|error| CliFailure::new(1, error.to_string()))?,
-                ),
-                ("prepush_shadow", prepush_shadow.to_json()),
-                (
-                    "next_steps",
-                    next_steps.map_or(Value::Null, crate::pr_next_steps::NextSteps::to_json),
-                ),
-            ]),
+            fields_with(
+                patch_fields,
+                [
+                    ("pr", Value::from(pr)),
+                    ("validation", Value::from("delegated")),
+                    (
+                        "verdict_owner",
+                        Value::from(crate::opt_in_targets::VERDICT_OWNER),
+                    ),
+                    (
+                        "opt_in_targets",
+                        serde_json::to_value(&opt_in)
+                            .map_err(|error| CliFailure::new(1, error.to_string()))?,
+                    ),
+                    ("prepush_shadow", prepush_shadow.to_json()),
+                    (
+                        "next_steps",
+                        next_steps.map_or(Value::Null, crate::pr_next_steps::NextSteps::to_json),
+                    ),
+                ],
+            ),
         )
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
     } else {
@@ -1129,7 +1201,7 @@ fn prepare_ship_targets<W: Write>(
         &opt_in,
         &args.targets,
         &args.skip_targets,
-        args.invocation == ShipInvocation::PrCommand,
+        matches!(args.invocation, ShipInvocation::PrCommand { .. }),
     )?;
     if !perform_preflight {
         return Ok((targets, skipped_targets));
@@ -1383,9 +1455,9 @@ fn resolve_pr_context(
     args: &ShipCommandArgs,
     cwd: &Path,
     checkout: CheckoutIdentity<'_>,
-    lane_policy: &LanePolicy,
     expected_remote_head: &str,
     prospective_push: Option<&mut prepush_changed_surface::ProspectivePush>,
+    create: impl FnOnce() -> Result<PrInfo, CliFailure>,
 ) -> Result<ResolvedPrContext, CliFailure> {
     if let Some(number) = args.pr {
         if let Some(path) = args.pr_snapshot_file.as_deref() {
@@ -1461,19 +1533,7 @@ fn resolve_pr_context(
     )?;
     let info = find_pr_for_branch(config, cwd, args.gh_command.as_deref(), checkout.branch)
         .map_err(|error| CliFailure::new(1, error.to_string()))?
-        .map_or_else(
-            || {
-                create_current_branch_pr(
-                    config,
-                    cwd,
-                    args.gh_command.as_deref(),
-                    checkout.branch,
-                    &args.base,
-                    lane_policy,
-                )
-            },
-            Ok::<PrInfo, CliFailure>,
-        )?;
+        .map_or_else(create, Ok)?;
     if info.branch != checkout.branch {
         return Err(CliFailure::new(
             1,
@@ -1720,6 +1780,13 @@ fn fields(items: impl IntoIterator<Item = (&'static str, Value)>) -> BTreeMap<St
         .into_iter()
         .map(|(key, value)| (key.to_owned(), value))
         .collect()
+}
+
+fn fields_with<const N: usize>(
+    extra: &[(&'static str, Value)],
+    items: [(&'static str, Value); N],
+) -> BTreeMap<String, Value> {
+    fields(items.into_iter().chain(extra.iter().cloned()))
 }
 
 /// Label pull request `number` `stacked:<parent>` and say what happened. A

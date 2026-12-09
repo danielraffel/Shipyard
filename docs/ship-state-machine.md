@@ -487,6 +487,13 @@ authoritative even when an unrelated hosted check has a similar target name.
   an existing `ServerAliveInterval` is preserved. A concurrent writer is
   refused at the push boundary, so a duplicate repair does not overwrite the
   first writer.
+- **Per-file patch check:** after a successful branch push and before creating
+  a new PR, `shipyard pr` compares the requested base with the pushed SHA using
+  GitHub's file inventory. Missing patches for changed text files warn by
+  default. With `--refuse-no-patch`, a finding stops PR creation before any
+  ship state is recorded. A compare error or the 300-file cap warns about
+  incomplete coverage. JSON reports findings in `no_patch_files` and marks
+  coverage with `no_patch_check_complete`.
 - **Claim fence:** with `SHIPYARD_CLAIM_FENCE=on` (off by default), before
   that push (not on `--pr`), Shipyard refuses when an open pull request for the
   branch carries another owner's live `repair-claim:`, and fails open with a
