@@ -494,12 +494,6 @@ authoritative even when an unrelated hosted check has a similar target name.
   ship state is recorded. A compare error or the 300-file cap warns about
   incomplete coverage. JSON reports findings in `no_patch_files` and marks
   coverage with `no_patch_check_complete`.
-- **PR identity.** After checking patches, `shipyard pr` rereads the remote
-  branch before creating the PR. It selects an existing PR on the requested
-  base when the branch targets more than one base. Before provenance or
-  validation, it verifies the live PR's URL, number, repository, base,
-  branch, open state, and exact head. If creation succeeds and the PR head
-  differs from the checked head, the command reports the PR URL and stops.
 - **Claim fence:** with `SHIPYARD_CLAIM_FENCE=on` (off by default), before
   that push (not on `--pr`), Shipyard refuses when an open pull request for the
   branch carries another owner's live `repair-claim:`, and fails open with a

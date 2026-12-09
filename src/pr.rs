@@ -272,34 +272,20 @@ pub fn find_pr_for_branch(
     gh_command: Option<&Path>,
     branch: &str,
 ) -> Result<Option<PrInfo>, PrError> {
-    find_pr_for_branch_on_base(config, cwd, gh_command, branch, None)
-}
-
-pub(crate) fn find_pr_for_branch_on_base(
-    config: &LoadedConfig,
-    cwd: &Path,
-    gh_command: Option<&Path>,
-    branch: &str,
-    base: Option<&str>,
-) -> Result<Option<PrInfo>, PrError> {
     let client = gh_client(config)?;
-    let mut args = vec![
-        "pr",
-        "list",
-        "--head",
-        branch,
-        "--state",
-        "open",
-        "--limit",
-        "1",
-        "--json",
-        PR_JSON_FIELDS,
-    ];
-    if let Some(base) = base {
-        args.extend(["--base", base]);
-    }
     let output = gh(&client, cwd, gh_command)?
-        .args(args)
+        .args([
+            "pr",
+            "list",
+            "--head",
+            branch,
+            "--state",
+            "open",
+            "--limit",
+            "1",
+            "--json",
+            PR_JSON_FIELDS,
+        ])
         .current_dir(cwd)
         .output()
         .map_err(|error| PrError::new(format!("gh pr list failed to start: {error}")))?;
@@ -307,7 +293,7 @@ pub(crate) fn find_pr_for_branch_on_base(
         let message = stderr_or_stdout(&output);
         if is_graphql_rate_limited(&message) {
             report_rate_limit_fallback_with_client(&client, "gh pr list", cwd);
-            return find_pr_for_branch_rest(&client, cwd, gh_command, branch, base);
+            return find_pr_for_branch_rest(&client, cwd, gh_command, branch);
         }
         return Err(PrError::new(format!("gh pr list failed: {message}")));
     }
@@ -592,7 +578,6 @@ fn find_pr_for_branch_rest(
     cwd: &Path,
     gh_command: Option<&Path>,
     branch: &str,
-    base: Option<&str>,
 ) -> Result<Option<PrInfo>, PrError> {
     let repo = repo_slug(cwd)?;
     let owner = repo
@@ -606,14 +591,10 @@ fn find_pr_for_branch_rest(
     // *create-PR* endpoint. GitHub then 422s on missing `base`, which
     // is the symptom captured in #282. Force GET semantics explicitly.
     let head = format!("{owner}:{branch}");
-    let mut endpoint = format!(
+    let endpoint = format!(
         "repos/{repo}/pulls?head={}&state=open&per_page=1",
         url_encode(&head)
     );
-    if let Some(base) = base {
-        endpoint.push_str("&base=");
-        endpoint.push_str(&url_encode(base));
-    }
     let args = vec![
         "api".to_owned(),
         "-X".to_owned(),
