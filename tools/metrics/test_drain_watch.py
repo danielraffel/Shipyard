@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -257,7 +258,7 @@ class DetectionTests(Base):
             self.run_once(later)
         self.assertEqual(self.store()["issues"][0]["state"], "open")
 
-    def test_existing_hold_issue_loses_push_command_during_repo_read_outage(self):
+    def actionable_hold_tick(self):
         old = (NOW - dt.timedelta(minutes=121)).isoformat()
         command = "push once, then run shipyard repair-check --repo acme/repo --pr 7"
         tick = {"repos": [{"repo": REPO, "errors": [], "prs": [{
@@ -266,11 +267,19 @@ class DetectionTests(Base):
             "stale_holds": [7], "overdue": [{"pr": 7, "head": "a" * 40,
                 "state": "held", "blocked_on": "held:review-verdict", "entered_at": old,
                 "stale_hold": True, "next_action": {"actor": "repair", "action": command}}]}}]}
+        return tick, command
+
+    def open_actionable_hold_issue(self):
+        tick, command = self.actionable_hold_tick()
         (self.log / f"acme_repo-{stamp(NOW)}.json").write_text(json.dumps(tick))
         self.run_once()
         self.run_once()
         issue = self.store()["issues"][0]
         self.assertIn(command, issue["body"])
+        return issue, tick, command
+
+    def test_existing_hold_issue_loses_push_command_during_repo_read_outage(self):
+        issue, tick, command = self.open_actionable_hold_issue()
         unavailable = json.dumps({"repos": [{"repo": REPO, "errors": ["HTTP 503"]}]})
         malformed_action = json.loads(json.dumps(tick))
         malformed_action["repos"][0]["dwell"]["overdue"][0]["next_action"] = "broken"
@@ -300,6 +309,89 @@ class DetectionTests(Base):
             }))
             self.run_once(later)
         self.assertEqual(self.store()["issues"][0]["state"], "open")
+
+    def test_missing_or_expired_hold_tick_retires_published_push_command(self):
+        issue, tick, command = self.open_actionable_hold_issue()
+
+        def assert_verification_only():
+            updated, = self.store()["issues"]
+            self.assertEqual(updated["number"], issue["number"])
+            self.assertEqual(updated["state"], "open")
+            self.assertIn("HOLD status could not be verified", updated["body"])
+            self.assertNotIn(command, updated["body"])
+
+        expired = NOW + dw.TICK_FRESH + dt.timedelta(seconds=1)
+        self.run_once(expired)
+        assert_verification_only()
+
+        fresh = expired + dt.timedelta(minutes=1)
+        (self.log / f"acme_repo-{stamp(fresh)}.json").write_text(json.dumps(tick))
+        self.run_once(fresh)
+        self.assertIn(command, self.store()["issues"][0]["body"])
+        with patch.object(dw.os, "listdir", side_effect=PermissionError):
+            self.run_once(fresh)
+        assert_verification_only()
+
+        self.run_once(NOW + dt.timedelta(hours=24))
+        assert_verification_only()
+
+    def test_first_clear_tick_retires_push_and_replaces_a_stale_retry(self):
+        issue, _, command = self.open_actionable_hold_issue()
+        key = f"stale_hold:{REPO}"
+        state = self.state()
+        state["findings"][key]["pending"] = dict(
+            kind="stale_hold", repo=REPO, lane="-", key=key,
+            detail="old HOLD", evidence=[command],
+        )
+        Path(self.args.state).write_text(json.dumps(state))
+        for minute in range(1, dw.CLEAR_RUNS + 1):
+            later = NOW + dt.timedelta(minutes=minute)
+            self.tick(later, [])
+            self.run_once(later)
+            updated, = self.store()["issues"]
+            self.assertEqual(updated["number"], issue["number"])
+            self.assertEqual(updated["state"], "closed" if minute == dw.CLEAR_RUNS else "open")
+            self.assertIn("reported no overdue HOLDs", updated["body"])
+            self.assertNotIn(command, updated["body"])
+            self.assertNotIn("pending", self.state()["findings"].get(key, {}))
+
+    def test_clear_write_failure_retries_the_safe_body_before_closing(self):
+        _, _, command = self.open_actionable_hold_issue()
+        key = f"stale_hold:{REPO}"
+        with patch.object(dw.Issues, "upsert", side_effect=RuntimeError("write failed")):
+            for minute in range(1, dw.CLEAR_RUNS + 1):
+                later = NOW + dt.timedelta(minutes=minute)
+                self.tick(later, [])
+                self.run_once(later)
+        self.assertEqual(self.store()["issues"][0]["state"], "open")
+        pending = self.state()["findings"][key]["pending"]
+        self.assertNotIn(command, " ".join(pending["evidence"]))
+        self.run_once(later)
+        closed, = self.store()["issues"]
+        self.assertEqual(closed["state"], "closed")
+        self.assertNotIn(command, closed["body"])
+
+    def test_overdue_hold_action_requires_matching_full_heads(self):
+        tick, command = self.actionable_hold_tick()
+        repo = tick["repos"][0]
+        pr = repo["prs"][0]
+        overdue = repo["dwell"]["overdue"][0]
+        for head, other, forwards in [
+            (None, None, False), ("short", "short", False),
+            ("z" * 40, "z" * 40, False), ("a" * 41, "a" * 41, False),
+            ("a" * 40, "b" * 40, False), ("a" * 40, "a" * 40, True),
+            ("a" * 64, "a" * 64, True),
+        ]:
+            with self.subTest(head=head, other=other):
+                pr.pop("head_sha", None)
+                overdue.pop("head", None)
+                if head is not None:
+                    pr["head_sha"] = head
+                if other is not None:
+                    overdue["head"] = other
+                (self.log / f"acme_repo-{stamp(NOW)}.json").write_text(json.dumps(tick))
+                _, _, findings = self.run_once()
+                self.assertEqual(command in findings[0]["evidence"][0], forwards)
 
     def test_stale_hold_issue_survives_pass_budget_deferral(self):
         self.tick(NOW, [(7, "a" * 40, "held:review-verdict", "repair", NOW - dt.timedelta(hours=3))])

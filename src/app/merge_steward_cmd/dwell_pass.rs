@@ -827,7 +827,7 @@ fn hold_next_action(
                 }.to_owned()
             },
             |id| format!(
-                "After the push, run `shipyard repair-check --repo {repo} --pr {number} --expect-hold-comment {id}` to check the cited record and diff coverage. Verify each fix independently before commenting."
+                "After the push, run `shipyard repair-check --repo {repo} --pr {number} --expect-hold-comment {id}` to check the cited issue comment against the diff. Verify each fix independently and check the pushed head for newer HOLDs, including formal reviews, before commenting."
             ),
         );
     NextAction {

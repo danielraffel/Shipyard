@@ -594,7 +594,7 @@ pub(super) enum Command {
         /// Exact OWNER/REPO.
         #[arg(long)]
         repo: Option<String>,
-        /// Require the latest open HOLD to be this issue comment.
+        /// Require this bot issue comment as the HOLD being checked. Formal reviews are outside this check.
         #[arg(long)]
         expect_hold_comment: Option<u64>,
         /// Answer a finding without changing code. Repeatable.

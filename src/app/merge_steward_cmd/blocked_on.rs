@@ -167,7 +167,7 @@ pub(super) enum GateRead<'a> {
 pub(super) struct GateRecord {
     /// The head the gate judged.
     pub head: String,
-    /// The live head returned with the queue state.
+    /// The live head of an open pull request.
     pub observed_head: Option<String>,
     /// Why the gate refuses the head; `None` when it admits it.
     pub blocker: Option<ApprovalBlocker>,
@@ -207,8 +207,10 @@ impl GateRecord {
         Self {
             head: head.to_owned(),
             observed_head: queue
-                .pointer("/data/repository/pullRequest/headRefOid")
+                .pointer("/data/repository/pullRequest")
                 .filter(|_| queue.get("errors").is_none_or(serde_json::Value::is_null))
+                .filter(|pr| pr.get("state").and_then(serde_json::Value::as_str) == Some("OPEN"))
+                .and_then(|pr| pr.get("headRefOid"))
                 .and_then(serde_json::Value::as_str)
                 .filter(|head| crate::object_id::is_full_object_id(head))
                 .map(str::to_owned),

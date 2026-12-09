@@ -2467,7 +2467,7 @@ fn the_gate_restores_verified_hold_time_and_accepts_legacy_ledger_rows() {
 fn a_partial_queue_reply_cannot_verify_the_hold_head() {
     let head = "a".repeat(40);
     let queue = json!({
-        "data": {"repository": {"pullRequest": {"headRefOid": head}}},
+        "data": {"repository": {"pullRequest": {"state": "OPEN", "headRefOid": head}}},
         "errors": [{"message": "queue state unavailable"}],
     });
     assert!(

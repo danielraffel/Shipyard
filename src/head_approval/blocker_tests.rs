@@ -142,6 +142,7 @@ fn verified_repair_claimant_can_mark_a_hold_repaired() {
         &format!("verdict: HOLD head:{HEAD}"),
     );
     let claim = json!({"id": 9, "at": "2026-10-31T10:01:00Z",
+        "updated_at": "2026-10-31T10:01:00Z",
         "body": "repair-claim: repair-lane until 2026-10-31T11:00:00Z\n<!-- session: m5/claim-session agent: repair-1 -->",
         "login": "shipyard-local[bot]", "type": "Bot", "association": "NONE"});
     let marker = json!({"id": 10, "at": "2026-10-31T10:02:00Z",
@@ -156,6 +157,25 @@ fn verified_repair_claimant_can_mark_a_hold_repaired() {
         Some("author"),
     );
     assert_eq!(evidence.unwrap().repair_commented, Some(true));
+    for updated in [Some("2026-10-31T10:01:30Z"), None, Some("invalid")] {
+        let mut unverified = claim.clone();
+        unverified.as_object_mut().unwrap().remove("updated_at");
+        if let Some(updated) = updated {
+            unverified["updated_at"] = json!(updated);
+        }
+        let (_, evidence) = judge_with_hold(
+            &policy,
+            HEAD,
+            &[],
+            &[hold.clone(), unverified, marker.clone()],
+            Some("author"),
+        );
+        assert_eq!(
+            evidence.unwrap().repair_commented,
+            Some(false),
+            "{updated:?}"
+        );
+    }
     let mut wrong_session = marker.clone();
     wrong_session["body"] = json!(format!(
         "repaired: fixed at {HEAD}\n<!-- session: m5/another-session agent: repair-1 -->"

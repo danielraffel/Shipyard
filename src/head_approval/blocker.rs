@@ -313,6 +313,10 @@ fn has_repair_comment(head: &str, hold: &Value, comments: &[Value], author: Opti
 }
 
 fn same_repair_claimant(claim: &Value, comment: &Value, who: &str) -> bool {
+    if !matches!(super::comment_edit_stamps(claim), Ok(Some((created, updated))) if created == updated)
+    {
+        return false;
+    }
     if login(claim).is_none_or(|login| normalized_login(login) != normalized_login(who)) {
         return false;
     }

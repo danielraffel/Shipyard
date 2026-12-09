@@ -27,11 +27,13 @@ uses the exact-identity index, without changing duplicate or attempt policy.
 ## Review pickup is computed, not chosen by the model
 
 Repair lanes can run `shipyard repair-check --pr N --repo OWNER/REPO` before
-posting `repaired:`. It reads the latest `shipyard-local[bot]` HOLD, compares
+posting `repaired:`. It reads HOLDs from `shipyard-local[bot]` issue comments, compares
 that exact head with the current PR head, and reports each finding as
 `ADDRESSED`, `ANSWERED`, or `OPEN`. Use repeatable `--answer ID=REASON` for a
 finding that is resolved by an explanation. When verifying a linked HOLD,
-pass `--expect-hold-comment ID`. The read-only command exits 1 while any
+pass `--expect-hold-comment ID` to require the check to use that bot issue
+comment. Check the pushed head separately for formal
+reviews. The read-only command exits 1 while any
 finding remains open, or 2 when the evidence is unreadable or the expected
 comment is unavailable.
 
@@ -165,8 +167,9 @@ overdue rows route the owner to repair the findings or post `dispute:`. Fix the
 findings, run the gates, push once, and verify the findings against the pushed
 head before commenting.
 Use the routed `shipyard repair-check` command with `--expect-hold-comment` when
-shown. Verify formal reviews and other unsupported records manually using
-the linked HOLD. After 120 minutes, drain-watch includes the instruction from
+shown. Check the pushed head for newer HOLDs, including formal reviews, before
+commenting. Verify findings from formal reviews and other unsupported records
+using the linked HOLD. After 120 minutes, drain-watch includes the instruction from
 the marked overdue row.
 
 ### Per-repository CI-health overdue rows

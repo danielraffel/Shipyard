@@ -199,6 +199,9 @@ def stamp_of(t):
 
 
 # ------------------------------------------------------------------ ticks
+FULL_OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+
 def valid_tick_action(value):
     return value is None or (isinstance(value, dict) and all(
         value.get(field) is None or isinstance(value[field], str)
@@ -269,7 +272,9 @@ def recent_ticks(log_dir, now, span, known_repos=()):
             for p in prs:
                 na = p.get("next_action") or {}
                 stale = stale_holds.get(p["number"])
-                if stale and (stale.get("head") != p.get("head_sha")
+                head = p.get("head_sha")
+                if stale and (not isinstance(head, str) or not FULL_OBJECT_ID.fullmatch(head)
+                              or stale.get("head") != head
                               or stale.get("blocked_on") != p.get("blocked_on")):
                     stale = None
                 rows[p["number"]] = {"head": p.get("head_sha"), "token": p.get("blocked_on") or "unknown",
@@ -762,8 +767,8 @@ def save_state(path, s):
 
 def collect(a, now, state):
     # Enough history to date a hold past its bound, whatever the bound is set to.
-    open_hold_repos = (key.removeprefix("stale_hold:") for key, finding in state.get("findings", {}).items()
-                       if key.startswith("stale_hold:") and finding.get("issue"))
+    open_hold_repos = {key.removeprefix("stale_hold:") for key, finding in state.get("findings", {}).items()
+                       if key.startswith("stale_hold:") and finding.get("issue")}
     span = max(STALL_WINDOW, BASE_HELD) + dt.timedelta(minutes=30)
     per_repo = recent_ticks(a.log_dir, now, span, open_hold_repos)
     f = []
@@ -783,9 +788,9 @@ def collect(a, now, state):
         for t_last, rows in ticks[-1:]
         if rows is not None and now - t_last <= TICK_FRESH
     }
-    state["_hold_unreadable_repos"] = {
+    state["_hold_unavailable_repos"] = {
         repo for repo, ticks in per_repo.items() if ticks and ticks[-1][1] is None
-    }
+    } | open_hold_repos.difference(state["_hold_deferred_prs"])
     current_base = {finding["key"] for finding in f if finding.get("kind") == "base_stalled"}
     # An absent base finding is authoritative only for a fresh, readable tick.
     # Preserve the prior alarm for repositories whose newest observation is
@@ -857,7 +862,7 @@ def run(a, now=None, issues=None):
                 f"[{repo}#{pr}](https://github.com/{repo}/pull/{pr}) HOLD status could not be verified."
                 for pr in unresolved
             )
-    for repo in state.pop("_hold_unreadable_repos"):
+    for repo in state.pop("_hold_unavailable_repos"):
         key = f"stale_hold:{repo}"
         prior = findings_state.get(key, {})
         if not prior.get("issue"):
@@ -868,7 +873,7 @@ def run(a, now=None, issues=None):
                         hold_prs=prior.get("hold_prs", []), occurrences=0)
             findings.append(hold)
         hold.update(detail="HOLD status could not be verified",
-                    evidence=["Repository read failed. Recheck the current head and HOLD before acting."],
+                    evidence=["No fresh, readable repository tick. Verify the current head and HOLD before acting."],
                     latest_tick_readable=False)
     seen = {f["key"] for f in findings}
     day = now.strftime("%Y-%m-%d")
@@ -922,9 +927,21 @@ def run(a, now=None, issues=None):
             continue
         pending = st.get("pending")
         f = current.get(key)
-        if key.startswith("stale_hold:") and (f is None or not f["latest_tick_readable"]) and not st.get("issue"):
-            st.pop("pending", None)
-            continue
+        if key.startswith("stale_hold:"):
+            if not st.get("issue") and (f is None or not f["latest_tick_readable"]):
+                st.pop("pending", None)
+                continue
+            if f is None:
+                repo = key.removeprefix("stale_hold:")
+                if repo not in state["_hold_deferred_prs"]:
+                    continue
+                detail = "The latest tick reported no overdue HOLDs"
+                evidence = ["The previous repair instructions have expired."]
+                if st.get("evidence") != evidence:
+                    st["issue_updated"] = 0
+                st.update(detail=detail, evidence=evidence)
+                f = dict(kind="stale_hold", repo=repo, lane="-", key=key,
+                         detail=detail, evidence=evidence)
         if f is None and pending is None:
             continue
         f = dict(f or pending, evidence=st.get("evidence") or (pending or f)["evidence"])
@@ -982,8 +999,8 @@ def run(a, now=None, issues=None):
             # generic CLEAR_RUNS path never closes it.
             continue
         st["absent"] = st.get("absent", 0) + 1
-        if st.get("pending") and not st.get("issue"):
-            continue  # no issue could be filed yet: keep it until one is
+        if st.get("pending") and (not st.get("issue") or key.startswith("stale_hold:")):
+            continue  # Finish the pending write before closing.
         if stuck or st["absent"] >= CLEAR_RUNS:
             if st.get("issue"):
                 if a.dry_run:

@@ -1,4 +1,4 @@
-//! `shipyard repair-check`: refuse a repaired marker while the latest HOLD is open.
+//! `shipyard repair-check`: check findings from the latest bot issue comment.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -87,7 +87,7 @@ fn repair_check_with<W: Write>(
         return Err(CliFailure::new(
             2,
             format!(
-                "the latest open HOLD is not issue comment {expected}. Verify the linked HOLD manually"
+                "expected issue comment {expected} as the HOLD to check. Verify the linked HOLD manually"
             ),
         ));
     }
@@ -517,6 +517,75 @@ mod tests {
             )
             .unwrap(),
             ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn expected_comment_check_covers_only_the_cited_issue_comment() {
+        use clap::CommandFactory;
+        use serde_json::json;
+
+        let old = "a".repeat(40);
+        let head = "b".repeat(40);
+        let comment = json!({"id": 42, "user": {"login": repair_check::VERDICT_BOT},
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+            "body": format!("FINDINGS:\n- f1 | a.rs:3 | fix the check\nverdict: HOLD head:{old}")});
+        let review = json!({"id": 43, "login": "reviewer", "type": "User",
+            "association": "MEMBER", "state": "CHANGES_REQUESTED", "commit_id": head,
+            "at": "2026-01-02T00:00:00Z", "body": "A newer finding on the pushed head"});
+        let policy = crate::head_approval::tests::by_default("danielraffel/Shipyard");
+        let audit = crate::head_approval::verdict_audit_events(
+            &head,
+            &[review],
+            &[],
+            &policy,
+            Some("author"),
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|event| event.starts_with("head_held:") && event.contains("review 43")),
+            "{audit:?}"
+        );
+
+        let read = |path: String| match path.as_str() {
+            "repos/owner/repo/pulls/7" => Ok(json!({"head": {"sha": head}})),
+            "repos/owner/repo/issues/7/comments?per_page=100&page=1" => Ok(json!([comment])),
+            _ if path == format!("repos/owner/repo/compare/{old}...{head}") => {
+                Ok(json!({"files": [{"filename": "a.rs",
+                    "patch": "@@ -1,4 +1,4 @@\n one\n two\n-old\n+fixed\n four"}]}))
+            }
+            _ => panic!("unexpected read: {path}"),
+        };
+        let args = RepairCheckArgs {
+            pr: 7,
+            repo: None,
+            expect_hold_comment: Some(42),
+            answers: Vec::new(),
+            comment_body: false,
+        };
+        assert_eq!(
+            repair_check_with(&read, "owner/repo", &args, true, &mut Vec::new()).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let help = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                super::super::cli::Cli::command()
+                    .find_subcommand("repair-check")
+                    .unwrap()
+                    .get_arguments()
+                    .find(|arg| arg.get_long() == Some("expect-hold-comment"))
+                    .and_then(clap::Arg::get_help)
+                    .unwrap()
+                    .to_string()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(
+            help.contains("Formal reviews are outside this check"),
+            "{help}"
         );
     }
 

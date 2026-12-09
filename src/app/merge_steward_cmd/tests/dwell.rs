@@ -144,10 +144,14 @@ fn reviewer_hold_verification_uses_its_exact_record_after_one_push() {
         assert!(action.contains(link), "{action}");
         if supported {
             assert!(
-                action.contains("cited record and diff coverage"),
+                action.contains("cited issue comment against the diff"),
                 "{action}"
             );
             assert!(action.contains("Verify each fix independently"), "{action}");
+            assert!(
+                action.contains("newer HOLDs, including formal reviews"),
+                "{action}"
+            );
         }
         assert!(push < check && check < comment, "{action}");
         assert_eq!(action.matches("push once").count(), 1);
@@ -204,6 +208,42 @@ fn unverified_live_hold_head_withholds_push_and_repair_check() {
             assert!(action.contains("verify the current head"), "{action}");
             assert!(!action.contains("push once"), "{action}");
             assert!(!action.contains("repair-check"), "{action}");
+        }
+    }
+}
+
+#[test]
+fn same_head_hold_routes_push_only_for_an_open_live_pr() {
+    use crate::app::merge_steward_cmd::blocked_on::{GateRecord, HELD_DETAIL};
+    use crate::head_approval::HoldEvidence;
+
+    let temp = tempfile::tempdir().unwrap();
+    for (state, push) in [
+        (json!("OPEN"), true),
+        (json!("CLOSED"), false),
+        (json!("MERGED"), false),
+        (Value::Null, false),
+    ] {
+        let mut pass = stale_hold_pass(&temp);
+        let blocked = &mut pass.reports[0].blocked;
+        blocked.blocked_detail = Some(HELD_DETAIL.to_owned());
+        let queue = json!({"data": {"repository": {"pullRequest": {
+            "number": 1, "state": state, "headRefOid": HEAD
+        }}}});
+        GateRecord::new(HEAD, None, &queue, false)
+            .with_hold(Some(HoldEvidence {
+                head: HEAD.to_owned(),
+                repair_commented: Some(false),
+                repair_check_comment: Some(7),
+                ledger_posted_at: None,
+            }))
+            .annotate_hold(blocked);
+        let report = pass.run(&mut established(), &FakeActs::default());
+        let value = serde_json::to_value(&report).unwrap();
+        for row in [&report.fleet_rows[0], &value["overdue"][0]] {
+            let action = row["next_action"]["action"].as_str().unwrap();
+            assert_eq!(action.contains("push once"), push, "{state}: {action}");
+            assert_eq!(action.contains("repair-check"), push, "{state}: {action}");
         }
     }
 }
