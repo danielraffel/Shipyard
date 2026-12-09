@@ -563,6 +563,34 @@ fn time(value: Option<&Value>) -> Option<DateTime<Utc>> {
         .map(|at| at.with_timezone(&Utc))
 }
 
+fn group_run(row: &Value) -> Result<GroupRun, String> {
+    let text = |key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
+    Ok(GroupRun {
+        id: row
+            .get("id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "a workflow run had no id".to_owned())?,
+        attempt: row
+            .get("run_attempt")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0),
+        suite_id: row
+            .get("check_suite_id")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0),
+        workflow_id: row
+            .get("workflow_id")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0),
+        name: text("name").unwrap_or_default(),
+        path: text("path").unwrap_or_default(),
+        status: text("status").unwrap_or_default(),
+        conclusion: text("conclusion"),
+        updated_at: time(row.get("updated_at")),
+        url: text("html_url"),
+    })
+}
+
 /// The three reads for one group head: its `merge_group` workflow runs, its
 /// check runs and its commit statuses. Runs and check runs go through
 /// [`crate::check_selector`] and are read page by page; only the group's own
@@ -598,33 +626,12 @@ pub(super) fn read_group(
         no_group_runs: selected.event_runs.suites.is_empty(),
         ..GroupFacts::default()
     };
-    for row in &selected.event_runs.runs {
-        let text = |key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
-        facts.runs.push(GroupRun {
-            id: row
-                .get("id")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| "a workflow run had no id".to_owned())?,
-            attempt: row
-                .get("run_attempt")
-                .and_then(Value::as_u64)
-                .filter(|n| *n > 0),
-            suite_id: row
-                .get("check_suite_id")
-                .and_then(Value::as_u64)
-                .filter(|id| *id > 0),
-            workflow_id: row
-                .get("workflow_id")
-                .and_then(Value::as_u64)
-                .filter(|id| *id > 0),
-            name: text("name").unwrap_or_default(),
-            path: text("path").unwrap_or_default(),
-            status: text("status").unwrap_or_default(),
-            conclusion: text("conclusion"),
-            updated_at: time(row.get("updated_at")),
-            url: text("html_url"),
-        });
-    }
+    facts.runs = selected
+        .event_runs
+        .runs
+        .iter()
+        .map(group_run)
+        .collect::<Result<_, _>>()?;
     // GitHub's required-check rule matches a check run by commit, context and
     // app, not by event: on a queued head another event's check run of that
     // name satisfies it. So for presence, which here can lead to a dequeue,
@@ -2494,14 +2501,16 @@ pub(super) fn guarded_dequeue_refusal(
     }) {
         return Some("guarded group still has an active workflow run".to_owned());
     }
-    if !workflows.iter().any(|run| {
-        run["event"].as_str() == Some(CheckEvent::MergeGroup.as_str())
-            && run["id"].as_u64() == Some(attempt.id)
-            && run["run_attempt"].as_u64() == attempt.attempt
-            && run["check_suite_id"].as_u64() == attempt.suite_id
-            && run["workflow_id"].as_u64() == attempt.workflow_id
-            && run["conclusion"].as_str() == attempt.conclusion.as_deref()
-    }) {
+    let group_runs = workflows
+        .iter()
+        .filter(|run| run["event"].as_str() == Some(CheckEvent::MergeGroup.as_str()))
+        .map(group_run)
+        .collect::<Result<Vec<_>, _>>();
+    let group_runs = match group_runs {
+        Ok(runs) => runs,
+        Err(error) => return Some(format!("guarded group workflow read failed: {error}")),
+    };
+    if !group_runs.contains(attempt) || superseded(attempt, &group_runs) {
         return Some("failed producer changed in the guarded workflow listing".to_owned());
     }
     let live = acts.reread(pr);

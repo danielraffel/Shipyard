@@ -2902,6 +2902,7 @@ enum AbsentGroupChange {
     ActiveRun,
     ActivePush,
     RecoveredInAllEvents,
+    NewSuccessfulRunInAllEvents,
     UnreadableAllEvents,
     NewAttempt,
     UnreadableAttempt,
@@ -2929,14 +2930,25 @@ fn absent_group_reader(
                     "completed"
                 };
                 let recovered = matches!(change, AbsentGroupChange::RecoveredInAllEvents);
-                return Ok(json!({"total_count":3,"workflow_runs":[
-                    {"id": 1400, "head_sha": group, "event": "merge_group", "status": "completed",
-                     "run_attempt": if recovered { 2 } else { 1 }, "check_suite_id": absent_suite,
-                     "workflow_id": absent_workflow, "conclusion": if recovered { "success" } else { "failure" }},
-                    {"id": 1600, "head_sha": group, "event": "push", "status": status},
-                    {"id": 1700, "head_sha": "e".repeat(40), "event": "push", "status": "queued"}
-                ]})
-                .to_string());
+                let mut failed = json!({
+                    "id": 1400, "name": "Missing workflow", "head_sha": group, "event": "merge_group",
+                    "path": format!(".github/workflows/{ABSENT_WORKFLOW_FILE}"),
+                    "status": "completed", "run_attempt": if recovered { 2 } else { 1 },
+                    "check_suite_id": absent_suite, "workflow_id": absent_workflow,
+                    "conclusion": if recovered { "success" } else { "failure" }
+                });
+                let mut runs = vec![
+                    failed.clone(),
+                    json!({"id": 1600, "head_sha": group, "event": "push", "status": status}),
+                    json!({"id": 1700, "head_sha": "e".repeat(40), "event": "push", "status": "queued"}),
+                ];
+                if matches!(change, AbsentGroupChange::NewSuccessfulRunInAllEvents) {
+                    failed["id"] = json!(1500);
+                    failed["check_suite_id"] = json!(601);
+                    failed["conclusion"] = json!("success");
+                    runs.push(failed);
+                }
+                return Ok(json!({"total_count": runs.len(), "workflow_runs": runs}).to_string());
             }
             if matches!(change, AbsentGroupChange::UnreadableRuns) {
                 return Err("workflow listing unavailable".to_owned());
@@ -3185,6 +3197,14 @@ fn absent_context_fallback_refuses_a_new_push_run_without_check_runs() {
 fn absent_context_fallback_refuses_a_recovered_producer_in_the_final_run_listing() {
     assert_absent_group_change_refused(
         AbsentGroupChange::RecoveredInAllEvents,
+        "failed producer changed in the guarded workflow listing",
+    );
+}
+
+#[test]
+fn absent_context_fallback_refuses_a_new_successful_run_in_the_final_listing() {
+    assert_absent_group_change_refused(
+        AbsentGroupChange::NewSuccessfulRunInAllEvents,
         "failed producer changed in the guarded workflow listing",
     );
 }
