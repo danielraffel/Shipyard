@@ -66,6 +66,8 @@ pub(crate) struct Tracked {
     /// Consecutive passes whose batch nothing could take.
     #[serde(default)]
     pub(crate) failed_deliveries: u32,
+    #[serde(default)]
+    pub(crate) dwell_failed_deliveries: u32,
     /// The head whose required checks were last seen green.
     #[serde(default)]
     pub(crate) green_head: Option<String>,
@@ -359,6 +361,11 @@ fn run_repo(
             continue;
         }
         infer_actions(tracked, &digest, input.now, log);
+        // An old queue entry cannot supply the identity of a current dwell notice.
+        tracked.pending.retain(|event| {
+            !matches!(event, RelayEvent::Overdue { .. })
+                || (event.is_current_overdue(&digest) && !overdue.is_managed(*number, event))
+        });
         // Overdue rows are the steward's, at this exact head; the rest are
         // derived from the change since the last pass.
         let overdue_now = overdue
@@ -366,9 +373,7 @@ fn run_repo(
             .get(number)
             .into_iter()
             .flatten()
-            .filter(
-                |event| matches!(event, RelayEvent::Overdue { head, .. } if *head == digest.head),
-            )
+            .filter(|event| event.is_current_overdue(&digest))
             .cloned();
         let derived = derive_events(tracked.digest.as_ref(), &digest);
         if let Some(admit) = input.ready
@@ -398,7 +403,7 @@ fn run_repo(
             tracked.pending.retain(|event| {
                 super::needs_an_owner(event, &digest)
                     && (matches!(event, RelayEvent::Ejected { .. }) && !digest.in_queue
-                        || matches!(event, RelayEvent::Overdue { head, .. } if *head == digest.head)
+                        || matches!(event, RelayEvent::Overdue { .. })
                         || current.contains(&event.key(repo, *number)))
             });
         }
@@ -468,13 +473,6 @@ fn run_repo(
             }
             tracked.pending.push(event);
         }
-        // A notice may have queued before the steward took responsibility for it.
-        tracked.pending.retain(|event| match event {
-            RelayEvent::Overdue { head, .. } => {
-                *head == digest.head && !overdue.is_managed(*number, event)
-            }
-            _ => true,
-        });
         let first_sighting = tracked.digest.is_none();
         tracked.digest = Some(digest.clone());
         if tracked.pending.is_empty() {
@@ -494,77 +492,150 @@ fn run_repo(
             .get(number)
             .filter(|(head, _)| *head == digest.head)
             .map(|(_, text)| text.as_str());
-        let mut dwell_delivery = if input.mode == Mode::Send
-            && tracked
-                .pending
-                .iter()
-                .any(|event| event.dwell_delivery_key(repo, *number).is_some())
-        {
-            let delivery = DwellDelivery::lock(input.state_dir, repo)
-                .map_err(|error| format!("dwell delivery lock: {error}"))?;
-            tracked.pending.retain(|event| {
-                event
-                    .dwell_delivery_key(repo, *number)
-                    .is_none_or(|key| !delivery.has_attempt(&key))
-            });
-            if tracked.pending.is_empty() {
-                continue;
+        for dwell in [false, true] {
+            let tracked = state.prs.get_mut(&key(repo, *number)).expect("tracked PR");
+            let owner = if dwell {
+                dwell_owner(input, tracked, node.as_ref())
+            } else {
+                tracked.owner.clone()
+            };
+            let record = deliver_pending(
+                input,
+                &mut state.routes,
+                tracked,
+                &digest,
+                steward_next,
+                owner.as_ref(),
+                dwell,
+            )?;
+            let Some(record) = record else { continue };
+            if record.delivered {
+                repo_pass.deliveries += 1;
+            } else {
+                repo_pass.undelivered += 1;
             }
-            Some(delivery)
-        } else {
-            None
-        };
-        let record = deliver(
-            input,
-            &mut state.routes,
-            tracked,
-            &digest,
-            steward_next,
-            dwell_delivery.as_mut(),
-        );
-        if record.delivered {
-            repo_pass.deliveries += 1;
-        } else {
-            repo_pass.undelivered += 1;
-        }
-        let mut record = record;
-        if !record.delivered && record.refused.is_none() {
-            tracked.failed_deliveries += 1;
-            // Back off a window before retrying, and give up eventually.
-            tracked.last_sent_at = Some(input.now);
-            if tracked.failed_deliveries >= MAX_FAILED_DELIVERIES {
-                record.refused = Some(format!(
-                    "undeliverable after {MAX_FAILED_DELIVERIES} attempts; dropped"
-                ));
+            let value = serde_json::to_value(&record).unwrap_or(Value::Null);
+            match input.persist {
+                Some(persist) => persist(state, &value)?,
+                None => log.push(value),
             }
-        }
-        if record.delivered || record.refused.is_some() {
-            tracked.failed_deliveries = 0;
-            tracked.sent.extend(record.keys.iter().cloned());
-            tracked.pending.clear();
-            tracked.last_sent_at = Some(input.now);
-            if record.tier == "comment" && input.mode == Mode::Send {
-                tracked.commented_heads.insert(digest.head.clone());
-            }
-            if record.delivered && input.mode == Mode::Send {
-                tracked.awaiting.push(Awaiting {
-                    delivered_at: input.now,
-                    head: digest.head.clone(),
-                    last_comment_at: digest.last_comment_at.clone(),
-                    keys: record.keys.clone(),
-                });
-            }
-            if digest.terminal() {
-                tracked.done_at = Some(input.now);
-            }
-        }
-        let value = serde_json::to_value(&record).unwrap_or(Value::Null);
-        match input.persist {
-            Some(persist) => persist(state, &value)?,
-            None => log.push(value),
         }
     }
     Ok(())
+}
+
+fn dwell_owner(
+    input: &PassInput<'_>,
+    tracked: &Tracked,
+    node: Option<&Value>,
+) -> Option<OwnerRecord> {
+    let local = tracked
+        .owner
+        .as_ref()
+        .filter(|owner| owner.source != owner_registry::Source::BodyMarker);
+    let same_repo_body = node
+        .filter(|node| {
+            node.pointer("/headRepository/nameWithOwner")
+                .and_then(Value::as_str)
+                .is_some_and(|repo| repo.eq_ignore_ascii_case(&tracked.repo))
+        })
+        .and_then(|node| node.get("body"))
+        .and_then(Value::as_str);
+    let marker = same_repo_body
+        .and_then(|body| owner_registry::parse_marker(&tracked.repo, tracked.pr, body));
+    match marker {
+        Some(mut marker) => {
+            check_marker_socket(&mut marker, input.config);
+            Some(owner_registry::reconcile_marker(
+                local.cloned(),
+                marker,
+                input.now,
+            ))
+        }
+        None => local.cloned(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_pending(
+    input: &PassInput<'_>,
+    routes: &mut Routes,
+    tracked: &mut Tracked,
+    digest: &PrDigest,
+    steward_next: Option<&str>,
+    owner: Option<&OwnerRecord>,
+    dwell: bool,
+) -> Result<Option<DeliveryRecord>, String> {
+    let in_batch = |event: &RelayEvent| matches!(event, RelayEvent::Overdue { .. }) == dwell;
+    if !tracked.pending.iter().any(in_batch) {
+        return Ok(None);
+    }
+    let mut dwell_delivery = if dwell && input.mode == Mode::Send {
+        let delivery = DwellDelivery::lock(input.state_dir, &tracked.repo)
+            .map_err(|error| format!("dwell delivery lock: {error}"))?;
+        tracked.pending.retain(|event| {
+            event
+                .dwell_delivery_key(&tracked.repo, tracked.pr)
+                .is_none_or(|key| !delivery.has_attempt(&key))
+        });
+        Some(delivery)
+    } else {
+        None
+    };
+    let events: Vec<_> = tracked
+        .pending
+        .iter()
+        .filter(|event| in_batch(event))
+        .cloned()
+        .collect();
+    if events.is_empty() {
+        return Ok(None);
+    }
+    let mut record = deliver(
+        input,
+        routes,
+        tracked,
+        digest,
+        steward_next,
+        owner,
+        events,
+        dwell_delivery.as_mut(),
+    );
+    let failures = if dwell {
+        &mut tracked.dwell_failed_deliveries
+    } else {
+        &mut tracked.failed_deliveries
+    };
+    if !record.delivered && record.refused.is_none() {
+        *failures += 1;
+        tracked.last_sent_at = Some(input.now);
+        if *failures >= MAX_FAILED_DELIVERIES {
+            record.refused = Some(format!(
+                "undeliverable after {MAX_FAILED_DELIVERIES} attempts; dropped"
+            ));
+        }
+    }
+    if record.delivered || record.refused.is_some() {
+        *failures = 0;
+        tracked.sent.extend(record.keys.iter().cloned());
+        tracked.pending.retain(|event| !in_batch(event));
+        tracked.last_sent_at = Some(input.now);
+        if record.tier == "comment" && input.mode == Mode::Send {
+            tracked.commented_heads.insert(digest.head.clone());
+        }
+        if record.delivered && input.mode == Mode::Send {
+            tracked.awaiting.push(Awaiting {
+                delivered_at: input.now,
+                head: digest.head.clone(),
+                last_comment_at: digest.last_comment_at.clone(),
+                keys: record.keys.clone(),
+            });
+        }
+        if digest.terminal() {
+            tracked.done_at = Some(input.now);
+        }
+    }
+    Ok(Some(record))
 }
 
 /// Whether this pass saw the event that made the pull request ready: its
@@ -663,20 +734,22 @@ pub(crate) fn chain(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn deliver(
     input: &PassInput<'_>,
     routes: &mut Routes,
     tracked: &Tracked,
     digest: &PrDigest,
     steward_next: Option<&str>,
+    owner: Option<&OwnerRecord>,
+    events: Vec<RelayEvent>,
     dwell_delivery: Option<&mut DwellDelivery>,
 ) -> DeliveryRecord {
     let repo = tracked.repo.as_str();
     let pr = tracked.pr;
-    let events = tracked.pending.clone();
     let keys: Vec<String> = events.iter().map(|e| e.key(repo, pr)).collect();
     let mut message = render_message(repo, pr, digest, &events, steward_next);
-    if tracked.owner.is_none() {
+    if owner.is_none() {
         let _ = write!(
             message,
             " (No owner is registered for this pull request, so the lead hears it; the owning \
@@ -703,7 +776,7 @@ fn deliver(
         record.refused = Some("message contains verdict text; never sent".to_owned());
         return record;
     }
-    let chain = chain(input.config, repo, tracked.owner.as_ref());
+    let chain = chain(input.config, repo, owner);
     if input.mode == Mode::Shadow {
         match chain.first() {
             Some((tier, address)) => {

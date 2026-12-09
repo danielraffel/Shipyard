@@ -127,6 +127,7 @@ pub(crate) struct OverdueRecord {
     pub blocked_on: String,
     /// The head.
     pub head: String,
+    pub base_ref: Option<String>,
     /// Waiting PR head for a base incident; `head` remains the base key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_pr_head: Option<String>,
@@ -686,6 +687,33 @@ pub(super) fn run(
                         .is_some_and(|report| report.head_sha.eq_ignore_ascii_case(&page.head))
             })
             .collect();
+        // Older writers could persist the ledger attempt before the shared receipt.
+        if !state.attempted_lead_pages.is_empty()
+            && let Some(dir) = input.state_dir
+        {
+            let tracked = std::mem::take(&mut state.attempted_lead_pages);
+            state.attempted_lead_pages = match DwellDelivery::lock(dir, &observation.repo) {
+                Ok(delivery) => tracked
+                    .into_iter()
+                    .filter(|page| {
+                        if !page.is_tracked(&state)
+                            || delivery.has_attempt(&page.delivery_key(&observation.repo))
+                        {
+                            true
+                        } else {
+                            pending.insert(page.clone());
+                            false
+                        }
+                    })
+                    .collect(),
+                Err(error) => {
+                    report
+                        .errors
+                        .push(format!("dwell delivery receipt: {error}"));
+                    tracked
+                }
+            };
+        }
         pending
             .retain(|page| page.is_tracked(&state) && !state.attempted_lead_pages.contains(page));
         let mut owner_pages = std::mem::take(&mut state.owner_relay_pages);
@@ -879,20 +907,6 @@ fn page_escalations(
         if !replay && !ledger.dwell[repo_key].pending_lead_pages.contains(&page) {
             continue;
         }
-        let live_head = rows[row_index]
-            .observed_pr_head
-            .as_deref()
-            .unwrap_or(&rows[row_index].head);
-        let live_base = if rows[row_index].state == DwellState::StackedBaseMerged {
-            input.listing.and_then(|listing| {
-                listing
-                    .iter()
-                    .find(|pr| pr.number == rows[row_index].pr)
-                    .map(|pr| pr.base_ref.as_str())
-            })
-        } else {
-            Some(input.observation.base.as_str())
-        };
         let can_probe = !super::pass_budget::deadline_passed(input.deadline);
         let number = rows[row_index].pr;
         let live = owner_reads.entry(number).or_insert_with(|| {
@@ -902,15 +916,7 @@ fn page_escalations(
             (input.read_page_pr)(number).map_err(|error| format!("page owner unreadable: {error}"))
         });
         let owner = match live {
-            Ok(live) => read_page_owner(
-                input,
-                live,
-                number,
-                live_head,
-                live_base,
-                rows[row_index].owner.role,
-                &mut routes,
-            ),
+            Ok(live) => read_page_owner(input, live, &rows[row_index], &mut routes),
             Err(reason) => Err(reason.clone()),
         };
         if can_probe {
@@ -952,27 +958,35 @@ fn page_escalations(
 fn read_page_owner(
     input: &DwellInput<'_>,
     live: &Value,
-    number: u64,
-    head: &str,
-    base: Option<&str>,
-    role: &str,
+    row: &OverdueRecord,
     routes: &mut Routes,
 ) -> Result<Option<owner_registry::OwnerRecord>, String> {
     if super::pass_budget::deadline_passed(input.deadline) {
         return Err(DEADLINE_SPENT.to_owned());
     }
+    let head = row.observed_pr_head.as_deref().unwrap_or(&row.head);
     live_pr_open_at_head(live, head).map_err(|error| format!("page no longer current: {error}"))?;
-    if base.is_none() || live.pointer("/base/ref").and_then(Value::as_str) != base {
+    if row.base_ref.is_none()
+        || live.pointer("/base/ref").and_then(Value::as_str) != row.base_ref.as_deref()
+    {
         return Err("page no longer current: base changed or unreadable".to_owned());
+    }
+    if row
+        .base_head
+        .as_deref()
+        .is_some_and(|sha| live.pointer("/base/sha").and_then(Value::as_str) != Some(sha))
+    {
+        return Err("page no longer current: base head changed or unreadable".to_owned());
     }
     let body = match live.get("body") {
         Some(Value::String(body)) => body.as_str(),
         Some(Value::Null) => "",
         _ => return Err("page owner body unreadable".to_owned()),
     };
-    if role != "author" {
+    if row.owner.role != "author" {
         return Ok(None);
     }
+    let number = row.pr;
     let local = input
         .state_dir
         .and_then(|dir| owner_registry::load(dir, &input.observation.repo, number))
@@ -1098,6 +1112,10 @@ fn page_escalation(
         return Ok(None);
     }
     let keys = std::slice::from_ref(&key);
+    let persist = |ledger: &StewardLedger| {
+        super::ledger::try_save_ledger(input.ledger_path, ledger)
+            .map_err(|error| format!("could not persist dwell page: {}", error.message))
+    };
     set_pending(ledger, true);
     let mut reserved = false;
     let mut guard_failed = false;
@@ -1108,11 +1126,12 @@ fn page_escalation(
         SendGuard {
             deadline: input.deadline,
             before_send: &mut || {
-                set_pending(ledger, false);
                 let reserve = (|| {
-                    super::ledger::try_save_ledger(input.ledger_path, ledger).map_err(|error| {
-                        format!("page attempt not persisted: {}", error.message)
-                    })?;
+                    // Keep the intent replayable until a shared receipt fences the send.
+                    if delivery.is_none() {
+                        set_pending(ledger, false);
+                    }
+                    persist(ledger)?;
                     if let Some(delivery) = &mut delivery {
                         delivery
                             .update(keys, Some(DeliveryDisposition::Attempted))
@@ -1120,11 +1139,10 @@ fn page_escalation(
                     }
                     Ok(())
                 })();
-                if reserve.is_err() {
-                    guard_failed = true;
+                guard_failed = reserve.is_err();
+                reserved = reserve.is_ok();
+                if guard_failed {
                     set_pending(ledger, true);
-                } else {
-                    reserved = true;
                 }
                 reserve
             },
@@ -1138,21 +1156,17 @@ fn page_escalation(
                     .map_err(receipt_error)?;
             }
             set_pending(ledger, false);
+            persist(ledger).map_err(|error| ("deferred", error))?;
             Ok(Some(transport))
         }
         Err(reason) => {
             let no_launch = matches!(reason.as_str(), DEADLINE_SPENT | SEND_NOT_LAUNCHED);
-            if reserved && no_launch {
-                set_pending(ledger, true);
-                super::ledger::try_save_ledger(input.ledger_path, ledger).map_err(|error| {
-                    (
-                        "deferred",
-                        format!("could not persist deferred page: {}", error.message),
-                    )
-                })?;
-                if let Some(delivery) = &mut delivery {
+            if reserved {
+                if no_launch && let Some(delivery) = &mut delivery {
                     delivery.update(keys, None).map_err(receipt_error)?;
                 }
+                set_pending(ledger, no_launch);
+                persist(ledger).map_err(|error| ("deferred", error))?;
             }
             let state = if reason == DEADLINE_SPENT || guard_failed {
                 "deferred"
@@ -1566,6 +1580,16 @@ fn overdue_record(
         state: row.overdue.state,
         blocked_on: row.overdue.token.clone(),
         head: row.overdue.head.clone(),
+        base_ref: if row.overdue.state == DwellState::StackedBaseMerged {
+            input.listing.and_then(|listing| {
+                listing
+                    .iter()
+                    .find(|pr| pr.number == number)
+                    .map(|pr| pr.base_ref.clone())
+            })
+        } else {
+            Some(input.observation.base.clone())
+        },
         observed_pr_head: if row.overdue.state == DwellState::BaseStalled {
             observed.map(|pr| pr.fact.head_sha.clone())
         } else {

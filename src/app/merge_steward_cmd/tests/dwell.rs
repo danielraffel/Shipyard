@@ -11,6 +11,7 @@ use crate::app::merge_steward_cmd::next_action::{Actor, NextAction};
 use crate::merge_steward::dwell::{ActMode, Disposition, DwellPolicy, DwellState};
 use crate::merge_steward::next_admit::Tier;
 use crate::relay::config::{HostRoute, RelayConfig};
+use crate::relay::pass::RelayState;
 use crate::relay::transport::{CmuxResult, CmuxRunner, Routes, SendGuard};
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -738,7 +739,7 @@ fn dwell_lead_restores_pending_on_disk_before_the_final_save() {
                     (guard.before_send)()?;
                     let ledger = reload_dwell_ledger(&temp);
                     assert!(
-                        ledger.dwell["owner/repo@main"]
+                        !ledger.dwell["owner/repo@main"]
                             .pending_lead_pages
                             .is_empty()
                     );
@@ -761,6 +762,95 @@ fn dwell_lead_restores_pending_on_disk_before_the_final_save() {
         &lead_pager(&config, &runner),
     );
     assert_eq!(runner.messages.borrow().len(), 1);
+}
+
+#[test]
+fn dwell_restart_recovers_a_legacy_attempt_without_a_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "merge_state:DIRTY", Some(120))],
+    );
+    let mut ledger = established();
+    pass.deadline = Some(Instant::now());
+    pass.run_with_page(
+        &mut ledger,
+        &FakeActs::default(),
+        &|_, _, _, _| unreachable!(),
+    );
+
+    let state = ledger.dwell.get_mut("owner/repo@main").unwrap();
+    state.attempted_lead_pages = std::mem::take(&mut state.pending_lead_pages);
+    save_ledger(&temp.path().join("ledger.json"), &ledger).unwrap();
+
+    pass.deadline = None;
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    let report = pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
+    assert_eq!(report.overdue[0].page_state, Some("delivered"));
+    pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
+    assert_eq!(runner.messages.borrow().len(), 1);
+}
+
+#[test]
+fn dwell_restart_at_the_receipt_and_launch_boundaries() {
+    for (receipt_written, launched) in [(false, false), (true, false), (true, true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let pass = pass(
+            &temp,
+            vec![pr(1, None, None, &[])],
+            vec![report(1, "merge_state:DIRTY", Some(120))],
+        );
+        let sends = std::cell::Cell::new(0);
+        let receipt_root = temp.path().join("state/relay/dwell-delivery");
+        let crash = |_: &str, _: &str, _: &mut Routes, guard: SendGuard<'_>| {
+            if !receipt_written {
+                let lock = fs::read_dir(&receipt_root)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap();
+                fs::create_dir(lock.path().with_extension("json")).unwrap();
+            }
+            assert_eq!((guard.before_send)().is_ok(), receipt_written);
+            if launched {
+                sends.set(sends.get() + 1);
+            }
+            panic!("interrupt delivery");
+        };
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pass.run_pass(&mut established(), &FakeActs::default(), &crash);
+        }));
+        assert!(interrupted.is_err());
+        let mut ledger = reload_dwell_ledger(&temp);
+        assert_eq!(ledger.dwell["owner/repo@main"].pending_lead_pages.len(), 1);
+
+        if !receipt_written {
+            let lock = fs::read_dir(&receipt_root)
+                .unwrap()
+                .flatten()
+                .find(|entry| entry.path().extension().is_some_and(|ext| ext == "lock"))
+                .unwrap();
+            fs::remove_dir(lock.path().with_extension("json")).unwrap();
+        }
+        let retry = |_: &str, _: &str, _: &mut Routes, guard: SendGuard<'_>| {
+            (guard.before_send)()?;
+            sends.set(sends.get() + 1);
+            Ok("cmux".to_owned())
+        };
+        let restarted = pass.run_with_page(&mut ledger, &FakeActs::default(), &retry);
+        assert_eq!(
+            restarted.overdue[0].page_state,
+            Some(if receipt_written {
+                "already_attempted"
+            } else {
+                "delivered"
+            })
+        );
+        assert_eq!(sends.get(), usize::from(!receipt_written || launched));
+    }
 }
 
 #[cfg(unix)]
@@ -1395,17 +1485,22 @@ fn run_dwell_relay(
     temp: &tempfile::TempDir,
     config: &RelayConfig,
     report: &dwell_pass::DwellRepoReport,
-    body: &str,
+    live: &Value,
     runner: &DwellRelayRunner,
+    state: &mut RelayState,
 ) -> crate::relay::pass::PassReport {
-    use crate::relay::pass::{PassInput, RelayState, run_pass};
+    use crate::relay::pass::{PassInput, run_pass};
+    let body = &live["body"];
     let gh = |args: &[String]| {
         assert!(!args.iter().any(|arg| arg.contains("mutation")));
         Ok(json!({"data": {"repository": {
             "defaultBranchRef": {"name": "main"},
             "open": {"nodes": [{"number": 1, "body": body, "isDraft": false}]},
             "pr1": {"id": "PR_1", "number": 1, "state": "OPEN", "isDraft": false,
-                "headRefOid": HEAD, "baseRefName": "main", "mergeStateStatus": "CLEAN"},
+                "headRefOid": live["head"]["sha"], "baseRefName": live["base"]["ref"],
+                "baseRefOid": live["base"]["sha"], "body": body,
+                "headRepository": {"nameWithOwner": live["head"]["repo"]["full_name"]},
+                "mergeStateStatus": "CLEAN"},
         }}})
         .to_string())
     };
@@ -1421,12 +1516,12 @@ fn run_dwell_relay(
             now: now(),
             gh: &gh,
             runner,
-            steward: &|_| Default::default(),
+            steward: &|_| BTreeMap::default(),
             steward_overdue: &|_| notices.clone(),
             persist: None,
             ready: None,
         },
-        &mut RelayState::default(),
+        state,
     )
 }
 
@@ -1473,7 +1568,20 @@ lead = "m3/surface:lead"
             owner,
             sent_to: RefCell::new(Vec::new()),
         };
-        let relay = run_dwell_relay(&temp, &config, &first, body, &runner);
+        let row = &first.overdue[0];
+        let mut relay_state = serde_json::from_value(json!({"prs": {"owner/repo#1": {
+            "repo": "owner/repo",
+            "pr": 1,
+            "pending": [{"event": "overdue", "state": row.state, "head": row.head, "level": row.level}]
+        }}})).unwrap();
+        let relay = run_dwell_relay(
+            &temp,
+            &config,
+            &first,
+            &read(1).unwrap(),
+            &runner,
+            &mut relay_state,
+        );
         assert_eq!(
             relay.repos[0].deliveries,
             usize::from(matches!(owner, OwnerSend::Accepted)),
@@ -1484,7 +1592,14 @@ lead = "m3/surface:lead"
             runner.sent_to.borrow().len(),
             usize::from(!matches!(owner, OwnerSend::Unreachable))
         );
-        let restarted = run_dwell_relay(&temp, &config, &first, body, &runner);
+        let restarted = run_dwell_relay(
+            &temp,
+            &config,
+            &first,
+            &read(1).unwrap(),
+            &runner,
+            &mut RelayState::default(),
+        );
         assert_eq!(restarted.repos[0].deliveries, 0);
         assert_eq!(
             runner.sent_to.borrow().len(),
@@ -1505,7 +1620,7 @@ lead = "m3/surface:lead"
 #[test]
 fn unreachable_lead_allows_the_relay_to_send_to_a_repair_lane() {
     let temp = tempfile::tempdir().unwrap();
-    let pass = pass(
+    let mut pass = pass(
         &temp,
         vec![pr(1, None, None, &[])],
         vec![report(1, "merge_state:DIRTY", Some(120))],
@@ -1515,6 +1630,8 @@ fn unreachable_lead_allows_the_relay_to_send_to_a_repair_lane() {
 mode = "send"
 host_name = "m3"
 sockets = [""]
+[relay.hosts.m5]
+ssh = "m5"
 [relay.repo."owner/repo"]
 lead = "m3/surface:lead"
 repair_lane = "m3/surface:repair"
@@ -1524,16 +1641,36 @@ repair_lane = "m3/surface:repair"
     )
     .unwrap();
     let runner = DwellRelayRunner {
-        owner: OwnerSend::Unreachable,
+        owner: OwnerSend::Accepted,
         sent_to: RefCell::new(Vec::new()),
     };
+    let mut fork = unowned_live_pr();
+    fork["body"] = json!("<!-- shipyard-owner: host=m5 surface=surface:owner -->");
+    fork["head"]["repo"]["full_name"] = json!("fork/repo");
+    let fork_read = |_| Ok(fork.clone());
+    pass.read_page_pr = Some(&fork_read);
     let page = lead_pager(&config, &runner);
     let first = pass.run_with_page(&mut established(), &FakeActs::default(), &page);
     assert!(runner.sent_to.borrow().is_empty());
-    let relay = run_dwell_relay(&temp, &config, &first, "", &runner);
+    assert_eq!(first.overdue[0].page_state, Some("fallback"));
+    let relay = run_dwell_relay(
+        &temp,
+        &config,
+        &first,
+        &fork,
+        &runner,
+        &mut RelayState::default(),
+    );
     assert_eq!(relay.repos[0].deliveries, 1, "{:?}", relay.log);
     assert_eq!(&*runner.sent_to.borrow(), &["surface:repair"]);
-    let restarted = run_dwell_relay(&temp, &config, &first, "", &runner);
+    let restarted = run_dwell_relay(
+        &temp,
+        &config,
+        &first,
+        &fork,
+        &runner,
+        &mut RelayState::default(),
+    );
     assert_eq!(restarted.repos[0].deliveries, 0);
     assert_eq!(&*runner.sent_to.borrow(), &["surface:repair"]);
 }
@@ -1866,7 +2003,7 @@ fn dwell_lead_retries_after_a_probe_exhausts_the_budget_but_never_after_a_send()
             before_send()?;
             let persisted = reload_dwell_ledger(&temp);
             assert!(
-                persisted.dwell["owner/repo@main"]
+                !persisted.dwell["owner/repo@main"]
                     .pending_lead_pages
                     .is_empty()
             );
@@ -2537,9 +2674,21 @@ fn level_one_base_page_checks_waiting_pr_head_and_keeps_base_incident_key() {
     let mut ledger = established();
     pass.run(&mut ledger, &FakeActs::default());
     pass.now += chrono::Duration::minutes(61);
-    let read = |_| Ok(unowned_live_pr());
+    let live_base = RefCell::new("c".repeat(40));
+    let read = |_| {
+        let mut live = unowned_live_pr();
+        live["base"]["sha"] = json!(*live_base.borrow());
+        Ok(live)
+    };
     pass.read_page_pr = Some(&read);
-    let page = |_: &str, _: &str, _: &mut Routes, _: SendGuard<'_>| Ok("cmux".to_owned());
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    let stale = pass.run_with_page(&mut ledger, &FakeActs::default(), &page);
+    assert!(runner.messages.borrow().is_empty());
+    assert_eq!(stale.overdue[0].page_state, Some("deferred"));
+
+    *live_base.borrow_mut() = base.clone();
     let result = pass.run_with_page(&mut ledger, &FakeActs::default(), &page);
     let base_row = result
         .overdue
@@ -2548,6 +2697,7 @@ fn level_one_base_page_checks_waiting_pr_head_and_keeps_base_incident_key() {
         .unwrap();
     assert_eq!(base_row.head, base);
     assert_eq!(base_row.page_state, Some("delivered"));
+    assert_eq!(runner.messages.borrow().len(), 1);
 }
 
 #[test]

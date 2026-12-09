@@ -380,6 +380,7 @@ fn a_rendered_message_is_one_line_even_from_a_multi_line_steward_action() {
 struct FakeCmux {
     surfaces: BTreeSet<(String, String, String)>,
     refuse_send: bool,
+    reject_surface: Option<String>,
     calls: RefCell<Vec<Call>>,
 }
 
@@ -434,10 +435,12 @@ impl CmuxRunner for FakeCmux {
                 };
             }
         };
+        let rejected = rest[0] == "agent"
+            && (self.refuse_send || self.reject_surface.as_deref() == Some(surface.as_str()));
         let exists = self
             .surfaces
             .contains(&(route.name.clone(), socket, surface));
-        let ok = exists && !(rest[0] == "agent" && self.refuse_send);
+        let ok = exists && !rejected;
         CmuxResult {
             deadline_before_launch: false,
             failed_before_launch: false,
@@ -717,7 +720,14 @@ impl FakeGitHub {
         let alias = regex::Regex::new(r"pr(\d+): pullRequest").unwrap();
         for found in alias.captures_iter(query) {
             let number: u64 = found[1].parse().unwrap();
-            let node = self.prs.borrow().get(&number).map_or(Value::Null, Pr::node);
+            let mut node = self.prs.borrow().get(&number).map_or(Value::Null, Pr::node);
+            if let Some(object) = node.as_object_mut() {
+                object.insert("headRepository".to_owned(), json!({"nameWithOwner": REPO}));
+                object.insert(
+                    "body".to_owned(),
+                    json!(self.open_bodies.borrow().get(&number)),
+                );
+            }
             repository.insert(format!("pr{number}"), node);
         }
         if query.contains("open: pullRequests") {
@@ -1821,7 +1831,7 @@ fn a_direct_lead_page_fences_relay_in_either_order() {
         let row = |pr, level, route, page_lead| {
             json!({
                 "pr": pr, "state": "dirty", "head": HEAD_A, "level": level,
-                "entered_at": at(0), "escalated_level": level,
+                "entered_at": at(0), "base_ref": "main", "escalated_level": level,
                 "age_minutes": 120, "limit_minutes": 30,
                 "owner": {"role": "author", "route": route}, "page_lead": page_lead,
                 "act": {"disposition": "no_act"}
@@ -2161,8 +2171,9 @@ fn overdue_event(head: &str, level: u32) -> RelayEvent {
         state: "dirty".to_owned(),
         head: head.to_owned(),
         base_head: None,
+        base_ref: Some("main".to_owned()),
         level,
-        entered_at: None,
+        entered_at: Some(at(0)),
         age_minutes: 45,
         limit_minutes: 30,
         blocked_on: None,
@@ -2203,6 +2214,74 @@ fn a_steward_overdue_row_reaches_the_owner_once_per_level_at_the_current_head() 
 }
 
 #[test]
+fn a_same_head_retarget_invalidates_current_and_queued_dwell_notices() {
+    let pr = Pr::open(7);
+    let mut h = Harness::new(
+        std::slice::from_ref(&pr),
+        FakeCmux::with(&[("m5", "/tmp/cmux-nightly.sock", "S")]),
+    );
+    h.own(&owner(7, "m5", "S"));
+    h.pass(0, Mode::Send);
+    let tracked = h.state.prs.get_mut(&format!("{REPO}#7")).unwrap();
+    tracked.last_sent_at = Some(at(0));
+    h.overdue.insert(7, vec![overdue_event(HEAD_A, 1)]);
+    h.pass(1, Mode::Send);
+    assert_eq!(h.state.prs[&format!("{REPO}#7")].pending.len(), 1);
+
+    h.gh.set(Pr {
+        base: "release",
+        ..pr
+    });
+    h.pass(15, Mode::Send);
+    assert!(
+        h.cmux.sends().is_empty(),
+        "same-head retarget delivered a stale notice"
+    );
+    assert!(h.state.prs[&format!("{REPO}#7")].pending.is_empty());
+}
+
+#[test]
+fn a_rejected_dwell_send_does_not_consume_ordinary_fallback() {
+    let mut pr = Pr::open(7);
+    let mut h = Harness::new(
+        std::slice::from_ref(&pr),
+        FakeCmux::with(&[("m5", "/tmp/cmux-nightly.sock", "S"), ("m1", "", "REPAIR")]),
+    );
+    h.cmux.reject_surface = Some("S".to_owned());
+    h.config.repo.insert(
+        REPO.to_owned(),
+        config::RepoFallbacks {
+            lead: None,
+            repair_lane: Some(address("m1", "REPAIR")),
+        },
+    );
+    h.own(&owner(7, "m5", "S"));
+    h.pass(0, Mode::Send);
+    pr.checks = red();
+    h.gh.set(pr);
+    h.overdue.insert(7, vec![overdue_event(HEAD_A, 1)]);
+    h.pass(1, Mode::Send);
+
+    let records = h.deliveries();
+    assert_eq!(records.len(), 2, "{records:?}");
+    let ordinary = records
+        .iter()
+        .find(|record| record["delivered"] == true)
+        .unwrap();
+    assert_eq!(ordinary["tier"], "repair_lane");
+    assert!(ordinary["message"].as_str().unwrap().contains("red"));
+    assert!(!ordinary["message"].as_str().unwrap().contains("overdue:"));
+    let dwell = records
+        .iter()
+        .find(|record| record["delivered"] == false)
+        .unwrap();
+    assert_eq!(dwell["refused"], "delivery outcome unknown");
+    assert!(dwell["message"].as_str().unwrap().contains("overdue:"));
+    h.pass(20, Mode::Send);
+    assert_eq!(h.deliveries().len(), 2);
+}
+
+#[test]
 fn a_base_incident_reaches_the_waiting_owner_at_its_observed_pr_head() {
     let pr = Pr::open(7);
     let mut h = Harness::new(
@@ -2210,18 +2289,22 @@ fn a_base_incident_reaches_the_waiting_owner_at_its_observed_pr_head() {
         FakeCmux::with(&[("m5", "/tmp/cmux-nightly.sock", "S")]),
     );
     h.own(&owner(7, "m5", "S"));
-    let report = |waiting_head| {
+    let report = |waiting_head, base_head| {
         json!({"repos": [{"dwell": {"overdue": [{
-            "pr": 7, "state": "base_stalled", "head": "c".repeat(40),
+            "pr": 7, "state": "base_stalled", "head": base_head,
+            "base_ref": "main", "entered_at": at(0),
             "observed_pr_head": waiting_head, "level": 1, "escalated_level": 1,
             "owner": {"role": "author"},
         }]}}]})
     };
-    h.steward_report = Some(report(HEAD_B));
+    h.steward_report = Some(report(HEAD_B, BASE_1));
     h.pass(0, Mode::Send);
     assert!(h.cmux.sends().is_empty());
-    h.steward_report = Some(report(HEAD_A));
+    h.steward_report = Some(report(HEAD_A, BASE_2));
     h.pass(1, Mode::Send);
+    assert!(h.cmux.sends().is_empty(), "sent a stale base incident");
+    h.steward_report = Some(report(HEAD_A, BASE_1));
+    h.pass(2, Mode::Send);
     assert_eq!(h.cmux.sends().len(), 1);
 }
 

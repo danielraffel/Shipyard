@@ -170,6 +170,8 @@ pub(crate) enum RelayEvent {
         head: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_head: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_ref: Option<String>,
         level: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         entered_at: Option<DateTime<Utc>>,
@@ -249,6 +251,16 @@ impl RelayEvent {
             } => format!("{}:{state}:{level}", base_head.as_ref().unwrap_or(head)),
         };
         format!("{repo}#{pr}:{}:{detail}", self.name())
+    }
+
+    fn is_current_overdue(&self, digest: &PrDigest) -> bool {
+        matches!(self, Self::Overdue {
+            head, base_ref: Some(base), base_head, entered_at: Some(_), ..
+        } if digest.state == "OPEN"
+            && *head == digest.head
+            && !base.is_empty()
+            && *base == digest.base
+            && base_head.as_ref().is_none_or(|sha| *sha == digest.base_oid))
     }
 
     fn dwell_delivery_key(&self, repo: &str, pr: u64) -> Option<String> {
@@ -796,7 +808,7 @@ pub(crate) fn render_message(
 pub(crate) fn pr_fields(number: u64) -> String {
     format!(
         "pr{number}: pullRequest(number:{number}){{id number state merged isDraft isInMergeQueue \
-         mergeStateStatus headRefOid baseRefName baseRefOid \
+         mergeStateStatus headRefOid baseRefName baseRefOid body headRepository{{nameWithOwner}} \
          baseRef{{associatedPullRequests(states:[MERGED],last:1){{nodes{{number}}}}}} \
          comments(last:30){{nodes{{body createdAt lastEditedAt authorAssociation author{{__typename login}}}}}} \
          commits(last:1){{nodes{{commit{{statusCheckRollup{{contexts(first:100){{totalCount nodes{{\
@@ -1025,6 +1037,10 @@ pub(crate) fn steward_overdue(report: &Value) -> OverdueNotices {
             state: state.to_owned(),
             head: head.to_owned(),
             base_head,
+            base_ref: row
+                .get("base_ref")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             level: u32::try_from(level).unwrap_or(u32::MAX),
             entered_at: row.get("entered_at").and_then(|at| {
                 DateTime::parse_from_rfc3339(at.as_str()?)
