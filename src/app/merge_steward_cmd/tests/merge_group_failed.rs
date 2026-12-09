@@ -27,7 +27,18 @@ fn at(text: &str) -> DateTime<Utc> {
 }
 
 fn fixture() -> Value {
-    serde_json::from_str(FIXTURE).expect("fixture")
+    let mut data: Value = serde_json::from_str(FIXTURE).expect("fixture");
+    let log = &mut data["failing_job"]["log"];
+    *log = Value::String(log.as_str().expect("job log").replace(r"\x1b", "\x1b"));
+    data
+}
+
+#[test]
+fn replay_retains_ansi_escapes() {
+    let data = fixture();
+    let log = data["failing_job"]["log"].as_str().expect("job log");
+    assert_eq!(log.matches('\x1b').count(), 2);
+    assert!(!log.contains(r"\x1b"));
 }
 
 /// The steward's required contexts on Vellum main that day: ruleset 24874039
