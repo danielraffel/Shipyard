@@ -422,7 +422,7 @@ fn compare_patch_fixture() -> Vec<serde_json::Value> {
 
 #[test]
 #[cfg(unix)]
-fn pr_patch_check_leases_protected_stdout_for_human_warnings() {
+fn pr_patch_check_leases_protected_stdout_for_warning_and_refusal() {
     use crate::writer_domain_lease::{
         PROTECTED_STDIO_PATH_ENV, is_current_protected_path, thread_lease_depth,
     };
@@ -455,11 +455,32 @@ fn pr_patch_check_leases_protected_stdout_for_human_warnings() {
         }
     }
 
+    #[derive(Default)]
+    struct EnvelopeProbe(Vec<u8>);
+
+    impl Write for EnvelopeProbe {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert!(
+                thread_lease_depth() > 0,
+                "protected stdout JSON lacked the writer lease"
+            );
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            assert!(
+                thread_lease_depth() > 0,
+                "protected stdout flush lacked the writer lease"
+            );
+            Ok(())
+        }
+    }
+
     const CHILD: &str = "SHIPYARD_TEST_PROTECTED_PATCH_STDOUT";
     if std::env::var_os(CHILD).is_none() {
         let home = tempfile::tempdir().expect("test home");
         let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
-            .args(["--exact", "app::ship_cmd::opt_in_target_tests::pr_patch_check_leases_protected_stdout_for_human_warnings"])
+            .args(["--exact", "app::ship_cmd::opt_in_target_tests::pr_patch_check_leases_protected_stdout_for_warning_and_refusal"])
             .env(CHILD, "1")
             .env("SHIPYARD_TEST_HOME", home.path())
             .env(PROTECTED_STDIO_PATH_ENV, home.path().join(".shipyard/pr.log"))
@@ -486,6 +507,20 @@ fn pr_patch_check_leases_protected_stdout_for_human_warnings() {
     assert_eq!(code.expect("create with warning"), ExitCode::SUCCESS);
     assert!(created);
     assert_eq!(stdout.0, 1, "expected a missing-patch warning");
+
+    let mut stdout = EnvelopeProbe::default();
+    let (code, created) = run_pr_patch_check_with_output(
+        Some(compare_patch_fixture()),
+        true,
+        true,
+        false,
+        &mut stdout,
+    );
+    assert_eq!(code.expect_err("strict patch check must refuse").code, 2);
+    assert!(!created);
+    let envelope: serde_json::Value = serde_json::from_slice(&stdout.0).expect("JSON stdout");
+    assert_eq!(envelope["status"], "refused-no-patch");
+    assert_eq!(thread_lease_depth(), 0);
 }
 
 #[test]

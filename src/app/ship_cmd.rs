@@ -316,6 +316,8 @@ pub(super) fn ship_command<W: Write>(
                 ]);
                 if refuse {
                     if json_mode {
+                        let _lease = acquire_for_protected_stdio()
+                            .map_err(|error| CliFailure::new(1, error.to_string()))?;
                         write_json_envelope(
                             stdout,
                             "ship",
@@ -326,6 +328,9 @@ pub(super) fn ship_command<W: Write>(
                             ),
                         )
                         .map_err(|error| CliFailure::new(1, error.to_string()))?;
+                        stdout
+                            .flush()
+                            .map_err(|error| CliFailure::new(1, error.to_string()))?;
                     }
                     return Err(CliFailure::new(
                         2,
