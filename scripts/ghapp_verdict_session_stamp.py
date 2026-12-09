@@ -495,15 +495,14 @@ _CMD_FLAGS: dict[tuple[str, str], tuple[frozenset[str], frozenset[str]]] = {
 }
 _API_BOOLEAN = frozenset({"-i", "--include", "--paginate", "--silent", "--slurp", "--verbose",
                           "-h", "--help"})
+_API_BOOL_VALUES = frozenset({"1", "t", "T", "true", "TRUE", "True",
+                             "0", "f", "F", "false", "FALSE", "False"})
 
 
 def _canonical(args: list[str], start: int, value_flags: frozenset[str] | set[str],
-               boolean_flags: frozenset[str] | set[str]) -> list[tuple[str, str | None]]:
-    """The flags and positionals of ``args[start:]`` in the one form the
-    stamper reads: a long flag, or a lone short flag the wrapper knows, with
-    its value as the next argument. Any other spelling of a flag (`--x=v`,
-    `-xv`, `-x=v`, grouped `-ab`) is refused, because each program that
-    reads the line may split it differently."""
+               boolean_flags: frozenset[str] | set[str], *,
+               api_boolean_values: bool = False) -> list[tuple[str, str | None]]:
+    """Read canonical options and the API's unambiguous attached boolean values."""
     out: list[tuple[str, str | None]] = []
     i = start
     while i < len(args):
@@ -512,6 +511,12 @@ def _canonical(args: list[str], start: int, value_flags: frozenset[str] | set[st
         if arg == "--":
             out.extend(("pos", rest) for rest in args[i:])
             break
+        option, separator, attached = arg.partition("=")
+        if api_boolean_values and separator and option in boolean_flags:
+            if attached not in _API_BOOL_VALUES:
+                raise ValueError(f"{option} has an invalid boolean value")
+            out.append((option, None))
+            continue
         if arg.startswith("--"):
             if "=" in arg:
                 raise ValueError(f"{arg.split('=', 1)[0]}=...: write the flag and its value as two "
@@ -548,7 +553,8 @@ class ApiCall:
         self.texts: list[str] = []  # field values, for GraphQL
         self.fields: list[tuple[str, str]] = []  # (flag, `key=value`) in order
         self.files: list[str] = []  # files named by `=@path` or `--input`
-        for flag, value in _canonical(args, 1, _VALUE_LONG | _VALUE_SHORT, _API_BOOLEAN):
+        for flag, value in _canonical(args, 1, _VALUE_LONG | _VALUE_SHORT, _API_BOOLEAN,
+                                      api_boolean_values=True):
             if flag == "pos":
                 if self.endpoint:
                     raise ValueError("ambiguous API endpoint")

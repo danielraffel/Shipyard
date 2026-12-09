@@ -663,7 +663,8 @@ class GhappWrapperTests(unittest.TestCase):
         self.assertFalse(self.gh_log.exists())
 
     def test_api_explicit_false_help_before_endpoint_routes_to_its_repo(self) -> None:
-        self.environment.pop("GH_REPO", None)
+        self.use_real_stamper()
+        self.environment["GH_REPO"] = "ambient/wrong"
         args = ("api", "-h=F", "repos/o/r/issues")
         result = self.run_wrapper(*args)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -671,6 +672,7 @@ class GhappWrapperTests(unittest.TestCase):
         self.assertEqual(self.gh_log.read_text().strip(), " ".join(args))
 
     def test_api_explicit_boolean_read_passes_both_queue_guards(self) -> None:
+        self.use_real_stamper()
         for source, name in (("ghapp_queue_removal_guard.py", "queue-removal-guard"),
                              ("ghapp_queue_arm_guard.py", "queue-arm-guard")):
             target = self.root / "guards" / name
