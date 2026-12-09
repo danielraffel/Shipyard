@@ -1561,24 +1561,26 @@ pub(super) fn annotate(
         }
         fill_since(actions, &observation.repo, pr, &hint, &mut blocked);
         settle_fresh_head(&mut blocked, &pr.fact, Utc::now());
-        let context = super::next_action::RowContext {
-            repo: &observation.repo,
-            base: &observation.base,
-            pr: &pr.fact,
-            policy,
-            error: report.error.as_deref(),
-        };
-        let read = |args: &[String]| actions.run_gh(args).map_err(|error| error.to_string());
-        blocked.next_action = Some(
-            super::derived_drift::advice(
-                &read,
-                &observation.repo,
-                &pr.fact,
+        blocked.next_action = Some(super::next_action::for_row(
+            &super::next_action::RowContext {
+                repo: &observation.repo,
+                base: &observation.base,
+                pr: &pr.fact,
                 policy,
-                &blocked.blocked_on,
-            )
-            .unwrap_or_else(|| super::next_action::for_row(&context, &blocked)),
-        );
+                error: report.error.as_deref(),
+            },
+            &blocked,
+        ));
+        let read = |args: &[String]| actions.run_gh(args).map_err(|error| error.to_string());
+        if let Some(advice) = super::derived_drift::advice(
+            &read,
+            &observation.repo,
+            &pr.fact,
+            policy,
+            &blocked.blocked_on,
+        ) {
+            blocked.next_action = Some(advice);
+        }
         report.blocked = blocked;
     }
 }

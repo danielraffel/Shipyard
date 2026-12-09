@@ -666,7 +666,6 @@ mod tests {
             status: "COMPLETED".to_owned(),
             conclusion: Some("FAILURE".to_owned()),
             run_id: Some(42),
-            completed_at: None,
             observed_at: None,
             check_id: None,
             description: None,

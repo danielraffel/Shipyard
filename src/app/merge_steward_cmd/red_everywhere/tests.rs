@@ -34,7 +34,6 @@ fn failed(name: &str, run_id: u64) -> StewardCheck {
         status: "COMPLETED".to_owned(),
         conclusion: Some("FAILURE".to_owned()),
         run_id: Some(run_id),
-        completed_at: None,
         observed_at: None,
         check_id: Some(run_id * 10),
         description: None,
@@ -390,7 +389,6 @@ fn status_failed(name: &str) -> StewardCheck {
         status: "COMPLETED".to_owned(),
         conclusion: Some("FAILURE".to_owned()),
         run_id: None,
-        completed_at: None,
         observed_at: None,
         check_id: None,
         description: None,
@@ -739,17 +737,10 @@ fn hold_statuses_on_many_prs_are_never_a_base_level_episode() {
 /// Run one enforce pass over the three-PR episode with the given base verdict
 /// for the check, and return the first member row.
 fn row_with_base(base: Option<BaseCheck>) -> PrReport {
-    row_with_base_action(base, None)
-}
-
-fn row_with_base_action(base: Option<BaseCheck>, action: Option<NextAction>) -> PrReport {
     let obs = three_red_prs();
     let mut ledger = ledger_with_tests(&obs, "due_soon_fixture");
     let reds = reds(&obs, &ledger, "review-verdict", &[]);
     let mut reports = vec![report(12147), report(12152), report(12160)];
-    if action.is_some() {
-        reports[0].blocked.next_action = action;
-    }
     let pass = observe(Mode::Enforce, &obs, &reds, &mut ledger, T0);
     assert_eq!(pass.episode_checks(), BTreeSet::from([CHECK.to_owned()]));
     let verdicts: BTreeMap<String, BaseCheck> = base
@@ -797,200 +788,6 @@ fn shared_failure_with_an_unreadable_base_keeps_the_cautious_text() {
 }
 
 #[test]
-fn r1_hold_green_base_preserves_verified_derived_repair_advice() {
-    let command = NextAction::derived_drift("Generous-Corp/pulp", 12147, &head(12147), 45);
-    let row = row_with_base_action(Some(BaseCheck::Green), Some(command));
-    let action = row.blocked.next_action.expect("derived advice").action;
-    assert!(
-        action.contains("shipyard apply-derived --pr 12147 --push"),
-        "{action}"
-    );
-}
-
-#[test]
-fn r1_hold_reads_every_base_check_when_one_head_has_two_episodes() {
-    use crate::app::merge_steward_cmd::cancellation::annotate_required_red_deadlines;
-    use crate::merge_steward::StewardPolicy;
-
-    let mut obs = three_red_prs();
-    for context in ["Other check", "Independent check"] {
-        obs.required_checks.push(RequiredCheck {
-            context: context.to_owned(),
-            app_id: Some(15_368),
-        });
-    }
-    let completed = Some("2026-11-01T10:00:00Z".to_owned());
-    let mut reds = Vec::new();
-    for row in &mut obs.prs {
-        let pr = row.fact.number;
-        row.fact.checks.push(failed("Other check", pr + 400));
-        for check in &mut row.fact.checks {
-            check.completed_at.clone_from(&completed);
-        }
-        reds.push(red(pr, &["drift"]));
-        reds.push(Red {
-            check: "Other check".to_owned(),
-            ..red(pr, &["second drift"])
-        });
-    }
-    let mut ledger = StewardLedger::default();
-    let pass = observe(Mode::Enforce, &obs, &reds, &mut ledger, T0);
-    assert_eq!(
-        pass.episode_checks(),
-        BTreeSet::from([CHECK.to_owned(), "Other check".to_owned()])
-    );
-    let base = BTreeMap::from([
-        (CHECK.to_owned(), BaseCheck::Red),
-        ("Other check".to_owned(), BaseCheck::Red),
-    ]);
-    let policy = StewardPolicy {
-        merge_queue: true,
-        native_auto_merge: true,
-        approval_context: "review-verdict".to_owned(),
-        required_checks: obs.required_checks.clone(),
-        opt_out_label: String::new(),
-        provenance_blocking_labels: Vec::new(),
-        managed_label: None,
-        handoff_context: String::new(),
-        max_transient_reruns: 0,
-        ejection_guards: crate::merge_steward::EjectionGuards::default(),
-    };
-    let mut rows = [report(obs.prs[0].fact.number)];
-    rows[0].blocked.blocked_on.push_str(",Other check");
-    let episodes = pass.annotate(&mut rows, &base);
-    annotate_required_red_deadlines(&obs, &policy, &ledger, &mut rows, &episodes, &base);
-    let action = &rows[0]
-        .blocked
-        .next_action
-        .as_ref()
-        .expect("base action")
-        .action;
-    assert!(!action.starts_with("repair-deadline-exceeded"), "{action}");
-
-    let mut independent = failed("Independent check", 405);
-    independent.completed_at = completed;
-    obs.prs[0].fact.checks.push(independent);
-    rows[0].blocked.blocked_on.push_str(",Independent check");
-    annotate_required_red_deadlines(&obs, &policy, &ledger, &mut rows, &episodes, &base);
-    let action = &rows[0]
-        .blocked
-        .next_action
-        .as_ref()
-        .expect("independent action")
-        .action;
-    assert!(action.starts_with("repair-deadline-exceeded"), "{action}");
-}
-
-#[test]
-fn r1_hold_review_wait_does_not_take_ownership_from_steward_retry() {
-    use crate::app::merge_steward_cmd::cancellation::annotate_required_red_deadlines;
-    use crate::merge_steward::StewardPolicy;
-
-    let mut obs = three_red_prs();
-    obs.required_checks.push(RequiredCheck {
-        context: "release-path-review".to_owned(),
-        app_id: Some(15368),
-    });
-    let pr = &mut obs.prs[0].fact;
-    let number = pr.number;
-    let mut waiting = failed("release-path-review", 75);
-    waiting.source = StewardCheckSource::StatusContext;
-    waiting.description = Some(format!(
-        "x: needs 2 counted APPROVEs of head {} from different signers and sessions; has 0",
-        &pr.head_sha[..12]
-    ));
-    let key = record_key(&obs.repo, number, &pr.head_sha, CHECK);
-    let check_id = pr.checks[0].check_id;
-    pr.checks.push(waiting);
-    let mut ledger = StewardLedger::default();
-    ledger.infra_reruns.insert(
-        key,
-        Record {
-            verdict: "rerun".to_owned(),
-            judged_check_id: check_id,
-            last_rerun_epoch: Some(chrono::Utc::now().timestamp() - 10),
-            ..Record::default()
-        },
-    );
-    let policy = StewardPolicy {
-        merge_queue: true,
-        native_auto_merge: true,
-        approval_context: "review-verdict".to_owned(),
-        required_checks: obs.required_checks.clone(),
-        opt_out_label: String::new(),
-        provenance_blocking_labels: Vec::new(),
-        managed_label: None,
-        handoff_context: String::new(),
-        max_transient_reruns: 0,
-        ejection_guards: crate::merge_steward::EjectionGuards::default(),
-    };
-    let mut row = report(number);
-    row.blocked.blocked_on.push_str(",release-path-review");
-    annotate_required_red_deadlines(
-        &obs,
-        &policy,
-        &ledger,
-        std::slice::from_mut(&mut row),
-        &RepoStatus::default(),
-        &BTreeMap::new(),
-    );
-    let action = row.blocked.next_action.expect("retry owner");
-    assert_eq!(action.actor, Actor::Steward, "{action:?}");
-}
-
-#[test]
-fn a_shared_red_deadline_keeps_the_base_diagnosis() {
-    use crate::app::merge_steward_cmd::cancellation::annotate_required_red_deadlines;
-    use crate::merge_steward::StewardPolicy;
-
-    let mut obs = three_red_prs();
-    obs.prs[0].fact.checks[0].completed_at = Some("2026-11-01T10:00:00Z".to_owned());
-    let policy = StewardPolicy {
-        merge_queue: true,
-        native_auto_merge: true,
-        approval_context: "review-verdict".to_owned(),
-        required_checks: obs.required_checks.clone(),
-        opt_out_label: String::new(),
-        provenance_blocking_labels: Vec::new(),
-        managed_label: None,
-        handoff_context: String::new(),
-        max_transient_reruns: 0,
-        ejection_guards: crate::merge_steward::EjectionGuards::default(),
-    };
-    for (base, has_deadline) in [(BaseCheck::Red, false), (BaseCheck::Unknown, true)] {
-        let mut row = row_with_base(Some(base));
-        annotate_required_red_deadlines(
-            &obs,
-            &policy,
-            &StewardLedger::default(),
-            std::slice::from_mut(&mut row),
-            &RepoStatus::default(),
-            &BTreeMap::new(),
-        );
-        let mut snapshot = serde_json::to_value(&row).expect("snapshot");
-        snapshot["state"] = serde_json::Value::from("OPEN");
-        let warning = crate::app::pr_cmd::repair_deadline_warning(&obs.repo, row.number, &snapshot);
-        if has_deadline {
-            let warning = warning.expect("overdue shared red warning");
-            assert!(warning.contains("do not repair this PR"), "{warning}");
-            assert!(
-                warning.contains("Base health could not be read"),
-                "{warning}"
-            );
-        } else {
-            assert!(warning.is_none());
-        }
-        let action = row.blocked.next_action.expect("next action").action;
-        assert_eq!(
-            action.starts_with("repair-deadline-exceeded"),
-            has_deadline,
-            "{action}"
-        );
-        assert!(action.contains("do not repair this PR"), "{action}");
-    }
-}
-
-#[test]
 fn only_a_read_completed_passing_verdict_is_green() {
     use crate::base_health::fix_first::TipReading;
     let at = Some(chrono::DateTime::from_timestamp(T0, 0).expect("time"));
@@ -1010,20 +807,4 @@ fn only_a_read_completed_passing_verdict_is_green() {
         BaseCheck::from_tip(&tip(false, at, Some("boom"))),
         BaseCheck::Unknown
     );
-}
-
-#[test]
-fn mixed_failure_advice_keeps_unknown_base_health_explicit() {
-    let mut mark = RowMark {
-        check: "macos".to_owned(),
-        test: None,
-        prs: 3,
-        repair_skip: false,
-        base: BaseCheck::Unknown,
-    };
-    let unknown = independent_advice(&mark, "owner/repo", 42);
-    assert!(unknown.contains("Base health is unknown for macos"));
-    assert!(unknown.contains("shipyard diagnose --pr 42 --repo owner/repo"));
-    mark.base = BaseCheck::Red;
-    assert!(independent_advice(&mark, "owner/repo", 42).contains("The base also fails macos"));
 }

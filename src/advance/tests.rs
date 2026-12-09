@@ -50,7 +50,6 @@ fn check(name: &str, status: &str, conclusion: Option<&str>) -> StewardCheck {
         status: status.to_owned(),
         conclusion: conclusion.map(str::to_owned),
         run_id: None,
-        completed_at: None,
         observed_at: Some("2026-11-13T11:00:00Z".to_owned()),
         check_id: Some(1),
         description: None,

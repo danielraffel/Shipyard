@@ -540,7 +540,6 @@ fn a_clamp_written_mid_pass_stops_the_next_cancel() {
         status: "COMPLETED".to_owned(),
         conclusion: Some("SUCCESS".to_owned()),
         run_id: None,
-        completed_at: None,
         observed_at: Some("2026-07-26T00:00:00Z".to_owned()),
         check_id: None,
         description: None,

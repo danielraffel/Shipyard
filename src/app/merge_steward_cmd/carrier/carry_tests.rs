@@ -265,7 +265,6 @@ fn observation(merge_state: &str, head: &str) -> RepoObservation {
                     status: "COMPLETED".to_owned(),
                     conclusion: Some("SUCCESS".to_owned()),
                     run_id: Some(300),
-                    completed_at: None,
                     observed_at: Some("2026-10-09T09:00:00Z".to_owned()),
                     check_id: None,
                     description: None,

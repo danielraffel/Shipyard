@@ -147,35 +147,6 @@ fn completed_check_prefers_completed_at_over_started_at() {
 }
 
 #[test]
-fn missing_completion_keeps_check_recency_without_inventing_a_deadline_timestamp() {
-    let check = parse_check(&serde_json::json!({
-        "__typename": "CheckRun", "name": "macos", "status": "COMPLETED",
-        "conclusion": "FAILURE", "startedAt": "2026-07-26T02:00:00Z"
-    }))
-    .expect("check");
-    let older_status = parse_check(&serde_json::json!({
-        "__typename": "StatusContext", "context": "macos", "state": "SUCCESS",
-        "createdAt": "2026-07-26T01:00:00Z"
-    }))
-    .expect("status");
-    assert!(check.completed_at.is_none());
-    let observations = [older_status, check];
-    let selected = crate::merge_steward::selected_required_check(
-        &observations,
-        &crate::merge_steward::RequiredCheck {
-            context: "macos".to_owned(),
-            app_id: None,
-        },
-    )
-    .expect("selected check");
-    assert_eq!(selected.conclusion.as_deref(), Some("FAILURE"));
-    assert_eq!(
-        selected.observed_at.as_deref(),
-        Some("2026-07-26T02:00:00Z")
-    );
-}
-
-#[test]
 fn repository_settings_supply_canonical_guard_identity() {
     assert_eq!(
         canonical_repo_name(&serde_json::json!({"full_name": "Owner/Repo"})).expect("canonical"),

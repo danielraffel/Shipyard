@@ -577,15 +577,6 @@ pub(super) struct Outcome {
     pub(super) detail: String,
 }
 
-/// A posted retry owns its exact attempt until a new check is observed.
-pub(super) fn recorded_retry(record: Option<&Record>, check_id: u64, now_epoch: i64) -> bool {
-    record.is_some_and(|record| record.last_rerun_epoch.is_some_and(|at| at <= now_epoch))
-        && matches!(
-            next(record, check_id, now_epoch, Mode::Enforce),
-            Next::Pending
-        )
-}
-
 /// One outage finding.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub(super) struct Finding {

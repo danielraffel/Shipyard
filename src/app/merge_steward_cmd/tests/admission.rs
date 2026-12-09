@@ -23,7 +23,6 @@ fn managed_pr(head: &str) -> ObservedPr {
                 status: "COMPLETED".to_owned(),
                 conclusion: Some("SUCCESS".to_owned()),
                 run_id: None,
-                completed_at: None,
                 observed_at: Some("2026-08-15T17:00:00Z".to_owned()),
                 check_id: None,
                 description: None,

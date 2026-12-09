@@ -119,12 +119,12 @@ The off switch is a host clamp, on the steward host: `shipyard autonomy off --re
 
 ## Overdue pull requests and what lands next: `shipyard overdue`, `shipyard next`
 
-`shipyard wait pr --state actionable` shows a one-hour repair deadline for a dated
-HOLD or required CI failure at the current head. After it passes, the next
-action starts with `repair-deadline-exceeded`. `shipyard pr` checks older open PRs from
-the same session on the target base. It prints overdue HOLDs and required
-failures before opening the PR. Check whether a required failure also affects
-the base before pushing a repair.
+`shipyard wait pr --state actionable` shows a one-hour repair deadline when its
+next action names a dated review HOLD on the current head. After the deadline,
+the action starts with `repair-deadline-exceeded`. When opening a PR against the
+default branch, `shipyard pr` warns about these overdue HOLDs on open PRs from
+the same session. Follow the existing CI, stack and release guidance for those
+cases.
 
 `shipyard fleet-report [--format md|json] [--hosts-file PATH]` combines the
 steward's per-repository snapshots into one read-only page. It lists all PRs

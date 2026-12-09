@@ -1507,7 +1507,6 @@ fn observed(
         status: "COMPLETED".to_owned(),
         conclusion: Some(conclusion.to_owned()),
         run_id: run,
-        completed_at: None,
         observed_at: Some(format!("2026-10-30T00:00:{:02}Z", id % 60)),
         check_id: Some(id),
         description: None,

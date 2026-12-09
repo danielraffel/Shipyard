@@ -41,8 +41,6 @@ pub struct StewardCheck {
     /// older attempt later than a newer one (the repeated hour of a DST change
     /// did), so [`Self::check_id`] orders duplicates whenever both carry one.
     pub observed_at: Option<String>,
-    /// Provider-reported completion time for a check run.
-    pub completed_at: Option<String>,
     /// Monotonic GitHub identifier of this observation: the check-run id (the
     /// Actions job id) for a check run, the status id for a commit status.
     /// A rerun is a new check run, so a later attempt always has a larger id.

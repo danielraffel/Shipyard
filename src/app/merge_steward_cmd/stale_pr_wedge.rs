@@ -838,7 +838,6 @@ esac
             status: "COMPLETED".to_owned(),
             conclusion: Some("SUCCESS".to_owned()),
             run_id: None,
-            completed_at: None,
             observed_at: None,
             check_id: None,
             description: None,

@@ -21,7 +21,6 @@ fn check(name: &str, conclusion: &str, run_id: u64, check_id: u64) -> StewardChe
         status: "COMPLETED".to_owned(),
         conclusion: Some(conclusion.to_owned()),
         run_id: Some(run_id),
-        completed_at: None,
         observed_at: None,
         check_id: Some(check_id),
         description: None,
@@ -1771,22 +1770,4 @@ fn a_runner_lost_mid_step_is_rerun_only_with_the_annotation() {
     // An unrelated annotation does not widen the rule.
     let (doc, _) = diagnosed_with_notes(&jobs, &[(101, "Process completed with exit code 1.")]);
     assert_eq!(doc.checks[0].classification.class, "real");
-}
-
-#[test]
-fn repair_deadline_uses_the_pending_retry_for_the_same_check_attempt() {
-    let mut record = Record {
-        verdict: "would_rerun".to_owned(),
-        judged_check_id: Some(42),
-        last_rerun_epoch: Some(1000),
-        ..Record::default()
-    };
-    assert!(!recorded_retry(Some(&record), 42, 1001));
-    record.verdict = "error".to_owned();
-    assert!(!recorded_retry(Some(&record), 42, 1001));
-    record.verdict = "rerun".to_owned();
-    assert!(recorded_retry(Some(&record), 42, 1001));
-    assert!(!recorded_retry(Some(&record), 43, 1001));
-    assert!(!recorded_retry(Some(&record), 42, 999));
-    assert!(recorded_retry(Some(&record), 42, 1000 + BACKOFF_SECS));
 }

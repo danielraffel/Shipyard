@@ -1104,7 +1104,11 @@ pub(super) fn repair_deadline_warning(repo: &str, number: u64, snapshot: &Value)
     use super::merge_steward_cmd::next_action::REPAIR_DEADLINE_EXCEEDED;
 
     let action = snapshot.pointer("/next_action/action")?.as_str()?;
-    if snapshot.get("state")?.as_str()? != "OPEN" || !action.starts_with(REPAIR_DEADLINE_EXCEEDED) {
+    if snapshot.get("state")?.as_str()? != "OPEN"
+        || !snapshot.get("blocked_on")?.as_str()?.starts_with("held:")
+        || snapshot.pointer("/next_action/actor")?.as_str()? != "repair"
+        || !action.starts_with(REPAIR_DEADLINE_EXCEEDED)
+    {
         return None;
     }
     Some(format!(
@@ -1262,21 +1266,25 @@ mod tests {
     fn repair_deadline_warning_only_names_an_overdue_open_pr() {
         let overdue = serde_json::json!({
             "state": "OPEN",
-            "next_action": {"action": "repair-deadline-exceeded (due 2026-11-01T11:00:00Z). Fix it."}
+            "blocked_on": "held:review-verdict",
+            "next_action": {"actor": "repair", "action": "repair-deadline-exceeded (due 2026-11-01T11:00:00Z). Fix it."}
         });
         let warning = repair_deadline_warning("owner/repo", 42, &overdue).expect("warning");
         assert!(warning.contains("https://github.com/owner/repo/pull/42"));
         assert!(warning.contains("Fix it."));
         let mut ci = overdue.clone();
         ci["blocked_on"] = Value::from("required_failed:macos");
-        let warning = repair_deadline_warning("owner/repo", 42, &ci).expect("CI warning");
-        assert!(warning.contains("Fix it."));
+        assert!(repair_deadline_warning("owner/repo", 42, &ci).is_none());
         for (state, action) in [
             ("MERGED", "repair-deadline-exceeded"),
             ("OPEN", "Repair due 2026-11-01T11:00:00Z."),
             ("OPEN", "CI is running."),
         ] {
-            let row = serde_json::json!({"state": state, "next_action": {"action": action}});
+            let row = serde_json::json!({
+                "state": state,
+                "blocked_on": "held:review-verdict",
+                "next_action": {"actor": "repair", "action": action}
+            });
             assert!(repair_deadline_warning("owner/repo", 42, &row).is_none());
         }
     }

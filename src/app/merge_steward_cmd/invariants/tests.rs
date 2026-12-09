@@ -790,7 +790,6 @@ fn watchdog_observation() -> crate::app::merge_steward_cmd::RepoObservation {
                     status: "COMPLETED".to_owned(),
                     conclusion: Some("SUCCESS".to_owned()),
                     run_id: None,
-                    completed_at: None,
                     observed_at: None,
                     check_id: None,
                     description: None,

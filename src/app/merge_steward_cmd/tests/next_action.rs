@@ -136,99 +136,6 @@ fn a_dry_run_reads_the_machine_global_quarantine_file() {
 
 #[cfg(unix)]
 #[test]
-fn r1_hold_confirmed_base_red_does_not_assign_the_pr_author_a_deadline() {
-    let temp = tempfile::tempdir().expect("temp");
-    let rollup = format!(
-        "{},{}",
-        check("macos", "FAILURE", "2026-11-01T10:00:00Z"),
-        check("review-verdict", "SUCCESS", "2026-11-01T10:01:00Z"),
-    );
-    let extra = r#"
-  *"commits/main/check-runs?check_name=macos"*) printf '%s' '{"check_runs":[{"id":1,"head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","name":"macos","status":"completed","conclusion":"failure","completed_at":"2026-11-01T09:55:00Z","app":{"id":15368}}]}' ;;
-"#;
-    let body = script(
-        &temp.path().join("calls"),
-        &pr_row("OPEN", "main", "CLEAN", 3, &rollup),
-        "",
-        extra,
-    );
-    let (snapshot, calls) = read_snapshot_for_base(&temp, &body, Some("main"));
-    assert!(
-        crate::app::pr_cmd::repair_deadline_warning("owner/repo", 42, &snapshot).is_none(),
-        "{snapshot:#}\n{calls}"
-    );
-    assert!(calls.contains("check_name=macos"), "{calls}");
-}
-
-#[cfg(unix)]
-#[test]
-fn r1_hold_unreadable_base_pairs_the_deadline_with_caution() {
-    let temp = tempfile::tempdir().expect("temp");
-    let rollup = format!(
-        "{},{}",
-        check("macos", "FAILURE", "2026-11-01T10:00:00Z"),
-        check("review-verdict", "SUCCESS", "2026-11-01T10:01:00Z"),
-    );
-    let extra = r#"
-  *"commits/main/check-runs?check_name=macos"*) echo 'HTTP 502: Bad Gateway' >&2; exit 1 ;;
-"#;
-    let body = script(
-        &temp.path().join("calls"),
-        &pr_row("OPEN", "main", "CLEAN", 3, &rollup),
-        "",
-        extra,
-    );
-    let (snapshot, calls) = read_snapshot_for_base(&temp, &body, Some("main"));
-    let warning = crate::app::pr_cmd::repair_deadline_warning("owner/repo", 42, &snapshot)
-        .unwrap_or_else(|| panic!("no diagnostic: {snapshot:#}\n{calls}"));
-    assert!(
-        warning.contains("Base health could not be read"),
-        "{warning}"
-    );
-    assert!(warning.contains("before repairing"), "{warning}");
-}
-
-#[cfg(unix)]
-#[test]
-fn r1_hold_a_running_sibling_keeps_priority_and_still_surfaces_the_deadline() {
-    let temp = tempfile::tempdir().expect("temp");
-    let pending =
-        check("integration", "SUCCESS", "2026-11-01T10:01:00Z").replace("COMPLETED", "IN_PROGRESS");
-    let rollup = format!(
-        "{},{},{pending}",
-        check("macos", "FAILURE", "2026-11-01T10:00:00Z"),
-        check("review-verdict", "SUCCESS", "2026-11-01T10:01:00Z")
-    );
-    let body = script(
-        &temp.path().join("calls"),
-        &pr_row("OPEN", "main", "CLEAN", 3, &rollup),
-        "",
-        "",
-    )
-    .replace(
-        "'arm_requires_head_approval = true'",
-        "'arm_requires_head_approval = true' 'red_check_outranks_pending = false'",
-    );
-    let body = body.replace(
-        r#"{"context":"macos","integration_id":15368}"#,
-        r#"{"context":"macos","integration_id":15368},{"context":"integration","integration_id":15368}"#,
-    );
-    let (snapshot, calls) = read_snapshot_for_base(&temp, &body, Some("main"));
-    assert!(
-        snapshot["blocked_on"]
-            .as_str()
-            .is_some_and(|token| token == "required_pending"),
-        "{snapshot:#}\n{calls}"
-    );
-    assert_eq!(snapshot["next_action"]["actor"], "ci", "{snapshot:#}");
-    assert!(
-        crate::app::pr_cmd::repair_deadline_warning("owner/repo", 42, &snapshot).is_some(),
-        "{snapshot:#}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
 fn a_retargeted_pr_does_not_produce_advice_for_its_old_base() {
     let temp = tempfile::tempdir().expect("temp");
     let body = script(
@@ -240,92 +147,6 @@ fn a_retargeted_pr_does_not_produce_advice_for_its_old_base() {
     let (snapshot, calls) = read_snapshot_for_base(&temp, &body, Some("main"));
     assert!(crate::app::pr_cmd::repair_deadline_warning("owner/repo", 42, &snapshot).is_none());
     assert!(!calls.contains("rules/branches/release"), "{calls}");
-}
-
-#[cfg(unix)]
-#[test]
-fn r1_hold_stacked_deadline_checks_parent_health_and_default_policy() {
-    let temp = tempfile::tempdir().expect("temp");
-    let rollup = format!(
-        "{},{}",
-        check("macos", "FAILURE", "2026-11-01T10:00:00Z"),
-        check("review-verdict", "SUCCESS", "2026-11-01T10:01:00Z"),
-    );
-    let extra = r#"
-  *"pr list --repo owner/repo --head feature/parent"*) printf '%s' '[{"number":17}]' ;;
-  *"commits/main/check-runs?check_name=macos"*) printf '%s' '{"check_runs":[{"id":1,"head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","name":"macos","status":"completed","conclusion":"success","completed_at":"2026-11-01T09:55:00Z","app":{"id":15368}}]}' ;;
-  *"commits/feature%2Fparent/check-runs?check_name=macos"*) printf '%s' '{"check_runs":[{"id":2,"head_sha":"cccccccccccccccccccccccccccccccccccccccc","name":"macos","status":"completed","conclusion":"failure","completed_at":"2026-11-01T09:54:00Z","app":{"id":15368}}]}' ;;
-"#;
-    let body = script(
-        &temp.path().join("calls"),
-        &pr_row("OPEN", "feature/parent", "CLEAN", 3, &rollup),
-        "",
-        extra,
-    );
-    let (snapshot, calls) = read_snapshot_for_base(&temp, &body, Some("feature/parent"));
-    assert!(
-        crate::app::pr_cmd::repair_deadline_warning("owner/repo", 42, &snapshot).is_none(),
-        "{snapshot:#}\n{calls}"
-    );
-    assert!(calls.contains("rules/branches/main"), "{calls}");
-    assert!(
-        calls.contains("commits/feature%2Fparent/check-runs?check_name=macos"),
-        "{calls}"
-    );
-    assert!(
-        !calls.contains("commits/main/check-runs?check_name=macos"),
-        "{calls}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn deadline_advice_uses_the_default_policy_for_a_verified_stack() {
-    let temp = tempfile::tempdir().expect("temp");
-    let at = (chrono::Utc::now() - chrono::Duration::minutes(61)).to_rfc3339();
-    let hold = format!(
-        r#"{{"id":6544000001,"login":"shipyard-review[bot]","type":"Bot","at":"{at}","body":"verdict: HOLD head:{HEAD}","performed_via_github_app_id":99}}"#
-    );
-    let extra = r#"
-  *"pr list --repo owner/repo --head feature/parent"*) printf '%s' '[{"number":17}]' ;;
-  *"rules/branches/feature%2Fparent"*) printf '%s' '[]' ;;
-  *"branches/feature%2Fparent/protection"*) echo 'HTTP 404: Not Found' >&2; exit 1 ;;
-"#;
-    let body = script(
-        &temp.path().join("calls"),
-        &pr_row("OPEN", "feature/parent", "CLEAN", 3, &green_rollup()),
-        &hold,
-        extra,
-    );
-    let (snapshot, calls) = read_snapshot_for_base(&temp, &body, Some("feature/parent"));
-    let warning = crate::app::pr_cmd::repair_deadline_warning("owner/repo", 42, &snapshot)
-        .unwrap_or_else(|| panic!("no stacked HOLD warning: {snapshot:#}\n{calls}"));
-    assert!(warning.contains("repair-deadline-exceeded"), "{warning}");
-    assert_eq!(snapshot["baseRefName"], "feature/parent");
-    assert!(calls.contains("rules/branches/main"), "{calls}");
-}
-
-#[cfg(unix)]
-#[test]
-fn an_overdue_hold_on_a_selected_release_base_produces_pre_pr_advice() {
-    let temp = tempfile::tempdir().expect("temp");
-    let log = temp.path().join("calls");
-    let at = (chrono::Utc::now() - chrono::Duration::minutes(61)).to_rfc3339();
-    let hold = format!(
-        r#"{{"id":6544000001,"login":"shipyard-review[bot]","type":"Bot","at":"{at}","body":"verdict: HOLD head:{HEAD}","performed_via_github_app_id":99}}"#
-    );
-    let body = script(
-        &log,
-        &pr_row("OPEN", "release", "CLEAN", 3, &green_rollup()),
-        &hold,
-        "",
-    )
-    .replace("rules/branches/main", "rules/branches/release")
-    .replace("branches/main/protection", "branches/release/protection");
-    let (snapshot, calls) = read_snapshot_for_base(&temp, &body, Some("release"));
-    let warning = crate::app::pr_cmd::repair_deadline_warning("owner/repo", 42, &snapshot)
-        .unwrap_or_else(|| panic!("no deadline warning: {snapshot:#}\n{calls}"));
-    assert!(warning.contains("repair-deadline-exceeded"), "{warning}");
 }
 
 #[cfg(unix)]
@@ -418,7 +239,6 @@ fn a_failed_required_check_names_the_check() {
     let action = snapshot["next_action"]["action"]
         .as_str()
         .expect("action text");
-    assert!(action.starts_with("repair-deadline-exceeded (due 2026-11-01T11:00:00Z)"));
     assert!(
         action.contains("shipyard diagnose --pr 42 --repo owner/repo"),
         "{action}"
@@ -427,18 +247,32 @@ fn a_failed_required_check_names_the_check() {
 
 #[cfg(unix)]
 #[test]
-fn a_failed_check_without_a_completion_time_has_no_repair_deadline() {
+fn an_ordinary_red_with_a_hold_comment_keeps_the_ci_action() {
     let temp = tempfile::tempdir().expect("temp");
     let log = temp.path().join("calls");
-    let macos = check("macos", "FAILURE", "2026-11-01T10:00:00Z")
-        .replace(r#""completedAt":"2026-11-01T10:00:00Z","#, "");
-    let body = script(&log, &pr_row("OPEN", "main", "CLEAN", 3, &macos), "", "");
-    let (snapshot, _) = read_snapshot(&temp, &body);
-    assert!(
-        snapshot["next_action"]["action"]
-            .as_str()
-            .is_some_and(|action| action.contains("shipyard diagnose")
-                && !action.contains("deadline-exceeded")),
+    let rollup = format!(
+        "{},{}",
+        check("macos", "FAILURE", "2026-11-01T10:00:00Z"),
+        check("review-verdict", "FAILURE", "2026-11-01T10:05:00Z")
+    );
+    let hold = format!(
+        r#"{{"id":6544000001,"login":"shipyard-review[bot]","type":"Bot","at":"2026-11-01T10:06:00Z","body":"verdict: HOLD head:{HEAD}","performed_via_github_app_id":99}}"#
+    );
+    let body = script(
+        &log,
+        &pr_row("OPEN", "main", "CLEAN", 3, &rollup),
+        &hold,
+        "",
+    );
+    let (snapshot, calls) = read_snapshot(&temp, &body);
+    assert_eq!(
+        snapshot["blocked_on"], "required_failed:macos,review-verdict",
+        "{snapshot:#}\n{calls}"
+    );
+    assert_eq!(snapshot["next_action"]["actor"], "author");
+    assert_eq!(
+        crate::app::pr_cmd::repair_deadline_warning("owner/repo", 42, &snapshot),
+        None,
         "{snapshot:#}"
     );
 }

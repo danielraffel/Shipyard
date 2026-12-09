@@ -360,11 +360,7 @@ impl Pass {
 
     /// The distinct checks with an episode this pass.
     pub(super) fn episode_checks(&self) -> BTreeSet<String> {
-        self.status
-            .groups
-            .iter()
-            .map(|group| group.check.clone())
-            .collect()
+        self.marks.values().map(|mark| mark.check.clone()).collect()
     }
 
     /// Mark each member's row and return the report section. `base` holds the
@@ -384,9 +380,7 @@ impl Pass {
                 // The base is fine, so this failure is the pull request's own.
                 mark.repair_skip = false;
             }
-            if let Some(next) = report.blocked.next_action.as_mut()
-                && (mark.base != BaseCheck::Green || !next.is_derived_repair())
-            {
+            if let Some(next) = report.blocked.next_action.as_mut() {
                 next.action = advice(&mark);
             }
             report.blocked.red_everywhere = Some(mark);
@@ -407,19 +401,6 @@ pub(super) fn run(
     now_epoch: i64,
 ) -> RepoStatus {
     observe(mode, observation, reds, ledger, now_epoch).annotate(reports, &BTreeMap::new())
-}
-
-/// The shared check and an independent failure need separate diagnoses.
-pub(super) fn independent_advice(mark: &RowMark, repo: &str, number: u64) -> String {
-    let check = &mark.check;
-    let base = if mark.base == BaseCheck::Red {
-        format!("The base also fails {check}.")
-    } else {
-        format!("Base health is unknown for {check}.")
-    };
-    format!(
-        "{base} Diagnose the independent failures with `shipyard diagnose --pr {number} --repo {repo}`."
-    )
 }
 
 /// The row's next action while it is in an episode.

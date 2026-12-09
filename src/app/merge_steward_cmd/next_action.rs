@@ -196,18 +196,6 @@ impl NextAction {
         )
     }
 
-    pub(super) fn is_derived_repair(&self) -> bool {
-        self.action.starts_with("Derived-file drift only: ")
-    }
-
-    pub(super) fn infra_rerun() -> Self {
-        Self::new(
-            Actor::Steward,
-            "The steward recorded an infrastructure retry on this head. Wait for the retry result."
-                .to_owned(),
-        )
-    }
-
     /// A row the pass could not match to an observed pull request.
     #[must_use]
     pub fn unclassified() -> Self {
@@ -319,7 +307,7 @@ pub(super) fn for_row(context: &RowContext<'_>, stall: &Stall) -> NextAction {
         );
     }
     if kind == "held"
-        && matches!(stall.since_source, Some("hold_posted" | "check_completed"))
+        && stall.since_source == Some("hold_posted")
         && let Some(start) = stall.since.as_deref().and_then(parse_timestamp)
     {
         add_repair_deadline(&mut next, start, context.pr.created_at.as_deref());
@@ -343,63 +331,6 @@ fn add_repair_deadline(next: &mut NextAction, start: DateTime<Utc>, opened: Opti
             repair_deadline_notice(deadline, Utc::now()),
             next.action
         );
-    }
-}
-
-pub(super) fn author_red_check(
-    pr: &StewardPullRequest,
-    policy: &StewardPolicy,
-    required: &crate::merge_steward::RequiredCheck,
-) -> bool {
-    let Some(check) = crate::merge_steward::selected_required_check(&pr.checks, required) else {
-        return false;
-    };
-    let review_pending = required.app_id.is_some()
-        && crate::merge_steward::is_review_gate(&required.context, &policy.approval_context)
-        && check.source == crate::merge_steward::StewardCheckSource::StatusContext
-        && check.description.as_deref().is_some_and(|description| {
-            crate::merge_steward::review_waiting(description, &pr.head_sha).is_some()
-                || crate::merge_steward::review_hold(description, &pr.head_sha).is_some()
-        });
-    !review_pending
-}
-
-pub(super) fn actionable_required_failures<'a>(
-    pr: &StewardPullRequest,
-    policy: &'a StewardPolicy,
-) -> Vec<&'a crate::merge_steward::RequiredCheck> {
-    let red = crate::merge_steward::failed_required_contexts(pr, policy);
-    policy
-        .required_checks
-        .iter()
-        .filter(|required| {
-            red.contains(&required.label()) && author_red_check(pr, policy, required)
-        })
-        .collect()
-}
-
-pub(super) fn date_required_red(
-    next: &mut NextAction,
-    pr: &StewardPullRequest,
-    policy: &StewardPolicy,
-    excluded: impl Fn(&crate::merge_steward::RequiredCheck) -> bool,
-) {
-    let start = actionable_required_failures(pr, policy)
-        .into_iter()
-        .filter(|required| !excluded(required))
-        .filter_map(|required| crate::merge_steward::selected_required_check(&pr.checks, required))
-        .filter_map(|check| {
-            match check.source {
-                crate::merge_steward::StewardCheckSource::CheckRun => check.completed_at.as_deref(),
-                crate::merge_steward::StewardCheckSource::StatusContext => {
-                    check.observed_at.as_deref()
-                }
-            }
-            .and_then(parse_timestamp)
-        })
-        .min();
-    if let Some(start) = start {
-        add_repair_deadline(next, start, pr.created_at.as_deref());
     }
 }
 
@@ -480,9 +411,8 @@ fn callers_move(kind: &str, facts: &Facts<'_>, stall: &Stall) -> Option<NextActi
             Actor::Author,
             format!(
                 "Required check(s) {arg} failed on this head: `shipyard diagnose --pr {number} \
-                 --repo {repo}` identifies the cause. Check whether the base shares the failure \
-                 before pushing a code fix. \
-                 For a runner or dependency failure, check steward rerun status first. Only required checks gate."
+                 --repo {repo}` names the failing test; fix, push once. Checks that are not \
+                 required do not gate."
             ),
         ),
         "unstable_failed" | "unstable_red_exhausted" => unstable_red(kind, arg, repo, *number),
@@ -947,57 +877,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_mixed_red_deadline_ignores_the_check_the_steward_retries() {
-        let mut pr = pr("CLEAN");
-        let mut policy = policy(false);
-        policy.required_checks.push(RequiredCheck {
-            context: "linux".to_owned(),
-            app_id: Some(15368),
-        });
-        for (name, observed_at) in [
-            ("macos", "2026-11-01T08:00:00Z"),
-            ("linux", "2026-11-01T08:55:00Z"),
-        ] {
-            pr.checks.push(crate::merge_steward::StewardCheck {
-                name: name.to_owned(),
-                source: crate::merge_steward::StewardCheckSource::CheckRun,
-                app_id: Some(15368),
-                status: "COMPLETED".to_owned(),
-                conclusion: Some("FAILURE".to_owned()),
-                completed_at: Some(observed_at.to_owned()),
-                observed_at: Some(observed_at.to_owned()),
-                run_id: None,
-                check_id: None,
-                description: None,
-            });
-        }
-        let mut next = NextAction::new(Actor::Author, "Diagnose the code failure.".to_owned());
-        date_required_red(&mut next, &pr, &policy, |rule| rule.context == "macos");
-        assert!(next.action.contains("due 2026-11-01T09:55:00Z"), "{next:?}");
-    }
-
-    #[test]
-    fn a_crashing_review_workflow_gets_a_deadline_after_the_pr_opens() {
-        let mut pr = pr("CLEAN");
-        pr.created_at = Some("2026-11-01T10:00:00Z".to_owned());
-        pr.checks.push(crate::merge_steward::StewardCheck {
-            name: DEFAULT_APPROVAL_CONTEXT.to_owned(),
-            source: crate::merge_steward::StewardCheckSource::CheckRun,
-            app_id: Some(15368),
-            status: "COMPLETED".to_owned(),
-            conclusion: Some("FAILURE".to_owned()),
-            observed_at: Some("2026-11-01T08:00:00Z".to_owned()),
-            completed_at: Some("2026-11-01T08:00:00Z".to_owned()),
-            run_id: None,
-            check_id: None,
-            description: None,
-        });
-        let mut next = NextAction::new(Actor::Author, "Diagnose the failing workflow.".to_owned());
-        date_required_red(&mut next, &pr, &policy(false), |_| false);
-        assert!(next.action.contains("due 2026-11-01T11:00:00Z"), "{next:?}");
-    }
-
     fn policy(merge_queue: bool) -> StewardPolicy {
         StewardPolicy {
             merge_queue,
@@ -1199,10 +1078,7 @@ mod tests {
                 .contains("shipyard diagnose --pr 11364 --repo Generous-Corp/pulp"),
             "{next:?}"
         );
-        assert!(
-            next.action.contains("Only required checks gate"),
-            "{next:?}"
-        );
+        assert!(next.action.contains("not required do not gate"), "{next:?}");
     }
 
     #[test]

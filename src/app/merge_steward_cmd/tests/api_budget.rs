@@ -25,7 +25,6 @@ fn check(name: &str, source: StewardCheckSource, conclusion: &str) -> StewardChe
         status: "COMPLETED".to_owned(),
         conclusion: Some(conclusion.to_owned()),
         run_id: None,
-        completed_at: None,
         observed_at: Some("2026-11-08T00:00:00Z".to_owned()),
         check_id: None,
         description: None,
