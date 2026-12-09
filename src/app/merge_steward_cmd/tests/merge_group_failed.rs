@@ -2904,6 +2904,8 @@ enum AbsentGroupChange {
     RecoveredInAllEvents,
     NewSuccessfulRunInAllEvents,
     MissingEventInAllEvents,
+    MissingPathInAllEvents,
+    MissingIdentityInAllEvents,
     UnreadableAllEvents,
     NewAttempt,
     UnreadableAttempt,
@@ -2947,12 +2949,25 @@ fn absent_group_reader(
                     change,
                     AbsentGroupChange::NewSuccessfulRunInAllEvents
                         | AbsentGroupChange::MissingEventInAllEvents
+                        | AbsentGroupChange::MissingPathInAllEvents
+                        | AbsentGroupChange::MissingIdentityInAllEvents
                 ) {
                     failed["id"] = json!(1500);
                     failed["check_suite_id"] = json!(601);
                     failed["conclusion"] = json!("success");
-                    if matches!(change, AbsentGroupChange::MissingEventInAllEvents) {
-                        failed.as_object_mut().unwrap().remove("event");
+                    let fields = failed.as_object_mut().unwrap();
+                    match change {
+                        AbsentGroupChange::MissingEventInAllEvents => {
+                            fields.remove("event");
+                        }
+                        AbsentGroupChange::MissingPathInAllEvents => {
+                            fields.remove("path");
+                        }
+                        AbsentGroupChange::MissingIdentityInAllEvents => {
+                            fields.remove("path");
+                            fields.remove("workflow_id");
+                        }
+                        _ => {}
                     }
                     runs.push(failed);
                 }
@@ -3222,6 +3237,22 @@ fn absent_context_fallback_refuses_a_run_without_an_event_in_the_final_listing()
     assert_absent_group_change_refused(
         AbsentGroupChange::MissingEventInAllEvents,
         "workflow run has an unreadable event",
+    );
+}
+
+#[test]
+fn absent_context_fallback_refuses_a_pathless_success_in_the_final_listing() {
+    assert_absent_group_change_refused(
+        AbsentGroupChange::MissingPathInAllEvents,
+        "failed producer changed in the guarded workflow listing",
+    );
+}
+
+#[test]
+fn absent_context_fallback_refuses_an_unidentified_newer_run_in_the_final_listing() {
+    assert_absent_group_change_refused(
+        AbsentGroupChange::MissingIdentityInAllEvents,
+        "failed producer changed in the guarded workflow listing",
     );
 }
 

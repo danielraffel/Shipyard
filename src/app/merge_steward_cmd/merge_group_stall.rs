@@ -424,6 +424,15 @@ fn superseded(run: &GroupRun, runs: &[GroupRun]) -> bool {
         })
 }
 
+fn producer_failure_is_current(attempt: &GroupRun, runs: &[GroupRun]) -> bool {
+    runs.contains(attempt)
+        && !superseded(attempt, runs)
+        && runs.iter().filter(|run| run.id > attempt.id).all(|run| {
+            // A newer run must be a different workflow to leave this failure current.
+            matches!((attempt.workflow_id, run.workflow_id), (Some(expected), Some(actual)) if expected != actual)
+        })
+}
+
 /// An absent context can bypass a reported failure's cap only if its
 /// producer is independent of every required failure on this group.
 fn independent_producer(run: &GroupRun, facts: &GroupFacts, required: &[RequiredCheck]) -> bool {
@@ -2506,7 +2515,7 @@ pub(super) fn guarded_dequeue_refusal(
         .filter(|run| run["event"].as_str() == Some(CheckEvent::MergeGroup.as_str()))
         .map(group_run)
         .collect::<Result<Vec<_>, _>>();
-    if !group_runs.is_ok_and(|runs| runs.contains(attempt) && !superseded(attempt, &runs)) {
+    if !group_runs.is_ok_and(|runs| producer_failure_is_current(attempt, &runs)) {
         return Some("failed producer changed in the guarded workflow listing".to_owned());
     }
     let live = acts.reread(pr);
