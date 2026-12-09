@@ -243,6 +243,14 @@ pub(crate) fn workflow_runs_on_head(
             .filter(|head| crate::object_id::is_full_object_id(&head.to_ascii_lowercase()))
             .ok_or_else(|| "workflow run has an unreadable head SHA".to_owned())?;
         if head.eq_ignore_ascii_case(sha) {
+            if !row["event"].as_str().is_some_and(|event| {
+                !event.is_empty()
+                    && event
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+            }) {
+                return Err("workflow run has an unreadable event".to_owned());
+            }
             exact.push(row);
         }
     }

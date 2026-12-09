@@ -2903,6 +2903,7 @@ enum AbsentGroupChange {
     ActivePush,
     RecoveredInAllEvents,
     NewSuccessfulRunInAllEvents,
+    MissingEventInAllEvents,
     UnreadableAllEvents,
     NewAttempt,
     UnreadableAttempt,
@@ -2942,10 +2943,17 @@ fn absent_group_reader(
                     json!({"id": 1600, "head_sha": group, "event": "push", "status": status}),
                     json!({"id": 1700, "head_sha": "e".repeat(40), "event": "push", "status": "queued"}),
                 ];
-                if matches!(change, AbsentGroupChange::NewSuccessfulRunInAllEvents) {
+                if matches!(
+                    change,
+                    AbsentGroupChange::NewSuccessfulRunInAllEvents
+                        | AbsentGroupChange::MissingEventInAllEvents
+                ) {
                     failed["id"] = json!(1500);
                     failed["check_suite_id"] = json!(601);
                     failed["conclusion"] = json!("success");
+                    if matches!(change, AbsentGroupChange::MissingEventInAllEvents) {
+                        failed.as_object_mut().unwrap().remove("event");
+                    }
                     runs.push(failed);
                 }
                 return Ok(json!({"total_count": runs.len(), "workflow_runs": runs}).to_string());
@@ -3206,6 +3214,14 @@ fn absent_context_fallback_refuses_a_new_successful_run_in_the_final_listing() {
     assert_absent_group_change_refused(
         AbsentGroupChange::NewSuccessfulRunInAllEvents,
         "failed producer changed in the guarded workflow listing",
+    );
+}
+
+#[test]
+fn absent_context_fallback_refuses_a_run_without_an_event_in_the_final_listing() {
+    assert_absent_group_change_refused(
+        AbsentGroupChange::MissingEventInAllEvents,
+        "workflow run has an unreadable event",
     );
 }
 
