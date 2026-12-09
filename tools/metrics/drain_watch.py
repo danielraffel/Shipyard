@@ -749,7 +749,8 @@ def collect(a, now, state):
     f += check_base_held(per_repo, now)
     state["_stuck_open"] = stuck_open(per_repo, now)
     state["_hold_deferred_prs"] = {
-        repo: {pr for pr, row in rows.items() if isinstance(pr, int) and row["deferred"]}
+        repo: {pr for pr, row in rows.items() if isinstance(pr, int)
+               and (row["deferred"] or row["token"] == "deferred_pass_budget")}
         for repo, ticks in per_repo.items()
         for t_last, rows in ticks[-1:]
         if rows is not None and now - t_last <= TICK_FRESH
@@ -807,6 +808,24 @@ def run(a, now=None, issues=None):
     state = load_state(a.state)
     findings_state = state.setdefault("findings", {})
     findings = collect(a, now, state)
+    holds = {f["key"]: f for f in findings if f["kind"] == "stale_hold"}
+    for repo, deferred in state["_hold_deferred_prs"].items():
+        key = f"stale_hold:{repo}"
+        prior = findings_state.get(key, {})
+        unresolved = sorted(deferred.intersection(prior.get("hold_prs", [])))
+        if not unresolved:
+            continue
+        hold = holds.get(key)
+        if hold is None and prior.get("issue"):
+            hold = dict(kind="stale_hold", repo=repo, lane="-", key=key, evidence=[],
+                        detail="HOLD status could not be verified", latest_tick_readable=True,
+                        hold_prs=[], occurrences=0)
+            findings.append(hold)
+        if hold is not None:
+            hold["evidence"].extend(
+                f"[{repo}#{pr}](https://github.com/{repo}/pull/{pr}) HOLD status could not be verified."
+                for pr in unresolved
+            )
     seen = {f["key"] for f in findings}
     day = now.strftime("%Y-%m-%d")
     for k in ("pages", "suppressed", "suppressed_seen"):
@@ -838,9 +857,9 @@ def run(a, now=None, issues=None):
         st["detail"] = f["detail"]  # the newest reading; fleet alerts show it first
         current_evidence = f["evidence"]
         if f["kind"] == "stale_hold":
-            if st.get("evidence") != current_evidence[:6]:
+            if st.get("evidence") != current_evidence:
                 st["issue_updated"] = 0
-            st["evidence"] = current_evidence[:6]
+            st["evidence"] = current_evidence
             if f["latest_tick_readable"]:
                 deferred = state["_hold_deferred_prs"].get(f["repo"], set())
                 held = deferred.intersection(st.get("hold_prs", []))

@@ -266,6 +266,37 @@ class DetectionTests(Base):
             self.run_once(later)
         self.assertEqual(self.store()["issues"][0]["state"], "open")
 
+    def test_stale_hold_issue_survives_pass_budget_deferral(self):
+        self.tick(NOW, [(7, "a" * 40, "held:review-verdict", "repair", NOW - dt.timedelta(hours=3))])
+        self.run_once()
+        self.run_once()
+        for minute in (1, 2, 3):
+            later = NOW + dt.timedelta(minutes=minute)
+            self.tick(later, [(7, "a" * 40, "deferred_pass_budget", "steward", later)])
+            self.run_once(later)
+        self.assertEqual(self.store()["issues"][0]["state"], "open")
+        self.assertEqual(self.state()["findings"][f"stale_hold:{REPO}"]["absent"], 0)
+
+    def test_partial_outage_replaces_obsolete_hold_instructions(self):
+        old = NOW - dt.timedelta(hours=3)
+        self.tick(NOW, [(7, "a" * 40, "held:review-verdict", "repair", old)])
+        self.run_once()
+        self.run_once()
+        for minute, active in ((1, True), (2, False)):
+            later = NOW + dt.timedelta(minutes=minute)
+            prs = [{"number": 7, "error_kind": "read", "error": "HTTP 503"}]
+            if active:
+                prs.append({"number": 8, "head_sha": "b" * 40, "blocked_on": "held:review-verdict",
+                            "since": old.isoformat()})
+            (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps({
+                "repos": [{"repo": REPO, "prs": prs}],
+            }))
+            self.run_once(later)
+            body = self.store()["issues"][0]["body"]
+            self.assertIn(f"[{REPO}#7](https://github.com/{REPO}/pull/7) HOLD status could not be verified", body)
+            self.assertEqual(f"{REPO}#8 held:review-verdict" in body, active)
+        self.assertEqual(self.state()["findings"][f"stale_hold:{REPO}"]["hold_prs"], [7])
+
     def test_merge_group_stalled_rows_are_found(self):
         self.tick(NOW, [(406, "h", "merge_group_stalled:framework-trusted-verify", "steward", NOW - dt.timedelta(minutes=65)),
                         (411, "i", "queued", "steward", NOW - dt.timedelta(minutes=10))])
