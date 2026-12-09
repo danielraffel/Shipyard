@@ -119,6 +119,15 @@ The off switch is a host clamp, on the steward host: `shipyard autonomy off --re
 
 ## Overdue pull requests and what lands next: `shipyard overdue`, `shipyard next`
 
+`shipyard wait pr --state actionable` shows a one-hour repair deadline when its
+next action names a dated review HOLD on the current head. After the deadline,
+the action starts with `repair-deadline-exceeded`. When opening a PR against the
+default branch, `shipyard pr` warns about these overdue HOLDs on open PRs from
+the same session. The open-PR advisory shares a 15-second GitHub read budget
+across listing, deadline checks and fold suggestions. It reports when either
+scan leaves matching PRs unchecked. Follow the existing CI, stack and release guidance for those
+cases.
+
 `shipyard fleet-report [--format md|json] [--hosts-file PATH]` combines the
 steward's per-repository snapshots into one read-only page. It lists all PRs
 from current snapshots, owner-only actions, and per-repository counts. The
@@ -3459,7 +3468,7 @@ from (`WHENCE_SESSION_ID`, then `CLAUDE_CODE_SESSION_ID`, `CODEX_SESSION_ID`,
 shared first-two-component directory families with `pr.fold.noise_paths`
 removed (default `.claude-plugin`, `.agents/skills`, `skills`, `planning`,
 because the version and skill gates force every change to touch them). It is
-advisory; a read failure prints one "Fold check skipped" line.
+advisory and reports when it cannot start or complete the scan.
 `src/app/pr_cmd/fold.rs` owns `shipyard pr --fold <branch>`: it runs before
 trailers and gates, requires a clean tracked tree, resolves a local branch or
 fetches `origin/<branch>`, and cherry-picks (`-x`) the non-merge commits of

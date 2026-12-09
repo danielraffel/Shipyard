@@ -43,6 +43,15 @@ retention and manual cause/private-corpus collection remain separate.
 
 ## Overdue pull requests and what lands next: `shipyard overdue`, `shipyard next`
 
+`shipyard wait pr --state actionable` shows a one-hour repair deadline when its
+next action names a dated review HOLD on the current head. After the deadline,
+the action starts with `repair-deadline-exceeded`. When opening a PR against the
+default branch, `shipyard pr` warns about these overdue HOLDs on open PRs from
+the same session. The open-PR advisory shares a 15-second GitHub read budget
+across listing, deadline checks and fold suggestions. It reports when either
+scan leaves matching PRs unchecked. Follow the existing CI, stack and release guidance for those
+cases.
+
 A required check that went red for an infrastructure reason (a lost runner, a
 checkout or `Install … dependencies` step, a package-mirror or GitHub 5xx, a
 dependency or provenance fetch that timed out) is re-run by the steward on its
@@ -301,7 +310,7 @@ session (`WHENCE_SESSION_ID`, else `CLAUDE_CODE_SESSION_ID`, `CODEX_SESSION_ID`,
 requests whose `whence` block carries the same `prov.session`, opened in the
 last 6 h, that share a directory family (first two path components, minus
 gate-forced paths in `pr.fold.noise_paths`) with this branch. It is advisory
-and prints one "Fold check skipped" line on any read failure. Each separate PR
+and reports when it cannot start or complete the scan. Each separate PR
 pays its own PR-head and merge-group gate run; over one measured week, 85 of
 177 session-stamped Pulp PRs had such a sibling open.
 
