@@ -199,6 +199,12 @@ def stamp_of(t):
 
 
 # ------------------------------------------------------------------ ticks
+def valid_tick_action(value):
+    return value is None or (isinstance(value, dict) and all(
+        value.get(field) is None or isinstance(value[field], str)
+        for field in ("actor", "action")))
+
+
 def recent_ticks(log_dir, now, span, known_repos=()):
     """{repo: [(t, rows|None)]} from live tick files newer than now-span."""
     start = now - span
@@ -230,19 +236,22 @@ def recent_ticks(log_dir, now, span, known_repos=()):
                 unreadable.setdefault(name[:m.start()].casefold(), []).append((t, None))
                 continue
             prs = r.get("prs")
-            if r.get("errors") or not isinstance(prs, list) or any(
+            dwell = r.get("dwell") if isinstance(r.get("dwell"), dict) else {}
+            overdue = dwell.get("overdue", [])
+            if r.get("errors") or not isinstance(prs, list) or not isinstance(overdue, list) or any(
                     not isinstance(p, dict) or type(p.get("number")) is not int
-                    or p["number"] <= 0 or not isinstance(p.get("next_action") or {}, dict)
-                    for p in prs):
+                    or p["number"] <= 0 or not valid_tick_action(p.get("next_action"))
+                    or (p.get("blocked_on") is not None and not isinstance(p["blocked_on"], str))
+                    for p in prs) or any(
+                    not isinstance(o, dict) or not valid_tick_action(o.get("next_action"))
+                    for o in overdue):
                 per_repo.setdefault(repo, [])
                 unreadable.setdefault(repo.replace("/", "_").casefold(), []).append((t, None))
                 continue
             stuck = {}
             base_stalled = []
             stale_holds = {}
-            dwell = r.get("dwell") if isinstance(r.get("dwell"), dict) else {}
-            overdue = dwell.get("overdue")
-            for o in overdue if isinstance(overdue, list) else []:
+            for o in overdue:
                 if isinstance(o, dict) and o.get("state") == "approved_stuck" and isinstance(o.get("pr"), int):
                     stuck[o["pr"]] = {"head": str(o.get("head") or ""), "blocked_on": str(o.get("blocked_on") or "unknown"),
                                       "age": o.get("age_minutes"), "entered": o.get("entered_at")}

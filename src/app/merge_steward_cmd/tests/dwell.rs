@@ -73,7 +73,7 @@ fn hold_push_evidence_uses_the_observed_head_across_passes() {
         vec![
             (json!(false), 1),
             (json!(true), 0),
-            (json!(true), 0),
+            (json!(null), 0),
             (json!(true), 0),
             (json!(null), 0),
         ]
@@ -213,9 +213,12 @@ fn moved_hold_head_withholds_push_in_fleet_and_overdue_actions() {
     let temp = tempfile::tempdir().unwrap();
     for live_head in [Some(REPAIR_HEAD.to_owned()), None] {
         let mut pass = stale_hold_pass(&temp);
-        if live_head.is_none() {
+        let inspection = if live_head.is_none() {
             REPAIR_HEAD.clone_into(&mut pass.observation.prs[0].fact.head_sha);
-        }
+            "verify the current head"
+        } else {
+            "Inspect the current head"
+        };
         pass.reports[0].blocked.hold_activity =
             Some(crate::app::merge_steward_cmd::blocked_on::HoldActivity {
                 head: HEAD.to_owned(),
@@ -230,7 +233,7 @@ fn moved_hold_head_withholds_push_in_fleet_and_overdue_actions() {
             &value["overdue"][0]["next_action"]["action"],
         ] {
             let action = action.as_str().unwrap();
-            assert!(action.contains("Inspect the current head"), "{action}");
+            assert!(action.contains(inspection), "{action}");
             assert!(!action.contains("push once"), "{action}");
         }
     }

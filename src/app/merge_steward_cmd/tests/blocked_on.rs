@@ -2453,7 +2453,7 @@ fn the_gate_restores_verified_hold_time_and_accepts_legacy_ledger_rows() {
         let activity = stalled.hold_activity.as_ref().unwrap();
         assert_eq!(activity.repair_commented, None);
         assert_eq!(
-            super::super::dwell_pass::hold_push_since(&pr, &stalled),
+            super::super::dwell_pass::hold_push_since(&stalled),
             observed_activity
         );
         assert_eq!(
