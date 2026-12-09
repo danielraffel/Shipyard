@@ -218,7 +218,7 @@ impl Pass<'_> {
             ledger_path: &self.temp.path().join("ledger.json"),
             state_dir: Some(&state_dir),
             page_lead,
-            read_page_pr: self.read_page_pr.unwrap_or(&unowned_live_pr),
+            read_page_pr: self.read_page_pr.unwrap_or(&|_| Ok(unowned_live_pr())),
             now: self.now,
             deadline: self.deadline,
             completed_merge_group_runs: self.census,
@@ -239,8 +239,8 @@ fn established() -> StewardLedger {
     ledger
 }
 
-fn unowned_live_pr(_number: u64) -> Result<Value, String> {
-    Ok(json!({"state":"open", "head":{"sha":HEAD, "repo":{"full_name":"owner/repo"}}, "body":""}))
+fn unowned_live_pr() -> Value {
+    json!({"state":"open", "head":{"sha":HEAD, "repo":{"full_name":"owner/repo"}}, "body":""})
 }
 
 fn pass(temp: &tempfile::TempDir, prs: Vec<ObservedPr>, reports: Vec<PrReport>) -> Pass<'_> {
@@ -892,7 +892,7 @@ fn dwell_lead_attempt_fences_relay_after_success_or_lost_acknowledgement() {
                     json!({"state":"open", "head":{"sha":HEAD, "repo":{"full_name":"owner/repo"}}, "body":marker}),
                 )
             } else {
-                unowned_live_pr(number)
+                Ok(unowned_live_pr())
             }
         };
         pass.read_page_pr = Some(&owner_read);
@@ -987,9 +987,9 @@ fn dwell_lead_planning_leaves_the_deadline_for_native_arm_before_paging() {
     );
     let calls = std::cell::Cell::new(0);
     let reads = std::cell::Cell::new(0);
-    let read = |number| {
+    let read = |_| {
         reads.set(reads.get() + 1);
-        unowned_live_pr(number)
+        Ok(unowned_live_pr())
     };
     pass.read_page_pr = Some(&read);
     let page = |_: &str, _: &str, _: &mut Routes, _: SendGuard<'_>| {
@@ -1089,7 +1089,7 @@ fn page_owner_read_is_capped_and_shared_across_pending_levels() {
     let reads = RefCell::new(Vec::new());
     let read = |number: u64| {
         reads.borrow_mut().push(number);
-        unowned_live_pr(number)
+        Ok(unowned_live_pr())
     };
     pass.read_page_pr = Some(&read);
     let page = |_: &str, _: &str, _: &mut Routes, _: SendGuard<'_>| Err("unreachable".to_owned());
