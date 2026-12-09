@@ -41,21 +41,25 @@ pub(super) fn repair_check_command<W: Write>(
         .or_else(|| crate::landability::gate::resolve_repo(&config, cwd))
         .ok_or_else(|| CliFailure::new(2, "No repo detected. Pass --repo OWNER/REPO."))?;
     let actions = GitHubActions::from_loaded_config(cwd, &config).with_repo_override(&repo);
+    let run_gh = |args: &[String]| {
+        actions
+            .run_gh_with_timeout(args, READ_TIMEOUT)
+            .map_err(|error| error.to_string())
+    };
     let read = |path: String| -> Result<Value, CliFailure> {
-        let text = actions
-            .run_gh_with_timeout(&["api".to_owned(), path.clone()], READ_TIMEOUT)
-            .map_err(|error| {
-                CliFailure::new(2, format!("repair-check read failed for {path}: {error}"))
-            })?;
+        let text = run_gh(&["api".to_owned(), path.clone()]).map_err(|error| {
+            CliFailure::new(2, format!("repair-check read failed for {path}: {error}"))
+        })?;
         serde_json::from_str(&text).map_err(|error| {
             CliFailure::new(2, format!("repair-check JSON failed for {path}: {error}"))
         })
     };
-    repair_check_with(&read, &repo, args, json_output, stdout)
+    repair_check_with(&read, &run_gh, &repo, args, json_output, stdout)
 }
 
 fn repair_check_with<W: Write>(
     read: &impl Fn(String) -> Result<Value, CliFailure>,
+    run_gh: crate::head_approval::RunGh<'_>,
     repo: &str,
     args: &RepairCheckArgs,
     json_output: bool,
@@ -75,7 +79,9 @@ fn repair_check_with<W: Write>(
         .ok_or_else(|| CliFailure::new(2, "PR head must be a full Git object ID"))?;
     let comments = read_comments(read, repo, args.pr)?;
     let hold = latest_hold(&comments);
-    if let Some(id) = edited_latest_verdict(&comments)
+    let latest = latest_verdict(&comments);
+    if let Some(id) = latest
+        .and_then(unreadable_verdict_id)
         .or_else(|| hold.and_then(|(_, _, comment)| unreadable_verdict_id(comment)))
     {
         return Err(CliFailure::new(
@@ -98,6 +104,9 @@ fn repair_check_with<W: Write>(
         ));
     }
     let Some((hold_head, hold_body, comment)) = hold else {
+        if let Some(verdict) = latest {
+            verify_edit_history(run_gh, verdict)?;
+        }
         return render_no_hold(json_output, stdout);
     };
     let comment_id = comment
@@ -108,7 +117,12 @@ fn repair_check_with<W: Write>(
     if !crate::object_id::is_full_object_id(hold_head) {
         return Err(CliFailure::new(2, "HOLD head must be a full Git object ID"));
     }
+    verify_edit_history(run_gh, comment)?;
+    if let Some(verdict) = latest.filter(|verdict| !std::ptr::eq(*verdict, comment)) {
+        verify_edit_history(run_gh, verdict)?;
+    }
     let compare = read(format!("repos/{repo}/compare/{hold_head}...{current_head}"))?;
+    verify_compare_heads(&compare, hold_head, current_head)?;
     let changed = compare_files(&compare)?;
     let answers = parse_answers(&args.answers)?;
     let results = check_hold(hold_body, &changed, &answers)?;
@@ -161,15 +175,9 @@ fn read_comments(
     ))
 }
 
-/// The id of the newest bot verdict comment unless it is provably unedited:
-/// its `created_at` and `updated_at` are both readable RFC 3339 times and
-/// equal. Any token with `pull-requests: write` can edit a comment and keep its
-/// author, so an edited HOLD can hide or rewrite findings and an edited APPROVE
-/// can read as no HOLD. Missing, null, non-string or unparseable edit metadata
-/// cannot show the text is the reviewer's, so it is refused the same way; a bot
-/// verdict with no readable `created_at` is refused too, because the newest
-/// verdict cannot be chosen past it.
-fn edited_latest_verdict(comments: &[Value]) -> Option<u64> {
+/// Select a verdict candidate before parsing the trailer. An undated
+/// candidate prevents choosing a trustworthy newest verdict.
+fn latest_verdict(comments: &[Value]) -> Option<&Value> {
     let verdicts: Vec<&Value> = comments
         .iter()
         .filter(|comment| {
@@ -186,10 +194,10 @@ fn edited_latest_verdict(comments: &[Value]) -> Option<u64> {
         .iter()
         .find(|c| verdict_time(c, "created_at").is_none())
     {
-        return unreadable_verdict_id(unreadable);
+        return Some(unreadable);
     }
     // The same choice `latest_hold` makes: the newest by `created_at`.
-    let newest = verdicts.into_iter().max_by(|a, b| {
+    verdicts.into_iter().max_by(|a, b| {
         let at = |c: &Value| {
             c.get("created_at")
                 .and_then(Value::as_str)
@@ -197,8 +205,7 @@ fn edited_latest_verdict(comments: &[Value]) -> Option<u64> {
                 .to_owned()
         };
         at(a).cmp(&at(b))
-    })?;
-    unreadable_verdict_id(newest)
+    })
 }
 
 fn verdict_time(comment: &Value, key: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
@@ -242,6 +249,71 @@ fn latest_hold(comments: &[Value]) -> Option<(&str, &str, &Value)> {
         })
         .max_by_key(|record| record.0)?;
     (verdict == "HOLD").then_some((head, body, comment))
+}
+
+fn verify_edit_history(
+    run_gh: crate::head_approval::RunGh<'_>,
+    record: &Value,
+) -> Result<(), CliFailure> {
+    match crate::head_approval::comment_was_edited(run_gh, record) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(CliFailure::new(
+            2,
+            format!(
+                "bot verdict (comment {}) was edited after it was posted",
+                record["id"]
+            ),
+        )),
+        Err(error) => Err(CliFailure::new(2, error)),
+    }
+}
+
+fn verify_compare_heads(
+    value: &Value,
+    hold_head: &str,
+    current_head: &str,
+) -> Result<(), CliFailure> {
+    let sha = |path| value.pointer(path).and_then(Value::as_str);
+    let commits = value.get("commits").and_then(Value::as_array);
+    let same = hold_head == current_head;
+    // GitHub's three-dot patches start at the merge base. Finding line
+    // numbers refer to the held commit.
+    if sha("/base_commit/sha") != Some(hold_head)
+        || sha("/merge_base_commit/sha") != Some(hold_head)
+    {
+        return Err(CliFailure::new(
+            2,
+            "compare response does not start at the requested HOLD head",
+        ));
+    }
+    let status = sha("/status");
+    let ahead_by = value.get("ahead_by").and_then(Value::as_u64);
+    let tip_verified = if same {
+        status == Some("identical")
+            && ahead_by == Some(0)
+            && commits.is_some_and(Vec::is_empty)
+            && value
+                .get("files")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+    } else {
+        status == Some("ahead")
+            && commits.is_some_and(|commits| {
+                ahead_by == Some(commits.len() as u64)
+                    && commits
+                        .last()
+                        .and_then(|commit| commit.get("sha"))
+                        .and_then(Value::as_str)
+                        == Some(current_head)
+            })
+    };
+    if !tip_verified {
+        return Err(CliFailure::new(
+            2,
+            "compare response does not establish the requested current head",
+        ));
+    }
+    Ok(())
 }
 
 fn compare_files(value: &Value) -> Result<Vec<ChangedFile>, CliFailure> {
@@ -381,6 +453,22 @@ fn status_label(status: &Status) -> &'static str {
 mod tests {
     use super::*;
 
+    fn edited_latest_verdict(comments: &[Value]) -> Option<u64> {
+        latest_verdict(comments).and_then(unreadable_verdict_id)
+    }
+
+    fn unchanged_verdict(_: &[String]) -> Result<String, String> {
+        Ok(r#"{"data":{"node":{"lastEditedAt":null}}}"#.to_owned())
+    }
+
+    fn compare_fixture(old: &str, head: &str) -> Value {
+        serde_json::json!({"status": "ahead", "ahead_by": 1,
+            "base_commit": {"sha": old}, "merge_base_commit": {"sha": old},
+            "commits": [{"sha": head}],
+            "files": [{"filename": "a.rs",
+                "patch": "@@ -1,4 +1,4 @@\n one\n two\n-old\n+fixed\n four"}]})
+    }
+
     /// Any token with `pull-requests: write` can edit a comment and keep its
     /// author (merge-queue-rehearsal#47), so an edited newest verdict is not
     /// judged: an APPROVE edited over a HOLD would read as no HOLD.
@@ -491,7 +579,7 @@ mod tests {
             answers: Vec::new(),
             comment_body: false,
         };
-        let hold = json!({"id": 42, "user": {"login": repair_check::VERDICT_BOT},
+        let hold = json!({"id": 42, "node_id": "IC_42", "user": {"login": repair_check::VERDICT_BOT},
             "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
             "body": format!("FINDINGS:\n- f1 | a.rs:3 | fix the check\nverdict: HOLD head:{old}")});
         let mut other = hold.clone();
@@ -503,15 +591,15 @@ mod tests {
                 "repos/owner/repo/pulls/7" => Ok(json!({"number": 7, "head": {"sha": head}})),
                 "repos/owner/repo/issues/7/comments?per_page=100&page=1" => Ok(comments.clone()),
                 _ if path == format!("repos/owner/repo/compare/{old}...{head}") => {
-                    Ok(json!({"files": [{"filename": "a.rs",
-                        "patch": "@@ -1,4 +1,4 @@\n one\n two\n-old\n+fixed\n four"}]}))
+                    Ok(compare_fixture(old, head))
                 }
                 _ => panic!("unexpected read: {path}"),
             }
         };
         assert_eq!(
             repair_check_with(
-                &read_with(json!([hold])),
+                &read_with(json!([hold.clone()])),
+                &unchanged_verdict,
                 "owner/repo",
                 &args,
                 true,
@@ -523,6 +611,7 @@ mod tests {
         for comments in [json!([]), json!([other])] {
             let error = repair_check_with(
                 &read_with(comments),
+                &unchanged_verdict,
                 "owner/repo",
                 &args,
                 true,
@@ -541,6 +630,7 @@ mod tests {
         });
         let error = repair_check_with(
             &read_with(json!([edited, malformed])),
+            &unchanged_verdict,
             "owner/repo",
             &args,
             true,
@@ -552,6 +642,7 @@ mod tests {
         assert_eq!(
             repair_check_with(
                 &read_with(json!([])),
+                &unchanged_verdict,
                 "owner/repo",
                 &args,
                 true,
@@ -569,7 +660,7 @@ mod tests {
 
         let old = "a".repeat(64);
         let head = "b".repeat(64);
-        let comment = json!({"id": 42, "user": {"login": repair_check::VERDICT_BOT},
+        let comment = json!({"id": 42, "node_id": "IC_42", "user": {"login": repair_check::VERDICT_BOT},
             "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
             "body": format!("FINDINGS:\n- f1 | a.rs:3 | fix the check\nverdict: HOLD head:{old}")});
         let review = json!({"id": 43, "login": "reviewer", "type": "User",
@@ -594,8 +685,7 @@ mod tests {
             "repos/owner/repo/pulls/7" => Ok(json!({"number": 7, "head": {"sha": head}})),
             "repos/owner/repo/issues/7/comments?per_page=100&page=1" => Ok(json!([comment])),
             _ if path == format!("repos/owner/repo/compare/{old}...{head}") => {
-                Ok(json!({"files": [{"filename": "a.rs",
-                    "patch": "@@ -1,4 +1,4 @@\n one\n two\n-old\n+fixed\n four"}]}))
+                Ok(compare_fixture(&old, &head))
             }
             _ => panic!("unexpected read: {path}"),
         };
@@ -608,7 +698,15 @@ mod tests {
         };
         let mut output = Vec::new();
         assert_eq!(
-            repair_check_with(&read, "owner/repo", &args, true, &mut output).unwrap(),
+            repair_check_with(
+                &read,
+                &unchanged_verdict,
+                "owner/repo",
+                &args,
+                true,
+                &mut output
+            )
+            .unwrap(),
             ExitCode::SUCCESS
         );
         let result: Value = serde_json::from_slice(&output).unwrap();
@@ -619,7 +717,15 @@ mod tests {
         assert_eq!(result["open"], false);
 
         let mut output = Vec::new();
-        repair_check_with(&read, "owner/repo", &args, false, &mut output).unwrap();
+        repair_check_with(
+            &read,
+            &unchanged_verdict,
+            "owner/repo",
+            &args,
+            false,
+            &mut output,
+        )
+        .unwrap();
         let text = String::from_utf8(output).unwrap();
         assert!(text.contains(&format!("Checked issue comment 42 against {old}...{head}.")));
         assert!(text.contains("Check formal reviews separately."));
@@ -696,10 +802,161 @@ mod tests {
                 }])),
                 _ => panic!("unexpected read: {path}"),
             };
-            let error =
-                repair_check_with(&read, "owner/repo", &args, true, &mut Vec::new()).unwrap_err();
+            let error = repair_check_with(
+                &read,
+                &unchanged_verdict,
+                "owner/repo",
+                &args,
+                true,
+                &mut Vec::new(),
+            )
+            .unwrap_err();
             assert_eq!(error.code, 2);
             assert!(error.message().contains(wanted), "{}", error.message());
+        }
+    }
+
+    #[test]
+    fn repair_check_requires_graphql_proof_for_the_latest_bot_verdict() {
+        use serde_json::json;
+
+        let head = "a".repeat(40);
+        for verdict in ["HOLD", "APPROVE"] {
+            let comment = json!({"id": 42, "node_id": "IC_42", "user": {"login": repair_check::VERDICT_BOT},
+                "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                "body": format!("FINDINGS:\n- f1 | a.rs:3 | fix the check\nverdict: {verdict} head:{head}")});
+            let read = |path: String| match path.as_str() {
+                "repos/owner/repo/pulls/7" => Ok(json!({"number": 7, "head": {"sha": head}})),
+                "repos/owner/repo/issues/7/comments?per_page=100&page=1" => Ok(json!([comment])),
+                path if path.contains("/compare/") => Ok(json!({
+                    "status": "identical", "ahead_by": 0, "base_commit": {"sha": head},
+                    "merge_base_commit": {"sha": head}, "commits": [], "files": []
+                })),
+                _ => panic!("unexpected read: {path}"),
+            };
+            let args = RepairCheckArgs {
+                pr: 7,
+                repo: None,
+                expect_hold_comment: None,
+                answers: Vec::new(),
+                comment_body: false,
+            };
+            for (answer, expected) in [
+                (json!({"data": {"node": {"lastEditedAt": null}}}), None),
+                (
+                    json!({"data": {"node": {"lastEditedAt": "2026-01-01T00:00:00Z"}}}),
+                    Some("was edited"),
+                ),
+                (
+                    json!({"data": {"node": {"lastEditedAt": null}}, "errors": [{"message": "partial"}]}),
+                    Some("edit history unreadable"),
+                ),
+                (
+                    json!({"data": {"node": null}}),
+                    Some("edit history unreadable"),
+                ),
+            ] {
+                let proof = |args: &[String]| {
+                    assert!(args.iter().any(|arg| arg.contains("lastEditedAt")));
+                    assert_eq!(args.last().unwrap(), "id=IC_42");
+                    Ok(answer.to_string())
+                };
+                let mut output = Vec::new();
+                let result =
+                    repair_check_with(&read, &proof, "owner/repo", &args, true, &mut output);
+                if let Some(expected) = expected {
+                    let error = result.expect_err("unverified verdict must refuse the diagnostic");
+                    assert_eq!(error.code, 2);
+                    assert!(error.message().contains(expected), "{}", error.message());
+                    assert!(output.is_empty());
+                } else {
+                    assert_eq!(
+                        result.unwrap(),
+                        if verdict == "HOLD" {
+                            ExitCode::from(1)
+                        } else {
+                            ExitCode::SUCCESS
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repair_check_refuses_compare_responses_that_do_not_establish_the_heads() {
+        use serde_json::json;
+
+        let old = "a".repeat(40);
+        let head = "b".repeat(40);
+        let other = "c".repeat(40);
+        let exact = compare_fixture(&old, &head);
+        let with = |pointer: &str, value: Value| {
+            let mut response = exact.clone();
+            *response.pointer_mut(pointer).unwrap() = value;
+            response
+        };
+        for (compare, expected) in [
+            (exact.clone(), None),
+            (
+                json!({"files": exact["files"]}),
+                Some("requested HOLD head"),
+            ),
+            (
+                with("/base_commit/sha", json!(other)),
+                Some("requested HOLD head"),
+            ),
+            (
+                with("/merge_base_commit/sha", json!(other)),
+                Some("requested HOLD head"),
+            ),
+            (
+                with("/commits/0/sha", json!(other)),
+                Some("requested current head"),
+            ),
+            (
+                with("/commits/0/sha", json!(&head[..12])),
+                Some("requested current head"),
+            ),
+            (with("/commits", json!([])), Some("requested current head")),
+            (with("/ahead_by", json!(2)), Some("requested current head")),
+        ] {
+            let read = |path: String| match path.as_str() {
+                "repos/owner/repo/pulls/7" => Ok(json!({"number": 7, "head": {"sha": head}})),
+                "repos/owner/repo/issues/7/comments?per_page=100&page=1" => Ok(json!([{
+                    "id": 42, "node_id": "IC_42", "user": {"login": repair_check::VERDICT_BOT},
+                    "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                    "body": format!("FINDINGS:\n- f1 | a.rs:3 | fix the check\nverdict: HOLD head:{old}"),
+                }])),
+                path if path == format!("repos/owner/repo/compare/{old}...{head}") => {
+                    Ok(compare.clone())
+                }
+                _ => panic!("unexpected read: {path}"),
+            };
+            let args = RepairCheckArgs {
+                pr: 7,
+                repo: None,
+                expect_hold_comment: Some(42),
+                answers: Vec::new(),
+                comment_body: false,
+            };
+            let mut output = Vec::new();
+            let result = repair_check_with(
+                &read,
+                &unchanged_verdict,
+                "owner/repo",
+                &args,
+                true,
+                &mut output,
+            );
+            if let Some(expected) = expected {
+                let error = result.expect_err("unbound compare must refuse the diagnostic");
+                assert_eq!(error.code, 2);
+                assert!(error.message().contains(expected), "{}", error.message());
+                assert!(output.is_empty());
+            } else {
+                assert_eq!(result.unwrap(), ExitCode::SUCCESS);
+            }
         }
     }
 
@@ -724,8 +981,15 @@ mod tests {
             }])),
             _ => panic!("unexpected read: {path}"),
         };
-        let error =
-            repair_check_with(&read, "owner/repo", &args, true, &mut Vec::new()).unwrap_err();
+        let error = repair_check_with(
+            &read,
+            &unchanged_verdict,
+            "owner/repo",
+            &args,
+            true,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
         assert!(error.message().contains("no readable ID"));
     }
 

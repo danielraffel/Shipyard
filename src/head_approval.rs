@@ -2907,11 +2907,27 @@ fn edit_checked(
             "approval comment {id} carries no readable edit metadata (at, updated_at)"
         ));
     }
+    if comment_was_edited(run_gh, record).map_err(|error| format!("approval {error}"))? {
+        Ok(HeadGate::NotApproved {
+            head: head.to_owned(),
+        })
+    } else {
+        Ok(gate)
+    }
+}
+
+/// Read edit history for the REST record's GraphQL node.
+pub(crate) fn comment_was_edited(run_gh: RunGh<'_>, record: &Value) -> Result<bool, String> {
+    let id = record
+        .get("id")
+        .and_then(Value::as_u64)
+        .filter(|id| *id > 0)
+        .ok_or("issue comment has no readable ID")?;
     let node_id = record
         .get("node_id")
         .and_then(Value::as_str)
-        .filter(|node| !node.is_empty())
-        .ok_or_else(|| format!("approval comment {id} carries no node id"))?;
+        .filter(|node| !node.trim().is_empty())
+        .ok_or_else(|| format!("issue comment {id} carries no node ID"))?;
     let answer = gh_json(
         run_gh,
         &[
@@ -2923,20 +2939,18 @@ fn edit_checked(
             format!("id={node_id}"),
         ],
     )
-    .map_err(|error| format!("approval comment {id} edit history unreadable: {error}"))?;
+    .map_err(|error| format!("issue comment {id} edit history unreadable: {error}"))?;
     // Partial data next to errors is not an answer.
     if answer.get("errors").is_some_and(|errors| !errors.is_null()) {
         return Err(format!(
-            "approval comment {id} edit history unreadable: {}",
+            "issue comment {id} edit history unreadable: {}",
             answer["errors"]
         ));
     }
     match answer.pointer("/data/node/lastEditedAt") {
-        Some(Value::Null) => Ok(gate),
-        Some(Value::String(_)) => Ok(HeadGate::NotApproved {
-            head: head.to_owned(),
-        }),
-        _ => Err(format!("approval comment {id} edit history unreadable")),
+        Some(Value::Null) => Ok(false),
+        Some(Value::String(_)) => Ok(true),
+        _ => Err(format!("issue comment {id} edit history unreadable")),
     }
 }
 
@@ -3177,6 +3191,7 @@ fn evaluate_events_by_source(
             reviews: &judged_reviews,
             comments: &judged_comments,
             all_comments: &all_comments,
+            run_gh,
         },
         policy,
         author,

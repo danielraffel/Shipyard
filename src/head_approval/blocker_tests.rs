@@ -57,6 +57,21 @@ fn judge_with_hold(
     comments: &[Value],
     author: Option<&str>,
 ) -> (Option<ApprovalBlocker>, Option<super::HoldEvidence>) {
+    judge_with_edit_history(policy, head, reviews, comments, author, &unchanged)
+}
+
+fn unchanged(_: &[String]) -> Result<String, String> {
+    Ok(json!({"data": {"node": {"lastEditedAt": null}}}).to_string())
+}
+
+fn judge_with_edit_history(
+    policy: &ApprovalPolicy,
+    head: &str,
+    reviews: &[Value],
+    comments: &[Value],
+    author: Option<&str>,
+    run_gh: crate::head_approval::RunGh<'_>,
+) -> (Option<ApprovalBlocker>, Option<super::HoldEvidence>) {
     let queue = json!({"data": {"repository": {"pullRequest": {
         "timelineItems": {"nodes": []}}}}});
     let gate = decide_for_author(policy, head, reviews, comments, &queue, false, author);
@@ -68,6 +83,7 @@ fn judge_with_hold(
             reviews,
             comments,
             all_comments: comments,
+            run_gh,
         },
         policy,
         author,
@@ -106,8 +122,8 @@ fn repair_comment_must_name_the_held_head_and_be_posted_after_the_hold() {
         (matching.as_str(), later, "2026-10-31T10:02:00Z", false),
         (matching.as_str(), later, later, true),
     ] {
-        let comment =
-            json!({"at": created, "updated_at": updated, "body": body, "login": "author"});
+        let comment = json!({"id": 10, "node_id": "IC_10", "at": created, "updated_at": updated,
+                "body": body, "login": "author"});
         let (blocker, activity) =
             judge_with_hold(&policy, HEAD, &[], &[hold.clone(), comment], Some("author"));
         assert!(
@@ -116,6 +132,55 @@ fn repair_comment_must_name_the_held_head_and_be_posted_after_the_hold() {
                     |hold| hold.head == HEAD && hold.repair_commented == Some(expected)
                 ),
             "{body:?} at {created}, updated {updated}: {blocker:?}"
+        );
+    }
+}
+
+#[test]
+fn repair_evidence_requires_graphql_proof_for_hold_claim_and_marker() {
+    let policy = by_default("Generous-Corp/pulp");
+    let posted = "2026-10-31T10:00:00Z";
+    let mut hold = fleet(
+        posted,
+        &format!("FINDINGS:\n- f1 | a.rs:3 | fix the check\nverdict: HOLD head:{HEAD}"),
+    );
+    hold["updated_at"] = json!(posted);
+    hold["node_id"] = json!("IC_hold");
+    let claim = json!({"id": 9, "node_id": "IC_claim", "at": "2026-10-31T10:01:00Z",
+        "updated_at": "2026-10-31T10:01:00Z",
+        "body": "repair-claim: repair-lane until 2026-10-31T11:00:00Z\n<!-- session: m5/claim-session agent: repair-1 -->",
+        "login": "shipyard-local[bot]", "type": "Bot"});
+    let marker = json!({"id": 10, "node_id": "IC_marker", "at": "2026-10-31T10:02:00Z",
+        "updated_at": "2026-10-31T10:02:00Z",
+        "body": format!("repaired: fixed at {HEAD}\n<!-- session: m5/claim-session agent: repair-1 -->"),
+        "login": "shipyard-local[bot]", "type": "Bot"});
+    let comments = [hold, claim, marker];
+    for (node, edited_at, guidance, activity) in [
+        ("", None, Some(7), true),
+        ("IC_hold", Some("2026-10-31T10:00:00Z"), None, true),
+        ("IC_claim", Some("2026-10-31T10:01:00Z"), Some(7), false),
+        ("IC_marker", Some("2026-10-31T10:02:00Z"), Some(7), false),
+        ("IC_hold", None, None, true),
+        ("IC_claim", None, Some(7), false),
+        ("IC_marker", None, Some(7), false),
+    ] {
+        let read = |args: &[String]| {
+            assert!(args.iter().any(|arg| arg.contains("lastEditedAt")));
+            if args.last().unwrap() != &format!("id={node}") {
+                return unchanged(args);
+            }
+            let edited_at = edited_at.ok_or("edit history unavailable")?;
+            Ok(json!({"data": {"node": {"lastEditedAt": edited_at}}}).to_string())
+        };
+        let (blocker, hold) =
+            judge_with_edit_history(&policy, HEAD, &[], &comments, Some("author"), &read);
+        assert!(matches!(blocker, Some(ApprovalBlocker::Held { .. })));
+        let hold = hold.unwrap();
+        assert_eq!(hold.repair_check_comment, guidance, "{node}: push guidance");
+        assert_eq!(
+            hold.repair_commented,
+            Some(activity),
+            "{node}: repair activity"
         );
     }
 }
@@ -141,11 +206,11 @@ fn verified_repair_claimant_can_mark_a_hold_repaired() {
         "2026-10-31T10:00:00Z",
         &format!("verdict: HOLD head:{HEAD}"),
     );
-    let claim = json!({"id": 9, "at": "2026-10-31T10:01:00Z",
+    let claim = json!({"id": 9, "node_id": "IC_9", "at": "2026-10-31T10:01:00Z",
         "updated_at": "2026-10-31T10:01:00Z",
         "body": "repair-claim: repair-lane until 2026-10-31T11:00:00Z\n<!-- session: m5/claim-session agent: repair-1 -->",
         "login": "shipyard-local[bot]", "type": "Bot", "association": "NONE"});
-    let marker = json!({"id": 10, "at": "2026-10-31T10:02:00Z",
+    let marker = json!({"id": 10, "node_id": "IC_10", "at": "2026-10-31T10:02:00Z",
         "updated_at": "2026-10-31T10:02:00Z",
         "body": format!("repaired: fixed at {HEAD}\n<!-- session: m5/claim-session agent: repair-1 -->"),
         "login": "shipyard-local[bot]", "type": "Bot", "association": "NONE"});
@@ -202,11 +267,11 @@ fn repair_claim_attribution_requires_a_direct_claim_with_readable_expiry() {
         &format!("verdict: HOLD head:{HEAD}"),
     );
     let identity = "<!-- session: m5/claim-session agent: repair-1 -->";
-    let marker = json!({"id": 10, "at": "2026-10-31T10:03:00Z",
+    let marker = json!({"id": 10, "node_id": "IC_10", "at": "2026-10-31T10:03:00Z",
         "updated_at": "2026-10-31T10:03:00Z", "login": "shipyard-local[bot]", "type": "Bot",
         "body": format!("repaired: fixed at {HEAD}\n{identity}")});
     let claim = |id, at, body: &str| {
-        json!({"id": id, "at": at, "updated_at": at, "body": format!("{body}\n{identity}"),
+        json!({"id": id, "node_id": format!("IC_{id}"), "at": at, "updated_at": at, "body": format!("{body}\n{identity}"),
             "login": "shipyard-local[bot]", "type": "Bot"})
     };
     let direct = claim(
@@ -272,6 +337,7 @@ fn held_report_identifies_only_comments_repair_check_can_read() {
     let body = format!("FINDINGS:\n- f1 | a.rs:3 | fix the check\nverdict: HOLD head:{HEAD}");
     let mut comment = fleet(posted, &body);
     comment["updated_at"] = json!(posted);
+    comment["node_id"] = json!("IC_7");
 
     let review = json!({"id": 8, "login": "reviewer", "type": "User",
         "association": "MEMBER", "state": "CHANGES_REQUESTED", "commit_id": HEAD,
@@ -308,6 +374,8 @@ fn held_report_identifies_only_comments_repair_check_can_read() {
                 .any(|arg| arg == &format!("repos/Generous-Corp/pulp/commits/{HEAD}"))
             {
                 Ok("2026-10-31T09:00:00Z".to_owned())
+            } else if args.iter().any(|arg| arg == "id=IC_7") {
+                unchanged(args)
             } else {
                 panic!("unexpected read: {args:?}");
             }
@@ -468,6 +536,7 @@ fn an_approval_older_than_the_head_commit_is_named() {
             reviews: &[],
             comments: &[],
             all_comments: std::slice::from_ref(&early),
+            run_gh: &unchanged,
         },
         &policy,
         None,
@@ -513,6 +582,7 @@ fn approved_and_not_required_heads_have_no_blocker() {
         reviews: &[],
         comments: &[],
         all_comments: &[],
+        run_gh: &unchanged,
     };
     let policy = by_default("Generous-Corp/pulp");
     assert_eq!(
@@ -528,6 +598,7 @@ fn ejection_cap_and_self_approval_map_to_their_own_tokens() {
         reviews: &[],
         comments: &[],
         all_comments: &[],
+        run_gh: &unchanged,
     };
     let policy = by_default("Generous-Corp/pulp");
     let cap = diagnose(

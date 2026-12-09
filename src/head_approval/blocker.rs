@@ -5,8 +5,8 @@
 //! not count (an `unattributed` session stamp, a signer no list names, the
 //! PR's own author), an approval predates the head, or the only approval names
 //! an older head. Each needs a different fix by a different party, so the
-//! steward reports them apart. The diagnosis reads only the records the gate
-//! already read.
+//! steward reports them apart. The diagnosis uses the gate's records and
+//! checks edit history for eligible repair evidence.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -144,6 +144,7 @@ pub(super) struct Records<'a> {
     pub comments: &'a [Value],
     /// Every comment, before that drop.
     pub all_comments: &'a [Value],
+    pub run_gh: super::RunGh<'a>,
 }
 
 /// Why `gate` refuses the head, or `None` when it allows it.
@@ -206,10 +207,17 @@ pub(super) fn not_approved(
                             .is_some_and(|(verdict, named)| verdict == "HOLD" && named == head)
                             && !crate::repair_check::parse_findings(body).is_empty()
                     })
+                && matches!(super::comment_was_edited(records.run_gh, hold), Ok(false))
         });
         *hold_evidence = Some(HoldEvidence {
             head: head.to_owned(),
-            repair_commented: Some(has_repair_comment(head, hold, records.all_comments, author)),
+            repair_commented: Some(has_repair_comment(
+                head,
+                hold,
+                records.all_comments,
+                author,
+                records.run_gh,
+            )),
             repair_check_comment,
             ledger_posted_at: None,
         });
@@ -268,7 +276,13 @@ pub(super) fn not_approved(
     ApprovalBlocker::NoVerdict
 }
 
-fn has_repair_comment(head: &str, hold: &Value, comments: &[Value], author: Option<&str>) -> bool {
+fn has_repair_comment(
+    head: &str,
+    hold: &Value,
+    comments: &[Value],
+    author: Option<&str>,
+    run_gh: super::RunGh<'_>,
+) -> bool {
     let Some(posted) = at(hold) else { return false };
     comments.iter().any(|comment| {
         let marker_matches = comment
@@ -291,27 +305,29 @@ fn has_repair_comment(head: &str, hold: &Value, comments: &[Value], author: Opti
         {
             return false;
         }
-        if !is_fleet_author(who)
-            && author.is_some_and(|author| normalized_login(author) == normalized_login(who))
-        {
-            return true;
-        }
-        let prior: Vec<Value> = comments
-            .iter()
-            .filter(|record| at(record).is_some_and(|time| time <= marked_at))
-            .cloned()
-            .collect();
-        crate::work_claim::held_claims_in_records(&prior)
-            .iter()
-            .filter(|claim| claim.direct && claim.comment_id > 0)
-            .filter(|claim| claim.expires(None).is_some_and(|until| until > marked_at))
-            .any(|claim| {
-                prior.iter().any(|record| {
-                    record.get("id").and_then(Value::as_u64) == Some(claim.comment_id)
-                        && at(record).is_some_and(|claimed_at| claimed_at < marked_at)
-                        && same_repair_claimant(record, comment, who)
+        let is_author = !is_fleet_author(who)
+            && author.is_some_and(|author| normalized_login(author) == normalized_login(who));
+        let is_claimant = || {
+            let prior: Vec<Value> = comments
+                .iter()
+                .filter(|record| at(record).is_some_and(|time| time <= marked_at))
+                .cloned()
+                .collect();
+            crate::work_claim::held_claims_in_records(&prior)
+                .iter()
+                .filter(|claim| claim.direct && claim.comment_id > 0)
+                .filter(|claim| claim.expires(None).is_some_and(|until| until > marked_at))
+                .any(|claim| {
+                    prior.iter().any(|record| {
+                        record.get("id").and_then(Value::as_u64) == Some(claim.comment_id)
+                            && at(record).is_some_and(|claimed_at| claimed_at < marked_at)
+                            && same_repair_claimant(record, comment, who)
+                            && matches!(super::comment_was_edited(run_gh, record), Ok(false))
+                    })
                 })
-            })
+        };
+        (is_author || is_claimant())
+            && matches!(super::comment_was_edited(run_gh, comment), Ok(false))
     })
 }
 

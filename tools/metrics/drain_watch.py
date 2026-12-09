@@ -740,7 +740,16 @@ class Issues:
             if it:
                 n = it["number"]
                 if it.get("state") == "closed":
-                    self.api(f"repos/{self.repo}/issues/{n}", "-X", "PATCH", "-f", "state=open")
+                    endpoint = f"repos/{self.repo}/issues/{n}"
+                    if f["kind"] == "stale_hold":
+                        body = self.body(f, st)
+                        self.api(endpoint, "-X", "PATCH", "-f", "state=open", "-f", f"body={body}")
+                        reopened = self.api(endpoint)
+                        if (reopened.get("number") != n or reopened.get("state") != "open"
+                                or reopened.get("body") != body):
+                            raise RuntimeError("reopened HOLD issue could not be verified")
+                        return n
+                    self.api(endpoint, "-X", "PATCH", "-f", "state=open")
         if not n:
             r = self.api(f"repos/{self.repo}/issues", "-f", f"title=drain-watch: {f['key']}",
                          "-f", f"body={self.body(f, st)}", "-f", f"labels[]={LABEL}")
@@ -787,16 +796,16 @@ def collect(a, now, state):
     f += check_base_stalled(per_repo, now)
     f += check_base_held(per_repo, now)
     state["_stuck_open"] = stuck_open(per_repo, now)
-    state["_hold_deferred_prs"] = {
+    state["_hold_unobserved_prs"] = {
         repo: {pr for pr, row in rows.items() if isinstance(pr, int)
-               and (row["deferred"] or row["token"] == "deferred_pass_budget")}
+               and (row["deferred"] or row["token"] in ("deferred_pass_budget", "unknown"))}
         for repo, ticks in per_repo.items()
         for t_last, rows in ticks[-1:]
         if rows is not None and now - t_last <= TICK_FRESH
     }
     state["_hold_unavailable_repos"] = {
         repo for repo, ticks in per_repo.items() if ticks and ticks[-1][1] is None
-    } | open_hold_repos.difference(state["_hold_deferred_prs"])
+    } | open_hold_repos.difference(state["_hold_unobserved_prs"])
     current_base = {finding["key"] for finding in f if finding.get("kind") == "base_stalled"}
     # An absent base finding is authoritative only for a fresh, readable tick.
     # Preserve the prior alarm for repositories whose newest observation is
@@ -861,19 +870,22 @@ def run(a, now=None, issues=None):
             continue
         try:
             existing = issues.find(key)
-            if existing is not None:
+            if existing is None or existing.get("state") == "closed":
+                # A fresh finding must go through upsert to reopen a closed issue.
+                st.pop("pending")
+            elif existing.get("state") == "open":
                 st.update(issue=existing["number"], issue_updated=0)
             else:
-                st.pop("pending")
+                raise RuntimeError("pending HOLD issue state is unreadable")
         except Exception as exc:
             unresolved_writes.add(key)
             lines.append(f"{stamp} drain-watch ERROR issue lookup {key}: {str(exc)[:100]}")
     findings = collect(a, now, state)
     holds = {f["key"]: f for f in findings if f["kind"] == "stale_hold"}
-    for repo, deferred in state["_hold_deferred_prs"].items():
+    for repo, unobserved in state["_hold_unobserved_prs"].items():
         key = f"stale_hold:{repo}"
         prior = findings_state.get(key, {})
-        unresolved = sorted(deferred.intersection(prior.get("hold_prs", deferred)))
+        unresolved = sorted(unobserved.intersection(prior.get("hold_prs", unobserved)))
         if not unresolved:
             continue
         hold = holds.get(key)
@@ -933,8 +945,8 @@ def run(a, now=None, issues=None):
                 st["issue_updated"] = 0
             st["evidence"] = current_evidence
             if f["latest_tick_readable"]:
-                deferred = state["_hold_deferred_prs"].get(f["repo"], set())
-                held = deferred.intersection(st.get("hold_prs", deferred))
+                unobserved = state["_hold_unobserved_prs"].get(f["repo"], set())
+                held = unobserved.intersection(st.get("hold_prs", unobserved))
                 st["hold_prs"] = sorted(held.union(f["hold_prs"]))
             else:
                 if f["hold_prs"]:
@@ -956,7 +968,7 @@ def run(a, now=None, issues=None):
                 continue
             if f is None:
                 repo = key.removeprefix("stale_hold:")
-                if repo not in state["_hold_deferred_prs"]:
+                if repo not in state["_hold_unobserved_prs"]:
                     continue
                 detail = "The latest tick reported no overdue HOLDs"
                 evidence = ["The previous repair instructions have expired."]
@@ -989,7 +1001,7 @@ def run(a, now=None, issues=None):
             lines.append(f"{stamp} drain-watch ERROR issue {key}: {str(exc)[:100]}")
     stuck_repos, stuck_keys = state.pop("_stuck_open", (set(), set()))
     base_open = state.pop("_base_open", set())
-    hold_deferred_prs = state.pop("_hold_deferred_prs", {})
+    hold_unobserved_prs = state.pop("_hold_unobserved_prs", {})
     for key in list(findings_state):
         if key in seen:
             continue
@@ -997,8 +1009,8 @@ def run(a, now=None, issues=None):
         stuck = key.startswith("stuck_approved:")
         base = key.startswith(("base_stalled:", "base_held:"))
         if key.startswith("stale_hold:"):
-            deferred = hold_deferred_prs.get(key.removeprefix("stale_hold:"))
-            if deferred is None or not deferred.isdisjoint(st.get("hold_prs", deferred)):
+            unobserved = hold_unobserved_prs.get(key.removeprefix("stale_hold:"))
+            if unobserved is None or not unobserved.isdisjoint(st.get("hold_prs", unobserved)):
                 continue
         if stuck:
             # Cleared only on evidence the PR merged, closed or moved: absent from a

@@ -37,7 +37,10 @@ for i, x in enumerate(a):
         fields.setdefault(k, v)
 out = {}
 if method == "GET":
-    out = db["issues"]
+    if path.rsplit("/", 1)[-1].isdigit():
+        out = next(it for it in db["issues"] if it["number"] == int(path.rsplit("/", 1)[-1]))
+    else:
+        out = db["issues"]
 elif path.endswith("/comments"):
     out = {}
 elif method == "POST":
@@ -277,6 +280,81 @@ class DetectionTests(Base):
         issue = self.store()["issues"][0]
         self.assertIn(command, issue["body"])
         return issue, tick, command
+
+    def test_pending_hold_reopens_the_closed_issue_after_restart(self):
+        issue, tick, command = self.open_actionable_hold_issue()
+        key = f"stale_hold:{REPO}"
+        for minute in range(1, dw.CLEAR_RUNS + 1):
+            later = NOW + dt.timedelta(minutes=minute)
+            self.tick(later, [])
+            self.run_once(later)
+        self.assertEqual(self.store()["issues"][0]["state"], "closed")
+
+        later += dt.timedelta(minutes=1)
+        (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps(tick))
+        self.run_once(later)
+        api = dw.Issues.api
+
+        def exit_before_reopen(issues, *args):
+            if "state=open" in args:
+                raise SystemExit("interrupted before reopening")
+            return api(issues, *args)
+
+        with patch.object(dw.Issues, "api", autospec=True, side_effect=exit_before_reopen):
+            with self.assertRaises(SystemExit):
+                self.run_once(later)
+        self.assertIn("pending", self.state()["findings"][key])
+        self.assertIsNone(self.state()["findings"][key]["issue"])
+
+        def delay_open_readback(issues, *args):
+            result = api(issues, *args)
+            if args == (f"repos/{issues.repo}/issues/{issue['number']}",):
+                return dict(result, state="closed")
+            return result
+
+        with patch.object(dw.Issues, "api", autospec=True, side_effect=delay_open_readback):
+            lines, _, _ = self.run_once(later)
+        self.assertEqual(self.store()["issues"][0]["state"], "open",
+                         "the pending episode must reopen its prior issue")
+        self.assertTrue(any("reopened HOLD issue could not be verified" in line for line in lines))
+        self.assertIn("pending", self.state()["findings"][key])
+        self.assertIsNone(self.state()["findings"][key]["issue"])
+        self.run_once(later)
+        self.run_once(later)
+        db = self.store()
+        reopened, = db["issues"]
+        self.assertEqual(reopened["number"], issue["number"])
+        self.assertEqual(reopened["state"], "open", "the pending episode must reopen its prior issue")
+        self.assertIn(command, reopened["body"])
+        self.assertNotIn("pending", self.state()["findings"][key])
+        reopen_calls = [i for i, call in enumerate(db["calls"]) if "state=open" in call]
+        self.assertEqual(len(reopen_calls), 1)
+        self.assertEqual(db["calls"][reopen_calls[0] + 1], [db["calls"][reopen_calls[0]][0]])
+
+    def test_unknown_hold_census_retires_guidance_and_keeps_the_alert_open(self):
+        issue, tick, command = self.open_actionable_hold_issue()
+        key = f"stale_hold:{REPO}"
+        row = tick["repos"][0]["prs"][0]
+        for minute, token in enumerate((None, "", "unknown", None), 1):
+            later = NOW + dt.timedelta(minutes=minute)
+            row.pop("blocked_on", None)
+            if token is not None or minute == 4:
+                row["blocked_on"] = token
+            (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps(tick))
+            self.run_once(later)
+            updated, = self.store()["issues"]
+            self.assertEqual(updated["number"], issue["number"])
+            self.assertEqual(updated["state"], "open")
+            self.assertIn("HOLD status could not be verified", updated["body"])
+            self.assertNotIn(command, updated["body"])
+            self.assertEqual(self.state()["findings"][key]["absent"], 0)
+
+        for _ in range(dw.CLEAR_RUNS):
+            later += dt.timedelta(minutes=1)
+            self.tick(later, [])
+            self.run_once(later)
+        self.assertEqual(self.store()["issues"][0]["state"], "closed")
+        self.assertNotIn(key, self.state()["findings"])
 
     def test_lost_hold_issue_create_response_reconciles_on_restart(self):
         key = f"stale_hold:{REPO}"
