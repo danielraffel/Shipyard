@@ -662,6 +662,25 @@ class GhappWrapperTests(unittest.TestCase):
         self.assertIn("expected one API endpoint", result.stderr)
         self.assertFalse(self.gh_log.exists())
 
+    def test_api_explicit_false_help_before_endpoint_routes_to_its_repo(self) -> None:
+        self.environment.pop("GH_REPO", None)
+        args = ("api", "-h=F", "repos/o/r/issues")
+        result = self.run_wrapper(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--repo o/r", self.helper_log.read_text())
+        self.assertEqual(self.gh_log.read_text().strip(), " ".join(args))
+
+    def test_api_explicit_boolean_read_passes_both_queue_guards(self) -> None:
+        for source, name in (("ghapp_queue_removal_guard.py", "queue-removal-guard"),
+                             ("ghapp_queue_arm_guard.py", "queue-arm-guard")):
+            target = self.root / "guards" / name
+            target.write_bytes(WRAPPER.with_name(source).read_bytes())
+            target.chmod(0o755)
+        args = ("api", "repos/o/r/issues", "--paginate=false", "--include=F")
+        result = self.run_wrapper(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.gh_log.read_text().strip(), " ".join(args))
+
     def test_token_mode_rejects_api_host_override_before_helper(self) -> None:
         self.environment["GITHUB_API_URL"] = "https://attacker.example"
 

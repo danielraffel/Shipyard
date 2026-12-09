@@ -31,6 +31,8 @@ _API_VALUES = {
 }
 _GO_TRUE = {"1", "t", "T", "true", "TRUE", "True"}
 _GO_FALSE = {"0", "f", "F", "false", "FALSE", "False"}
+_API_BOOL = {"-i", "--include", "--paginate", "--silent", "--slurp", "--verbose",
+             "--allow-escape-sequences"}
 _FIELDS = {"-f", "-F", "--field", "--raw-field"}
 _PR_BODY_VALUES = {"-b", "--body", "-F", "--body-file", "-R", "--repo"}
 _PR_REVIEW_ACTIONS = {"-a", "--approve", "-c", "--comment", "-r", "--request-changes"}
@@ -81,8 +83,7 @@ def _arguments(args: tuple[str, ...], extra: frozenset[str] = frozenset()) -> tu
                     else:
                         value = ""
                     parsed.append((flag, value))
-                elif arg not in {"-i", "--include", "--paginate", "--silent", "--slurp",
-                                 "--verbose", "--allow-escape-sequences"}:
+                elif flag not in _API_BOOL or (equals and value not in _GO_TRUE | _GO_FALSE):
                     raise GuardError(f"unmodeled api option {arg}")
             continue
         else:
