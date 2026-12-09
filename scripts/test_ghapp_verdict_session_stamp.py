@@ -1820,7 +1820,7 @@ class GhappStampWiring(unittest.TestCase):
             path.write_bytes(b"first\0--repo\0evil/repo\n")
             err = self.run_refused(["pr", "comment", "5", "--body-file", str(path)])
             self.assertIn("NUL", err)
-            payload = json.dumps({"body": "a\u0000b"})
+            payload = json.dumps({"body": "a" + chr(0) + "b"})
             path.write_text(payload, encoding="utf-8")
             err = self.run_refused(["api", "repos/o/r/issues/5/comments", "--input", str(path)])
             self.assertIn("NUL", err)
