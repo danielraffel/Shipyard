@@ -117,6 +117,7 @@ if [[ "$opened_wrapper_path" == "$installed_public_wrapper_opened" ]]; then
     exec /bin/bash "$selected_generation_wrapper" "$@"
 fi
 # Shipyard-Stable-Public-Trampoline-END
+# Shipyard-Sibling-Stamper-Contract: sibling-stamper-v1
 # Probe stderr before the wrapper opens any file of its own. When the
 # caller closed it, `api` falls back to a plain exec of native gh: annotating a
 # refusal needs a stderr to write to.
@@ -1742,6 +1743,7 @@ fi
 
 token_json="$(mint_token_json "${credential_argv[@]}" --api-url "$(api_url_for_host)" --repo "$repo")"
 unset credential_argv
+unset token
 token="$(/usr/bin/env -u PYTHONHOME -u PYTHONPATH PATH="$trusted_path" "$python_binary" -I -c '
 import json, sys
 value = json.load(sys.stdin)
@@ -1754,11 +1756,9 @@ unset token_json
 
 export GODEBUG="${GODEBUG:-netdns=go}"
 unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
-export GH_TOKEN="$token"
 unset GH_HOST
 export GHAPP_REAL_GH="$gh_binary"
 export MERGE_GUARD_GH="$gh_binary"
-unset token
 
 guard_arguments=("$@")
 if [[ ( "${1:-}" == "pr" || "${1:-}" == "issue" ) && "${2:-}" == "close" ]]; then
@@ -2016,6 +2016,7 @@ ghapp_compute_identity() {
         if [[ -n "$value" ]]; then ghapp_identity_session="$value"; break; fi
     done
     ghapp_identity_agent="$(ghapp_trimmed_env SHIPYARD_AGENT_ID)"
+    local agent_tail="${ghapp_identity_agent:+ agent: $ghapp_identity_agent}"
     ghapp_identity_agent="${ghapp_identity_agent:-unknown}"
     if [[ -n "$(ghapp_trimmed_env CLAUDE_CODE_SESSION_ID)" ]]; then
         ghapp_identity_provider=claude
@@ -2036,8 +2037,10 @@ ghapp_compute_identity() {
             return 0
         fi
     done
+    ghapp_legacy_stamp="<!-- session: ${host%%.*}/${ghapp_identity_session}${agent_tail} -->"
     ghapp_identity_stamp="<!-- shipyard-identity: agent=${ghapp_identity_agent} session=${ghapp_identity_session} host=${host%%.*} provider=${ghapp_identity_provider} -->"
 }
+ghapp_legacy_stamp=""
 ghapp_identity_stamp=""
 
 # ghapp_text_has_stamp TEXT: whether TEXT carries stamp text. Text with a
@@ -2154,13 +2157,18 @@ ghapp_parse_api_request() {
     ghapp_api_body=""
     ghapp_api_bodies=0
     ghapp_api_event=""
-    local has_fields=0
+    local has_fields=0 index=0
+    ghapp_api_endpoints=0
+    ghapp_file_index=0
+    ghapp_file_count=0
     for argument in "${@:2}"; do
+        index=$((index + 1))
         if [[ -n "$next" ]]; then
             flag="$next"
             value="$argument"
             next=""
         elif [[ "$ended" == 1 ]]; then
+            ghapp_api_endpoints=$((ghapp_api_endpoints + 1))
             [[ -n "$endpoint" ]] || endpoint="$argument"
             continue
         else
@@ -2173,9 +2181,21 @@ ghapp_parse_api_request() {
                 -[XfFHqtp]?*) flag="${argument:0:2}"; value="${argument:2}"; value="${value#=}" ;;
                 -i|--include|--paginate|--silent|--slurp|--verbose|--allow-escape-sequences|-h|--help) continue ;;
                 -*) ghapp_api_uncertain=1; continue ;;
-                *) [[ -n "$endpoint" ]] || endpoint="$argument"; continue ;;
+                *) ghapp_api_endpoints=$((ghapp_api_endpoints + 1)); [[ -n "$endpoint" ]] || endpoint="$argument"; continue ;;
             esac
         fi
+        case "$flag|$value" in
+            --input\|*|-F\|query=@*|--field\|query=@*|-F\|body=@*|--field\|body=@*)
+                ghapp_file_count=$((ghapp_file_count + 1))
+                ghapp_file_index="$index"
+                if [[ "$flag" == --input ]]; then
+                    ghapp_file_path="$value"
+                else
+                    ghapp_file_path="${value#*=@}"
+                fi
+                ghapp_file_prefix="${argument%"$ghapp_file_path"}"
+                ;;
+        esac
         case "$flag" in
             -X|--method) method="$value" ;;
             --input) has_fields=1; ghapp_api_mutable=1; ghapp_api_plain_query=0 ;;
@@ -2233,7 +2253,7 @@ ghapp_verify_graphql_comment() {
     IFS= read -r -t "$ghapp_stamp_deadline" answer < <(
         exec </dev/null 2>/dev/null
         SHIPYARD_STAMP_DEADLINE_SECONDS="$ghapp_stamp_deadline" PATH="$trusted_path" \
-            "$stamper" --verify-graphql-comment "$@" || true
+            "$python_binary" -I "$stamper" --verify-graphql-comment "$@" || true
     ) && [[ "$answer" == SHIPYARD-STAMP-VERIFIED ]]
 }
 
@@ -2246,15 +2266,26 @@ ghapp_response_shape() {
     }
     /usr/bin/printf '%s\0' "${ghapp_original_args[@]}" > "$original_file"
     /usr/bin/printf '%s\0' "$@" > "$outgoing_file"
-    PATH="$trusted_path" "$python_binary" -I - "$original_file" "$outgoing_file" <<'PY'
+    PATH="$trusted_path" "$python_binary" -I - "$original_file" "$outgoing_file" "$ghapp_snapshot" "$ghapp_own_stamp" "$ghapp_legacy_stamp" "$ghapp_identity_stamp" "$ghapp_ident" <<'PY'
 import json
 import pathlib
+import re
 import sys
 
-def read(path):
-    return pathlib.Path(path).read_bytes().rstrip(b'\0').decode('utf-8', 'surrogateescape').split('\0')
+snapshot, own, legacy, identity, ident = sys.argv[3:]
+bodies = []
+def body(value, outgoing):
+    if outgoing:
+        bodies.append(value)
+    return ('body', '')
 
-def fields(args):
+def read(path):
+    data = pathlib.Path(path).read_bytes()
+    if not data.endswith(b'\0'):
+        raise ValueError('incomplete argument list')
+    return data[:-1].decode('utf-8', 'surrogateescape').split('\0')
+
+def fields(args, outgoing):
     result = []
     command = tuple(args[:2])
     if command not in (('pr', 'comment'), ('issue', 'comment'), ('pr', 'review'),
@@ -2264,23 +2295,34 @@ def fields(args):
     i = 0
     while i < len(args):
         arg = args[i]
-        if command == ('pr', 'review') and arg in ('--comment', '-c'):
+        if arg == '--':
+            result.extend(('arg', item) for item in args[i:])
+            break
+        if arg in ('-R', '--repo', '-r', '--reason', '--duplicate-of') and not (
+                command == ('pr', 'review') and arg == '-r'):
+            result.extend(('arg', item) for item in args[i:i+2])
+            i += 2
+        elif command == ('pr', 'review') and arg in ('--comment', '-c'):
             result.append(('arg', arg))
             i += 1
         elif arg in ('--body', '-b', '--body-file', '-F', '--comment', '-c'):
             if i + 1 >= len(args):
                 raise ValueError('missing body')
-            result.append(('body', ''))
+            if outgoing and arg in ('--body-file', '-F'):
+                raise ValueError('mutable comment body')
+            result.append(body(args[i + 1], outgoing))
             i += 2
         elif any(arg.startswith(flag + '=') for flag in ('--body', '--body-file', '--comment')):
-            result.append(('body', ''))
+            if outgoing and arg.startswith('--body-file='):
+                raise ValueError('mutable comment body')
+            result.append(body(arg.partition('=')[2], outgoing))
             i += 1
         else:
             result.append(('arg', arg))
             i += 1
     return result
 
-def api(args):
+def api(args, outgoing):
     result = []
     i = 1
     values = ('-X', '--method', '-f', '--raw-field', '-F', '--field', '--input',
@@ -2288,6 +2330,9 @@ def api(args):
               '--hostname', '--cache')
     while i < len(args):
         arg = args[i]
+        if arg == '--':
+            result.extend(('arg', item) for item in args[i:])
+            break
         flag = next((name for name in values if arg == name or
                      arg.startswith(name + '=') or
                      (len(name) == 2 and arg.startswith(name) and len(arg) > 2)), None)
@@ -2304,7 +2349,10 @@ def api(args):
             value = arg[len(flag):].removeprefix('=')
             i += 1
         if flag == '--input':
-            payload = json.loads(pathlib.Path(value).read_text())
+            if outgoing or not snapshot or value != snapshot:
+                result.append((flag, value))
+                continue
+            payload = json.loads(pathlib.Path(snapshot).read_text())
             if not isinstance(payload, dict):
                 raise ValueError('nonobject input')
             for key, item in payload.items():
@@ -2320,9 +2368,9 @@ def api(args):
             if not sep:
                 raise ValueError('malformed field')
             mode = 'typed' if flag in ('-F', '--field') else 'raw'
-            if key == 'query' and mode == 'typed' and item.startswith('@'):
+            if not outgoing and snapshot and key == 'query' and mode == 'typed' and item == '@' + snapshot:
                 item = pathlib.Path(item[1:]).read_text()
-            result.append((key, '' if key == 'body' else item) if key in ('body', 'query')
+            result.append(body(item, outgoing) if key == 'body' else (key, item) if key == 'query'
                           else ('field', key, mode, item))
         else:
             result.append((flag, value))
@@ -2331,12 +2379,25 @@ def api(args):
     return stable + mutable
 
 try:
-    original, outgoing = map(read, sys.argv[1:])
+    original, outgoing = map(read, sys.argv[1:3])
     if original[0] != outgoing[0]:
         raise ValueError('command')
     normalize = api if original[0] == 'api' else fields
-    if normalize(original) != normalize(outgoing):
+    if original == outgoing:
+        snapshot = ""
+    if normalize(original, False) != normalize(outgoing, True):
         raise ValueError('option rewrite')
+    expected = identity if ident != '-' else ''
+    for text in bodies:
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        verdict = r'(?:reviewed:\s*|(?:verdict:\s*(?:APPROVE|HOLD)|adversarial-ruling:\s*(?:OK|FIX-FIRST|BLOCK))\s+head:\s*)(?:[a-f0-9]{40}|[a-f0-9]{64})'
+        if (lines and re.fullmatch(verdict, lines[-1])) or re.search(
+                r'^\s*repair-claim-taken\s*:', text, re.M | re.I):
+            if not legacy or lines.count(legacy) != 1:
+                raise ValueError('missing session stamp')
+            expected = legacy
+    if (ident != '-' and ident != identity) or own != expected:
+        raise ValueError('session stamp mismatch')
 except (OSError, UnicodeError, ValueError, IndexError, json.JSONDecodeError):
     sys.exit(1)
 PY
@@ -2355,6 +2416,14 @@ case "${1:-} ${2:-}" in
         ghapp_comment_write=1 ;;
     "api "*)
         ghapp_parse_api_request "$@"
+        if [[ "$ghapp_api_write" == 1 && "$ghapp_route" == repositories/* ]]; then
+            echo "ghapp: refused: repository writes require an owner and repository name" >&2
+            exit 1
+        fi
+        if [[ "$ghapp_api_endpoints" -gt 1 ]]; then
+            echo "ghapp: refused: expected one API endpoint" >&2
+            exit 1
+        fi
         if [[ "$ghapp_route" == graphql ]]; then
             ghapp_comment_write=1
             if [[ "$ghapp_api_queries" == 1 && "$ghapp_api_plain_query" == 1 &&
@@ -2363,13 +2432,12 @@ case "${1:-} ${2:-}" in
             fi
         else
             ghapp_comment_write="$ghapp_api_write"
-            case "$ghapp_route" in
-                *%*|*..*|*//*) ;;
-                repos/*/*/labels|repos/*/*/labels/*|repos/*/*/issues/*/labels|repos/*/*/issues/*/labels/*|\
-                repos/*/*/statuses/*|repos/*/*/actions/*|repos/*/*/git/*|repos/*/*/pulls/*/merge|\
-                repos/*/*/check-runs|repos/*/*/check-runs/*|repos/*/*/dispatches|repos/*/*/merges)
-                    [[ "$ghapp_api_uncertain" == 1 ]] || ghapp_comment_write=0 ;;
-            esac
+            ghapp_fallback_route='^repos/[^/]+/[^/]+/(labels(/[^/]+)?|issues/[0-9]+/labels(/[^/]+)?|statuses/[^/]+|actions/.+|git/(refs|trees|commits|blobs|tags)(/.+)?|pulls/[0-9]+/merge|check-runs(/[0-9]+(/rerequest)?)?|dispatches|merges)$'
+            if [[ "$ghapp_api_uncertain" == 0 && "$ghapp_route" != *%* &&
+                  "$ghapp_route" != *..* && "$ghapp_route" != *//* &&
+                  "$ghapp_route" =~ $ghapp_fallback_route ]]; then
+                ghapp_comment_write=0
+            fi
         fi
         ;;
 esac
@@ -2381,8 +2449,18 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
     # reads it as stdin again.
     ghapp_stdin_file=""
     ghapp_args=("$@")
+    ghapp_snapshot_input=0
+    if [[ "${1:-}" == api && "$ghapp_file_count" != 0 && ( "$ghapp_route" == graphql ||
+          ( "$ghapp_api_write" == 1 && "$ghapp_route" =~ ^repos/[^/]+/[^/]+/(issues|pulls)/ ) ) ]]; then
+        if [[ "$ghapp_file_count" != 1 ]]; then
+            echo "ghapp: refused: use one API input file" >&2
+            exit 1
+        fi
+        ghapp_snapshot_input=1
+    fi
     ghapp_previous=""
     for ghapp_index in "${!ghapp_args[@]}"; do
+        [[ "$ghapp_snapshot_input" == 0 ]] || break
         ghapp_arg="${ghapp_args[$ghapp_index]}"
         ghapp_new=""
         case "$ghapp_previous|$ghapp_arg" in
@@ -2406,7 +2484,7 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
         ghapp_previous="$ghapp_arg"
     done
     set -- "${ghapp_args[@]}"
-    ghapp_original_args=("$@")
+    ghapp_snapshot=""
     ghapp_original_command="${1:-} ${2:-}"
     ghapp_original_route=""
     ghapp_original_method=""
@@ -2414,7 +2492,37 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
         ghapp_parse_api_request "$@"
         ghapp_original_route="$ghapp_route"
         ghapp_original_method="$ghapp_api_method"
+        if [[ "$ghapp_snapshot_input" == 1 ]]; then
+            ghapp_snapshot="$(/usr/bin/mktemp "${TMPDIR:-/tmp}/ghapp-snapshot.XXXXXX")"
+            trap '/bin/rm -f -- "$ghapp_snapshot" "${ghapp_stdin_file:-}"' EXIT
+            "$python_binary" -I - "$ghapp_file_path" 3<&0 >"$ghapp_snapshot" <<'PYTHON' || exit 1
+import os, signal, stat, sys
+limit = 1024 * 1024
+path = sys.argv[1]
+signal.alarm(25)
+if path == '-':
+    fd = 3
+else:
+    directory = os.path.realpath(os.path.dirname(path) or '.')
+    if directory in ('/dev', '/proc') or directory.startswith(('/dev/', '/proc/')):
+        sys.exit('ghapp: refused: API input must be a regular file')
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError as error:
+        sys.exit(f'ghapp: refused: cannot open API input: {error.strerror}')
+with os.fdopen(fd, 'rb') as source:
+    if path != '-' and not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+        sys.exit('ghapp: refused: API input must be a regular file')
+    data = source.read(limit + 1)
+    if len(data) > limit:
+        sys.exit('ghapp: refused: API input exceeds 1 MiB')
+    sys.stdout.buffer.write(data)
+PYTHON
+            ghapp_args[ghapp_file_index]="$ghapp_file_prefix$ghapp_snapshot"
+            set -- "${ghapp_args[@]}"
+        fi
     fi
+    ghapp_original_args=("$@")
     ghapp_own_stamp=""
     ghapp_answered=0
     ghapp_response_invalid=0
@@ -2432,7 +2540,7 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
         # stamper cannot keep a caller that captures ghapp's output waiting.
         done < <(exec </dev/null 2>/dev/null
                  SHIPYARD_STAMP_DEADLINE_SECONDS="$ghapp_stamp_deadline" SHIPYARD_STAMP_PROTOCOL=3 \
-                 PATH="$trusted_path" "$stamper" "$@" || true)
+                 PATH="$trusted_path" "$python_binary" -I "$stamper" "$@" || true)
         ghapp_stamp_count="${#ghapp_stamped[@]}"
         # A refusal is an answer, enforced for every request. Silence (no
         # answer in time, or a crash) is not one; see ghapp_comment_write.
@@ -2444,7 +2552,7 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
         fi
         # Only the versioned answer counts: an older stamper answers V2, which
         # carries no identity result, and is no answer for a comment write.
-        if [[ "$ghapp_stamp_count" -ge 6 && "${ghapp_stamped[0]}" == "SHIPYARD-STAMP-V3" && \
+        if [[ -z "${ghapp_stamp_item:-}" && "$ghapp_stamp_count" -ge 6 && "${ghapp_stamped[0]}" == "SHIPYARD-STAMP-V3" && \
               "${ghapp_stamped[$((ghapp_stamp_count - 5))]}" == "SHIPYARD-STAMP-OWN" && \
               "${ghapp_stamped[$((ghapp_stamp_count - 3))]}" == "SHIPYARD-STAMP-IDENT" && \
               "${ghapp_stamped[$((ghapp_stamp_count - 1))]}" == "SHIPYARD-STAMP-END" ]]; then
@@ -2544,11 +2652,15 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
                 fi
             fi
             unset ghapp_ident
+        elif [[ "${1:-}" == api && "$ghapp_api_write" == 1 &&
+                "${ghapp_stamped[0]:-}" == SHIPYARD-STAMP-V3 ]]; then
+            ghapp_response_invalid=1
         fi
     fi
     if [[ "$ghapp_response_invalid" == 1 ]]; then
         [[ -z "$ghapp_stdin_file" ]] || /bin/rm -f -- "$ghapp_stdin_file"
-        echo "ghapp: refused: stamper changed the validated command, route or method" >&2
+        echo "ghapp: refused: stamper response does not match the validated request or session" >&2
+        [[ "$ghapp_comment_write" == 0 ]] || echo "ghapp: comment NOT posted" >&2
         exit 1
     fi
     # A comment the stamper did not answer for would post unstamped. Refuse it
@@ -2610,10 +2722,17 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
         fi
         /bin/rm -f -- "$ghapp_stdin_file"
     fi
+    if [[ -n "$ghapp_snapshot" ]]; then
+        /bin/rm -f -- "$ghapp_snapshot"
+        trap - EXIT
+    fi
     unset ghapp_stamped ghapp_stamp_item ghapp_stamp_count ghapp_stdin_file ghapp_args \
         ghapp_previous ghapp_index ghapp_arg ghapp_new ghapp_restore ghapp_own_stamp \
         ghapp_stamp_reason ghapp_answered ghapp_stamp_deadline
 fi
+
+export GH_TOKEN="$token"
+unset token
 
 # Output that can carry terminal escape sequences is printed with them
 # neutralized: job logs (`run view --log`, `api …/actions/jobs/N/logs`), diffs,

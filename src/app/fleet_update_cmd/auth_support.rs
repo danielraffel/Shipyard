@@ -1124,16 +1124,24 @@ case "$auth_identity_out" in
     auth_release_after_failure {activation_refused_exit}
     ;;
 esac
-/bin/mkdir "$auth_generation_stage/guard-bundle"
-"$auth_generation_stage/shipyard" guards install --dir "$auth_generation_stage/guard-bundle" >/dev/null
-/bin/cp "$auth_generation_stage/guard-bundle/verdict-session-stamp" "$auth_generation_stage/verdict-session-stamp"
-/bin/chmod 700 "$auth_generation_stage/verdict-session-stamp"
-/bin/rm -r "$auth_generation_stage/guard-bundle"
+auth_stamper_member=
+auth_stamper_seed=()
+auth_stamper_manifest=()
+if /usr/bin/grep -Fxq '# Shipyard-Sibling-Stamper-Contract: sibling-stamper-v1' "$auth_generation_stage/ghapp"; then
+  /bin/mkdir "$auth_generation_stage/guard-bundle"
+  "$auth_generation_stage/shipyard" guards install --dir "$auth_generation_stage/guard-bundle" >/dev/null
+  /bin/cp "$auth_generation_stage/guard-bundle/verdict-session-stamp" "$auth_generation_stage/verdict-session-stamp"
+  /bin/chmod 700 "$auth_generation_stage/verdict-session-stamp"
+  /bin/rm -r "$auth_generation_stage/guard-bundle"
+  auth_stage_stamper_digest="$(/usr/bin/shasum -a 256 "$auth_generation_stage/verdict-session-stamp" | /usr/bin/awk '{{print $1}}')"
+  auth_stamper_member=verdict-session-stamp
+  auth_stamper_seed=("stamper_sha256=$auth_stage_stamper_digest")
+  auth_stamper_manifest=("stamper_sha256=$auth_stage_stamper_digest" 'stamper_mode=700')
+fi
 auth_stage_helper_digest="$(/usr/bin/shasum -a 256 "$auth_generation_stage/shipyard-github-app-token" | /usr/bin/awk '{{print $1}}')"
 auth_stage_wrapper_digest="$(/usr/bin/shasum -a 256 "$auth_generation_stage/ghapp" | /usr/bin/awk '{{print $1}}')"
 auth_stage_trampoline_digest="$(/usr/bin/shasum -a 256 "$auth_generation_stage/ghapp.public-trampoline" | /usr/bin/awk '{{print $1}}')"
 auth_stage_close_guard_digest="$(/usr/bin/shasum -a 256 "$auth_generation_stage/pr-close-guard" | /usr/bin/awk '{{print $1}}')"
-auth_stage_stamper_digest="$(/usr/bin/shasum -a 256 "$auth_generation_stage/verdict-session-stamp" | /usr/bin/awk '{{print $1}}')"
 auth_stage_binary_digest="$(/usr/bin/shasum -a 256 "$auth_generation_stage/shipyard" | /usr/bin/awk '{{print $1}}')"
 test "$auth_stage_helper_digest" = "$auth_helper_digest"
 test "$auth_stage_wrapper_digest" = "$auth_wrapper_digest"
@@ -1158,7 +1166,7 @@ auth_generation_seed="$auth_generation_stage/generation.seed"
   "wrapper_sha256=$auth_stage_wrapper_digest" \
   "public_trampoline_sha256=$auth_stage_trampoline_digest" \
   "close_guard_sha256=$auth_stage_close_guard_digest" \
-  "stamper_sha256=$auth_stage_stamper_digest" \
+  ${{auth_stamper_seed[@]+"${{auth_stamper_seed[@]}}"}} \
   "binary_sha256=$auth_stage_binary_digest" \
   "companion_sha256=$auth_stage_companion_digest" \
   "context_template_sha256=$auth_context_template_digest" > "$auth_generation_seed"
@@ -1187,8 +1195,7 @@ auth_generation_manifest="$auth_generation_stage/generation.manifest"
   'public_trampoline_mode=700' \
   "close_guard_sha256=$auth_stage_close_guard_digest" \
   'close_guard_mode=700' \
-  "stamper_sha256=$auth_stage_stamper_digest" \
-  'stamper_mode=700' \
+  ${{auth_stamper_manifest[@]+"${{auth_stamper_manifest[@]}}"}} \
   "binary_sha256=$auth_stage_binary_digest" \
   'binary_mode=700' \
   "companion_sha256=$auth_stage_companion_digest" \
@@ -1252,8 +1259,9 @@ if [ -e "$auth_generation" ] || [ -L "$auth_generation" ]; then
   test "$(/usr/bin/stat -f '%u' "$auth_generation")" = "$(/usr/bin/id -u)"
   test "$(/usr/bin/stat -f '%Lp' "$auth_generation")" = 700
   /usr/bin/cmp -s "$auth_generation/generation.seed" "$auth_generation_stage/generation.seed"
+  if [ -z "$auth_stamper_member" ]; then test ! -e "$auth_generation/verdict-session-stamp"; test ! -L "$auth_generation/verdict-session-stamp"; fi
   /usr/bin/cmp -s "$auth_generation/generation.manifest" "$auth_generation_stage/generation.manifest"
-  for auth_member in shipyard-github-app-token ghapp ghapp.public-trampoline pr-close-guard verdict-session-stamp shipyard generation.seed generation.manifest; do
+  for auth_member in shipyard-github-app-token ghapp ghapp.public-trampoline pr-close-guard $auth_stamper_member shipyard generation.seed generation.manifest; do
     test -f "$auth_generation/$auth_member"
     test ! -L "$auth_generation/$auth_member"
     test "$(/usr/bin/stat -f '%u' "$auth_generation/$auth_member")" = "$(/usr/bin/id -u)"
@@ -1298,10 +1306,13 @@ if [ "$auth_previous_wrapper_needs_anchor" = 1 ]; then
   /bin/cp "$auth_generation/ghapp" "$auth_anchor_stage/ghapp"
   /bin/cp "$auth_generation/ghapp.public-trampoline" "$auth_anchor_stage/ghapp.public-trampoline"
   /bin/cp "$auth_generation/pr-close-guard" "$auth_anchor_stage/pr-close-guard"
-  /bin/cp "$auth_generation/verdict-session-stamp" "$auth_anchor_stage/verdict-session-stamp"
+  if [ -n "$auth_stamper_member" ]; then
+    /bin/cp "$auth_generation/verdict-session-stamp" "$auth_anchor_stage/verdict-session-stamp"
+    /bin/chmod 700 "$auth_anchor_stage/verdict-session-stamp"
+  fi
   /bin/cp "$auth_generation/shipyard" "$auth_anchor_stage/shipyard"
   /bin/cp "$auth_helper" "$auth_anchor_stage/shipyard-github-app-token"
-  /bin/chmod 700 "$auth_anchor_stage/ghapp" "$auth_anchor_stage/ghapp.public-trampoline" "$auth_anchor_stage/pr-close-guard" "$auth_anchor_stage/verdict-session-stamp" "$auth_anchor_stage/shipyard" "$auth_anchor_stage/shipyard-github-app-token"
+  /bin/chmod 700 "$auth_anchor_stage/ghapp" "$auth_anchor_stage/ghapp.public-trampoline" "$auth_anchor_stage/pr-close-guard" "$auth_anchor_stage/shipyard" "$auth_anchor_stage/shipyard-github-app-token"
   if [ "$auth_companion_required" = 1 ]; then
     /bin/cp "$auth_generation/shipyard-workstream-provider" "$auth_anchor_stage/shipyard-workstream-provider"
     /bin/chmod 700 "$auth_anchor_stage/shipyard-workstream-provider"
@@ -1317,7 +1328,7 @@ if [ "$auth_previous_wrapper_needs_anchor" = 1 ]; then
     "wrapper_sha256=$auth_stage_wrapper_digest" \
     "public_trampoline_sha256=$auth_stage_trampoline_digest" \
     "close_guard_sha256=$auth_stage_close_guard_digest" \
-    "stamper_sha256=$auth_stage_stamper_digest" \
+    ${{auth_stamper_seed[@]+"${{auth_stamper_seed[@]}}"}} \
     "binary_sha256=$auth_stage_binary_digest" \
     "companion_sha256=$auth_stage_companion_digest" \
     "context_template_sha256=$auth_context_template_digest" > "$auth_anchor_seed"
@@ -1346,8 +1357,7 @@ if [ "$auth_previous_wrapper_needs_anchor" = 1 ]; then
     'public_trampoline_mode=700' \
     "close_guard_sha256=$auth_stage_close_guard_digest" \
     'close_guard_mode=700' \
-    "stamper_sha256=$auth_stage_stamper_digest" \
-    'stamper_mode=700' \
+    ${{auth_stamper_manifest[@]+"${{auth_stamper_manifest[@]}}"}} \
     "binary_sha256=$auth_stage_binary_digest" \
     'binary_mode=700' \
     "companion_sha256=$auth_stage_companion_digest" \
@@ -1362,6 +1372,7 @@ if [ "$auth_previous_wrapper_needs_anchor" = 1 ]; then
     test "$(/usr/bin/stat -f '%u' "$auth_anchor")" = "$(/usr/bin/id -u)"
     test "$(/usr/bin/stat -f '%Lp' "$auth_anchor")" = 700
     /usr/bin/cmp -s "$auth_anchor/generation.seed" "$auth_anchor_stage/generation.seed"
+    if [ -z "$auth_stamper_member" ]; then test ! -e "$auth_anchor/verdict-session-stamp"; test ! -L "$auth_anchor/verdict-session-stamp"; fi
     /usr/bin/cmp -s "$auth_anchor/generation.manifest" "$auth_anchor_stage/generation.manifest"
     for auth_member in generation.seed generation.manifest; do
       test -f "$auth_anchor/$auth_member"
@@ -1369,7 +1380,7 @@ if [ "$auth_previous_wrapper_needs_anchor" = 1 ]; then
       test "$(/usr/bin/stat -f '%u' "$auth_anchor/$auth_member")" = "$(/usr/bin/id -u)"
       test "$(/usr/bin/stat -f '%Lp' "$auth_anchor/$auth_member")" = 600
     done
-    for auth_member in shipyard-github-app-token ghapp ghapp.public-trampoline pr-close-guard verdict-session-stamp shipyard; do
+    for auth_member in shipyard-github-app-token ghapp ghapp.public-trampoline pr-close-guard $auth_stamper_member shipyard; do
       test -f "$auth_anchor/$auth_member"
       test ! -L "$auth_anchor/$auth_member"
       test "$(/usr/bin/stat -f '%u' "$auth_anchor/$auth_member")" = "$(/usr/bin/id -u)"

@@ -595,6 +595,13 @@ class GhappStampWiring(unittest.TestCase):
 
     NOT_A_COMMENT = ["pr", "merge", "5", "--body", "a b\nverdict: APPROVE head:x"]
 
+    @staticmethod
+    def fixture_stamper(script: str) -> str:
+        if script.startswith("#!/bin/sh"):
+            return ("#!/usr/bin/env python3\nimport os, sys\n"
+                    f"os.execv('/bin/sh', ['sh', '-c', {script!r}, 'fixture', *sys.argv[1:]])\n")
+        return script
+
     def run_snippet(self, stamper_body: str, deadline: float = 30,
                     args: list[str] | None = None) -> list[str]:
         ghapp = (SCRIPT.parent / "ghapp").read_text(encoding="utf-8")
@@ -603,7 +610,7 @@ class GhappStampWiring(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             guards = pathlib.Path(scratch)
             stamper = guards / "verdict-session-stamp"
-            stamper.write_text(stamper_body, encoding="utf-8")
+            stamper.write_text(self.fixture_stamper(stamper_body), encoding="utf-8")
             stamper.chmod(0o755)
             script = ("set -euo pipefail\nguards=\"$1\"; shift\ntrusted_path=/usr/bin:/bin\nstamper=\"$guards/verdict-session-stamp\"\n"
                       + f"python_binary={shlex.quote(sys.executable)}\n"
@@ -704,7 +711,7 @@ class GhappStampWiring(unittest.TestCase):
                 for source, name in ((SCRIPT, "verdict-session-stamp"), (ARM, "queue-arm-guard")):
                     (guards / name).write_bytes(source.read_bytes())
             else:
-                (guards / "verdict-session-stamp").write_text(stamper, encoding="utf-8")
+                (guards / "verdict-session-stamp").write_text(self.fixture_stamper(stamper), encoding="utf-8")
             (guards / "verdict-session-stamp").chmod(mode)
             if missing:
                 (guards / "verdict-session-stamp").unlink()
@@ -834,6 +841,10 @@ class GhappStampWiring(unittest.TestCase):
 
     def test_only_comment_writes_fail_closed_when_the_stamper_is_unavailable(self) -> None:
         endpoint = "repos/o/r/issues/1/comments"
+        review = tempfile.NamedTemporaryFile()
+        self.addCleanup(review.close)
+        review.write(b'{"event":"APPROVE"}')
+        review.flush()
         for stamper in (self.BROKEN, self.HUNG):
             # Reads pass whatever the stamper does.
             for args in (["api", endpoint, "--jq", ".[].id"],
@@ -852,7 +863,7 @@ class GhappStampWiring(unittest.TestCase):
                          ["api", "--method", "put", endpoint, "-f", "body=x"],
                          ["api", "https://api.github.com/" + endpoint, "-f", "body=x"],
                          ["api", "/" + endpoint + "?a=1", "--raw-field", "body=x"],
-                         ["api", "repos/o/r/pulls/5/reviews", "--input", "r.json"],
+                         ["api", "repos/o/r/pulls/5/reviews", "--input", review.name],
                          ["api", "repos/o/r/pulls/5/comments", "-f", "body=x"]):
                 with self.subTest(args=args, stamper=stamper):
                     code, out, _, err = self.run_wrapper(args, stamper=stamper)
@@ -917,7 +928,7 @@ class GhappStampWiring(unittest.TestCase):
                 self.assertEqual(out, [])
         for name, value in (("SHIPYARD_STAMP_SESSION_ID", "x --> y"), ("SHIPYARD_AGENT_ID", "a b"),
                             ("SHIPYARD_PROVIDER", "p q")):
-            with mock.patch.dict(os.environ, {name: value, "CLAUDE_CODE_SESSION_ID": ""}):
+            with mock.patch.dict(os.environ, {name: value}, clear=True):
                 if name != "SHIPYARD_PROVIDER":
                     with self.assertRaises(ValueError):
                         stamp.stamp()
@@ -1039,12 +1050,11 @@ class GhappStampWiring(unittest.TestCase):
             with self.subTest(args=args[1:4]):
                 self.run_refused(args)
 
-    def test_the_repositories_alias_is_a_comment_endpoint(self) -> None:
+    def test_repository_alias_comment_writes_are_refused(self) -> None:
         for args in (["api", "repositories/123/issues/5/comments", "-f", "body=hi"],
                      ["api", "-X", "PATCH", "/repositories/123/issues/comments/9", "-f", "body=hi"]):
             with self.subTest(args=args[1:3]):
-                out = self.run_ok(args)
-                self.assertTrue(any(arg.startswith(b"body=") and b"<!-- shipyard-identity:" in arg for arg in out))
+                self.run_refused(args)
 
     def test_graphql_mutations_are_allowlisted(self) -> None:
         mutation = 'mutation { %s(input: {subjectId: "X", body: "hi"}) { clientMutationId } }'
@@ -1686,12 +1696,15 @@ class GhappStampWiring(unittest.TestCase):
         # A stamper that answers but leaves a foreign stamp in place (or
         # names a different line as its own) does not get it through.
         leaves = ("#!/bin/sh\n" + self.IDENTITY_SH
+                  + 'if [ "$OWN_LINE" = identity ]; then OWN_LINE="$M"; fi\n'
                   + "printf 'SHIPYARD-STAMP-V3\\0pr\\0comment\\0'\n"
                   "printf '5\\0--body\\0%s\\n%s\\0SHIPYARD-STAMP-OWN\\0%s\\0SHIPYARD-STAMP-IDENT"
-                  "\\0%s\\0SHIPYARD-STAMP-END\\0' \"$OWN_BODY\" \"$M\" \"$OWN_LINE\" \"$M\"\n")
-        own = "<!-- session: Daniels-M5-Studio/sess-M5 -->"
+                  "\\0%s\\0SHIPYARD-STAMP-END\\0' \"$M\" \"$OWN_BODY\" \"$OWN_LINE\" \"$M\"\n")
+        own = f"<!-- session: {stamp.socket.gethostname().split('.')[0]}/sess-M5 -->"
         for body, line, refused in (
             (f"x\n{own}\nverdict: APPROVE head:{HEAD}", own, False),
+            (f"x\n{FORGED}\nverdict: APPROVE head:{HEAD}", FORGED, True),
+            (f"x\nverdict: APPROVE head:{HEAD}", "identity", True),
             (f"x\n{own}\n{FORGED}\nverdict: APPROVE head:{HEAD}", own, True),
             (f"x\n{own}\n{own}\nverdict: APPROVE head:{HEAD}", own, True),
             (f"x\n{FORGED}\nverdict: APPROVE head:{HEAD}", own, True),

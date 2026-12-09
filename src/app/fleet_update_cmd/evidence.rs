@@ -1616,11 +1616,12 @@ fn generation_from_markers(
             REMOTE_GENERATION_CLOSE_GUARD_SHA_PREFIX,
             0o700,
         )?,
-        stamper: Some(member(
+        stamper: optional_member(
             "verdict-session-stamp",
             REMOTE_GENERATION_STAMPER_SHA_PREFIX,
             0o700,
-        )?),
+            unique_marker(text, REMOTE_GENERATION_STAMPER_SHA_PREFIX)? != "absent",
+        )?,
         binary: member("shipyard", REMOTE_GENERATION_BINARY_SHA_PREFIX, 0o700)?,
         companion: optional_member(
             COMPANION_BINARY_NAME,

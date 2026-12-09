@@ -396,7 +396,8 @@ def _rewrite_field(args: list[str], comment: bool = False) -> bool:
     return changed
 
 
-def _rewrite_input(args: list[str], comment: bool = False, issue_endpoint: bool = False) -> bool:
+def _rewrite_input(args: list[str], comment: bool = False, issue_endpoint: bool = False,
+                   review_endpoint: bool = False) -> bool:
     for i, arg in enumerate(args):
         if arg == "--input" and i + 1 < len(args):
             path, span = args[i + 1], 2
@@ -413,19 +414,18 @@ def _rewrite_input(args: list[str], comment: bool = False, issue_endpoint: bool 
         if any(any(c in str(key) for c in "=[]") for key in payload) or "comments" in payload:
             raise ValueError("--input has a `comments` key or a key containing `=`, `[` or `]` "
                              "(gh reads those as field syntax)")
-        if "body" not in payload:
+        fields = []
+        if "body" in payload:
+            if not isinstance(payload["body"], str):
+                raise ValueError("--input body is not a string")
+            new = stamped(payload["body"], comment=comment)
+            if new is None:
+                return False
+            fields = ["--raw-field", "body=" + new]
+        elif not (review_endpoint and payload.get("event") == "APPROVE"
+                  and set(payload) <= {"event", "commit_id"}
+                  and all(isinstance(value, str) for value in payload.values())):
             return False
-        if not isinstance(payload["body"], str):
-            raise ValueError("--input body is not a string")
-        new = stamped(payload["body"], comment=comment)
-        if new is None:
-            return False
-        # The same request as a field: nothing to write, so nothing to clean
-        # up. An issue comment takes only `body`, so other keys are dropped.
-        # A review or review comment needs its other keys (`event`, `path`,
-        # `line`), so scalars become fields and anything nested is refused
-        # rather than posted as a different request.
-        fields = ["--raw-field", "body=" + new]
         if not issue_endpoint:
             for key, value in payload.items():
                 if key == "body":
@@ -561,8 +561,9 @@ class ApiCall:
         self.files: list[str] = []  # files named by `=@path` or `--input`
         for flag, value in _canonical(args, 1, _VALUE_LONG | _VALUE_SHORT, _API_BOOLEAN):
             if flag == "pos":
-                if not self.endpoint:
-                    self.endpoint = value or ""
+                if self.endpoint:
+                    raise ValueError("ambiguous API endpoint")
+                self.endpoint = value or ""
                 continue
             value = value or ""
             if flag in ("-X", "--method"):
@@ -622,10 +623,7 @@ _ADD_COMMENT_BODY = re.compile(r"^\(\s*input\s*:\s*\{[^{}]*\bbody\s*:\s*\$body\b
 
 
 def api_endpoint(endpoint: str, write: bool = False) -> str:
-    """The endpoint as GitHub routes it, with `repositories/<id>` spelled as
-    `repos/<owner>/<repo>`. An endpoint that hides its route is an error: a
-    query string on a write, `..`, `//`, or `%` anywhere but the last segment
-    of a label path (`issues/N/labels/<name>`, one decoded name)."""
+    """Normalize a route for policy checks."""
     if write and "?" in endpoint.split("#", 1)[0]:
         raise ValueError("a write endpoint may not carry a query string; send fields")
     path = api_path(endpoint)
@@ -641,7 +639,7 @@ def api_endpoint(endpoint: str, write: bool = False) -> str:
         path = label.group(1) + "x"
     if "%" in path or "//" in path or any(part in (".", "..") for part in path.split("/")):
         raise ValueError(f"endpoint {endpoint!r} hides its route")
-    return re.sub(r"^repositories/[0-9]+(?=/|$)", "repos/_/_", path)
+    return path
 
 
 def _gql_clean(text: str) -> str:
@@ -922,7 +920,8 @@ def _rewrite_api(out: list[str]) -> list[str]:
                 raise ValueError("a comment or review field key may not use `[` or `]` "
                                  "(gh reads those as structured fields)")
         _rewrite_field(out, comment=True)
-        _rewrite_input(out, comment=True, issue_endpoint=bool(_ISSUE_COMMENT_ENDPOINT.match(path)))
+        _rewrite_input(out, comment=True, issue_endpoint=bool(_ISSUE_COMMENT_ENDPOINT.match(path)),
+                       review_endpoint=bool(re.fullmatch(_REPO + r"pulls/[0-9]+/reviews", path)))
         return out
     if (not path.startswith("repos/") and _COMMENT_SURFACE.search(path)) \
             or not any(rule.match(path) for rule in _NON_COMMENT_WRITES):

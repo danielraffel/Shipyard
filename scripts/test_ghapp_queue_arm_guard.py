@@ -28,6 +28,20 @@ guard = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(guard)
 
 
+class ApiFieldAgreement(unittest.TestCase):
+    def test_option_values_do_not_add_dispatch_fields(self) -> None:
+        import getopt
+        args = ["api", "-f", "id=PR_fixture", "-f", "head=" + "a" * 40,
+                "--jq", "-fid=display", "--", "graphql"]
+        options, endpoints = getopt.gnu_getopt(args[1:], "f:", ["jq="])
+        dispatched = dict(value.split("=", 1) for flag, value in options if flag == "-f")
+        self.assertEqual(endpoints, ["graphql"])
+        for reader in (guard.graphql_variables, guard.PARSER._graphql_variables):
+            with self.subTest(reader=reader.__module__):
+                self.assertEqual(reader(args), dispatched)
+        self.assertEqual(guard.PARSER.api_target(args), ("graphql", {}))
+
+
 def issue_nonce(directory: pathlib.Path, *purposes: str) -> dict[str, str]:
     """What Shipyard does for one of its own calls: a fresh nonce, a 0600
     record per purpose in a 0700 directory, and the two variables naming

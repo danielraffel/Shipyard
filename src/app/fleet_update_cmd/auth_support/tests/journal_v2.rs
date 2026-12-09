@@ -415,6 +415,65 @@ fn v3_recovery_refuses_a_target_generation_missing_its_guard() {
 }
 
 #[test]
+#[ignore = "requires a locally built pre-stamper release and its matching wrapper"]
+fn legacy_resolver_remediates_selected_generation_alias() {
+    let mut fixture = Fixture::new();
+    let release = std::env::var_os("SHIPYARD_TEST_LEGACY_BINARY").expect("legacy binary");
+    let wrapper = std::env::var_os("SHIPYARD_TEST_LEGACY_WRAPPER").expect("legacy wrapper");
+    std::fs::copy(release, &fixture.binary_source).unwrap();
+    std::fs::copy(wrapper, &fixture.wrapper_source).unwrap();
+    fixture.authority.auth_wrapper.sha256 =
+        digest(&std::fs::read(&fixture.wrapper_source).unwrap());
+    let script = fixture.script();
+    let (prepare, _) = script
+        .split_once("auth_write_phase generation-installed")
+        .unwrap();
+    let output = fixture.run_output(&format!(
+        "{prepare}\n/bin/cp \"$auth_generation/ghapp.public-trampoline\" \"$auth_wrapper\"\n/bin/ln -s \"$auth_generation/ghapp\" \"$auth_wrapper.shipyard-generation\""
+    ));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let selected =
+        std::fs::read_link(fixture.wrapper.with_extension("shipyard-generation")).unwrap();
+    let config = fixture.state().join("config.toml");
+    let public = fixture.wrapper.to_str().unwrap();
+    let alias = selected.to_str().unwrap();
+    std::fs::write(
+        &config,
+        std::fs::read_to_string(&config)
+            .unwrap()
+            .replace(public, alias),
+    )
+    .unwrap();
+    let output = Command::new(selected.with_file_name("shipyard"))
+        .args(["--mode", "shipyard", "--global-dir"])
+        .arg(fixture.state())
+        .args([
+            "auth",
+            "helper-argv",
+            "--wrapper",
+            public,
+            "--repo",
+            "owner/repo",
+        ])
+        .env_clear()
+        .env("HOME", fixture.root.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["wrapper"], public);
+    assert!(std::fs::read_to_string(config).unwrap().contains(public));
+}
+
+#[test]
 fn recovery_refuses_unpaired_stamper_members() {
     let fixture = Fixture::new();
     let script = fixture.script();

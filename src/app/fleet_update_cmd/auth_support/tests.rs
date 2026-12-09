@@ -360,6 +360,27 @@ fn committed_transaction_frames_the_remote_refresh_marker_exactly() {
 }
 
 #[test]
+fn wrapper_without_a_sibling_stamper_gets_the_legacy_manifest() {
+    let fixture = Fixture::new();
+    let output = fixture.run_output(RunOptions::default());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let wrapper_target = std::fs::read_link(fixture.wrapper.with_extension("shipyard-generation"))
+        .expect("installed generation");
+    let manifest = std::fs::read_to_string(wrapper_target.with_file_name("generation.manifest"))
+        .expect("legacy generation manifest");
+    assert_eq!(manifest.lines().count(), 17);
+    assert!(
+        !wrapper_target
+            .with_file_name("verdict-session-stamp")
+            .exists()
+    );
+}
+
+#[test]
 fn legacy_pair_is_migrated_helper_first_to_exact_private_files() {
     let fixture = Fixture::new();
     std::fs::write(&fixture.helper, b"legacy fixed installation helper\n").expect("old helper");

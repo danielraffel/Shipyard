@@ -11,6 +11,7 @@ import re
 import socket
 import subprocess
 import sys
+from functools import lru_cache
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -23,34 +24,53 @@ class GuardError(RuntimeError):
     """The wrapper cannot prove a raw API request is harmless."""
 
 
+_API_VALUES = {
+    "--cache", "-F", "--field", "-H", "--header", "--hostname", "--input",
+    "-q", "--jq", "-X", "--method", "-p", "--preview", "-f", "--raw-field",
+    "-t", "--template",
+}
+_FIELDS = {"-f", "-F", "--field", "--raw-field"}
+
+
+@lru_cache(maxsize=8)
+def _arguments(args: tuple[str, ...], extra: frozenset[str] = frozenset()) -> tuple[tuple[str, str], ...]:
+    api = args[:1] == ("api",)
+    options = _API_VALUES if api else PR_MERGE_VALUE_OPTIONS | extra
+    items = iter(args[1:] if api else args)
+    parsed = []
+    for arg in items:
+        if arg == "--":
+            parsed.extend(("", value) for value in items)
+            break
+        flag, equals, value = arg.partition("=")
+        if flag in options:
+            if not equals:
+                value = next(items, None)
+                if value is None:
+                    if not api:
+                        break
+                    raise GuardError(f"{flag} needs a value")
+        elif arg[:2] in options and len(arg) > 2:
+            flag, value = arg[:2], arg[2:].removeprefix("=")
+        elif arg.startswith("-"):
+            if api and arg not in {"-i", "--include", "--paginate", "--silent", "--slurp",
+                                   "--verbose", "--allow-escape-sequences", "-h", "--help"}:
+                raise GuardError(f"unmodeled api option {arg}")
+            continue
+        else:
+            flag, value = "", arg
+        parsed.append((flag, value))
+    return tuple(parsed)
+
+
 def option_values(args: list[str], names: set[str]) -> list[str]:
-    values: list[str] = []
-    for index, arg in enumerate(args):
-        for name in names:
-            if arg == name and index + 1 < len(args):
-                values.append(args[index + 1])
-                break
-            if name.startswith("--") and arg.startswith(f"{name}="):
-                values.append(arg.removeprefix(f"{name}="))
-                break
-            if len(name) == 2 and arg.startswith(name) and len(arg) > 2:
-                values.append(arg[len(name) :].removeprefix("="))
-                break
-    return values
+    # Older HOLD hooks pass a field option and its value without the api command.
+    extra = frozenset() if args[:1] == ["api"] else frozenset(names)
+    return [value for flag, value in _arguments(tuple(args), extra) if flag in names]
 
 
 def field_options(args: list[str]) -> list[tuple[str, str]]:
-    fields: list[tuple[str, str]] = []
-    for index, arg in enumerate(args):
-        for flag in ("-f", "-F", "--field", "--raw-field"):
-            if arg == flag and index + 1 < len(args):
-                fields.append((flag, args[index + 1]))
-                break
-            if arg.startswith(flag + "=") or (len(flag) == 2 and arg.startswith(flag)
-                                               and len(arg) > 2):
-                fields.append((flag, arg[len(flag):].removeprefix("=")))
-                break
-    return fields
+    return [(flag, value) for flag, value in _arguments(tuple(args)) if flag in _FIELDS]
 
 
 def query_value(value: str, typed: bool = True) -> str:
@@ -88,27 +108,10 @@ def graphql_document(args: list[str]) -> str:
 
 
 def api_target(args: list[str]) -> tuple[str, dict[str, list[str]]]:
-    value_options = {
-        "--cache", "-F", "--field", "-H", "--header", "--hostname", "--input",
-        "-q", "--jq", "-X", "--method", "-p", "--preview", "-f", "--raw-field",
-        "-t", "--template",
-    }
-    skip_next = False
-    for arg in args[1:]:
-        if skip_next:
-            skip_next = False
-            continue
-        if arg in value_options:
-            skip_next = True
-            continue
-        if any(
-            (name.startswith("--") and arg.startswith(f"{name}="))
-            or (len(name) == 2 and arg.startswith(name) and len(arg) > 2)
-            for name in value_options
-        ):
-            continue
-        if arg.startswith("-"):
-            continue
+    endpoints = option_values(args, {""})
+    if len(endpoints) > 1:
+        raise GuardError("ambiguous API endpoint")
+    for arg in endpoints:
         parts = urlsplit(arg)
         if parts.scheme or parts.netloc:
             try:
