@@ -2506,11 +2506,7 @@ pub(super) fn guarded_dequeue_refusal(
         .filter(|run| run["event"].as_str() == Some(CheckEvent::MergeGroup.as_str()))
         .map(group_run)
         .collect::<Result<Vec<_>, _>>();
-    let group_runs = match group_runs {
-        Ok(runs) => runs,
-        Err(error) => return Some(format!("guarded group workflow read failed: {error}")),
-    };
-    if !group_runs.contains(attempt) || superseded(attempt, &group_runs) {
+    if !group_runs.is_ok_and(|runs| runs.contains(attempt) && !superseded(attempt, &runs)) {
         return Some("failed producer changed in the guarded workflow listing".to_owned());
     }
     let live = acts.reread(pr);
