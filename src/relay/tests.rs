@@ -1548,8 +1548,13 @@ fn a_saved_body_marker_is_not_a_trusted_local_registration() {
     saved.source = Source::BodyMarker;
     saved.cmux_socket = Some("/tmp/attacker.sock".to_owned());
     h.own(&saved);
+    let mut closed = pr.clone();
+    closed.state = "CLOSED";
+    h.gh.set(closed);
+    h.gh.open_bodies.borrow_mut().clear();
     h.pass(0, Mode::Send);
-    assert!(h.state.prs.values().next().unwrap().owner.is_none());
+    assert!(h.state.prs.is_empty());
+    h.gh.set(pr);
 
     h.gh.open_bodies
         .borrow_mut()

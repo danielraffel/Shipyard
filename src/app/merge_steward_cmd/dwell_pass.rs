@@ -803,13 +803,10 @@ pub(super) fn deliver_pages(
         .clone_from(&state.attempted_lead_pages);
 }
 
-fn page_escalations(
-    input: &DwellInput<'_>,
-    ledger: &mut StewardLedger,
-    repo_key: &str,
+fn page_candidates(
+    state: &DwellRepoState,
     rows: &mut Vec<OverdueRecord>,
-) {
-    let state = &ledger.dwell[repo_key];
+) -> Vec<(usize, PendingLeadPage, bool)> {
     let pending = &state.pending_lead_pages;
     let mut retries = Vec::new();
     let mut pages = Vec::new();
@@ -839,6 +836,20 @@ fn page_escalations(
         }
     }
     rows.extend(retries);
+    pages
+        .into_iter()
+        .map(|(row, page)| (row, page, false))
+        .chain(replays.into_iter().map(|(row, page)| (row, page, true)))
+        .collect()
+}
+
+fn page_escalations(
+    input: &DwellInput<'_>,
+    ledger: &mut StewardLedger,
+    repo_key: &str,
+    rows: &mut Vec<OverdueRecord>,
+) {
+    let mut candidates = page_candidates(&ledger.dwell[repo_key], rows);
 
     let probed = &mut ledger
         .dwell
@@ -847,18 +858,9 @@ fn page_escalations(
         .probed_lead_pages;
     // Keep the normal ranking within each group, but let every pending page
     // get a probe before another sweep starts.
-    if pages
-        .iter()
-        .chain(&replays)
-        .all(|(_, page)| probed.contains(page))
-    {
+    if candidates.iter().all(|(_, page, _)| probed.contains(page)) {
         probed.clear();
     }
-    let mut candidates: Vec<_> = pages
-        .into_iter()
-        .map(|(row, page)| (row, page, false))
-        .chain(replays.into_iter().map(|(row, page)| (row, page, true)))
-        .collect();
     candidates.sort_by_key(|(_, page, replay)| (probed.contains(page), *replay));
     let mut routes = Routes::new();
     let mut owner_reads = BTreeMap::new();
