@@ -8,7 +8,8 @@
 //! verdict), and
 //! `queue-removal-guard` appends each overridden removal to
 //! `queue-removals.jsonl`. This module joins those ledgers, read from every
-//! fleet host, to the pull request's timeline.
+//! fleet host, to the pull request's timeline. A steward intent needs a
+//! matching confirmed receipt from the same host.
 //!
 //! The join key is repository + pull request + verb + head; time only breaks
 //! ties between entries that agree on the key. An event no ledger entry
@@ -54,6 +55,15 @@ pub struct LedgerEntry {
 /// Malformed lines are skipped and counted.
 #[must_use]
 pub fn parse_ledgers(host: &str, arms: &str, removals: &str) -> (Vec<LedgerEntry>, usize) {
+    parse_ledgers_with_receipts(host, arms, removals, "")
+}
+
+pub(crate) fn parse_ledgers_with_receipts(
+    host: &str,
+    arms: &str,
+    removals: &str,
+    steward: &str,
+) -> (Vec<LedgerEntry>, usize) {
     let mut entries = Vec::new();
     let mut skipped = 0;
     for line in arms.lines().filter(|line| !line.trim().is_empty()) {
@@ -65,18 +75,44 @@ pub fn parse_ledgers(host: &str, arms: &str, removals: &str) -> (Vec<LedgerEntry
             None => skipped += 1,
         }
     }
+    let steward: Value = serde_json::from_str(steward).unwrap_or(Value::Null);
+    let mut removal_rows = Vec::new();
     for line in removals.lines().filter(|line| !line.trim().is_empty()) {
         match serde_json::from_str::<Value>(line) {
-            Ok(value) => {
-                let found = removal_entries(host, &value);
-                if found.is_empty() {
-                    skipped += 1;
-                }
-                entries.extend(found);
-            }
+            Ok(value) => removal_rows.push(value),
             Err(_) => skipped += 1,
         }
     }
+    let mut voided = std::collections::HashSet::new();
+    let removal_start = entries.len();
+    // A void only retracts an earlier row with the same correlation.
+    for row in removal_rows.iter().rev() {
+        let found = removal_entries(host, row);
+        if found.is_empty() {
+            skipped += 1;
+        }
+        for entry in found.into_iter().rev() {
+            let intent = row.get("intent").filter(|intent| !intent.is_null());
+            match (row.get("reason").and_then(Value::as_str), intent) {
+                (Some("defect-fix-void"), _) => {
+                    if let Some(key) = removal_correlation(row, &entry) {
+                        voided.insert(key);
+                    }
+                }
+                (Some("defect-fix"), Some(_)) => {
+                    if let Some(key) = removal_correlation(row, &entry)
+                        && !voided.contains(&key)
+                        && confirmed_removal(&steward, &key)
+                    {
+                        entries.push(entry);
+                    }
+                }
+                (_, None) => entries.push(entry),
+                _ => {}
+            }
+        }
+    }
+    entries[removal_start..].reverse();
     (entries, skipped)
 }
 
@@ -131,6 +167,42 @@ fn removal_entries(host: &str, value: &Value) -> Vec<LedgerEntry> {
             })
         })
         .collect()
+}
+
+type RemovalCorrelation<'a> = (&'a str, String, u64, String);
+
+fn removal_correlation<'a>(row: &'a Value, entry: &LedgerEntry) -> Option<RemovalCorrelation<'a>> {
+    let intent = row.get("intent")?.as_str()?;
+    let pr = entry.pr.filter(|pr| *pr > 0)?;
+    let head = entry
+        .head
+        .as_deref()
+        .filter(|head| crate::object_id::is_full_object_id(head))?;
+    let repo = entry.repo.as_ref()?.to_ascii_lowercase();
+    (!intent.is_empty() && !intent.chars().any(char::is_whitespace))
+        .then(|| (intent, repo, pr, head.to_owned()))
+}
+
+fn confirmed_removal(steward: &Value, (intent, repo, pr, head): &RemovalCorrelation<'_>) -> bool {
+    let Some((key, _)) = intent.rsplit_once(':') else {
+        return false;
+    };
+    let prefix = format!("{repo}#{pr}@");
+    let Some(receipt) = steward
+        .get("doomed_dequeues")
+        .and_then(|receipts| receipts.get(key))
+    else {
+        return false;
+    };
+    key.strip_prefix(&prefix)
+        .is_some_and(crate::object_id::is_full_object_id)
+        && receipt.get("outcome").and_then(Value::as_str) == Some("dequeued")
+        && receipt.get("intent_id").and_then(Value::as_str) == Some(*intent)
+        && text(receipt, "entry_id").is_some_and(|id| !id.trim().is_empty())
+        && receipt
+            .get("head")
+            .and_then(Value::as_str)
+            .is_some_and(|oid| oid.eq_ignore_ascii_case(head))
 }
 
 /// A queue or merge event on the pull request's timeline.

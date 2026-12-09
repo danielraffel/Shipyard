@@ -233,6 +233,22 @@ impl Reading {
         None
     }
 
+    /// A fresh, correlated void can settle an intent without a queue read.
+    pub(super) fn has_void(&self, repo: &str, pr: u64, head: &str, intent: &str) -> bool {
+        self.error.is_none()
+            && self
+                .removals
+                .iter()
+                .rev()
+                .find(|removal| {
+                    removal.repo.eq_ignore_ascii_case(repo)
+                        && removal.pr == pr
+                        && removal.head.eq_ignore_ascii_case(head)
+                        && removal.intent.as_deref() == Some(intent)
+                })
+                .is_some_and(|removal| removal.void)
+    }
+
     /// Report lines.
     pub(super) fn lines(&self) -> Vec<String> {
         let mut lines = Vec::new();

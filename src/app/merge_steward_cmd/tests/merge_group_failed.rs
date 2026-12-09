@@ -211,6 +211,8 @@ struct Recorder {
     dequeue_error: Option<&'static str>,
     crash_during_comment: bool,
     replace_during_guard: bool,
+    replace_during_policy: bool,
+    policy_read: std::cell::Cell<bool>,
     guarded: std::cell::Cell<bool>,
     guarded_rerun: Option<merge_group_stall::ContextResult>,
     policy: (Option<String>, Vec<RequiredCheck>),
@@ -251,6 +253,8 @@ impl Recorder {
             dequeue_error: None,
             crash_during_comment: false,
             replace_during_guard: false,
+            replace_during_policy: false,
+            policy_read: std::cell::Cell::new(false),
             guarded: std::cell::Cell::new(false),
             guarded_rerun: None,
             policy: (Some("ALLGREEN".to_owned()), required_nine()),
@@ -264,6 +268,7 @@ impl Recorder {
 impl Acts for Recorder {
     fn read_dequeue_policy(&self) -> Result<(Option<String>, Vec<RequiredCheck>), String> {
         assert!(self.guarded.get(), "policy read must run under the guard");
+        self.policy_read.set(true);
         Ok(self.policy.clone())
     }
 
@@ -274,12 +279,17 @@ impl Acts for Recorder {
         if let Some(error) = self.reread_error {
             return Err(error.to_owned());
         }
+        let id = if self.replace_during_policy && self.policy_read.get() {
+            "replacement-entry"
+        } else {
+            self.entry_id
+        };
         Ok((
             pr.fact.head_sha.clone(),
             self.queued
                 .borrow()
                 .clone()
-                .map(|group| (self.entry_id.to_owned(), group)),
+                .map(|group| (id.to_owned(), group)),
         ))
     }
     fn read_results(&self, sha: &str) -> Result<Vec<merge_group_stall::ContextResult>, String> {
@@ -342,11 +352,13 @@ impl Acts for Recorder {
                 .expect("guarded group")
                 .push(rerun);
         }
-        if let Some(why) = merge_group_stall::guarded_dequeue_refusal(self, pr, &target) {
+        if let Some(why) =
+            merge_group_stall::guarded_dequeue_refusal(self, pr, &target, ledger, REPO)
+        {
             return Err(merge_group_stall::DequeueError::Refused(why));
         }
         #[cfg(not(unix))]
-        let _ = (intent_id, ledger);
+        let _ = intent_id;
         #[cfg(unix)]
         if let Some((dir, actions)) = &self.wire {
             super::super::defect_fix_removals::append_intent(
@@ -1064,6 +1076,7 @@ fn a_crash_after_dequeue_preserves_an_unattributable_intent() {
         &mut ledger,
         &observation,
         &|_| Err("missing group head".to_owned()),
+        &Default::default(),
         &void,
         at("2026-12-06T05:12:00Z"),
     );
@@ -1075,6 +1088,7 @@ fn a_crash_after_dequeue_preserves_an_unattributable_intent() {
         &mut ledger,
         &observation,
         &|_| Ok(live.clone()),
+        &Default::default(),
         &void,
         at("2026-12-06T05:15:00Z"),
     );
@@ -1246,6 +1260,7 @@ fn an_unattributed_absence_keeps_the_intent() {
             &mut ledger,
             &queue,
             &absent,
+            &Default::default(),
             &void,
             at("2026-12-06T05:12:00Z")
         )
@@ -1258,6 +1273,7 @@ fn an_unattributed_absence_keeps_the_intent() {
             &mut ledger,
             &queue,
             &absent,
+            &Default::default(),
             &void,
             at("2026-12-06T05:12:00Z")
         )
@@ -1271,6 +1287,7 @@ fn an_unattributed_absence_keeps_the_intent() {
             &mut ledger,
             &queue,
             &absent,
+            &Default::default(),
             &void,
             at("2026-12-06T05:12:00Z")
         )
@@ -1282,6 +1299,7 @@ fn an_unattributed_absence_keeps_the_intent() {
         &mut ledger,
         &queue,
         &absent,
+        &Default::default(),
         &void,
         at("2026-12-06T05:12:00Z"),
     );
@@ -1341,6 +1359,7 @@ fn same_entry_after_group_rebuild_voids_the_provisional_removal() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
+        &Default::default(),
         &|number, head, intent| {
             voids
                 .borrow_mut()
@@ -1368,6 +1387,7 @@ fn new_entry_with_same_group_keeps_saved_intent() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
+        &Default::default(),
         &|_, _, _| panic!("replacement entry cannot void"),
         at("2026-12-06T05:12:00Z"),
     );
@@ -1384,6 +1404,7 @@ fn same_entry_inside_grace_keeps_saved_intent() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
+        &Default::default(),
         &|_, _, _| panic!("grace cannot void"),
         at("2026-12-06T05:10:59Z"),
     );
@@ -1405,6 +1426,7 @@ fn legacy_intent_without_entry_id_stays_pending() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
+        &Default::default(),
         &|_, _, _| panic!("legacy intent cannot void"),
         at("2026-12-06T05:12:00Z"),
     );
@@ -1430,6 +1452,7 @@ fn rounded_event_before_fractional_intent_is_not_precise_removal_evidence() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
+        &Default::default(),
         &|_, _, _| panic!("ambiguous time cannot void"),
         at("2026-12-06T05:12:00Z"),
     );
@@ -1447,6 +1470,7 @@ fn exact_entry_survival_voids_only_its_provisional_removal() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
+        &Default::default(),
         &|number, head, intent| {
             voids
                 .borrow_mut()
@@ -1480,6 +1504,7 @@ fn matching_shared_app_removal_stays_ambiguous_after_readmission() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
+        &Default::default(),
         &void,
         at("2026-12-06T05:12:00Z"),
     );
@@ -1499,6 +1524,7 @@ fn matching_shared_app_removal_and_new_head_stay_ambiguous() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
+        &Default::default(),
         &|_, _, _| panic!("ambiguous removal cannot void"),
         at("2026-12-06T05:12:00Z"),
     );
@@ -1518,6 +1544,7 @@ fn unreadable_outcome_keeps_saved_intent() {
         &mut ledger,
         &queue,
         &|_| Err("HTTP 502".to_owned()),
+        &Default::default(),
         &void,
         at("2026-12-06T05:12:00Z"),
     );
@@ -1550,6 +1577,7 @@ fn a_removal_with_the_wrong_identity_does_not_confirm_the_intent() {
             &mut ledger,
             &queue,
             &|_| Ok(live.clone()),
+            &Default::default(),
             &|_, _, _| panic!("cannot void"),
             at("2026-12-06T05:12:00Z"),
         );
@@ -1569,6 +1597,7 @@ fn a_truncated_timeline_cannot_prove_survival() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
+        &Default::default(),
         &|_, _, _| panic!("cannot void"),
         at("2026-12-06T05:12:00Z"),
     );
@@ -1983,6 +2012,7 @@ fn predispatch_refusal_does_not_reserve_context_after_entry_leaves() {
         &mut restarted,
         &observation(required_nine()),
         &|_| Ok(live.clone()),
+        &Default::default(),
         &|_, _, _| panic!("no provisional removal"),
         at("2026-12-06T05:12:00Z"),
     );
@@ -2207,6 +2237,7 @@ fn mismatched_dequeue_stays_unconfirmed_in_admission_and_annotation_after_restar
         &mut restarted,
         &observation,
         &|_| Ok(intent_queue(None, &[matching_removal()])),
+        &Default::default(),
         &|_, _, _| panic!("the ambiguous removal must stay fenced"),
         now,
     );
@@ -2324,6 +2355,7 @@ fn deadline_before_spawn_voids_removal_and_releases_context_after_restart() {
         &mut restarted,
         &observation,
         &|_| Ok(intent_queue(None, &[])),
+        &Default::default(),
         &|_, _, _| panic!("the saved refusal has no remaining provisional removal"),
         now,
     );
@@ -2531,4 +2563,285 @@ esac
     let (grouping, required) = acts.read_dequeue_policy().unwrap();
     assert_eq!(grouping.as_deref(), Some("HEADGREEN"));
     assert_eq!(required[0].app_id, Some(ACTIONS + 1));
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_gh_executable_refuses_before_dispatch_with_or_without_deadline() {
+    use super::super::defect_fix_removals;
+
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    for bounded in [false, true] {
+        let mut acts = wire_recorder("exit 99", false);
+        let (dir, actions) = acts.wire.as_mut().unwrap();
+        fs::remove_file(dir.path().join("gh")).unwrap();
+        if bounded {
+            *actions = actions.clone().with_absolute_deadline(
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+            );
+        }
+        let report = decide(&pass, 1031, true, &acts).unwrap();
+        assert!(report.error.unwrap().contains("failed to run gh"));
+        let (dir, _) = acts.wire.as_ref().unwrap();
+        assert!(!dir.path().join("calls").exists());
+        let restarted: StewardLedger =
+            serde_json::from_value(acts.saves.borrow().last().unwrap().clone()).unwrap();
+        assert_eq!(
+            restarted.doomed_dequeues.values().next().unwrap().outcome,
+            "failed: dequeue refused before dispatch",
+            "bounded={bounded}"
+        );
+        let (records, skipped) = defect_fix_removals::parse(
+            &fs::read_to_string(dir.path().join("removals.jsonl")).unwrap(),
+        );
+        assert_eq!(skipped, 0);
+        assert_eq!(records.len(), 2);
+        assert!(!records[0].void && records[1].void);
+        assert_eq!(records[0].intent, records[1].intent);
+    }
+}
+
+#[test]
+fn restart_releases_only_the_durable_void_correlation_after_independent_removal() {
+    use super::super::defect_fix_removals;
+
+    let (ledger, key) = saved_intent();
+    let observed = observation(required_nine());
+    let head = pr(1031).fact.head_sha;
+    let now = at("2026-12-06T05:12:00Z");
+    let record = |repo: &str, pr: u64, head: &str, intent: &str| {
+        json!({
+            "reason": "defect-fix-void", "at": now.to_rfc3339(), "intent": intent,
+            "targets": [{"repo": repo, "pr": pr, "head": head}]
+        })
+        .to_string()
+    };
+    for (void, matches) in [
+        (record(REPO, 1031, &head, "intent-1031"), true),
+        (record("another/repo", 1031, &head, "intent-1031"), false),
+        (record(REPO, 1037, &head, "intent-1031"), false),
+        (record(REPO, 1031, &"c".repeat(40), "intent-1031"), false),
+        (record(REPO, 1031, &head, "another-intent"), false),
+    ] {
+        let (removals, skipped) = defect_fix_removals::parse(&void);
+        assert_eq!(skipped, 0);
+        let reading = defect_fix_removals::Reading {
+            removals,
+            ..Default::default()
+        };
+        let mut restarted: StewardLedger =
+            serde_json::from_value(serde_json::to_value(&ledger).unwrap()).unwrap();
+        let reads = std::cell::Cell::new(0);
+        merge_group_stall::settle_intents(
+            &mut restarted,
+            &observed,
+            &|_| {
+                reads.set(reads.get() + 1);
+                Ok(intent_queue(None, &[matching_removal()]))
+            },
+            &reading,
+            &|_, _, _| panic!("restart must reuse the durable void or hold the intent"),
+            now,
+        );
+        assert_eq!(
+            restarted.doomed_dequeues[&key].outcome,
+            if matches {
+                "failed: correlated removal voided"
+            } else {
+                "intent"
+            },
+            "{void}"
+        );
+        assert_eq!(reads.get(), usize::from(!matches), "{void}");
+    }
+}
+
+#[test]
+fn a_rebuilt_group_cannot_dispatch_another_context_for_the_same_pending_entry() {
+    let (mut pass, _) = replay(required_nine(), PoisonHold::On);
+    let original_group = group(1031);
+    let rebuilt_group = "d".repeat(40);
+    pass.entries
+        .get_mut(&1031)
+        .unwrap()
+        .group_sha
+        .clone_from(&rebuilt_group);
+    let mut acts = Recorder::new(rebuilt_group);
+    let results = acts.results.get_mut();
+    let group_results = results.remove(&original_group).unwrap();
+    results.insert(acts.group.clone(), group_results);
+
+    let (mut ledger, key) = saved_intent();
+    let receipt = ledger.doomed_dequeues.get_mut(&key).unwrap();
+    receipt.context = Some("another-required-context".to_owned());
+    let saved = receipt.clone();
+    let mut restarted: StewardLedger =
+        serde_json::from_value(serde_json::to_value(&ledger).unwrap()).unwrap();
+    let mut timeline = intent_queue(Some(&acts.group), &[]);
+    timeline["data"]["repository"]["pullRequest"]["timelineItems"]["pageInfo"]["hasPreviousPage"] =
+        json!(true);
+    merge_group_stall::settle_intents(
+        &mut restarted,
+        &observation(required_nine()),
+        &|_| Ok(timeline.clone()),
+        &Default::default(),
+        &|_, _, _| panic!("truncated evidence cannot void the earlier intent"),
+        at("2026-12-06T05:12:00Z"),
+    );
+
+    let row = decide_at(
+        &pass,
+        1031,
+        true,
+        &acts,
+        &mut restarted,
+        "2026-12-06T05:12:01Z",
+    )
+    .unwrap();
+    assert!(acts.dequeued.borrow().is_empty(), "{row:?}");
+    assert!(
+        row.error
+            .unwrap()
+            .contains("awaits timeline reconciliation for this queue entry")
+    );
+    assert_eq!(restarted.doomed_dequeues[&key], saved);
+}
+
+const ABSENT_CONTEXT: &str = "independent-required";
+
+fn reported_and_absent_pass() -> (StallPass, Vec<RequiredCheck>) {
+    let reads = RefCell::new(Vec::new());
+    let fixture = fixture_reader(&reads);
+    let group = group(1031);
+    let read = |argv: &[String]| {
+        if argv[1].contains("actions/runs?head_sha=") && argv[1].contains(&group) {
+            return Ok(json!({"total_count": 1, "workflow_runs": [{
+                "id": 1400, "name": ABSENT_CONTEXT, "head_sha": group, "event": "merge_group",
+                "check_suite_id": 500, "status": "completed", "conclusion": "failure"
+            }]})
+            .to_string());
+        }
+        let raw = fixture(argv)?;
+        if argv[1].contains(&group) && argv[1].contains("/check-runs") {
+            let mut value: Value = serde_json::from_str(&raw).unwrap();
+            for row in value["check_runs"].as_array_mut().unwrap() {
+                row["status"] = json!("completed");
+                row["check_suite"]["id"] = json!(500);
+            }
+            return Ok(value.to_string());
+        }
+        Ok(raw)
+    };
+    let mut rules = product_quality();
+    rules.push(RequiredCheck {
+        context: ABSENT_CONTEXT.to_owned(),
+        app_id: Some(ACTIONS),
+    });
+    let mut observed = observation(rules.clone());
+    observed.runs.retain(|run| run.head_sha != group);
+    let pass = merge_group_stall::observe(
+        &read,
+        &observed,
+        PoisonHold::On,
+        &BTreeMap::new(),
+        at("2026-12-06T05:12:00Z"),
+    );
+    assert_eq!(pass.doomed(1031).unwrap().1.context, "product-quality");
+    (pass, rules)
+}
+
+fn reserve_reported_context() -> StewardLedger {
+    let (mut ledger, key) = saved_intent();
+    let reserved = ledger.doomed_dequeues.remove(&key).unwrap();
+    ledger.doomed_dequeues.insert(
+        merge_group_stall::receipt_key(REPO, 1000, &"2".repeat(40)),
+        reserved,
+    );
+    ledger
+}
+
+#[test]
+fn capped_reported_context_leaves_the_independent_missing_producer_eligible() {
+    let (pass, rules) = reported_and_absent_pass();
+    let mut acts = Recorder::new(group(1031));
+    acts.policy.1 = rules;
+
+    let first = decide(&pass, 1031, false, &acts).unwrap();
+    assert!(
+        first
+            .mutation
+            .unwrap()
+            .starts_with("would_dequeue_doomed_group:product-quality:")
+    );
+
+    let mut ledger = reserve_reported_context();
+    let row = decide_at(
+        &pass,
+        1031,
+        true,
+        &acts,
+        &mut ledger,
+        "2026-12-06T05:12:00Z",
+    )
+    .unwrap();
+    assert_eq!(
+        row.mutation.as_deref(),
+        Some("doomed_group_dequeued:independent-required:ab8626df1042")
+    );
+    assert!(acts.policy_read.get());
+    assert_eq!(*acts.dequeued.borrow(), [1031]);
+    assert!(acts.reasons.borrow()[0].contains("producing run failed"));
+    let receipt =
+        &ledger.doomed_dequeues[&merge_group_stall::receipt_key(REPO, 1031, &group(1031))];
+    assert_eq!(receipt.context.as_deref(), Some(ABSENT_CONTEXT));
+    assert!(!receipt.reported);
+    let mut rows = [row];
+    merge_group_stall::annotate(&pass, &mut rows);
+    assert!(
+        rows[0]
+            .blocked
+            .next_action
+            .as_ref()
+            .unwrap()
+            .action
+            .contains(ABSENT_CONTEXT)
+    );
+}
+
+#[test]
+fn missing_context_refuses_same_group_replacement_during_guarded_policy_read() {
+    use merge_group_stall::{FailedProducer, Verdict};
+
+    // Give the final-fence test its own missing-context observation.
+    let (mut pass, _) = replay(required_nine(), PoisonHold::On);
+    let entry = pass.entries.get_mut(&1031).unwrap();
+    entry.verdict = Verdict::Stalled {
+        missing: vec![ABSENT_CONTEXT.to_owned()],
+        since: None,
+        doomed: Some(FailedProducer {
+            context: ABSENT_CONTEXT.to_owned(),
+            run_id: 1400,
+            workflow: ABSENT_CONTEXT.to_owned(),
+            conclusion: "failure".to_owned(),
+            url: None,
+            reported: false,
+            app_id: Some(ACTIONS),
+            status: false,
+        }),
+    };
+    let mut acts = Recorder::new(group(1031));
+    acts.policy.1.push(RequiredCheck {
+        context: ABSENT_CONTEXT.to_owned(),
+        app_id: Some(ACTIONS),
+    });
+    acts.replace_during_policy = true;
+    let row = decide(&pass, 1031, true, &acts).unwrap();
+    assert!(acts.policy_read.get());
+    assert!(acts.dequeued.borrow().is_empty(), "{row:?}");
+    let error = row.error.unwrap();
+    assert!(
+        error.contains("final guarded queue identity changed"),
+        "{error}"
+    );
+    assert!(error.contains("replacement-entry"), "{error}");
 }

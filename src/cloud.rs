@@ -1392,7 +1392,21 @@ impl GitHubActions {
         gate_landing(&mut command, args, internal).map_err(GitHubError::before_spawn)?;
         apply_repo_environment(&mut command, env, self.repo_override.as_deref());
         let started = Instant::now();
-        let output = command.args(args).output();
+        let output = command
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                GitHubError::new(format!("failed to run gh {}: {error}", args.join(" ")))
+                    .before_spawn()
+            })
+            .and_then(|child| {
+                child.wait_with_output().map_err(|error| {
+                    GitHubError::new(format!("failed waiting for gh {}: {error}", args.join(" ")))
+                })
+            });
         self.record_pass_call(args, started);
         self.record_transport(
             crate::gh_pass::GH,
@@ -1403,9 +1417,7 @@ impl GitHubActions {
                 crate::gh_pass::CallEnd::Failed
             },
         );
-        let output = output.map_err(|error| {
-            GitHubError::new(format!("failed to run gh {}: {error}", args.join(" ")))
-        })?;
+        let output = output?;
         if !output.status.success() {
             return Err(GitHubError::command_failed(
                 args,
@@ -1760,7 +1772,12 @@ impl GitHubActions {
         ) = prepare().map_err(GitHubError::before_spawn)?;
         let mut process_tree =
             crate::process::ProcessTree::spawn(&mut command).map_err(|error| {
-                GitHubError::new(format!("failed to run gh {}: {error}", args.join(" ")))
+                let error =
+                    GitHubError::new(format!("failed to run gh {}: {error}", args.join(" ")));
+                // The Windows wrapper can fail after creating the child.
+                #[cfg(unix)]
+                let error = error.before_spawn();
+                error
             })?;
         let stdout_limit = output_limits.map(|(stdout, _)| stdout);
         let stderr_limit = output_limits.map(|(_, stderr)| stderr);

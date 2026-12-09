@@ -295,11 +295,12 @@ pub(super) fn apply_repo_plan(
         ledger,
         args.apply,
         &super::defect_fix_removals::ledger_path(),
-        |ledger| {
+        |ledger, removals| {
             super::merge_group_stall::settle_intents(
                 ledger,
                 observation,
                 &|pr| super::pr_mutations::read_pr_queue_state_strict(actions, observation, pr),
+                removals,
                 &|pr, head, intent| {
                     super::defect_fix_removals::append_void_intent(
                         &super::defect_fix_removals::ledger_path(),
@@ -1849,11 +1850,16 @@ fn reconcile_stall_removals(
     ledger: &mut StewardLedger,
     apply: bool,
     path: &std::path::Path,
-    settle: impl FnOnce(&mut StewardLedger) -> Vec<String>,
+    settle: impl FnOnce(&mut StewardLedger, &super::defect_fix_removals::Reading) -> Vec<String>,
     now: DateTime<Utc>,
 ) -> Vec<String> {
-    let mut lines = if apply { settle(ledger) } else { Vec::new() };
     let mut cache = ledger.removal_ledger.clone();
+    let mut lines = if apply {
+        let removals = super::defect_fix_removals::read(path, &mut cache, now);
+        settle(ledger, &removals)
+    } else {
+        Vec::new()
+    };
     pass.defect_fix = super::defect_fix_removals::read(path, &mut cache, now);
     if apply {
         ledger.removal_ledger = cache;
@@ -1881,7 +1887,7 @@ mod stall_removal_tests {
             &mut StewardLedger::default(),
             true,
             &path,
-            |_| {
+            |_, _| {
                 defect_fix_removals::append_void_intent(
                     &path, "o/r", 1, head, "survived", now, "intent",
                 )

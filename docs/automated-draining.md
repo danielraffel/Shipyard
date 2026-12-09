@@ -1015,9 +1015,10 @@ dequeue_doomed_groups = "dry-run"   # off | dry-run (default) | on
 
 Under `on` a doomed entry, and only a doomed one, is removed from the queue
 through the steward's guarded dequeue (audit `defect-fix`; it never counts
-toward the head's ejection cap), after a guarded read verifies the pull request head, group head and stable
-queue entry ID. For a reported failure, the final queue-prefix read verifies
-that same identity after the required-result reads. GitHub's
+toward the head's ejection cap). The steward verifies the pull request head,
+group head, and stable queue entry ID after its guarded policy reads. For a
+reported failure, the final queue-prefix read also verifies the entries ahead
+after the required-result reads. GitHub's
 `DequeuePullRequestInput.id` accepts the pull request node ID and exposes no
 entry, head or group precondition. A replacement can still be removed between
 the final read and dispatch. The steward requires the returned queue entry ID
@@ -1035,18 +1036,21 @@ prefix. A policy change, a rerun, or a changed entry produces
 `doomed_group_not_dequeued`. At most
 one confirmed reported-failure dequeue reserves the context per repository for
 240 minutes (Vellum's `check_response_timeout`). An unresolved dispatch
-reserves the context until it is reconciled. A separate doomed context on
-the candidate entry can still qualify. An outage that fails the same context on every
+reserves the context until it is reconciled. It also blocks another dispatch
+against the same queue entry across group rebuilds. A cap on a reported
+context leaves other eligible contexts available, including a missing context
+whose independent producer failed. An outage that fails the same context on every
 rebuilt group dequeues one at most, and the rest read
 `doomed_group_capped:<context>:<group>` (not an error) with the row
 `merge_group_failed:<context>` and a next action that leaves them to GitHub's
 ejection. A host autonomy clamp that holds the dequeue reads the same way. Before the
 dequeue the steward saves an `intent` receipt in its ledger and appends the
 `defect-fix` line to `queue-removals.jsonl` (write-ahead); a pass that stops
-after the dequeue is reconciled on the next pass, without a second dequeue.
+after dispatch checks the saved intent on the next pass before considering another dequeue.
 A refusal before the dequeue process starts releases the reservation once
-any provisional removal is voided and the refusal is saved. A later pass can evaluate a fresh
-candidate. An ambiguous dispatch reserves the context through restart.
+any provisional removal is voided and the refusal is saved. If the steward
+stops after saving the void, `settle_intents` releases the reservation from
+that exact correlation on restart. For an ambiguous dispatch without a void,
 `settle_intents` looks for the same stable entry ID and PR head still queued
 after 30 seconds, with a readable, complete timeline. The group SHA can
 change while the entry survives. Once survival is proved,
@@ -1060,15 +1064,16 @@ fresh read still matches the receipt's entry ID, PR head, and group.
 A head removed for a defect stays out. The ghapp queue-removal guard records
 every removal it allows in `$XDG_STATE_HOME/shipyard/queue-removals.jsonl`
 (default `~/.local/state/shipyard/`), and the steward's own doomed-group
-dequeue appends there too. Each pass reads it once; a `defect-fix` removal of
-head X of a pull request refuses the steward's enqueue, exact-head merge and
-native-arm backstop for X until the head changes
+dequeue appends there too. Each apply pass reads it before and after intent
+reconciliation. A `defect-fix` removal of head X blocks the steward's
+enqueue, exact-head merge and native-arm backstop for X until the head changes
 (`defect_fix_removed:<reason>`, repair lane next). A provisional line holds
 admission as `defect_fix_removal_pending` until a matching confirmation or
-correlated void is available. A missing file is no
-record. A file that cannot be read never stalls the queue: the last good read
-(kept in the steward ledger) is still honoured, and for 30 minutes after it
-only a head that left the queue since that read is held
+correlated void is available. For a steward dequeue, `shipyard who` requires
+a matching confirmation in that host's default steward ledger and excludes a
+correlated void. If the file cannot be read, the steward honours the last
+good read from its ledger. For 30 minutes after that read, it also holds heads
+that have since left the queue
 (`defect_fix_removed:unjudged`); after that the error is only logged.
 
 

@@ -748,7 +748,7 @@ pub(super) struct StallPass {
     pub(super) other_doomed: BTreeMap<u64, Vec<FailedProducer>>,
     /// Entries whose group could not be read, with why.
     pub(super) unread: BTreeMap<u64, String>,
-    /// The queue-removals ledger read this pass
+    /// The queue-removals ledger after reconciliation
     /// ([`super::defect_fix_removals`]).
     pub(super) defect_fix: super::defect_fix_removals::Reading,
 }
@@ -965,6 +965,20 @@ pub(super) fn observe(
             verdict,
             ahead,
         };
+        let absent = full.get(&number).map(|facts| {
+            let enqueued_at = observation
+                .merge_group_enqueued_at
+                .get(&number)
+                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                .map(|at| at.with_timezone(&Utc));
+            judge(
+                facts,
+                &observation.required_checks,
+                producers,
+                enqueued_at,
+                now,
+            )
+        });
         if let Some(read) = results.get(&number) {
             // Every entry ahead must be visible: positions 1..position-1,
             // one pull request each.
@@ -1013,20 +1027,29 @@ pub(super) fn observe(
                     waiting.get_or_insert(verdict);
                 }
             }
-            if let Some(verdict) = candidate.or_else(|| {
-                let waiting = waiting?;
-                let absent = full
-                    .get(&number)
-                    .map(|facts| judge(facts, &observation.required_checks, producers, None, now));
-                match absent {
+            let verdict = match (candidate, absent) {
+                (
+                    Some(candidate),
+                    Some(Verdict::Stalled {
+                        doomed: Some(failed),
+                        ..
+                    }),
+                ) => {
+                    pass.other_doomed.entry(number).or_default().push(failed);
+                    Some(candidate)
+                }
+                (Some(candidate), _) => Some(candidate),
+                (
+                    None,
                     Some(
-                        stalled @ Verdict::Stalled {
+                        doomed @ Verdict::Stalled {
                             doomed: Some(_), ..
                         },
-                    ) => Some(stalled),
-                    _ => Some(waiting),
-                }
-            }) {
+                    ),
+                ) => Some(doomed),
+                (None, absent) => waiting.or(absent),
+            };
+            if let Some(verdict) = verdict {
                 let ahead = queued[..index]
                     .iter()
                     .filter_map(|(_, ahead)| {
@@ -1040,23 +1063,7 @@ pub(super) fn observe(
                     })
                     .collect();
                 pass.entries.insert(number, entry(verdict, ahead));
-                continue;
             }
-        }
-        if let Some(facts) = full.get(&number) {
-            let enqueued_at = observation
-                .merge_group_enqueued_at
-                .get(&number)
-                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-                .map(|at| at.with_timezone(&Utc));
-            let verdict = judge(
-                facts,
-                &observation.required_checks,
-                producers,
-                enqueued_at,
-                now,
-            );
-            pass.entries.insert(number, entry(verdict, Vec::new()));
         }
     }
     pass
@@ -2014,6 +2021,7 @@ pub(super) fn settle_intents(
     ledger: &mut StewardLedger,
     observation: &RepoObservation,
     read: &dyn Fn(u64) -> Result<Value, String>,
+    removals: &super::defect_fix_removals::Reading,
     void: &dyn Fn(u64, &str, &str) -> Result<(), String>,
     now: DateTime<Utc>,
 ) -> Vec<String> {
@@ -2042,6 +2050,13 @@ pub(super) fn settle_intents(
             ));
             continue;
         };
+        if removals.has_void(&observation.repo, pr, head, intent_id) {
+            "failed: correlated removal voided".clone_into(&mut receipt.outcome);
+            lines.push(format!(
+                "merge-group-stalled #{pr}: saved removal void reconciled"
+            ));
+            continue;
+        }
         if receipt.outcome == "void_pending" {
             match void(pr, head, intent_id) {
                 Ok(()) => {
@@ -2262,6 +2277,8 @@ pub(super) fn guarded_dequeue_refusal(
     acts: &dyn Acts,
     pr: &ObservedPr,
     target: &DequeueTarget<'_>,
+    ledger: &StewardLedger,
+    repo: &str,
 ) -> Option<String> {
     let live = acts.reread(pr);
     let expected = (target.entry_id, target.entry.group_sha.as_str());
@@ -2269,6 +2286,21 @@ pub(super) fn guarded_dequeue_refusal(
         return Some(format!(
             "guarded queue identity changed or could not be read: {live:?}"
         ));
+    }
+    let prefix = format!("{}#{}@", repo.to_ascii_lowercase(), pr.fact.number);
+    let current = receipt_key(repo, pr.fact.number, &target.entry.group_sha);
+    if ledger.doomed_dequeues.iter().any(|(key, receipt)| {
+        *key != current
+            && key.starts_with(&prefix)
+            && matches!(receipt.outcome.as_str(), "intent" | "void_pending")
+            && receipt
+                .entry_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty() || id == target.entry_id)
+    }) {
+        return Some(
+            "saved dequeue intent awaits timeline reconciliation for this queue entry".to_owned(),
+        );
     }
     let (grouping, required) = match acts.read_dequeue_policy() {
         Ok(policy) => policy,
@@ -2292,12 +2324,13 @@ pub(super) fn guarded_dequeue_refusal(
             "guarded queue grouping is {grouping:?}, expected ALLGREEN"
         ));
     }
-    if target.failed.reported
-        && let Some(error) = rejudge(acts, target.entry, target.failed, target.entry_id)
-    {
-        return Some(format!("guarded check re-read before the dequeue: {error}"));
+    if target.failed.reported {
+        return rejudge(acts, target.entry, target.failed, target.entry_id)
+            .map(|error| format!("guarded check re-read before the dequeue: {error}"));
     }
-    None
+    let live = acts.reread(pr);
+    (!matches_guarded_entry(&live, &target.entry.pr_head, expected))
+        .then(|| format!("final guarded queue identity changed or could not be read: {live:?}"))
 }
 
 pub(super) fn matches_prefix_target(
@@ -2353,7 +2386,7 @@ impl Acts for GitHubActs<'_, '_> {
         let observation = self.context.observation;
         let Ok(((true, positions, heads, _), identities)) =
             super::observation::merge_queue_snapshot_with_identity(
-                self.context.actions,
+                &self.context.actions.clone().without_read_caches(),
                 &observation.repo,
                 &observation.base,
             )
@@ -2392,6 +2425,8 @@ impl Acts for GitHubActs<'_, '_> {
         let raw = self
             .context
             .actions
+            .clone()
+            .without_read_caches()
             .run_gh(&[
                 "api".to_owned(),
                 "graphql".to_owned(),
@@ -2431,9 +2466,8 @@ impl Acts for GitHubActs<'_, '_> {
             }
             return Err(DequeueError::Refused(refused));
         }
-        // Write-ahead (contract A1): the removal is recorded where every
-        // steward (and `shipyard who`) reads it before the dequeue, so a pass
-        // that stops after the dequeue never re-admits this head.
+        // The provisional removal holds admission if the steward stops
+        // before it can save the dequeue outcome.
         if let Err(error) = super::defect_fix_removals::append_intent(
             &super::defect_fix_removals::ledger_path(),
             &self.context.observation.repo,
@@ -2451,7 +2485,9 @@ impl Acts for GitHubActs<'_, '_> {
                 },
             ));
         }
-        if let Some(mut refused) = guarded_dequeue_refusal(self, pr, &target) {
+        if let Some(mut refused) =
+            guarded_dequeue_refusal(self, pr, &target, ledger, &self.context.observation.repo)
+        {
             if let Err(audit) = guard.finish("doomed_group_dequeue_failed") {
                 let _ = write!(refused, "; mutation audit also failed: {audit}");
             }
