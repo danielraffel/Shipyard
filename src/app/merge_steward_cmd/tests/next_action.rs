@@ -221,7 +221,7 @@ fn run_open_pr_advice(base: &str) -> (Vec<String>, String) {
             .args(args)
             .output()
             .expect("git");
-        assert!(output.status.success(), "{args:?}: {:?}", output);
+        assert!(output.status.success(), "{args:?}: {output:?}");
     };
     git(&["init"]);
     git(&[
