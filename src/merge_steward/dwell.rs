@@ -500,6 +500,9 @@ pub struct DwellRepoState {
     /// The current dwell of every tracked pull request.
     #[serde(default)]
     pub entries: BTreeMap<u64, DwellEntry>,
+    /// Quarantines interrupted by a required-check rerun at the same head.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    interrupted_quarantines: BTreeMap<u64, DwellEntry>,
     /// Acts taken, per pull request, newest last. An act is never repeated
     /// for a `(state, head)` it already names, even if the state comes back.
     #[serde(default)]
@@ -548,7 +551,7 @@ pub struct DwellRepoState {
     /// Pending pages already probed in the current sweep.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) probed_lead_pages: BTreeSet<PendingLeadPage>,
-    /// Older pages transferred to the owner relay for the current dwell.
+    /// Pages transferred to the owner relay for the current dwell.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) owner_relay_pages: BTreeSet<PendingLeadPage>,
 }
@@ -577,11 +580,16 @@ impl PendingLeadPage {
                         && entry.first_eligible_at == self.entered_at
                 })
             }
-            _ => repo.entries.get(&self.number).is_some_and(|entry| {
-                entry.state == self.state
-                    && entry.head.eq_ignore_ascii_case(&self.head)
-                    && entry.entered_at == self.entered_at
-            }),
+            _ => repo
+                .entries
+                .get(&self.number)
+                .into_iter()
+                .chain(repo.interrupted_quarantines.get(&self.number))
+                .any(|entry| {
+                    entry.state == self.state
+                        && entry.head.eq_ignore_ascii_case(&self.head)
+                        && entry.entered_at == self.entered_at
+                }),
         }
     }
 }
@@ -993,6 +1001,30 @@ pub struct Sighting {
     pub since: Option<DateTime<Utc>>,
 }
 
+fn reconcile_quarantine(
+    state: &mut DwellRepoState,
+    sighting: &Sighting,
+    interrupted: Option<DwellEntry>,
+) -> Option<DwellEntry> {
+    let same_head = |entry: &DwellEntry| entry.head.eq_ignore_ascii_case(&sighting.head);
+    if sighting.token == DwellState::RequiredPending.key() {
+        let previous = state
+            .entries
+            .get(&sighting.number)
+            .filter(|entry| entry.state == DwellState::ReviewQuarantined && same_head(entry));
+        if let Some(entry) = previous.cloned().or(interrupted.filter(same_head)) {
+            state.interrupted_quarantines.insert(sighting.number, entry);
+        }
+        return None;
+    }
+    interrupted.filter(|entry| {
+        sighting.token == DwellState::ReviewQuarantined.key()
+            && entry.state == DwellState::ReviewQuarantined
+            && sighting.since == Some(entry.entered_at)
+            && same_head(entry)
+    })
+}
+
 /// Fold one pass's sightings into `state`.
 ///
 /// A pull request in an untracked state loses its entry; one that changed
@@ -1023,23 +1055,32 @@ pub fn track(
     let first_pass = !state.initialized;
     state.initialized = true;
     let mut current = BTreeMap::new();
+    let mut interrupted = std::mem::take(&mut state.interrupted_quarantines);
     for sighting in sightings {
+        let quarantine =
+            reconcile_quarantine(state, sighting, interrupted.remove(&sighting.number));
         let Some(dwell) = state_for_token(&sighting.token, approval_context)
             .filter(|dwell| policy.limit(*dwell).is_some())
         else {
             continue;
         };
         let previous = state.entries.get(&sighting.number);
-        let entry = match previous {
-            Some(entry)
-                if entry.state == dwell && entry.head.eq_ignore_ascii_case(&sighting.head) =>
-            {
-                DwellEntry {
-                    token: sighting.token.clone(),
-                    last_seen_at: now,
-                    ..entry.clone()
-                }
-            }
+        let quarantine_since = sighting
+            .since
+            .filter(|_| dwell == DwellState::ReviewQuarantined);
+        let matching = previous
+            .filter(|entry| {
+                entry.state == dwell
+                    && entry.head.eq_ignore_ascii_case(&sighting.head)
+                    && quarantine_since.is_none_or(|since| since.min(now) == entry.entered_at)
+            })
+            .or(quarantine.as_ref());
+        let entry = match matching {
+            Some(entry) => DwellEntry {
+                token: sighting.token.clone(),
+                last_seen_at: now,
+                ..entry.clone()
+            },
             _ => {
                 let floor = previous
                     .map(|entry| entry.last_seen_at)
@@ -1078,6 +1119,8 @@ pub fn track(
         };
         current.insert(sighting.number, entry);
     }
+    interrupted.retain(|number, _| skipped.contains(number));
+    state.interrupted_quarantines.append(&mut interrupted);
     let seen: BTreeSet<u64> = sightings.iter().map(|sighting| sighting.number).collect();
     let kept: Vec<(u64, DwellEntry)> = state
         .entries

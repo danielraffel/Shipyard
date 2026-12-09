@@ -691,21 +691,27 @@ pub(super) fn run(
             if row.owner.role != "author" || matches!(row.act, Disposition::Act { .. }) {
                 continue;
             }
-            if row.escalated_level >= row.level {
-                pending.remove(&key);
-            }
-            let older_level = row.escalated_level.min(row.level.saturating_sub(1));
-            if row.owner.route != "relay" || older_level == 0 {
+            if row.owner.route != "relay" {
+                if row.escalated_level >= row.level {
+                    pending.remove(&key);
+                }
                 continue;
             }
-            let range = page_levels(&key, older_level);
+            let emitted = row.escalated_level.min(row.level);
+            if emitted == 0 {
+                continue;
+            }
+            let range = page_levels(&key, emitted);
             let transferred: Vec<_> = pending.range(range.clone()).cloned().collect();
             for page in transferred {
                 pending.remove(&page);
                 owner_pages.insert(page);
             }
             // Keep reporting transferred notices if the relay misses a tick.
-            for page in owner_pages.range(range) {
+            for page in owner_pages
+                .range(range)
+                .take_while(|page| page.level < row.level)
+            {
                 owner_notices.push(retry_row(row, page.level));
             }
         }

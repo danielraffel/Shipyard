@@ -1071,6 +1071,47 @@ fn dwell_lead_defers_to_a_new_owner_at_the_same_or_higher_level() {
 }
 
 #[test]
+fn dwell_owner_relay_keeps_a_transfer_when_registration_precedes_the_threshold() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "merge_state:DIRTY", Some(239))],
+    );
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    let acts = FakeActs::default();
+    pass.deadline = Some(Instant::now());
+    let deferred = pass.run_with_page(&mut established(), &acts, &page);
+    assert_eq!(deferred.pending_lead_pages.iter().next().unwrap().level, 3);
+
+    pass.deadline = None;
+    pass.observation.prs[0].body =
+        Some("<!-- shipyard-owner: host=m5 surface=surface:owner -->".to_owned());
+    let owned = pass.run_with_page(&mut reload_dwell_ledger(&temp), &acts, &page);
+    assert_eq!(owned.overdue.len(), 1);
+    assert_eq!(owned.overdue[0].level, 3);
+    assert!(owned.pending_lead_pages.is_empty());
+
+    pass.now += chrono::Duration::minutes(1);
+    let advanced = pass.run_with_page(&mut reload_dwell_ledger(&temp), &acts, &page);
+    assert_eq!(advanced.overdue[0].level, 4);
+    let snapshot = json!({"repos": [{"dwell": advanced}]});
+    let notices = crate::relay::steward_overdue(&snapshot);
+    let mut levels: Vec<_> = notices.events[&1]
+        .iter()
+        .map(|event| match event {
+            crate::relay::RelayEvent::Overdue { level, .. } => *level,
+            _ => panic!("expected an overdue notice"),
+        })
+        .collect();
+    levels.sort_unstable();
+    assert_eq!(levels, [3, 4], "relay missed the registration tick");
+    assert!(runner.calls.borrow().is_empty());
+}
+
+#[test]
 fn dwell_lead_does_not_replay_levels_from_a_legacy_ledger() {
     let temp = tempfile::tempdir().unwrap();
     let mut pass = pass(
@@ -1355,8 +1396,56 @@ fn dwell_lead_remembers_an_attempt_when_the_same_quarantine_returns() {
     );
     assert!(!requeued);
     assert_eq!(returned.attempted_lead_pages, first.attempted_lead_pages);
+    assert_eq!(returned.escalations_new, 0);
+    assert_eq!(dwell_feed(&temp).len(), 1);
     let snapshot = json!({"repos": [{"dwell": returned}]});
     assert!(crate::relay::steward_overdue(&snapshot).events.is_empty());
+}
+
+#[test]
+fn dwell_lead_routes_deferred_quarantine_levels_after_a_required_check_rerun() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut quarantine = report(1, "review_quarantined", Some(959));
+    quarantine.blocked.since_source = Some("review_quarantine");
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, Some("SUCCESS"), None, &[])],
+        vec![quarantine.clone()],
+    );
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    let acts = FakeActs::default();
+    pass.deadline = Some(Instant::now());
+    let first = pass.run_with_page(&mut established(), &acts, &page);
+    assert_eq!(first.pending_lead_pages.iter().next().unwrap().level, 3);
+
+    pass.deadline = None;
+    pass.now += chrono::Duration::minutes(1);
+    pass.observation.prs[0] = pr(1, Some("PENDING"), None, &[]);
+    pass.reports[0] = report(1, "required_pending", None);
+    let rerunning = pass.run_with_page(&mut reload_dwell_ledger(&temp), &acts, &page);
+    assert!(rerunning.overdue.is_empty());
+    assert!(runner.calls.borrow().is_empty());
+
+    pass.now += chrono::Duration::minutes(1);
+    pass.observation.prs[0] = pr(1, Some("SUCCESS"), None, &[]);
+    pass.reports[0] = quarantine;
+    let returned = pass.run_with_page(&mut reload_dwell_ledger(&temp), &acts, &page);
+    assert_eq!(returned.overdue[0].level, 4);
+    assert_eq!(returned.escalations_new, 1);
+    assert!(returned.pending_lead_pages.is_empty());
+    let messages = runner.messages.borrow();
+    assert_eq!(messages.len(), 2);
+    assert!(messages[0].contains("level=3"));
+    assert!(messages[1].contains("level=4"));
+    assert_eq!(
+        dwell_feed(&temp)
+            .iter()
+            .map(|row| row["level"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [3, 4]
+    );
 }
 
 #[test]
