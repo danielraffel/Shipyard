@@ -229,8 +229,7 @@ fn refresh_guards_after_update<W: Write>(
                 Ok(()) => (
                     "guards_refreshed",
                     format!(
-                        "ghapp queue guards refreshed in {}, retaining any existing shared \
-                         verdict stamper for older wrappers. The ghapp wrapper itself is not \
+                        "ghapp queue guards refreshed in {}. The ghapp wrapper itself is not \
                          installed by `shipyard update`.",
                         guards_dir.display()
                     ),
@@ -239,7 +238,7 @@ fn refresh_guards_after_update<W: Write>(
                     "guards_refresh_failed",
                     format!(
                         "WARNING: update installed, but ghapp guards were not refreshed: {error}. \
-                     Run `shipyard guards install --preserve-shared-stamper`."
+                     Run `shipyard guards install`."
                     ),
                 ),
             };
@@ -296,7 +295,7 @@ fn refresh_guards_with_installed_binary(
     guards_dir: &Path,
 ) -> Result<(), String> {
     let output = Command::new(installed_binary)
-        .args(["guards", "install", "--preserve-shared-stamper", "--dir"])
+        .args(["guards", "install", "--dir"])
         .arg(guards_dir)
         .stdin(Stdio::null())
         .output()
@@ -1017,10 +1016,7 @@ mod tests {
         refresh_guards_with_installed_binary(&binary, &guards).expect("refresh");
         assert_eq!(
             std::fs::read_to_string(&log).expect("args"),
-            format!(
-                "guards\ninstall\n--preserve-shared-stamper\n--dir\n{}\n",
-                guards.display()
-            )
+            format!("guards\ninstall\n--dir\n{}\n", guards.display())
         );
 
         let failing = temp.path().join("old-shipyard");

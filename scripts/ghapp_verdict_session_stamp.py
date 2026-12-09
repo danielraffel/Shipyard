@@ -23,12 +23,13 @@ stays the last line, so every verdict reader is unchanged. ``queue-arm-guard``
 refuses an arm whose agent id equals the deciding approval's, and only warns
 when just the session matches (every agent of one team shares it).
 
-Output: ``SHIPYARD-STAMP-V3``, the (possibly rewritten) argv,
+Wrappers requesting protocol 3 receive ``SHIPYARD-STAMP-V3``, the rewritten argv,
 ``SHIPYARD-STAMP-OWN`` and the stamp line this run wrote (empty when none),
 ``SHIPYARD-STAMP-IDENT`` and the identity marker every comment text in the
 argv now carries (``-`` when the request carried no comment text), then
-``SHIPYARD-STAMP-END``, every item NUL-terminated. A comment text that does
-not end up with the marker is refused here. ``ghapp`` uses the
+``SHIPYARD-STAMP-END``. Every item is NUL-terminated. Older wrappers receive
+the V2 frame without the ``IDENT`` fields, so a shared guard update remains
+compatible with rollback. The stamper refuses a comment it cannot mark. ``ghapp`` uses the
 rewritten argv only when that whole answer arrives, reading for at most 30
 seconds; the stamper stops itself a second before that (25 s at most), and
 a verdict it did not answer for is refused, never posted unstamped. Whatever happens
@@ -68,6 +69,7 @@ from typing import Any, Callable, Optional, Tuple
 # (Python reads argv the same way).
 BODY_ERRORS = "surrogateescape"
 SENTINEL = "SHIPYARD-STAMP-V3"
+LEGACY_SENTINEL = "SHIPYARD-STAMP-V2"
 IDENT = "SHIPYARD-STAMP-IDENT"
 # IDENT names this run's canonical identity marker when the request carried
 # comment text, and this when it carried none (a delete, a bare close).
@@ -1007,9 +1009,13 @@ def main(args: list[str]) -> int:
             return 2
         if carried and not any(own in arg for arg in result):
             own = carried
+        if os.environ.get("SHIPYARD_STAMP_PROTOCOL") == "3":
+            frames = [SENTINEL, *result, OWN, own, IDENT, carried or NO_BODY, END]
+        else:
+            # An older wrapper can still read a stamper installed during an upgrade.
+            frames = [LEGACY_SENTINEL, *result, OWN, own, END]
         sys.stdout.buffer.write(
-            b"".join(item.encode("utf-8", BODY_ERRORS) + b"\0"
-                     for item in [SENTINEL, *result, OWN, own, IDENT, carried or NO_BODY, END]))
+            b"".join(item.encode("utf-8", BODY_ERRORS) + b"\0" for item in frames))
         return 0
     finally:
         if alarm:

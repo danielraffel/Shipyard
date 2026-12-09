@@ -94,7 +94,8 @@ class Stamp(unittest.TestCase):
             [sys.executable, str(SCRIPT), "pr", "comment", "5", "--body",
              "repair-claim-taken: lane-b from lane-a reason=idle"],
             capture_output=True, check=True,
-            env={"PATH": "/usr/bin:/bin", "CLAUDE_CODE_SESSION_ID": "sess-A"},
+            env={"PATH": "/usr/bin:/bin", "CLAUDE_CODE_SESSION_ID": "sess-A",
+                 "SHIPYARD_STAMP_PROTOCOL": "3"},
         )
         items = result.stdout.split(b"\0")[:-1]
         self.assertEqual(items[-5], b"SHIPYARD-STAMP-OWN")
@@ -219,11 +220,25 @@ class Stamp(unittest.TestCase):
             self.assertEqual(guard.stamped_session(out[3][len("body="):]), "sess-A")
             self.assertEqual(len(out), 4)
 
-    def test_the_output_starts_with_the_sentinel_and_keeps_every_argument(self) -> None:
+    def test_an_older_wrapper_can_read_the_default_stamper_answer(self) -> None:
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "pr", "comment", "5", "--body", VERDICT],
             capture_output=True, check=True,
             env={"PATH": "/usr/bin:/bin", "CLAUDE_CODE_SESSION_ID": "sess-A"},
+        )
+        items = result.stdout.split(b"\0")[:-1]
+        self.assertEqual(items[0], b"SHIPYARD-STAMP-V2")
+        self.assertEqual(items[1:5], [b"pr", b"comment", b"5", b"--body"])
+        self.assertEqual(items[-3], b"SHIPYARD-STAMP-OWN")
+        self.assertIn(items[-2], items[5])
+        self.assertEqual(items[-1], b"SHIPYARD-STAMP-END")
+
+    def test_the_output_starts_with_the_sentinel_and_keeps_every_argument(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "pr", "comment", "5", "--body", VERDICT],
+            capture_output=True, check=True,
+            env={"PATH": "/usr/bin:/bin", "CLAUDE_CODE_SESSION_ID": "sess-A",
+                 "SHIPYARD_STAMP_PROTOCOL": "3"},
         )
         items = result.stdout.split(b"\0")[:-1]
         self.assertEqual(items[0], b"SHIPYARD-STAMP-V3")
@@ -240,7 +255,8 @@ class Stamp(unittest.TestCase):
         # A plain comment carries only the identity marker, which it names.
         plain = subprocess.run(
             [sys.executable, str(SCRIPT), "pr", "comment", "5", "--body", "hello"],
-            capture_output=True, check=True, env={"PATH": "/usr/bin:/bin"},
+            capture_output=True, check=True,
+            env={"PATH": "/usr/bin:/bin", "SHIPYARD_STAMP_PROTOCOL": "3"},
         ).stdout.split(b"\0")[:-1]
         self.assertEqual(plain[-5], b"SHIPYARD-STAMP-OWN")
         self.assertRegex(plain[-4].decode(), r"^<!-- shipyard-identity: agent=unknown "

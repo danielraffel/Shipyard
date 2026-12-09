@@ -2426,7 +2426,7 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
         # The substitution holds none of ghapp's own streams, so a hung
         # stamper cannot keep a caller that captures ghapp's output waiting.
         done < <(exec </dev/null 2>/dev/null
-                 SHIPYARD_STAMP_DEADLINE_SECONDS="$ghapp_stamp_deadline" \
+                 SHIPYARD_STAMP_DEADLINE_SECONDS="$ghapp_stamp_deadline" SHIPYARD_STAMP_PROTOCOL=3 \
                  PATH="$trusted_path" "$stamper" "$@" || true)
         ghapp_stamp_count="${#ghapp_stamped[@]}"
         # A refusal is an answer, enforced for every request. Silence (no

@@ -399,13 +399,15 @@ class GhappWrapperTests(unittest.TestCase):
 
     def test_selector_rollback_retains_the_shared_stamper_for_an_older_generation(self) -> None:
         _, selector, selected_wrapper = self.install_public_trampoline()
-        shared = self.root / "guards/verdict-session-stamp"
-        shared.write_text("#!/bin/sh\nprintf 'legacy-v2\\n'\n", encoding="utf-8")
+        self.use_real_stamper()
         old_generation = selected_wrapper.parent.parent / ("b" * 64)
         old_generation.mkdir(mode=0o700)
         old_wrapper = old_generation / "ghapp"
         old_wrapper.write_text(
-            "#!/bin/bash\nexec \"$SHIPYARD_GHAPP_GUARDS_DIR/verdict-session-stamp\" \"$@\"\n",
+            "#!/bin/bash\nset -e\n"
+            "IFS= read -r -d '' protocol < <(\"$SHIPYARD_GHAPP_GUARDS_DIR/verdict-session-stamp\" \"$@\")\n"
+            "[[ \"$protocol\" == SHIPYARD-STAMP-V2 ]]\n"
+            "printf '%s\\n' \"$protocol\"\n",
             encoding="utf-8",
         )
         old_wrapper.chmod(0o700)
@@ -414,8 +416,7 @@ class GhappWrapperTests(unittest.TestCase):
         result = self.run_wrapper("api", "repos/owner/repo/issues/5/comments",
                                   "-f", "body=note")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "legacy-v2\n")
-        self.assertEqual(shared.read_text(), "#!/bin/sh\nprintf 'legacy-v2\\n'\n")
+        self.assertEqual(result.stdout, "SHIPYARD-STAMP-V2\n")
 
     def test_generation_wrapper_accepts_gnu_stat_fallback(self) -> None:
         self.install_generation_wrapper()
