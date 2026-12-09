@@ -1069,6 +1069,9 @@ fn repair_deadline_candidates<'a>(
     older
 }
 
+const REPAIR_ADVICE_PR_LIMIT: usize = 8;
+const REPAIR_ADVICE_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 fn warn_overdue_repairs(
     actions: &crate::cloud::GitHubActions,
     repo: &str,
@@ -1078,9 +1081,16 @@ fn warn_overdue_repairs(
     session: &str,
     warn: &mut impl FnMut(&str),
 ) {
-    for pr in repair_deadline_candidates(open, session, chrono::Utc::now()) {
+    let candidates = repair_deadline_candidates(open, session, chrono::Utc::now());
+    let deadline = std::time::Instant::now() + REPAIR_ADVICE_TIME_LIMIT;
+    let actions = actions.clone().with_absolute_deadline(deadline);
+    for pr in candidates.iter().take(REPAIR_ADVICE_PR_LIMIT) {
+        if std::time::Instant::now() >= deadline {
+            warn("▸ Repair deadline scan incomplete. GitHub read time limit reached.");
+            return;
+        }
         match super::merge_steward_cmd::pr_next_action_snapshot_for_base(
-            actions,
+            &actions,
             &paths.state_dir,
             &paths.global_dir,
             repo,
@@ -1092,11 +1102,20 @@ fn warn_overdue_repairs(
                     warn(&warning);
                 }
             }
+            Err(_) if std::time::Instant::now() >= deadline => {
+                warn("▸ Repair deadline scan incomplete. GitHub read time limit reached.");
+                return;
+            }
             Err(_) => warn(&format!(
                 "▸ Repair deadline unavailable for https://github.com/{repo}/pull/{}.",
                 pr.number
             )),
         }
+    }
+    if candidates.len() > REPAIR_ADVICE_PR_LIMIT {
+        warn(&format!(
+            "▸ Repair deadline scan incomplete. Checked the oldest {REPAIR_ADVICE_PR_LIMIT} matching PRs."
+        ));
     }
 }
 
@@ -1259,6 +1278,40 @@ mod tests {
         assert_eq!(
             candidates.iter().map(|pr| pr.number).collect::<Vec<_>>(),
             [1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn repair_advice_reports_when_the_pr_read_limit_is_reached() {
+        let temp = tempfile::tempdir().expect("temp");
+        let actions = crate::cloud::GitHubActions::offline_for_tests(temp.path());
+        let paths = RuntimePaths::for_platform(
+            crate::platform::Platform::current(),
+            temp.path(),
+            crate::identity::RuntimeMode::Shipyard,
+        );
+        let open: Vec<_> = (1..=20)
+            .map(|number| pr_fold::OpenPr {
+                number,
+                branch: format!("branch-{number}"),
+                created_at: chrono::Utc::now() - chrono::Duration::hours(2),
+                session: Some("session".to_owned()),
+            })
+            .collect();
+        let mut lines = Vec::new();
+        warn_overdue_repairs(
+            &actions,
+            "owner/repo",
+            "main",
+            &paths,
+            &open,
+            "session",
+            &mut |line| lines.push(line.to_owned()),
+        );
+        assert_eq!(lines.len(), 9, "{lines:?}");
+        assert!(
+            lines.last().unwrap().contains("scan incomplete"),
+            "{lines:?}"
         );
     }
 

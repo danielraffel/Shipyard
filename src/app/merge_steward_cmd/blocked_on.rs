@@ -1646,14 +1646,15 @@ fn fill_since(
     hint: &SinceHint,
     blocked: &mut Stall,
 ) {
-    if blocked.blocked_on.starts_with("held:") && blocked.since_source == Some("check_completed") {
-        let at = blocked
+    if blocked.blocked_on.starts_with("held:")
+        && blocked.since_source == Some("check_completed")
+        && let Some(at) = blocked
             .held_by
             .as_ref()
-            .and_then(|hold| counted_hold_time(actions, repo, pr, hold));
-        blocked.since_source = at.as_ref().map(|_| "hold_posted");
-        blocked.since = at;
-        return;
+            .and_then(|hold| counted_hold_time(actions, repo, pr, hold))
+    {
+        blocked.since_source = Some("hold_posted");
+        blocked.since = Some(at);
     }
     if blocked.since.is_some() {
         return;

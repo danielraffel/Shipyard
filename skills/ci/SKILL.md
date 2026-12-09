@@ -47,7 +47,8 @@ retention and manual cause/private-corpus collection remain separate.
 next action names a dated review HOLD on the current head. After the deadline,
 the action starts with `repair-deadline-exceeded`. When opening a PR against the
 default branch, `shipyard pr` warns about these overdue HOLDs on open PRs from
-the same session. Follow the existing CI, stack and release guidance for those
+the same session. It reports incomplete scans after eight PRs or 15 seconds
+of deadline checks. Follow the existing CI, stack and release guidance for those
 cases.
 
 A required check that went red for an infrastructure reason (a lost runner, a

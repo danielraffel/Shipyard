@@ -2042,13 +2042,26 @@ case "$*" in
 esac
 "#,
     );
+    assert_path_hold_record_age(&actions, "2026-11-16T19:10:00Z", true);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_path_hold_record_keeps_the_observed_age() {
+    let temp = tempfile::tempdir().expect("temp");
+    let actions = fake_gh(&temp, "echo 'HTTP 404: Not Found' >&2; exit 1");
+    assert_path_hold_record_age(&actions, "2026-11-16T19:50:00Z", false);
+}
+
+#[cfg(unix)]
+fn assert_path_hold_record_age(actions: &GitHubActions, since: &str, overdue: bool) {
     let policy = app_bound_policy(&["release-path-review"]);
     let mut pr = pr_with(462, &[], "BLOCKED", &json!([]));
     let mut hold = status(
         "release-path-review",
         "a HOLD names head aaaaaaaaaaaa (comment 6926025881)",
     );
-    hold.observed_at = Some(chrono::Utc::now().to_rfc3339());
+    hold.observed_at = Some("2026-11-16T19:50:00Z".to_owned());
     pr.fact.checks.push(hold);
     let observation = observation_for(pr.clone(), true);
     let mut reports = vec![PrReport {
@@ -2063,7 +2076,7 @@ esac
         required_checks: Vec::new(),
     }];
     blocked_on::annotate(
-        &actions,
+        actions,
         &observation,
         &policy,
         &StewardLedger::default(),
@@ -2072,9 +2085,17 @@ esac
         &mut reports,
     );
     let blocked = &reports[0].blocked;
-    assert_eq!(blocked.since.as_deref(), Some("2026-11-16T19:10:00Z"));
+    assert_eq!(blocked.since.as_deref(), Some(since));
     let action = &blocked.next_action.as_ref().expect("repair action").action;
-    assert!(action.starts_with("repair-deadline-exceeded"), "{action}");
+    assert_eq!(
+        action.starts_with("repair-deadline-exceeded"),
+        overdue,
+        "{action}"
+    );
+    if !overdue {
+        assert_eq!(blocked.since_source, Some("check_completed"));
+        assert!(!action.starts_with("Repair due "), "{action}");
+    }
 }
 
 /// Vellum #462, #506, #508: `release-path-review` red with "a HOLD names head
