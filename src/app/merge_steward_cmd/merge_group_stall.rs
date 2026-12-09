@@ -1111,7 +1111,7 @@ pub(super) fn annotate(pass: &StallPass, reports: &mut [PrReport]) {
                 .split(',')
                 .any(|part| part.starts_with("doomed_group_not_dequeued:"))
         }) {
-            report.blocked.blocked_on = "queued".to_owned();
+            "queued".clone_into(&mut report.blocked.blocked_on);
             report.blocked.blocked_detail = Some(format!(
                 "dequeue not confirmed: {}; the queue entry remains under observation",
                 report.error.as_deref().unwrap_or("intent unresolved")
@@ -2007,11 +2007,9 @@ pub(super) fn live_queue_identity(
     Ok((head, live_queue_entry(node)?))
 }
 
-fn matches_guarded_entry(
-    live: &Result<(String, Option<(String, String)>), String>,
-    head: &str,
-    expected_entry: (&str, &str),
-) -> bool {
+type QueueRead = Result<(String, Option<(String, String)>), String>;
+
+fn matches_guarded_entry(live: &QueueRead, head: &str, expected_entry: (&str, &str)) -> bool {
     live.as_ref().is_ok_and(|(current_head, entry)| {
         current_head.eq_ignore_ascii_case(head)
             && entry.as_ref().is_some_and(|(id, group)| {
@@ -2171,6 +2169,26 @@ impl Acts for GitHubActs<'_, '_> {
     }
 }
 
+/// Post one comment.
+pub(super) fn post_comment(
+    actions: &crate::cloud::GitHubActions,
+    repo: &str,
+    pr: u64,
+    body: &str,
+) -> Result<(), String> {
+    actions
+        .run_gh(&[
+            "api".to_owned(),
+            "--method".to_owned(),
+            "POST".to_owned(),
+            format!("repos/{repo}/issues/{pr}/comments"),
+            "-f".to_owned(),
+            format!("body={body}"),
+        ])
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod safety_tests {
     use super::*;
@@ -2293,24 +2311,4 @@ mod safety_tests {
         assert!(matches_guarded_entry(&before, HEAD, ("entry-a", GROUP)));
         assert!(!matches_guarded_entry(&after, HEAD, ("entry-a", GROUP)));
     }
-}
-
-/// Post one comment.
-pub(super) fn post_comment(
-    actions: &crate::cloud::GitHubActions,
-    repo: &str,
-    pr: u64,
-    body: &str,
-) -> Result<(), String> {
-    actions
-        .run_gh(&[
-            "api".to_owned(),
-            "--method".to_owned(),
-            "POST".to_owned(),
-            format!("repos/{repo}/issues/{pr}/comments"),
-            "-f".to_owned(),
-            format!("body={body}"),
-        ])
-        .map(|_| ())
-        .map_err(|error| error.to_string())
 }
