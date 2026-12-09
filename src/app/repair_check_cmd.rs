@@ -457,9 +457,8 @@ mod tests {
         latest_verdict(comments).and_then(unreadable_verdict_id)
     }
 
-    fn unchanged_verdict(_: &[String]) -> Result<String, String> {
-        Ok(r#"{"data":{"node":{"lastEditedAt":null}}}"#.to_owned())
-    }
+    const UNCHANGED_VERDICT: crate::head_approval::RunGh<'_> =
+        &|_| Ok(r#"{"data":{"node":{"lastEditedAt":null}}}"#.to_owned());
 
     fn compare_fixture(old: &str, head: &str) -> Value {
         serde_json::json!({"status": "ahead", "ahead_by": 1,
@@ -599,7 +598,7 @@ mod tests {
         assert_eq!(
             repair_check_with(
                 &read_with(json!([hold.clone()])),
-                &unchanged_verdict,
+                UNCHANGED_VERDICT,
                 "owner/repo",
                 &args,
                 true,
@@ -611,7 +610,7 @@ mod tests {
         for comments in [json!([]), json!([other])] {
             let error = repair_check_with(
                 &read_with(comments),
-                &unchanged_verdict,
+                UNCHANGED_VERDICT,
                 "owner/repo",
                 &args,
                 true,
@@ -630,7 +629,7 @@ mod tests {
         });
         let error = repair_check_with(
             &read_with(json!([edited, malformed])),
-            &unchanged_verdict,
+            UNCHANGED_VERDICT,
             "owner/repo",
             &args,
             true,
@@ -642,7 +641,7 @@ mod tests {
         assert_eq!(
             repair_check_with(
                 &read_with(json!([])),
-                &unchanged_verdict,
+                UNCHANGED_VERDICT,
                 "owner/repo",
                 &args,
                 true,
@@ -700,7 +699,7 @@ mod tests {
         assert_eq!(
             repair_check_with(
                 &read,
-                &unchanged_verdict,
+                UNCHANGED_VERDICT,
                 "owner/repo",
                 &args,
                 true,
@@ -719,7 +718,7 @@ mod tests {
         let mut output = Vec::new();
         repair_check_with(
             &read,
-            &unchanged_verdict,
+            UNCHANGED_VERDICT,
             "owner/repo",
             &args,
             false,
@@ -804,7 +803,7 @@ mod tests {
             };
             let error = repair_check_with(
                 &read,
-                &unchanged_verdict,
+                UNCHANGED_VERDICT,
                 "owner/repo",
                 &args,
                 true,
@@ -943,7 +942,7 @@ mod tests {
             let mut output = Vec::new();
             let result = repair_check_with(
                 &read,
-                &unchanged_verdict,
+                UNCHANGED_VERDICT,
                 "owner/repo",
                 &args,
                 true,
@@ -983,7 +982,7 @@ mod tests {
         };
         let error = repair_check_with(
             &read,
-            &unchanged_verdict,
+            UNCHANGED_VERDICT,
             "owner/repo",
             &args,
             true,

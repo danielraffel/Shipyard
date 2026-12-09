@@ -57,12 +57,11 @@ fn judge_with_hold(
     comments: &[Value],
     author: Option<&str>,
 ) -> (Option<ApprovalBlocker>, Option<super::HoldEvidence>) {
-    judge_with_edit_history(policy, head, reviews, comments, author, &unchanged)
+    judge_with_edit_history(policy, head, reviews, comments, author, UNCHANGED)
 }
 
-fn unchanged(_: &[String]) -> Result<String, String> {
-    Ok(json!({"data": {"node": {"lastEditedAt": null}}}).to_string())
-}
+const UNCHANGED: super::super::RunGh<'_> =
+    &|_| Ok(r#"{"data":{"node":{"lastEditedAt":null}}}"#.to_owned());
 
 fn judge_with_edit_history(
     policy: &ApprovalPolicy,
@@ -156,18 +155,28 @@ fn repair_evidence_requires_graphql_proof_for_hold_claim_and_marker() {
         "login": "shipyard-local[bot]", "type": "Bot"});
     let comments = [hold, claim, marker];
     for (node, edited_at, guidance, activity) in [
-        ("", None, Some(7), true),
-        ("IC_hold", Some("2026-10-31T10:00:00Z"), None, true),
-        ("IC_claim", Some("2026-10-31T10:01:00Z"), Some(7), false),
-        ("IC_marker", Some("2026-10-31T10:02:00Z"), Some(7), false),
-        ("IC_hold", None, None, true),
-        ("IC_claim", None, Some(7), false),
-        ("IC_marker", None, Some(7), false),
+        ("", None, Some(7), Some(true)),
+        ("IC_hold", Some("2026-10-31T10:00:00Z"), None, Some(true)),
+        (
+            "IC_claim",
+            Some("2026-10-31T10:01:00Z"),
+            Some(7),
+            Some(false),
+        ),
+        (
+            "IC_marker",
+            Some("2026-10-31T10:02:00Z"),
+            Some(7),
+            Some(false),
+        ),
+        ("IC_hold", None, None, Some(true)),
+        ("IC_claim", None, Some(7), None),
+        ("IC_marker", None, Some(7), None),
     ] {
         let read = |args: &[String]| {
             assert!(args.iter().any(|arg| arg.contains("lastEditedAt")));
             if args.last().unwrap() != &format!("id={node}") {
-                return unchanged(args);
+                return UNCHANGED(args);
             }
             let edited_at = edited_at.ok_or("edit history unavailable")?;
             Ok(json!({"data": {"node": {"lastEditedAt": edited_at}}}).to_string())
@@ -177,11 +186,7 @@ fn repair_evidence_requires_graphql_proof_for_hold_claim_and_marker() {
         assert!(matches!(blocker, Some(ApprovalBlocker::Held { .. })));
         let hold = hold.unwrap();
         assert_eq!(hold.repair_check_comment, guidance, "{node}: push guidance");
-        assert_eq!(
-            hold.repair_commented,
-            Some(activity),
-            "{node}: repair activity"
-        );
+        assert_eq!(hold.repair_commented, activity, "{node}: repair activity");
     }
 }
 
@@ -375,7 +380,7 @@ fn held_report_identifies_only_comments_repair_check_can_read() {
             {
                 Ok("2026-10-31T09:00:00Z".to_owned())
             } else if args.iter().any(|arg| arg == "id=IC_7") {
-                unchanged(args)
+                UNCHANGED(args)
             } else {
                 panic!("unexpected read: {args:?}");
             }
@@ -536,7 +541,7 @@ fn an_approval_older_than_the_head_commit_is_named() {
             reviews: &[],
             comments: &[],
             all_comments: std::slice::from_ref(&early),
-            run_gh: &unchanged,
+            run_gh: UNCHANGED,
         },
         &policy,
         None,
@@ -582,7 +587,7 @@ fn approved_and_not_required_heads_have_no_blocker() {
         reviews: &[],
         comments: &[],
         all_comments: &[],
-        run_gh: &unchanged,
+        run_gh: UNCHANGED,
     };
     let policy = by_default("Generous-Corp/pulp");
     assert_eq!(
@@ -598,7 +603,7 @@ fn ejection_cap_and_self_approval_map_to_their_own_tokens() {
         reviews: &[],
         comments: &[],
         all_comments: &[],
-        run_gh: &unchanged,
+        run_gh: UNCHANGED,
     };
     let policy = by_default("Generous-Corp/pulp");
     let cap = diagnose(

@@ -3127,29 +3127,7 @@ fn evaluate_events_by_source(
     verdict_records_checked(&reviews, &comments, policy)
         .map_err(|error| format!("PR #{pr}'s verdicts are unreadable: {error}"))?;
     let all_comments = comments.clone();
-    let comments = if comments.iter().any(|comment| {
-        comment
-            .get("body")
-            .and_then(Value::as_str)
-            .and_then(marker_verdict)
-            .is_some_and(|(_, marker_head)| marker_head.eq_ignore_ascii_case(head))
-    }) {
-        let created_at = run_gh(&[
-            "api".to_owned(),
-            format!("repos/{repo}/commits/{head}"),
-            "--jq".to_owned(),
-            ".commit.committer.date".to_owned(),
-        ])?
-        .trim()
-        .parse::<DateTime<Utc>>()
-        .map_err(|error| format!("head commit timestamp unreadable: {error}"))?;
-        comments
-            .into_iter()
-            .filter(|comment| at(comment).is_some_and(|comment_at| comment_at > created_at))
-            .collect()
-    } else {
-        comments
-    };
+    let comments = comments_after_head(run_gh, repo, head, comments)?;
     let events = verdict_audit_events(head, &reviews, &comments, policy, author);
     // The diagnosis of a refusal judges every record, voided ones included.
     let (judged_reviews, judged_comments) = (reviews.clone(), comments.clone());
@@ -3209,6 +3187,37 @@ fn evaluate_events_by_source(
         blocker
     };
     Ok((gate, events, blocker, hold))
+}
+
+fn comments_after_head(
+    run_gh: RunGh<'_>,
+    repo: &str,
+    head: &str,
+    comments: Vec<Value>,
+) -> Result<Vec<Value>, String> {
+    if comments.iter().any(|comment| {
+        comment
+            .get("body")
+            .and_then(Value::as_str)
+            .and_then(marker_verdict)
+            .is_some_and(|(_, marker_head)| marker_head.eq_ignore_ascii_case(head))
+    }) {
+        let created_at = run_gh(&[
+            "api".to_owned(),
+            format!("repos/{repo}/commits/{head}"),
+            "--jq".to_owned(),
+            ".commit.committer.date".to_owned(),
+        ])?
+        .trim()
+        .parse::<DateTime<Utc>>()
+        .map_err(|error| format!("head commit timestamp unreadable: {error}"))?;
+        Ok(comments
+            .into_iter()
+            .filter(|comment| at(comment).is_some_and(|comment_at| comment_at > created_at))
+            .collect())
+    } else {
+        Ok(comments)
+    }
 }
 
 /// One rollup member's gate ([`crate::rollup`]): this rule at its own exact

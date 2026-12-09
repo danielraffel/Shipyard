@@ -78,6 +78,7 @@ SYSTEM_WAIT = {
     "capacity_queued", "required_pending",
 }
 OWNER_STOP = {"excluded_label", "direct_merge_refused", "owner_decision"}
+HOLD_UNOBSERVED = {"deferred_pass_budget", "unknown", "unclassified", "approval_unread"}
 
 
 def classify(token, actor, stop):
@@ -735,21 +736,29 @@ class Issues:
 
     def upsert(self, f, st):
         n = st.get("issue")
+        it = None
+        if n and f["kind"] == "stale_hold":
+            it = self.api(f"repos/{self.repo}/issues/{n}")
+            if (it.get("number") != n or it.get("state") not in ("open", "closed")
+                    or (it.get("body") or "").partition("\n")[0] != self.marker(f["key"])):
+                raise RuntimeError("retained HOLD issue could not be verified")
         if not n:
             it = self.find(f["key"])
             if it:
                 n = it["number"]
-                if it.get("state") == "closed":
-                    endpoint = f"repos/{self.repo}/issues/{n}"
-                    if f["kind"] == "stale_hold":
-                        body = self.body(f, st)
-                        self.api(endpoint, "-X", "PATCH", "-f", "state=open", "-f", f"body={body}")
-                        reopened = self.api(endpoint)
-                        if (reopened.get("number") != n or reopened.get("state") != "open"
-                                or reopened.get("body") != body):
-                            raise RuntimeError("reopened HOLD issue could not be verified")
-                        return n
-                    self.api(endpoint, "-X", "PATCH", "-f", "state=open")
+        if it and it.get("state") == "closed":
+            endpoint = f"repos/{self.repo}/issues/{n}"
+            if f["kind"] == "stale_hold":
+                if not (f.get("latest_tick_readable") and f["hold_prs"]):
+                    return n
+                body = self.body(f, st)
+                self.api(endpoint, "-X", "PATCH", "-f", "state=open", "-f", f"body={body}")
+                reopened = self.api(endpoint)
+                if (reopened.get("number") != n or reopened.get("state") != "open"
+                        or reopened.get("body") != body):
+                    raise RuntimeError("reopened HOLD issue could not be verified")
+                return n
+            self.api(endpoint, "-X", "PATCH", "-f", "state=open")
         if not n:
             r = self.api(f"repos/{self.repo}/issues", "-f", f"title=drain-watch: {f['key']}",
                          "-f", f"body={self.body(f, st)}", "-f", f"labels[]={LABEL}")
@@ -798,7 +807,7 @@ def collect(a, now, state):
     state["_stuck_open"] = stuck_open(per_repo, now)
     state["_hold_unobserved_prs"] = {
         repo: {pr for pr, row in rows.items() if isinstance(pr, int)
-               and (row["deferred"] or row["token"] in ("deferred_pass_budget", "unknown"))}
+               and (row["deferred"] or row["token"] in HOLD_UNOBSERVED)}
         for repo, ticks in per_repo.items()
         for t_last, rows in ticks[-1:]
         if rows is not None and now - t_last <= TICK_FRESH
@@ -930,6 +939,8 @@ def run(a, now=None, issues=None):
         if new:
             st = findings_state[f["key"]] = {"first_seen": now.isoformat(timespec="seconds"), "runs": 0,
                                              "absent": 0, "occurrences": 0, "issue": None, "issue_updated": 0}
+        if f["kind"] == "stale_hold" and st.get("absent"):
+            st["issue_updated"] = 0
         st["runs"] += 1
         st["absent"] = 0
         st["occurrences"] += f.get("occurrences", 1)

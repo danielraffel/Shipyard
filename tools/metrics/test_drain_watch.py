@@ -356,6 +356,65 @@ class DetectionTests(Base):
         self.assertEqual(self.store()["issues"][0]["state"], "closed")
         self.assertNotIn(key, self.state()["findings"])
 
+    def test_unclassified_hold_census_preserves_the_alert(self):
+        self.assert_unread_hold_census_preserves_the_alert("unclassified")
+
+    def test_unread_approval_census_preserves_the_alert(self):
+        self.assert_unread_hold_census_preserves_the_alert("approval_unread")
+
+    def assert_unread_hold_census_preserves_the_alert(self, token):
+        issue, tick, command = self.open_actionable_hold_issue()
+        key = f"stale_hold:{REPO}"
+        tick["repos"][0]["prs"][0]["blocked_on"] = token
+        for minute in range(1, dw.CLEAR_RUNS + 1):
+            later = NOW + dt.timedelta(minutes=minute)
+            (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps(tick))
+            self.run_once(later)
+
+        updated, = self.store()["issues"]
+        self.assertEqual(updated["number"], issue["number"])
+        self.assertEqual(updated["state"], "open")
+        self.assertIn("HOLD status could not be verified", updated["body"])
+        self.assertNotIn(command, updated["body"])
+        self.assertEqual(self.state()["findings"][key]["absent"], 0)
+
+    def test_retained_hold_issue_reopens_after_close_and_restart(self):
+        issue, tick, command = self.open_actionable_hold_issue()
+        key = f"stale_hold:{REPO}"
+        for minute in range(1, dw.CLEAR_RUNS):
+            later = NOW + dt.timedelta(minutes=minute)
+            self.tick(later, [])
+            self.run_once(later)
+
+        api = dw.Issues.api
+
+        def exit_after_close(issues, *args):
+            result = api(issues, *args)
+            if "state=closed" in args:
+                raise SystemExit("interrupted after closing")
+            return result
+
+        later += dt.timedelta(minutes=1)
+        self.tick(later, [])
+        with patch.object(dw.Issues, "api", autospec=True, side_effect=exit_after_close):
+            with self.assertRaises(SystemExit):
+                self.run_once(later)
+        self.assertEqual(self.store()["issues"][0]["state"], "closed")
+        self.assertEqual(self.state()["findings"][key]["issue"], issue["number"])
+
+        later += dt.timedelta(minutes=1)
+        (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps(tick))
+        self.run_once(later)
+        self.run_once(later)
+        db = self.store()
+        updated, = db["issues"]
+        self.assertEqual(updated["number"], issue["number"])
+        self.assertEqual(updated["state"], "open")
+        self.assertIn(command, updated["body"])
+        self.assertNotIn("pending", self.state()["findings"][key])
+        reopen, = [i for i, call in enumerate(db["calls"]) if "state=open" in call]
+        self.assertEqual(db["calls"][reopen + 1], [db["calls"][reopen][0]])
+
     def test_lost_hold_issue_create_response_reconciles_on_restart(self):
         key = f"stale_hold:{REPO}"
         tick, command = self.actionable_hold_tick()

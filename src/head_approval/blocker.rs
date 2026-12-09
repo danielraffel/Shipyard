@@ -8,6 +8,7 @@
 //! steward reports them apart. The diagnosis uses the gate's records and
 //! checks edit history for eligible repair evidence.
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -127,7 +128,8 @@ impl ApprovalBlocker {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct HoldEvidence {
     pub head: String,
-    /// Whether the gate saw a repair comment. Absent for ledger-only HOLDs.
+    /// Whether a repair comment was verified. Absent when evidence is unreadable
+    /// or the HOLD comes only from the ledger.
     pub repair_commented: Option<bool>,
     pub repair_check_comment: Option<u64>,
     pub ledger_posted_at: Option<String>,
@@ -211,13 +213,13 @@ pub(super) fn not_approved(
         });
         *hold_evidence = Some(HoldEvidence {
             head: head.to_owned(),
-            repair_commented: Some(has_repair_comment(
+            repair_commented: repair_comment_activity(
                 head,
                 hold,
                 records.all_comments,
                 author,
                 records.run_gh,
-            )),
+            ),
             repair_check_comment,
             ledger_posted_at: None,
         });
@@ -276,59 +278,96 @@ pub(super) fn not_approved(
     ApprovalBlocker::NoVerdict
 }
 
-fn has_repair_comment(
+fn repair_comment_activity(
     head: &str,
     hold: &Value,
     comments: &[Value],
     author: Option<&str>,
     run_gh: super::RunGh<'_>,
-) -> bool {
-    let Some(posted) = at(hold) else { return false };
-    comments.iter().any(|comment| {
+) -> Option<bool> {
+    let Some(posted) = at(hold) else {
+        return Some(false);
+    };
+    any_verified_activity(comments.iter().map(|comment| {
         let marker_matches = comment
             .get("body")
             .and_then(Value::as_str)
             .and_then(repair_comment_head)
             .is_some_and(|named| named.eq_ignore_ascii_case(head));
         if !marker_matches {
-            return false;
+            return Some(false);
         }
         let Some(who) = login(comment).filter(|who| !who.is_empty()) else {
-            return false;
+            return Some(false);
         };
         let Some(marked_at) = at(comment) else {
-            return false;
+            return Some(false);
         };
         if marked_at <= posted
             || !matches!(super::comment_edit_stamps(comment), Ok(Some((created, updated)))
             if created == updated && created > posted)
         {
-            return false;
+            return Some(false);
         }
         let is_author = !is_fleet_author(who)
             && author.is_some_and(|author| normalized_login(author) == normalized_login(who));
-        let is_claimant = || {
-            let prior: Vec<Value> = comments
-                .iter()
-                .filter(|record| at(record).is_some_and(|time| time <= marked_at))
-                .cloned()
-                .collect();
-            crate::work_claim::held_claims_in_records(&prior)
-                .iter()
-                .filter(|claim| claim.direct && claim.comment_id > 0)
-                .filter(|claim| claim.expires(None).is_some_and(|until| until > marked_at))
-                .any(|claim| {
-                    prior.iter().any(|record| {
-                        record.get("id").and_then(Value::as_u64) == Some(claim.comment_id)
-                            && at(record).is_some_and(|claimed_at| claimed_at < marked_at)
-                            && same_repair_claimant(record, comment, who)
-                            && matches!(super::comment_was_edited(run_gh, record), Ok(false))
-                    })
-                })
+        let attribution = if is_author {
+            Some(true)
+        } else {
+            repair_claim_activity(comments, comment, who, marked_at, run_gh)
         };
-        (is_author || is_claimant())
-            && matches!(super::comment_was_edited(run_gh, comment), Ok(false))
-    })
+        if attribution == Some(false) {
+            return Some(false);
+        }
+        match super::comment_was_edited(run_gh, comment) {
+            Ok(true) => Some(false),
+            Ok(false) => attribution,
+            Err(_) => None,
+        }
+    }))
+}
+
+fn repair_claim_activity(
+    comments: &[Value],
+    marker: &Value,
+    who: &str,
+    marked_at: DateTime<Utc>,
+    run_gh: super::RunGh<'_>,
+) -> Option<bool> {
+    let prior: Vec<Value> = comments
+        .iter()
+        .filter(|record| at(record).is_some_and(|time| time <= marked_at))
+        .cloned()
+        .collect();
+    let claims = crate::work_claim::held_claims_in_records(&prior);
+    let eligible = claims
+        .iter()
+        .filter(|claim| claim.direct && claim.comment_id > 0)
+        .filter(|claim| claim.expires(None).is_some_and(|until| until > marked_at))
+        .flat_map(|claim| {
+            prior.iter().filter(move |record| {
+                record.get("id").and_then(Value::as_u64) == Some(claim.comment_id)
+                    && at(record).is_some_and(|claimed_at| claimed_at < marked_at)
+                    && same_repair_claimant(record, marker, who)
+            })
+        });
+    any_verified_activity(eligible.map(|record| {
+        super::comment_was_edited(run_gh, record)
+            .ok()
+            .map(|edited| !edited)
+    }))
+}
+
+fn any_verified_activity(evidence: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    let mut activity = Some(false);
+    for observed in evidence {
+        match observed {
+            Some(true) => return Some(true),
+            Some(false) => (),
+            None => activity = None,
+        }
+    }
+    activity
 }
 
 fn same_repair_claimant(claim: &Value, comment: &Value, who: &str) -> bool {
