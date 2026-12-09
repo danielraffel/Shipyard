@@ -360,7 +360,11 @@ impl Pass {
 
     /// The distinct checks with an episode this pass.
     pub(super) fn episode_checks(&self) -> BTreeSet<String> {
-        self.marks.values().map(|mark| mark.check.clone()).collect()
+        self.status
+            .groups
+            .iter()
+            .map(|group| group.check.clone())
+            .collect()
     }
 
     /// Mark each member's row and return the report section. `base` holds the
@@ -380,7 +384,9 @@ impl Pass {
                 // The base is fine, so this failure is the pull request's own.
                 mark.repair_skip = false;
             }
-            if let Some(next) = report.blocked.next_action.as_mut() {
+            if let Some(next) = report.blocked.next_action.as_mut()
+                && (mark.base != BaseCheck::Green || !next.is_derived_repair())
+            {
                 next.action = advice(&mark);
             }
             report.blocked.red_everywhere = Some(mark);

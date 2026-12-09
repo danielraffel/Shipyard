@@ -2580,13 +2580,24 @@ pub(super) fn pr_next_action_snapshot_for_base(
     let observation =
         observation::observe_pull_request(actions, &settings, observation_base, &row)?;
     let (pr, merge_state, required_contexts, errors) =
-        single_pr_dry_run(actions, state_dir, global_dir, &observation, number)?;
+        single_pr_dry_run(actions, state_dir, global_dir, &observation, &base, number)?;
+    extend_pr_action_snapshot(&mut snapshot, &pr, merge_state, required_contexts, errors)?;
+    Ok(snapshot)
+}
+
+fn extend_pr_action_snapshot(
+    snapshot: &mut Value,
+    pr: &PrReport,
+    merge_state: String,
+    required_contexts: Vec<String>,
+    errors: Vec<String>,
+) -> Result<(), String> {
     let actionable = pr
         .blocked
         .next_action
         .as_ref()
         .is_some_and(next_action::NextAction::actionable);
-    let value = serde_json::to_value(&pr).map_err(|error| error.to_string())?;
+    let value = serde_json::to_value(pr).map_err(|error| error.to_string())?;
     if let (Some(target), Some(fields)) = (snapshot.as_object_mut(), value.as_object()) {
         for (key, field) in fields {
             target.insert(key.clone(), field.clone());
@@ -2599,7 +2610,7 @@ pub(super) fn pr_next_action_snapshot_for_base(
         );
         target.insert("pass_errors".to_owned(), Value::from(errors));
     }
-    Ok(snapshot)
+    Ok(())
 }
 
 /// The dry-run admission pass over a one-row observation: the row for
@@ -2611,11 +2622,12 @@ fn single_pr_dry_run(
     state_dir: &Path,
     global_dir: &Path,
     observation: &RepoObservation,
+    base: &str,
     number: u64,
 ) -> Result<(PrReport, String, Vec<String>, Vec<String>), String> {
     let ledger_path = state_dir.join("merge-steward.json");
     let mut ledger = load_ledger(&ledger_path).map_err(|error| error.message().to_owned())?;
-    let args = single_repo_args(&observation.repo, &observation.base, false);
+    let args = single_repo_args(&observation.repo, base, false);
     let (report, _, _) = apply_repo_plan(
         actions,
         &args,

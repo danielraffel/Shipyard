@@ -679,34 +679,65 @@ pub(super) fn apply_repo_plan(
     // Mark the member rows of this pass's red-everywhere episodes, computed
     // before the PR mutations above.
     // One tip read per episode check that the base-poison pass did not read.
-    let red_everywhere_base: std::collections::BTreeMap<String, super::red_everywhere::BaseCheck> =
-        red_everywhere_pass
-            .episode_checks()
-            .into_iter()
-            .map(|check| {
-                let tip = base_poison
-                    .as_ref()
-                    .and_then(|poison| poison.tip.get(&check).cloned())
-                    .unwrap_or_else(|| {
-                        super::base_poison::read_tip(
-                            &|argv: &[String]| {
-                                actions.run_gh(argv).map_err(|error| error.to_string())
-                            },
-                            &observation.repo,
-                            &observation.base,
-                            &check,
-                            observation
-                                .required_checks
-                                .iter()
-                                .find(|rule| rule.context == check)
-                                .and_then(|rule| rule.app_id),
-                        )
-                    });
-                (check, super::red_everywhere::BaseCheck::from_tip(&tip))
-            })
-            .collect();
+    let mut red_everywhere_base: std::collections::BTreeMap<
+        String,
+        super::red_everywhere::BaseCheck,
+    > = red_everywhere_pass
+        .episode_checks()
+        .into_iter()
+        .map(|check| {
+            let tip = base_poison
+                .as_ref()
+                .and_then(|poison| poison.tip.get(&check).cloned())
+                .unwrap_or_else(|| {
+                    super::base_poison::read_tip(
+                        &|argv: &[String]| actions.run_gh(argv).map_err(|error| error.to_string()),
+                        &observation.repo,
+                        &observation.base,
+                        &check,
+                        observation
+                            .required_checks
+                            .iter()
+                            .find(|rule| rule.context == check)
+                            .and_then(|rule| rule.app_id),
+                    )
+                });
+            (check, super::red_everywhere::BaseCheck::from_tip(&tip))
+        })
+        .collect();
+    // A one-row read cannot recreate a cross-PR episode. Check the base's
+    // live result for its failed required contexts before giving repair advice.
+    if let [observed] = observation.prs.as_slice() {
+        // A stack can use the default review policy and still inherit its parent’s failures.
+        let health_base = crate::pr::url_encode(&args.base);
+        for required in super::next_action::actionable_required_failures(&observed.fact, &policy) {
+            red_everywhere_base
+                .entry(required.context.clone())
+                .or_insert_with(|| {
+                    let tip = super::base_poison::read_tip(
+                        &|argv| actions.run_gh(argv).map_err(|error| error.to_string()),
+                        &observation.repo,
+                        &health_base,
+                        &required.context,
+                        required.app_id,
+                    );
+                    if tip.sha.is_some() {
+                        super::red_everywhere::BaseCheck::from_tip(&tip)
+                    } else {
+                        super::red_everywhere::BaseCheck::Unknown
+                    }
+                });
+        }
+    }
     let red_everywhere_status = red_everywhere_pass.annotate(&mut reports, &red_everywhere_base);
-    annotate_required_red_deadlines(observation, &policy, ledger, &mut reports);
+    annotate_required_red_deadlines(
+        observation,
+        &policy,
+        ledger,
+        &mut reports,
+        &red_everywhere_status,
+        &red_everywhere_base,
+    );
     // Flake-classified ejections decided by the enqueue path above, each
     // signature's root cause, and (under apply) its one issue.
     let flake_requeue_status = super::flake_requeue::finish(
@@ -1428,20 +1459,18 @@ pub(super) fn annotate_required_red_deadlines(
     policy: &StewardPolicy,
     ledger: &StewardLedger,
     reports: &mut [PrReport],
+    episodes: &super::red_everywhere::RepoStatus,
+    base_checks: &std::collections::BTreeMap<String, super::red_everywhere::BaseCheck>,
 ) {
+    use super::red_everywhere::BaseCheck;
+
     let now_epoch = Utc::now().timestamp();
+    let solo = observation.prs.len() == 1;
     for report in reports {
-        let Some(red) = report.blocked.blocked_on.strip_prefix("required_failed:") else {
+        let action_is_required_red = report.blocked.blocked_on.starts_with("required_failed:");
+        if !action_is_required_red && report.blocked.blocked_on != "required_pending" {
             continue;
-        };
-        let shared = report
-            .blocked
-            .red_everywhere
-            .as_ref()
-            .filter(|mark| mark.base != super::red_everywhere::BaseCheck::Green);
-        let base_check = shared
-            .filter(|mark| mark.base == super::red_everywhere::BaseCheck::Red)
-            .map(|mark| mark.check.as_str());
+        }
         let Some(observed) = observation
             .prs
             .iter()
@@ -1449,61 +1478,82 @@ pub(super) fn annotate_required_red_deadlines(
         else {
             continue;
         };
-        let retry_owned = |name: &str| {
-            let Some(check_id) = policy
-                .required_checks
-                .iter()
-                .find(|required| required.context == name)
-                .and_then(|required| {
-                    crate::merge_steward::selected_required_check(&observed.fact.checks, required)
-                })
-                .and_then(|check| check.check_id)
+        let number = report.number;
+        let shared = report
+            .blocked
+            .red_everywhere
+            .as_ref()
+            .filter(|mark| mark.base != BaseCheck::Green);
+        let is_base_red = |required: &RequiredCheck| {
+            shared.is_some_and(|mark| mark.base == BaseCheck::Red && mark.check == required.context)
+                || (base_checks.get(&required.context) == Some(&BaseCheck::Red)
+                    && (solo
+                        || episodes.groups.iter().any(|group| {
+                            group.check == required.context && group.prs.contains(&number)
+                        })))
+        };
+        let retry_owned = |required: &RequiredCheck| {
+            let Some(check_id) =
+                crate::merge_steward::selected_required_check(&observed.fact.checks, required)
+                    .and_then(|check| check.check_id)
             else {
                 return false;
             };
             let key = super::infra_rerun::record_key(
                 &observation.repo,
-                report.number,
+                number,
                 &report.head_sha,
-                name,
+                &required.context,
             );
             super::infra_rerun::recorded_retry(ledger.infra_reruns.get(&key), check_id, now_epoch)
         };
-        let has_independent_failure = |shared_check: &str| {
-            red.split(',').any(|check| {
-                check != shared_check
-                    && !retry_owned(check)
-                    && policy.required_checks.iter().any(|required| {
-                        required.context == check
-                            && super::next_action::author_red_check(
-                                &observed.fact,
-                                policy,
-                                required,
-                            )
-                    })
-            })
-        };
-        if base_check.is_some_and(|check| !has_independent_failure(check)) {
+        let failures = super::next_action::actionable_required_failures(&observed.fact, policy);
+        if failures.is_empty() {
             continue;
         }
-        if base_check.is_none()
-            && !red.is_empty()
+        if action_is_required_red
             && report.blocked.held_by.is_none()
-            && red.split(',').all(retry_owned)
+            && failures.iter().all(|required| retry_owned(required))
+            && !failures.iter().any(|required| is_base_red(required))
         {
             report.blocked.next_action = Some(super::next_action::NextAction::infra_rerun());
-        } else if let Some(next) = &mut report.blocked.next_action {
-            if let Some(mark) = shared.filter(|mark| has_independent_failure(&mark.check)) {
-                next.action = super::red_everywhere::independent_advice(
-                    mark,
-                    &observation.repo,
-                    report.number,
+            continue;
+        }
+        let Some(next) = &mut report.blocked.next_action else {
+            continue;
+        };
+        let independent =
+            |required: &RequiredCheck| !is_base_red(required) && !retry_owned(required);
+        if solo && failures.iter().all(|required| is_base_red(required)) && action_is_required_red {
+            next.action = format!(
+                "The base also fails the required check for PR {number}. Check the base failure before making a repair."
+            );
+            continue;
+        }
+        if action_is_required_red {
+            if let Some(mark) = shared.filter(|mark| {
+                failures
+                    .iter()
+                    .any(|required| required.context != mark.check && independent(required))
+            }) {
+                next.action =
+                    super::red_everywhere::independent_advice(mark, &observation.repo, number);
+            }
+            if solo
+                && failures.iter().any(|required| {
+                    independent(required)
+                        && base_checks.get(&required.context) == Some(&BaseCheck::Unknown)
+                })
+            {
+                next.action = format!(
+                    "Base health could not be read. Check the base before repairing. {}",
+                    next.action
                 );
             }
-            super::next_action::date_required_red(next, &observed.fact, policy, |name| {
-                Some(name) == base_check || retry_owned(name)
-            });
         }
+        super::next_action::date_required_red(next, &observed.fact, policy, |rule| {
+            !independent(rule)
+        });
     }
 }
 

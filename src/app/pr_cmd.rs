@@ -1107,22 +1107,8 @@ pub(super) fn repair_deadline_warning(repo: &str, number: u64, snapshot: &Value)
     if snapshot.get("state")?.as_str()? != "OPEN" || !action.starts_with(REPAIR_DEADLINE_EXCEEDED) {
         return None;
     }
-    let has_base_diagnosis = snapshot
-        .pointer("/red_everywhere/base")
-        .and_then(Value::as_str)
-        .is_some();
-    let base_advice = if !has_base_diagnosis
-        && snapshot
-            .get("blocked_on")
-            .and_then(Value::as_str)
-            .is_some_and(|token| token.starts_with("required_failed:"))
-    {
-        " Before pushing, check whether the base shares the failure."
-    } else {
-        ""
-    };
     Some(format!(
-        "▸ https://github.com/{repo}/pull/{number} {action}{base_advice}"
+        "▸ https://github.com/{repo}/pull/{number} {action}"
     ))
 }
 
@@ -1284,7 +1270,6 @@ mod tests {
         let mut ci = overdue.clone();
         ci["blocked_on"] = Value::from("required_failed:macos");
         let warning = repair_deadline_warning("owner/repo", 42, &ci).expect("CI warning");
-        assert!(warning.contains("check whether the base shares the failure"));
         assert!(warning.contains("Fix it."));
         for (state, action) in [
             ("MERGED", "repair-deadline-exceeded"),

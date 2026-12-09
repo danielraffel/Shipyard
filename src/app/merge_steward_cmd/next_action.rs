@@ -196,6 +196,10 @@ impl NextAction {
         )
     }
 
+    pub(super) fn is_derived_repair(&self) -> bool {
+        self.action.starts_with("Derived-file drift only: ")
+    }
+
     pub(super) fn infra_rerun() -> Self {
         Self::new(
             Actor::Steward,
@@ -360,21 +364,29 @@ pub(super) fn author_red_check(
     !review_pending
 }
 
+pub(super) fn actionable_required_failures<'a>(
+    pr: &StewardPullRequest,
+    policy: &'a StewardPolicy,
+) -> Vec<&'a crate::merge_steward::RequiredCheck> {
+    let red = crate::merge_steward::failed_required_contexts(pr, policy);
+    policy
+        .required_checks
+        .iter()
+        .filter(|required| {
+            red.contains(&required.label()) && author_red_check(pr, policy, required)
+        })
+        .collect()
+}
+
 pub(super) fn date_required_red(
     next: &mut NextAction,
     pr: &StewardPullRequest,
     policy: &StewardPolicy,
-    retry_owned: impl Fn(&str) -> bool,
+    excluded: impl Fn(&crate::merge_steward::RequiredCheck) -> bool,
 ) {
-    let red = crate::merge_steward::failed_required_contexts(pr, policy);
-    let start = policy
-        .required_checks
-        .iter()
-        .filter(|required| {
-            red.contains(&required.label())
-                && author_red_check(pr, policy, required)
-                && !retry_owned(&required.context)
-        })
+    let start = actionable_required_failures(pr, policy)
+        .into_iter()
+        .filter(|required| !excluded(required))
         .filter_map(|required| crate::merge_steward::selected_required_check(&pr.checks, required))
         .filter_map(|check| {
             match check.source {
@@ -961,7 +973,7 @@ mod tests {
             });
         }
         let mut next = NextAction::new(Actor::Author, "Diagnose the code failure.".to_owned());
-        date_required_red(&mut next, &pr, &policy, |name| name == "macos");
+        date_required_red(&mut next, &pr, &policy, |rule| rule.context == "macos");
         assert!(next.action.contains("due 2026-11-01T09:55:00Z"), "{next:?}");
     }
 
