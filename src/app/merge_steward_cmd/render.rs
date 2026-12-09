@@ -97,6 +97,16 @@ pub(super) fn render_report<W: Write>(
                     .join(",")
             )
             .map_err(|error| io_failure(&error))?;
+        }
+        for row in &repo.ci_health {
+            writeln!(stdout, "  overdue: {} {}", row.condition, row.detail)
+                .map_err(|error| io_failure(&error))?;
+        }
+        for diagnostic in &repo.ci_health_diagnostics {
+            writeln!(stdout, "  ci-health diagnostic: {diagnostic}")
+                .map_err(|error| io_failure(&error))?;
+        }
+        if let Some(dwell) = &repo.dwell {
             for row in &dwell.overdue {
                 if let Some(reason) = &row.page_undelivered {
                     writeln!(
@@ -107,14 +117,6 @@ pub(super) fn render_report<W: Write>(
                     .map_err(|error| io_failure(&error))?;
                 }
             }
-        }
-        for row in &repo.ci_health {
-            writeln!(stdout, "  overdue: {} {}", row.condition, row.detail)
-                .map_err(|error| io_failure(&error))?;
-        }
-        for diagnostic in &repo.ci_health_diagnostics {
-            writeln!(stdout, "  ci-health diagnostic: {diagnostic}")
-                .map_err(|error| io_failure(&error))?;
         }
         writeln!(
             stdout,
