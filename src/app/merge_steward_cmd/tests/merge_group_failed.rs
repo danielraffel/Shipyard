@@ -1081,15 +1081,15 @@ fn pre_dispatch_read_requires_graphql_success_and_exact_entry_identity() {
             "errors" => unread["errors"] = serde_json::json!([{"message":"partial result"}]),
             "head" => {
                 unread["data"]["repository"]["pullRequest"]["headRefOid"] =
-                    serde_json::json!("short")
+                    serde_json::json!("short");
             }
             "id" => {
                 unread["data"]["repository"]["pullRequest"]["mergeQueueEntry"]["id"] =
-                    serde_json::Value::Null
+                    serde_json::Value::Null;
             }
             "group" => {
                 unread["data"]["repository"]["pullRequest"]["mergeQueueEntry"]["headCommit"]["oid"] =
-                    serde_json::json!("short")
+                    serde_json::json!("short");
             }
             _ => unreachable!(),
         }
