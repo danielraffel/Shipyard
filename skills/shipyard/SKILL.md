@@ -6539,6 +6539,9 @@ default dry-run with a merge queue, typo keeps dry-run in
 guarded read verifies the PR head, queue entry, and current required check
 and App binding. An absent context requires the same full set of required
 check and App bindings used to decide whether its producer was independent.
+The guard rereads the group's checks, statuses, and workflow runs without
+caches. The context must remain absent, with the same independent failed
+producer and run attempt.
 A reported failure also requires live `ALLGREEN` grouping,
 a fresh result, and the same queue prefix. Each path checks the entry identity
 again after its policy and result reads, then calls the shared guarded dequeue

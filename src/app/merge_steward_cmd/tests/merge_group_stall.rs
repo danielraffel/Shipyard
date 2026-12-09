@@ -53,6 +53,7 @@ fn run(
 ) -> GroupRun {
     GroupRun {
         id,
+        attempt: Some(1),
         suite_id: None,
         workflow_id: None,
         name: name.to_owned(),
@@ -261,7 +262,8 @@ fn doomed_pass(mode: PoisonHold) -> StallPass {
     );
     StallPass {
         mode,
-        observed_required: required().into_iter().collect(),
+        observed_required: required(),
+        producers: BTreeMap::new(),
         entries: BTreeMap::from([(
             406,
             Entry {
@@ -1244,6 +1246,7 @@ fn a_group_whose_workflows_never_started_is_reported_after_the_wait_and_never_do
 fn a_run_without_a_workflow_key_is_never_superseded() {
     let keyless = |id: u64, conclusion: &str| GroupRun {
         id,
+        attempt: Some(1),
         suite_id: None,
         workflow_id: None,
         name: String::new(),

@@ -135,6 +135,7 @@ pub(super) struct ContextResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GroupRun {
     pub(super) id: u64,
+    pub(super) attempt: Option<u64>,
     pub(super) suite_id: Option<u64>,
     pub(super) workflow_id: Option<u64>,
     /// Workflow name.
@@ -185,6 +186,8 @@ pub(super) struct FailedProducer {
     /// The failing result is a commit status, not a check run (no job log).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) status: bool,
+    #[serde(skip)]
+    producer_run: Option<Box<GroupRun>>,
 }
 
 /// The verdict on one group head.
@@ -281,6 +284,7 @@ pub(super) fn failed_required(
             return None;
         }
         Some(FailedProducer {
+            producer_run: None,
             context: rule.context.clone(),
             run_id: failed.id,
             workflow: failed.name.clone(),
@@ -521,6 +525,7 @@ pub(super) fn judge(
                         && independent_producer(run, facts, required)
                 })
                 .map(|run| FailedProducer {
+                    producer_run: Some(Box::new(run.clone())),
                     context: rule.context.clone(),
                     run_id: run.id,
                     workflow: run.name.clone(),
@@ -600,6 +605,10 @@ pub(super) fn read_group(
                 .get("id")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| "a workflow run had no id".to_owned())?,
+            attempt: row
+                .get("run_attempt")
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0),
             suite_id: row
                 .get("check_suite_id")
                 .and_then(Value::as_u64)
@@ -799,7 +808,9 @@ pub(super) struct AheadGroup {
 pub(super) struct StallPass {
     pub(super) mode: PoisonHold,
     #[serde(skip)]
-    pub(super) observed_required: BTreeSet<RequiredCheck>,
+    pub(super) observed_required: Vec<RequiredCheck>,
+    #[serde(skip)]
+    pub(super) producers: BTreeMap<String, String>,
     pub(super) entries: BTreeMap<u64, Entry>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) other_doomed: BTreeMap<u64, Vec<FailedProducer>>,
@@ -998,7 +1009,8 @@ pub(super) fn observe(
 ) -> StallPass {
     let mut pass = StallPass {
         mode,
-        observed_required: observation.required_checks.iter().cloned().collect(),
+        observed_required: observation.required_checks.clone(),
+        producers: producers.clone(),
         ..StallPass::default()
     };
     if !observation.merge_queue {
@@ -1701,7 +1713,8 @@ pub(super) struct DequeueTarget<'a> {
     pub(super) entry_id: &'a str,
     pub(super) entry: &'a Entry,
     pub(super) failed: &'a FailedProducer,
-    observed_required: &'a BTreeSet<RequiredCheck>,
+    observed_required: &'a [RequiredCheck],
+    producers: &'a BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1744,6 +1757,9 @@ pub(super) trait Acts {
     /// Read a group head's check runs and statuses again ([`read_results`]).
     fn read_results(&self, _sha: &str) -> Result<Vec<ContextResult>, String> {
         Err("no reader".to_owned())
+    }
+    fn read_group(&self, _sha: &str, _required: &[RequiredCheck]) -> Result<GroupFacts, String> {
+        Err("no group reader".to_owned())
     }
     fn queue_prefix_matches(&self, _entry: &Entry, _entry_id: &str) -> bool {
         false
@@ -1935,6 +1951,7 @@ pub(super) fn decide(
                     entry,
                     failed,
                     observed_required: &pass.observed_required,
+                    producers: &pass.producers,
                 },
                 removal_reason(failed),
                 &intent_id,
@@ -2387,7 +2404,8 @@ pub(super) fn guarded_dequeue_refusal(
         ));
     }
     if !target.failed.reported
-        && required.into_iter().collect::<BTreeSet<_>>() != *target.observed_required
+        && required.iter().collect::<BTreeSet<_>>()
+            != target.observed_required.iter().collect::<BTreeSet<_>>()
     {
         return Some("guarded required check inventory changed for the absent context".to_owned());
     }
@@ -2403,6 +2421,27 @@ pub(super) fn guarded_dequeue_refusal(
     if target.failed.reported {
         return rejudge(acts, target.entry, target.failed, target.entry_id)
             .map(|error| format!("guarded check re-read before the dequeue: {error}"));
+    }
+    let facts = match acts.read_group(&target.entry.group_sha, target.observed_required) {
+        Ok(facts) => facts,
+        Err(error) => return Some(format!("guarded group re-read failed: {error}")),
+    };
+    // GitHub keeps the workflow run ID across reruns.
+    let identified_attempt = target
+        .failed
+        .producer_run
+        .as_ref()
+        .is_some_and(|run| run.id > 0 && run.suite_id.is_some() && run.attempt.is_some());
+    if !identified_attempt
+        || !matches!(
+            judge(&facts, target.observed_required, target.producers, None, Utc::now()),
+            Verdict::Stalled { doomed: Some(ref failed), .. } if failed == target.failed
+        )
+    {
+        return Some(format!(
+            "guarded absent context or its failed producer changed or could not be verified for `{}`",
+            target.failed.context
+        ));
     }
     let live = acts.reread(pr);
     (!matches_guarded_entry(&live, &target.entry.pr_head, expected))
@@ -2456,6 +2495,16 @@ impl Acts for GitHubActs<'_, '_> {
 
     fn read_results(&self, sha: &str) -> Result<Vec<ContextResult>, String> {
         read_live_results(self.context.actions, self.context.observation, sha)
+    }
+
+    fn read_group(&self, sha: &str, required: &[RequiredCheck]) -> Result<GroupFacts, String> {
+        let actions = self.context.actions.clone().without_read_caches();
+        read_group(
+            &|argv| actions.run_gh(argv).map_err(|error| error.to_string()),
+            &self.context.observation.repo,
+            sha,
+            required,
+        )
     }
 
     fn queue_prefix_matches(&self, entry: &Entry, entry_id: &str) -> bool {

@@ -213,7 +213,9 @@ struct Recorder {
     dequeue_error: Option<&'static str>,
     crash_during_comment: bool,
     replace_during_guard: bool,
-    replace_during_policy: bool,
+    replace_during_group_read: bool,
+    group_read: std::cell::Cell<bool>,
+    group_change: AbsentGroupChange,
     policy_read: std::cell::Cell<bool>,
     guarded: std::cell::Cell<bool>,
     guarded_rerun: Option<merge_group_stall::ContextResult>,
@@ -260,7 +262,9 @@ impl Recorder {
             dequeue_error: None,
             crash_during_comment: false,
             replace_during_guard: false,
-            replace_during_policy: false,
+            replace_during_group_read: false,
+            group_read: std::cell::Cell::new(false),
+            group_change: AbsentGroupChange::Unchanged,
             policy_read: std::cell::Cell::new(false),
             guarded: std::cell::Cell::new(false),
             guarded_rerun: None,
@@ -290,7 +294,7 @@ impl Acts for Recorder {
         if let Some(error) = self.reread_error {
             return Err(error.to_owned());
         }
-        let id = if self.replace_during_policy && self.policy_read.get() {
+        let id = if self.replace_during_group_read && self.group_read.get() {
             "replacement-entry"
         } else {
             self.entry_id
@@ -309,6 +313,19 @@ impl Acts for Recorder {
             .get(sha)
             .cloned()
             .ok_or_else(|| format!("unexpected group {sha}"))
+    }
+    fn read_group(
+        &self,
+        sha: &str,
+        required: &[RequiredCheck],
+    ) -> Result<merge_group_stall::GroupFacts, String> {
+        assert!(self.guarded.get() && self.policy_read.get());
+        assert_eq!(sha, self.group);
+        let reads = RefCell::new(Vec::new());
+        let reader = absent_group_reader(501, Some(41), self.group_change, &reads);
+        let result = merge_group_stall::read_group(&reader, self.repo, sha, required);
+        self.group_read.set(true);
+        result
     }
     fn queue_prefix_matches(&self, entry: &merge_group_stall::Entry, expected_id: &str) -> bool {
         let seen_id = if self.guarded.get() && self.replace_during_guard {
@@ -2751,25 +2768,56 @@ fn a_rebuilt_group_cannot_dispatch_another_context_for_the_same_pending_entry() 
 }
 
 const ABSENT_CONTEXT: &str = "independent-required";
+const ABSENT_WORKFLOW_FILE: &str = "missing-workflow.yml";
 
-fn reported_and_absent_pass(
+#[derive(Clone, Copy)]
+enum AbsentGroupChange {
+    Unchanged,
+    PassingCheck,
+    ActiveRun,
+    NewAttempt,
+    UnreadableAttempt,
+    UnreadableRuns,
+    DependentProducer,
+}
+
+fn absent_group_reader(
     absent_suite: u64,
     absent_workflow: Option<u64>,
-) -> (StallPass, Vec<RequiredCheck>) {
-    let reads = RefCell::new(Vec::new());
-    let fixture = fixture_reader(&reads);
+    change: AbsentGroupChange,
+    reads: &RefCell<Vec<String>>,
+) -> impl Fn(&[String]) -> Result<String, String> + '_ {
+    let fixture = fixture_reader(reads);
     let group = group(1031);
-    let read = |argv: &[String]| {
+    move |argv: &[String]| {
         if argv[1].contains("actions/runs?head_sha=") && argv[1].contains(&group) {
+            if matches!(change, AbsentGroupChange::UnreadableRuns) {
+                return Err("workflow listing unavailable".to_owned());
+            }
             let mut runs = vec![json!({
-                "id": 1400, "name": ABSENT_CONTEXT, "head_sha": group, "event": "merge_group",
+                "id": 1400, "name": "Missing workflow", "head_sha": group, "event": "merge_group",
+                "path": format!(".github/workflows/{ABSENT_WORKFLOW_FILE}"), "run_attempt": 1,
                 "check_suite_id": absent_suite, "workflow_id": absent_workflow,
                 "status": "completed", "conclusion": "failure"
             })];
+            match change {
+                AbsentGroupChange::ActiveRun => {
+                    runs[0]["status"] = json!("in_progress");
+                    runs[0]["conclusion"] = Value::Null;
+                }
+                AbsentGroupChange::NewAttempt => runs[0]["run_attempt"] = json!(2),
+                AbsentGroupChange::UnreadableAttempt => runs[0]["run_attempt"] = Value::Null,
+                _ => {}
+            }
             if absent_suite != 500 {
+                let quality_workflow = if matches!(change, AbsentGroupChange::DependentProducer) {
+                    41
+                } else {
+                    40
+                };
                 runs.push(json!({
                     "id": 1300, "name": "Quality", "head_sha": group, "event": "merge_group",
-                    "check_suite_id": 500, "workflow_id": 40,
+                    "check_suite_id": 500, "workflow_id": quality_workflow,
                     "status": "completed", "conclusion": "failure"
                 }));
             }
@@ -2782,22 +2830,46 @@ fn reported_and_absent_pass(
                 row["status"] = json!("completed");
                 row["check_suite"]["id"] = json!(500);
             }
+            if matches!(change, AbsentGroupChange::PassingCheck) {
+                let checks = value["check_runs"].as_array_mut().unwrap();
+                checks.push(json!({
+                    "id": 1520, "name": ABSENT_CONTEXT, "app": {"id": ACTIONS},
+                    "status": "completed", "conclusion": "success",
+                    "check_suite": {"id": absent_suite}
+                }));
+                value["total_count"] = json!(checks.len());
+            }
             return Ok(value.to_string());
         }
         Ok(raw)
-    };
+    }
+}
+
+fn reported_and_absent_pass(
+    absent_suite: u64,
+    absent_workflow: Option<u64>,
+) -> (StallPass, Vec<RequiredCheck>) {
+    let reads = RefCell::new(Vec::new());
+    let read = absent_group_reader(
+        absent_suite,
+        absent_workflow,
+        AbsentGroupChange::Unchanged,
+        &reads,
+    );
+    let producers = BTreeMap::from([(ABSENT_CONTEXT.to_owned(), ABSENT_WORKFLOW_FILE.to_owned())]);
     let mut rules = product_quality();
     rules.push(RequiredCheck {
         context: ABSENT_CONTEXT.to_owned(),
         app_id: Some(ACTIONS),
     });
     let mut observed = observation(rules.clone());
+    let group = group(1031);
     observed.runs.retain(|run| run.head_sha != group);
     let pass = merge_group_stall::observe(
         &read,
         &observed,
         PoisonHold::On,
-        &BTreeMap::new(),
+        &producers,
         at("2026-12-06T05:12:00Z"),
     );
     assert_eq!(pass.doomed(1031).unwrap().1.context, "product-quality");
@@ -2843,6 +2915,7 @@ fn capped_reported_context_leaves_the_independent_missing_producer_eligible() {
         Some("doomed_group_dequeued:independent-required:ab8626df1042")
     );
     assert!(acts.policy_read.get());
+    assert!(acts.group_read.get());
     assert_eq!(*acts.dequeued.borrow(), [1031]);
     assert!(acts.reasons.borrow()[0].contains("producing run failed"));
     let receipt =
@@ -2925,42 +2998,74 @@ fn capped_reported_context_holds_without_an_independent_missing_producer() {
     }
 }
 
-#[test]
-fn missing_context_refuses_same_group_replacement_during_guarded_policy_read() {
-    use merge_group_stall::{FailedProducer, Verdict};
-
-    // Give the final-fence test its own missing-context observation.
-    let (mut pass, _) = replay(required_nine(), PoisonHold::On);
-    let entry = pass.entries.get_mut(&1031).unwrap();
-    entry.verdict = Verdict::Stalled {
-        missing: vec![ABSENT_CONTEXT.to_owned()],
-        since: None,
-        doomed: Some(FailedProducer {
-            context: ABSENT_CONTEXT.to_owned(),
-            run_id: 1400,
-            workflow: ABSENT_CONTEXT.to_owned(),
-            conclusion: "failure".to_owned(),
-            url: None,
-            reported: false,
-            app_id: Some(ACTIONS),
-            status: false,
-        }),
-    };
-    let mut acts = Recorder::new(group(1031));
-    acts.policy.1.push(RequiredCheck {
-        context: ABSENT_CONTEXT.to_owned(),
-        app_id: Some(ACTIONS),
-    });
-    pass.observed_required = acts.policy.1.iter().cloned().collect();
-    acts.replace_during_policy = true;
-    let row = decide(&pass, 1031, true, &acts).unwrap();
-    assert!(acts.policy_read.get());
+fn assert_absent_fallback_refused(acts: &Recorder, pass: &StallPass, reason: &str) -> String {
+    let mut ledger = reserve_reported_context();
+    let (reserved_key, reserved) = ledger.doomed_dequeues.clone().into_iter().next().unwrap();
+    let row = decide_at(pass, 1031, true, acts, &mut ledger, "2026-12-06T05:12:00Z").unwrap();
     assert!(acts.dequeued.borrow().is_empty(), "{row:?}");
+    assert!(acts.comments.borrow().is_empty(), "{row:?}");
+    assert_eq!(ledger.doomed_dequeues[&reserved_key], reserved);
     let error = row.error.unwrap();
-    assert!(
-        error.contains("final guarded queue identity changed"),
-        "{error}"
+    assert!(error.contains(reason), "{error}");
+    assert!(acts.group_read.get());
+    error
+}
+
+fn assert_absent_group_change_refused(change: AbsentGroupChange, reason: &str) {
+    let (pass, rules) = reported_and_absent_pass(501, Some(41));
+    let mut acts = Recorder::new(group(1031));
+    acts.policy.1 = rules;
+    acts.group_change = change;
+    assert_absent_fallback_refused(&acts, &pass, reason);
+}
+
+#[test]
+fn absent_context_fallback_refuses_a_recovered_check() {
+    assert_absent_group_change_refused(AbsentGroupChange::PassingCheck, "failed producer changed");
+}
+
+#[test]
+fn absent_context_fallback_refuses_an_active_producer() {
+    assert_absent_group_change_refused(AbsentGroupChange::ActiveRun, "failed producer changed");
+}
+
+#[test]
+fn absent_context_fallback_refuses_a_new_attempt_with_the_same_run_id() {
+    assert_absent_group_change_refused(AbsentGroupChange::NewAttempt, "failed producer changed");
+}
+
+#[test]
+fn absent_context_fallback_refuses_an_unreadable_attempt() {
+    assert_absent_group_change_refused(
+        AbsentGroupChange::UnreadableAttempt,
+        "failed producer changed",
     );
+}
+
+#[test]
+fn absent_context_fallback_refuses_an_unreadable_workflow_listing() {
+    assert_absent_group_change_refused(
+        AbsentGroupChange::UnreadableRuns,
+        "workflow listing unavailable",
+    );
+}
+
+#[test]
+fn absent_context_fallback_refuses_a_now_dependent_producer() {
+    assert_absent_group_change_refused(
+        AbsentGroupChange::DependentProducer,
+        "failed producer changed",
+    );
+}
+
+#[test]
+fn missing_context_refuses_same_group_replacement_during_guarded_group_read() {
+    let (pass, rules) = reported_and_absent_pass(501, Some(41));
+    let mut acts = Recorder::new(group(1031));
+    acts.policy.1 = rules;
+    acts.replace_during_group_read = true;
+    let error =
+        assert_absent_fallback_refused(&acts, &pass, "final guarded queue identity changed");
     assert!(error.contains("replacement-entry"), "{error}");
 }
 
