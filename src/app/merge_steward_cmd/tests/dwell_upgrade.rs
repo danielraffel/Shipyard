@@ -153,3 +153,48 @@ fn legacy_stack_entry_still_resets_on_a_different_page_base() {
     assert_eq!(entry.entered_at, pass.now);
     assert_eq!(entry.escalated_level, 0);
 }
+
+#[test]
+fn legacy_stack_entry_without_pages_keeps_its_dwell_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(&temp, vec![pr(1, None, None, &[])], vec![]);
+    pass.observation.prs.clear();
+    pass.dwell_policy.act = ActMode::Off;
+    pass.listing = Some(vec![stacked(20, "branch-7", 7)]);
+    let acts = FakeActs::default();
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    pass.run_with_page(&mut established(), &acts, &page);
+    pass.now += chrono::Duration::minutes(81);
+    pass.deadline = Some(Instant::now());
+    let first = pass.run_with_page(&mut reload_dwell_ledger(&temp), &acts, &page);
+    assert_eq!(first.overdue[0].level, pass.dwell_policy.max_level);
+    forget_entry_base(&temp);
+    let path = temp.path().join("ledger.json");
+    let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let state = &mut value["dwell"]["owner/repo@main"];
+    for pages in [
+        "pending_lead_pages",
+        "attempted_lead_pages",
+        "owner_relay_pages",
+    ] {
+        if state.get(pages).is_some() {
+            state[pages] = json!([]);
+        }
+    }
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let feed_rows = dwell_feed(&temp).len();
+
+    pass.now += chrono::Duration::minutes(1);
+    let mut upgraded = reload_dwell_ledger(&temp);
+    let kept = pass.run_with_page(&mut upgraded, &acts, &page);
+    let entry = &upgraded.dwell["owner/repo@main"].entries[&20];
+    assert_eq!(
+        entry.entered_at, first.overdue[0].entered_at,
+        "a legacy entry with no pages must keep its dwell age"
+    );
+    assert_eq!(entry.base_ref.as_deref(), Some("branch-7"));
+    assert_eq!(kept.escalations_new, 0);
+    assert_eq!(dwell_feed(&temp).len(), feed_rows);
+}

@@ -1056,7 +1056,8 @@ fn reconcile_quarantine(
 }
 
 // Previous ledgers already record exact bases on pages, but not on entries.
-// Bind that missing field once; ambiguous or different bases start a new dwell.
+// Bind that missing field once. An entry no page names keeps its dwell and
+// takes the observed base; ambiguous or different page bases start a new dwell.
 fn bind_legacy_stack_base(state: &mut DwellRepoState, sighting: &Sighting) {
     let Some(base_ref) = sighting.base_ref.as_deref() else {
         return;
@@ -1081,7 +1082,7 @@ fn bind_legacy_stack_base(state: &mut DwellRepoState, sighting: &Sighting) {
         })
         .filter_map(|page| page.base_ref.as_deref())
         .collect();
-    if bases.len() == 1 && bases.contains(base_ref) {
+    if bases.is_empty() || (bases.len() == 1 && bases.contains(base_ref)) {
         state.entries.get_mut(&sighting.number).unwrap().base_ref = Some(base_ref.to_owned());
     }
 }
