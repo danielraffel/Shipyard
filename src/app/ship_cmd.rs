@@ -37,7 +37,9 @@ use crate::job::{Job, Priority, TargetResult, TargetStatus, ValidationMode};
 use crate::lane_policy::{LanePolicy, resolve_lane_policy};
 use crate::output::write_json_envelope;
 use crate::paths::RuntimePaths;
-use crate::pr::{PrInfo, create_pr, find_pr_for_branch, get_pr_checkout_status};
+use crate::pr::{
+    PrInfo, create_pr, find_pr_for_branch, find_pr_for_branch_on_base, get_pr_checkout_status,
+};
 use crate::pr_text::{compose_pr_body_with_policy, compose_pr_title};
 use crate::preflight::{
     EXIT_BACKEND_UNREACHABLE, EXIT_FLEET_EPOCH_DRIFT, EXIT_HOST_UNHEALTHY, EXIT_LANE_UNSERVED,
@@ -351,6 +353,7 @@ pub(super) fn ship_command<W: Write>(
                 &branch,
                 &args.base,
                 &lane_policy,
+                matches!(args.invocation, ShipInvocation::PrCommand { .. }).then_some(sha.as_str()),
             )
         },
     )?;
@@ -1563,9 +1566,7 @@ fn resolve_pr_context(
         prospective_push,
         fence_env,
     )?;
-    let info = find_pr_for_branch(config, cwd, args.gh_command.as_deref(), checkout.branch)
-        .map_err(|error| CliFailure::new(1, error.to_string()))?
-        .map_or_else(create, Ok)?;
+    let info = resolve_pushed_pr(config, args, cwd, checkout, create)?;
     if info.branch != checkout.branch {
         return Err(CliFailure::new(
             1,
@@ -1578,6 +1579,92 @@ fn resolve_pr_context(
         pr_url: Some(info.url),
         pr_title: Some(info.title),
     })
+}
+
+fn resolve_pushed_pr(
+    config: &LoadedConfig,
+    args: &ShipCommandArgs,
+    cwd: &Path,
+    checkout: CheckoutIdentity<'_>,
+    create: impl FnOnce() -> Result<PrInfo, CliFailure>,
+) -> Result<PrInfo, CliFailure> {
+    let existing = find_pr_for_branch(config, cwd, args.gh_command.as_deref(), checkout.branch)
+        .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    let existing = if matches!(args.invocation, ShipInvocation::PrCommand { .. })
+        && existing.as_ref().is_some_and(|pr| pr.base != args.base)
+    {
+        find_pr_for_branch_on_base(
+            config,
+            cwd,
+            args.gh_command.as_deref(),
+            checkout.branch,
+            Some(&args.base),
+        )
+        .map_err(|error| CliFailure::new(1, error.to_string()))?
+        .or(existing)
+    } else {
+        existing
+    };
+    let is_existing = existing.is_some();
+    let pr = existing.map_or_else(create, Ok)?;
+    if !matches!(args.invocation, ShipInvocation::PrCommand { .. }) {
+        return Ok(pr);
+    }
+    let live = get_pr_checkout_status(config, cwd, args.gh_command.as_deref(), &pr.url).map_err(
+        |error| {
+            CliFailure::new(
+                1,
+                format!("could not verify pull request {}: {error}", pr.url),
+            )
+        },
+    )?;
+    let expected_url = format!("https://github.com/{}/pull/{}", checkout.repo, pr.number);
+    let selected_matches = pr
+        .url
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(&expected_url);
+    let live_matches = live
+        .info
+        .url
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(&expected_url);
+    if live.info.number != pr.number
+        || !selected_matches
+        || !live_matches
+        || live.info.branch != checkout.branch
+        || live.info.base != args.base
+        || live.info.state != "OPEN"
+    {
+        return Err(CliFailure::new(
+            1,
+            format!(
+                "Pull request {} changed identity before handoff. Expected an open PR on {} from {} to {}. GitHub returned {} from {} to {} in state {}.",
+                pr.url,
+                checkout.repo,
+                checkout.branch,
+                args.base,
+                live.info.url,
+                live.info.branch,
+                live.info.base,
+                live.info.state
+            ),
+        ));
+    }
+    if live.head_sha != checkout.head {
+        let outcome = if is_existing {
+            "is an existing PR at head"
+        } else {
+            "was created at head"
+        };
+        return Err(CliFailure::new(
+            1,
+            format!(
+                "{} {outcome} {}. Expected {} from preflight. Rerun from the exact PR checkout.",
+                live.info.url, live.head_sha, checkout.head
+            ),
+        ));
+    }
+    Ok(live.info)
 }
 
 fn validate_explicit_pr_checkout(
@@ -1634,23 +1721,36 @@ fn create_current_branch_pr(
     branch: &str,
     base: &str,
     lane_policy: &LanePolicy,
+    checked_head: Option<&str>,
 ) -> Result<PrInfo, CliFailure> {
-    create_pr(
-        config,
+    let title = compose_pr_title(cwd, branch, base);
+    let body = compose_pr_body_with_policy(
         cwd,
-        gh_command,
         branch,
         base,
-        &compose_pr_title(cwd, branch, base),
-        &compose_pr_body_with_policy(
-            cwd,
-            branch,
-            base,
-            Some(lane_policy),
-            config.get_str(crate::pr_text::ATTRIBUTION_CONFIG_KEY),
-        ),
-    )
-    .map_err(|error| CliFailure::new(1, error.to_string()))
+        Some(lane_policy),
+        config.get_str(crate::pr_text::ATTRIBUTION_CONFIG_KEY),
+    );
+    if let Some(expected) = checked_head {
+        let current = origin_branch_sha(cwd, branch).map_err(|error| {
+            CliFailure::new(
+                1,
+                format!(
+                    "could not recheck pushed branch origin/{branch} before PR creation: {error}"
+                ),
+            )
+        })?;
+        if current != expected {
+            return Err(CliFailure::new(
+                1,
+                format!(
+                    "origin/{branch} moved before PR creation from {expected} to {current}. Rerun from the pushed checkout."
+                ),
+            ));
+        }
+    }
+    create_pr(config, cwd, gh_command, branch, base, &title, &body)
+        .map_err(|error| CliFailure::new(1, error.to_string()))
 }
 
 mod auto_arm;

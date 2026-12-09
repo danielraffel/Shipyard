@@ -310,15 +310,29 @@ exit 2
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoteDrift {
+    None,
+    BeforeCompare,
+    DuringCompare,
+    DuringCreate,
+    ExistingPr,
+    NewPrRetargeted,
+    ExistingWrongBase,
+    MultipleBases,
+    WrongPrUrl,
+}
+
+#[cfg(unix)]
 fn run_pr_patch_check(
     files: Option<Vec<serde_json::Value>>,
     refuse_no_patch: bool,
     json: bool,
-    remote_drifts: bool,
+    drift_at: RemoteDrift,
 ) -> (Result<ExitCode, super::CliFailure>, bool, String) {
     let mut stdout = Vec::new();
     let (code, created) =
-        run_pr_patch_check_with_output(files, refuse_no_patch, json, remote_drifts, &mut stdout);
+        run_pr_patch_check_with_output(files, refuse_no_patch, json, drift_at, &mut stdout);
     (code, created, String::from_utf8(stdout).expect("UTF-8"))
 }
 
@@ -327,38 +341,61 @@ fn run_pr_patch_check_with_output(
     files: Option<Vec<serde_json::Value>>,
     refuse_no_patch: bool,
     json: bool,
-    remote_drifts: bool,
+    drift_at: RemoteDrift,
     stdout: &mut impl std::io::Write,
 ) -> (Result<ExitCode, super::CliFailure>, bool) {
     let temp = tempfile::tempdir().expect("tempdir");
     let repo = temp.path().join("repo");
     let remote = temp.path().join("remote.git");
-    let created = temp.path().join("created");
     seed_repo_with_local_origin(&repo, &remote);
     let head = git_capture(&["rev-parse", "HEAD"], &repo);
-    let (compare_head, drift) = if remote_drifts {
-        super::test_support::git(
-            &["commit", "-q", "--allow-empty", "-m", "Remote drift"],
-            &repo,
-        );
-        let advanced = git_capture(&["rev-parse", "HEAD"], &repo);
-        super::test_support::git(&["push", "origin", "HEAD:refs/heads/advanced"], &repo);
-        super::test_support::git(&["reset", "--hard", &head], &repo);
-        let drift = format!(
-            "git --git-dir='{}' update-ref refs/heads/feature/test {advanced} || exit 8",
-            remote.display()
-        );
-        (advanced, drift)
-    } else {
-        (head, String::new())
-    };
+    let (advanced, drift) = remote_drift_fixture(&repo, &remote, &head, drift_at);
     fake_pr_origin(&repo, &remote, &temp.path().join("fake-ssh"));
-    let compare = temp.path().join("compare.json");
+    let gh = patch_check_github_stub(temp.path(), files, &head, &advanced, &drift, drift_at);
+    let created = temp.path().join("created");
+    let result = run_pr_patch_fixture(&repo, temp.path(), gh, refuse_no_patch, json, stdout);
+    (result, created.is_file())
+}
+
+#[cfg(unix)]
+fn patch_check_github_stub(
+    root: &std::path::Path,
+    files: Option<Vec<serde_json::Value>>,
+    head: &str,
+    advanced: &str,
+    drift: &str,
+    drift_at: RemoteDrift,
+) -> std::path::PathBuf {
+    let compare_head = if drift_at == RemoteDrift::BeforeCompare {
+        advanced
+    } else {
+        head
+    };
+    let created_head = if matches!(
+        drift_at,
+        RemoteDrift::DuringCreate | RemoteDrift::ExistingPr
+    ) {
+        advanced
+    } else {
+        compare_head
+    };
+    let change_at = |at| if drift_at == at { drift } else { "" };
+    let base = if matches!(
+        drift_at,
+        RemoteDrift::NewPrRetargeted | RemoteDrift::ExistingWrongBase | RemoteDrift::MultipleBases
+    ) {
+        "other"
+    } else {
+        "main"
+    };
+    let compare = root.join("compare.json");
     if let Some(files) = files {
         std::fs::write(&compare, serde_json::json!({"files": files}).to_string())
             .expect("compare fixture");
     }
-    let gh = temp.path().join("gh");
+    let gh = root.join("gh");
+    let remote = root.join("remote.git");
+    let created = root.join("created");
     fake_gh(
         &gh,
         &format!(
@@ -366,34 +403,86 @@ fn run_pr_patch_check_with_output(
 case "$1 $2" in
     'api repos/o/r/compare/main...{compare_head}?per_page=1&page=1')
         test "$(git --git-dir='{remote}' rev-parse refs/heads/feature/test)" = '{compare_head}' || exit 9
+        {during_compare}
         cat '{compare}' ;;
     'pr list')
-        {drift}
-        echo '[]' ;;
+        {before_compare}
+        case "$*" in
+            *'--base main'*) echo '{matching}' ;;
+            *) echo '{listed}' ;;
+        esac ;;
     'pr create')
+        {during_create}
         touch '{created}'
         echo 'https://github.com/o/r/pull/88' ;;
-    'pr view') echo '{snapshot}' ;;
+    'pr view')
+        case "$3" in
+            90|*/pull/90) echo '{matching_snapshot}' ;;
+            *) echo '{snapshot}' ;;
+        esac ;;
     *) echo "unexpected gh args: $@" >&2; exit 2 ;;
 esac
 "#,
+            listed = match drift_at {
+                RemoteDrift::ExistingPr => listed_pr(head, "main", 88),
+                RemoteDrift::MultipleBases | RemoteDrift::ExistingWrongBase =>
+                    listed_pr(head, "other", 88),
+                _ => "[]".to_owned(),
+            },
+            matching = if drift_at == RemoteDrift::MultipleBases {
+                listed_pr(head, "main", 90)
+            } else {
+                "[]".to_owned()
+            },
+            matching_snapshot = serde_json::json!({
+                "number": 90, "url": "https://github.com/o/r/pull/90",
+                "title": "Matching base", "state": "OPEN", "headRefName": "feature/test",
+                "headRefOid": head, "baseRefName": "main",
+            }),
+            before_compare = change_at(RemoteDrift::BeforeCompare),
+            during_compare = change_at(RemoteDrift::DuringCompare),
+            during_create = change_at(RemoteDrift::DuringCreate),
             remote = remote.display(),
             created = created.display(),
             compare = compare.display(),
             snapshot = serde_json::json!({
-                "number": 88, "url": "https://github.com/o/r/pull/88",
+                "number": 88,
+                "url": if drift_at == RemoteDrift::WrongPrUrl {"https://github.com/o/r/pull/89"} else {"https://github.com/o/r/pull/88"},
                 "title": "New PR", "state": "OPEN", "headRefName": "feature/test",
-                "headRefOid": compare_head, "baseRefName": "main",
+                "headRefOid": created_head,
+                "baseRefName": base,
             }),
         ),
     );
+    gh
+}
+
+#[cfg(unix)]
+fn listed_pr(head: &str, base: &str, number: u64) -> String {
+    serde_json::json!([{
+        "number": number, "url": format!("https://github.com/o/r/pull/{number}"),
+        "title": "Existing PR", "state": "OPEN", "headRefName": "feature/test",
+        "headRefOid": head, "baseRefName": base,
+    }])
+    .to_string()
+}
+
+#[cfg(unix)]
+fn run_pr_patch_fixture(
+    repo: &std::path::Path,
+    root: &std::path::Path,
+    gh: std::path::PathBuf,
+    refuse_no_patch: bool,
+    json: bool,
+    stdout: &mut impl std::io::Write,
+) -> Result<ExitCode, super::CliFailure> {
     let paths = RuntimePaths::current_with_overrides(
         RuntimeMode::Isolated,
-        Some(temp.path().join("global")),
-        Some(temp.path().join("state")),
+        Some(root.join("global")),
+        Some(root.join("state")),
     );
     let config = config_from(
-        temp.path(),
+        root,
         &format!(
             "{}\n[github.auth]\nambient_gh_binary = {}\n",
             OPT_IN_MAC.replace("default = false", ""),
@@ -405,8 +494,37 @@ esac
     args.invocation = ShipInvocation::PrCommand { refuse_no_patch };
     args.merge_result = None;
     args.leave_unarmed = true;
-    let code = ship_command(args, &config, &repo, &paths, json, stdout);
-    (code, created.is_file())
+    ship_command(args, &config, repo, &paths, json, stdout)
+}
+
+#[cfg(unix)]
+fn remote_drift_fixture(
+    repo: &std::path::Path,
+    remote: &std::path::Path,
+    head: &str,
+    at: RemoteDrift,
+) -> (String, String) {
+    if !matches!(
+        at,
+        RemoteDrift::BeforeCompare
+            | RemoteDrift::DuringCompare
+            | RemoteDrift::DuringCreate
+            | RemoteDrift::ExistingPr
+    ) {
+        return (head.to_owned(), String::new());
+    }
+    super::test_support::git(
+        &["commit", "-q", "--allow-empty", "-m", "Remote drift"],
+        repo,
+    );
+    let advanced = git_capture(&["rev-parse", "HEAD"], repo);
+    super::test_support::git(&["push", "origin", "HEAD:refs/heads/advanced"], repo);
+    super::test_support::git(&["reset", "--hard", head], repo);
+    let drift = format!(
+        "git --git-dir='{}' update-ref refs/heads/feature/test {advanced} || exit 8",
+        remote.display()
+    );
+    (advanced, drift)
 }
 
 #[cfg(unix)]
@@ -501,7 +619,7 @@ fn pr_patch_check_leases_protected_stdout_for_warning_and_refusal() {
         Some(compare_patch_fixture()),
         false,
         false,
-        false,
+        RemoteDrift::None,
         &mut stdout,
     );
     assert_eq!(code.expect("create with warning"), ExitCode::SUCCESS);
@@ -513,7 +631,7 @@ fn pr_patch_check_leases_protected_stdout_for_warning_and_refusal() {
         Some(compare_patch_fixture()),
         true,
         true,
-        false,
+        RemoteDrift::None,
         &mut stdout,
     );
     assert_eq!(code.expect_err("strict patch check must refuse").code, 2);
@@ -526,8 +644,12 @@ fn pr_patch_check_leases_protected_stdout_for_warning_and_refusal() {
 #[test]
 #[cfg(unix)]
 fn pr_patch_check_warns_and_creates_by_default() {
-    let (code, created, output) =
-        run_pr_patch_check(Some(compare_patch_fixture()), false, false, false);
+    let (code, created, output) = run_pr_patch_check(
+        Some(compare_patch_fixture()),
+        false,
+        false,
+        RemoteDrift::None,
+    );
     assert_eq!(code.expect("create with warning"), ExitCode::SUCCESS);
     assert!(created);
     assert!(output.contains("ledger.tsv\" (+2167/-0)"), "{output}");
@@ -540,8 +662,12 @@ fn pr_patch_check_warns_and_creates_by_default() {
         1
     );
 
-    let (code, created, output) =
-        run_pr_patch_check(Some(compare_patch_fixture()), false, true, false);
+    let (code, created, output) = run_pr_patch_check(
+        Some(compare_patch_fixture()),
+        false,
+        true,
+        RemoteDrift::None,
+    );
     assert_eq!(code.expect("create with JSON findings"), ExitCode::SUCCESS);
     assert!(created);
     let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
@@ -557,7 +683,7 @@ fn pr_patch_check_warns_and_creates_by_default() {
 #[cfg(unix)]
 fn pr_patch_check_refuses_and_lists_only_the_text_file_in_json() {
     let (code, created, output) =
-        run_pr_patch_check(Some(compare_patch_fixture()), true, true, false);
+        run_pr_patch_check(Some(compare_patch_fixture()), true, true, RemoteDrift::None);
     assert_eq!(code.expect_err("strict patch check must refuse").code, 2);
     assert!(!created, "the PR create call must never happen");
     let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
@@ -580,7 +706,7 @@ fn pr_patch_check_reports_the_compare_file_cap() {
             })
         })
         .collect();
-    let (code, created, output) = run_pr_patch_check(Some(files), true, false, false);
+    let (code, created, output) = run_pr_patch_check(Some(files), true, false, RemoteDrift::None);
     assert_eq!(
         code.expect("create with partial coverage"),
         ExitCode::SUCCESS
@@ -598,7 +724,8 @@ fn pr_patch_check_reports_partial_coverage_for_unclassifiable_rows() {
     let files = vec![serde_json::json!({
         "filename":"unknown.txt","status":"modified","additions":2,"deletions":0
     })];
-    let (code, created, output) = run_pr_patch_check(Some(files.clone()), true, true, false);
+    let (code, created, output) =
+        run_pr_patch_check(Some(files.clone()), true, true, RemoteDrift::None);
     assert_eq!(
         code.expect("create with partial coverage"),
         ExitCode::SUCCESS
@@ -608,7 +735,7 @@ fn pr_patch_check_reports_partial_coverage_for_unclassifiable_rows() {
     assert_eq!(output["no_patch_check_complete"], false);
     assert_eq!(output["no_patch_files"], serde_json::json!([]));
 
-    let (_, _, output) = run_pr_patch_check(Some(files), true, false, false);
+    let (_, _, output) = run_pr_patch_check(Some(files), true, false, RemoteDrift::None);
     assert!(
         output.contains("patch check has partial coverage"),
         "{output}"
@@ -618,8 +745,12 @@ fn pr_patch_check_reports_partial_coverage_for_unclassifiable_rows() {
 #[test]
 #[cfg(unix)]
 fn pr_patch_check_uses_the_remote_head_after_push() {
-    let (code, created, output) =
-        run_pr_patch_check(Some(compare_patch_fixture()), true, false, true);
+    let (code, created, output) = run_pr_patch_check(
+        Some(compare_patch_fixture()),
+        true,
+        false,
+        RemoteDrift::BeforeCompare,
+    );
     assert_eq!(code.expect_err("advanced head has a missing patch").code, 2);
     assert!(!created);
     assert!(
@@ -628,7 +759,8 @@ fn pr_patch_check_uses_the_remote_head_after_push() {
     );
     assert!(output.contains("ledger.tsv"), "{output}");
 
-    let (code, created, output) = run_pr_patch_check(Some(Vec::new()), false, false, true);
+    let (code, created, output) =
+        run_pr_patch_check(Some(Vec::new()), false, false, RemoteDrift::BeforeCompare);
     let error = code.expect_err("advanced head needs fresh preflight before PR creation");
     assert!(error.message.contains("pushed head changed"), "{output}");
     assert!(!created);
@@ -636,8 +768,124 @@ fn pr_patch_check_uses_the_remote_head_after_push() {
 
 #[test]
 #[cfg(unix)]
+fn pr_patch_check_refuses_creation_when_the_branch_moves_during_compare() {
+    let (code, created, _) =
+        run_pr_patch_check(Some(Vec::new()), false, false, RemoteDrift::DuringCompare);
+    let error = code.expect_err("branch moved after Compare started");
+    assert!(
+        error.message.contains("moved before PR creation"),
+        "{}",
+        error.message
+    );
+    assert!(!created);
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_reports_the_created_pr_when_creation_returns_a_different_head() {
+    let (code, created, _) =
+        run_pr_patch_check(Some(Vec::new()), false, false, RemoteDrift::DuringCreate);
+    let error = code.expect_err("created PR head differs from Compare");
+    assert!(
+        error.message.contains("https://github.com/o/r/pull/88"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("created at head"),
+        "{}",
+        error.message
+    );
+    assert!(created);
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_stops_before_handoff_if_an_existing_pr_head_changed() {
+    let (code, created, _) =
+        run_pr_patch_check(Some(Vec::new()), false, false, RemoteDrift::ExistingPr);
+    let error = code.expect_err("existing PR head differs from the checkout");
+    assert!(
+        error.message.contains("existing PR at head"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("https://github.com/o/r/pull/88"),
+        "{}",
+        error.message
+    );
+    assert!(!created);
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_reports_a_created_pr_retargeted_before_handoff() {
+    let (code, created, _) =
+        run_pr_patch_check(Some(Vec::new()), false, false, RemoteDrift::NewPrRetargeted);
+    let error = code.expect_err("created PR base differs from the requested base");
+    assert!(
+        error
+            .message
+            .contains("Expected an open PR on o/r from feature/test to main"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("https://github.com/o/r/pull/88"),
+        "{}",
+        error.message
+    );
+    assert!(created);
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_refuses_a_reused_pr_with_a_different_base() {
+    let (result, created, _) = run_pr_patch_check(
+        Some(Vec::new()),
+        false,
+        false,
+        RemoteDrift::ExistingWrongBase,
+    );
+    let error = result.expect_err("existing PR targets another base");
+    assert!(
+        error
+            .message
+            .contains("Expected an open PR on o/r from feature/test to main"),
+        "{}",
+        error.message
+    );
+    assert!(!created);
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_reuses_the_pr_targeting_the_requested_base() {
+    let (result, created, _) =
+        run_pr_patch_check(Some(Vec::new()), false, false, RemoteDrift::MultipleBases);
+    assert_eq!(result.expect("reuse the PR on main"), ExitCode::SUCCESS);
+    assert!(!created);
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_refuses_a_url_with_a_conflicting_pr_number() {
+    let (result, created, _) =
+        run_pr_patch_check(Some(Vec::new()), false, false, RemoteDrift::WrongPrUrl);
+    let error = result.expect_err("PR number conflicts with URL");
+    assert!(
+        error.message.contains("changed identity before handoff"),
+        "{}",
+        error.message
+    );
+    assert!(created);
+}
+
+#[test]
+#[cfg(unix)]
 fn pr_patch_check_read_error_warns_and_creates_even_with_refusal_enabled() {
-    let (code, created, output) = run_pr_patch_check(None, true, false, false);
+    let (code, created, output) = run_pr_patch_check(None, true, false, RemoteDrift::None);
     assert_eq!(code.expect("create after read failure"), ExitCode::SUCCESS);
     assert!(created);
     assert!(
