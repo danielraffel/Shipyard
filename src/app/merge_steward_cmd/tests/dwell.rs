@@ -1039,6 +1039,28 @@ fn page_owner_read_failure_or_moved_head_keeps_the_page_pending() {
 }
 
 #[test]
+fn an_open_fork_at_the_observed_head_can_page_the_lead() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "no_verdict", Some(80))],
+    );
+    let read_fork = |_| {
+        let mut live = unowned_live_pr();
+        live["head"]["repo"]["full_name"] = json!("contributor/fork");
+        Ok(live)
+    };
+    pass.read_page_pr = Some(&read_fork);
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    let result = pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+    assert_eq!(result.overdue[0].page_state, Some("delivered"));
+    assert!(result.pending_lead_pages.is_empty());
+}
+
+#[test]
 fn owner_registered_after_planning_receives_the_author_notice() {
     let temp = tempfile::tempdir().unwrap();
     let pass = pass(

@@ -894,8 +894,8 @@ fn read_page_owner(
     }
     let live =
         (input.read_page_pr)(number).map_err(|error| format!("page owner unreadable: {error}"))?;
-    live_pr_matches(&live, &input.observation.repo, head)
-        .map_err(|error| format!("page head changed: {error}"))?;
+    live_pr_open_at_head(&live, head)
+        .map_err(|error| format!("page no longer current: {error}"))?;
     let body = live
         .get("body")
         .and_then(Value::as_str)
@@ -1808,19 +1808,27 @@ pub(super) fn gate_allows_rerun(
 /// repository (a fork's branch name would dispatch on a base-repository
 /// branch of the same name). Pure.
 pub(super) fn live_pr_matches(live: &Value, repo: &str, head: &str) -> Result<(), String> {
-    let text = |pointer: &str| {
-        live.pointer(pointer)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-    };
-    if text("/state") != "open" {
+    live_pr_open_at_head(live, head)?;
+    if !live
+        .pointer("/head/repo/full_name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+    {
+        return Err("its head branch is in a fork".to_owned());
+    }
+    Ok(())
+}
+
+fn live_pr_open_at_head(live: &Value, head: &str) -> Result<(), String> {
+    if live.get("state").and_then(Value::as_str) != Some("open") {
         return Err("no longer open".to_owned());
     }
-    if !text("/head/sha").eq_ignore_ascii_case(head) {
+    if !live
+        .pointer("/head/sha")
+        .and_then(Value::as_str)
+        .is_some_and(|sha| sha.eq_ignore_ascii_case(head))
+    {
         return Err("head moved since it was observed".to_owned());
-    }
-    if !text("/head/repo/full_name").eq_ignore_ascii_case(repo) {
-        return Err("its head branch is in a fork".to_owned());
     }
     Ok(())
 }
