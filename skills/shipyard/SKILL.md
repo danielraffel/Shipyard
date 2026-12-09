@@ -3468,7 +3468,7 @@ from (`WHENCE_SESSION_ID`, then `CLAUDE_CODE_SESSION_ID`, `CODEX_SESSION_ID`,
 shared first-two-component directory families with `pr.fold.noise_paths`
 removed (default `.claude-plugin`, `.agents/skills`, `skills`, `planning`,
 because the version and skill gates force every change to touch them). It is
-advisory; a read failure prints one "Fold check skipped" line.
+advisory and reports when it cannot start or complete the scan.
 `src/app/pr_cmd/fold.rs` owns `shipyard pr --fold <branch>`: it runs before
 trailers and gates, requires a clean tracked tree, resolves a local branch or
 fetches `origin/<branch>`, and cherry-picks (`-x`) the non-merge commits of

@@ -2042,7 +2042,13 @@ case "$*" in
 esac
 "#,
     );
-    assert_path_hold_record_age(&actions, "2026-11-16T19:10:00Z", true);
+    assert_path_hold_record_age(
+        &actions,
+        Some("2026-11-16T19:50:00Z"),
+        "2026-11-16T19:10:00Z",
+        true,
+    );
+    assert_path_hold_record_age(&actions, None, "2026-11-16T19:10:00Z", true);
 }
 
 #[cfg(unix)]
@@ -2050,18 +2056,28 @@ esac
 fn an_unreadable_path_hold_record_keeps_the_observed_age() {
     let temp = tempfile::tempdir().expect("temp");
     let actions = fake_gh(&temp, "echo 'HTTP 404: Not Found' >&2; exit 1");
-    assert_path_hold_record_age(&actions, "2026-11-16T19:50:00Z", false);
+    assert_path_hold_record_age(
+        &actions,
+        Some("2026-11-16T19:50:00Z"),
+        "2026-11-16T19:50:00Z",
+        false,
+    );
 }
 
 #[cfg(unix)]
-fn assert_path_hold_record_age(actions: &GitHubActions, since: &str, overdue: bool) {
+fn assert_path_hold_record_age(
+    actions: &GitHubActions,
+    observed_at: Option<&str>,
+    since: &str,
+    overdue: bool,
+) {
     let policy = app_bound_policy(&["release-path-review"]);
     let mut pr = pr_with(462, &[], "BLOCKED", &json!([]));
     let mut hold = status(
         "release-path-review",
         "a HOLD names head aaaaaaaaaaaa (comment 6926025881)",
     );
-    hold.observed_at = Some("2026-11-16T19:50:00Z".to_owned());
+    hold.observed_at = observed_at.map(str::to_owned);
     pr.fact.checks.push(hold);
     let observation = observation_for(pr.clone(), true);
     let mut reports = vec![PrReport {

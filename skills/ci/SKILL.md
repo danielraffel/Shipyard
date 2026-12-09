@@ -310,7 +310,7 @@ session (`WHENCE_SESSION_ID`, else `CLAUDE_CODE_SESSION_ID`, `CODEX_SESSION_ID`,
 requests whose `whence` block carries the same `prov.session`, opened in the
 last 6 h, that share a directory family (first two path components, minus
 gate-forced paths in `pr.fold.noise_paths`) with this branch. It is advisory
-and prints one "Fold check skipped" line on any read failure. Each separate PR
+and reports when it cannot start or complete the scan. Each separate PR
 pays its own PR-head and merge-group gate run; over one measured week, 85 of
 177 session-stamped Pulp PRs had such a sibling open.
 

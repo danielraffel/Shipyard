@@ -1647,7 +1647,7 @@ fn fill_since(
     blocked: &mut Stall,
 ) {
     if blocked.blocked_on.starts_with("held:")
-        && blocked.since_source == Some("check_completed")
+        && blocked.since_source != Some("hold_posted")
         && let Some(at) = blocked
             .held_by
             .as_ref()

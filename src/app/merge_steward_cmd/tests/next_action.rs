@@ -193,6 +193,101 @@ fn a_hold_at_the_exact_head_is_the_repair_lanes_move_with_the_record_linked() {
 
 #[cfg(unix)]
 #[test]
+fn open_pr_advice_warns_about_a_current_counted_hold() {
+    let (lines, calls) = run_open_pr_advice("main");
+    assert!(calls.contains("pr view 42"), "{calls}");
+    assert!(
+        lines.iter().any(|line| {
+            line.contains("https://github.com/owner/repo/pull/42")
+                && line.contains("repair-deadline-exceeded")
+        }),
+        "{lines:?}\n{calls}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn open_pr_advice_skips_hold_snapshots_for_non_default_bases() {
+    let (lines, calls) = run_open_pr_advice("release");
+    assert!(!calls.contains("pr view 42"), "{lines:?}\n{calls}");
+}
+
+#[cfg(unix)]
+fn run_open_pr_advice(base: &str) -> (Vec<String>, String) {
+    let temp = tempfile::tempdir().expect("temp");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(output.status.success(), "{args:?}: {:?}", output);
+    };
+    git(&["init"]);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/owner/repo.git",
+    ]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Initial",
+    ]);
+    git(&["update-ref", &format!("refs/remotes/origin/{base}"), "HEAD"]);
+    let log = temp.path().join("calls");
+    let hold = format!(
+        r#"{{"id":6544000001,"login":"shipyard-review[bot]","type":"Bot","at":"2026-11-01T11:00:00Z","body":"verdict: HOLD head:{HEAD}","performed_via_github_app_id":99}}"#
+    );
+    let list = r#"
+  *"pulls?state=open"*) printf '%s' '[[{"number":42,"head":{"ref":"held-branch"},"base":{"repo":{"default_branch":"main"}},"created_at":"2026-11-01T10:00:00Z","body":"<!-- whence {\"prov\":{\"session\":\"advice-session\"}} -->"}]]' ;;
+"#;
+    let body = script(
+        &log,
+        &pr_row("OPEN", "main", "CLEAN", 3, &green_rollup()),
+        &hold,
+        list,
+    );
+    let actions = fake_gh(&temp, &body);
+    let config = crate::config::LoadedConfig {
+        data: toml::Table::new(),
+        global_dir: temp.path().join("global"),
+        project_dir: None,
+        local_dir: None,
+        local_overlay_source: crate::config::LocalOverlaySource::None,
+    };
+    let paths = crate::paths::RuntimePaths::for_platform(
+        crate::platform::Platform::current(),
+        temp.path(),
+        crate::identity::RuntimeMode::Shipyard,
+    );
+    fs::create_dir_all(&paths.state_dir).expect("state dir");
+    let mut lines = Vec::new();
+    crate::head_approval::with_host_review_default(true, || {
+        crate::app::pr_cmd::open_pr_advice(
+            actions,
+            temp.path(),
+            &config,
+            base,
+            &paths,
+            "advice-session",
+            &mut |line| lines.push(line.to_owned()),
+        )
+    })
+    .expect("advice");
+    (lines, fs::read_to_string(log).expect("calls"))
+}
+
+#[cfg(unix)]
+#[test]
 fn green_with_no_verdict_is_a_wait_not_an_action() {
     let temp = tempfile::tempdir().expect("temp");
     let log = temp.path().join("calls");

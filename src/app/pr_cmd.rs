@@ -962,12 +962,14 @@ fn print_open_pr_advice<W: Write>(
     let mut warn = |line: &str| {
         let _ = writeln!(messages, "{line}");
     };
-    if let Err(error) = open_pr_advice(cwd, config, base, paths, &session, &mut warn) {
+    let actions = crate::cloud::GitHubActions::from_loaded_config(cwd, config);
+    if let Err(error) = open_pr_advice(actions, cwd, config, base, paths, &session, &mut warn) {
         warn(&format!("▸ Open PR check skipped: {error}"));
     }
 }
 
-fn open_pr_advice(
+pub(super) fn open_pr_advice(
+    actions: crate::cloud::GitHubActions,
     cwd: &Path,
     config: &LoadedConfig,
     base: &str,
@@ -978,8 +980,7 @@ fn open_pr_advice(
     let repo = detect_repo_from_remote(cwd, None).ok_or("no GitHub origin remote")?;
     let branch = git_output(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     let deadline = std::time::Instant::now() + PR_ADVICE_TIME_LIMIT;
-    let actions = crate::cloud::GitHubActions::from_loaded_config(cwd, config)
-        .with_absolute_deadline(deadline);
+    let actions = actions.with_absolute_deadline(deadline);
     let read = |path: String| -> Result<Value, String> {
         let raw = actions
             .run_gh(&["api".to_owned(), path])
@@ -1000,7 +1001,34 @@ fn open_pr_advice(
     }
     let open: Vec<_> = pages.iter().flat_map(pr_fold::parse_open_prs).collect();
     let overdue = repair_deadline_candidates(&open, session, chrono::Utc::now());
-    warn_overdue_repairs(&actions, &repo, base, paths, &overdue, deadline, warn);
+    let default_base = pages
+        .iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .find_map(|pr| {
+            pr.pointer("/base/repo/default_branch")
+                .and_then(Value::as_str)
+        });
+    if default_base == Some(base) {
+        warn_overdue_repairs(
+            &repo,
+            &overdue,
+            || std::time::Instant::now() >= deadline,
+            |number| {
+                super::merge_steward_cmd::pr_next_action_snapshot_for_base(
+                    &actions,
+                    &paths.state_dir,
+                    &paths.global_dir,
+                    &repo,
+                    number,
+                    Some(base),
+                )
+            },
+            warn,
+        );
+    } else if default_base.is_none() && !overdue.is_empty() {
+        warn("▸ Repair deadline scan incomplete. The repository default branch is unavailable.");
+    }
     let noise: Vec<String> = config
         .get(pr_fold::NOISE_CONFIG_KEY)
         .and_then(toml::Value::as_array)
@@ -1088,35 +1116,27 @@ const PR_ADVICE_PR_LIMIT: usize = 8;
 const PR_ADVICE_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn warn_overdue_repairs(
-    actions: &crate::cloud::GitHubActions,
     repo: &str,
-    base: &str,
-    paths: &RuntimePaths,
     candidates: &[&pr_fold::OpenPr],
-    deadline: std::time::Instant,
+    expired: impl Fn() -> bool,
+    snapshot: impl Fn(u64) -> Result<Value, String>,
     warn: &mut impl FnMut(&str),
 ) {
     for pr in candidates.iter().take(PR_ADVICE_PR_LIMIT) {
-        if std::time::Instant::now() >= deadline {
+        if expired() {
             warn("▸ Repair deadline scan incomplete. GitHub read time limit reached.");
             return;
         }
-        match super::merge_steward_cmd::pr_next_action_snapshot_for_base(
-            actions,
-            &paths.state_dir,
-            &paths.global_dir,
-            repo,
-            pr.number,
-            Some(base),
-        ) {
+        let snapshot = snapshot(pr.number);
+        if expired() {
+            warn("▸ Repair deadline scan incomplete. GitHub read time limit reached.");
+            return;
+        }
+        match snapshot {
             Ok(snapshot) => {
                 if let Some(warning) = repair_deadline_warning(repo, pr.number, &snapshot) {
                     warn(&warning);
                 }
-            }
-            Err(_) if std::time::Instant::now() >= deadline => {
-                warn("▸ Repair deadline scan incomplete. GitHub read time limit reached.");
-                return;
             }
             Err(_) => warn(&format!(
                 "▸ Repair deadline unavailable for https://github.com/{repo}/pull/{}.",
@@ -1295,13 +1315,6 @@ mod tests {
 
     #[test]
     fn repair_advice_reports_when_the_pr_read_limit_is_reached() {
-        let temp = tempfile::tempdir().expect("temp");
-        let actions = crate::cloud::GitHubActions::offline_for_tests(temp.path());
-        let paths = RuntimePaths::for_platform(
-            crate::platform::Platform::current(),
-            temp.path(),
-            crate::identity::RuntimeMode::Shipyard,
-        );
         let open: Vec<_> = (1..=20)
             .map(|number| pr_fold::OpenPr {
                 number,
@@ -1312,17 +1325,46 @@ mod tests {
             .collect();
         let mut lines = Vec::new();
         warn_overdue_repairs(
-            &actions,
             "owner/repo",
-            "main",
-            &paths,
             &repair_deadline_candidates(&open, "session", chrono::Utc::now()),
-            std::time::Instant::now() + PR_ADVICE_TIME_LIMIT,
+            || false,
+            |_| Err("unavailable".to_owned()),
             &mut |line| lines.push(line.to_owned()),
         );
         assert_eq!(lines.len(), 9, "{lines:?}");
         assert!(
             lines.last().unwrap().contains("scan incomplete"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn repair_advice_reports_a_timeout_inside_the_last_snapshot() {
+        let pr = pr_fold::OpenPr {
+            number: 42,
+            branch: "hold".to_owned(),
+            created_at: chrono::Utc::now() - chrono::Duration::hours(2),
+            session: Some("session".to_owned()),
+        };
+        let expired = std::cell::Cell::new(false);
+        let mut lines = Vec::new();
+        warn_overdue_repairs(
+            "owner/repo",
+            &[&pr],
+            || expired.get(),
+            |_| {
+                // A timed-out record read leaves the HOLD actionable with no deadline.
+                expired.set(true);
+                Ok(serde_json::json!({
+                    "state": "OPEN",
+                    "blocked_on": "held:release-path-review",
+                    "next_action": {"actor": "repair", "action": "Fix the HOLD."}
+                }))
+            },
+            &mut |line| lines.push(line.to_owned()),
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("scan incomplete")),
             "{lines:?}"
         );
     }
