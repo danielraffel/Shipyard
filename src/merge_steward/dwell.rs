@@ -1075,46 +1075,45 @@ pub fn track(
                     && quarantine_since.is_none_or(|since| since.min(now) == entry.entered_at)
             })
             .or(quarantine.as_ref());
-        let entry = match matching {
-            Some(entry) => DwellEntry {
+        let entry = if let Some(entry) = matching {
+            DwellEntry {
                 token: sighting.token.clone(),
                 last_seen_at: now,
                 ..entry.clone()
-            },
-            _ => {
-                let floor = previous
-                    .map(|entry| entry.last_seen_at)
-                    .into_iter()
-                    .chain(state.seen.get(&sighting.number).copied())
-                    .max();
-                // The quarantine marker dates the transition even if earlier
-                // steward passes saw it before dwell tracked the state.
-                let entered = sighting
-                    .since
-                    .map_or(now, |since| {
-                        if dwell == DwellState::ReviewQuarantined {
-                            since
-                        } else {
-                            floor.map_or(since, |floor| since.max(floor))
-                        }
-                    })
-                    .min(now);
-                let escalated_level = if first_pass {
-                    policy.limit(dwell).map_or(0, |limit| {
-                        level((now - entered).num_minutes(), limit, policy.max_level)
-                    })
-                } else {
-                    0
-                };
-                DwellEntry {
-                    state: dwell,
-                    token: sighting.token.clone(),
-                    head: sighting.head.clone(),
-                    entered_at: entered,
-                    last_seen_at: now,
-                    escalated_level,
-                    seeded_level: escalated_level,
-                }
+            }
+        } else {
+            let floor = previous
+                .map(|entry| entry.last_seen_at)
+                .into_iter()
+                .chain(state.seen.get(&sighting.number).copied())
+                .max();
+            // The quarantine marker dates the transition even if earlier
+            // steward passes saw it before dwell tracked the state.
+            let entered = sighting
+                .since
+                .map_or(now, |since| {
+                    if dwell == DwellState::ReviewQuarantined {
+                        since
+                    } else {
+                        floor.map_or(since, |floor| since.max(floor))
+                    }
+                })
+                .min(now);
+            let escalated_level = if first_pass {
+                policy.limit(dwell).map_or(0, |limit| {
+                    level((now - entered).num_minutes(), limit, policy.max_level)
+                })
+            } else {
+                0
+            };
+            DwellEntry {
+                state: dwell,
+                token: sighting.token.clone(),
+                head: sighting.head.clone(),
+                entered_at: entered,
+                last_seen_at: now,
+                escalated_level,
+                seeded_level: escalated_level,
             }
         };
         current.insert(sighting.number, entry);
