@@ -1635,6 +1635,21 @@ class GhappWrapperTests(unittest.TestCase):
         self.assertIn("cannot combine --input with field flags", result.stderr)
         self.assertFalse(self.gh_log.exists())
 
+    def test_stamper_cannot_retype_literal_api_body(self) -> None:
+        endpoint = "repos/owner/repo/pulls/5"
+        stamper = self.root / "guards/verdict-session-stamp"
+        fields = ["SHIPYARD-STAMP-V3", "api", endpoint, "-X", "PATCH", "-F", "body=true",
+                  "SHIPYARD-STAMP-OWN", "", "SHIPYARD-STAMP-IDENT", "-", "SHIPYARD-STAMP-END"]
+        stamper.write_text(
+            "#!/usr/bin/env python3\nimport sys\n"
+            f"sys.stdout.buffer.write(('\\0'.join({fields!r}) + '\\0').encode())\n",
+            encoding="utf-8",
+        )
+        result = self.run_wrapper("api", endpoint, "-X", "PATCH", "-f", "body=true")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("stamper response does not match", result.stderr)
+        self.assertFalse(self.gh_log.exists())
+
     def test_attribution_can_stamp_a_whitespace_only_comment(self) -> None:
         self.use_real_stamper()
         result = self.run_wrapper("api", "repos/owner/repo/issues/5/comments",
