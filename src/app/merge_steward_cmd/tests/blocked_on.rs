@@ -2463,6 +2463,26 @@ fn the_gate_restores_verified_hold_time_and_accepts_legacy_ledger_rows() {
     }
 }
 
+#[test]
+fn a_partial_queue_reply_cannot_verify_the_hold_head() {
+    let head = "a".repeat(40);
+    let queue = json!({
+        "data": {"repository": {"pullRequest": {"headRefOid": head}}},
+        "errors": [{"message": "queue state unavailable"}],
+    });
+    assert!(
+        blocked_on::GateRecord::new(&head, None, &queue, false)
+            .observed_head
+            .is_none()
+    );
+    assert_eq!(
+        blocked_on::GateRecord::new(&head, None, &json!({"data": queue["data"]}), false)
+            .observed_head
+            .as_deref(),
+        Some(head.as_str())
+    );
+}
+
 /// The steward's own rows carry the apply-derived advice: `annotate` swaps a
 /// drift-only `required_failed` row's next action, keeps its token, and
 /// leaves a red with no expected-files artifact on the ordinary advice.

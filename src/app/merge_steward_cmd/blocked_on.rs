@@ -208,6 +208,7 @@ impl GateRecord {
             head: head.to_owned(),
             observed_head: queue
                 .pointer("/data/repository/pullRequest/headRefOid")
+                .filter(|_| queue.get("errors").is_none_or(serde_json::Value::is_null))
                 .and_then(serde_json::Value::as_str)
                 .filter(|head| crate::object_id::is_full_object_id(head))
                 .map(str::to_owned),
