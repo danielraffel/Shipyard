@@ -562,6 +562,15 @@ pub(super) fn apply_repo_plan(
         ledger_path,
         state_dir: mutation_control.map(|control| control.state_dir.as_path()),
         page_lead: &page_lead,
+        read_page_pr: &|number| {
+            let raw = actions
+                .run_gh(&[
+                    "api".to_owned(),
+                    format!("repos/{}/pulls/{number}", observation.repo),
+                ])
+                .map_err(|error| error.to_string())?;
+            serde_json::from_str(&raw).map_err(|error| error.to_string())
+        },
         now: Utc::now(),
         deadline: args.pass_deadline,
         completed_merge_group_runs: Some(&completed_merge_group_runs),

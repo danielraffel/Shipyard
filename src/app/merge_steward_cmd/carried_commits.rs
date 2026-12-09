@@ -129,11 +129,13 @@ const MAX_LISTING_PAGES: usize = 20;
 /// Shared shas named in one detail line.
 const SHAS_NAMED: usize = 10;
 
-/// Every open pull request with its first commits, paged.
+/// Every open pull request with its first commits, paged. Bodies stay out of
+/// this census because one large body can fail the whole response. The dwell
+/// pager reads markers on its capped candidates.
 const OPEN_PULL_COMMITS_QUERY: &str = "query($owner:String!,$name:String!,$cursor:String){\
      repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:50,after:$cursor){\
      pageInfo{hasNextPage endCursor} nodes{number state headRefName headRefOid baseRefName \
-     isCrossRepository isDraft body author{login} labels(first:50){nodes{name}} \
+     isCrossRepository isDraft author{login} labels(first:50){nodes{name}} \
      carriedCommits:commits(first:100){totalCount nodes{commit{oid}}}}}}}";
 
 /// The commits a pull request carries, as far as the steward read them.
@@ -157,7 +159,6 @@ pub(super) struct OpenPr {
     pub head_sha: String,
     pub cross_repository: bool,
     pub author: Option<String>,
-    pub body: Option<String>,
     pub commits: CommitList,
     /// The parent pull request a `stacked:<n>` label names, the label
     /// `shipyard pr --stacked-on <n>` applies.
@@ -1460,7 +1461,6 @@ fn parse_open_pr(run_gh: RunGh<'_>, repo: &str, node: &Value) -> Result<OpenPr, 
             .pointer("/author/login")
             .and_then(Value::as_str)
             .map(str::to_owned),
-        body: node.get("body").and_then(Value::as_str).map(str::to_owned),
         commits,
         stacked_on: node
             .pointer("/labels/nodes")

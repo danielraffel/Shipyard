@@ -177,7 +177,6 @@ fn invalid_pr_head_skips_app_identity_hydration_without_blocking_repo() {
             checks: Vec::new(),
             created_at: None,
         },
-        body: None,
         check_rollup_maybe_truncated: false,
     }];
     hydrate_required_check_identities(
@@ -428,13 +427,6 @@ esac
     assert_eq!(prs[0].fact.head_sha, "a".repeat(40));
     assert_eq!(prs[0].fact.head_branch, "feature");
     assert_eq!(prs[0].fact.labels, vec!["managed"]);
-    let body = prs[0].body.as_deref().expect("PR body from REST");
-    assert_eq!(
-        crate::owner_registry::parse_marker("owner/repo", 42, body)
-            .unwrap()
-            .host,
-        "m5"
-    );
     // The creation time dates a never-ran row without another read.
     assert_eq!(
         prs[0].fact.created_at.as_deref(),
@@ -1363,7 +1355,7 @@ fn open_pr_list_fields_carry_no_nested_or_heavy_connections() {
 
 #[cfg(unix)]
 #[test]
-fn bulk_pull_request_read_carries_body_markers_without_reading_commits() {
+fn bulk_pull_request_read_omits_bodies_and_commits() {
     use crate::app::merge_steward_cmd::observation::{OPEN_PR_LIST_FIELDS, pull_requests};
     let temp = tempfile::tempdir().expect("temp");
     let root = temp.path().display().to_string();
@@ -1383,19 +1375,13 @@ esac
     assert_eq!(args.lines().count(), 1, "{args}");
     assert!(
         args.trim_end()
-            .ends_with(&format!("--json {OPEN_PR_LIST_FIELDS},body")),
+            .ends_with(&format!("--json {OPEN_PR_LIST_FIELDS}")),
         "{args}"
     );
+    assert!(!args.contains("body"), "{args}");
     assert!(!args.contains("commits"), "{args}");
     assert_eq!(prs.len(), 2);
     assert_eq!(prs[0].owner, None, "no whence and no commits: undecided");
-    let body = prs[0].body.as_deref().expect("PR body");
-    assert_eq!(
-        crate::owner_registry::parse_marker("owner/repo", 1, body)
-            .unwrap()
-            .host,
-        "m5"
-    );
     assert_eq!(prs[0].fact.author.as_deref(), Some("alice"));
     assert_eq!(
         prs[0].fact.created_at.as_deref(),

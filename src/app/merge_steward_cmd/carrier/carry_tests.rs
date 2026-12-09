@@ -271,7 +271,6 @@ fn observation(merge_state: &str, head: &str) -> RepoObservation {
                 }],
                 created_at: None,
             },
-            body: None,
             check_rollup_maybe_truncated: false,
         }],
         runs: Vec::new(),

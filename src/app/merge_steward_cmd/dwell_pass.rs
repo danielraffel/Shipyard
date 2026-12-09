@@ -297,6 +297,8 @@ pub(super) struct DwellInput<'a> {
     /// state directory).
     pub state_dir: Option<&'a Path>,
     pub page_lead: &'a LeadPage<'a>,
+    /// Live PR read for a capped direct page candidate, after native arming.
+    pub read_page_pr: &'a dyn Fn(u64) -> Result<Value, String>,
     pub now: DateTime<Utc>,
     /// Shared deadline for GitHub-writing acts and relay operations.
     pub deadline: Option<Instant>,
@@ -773,6 +775,11 @@ pub(super) fn deliver_pages(
             report.errors.push(error);
         }
         page_escalations(input, ledger, &repo_key, &mut report.overdue);
+        if let Some(state_dir) = input.state_dir
+            && let Err(error) = refresh_owner_feed(state_dir, &report.overdue)
+        {
+            report.errors.push(error);
+        }
     }
     let state = &ledger.dwell[&repo_key];
     if input.apply {
@@ -825,13 +832,32 @@ fn page_escalations(
     }
     pages.sort_by_key(|(_, page)| probed.contains(page));
     let mut routes = Routes::new();
+    let mut owner_reads = BTreeMap::new();
     for (index, (row_index, page)) in pages.into_iter().enumerate() {
-        let row = &mut rows[row_index];
         if index >= MAX_PAGES_PER_PASS {
-            row.page_undelivered = Some("page_deferred".to_owned());
-            row.page_state = Some("deferred");
+            rows[row_index].page_undelivered = Some("page_deferred".to_owned());
+            rows[row_index].page_state = Some("deferred");
             continue;
         }
+        if !ledger.dwell[repo_key].pending_lead_pages.contains(&page) {
+            continue;
+        }
+        let owner = owner_reads
+            .entry((rows[row_index].pr, rows[row_index].head.clone()))
+            .or_insert_with(|| read_page_owner(input, rows[row_index].pr, &rows[row_index].head));
+        match owner {
+            Ok(Some(owner)) => {
+                transfer_page_to_owner(ledger, repo_key, rows, row_index, &page, owner);
+                continue;
+            }
+            Err(reason) => {
+                rows[row_index].page_state = Some("deferred");
+                rows[row_index].page_undelivered = Some(reason.clone());
+                continue;
+            }
+            Ok(None) => {}
+        }
+        let row = &mut rows[row_index];
         if !super::pass_budget::deadline_passed(input.deadline) {
             ledger
                 .dwell
@@ -854,6 +880,89 @@ fn page_escalations(
                 });
                 row.page_undelivered = Some(reason);
             }
+        }
+    }
+}
+
+fn read_page_owner(
+    input: &DwellInput<'_>,
+    number: u64,
+    head: &str,
+) -> Result<Option<owner_registry::OwnerRecord>, String> {
+    if super::pass_budget::deadline_passed(input.deadline) {
+        return Err(DEADLINE_SPENT.to_owned());
+    }
+    let live =
+        (input.read_page_pr)(number).map_err(|error| format!("page owner unreadable: {error}"))?;
+    live_pr_matches(&live, &input.observation.repo, head)
+        .map_err(|error| format!("page head changed: {error}"))?;
+    let body = live
+        .get("body")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "page owner body unreadable".to_owned())?;
+    let local = input
+        .state_dir
+        .and_then(|dir| owner_registry::load(dir, &input.observation.repo, number));
+    let owner = match owner_registry::parse_marker(&input.observation.repo, number, body) {
+        Some(marker) => Some(owner_registry::reconcile_marker(local, marker, input.now)),
+        None => local,
+    }
+    .filter(|record| !record.released);
+    if let Some(owner) = &owner {
+        let state_dir = input
+            .state_dir
+            .ok_or_else(|| "page owner store unavailable".to_owned())?;
+        owner_registry::save(state_dir, owner)
+            .map_err(|error| format!("page owner not persisted: {error}"))?;
+    }
+    Ok(owner)
+}
+
+fn transfer_page_to_owner(
+    ledger: &mut StewardLedger,
+    repo_key: &str,
+    rows: &mut Vec<OverdueRecord>,
+    row_index: usize,
+    page: &PendingLeadPage,
+    owner: &owner_registry::OwnerRecord,
+) {
+    let state = ledger
+        .dwell
+        .get_mut(repo_key)
+        .expect("dwell state inserted");
+    let transferred: Vec<_> = state
+        .pending_lead_pages
+        .range(page_levels(page, u32::MAX))
+        .cloned()
+        .collect();
+    for pending in &transferred {
+        state.pending_lead_pages.remove(pending);
+        state.probed_lead_pages.remove(pending);
+        state.owner_relay_pages.insert(pending.clone());
+    }
+    let number = rows[row_index].pr;
+    let head = rows[row_index].head.clone();
+    for row in rows
+        .iter_mut()
+        .filter(|row| row.pr == number && row.head == head)
+    {
+        if row.owner.role == "author" {
+            row.owner.route = "relay";
+            row.owner.host = Some(owner.host.clone());
+            row.owner.surface.clone_from(&owner.surface);
+            row.owner.session.clone_from(&owner.session);
+        }
+        row.page_lead = false;
+        row.page_state = None;
+        row.page_undelivered = None;
+    }
+    let source = rows[row_index].clone();
+    for pending in transferred {
+        if !rows
+            .iter()
+            .any(|row| row.pr == number && row.head == head && row.level == pending.level)
+        {
+            rows.push(retry_row(&source, pending.level));
         }
     }
 }
@@ -1281,20 +1390,7 @@ fn overdue_record(
         let local = input
             .state_dir
             .and_then(|dir| owner_registry::load(dir, repo, number));
-        let body = observed.and_then(|pr| pr.body.as_deref()).or_else(|| {
-            input
-                .listing?
-                .iter()
-                .find(|pr| pr.number == number && pr.head_sha == row.overdue.head)?
-                .body
-                .as_deref()
-        });
-        let marker = body.and_then(|body| owner_registry::parse_marker(repo, number, body));
-        match marker {
-            Some(marker) => Some(owner_registry::reconcile_marker(local, marker, input.now)),
-            None => local,
-        }
-        .filter(|record| !record.released)
+        local.filter(|record| !record.released)
     } else {
         None
     };
@@ -1569,6 +1665,50 @@ fn append_feed<'a>(
     text.push('\n');
     file.write_all(text.as_bytes())
         .map_err(|error| format!("overdue feed {}: {error}", path.display()))
+}
+
+fn refresh_owner_feed(state_dir: &Path, rows: &[OverdueRecord]) -> Result<(), String> {
+    let feed_key = |value: &Value| {
+        Some((
+            value.get("repo")?.as_str()?.to_owned(),
+            value.get("pr")?.as_u64()?,
+            value.get("head")?.as_str()?.to_owned(),
+            value.get("entered_at")?.as_str()?.to_owned(),
+            u32::try_from(value.get("level")?.as_u64()?).ok()?,
+        ))
+    };
+    let updates: BTreeMap<_, _> = rows
+        .iter()
+        .filter(|row| row.escalated && row.owner.route == "relay")
+        .filter_map(|row| serde_json::to_value(row).ok())
+        .filter_map(|value| feed_key(&value).map(|key| (key, value)))
+        .collect();
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let path = state_dir.join(DIR).join(FEED);
+    let source = std::fs::read_to_string(&path)
+        .map_err(|error| format!("overdue feed {}: {error}", path.display()))?;
+    let mut changed = false;
+    let mut output = String::new();
+    for line in source.lines() {
+        let parsed = serde_json::from_str::<Value>(line).ok();
+        let key = parsed.as_ref().and_then(&feed_key);
+        if let Some(value) = key.and_then(|key| updates.get(&key))
+            && parsed.as_ref() != Some(value)
+        {
+            output.push_str(&value.to_string());
+            changed = true;
+        } else {
+            output.push_str(line);
+        }
+        output.push('\n');
+    }
+    if changed {
+        crate::durable_file::replace(&path, output.as_bytes())
+            .map_err(|error| format!("overdue feed {}: {error}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Where `repo`'s snapshot for `base` lives.
@@ -2031,7 +2171,6 @@ impl DwellActs for GitHubDwellActs<'_> {
                 created_at: None,
             },
             owner: None,
-            body: None,
             check_rollup_maybe_truncated: false,
         };
         self.guarded(

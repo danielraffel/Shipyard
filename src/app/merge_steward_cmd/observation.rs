@@ -670,6 +670,8 @@ fn merge_queue_next_cursor(queue: &Value) -> Result<Option<&str>, String> {
 ///   GitHub's response budget. Checks are reconstructed per head in
 ///   `hydrate_required_check_identities`, for the only pull requests that can
 ///   have them consulted.
+/// - `body` can make the bulk response too large for the restricted
+///   token. Owner markers are read for capped page candidates.
 /// - `commits` nests an `authors` connection inside the commit connection, so a
 ///   page of pull requests requests over 500,000 possible nodes and GitHub
 ///   refuses the query outright. The only consumer is the owner fallback for an
@@ -738,8 +740,7 @@ pub(super) fn pull_requests(
         "--limit".to_owned(),
         MAX_OPEN_PR_ROWS.to_string(),
         "--json".to_owned(),
-        // Paging needs the same body marker the ordinary relay uses.
-        format!("{OPEN_PR_LIST_FIELDS},body"),
+        OPEN_PR_LIST_FIELDS.to_owned(),
     ];
     let value = match gh_json(actions, &args, "open PR list") {
         Ok(value) => value,
@@ -964,10 +965,6 @@ fn rest_pull_request_row(value: &Value) -> Value {
         "createdAt".to_owned(),
         value.get("created_at").cloned().unwrap_or(Value::Null),
     );
-    row.insert(
-        "body".to_owned(),
-        value.get("body").cloned().unwrap_or(Value::Null),
-    );
     // Force the normal REST check/status hydration path below. The marker is
     // represented by the same 100-entry sentinel used for a truncated GraphQL
     // rollup, while parse_check ignores the null entries.
@@ -1054,7 +1051,6 @@ pub(super) fn parse_pr(row: &Value, positions: &BTreeMap<u64, u64>) -> Result<Ob
     Ok(ObservedPr {
         node_id,
         owner: observed_owner(row),
-        body: row.get("body").and_then(Value::as_str).map(str::to_owned),
         fact,
         check_rollup_maybe_truncated,
     })

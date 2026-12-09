@@ -162,6 +162,7 @@ struct Pass<'a> {
     now: DateTime<Utc>,
     deadline: Option<std::time::Instant>,
     census: Option<&'a dyn Fn(DateTime<Utc>) -> Vec<StewardRun>>,
+    read_page_pr: Option<&'a dyn Fn(u64) -> Result<Value, String>>,
     autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control,
 }
 
@@ -217,6 +218,7 @@ impl Pass<'_> {
             ledger_path: &self.temp.path().join("ledger.json"),
             state_dir: Some(&state_dir),
             page_lead,
+            read_page_pr: self.read_page_pr.unwrap_or(&unowned_live_pr),
             now: self.now,
             deadline: self.deadline,
             completed_merge_group_runs: self.census,
@@ -237,6 +239,10 @@ fn established() -> StewardLedger {
     ledger
 }
 
+fn unowned_live_pr(_number: u64) -> Result<Value, String> {
+    Ok(json!({"state":"open", "head":{"sha":HEAD, "repo":{"full_name":"owner/repo"}}, "body":""}))
+}
+
 fn pass(temp: &tempfile::TempDir, prs: Vec<ObservedPr>, reports: Vec<PrReport>) -> Pass<'_> {
     let mut observation = observation_for(prs[0].clone(), true);
     observation.prs = prs;
@@ -253,6 +259,7 @@ fn pass(temp: &tempfile::TempDir, prs: Vec<ObservedPr>, reports: Vec<PrReport>) 
         now: now(),
         deadline: None,
         census: None,
+        read_page_pr: None,
         autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
     }
 }
@@ -878,7 +885,17 @@ fn dwell_lead_attempt_fences_relay_after_success_or_lost_acknowledgement() {
             host: "m5".to_owned(),
             ..owner
         };
-        pass.observation.prs[3].body = Some(crate::owner_registry::render_marker(&remote));
+        let marker = crate::owner_registry::render_marker(&remote);
+        let owner_read = |number: u64| {
+            if number == 4 {
+                Ok(
+                    json!({"state":"open", "head":{"sha":HEAD, "repo":{"full_name":"owner/repo"}}, "body":marker}),
+                )
+            } else {
+                unowned_live_pr(number)
+            }
+        };
+        pass.read_page_pr = Some(&owner_read);
         let config = lead_config("send");
         let runner = PageRunner {
             fail_send,
@@ -963,12 +980,18 @@ fn dwell_lead_unreachable_pages_do_not_starve_a_reachable_page() {
 #[test]
 fn dwell_lead_planning_leaves_the_deadline_for_native_arm_before_paging() {
     let temp = tempfile::tempdir().unwrap();
-    let pass = pass(
+    let mut pass = pass(
         &temp,
         vec![pr(1, None, None, &[])],
         vec![report(1, "no_verdict", Some(80))],
     );
     let calls = std::cell::Cell::new(0);
+    let reads = std::cell::Cell::new(0);
+    let read = |number| {
+        reads.set(reads.get() + 1);
+        unowned_live_pr(number)
+    };
+    pass.read_page_pr = Some(&read);
     let page = |_: &str, _: &str, _: &mut Routes, _: SendGuard<'_>| {
         calls.set(calls.get() + 1);
         Err("unreachable".to_owned())
@@ -977,10 +1000,111 @@ fn dwell_lead_planning_leaves_the_deadline_for_native_arm_before_paging() {
         let mut ledger = established();
         let mut report = dwell_pass::run(input, &pass.reports, &mut ledger, &FakeActs::default());
         assert_eq!(calls.get(), 0);
+        assert_eq!(reads.get(), 0);
         assert_eq!(report.escalations_new, 1);
         dwell_pass::deliver_pages(input, &mut ledger, &mut report);
         assert_eq!(calls.get(), 1);
+        assert_eq!(reads.get(), 1);
     });
+}
+
+#[test]
+fn page_owner_read_failure_or_moved_head_keeps_the_page_pending() {
+    for live in [
+        Err("HTTP 502".to_owned()),
+        Ok(
+            json!({"state":"open", "head":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "repo":{"full_name":"owner/repo"}}, "body":""}),
+        ),
+        Ok(json!({"state":"open", "head":{"sha":HEAD, "repo":{"full_name":"owner/repo"}}})),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut pass = pass(
+            &temp,
+            vec![pr(1, None, None, &[])],
+            vec![report(1, "no_verdict", Some(80))],
+        );
+        let read = |_: u64| live.clone();
+        pass.read_page_pr = Some(&read);
+        let sends = std::cell::Cell::new(0);
+        let page = |_: &str, _: &str, _: &mut Routes, _: SendGuard<'_>| {
+            sends.set(sends.get() + 1);
+            Ok("cmux".to_owned())
+        };
+        let result = pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+        assert_eq!(sends.get(), 0);
+        assert_eq!(result.pending_lead_pages.len(), 1);
+        assert_eq!(result.overdue[0].page_state, Some("deferred"));
+        assert!(result.overdue[0].page_lead);
+    }
+}
+
+#[test]
+fn owner_registered_after_planning_receives_the_author_notice() {
+    let temp = tempfile::tempdir().unwrap();
+    let pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "merge_state:DIRTY", Some(240))],
+    );
+    let page = |_: &str, _: &str, _: &mut Routes, _: SendGuard<'_>| {
+        panic!("an owned PR must not page the lead")
+    };
+    pass.with_input(&page, |input| {
+        let mut ledger = established();
+        let mut result = dwell_pass::run(input, &pass.reports, &mut ledger, &FakeActs::default());
+        let record = crate::owner_registry::OwnerRecord {
+            schema: 1,
+            pr: 1,
+            repo: "owner/repo".to_owned(),
+            host: "m5".to_owned(),
+            client: crate::owner_registry::Client::Codex,
+            cmux_socket: None,
+            surface: Some("surface:owner".to_owned()),
+            agent: None,
+            session: Some("session-1".to_owned()),
+            registered_at: now(),
+            source: crate::owner_registry::Source::Ship,
+            released: false,
+        };
+        crate::owner_registry::save(&temp.path().join("state"), &record).unwrap();
+        dwell_pass::deliver_pages(input, &mut ledger, &mut result);
+        assert_eq!(result.overdue[0].owner.route, "relay");
+        assert!(result.pending_lead_pages.is_empty());
+        let feed = dwell_feed(&temp);
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0]["owner"]["route"], "relay");
+        let snapshot = json!({"repos": [{"dwell": result}]});
+        assert_eq!(crate::relay::steward_overdue(&snapshot).events[&1].len(), 1);
+    });
+}
+
+#[test]
+fn page_owner_read_is_capped_and_shared_across_pending_levels() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        (1..=6).map(|n| pr(n, None, None, &[])).collect(),
+        (1..=6).map(|n| report(n, "no_verdict", Some(80))).collect(),
+    );
+    let reads = RefCell::new(Vec::new());
+    let read = |number: u64| {
+        reads.borrow_mut().push(number);
+        unowned_live_pr(number)
+    };
+    pass.read_page_pr = Some(&read);
+    let page = |_: &str, _: &str, _: &mut Routes, _: SendGuard<'_>| Err("unreachable".to_owned());
+    pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+    assert_eq!(reads.borrow().len(), 5);
+    reads.borrow_mut().clear();
+
+    pass.reports = vec![report(1, "no_verdict", Some(160))];
+    pass.observation.prs.truncate(1);
+    pass.now += chrono::Duration::minutes(80);
+    pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
+    assert_eq!(
+        reads.borrow().iter().filter(|&&number| number == 1).count(),
+        1
+    );
 }
 
 #[test]
@@ -1043,8 +1167,14 @@ fn dwell_lead_defers_to_a_new_owner_at_the_same_or_higher_level() {
 
         pass.deadline = None;
         pass.now += chrono::Duration::minutes(elapsed);
-        pass.observation.prs[0].body =
-            Some("<!-- shipyard-owner: host=m5 surface=surface:owner -->".to_owned());
+        let owner_reads = std::cell::Cell::new(0);
+        let owner_read = |_: u64| {
+            owner_reads.set(owner_reads.get() + 1);
+            Ok(
+                json!({"state":"open", "head":{"sha":HEAD, "repo":{"full_name":"owner/repo"}}, "body":"<!-- shipyard-owner: host=m5 surface=surface:owner -->"}),
+            )
+        };
+        pass.read_page_pr = Some(&owner_read);
         for _ in 0..2 {
             let mut ledger = reload_dwell_ledger(&temp);
             let owned = pass.run_with_page(&mut ledger, &acts, &page);
@@ -1067,6 +1197,7 @@ fn dwell_lead_defers_to_a_new_owner_at_the_same_or_higher_level() {
             assert!(runner.calls.borrow().is_empty());
             pass.now += chrono::Duration::minutes(1);
         }
+        assert_eq!(owner_reads.get(), 1);
     }
 }
 
@@ -1087,8 +1218,12 @@ fn dwell_owner_relay_keeps_a_transfer_when_registration_precedes_the_threshold()
     assert_eq!(deferred.pending_lead_pages.iter().next().unwrap().level, 3);
 
     pass.deadline = None;
-    pass.observation.prs[0].body =
-        Some("<!-- shipyard-owner: host=m5 surface=surface:owner -->".to_owned());
+    let owner_read = |_: u64| {
+        Ok(
+            json!({"state":"open", "head":{"sha":HEAD, "repo":{"full_name":"owner/repo"}}, "body":"<!-- shipyard-owner: host=m5 surface=surface:owner -->"}),
+        )
+    };
+    pass.read_page_pr = Some(&owner_read);
     let owned = pass.run_with_page(&mut reload_dwell_ledger(&temp), &acts, &page);
     assert_eq!(owned.overdue.len(), 1);
     assert_eq!(owned.overdue[0].level, 3);
@@ -1535,7 +1670,6 @@ fn stacked(number: u64, base_ref: &str, parent: u64) -> OpenPr {
         commits: CommitList::Complete(std::collections::BTreeSet::new()),
         stacked_on: Some(parent),
         draft: Some(false),
-        body: None,
         provable: true,
     }
 }
@@ -1567,14 +1701,17 @@ fn a_pull_request_stacked_on_a_merged_base_is_retargeted_once() {
 }
 
 #[test]
-fn a_stacked_pull_request_keeps_its_body_marker_owner() {
+fn a_stacked_pull_request_uses_a_live_body_marker_owner() {
     let temp = tempfile::tempdir().unwrap();
     let mut pass = pass(&temp, vec![pr(1, None, None, &[])], vec![]);
     pass.observation.prs.clear();
-    pass.listing = Some(vec![OpenPr {
-        body: Some("<!-- shipyard-owner: host=m5 surface=S -->".to_owned()),
-        ..stacked(20, "branch-7", 7)
-    }]);
+    pass.listing = Some(vec![stacked(20, "branch-7", 7)]);
+    let owner_read = |_: u64| {
+        Ok(
+            json!({"state":"open", "head":{"sha":HEAD, "repo":{"full_name":"owner/repo"}}, "body":"<!-- shipyard-owner: host=m5 surface=S -->"}),
+        )
+    };
+    pass.read_page_pr = Some(&owner_read);
     pass.dwell_policy.act = ActMode::Off;
     let acts = FakeActs::default();
     let mut ledger = established();

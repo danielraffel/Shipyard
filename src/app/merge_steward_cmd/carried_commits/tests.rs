@@ -8,6 +8,11 @@ use super::{
     live_head_matches, provable_fields, refusal_with,
 };
 
+#[test]
+fn open_pull_commit_census_omits_bodies() {
+    assert!(!super::OPEN_PULL_COMMITS_QUERY.contains("body"));
+}
+
 // The 2026-11-01 incident: #11361 (t2) held at 883bb3f6; #11369 (t8) merged t3,
 // which carried #11361's c26a23be and a0148424.
 const HELD_A: &str = "c26a23be00000000000000000000000000000000";
@@ -60,7 +65,6 @@ fn open(number: u64, head_ref: &str, base_ref: &str, head: &str, shas: &[&str]) 
         commits: CommitList::Complete(set(shas)),
         stacked_on: None,
         draft: Some(false),
-        body: None,
         provable: true,
     }
 }

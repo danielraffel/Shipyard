@@ -538,7 +538,6 @@ fn proven_stacked_needs_a_listed_parent_and_a_readable_ancestry() {
         commits: super::CommitList::Complete(std::collections::BTreeSet::new()),
         stacked_on: Some(1),
         draft: Some(false),
-        body: None,
         provable: true,
     };
     let p = OpenPr {
