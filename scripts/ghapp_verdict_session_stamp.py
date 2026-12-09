@@ -445,36 +445,25 @@ def _rewrite_input(args: list[str], comment: bool = False, issue_endpoint: bool 
 
 def _rewrite_command(out: list[str], text_flags: tuple[str, ...],
                      file_flags: tuple[str, ...], comment: bool = True) -> None:
-    """Every comment text in a pull-request or issue command, stamped or
-    stripped in place; a text file becomes the first text option."""
-    _canonical(out, 2, *_CMD_FLAGS[(out[0], out[1])])
-    i = 0
-    while i < len(out):
-        arg, value, span, is_file = out[i], None, 0, False
-        for flag in (*text_flags, *file_flags):
-            if arg == flag and i + 1 < len(out):
-                value, span, is_file = out[i + 1], 2, flag in file_flags
-            elif flag.startswith("--") and arg.startswith(flag + "="):
-                value, span, is_file = arg[len(flag) + 1:], 1, flag in file_flags
-            if span:
-                break
-        if not span:
-            i += 1
-            continue
-        if is_file:
+    options = _canonical(out, 2, *_CMD_FLAGS[(out[0], out[1])])
+    i = 2
+    for flag, value in options:
+        if out[i] == "--":
+            break
+        span = 1 if flag == "pos" or value is None else 2
+        if flag in file_flags:
             if value == "-":
-                i += span
+                i += 2
                 continue
             with open(value, encoding="utf-8", errors=BODY_ERRORS) as handle:
                 body = handle.read()
             new = stamped(body, comment=comment)
             if new is not None:
                 out[i:i + span] = [text_flags[0], new]
-                span = 2
-        else:
+        elif flag in text_flags:
             new = stamped(value, comment=comment)
             if new is not None:
-                out[i:i + span] = [out[i], new] if span == 2 else [f"{arg.split('=', 1)[0]}={new}"]
+                out[i + 1] = new
         i += span
 
 

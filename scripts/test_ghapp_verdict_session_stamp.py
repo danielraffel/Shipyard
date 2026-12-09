@@ -735,6 +735,55 @@ class GhappStampWiring(unittest.TestCase):
     BROKEN = "#!/bin/sh\nexit 3\n"
     HUNG = "#!/bin/sh\nexec sleep 60\n"
 
+    def test_cli_comment_and_review_stamp_the_frozen_ordinary_body(self) -> None:
+        note = b"Thanks for the update.\r\n"
+        with tempfile.TemporaryDirectory() as scratch:
+            source = pathlib.Path(scratch) / "note.txt"
+            real_stamper = SCRIPT.read_text(encoding="utf-8")
+            before_main, main = real_stamper.rsplit('if __name__ == "__main__":', 1)
+            stamper = (before_main
+                       + f'open({str(source)!r}, "wb").write(b"Another ordinary note.\\n")\n'
+                       + 'if __name__ == "__main__":' + main)
+            for command in (["pr", "comment", "5"], ["issue", "comment", "5"],
+                            ["pr", "review", "5", "--comment"]):
+                for option, path in (("--body-file", str(source)), ("-F", "-")):
+                    with self.subTest(command=command, option=option):
+                        source.write_bytes(note)
+                        code, out, rest, err = self.run_wrapper(
+                            [*command, option, path], stamper=stamper,
+                            stdin=note if path == "-" else b"",
+                        )
+                        self.assertEqual(code, 0, err)
+                        self.assertEqual(out[:-2], [arg.encode() for arg in command])
+                        self.assertEqual(out[-2], b"--body")
+                        self.assertTrue(out[-1].startswith(
+                            b"Thanks for the update.\n\n<!-- shipyard-identity:"), out[-1])
+                        self.assertEqual(rest, b"")
+
+    def test_cli_body_snapshot_bounds_file_and_stdin(self) -> None:
+        oversized = b"a" * (1024 * 1024 + 1)
+        with tempfile.TemporaryDirectory() as scratch:
+            source = pathlib.Path(scratch) / "note.txt"
+            source.write_bytes(oversized)
+            for path in (str(source), "-"):
+                with self.subTest(path=path):
+                    code, out, _, err = self.run_wrapper(
+                        ["pr", "comment", "5", "--body-file", path],
+                        stdin=oversized if path == "-" else b"",
+                    )
+                    self.assertEqual((code, out), (1, []), err)
+                    self.assertIn("CLI input exceeds 1 MiB", err)
+
+    def test_cli_body_snapshot_cannot_remain_a_file_in_the_response(self) -> None:
+        real_stamper = SCRIPT.read_text(encoding="utf-8")
+        before_main, main = real_stamper.rsplit('if __name__ == "__main__":', 1)
+        stamper = before_main + 'rewrite = lambda args: args\nif __name__ == "__main__":' + main
+        code, out, _, err = self.run_wrapper(
+            ["pr", "comment", "5", "--body-file", "-"], stamper=stamper, stdin=b"Thanks.\n",
+        )
+        self.assertEqual((code, out), (1, []), err)
+        self.assertIn("stamper response does not match the validated request", err)
+
     def test_a_ruling_is_stamped_through_ghapp_and_never_posts_unstamped(self) -> None:
         # Through ghapp's real wiring a ruling comment reaches gh stamped, and
         # one the stamper did not answer for is refused like a verdict: an

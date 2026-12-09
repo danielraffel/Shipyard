@@ -30,13 +30,22 @@ _API_VALUES = {
     "-t", "--template",
 }
 _FIELDS = {"-f", "-F", "--field", "--raw-field"}
+_PR_BODY_VALUES = {"-b", "--body", "-F", "--body-file", "-R", "--repo"}
+_PR_REVIEW_ACTIONS = {"-a", "--approve", "-c", "--comment", "-r", "--request-changes"}
+_PR_COMMENT_FLAGS = {"-e", "--edit-last", "--create-if-none", "--delete-last", "--yes", "-w", "--web"}
 
 
 @lru_cache(maxsize=8)
 def _arguments(args: tuple[str, ...], extra: frozenset[str] = frozenset()) -> tuple[tuple[str, str], ...]:
     api = args[:1] == ("api",)
-    options = _API_VALUES if api else PR_MERGE_VALUE_OPTIONS | extra
-    items = iter(args[1:] if api else args)
+    pr_body = args[:2] in (("pr", "comment"), ("pr", "review"))
+    if api:
+        options, start = _API_VALUES, 1
+    elif pr_body:
+        options, start = _PR_BODY_VALUES, 2
+    else:
+        options, start = PR_MERGE_VALUE_OPTIONS | extra, 0
+    items = iter(args[start:])
     parsed = []
     for arg in items:
         if arg == "--":
@@ -47,12 +56,20 @@ def _arguments(args: tuple[str, ...], extra: frozenset[str] = frozenset()) -> tu
             if not equals:
                 value = next(items, None)
                 if value is None:
-                    if not api:
+                    if not (api or pr_body):
                         break
                     raise GuardError(f"{flag} needs a value")
         elif arg[:2] in options and len(arg) > 2:
             flag, value = arg[:2], arg[2:].removeprefix("=")
         elif arg.startswith("-"):
+            if pr_body:
+                allowed = _PR_REVIEW_ACTIONS if args[1] == "review" else _PR_COMMENT_FLAGS
+                if arg in allowed or arg in ("-h", "--help"):
+                    parsed.append((arg, ""))
+                elif re.fullmatch(r"-[0-9]+", arg):
+                    parsed.append(("", arg))
+                else:
+                    raise GuardError(f"unmodeled PR option {arg}")
             if api and arg not in {"-i", "--include", "--paginate", "--silent", "--slurp",
                                    "--verbose", "--allow-escape-sequences", "-h", "--help"}:
                 raise GuardError(f"unmodeled api option {arg}")
@@ -61,6 +78,10 @@ def _arguments(args: tuple[str, ...], extra: frozenset[str] = frozenset()) -> tu
             flag, value = "", arg
         parsed.append((flag, value))
     return tuple(parsed)
+
+
+def pr_body_options(args: list[str]) -> tuple[tuple[str, str], ...]:
+    return _arguments(tuple(args))
 
 
 def option_values(args: list[str], names: set[str]) -> list[str]:
@@ -107,7 +128,7 @@ def graphql_document(args: list[str]) -> str:
     return "\n".join(documents)
 
 
-def api_target(args: list[str]) -> tuple[str, dict[str, list[str]]]:
+def api_target(args: list[str], *, resolve_placeholders: bool = True) -> tuple[str, dict[str, list[str]]]:
     endpoints = option_values(args, {""})
     if len(endpoints) > 1:
         raise GuardError("ambiguous API endpoint")
@@ -130,7 +151,7 @@ def api_target(args: list[str]) -> tuple[str, dict[str, list[str]]]:
         if re.search(r"%(?![0-9A-Fa-f]{2})", parts.path):
             raise GuardError("cannot inspect malformed encoded API endpoint")
         path = posixpath.normpath(unquote(parts.path)).lstrip("/")
-        if "{" in path or "}" in path:
+        if resolve_placeholders and ("{" in path or "}" in path):
             owner, repo = current_repo_identity()
             branch = ""
             if "{branch}" in path:

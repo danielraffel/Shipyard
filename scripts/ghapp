@@ -2257,6 +2257,40 @@ ghapp_verify_graphql_comment() {
     ) && [[ "$answer" == SHIPYARD-STAMP-VERIFIED ]]
 }
 
+ghapp_capture_input() {
+    local source="$1" kind="$2"
+    PATH="$trusted_path" "$python_binary" -I - "$source" "$kind" 3<&0 <<'PYTHON'
+import os
+import signal
+import stat
+import sys
+
+path, kind = sys.argv[1:]
+limit = 1024 * 1024
+signal.alarm(25)
+if path == '-':
+    fd = 3
+else:
+    resolved = os.path.realpath(path if kind == 'CLI' else os.path.dirname(path) or '.')
+    if resolved in ('/dev', '/proc') or resolved.startswith(('/dev/', '/proc/')):
+        sys.exit(f'ghapp: refused: {kind} input must be a regular file')
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if kind == 'API':
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        sys.exit(f'ghapp: refused: cannot open {kind} input: {error.strerror}')
+with os.fdopen(fd, 'rb') as source:
+    if path != '-' and not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+        sys.exit(f'ghapp: refused: {kind} input must be a regular file')
+    data = source.read(limit + 1)
+    if len(data) > limit:
+        sys.exit(f'ghapp: refused: {kind} input exceeds 1 MiB')
+    sys.stdout.buffer.write(data)
+PYTHON
+}
+
 ghapp_response_shape() {
     local original_file outgoing_file status
     original_file="$(/usr/bin/mktemp "${TMPDIR:-/tmp}/ghapp-original.XXXXXX")" || return 1
@@ -2326,7 +2360,11 @@ def fields(args, outgoing):
             if i + 1 >= len(args):
                 raise ValueError('missing body')
             if arg in ('--body-file', '-F'):
-                raise ValueError('mutable comment body')
+                if outgoing or not snapshot or args[i + 1] != snapshot:
+                    raise ValueError('mutable comment body')
+                result.append(body(read_body(snapshot), outgoing))
+                i += 2
+                continue
             result.append(body(args[i + 1], outgoing))
             i += 2
         elif any(arg.startswith(flag + '=') for flag in ('--body', '--body-file', '--comment')):
@@ -2462,12 +2500,37 @@ case "${1:-} ${2:-}" in
 esac
 if [[ "$ghapp_stamp_check" == 1 ]]; then
     ghapp_compute_identity
-    # A body read from stdin is spooled to a private file, so the stamper
-    # reads it (and removes any stamp in it) like a body file, and the stamp
-    # check can read it. An argument that still names the file afterwards
-    # reads it as stdin again.
     ghapp_stdin_file=""
+    ghapp_snapshot=""
     ghapp_args=("$@")
+    ghapp_cli_body=0
+    case "${1:-} ${2:-}" in
+        "pr comment"|"issue comment"|"pr review") ghapp_cli_body=1 ;;
+    esac
+    if [[ "$ghapp_cli_body" == 1 ]]; then
+        ghapp_file_index=0
+        for ((ghapp_index=2; ghapp_index<${#ghapp_args[@]}; ghapp_index++)); do
+            case "${ghapp_args[$ghapp_index]}" in
+                --) break ;;
+                --body|-b|--repo|-R) ghapp_index=$((ghapp_index + 1)) ;;
+                --body-file|-F)
+                    ghapp_index=$((ghapp_index + 1))
+                    [[ "$ghapp_index" -lt "${#ghapp_args[@]}" ]] || break
+                    if [[ "$ghapp_file_index" != 0 ]]; then
+                        echo "ghapp: refused: use one CLI body file" >&2
+                        exit 1
+                    fi
+                    ghapp_file_index="$ghapp_index"
+                    ;;
+            esac
+        done
+        if [[ "$ghapp_file_index" != 0 ]]; then
+            ghapp_snapshot="$(/usr/bin/mktemp "${TMPDIR:-/tmp}/ghapp-snapshot.XXXXXX")"
+            trap '/bin/rm -f -- "$ghapp_snapshot"' EXIT
+            ghapp_capture_input "${ghapp_args[$ghapp_file_index]}" CLI >"$ghapp_snapshot" || exit 1
+            ghapp_args[$ghapp_file_index]="$ghapp_snapshot"
+        fi
+    fi
     ghapp_snapshot_input=0
     if [[ "${1:-}" == api && "$ghapp_file_count" != 0 && ( "$ghapp_route" == graphql ||
           ( "$ghapp_api_write" == 1 && "$ghapp_route" =~ ^repos/[^/]+/[^/]+/(issues|pulls)/ ) ) ]]; then
@@ -2479,7 +2542,7 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
     fi
     ghapp_previous=""
     for ghapp_index in "${!ghapp_args[@]}"; do
-        [[ "$ghapp_snapshot_input" == 0 ]] || break
+        [[ "$ghapp_snapshot_input" == 0 && "$ghapp_cli_body" == 0 ]] || break
         ghapp_arg="${ghapp_args[$ghapp_index]}"
         ghapp_new=""
         case "$ghapp_previous|$ghapp_arg" in
@@ -2494,8 +2557,13 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
         esac
         if [[ -n "$ghapp_new" ]]; then
             if [[ -z "$ghapp_stdin_file" ]]; then
-                ghapp_stdin_file="$(/usr/bin/mktemp "${TMPDIR:-/tmp}/ghapp-stdin.XXXXXX")" \
-                    && /bin/cat >"$ghapp_stdin_file" || ghapp_stdin_file=""
+                ghapp_stdin_file="$(/usr/bin/mktemp "${TMPDIR:-/tmp}/ghapp-stdin.XXXXXX")"
+                trap '/bin/rm -f -- "$ghapp_stdin_file"' EXIT
+                if [[ "$1" == api ]]; then
+                    /bin/cat >"$ghapp_stdin_file" || exit 1
+                else
+                    ghapp_capture_input - CLI >"$ghapp_stdin_file" || exit 1
+                fi
             fi
             [[ -z "$ghapp_stdin_file" ]] || \
                 ghapp_args[ghapp_index]="${ghapp_new%@}$ghapp_stdin_file"
@@ -2503,7 +2571,6 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
         ghapp_previous="$ghapp_arg"
     done
     set -- "${ghapp_args[@]}"
-    ghapp_snapshot=""
     ghapp_original_command="${1:-} ${2:-}"
     ghapp_original_route=""
     ghapp_original_method=""
@@ -2514,29 +2581,7 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
         if [[ "$ghapp_snapshot_input" == 1 ]]; then
             ghapp_snapshot="$(/usr/bin/mktemp "${TMPDIR:-/tmp}/ghapp-snapshot.XXXXXX")"
             trap '/bin/rm -f -- "$ghapp_snapshot" "${ghapp_stdin_file:-}"' EXIT
-            "$python_binary" -I - "$ghapp_file_path" 3<&0 >"$ghapp_snapshot" <<'PYTHON' || exit 1
-import os, signal, stat, sys
-limit = 1024 * 1024
-path = sys.argv[1]
-signal.alarm(25)
-if path == '-':
-    fd = 3
-else:
-    directory = os.path.realpath(os.path.dirname(path) or '.')
-    if directory in ('/dev', '/proc') or directory.startswith(('/dev/', '/proc/')):
-        sys.exit('ghapp: refused: API input must be a regular file')
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    except OSError as error:
-        sys.exit(f'ghapp: refused: cannot open API input: {error.strerror}')
-with os.fdopen(fd, 'rb') as source:
-    if path != '-' and not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-        sys.exit('ghapp: refused: API input must be a regular file')
-    data = source.read(limit + 1)
-    if len(data) > limit:
-        sys.exit('ghapp: refused: API input exceeds 1 MiB')
-    sys.stdout.buffer.write(data)
-PYTHON
+            ghapp_capture_input "$ghapp_file_path" API >"$ghapp_snapshot" || exit 1
             ghapp_args[ghapp_file_index]="$ghapp_file_prefix$ghapp_snapshot"
             set -- "${ghapp_args[@]}"
         fi
@@ -2743,8 +2788,8 @@ PYTHON
     fi
     if [[ -n "$ghapp_snapshot" ]]; then
         /bin/rm -f -- "$ghapp_snapshot"
-        trap - EXIT
     fi
+    [[ -z "$ghapp_snapshot$ghapp_stdin_file" ]] || trap - EXIT
     unset ghapp_stamped ghapp_stamp_item ghapp_stamp_count ghapp_stdin_file ghapp_args \
         ghapp_previous ghapp_index ghapp_arg ghapp_new ghapp_restore ghapp_own_stamp \
         ghapp_stamp_reason ghapp_answered ghapp_stamp_deadline

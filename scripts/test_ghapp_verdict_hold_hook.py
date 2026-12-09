@@ -315,6 +315,49 @@ class VerdictHoldHook(unittest.TestCase):
                 self.assertEqual(self.holds()[-1]["hold_head"], HEAD)
                 self.calls.unlink()
 
+    def test_non_write_methods_never_resolve_or_act_on_a_hold(self) -> None:
+        hold = f"verdict: HOLD head:{HEAD}"
+        rest_fields = ["-f", f"body={hold}"]
+        graphql_fields = ["-f", "query=mutation($body:String!){addComment(input:"
+                          "{subjectId:\"PR_8\",body:$body}){clientMutationId}}",
+                          "-f", f"body={hold}"]
+        for endpoint, write_method, fields in (
+            ("repos/o/r/issues/7/comments", "POST", rest_fields),
+            ("repos/o/r/issues/comments/99", "PATCH", rest_fields),
+            ("repos/o/r/pulls/7/reviews", "POST", rest_fields),
+            ("repos/o/r/pulls/7/reviews/9/events", "POST", rest_fields),
+            ("graphql", "POST", graphql_fields),
+        ):
+            wrong_write = "PATCH" if write_method == "POST" else "POST"
+            for args in (["-X", "GET", *fields], ["-X", wrong_write, *fields],
+                         ["-X", write_method, "--method=GET", "--input", str(self.root / "absent")]):
+                with self.subTest(endpoint=endpoint, args=args):
+                    self.calls.unlink(missing_ok=True)
+                    result = self.run_hook(["api", endpoint, *args], self.state(armed=True))
+                    calls = self.logged()
+                    self.assertEqual(len(calls), 0, calls)
+                    self.assertEqual(result.stderr, "")
+                    self.assertEqual(self.holds(), [])
+        with mock.patch.object(hook.PARSER, "current_repo_identity", return_value=("o", "r")) as resolve:
+            target = hook.posted_hold([
+                "api", "repos/{owner}/{repo}/issues/7/comments", "-X", "PATCH", *rest_fields,
+            ])
+            resolve.assert_not_called()
+            self.assertIsNone(target)
+
+    def test_review_action_and_selector_use_parsed_options(self) -> None:
+        for argv in (["8", "--comment", "--body", "-r"],
+                     ["--comment", "--body", "Looks good.", "--", "--request-changes"]):
+            with self.subTest(argv=argv):
+                self.run_hook(["pr", "review", *argv], self.state(queued=True))
+                self.assertEqual(self.logged(), [])
+                self.calls.unlink(missing_ok=True)
+        result = self.run_hook(["pr", "review", "-r", "-b", "7", "--", "8"],
+                               self.state(queued=True))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([(row["pr"], row["action"]) for row in self.holds()], [(8, "dequeued")])
+        self.assertEqual(len(self.logged()), 2)
+
     def test_ghapp_runs_the_hook_without_letting_it_refuse(self) -> None:
         wrapper = (HERE / "ghapp").read_text(encoding="utf-8")
         self.assertIn('"$guards/verdict-hold-hook" "$@" || true', wrapper)

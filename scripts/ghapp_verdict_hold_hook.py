@@ -89,8 +89,6 @@ DISARM = (
     "mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id})"
     "{pullRequest{number}}}"
 )
-# `pr comment` / `pr review` options that take a value.
-PR_VALUE_OPTIONS = {"--body", "-b", "--body-file", "-F", "--repo", "-R"}
 CURRENT = "current"  # A HOLD on whatever head the pull request has now.
 
 
@@ -115,7 +113,7 @@ def _load_request_parser() -> ModuleType | None:
             continue
         if all(hasattr(module, name) for name in (
             "api_target", "option_values", "field_options", "run_real_gh",
-            "graphql_document", "GuardError",
+            "graphql_document", "pr_body_options", "GuardError",
         )):
             return module
     return None
@@ -184,57 +182,48 @@ def _input_json(args: list[str]) -> dict[str, Any] | None:
     return None
 
 
-def _pr_selector(args: list[str]) -> tuple[str | None, int | None]:
-    """`(repo, number)` from a `pr comment|review` selector; Nones when absent."""
-    rest = args[2:]
-    index = 0
-    while index < len(rest):
-        arg = rest[index]
-        if arg in PR_VALUE_OPTIONS:
-            index += 2
-            continue
-        index += 1
-        if arg.startswith("-"):
-            continue
-        if match := PULL_URL.match(arg):
-            return match.group(1), int(match.group(2))
-        digits = arg.removeprefix("#")
-        if digits.isdigit():
-            return None, int(digits)
-    return None, None
-
-
-def _current_pr(repo: str | None) -> tuple[str, int]:
-    """The current branch's pull request, as `gh pr view` resolves it."""
+def _view_pr(repo: str | None, selector: str | None) -> tuple[str, int]:
     arguments = ["pr", "view", "--json", "number,url"]
     if repo:
         arguments += ["--repo", repo]
+    if selector is not None:
+        arguments += ["--", selector]
     answer = PARSER.run_real_gh(arguments)
     match = PULL_URL.match(str((answer or {}).get("url") or ""))
     if not match:
-        raise PARSER.GuardError("the current branch has no pull request")
+        raise PARSER.GuardError("the selector did not resolve to a pull request")
     return match.group(1), int(match.group(2))
 
 
 def _pr_command(args: list[str]) -> dict[str, Any] | None:
-    review = args[1] == "review"
-    files = PARSER.option_values(args, {"--body-file", "-F"})
-    bodies = PARSER.option_values(args, {"--body", "-b"})
-    if bodies:
-        body: str | None = bodies[0]
-    elif files:
-        body = _read(files[0])
-    else:
-        body = None
+    options = PARSER.pr_body_options(args)
+    flags = {flag for flag, _ in options}
+    if flags & {"-h", "--help", "--delete-last", "-w", "--web"}:
+        return None
+    selectors = [value for flag, value in options if not flag]
+    actions = sum(bool(flags & pair) for pair in (
+        {"-a", "--approve"}, {"-c", "--comment"}, {"-r", "--request-changes"},
+    ))
+    if len(selectors) > 1 or (args[1] == "review" and actions != 1):
+        return None
+    bodies = [value for flag, value in options if flag in {"--body", "-b"}]
+    files = [value for flag, value in options if flag in {"--body-file", "-F"}]
+    body = _read(files[-1]) if files else bodies[-1] if bodies else None
     head = hold_head(body)
-    if head is None and review and any(arg in ("--request-changes", "-r") for arg in args[2:]):
+    if head is None and flags & {"--request-changes", "-r"}:
         head = CURRENT
     if head is None:
         return None
-    repo, number = _pr_selector(args)
-    repo = repo or (PARSER.option_values(args, {"--repo", "-R"}) or [os.environ.get("GH_REPO") or None])[0]
-    if number is None:
-        repo, number = _current_pr(repo)
+    repos = [value for flag, value in options if flag in {"--repo", "-R"}]
+    repo = repos[-1] if repos else os.environ.get("GH_REPO") or None
+    selector = selectors[0] if selectors else None
+    digits = selector.removeprefix("#") if selector else ""
+    if selector and (match := PULL_URL.fullmatch(selector)):
+        repo, number = match.group(1), int(match.group(2))
+    elif digits.isascii() and digits.isdigit():
+        number = int(digits)
+    else:
+        repo, number = _view_pr(repo, selector)
     if not repo:
         raise PARSER.GuardError(f"cannot tell which repository #{number} is in")
     return {"repo": repo, "pr": number, "head": head}
@@ -293,23 +282,21 @@ def posted_hold(args: list[str]) -> dict[str, Any] | None:
         return _pr_command(args)
     if args[:1] != ["api"]:
         return None
-    path, _ = PARSER.api_target(args)
+    methods = PARSER.option_values(args, {"-X", "--method"})
+    method = methods[-1].upper() if methods else (
+        "POST" if PARSER.field_options(args) or PARSER.option_values(args, {"--input"}) else "GET"
+    )
+    if method not in {"POST", "PATCH"}:
+        return None
+    path, _ = PARSER.api_target(args, resolve_placeholders=False)
     if path == "graphql":
-        return _graphql_hold(args)
+        return _graphql_hold(args) if method == "POST" else None
     for pattern in (COMMENTS_PATH, COMMENT_PATH, REVIEWS_PATH, REVIEW_SUBMISSION_PATH):
         match = pattern.match(path)
         if not match:
             continue
-        if pattern is REVIEW_SUBMISSION_PATH:
-            methods = PARSER.option_values(args, {"-X", "--method"})
-            if methods:
-                method = methods[-1].upper()
-            elif PARSER.field_options(args) or PARSER.option_values(args, {"--input"}):
-                method = "POST"
-            else:
-                method = "GET"
-            if method != "POST":
-                return None
+        if method != ("PATCH" if pattern is COMMENT_PATH else "POST"):
+            return None
         body = _field(args, "body")
         data = _input_json(args) if body is None else None
         if body is None and data:
@@ -322,6 +309,11 @@ def posted_hold(args: list[str]) -> dict[str, Any] | None:
                 head = commit.lower() if isinstance(commit, str) and SHA.fullmatch(commit) else CURRENT
         if head is None:
             return None
+        if "{" in path or "}" in path:
+            resolved, _ = PARSER.api_target(args)
+            match = pattern.fullmatch(resolved)
+            if not match:
+                return None
         repo, number = match.group(1), int(match.group(2))
         if pattern is COMMENT_PATH:
             comment = PARSER.run_real_gh(["api", f"repos/{repo}/issues/comments/{number}"])
