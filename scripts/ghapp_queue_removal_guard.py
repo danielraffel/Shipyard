@@ -106,6 +106,12 @@ def field_options(args: list[str]) -> list[tuple[str, str]]:
     return [(flag, value) for flag, value in _arguments(tuple(args)) if flag in _FIELDS]
 
 
+def api_help_stops_dispatch(args: list[str]) -> bool:
+    """Match help and invalid help values that stop native API dispatch."""
+    values = option_values(args, {"-h", "--help"})
+    return bool(values) and ("" in values or values[-1] == "true")
+
+
 def query_value(value: str, typed: bool = True) -> str:
     query = value.removeprefix("query=")
     if typed and query == "@-":

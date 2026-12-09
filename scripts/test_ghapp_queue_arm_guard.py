@@ -29,6 +29,22 @@ SPEC.loader.exec_module(guard)
 
 
 class ApiFieldAgreement(unittest.TestCase):
+    def test_effective_api_help_controls_whether_the_arm_guard_classifies(self) -> None:
+        endpoint = "repos/o/r/issues"
+        for options, classifies in (
+            (["--help", "-h=F"], True),
+            (["-h=F", "--help"], False),
+            (["--help=invalid", "--help=false"], False),
+            (["--jq", "--help"], True),
+        ):
+            args = ["api", *options, endpoint]
+            with self.subTest(options=options), mock.patch.object(guard, "rest_merge_request") as classify:
+                guard.arm_request(args)
+                if classifies:
+                    classify.assert_called_once_with(args, endpoint)
+                else:
+                    classify.assert_not_called()
+
     def test_option_values_do_not_add_dispatch_fields(self) -> None:
         import getopt
         head = "a" * 40

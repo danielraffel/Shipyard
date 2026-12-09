@@ -5655,7 +5655,7 @@ def arm_request(args: list[str]) -> list[dict[str, Any]] | None:
     Each target carries ``action`` (``arm`` or ``merge``) and the head the
     request binds (``bound_head``), when it binds one.
     """
-    if "--help" in args or "-h" in args:
+    if args[:1] != ["api"] and ("--help" in args or "-h" in args):
         return None
     if len(args) >= 2 and args[0] == "pr" and args[1] == "merge":
         if "--disable-auto" in args:
@@ -5677,6 +5677,8 @@ def arm_request(args: list[str]) -> list[dict[str, Any]] | None:
     if args and args[0] == "api":
         parser = _require_parser()
         try:
+            if parser.api_help_stops_dispatch(args):
+                return None
             endpoint, query = parser.api_target(args)
         except parser.GuardError as error:
             if any("graphql" in arg.lower() or arg.rstrip("/").endswith("/merge") for arg in args):

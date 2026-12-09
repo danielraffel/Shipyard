@@ -282,9 +282,7 @@ def posted_hold(args: list[str]) -> dict[str, Any] | None:
         return _pr_command(args)
     if args[:1] != ["api"]:
         return None
-    help_values = PARSER.option_values(args, {"-h", "--help"})
-    # An invalid value stops flag parsing even when a later flag is valid.
-    if help_values and ("" in help_values or help_values[-1] == "true"):
+    if PARSER.api_help_stops_dispatch(args):
         return None
     methods = PARSER.option_values(args, {"-X", "--method"})
     method = methods[-1].upper() if methods else (
