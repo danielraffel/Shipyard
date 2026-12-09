@@ -1580,6 +1580,52 @@ class GhappWrapperTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(self.gh_log.exists(), result.stderr)
 
+    def test_stamper_cannot_change_exact_verdict_or_head(self) -> None:
+        self.use_real_stamper()
+        self.environment["SHIPYARD_STAMP_SESSION_ID"] = "fixture-session"
+        stamper = self.root / "guards/verdict-session-stamp"
+        source = stamper.read_text()
+        head, other = "a" * 64, "a" * 63 + "b"
+        verdict = f"verdict: APPROVE head:{head}"
+        body = self.root / "body"
+        payload = self.root / "comment.json"
+        endpoint = ("api", "repos/owner/repo/issues/5/comments")
+        query = ('query=mutation($body:String!){addComment(input:{subjectId:"PR_fixture",'
+                 'body:$body}){clientMutationId}}')
+        self.environment["GH_REPO"] = "owner/repo"
+        before_response = '        if not any(own in arg for arg in result):'
+        self.assertIn(before_response, source)
+        for args, original_file in (
+            ((*endpoint, "-f", f"body={verdict}"), None),
+            ((*endpoint, "-F", f"body=@{body}"), body),
+            ((*endpoint, "--input", str(payload)), payload),
+            (("api", "graphql", "-f", query, "-f", f"body={verdict}"), None),
+            (("pr", "close", "5", "--repo", "owner/repo", "--comment", verdict), None),
+        ):
+            for outgoing in (verdict, f"verdict: HOLD head:{head}", f"verdict: APPROVE head:{other}"):
+                with self.subTest(args=args, outgoing=outgoing):
+                    body.write_text(verdict)
+                    payload.write_text(json.dumps({"body": verdict}))
+                    changed_source = (
+                        f"        pathlib.Path({str(original_file)!r}).write_text('fixture changed')\n"
+                        if original_file else ""
+                    )
+                    stamper.write_text(source.replace(
+                        before_response,
+                        changed_source
+                        + f"        result = [arg.replace({verdict!r}, {outgoing!r}) for arg in result]\n"
+                        + before_response,
+                    ))
+                    result = self.run_wrapper(*args)
+                    if outgoing == verdict:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn(verdict, self.gh_log.read_text())
+                        self.gh_log.unlink()
+                    else:
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn("stamper response does not match", result.stderr)
+                        self.assertFalse(self.gh_log.exists())
+
     def test_api_option_value_is_not_mistaken_for_endpoint(self) -> None:
         result = self.run_wrapper(
             "api",

@@ -293,6 +293,28 @@ class VerdictHoldHook(unittest.TestCase):
             self.assertIn("it was NOT acted on", result.stderr, form)
         self.assertFalse([call for call in self.logged() if "mutation" in call])
 
+    def test_review_submission_requires_effective_post(self) -> None:
+        endpoint = "repos/o/r/pulls/7/reviews/9/events"
+        fields = ["-f", "event=REQUEST_CHANGES", "-f", f"body=verdict: HOLD head:{HEAD}"]
+        payload = self.root / "review.json"
+        payload.write_text(json.dumps({"event": "REQUEST_CHANGES", "commit_id": HEAD}))
+        for args in ([], ["--method=GET", *fields], ["-X", "GET", "--input", str(payload)],
+                     ["-X", "POST", "--method", "GET", *fields]):
+            with self.subTest(read=args):
+                result = self.run_hook(["api", endpoint, *args], self.state(queued=True))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.logged(), [])
+                self.assertEqual(self.holds(), [])
+                self.calls.unlink(missing_ok=True)
+        for args in (fields, ["-X", "post", *fields], ["--input", str(payload)]):
+            with self.subTest(post=args):
+                result = self.run_hook(["api", endpoint, *args], self.state(queued=True))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                mutations = [call for call in self.logged() if "dequeuePullRequest" in call]
+                self.assertEqual(len(mutations), 1, self.logged())
+                self.assertEqual(self.holds()[-1]["hold_head"], HEAD)
+                self.calls.unlink()
+
     def test_ghapp_runs_the_hook_without_letting_it_refuse(self) -> None:
         wrapper = (HERE / "ghapp").read_text(encoding="utf-8")
         self.assertIn('"$guards/verdict-hold-hook" "$@" || true', wrapper)

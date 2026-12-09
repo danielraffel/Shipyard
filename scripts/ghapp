@@ -2274,10 +2274,27 @@ import sys
 
 snapshot, own, legacy, identity, ident = sys.argv[3:]
 bodies = []
+verdict = re.compile(
+    r'[ \t]*(?:reviewed:[ \t]*|(?:verdict:[ \t]*(APPROVE|HOLD)|'
+    r'adversarial-ruling:[ \t]*(OK|FIX-FIRST|BLOCK))[ \t]+head:[ \t]*)'
+    r'([a-f0-9]{40}|[a-f0-9]{64})[ \t]*'
+)
+hook_hold = re.compile(r'\s*verdict:\s*HOLD\s+head:\s*([a-fA-F0-9]{40}|[a-fA-F0-9]{64})\s*')
+
+def read_body(path):
+    return pathlib.Path(path).read_text(encoding='utf-8', errors='surrogateescape')
+
 def body(value, outgoing):
+    if not isinstance(value, str):
+        raise ValueError('nonstring body')
     if outgoing:
         bodies.append(value)
-    return ('body', '')
+    last = next((line for line in reversed(value.splitlines()) if line.strip()), '')
+    if match := verdict.fullmatch(last):
+        return ('body', match[1] or match[2] or 'APPROVE', match[3])
+    if match := hook_hold.fullmatch(last):
+        return ('body', 'hold-hook', match[1].lower())
+    return ('body', '', '')
 
 def read(path):
     data = pathlib.Path(path).read_bytes()
@@ -2308,12 +2325,12 @@ def fields(args, outgoing):
         elif arg in ('--body', '-b', '--body-file', '-F', '--comment', '-c'):
             if i + 1 >= len(args):
                 raise ValueError('missing body')
-            if outgoing and arg in ('--body-file', '-F'):
+            if arg in ('--body-file', '-F'):
                 raise ValueError('mutable comment body')
             result.append(body(args[i + 1], outgoing))
             i += 2
         elif any(arg.startswith(flag + '=') for flag in ('--body', '--body-file', '--comment')):
-            if outgoing and arg.startswith('--body-file='):
+            if arg.startswith('--body-file='):
                 raise ValueError('mutable comment body')
             result.append(body(arg.partition('=')[2], outgoing))
             i += 1
@@ -2352,12 +2369,14 @@ def api(args, outgoing):
             if outgoing or not snapshot or value != snapshot:
                 result.append((flag, value))
                 continue
-            payload = json.loads(pathlib.Path(snapshot).read_text())
+            payload = json.loads(read_body(snapshot))
             if not isinstance(payload, dict):
                 raise ValueError('nonobject input')
             for key, item in payload.items():
-                if key in ('body', 'query'):
-                    result.append((key, '' if key == 'body' else str(item)))
+                if key == 'body':
+                    result.append(body(item, outgoing))
+                elif key == 'query':
+                    result.append((key, str(item)))
                 elif isinstance(item, str):
                     result.append(('field', key, 'raw', item))
                 else:
@@ -2368,8 +2387,9 @@ def api(args, outgoing):
             if not sep:
                 raise ValueError('malformed field')
             mode = 'typed' if flag in ('-F', '--field') else 'raw'
-            if not outgoing and snapshot and key == 'query' and mode == 'typed' and item == '@' + snapshot:
-                item = pathlib.Path(item[1:]).read_text()
+            if (not outgoing and snapshot and key in ('body', 'query')
+                    and mode == 'typed' and item == '@' + snapshot):
+                item = read_body(snapshot)
             result.append(body(item, outgoing) if key == 'body' else (key, item) if key == 'query'
                           else ('field', key, mode, item))
         else:
@@ -2389,11 +2409,10 @@ try:
         raise ValueError('option rewrite')
     expected = identity if ident != '-' else ''
     for text in bodies:
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
-        verdict = r'(?:reviewed:\s*|(?:verdict:\s*(?:APPROVE|HOLD)|adversarial-ruling:\s*(?:OK|FIX-FIRST|BLOCK))\s+head:\s*)(?:[a-f0-9]{40}|[a-f0-9]{64})'
-        if (lines and re.fullmatch(verdict, lines[-1])) or re.search(
+        lines = [line for line in text.splitlines() if line.strip()]
+        if (lines and verdict.fullmatch(lines[-1])) or re.search(
                 r'^\s*repair-claim-taken\s*:', text, re.M | re.I):
-            if not legacy or lines.count(legacy) != 1:
+            if not legacy or sum(line.strip() == legacy for line in lines) != 1:
                 raise ValueError('missing session stamp')
             expected = legacy
     if (ident != '-' and ident != identity) or own != expected:

@@ -18,8 +18,9 @@ recognises a HOLD being posted on a pull request, in any of these forms:
   (a JSON object with `body`) or `-f/-F body=...` (`body=@FILE` reads a file);
 * `api repos/O/R/issues/comments/ID` (PATCH, editing a comment into a HOLD):
   the pull request comes from that comment's `issue_url`;
-* `api repos/O/R/pulls/N/reviews` with `event: REQUEST_CHANGES` (on its
-  `commit_id`, else the current head), or a body that is a HOLD;
+* `api repos/O/R/pulls/N/reviews` or `api repos/O/R/pulls/N/reviews/ID/events`
+  (POST for submission) with `event: REQUEST_CHANGES` (on its `commit_id`,
+  else the current head), or a body that is a HOLD;
 * `api graphql` with `addComment` (a HOLD body on a pull request subject) or
   `addPullRequestReview` (`REQUEST_CHANGES`, or a HOLD body), the subject and
   body read from the document or its variables.
@@ -112,8 +113,10 @@ def _load_request_parser() -> ModuleType | None:
             loader.exec_module(module)
         except Exception:  # noqa: BLE001 - any failure means "parser unavailable"
             continue
-        if all(hasattr(module, name) for name in ("api_target", "option_values", "run_real_gh",
-                                                   "graphql_document", "GuardError")):
+        if all(hasattr(module, name) for name in (
+            "api_target", "option_values", "field_options", "run_real_gh",
+            "graphql_document", "GuardError",
+        )):
             return module
     return None
 
@@ -167,13 +170,9 @@ def _read(path: str) -> str:
 
 
 def _field(args: list[str], name: str) -> str | None:
-    for index, arg in enumerate(args):
-        flag = arg.partition("=")[0] if arg.startswith("--") else arg[:2]
-        if flag not in ("-f", "-F", "--field", "--raw-field"):
-            continue
-        values = PARSER.option_values(args[index:index + 2], {flag})
-        if values and values[0].startswith(f"{name}="):
-            text = values[0][len(name) + 1:]
+    for flag, value in PARSER.field_options(args):
+        key, separator, text = value.partition("=")
+        if separator and key == name:
             return _read(text[1:]) if flag in ("-F", "--field") and text.startswith("@") else text
     return None
 
@@ -251,16 +250,11 @@ def _graphql_hold(args: list[str]) -> dict[str, Any] | None:
     data = _input_json(args)
     if data and isinstance(data.get("variables"), dict):
         variables.update(data["variables"])
-    for index, arg in enumerate(args):
-        flag = arg.partition("=")[0] if arg.startswith("--") else arg[:2]
-        if flag not in ("-f", "-F", "--field", "--raw-field"):
-            continue
-        values = PARSER.option_values(args[index:index + 2], {flag})
-        if values:
-            key, _, text = values[0].partition("=")
-            if key != "query":
-                variables[key] = (_read(text[1:]) if flag in ("-F", "--field")
-                                  and text.startswith("@") else text)
+    for flag, value in PARSER.field_options(args):
+        key, separator, text = value.partition("=")
+        if separator and key != "query":
+            variables[key] = (_read(text[1:]) if flag in ("-F", "--field")
+                              and text.startswith("@") else text)
 
     def inline(name: str) -> str | None:
         match = re.search(r"\b" + name + r'\s*:\s*"((?:[^"\\]|\\.)*)"', document)
@@ -306,6 +300,16 @@ def posted_hold(args: list[str]) -> dict[str, Any] | None:
         match = pattern.match(path)
         if not match:
             continue
+        if pattern is REVIEW_SUBMISSION_PATH:
+            methods = PARSER.option_values(args, {"-X", "--method"})
+            if methods:
+                method = methods[-1].upper()
+            elif PARSER.field_options(args) or PARSER.option_values(args, {"--input"}):
+                method = "POST"
+            else:
+                method = "GET"
+            if method != "POST":
+                return None
         body = _field(args, "body")
         data = _input_json(args) if body is None else None
         if body is None and data:
