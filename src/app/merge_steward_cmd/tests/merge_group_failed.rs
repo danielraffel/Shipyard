@@ -207,6 +207,7 @@ struct Recorder {
     /// The dequeue lands, then the pass stops (panics) before returning.
     crash_after_dequeue: bool,
     dequeue_error: Option<&'static str>,
+    guarded_rerun: Option<merge_group_stall::ContextResult>,
     /// Group head -> check runs and statuses on the act-time re-read.
     results: RefCell<BTreeMap<String, Vec<merge_group_stall::ContextResult>>>,
 }
@@ -238,6 +239,7 @@ impl Recorder {
             clamp: None,
             crash_after_dequeue: false,
             dequeue_error: None,
+            guarded_rerun: None,
             results: RefCell::new(results),
         }
     }
@@ -282,11 +284,21 @@ impl Acts for Recorder {
     fn dequeue(
         &self,
         pr: &ObservedPr,
-        _expected_entry: (&str, &str),
+        target: merge_group_stall::DequeueTarget<'_>,
         reason: &str,
         _intent_id: &str,
         _ledger: &mut StewardLedger,
     ) -> Result<Option<String>, String> {
+        if let Some(rerun) = self.guarded_rerun.clone() {
+            self.results
+                .borrow_mut()
+                .get_mut(&target.entry.group_sha)
+                .expect("guarded group")
+                .push(rerun);
+            if let Some(why) = merge_group_stall::guarded_dequeue_refusal(self, pr, &target) {
+                return Err(why);
+            }
+        }
         self.dequeued.borrow_mut().push(pr.fact.number);
         self.reasons.borrow_mut().push(reason.to_owned());
         self.queued.replace(None);
@@ -735,6 +747,30 @@ fn a_changed_queue_prefix_refuses_the_dequeue() {
     let report = decide(&pass, 1031, true, &acts).expect("decided");
     assert!(acts.dequeued.borrow().is_empty(), "{report:?}");
     assert!(acts.saves.borrow().is_empty());
+}
+
+#[test]
+fn a_passing_rerun_at_guarded_dispatch_leaves_the_same_entry_queued() {
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let mut acts = Recorder::new(group(1031));
+    acts.guarded_rerun = Some(result(
+        145_960_900_000,
+        "product-quality",
+        ACTIONS,
+        true,
+        Some("success"),
+    ));
+    let report = decide(&pass, 1031, true, &acts).expect("guarded result");
+    assert!(acts.dequeued.borrow().is_empty());
+    assert!(acts.comments.borrow().is_empty());
+    assert!(
+        report
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("guarded check re-read"),
+        "{report:?}"
+    );
 }
 
 #[test]
@@ -1524,7 +1560,7 @@ fn lost_response_reserves_the_next_candidate_after_restart() {
         true,
         &acts,
         &mut restarted,
-        "2026-12-06T05:12:00Z",
+        "2026-12-06T10:12:00Z",
     )
     .expect("second candidate");
     assert_eq!(

@@ -1378,8 +1378,7 @@ pub(super) struct Receipt {
     pub(super) entry_id: Option<String>,
 }
 
-/// The reported-failure dequeue of `context` in `repo` that landed inside the
-/// window before `now`, if any.
+/// The unresolved dispatch or recent confirmed dequeue for this context.
 fn recent_reported_dequeue<'a>(
     ledger: &'a StewardLedger,
     repo: &str,
@@ -1391,12 +1390,12 @@ fn recent_reported_dequeue<'a>(
         key.starts_with(&prefix)
             && receipt.reported
             && receipt.context.as_deref() == Some(context)
-            // An uncertain dispatch reserves the same window across restart.
-            && matches!(receipt.outcome.as_str(), "dequeued" | "intent")
-            && DateTime::parse_from_rfc3339(&receipt.at).is_ok_and(|at| {
-                now - at.with_timezone(&Utc)
-                    < chrono::Duration::minutes(REPORTED_FAILURE_WINDOW_MINUTES)
-            })
+            && (receipt.outcome == "intent"
+                || (receipt.outcome == "dequeued"
+                    && DateTime::parse_from_rfc3339(&receipt.at).is_ok_and(|at| {
+                        now - at.with_timezone(&Utc)
+                            < chrono::Duration::minutes(REPORTED_FAILURE_WINDOW_MINUTES)
+                    })))
     })
 }
 
@@ -1491,6 +1490,12 @@ Nothing else changed: the pull request is still open and its head `{head}` is un
     )
 }
 
+pub(super) struct DequeueTarget<'a> {
+    pub(super) entry_id: &'a str,
+    pub(super) entry: &'a Entry,
+    pub(super) failed: &'a FailedProducer,
+}
+
 /// The acts the dequeue needs, kept apart so the decision is testable.
 pub(super) trait Acts {
     /// Re-read the PR head and the queue entry's stable ID and group head.
@@ -1501,7 +1506,7 @@ pub(super) trait Acts {
     fn dequeue(
         &self,
         pr: &ObservedPr,
-        expected_entry: (&str, &str),
+        target: DequeueTarget<'_>,
         reason: &str,
         intent_id: &str,
         ledger: &mut StewardLedger,
@@ -1677,7 +1682,11 @@ pub(super) fn decide(
             }
             match acts.dequeue(
                 pr,
-                (&entry_id, &entry.group_sha),
+                DequeueTarget {
+                    entry_id: &entry_id,
+                    entry,
+                    failed,
+                },
                 removal_reason(failed),
                 &intent_id,
                 ledger,
@@ -1951,7 +1960,7 @@ impl Acts for NoActs {
     fn dequeue(
         &self,
         _pr: &ObservedPr,
-        _expected_entry: (&str, &str),
+        _target: DequeueTarget<'_>,
         _reason: &str,
         _intent_id: &str,
         _ledger: &mut StewardLedger,
@@ -2016,6 +2025,26 @@ fn matches_guarded_entry(live: &QueueRead, head: &str, expected_entry: (&str, &s
                 id == expected_entry.0 && group.eq_ignore_ascii_case(expected_entry.1)
             })
     })
+}
+
+pub(super) fn guarded_dequeue_refusal(
+    acts: &dyn Acts,
+    pr: &ObservedPr,
+    target: &DequeueTarget<'_>,
+) -> Option<String> {
+    let live = acts.reread(pr);
+    let expected = (target.entry_id, target.entry.group_sha.as_str());
+    if !matches_guarded_entry(&live, &pr.fact.head_sha, expected) {
+        return Some(format!(
+            "guarded queue identity changed or could not be read: {live:?}"
+        ));
+    }
+    if target.failed.reported
+        && let Some(error) = rejudge(acts, target.entry, target.failed)
+    {
+        return Some(format!("guarded check re-read before the dequeue: {error}"));
+    }
+    None
 }
 
 /// The steward's GitHub acts.
@@ -2097,7 +2126,7 @@ impl Acts for GitHubActs<'_, '_> {
     fn dequeue(
         &self,
         pr: &ObservedPr,
-        expected_entry: (&str, &str),
+        target: DequeueTarget<'_>,
         reason: &str,
         intent_id: &str,
         ledger: &mut StewardLedger,
@@ -2108,9 +2137,7 @@ impl Acts for GitHubActs<'_, '_> {
             pr,
             "runner steward dequeue a merge group that can never finish",
         )?;
-        let live = self.reread(pr);
-        if !matches_guarded_entry(&live, &pr.fact.head_sha, expected_entry) {
-            let refused = format!("guarded queue identity changed or could not be read: {live:?}");
+        if let Some(refused) = guarded_dequeue_refusal(self, pr, &target) {
             return match guard.finish("doomed_group_dequeue_failed") {
                 Ok(()) => Err(refused),
                 Err(audit) => Err(format!("{refused}; mutation audit also failed: {audit}")),

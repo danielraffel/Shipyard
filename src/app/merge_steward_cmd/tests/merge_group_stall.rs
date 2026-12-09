@@ -307,7 +307,7 @@ impl Acts for FakeActs {
     fn dequeue(
         &self,
         _pr: &ObservedPr,
-        _expected_entry: (&str, &str),
+        _target: merge_group_stall::DequeueTarget<'_>,
         _reason: &str,
         _intent_id: &str,
         _ledger: &mut StewardLedger,
@@ -1280,13 +1280,12 @@ impl Acts for ClampedActs {
     fn dequeue(
         &self,
         pr: &ObservedPr,
-        expected_entry: (&str, &str),
+        target: merge_group_stall::DequeueTarget<'_>,
         reason: &str,
         intent_id: &str,
         ledger: &mut StewardLedger,
     ) -> Result<Option<String>, String> {
-        self.0
-            .dequeue(pr, expected_entry, reason, intent_id, ledger)
+        self.0.dequeue(pr, target, reason, intent_id, ledger)
     }
     fn comment(&self, pr: u64, body: &str) -> Result<(), String> {
         self.0.comment(pr, body)

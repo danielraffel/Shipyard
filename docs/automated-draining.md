@@ -1026,9 +1026,9 @@ ahead again right before the dequeue and refuses (`doomed_group_not_dequeued`,
 nothing recorded) unless the group is still doomed by the same failing
 result, so a re-run that passed since the pass read it never dequeues a
 healthy group, and a newer failing re-run is left to a later pass. At most
-one confirmed reported-failure dequeue or recent unresolved dispatch reserves
-the context window per repository for 240 minutes (Vellum's
-`check_response_timeout`). An outage that fails the same context on every
+one confirmed reported-failure dequeue reserves the context per repository for
+240 minutes (Vellum's `check_response_timeout`). An unresolved dispatch
+reserves the context until it is reconciled. An outage that fails the same context on every
 rebuilt group dequeues one at most, and the rest read
 `doomed_group_capped:<context>:<group>` (not an error) with the row
 `merge_group_failed:<context>` and a next action that leaves them to GitHub's
@@ -1040,8 +1040,7 @@ An `intent` whose exact entry is no longer queued stays pending unless the
 removal can be attributed to this dispatch; a matching manual removal by the
 shared App alone is insufficient. A directly accepted mutation confirms the
 dequeue, and a confirmed dequeue retries its comment until posted. An
-ambiguous response reserves the reported-context cap through restart while
-recent. When a re-read proves the same entry survived, the steward appends a
+ambiguous response reserves the reported context through restart. When a re-read proves the same entry survived, the steward appends a
 `defect-fix-void` correlated to that provisional removal. An uncorrelated or
 malformed void is ignored; a correlated void cannot release an independent
 removal for the same head.

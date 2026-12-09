@@ -6512,8 +6512,8 @@ not attribute it. A directly accepted mutation confirms the dequeue and its
 comment is retried until posted. Reconciliation runs before new acts.
 `live_failure_environment` returns `Err` when a failing step reads
 `NotLocated` (truncated log). `rejudge` refuses unless the newest failing
-result's id is `failed.run_id`. The cap counts confirmed dequeues and recent
-unresolved intents; a cap hit or an autonomy clamp is not an error and the row reads
+result's id is `failed.run_id`. The cap counts recent confirmed dequeues
+and every unresolved intent. A cap hit or an autonomy clamp is reported as
 `merge_group_failed:<context>` with a "left to GitHub's ejection" next
 action. A failed dequeue confirmed still queued (`void_after_failed_dequeue`)
 appends `defect-fix-void` (`defect_fix_removals::append_void`), and
@@ -6522,8 +6522,9 @@ line; malformed or uncorrelated voids cannot release independent removals.
 `[merge_queue] dequeue_doomed_groups` (`EjectionGuards::dequeue_doomed_groups`,
 default dry-run with a merge queue, typo keeps dry-run in
 `dequeue_doomed_groups_error`): `decide` dequeues doomed entries only, after a
-GraphQL re-read binds PR head and group head, via `dequeue_under_guard`
-(audit `defect-fix`) under the PR mutation guard, then one comment; ledger
+guarded read verifies the PR head, queue entry, and reported failure. It
+then calls `dequeue_under_guard` (audit `defect-fix`) and posts one comment.
+The ledger
 `doomed_dequeues` (`repo#pr@group`) makes it once per group head, failed
 outcomes retry, `retry_comments` reposts a failed comment.
 `defect_fix_removals.rs`: reads `$XDG_STATE_HOME/shipyard/queue-removals.jsonl`
