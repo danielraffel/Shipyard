@@ -79,6 +79,32 @@ fn a_correlated_void_preserves_an_independent_removal() {
 }
 
 #[test]
+fn malformed_and_uncorrelated_voids_cannot_release_an_independent_removal() {
+    let head = "a".repeat(40);
+    let removal = serde_json::json!({"at":"2026-12-06T05:10:31Z", "reason":"defect-fix", "targets":[{"repo":"o/r","pr":7,"head":head}]}).to_string();
+    for intent in [
+        serde_json::Value::Null,
+        serde_json::json!(""),
+        serde_json::json!("  "),
+        serde_json::json!(7),
+    ] {
+        let mut void = serde_json::json!({"at":"2026-12-06T05:10:32Z", "reason":"defect-fix-void", "targets":[{"repo":"o/r","pr":7,"head":head}]});
+        void["intent"] = intent;
+        let (removals, skipped) = defect_fix_removals::parse(&format!("{removal}\n{void}\n"));
+        assert_eq!(skipped, 1);
+        assert_eq!(removals.len(), 1);
+        assert!(
+            Reading {
+                removals,
+                ..Reading::default()
+            }
+            .blocking("o/r", 7, &head)
+            .is_some()
+        );
+    }
+}
+
+#[test]
 fn a_missing_ledger_is_no_record_and_an_unreadable_one_keeps_the_last_good_read() {
     let temp = tempfile::tempdir().expect("temp");
     let mut cache = Cache::default();

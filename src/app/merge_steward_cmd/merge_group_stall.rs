@@ -317,10 +317,14 @@ pub(super) fn judge_failed(
     let failed = failed_required(results, required)?;
     let rule = required
         .iter()
-        .find(|rule| rule.context == failed.context)?;
+        .find(|rule| rule.context == failed.context && rule.app_id == failed.app_id)?;
     let since = results
         .iter()
-        .find(|result| result.id == failed.run_id && result.name == failed.context)
+        .find(|result| {
+            result.id == failed.run_id
+                && result.name == failed.context
+                && rule.app_id.is_none_or(|app| result.app == Some(app))
+        })
         .and_then(|result| result.at);
     let waits_on = match ahead {
         None => Some("the entries ahead could not all be read".to_owned()),
@@ -573,8 +577,8 @@ pub(super) fn read_group(
         .owned
         .iter()
         .chain(&selected.foreign)
-        .filter_map(check_result)
-        .collect();
+        .map(|row| check_result(row).ok_or_else(|| "malformed check result".to_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
     facts.checks = selected
         .owned
         .iter()
@@ -587,7 +591,11 @@ pub(super) fn read_group(
         })
         .collect();
     let rows = read_statuses(run_gh, repo, sha)?;
-    facts.results.extend(rows.iter().filter_map(status_result));
+    facts.results.extend(
+        rows.iter()
+            .map(|row| status_result(row).ok_or_else(|| "malformed status result".to_owned()))
+            .collect::<Result<Vec<_>, _>>()?,
+    );
     facts.statuses = rows
         .iter()
         .filter_map(|row| {
@@ -664,11 +672,15 @@ pub(super) fn read_results(
     sha: &str,
 ) -> Result<Vec<ContextResult>, String> {
     let checks = check_selector::commit_check_runs(run_gh, repo, sha)?;
-    let mut results = checks.iter().filter_map(check_result).collect::<Vec<_>>();
+    let mut results = checks
+        .iter()
+        .map(|row| check_result(row).ok_or_else(|| "malformed check result".to_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
     results.extend(
         read_statuses(run_gh, repo, sha)?
             .iter()
-            .filter_map(status_result),
+            .map(|row| status_result(row).ok_or_else(|| "malformed status result".to_owned()))
+            .collect::<Result<Vec<_>, _>>()?,
     );
     Ok(results)
 }
@@ -1094,6 +1106,23 @@ pub(super) fn annotate_defect_fix(
 /// Mark stalled rows: `blocked_on` `merge_group_stalled:<context>`.
 pub(super) fn annotate(pass: &StallPass, reports: &mut [PrReport]) {
     for report in reports.iter_mut() {
+        if report.mutation.as_deref().is_some_and(|mutation| {
+            mutation
+                .split(',')
+                .any(|part| part.starts_with("doomed_group_not_dequeued:"))
+        }) {
+            report.blocked.blocked_on = "queued".to_owned();
+            report.blocked.blocked_detail = Some(format!(
+                "dequeue not confirmed: {}; the queue entry remains under observation",
+                report.error.as_deref().unwrap_or("intent unresolved")
+            ));
+            report.blocked.next_action = Some(super::next_action::NextAction {
+                actor: super::next_action::Actor::Steward,
+                action: "Re-read the exact queue entry and required result before deciding again; an unresolved intent remains reserved. Do not push while queued.".to_owned(),
+                stop: false,
+            });
+            continue;
+        }
         if let Some(Entry {
             verdict: Verdict::NeverStarted { missing, since },
             group_sha,
@@ -1231,13 +1260,22 @@ fn annotate_failed(
             failed.context,
             failed.conclusion
         ));
+        let action = if reason.contains("ahead") {
+            format!(
+                "The merge group {} failed `{}`; {reason}. Re-read that entry and this group before acting. Do not push while queued.",
+                short(group_sha),
+                failed.context
+            )
+        } else {
+            format!(
+                "The merge group {} failed `{}`; {reason}. Re-read the required result and queue state before acting. Do not push while queued.",
+                short(group_sha),
+                failed.context
+            )
+        };
         report.blocked.next_action = Some(super::next_action::NextAction {
             actor: super::next_action::Actor::Steward,
-            action: format!(
-                "Its merge group {} failed the required check `{}`, and {reason}: the queue settles that entry first and then rebuilds this group. Do not push (GitHub refuses pushes to a queued branch) and do not merge the base; the steward re-judges the rebuilt group.",
-                short(group_sha),
-                failed.context,
-            ),
+            action,
             stop: false,
         });
         return;
@@ -1249,7 +1287,7 @@ fn annotate_failed(
         mutation.split(',').find_map(|part| {
             if part.starts_with("doomed_group_capped:") {
                 Some(format!(
-                    "capped: a `{}` reported-failure dequeue already landed in this repository within {REPORTED_FAILURE_WINDOW_MINUTES} minutes",
+                    "capped: a `{}` reported-failure dequeue or unresolved dispatch reserves this repository's {REPORTED_FAILURE_WINDOW_MINUTES}-minute window",
                     failed.context
                 ))
             } else if part.starts_with("would_dequeue_doomed_group:")
@@ -1353,8 +1391,8 @@ fn recent_reported_dequeue<'a>(
         key.starts_with(&prefix)
             && receipt.reported
             && receipt.context.as_deref() == Some(context)
-            // Only a confirmed dequeue consumes the context window.
-            && receipt.outcome == "dequeued"
+            // An uncertain dispatch reserves the same window across restart.
+            && matches!(receipt.outcome.as_str(), "dequeued" | "intent")
             && DateTime::parse_from_rfc3339(&receipt.at).is_ok_and(|at| {
                 now - at.with_timezone(&Utc)
                     < chrono::Duration::minutes(REPORTED_FAILURE_WINDOW_MINUTES)
@@ -1463,6 +1501,7 @@ pub(super) trait Acts {
     fn dequeue(
         &self,
         pr: &ObservedPr,
+        expected_entry: (&str, &str),
         reason: &str,
         intent_id: &str,
         ledger: &mut StewardLedger,
@@ -1617,6 +1656,7 @@ pub(super) fn decide(
             }
             // Write-ahead (contract A1): the intent is saved before the
             // dequeue, so a pass that stops after it settles it next time.
+            let intent_id = format!("{key}:{}", now.timestamp_nanos_opt().unwrap_or_default());
             ledger.doomed_dequeues.insert(
                 key.clone(),
                 Receipt {
@@ -1627,23 +1667,21 @@ pub(super) fn decide(
                     context: Some(failed.context.clone()),
                     reported: failed.reported,
                     head: Some(entry.pr_head.clone()),
-                    intent_id: Some(format!(
-                        "{key}:{}",
-                        now.timestamp_nanos_opt().unwrap_or_default()
-                    )),
-                    entry_id: Some(entry_id),
+                    intent_id: Some(intent_id.clone()),
+                    entry_id: Some(entry_id.clone()),
                 },
             );
             if let Err(save) = acts.save(ledger) {
                 ledger.doomed_dequeues.remove(&key);
                 return not_dequeued(format!("intent not saved, nothing dequeued: {save}"));
             }
-            let intent_id = ledger.doomed_dequeues[&key]
-                .intent_id
-                .as_deref()
-                .expect("new intent has correlation")
-                .to_owned();
-            match acts.dequeue(pr, removal_reason(failed), &intent_id, ledger) {
+            match acts.dequeue(
+                pr,
+                (&entry_id, &entry.group_sha),
+                removal_reason(failed),
+                &intent_id,
+                ledger,
+            ) {
                 Ok(warning) => ("dequeued".to_owned(), warning),
                 Err(error) => (format!("failed: {error}"), Some(error)),
             }
@@ -1786,10 +1824,6 @@ pub(super) fn settle_intents(
         };
         let result = classify_intent(&queue, group, head, entry_id, &receipt.at, now);
         match result {
-            IntentEvidence::Removed => {
-                "dequeued".clone_into(&mut receipt.outcome);
-                lines.push(format!("merge-group-stalled #{pr}: exact dequeue confirmed"));
-            }
             IntentEvidence::Survived => match void(pr, head, intent_id) {
                 Ok(()) => {
                     "failed: exact entry survived dequeue".clone_into(&mut receipt.outcome);
@@ -1804,14 +1838,13 @@ pub(super) fn settle_intents(
 }
 
 enum IntentEvidence {
-    Removed,
     Survived,
     Unknown(String),
 }
 
 fn classify_intent(
     queue: &Value,
-    group: &str,
+    _group: &str,
     head: &str,
     entry_id: &str,
     since: &str,
@@ -1823,7 +1856,7 @@ fn classify_intent(
     if queue.get("errors").is_some() {
         return IntentEvidence::Unknown("queue read has errors".to_owned());
     }
-    let Some(nodes) = pr.pointer("/timelineItems/nodes").and_then(Value::as_array) else {
+    let Some(_nodes) = pr.pointer("/timelineItems/nodes").and_then(Value::as_array) else {
         return IntentEvidence::Unknown("removal timeline unreadable".to_owned());
     };
     let Some(truncated) = pr
@@ -1838,26 +1871,8 @@ fn classify_intent(
     else {
         return IntentEvidence::Unknown("intent timestamp unreadable".to_owned());
     };
-    if nodes.iter().any(|node| {
-        node.get("__typename").and_then(Value::as_str) == Some("RemovedFromMergeQueueEvent")
-            && node.get("reason").and_then(Value::as_str) == Some("manual")
-            && node.pointer("/actor/login").and_then(Value::as_str) == Some("shipyard-local[bot]")
-            && node
-                .pointer("/beforeCommit/oid")
-                .and_then(Value::as_str)
-                .is_some_and(|oid| oid.eq_ignore_ascii_case(group))
-            && node
-                .pointer("/beforeCommit/parents/nodes/1/oid")
-                .and_then(Value::as_str)
-                .is_some_and(|oid| oid.eq_ignore_ascii_case(head))
-            && node
-                .get("createdAt")
-                .and_then(Value::as_str)
-                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-                .is_some_and(|at| at.with_timezone(&Utc) >= since)
-    }) {
-        return IntentEvidence::Removed;
-    }
+    // The shared App also performs independent removals. Its actor, group,
+    // head and timestamp do not identify this dispatch or its queue entry.
     if truncated {
         return IntentEvidence::Unknown("removal timeline is truncated".to_owned());
     }
@@ -1936,6 +1951,7 @@ impl Acts for NoActs {
     fn dequeue(
         &self,
         _pr: &ObservedPr,
+        _expected_entry: (&str, &str),
         _reason: &str,
         _intent_id: &str,
         _ledger: &mut StewardLedger,
@@ -1989,6 +2005,19 @@ pub(super) fn live_queue_identity(
         .ok_or_else(|| "no valid headRefOid".to_owned())?
         .to_owned();
     Ok((head, live_queue_entry(node)?))
+}
+
+fn matches_guarded_entry(
+    live: &Result<(String, Option<(String, String)>), String>,
+    head: &str,
+    expected_entry: (&str, &str),
+) -> bool {
+    live.as_ref().is_ok_and(|(current_head, entry)| {
+        current_head.eq_ignore_ascii_case(head)
+            && entry.as_ref().is_some_and(|(id, group)| {
+                id == expected_entry.0 && group.eq_ignore_ascii_case(expected_entry.1)
+            })
+    })
 }
 
 /// The steward's GitHub acts.
@@ -2070,6 +2099,7 @@ impl Acts for GitHubActs<'_, '_> {
     fn dequeue(
         &self,
         pr: &ObservedPr,
+        expected_entry: (&str, &str),
         reason: &str,
         intent_id: &str,
         ledger: &mut StewardLedger,
@@ -2080,6 +2110,14 @@ impl Acts for GitHubActs<'_, '_> {
             pr,
             "runner steward dequeue a merge group that can never finish",
         )?;
+        let live = self.reread(pr);
+        if !matches_guarded_entry(&live, &pr.fact.head_sha, expected_entry) {
+            let refused = format!("guarded queue identity changed or could not be read: {live:?}");
+            return match guard.finish("doomed_group_dequeue_failed") {
+                Ok(()) => Err(refused),
+                Err(audit) => Err(format!("{refused}; mutation audit also failed: {audit}")),
+            };
+        }
         // Write-ahead (contract A1): the removal is recorded where every
         // steward (and `shipyard who`) reads it before the dequeue, so a pass
         // that stops after the dequeue never re-admits this head. A record
@@ -2130,6 +2168,130 @@ impl Acts for GitHubActs<'_, '_> {
             pr,
             body,
         )
+    }
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const GROUP: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn result(app: u64, id: u64, conclusion: &str) -> ContextResult {
+        ContextResult {
+            name: "required".to_owned(),
+            app: Some(app),
+            id,
+            status: false,
+            completed: true,
+            conclusion: Some(conclusion.to_owned()),
+            at: None,
+            url: None,
+        }
+    }
+
+    #[test]
+    fn same_name_rule_from_another_app_cannot_clear_a_failed_entry() {
+        let rules = [
+            RequiredCheck {
+                context: "required".to_owned(),
+                app_id: Some(1),
+            },
+            RequiredCheck {
+                context: "required".to_owned(),
+                app_id: Some(2),
+            },
+        ];
+        let ahead_results = [result(1, 1, "success"), result(2, 2, "failure")];
+        let ahead = [Ahead {
+            pr: 1,
+            results: Some(&ahead_results),
+        }];
+        let verdict = judge_failed(&[result(2, 3, "failure")], &rules, Some(&ahead));
+        assert!(
+            matches!(
+                &verdict,
+                Some(Verdict::Failed {
+                    waits_on: Some(_),
+                    ..
+                })
+            ),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn a_shared_app_manual_removal_cannot_confirm_an_ambiguous_dispatch() {
+        let now = Utc::now();
+        let queue = serde_json::json!({"data":{"repository":{"pullRequest":{
+            "headRefOid":HEAD,"isInMergeQueue":false,"mergeQueueEntry":null,
+            "timelineItems":{"pageInfo":{"hasPreviousPage":false},"nodes":[{
+                "__typename":"RemovedFromMergeQueueEvent","reason":"manual",
+                "actor":{"login":"shipyard-local[bot]"},"createdAt":now.to_rfc3339(),
+                "beforeCommit":{"oid":GROUP,"parents":{"nodes":[{}, {"oid":HEAD}]}}
+            }]}
+        }}}});
+        assert!(matches!(
+            classify_intent(&queue, GROUP, HEAD, "entry-a", &now.to_rfc3339(), now),
+            IntentEvidence::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn an_unresolved_dispatch_reserves_the_context_window_after_restart() {
+        let now = Utc::now();
+        let mut ledger = StewardLedger::default();
+        ledger.doomed_dequeues.insert(
+            receipt_key("o/r", 1, GROUP),
+            Receipt {
+                at: now.to_rfc3339(),
+                outcome: "intent".to_owned(),
+                commented: false,
+                comment: None,
+                context: Some("required".to_owned()),
+                reported: true,
+                head: Some(HEAD.to_owned()),
+                intent_id: Some("intent-a".to_owned()),
+                entry_id: Some("entry-a".to_owned()),
+            },
+        );
+        let restarted: StewardLedger =
+            serde_json::from_value(serde_json::to_value(&ledger).expect("save")).expect("restart");
+        assert!(recent_reported_dequeue(&restarted, "o/r", "required", now).is_some());
+        assert!(recent_reported_dequeue(&restarted, "o/r", "other", now).is_none());
+    }
+
+    #[test]
+    fn newer_required_result_with_missing_id_refuses_the_read() {
+        let reader = |argv: &[String]| -> Result<String, String> {
+            let call = argv.join(" ");
+            if call.contains("/check-runs") {
+                Ok(serde_json::json!({"total_count":2,"check_runs":[
+                    {"name":"required","app":{"id":2},"status":"completed","conclusion":"success"},
+                    {"id":1,"name":"required","app":{"id":2},"status":"completed","conclusion":"failure"}
+                ]}).to_string())
+            } else if call.contains("/statuses") {
+                Ok("[]".to_owned())
+            } else {
+                Err(call)
+            }
+        };
+        assert!(read_results(&reader, "o/r", GROUP).is_err());
+    }
+
+    #[test]
+    fn same_head_replaced_queue_entry_fails_guarded_identity() {
+        let before = Ok((
+            HEAD.to_owned(),
+            Some(("entry-a".to_owned(), GROUP.to_owned())),
+        ));
+        let after = Ok((
+            HEAD.to_owned(),
+            Some(("entry-b".to_owned(), GROUP.to_owned())),
+        ));
+        assert!(matches_guarded_entry(&before, HEAD, ("entry-a", GROUP)));
+        assert!(!matches_guarded_entry(&after, HEAD, ("entry-a", GROUP)));
     }
 }
 

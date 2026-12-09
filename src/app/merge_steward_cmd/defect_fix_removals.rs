@@ -59,7 +59,7 @@ pub(super) struct Removal {
     pub(super) host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) intent: Option<String>,
-    /// A `defect-fix-void` line: it cancels the earlier removals of this head.
+    /// A `defect-fix-void` line: it cancels only its correlated intent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) void: bool,
 }
@@ -135,6 +135,12 @@ pub(super) fn parse(text: &str) -> (Vec<Removal>, usize) {
             continue;
         }
         let void = reason == DEFECT_FIX_VOID;
+        let intent =
+            text(&value, "intent").filter(|intent| !intent.chars().any(char::is_whitespace));
+        if void && (intent.is_none() || DateTime::parse_from_rfc3339(&at).is_err()) {
+            skipped += 1;
+            continue;
+        }
         for target in value
             .get("targets")
             .and_then(Value::as_array)
@@ -149,6 +155,10 @@ pub(super) fn parse(text: &str) -> (Vec<Removal>, usize) {
                 skipped += 1;
                 continue;
             };
+            if void && (pr == 0 || !crate::object_id::is_full_object_id(&head)) {
+                skipped += 1;
+                continue;
+            }
             out.push(Removal {
                 repo,
                 pr,
@@ -157,7 +167,7 @@ pub(super) fn parse(text: &str) -> (Vec<Removal>, usize) {
                 at: at.clone(),
                 note: text(&value, "note"),
                 host: text(&value, "host"),
-                intent: text(&value, "intent"),
+                intent: intent.clone(),
                 void,
             });
         }
@@ -198,11 +208,10 @@ pub(super) fn read(path: &Path, cache: &mut Cache, now: DateTime<Utc>) -> Readin
 
 impl Reading {
     /// The `defect-fix` removal that blocks this exact head, if any.
-    /// A correlated void retracts only its own provisional removal. Old
-    /// uncorrelated lines keep their latest-line behavior.
+    /// A void retracts only its own provisional removal. Uncorrelated
+    /// removals remain in force regardless of subsequent malformed voids.
     pub(super) fn blocking(&self, repo: &str, pr: u64, head: &str) -> Option<&Removal> {
         let mut voided = std::collections::HashSet::new();
-        let mut legacy_void = false;
         for removal in self.removals.iter().rev().filter(|removal| {
             removal.repo.eq_ignore_ascii_case(repo)
                 && removal.pr == pr
@@ -211,14 +220,12 @@ impl Reading {
             if removal.void {
                 if let Some(intent) = &removal.intent {
                     voided.insert(intent.as_str());
-                } else {
-                    legacy_void = true;
                 }
             } else if let Some(intent) = &removal.intent {
                 if !voided.contains(intent.as_str()) {
                     return Some(removal);
                 }
-            } else if !legacy_void {
+            } else {
                 return Some(removal);
             }
         }

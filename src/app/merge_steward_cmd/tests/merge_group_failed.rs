@@ -282,6 +282,7 @@ impl Acts for Recorder {
     fn dequeue(
         &self,
         pr: &ObservedPr,
+        _expected_entry: (&str, &str),
         reason: &str,
         _intent_id: &str,
         _ledger: &mut StewardLedger,
@@ -770,6 +771,16 @@ fn a_rerun_between_observe_and_decide_refuses_the_dequeue() {
             report.mutation.as_deref(),
             Some("doomed_group_not_dequeued:product-quality:ab8626df1042")
         );
+        let mut rows = vec![report];
+        merge_group_stall::annotate(&pass, &mut rows);
+        assert_eq!(rows[0].blocked.blocked_on, "queued");
+        assert!(
+            rows[0]
+                .blocked
+                .blocked_detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("dequeue not confirmed"))
+        );
         assert!(acts.dequeued.borrow().is_empty());
         assert!(
             ledger.doomed_dequeues.is_empty(),
@@ -893,10 +904,10 @@ fn one_reported_failure_dequeue_per_context_per_window() {
 }
 
 /// (Fable 6) The intent is saved before the dequeue; a pass that stops right
-/// after the dequeue landed is reconciled from the matching removal event,
-/// without a second dequeue, and the saved comment is posted then.
+/// after the dequeue landed cannot attribute a shared App timeline event.
+/// The saved intent stays pending and prevents a second dequeue.
 #[test]
-fn the_intent_is_saved_before_the_dequeue_and_a_crash_after_it_settles() {
+fn a_crash_after_dequeue_preserves_an_unattributable_intent() {
     let (pass, _) = replay(required_nine(), PoisonHold::On);
     let mut acts = Recorder::new(group(1031));
     acts.crash_after_dequeue = true;
@@ -946,27 +957,17 @@ fn the_intent_is_saved_before_the_dequeue_and_a_crash_after_it_settles() {
     assert_eq!(ledger.doomed_dequeues[&key].outcome, "intent");
     assert!(acts.comments.borrow().is_empty());
     let live = intent_queue(None, &[matching_removal()]);
-    let settled = merge_group_stall::settle_intents(
+    let pending = merge_group_stall::settle_intents(
         &mut ledger,
         &observation,
         &|_| Ok(live.clone()),
         &void,
         at("2026-12-06T05:15:00Z"),
     );
-    assert!(
-        settled[0].contains("exact dequeue confirmed"),
-        "{settled:?}"
-    );
+    assert!(pending[0].contains("intent pending"), "{pending:?}");
     assert_eq!(*acts.dequeued.borrow(), vec![1031], "never dequeued twice");
-    merge_group_stall::retry_comments(&mut ledger, REPO, &|_, body| {
-        acts.comments.borrow_mut().push(body.to_owned());
-        Ok(())
-    });
-    assert_eq!(acts.comments.borrow().len(), 1);
-    assert_eq!(
-        ledger.doomed_dequeues.get(&key).map(|r| r.outcome.as_str()),
-        Some("dequeued")
-    );
+    assert!(acts.comments.borrow().is_empty());
+    assert_eq!(ledger.doomed_dequeues[&key].outcome, "intent");
 }
 
 /// (Fable 6) An intent that cannot be saved stops the dequeue.
@@ -1352,13 +1353,15 @@ fn exact_entry_survival_voids_only_its_provisional_removal() {
 }
 
 #[test]
-fn confirmed_removal_stays_confirmed_after_readmission() {
+fn matching_shared_app_removal_stays_ambiguous_after_readmission() {
     let (mut ledger, key) = saved_intent();
     let queue = observation(required_nine());
     let replacement = "f".repeat(40);
-    let live = intent_queue(Some(&replacement), &[matching_removal()]);
+    let mut live = intent_queue(Some(&replacement), &[matching_removal()]);
+    live["data"]["repository"]["pullRequest"]["mergeQueueEntry"]["id"] =
+        serde_json::json!("MQE_replacement");
     let void =
-        |_, _: &str, _: &str| -> Result<(), String> { panic!("confirmed removal cannot void") };
+        |_, _: &str, _: &str| -> Result<(), String> { panic!("ambiguous removal cannot void") };
     let lines = merge_group_stall::settle_intents(
         &mut ledger,
         &queue,
@@ -1366,12 +1369,12 @@ fn confirmed_removal_stays_confirmed_after_readmission() {
         &void,
         at("2026-12-06T05:12:00Z"),
     );
-    assert!(lines[0].contains("exact dequeue confirmed"), "{lines:?}");
-    assert_eq!(ledger.doomed_dequeues[&key].outcome, "dequeued");
+    assert!(lines[0].contains("intent pending"), "{lines:?}");
+    assert_eq!(ledger.doomed_dequeues[&key].outcome, "intent");
 }
 
 #[test]
-fn matching_removal_then_repair_to_new_head_confirms_dequeue() {
+fn matching_shared_app_removal_and_new_head_stay_ambiguous() {
     let (mut ledger, key) = saved_intent();
     let queue = observation(required_nine());
     let mut live = intent_queue(Some(&group(1031)), &[matching_removal()]);
@@ -1382,11 +1385,11 @@ fn matching_removal_then_repair_to_new_head_confirms_dequeue() {
         &mut ledger,
         &queue,
         &|_| Ok(live.clone()),
-        &|_, _, _| panic!("confirmed removal cannot void"),
+        &|_, _, _| panic!("ambiguous removal cannot void"),
         at("2026-12-06T05:12:00Z"),
     );
-    assert!(lines[0].contains("exact dequeue confirmed"), "{lines:?}");
-    assert_eq!(ledger.doomed_dequeues[&key].outcome, "dequeued");
+    assert!(lines[0].contains("intent pending"), "{lines:?}");
+    assert_eq!(ledger.doomed_dequeues[&key].outcome, "intent");
 }
 
 #[test]
@@ -1499,6 +1502,38 @@ fn landed(at: &str) -> merge_group_stall::Receipt {
     }
 }
 
+#[test]
+fn lost_response_reserves_the_next_candidate_after_restart() {
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let (mut ledger, first_key) = saved_intent();
+    let first = ledger
+        .doomed_dequeues
+        .remove(&first_key)
+        .expect("first intent");
+    ledger.doomed_dequeues.insert(
+        merge_group_stall::receipt_key(REPO, 1000, "2222222222222222222222222222222222222222"),
+        first,
+    );
+    let mut restarted: StewardLedger =
+        serde_json::from_value(serde_json::to_value(&ledger).expect("saved ledger"))
+            .expect("restarted ledger");
+    let acts = Recorder::new(group(1031));
+    let report = decide_at(
+        &pass,
+        1031,
+        true,
+        &acts,
+        &mut restarted,
+        "2026-12-06T05:12:00Z",
+    )
+    .expect("second candidate");
+    assert_eq!(
+        report.mutation.as_deref(),
+        Some("doomed_group_capped:product-quality:ab8626df1042")
+    );
+    assert!(acts.dequeued.borrow().is_empty());
+}
+
 /// (Fable 2-1) A log that ends before the failing step's `##[error]` (a
 /// truncated log) locates nothing: the reading fails closed and the entry
 /// waits instead of being doomed.
@@ -1605,15 +1640,13 @@ fn a_capped_or_clamped_doomed_row_is_left_to_github_without_an_error() {
     }
 }
 
-/// (Fable 2-3) A `defect-fix-void` line after a removal retracts it; a later
-/// removal bars the head again. A failed dequeue is voided only when the
-/// re-read confirms the entry is still queued.
 #[test]
-fn a_void_line_retracts_the_latest_defect_fix_removal() {
+fn a_correlated_void_retracts_its_removal_and_preserves_a_later_removal() {
     use crate::app::merge_steward_cmd::defect_fix_removals::{Reading, parse};
     let line = |reason: &str, at: &str| {
         serde_json::json!({
             "at": at, "reason": reason, "note": "n", "host": "shipyard-merge-steward",
+            "intent": "intent-1031",
             "targets": [{"repo": REPO, "pr": 1031, "head": "8846c7d0ce04ccec570f68ba61bd3a02e14d7ad1"}]
         })
         .to_string()
@@ -1643,12 +1676,10 @@ fn a_void_line_retracts_the_latest_defect_fix_removal() {
     );
 }
 
-/// (Fable 2-4) The cap counts only dequeues that landed: a pending intent or
-/// a failed dequeue of the same context does not hold the next one back.
 #[test]
-fn the_cap_counts_only_dequeues_that_landed() {
+fn the_cap_ignores_attempts_known_to_have_made_no_dequeue() {
     let (pass, _) = replay(required_nine(), PoisonHold::On);
-    for outcome in ["intent", "failed: HTTP 502", "refused: head moved to 1234"] {
+    for outcome in ["failed: re-read: HTTP 502", "refused: head moved to 1234"] {
         let mut ledger = StewardLedger::default();
         let mut receipt = landed("2026-12-06T04:30:00Z");
         receipt.outcome = outcome.to_owned();

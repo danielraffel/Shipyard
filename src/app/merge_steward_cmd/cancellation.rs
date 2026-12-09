@@ -300,29 +300,6 @@ pub(super) fn apply_repo_plan(
             },
         },
     );
-    let (mut reports, pr_mutation_failed, listing) = apply_pr_plans_with_poison(
-        actions,
-        args,
-        observation,
-        &policy,
-        ledger_path,
-        ledger,
-        mutation_control,
-        base_poison.as_ref(),
-        Some(&stall_pass),
-        Some(&solo_gate),
-    );
-    // The solo pull request's own outcome this pass: a head the gate
-    // admitted and nothing enqueued is counted, and after three such passes
-    // the hold lets go of it. See `solo_entry::settle`.
-    let solo_line = super::solo_entry::settle(
-        &solo_gate,
-        observation,
-        &reports,
-        base_poison.as_ref(),
-        args.apply,
-        ledger,
-    );
     let mut stall_lines = stall_pass.lines();
     stall_lines.extend(stall_pass.defect_fix.lines());
     if args.apply {
@@ -351,6 +328,44 @@ pub(super) fn apply_repo_plan(
             },
         ));
     }
+    let (mut reports, pr_mutation_failed, listing) = apply_pr_plans_with_poison(
+        actions,
+        args,
+        observation,
+        &policy,
+        ledger_path,
+        ledger,
+        mutation_control,
+        base_poison.as_ref(),
+        Some(&stall_pass),
+        Some(&solo_gate),
+    );
+    for report in &reports {
+        if report.mutation.as_deref().is_some_and(|mutation| {
+            mutation
+                .split(',')
+                .any(|part| part.starts_with("doomed_group_not_dequeued:"))
+        }) {
+            let prefix = format!("merge-group-stalled #{} ", report.number);
+            stall_lines.retain(|line| !line.starts_with(prefix.as_str()));
+            stall_lines.push(format!(
+                "merge-group-stalled #{}: dequeue not confirmed: {}",
+                report.number,
+                report.error.as_deref().unwrap_or("intent unresolved")
+            ));
+        }
+    }
+    // The solo pull request's own outcome this pass: a head the gate
+    // admitted and nothing enqueued is counted, and after three such passes
+    // the hold lets go of it. See `solo_entry::settle`.
+    let solo_line = super::solo_entry::settle(
+        &solo_gate,
+        observation,
+        &reports,
+        base_poison.as_ref(),
+        args.apply,
+        ledger,
+    );
     let superseded_rate_limit = ledger
         .superseded_rate_limit
         .take()

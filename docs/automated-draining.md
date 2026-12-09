@@ -1026,24 +1026,25 @@ ahead again right before the dequeue and refuses (`doomed_group_not_dequeued`,
 nothing recorded) unless the group is still doomed by the same failing
 result, so a re-run that passed since the pass read it never dequeues a
 healthy group, and a newer failing re-run is left to a later pass. At most
-one reported-failure dequeue that landed counts per context per repository
-in 240 minutes (Vellum's `check_response_timeout`); a pending intent or a
-failed dequeue does not. An outage that fails the same context on every
+one confirmed reported-failure dequeue or recent unresolved dispatch reserves
+the context window per repository for 240 minutes (Vellum's
+`check_response_timeout`). An outage that fails the same context on every
 rebuilt group dequeues one at most, and the rest read
 `doomed_group_capped:<context>:<group>` (not an error) with the row
 `merge_group_failed:<context>` and a next action that leaves them to GitHub's
 ejection. A host autonomy clamp that holds the dequeue reads the same way. Before the
 dequeue the steward saves an `intent` receipt in its ledger and appends the
 `defect-fix` line to `queue-removals.jsonl` (write-ahead); a pass that stops
-after the dequeue is settled by the next one from one re-read, without a
-second dequeue. An `intent` whose pull request is no longer queued at that
-group head by the next pass is settled from that pass's queue read
-(`settled: ...`, no comment, since the steward cannot tell its own dequeue
-from GitHub's). A receipt or line that cannot be written stops the dequeue. When the dequeue
-then fails and a re-read confirms the entry is still queued, the steward
-appends a `defect-fix-void` line for that head; the latest line for a head
-decides, so a void after a removal releases it and a later removal bars it
-again.
+after the dequeue is reconciled on the next pass, without a second dequeue.
+An `intent` whose exact entry is no longer queued stays pending unless the
+removal can be attributed to this dispatch; a matching manual removal by the
+shared App alone is insufficient. A directly accepted mutation confirms the
+dequeue, and a confirmed dequeue retries its comment until posted. An
+ambiguous response reserves the reported-context cap through restart while
+recent. When a re-read proves the same entry survived, the steward appends a
+`defect-fix-void` correlated to that provisional removal. An uncorrelated or
+malformed void is ignored; a correlated void cannot release an independent
+removal for the same head.
 
 A head removed for a defect stays out. The ghapp queue-removal guard records
 every removal it allows in `$XDG_STATE_HOME/shipyard/queue-removals.jsonl`

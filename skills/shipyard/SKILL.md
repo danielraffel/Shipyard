@@ -6506,18 +6506,19 @@ A doomed reported failure reads `merge_group_failed:<context>` (loop state
 `Acts::read_results`) before the act, caps it at one per context per repo in
 `REPORTED_FAILURE_WINDOW_MINUTES` (`doomed_group_capped`), and saves an
 `intent` receipt (`Acts::save`) and the `queue-removals.jsonl` line before
-the dequeue; a resumed `intent` whose entry left the queue settles as
-`dequeued` without a second dequeue, and `settle_intents` settles an
-`intent` whose pull request is no longer queued at that group head
-(`settled: ...`, no comment).
+the dequeue. An ambiguous dispatch remains pending until evidence identifies
+its effect; queue absence or a matching manual removal by the shared App does
+not attribute it. A directly accepted mutation confirms the dequeue and its
+comment is retried until posted. Reconciliation runs before new acts.
 `live_failure_environment` returns `Err` when a failing step reads
 `NotLocated` (truncated log). `rejudge` refuses unless the newest failing
-result's id is `failed.run_id`. The cap counts only `dequeued` and `settled`
-receipts; a cap hit or an autonomy clamp is not an error and the row reads
+result's id is `failed.run_id`. The cap counts confirmed dequeues and recent
+unresolved intents; a cap hit or an autonomy clamp is not an error and the row reads
 `merge_group_failed:<context>` with a "left to GitHub's ejection" next
 action. A failed dequeue confirmed still queued (`void_after_failed_dequeue`)
 appends `defect-fix-void` (`defect_fix_removals::append_void`), and
-`Reading::blocking` honours the latest line for the head.
+`Reading::blocking` applies a correlated void only to its own provisional
+line; malformed or uncorrelated voids cannot release independent removals.
 `[merge_queue] dequeue_doomed_groups` (`EjectionGuards::dequeue_doomed_groups`,
 default dry-run with a merge queue, typo keeps dry-run in
 `dequeue_doomed_groups_error`): `decide` dequeues doomed entries only, after a

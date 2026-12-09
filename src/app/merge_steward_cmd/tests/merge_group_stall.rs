@@ -307,6 +307,7 @@ impl Acts for FakeActs {
     fn dequeue(
         &self,
         _pr: &ObservedPr,
+        _expected_entry: (&str, &str),
         _reason: &str,
         _intent_id: &str,
         _ledger: &mut StewardLedger,
@@ -778,7 +779,7 @@ fn a_completed_run_in_the_census_does_not_suppress_the_reading() {
         }
         if line.contains("/statuses") {
             return Ok(serde_json::json!([
-                {"context": "release-path-review", "creator": {"login": "github-actions[bot]", "id": 41_898_282}},
+                {"id": 1, "context": "release-path-review", "state": "success", "creator": {"login": "github-actions[bot]", "id": 41_898_282}},
             ]).to_string());
         }
         Err(format!("unexpected {line}"))
@@ -844,7 +845,7 @@ fn another_events_active_run_in_the_census_defers_the_reading() {
         }
         if line.contains("/statuses") {
             return Ok(serde_json::json!([
-                {"context": "release-path-review", "creator": {"login": "github-actions[bot]", "id": 41_898_282}},
+                {"id": 1, "context": "release-path-review", "state": "success", "creator": {"login": "github-actions[bot]", "id": 41_898_282}},
             ]).to_string());
         }
         Err(format!("unexpected {line}"))
@@ -923,7 +924,7 @@ fn group_reader(
         }
         if line.contains("/statuses") {
             return Ok(serde_json::json!([
-                {"context": "release-path-review", "creator": {"login": "github-actions[bot]", "id": 41_898_282}},
+                {"id": 1, "context": "release-path-review", "state": "success", "creator": {"login": "github-actions[bot]", "id": 41_898_282}},
             ])
             .to_string());
         }
@@ -1279,11 +1280,13 @@ impl Acts for ClampedActs {
     fn dequeue(
         &self,
         pr: &ObservedPr,
+        expected_entry: (&str, &str),
         reason: &str,
         intent_id: &str,
         ledger: &mut StewardLedger,
     ) -> Result<Option<String>, String> {
-        self.0.dequeue(pr, reason, intent_id, ledger)
+        self.0
+            .dequeue(pr, expected_entry, reason, intent_id, ledger)
     }
     fn comment(&self, pr: u64, body: &str) -> Result<(), String> {
         self.0.comment(pr, body)
