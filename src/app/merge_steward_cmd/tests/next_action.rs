@@ -151,6 +151,33 @@ fn a_retargeted_pr_does_not_produce_advice_for_its_old_base() {
 
 #[cfg(unix)]
 #[test]
+fn deadline_advice_uses_the_default_policy_for_a_verified_stack() {
+    let temp = tempfile::tempdir().expect("temp");
+    let at = (chrono::Utc::now() - chrono::Duration::minutes(61)).to_rfc3339();
+    let hold = format!(
+        r#"{{"id":6544000001,"login":"shipyard-review[bot]","type":"Bot","at":"{at}","body":"verdict: HOLD head:{HEAD}","performed_via_github_app_id":99}}"#
+    );
+    let extra = r#"
+  *"pr list --repo owner/repo --head feature/parent"*) printf '%s' '[{"number":17}]' ;;
+  *"rules/branches/feature%2Fparent"*) printf '%s' '[]' ;;
+  *"branches/feature%2Fparent/protection"*) echo 'HTTP 404: Not Found' >&2; exit 1 ;;
+"#;
+    let body = script(
+        &temp.path().join("calls"),
+        &pr_row("OPEN", "feature/parent", "CLEAN", 3, &green_rollup()),
+        &hold,
+        extra,
+    );
+    let (snapshot, calls) = read_snapshot_for_base(&temp, &body, Some("feature/parent"));
+    let warning = crate::app::pr_cmd::repair_deadline_warning("owner/repo", 42, &snapshot)
+        .unwrap_or_else(|| panic!("no stacked HOLD warning: {snapshot:#}\n{calls}"));
+    assert!(warning.contains("repair-deadline-exceeded"), "{warning}");
+    assert_eq!(snapshot["baseRefName"], "feature/parent");
+    assert!(calls.contains("rules/branches/main"), "{calls}");
+}
+
+#[cfg(unix)]
+#[test]
 fn an_overdue_hold_on_a_selected_release_base_produces_pre_pr_advice() {
     let temp = tempfile::tempdir().expect("temp");
     let log = temp.path().join("calls");

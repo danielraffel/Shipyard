@@ -1595,6 +1595,48 @@ fn dry_run_reads_gate(decision: &StewardDecision, policy: &StewardPolicy) -> boo
     }
 }
 
+fn counted_hold_time(
+    actions: &GitHubActions,
+    repo: &str,
+    pr: &ObservedPr,
+    hold: &HeldBy,
+) -> Option<String> {
+    let number = pr.fact.number;
+    let id = hold.id?;
+    let path = match hold.record {
+        "comment" => format!("repos/{repo}/issues/comments/{id}"),
+        "review" => format!("repos/{repo}/pulls/{number}/reviews/{id}"),
+        _ => return None,
+    };
+    let record = super::gh_json(actions, &["api".to_owned(), path], "counted HOLD record").ok()?;
+    if record.get("id")?.as_u64()? != id {
+        return None;
+    }
+    let field = if hold.record == "comment" {
+        let issue = format!("https://api.github.com/repos/{repo}/issues/{number}");
+        if !record
+            .get("issue_url")?
+            .as_str()?
+            .eq_ignore_ascii_case(&issue)
+        {
+            return None;
+        }
+        "created_at"
+    } else {
+        if !record
+            .get("commit_id")?
+            .as_str()?
+            .eq_ignore_ascii_case(&pr.fact.head_sha)
+        {
+            return None;
+        }
+        "submitted_at"
+    };
+    let at = record.get(field)?.as_str()?;
+    DateTime::parse_from_rfc3339(at).ok()?;
+    Some(at.to_owned())
+}
+
 fn fill_since(
     actions: &GitHubActions,
     repo: &str,
@@ -1602,6 +1644,15 @@ fn fill_since(
     hint: &SinceHint,
     blocked: &mut Stall,
 ) {
+    if blocked.blocked_on.starts_with("held:") && blocked.since_source == Some("check_completed") {
+        let at = blocked
+            .held_by
+            .as_ref()
+            .and_then(|hold| counted_hold_time(actions, repo, pr, hold));
+        blocked.since_source = at.as_ref().map(|_| "hold_posted");
+        blocked.since = at;
+        return;
+    }
     if blocked.since.is_some() {
         return;
     }

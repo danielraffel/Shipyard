@@ -984,7 +984,7 @@ fn open_pr_advice(
             .map_err(|error| error.to_string())?;
         serde_json::from_str(&raw).map_err(|error| error.to_string())
     };
-    let endpoint = format!("repos/{repo}/pulls?state=open&base={base}&per_page=100");
+    let endpoint = open_prs_endpoint(&repo, base);
     let raw = actions
         .run_gh_with_timeout(
             &[
@@ -1047,6 +1047,11 @@ fn open_pr_advice(
         warn(&line);
     }
     Ok(())
+}
+
+fn open_prs_endpoint(repo: &str, base: &str) -> String {
+    let base = crate::pr::url_encode(base);
+    format!("repos/{repo}/pulls?state=open&base={base}&per_page=100")
 }
 
 fn repair_deadline_candidates<'a>(
@@ -1237,6 +1242,14 @@ mod tests {
     use crate::identity::RuntimeMode;
 
     use super::*;
+
+    #[test]
+    fn open_pr_advice_encodes_the_base_query() {
+        assert_eq!(
+            open_prs_endpoint("o/r", "releases/dev&test%2Fstable"),
+            "repos/o/r/pulls?state=open&base=releases%2Fdev%26test%252Fstable&per_page=100"
+        );
+    }
 
     #[test]
     fn repair_deadline_warning_checks_all_older_matching_prs() {

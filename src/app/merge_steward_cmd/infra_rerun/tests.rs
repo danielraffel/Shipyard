@@ -1774,7 +1774,7 @@ fn a_runner_lost_mid_step_is_rerun_only_with_the_annotation() {
 }
 
 #[test]
-fn repair_deadline_uses_only_recent_retry_intent_for_the_same_check_attempt() {
+fn repair_deadline_uses_the_pending_retry_for_the_same_check_attempt() {
     let mut record = Record {
         verdict: "would_rerun".to_owned(),
         judged_check_id: Some(42),
@@ -1788,5 +1788,5 @@ fn repair_deadline_uses_only_recent_retry_intent_for_the_same_check_attempt() {
     assert!(recorded_retry(Some(&record), 42, 1001));
     assert!(!recorded_retry(Some(&record), 43, 1001));
     assert!(!recorded_retry(Some(&record), 42, 999));
-    assert!(!recorded_retry(Some(&record), 42, 1000 + BACKOFF_SECS));
+    assert!(recorded_retry(Some(&record), 42, 1000 + BACKOFF_SECS));
 }

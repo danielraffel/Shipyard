@@ -577,15 +577,13 @@ pub(super) struct Outcome {
     pub(super) detail: String,
 }
 
-/// A recent retry intent for this particular check attempt.
+/// A posted retry owns its exact attempt until a new check is observed.
 pub(super) fn recorded_retry(record: Option<&Record>, check_id: u64, now_epoch: i64) -> bool {
-    record.is_some_and(|record| {
-        record.verdict == "rerun"
-            && record.judged_check_id == Some(check_id)
-            && record
-                .last_rerun_epoch
-                .is_some_and(|at| (0..BACKOFF_SECS).contains(&now_epoch.saturating_sub(at)))
-    })
+    record.is_some_and(|record| record.last_rerun_epoch.is_some_and(|at| at <= now_epoch))
+        && matches!(
+            next(record, check_id, now_epoch, Mode::Enforce),
+            Next::Pending
+        )
 }
 
 /// One outage finding.

@@ -2031,6 +2031,55 @@ fn a_human_unmanaged_pr_or_a_loose_lookalike_keeps_the_handoff_advice() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn republishing_a_path_scoped_hold_preserves_the_original_deadline() {
+    let temp = tempfile::tempdir().expect("temp");
+    let actions = fake_gh(
+        &temp,
+        r#"
+case "$*" in
+  *"issues/comments/6926025881"*)
+    printf '%s' '{"id":6926025881,"issue_url":"https://api.github.com/repos/owner/repo/issues/462","created_at":"2026-11-16T19:10:00Z"}' ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac
+"#,
+    );
+    let policy = app_bound_policy(&["release-path-review"]);
+    let mut pr = pr_with(462, &[], "BLOCKED", &json!([]));
+    let mut hold = status(
+        "release-path-review",
+        "a HOLD names head aaaaaaaaaaaa (comment 6926025881)",
+    );
+    hold.observed_at = Some(chrono::Utc::now().to_rfc3339());
+    pr.fact.checks.push(hold);
+    let observation = observation_for(pr.clone(), true);
+    let mut reports = vec![PrReport {
+        number: 462,
+        head_sha: pr.fact.head_sha.clone(),
+        decision: StewardDecision::RequiredFailed {
+            contexts: vec!["release-path-review (app_id=15368)".to_owned()],
+        },
+        mutation: None,
+        error: None,
+        blocked: Stall::default(),
+        required_checks: Vec::new(),
+    }];
+    blocked_on::annotate(
+        &actions,
+        &observation,
+        &policy,
+        &StewardLedger::default(),
+        &BTreeMap::new(),
+        false,
+        &mut reports,
+    );
+    let blocked = &reports[0].blocked;
+    assert_eq!(blocked.since.as_deref(), Some("2026-11-16T19:10:00Z"));
+    let action = &blocked.next_action.as_ref().expect("repair action").action;
+    assert!(action.starts_with("repair-deadline-exceeded"), "{action}");
+}
+
 /// Vellum #462, #506, #508: `release-path-review` red with "a HOLD names head
 /// <sha> (comment <id>)" is the PR's own HOLD (`held:release-path-review`,
 /// the repair lane's move), never `required_failed` (which a base-level

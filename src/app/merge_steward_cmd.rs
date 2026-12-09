@@ -2542,6 +2542,7 @@ pub(super) fn pr_next_action_snapshot_for_base(
     if expected_base.is_some_and(|expected| base != expected) {
         return Ok(snapshot);
     }
+    let mut observation_base = base.as_str();
     let pre_admission = match state.as_str() {
         "MERGED" => Some((
             "merged".to_owned(),
@@ -2552,13 +2553,21 @@ pub(super) fn pr_next_action_snapshot_for_base(
             ),
         )),
         "CLOSED" => Some(("closed".to_owned(), next_action::NextAction::closed())),
-        _ if expected_base.is_none() && !base.eq_ignore_ascii_case(&default_branch) => {
-            let (token, next, source) =
+        _ if !base.eq_ignore_ascii_case(&default_branch) => {
+            let (token, next, source, parent) =
                 non_default_base(actions, global_dir, &repo, &base, &default_branch)?;
             if let Some(source) = source {
                 snapshot["release_base_source"] = Value::from(source.describe());
+                Some((token, next))
+            } else if expected_base.is_some() {
+                if parent.is_some() {
+                    // A verified stack uses the default base's counted review and checks.
+                    observation_base = &default_branch;
+                }
+                None
+            } else {
+                Some((token, next))
             }
-            Some((token, next))
         }
         _ => None,
     };
@@ -2568,7 +2577,8 @@ pub(super) fn pr_next_action_snapshot_for_base(
         snapshot["next_action"] = serde_json::to_value(next).unwrap_or(Value::Null);
         return Ok(snapshot);
     }
-    let observation = observation::observe_pull_request(actions, &settings, &base, &row)?;
+    let observation =
+        observation::observe_pull_request(actions, &settings, observation_base, &row)?;
     let (pr, merge_state, required_contexts, errors) =
         single_pr_dry_run(actions, state_dir, global_dir, &observation, number)?;
     let actionable = pr
@@ -2679,6 +2689,7 @@ fn non_default_base(
         String,
         next_action::NextAction,
         Option<crate::release_base::ReleaseSource>,
+        Option<u64>,
     ),
     String,
 > {
@@ -2693,6 +2704,7 @@ fn non_default_base(
             format!("release_base:{base}"),
             next_action::NextAction::release_base(base, default_branch),
             Some(source),
+            None,
         )
     };
     if let Some(pattern) = policy.matching_pattern(base) {
@@ -2710,6 +2722,7 @@ fn non_default_base(
         format!("stacked_on:{base}"),
         next_action::NextAction::stacked(base, default_branch, parent),
         None,
+        parent,
     ))
 }
 
