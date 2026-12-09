@@ -38,6 +38,7 @@ use serde_json::Value;
 
 pub(crate) mod config;
 pub(crate) mod dwell_delivery;
+mod legacy;
 pub(crate) mod pass;
 pub(crate) mod transport;
 
@@ -175,6 +176,9 @@ pub(crate) enum RelayEvent {
         level: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         entered_at: Option<DateTime<Utc>>,
+        /// The steward exhausted lead routing before any send attempt.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fallback: bool,
         #[serde(default)]
         age_minutes: i64,
         #[serde(default)]
@@ -267,6 +271,10 @@ impl RelayEvent {
                 !base.is_empty() && base == digest.base
             })
             && base_head.as_ref().is_none_or(|sha| *sha == digest.base_oid))
+    }
+
+    fn permits_unowned_fallback(&self) -> bool {
+        matches!(self, Self::Overdue { fallback: true, .. })
     }
 
     fn dwell_delivery_key(&self, repo: &str, pr: u64) -> Option<String> {
@@ -1129,6 +1137,7 @@ impl OverdueNotices {
                     .ok()
                     .map(|at| at.with_timezone(&Utc))
             }),
+            fallback: row.get("page_state").and_then(Value::as_str) == Some("fallback"),
             age_minutes: row.get("age_minutes").and_then(Value::as_i64).unwrap_or(0),
             limit_minutes: row
                 .get("limit_minutes")
@@ -1173,6 +1182,7 @@ impl OverdueNotices {
                     })
                 });
                 if page.number == 0
+                    || page.state.escalation_role() != "author"
                     || ambiguous_attempt
                     || self.reconciled.iter().any(|known| {
                         known.number == page.number
@@ -1209,6 +1219,7 @@ impl OverdueNotices {
                         base_ref: page.base_ref.clone(),
                         level: page.level,
                         entered_at: Some(page.entered_at),
+                        fallback: false,
                         age_minutes: 0,
                         limit_minutes: 0,
                         blocked_on: None,

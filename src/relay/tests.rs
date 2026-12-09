@@ -13,6 +13,10 @@ use super::transport::{self, CmuxResult, CmuxRunner};
 use super::*;
 use crate::owner_registry::{self, OwnerRecord, SessionIdentity, Source};
 
+mod delivery_regressions;
+
+mod discovery_upgrade;
+
 const REPO: &str = "Generous-Corp/pulp";
 const HEAD_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const NULL_BODY: &str = "\u{0}null";
@@ -2247,6 +2251,7 @@ fn overdue_event(head: &str, level: u32) -> RelayEvent {
         base_ref: Some("main".to_owned()),
         level,
         entered_at: Some(at(0)),
+        fallback: false,
         age_minutes: 45,
         limit_minutes: 30,
         blocked_on: None,

@@ -38,6 +38,7 @@ fn sighting(number: u64, token: &str, head: &str, minutes_ago: Option<i64>) -> S
     Sighting {
         number,
         head: head.to_owned(),
+        base_ref: None,
         token: token.to_owned(),
         since: minutes_ago.map(|minutes| minutes_before(now(), minutes)),
     }

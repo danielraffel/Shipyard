@@ -801,7 +801,11 @@ pub(super) fn deliver_pages(
         }
         page_escalations(input, ledger, &repo_key, &mut report.overdue);
         if let Some(state_dir) = input.state_dir
-            && let Err(error) = refresh_owner_feed(state_dir, &report.overdue)
+            && let Err(error) = refresh_owner_feed(
+                state_dir,
+                &report.overdue,
+                &ledger.dwell[&repo_key].owner_relay_pages,
+            )
         {
             report.errors.push(error);
         }
@@ -1238,6 +1242,7 @@ fn sightings(reports: &[PrReport], stacked: &[OpenPr]) -> (Vec<Sighting>, BTreeS
         out.push(Sighting {
             number: report.number,
             head: report.head_sha.clone(),
+            base_ref: None,
             token: report.blocked.blocked_on.clone(),
             since: report
                 .blocked
@@ -1251,6 +1256,7 @@ fn sightings(reports: &[PrReport], stacked: &[OpenPr]) -> (Vec<Sighting>, BTreeS
     out.extend(stacked.iter().map(|pr| Sighting {
         number: pr.number,
         head: pr.head_sha.clone(),
+        base_ref: Some(pr.base_ref.clone()),
         token: dwell::STACKED_BASE_MERGED.to_owned(),
         since: None,
     }));
@@ -1824,7 +1830,11 @@ fn append_feed<'a>(
         .map_err(|error| format!("overdue feed {}: {error}", path.display()))
 }
 
-fn refresh_owner_feed(state_dir: &Path, rows: &[OverdueRecord]) -> Result<(), String> {
+fn refresh_owner_feed(
+    state_dir: &Path,
+    rows: &[OverdueRecord],
+    transferred: &BTreeSet<PendingLeadPage>,
+) -> Result<(), String> {
     let feed_key = |value: &Value| {
         Some((
             value.get("repo")?.as_str()?.to_owned(),
@@ -1837,7 +1847,7 @@ fn refresh_owner_feed(state_dir: &Path, rows: &[OverdueRecord]) -> Result<(), St
     };
     let updates: BTreeMap<_, _> = rows
         .iter()
-        .filter(|row| row.owner.route == "relay")
+        .filter(|row| row.owner.route == "relay" && transferred.contains(&page_key(row)))
         .filter_map(|row| serde_json::to_value(row).ok())
         .filter_map(|value| feed_key(&value).map(|key| (key, value)))
         .collect();

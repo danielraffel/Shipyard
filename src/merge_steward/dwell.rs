@@ -438,6 +438,9 @@ pub struct DwellEntry {
     pub token: String,
     /// The head it was observed at.
     pub head: String,
+    /// The observed stack base; absent for ordinary dwell states and old ledgers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
     /// When the pull request entered the state.
     pub entered_at: DateTime<Utc>,
     /// The last pass that saw it in the state.
@@ -609,6 +612,10 @@ impl PendingLeadPage {
                     entry.state == self.state
                         && entry.head.eq_ignore_ascii_case(&self.head)
                         && entry.entered_at == self.entered_at
+                        && (self.state != DwellState::StackedBaseMerged
+                            // An unseen legacy entry has not bound its base yet.
+                            || entry.base_ref.is_none()
+                            || entry.base_ref == self.base_ref)
                 }),
         }
     }
@@ -1015,6 +1022,8 @@ pub struct Sighting {
     pub number: u64,
     /// Current head.
     pub head: String,
+    /// The observed stack base, when this is a stacked pull request.
+    pub base_ref: Option<String>,
     /// Its `blocked_on` token.
     pub token: String,
     /// When GitHub dates the state, if it does.
@@ -1024,10 +1033,11 @@ pub struct Sighting {
 fn reconcile_quarantine(
     state: &mut DwellRepoState,
     sighting: &Sighting,
+    dwell: Option<DwellState>,
     interrupted: Option<DwellEntry>,
 ) -> Option<DwellEntry> {
     let same_head = |entry: &DwellEntry| entry.head.eq_ignore_ascii_case(&sighting.head);
-    if sighting.token == DwellState::RequiredPending.key() {
+    if dwell == Some(DwellState::RequiredPending) {
         let previous = state
             .entries
             .get(&sighting.number)
@@ -1038,18 +1048,76 @@ fn reconcile_quarantine(
         return None;
     }
     interrupted.filter(|entry| {
-        sighting.token == DwellState::ReviewQuarantined.key()
+        dwell == Some(DwellState::ReviewQuarantined)
             && entry.state == DwellState::ReviewQuarantined
             && sighting.since == Some(entry.entered_at)
             && same_head(entry)
     })
 }
 
+// Previous ledgers already record exact bases on pages, but not on entries.
+// Bind that missing field once; ambiguous or different bases start a new dwell.
+fn bind_legacy_stack_base(state: &mut DwellRepoState, sighting: &Sighting) {
+    let Some(base_ref) = sighting.base_ref.as_deref() else {
+        return;
+    };
+    let Some(entry) = state.entries.get(&sighting.number).filter(|entry| {
+        entry.state == DwellState::StackedBaseMerged
+            && entry.base_ref.is_none()
+            && entry.head.eq_ignore_ascii_case(&sighting.head)
+    }) else {
+        return;
+    };
+    let bases: BTreeSet<_> = state
+        .pending_lead_pages
+        .iter()
+        .chain(&state.attempted_lead_pages)
+        .chain(&state.owner_relay_pages)
+        .filter(|page| {
+            page.number == sighting.number
+                && page.state == entry.state
+                && page.head.eq_ignore_ascii_case(&entry.head)
+                && page.entered_at == entry.entered_at
+        })
+        .filter_map(|page| page.base_ref.as_deref())
+        .collect();
+    if bases.len() == 1 && bases.contains(base_ref) {
+        state.entries.get_mut(&sighting.number).unwrap().base_ref = Some(base_ref.to_owned());
+    }
+}
+
+fn entry_start(
+    state: &DwellRepoState,
+    sighting: &Sighting,
+    dwell: DwellState,
+    now: DateTime<Utc>,
+) -> DateTime<Utc> {
+    let floor = state
+        .entries
+        .get(&sighting.number)
+        .map(|entry| entry.last_seen_at)
+        .into_iter()
+        .chain(state.seen.get(&sighting.number).copied())
+        .max();
+    // The quarantine marker dates the transition even if earlier steward
+    // passes saw it before dwell tracked the state.
+    sighting
+        .since
+        .map_or(now, |since| {
+            if dwell == DwellState::ReviewQuarantined {
+                since
+            } else {
+                floor.map_or(since, |floor| since.max(floor))
+            }
+        })
+        .min(now)
+}
+
 /// Fold one pass's sightings into `state`.
 ///
 /// A pull request in an untracked state loses its entry; one that changed
-/// state or head starts a new entry, dated by GitHub's `since` when that is
-/// no earlier than the last pass that saw the pull request in any state
+/// state, head, or observed stack base starts a new entry, dated by GitHub's
+/// `since` when it is no earlier than the last pass that saw the PR in any state
 /// (else by that pass) and never later than `now`. `observed` is every pull
 /// request this pass could see; entries for any other are removed. Act
 /// records are kept for [`ACT_TTL_DAYS`] whatever is observed, so an act is
@@ -1077,13 +1145,17 @@ pub fn track(
     let mut current = BTreeMap::new();
     let mut interrupted = std::mem::take(&mut state.interrupted_quarantines);
     for sighting in sightings {
-        let quarantine =
-            reconcile_quarantine(state, sighting, interrupted.remove(&sighting.number));
-        let Some(dwell) = state_for_token(&sighting.token, approval_context)
-            .filter(|dwell| policy.limit(*dwell).is_some())
-        else {
+        let classified = state_for_token(&sighting.token, approval_context);
+        let quarantine = reconcile_quarantine(
+            state,
+            sighting,
+            classified,
+            interrupted.remove(&sighting.number),
+        );
+        let Some(dwell) = classified.filter(|dwell| policy.limit(*dwell).is_some()) else {
             continue;
         };
+        bind_legacy_stack_base(state, sighting);
         let previous = state.entries.get(&sighting.number);
         let quarantine_since = sighting
             .since
@@ -1092,6 +1164,7 @@ pub fn track(
             .filter(|entry| {
                 entry.state == dwell
                     && entry.head.eq_ignore_ascii_case(&sighting.head)
+                    && entry.base_ref == sighting.base_ref
                     && quarantine_since.is_none_or(|since| since.min(now) == entry.entered_at)
             })
             .or(quarantine.as_ref());
@@ -1102,23 +1175,7 @@ pub fn track(
                 ..entry.clone()
             }
         } else {
-            let floor = previous
-                .map(|entry| entry.last_seen_at)
-                .into_iter()
-                .chain(state.seen.get(&sighting.number).copied())
-                .max();
-            // The quarantine marker dates the transition even if earlier
-            // steward passes saw it before dwell tracked the state.
-            let entered = sighting
-                .since
-                .map_or(now, |since| {
-                    if dwell == DwellState::ReviewQuarantined {
-                        since
-                    } else {
-                        floor.map_or(since, |floor| since.max(floor))
-                    }
-                })
-                .min(now);
+            let entered = entry_start(state, sighting, dwell, now);
             let escalated_level = if first_pass {
                 policy.limit(dwell).map_or(0, |limit| {
                     level((now - entered).num_minutes(), limit, policy.max_level)
@@ -1130,6 +1187,7 @@ pub fn track(
                 state: dwell,
                 token: sighting.token.clone(),
                 head: sighting.head.clone(),
+                base_ref: sighting.base_ref.clone(),
                 entered_at: entered,
                 last_seen_at: now,
                 escalated_level,
