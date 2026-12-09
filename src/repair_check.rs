@@ -29,6 +29,10 @@ pub(crate) struct ChangedFile {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Hunk {
+    /// Start and length on the held side. Findings cite lines of the held
+    /// commit, and compare patches start there, so coverage uses these.
+    pub old_start: u32,
+    pub old_count: u32,
     pub new_start: u32,
     pub new_count: u32,
 }
@@ -129,16 +133,50 @@ pub(crate) fn parse_findings(body: &str) -> Vec<Finding> {
     findings
 }
 
-pub(crate) fn parse_hunks(patch: &str) -> Vec<Hunk> {
-    let re = Regex::new(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@").expect("hunk regex");
-    re.captures_iter(patch)
-        .filter_map(|c| {
-            Some(Hunk {
-                new_start: c[1].parse().ok()?,
-                new_count: c.get(2).map_or(1, |m| m.as_str().parse().ok().unwrap_or(1)),
-            })
-        })
-        .collect()
+/// Parse a unified patch, requiring every hunk body to match its header
+/// counts. An incomplete or truncated patch returns `None` so the caller treats
+/// the evidence as unreadable instead of claiming coverage from it.
+pub(crate) fn parse_hunks(patch: &str) -> Option<Vec<Hunk>> {
+    let re = Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@").expect("hunk regex");
+    let mut hunks = Vec::new();
+    // (old lines still expected, new lines still expected)
+    let mut remaining: Option<(u32, u32)> = None;
+    for line in patch.lines() {
+        if let Some((old, new)) = remaining.as_mut() {
+            if *old > 0 || *new > 0 {
+                match line.chars().next() {
+                    Some('\\') => {}
+                    Some('-') if *old > 0 => *old -= 1,
+                    Some('+') if *new > 0 => *new -= 1,
+                    Some(' ') | None if *old > 0 && *new > 0 => {
+                        *old -= 1;
+                        *new -= 1;
+                    }
+                    _ => return None,
+                }
+                continue;
+            }
+        }
+        if remaining.is_some_and(|(old, new)| old > 0 || new > 0) {
+            return None;
+        }
+        let c = re.captures(line)?;
+        let num = |i: usize, default: u32| -> Option<u32> {
+            c.get(i).map_or(Some(default), |m| m.as_str().parse().ok())
+        };
+        let hunk = Hunk {
+            old_start: num(1, 0)?,
+            old_count: num(2, 1)?,
+            new_start: num(3, 0)?,
+            new_count: num(4, 1)?,
+        };
+        remaining = Some((hunk.old_count, hunk.new_count));
+        hunks.push(hunk);
+    }
+    if remaining.is_some_and(|(old, new)| old > 0 || new > 0) {
+        return None;
+    }
+    Some(hunks)
 }
 
 pub(crate) fn evaluate(
@@ -163,20 +201,34 @@ pub(crate) fn evaluate(
                 .as_ref()
                 .and_then(|file| changed.iter().find(|item| item.name == *file));
             let addressed = match (finding.file.as_ref(), touched) {
-                (None, _) => !changed.is_empty(),
+                // Without a file and line, a changed file proves nothing about
+                // this finding: it needs an explicit --answer.
+                (None, _) => false,
                 (Some(_), Some(item)) => match finding.line {
                     Some(line) => item.hunks.iter().any(|h| {
-                        let end = h.new_start.saturating_add(h.new_count.saturating_sub(1));
-                        line.saturating_add(30) >= h.new_start && line.saturating_sub(30) <= end
+                        let end = h.old_start.saturating_add(h.old_count.saturating_sub(1));
+                        line.saturating_add(30) >= h.old_start && line.saturating_sub(30) <= end
                     }),
                     None => true,
                 },
                 (Some(_), None) => false,
             };
             let evidence = if addressed {
-                touched.and_then(|item| item.hunks.first()).map_or_else(
+                let matched = touched.and_then(|item| match finding.line {
+                    Some(line) => item.hunks.iter().find(|h| {
+                        let end = h.old_start.saturating_add(h.old_count.saturating_sub(1));
+                        line.saturating_add(30) >= h.old_start && line.saturating_sub(30) <= end
+                    }),
+                    None => item.hunks.first(),
+                });
+                matched.map_or_else(
                     || "changed file".to_owned(),
-                    |h| format!("@@ +{},{} @@", h.new_start, h.new_count),
+                    |h| {
+                        format!(
+                            "@@ -{},{} +{},{} @@",
+                            h.old_start, h.old_count, h.new_start, h.new_count
+                        )
+                    },
                 )
             } else {
                 "no matching changed hunk".to_owned()
@@ -231,6 +283,8 @@ mod tests {
         let changed = vec![ChangedFile {
             name: "src/a.rs".to_owned(),
             hunks: vec![Hunk {
+                old_start: 100,
+                old_count: 1,
                 new_start: 100,
                 new_count: 1,
             }],
@@ -256,6 +310,8 @@ mod tests {
         let changed = vec![ChangedFile {
             name: "src/a.rs".to_owned(),
             hunks: vec![Hunk {
+                old_start: 100,
+                old_count: 1,
                 new_start: 100,
                 new_count: 1,
             }],
@@ -334,13 +390,16 @@ mod tests {
         let changed = vec![ChangedFile {
             name: "src/any.rs".to_owned(),
             hunks: vec![Hunk {
+                old_start: 1,
+                old_count: 1,
                 new_start: 1,
                 new_count: 1,
             }],
         }];
+        // A changed file does not answer an unlocated finding.
         assert_eq!(
             evaluate(&findings, &changed, &BTreeMap::new())[0].status,
-            Status::Addressed
+            Status::Open
         );
     }
 
@@ -355,5 +414,40 @@ mod tests {
         assert!(comments.iter().all(|entry| {
             !parse_findings(entry["comment"]["body"].as_str().unwrap_or_default()).is_empty()
         }));
+    }
+
+    #[test]
+    fn hunks_use_held_side_coordinates() {
+        // A preceding insertion shifts new-side lines by 50; the finding's
+        // line 10 is in the held commit.
+        let patch = "@@ -10,1 +60,1 @@\n-a\n+b\n";
+        let hunks = parse_hunks(patch).expect("complete patch");
+        let changed = vec![ChangedFile {
+            name: "src/a.rs".to_owned(),
+            hunks,
+        }];
+        let finding = |line| Finding {
+            id: "f".to_owned(),
+            file: Some("src/a.rs".to_owned()),
+            line: Some(line),
+            problem: "x".to_owned(),
+        };
+        let at_held = evaluate(&[finding(10)], &changed, &BTreeMap::new());
+        assert_eq!(at_held[0].status, Status::Addressed);
+        assert!(at_held[0].evidence.starts_with("@@ -10,1 +60,1 @@"));
+        // Line 60 matches only if new-side coordinates were used.
+        assert_eq!(
+            evaluate(&[finding(60)], &changed, &BTreeMap::new())[0].status,
+            Status::Open
+        );
+    }
+
+    #[test]
+    fn incomplete_patch_bodies_are_unreadable() {
+        assert!(parse_hunks("").expect("empty patch").is_empty());
+        assert!(parse_hunks("@@ -1,2 +1,2 @@\n a\n-b\n+c").is_some());
+        assert!(parse_hunks("@@ -1,4 +1,4 @@\n a\n-b\n+c").is_none());
+        assert!(parse_hunks("@@ -1,2 +1,2 @@\n a\n-b\n+c\n@@ -9,3 +9,3 @@\n x").is_none());
+        assert!(parse_hunks("not a hunk header").is_none());
     }
 }

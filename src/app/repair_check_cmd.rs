@@ -321,6 +321,13 @@ fn compare_files(value: &Value) -> Result<Vec<ChangedFile>, CliFailure> {
         .get("files")
         .and_then(Value::as_array)
         .ok_or_else(|| CliFailure::new(2, "compare response has no readable files array"))?;
+    // The compare endpoint lists at most 300 files; a full page may be cut off.
+    if files.len() >= 300 {
+        return Err(CliFailure::new(
+            2,
+            "compare response may be truncated at 300 files",
+        ));
+    }
     files
         .iter()
         .map(|file| {
@@ -328,13 +335,31 @@ fn compare_files(value: &Value) -> Result<Vec<ChangedFile>, CliFailure> {
                 .get("filename")
                 .and_then(Value::as_str)
                 .ok_or_else(|| CliFailure::new(2, "compare file has no filename"))?;
-            let patch = file
-                .get("patch")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            // GitHub omits `patch` for binary, oversized or truncated diffs. A
+            // file with no patch cannot show which lines changed, so coverage
+            // from it would be a guess; renames and mode changes report
+            // `changes: 0` and have no hunks to cite.
+            let patch = match file.get("patch").and_then(Value::as_str) {
+                Some(patch) => patch,
+                None if file.get("changes").and_then(Value::as_u64) == Some(0) => "",
+                None => {
+                    return Err(CliFailure::new(
+                        2,
+                        format!(
+                            "compare file {name} has no patch; its changed lines are unreadable"
+                        ),
+                    ));
+                }
+            };
+            let hunks = repair_check::parse_hunks(patch).ok_or_else(|| {
+                CliFailure::new(
+                    2,
+                    format!("compare file {name} has an incomplete or malformed patch"),
+                )
+            })?;
             Ok(ChangedFile {
                 name: name.to_owned(),
-                hunks: repair_check::parse_hunks(patch),
+                hunks,
             })
         })
         .collect()
@@ -990,6 +1015,33 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.message().contains("no readable ID"));
+    }
+
+    #[test]
+    fn omitted_or_incomplete_patches_are_unreadable_not_coverage() {
+        let files = |file: Value| serde_json::json!({"files": [file]});
+        // Omitted patch with changes: unreadable.
+        let omitted = files(serde_json::json!({"filename": "a.rs", "changes": 900}));
+        assert_eq!(compare_files(&omitted).expect_err("omitted").code, 2);
+        let missing_changes = files(serde_json::json!({"filename": "a.rs"}));
+        assert_eq!(
+            compare_files(&missing_changes)
+                .expect_err("no changes")
+                .code,
+            2
+        );
+        // Header without its body: unreadable.
+        let truncated = files(serde_json::json!({"filename": "a.rs", "changes": 3,
+            "patch": "@@ -1,40 +1,40 @@\n one\n-two"}));
+        assert_eq!(compare_files(&truncated).expect_err("truncated").code, 2);
+        // A pure rename has no patch and no changed lines.
+        let renamed = files(serde_json::json!({"filename": "b.rs", "changes": 0}));
+        assert!(compare_files(&renamed).expect("rename")[0].hunks.is_empty());
+        // A full page of files may be cut off.
+        let page = serde_json::json!({"files": (0..300)
+            .map(|i| serde_json::json!({"filename": format!("f{i}"), "changes": 0}))
+            .collect::<Vec<_>>()});
+        assert_eq!(compare_files(&page).expect_err("page").code, 2);
     }
 
     #[test]

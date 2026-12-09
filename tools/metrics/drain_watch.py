@@ -807,7 +807,7 @@ def collect(a, now, state):
     state["_stuck_open"] = stuck_open(per_repo, now)
     state["_hold_unobserved_prs"] = {
         repo: {pr for pr, row in rows.items() if isinstance(pr, int)
-               and (row["deferred"] or row["token"] in HOLD_UNOBSERVED)}
+               and (row["deferred"] or row["token"].split(":", 1)[0] in HOLD_UNOBSERVED)}
         for repo, ticks in per_repo.items()
         for t_last, rows in ticks[-1:]
         if rows is not None and now - t_last <= TICK_FRESH

@@ -362,6 +362,10 @@ class DetectionTests(Base):
     def test_unread_approval_census_preserves_the_alert(self):
         self.assert_unread_hold_census_preserves_the_alert("approval_unread")
 
+    def test_unread_approval_gate_with_context_preserves_the_alert(self):
+        # The steward names the red approval context after the family.
+        self.assert_unread_hold_census_preserves_the_alert("approval_unread:review-verdict")
+
     def assert_unread_hold_census_preserves_the_alert(self, token):
         issue, tick, command = self.open_actionable_hold_issue()
         key = f"stale_hold:{REPO}"

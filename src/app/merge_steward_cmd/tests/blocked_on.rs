@@ -1066,7 +1066,7 @@ fn a_red_review_verdict_names_the_approval_not_the_check() {
     assert_eq!(named.blocked_on, "approval_excluded:uncounted_signer");
     assert_eq!(named.since.as_deref(), Some("2026-10-31T18:30:00Z"));
     let (unread, _) = classify(&facts(GateRead::Unread), &policy);
-    assert_eq!(unread.blocked_on, "required_failed:review-verdict");
+    assert_eq!(unread.blocked_on, "approval_unread:review-verdict");
     assert!(unread.blocked_detail.is_some());
     // Control: another red context besides the approval keeps the check token.
     let both = pr_with(
@@ -1292,11 +1292,11 @@ fn legacy_awaiting_verdict_status_must_name_the_current_head() {
     for (description, expected) in [
         (
             "awaiting reviewer verdict for head bbbbbbbbbbbb",
-            "required_failed:review-verdict",
+            "approval_unread:review-verdict",
         ),
         (
             "awaiting reviewer verdict for head bbbbbbbbbbbb; current head aaaaaaa",
-            "required_failed:review-verdict",
+            "approval_unread:review-verdict",
         ),
         (
             "awaiting reviewer verdict for head aaaaaaaaaaaa",
@@ -1377,7 +1377,7 @@ fn an_unreadable_review_verdict_description_keeps_the_failed_fallback() {
             &policy,
         );
         assert_eq!(
-            blocked.blocked_on, "required_failed:review-verdict",
+            blocked.blocked_on, "approval_unread:review-verdict",
             "{description:?}"
         );
         assert!(blocked.held_by.is_none(), "{description:?}");
@@ -1986,7 +1986,7 @@ fn an_unbound_approval_rule_never_trusts_its_status() {
         pr.fact.checks.push(forged);
         assert_eq!(
             classify_failed(&pr, &policy, &["review-verdict"]).blocked_on,
-            "required_failed:review-verdict",
+            "approval_unread:review-verdict",
             "{description}"
         );
     }

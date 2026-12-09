@@ -732,8 +732,11 @@ fn approval_context_only(
         GateRead::Unread if !failed => None,
         GateRead::Unread => Some(
             unread_gate_from_status(facts, policy, since.clone()).unwrap_or_else(|| {
+                // Unread evidence, not a failure: whether a HOLD is behind the red
+                // context is unknown, so the drain watcher must not read this row
+                // as a cleared HOLD.
                 dated(
-                    format!("required_failed:{}", context_names(policy, contexts)),
+                    format!("approval_unread:{}", context_names(policy, contexts)),
                     since,
                     "check_completed",
                     Some(
