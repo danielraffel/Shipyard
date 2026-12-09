@@ -420,7 +420,7 @@ pub(super) fn run(
             serde_json::json!({
                 "number": number,
                 "blocked_on": blocked_on,
-                "owner": pr.owner.as_deref().or(pr.fact.author.as_deref()),
+                "owner": pr.owner.as_deref(),
                 "age_minutes": age_minutes,
                 "hold_age_minutes": hold_age,
                 "hold_push_since": push_since,
@@ -768,11 +768,7 @@ fn hold_next_action(
     pr: &ObservedPr,
     blocked: &super::blocked_on::Stall,
 ) -> NextAction {
-    let owner = pr
-        .owner
-        .as_deref()
-        .or(pr.fact.author.as_deref())
-        .unwrap_or("the PR owner");
+    let owner = pr.owner.as_deref().unwrap_or("the PR owner");
     if blocked
         .hold_activity
         .as_ref()
@@ -782,6 +778,22 @@ fn hold_next_action(
             actor: super::next_action::Actor::Repair,
             action: format!(
                 "{owner}, the live head moved since the HOLD on https://github.com/{repo}/pull/{number}. Inspect the current head and its review status before deciding what to repair."
+            ),
+            stop: false,
+        };
+    }
+    let verified = blocked.hold_activity.as_ref().is_some_and(|activity| {
+        activity.live_head.as_deref().is_some_and(|head| {
+            crate::object_id::is_full_object_id(head)
+                && head.eq_ignore_ascii_case(&activity.head)
+                && head.eq_ignore_ascii_case(&pr.fact.head_sha)
+        })
+    });
+    if !verified {
+        return NextAction {
+            actor: super::next_action::Actor::Repair,
+            action: format!(
+                "{owner}, verify the current head and HOLD on https://github.com/{repo}/pull/{number} before deciding what to repair."
             ),
             stop: false,
         };

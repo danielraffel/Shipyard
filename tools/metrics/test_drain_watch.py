@@ -272,7 +272,13 @@ class DetectionTests(Base):
         issue = self.store()["issues"][0]
         self.assertIn(command, issue["body"])
         unavailable = json.dumps({"repos": [{"repo": REPO, "errors": ["HTTP 503"]}]})
-        for minute, content in ((31, unavailable), (240, "{")):
+        malformed = [
+            {"repos": [None]},
+            {"repos": [{}]},
+            {"repos": [{"repo": REPO, "prs": [None]}]},
+        ]
+        late = [(240 + offset, json.dumps(tick)) for offset, tick in enumerate(malformed)]
+        for minute, content in [(31, unavailable), (239, "{"), *late]:
             self.run_once()
             self.assertIn(command, self.store()["issues"][0]["body"])
             later = NOW + dt.timedelta(minutes=minute)
@@ -282,7 +288,7 @@ class DetectionTests(Base):
             self.assertEqual(updated["number"], issue["number"])
             self.assertIn("HOLD status could not be verified", updated["body"])
             self.assertNotIn(command, updated["body"])
-        for minute in (241, 242, 243):
+        for minute in (243, 244, 245):
             later = NOW + dt.timedelta(minutes=minute)
             (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps({
                 "repos": [{"repo": REPO, "prs": [

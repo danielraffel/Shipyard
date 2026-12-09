@@ -225,15 +225,24 @@ def recent_ticks(log_dir, now, span, known_repos=()):
             unreadable.setdefault(name[:m.start()].casefold(), []).append((t, None))
             continue
         for r in repos:
-            if not isinstance(r.get("prs"), list) or r.get("errors"):
-                per_repo.setdefault(r["repo"], [])
-                unreadable.setdefault(r["repo"].replace("/", "_").casefold(), []).append((t, None))
+            repo = r.get("repo") if isinstance(r, dict) else None
+            if not isinstance(repo, str) or not repo:
+                unreadable.setdefault(name[:m.start()].casefold(), []).append((t, None))
+                continue
+            prs = r.get("prs")
+            if r.get("errors") or not isinstance(prs, list) or any(
+                    not isinstance(p, dict) or type(p.get("number")) is not int
+                    or p["number"] <= 0 or not isinstance(p.get("next_action") or {}, dict)
+                    for p in prs):
+                per_repo.setdefault(repo, [])
+                unreadable.setdefault(repo.replace("/", "_").casefold(), []).append((t, None))
                 continue
             stuck = {}
             base_stalled = []
             stale_holds = {}
             dwell = r.get("dwell") if isinstance(r.get("dwell"), dict) else {}
-            for o in dwell.get("overdue") or []:
+            overdue = dwell.get("overdue")
+            for o in overdue if isinstance(overdue, list) else []:
                 if isinstance(o, dict) and o.get("state") == "approved_stuck" and isinstance(o.get("pr"), int):
                     stuck[o["pr"]] = {"head": str(o.get("head") or ""), "blocked_on": str(o.get("blocked_on") or "unknown"),
                                       "age": o.get("age_minutes"), "entered": o.get("entered_at")}
@@ -245,7 +254,10 @@ def recent_ticks(log_dir, now, span, known_repos=()):
                         and o.get("stale_hold") is True and isinstance(o.get("pr"), int)):
                     stale_holds[o["pr"]] = o
             rows = {}
-            for p in r["prs"]:
+            required = r.get("required_contexts")
+            if not isinstance(required, list):
+                required = []
+            for p in prs:
                 na = p.get("next_action") or {}
                 stale = stale_holds.get(p["number"])
                 if stale and (stale.get("head") != p.get("head_sha")
@@ -255,7 +267,7 @@ def recent_ticks(log_dir, now, span, known_repos=()):
                                      "actor": na.get("actor"), "stop": bool(na.get("stop")),
                                      "since": parse_iso(p.get("since")), "deferred": read_deferred(p),
                                      "loop": (p.get("loop") or {}).get("state") if isinstance(p.get("loop"), dict) else None,
-                                     "required": [c for c in (r.get("required_contexts") or []) if isinstance(c, str)],
+                                     "required": [c for c in required if isinstance(c, str)],
                                      "stuck": stuck.get(p["number"]), "stale_hold": stale}
             rows["_base_stalled"] = base_stalled
             rows["_held"] = held_summary(r)
@@ -476,7 +488,8 @@ def held_summary(r):
         contexts = sorted(set(from_tokens))
     health = bp.get("health") if isinstance(bp.get("health"), dict) else {}
     causes = {}
-    for c in health.get("contexts") or []:
+    health_contexts = health.get("contexts")
+    for c in health_contexts if isinstance(health_contexts, list) else []:
         if isinstance(c, dict) and isinstance(c.get("context"), str) and c.get("first_error"):
             causes[c["context"]] = str(c["first_error"])
     return {"prs": sorted(n for n in prs if isinstance(n, int)), "contexts": contexts, "causes": causes}
