@@ -358,7 +358,7 @@ pub(super) fn required_checks(
     required_checks_with_evaluated_rules(actions, repo, base, &evaluated_rules)
 }
 
-fn required_checks_with_evaluated_rules(
+pub(super) fn required_checks_with_evaluated_rules(
     actions: &GitHubActions,
     repo: &str,
     base: &str,

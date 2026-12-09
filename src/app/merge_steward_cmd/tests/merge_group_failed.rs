@@ -190,8 +190,10 @@ fn group(number: u64) -> String {
         .clone()
 }
 
+#[allow(clippy::struct_excessive_bools)] // The fixture toggles independent failure points.
 struct Recorder {
     group: String,
+    entry_id: &'static str,
     /// The group head the re-read answers; `None` once dequeued.
     queued: RefCell<Option<String>>,
     dequeued: RefCell<Vec<u64>>,
@@ -211,6 +213,9 @@ struct Recorder {
     replace_during_guard: bool,
     guarded: std::cell::Cell<bool>,
     guarded_rerun: Option<merge_group_stall::ContextResult>,
+    policy: (Option<String>, Vec<RequiredCheck>),
+    #[cfg(unix)]
+    wire: Option<(tempfile::TempDir, GitHubActions)>,
     /// Group head -> check runs and statuses on the act-time re-read.
     results: RefCell<BTreeMap<String, Vec<merge_group_stall::ContextResult>>>,
 }
@@ -233,6 +238,7 @@ impl Recorder {
         Self {
             queued: RefCell::new(Some(group.clone())),
             group,
+            entry_id: "entry-1031",
             dequeued: RefCell::default(),
             reasons: RefCell::default(),
             comments: RefCell::default(),
@@ -247,12 +253,20 @@ impl Recorder {
             replace_during_guard: false,
             guarded: std::cell::Cell::new(false),
             guarded_rerun: None,
+            policy: (Some("ALLGREEN".to_owned()), required_nine()),
+            #[cfg(unix)]
+            wire: None,
             results: RefCell::new(results),
         }
     }
 }
 
 impl Acts for Recorder {
+    fn read_dequeue_policy(&self) -> Result<(Option<String>, Vec<RequiredCheck>), String> {
+        assert!(self.guarded.get(), "policy read must run under the guard");
+        Ok(self.policy.clone())
+    }
+
     fn clamped(&self) -> Option<String> {
         self.clamp.clone()
     }
@@ -265,7 +279,7 @@ impl Acts for Recorder {
             self.queued
                 .borrow()
                 .clone()
-                .map(|group| ("entry-1031".to_owned(), group)),
+                .map(|group| (self.entry_id.to_owned(), group)),
         ))
     }
     fn read_results(&self, sha: &str) -> Result<Vec<merge_group_stall::ContextResult>, String> {
@@ -298,13 +312,27 @@ impl Acts for Recorder {
             Ok(())
         }
     }
+    #[cfg(unix)]
+    fn void_removal(&self, pr: &ObservedPr, intent_id: &str) -> Result<(), String> {
+        let (dir, _) = self.wire.as_ref().expect("wire fixture");
+        super::super::defect_fix_removals::append_void_intent(
+            &dir.path().join("removals.jsonl"),
+            REPO,
+            pr.fact.number,
+            &pr.fact.head_sha,
+            "dequeue refused before dispatch",
+            at("2026-12-06T05:10:31Z"),
+            intent_id,
+        )
+    }
+
     fn dequeue(
         &self,
         pr: &ObservedPr,
         target: merge_group_stall::DequeueTarget<'_>,
         reason: &str,
-        _intent_id: &str,
-        _ledger: &mut StewardLedger,
+        intent_id: &str,
+        ledger: &mut StewardLedger,
     ) -> Result<Option<String>, merge_group_stall::DequeueError> {
         self.guarded.set(true);
         if let Some(rerun) = self.guarded_rerun.clone() {
@@ -316,6 +344,34 @@ impl Acts for Recorder {
         }
         if let Some(why) = merge_group_stall::guarded_dequeue_refusal(self, pr, &target) {
             return Err(merge_group_stall::DequeueError::Refused(why));
+        }
+        #[cfg(not(unix))]
+        let _ = (intent_id, ledger);
+        #[cfg(unix)]
+        if let Some((dir, actions)) = &self.wire {
+            super::super::defect_fix_removals::append_intent(
+                &dir.path().join("removals.jsonl"),
+                REPO,
+                pr.fact.number,
+                &pr.fact.head_sha,
+                reason,
+                at("2026-12-06T05:10:30Z"),
+                intent_id,
+            )
+            .expect("provisional removal");
+            let observation = observation(self.policy.1.clone());
+            let control = mutation_control(dir, "studio", "studio");
+            let ledger_path = dir.path().join("ledger.json");
+            let context = mutation_apply_context(actions, &observation, &ledger_path, &control);
+            let result = super::super::unapproved_admission::dequeue_with_receipt(
+                &context,
+                pr,
+                &pr.fact.head_sha,
+                ledger,
+                "defect-fix",
+                Some(target.entry_id),
+            );
+            return merge_group_stall::dequeue_dispatch_result(result, Ok(()));
         }
         self.dequeued.borrow_mut().push(pr.fact.number);
         self.reasons.borrow_mut().push(reason.to_owned());
@@ -1817,9 +1873,10 @@ fn replacement_after_guarded_identity_read_is_refused() {
 
 #[test]
 fn dequeue_receipt_must_name_the_verified_entry() {
+    use crate::app::merge_steward_cmd::unapproved_admission::check_dequeue_response;
+
     let reply =
         |id| json!({"data":{"dequeuePullRequest":{"mergeQueueEntry":{"id":id}}}}).to_string();
-    use crate::app::merge_steward_cmd::unapproved_admission::check_dequeue_response;
     assert!(check_dequeue_response(&reply("entry-1031"), 1031, Some("entry-1031")).is_ok());
     assert!(check_dequeue_response(&reply("replacement"), 1031, Some("entry-1031")).is_err());
     assert!(check_dequeue_response(&reply("replacement"), 1031, None).is_ok());
@@ -1840,7 +1897,7 @@ fn malformed_required_producer_on_either_group_prevents_dequeue() {
                 let mut payload: Value = serde_json::from_str(&raw).unwrap();
                 let conclusion = if number == 1022 { "failure" } else { "success" };
                 payload["check_runs"].as_array_mut().unwrap().push(json!({
-                    "name":"product-quality", "id":999999999999u64,
+                    "name":"product-quality", "id":999_999_999_999_u64,
                     "app":app, "status":"completed", "conclusion":conclusion
                 }));
                 payload["total_count"] = json!(payload["check_runs"].as_array().unwrap().len());
@@ -1979,9 +2036,11 @@ fn restart_during_comment_retries_from_confirmed_receipt() {
         "2026-12-06T05:12:00Z",
     )
     .unwrap();
-    assert_eq!(
-        report.mutation.as_deref(),
-        Some("doomed_group_already_decided:dequeued")
+    assert!(
+        report
+            .mutation
+            .unwrap()
+            .starts_with("doomed_group_not_dequeued:")
     );
     assert_eq!(*acts.dequeued.borrow(), vec![1031]);
 }
@@ -2101,4 +2160,375 @@ esac
         merge_group_stall::read_live_results(&actions, &observation(product_quality()), &sha)
             .unwrap();
     assert_eq!(results[0].conclusion.as_deref(), Some("success"));
+}
+
+#[cfg(unix)]
+fn wire_recorder(body: &str, expired: bool) -> Recorder {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = dir.path().join("gh");
+    crate::test_support::write_executable_script(
+        &gh,
+        &format!(
+            "#!/bin/sh\nset -eu\ncase \"$*\" in *dequeuePullRequest*) ;; *) exit 91;; esac\nprintf 'dispatch\\n' >> '{}'\n{body}\n",
+            dir.path().join("calls").display()
+        ),
+    );
+    let actions = GitHubActions::hermetic_for_tests(dir.path(), gh);
+    let actions = if expired {
+        actions.with_absolute_deadline(std::time::Instant::now())
+    } else {
+        actions
+    };
+    let mut acts = Recorder::new(group(1031));
+    acts.wire = Some((dir, actions));
+    acts
+}
+
+#[cfg(unix)]
+#[test]
+fn mismatched_dequeue_stays_unconfirmed_in_admission_and_annotation_after_restart() {
+    use super::super::{defect_fix_removals, next_action::Actor, pr_mutations};
+
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let acts = wire_recorder(
+        r#"printf '%s' '{"data":{"dequeuePullRequest":{"mergeQueueEntry":{"id":"replacement-entry"}}}}'"#,
+        false,
+    );
+    let report = decide(&pass, 1031, true, &acts).unwrap();
+    assert!(report.error.unwrap().contains("replacement-entry"));
+    assert!(acts.comments.borrow().is_empty());
+
+    let (dir, actions) = acts.wire.as_ref().unwrap();
+    let mut restarted: StewardLedger =
+        serde_json::from_value(acts.saves.borrow().last().unwrap().clone()).unwrap();
+    let observation = observation(required_nine());
+    let now = at("2026-12-06T05:12:00Z");
+    let lines = merge_group_stall::settle_intents(
+        &mut restarted,
+        &observation,
+        &|_| Ok(intent_queue(None, &[matching_removal()])),
+        &|_, _, _| panic!("the ambiguous removal must stay fenced"),
+        now,
+    );
+    assert!(lines[0].contains("intent pending"));
+    let repeated = decide_at(
+        &pass,
+        1031,
+        true,
+        &acts,
+        &mut restarted,
+        "2026-12-06T05:12:00Z",
+    )
+    .unwrap();
+    assert!(repeated.error.unwrap().contains("timeline reconciliation"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "dispatch\n"
+    );
+
+    let reading = defect_fix_removals::read(
+        &dir.path().join("removals.jsonl"),
+        &mut defect_fix_removals::Cache::default(),
+        now,
+    );
+    let pr = pr(1031);
+    assert!(reading.blocking(REPO, 1031, &pr.fact.head_sha).is_some());
+    let control = mutation_control(dir, "studio", "studio");
+    let ledger_path = dir.path().join("ledger.json");
+    let mut context = mutation_apply_context(actions, &observation, &ledger_path, &control);
+    context.defect_fix = Some(&reading);
+    let (mutation, error) = pr_mutations::mutate_pr_with_recovery(
+        &context,
+        &pr,
+        &queue_policy(),
+        &StewardDecision::ArmMergeQueue,
+        &mut restarted,
+        false,
+    );
+    assert!(error.is_none());
+    let mut row = queued_row(1031);
+    row.decision = StewardDecision::ArmMergeQueue;
+    row.mutation = mutation;
+    merge_group_stall::annotate_defect_fix(
+        &reading,
+        REPO,
+        &restarted,
+        std::slice::from_mut(&mut row),
+    );
+    assert_eq!(row.blocked.blocked_on, "defect_fix_removal_pending");
+    assert_eq!(row.blocked.next_action.unwrap().actor, Actor::Steward);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "dispatch\n"
+    );
+}
+
+#[test]
+fn replacement_with_the_same_head_and_group_cannot_inherit_a_saved_confirmation() {
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let original = Recorder::new(group(1031));
+    let first = decide(&pass, 1031, true, &original).unwrap();
+    assert!(
+        first
+            .mutation
+            .unwrap()
+            .starts_with("doomed_group_dequeued:")
+    );
+    let mut restarted: StewardLedger =
+        serde_json::from_value(original.saves.borrow().last().unwrap().clone()).unwrap();
+    let mut replacement = Recorder::new(group(1031));
+    replacement.entry_id = "replacement-entry";
+    let row = decide_at(
+        &pass,
+        1031,
+        true,
+        &replacement,
+        &mut restarted,
+        "2026-12-06T05:12:00Z",
+    )
+    .unwrap();
+    let mut rows = [row];
+    merge_group_stall::annotate(&pass, &mut rows);
+    assert_eq!(rows[0].blocked.blocked_on, "queued");
+    assert!(
+        rows[0]
+            .blocked
+            .blocked_detail
+            .as_deref()
+            .unwrap()
+            .contains("does not identify the current queue entry")
+    );
+    assert!(replacement.dequeued.borrow().is_empty());
+    assert_eq!(
+        replacement.queued.borrow().as_deref(),
+        Some(group(1031).as_str())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn deadline_before_spawn_voids_removal_and_releases_context_after_restart() {
+    use super::super::defect_fix_removals;
+
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    let acts = wire_recorder("exit 99", true);
+    let report = decide(&pass, 1031, true, &acts).unwrap();
+    assert!(report.error.unwrap().contains("absolute deadline"));
+    let (dir, _) = acts.wire.as_ref().unwrap();
+    assert!(!dir.path().join("calls").exists());
+    let mut restarted: StewardLedger =
+        serde_json::from_value(acts.saves.borrow().last().unwrap().clone()).unwrap();
+    let observation = observation(required_nine());
+    let now = at("2026-12-06T05:12:00Z");
+    let lines = merge_group_stall::settle_intents(
+        &mut restarted,
+        &observation,
+        &|_| Ok(intent_queue(None, &[])),
+        &|_, _, _| panic!("the saved refusal has no remaining provisional removal"),
+        now,
+    );
+    assert!(lines.is_empty(), "{lines:?}");
+    let reading = defect_fix_removals::read(
+        &dir.path().join("removals.jsonl"),
+        &mut defect_fix_removals::Cache::default(),
+        now,
+    );
+    assert_eq!(reading.removals.len(), 2);
+    assert!(
+        reading
+            .blocking(REPO, 1031, &pr(1031).fact.head_sha)
+            .is_none()
+    );
+    let mut later = pass.clone();
+    let mut candidate = later.entries.remove(&1031).unwrap();
+    candidate.pr = 1037;
+    candidate.pr_head = pr(1037).fact.head_sha;
+    candidate.group_sha = group(1037);
+    later.entries.insert(1037, candidate);
+    let row = decide_at(
+        &later,
+        1037,
+        false,
+        &Recorder::new(group(1037)),
+        &mut restarted,
+        "2026-12-06T05:12:00Z",
+    )
+    .unwrap();
+    assert!(
+        row.mutation
+            .unwrap()
+            .starts_with("would_dequeue_doomed_group:")
+    );
+}
+
+#[test]
+fn changes_to_guarded_required_binding_or_grouping_refuse_dispatch() {
+    let (pass, _) = replay(required_nine(), PoisonHold::On);
+    for (grouping, required, expected) in [
+        ("ALLGREEN", Vec::new(), "binding changed"),
+        (
+            "ALLGREEN",
+            vec![RequiredCheck {
+                context: "product-quality".to_owned(),
+                app_id: Some(ACTIONS + 1),
+            }],
+            "binding changed",
+        ),
+        ("HEADGREEN", product_quality(), "expected ALLGREEN"),
+    ] {
+        let mut acts = Recorder::new(group(1031));
+        acts.policy = (Some(grouping.to_owned()), required);
+        let report = decide(&pass, 1031, true, &acts).unwrap();
+        assert!(
+            report
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains(expected)),
+            "{report:?}"
+        );
+        assert!(acts.dequeued.borrow().is_empty());
+    }
+    let acts = Recorder::new(group(1031));
+    let report = decide(&pass, 1031, true, &acts).unwrap();
+    assert!(
+        report
+            .mutation
+            .unwrap()
+            .starts_with("doomed_group_dequeued:")
+    );
+    assert_eq!(*acts.dequeued.borrow(), [1031]);
+}
+
+#[test]
+fn a_reserved_context_does_not_hide_another_doomed_context_on_the_same_entry() {
+    const SECOND_JOB_OFFSET: u64 = 1_000_000_000_000;
+    let reads = RefCell::new(Vec::new());
+    let base = fixture_reader(&reads);
+    let job = fixture()["failing_job"]["id"].as_u64().unwrap();
+    let second_job_path = format!("actions/jobs/{}", job + SECOND_JOB_OFFSET);
+    let reader = |argv: &[String]| {
+        if argv.iter().any(|arg| arg.contains(&second_job_path)) {
+            let original: Vec<_> = argv
+                .iter()
+                .map(|arg| arg.replace(&second_job_path, &format!("actions/jobs/{job}")))
+                .collect();
+            return base(&original);
+        }
+        let raw = base(argv)?;
+        if !argv[1].contains("/check-runs") {
+            return Ok(raw);
+        }
+        let mut value: Value = serde_json::from_str(&raw).unwrap();
+        let runs = value["check_runs"].as_array_mut().unwrap();
+        if let Some(mut second) = runs
+            .iter()
+            .find(|run| run["name"] == "product-quality")
+            .cloned()
+        {
+            second["name"] = json!("second-required");
+            second["id"] = json!(second["id"].as_u64().unwrap() + SECOND_JOB_OFFSET);
+            runs.push(second);
+            value["total_count"] = json!(runs.len());
+        }
+        Ok(value.to_string())
+    };
+    let mut rules = product_quality();
+    rules.push(RequiredCheck {
+        context: "second-required".to_owned(),
+        app_id: Some(ACTIONS),
+    });
+    let now = at("2026-12-06T05:12:00Z");
+    let pass = merge_group_stall::observe(
+        &reader,
+        &observation(rules.clone()),
+        PoisonHold::On,
+        &BTreeMap::new(),
+        now,
+    );
+    assert_eq!(pass.doomed(1031).unwrap().1.context, "product-quality");
+    let mut acts = Recorder::new(group(1031));
+    acts.policy.1 = rules;
+    for (sha, results) in acts.results.get_mut() {
+        *results = merge_group_stall::read_results(&reader, REPO, sha, &acts.policy.1).unwrap();
+    }
+    let (mut ledger, key) = saved_intent();
+    let reservation = ledger.doomed_dequeues.remove(&key).unwrap();
+    let earlier = merge_group_stall::receipt_key(REPO, 1000, &"2".repeat(40));
+    ledger
+        .doomed_dequeues
+        .insert(earlier.clone(), reservation.clone());
+    let row = decide_at(
+        &pass,
+        1031,
+        true,
+        &acts,
+        &mut ledger,
+        "2026-12-06T05:12:00Z",
+    )
+    .unwrap();
+    assert_eq!(
+        row.mutation.as_deref(),
+        Some("doomed_group_dequeued:second-required:ab8626df1042")
+    );
+    assert_eq!(ledger.doomed_dequeues[&earlier], reservation);
+    let mut rows = [row];
+    merge_group_stall::annotate(&pass, &mut rows);
+    assert!(
+        rows[0]
+            .blocked
+            .next_action
+            .as_ref()
+            .unwrap()
+            .action
+            .contains("`second-required`")
+    );
+    assert_eq!(*acts.dequeued.borrow(), [1031]);
+}
+
+#[cfg(unix)]
+#[test]
+fn guarded_policy_read_bypasses_the_census_pass_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = dir.path().join("gh");
+    crate::test_support::write_executable_script(
+        &gh,
+        r#"#!/bin/sh
+case "$2" in
+  */rules/branches/main) printf '%s' '[[{"type":"merge_queue","parameters":{"grouping_strategy":"HEADGREEN"}}]]' ;;
+  */protection/required_status_checks) printf '%s' '{"checks":[{"context":"product-quality","app_id":15369}]}' ;;
+  *) exit 91 ;;
+esac
+"#,
+    );
+    let pass = std::sync::Arc::new(crate::gh_pass::GhPass::caching());
+    pass.remember(
+        &[
+            "api".to_owned(),
+            format!("repos/{REPO}/rules/branches/main"),
+            "--paginate".to_owned(),
+            "--slurp".to_owned(),
+        ],
+        r#"[[{"type":"merge_queue","parameters":{"grouping_strategy":"ALLGREEN"}}]]"#,
+    );
+    pass.remember(
+        &[
+            "api".to_owned(),
+            format!("repos/{REPO}/branches/main/protection/required_status_checks"),
+        ],
+        r#"{"checks":[{"context":"product-quality","app_id":15368}]}"#,
+    );
+    let actions = GitHubActions::hermetic_for_tests(dir.path(), gh).with_pass(pass);
+    let observation = observation(product_quality());
+    let control = mutation_control(&dir, "studio", "studio");
+    let ledger_path = dir.path().join("ledger.json");
+    let context = mutation_apply_context(&actions, &observation, &ledger_path, &control);
+
+    assert_eq!(
+        super::super::observation::required_checks(&actions, REPO, &observation.base).unwrap(),
+        product_quality(),
+    );
+    let acts = merge_group_stall::GitHubActs { context: &context };
+    let (grouping, required) = acts.read_dequeue_policy().unwrap();
+    assert_eq!(grouping.as_deref(), Some("HEADGREEN"));
+    assert_eq!(required[0].app_id, Some(ACTIONS + 1));
 }

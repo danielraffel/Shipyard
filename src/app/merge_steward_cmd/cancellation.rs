@@ -1410,6 +1410,7 @@ pub(super) fn apply_pr_plans_with_poison(
         super::merge_group_stall::annotate_defect_fix(
             &stall.defect_fix,
             &observation.repo,
+            ledger,
             &mut reports,
         );
     }

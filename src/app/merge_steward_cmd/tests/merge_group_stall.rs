@@ -269,6 +269,7 @@ fn doomed_pass(mode: PoisonHold) -> StallPass {
                 ahead: Vec::new(),
             },
         )]),
+        other_doomed: BTreeMap::new(),
         unread: BTreeMap::new(),
         defect_fix: crate::app::merge_steward_cmd::defect_fix_removals::Reading::default(),
     }
@@ -382,7 +383,7 @@ fn under_on_the_doomed_entry_is_dequeued_once_with_one_comment() {
         again
             .mutation
             .as_deref()
-            .is_some_and(|m| m.starts_with("doomed_group_already_decided"))
+            .is_some_and(|m| m.starts_with("doomed_group_dequeued:"))
     );
     assert_eq!(*acts.dequeued.borrow(), 1);
 }

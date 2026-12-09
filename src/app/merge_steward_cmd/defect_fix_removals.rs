@@ -37,6 +37,7 @@ use serde_json::{Value, json};
 
 /// The removal reason this module honours.
 pub(super) const DEFECT_FIX: &str = "defect-fix";
+pub(super) const PENDING: &str = "defect_fix_removal_pending";
 /// Retracts the latest `defect-fix` line of a head: the steward wrote it
 /// ahead of a dequeue that then failed while the entry stayed queued.
 pub(super) const DEFECT_FIX_VOID: &str = "defect-fix-void";
@@ -256,7 +257,16 @@ impl Reading {
 }
 
 /// The refusal for an admission of `head`: `(token, detail)`.
-pub(super) fn refusal(removal: &Removal) -> (String, String) {
+pub(super) fn refusal(removal: &Removal, ledger: &super::StewardLedger) -> (String, String) {
+    if let Some(intent) = removal.intent.as_deref()
+        && !confirmed_intent(removal, ledger, intent)
+    {
+        return (
+            PENDING.to_owned(),
+            "Dequeue outcome unresolved. Admission is held for this head.".to_owned(),
+        );
+    }
+
     (
         format!("defect_fix_removed:{}", removal.reason),
         format!(
@@ -273,6 +283,25 @@ pub(super) fn refusal(removal: &Removal) -> (String, String) {
                 .map_or_else(String::new, |note| format!(": {note}"))
         ),
     )
+}
+
+fn confirmed_intent(removal: &Removal, ledger: &super::StewardLedger, intent: &str) -> bool {
+    let Some((key, _)) = intent.rsplit_once(':') else {
+        return false;
+    };
+    key.starts_with(&format!(
+        "{}#{}@",
+        removal.repo.to_ascii_lowercase(),
+        removal.pr
+    )) && ledger.doomed_dequeues.get(key).is_some_and(|receipt| {
+        receipt.outcome == "dequeued"
+            && receipt.intent_id.as_deref() == Some(intent)
+            && receipt.entry_id.as_ref().is_some_and(|id| !id.is_empty())
+            && receipt
+                .head
+                .as_ref()
+                .is_some_and(|head| head.eq_ignore_ascii_case(&removal.head))
+    })
 }
 
 /// Whether, under a fresh read error, the head's latest queue removal in

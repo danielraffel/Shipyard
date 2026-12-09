@@ -199,12 +199,14 @@ pub struct RunMetadata {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GitHubError {
     message: String,
+    before_spawn: bool,
 }
 
 impl GitHubError {
     pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            before_spawn: false,
         }
     }
 
@@ -212,15 +214,22 @@ impl GitHubError {
         &self.message
     }
 
+    fn before_spawn(mut self) -> Self {
+        self.before_spawn = true;
+        self
+    }
+
+    pub(crate) fn is_before_spawn(&self) -> bool {
+        self.before_spawn
+    }
+
     fn command_failed(args: &[String], status: Option<i32>, stderr: &[u8]) -> Self {
         let stderr = String::from_utf8_lossy(stderr).trim().to_owned();
         let status = status.map_or_else(|| "signal".to_owned(), |code| code.to_string());
-        Self {
-            message: format!(
-                "gh {} failed with status {status}: {stderr}",
-                args.join(" ")
-            ),
-        }
+        Self::new(format!(
+            "gh {} failed with status {status}: {stderr}",
+            args.join(" ")
+        ))
     }
 }
 
@@ -338,6 +347,7 @@ pub struct GitHubActions {
     /// Admission-only reuse of argv-determined reads (see `read_cache`).
     /// Shared across clones so every scoped copy of one client hits it.
     read_cache: Option<std::sync::Arc<ReadCache>>,
+    bypass_pass_cache: bool,
     /// The steward pass this client counts its `gh` children for, and whose
     /// narrow read cache it consults ([`crate::gh_pass`]).
     pass: Option<std::sync::Arc<crate::gh_pass::GhPass>>,
@@ -374,6 +384,7 @@ impl GitHubActions {
             absolute_deadline: None,
             repo_override: None,
             read_cache: None,
+            bypass_pass_cache: false,
             pass: None,
             inproc: None,
         }
@@ -392,6 +403,7 @@ impl GitHubActions {
             absolute_deadline: None,
             repo_override: None,
             read_cache: None,
+            bypass_pass_cache: false,
             pass: None,
             inproc: None,
         }
@@ -457,6 +469,7 @@ impl GitHubActions {
             absolute_deadline: None,
             repo_override: None,
             read_cache: None,
+            bypass_pass_cache: false,
             pass: None,
             inproc: None,
         }
@@ -476,6 +489,7 @@ impl GitHubActions {
             absolute_deadline: None,
             repo_override: None,
             read_cache: None,
+            bypass_pass_cache: false,
             pass: None,
             inproc: None,
         }
@@ -502,6 +516,14 @@ impl GitHubActions {
     #[must_use]
     pub(crate) fn with_read_cache(mut self, cache: Option<ReadCache>) -> Self {
         self.read_cache = cache.map(std::sync::Arc::new);
+        self
+    }
+
+    /// Skip both read caches while keeping pass accounting and the deadline.
+    #[must_use]
+    pub(crate) fn without_read_caches(mut self) -> Self {
+        self.read_cache = None;
+        self.bypass_pass_cache = true;
         self
     }
 
@@ -1292,7 +1314,7 @@ impl GitHubActions {
         args: &[String],
         spawn: impl FnOnce() -> Result<String, GitHubError>,
     ) -> Result<String, GitHubError> {
-        let Some(pass) = self.pass.as_deref() else {
+        let Some(pass) = self.pass.as_deref().filter(|_| !self.bypass_pass_cache) else {
             return spawn();
         };
         if let Some(hit) = pass.cached(args) {
@@ -1315,7 +1337,10 @@ impl GitHubActions {
         env: &[(&str, &str)],
         internal: bool,
     ) -> Result<String, GitHubError> {
-        if let Some(timeout) = self.remaining_deadline()? {
+        if let Some(timeout) = self
+            .remaining_deadline()
+            .map_err(GitHubError::before_spawn)?
+        {
             let output = self.run_gh_with_timeout_output_limits(
                 args,
                 timeout,
@@ -1361,8 +1386,10 @@ impl GitHubActions {
             }
             return Ok(String::from_utf8_lossy(output.stdout()).to_string());
         }
-        let mut command = self.prepare_gh_command(args)?;
-        gate_landing(&mut command, args, internal)?;
+        let mut command = self
+            .prepare_gh_command(args)
+            .map_err(GitHubError::before_spawn)?;
+        gate_landing(&mut command, args, internal).map_err(GitHubError::before_spawn)?;
         apply_repo_environment(&mut command, env, self.repo_override.as_deref());
         let started = Instant::now();
         let output = command.args(args).output();
@@ -1664,6 +1691,7 @@ impl GitHubActions {
         Some((Some(result), remaining))
     }
 
+    #[allow(clippy::too_many_lines)] // Preparation, dispatch, and capture share one timeout budget.
     fn spawn_gh_with_timeout_output_limits(
         &self,
         args: &[String],
@@ -1672,39 +1700,64 @@ impl GitHubActions {
         env: &[(&str, &str)],
         internal: bool,
     ) -> Result<GitHubCommandOutput, GitHubError> {
-        let timeout = self
-            .remaining_deadline()?
-            .map_or(timeout, |remaining| timeout.min(remaining));
-        let started = Instant::now();
-        let (deadline, execution_deadline) = gh_command_deadlines(started, timeout)?;
-        let mut command = self.prepare_gh_command_with_timeout(args, timeout)?;
-        gate_landing(&mut command, args, internal)?;
-        if Instant::now() >= deadline {
-            return Err(GitHubError::new(format!(
-                "gh {} timed out during credential preparation after {}ms",
-                args.join(" "),
-                timeout.as_millis()
-            )));
-        }
-        let mut stdout_capture = tempfile::NamedTempFile::new().map_err(|error| {
-            GitHubError::new(format!("failed to create gh stdout capture: {error}"))
-        })?;
-        let mut stderr_capture = tempfile::NamedTempFile::new().map_err(|error| {
-            GitHubError::new(format!("failed to create gh stderr capture: {error}"))
-        })?;
-        apply_repo_environment(&mut command, env, self.repo_override.as_deref());
-        command
-            .args(args)
-            // Regular-file capture cannot leave a Rust reader blocked when a
-            // detached descendant inherits stdio. Each reopened writer has an
-            // independent cursor; the retained handles below remain readable
-            // on every timeout/error path without a helper thread to join.
-            .stdout(std::process::Stdio::from(stdout_capture.reopen().map_err(
-                |error| GitHubError::new(format!("failed to open gh stdout capture: {error}")),
-            )?))
-            .stderr(std::process::Stdio::from(stderr_capture.reopen().map_err(
-                |error| GitHubError::new(format!("failed to open gh stderr capture: {error}")),
-            )?));
+        let prepare = || {
+            let timeout = self
+                .remaining_deadline()?
+                .map_or(timeout, |remaining| timeout.min(remaining));
+            let started = Instant::now();
+            let (deadline, execution_deadline) = gh_command_deadlines(started, timeout)?;
+            let mut command = self.prepare_gh_command_with_timeout(args, timeout)?;
+            gate_landing(&mut command, args, internal)?;
+            if Instant::now() >= deadline {
+                return Err(GitHubError::new(format!(
+                    "gh {} timed out during credential preparation after {}ms",
+                    args.join(" "),
+                    timeout.as_millis()
+                )));
+            }
+            let stdout_capture = tempfile::NamedTempFile::new().map_err(|error| {
+                GitHubError::new(format!("failed to create gh stdout capture: {error}"))
+            })?;
+            let stderr_capture = tempfile::NamedTempFile::new().map_err(|error| {
+                GitHubError::new(format!("failed to create gh stderr capture: {error}"))
+            })?;
+            apply_repo_environment(&mut command, env, self.repo_override.as_deref());
+            command
+                .args(args)
+                // Regular-file capture cannot leave a Rust reader blocked when a
+                // detached descendant inherits stdio. Each reopened writer has an
+                // independent cursor; the retained handles below remain readable
+                // on every timeout/error path without a helper thread to join.
+                .stdout(std::process::Stdio::from(stdout_capture.reopen().map_err(
+                    |error| GitHubError::new(format!("failed to open gh stdout capture: {error}")),
+                )?))
+                .stderr(std::process::Stdio::from(stderr_capture.reopen().map_err(
+                    |error| GitHubError::new(format!("failed to open gh stderr capture: {error}")),
+                )?));
+            if Instant::now() >= deadline {
+                return Err(GitHubError::new(format!(
+                    "gh {} timed out preparing output capture after {}ms",
+                    args.join(" "),
+                    timeout.as_millis()
+                )));
+            }
+            Ok((
+                command,
+                stdout_capture,
+                stderr_capture,
+                timeout,
+                deadline,
+                execution_deadline,
+            ))
+        };
+        let (
+            mut command,
+            mut stdout_capture,
+            mut stderr_capture,
+            timeout,
+            deadline,
+            execution_deadline,
+        ) = prepare().map_err(GitHubError::before_spawn)?;
         let mut process_tree =
             crate::process::ProcessTree::spawn(&mut command).map_err(|error| {
                 GitHubError::new(format!("failed to run gh {}: {error}", args.join(" ")))

@@ -616,7 +616,16 @@ pub(super) fn dequeue_under_guard(
     ledger: &mut StewardLedger,
     audit: &str,
 ) -> Result<(), String> {
-    dequeue_with_receipt(context, pr, head, ledger, audit, None)
+    dequeue_with_receipt(context, pr, head, ledger, audit, None).map_err(|error| match error {
+        DequeueWriteError::BeforeSpawn(detail) | DequeueWriteError::OutcomeUnknown(detail) => {
+            detail
+        }
+    })
+}
+
+pub(super) enum DequeueWriteError {
+    BeforeSpawn(String),
+    OutcomeUnknown(String),
 }
 
 pub(super) fn dequeue_with_receipt(
@@ -626,9 +635,12 @@ pub(super) fn dequeue_with_receipt(
     ledger: &mut StewardLedger,
     audit: &str,
     expected_entry: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), DequeueWriteError> {
     if pr.node_id.is_empty() {
-        return Err(format!("PR #{} node ID unavailable", pr.fact.number));
+        return Err(DequeueWriteError::BeforeSpawn(format!(
+            "PR #{} node ID unavailable",
+            pr.fact.number
+        )));
     }
     let args = vec![
         "api".to_owned(),
@@ -641,8 +653,16 @@ pub(super) fn dequeue_with_receipt(
     let raw = context
         .actions
         .run_gh_internal_queue_mutation(&args)
-        .map_err(|error| format!("PR #{} could not be dequeued: {error}", pr.fact.number))?;
-    check_dequeue_response(&raw, pr.fact.number, expected_entry)?;
+        .map_err(|error| {
+            let detail = format!("PR #{} could not be dequeued: {error}", pr.fact.number);
+            if error.is_before_spawn() {
+                DequeueWriteError::BeforeSpawn(detail)
+            } else {
+                DequeueWriteError::OutcomeUnknown(detail)
+            }
+        })?;
+    check_dequeue_response(&raw, pr.fact.number, expected_entry)
+        .map_err(DequeueWriteError::OutcomeUnknown)?;
     record_audit(
         ledger,
         &context.observation.repo,

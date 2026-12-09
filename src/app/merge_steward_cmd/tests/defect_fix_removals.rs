@@ -298,6 +298,7 @@ fn a_refused_row_reads_defect_fix_removed_with_the_repair_lane_next() {
     crate::app::merge_steward_cmd::merge_group_stall::annotate_defect_fix(
         &reading,
         "owner/repo",
+        &StewardLedger::default(),
         &mut reports,
     );
     assert_eq!(

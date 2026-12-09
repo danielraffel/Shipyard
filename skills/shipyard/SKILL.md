@@ -6513,7 +6513,8 @@ comment is retried until posted. Reconciliation runs before new acts.
 `live_failure_environment` returns `Err` when a failing step reads
 `NotLocated` (truncated log). `rejudge` refuses unless the newest failing
 result's id is `failed.run_id`. The cap counts recent confirmed dequeues
-and every unresolved intent. A cap hit or an autonomy clamp is reported as
+and every unresolved intent. It applies to each context independently. A cap
+hit with no other eligible context or an autonomy clamp is reported as
 `merge_group_failed:<context>` with a "left to GitHub's ejection" next
 action. `settle_intents` releases an ambiguous dispatch only when a complete
 timeline and a fresh queue read show the exact entry ID and PR head still
@@ -6525,18 +6526,23 @@ decision once it is saved and any provisional line is voided.
 `[merge_queue] dequeue_doomed_groups` (`EjectionGuards::dequeue_doomed_groups`,
 default dry-run with a merge queue, typo keeps dry-run in
 `dequeue_doomed_groups_error`): `decide` dequeues doomed entries only, after a
-guarded read verifies the PR head, queue entry, and reported failure. It
-then calls the shared guarded dequeue writer (audit `defect-fix`). GitHub
+guarded read verifies the PR head, queue entry, and current required check
+and App binding. A reported failure also requires live `ALLGREEN` grouping,
+a fresh result, and the same queue prefix. It then calls the shared guarded dequeue writer (audit `defect-fix`). GitHub
 takes the PR node ID, so a replacement can still be removed after the final
 read. The returned entry ID must match before the steward saves a confirmed
-receipt. `retry_comments` works from that receipt after restart. See the
+receipt. A saved receipt is shown as confirmation for the current queue row
+only when a fresh read matches the receipt's entry ID, PR head, and group.
+`retry_comments` works from the saved receipt after restart. See the
 [operator guide](../../docs/automated-draining.md) for the retry rules.
 `defect_fix_removals.rs`: reads `$XDG_STATE_HOME/shipyard/queue-removals.jsonl`
 (the ghapp queue-removal guard's ledger; `targets[{repo,pr,head}]`) once per
 pass into `StallPass.defect_fix`; a `defect-fix` removal of the exact head
 refuses `mutate_pr_with_recovery` for `ArmMergeQueue` (census head before any
 read, live head after revalidation) and drops the row from the native-arm
-backstop's reports; rows read `defect_fix_removed:<reason>`, actor repair.
+backstop's reports. Confirmed rows read `defect_fix_removed:<reason>` with
+repair as the next actor. An unresolved intent reads
+`defect_fix_removal_pending` and keeps admission held for the steward.
 Missing file = no record; unreadable = honour `StewardLedger.removal_ledger`
 (last good read) and, within `FRESH_ERROR_MINUTES` (30) of it, hold a head
 whose latest queue removal is after that read (`defect_fix_ledger_unjudged`,
