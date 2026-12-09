@@ -136,17 +136,28 @@ fn admission_and_who_agree_on_ordered_confirmation_and_voids() {
         );
     };
     let pending = Some(defect_fix_removals::PENDING);
+    let uppercase_head = head.to_ascii_uppercase();
     verify(&[confirmed.clone(), provisional.clone()], pending, 0);
     for mismatch in [
         row("defect-fix-confirmed", "o/other", 7, &head, &intent),
         row("defect-fix-confirmed", "o/r", 8, &head, &intent),
         row("defect-fix-confirmed", "o/r", 7, &other_head, &intent),
         row("defect-fix-confirmed", "o/r", 7, &head, &other_intent),
+        row("defect-fix-confirmed", "o/r", 7, &uppercase_head, &intent),
     ] {
         verify(&[provisional.clone(), mismatch], pending, 0);
     }
     verify(
         &[provisional.clone(), confirmed.clone()],
+        Some("defect_fix_removed:defect-fix"),
+        1,
+    );
+    verify(
+        &[
+            provisional.clone(),
+            confirmed.clone(),
+            row("defect-fix-void", "o/r", 7, &uppercase_head, &intent),
+        ],
         Some("defect_fix_removed:defect-fix"),
         1,
     );

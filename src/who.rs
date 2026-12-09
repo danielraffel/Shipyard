@@ -154,6 +154,10 @@ fn removal_entries(host: &str, value: &Value) -> Vec<LedgerEntry> {
     let Some(at) = value.get("at").and_then(time) else {
         return Vec::new();
     };
+    let resolution_marker = matches!(
+        value.get("reason").and_then(Value::as_str),
+        Some("defect-fix-void" | DEFECT_FIX_CONFIRMED)
+    );
     value
         .get("targets")
         .and_then(Value::as_array)
@@ -167,7 +171,13 @@ fn removal_entries(host: &str, value: &Value) -> Vec<LedgerEntry> {
                 at,
                 repo: Some(text(target, "repo")?),
                 pr: Some(target.get("pr")?.as_u64()?),
-                head: text(target, "head").map(|head| head.to_ascii_lowercase()),
+                head: text(target, "head").map(|head| {
+                    if resolution_marker {
+                        head
+                    } else {
+                        head.to_ascii_lowercase()
+                    }
+                }),
                 verb: "remove".to_owned(),
                 verdict: "allowed".to_owned(),
             })
