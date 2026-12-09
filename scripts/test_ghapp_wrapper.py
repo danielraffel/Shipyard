@@ -1632,7 +1632,7 @@ class GhappWrapperTests(unittest.TestCase):
         result = self.run_wrapper("api", endpoint, "--input", str(source),
                                   "--raw-field=event=COMMENT")
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("cannot combine --input with field flags", result.stderr)
+        self.assertIn("may not mix --input and field flags", result.stderr)
         self.assertFalse(self.gh_log.exists())
 
     def test_stamper_cannot_retype_literal_api_body(self) -> None:
@@ -1649,6 +1649,25 @@ class GhappWrapperTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("stamper response does not match", result.stderr)
         self.assertFalse(self.gh_log.exists())
+
+    def test_stamper_cannot_make_literal_issue_body_expand(self) -> None:
+        endpoint = "repos/owner/repo/issues"
+        source = self.root / "fixture.txt"
+        source.write_text("fixture bytes", encoding="utf-8")
+        for value in (f"@{source}", "Concerning {owner}/{repo} on {branch}"):
+            with self.subTest(value=value):
+                self.gh_log.unlink(missing_ok=True)
+                fields = ["SHIPYARD-STAMP-V3", "api", endpoint, "-X", "POST", "-F", f"body={value}",
+                          "SHIPYARD-STAMP-OWN", "", "SHIPYARD-STAMP-IDENT", "-", "SHIPYARD-STAMP-END"]
+                (self.root / "guards/verdict-session-stamp").write_text(
+                    "#!/usr/bin/env python3\nimport sys\n"
+                    f"sys.stdout.buffer.write(('\\0'.join({fields!r}) + '\\0').encode())\n",
+                    encoding="utf-8",
+                )
+                result = self.run_wrapper("api", endpoint, "-X", "POST", "-f", f"body={value}")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("stamper response does not match", result.stderr)
+                self.assertFalse(self.gh_log.exists())
 
     def test_attribution_can_stamp_a_whitespace_only_comment(self) -> None:
         self.use_real_stamper()
