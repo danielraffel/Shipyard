@@ -231,7 +231,54 @@ class Stamp(unittest.TestCase):
         self.assertEqual(items[1:5], [b"pr", b"comment", b"5", b"--body"])
         self.assertEqual(items[-3], b"SHIPYARD-STAMP-OWN")
         self.assertIn(items[-2], items[5])
+        self.assertEqual(items[5].count(b"<!-- session:"), 1)
+        self.assertNotIn(b"shipyard-identity", items[5])
+        self.assertEqual(guard.marker_verdict(items[5].decode()), ("APPROVE", HEAD))
         self.assertEqual(items[-1], b"SHIPYARD-STAMP-END")
+
+    def test_legacy_graphql_plain_comment_keeps_its_body(self) -> None:
+        query = ('mutation($body:String!){addComment(input:{subjectId:"mock",body:$body})'
+                 '{clientMutationId}}')
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "api", "graphql", "-f", f"query={query}",
+             "-f", "body=plain note"],
+            capture_output=True, env={"PATH": "/usr/bin:/bin"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        frames = result.stdout.split(b"\0")[:-1]
+        self.assertEqual(frames[0], b"SHIPYARD-STAMP-V2")
+        self.assertIn(b"body=plain note", frames)
+
+        plain = subprocess.run(
+            [sys.executable, str(SCRIPT), "pr", "comment", "5", "--body", "a plain note\n"],
+            capture_output=True, check=True,
+            env={"PATH": "/usr/bin:/bin", "CLAUDE_CODE_SESSION_ID": "sess-A"},
+        ).stdout.split(b"\0")[:-1]
+        self.assertEqual(plain[5], b"a plain note\n")
+        self.assertEqual(plain[-2], b"")
+        self.assertNotIn(b"shipyard-identity", b"\0".join(plain))
+
+    def test_unsupported_stamp_protocol_refuses_without_rewriting(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "pr", "comment", "5", "--body", VERDICT],
+            capture_output=True,
+            env={"PATH": "/usr/bin:/bin", "SHIPYARD_STAMP_PROTOCOL": "2"},
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout.split(b"\0")[0], b"SHIPYARD-STAMP-REFUSE")
+
+    def test_legacy_response_does_not_rewrite_non_body_fields(self) -> None:
+        title = "title=<!-- shipyard-identity: agent=x session=x host=x provider=x -->"
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "api", "-X", "PATCH", "repos/o/r/pulls/5",
+             "-f", title],
+            capture_output=True, check=True,
+            env={"PATH": "/usr/bin:/bin"},
+        )
+        items = result.stdout.split(b"\0")[:-1]
+        self.assertEqual(items[0], b"SHIPYARD-STAMP-V2")
+        self.assertEqual(items[1:7], [b"api", b"-X", b"PATCH", b"repos/o/r/pulls/5",
+                                      b"-f", title.encode()])
 
     def test_the_output_starts_with_the_sentinel_and_keeps_every_argument(self) -> None:
         result = subprocess.run(

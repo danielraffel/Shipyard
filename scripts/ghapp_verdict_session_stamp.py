@@ -28,8 +28,8 @@ Wrappers requesting protocol 3 receive ``SHIPYARD-STAMP-V3``, the rewritten argv
 ``SHIPYARD-STAMP-IDENT`` and the identity marker every comment text in the
 argv now carries (``-`` when the request carried no comment text), then
 ``SHIPYARD-STAMP-END``. Every item is NUL-terminated. Older wrappers receive
-the V2 frame without the ``IDENT`` fields, so a shared guard update remains
-compatible with rollback. The stamper refuses a comment it cannot mark. ``ghapp`` uses the
+the V2 frame with only the legacy session marker in verdict bodies. The stamper
+refuses a comment it cannot mark. ``ghapp`` uses the
 rewritten argv only when that whole answer arrives, reading for at most 30
 seconds; the stamper stops itself a second before that (25 s at most), and
 a verdict it did not answer for is refused, never posted unstamped. Whatever happens
@@ -294,6 +294,7 @@ def attributed(body: str) -> bool:
 
 _BODIES = [0]  # comment texts stamped by this run (see main)
 _CARRIED = [0]  # of those, the ones holding exactly one identity marker
+_LEGACY_RESPONSE = [False]
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _HOLD_HOOK_LINE = re.compile(r"\s*verdict:\s*HOLD\s+head:\s*(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{40})\s*")
 
@@ -342,6 +343,8 @@ def stamped(body: str, comment: bool = False) -> str | None:
     if comment:
         _BODIES[0] += 1
     if comment and not verdictish and not hook_hold:
+        if _LEGACY_RESPONSE[0]:
+            return clean
         text = clean.rstrip("\r\n")
         opened = _open_fence(text)
         if opened is not None:
@@ -352,14 +355,14 @@ def stamped(body: str, comment: bool = False) -> str | None:
                                + ("\n" if clean[-1:] in ("\n", "\r") else ""))
     # A body that was only stamp text is empty now; the markers stand alone.
     markers = []
-    if comment:
+    if comment and not _LEGACY_RESPONSE[0]:
         markers.append(identity())
     if verdictish:
         markers.append(stamp())
     out = "\n".join([*lines[:index], *markers, *lines[index:]])
     if clean[-1:] in ("\n", "\r"):
         out += "\n"
-    return _count_identity(out) if comment else out
+    return _count_identity(out) if comment and not _LEGACY_RESPONSE[0] else out
 
 
 def _field_body(flag: str, value: str) -> Optional[str]:
@@ -956,6 +959,21 @@ def main(args: list[str]) -> int:
     try:
         _BODIES[0] = 0
         _CARRIED[0] = 0
+        protocol = os.environ.get("SHIPYARD_STAMP_PROTOCOL")
+        _LEGACY_RESPONSE[0] = protocol is None
+        try:
+            if protocol not in (None, "3"):
+                raise ValueError("unsupported stamp protocol")
+            result = rewrite(args)
+        except Exception as error:  # noqa: BLE001 - a request it cannot vouch for is refused
+            # A refusal is an answer: ghapp enforces it for every request.
+            # Silence (a timeout or crash) is not, and ghapp treats it as
+            # "stamper unavailable".
+            print(f"shipyard identity stamp refused: {error}", file=sys.stderr)
+            sys.stdout.buffer.write(
+                b"".join(item.encode("utf-8", BODY_ERRORS) + b"\0"
+                         for item in [REFUSE, str(error)[:400], END]))
+            return 2
         if args[:1] == ["--verify-graphql-comment"]:
             try:
                 marker, *outgoing = args[1:]
@@ -967,17 +985,6 @@ def main(args: list[str]) -> int:
                 return 2
             print("SHIPYARD-STAMP-VERIFIED")
             return 0
-        try:
-            result = rewrite(args)
-        except Exception as error:  # noqa: BLE001 - a request it cannot vouch for is refused
-            # A refusal is an answer: ghapp enforces it for every request.
-            # Silence (a timeout or crash) is not, and ghapp treats it as
-            # "stamper unavailable".
-            print(f"shipyard identity stamp refused: {error}", file=sys.stderr)
-            sys.stdout.buffer.write(
-                b"".join(item.encode("utf-8", BODY_ERRORS) + b"\0"
-                         for item in [REFUSE, str(error)[:400], END]))
-            return 2
         if any("\0" in item for item in result):
             # NUL delimits the answer's frames; a rewritten argument that
             # holds one (decoded JSON, a body file) would read as extra
@@ -990,7 +997,7 @@ def main(args: list[str]) -> int:
             return 2
         try:
             own = stamp()
-            identity_line = identity()
+            identity_line = "" if _LEGACY_RESPONSE[0] else identity()
         except ValueError:
             # No marker was written (a stamp would have refused above), so
             # there is no own stamp to name.
@@ -999,7 +1006,7 @@ def main(args: list[str]) -> int:
         # once in each; the same text in any other argument vouches for nothing.
         carried = identity_line if identity_line and _BODIES[0] and _CARRIED[0] == _BODIES[0] \
             else ""
-        if _BODIES[0] and not carried:
+        if _BODIES[0] and not carried and not _LEGACY_RESPONSE[0]:
             # A comment text was handled and the marker is not on it.
             message = "the comment identity marker could not be written"
             print(f"shipyard identity stamp refused: {message}", file=sys.stderr)
@@ -1007,9 +1014,9 @@ def main(args: list[str]) -> int:
                 b"".join(item.encode("utf-8", BODY_ERRORS) + b"\0"
                          for item in [REFUSE, message, END]))
             return 2
-        if carried and not any(own in arg for arg in result):
+        if not any(own in arg for arg in result):
             own = carried
-        if os.environ.get("SHIPYARD_STAMP_PROTOCOL") == "3":
+        if not _LEGACY_RESPONSE[0]:
             frames = [SENTINEL, *result, OWN, own, IDENT, carried or NO_BODY, END]
         else:
             # An older wrapper can still read a stamper installed during an upgrade.
@@ -1018,6 +1025,7 @@ def main(args: list[str]) -> int:
             b"".join(item.encode("utf-8", BODY_ERRORS) + b"\0" for item in frames))
         return 0
     finally:
+        _LEGACY_RESPONSE[0] = False
         if alarm:
             signal.alarm(0)
             signal.signal(signal.SIGALRM, previous)
