@@ -654,7 +654,8 @@ fn collect_local_generation(
         .ok_or_else(|| PlanExecutionError::Failed("generation identity was not UTF-8".to_owned()))?
         .to_owned();
     let manifest = collect_generation_member(&generation_dir.join("generation.manifest"), 0o600)?;
-    let manifest_values = parse_generation_manifest(&manifest.path)?;
+    let mut manifest_values = parse_generation_manifest(&manifest.path)?;
+    let stamper = take_generation_stamper(&mut manifest_values, &generation_dir)?;
     let helper =
         collect_generation_member(&generation_dir.join("shipyard-github-app-token"), 0o700)?;
     let wrapper = collect_generation_member(&generation_dir.join("ghapp"), 0o700)?;
@@ -696,6 +697,7 @@ fn collect_local_generation(
         Some(&wrapper),
         Some(&public_trampoline),
         Some(&close_guard),
+        stamper.as_ref(),
         Some(&binary),
         companion.as_ref(),
         context.as_ref(),
@@ -860,6 +862,29 @@ fn parse_generation_manifest(
         }
     }
     Ok(values)
+}
+
+fn take_generation_stamper(
+    values: &mut std::collections::BTreeMap<String, String>,
+    generation_dir: &Path,
+) -> Result<Option<GenerationMemberEvidence>, PlanExecutionError> {
+    let path = generation_dir.join("verdict-session-stamp");
+    match (
+        values.remove("stamper_sha256"),
+        values.remove("stamper_mode"),
+    ) {
+        (None, None) if !path_present_no_follow(&path)? => return Ok(None),
+        (Some(digest), Some(mode)) if mode == "700" => {
+            let stamper = collect_generation_member(&path, 0o700)?;
+            if stamper.sha256 == digest {
+                return Ok(Some(stamper));
+            }
+        }
+        _ => {}
+    }
+    Err(PlanExecutionError::Failed(
+        "generation manifest did not bind the paired stamper".to_owned(),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)] // Every immutable generation member is an explicit manifest binding.
