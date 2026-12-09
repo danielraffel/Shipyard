@@ -1,8 +1,11 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
 
 use chrono::{DateTime, TimeZone, Utc};
+use fs2::FileExt as _;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 use super::config::{self, Address, HostRoute, Mode, RelayConfig};
 use super::pass::{PassInput, RelayState, run_pass};
@@ -982,6 +985,76 @@ fn an_unreachable_owner_falls_back_to_the_lead_then_the_repair_lane_then_a_comme
     assert_eq!(comments.len(), 1);
     assert!(comments[0].starts_with(MESSAGE_PREFIX));
     assert!(!refuses_verdict_text(&comments[0]));
+}
+
+#[test]
+fn mixed_ordinary_and_dwell_events_share_one_comment_when_cmux_is_unavailable() {
+    let pr = Pr::open(7);
+    let mut h = Harness::new(std::slice::from_ref(&pr), FakeCmux::default());
+    h.own(&owner(7, "m5", "GONE"));
+    h.pass(0, Mode::Send);
+    let mut red_pr = pr;
+    red_pr.checks = red();
+    h.gh.set(red_pr);
+    h.overdue.insert(7, vec![overdue_event(HEAD_A, 1)]);
+
+    h.pass(1, Mode::Send);
+    assert_eq!(h.gh.comments.borrow().len(), 1);
+    let delivery = h
+        .deliveries()
+        .into_iter()
+        .find(|record| record["tier"] == "comment")
+        .expect("mixed batch uses the comment fallback");
+    assert!(
+        delivery["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| { event["event"] == "overdue" })
+    );
+    assert!(
+        delivery["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| { event["event"] == "required_check" })
+    );
+}
+
+#[test]
+fn a_contended_dwell_receipt_does_not_delay_another_pull_request() {
+    let first = Pr::open(7);
+    let second = Pr::open(8);
+    let mut h = Harness::new(
+        &[first, second.clone()],
+        FakeCmux::with(&[("m5", "/tmp/cmux-nightly.sock", "S8")]),
+    );
+    h.own(&owner(7, "m5", "S7"));
+    h.own(&owner(8, "m5", "S8"));
+    h.pass(0, Mode::Send);
+
+    let root = h.temp.path().join("relay/dwell-delivery");
+    std::fs::create_dir_all(&root).unwrap();
+    let slug = format!("{:x}", Sha256::digest(REPO.to_ascii_lowercase()));
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(format!("{slug}.lock")))
+        .unwrap();
+    lock.lock_exclusive().unwrap();
+    let mut red_second = second;
+    red_second.checks = red();
+    h.gh.set(red_second);
+    h.overdue.insert(7, vec![overdue_event(HEAD_A, 1)]);
+    let report = h.pass(20, Mode::Send);
+    assert!(
+        report.repos[0]
+            .errors
+            .iter()
+            .any(|error| error.contains("dwell delivery lock"))
+    );
+    assert!(h.deliveries().iter().any(|record| record["pr"] == 8));
 }
 
 #[test]
@@ -2241,6 +2314,69 @@ fn a_same_head_retarget_invalidates_current_and_queued_dwell_notices() {
 }
 
 #[test]
+fn a_same_head_retarget_has_a_distinct_dwell_receipt_identity() {
+    let pr = Pr::open(7);
+    let mut h = Harness::new(
+        std::slice::from_ref(&pr),
+        FakeCmux::with(&[("m5", "/tmp/cmux-nightly.sock", "S")]),
+    );
+    h.own(&owner(7, "m5", "S"));
+    let mut first = overdue_event(HEAD_A, 1);
+    h.overdue.insert(7, vec![first.clone()]);
+    h.pass(0, Mode::Send);
+    assert_eq!(h.cmux.sends().len(), 1);
+
+    let mut retargeted = pr;
+    retargeted.base = "release";
+    h.gh.set(retargeted);
+    if let RelayEvent::Overdue { base_ref, .. } = &mut first {
+        *base_ref = Some("release".to_owned());
+    }
+    h.overdue.insert(7, vec![first]);
+    h.pass(20, Mode::Send);
+    assert_eq!(
+        h.cmux.sends().len(),
+        2,
+        "the observed base is part of the receipt identity: {:?}",
+        h.deliveries()
+    );
+}
+
+#[test]
+fn a_page_for_the_previous_base_does_not_hide_the_current_dwell() {
+    let report = json!({"repos": [{"dwell": {
+        "attempted_lead_pages": [{
+            "number": 7, "state": "dirty", "head": HEAD_A, "level": 3,
+            "base_ref": "previous", "entered_at": at(0)
+        }],
+        "overdue": [{
+            "pr": 7, "state": "dirty", "head": HEAD_A, "level": 3,
+            "base_ref": "main", "entered_at": at(0), "escalated_level": 3,
+            "owner": {"role": "author", "route": "relay"}, "act": {"disposition": "no_act"}
+        }]
+    }}]});
+    let notices = crate::relay::steward_overdue(&report);
+    assert!(
+        notices
+            .events
+            .get(&7)
+            .is_some_and(|events| events.iter().any(|event| {
+                matches!(event, RelayEvent::Overdue { base_ref: Some(base), .. } if base == "main")
+            }))
+    );
+}
+
+#[test]
+fn a_legacy_pending_page_without_base_or_entry_metadata_stays_queued() {
+    let report = json!({"repos": [{"dwell": {
+        "pending_lead_pages": [{"number": 7, "state": "dirty", "head": HEAD_A, "level": 1}]
+    }}]});
+    let notices = crate::relay::steward_overdue(&report);
+    let event = &notices.events.get(&7).expect("legacy page is retained")[0];
+    assert!(matches!(event, RelayEvent::Overdue { base_ref: None, .. }));
+}
+
+#[test]
 fn a_rejected_dwell_send_does_not_consume_ordinary_fallback() {
     let mut pr = Pr::open(7);
     let mut h = Harness::new(
@@ -2330,7 +2466,7 @@ fn steward_overdue_relays_only_emitted_author_levels_not_being_acted_on() {
     );
     assert_eq!(
         rows[&7][0].key(REPO, 7),
-        format!("{REPO}#7:overdue:{HEAD_A}:held:1")
+        format!("{REPO}#7:overdue:{HEAD_A}::held:1")
     );
 }
 
@@ -2610,7 +2746,7 @@ fn an_approved_stuck_row_is_relayed_with_its_blocking_reason() {
     assert_eq!(event.key(REPO, 69), other.key(REPO, 69));
     assert_eq!(
         event.key(REPO, 69),
-        format!("{REPO}#69:overdue:{HEAD_A}:approved_stuck:1")
+        format!("{REPO}#69:overdue:{HEAD_A}::approved_stuck:1")
     );
 }
 

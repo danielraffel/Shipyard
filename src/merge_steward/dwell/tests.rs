@@ -82,6 +82,7 @@ fn an_interrupted_quarantine_requires_the_same_head_state_and_timestamp() {
         number: 1,
         state: DwellState::ReviewQuarantined,
         head: HEAD.to_owned(),
+        base_ref: Some("main".to_owned()),
         entered_at: quarantine.since.unwrap(),
         level: 3,
     };

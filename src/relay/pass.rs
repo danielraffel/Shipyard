@@ -499,7 +499,7 @@ fn run_repo(
             } else {
                 tracked.owner.clone()
             };
-            let record = deliver_pending(
+            let record = match deliver_pending(
                 input,
                 &mut state.routes,
                 tracked,
@@ -507,7 +507,14 @@ fn run_repo(
                 steward_next,
                 owner.as_ref(),
                 dwell,
-            )?;
+            ) {
+                Ok(record) => record,
+                Err(error) if dwell => {
+                    repo_pass.errors.push(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let Some(record) = record else { continue };
             if record.delivered {
                 repo_pass.deliveries += 1;
@@ -566,11 +573,36 @@ fn deliver_pending(
     owner: Option<&OwnerRecord>,
     dwell: bool,
 ) -> Result<Option<DeliveryRecord>, String> {
-    let in_batch = |event: &RelayEvent| matches!(event, RelayEvent::Overdue { .. }) == dwell;
+    let has_overdue = tracked
+        .pending
+        .iter()
+        .any(|event| matches!(event, RelayEvent::Overdue { .. }));
+    let has_ordinary = tracked
+        .pending
+        .iter()
+        .any(|event| !matches!(event, RelayEvent::Overdue { .. }));
+    let comment_batch = input.mode == Mode::Send
+        && has_overdue
+        && has_ordinary
+        && input.config.comment_fallback
+        && chain(input.config, &tracked.repo, owner)
+            .iter()
+            .all(|(_, address)| {
+                super::transport::resolve(
+                    input.runner,
+                    input.config,
+                    input.local_host,
+                    address,
+                    routes,
+                )
+                .is_none()
+            });
+    let in_batch =
+        |event: &RelayEvent| comment_batch || matches!(event, RelayEvent::Overdue { .. }) == dwell;
     if !tracked.pending.iter().any(in_batch) {
         return Ok(None);
     }
-    let mut dwell_delivery = if dwell && input.mode == Mode::Send {
+    let mut dwell_delivery = if (dwell || comment_batch) && input.mode == Mode::Send {
         let delivery = DwellDelivery::lock(input.state_dir, &tracked.repo)
             .map_err(|error| format!("dwell delivery lock: {error}"))?;
         tracked.pending.retain(|event| {

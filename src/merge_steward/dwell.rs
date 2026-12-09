@@ -562,17 +562,25 @@ pub(crate) struct PendingLeadPage {
     pub(crate) number: u64,
     pub(crate) state: DwellState,
     pub(crate) head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) base_ref: Option<String>,
+    #[serde(default = "legacy_page_time")]
     pub(crate) entered_at: DateTime<Utc>,
     pub(crate) level: u32,
+}
+
+fn legacy_page_time() -> DateTime<Utc> {
+    DateTime::from_timestamp(0, 0).expect("Unix epoch is a valid UTC timestamp")
 }
 
 impl PendingLeadPage {
     pub(crate) fn delivery_key(&self, repo: &str) -> String {
         format!(
-            "{}#{}:overdue:{}:{}:{}:{}",
+            "{}#{}:overdue:{}:{}:{}:{}:{}",
             repo.to_ascii_lowercase(),
             self.number,
             self.head,
+            self.base_ref.as_deref().unwrap_or_default(),
             self.state.key(),
             self.level,
             self.entered_at.to_rfc3339()

@@ -687,32 +687,16 @@ pub(super) fn run(
                         .is_some_and(|report| report.head_sha.eq_ignore_ascii_case(&page.head))
             })
             .collect();
-        // Older writers could persist the ledger attempt before the shared receipt.
+        // An old ledger attempt is ambiguous. Keep its fence until a durable
+        // receipt proves the send never launched. Reopening it here could
+        // duplicate a page that reached the lead before the crash.
         if !state.attempted_lead_pages.is_empty()
             && let Some(dir) = input.state_dir
+            && let Err(error) = DwellDelivery::lock(dir, &observation.repo)
         {
-            let tracked = std::mem::take(&mut state.attempted_lead_pages);
-            state.attempted_lead_pages = match DwellDelivery::lock(dir, &observation.repo) {
-                Ok(delivery) => tracked
-                    .into_iter()
-                    .filter(|page| {
-                        if !page.is_tracked(&state)
-                            || delivery.has_attempt(&page.delivery_key(&observation.repo))
-                        {
-                            true
-                        } else {
-                            pending.insert(page.clone());
-                            false
-                        }
-                    })
-                    .collect(),
-                Err(error) => {
-                    report
-                        .errors
-                        .push(format!("dwell delivery receipt: {error}"));
-                    tracked
-                }
-            };
+            report
+                .errors
+                .push(format!("dwell delivery receipt: {error}"));
         }
         pending
             .retain(|page| page.is_tracked(&state) && !state.attempted_lead_pages.contains(page));
@@ -778,6 +762,7 @@ fn page_key(row: &OverdueRecord) -> PendingLeadPage {
         },
         state: row.state,
         head: row.head.clone(),
+        base_ref: row.base_ref.clone(),
         entered_at: row.entered_at,
         level: row.level,
     }
@@ -1870,7 +1855,7 @@ fn refresh_owner_feed(state_dir: &Path, rows: &[OverdueRecord]) -> Result<(), St
         let mut output = String::new();
         for line in source.lines() {
             let mut parsed = serde_json::from_str::<Value>(line).ok();
-            let key = parsed.as_ref().and_then(&feed_key);
+            let key = parsed.as_ref().and_then(feed_key);
             if let Some(value) = key.and_then(|key| updates.get(&key))
                 && let Some(record) = parsed.as_mut().and_then(Value::as_object_mut)
                 && (record.get("page_lead") == Some(&Value::Bool(true))

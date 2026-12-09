@@ -246,20 +246,26 @@ impl RelayEvent {
                 state,
                 head,
                 base_head,
+                base_ref,
                 level,
                 ..
-            } => format!("{}:{state}:{level}", base_head.as_ref().unwrap_or(head)),
+            } => format!(
+                "{}:{}:{state}:{level}",
+                base_head.as_ref().unwrap_or(head),
+                base_ref.as_deref().unwrap_or_default()
+            ),
         };
         format!("{repo}#{pr}:{}:{detail}", self.name())
     }
 
     fn is_current_overdue(&self, digest: &PrDigest) -> bool {
         matches!(self, Self::Overdue {
-            head, base_ref: Some(base), base_head, entered_at: Some(_), ..
+            head, base_ref, base_head, ..
         } if digest.state == "OPEN"
             && *head == digest.head
-            && !base.is_empty()
-            && *base == digest.base
+            && base_ref.as_deref().is_none_or(|base| {
+                !base.is_empty() && base == digest.base
+            })
             && base_head.as_ref().is_none_or(|sha| *sha == digest.base_oid))
     }
 
@@ -268,6 +274,7 @@ impl RelayEvent {
             state,
             head,
             base_head,
+            base_ref,
             level,
             entered_at: Some(entered_at),
             ..
@@ -280,6 +287,7 @@ impl RelayEvent {
                 number: if base_head.is_some() { 0 } else { pr },
                 state: crate::merge_steward::dwell::DwellState::from_key(state)?,
                 head: base_head.as_ref().unwrap_or(head).clone(),
+                base_ref: base_ref.clone(),
                 entered_at: *entered_at,
                 level: *level,
             }
@@ -997,6 +1005,54 @@ pub(crate) fn steward_overdue(report: &Value) -> OverdueNotices {
         .filter_map(|repo| repo.pointer("/dwell/overdue").and_then(Value::as_array))
         .flatten();
     for row in rows {
+        out.ingest(row);
+    }
+    out.restore_pending_pages();
+    out
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct OverdueNotices {
+    pub(crate) events: BTreeMap<u64, Vec<RelayEvent>>,
+    pending: BTreeMap<u64, Vec<PendingLeadPage>>,
+    attempted: BTreeMap<u64, Vec<PendingLeadPage>>,
+    fallbacks: BTreeSet<String>,
+    reconciled: Vec<PendingLeadPage>,
+    delivered_pages: Vec<PendingLeadPage>,
+}
+
+fn event_page(event: &RelayEvent, pr: u64) -> PendingLeadPage {
+    let RelayEvent::Overdue {
+        state,
+        head,
+        base_head,
+        base_ref,
+        level,
+        entered_at,
+        ..
+    } = event
+    else {
+        unreachable!("only overdue events are reconciled")
+    };
+    PendingLeadPage {
+        number: if base_head.is_some() { 0 } else { pr },
+        state: crate::merge_steward::dwell::DwellState::from_key(state)
+            .expect("validated dwell state"),
+        head: base_head.as_ref().unwrap_or(head).clone(),
+        base_ref: base_ref.clone(),
+        entered_at: entered_at.unwrap_or_else(|| DateTime::from_timestamp(0, 0).unwrap()),
+        level: *level,
+    }
+}
+
+fn compatible_base(previous: Option<&str>, current: Option<&str>) -> bool {
+    previous
+        .zip(current)
+        .is_none_or(|(previous, current)| previous == current)
+}
+
+impl OverdueNotices {
+    fn ingest(&mut self, row: &Value) {
         // Only the author's own states go to the owning session, and only a
         // level the steward has emitted (its per-pass cap holds; a level
         // emitted in a tick this relay missed is still delivered).
@@ -1006,12 +1062,43 @@ pub(crate) fn steward_overdue(report: &Value) -> OverdueNotices {
             .unwrap_or(0);
         let level = row.get("level").and_then(Value::as_u64).unwrap_or(u64::MAX);
         if row.pointer("/act/disposition").and_then(Value::as_str) == Some("act")
-            || (row.get("page_lead").and_then(Value::as_bool) == Some(true)
-                && row.get("page_delivered").is_some())
             || row.pointer("/owner/role").and_then(Value::as_str) != Some("author")
-            || emitted < level
         {
-            continue;
+            return;
+        }
+        if row.get("page_lead").and_then(Value::as_bool) == Some(true)
+            && row.get("page_delivered").is_some()
+        {
+            if let (Some(number), Some(state), Some(head), Some(level)) = (
+                row.get("pr").and_then(Value::as_u64),
+                row.get("state").and_then(Value::as_str),
+                row.get("head").and_then(Value::as_str),
+                row.get("level").and_then(Value::as_u64),
+            ) && let Some(state) = crate::merge_steward::dwell::DwellState::from_key(state)
+            {
+                self.delivered_pages.push(PendingLeadPage {
+                    number,
+                    state,
+                    head: head.to_owned(),
+                    base_ref: row
+                        .get("base_ref")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    entered_at: row
+                        .get("entered_at")
+                        .and_then(Value::as_str)
+                        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                        .map_or_else(
+                            || DateTime::from_timestamp(0, 0).unwrap(),
+                            |at| at.with_timezone(&Utc),
+                        ),
+                    level: u32::try_from(level).unwrap_or(u32::MAX),
+                });
+            }
+            return;
+        }
+        if emitted < level {
+            return;
         }
         let (Some(pr), Some(state), Some(head), Some(level)) = (
             row.get("pr").and_then(Value::as_u64),
@@ -1019,7 +1106,7 @@ pub(crate) fn steward_overdue(report: &Value) -> OverdueNotices {
             row.get("head").and_then(Value::as_str),
             row.get("level").and_then(Value::as_u64),
         ) else {
-            continue;
+            return;
         };
         let (head, base_head) = if state == "base_stalled" {
             let Some(waiting_head) = row
@@ -1027,7 +1114,7 @@ pub(crate) fn steward_overdue(report: &Value) -> OverdueNotices {
                 .and_then(Value::as_str)
                 .filter(|head| crate::object_id::is_full_object_id(head))
             else {
-                continue;
+                return;
             };
             (waiting_head, Some(head.to_owned()))
         } else {
@@ -1062,29 +1149,84 @@ pub(crate) fn steward_overdue(report: &Value) -> OverdueNotices {
         if row.get("page_state").and_then(Value::as_str) == Some("fallback")
             && let Some(key) = event.dwell_delivery_key("", pr)
         {
-            out.fallbacks.insert(key);
+            self.fallbacks.insert(key);
         }
-        if !out.is_managed(pr, &event) {
-            out.events.entry(pr).or_default().push(event);
+        if self.is_managed(pr, &event) {
+            self.reconciled.push(event_page(&event, pr));
+        } else {
+            self.events.entry(pr).or_default().push(event);
         }
     }
-    out
-}
 
-#[derive(Clone, Default)]
-pub(crate) struct OverdueNotices {
-    pub(crate) events: BTreeMap<u64, Vec<RelayEvent>>,
-    pending: BTreeMap<u64, Vec<PendingLeadPage>>,
-    attempted: BTreeMap<u64, Vec<PendingLeadPage>>,
-    fallbacks: BTreeSet<String>,
-}
+    fn restore_pending_pages(&mut self) {
+        // Reports written before base_ref and entered_at were released can still
+        // carry a queued page. Keep that page as a notice until a current report
+        // reconciles it, instead of dropping it during the format upgrade.
+        for pages in self.pending.values() {
+            for page in pages {
+                let ambiguous_attempt = self.attempted.get(&page.number).is_some_and(|attempts| {
+                    attempts.iter().any(|attempt| {
+                        attempt.state == page.state
+                            && attempt.head == page.head
+                            && attempt.level == page.level
+                            && attempt.entered_at == page.entered_at
+                            && compatible_base(
+                                attempt.base_ref.as_deref(),
+                                page.base_ref.as_deref(),
+                            )
+                    })
+                });
+                if page.number == 0
+                    || ambiguous_attempt
+                    || self.reconciled.iter().any(|known| {
+                        known.number == page.number
+                            && known.state == page.state
+                            && known.head == page.head
+                            && known.level == page.level
+                            && known.entered_at == page.entered_at
+                            && compatible_base(known.base_ref.as_deref(), page.base_ref.as_deref())
+                    })
+                    || self.delivered_pages.iter().any(|known| {
+                        known.number == page.number
+                            && known.state == page.state
+                            && known.head == page.head
+                            && known.level == page.level
+                            && known.entered_at == page.entered_at
+                            && compatible_base(known.base_ref.as_deref(), page.base_ref.as_deref())
+                    })
+                    || self.events.get(&page.number).is_some_and(|events| {
+                        events.iter().any(|event| {
+                            event.dwell_delivery_key("", page.number).as_deref()
+                                == Some(page.delivery_key("").as_str())
+                        })
+                    })
+                {
+                    continue;
+                }
+                self.events
+                    .entry(page.number)
+                    .or_default()
+                    .push(RelayEvent::Overdue {
+                        state: page.state.key().to_owned(),
+                        head: page.head.clone(),
+                        base_head: None,
+                        base_ref: page.base_ref.clone(),
+                        level: page.level,
+                        entered_at: Some(page.entered_at),
+                        age_minutes: 0,
+                        limit_minutes: 0,
+                        blocked_on: None,
+                    });
+            }
+        }
+    }
 
-impl OverdueNotices {
     fn is_managed(&self, pr: u64, event: &RelayEvent) -> bool {
         let RelayEvent::Overdue {
             state,
             head,
             base_head,
+            base_ref,
             level,
             entered_at,
             ..
@@ -1098,6 +1240,7 @@ impl OverdueNotices {
                 page.state.key() == state
                     && page.head == *incident_head
                     && page.level == *level
+                    && compatible_base(page.base_ref.as_deref(), base_ref.as_deref())
                     // Reports and queues from before dwell timestamps used this shorter key.
                     && entered_at.is_none_or(|at| page.entered_at == at)
             })

@@ -765,7 +765,7 @@ fn dwell_lead_restores_pending_on_disk_before_the_final_save() {
 }
 
 #[test]
-fn dwell_restart_recovers_a_legacy_attempt_without_a_receipt() {
+fn dwell_restart_preserves_an_ambiguous_legacy_attempt_without_a_receipt() {
     let temp = tempfile::tempdir().unwrap();
     let mut pass = pass(
         &temp,
@@ -788,10 +788,16 @@ fn dwell_restart_recovers_a_legacy_attempt_without_a_receipt() {
     let config = lead_config("send");
     let runner = PageRunner::default();
     let page = lead_pager(&config, &runner);
-    let report = pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
-    assert_eq!(report.overdue[0].page_state, Some("delivered"));
     pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
-    assert_eq!(runner.messages.borrow().len(), 1);
+    assert!(runner.messages.borrow().is_empty());
+    let restarted = reload_dwell_ledger(&temp);
+    assert_eq!(
+        restarted.dwell["owner/repo@main"]
+            .attempted_lead_pages
+            .len(),
+        1,
+        "an ambiguous old attempt remains fenced"
+    );
 }
 
 #[test]
