@@ -1466,9 +1466,11 @@ class GhappStampWiring(unittest.TestCase):
     IDENTITY_SH = ('M="<!-- shipyard-identity: agent=unknown session=sess-M5 host=$(/bin/hostname '
                    '| cut -d. -f1) provider=claude -->"\n')
     SLOW = ("#!/bin/sh\nsleep 4\n" + IDENTITY_SH
+            + 'L="<!-- session: $(/bin/hostname | cut -d. -f1)/sess-M5 -->"\n'
             + "printf 'SHIPYARD-STAMP-V3\\0api\\0repos/o/r/issues/5/comments\\0-f\\0'\n"
-            "printf 'body=stamped\\n%s\\0SHIPYARD-STAMP-OWN\\0%s\\0SHIPYARD-STAMP-IDENT\\0%s"
-            "\\0SHIPYARD-STAMP-END\\0' \"$M\" \"$M\" \"$M\"\n")
+            f"printf 'body=LGTM\\n%s\\n%s\\nverdict: APPROVE head:{HEAD}\\n"
+            "\\0SHIPYARD-STAMP-OWN\\0%s\\0SHIPYARD-STAMP-IDENT\\0%s"
+            "\\0SHIPYARD-STAMP-END\\0' \"$M\" \"$L\" \"$L\" \"$M\"\n")
 
     def test_a_slow_stamper_gets_the_whole_deadline_and_a_late_one_refuses_the_comment(self) -> None:
         import time
@@ -1483,7 +1485,8 @@ class GhappStampWiring(unittest.TestCase):
                     args, stamper=self.SLOW, stdin=stdin,
                     env={"SHIPYARD_STAMP_DEADLINE_SECONDS": str(self.SLOW_SECONDS + 4)})
                 self.assertEqual(code, 0, err)
-                self.assertTrue(out[-1].startswith(b"body=stamped\n<!-- shipyard-identity:"), out)
+                self.assertTrue(out[-1].startswith(b"body=LGTM\n<!-- shipyard-identity:"), out)
+                self.assertEqual(guard.marker_verdict(out[-1].decode()), ("APPROVE", HEAD))
                 # ... past it the verdict is refused, loudly, never posted.
                 started = time.monotonic()
                 code, out, _, err = self.run_wrapper(
@@ -1761,7 +1764,7 @@ class GhappStampWiring(unittest.TestCase):
         ):
             with self.subTest(body=body, line=line):
                 code, _, _, err = self.run_wrapper(
-                    ["pr", "comment", "5", "--body", "x"], stamper=leaves,
+                    ["pr", "comment", "5", "--body", f"x\nverdict: APPROVE head:{HEAD}"], stamper=leaves,
                     env={"OWN_BODY": body, "OWN_LINE": line})
                 self.assertEqual(code, 1 if refused else 0, err)
 
