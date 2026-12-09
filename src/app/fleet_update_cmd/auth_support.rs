@@ -1296,9 +1296,10 @@ if [ "$auth_previous_wrapper_needs_anchor" = 1 ]; then
   /bin/cp "$auth_generation/ghapp" "$auth_anchor_stage/ghapp"
   /bin/cp "$auth_generation/ghapp.public-trampoline" "$auth_anchor_stage/ghapp.public-trampoline"
   /bin/cp "$auth_generation/pr-close-guard" "$auth_anchor_stage/pr-close-guard"
+  /bin/cp "$auth_generation/verdict-session-stamp" "$auth_anchor_stage/verdict-session-stamp"
   /bin/cp "$auth_generation/shipyard" "$auth_anchor_stage/shipyard"
   /bin/cp "$auth_helper" "$auth_anchor_stage/shipyard-github-app-token"
-  /bin/chmod 700 "$auth_anchor_stage/ghapp" "$auth_anchor_stage/ghapp.public-trampoline" "$auth_anchor_stage/pr-close-guard" "$auth_anchor_stage/shipyard" "$auth_anchor_stage/shipyard-github-app-token"
+  /bin/chmod 700 "$auth_anchor_stage/ghapp" "$auth_anchor_stage/ghapp.public-trampoline" "$auth_anchor_stage/pr-close-guard" "$auth_anchor_stage/verdict-session-stamp" "$auth_anchor_stage/shipyard" "$auth_anchor_stage/shipyard-github-app-token"
   if [ "$auth_companion_required" = 1 ]; then
     /bin/cp "$auth_generation/shipyard-workstream-provider" "$auth_anchor_stage/shipyard-workstream-provider"
     /bin/chmod 700 "$auth_anchor_stage/shipyard-workstream-provider"
@@ -1314,6 +1315,7 @@ if [ "$auth_previous_wrapper_needs_anchor" = 1 ]; then
     "wrapper_sha256=$auth_stage_wrapper_digest" \
     "public_trampoline_sha256=$auth_stage_trampoline_digest" \
     "close_guard_sha256=$auth_stage_close_guard_digest" \
+    "stamper_sha256=$auth_stage_stamper_digest" \
     "binary_sha256=$auth_stage_binary_digest" \
     "companion_sha256=$auth_stage_companion_digest" \
     "context_template_sha256=$auth_context_template_digest" > "$auth_anchor_seed"
@@ -1342,6 +1344,8 @@ if [ "$auth_previous_wrapper_needs_anchor" = 1 ]; then
     'public_trampoline_mode=700' \
     "close_guard_sha256=$auth_stage_close_guard_digest" \
     'close_guard_mode=700' \
+    "stamper_sha256=$auth_stage_stamper_digest" \
+    'stamper_mode=700' \
     "binary_sha256=$auth_stage_binary_digest" \
     'binary_mode=700' \
     "companion_sha256=$auth_stage_companion_digest" \
@@ -1363,7 +1367,7 @@ if [ "$auth_previous_wrapper_needs_anchor" = 1 ]; then
       test "$(/usr/bin/stat -f '%u' "$auth_anchor/$auth_member")" = "$(/usr/bin/id -u)"
       test "$(/usr/bin/stat -f '%Lp' "$auth_anchor/$auth_member")" = 600
     done
-    for auth_member in shipyard-github-app-token ghapp ghapp.public-trampoline pr-close-guard shipyard; do
+    for auth_member in shipyard-github-app-token ghapp ghapp.public-trampoline pr-close-guard verdict-session-stamp shipyard; do
       test -f "$auth_anchor/$auth_member"
       test ! -L "$auth_anchor/$auth_member"
       test "$(/usr/bin/stat -f '%u' "$auth_anchor/$auth_member")" = "$(/usr/bin/id -u)"

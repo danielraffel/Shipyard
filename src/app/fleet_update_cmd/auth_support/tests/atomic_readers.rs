@@ -94,6 +94,23 @@ impl ReaderFixture {
         );
     }
 
+    fn with_legacy_shared_stamper(mut wrapper: String) -> String {
+        let start = wrapper
+            .find("    generation_stamper_digest=")
+            .expect("paired stamper check");
+        let end = wrapper
+            .find("    unset -f validate_generation_directory")
+            .expect("paired stamper check end");
+        wrapper.replace_range(start..end, "");
+        wrapper
+            .replace(
+                "$generation_dir/verdict-session-stamp",
+                "$guards/verdict-session-stamp",
+            )
+            .replace(" \"$stamper\"; do", "; do")
+            .replace(" SHIPYARD_STAMP_PROTOCOL=3", "")
+    }
+
     fn legacy_direct_wrapper() -> Vec<u8> {
         let wrapper = String::from_utf8(REAL_GHAPP.to_vec()).expect("UTF-8 wrapper");
         let begin = wrapper
@@ -118,7 +135,7 @@ impl ReaderFixture {
                 "# Shipyard-Stable-Public-Trampoline-Contract: stable-selector-v1\n",
                 "",
             );
-        legacy.into_bytes()
+        Self::with_legacy_shared_stamper(legacy).into_bytes()
     }
 
     fn write_helper_source(path: &Path, release: &str) {
@@ -211,14 +228,19 @@ impl ReaderFixture {
                 "    close_guard=\"$generation_dir/pr-close-guard\"\n",
                 "    close_guard=\"$guards/pr-close-guard\"\n",
             );
+        let wrapper = Self::with_legacy_shared_stamper(wrapper);
         Self::write_executable(&generation.join("ghapp"), wrapper.as_bytes());
         std::fs::remove_file(generation.join("pr-close-guard")).expect("remove sibling guard");
+        std::fs::remove_file(generation.join("verdict-session-stamp"))
+            .expect("remove sibling stamper");
         let wrapper_sha = digest(wrapper.as_bytes());
 
         let seed = std::fs::read_to_string(generation.join("generation.seed"))
             .expect("generation seed")
             .lines()
-            .filter(|line| !line.starts_with("close_guard_sha256="))
+            .filter(|line| {
+                !line.starts_with("close_guard_sha256=") && !line.starts_with("stamper_sha256=")
+            })
             .map(|line| match line.split_once('=') {
                 Some(("generation_contract", _)) => {
                     "generation_contract=auth-selector-v1".to_owned()
@@ -248,7 +270,10 @@ impl ReaderFixture {
             .expect("generation manifest")
             .lines()
             .filter(|line| {
-                !line.starts_with("close_guard_sha256=") && !line.starts_with("close_guard_mode=")
+                !line.starts_with("close_guard_sha256=")
+                    && !line.starts_with("close_guard_mode=")
+                    && !line.starts_with("stamper_sha256=")
+                    && !line.starts_with("stamper_mode=")
             })
             .map(|line| match line.split_once('=') {
                 Some(("generation_contract", _)) => {
