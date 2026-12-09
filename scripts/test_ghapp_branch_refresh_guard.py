@@ -281,6 +281,16 @@ class QueueEjection(unittest.TestCase):
 
 
 class RequestDetection(unittest.TestCase):
+    def test_api_refresh_uses_effective_help(self) -> None:
+        endpoint = "repos/o/r/pulls/7/update-branch"
+        for flags, targets in (
+            (["--help", "-h=false"], [("o", "r", 7)]),
+            (["-h=false", "--help"], None),
+            (["--jq", "--help"], [("o", "r", 7)]),
+        ):
+            with self.subTest(flags=flags):
+                self.assertEqual(guard.refresh_request(["api", *flags, endpoint]), targets)
+
     def test_pr_update_branch_forms(self) -> None:
         self.assertEqual(
             guard.refresh_request(["pr", "update-branch", "12", "--repo", "o/r"]), [("o", "r", 12)]
