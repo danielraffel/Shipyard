@@ -109,9 +109,11 @@ A repository's base `.shipyard/config.toml` may carry `[autonomy] mode = "off" |
 
 `KNOBS` in `src/autonomy.rs` classifies every knob into four groups: A safety and restrictions (never lowered), B landing (runs under off), C autonomous acts (a host clamp forces them down), D signals (always run). `shipyard autonomy status --repo OWNER/REPO [--json]` prints, per knob, the group, the explicit value, the mode value, the effective value and its source, from the snapshot the steward's `--apply` pass writes (`<state>/autonomy/<owner>__<repo>.status.json`); it makes no GitHub read. `--all` lists every fleet repository; `--config-file PATH [--merge-queue]` resolves a local config before it merges. Never turn the mode on by hand-editing the base config outside a reviewed pull request. See `docs/autonomy-mode.md`.
 
-The dwell pass pages the configured relay lead for overdue pull requests with
-no active owner in the local registry or PR body. The steward owns delivery
-while the page is assigned to direct paging. Set `page_lead_from_level` in
+The dwell pass pages the configured relay lead for overdue reviewer and
+operator states and for author states without an eligible owner route. It
+trusts an active local registration with a surface. A PR body marker can
+route an author notice when the head branch belongs to the repository and
+the configured cmux route answers. Set `page_lead_from_level` in
 `[auto_merge.dwell]` to choose the first level to page. The default is 3.
 Set it to `0` to disable direct paging. See the
 [overdue pull request behavior](#overdue-pull-requests-and-what-lands-next-shipyard-overdue-shipyard-next)
@@ -120,11 +122,12 @@ for delivery and retry details.
 The steward checks the native-arm backstop before probing lead routes. It
 handles at most five pending pages per repository per pass, giving pages
 that have yet to be probed priority over retries. Probes and sends share
-the pass deadline. The steward records the attempt before sending so the
-ordinary relay can skip the same escalation even if the acknowledgement is
-lost. Pages deferred before the send stay pending for the same dwell. The
-steward appends one row per new escalation to `overdue.jsonl` and reports
-delivery outcomes in the tick snapshot.
+the pass deadline. The steward checks the observed head and base before
+paging. The steward and relay use the same state directory to record each
+send attempt before launch. A definitive lead route failure lets an author
+notice use the relay fallback chain. A lost acknowledgement keeps the
+attempt reserved. The steward appends one row per new escalation and updates
+its route in place if an owner takes it.
 
 The off switch is a host clamp, on the steward host: `shipyard autonomy off --repo OWNER/REPO --reason "..."` (or `--all`, which also writes the fleet clamp `_all` so repositories added later start clamped) writes `<state>/autonomy/<owner>__<repo>.clamp.json` and a row in `switch.jsonl`, with no GitHub read. From each repository's next steward pass, every group C act is forced to shadow, report, dry-run or off, explicit base keys included (`flake_requeue = "apply"` reads as shadow, `environment_requeue` as off, `--infra-rerun` as shadow); groups A, B and D are untouched, so the sweep, the disarm, holds, landing and signals keep running. The steward re-reads the clamp before each dwell act and each removal, cancel and re-enqueue write (including the `--arm-unqueued` re-arm of an ejected head); infra and transient re-runs keep the pass-start read, and reads that settle an unknown outcome always run. `off` and `resume` run only on the host `[merge_queue] mutation_machine` names and exit 1 elsewhere. Deleting the file does not lift it (the steward binds it at the highest base epoch it has read, never on a pass that read no epoch, and reports `autonomy_clamp_missing`); `shipyard autonomy resume --repo OWNER/REPO --reason "..."` (`--all --yes`; alias `clear`) lifts every manual clamp in that scope, and a higher base `[autonomy] epoch` lifts any. `off` and `resume` hold an exclusive `switch.lock` in that directory, so they never interleave: an `off` sent during a `resume` waits for it and stays in force. A malformed clamp means off. For a repository whose base mode is not off, an open issue labelled `autonomy:off` clamps the pass too. Never use `fleet-repos.txt`, `merge-queue hold` or booting out the tick as an off switch: they stop the sweep and the reviewer. Release workflows and tartci host agents are outside the clamp.
 

@@ -1385,14 +1385,22 @@ relay's per-pull-request rate limit; a notice for a head that has since moved is
 dropped). Review, CI and steward states also go to the feed. Rows the steward
 is acting on this pass are omitted from the ordinary owner relay.
 
-For a feed escalation with no active owner record, the steward pages the
-machine's `[relay.repo."OWNER/REPO"].lead` at level 3 and higher by default.
-The escalation goes to the feed once. The ledger keeps the lead page pending
-while the dwell is tracked and no send has been attempted. A later pass can
-deliver a page deferred by the page cap or pass deadline. Socket probes and the
-send share that deadline. The steward records the attempt before starting the
-send, so a missing acknowledgement cannot trigger a second send. The tick
-snapshot records delivery or the reason the page was deferred or undelivered.
+The steward pages the machine's `[relay.repo."OWNER/REPO"].lead` at level 3
+and higher by default. An author escalation with an active local registration
+and a surface goes to the relay. A PR body marker can take the same route
+when the head branch belongs to the repository and the configured cmux route
+answers. Reviewer and operator escalations stay eligible for lead paging.
+Before paging, the steward checks that the PR is open at the observed head
+and base, including the listed base branch of a stacked PR.
+
+The steward and relay share delivery receipts under the same state directory.
+An attempted send stays reserved when the acknowledgement is lost. If an
+owner removes or releases a marker, the steward can page levels that have no
+send attempt. A definitive lead route failure before send lets an author
+notice use the relay's repair lane or comment fallback. A page deferred by
+the cap or deadline stays pending. Each escalation has one feed row, and a
+later transfer to an owner updates that row in place. The tick snapshot
+reports delivery outcomes.
 
 The GitHub-writing acts ship in `shadow`: they are reported as
 `would_act` and escalate until the base sets `act = "apply"`.

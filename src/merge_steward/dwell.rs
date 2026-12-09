@@ -567,6 +567,18 @@ pub(crate) struct PendingLeadPage {
 }
 
 impl PendingLeadPage {
+    pub(crate) fn delivery_key(&self, repo: &str) -> String {
+        format!(
+            "{}#{}:overdue:{}:{}:{}:{}",
+            repo.to_ascii_lowercase(),
+            self.number,
+            self.head,
+            self.state.key(),
+            self.level,
+            self.entered_at.to_rfc3339()
+        )
+    }
+
     /// Keep pending pages only while their original dwell is tracked.
     pub(crate) fn is_tracked(&self, repo: &DwellRepoState) -> bool {
         match self.state {

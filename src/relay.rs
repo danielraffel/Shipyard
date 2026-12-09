@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub(crate) mod config;
+pub(crate) mod dwell_delivery;
 pub(crate) mod pass;
 pub(crate) mod transport;
 
@@ -248,6 +249,30 @@ impl RelayEvent {
             } => format!("{}:{state}:{level}", base_head.as_ref().unwrap_or(head)),
         };
         format!("{repo}#{pr}:{}:{detail}", self.name())
+    }
+
+    fn dwell_delivery_key(&self, repo: &str, pr: u64) -> Option<String> {
+        let Self::Overdue {
+            state,
+            head,
+            base_head,
+            level,
+            entered_at: Some(entered_at),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some(
+            PendingLeadPage {
+                number: if base_head.is_some() { 0 } else { pr },
+                state: crate::merge_steward::dwell::DwellState::from_key(state)?,
+                head: base_head.as_ref().unwrap_or(head).clone(),
+                entered_at: *entered_at,
+                level: *level,
+            }
+            .delivery_key(repo),
+        )
     }
 
     /// What changed, in a few words.
@@ -941,13 +966,19 @@ pub(crate) fn steward_overdue(report: &Value) -> OverdueNotices {
         .into_iter()
         .flatten();
     for repo in repos.clone() {
-        for page in ["pending_lead_pages", "attempted_lead_pages"]
-            .into_iter()
-            .filter_map(|field| repo.get("dwell")?.get(field)?.as_array())
-            .flatten()
-            .filter_map(|page| serde_json::from_value::<PendingLeadPage>(page.clone()).ok())
-        {
-            out.managed.entry(page.number).or_default().push(page);
+        for (field, pages) in [
+            ("pending_lead_pages", &mut out.pending),
+            ("attempted_lead_pages", &mut out.attempted),
+        ] {
+            for page in repo
+                .pointer(&format!("/dwell/{field}"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|page| serde_json::from_value::<PendingLeadPage>(page.clone()).ok())
+            {
+                pages.entry(page.number).or_default().push(page);
+            }
         }
     }
     let rows = repos
@@ -1012,6 +1043,11 @@ pub(crate) fn steward_overdue(report: &Value) -> OverdueNotices {
                 .filter(|token| !token.is_empty())
                 .map(str::to_owned),
         };
+        if row.get("page_state").and_then(Value::as_str) == Some("fallback")
+            && let Some(key) = event.dwell_delivery_key("", pr)
+        {
+            out.fallbacks.insert(key);
+        }
         if !out.is_managed(pr, &event) {
             out.events.entry(pr).or_default().push(event);
         }
@@ -1022,7 +1058,9 @@ pub(crate) fn steward_overdue(report: &Value) -> OverdueNotices {
 #[derive(Clone, Default)]
 pub(crate) struct OverdueNotices {
     pub(crate) events: BTreeMap<u64, Vec<RelayEvent>>,
-    managed: BTreeMap<u64, Vec<PendingLeadPage>>,
+    pending: BTreeMap<u64, Vec<PendingLeadPage>>,
+    attempted: BTreeMap<u64, Vec<PendingLeadPage>>,
+    fallbacks: BTreeSet<String>,
 }
 
 impl OverdueNotices {
@@ -1039,7 +1077,7 @@ impl OverdueNotices {
             return false;
         };
         let (number, incident_head) = base_head.as_ref().map_or((pr, head), |base| (0, base));
-        self.managed.get(&number).is_some_and(|pages| {
+        let has_page = |pages: &Vec<PendingLeadPage>| {
             pages.iter().any(|page| {
                 page.state.key() == state
                     && page.head == *incident_head
@@ -1047,7 +1085,12 @@ impl OverdueNotices {
                     // Reports and queues from before dwell timestamps used this shorter key.
                     && entered_at.is_none_or(|at| page.entered_at == at)
             })
-        })
+        };
+        self.attempted.get(&number).is_some_and(has_page)
+            || (self.pending.get(&number).is_some_and(has_page)
+                && event
+                    .dwell_delivery_key("", pr)
+                    .is_none_or(|key| !self.fallbacks.contains(&key)))
     }
 }
 

@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::config::{Address, Mode, RelayConfig};
-use super::transport::{CmuxRunner, Routes};
+use super::dwell_delivery::{Disposition as DeliveryDisposition, DwellDelivery};
+use super::transport::{CmuxRunner, DEADLINE_SPENT, Routes, SEND_NOT_LAUNCHED, SendGuard};
 use super::{ActedRecord, DeliveryRecord, PrDigest, RelayEvent, derive_events, render_message};
 use crate::owner_registry::{self, Gh, OwnerRecord};
 
@@ -493,7 +494,34 @@ fn run_repo(
             .get(number)
             .filter(|(head, _)| *head == digest.head)
             .map(|(_, text)| text.as_str());
-        let record = deliver(input, &mut state.routes, tracked, &digest, steward_next);
+        let mut dwell_delivery = if input.mode == Mode::Send
+            && tracked
+                .pending
+                .iter()
+                .any(|event| event.dwell_delivery_key(repo, *number).is_some())
+        {
+            let delivery = DwellDelivery::lock(input.state_dir, repo)
+                .map_err(|error| format!("dwell delivery lock: {error}"))?;
+            tracked.pending.retain(|event| {
+                event
+                    .dwell_delivery_key(repo, *number)
+                    .is_none_or(|key| !delivery.has_attempt(&key))
+            });
+            if tracked.pending.is_empty() {
+                continue;
+            }
+            Some(delivery)
+        } else {
+            None
+        };
+        let record = deliver(
+            input,
+            &mut state.routes,
+            tracked,
+            &digest,
+            steward_next,
+            dwell_delivery.as_mut(),
+        );
         if record.delivered {
             repo_pass.deliveries += 1;
         } else {
@@ -641,6 +669,7 @@ fn deliver(
     tracked: &Tracked,
     digest: &PrDigest,
     steward_next: Option<&str>,
+    dwell_delivery: Option<&mut DwellDelivery>,
 ) -> DeliveryRecord {
     let repo = tracked.repo.as_str();
     let pr = tracked.pr;
@@ -690,24 +719,120 @@ fn deliver(
         record.delivered = record.transport.is_some();
         return record;
     }
-    for (tier, address) in &chain {
-        match super::transport::send(
-            input.runner,
-            input.config,
-            input.local_host,
-            address,
-            &message,
-            routes,
-        ) {
+    let dwell_keys: Vec<_> = record
+        .events
+        .iter()
+        .filter_map(|event| event.dwell_delivery_key(repo, pr))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut dwell_delivery = dwell_delivery.filter(|_| !dwell_keys.is_empty());
+    if deliver_cmux(
+        input,
+        routes,
+        &chain,
+        &mut record,
+        &mut dwell_delivery,
+        &dwell_keys,
+    ) {
+        return record;
+    }
+    deliver_comment(
+        input,
+        tracked,
+        digest,
+        &mut record,
+        dwell_delivery,
+        &dwell_keys,
+    );
+    record
+}
+
+fn deliver_cmux(
+    input: &PassInput<'_>,
+    routes: &mut Routes,
+    chain: &[(&str, Address)],
+    record: &mut DeliveryRecord,
+    dwell_delivery: &mut Option<&mut DwellDelivery>,
+    dwell_keys: &[String],
+) -> bool {
+    for (tier, address) in chain {
+        let mut reserved = false;
+        let mut reserve_failed = false;
+        let result = if let Some(delivery) = dwell_delivery {
+            super::transport::send_before(
+                input.runner,
+                input.config,
+                input.local_host,
+                address,
+                &record.message,
+                routes,
+                SendGuard {
+                    deadline: None,
+                    before_send: &mut || {
+                        delivery
+                            .update(dwell_keys, Some(DeliveryDisposition::Attempted))
+                            .map_err(|error| {
+                                reserve_failed = true;
+                                error.to_string()
+                            })?;
+                        reserved = true;
+                        Ok(())
+                    },
+                },
+            )
+        } else {
+            super::transport::send(
+                input.runner,
+                input.config,
+                input.local_host,
+                address,
+                &record.message,
+                routes,
+            )
+        };
+        match result {
             Ok(transport) => {
                 (*tier).clone_into(&mut record.tier);
                 record.transport = Some(transport);
                 record.delivered = true;
-                return record;
+                mark_dwell_delivered(dwell_delivery.as_deref_mut(), dwell_keys, record);
+                return true;
             }
-            Err(error) => record.attempts.push(format!("{tier}: {error}")),
+            Err(error) => {
+                let no_launch = matches!(error.as_str(), DEADLINE_SPENT | SEND_NOT_LAUNCHED);
+                record.attempts.push(format!("{tier}: {error}"));
+                if reserve_failed {
+                    return true;
+                }
+                if reserved {
+                    if !no_launch {
+                        record.refused = Some("delivery outcome unknown".to_owned());
+                        return true;
+                    }
+                    if let Some(delivery) = dwell_delivery
+                        && let Err(error) = delivery.update(dwell_keys, None)
+                    {
+                        record
+                            .attempts
+                            .push(format!("dwell delivery receipt: {error}"));
+                        return true;
+                    }
+                }
+            }
         }
     }
+    false
+}
+
+fn deliver_comment(
+    input: &PassInput<'_>,
+    tracked: &Tracked,
+    digest: &PrDigest,
+    record: &mut DeliveryRecord,
+    mut dwell_delivery: Option<&mut DwellDelivery>,
+    dwell_keys: &[String],
+) {
     if input.config.comment_fallback
         && !digest.node_id.is_empty()
         && tracked.commented_heads.contains(&digest.head)
@@ -716,11 +841,12 @@ fn deliver(
         record.refused = Some(
             "no session reachable and this head already has a relay comment; dropped".to_owned(),
         );
-        return record;
+        return;
     }
     if input.config.comment_fallback && !digest.node_id.is_empty() {
         let body = format!(
-            "{message}\n\n(Relayed as a comment: the owning session could not be reached over cmux.)"
+            "{}\n\n(Relayed as a comment: the owning session could not be reached over cmux.)",
+            record.message
         );
         let args = vec![
             "api".to_owned(),
@@ -732,16 +858,43 @@ fn deliver(
             "-f".to_owned(),
             format!("body={body}"),
         ];
+        if let Some(delivery) = &mut dwell_delivery
+            && let Err(error) = delivery.update(dwell_keys, Some(DeliveryDisposition::Attempted))
+        {
+            record
+                .attempts
+                .push(format!("dwell delivery receipt: {error}"));
+            return;
+        }
         match (input.gh)(&args) {
             Ok(_) => {
                 "comment".clone_into(&mut record.tier);
                 record.transport = Some("pr comment".to_owned());
                 record.delivered = true;
+                mark_dwell_delivered(dwell_delivery.as_deref_mut(), dwell_keys, record);
             }
-            Err(error) => record.attempts.push(format!("comment: {error}")),
+            Err(error) => {
+                record.attempts.push(format!("comment: {error}"));
+                if dwell_delivery.is_some() {
+                    record.refused = Some("delivery outcome unknown".to_owned());
+                }
+            }
         }
     }
-    record
+}
+
+fn mark_dwell_delivered(
+    delivery: Option<&mut DwellDelivery>,
+    keys: &[String],
+    record: &mut DeliveryRecord,
+) {
+    if let Some(delivery) = delivery
+        && let Err(error) = delivery.update(keys, Some(DeliveryDisposition::Delivered))
+    {
+        record
+            .attempts
+            .push(format!("dwell delivery receipt: {error}"));
+    }
 }
 
 /// Whether two event keys differ only in their trailing sequence number.

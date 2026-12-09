@@ -551,11 +551,8 @@ pub(super) fn apply_repo_plan(
     let runner = crate::relay::transport::ProcessRunner {
         timeout: crate::app::relay_cmd::CMUX_TIMEOUT,
     };
-    let page_lead = |repo: &str,
-                     message: &str,
-                     routes: &mut crate::relay::transport::Routes,
-                     guard: crate::relay::transport::SendGuard<'_>| {
-        let config = relay
+    let relay_config = || {
+        relay
             .get_or_init(|| {
                 let dir = global_dir
                     .or_else(|| mutation_control.map(|control| control.global_dir.as_path()))
@@ -564,7 +561,13 @@ pub(super) fn apply_repo_plan(
                     .map_err(|error| error.message)
             })
             .as_ref()
-            .map_err(Clone::clone)?;
+            .map_err(Clone::clone)
+    };
+    let page_lead = |repo: &str,
+                     message: &str,
+                     routes: &mut crate::relay::transport::Routes,
+                     guard: crate::relay::transport::SendGuard<'_>| {
+        let config = relay_config()?;
         super::dwell_pass::page_lead(config, &runner, repo, message, routes, guard)
     };
     let dwell_input = super::dwell_pass::DwellInput {
@@ -580,17 +583,33 @@ pub(super) fn apply_repo_plan(
             read_page_pr_before(actions, &observation.repo, number, args.pass_deadline)
         },
         marker_socket_allowed: &|socket| {
-            let config = relay
-                .get_or_init(|| {
-                    let dir = global_dir
-                        .or_else(|| mutation_control.map(|control| control.global_dir.as_path()))
-                        .ok_or_else(|| "no machine config directory".to_owned())?;
-                    crate::app::owner_cmd::machine_relay_config_from_dir(dir)
-                        .map_err(|error| error.message)
-                })
-                .as_ref()
-                .map_err(Clone::clone)?;
-            Ok(config.sockets.iter().any(|allowed| allowed == socket))
+            Ok(relay_config()?
+                .sockets
+                .iter()
+                .any(|allowed| allowed == socket))
+        },
+        marker_route_active: &|owner, routes| {
+            let Some(surface) = &owner.surface else {
+                return Ok(false);
+            };
+            let config = relay_config()?;
+            if !config.enabled || config.mode != crate::relay::config::Mode::Send {
+                return Ok(false);
+            }
+            let address = crate::relay::config::Address {
+                host: owner.host.clone(),
+                surface: surface.clone(),
+                socket: owner.cmux_socket.clone(),
+            };
+            Ok(crate::relay::transport::resolve_before(
+                &runner,
+                config,
+                &crate::app::owner_cmd::local_host(config),
+                &address,
+                routes,
+                args.pass_deadline,
+            )
+            .is_some())
         },
         now: Utc::now(),
         deadline: args.pass_deadline,

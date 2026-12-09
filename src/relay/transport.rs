@@ -23,6 +23,7 @@ pub(crate) const FROM: &str = "shipyard-relay";
 pub(crate) struct CmuxResult {
     pub(crate) ok: bool,
     pub(crate) deadline_before_launch: bool,
+    pub(crate) failed_before_launch: bool,
     pub(crate) output: String,
 }
 
@@ -109,6 +110,7 @@ impl CmuxRunner for ProcessRunner {
                 return CmuxResult {
                     ok: false,
                     deadline_before_launch: false,
+                    failed_before_launch: true,
                     output: "stdin delivery needs a unix host".to_owned(),
                 };
             }
@@ -121,6 +123,7 @@ impl CmuxRunner for ProcessRunner {
             Ok(output) => CmuxResult {
                 ok: output.status.success(),
                 deadline_before_launch: false,
+                failed_before_launch: false,
                 output: format!(
                     "{}{}",
                     String::from_utf8_lossy(&output.stdout),
@@ -133,6 +136,19 @@ impl CmuxRunner for ProcessRunner {
                     error,
                     crate::process::BoundedOutputError::TimedOut {
                         launched: false,
+                        ..
+                    }
+                ),
+                failed_before_launch: matches!(
+                    error,
+                    crate::process::BoundedOutputError::Unreadable {
+                        operation: "stdout capture"
+                            | "stderr capture"
+                            | "stdin capture"
+                            | "stdin clone"
+                            | "stdout clone"
+                            | "stderr clone"
+                            | "spawn",
                         ..
                     }
                 ),
@@ -192,7 +208,7 @@ pub(crate) fn resolve(
     resolve_before(runner, config, local_host, address, routes, None)
 }
 
-fn resolve_before(
+pub(crate) fn resolve_before(
     runner: &dyn CmuxRunner,
     config: &RelayConfig,
     local_host: &str,
@@ -269,6 +285,8 @@ pub(crate) fn send(
     )
 }
 
+pub(crate) const SEND_NOT_LAUNCHED: &str = "cmux message command could not start";
+
 /// Returned only when the deadline prevents launching the send.
 pub(crate) const DEADLINE_SPENT: &str = "steward pass time budget spent";
 
@@ -332,6 +350,9 @@ pub(crate) fn send_before(
     let result = runner.run(&route, &args, Some(text), deadline);
     if result.deadline_before_launch {
         return Err(DEADLINE_SPENT.to_owned());
+    }
+    if result.failed_before_launch {
+        return Err(SEND_NOT_LAUNCHED.to_owned());
     }
     if result.ok {
         Ok(format!(

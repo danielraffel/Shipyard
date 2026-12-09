@@ -428,6 +428,7 @@ impl CmuxRunner for FakeCmux {
             _ => {
                 return CmuxResult {
                     deadline_before_launch: false,
+                    failed_before_launch: false,
                     ok: false,
                     output: "unknown".to_owned(),
                 };
@@ -439,6 +440,7 @@ impl CmuxRunner for FakeCmux {
         let ok = exists && !(rest[0] == "agent" && self.refuse_send);
         CmuxResult {
             deadline_before_launch: false,
+            failed_before_launch: false,
             ok,
             output: if ok {
                 String::new()
