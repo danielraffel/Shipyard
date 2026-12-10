@@ -4004,7 +4004,8 @@ file limit. Use `--refuse-oversize` to stop before opening an oversized PR;
 it also stops when Compare is unavailable, capped, or lacks line counts, since
 the limits are then unverified. In `--json`, `review_limits_exceeded` lists the
 counts and limits, and `size_check_complete` says whether they were verified.
-Compare counts exclude context and diff headers.
+Compare counts exclude context and diff headers. The check covers only the
+line and file limits; it does not measure diff or per-file byte size.
 
 The orchestration, in order:
 
