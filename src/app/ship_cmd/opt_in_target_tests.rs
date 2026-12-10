@@ -676,6 +676,72 @@ fn pr_patch_check_refuses_oversize_before_creation() {
 
 #[test]
 #[cfg(unix)]
+fn pr_patch_check_refuses_oversize_on_either_limit_alone() {
+    // Lines only: 4,001 lines in 2 files.
+    let (code, created, output) = run_pr_patch_check(
+        Some(compare_size_fixture(2, 2_000, 1)),
+        &["--refuse-oversize"],
+        true,
+        false,
+    );
+    assert_eq!(code.expect_err("line overage must refuse").code, 2);
+    assert!(!created);
+    let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
+    assert_eq!(output["status"], "refused-oversize");
+    assert_eq!(
+        output["review_limits_exceeded"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(output["review_limits_exceeded"][0]["unit"], "changed lines");
+
+    // Files only: 151 files, 151 lines.
+    let (code, created, output) = run_pr_patch_check(
+        Some(compare_size_fixture(151, 1, 0)),
+        &["--refuse-oversize"],
+        true,
+        false,
+    );
+    assert_eq!(code.expect_err("file overage must refuse").code, 2);
+    assert!(!created);
+    let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
+    assert_eq!(output["status"], "refused-oversize");
+    assert_eq!(
+        output["review_limits_exceeded"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(output["review_limits_exceeded"][0]["unit"], "changed files");
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_refuses_oversize_when_the_size_is_unverified() {
+    // Compare unavailable.
+    let (code, created, output) = run_pr_patch_check(None, &["--refuse-oversize"], true, false);
+    assert_eq!(code.expect_err("unverified size must refuse").code, 2);
+    assert!(!created);
+    let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
+    assert_eq!(output["status"], "refused-oversize-unverified");
+    assert_eq!(output["size_check_complete"], false);
+
+    // A row without line counts.
+    let files = vec![serde_json::json!({
+        "filename":"unknown.txt","status":"modified","patch":"@@ -1 +1 @@\n-a\n+b"
+    })];
+    let (code, created, output) =
+        run_pr_patch_check(Some(files.clone()), &["--refuse-oversize"], true, false);
+    assert_eq!(code.expect_err("missing counts must refuse").code, 2);
+    assert!(!created);
+    let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
+    assert_eq!(output["status"], "refused-oversize-unverified");
+
+    // Without the flag the PR is still created.
+    let (code, created, _) = run_pr_patch_check(Some(files), &[], false, false);
+    assert_eq!(code.expect("warn only"), ExitCode::SUCCESS);
+    assert!(created);
+}
+
+#[test]
+#[cfg(unix)]
 fn pr_patch_check_allows_both_exact_limits_without_warning() {
     let files = compare_size_fixture(150, 1_000, 926);
     let (code, created, output) =

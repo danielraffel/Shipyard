@@ -99,10 +99,11 @@ file. An unavailable, capped, or incomplete Compare response warns about coverag
 The same Compare response supplies file counts and additions plus deletions.
 `shipyard pr` warns above 4,000 changed lines or 150 changed files.
 Split the PR into changes under about 2,500 changed lines each and within the
-file limit. Use `--refuse-oversize` to stop before opening an oversized PR.
-In `--json`, `review_limits_exceeded` lists the counts and limits. Compare
-counts exclude context and diff headers. The reviewer also caps the assembled
-diff at 400,000 bytes and each changed file copy at 1 MiB.
+file limit. Use `--refuse-oversize` to stop before opening an oversized PR;
+it also stops when Compare is unavailable, capped, or lacks line counts, since
+the limits are then unverified. In `--json`, `review_limits_exceeded` lists the
+counts and limits, and `size_check_complete` says whether they were verified.
+Compare counts exclude context and diff headers.
 
 ## PR stacking and admission
 

@@ -540,10 +540,7 @@ pub(super) fn pr_command<W: Write>(
             targets: args.targets,
             adopt_head: args.adopt_head,
             steward_handoff,
-            invocation: ShipInvocation::PrCommand {
-                refuse_no_patch: args.refuse_no_patch,
-                refuse_oversize: args.refuse_oversize,
-            },
+            invocation: ship_invocation(args.refuse_no_patch, args.refuse_oversize),
             foreground: false,
             arm_auto_merge: args.arm_auto_merge,
             leave_unarmed: args.arm_auto_merge.leaves_unarmed(),
@@ -1210,6 +1207,9 @@ const REVIEW_FILE_LIMIT: u64 = 150;
 pub(super) struct PrCompareCheck {
     pub(super) no_patch_files: Vec<Value>,
     pub(super) no_patch_check_complete: bool,
+    /// True only when every changed file was returned with both line counts,
+    /// so the limits are established rather than merely not seen exceeded.
+    pub(super) size_check_complete: bool,
     pub(super) oversize: Vec<ReviewLimitExceeded>,
 }
 
@@ -1218,6 +1218,13 @@ pub(super) struct ReviewLimitExceeded {
     unit: &'static str,
     actual: u64,
     limit: u64,
+}
+
+fn ship_invocation(refuse_no_patch: bool, refuse_oversize: bool) -> ShipInvocation {
+    ShipInvocation::PrCommand {
+        refuse_no_patch,
+        refuse_oversize,
+    }
 }
 
 pub(super) fn check_pr_patches(
@@ -1311,6 +1318,7 @@ pub(super) fn check_pr_patches(
             .map(|file| serde_json::json!(file))
             .collect(),
         no_patch_check_complete: complete && unclassified == 0,
+        size_check_complete: complete && unknown_counts == 0,
         oversize,
     }
 }
@@ -1549,6 +1557,24 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("1 file row(s)"), "{warnings:?}");
         assert!(warnings[0].contains("partial coverage"), "{warnings:?}");
+    }
+
+    #[test]
+    fn pr_command_forwards_each_refusal_flag_to_the_ship_invocation() {
+        assert_eq!(
+            ship_invocation(false, true),
+            ShipInvocation::PrCommand {
+                refuse_no_patch: false,
+                refuse_oversize: true,
+            }
+        );
+        assert_eq!(
+            ship_invocation(true, false),
+            ShipInvocation::PrCommand {
+                refuse_no_patch: true,
+                refuse_oversize: false,
+            }
+        );
     }
 
     fn pr_args() -> PrCommandArgs {

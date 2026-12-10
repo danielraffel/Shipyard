@@ -320,6 +320,11 @@ pub(super) fn ship_command<W: Write>(
                         "refused-oversize",
                         "--refuse-oversize: The PR exceeds a fleet reviewer limit. Split it into changes under about 2,500 changed lines each and within the file limit. No pull request was created.",
                     ))
+                } else if refuse_oversize && !check.size_check_complete {
+                    Some((
+                        "refused-oversize-unverified",
+                        "--refuse-oversize: GitHub Compare did not return complete line and file counts, so the reviewer limits could not be verified. No pull request was created.",
+                    ))
                 } else if refuse_no_patch && !check.no_patch_files.is_empty() {
                     Some((
                         "refused-no-patch",
@@ -333,6 +338,10 @@ pub(super) fn ship_command<W: Write>(
                     (
                         "no_patch_check_complete",
                         Value::Bool(check.no_patch_check_complete),
+                    ),
+                    (
+                        "size_check_complete",
+                        Value::Bool(check.size_check_complete),
                     ),
                     ("review_limits_exceeded", serde_json::json!(check.oversize)),
                 ]);

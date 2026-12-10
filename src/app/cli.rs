@@ -1093,7 +1093,8 @@ pub(super) enum Command {
         /// Refuse to open a PR when GitHub withholds a per-file patch needed for review.
         #[arg(long = "refuse-no-patch")]
         refuse_no_patch: bool,
-        /// Refuse to open a PR that exceeds the fleet reviewer’s line or file limit.
+        /// Refuse to open a PR that exceeds the fleet reviewer’s line or file limit,
+        /// or whose size GitHub Compare cannot verify.
         #[arg(long = "refuse-oversize")]
         refuse_oversize: bool,
         /// Skip a validation target. If every selected target is skipped,
