@@ -238,7 +238,7 @@ pub(crate) fn claim_expiry(until: &str) -> Option<DateTime<Utc>> {
 
 /// What one comment line does to the claims on a pull request.
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum ClaimAct {
+pub(crate) enum ClaimAct {
     Claim {
         owner: String,
         until: String,
@@ -255,7 +255,7 @@ enum ClaimAct {
 }
 
 /// The claim acts in `body`, one per line at most, in line order.
-fn claim_acts(body: &str) -> Vec<ClaimAct> {
+pub(crate) fn claim_acts(body: &str) -> Vec<ClaimAct> {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| {
         regex::Regex::new(concat!(
