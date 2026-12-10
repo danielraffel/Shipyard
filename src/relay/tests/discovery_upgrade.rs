@@ -271,3 +271,63 @@ fn legacy_pending_only_pages_respect_the_states_escalation_role() {
         );
     }
 }
+
+#[test]
+fn released_registration_does_not_spend_the_comment_slot_for_a_feed_notice() {
+    let pr = Pr::open(543);
+    let mut h = unowned_harness(&pr, false);
+    h.config.comment_fallback = true;
+    let mut released = owner(543, "m5", "S");
+    released.released = true;
+    h.own(&released);
+    let mut feed = author_fallback(543, HEAD_A);
+    let row = feed.pointer_mut("/repos/0/dwell/overdue/0").unwrap();
+    row["level"] = json!(1);
+    row["escalated_level"] = json!(1);
+    row["age_minutes"] = json!(30);
+    row.as_object_mut().unwrap().remove("page_state");
+    h.steward_report = Some(feed);
+    h.pass(0, Mode::Send);
+    assert!(
+        h.gh.comments.borrow().is_empty(),
+        "a released registration let a feed-only row spend the comment slot"
+    );
+    reload(&mut h);
+    h.steward_report = Some(author_fallback(543, HEAD_A));
+    h.pass(90, Mode::Send);
+    assert_eq!(h.gh.comments.borrow().len(), 1);
+    assert!(h.gh.comments.borrow()[0].contains("dirty for 120 min"));
+}
+
+#[test]
+fn local_registration_replaces_a_newer_cached_body_marker_owner() {
+    let pr = Pr::open(5);
+    let mut h = Harness::new(
+        std::slice::from_ref(&pr),
+        FakeCmux::with(&[("m5", "/tmp/cmux-nightly.sock", "S")]),
+    );
+    let mut local = owner(5, "m5", "S");
+    local.registered_at = at(-10);
+    h.own(&local);
+    // State saved by the previous behavior: a newer body-marker owner.
+    let mut cached = owner(5, "m1", "OTHER");
+    cached.source = Source::BodyMarker;
+    cached.registered_at = at(-5);
+    h.state.prs.insert(
+        format!("{REPO}#5"),
+        pass::Tracked {
+            repo: REPO.to_owned(),
+            pr: 5,
+            owner: Some(cached.clone()),
+            ..pass::Tracked::default()
+        },
+    );
+    h.gh.open_bodies
+        .borrow_mut()
+        .insert(5, owner_registry::render_marker(&cached));
+    h.pass(0, Mode::Send);
+    let tracked = &h.state.prs[&format!("{REPO}#5")];
+    let current = tracked.owner.as_ref().unwrap();
+    assert_eq!(current.host, "m5", "the cached marker outranked the store");
+    assert_ne!(current.source, Source::BodyMarker);
+}

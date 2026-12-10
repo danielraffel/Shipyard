@@ -198,3 +198,47 @@ fn legacy_stack_entry_without_pages_keeps_its_dwell_identity() {
     assert_eq!(kept.escalations_new, 0);
     assert_eq!(dwell_feed(&temp).len(), feed_rows);
 }
+
+#[test]
+fn stacked_page_keeps_its_base_on_the_first_max_level_tick_without_a_listing() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(&temp, vec![pr(1, None, None, &[])], vec![]);
+    pass.observation.prs.clear();
+    pass.dwell_policy.act = ActMode::Off;
+    pass.listing = Some(vec![stacked(20, "branch-7", 7)]);
+    let read = |_| {
+        let mut live = unowned_live_pr();
+        live["base"]["ref"] = json!("branch-7");
+        Ok(live)
+    };
+    pass.read_page_pr = Some(&read);
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    let acts = FakeActs::default();
+    pass.run_with_page(&mut established(), &acts, &page);
+
+    // The first tick that reaches the maximum level has no open-PR listing.
+    pass.listing = None;
+    pass.now += chrono::Duration::minutes(81);
+    let first = pass.run_with_page(&mut reload_dwell_ledger(&temp), &acts, &page);
+    assert_eq!(first.overdue[0].level, pass.dwell_policy.max_level);
+    assert_eq!(
+        first.overdue[0].base_ref.as_deref(),
+        Some("branch-7"),
+        "the overdue row dropped the tracked base"
+    );
+    let pages: Vec<_> = first
+        .pending_lead_pages
+        .iter()
+        .chain(&first.attempted_lead_pages)
+        .collect();
+    assert_eq!(pages.len(), 1, "{pages:?}");
+    assert_eq!(pages[0].base_ref.as_deref(), Some("branch-7"));
+
+    // The listing returns: the page is still current and is delivered.
+    pass.listing = Some(vec![stacked(20, "branch-7", 7)]);
+    pass.now += chrono::Duration::minutes(1);
+    pass.run_with_page(&mut reload_dwell_ledger(&temp), &acts, &page);
+    assert_eq!(runner.messages.borrow().len(), 1);
+}

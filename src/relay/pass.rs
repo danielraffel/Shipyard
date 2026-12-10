@@ -184,7 +184,14 @@ pub(crate) fn run_pass(input: &PassInput<'_>, state: &mut RelayState) -> PassRep
 }
 
 fn adopt_owner(tracked: &mut Tracked, candidate: OwnerRecord) {
-    tracked.owner = Some(owner_registry::newest(tracked.owner.take(), candidate));
+    // A cached body-marker owner never outranks a local record: the marker is
+    // re-read from the live body each pass, and a state written before source
+    // precedence can hold a newer one.
+    let current = tracked
+        .owner
+        .take()
+        .filter(|owner| owner.source != owner_registry::Source::BodyMarker);
+    tracked.owner = Some(owner_registry::newest(current, candidate));
 }
 
 fn check_marker_socket(record: &mut OwnerRecord, config: &RelayConfig) {
@@ -360,8 +367,9 @@ fn run_repo(
             .and_then(|n| n.get("isDraft"))
             .and_then(Value::as_bool)
             == Some(true);
-        let unowned_without_lead =
-            tracked.owner.is_none() && input.config.fallbacks(repo).lead.is_none();
+        // A released registration is not an owner: the delivery chain skips it.
+        let unowned_without_lead = tracked.owner.as_ref().is_none_or(|owner| owner.released)
+            && input.config.fallbacks(repo).lead.is_none();
         let current_notices: Vec<_> = overdue
             .events
             .get(number)

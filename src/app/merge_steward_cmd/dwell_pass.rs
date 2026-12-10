@@ -557,6 +557,11 @@ pub(super) fn run(
                 row,
                 escalated_level,
                 outcomes.get(&row.overdue.number).cloned(),
+                state
+                    .entries
+                    .get(&row.overdue.number)
+                    .filter(|entry| entry.head.eq_ignore_ascii_case(&row.overdue.head))
+                    .and_then(|entry| entry.base_ref.as_deref()),
             )
         })
         .collect();
@@ -600,6 +605,7 @@ pub(super) fn run(
             by_number.get(&row.overdue.number).copied(),
             row,
             u32::from(emitted) * row.overdue.level,
+            None,
             None,
         )
     }));
@@ -672,6 +678,7 @@ pub(super) fn run(
             by_number.get(&row.overdue.number).copied(),
             row,
             u32::from(emitted) * row.overdue.level,
+            None,
             None,
         )
     }));
@@ -1521,6 +1528,7 @@ fn overdue_record(
     row: &Planned,
     escalated_level: u32,
     act_outcome: Option<String>,
+    tracked_base: Option<&str>,
 ) -> OverdueRecord {
     let number = row.overdue.number;
     let role = row.overdue.state.escalation_role();
@@ -1572,12 +1580,17 @@ fn overdue_record(
         blocked_on: row.overdue.token.clone(),
         head: row.overdue.head.clone(),
         base_ref: if row.overdue.state == DwellState::StackedBaseMerged {
-            input.listing.and_then(|listing| {
-                listing
-                    .iter()
-                    .find(|pr| pr.number == number)
-                    .map(|pr| pr.base_ref.clone())
-            })
+            // A tick without the open-PR listing keeps the base the tracked
+            // entry observed, so the page identity survives it.
+            input
+                .listing
+                .and_then(|listing| {
+                    listing
+                        .iter()
+                        .find(|pr| pr.number == number)
+                        .map(|pr| pr.base_ref.clone())
+                })
+                .or_else(|| tracked_base.map(str::to_owned))
         } else {
             Some(input.observation.base.clone())
         },
