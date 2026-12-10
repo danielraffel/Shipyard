@@ -117,7 +117,10 @@ pub(super) struct ShipCommandArgs {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ShipInvocation {
     Direct,
-    PrCommand { refuse_no_patch: bool },
+    PrCommand {
+        refuse_no_patch: bool,
+        refuse_oversize: bool,
+    },
 }
 
 pub(super) struct ShipStewardHandoff {
@@ -276,7 +279,11 @@ pub(super) fn ship_command<W: Write>(
         &expected_remote_head,
         prospective_push.as_mut(),
         || {
-            if let ShipInvocation::PrCommand { refuse_no_patch } = args.invocation {
+            if let ShipInvocation::PrCommand {
+                refuse_no_patch,
+                refuse_oversize,
+            } = args.invocation
+            {
                 let actions = crate::cloud::GitHubActions::from_loaded_config(cwd, config);
                 #[cfg(all(test, unix))]
                 let actions = match args.gh_command.as_deref() {
@@ -301,20 +308,35 @@ pub(super) fn ship_command<W: Write>(
                         "warning: origin/{branch} resolves to {pushed_head}; checking per-file patches at that head instead of the preflight head {sha}."
                     ));
                 }
-                let (files, complete) = super::pr_cmd::check_pr_patches(
+                let check = super::pr_cmd::check_pr_patches(
                     &repo,
                     &args.base,
                     &pushed_head,
                     |gh_args| actions.run_gh(gh_args).map_err(|error| error.to_string()),
                     warn,
                 );
-                let refuse =
-                    refuse_no_patch && files.as_array().is_some_and(|files| !files.is_empty());
+                let refusal = if refuse_oversize && !check.oversize.is_empty() {
+                    Some((
+                        "refused-oversize",
+                        "--refuse-oversize: The PR exceeds a fleet reviewer limit. Split it into changes under about 2,500 changed lines each and within the file limit. No pull request was created.",
+                    ))
+                } else if refuse_no_patch && !check.no_patch_files.is_empty() {
+                    Some((
+                        "refused-no-patch",
+                        "--refuse-no-patch: GitHub withheld required per-file patches. No pull request was created.",
+                    ))
+                } else {
+                    None
+                };
                 patch_check = Some([
-                    ("no_patch_files", files),
-                    ("no_patch_check_complete", Value::Bool(complete)),
+                    ("no_patch_files", Value::Array(check.no_patch_files)),
+                    (
+                        "no_patch_check_complete",
+                        Value::Bool(check.no_patch_check_complete),
+                    ),
+                    ("review_limits_exceeded", serde_json::json!(check.oversize)),
                 ]);
-                if refuse {
+                if let Some((status, message)) = refusal {
                     if json_mode {
                         let _lease = acquire_for_protected_stdio()
                             .map_err(|error| CliFailure::new(1, error.to_string()))?;
@@ -322,7 +344,7 @@ pub(super) fn ship_command<W: Write>(
                             stdout,
                             "ship",
                             fields(
-                                [("status", Value::from("refused-no-patch"))]
+                                [("status", Value::from(status))]
                                     .into_iter()
                                     .chain(patch_check.iter().flatten().cloned()),
                             ),
@@ -332,10 +354,7 @@ pub(super) fn ship_command<W: Write>(
                             .flush()
                             .map_err(|error| CliFailure::new(1, error.to_string()))?;
                     }
-                    return Err(CliFailure::new(
-                        2,
-                        "--refuse-no-patch: GitHub withheld required per-file patches. No pull request was created.",
-                    ));
+                    return Err(CliFailure::new(2, message));
                 }
                 if pushed_head != sha {
                     return Err(CliFailure::new(

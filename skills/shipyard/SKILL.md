@@ -96,6 +96,14 @@ omission usually blocks its verdict. Generate large files at build time or
 split them. `--refuse-no-patch` stops PR creation when the check finds such a
 file. An unavailable, capped, or incomplete Compare response warns about coverage.
 
+The same Compare response supplies file counts and additions plus deletions.
+`shipyard pr` warns above 4,000 changed lines or 150 changed files.
+Split the PR into changes under about 2,500 changed lines each and within the
+file limit. Use `--refuse-oversize` to stop before opening an oversized PR.
+In `--json`, `review_limits_exceeded` lists the counts and limits. Compare
+counts exclude context and diff headers. The reviewer also caps the assembled
+diff at 400,000 bytes and each changed file copy at 1 MiB.
+
 ## PR stacking and admission
 
 `shipyard pr` requires `--stacked-on <n>` for a non-default base that is not

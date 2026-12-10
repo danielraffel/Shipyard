@@ -3987,6 +3987,14 @@ After pushing and before opening a new PR, `shipyard pr` warns about changed tex
 The fleet reviewer reconciles each file's patch, so an omission usually blocks its verdict.
 Use `--refuse-no-patch` to stop PR creation when the check finds such a file. An unavailable, capped, or incomplete Compare response emits a coverage warning.
 
+The same Compare response supplies file counts and additions plus deletions.
+`shipyard pr` warns above 4,000 changed lines or 150 changed files.
+Split the PR into changes under about 2,500 changed lines each and within the
+file limit. Use `--refuse-oversize` to stop before opening an oversized PR.
+In `--json`, `review_limits_exceeded` lists the counts and limits. Compare
+counts exclude context and diff headers. The reviewer also caps the assembled
+diff at 400,000 bytes and each changed file copy at 1 MiB.
+
 The orchestration, in order:
 
 1. `skill_sync_check.py --mode=report` — hard-fails if a mapped path was touched without a `SKILL.md` update or a `Skill-Update:` trailer on the tip commit.

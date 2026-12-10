@@ -40,6 +40,7 @@ pub(super) struct PrCommandArgs {
     /// pull request `n`, whose head branch is the non-default base.
     pub(super) stacked_on: Option<u64>,
     pub(super) refuse_no_patch: bool,
+    pub(super) refuse_oversize: bool,
     pub(super) skip_targets: Vec<String>,
     /// Opt-in targets to validate in addition to the default set.
     pub(super) targets: Vec<String>,
@@ -541,6 +542,7 @@ pub(super) fn pr_command<W: Write>(
             steward_handoff,
             invocation: ShipInvocation::PrCommand {
                 refuse_no_patch: args.refuse_no_patch,
+                refuse_oversize: args.refuse_oversize,
             },
             foreground: false,
             arm_auto_merge: args.arm_auto_merge,
@@ -1199,13 +1201,32 @@ fn no_patch_file(file: &Value) -> Result<Option<NoPatchFile<'_>>, ()> {
     }))
 }
 
+// The fleet-handbook scripts/pass-runner/review-workspace.py sets these limits.
+// Additions and deletions exclude diff headers and context.
+const REVIEW_LINE_LIMIT: u64 = 4_000;
+const REVIEW_FILE_LIMIT: u64 = 150;
+
+#[derive(Default)]
+pub(super) struct PrCompareCheck {
+    pub(super) no_patch_files: Vec<Value>,
+    pub(super) no_patch_check_complete: bool,
+    pub(super) oversize: Vec<ReviewLimitExceeded>,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct ReviewLimitExceeded {
+    unit: &'static str,
+    actual: u64,
+    limit: u64,
+}
+
 pub(super) fn check_pr_patches(
     repo: &str,
     base: &str,
     head: &str,
     read: impl FnOnce(&[String]) -> Result<String, String>,
     mut warn: impl FnMut(&str),
-) -> (Value, bool) {
+) -> PrCompareCheck {
     // GitHub includes files only on the first compare page. Request a single
     // commit on that page since paging retrieves commits, not more files.
     let base = crate::required_check_policy::encode_path_segment(base);
@@ -1224,7 +1245,7 @@ pub(super) fn check_pr_patches(
             warn(&format!(
                 "warning: could not check GitHub per-file patches: {detail}"
             ));
-            return (serde_json::json!([]), false);
+            return PrCompareCheck::default();
         }
     };
 
@@ -1236,7 +1257,16 @@ pub(super) fn check_pr_patches(
     }
     let mut unclassified = 0;
     let mut missing = Vec::new();
+    let mut changed_lines = 0_u64;
+    let mut unknown_counts = 0;
     for file in files {
+        for key in ["additions", "deletions"] {
+            if let Some(count) = file.get(key).and_then(Value::as_u64) {
+                changed_lines = changed_lines.saturating_add(count);
+            } else {
+                unknown_counts += 1;
+            }
+        }
         match no_patch_file(file) {
             Ok(Some(finding)) => missing.push(finding),
             Ok(None) => {}
@@ -1254,7 +1284,35 @@ pub(super) fn check_pr_patches(
             file.filename, file.additions, file.deletions
         ));
     }
-    (serde_json::json!(missing), complete && unclassified == 0)
+    if unknown_counts != 0 {
+        warn(
+            "warning: GitHub compare omitted valid line counts for some changes. The PR size check has partial coverage.",
+        );
+    }
+    let mut oversize = Vec::new();
+    for (unit, actual, limit) in [
+        ("changed lines", changed_lines, REVIEW_LINE_LIMIT),
+        ("changed files", files.len() as u64, REVIEW_FILE_LIMIT),
+    ] {
+        if actual > limit {
+            warn(&format!(
+                "warning: GitHub compare reports at least {actual} {unit}, above the fleet reviewer limit of {limit}. Split the PR into changes under about 2,500 changed lines each and within the file limit."
+            ));
+            oversize.push(ReviewLimitExceeded {
+                unit,
+                actual,
+                limit,
+            });
+        }
+    }
+    PrCompareCheck {
+        no_patch_files: missing
+            .into_iter()
+            .map(|file| serde_json::json!(file))
+            .collect(),
+        no_patch_check_complete: complete && unclassified == 0,
+        oversize,
+    }
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> Result<String, String> {
@@ -1469,7 +1527,7 @@ mod tests {
     #[test]
     fn pr_patch_check_reports_a_non_string_patch_as_partial_coverage() {
         let mut warnings = Vec::new();
-        let (files, complete) = check_pr_patches(
+        let check = check_pr_patches(
             "o/r",
             "main",
             "head",
@@ -1483,8 +1541,11 @@ mod tests {
             },
             |warning| warnings.push(warning.to_owned()),
         );
-        assert!(!complete, "non-string patches must make coverage partial");
-        assert_eq!(files, serde_json::json!([]));
+        assert!(
+            !check.no_patch_check_complete,
+            "non-string patches must make coverage partial"
+        );
+        assert!(check.no_patch_files.is_empty());
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("1 file row(s)"), "{warnings:?}");
         assert!(warnings[0].contains("partial coverage"), "{warnings:?}");
@@ -1501,6 +1562,7 @@ mod tests {
             stacked: false,
             stacked_on: None,
             refuse_no_patch: false,
+            refuse_oversize: false,
             skip_targets: Vec::new(),
             targets: Vec::new(),
             skip_bump: Vec::new(),
