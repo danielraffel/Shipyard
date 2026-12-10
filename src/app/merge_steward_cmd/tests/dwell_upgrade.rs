@@ -242,3 +242,41 @@ fn stacked_page_keeps_its_base_on_the_first_max_level_tick_without_a_listing() {
     pass.run_with_page(&mut reload_dwell_ledger(&temp), &acts, &page);
     assert_eq!(runner.messages.borrow().len(), 1);
 }
+
+#[test]
+fn legacy_stack_entry_defers_its_first_max_level_page_until_a_base_is_known() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(&temp, vec![pr(1, None, None, &[])], vec![]);
+    pass.observation.prs.clear();
+    pass.dwell_policy.act = ActMode::Off;
+    pass.listing = Some(vec![stacked(20, "branch-7", 7)]);
+    let read = |_| {
+        let mut live = unowned_live_pr();
+        live["base"]["ref"] = json!("branch-7");
+        Ok(live)
+    };
+    pass.read_page_pr = Some(&read);
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    let acts = FakeActs::default();
+    pass.run_with_page(&mut established(), &acts, &page);
+    // The entry comes from an older ledger: it records no base.
+    forget_entry_base(&temp);
+
+    // The first maximum-level tick has no listing and no recorded base.
+    pass.listing = None;
+    pass.now += chrono::Duration::minutes(81);
+    let mut ledger = reload_dwell_ledger(&temp);
+    let outage = pass.run_with_page(&mut ledger, &acts, &page);
+    assert_eq!(outage.escalations_new, 0);
+    let entry = &ledger.dwell["owner/repo@main"].entries[&20];
+    assert_eq!(entry.escalated_level, 0, "the level was marked emitted");
+    assert!(runner.messages.borrow().is_empty());
+
+    // The listing returns: the page is queued against the observed base.
+    pass.listing = Some(vec![stacked(20, "branch-7", 7)]);
+    pass.now += chrono::Duration::minutes(1);
+    pass.run_with_page(&mut reload_dwell_ledger(&temp), &acts, &page);
+    assert_eq!(runner.messages.borrow().len(), 1);
+}

@@ -11,7 +11,12 @@ fn fork_marker_harness() -> Harness {
     let mut red_pr = pr;
     red_pr.checks = red();
     h.gh.set(red_pr);
-    h.overdue.insert(7, vec![overdue_event(HEAD_A, 1)]);
+    // The steward authorized the unowned fallback; a fork marker is no owner.
+    let mut authorized = overdue_event(HEAD_A, 1);
+    if let RelayEvent::Overdue { fallback, .. } = &mut authorized {
+        *fallback = true;
+    }
+    h.overdue.insert(7, vec![authorized]);
     h
 }
 
@@ -262,4 +267,34 @@ fn a_completed_transport_is_persisted_before_sending_the_other_batch() {
     );
     assert!(report.repos[0].errors.is_empty(), "{report:?}");
     assert_eq!(*saved.borrow(), [(1, 1), (2, 2)]);
+}
+
+#[test]
+fn fork_marker_does_not_let_a_feed_only_notice_spend_the_comment_slot() {
+    let pr = Pr::open(7);
+    let mut h = Harness::new(std::slice::from_ref(&pr), FakeCmux::default());
+    h.config.sockets = vec![String::new()];
+    h.config.comment_fallback = true;
+    h.gh.open_bodies
+        .borrow_mut()
+        .insert(7, owner_registry::render_marker(&owner(7, "m5", "FORK")));
+    // The first look tracks the fork's marker as the owner.
+    pass_with_fork(&mut h, &FakeCmux::default(), 0);
+    // A lower-level notice the steward routed to the feed only.
+    h.overdue.insert(7, vec![overdue_event(HEAD_A, 1)]);
+    pass_with_fork(&mut h, &FakeCmux::default(), 1);
+    assert!(
+        h.gh.comments.borrow().is_empty(),
+        "a feed-only notice spent the head's one comment"
+    );
+    // The steward then authorizes the fallback at the same head.
+    let mut authorized = overdue_event(HEAD_A, 3);
+    if let RelayEvent::Overdue { fallback, .. } = &mut authorized {
+        *fallback = true;
+    }
+    h.overdue.insert(7, vec![authorized]);
+    pass_with_fork(&mut h, &FakeCmux::default(), 20);
+    let comments = h.gh.comments.borrow();
+    assert_eq!(comments.len(), 1, "the authorized fallback was dropped");
+    assert!(comments[0].contains("overdue:"));
 }

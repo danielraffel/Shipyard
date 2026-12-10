@@ -531,6 +531,18 @@ pub(super) fn run(
             Err(error) => report.errors.push(error),
         }
     }
+    // A stacked page needs the base it was queued against. A tick with no
+    // open-PR listing and no recorded base (an entry from an older ledger)
+    // cannot name it, so the level stays unemitted until a tick can.
+    for row in &mut planned {
+        if row.escalate
+            && row.overdue.state == DwellState::StackedBaseMerged
+            && !stacked_base_known(input, &state, row)
+        {
+            row.escalate = false;
+            row.escalation_deferred = true;
+        }
+    }
     if input.apply {
         dwell::mark_escalated(&mut state, &planned);
     }
@@ -1520,6 +1532,16 @@ fn take_act(
         state.mark_retrigger(number, &row.overdue.head, false, true, input.now);
     }
     Ok((text, matches!(outcome, ActOutcome::Done(_))))
+}
+
+fn stacked_base_known(input: &DwellInput<'_>, state: &DwellRepoState, row: &Planned) -> bool {
+    let number = row.overdue.number;
+    input
+        .listing
+        .is_some_and(|listing| listing.iter().any(|pr| pr.number == number))
+        || state.entries.get(&number).is_some_and(|entry| {
+            entry.head.eq_ignore_ascii_case(&row.overdue.head) && entry.base_ref.is_some()
+        })
 }
 
 fn overdue_record(

@@ -368,7 +368,10 @@ fn run_repo(
             .and_then(Value::as_bool)
             == Some(true);
         // A released registration is not an owner: the delivery chain skips it.
-        let unowned_without_lead = tracked.owner.as_ref().is_none_or(|owner| owner.released)
+        // Only an owner the dwell route accepts counts: a fork's body marker
+        // is tracked but never receives a dwell notice.
+        let unowned_without_lead = dwell_owner(input, tracked, node.as_ref())
+            .is_none_or(|owner| owner.released)
             && input.config.fallbacks(repo).lead.is_none();
         let current_notices: Vec<_> = overdue
             .events
