@@ -294,7 +294,13 @@ fn judge_records<C: crate::reuse_record_store::BaseCriteria>(
 /// Whether a record's commit is in the planned base's history.
 pub(crate) fn merged_into(cwd: &Path, commit: &str, base: &str) -> bool {
     Command::new("git")
-        .args(["merge-base", "--is-ancestor", commit, base])
+        .args([
+            "--no-replace-objects",
+            "merge-base",
+            "--is-ancestor",
+            commit,
+            base,
+        ])
         .current_dir(cwd)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -454,6 +460,42 @@ mod tests {
             "0000000000000000000000000000000000000000",
             "HEAD"
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merged_into_ignores_local_replacement_refs() {
+        let repo = tempfile::tempdir().expect("repo");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8(out.stdout).expect("utf8").trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        let commit = |msg: &str| {
+            git(&[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                msg,
+            ]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let root = commit("root");
+        git(&["checkout", "-q", "--orphan", "other"]);
+        let other = commit("other");
+        assert!(!merged_into(repo.path(), &root, &other));
+        git(&["replace", "--graft", &other, &root]);
+        assert!(!merged_into(repo.path(), &root, &other));
     }
 
     #[cfg(unix)]
