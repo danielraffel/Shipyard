@@ -394,7 +394,7 @@ fn current_head_check_transport_preserves_producer_identity() {
 /// Rows below follow that real shape.
 #[cfg(unix)]
 const REST_LIST_ROWS: &str = r#"[
-{"node_id":"PR_ready","number":42,"created_at":"2026-11-24T00:13:28Z","draft":false,"base":{"ref":"main"},"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref":"feature"},"auto_merge":null,"labels":[{"name":"managed"}]},
+{"node_id":"PR_ready","number":42,"created_at":"2026-11-24T00:13:28Z","draft":false,"base":{"ref":"main"},"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref":"feature"},"auto_merge":null,"labels":[{"name":"managed"}],"body":"<!-- shipyard-owner: host=m5 surface=S -->"},
 {"node_id":"PR_draft","number":43,"draft":true,"base":{"ref":"main"},"head":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","ref":"draft"},"auto_merge":null,"labels":[]},
 {"node_id":"PR_queued","number":44,"draft":false,"base":{"ref":"main"},"head":{"sha":"cccccccccccccccccccccccccccccccccccccccc","ref":"queued"},"auto_merge":null,"labels":[]}
 ]"#;
@@ -1355,7 +1355,7 @@ fn open_pr_list_fields_carry_no_nested_or_heavy_connections() {
 
 #[cfg(unix)]
 #[test]
-fn bulk_pull_request_read_requests_the_pinned_fields_and_leaves_owner_open() {
+fn bulk_pull_request_read_omits_bodies_and_commits() {
     use crate::app::merge_steward_cmd::observation::{OPEN_PR_LIST_FIELDS, pull_requests};
     let temp = tempfile::tempdir().expect("temp");
     let root = temp.path().display().to_string();
@@ -1364,7 +1364,7 @@ fn bulk_pull_request_read_requests_the_pinned_fields_and_leaves_owner_open() {
         &format!(
             r#"
 case "$*" in
-  "pr list "*) printf '%s\n' "$*" >> '{root}/list-args'; printf '%s' '[{{"id":"PR_a","number":1,"isDraft":false,"baseRefName":"main","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRefName":"a","mergeStateStatus":"CLEAN","autoMergeRequest":null,"labels":[],"author":{{"login":"alice"}},"createdAt":"2026-11-24T00:13:28Z"}},{{"id":"PR_b","number":2,"isDraft":false,"baseRefName":"main","headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","headRefName":"b","mergeStateStatus":"CLEAN","autoMergeRequest":null,"labels":[],"author":{{"login":"bob"}}}}]' ;;
+  "pr list "*) printf '%s\n' "$*" >> '{root}/list-args'; printf '%s' '[{{"id":"PR_a","number":1,"isDraft":false,"baseRefName":"main","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRefName":"a","mergeStateStatus":"CLEAN","autoMergeRequest":null,"labels":[],"author":{{"login":"alice"}},"createdAt":"2026-11-24T00:13:28Z","body":"<!-- shipyard-owner: host=m5 surface=S -->"}},{{"id":"PR_b","number":2,"isDraft":false,"baseRefName":"main","headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","headRefName":"b","mergeStateStatus":"CLEAN","autoMergeRequest":null,"labels":[],"author":{{"login":"bob"}}}}]' ;;
   *) printf '%s' '{{}}' ;;
 esac
 "#
@@ -1378,8 +1378,8 @@ esac
             .ends_with(&format!("--json {OPEN_PR_LIST_FIELDS}")),
         "{args}"
     );
-    assert!(!args.contains("commits"), "{args}");
     assert!(!args.contains("body"), "{args}");
+    assert!(!args.contains("commits"), "{args}");
     assert_eq!(prs.len(), 2);
     assert_eq!(prs[0].owner, None, "no whence and no commits: undecided");
     assert_eq!(prs[0].fact.author.as_deref(), Some("alice"));
@@ -1774,6 +1774,26 @@ fn a_bounded_read_retry_never_outlives_the_deadline() {
         fs::read_to_string(&calls).expect("calls").lines().count(),
         1
     );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn slow_page_owner_read_uses_remaining_shared_deadline() {
+    let temp = tempfile::tempdir().expect("temp");
+    let actions = fake_gh(&temp, "sleep 30; printf '%s' '{\"body\":null}'");
+    let started = Instant::now();
+    let result = crate::app::merge_steward_cmd::cancellation::read_page_pr_before(
+        &actions,
+        "owner/repo",
+        1,
+        Some(started + Duration::from_secs(1)),
+    );
+    assert!(result.is_err());
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "{:?}",

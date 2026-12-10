@@ -242,7 +242,9 @@ steward_one() {
     # would_close, lifted or lift_failed (`structured_holds`).
     # Printed only when non-empty; an older binary or `off` prints none.
     holds=$(jq -r '[.repos[]?.prs[]? | select(.structured_hold != null) | . as $pr | .structured_hold | "#\($pr.number):\(.kind)" + (if .condition then ":" + .condition else "" end) + ":" + (.outcome | split(":")[0]) | gsub("[[:space:][:cntrl:];=,]+";"_")] | join(",")' "$out" 2>/dev/null || true)
-    echo "$stamp $repo rc=$rc $counts took=${took}s ver=$steward_ver launcher=$launcher_path invariants=$invariants red_everywhere=$red_everywhere recovery_store=$recovery_store${oldest:+ oldest=$oldest}${mq_stall:+ mq_stall=$mq_stall}${pr_stall:+ pr_stall=$pr_stall}${stall_act:+ stall_act=$stall_act}${stall_error:+ stall_error=$stall_error}${advisory_not_green:+ advisory_not_green=$advisory_not_green}${holds:+ holds=$holds}" >> "$log_dir/summary.log"
+    local page_undelivered
+    page_undelivered=$(jq -r '[.repos[]?.dwell?.overdue[]? | select(.page_undelivered != null) | "#\(.pr):level\(.level):\(.page_undelivered | gsub("[[:space:][:cntrl:];=,]+";"_"))"] | join(",")' "$out" 2>/dev/null || true)
+    echo "$stamp $repo rc=$rc $counts took=${took}s ver=$steward_ver launcher=$launcher_path invariants=$invariants red_everywhere=$red_everywhere recovery_store=$recovery_store${oldest:+ oldest=$oldest}${mq_stall:+ mq_stall=$mq_stall}${pr_stall:+ pr_stall=$pr_stall}${stall_act:+ stall_act=$stall_act}${stall_error:+ stall_error=$stall_error}${advisory_not_green:+ advisory_not_green=$advisory_not_green}${holds:+ holds=$holds}${page_undelivered:+ page_undelivered=$page_undelivered}" >> "$log_dir/summary.log"
   elif grep -q "another steward apply pass is already running" "$out.err" 2>/dev/null; then
     echo "$stamp $repo skipped=lock_busy" >> "$log_dir/summary.log"
   else
