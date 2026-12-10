@@ -15,16 +15,25 @@
 # 11-09 and a reviewer runner missing three merged fixes). The steward tick
 # calls this at its start; it acts at most every FLEET_DEPLOY_INTERVAL_S.
 #
-# Each unit installs only when its source on main differs from what is
-# installed, only after it validates, atomically (temp file and mv, so a
-# running script keeps reading the old file), with a dated backup. A unit that
-# fails validation or install is left as it was and logged as refused on
-# every run until main is fixed, so drift is visible in the tick summary.
-# This script never fails its caller and exits 0.
+# Deploy validates replacements, installs them by atomic rename, and keeps a
+# dated backup. A running script keeps reading the old file. Refusals go to
+# the tick summary and are retried on the next run.
+# A preserved pass-runner hot patch is logged as an incident and exits nonzero.
 #
 # Off switch: SHIPYARD_FLEET_DEPLOY=off.
 set -uo pipefail
 [ "${SHIPYARD_FLEET_DEPLOY:-on}" = off ] && exit 0
+
+action=""
+action_file=""
+if [ "$#" -ne 0 ]; then
+  if [ "$#" -ne 2 ] || { [ "$1" != --force-overwrite ] && [ "$1" != --retire-hot-patch ]; } || ! [[ "$2" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]]; then
+    printf 'usage: %s [--force-overwrite FILE | --retire-hot-patch FILE]\n' "$0" >&2
+    exit 2
+  fi
+  action=$1
+  action_file=$2
+fi
 
 root="${FLEET_DEPLOY_ROOT:-$HOME/.local/share/shipyard-steward/deploy}"
 log="${FLEET_DEPLOY_LOG:-$HOME/Library/Logs/shipyard-steward-tick/summary.log}"
@@ -41,13 +50,100 @@ stamp=$(date -u +%Y%m%dT%H%M%SZ)
 
 say() { echo "$stamp fleet-deploy $*" >> "$log" 2>/dev/null || true; }
 
-mkdir -p "$root" 2>/dev/null || exit 0
+if ! mkdir -p "$root" 2>/dev/null; then
+  [ -z "$action_file" ] && exit 0
+  printf 'fleet-deploy could not create the deploy directory\n' >&2
+  exit 2
+fi
+# The shell and its deploy children inherit the locked descriptor.
+lock_status=unavailable
+if { exec 9>>"$root/lock"; } 2>/dev/null; then
+  lock_status=$(/usr/bin/python3 - "$root" "$$" <<'PYLOCK'
+from datetime import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+owner = Path(sys.argv[1]) / "lock.owner"
+pid = int(sys.argv[2])
+start_format = "%a %b %d %H:%M:%S %Y"
+
+
+def started(process):
+    result = subprocess.run(
+        ["ps", "-p", str(process), "-o", "lstart="],
+        capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"},
+    )
+    if not result.returncode:
+        start = result.stdout.strip()
+        datetime.strptime(start, start_format)
+        return start
+    # ps may fail because the process exited or because inspection is denied.
+    try:
+        os.kill(process, 0)
+    except ProcessLookupError:
+        return None
+    raise ValueError("cannot read process start time")
+
+
+def acquire():
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return "held"
+
+    recovered = False
+    try:
+        prior = json.loads(owner.read_text())
+    except FileNotFoundError:
+        pass
+    else:
+        if not isinstance(prior, list) or len(prior) != 2:
+            raise ValueError("invalid lock owner")
+        old_pid, old_start = prior
+        if type(old_pid) is not int or old_pid <= 0 or not isinstance(old_start, str):
+            raise ValueError("invalid lock owner")
+        datetime.strptime(old_start, start_format)
+        if started(old_pid) == old_start:
+            return "held"
+        recovered = True
+
+    start = started(pid)
+    if start is None:
+        raise ValueError("deploy process exited")
+    with tempfile.NamedTemporaryFile(mode="w", dir=owner.parent, delete=False) as record:
+        json.dump([pid, start], record)
+    os.replace(record.name, owner)
+    return "recovered" if recovered else "acquired"
+
+
+try:
+    print(acquire())
+except (OSError, ValueError, OverflowError):
+    print("unavailable")
+PYLOCK
+  ) || lock_status=unavailable
+fi
+case "$lock_status" in
+  acquired|recovered) ;;
+  *)
+    say "unit=lock refused reason=$lock_status"
+    [ -z "$action_file" ] && exit 0
+    printf 'fleet-deploy could not acquire the deploy lock\n' >&2
+    exit 2 ;;
+esac
+trap 'rm -f "$root/lock.owner"' EXIT
+if [ "$lock_status" = recovered ]; then
+  say "unit=lock recovered reason=stale_owner"
+fi
 now=$(date +%s)
 last=$(cat "$root/last-run" 2>/dev/null || echo 0)
 case "$last" in ''|*[!0-9]*) last=0 ;; esac
-[ $((now - last)) -lt "$interval" ] && exit 0
-mkdir "$root/lock" 2>/dev/null || exit 0
-trap 'rmdir "$root/lock" 2>/dev/null' EXIT
+[ "$lock_status" = acquired ] && [ -z "$action_file" ] && [ $((now - last)) -lt "$interval" ] && exit 0
 echo "$now" > "$root/last-run"
 
 # sync_clone NAME REMOTE: a private clone at origin/main, detached. Prints HEAD.
@@ -282,6 +378,394 @@ bind_tick() {
   fi
 }
 
+install_pass_runner() {
+  /usr/bin/python3 - "$root" "$log" "$stamp" "$1" "$action" "$action_file" <<'PYPASS'
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+root, log = map(Path, sys.argv[1:3])
+stamp, rev, action, target = sys.argv[3:]
+force = target if action == "--force-overwrite" else ""
+retire = target if action == "--retire-hot-patch" else ""
+repo = root / "fleet-handbook"
+source = repo / "scripts/pass-runner"
+live = Path(os.environ.get("FLEET_PASS_LIVE") or Path.home() / ".local/share/shipyard-steward/pass-runner")
+manifest = live / ".fleet-deploy.json"
+active = live / ".fleet-deploy-active"
+generation_prefix = ".fleet-deploy-generation-"
+migration = root / "pass-runner.migrated"
+revision = root / "pass-runner.rev"
+installer = ["bash", "scripts/install-pass-runner.sh"]
+
+
+def log_line(message, visible=False):
+    line = f"{stamp} fleet-deploy {message}"
+    try:
+        with log.open("a") as out:
+            print(line, file=out)
+    except OSError:
+        visible = True
+    if visible:
+        print(line, file=sys.stderr)
+
+
+def sha(path):
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"expected a regular file at {path}")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def live_sha(path):
+    if path.is_symlink():
+        try:
+            return "symlink:" + str(path.resolve())
+        except RuntimeError as error:
+            raise ValueError(f"invalid pass-runner link at {path}") from error
+    return sha(path)
+
+
+def write_atomic(path, content):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        temp = Path(out.name)
+        try:
+            out.write(content)
+            out.close()
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def active_generation():
+    if not active.is_symlink():
+        if active.exists():
+            raise ValueError(f"expected a generation link at {active}")
+        return None
+    name = os.readlink(active)
+    if not re.fullmatch(re.escape(generation_prefix) + r"[a-zA-Z0-9_]+", name):
+        raise ValueError(f"invalid pass-runner generation: {name}")
+    path = live / name
+    if path.is_symlink() or not path.is_dir():
+        raise ValueError(f"missing pass-runner generation: {path}")
+    return path
+
+
+def alias_target(name):
+    return Path(active.name) / name
+
+
+def live_file(name):
+    path = live / name
+    if path.is_symlink():
+        target = path.parent / path.readlink()
+        if (target.name == name and target.parent.name == active.name
+                and target.parent.parent.resolve() == live.resolve()):
+            return active / name
+    return path
+
+
+def set_link(path, target):
+    with tempfile.TemporaryDirectory(prefix=".fleet-deploy-link-", dir=path.parent) as tmp:
+        link = Path(tmp) / "link"
+        link.symlink_to(target)
+        link.replace(path)
+
+
+def manifest_bytes(state):
+    return (json.dumps(state, sort_keys=True, indent=2) + "\n").encode()
+
+
+def new_generation(directory):
+    return Path(tempfile.mkdtemp(prefix=generation_prefix, dir=directory))
+
+
+def finish_aliases(generation, installed):
+    for name, digest in installed.items():
+        path = live / name
+        if (not path.exists() and not path.is_symlink() and isinstance(digest, str)
+                and re.fullmatch(r"[0-9a-f]{64}", digest) and digest == live_sha(generation / name)):
+            path.symlink_to(alias_target(name))
+
+
+def publish(candidate, generation, snapshot, recorded, baseline, installed):
+    if recorded is None:
+        write_atomic(manifest, manifest_bytes(baseline))
+        recorded = sha(manifest)
+    if not migration.exists():
+        write_atomic(migration, b"1\n")
+
+    previous_files = {**snapshot, manifest.name: recorded}
+    aliases = {}
+    for name, before in previous_files.items():
+        path = live / name
+        backing = live_file(name)
+        if live_sha(backing) != before:
+            raise ValueError(f"pass-runner file changed during deploy: {name}")
+        if backing == path and before is not None and (not before.startswith("symlink:") or name == force):
+            aliases[name] = before
+
+    bootstrap = generation is None
+    if bootstrap:
+        generation = new_generation(live)
+        generation.chmod(stat.S_IMODE(live.stat().st_mode))
+
+    # Prepare old backing entries before routing any live aliases through them.
+    for name, before in aliases.items():
+        old = generation / name
+        path = live / name
+        if before.startswith("symlink:"):
+            set_link(old, path.parent.resolve() / path.readlink())
+        else:
+            with tempfile.TemporaryDirectory(prefix=".fleet-deploy-link-", dir=generation) as tmp:
+                entry = Path(tmp) / name
+                os.link(path, entry)
+                entry.replace(old)
+
+    if bootstrap:
+        set_link(active, generation.name)
+
+    for name, before in aliases.items():
+        path = live / name
+        if live_sha(path) != before:
+            raise ValueError(f"pass-runner file changed during deploy: {name}")
+        set_link(path, alias_target(name))
+
+    for name, before in previous_files.items():
+        if live_sha(live_file(name)) != before:
+            raise ValueError(f"pass-runner file changed during deploy: {name}")
+    set_link(active, candidate.name)
+    finish_aliases(candidate, installed)
+
+
+def validate_candidate(candidate, snapshot, output):
+    installed = candidate.parent
+    set_link(installed / active.name, candidate.name)
+    for entry in candidate.iterdir():
+        if not entry.is_symlink():
+            set_link(installed / entry.name, alias_target(entry.name))
+    env = {**os.environ, "FLEET_PASS_LIVE": str(installed), "PYTHONDONTWRITEBYTECODE": "1"}
+    output.flush()
+    runner = installed / "fleet-pass.sh"
+    if runner.is_symlink():
+        # The installer suite needs source-only files. Test the runner before adding them.
+        with tempfile.TemporaryDirectory(prefix="self-test-", dir=installed.parent) as isolated:
+            test_env = env.copy()
+            for variable, name in (
+                ("HOME", "home"), ("STATE_DIR", "state"), ("FLEET_PASS_STATE", "state"),
+                ("FLEET_PASS_LOGDIR", "logs"), ("FLEET_SESSION_ROOT", "sessions"),
+            ):
+                directory = Path(isolated) / name
+                directory.mkdir(exist_ok=True)
+                test_env[variable] = str(directory)
+            run = subprocess.run(["bash", str(runner), "--selftest"], cwd=installed, env=test_env,
+                                 stdout=output, stderr=subprocess.STDOUT)
+            if run.returncode:
+                return run
+
+    # The installer discovers its tests and exclusions in the supplied source directory.
+    # Keep those inputs beside the aliases, outside the installed generation.
+    for entry in source.iterdir():
+        if (entry.suffix in {".py", ".sh", ".json"} and entry.name not in snapshot
+                and not entry.is_symlink() and entry.is_file()):
+            shutil.copy2(entry, installed / entry.name)
+    output.flush()
+    return subprocess.run(["bash", str(repo / installer[1]), "--self-test-only", str(installed)],
+                          cwd=installed, env=env, stdout=output, stderr=subprocess.STDOUT)
+
+
+def deploy():
+    if live.is_symlink() or not live.is_dir():
+        raise ValueError(f"expected a pass-runner live directory at {live}")
+    generation = active_generation()
+    recorded = live_sha(live_file(manifest.name))
+    if recorded is not None and recorded.startswith("symlink:"):
+        raise ValueError(f"expected a regular pass-runner manifest at {manifest}")
+    if recorded is None and (migration.exists() or generation is not None):
+        raise ValueError(f"pass-runner manifest missing after migration: {manifest}; restore a verified backup")
+    previous = revision.read_text().strip() if revision.exists() else ""
+    valid_name = r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*"
+    state = {"installed": {}, "hot_patches": {}, "pending": {}}
+    if recorded is not None:
+        state = json.loads(live_file(manifest.name).read_text())
+        if not isinstance(state, dict) or any(
+            not isinstance(state.get(key), dict)
+            or any(not re.fullmatch(valid_name, name) for name in state[key])
+            for key in ("installed", "hot_patches", "pending")
+        ):
+            raise ValueError("invalid pass-runner manifest")
+        previous = state.get("revision", previous)
+        if any(not isinstance(note, dict) for note in state["hot_patches"].values()):
+            raise ValueError("invalid pass-runner hot-patch notes")
+    if previous and (not isinstance(previous, str) or not re.fullmatch(r"[0-9a-f]{12,64}", previous)):
+        raise ValueError("invalid previous pass-runner revision")
+    installed, hot_patches, pending = (state[key] for key in ("installed", "hot_patches", "pending"))
+    if generation is not None:
+        finish_aliases(generation, installed)
+
+    listing = subprocess.run([*installer, "--print-lists"], cwd=repo, capture_output=True, text=True, check=True)
+    files = [line[6:] for line in listing.stdout.splitlines() if line.startswith("FILES ")]
+    if not files or len(files) != len(set(files)) or any(not re.fullmatch(valid_name, name) for name in files):
+        raise ValueError("invalid pass-runner install list")
+    if force and force not in files:
+        raise ValueError(f"--force-overwrite target is absent from the install list: {force}")
+
+    sources = {name: sha(source / name) for name in files}
+    if None in sources.values():
+        raise ValueError("pass-runner install list contains a missing source")
+    snapshot = {name: live_sha(live_file(name)) for name in dict.fromkeys([*files, *installed, *hot_patches])}
+    if retire and (retire in sources or retire not in hot_patches or snapshot[retire] is not None):
+        raise ValueError(f"--retire-hot-patch requires an incident with no upstream or live file: {retire}")
+
+    if recorded is None and not previous:
+        hot_patches.update({name: {"live": have, "source": sources[name], "baseline_unverified": True}
+                            for name, have in snapshot.items() if have is not None and have != sources[name]})
+        content = manifest_bytes(state)
+        write_atomic(manifest, content)
+        recorded = hashlib.sha256(content).hexdigest()
+        write_atomic(migration, b"1\n")
+
+    changes, preserved = {}, {}
+    for name, have in snapshot.items():
+        want = sources.get(name)
+        unverified = hot_patches.get(name, {}).get("baseline_unverified", False)
+        if name == retire:
+            installed.pop(name, None)
+        elif want is None:
+            if name in hot_patches or (have is not None and have != installed.get(name)):
+                preserved[name] = {"live": have, "source": None}
+        elif have == want and (name != force or have == installed.get(name)):
+            if name in installed:
+                installed[name] = want
+        elif have is None or name == force or have == pending.get(name) or (not unverified and have == installed.get(name)):
+            changes[name] = have
+        else:
+            preserved[name] = {"live": have, "source": want}
+        if unverified and name in preserved:
+            preserved[name]["baseline_unverified"] = True
+    state["hot_patches"] = preserved
+    state["pending"] = {}
+
+    def notes(published):
+        if published:
+            for name in sorted(hot_patches.keys() - preserved.keys()):
+                log_line(f"hot-patch cleared {name}")
+        for name, note in preserved.items():
+            detail = f"hot-patch preserved {name} live={note['live'] or 'missing'} source={note['source'] or 'removed'}"
+            log_line(detail)
+            log_line(f"INCIDENT {detail}", visible=True)
+
+    needs_alias = any(have is not None and not str(have).startswith("symlink:")
+                      and live_file(name) == live / name for name, have in snapshot.items())
+    if rev == previous and not changes and not retire and not needs_alias and live_file(manifest.name) != manifest:
+        content = manifest_bytes(state)
+        if live_sha(live_file(manifest.name)) != recorded:
+            raise ValueError(f"pass-runner manifest changed during deploy: {manifest}")
+        if hashlib.sha256(content).hexdigest() != recorded:
+            write_atomic(live_file(manifest.name), content)
+        if not revision.exists() or revision.read_text().strip() != rev:
+            write_atomic(revision, f"{rev}\n".encode())
+        notes(published=True)
+        return 1 if preserved else 0
+
+    out = root / f"pass-runner-install-{stamp}.log"
+    baseline = {**state, "installed": installed.copy(), "hot_patches": hot_patches, "pending": pending}
+    candidate = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="pass-runner-stage-", dir=root) as stage_dir, out.open("w") as output:
+            stage = Path(stage_dir)
+            run = subprocess.run(installer, cwd=repo, env={**os.environ, "FLEET_PASS_LIVE": stage_dir},
+                                 stdout=output, stderr=subprocess.STDOUT)
+            if run.returncode:
+                log_line(f"unit=pass-runner refused rev={rev} rc={run.returncode} installed={previous or 'none'} log={out}")
+                notes(published=False)
+                return 1 if preserved or action else 0
+            if any(sha(stage / name) != want for name, want in sources.items()):
+                raise ValueError(f"staged pass-runner files differ from source, log={out}")
+            staged_live = stage / live.name
+            staged_live.mkdir()
+            assembled = new_generation(staged_live)
+            for name, before in snapshot.items():
+                if live_sha(live_file(name)) != before:
+                    raise ValueError(f"pass-runner file changed during deploy: {name}")
+                if name in changes:
+                    shutil.copy2(stage / name, assembled / name)
+                    installed[name] = sources[name]
+                elif before is not None:
+                    backing = live_file(name)
+                    if not before.startswith("symlink:"):
+                        shutil.copy2(backing, assembled / name)
+                    elif backing != live / name:
+                        (assembled / name).symlink_to(backing.readlink())
+            expected = {name: sources[name] if name in changes else before for name, before in snapshot.items()}
+            expected_files = {name for name, want in expected.items() if want is not None
+                              and (not want.startswith("symlink:") or live_file(name) != live / name)}
+            state["revision"] = rev
+            content = manifest_bytes(state)
+            write_atomic(assembled / manifest.name, content)
+            run = validate_candidate(assembled, snapshot, output)
+            if run.returncode:
+                notes(published=False)
+                raise ValueError(f"assembled pass-runner self-test failed, log={out}")
+
+            if ({entry.name for entry in assembled.iterdir()} != expected_files | {manifest.name}
+                    or sha(assembled / manifest.name) != hashlib.sha256(content).hexdigest()
+                    or any(live_sha(assembled / name) != expected[name] for name in expected_files)):
+                raise ValueError(f"assembled pass-runner files changed during validation, log={out}")
+            if live_sha(live_file(manifest.name)) != recorded:
+                raise ValueError(f"pass-runner manifest changed during deploy: {manifest}")
+            for name, before in changes.items():
+                if before is not None and not str(before).startswith("symlink:"):
+                    backup = live / f"{name}.bak-{stamp}"
+                    if backup.exists():
+                        with tempfile.NamedTemporaryFile(prefix=backup.name + "-", dir=live, delete=False) as unique:
+                            backup = Path(unique.name)
+                    shutil.copy2(live_file(name), backup)
+            destination = live / assembled.name
+            destination.mkdir(mode=0o700)
+            candidate = destination
+            shutil.copytree(assembled, candidate, symlinks=True, dirs_exist_ok=True)
+            candidate.chmod(stat.S_IMODE(live.stat().st_mode))
+            publish(candidate, generation, snapshot, recorded, baseline, installed)
+        write_atomic(revision, f"{rev}\n".encode())
+        if force in changes:
+            log_line(f"pass-runner overwritten {force} live={changes[force]} source={sources[force]} reason=--force-overwrite")
+        log_line(f"unit=pass-runner installed rev={rev} from={previous or 'none'}")
+        notes(published=True)
+    finally:
+        current = active_generation()
+        if candidate is not None and candidate != current:
+            shutil.rmtree(candidate)
+        elif candidate is not None:
+            backups = sorted((p for p in live.glob(generation_prefix + "*")
+                              if p != current and p.is_dir() and not p.is_symlink()),
+                             key=lambda p: p.stat().st_mtime_ns, reverse=True)
+            for old in backups[5:]:
+                shutil.rmtree(old)
+        logs = sorted(root.glob("pass-runner-install-*.log"), reverse=True)
+        for old_log in logs[20:]:
+            old_log.unlink()
+    return 1 if preserved else 0
+
+
+try:
+    sys.exit(deploy())
+except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    log_line(f"INCIDENT unit=pass-runner refused rev={rev} reason={error}", visible=True)
+    sys.exit(2)
+PYPASS
+}
+
 if rev=$(sync_clone Shipyard "$shipyard_remote"); then
   install_file tick "$root/Shipyard/tools/steward-tick/shipyard-steward-tick.sh" "$tick_dest" "$rev"
   install_file deploy "$root/Shipyard/tools/fleet-deploy/fleet-deploy.sh" "$self_dest" "$rev"
@@ -292,20 +776,12 @@ else
   say "unit=tick refused reason=fetch_failed"
 fi
 
+pass_status=0
 if rev=$(sync_clone fleet-handbook "$handbook_remote"); then
-  installed=$(cat "$root/pass-runner.rev" 2>/dev/null || echo none)
-  if [ "$rev" != "$installed" ]; then
-    out="$root/pass-runner-install-$stamp.log"
-    if (cd "$root/fleet-handbook" && bash scripts/install-pass-runner.sh) >"$out" 2>&1; then
-      echo "$rev" > "$root/pass-runner.rev"
-      say "unit=pass-runner installed rev=$rev from=$installed"
-    else
-      say "unit=pass-runner refused rev=$rev rc=$? installed=$installed log=$out"
-    fi
-    for f in $(ls -1t "$root"/pass-runner-install-*.log 2>/dev/null | tail -n +21); do rm -f "$f"; done
-  fi
+  install_pass_runner "$rev" || pass_status=$?
 else
   say "unit=pass-runner refused reason=fetch_failed"
+  [ -z "$action_file" ] || pass_status=2
 fi
 
 # fleet-loop: the loop's modules are installed by a separate owner-step script, so
@@ -359,4 +835,4 @@ PYCONFIG
     fi
   fi
 fi
-exit 0
+exit "$pass_status"
