@@ -881,8 +881,59 @@ fn mixed_families_sources(file: &str, dir: &str) -> String {
     format!("both families_file {file:?} and families_dir {dir:?} exist in the authenticated base")
 }
 
+/// Git bytes from the authenticated base with replacement refs disabled, so a
+/// local `refs/replace/*` entry cannot change the tree or blob a recorded SHA
+/// resolves to.
+fn base_git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut full = vec!["--no-replace-objects"];
+    full.extend_from_slice(args);
+    git_bytes(cwd, &full)
+}
+
+/// One validated `ls-tree -z` record: mode, object type, full object id, name.
+struct TreeRecord<'a> {
+    mode: &'a str,
+    kind: &'a str,
+    oid: &'a str,
+    name: &'a str,
+}
+
+fn parse_tree_records<'a>(raw: &'a [u8], context: &str) -> Result<Vec<TreeRecord<'a>>, String> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let invalid = || format!("invalid tree listing for {context:?}");
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| format!("{context:?} has an entry with a non-UTF-8 name"))?;
+    let body = text.strip_suffix('\0').ok_or_else(invalid)?;
+    body.split('\0')
+        .map(|record| {
+            let (metadata, name) = record.split_once('\t').ok_or_else(invalid)?;
+            let mut fields = metadata.split(' ');
+            let (Some(mode), Some(kind), Some(oid), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return Err(invalid());
+            };
+            let mode_ok = mode.len() == 6 && mode.bytes().all(|byte| (b'0'..=b'7').contains(&byte));
+            let oid_ok =
+                matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit());
+            let kind_ok = matches!(kind, "blob" | "tree" | "commit");
+            if !mode_ok || !oid_ok || !kind_ok || name.is_empty() || name.contains('\0') {
+                return Err(invalid());
+            }
+            Ok(TreeRecord {
+                mode,
+                kind,
+                oid,
+                name,
+            })
+        })
+        .collect()
+}
+
 fn base_path_mode(cwd: &Path, sha: &str, path: &str) -> Result<Option<String>, String> {
-    let entry = git_bytes(
+    let entry = base_git_bytes(
         cwd,
         &[
             "--literal-pathspecs",
@@ -894,13 +945,12 @@ fn base_path_mode(cwd: &Path, sha: &str, path: &str) -> Result<Option<String>, S
             path,
         ],
     )?;
-    if entry.is_empty() {
-        return Ok(None);
+    let records = parse_tree_records(&entry, path)?;
+    match records.as_slice() {
+        [] => Ok(None),
+        [record] if record.name == path => Ok(Some(record.mode.to_owned())),
+        _ => Err(format!("invalid tree entry for {path:?}")),
     }
-    let mode = entry.split(|byte| *byte == b' ').next().unwrap_or_default();
-    String::from_utf8(mode.to_vec())
-        .map(Some)
-        .map_err(|_| format!("invalid tree entry for {path:?}"))
 }
 
 fn read_base_families_dir(
@@ -917,34 +967,31 @@ fn read_base_families_dir(
     if base_path_mode(cwd, sha, &legacy)?.is_some() {
         return Err(mixed_families_sources(&legacy, path));
     }
-    let tree = git_bytes(
+    let tree = base_git_bytes(
         cwd,
         &["ls-tree", "-z", "--full-tree", &format!("{sha}:{path}")],
     )?;
-    let tree = std::str::from_utf8(&tree)
-        .map_err(|_| format!("families_dir {path:?} has an entry with a non-UTF-8 name"))?;
     let mut shards = Vec::new();
-    for entry in tree.split_terminator('\0') {
-        let (metadata, name) = entry
-            .split_once('\t')
-            .ok_or_else(|| format!("invalid tree entry in families_dir {path:?}"))?;
-        let (kind, oid) = metadata
-            .rsplit_once(' ')
-            .ok_or_else(|| format!("invalid tree entry in families_dir {path:?}"))?;
-        if !matches!(kind, "100644 blob" | "100755 blob") {
+    for record in parse_tree_records(&tree, path)? {
+        if record.kind != "blob" || !matches!(record.mode, "100644" | "100755") {
             return Err(format!(
-                "families_dir entry {path}/{name} is not a regular file"
+                "families_dir entry {path}/{} is not a regular file",
+                record.name
             ));
         }
-        if name.rsplit_once('.').is_some_and(|(_, ext)| ext == "toml") {
-            shards.push((format!("{path}/{name}"), oid));
+        if record
+            .name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext == "toml")
+        {
+            shards.push((format!("{path}/{}", record.name), record.oid.to_owned()));
         }
     }
     shards.sort_unstable();
     shards
         .into_iter()
         .map(|(shard, oid)| {
-            let bytes = git_bytes(cwd, &["cat-file", "blob", oid])?;
+            let bytes = base_git_bytes(cwd, &["cat-file", "blob", &oid])?;
             let contents = String::from_utf8(bytes)
                 .map_err(|_| format!("families shard {shard:?} is not UTF-8"))?;
             Ok((shard, contents))
@@ -957,7 +1004,7 @@ fn read_base_families_dir(
 pub(crate) fn read_base_file(cwd: &Path, sha: &str, path: &str) -> Result<String, String> {
     git_required(
         cwd,
-        &["show", &format!("{sha}:{path}")],
+        &["--no-replace-objects", "show", &format!("{sha}:{path}")],
         "read selector families_file from authenticated base",
     )
     .map_err(|error| error.message)
@@ -1313,7 +1360,14 @@ mod tests {
         let legacy = families_policy(cwd, &base, "families_file = \".shipyard/equivalent.toml\"")
             .expect("legacy policy");
         assert_eq!(sharded.families, legacy.families);
-        assert_eq!(sharded.selector_policy_paths(), [".shipyard/families/**"]);
+        assert_eq!(
+            sharded.selector_policy_paths(),
+            [
+                ".shipyard/families/**",
+                ".shipyard/families",
+                ".shipyard/families.toml"
+            ]
+        );
     }
 
     #[test]
@@ -1358,6 +1412,45 @@ mod tests {
             let error =
                 families_policy(repo.path(), "HEAD", declaration).expect_err("mixed sources");
             assert!(error.contains("exist in the authenticated base"), "{error}");
+        }
+    }
+
+    #[test]
+    fn families_reads_ignore_local_replacement_refs() {
+        let repo = families_repo(&[(".shipyard/families/a.toml", &family("original"))]);
+        let cwd = repo.path();
+        let base = git_required(cwd, &["rev-parse", "HEAD"], "test base").expect("base");
+        let original =
+            git_required(cwd, &["rev-parse", "HEAD:.shipyard/families"], "tree").unwrap();
+        fs::write(cwd.join(".shipyard/families/a.toml"), family("forged")).expect("forge");
+        git_bytes(cwd, &["add", "."]).expect("stage");
+        let forged = git_required(cwd, &["write-tree"], "write tree").expect("tree");
+        let forged_tree = git_required(
+            cwd,
+            &["rev-parse", &format!("{forged}:.shipyard/families")],
+            "sub",
+        )
+        .expect("subtree");
+        git_bytes(cwd, &["replace", &original, &forged_tree]).expect("replace tree");
+        let policy = families_policy(cwd, &base, FAMILIES_DIR_DECLARATION).expect("policy");
+        assert_eq!(policy.families[0].name, "original");
+    }
+
+    #[test]
+    fn tree_listings_must_be_complete_and_well_formed() {
+        let oid = "a".repeat(40);
+        let good = format!("100644 blob {oid}\ta.toml\0");
+        assert_eq!(parse_tree_records(good.as_bytes(), "x").unwrap().len(), 1);
+        for bad in [
+            format!("100644 blob {oid}\ta.toml"),
+            format!("100644 blob {oid}\ta.toml\0100644 blob {oid}\tb.to"),
+            format!("100644 blob {}\ta.toml\0", "a".repeat(39)),
+            "100644 blob\ta.toml\0".to_owned(),
+            format!("10064x blob {oid}\ta.toml\0"),
+            format!("100644 blob {oid} extra\ta.toml\0"),
+            format!("100644 blob {oid}\t\0"),
+        ] {
+            assert!(parse_tree_records(bad.as_bytes(), "x").is_err(), "{bad:?}");
         }
     }
 

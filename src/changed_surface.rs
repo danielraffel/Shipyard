@@ -599,7 +599,15 @@ fn merge_families_file(
     }
     let contents = read_base_file(&path)?;
     let families = parse_families_file("families_file", &path, &contents)?;
-    append_families(selection, path, families)
+    // The same-stem directory is a sibling source whose presence invalidates
+    // the policy, so adding it must force the full suite too.
+    let sibling = path.strip_suffix(".toml").map(Pattern::escape);
+    let mut paths = vec![path];
+    if let Some(stem) = sibling {
+        paths.push(stem.clone());
+        paths.push(format!("{stem}/**"));
+    }
+    append_families(selection, paths, families)
 }
 
 fn merge_families_dir(
@@ -625,7 +633,15 @@ fn merge_families_dir(
     for (shard, contents) in shards {
         families.extend(parse_families_file("families shard", &shard, &contents)?);
     }
-    append_families(selection, format!("{}/**", Pattern::escape(path)), families)
+    let escaped = Pattern::escape(path);
+    // The same-stem legacy file is a sibling source whose presence invalidates
+    // the policy.
+    let paths = vec![
+        format!("{escaped}/**"),
+        escaped.clone(),
+        format!("{escaped}.toml"),
+    ];
+    append_families(selection, paths, families)
 }
 
 fn parse_families_file(
@@ -643,7 +659,7 @@ fn parse_families_file(
 
 fn append_families(
     selection: &mut toml::Table,
-    path: String,
+    source_paths: Vec<String>,
     source_families: Vec<toml::Value>,
 ) -> Result<(), String> {
     let families = selection
@@ -657,11 +673,13 @@ fn append_families(
         .or_insert_with(|| toml::Value::Array(Vec::new()))
         .as_array_mut()
         .ok_or_else(|| "policy_paths must be an array".to_owned())?;
-    if !policy_paths
-        .iter()
-        .any(|entry| entry.as_str() == Some(path.as_str()))
-    {
-        policy_paths.push(toml::Value::String(path));
+    for path in source_paths {
+        if !policy_paths
+            .iter()
+            .any(|entry| entry.as_str() == Some(path.as_str()))
+        {
+            policy_paths.push(toml::Value::String(path));
+        }
     }
     Ok(())
 }
@@ -2234,6 +2252,36 @@ mod tests {
             receipt.fallback_reason,
             Some(FallbackReason::SelectorPolicyChanged)
         );
+    }
+
+    #[test]
+    fn a_sibling_families_source_forces_the_full_suite() {
+        let file_policy =
+            policy_from_base(FAMILIES_CONFIG, "mac", base_reader(FAMILIES_FILE)).expect("policy");
+        let dir_config = FAMILIES_CONFIG.replace(
+            "families_file = \".shipyard/changed-surface-families.toml\"",
+            "families_dir = \".shipyard/changed-surface-families\"",
+        );
+        let dir_policy = policy_from_base_with_shards(
+            &dir_config,
+            "mac",
+            |_| panic!("unexpected file read"),
+            |dir| Ok(vec![(format!("{dir}/a.toml"), FAMILIES_FILE.to_owned())]),
+        )
+        .expect("policy");
+        // A same-stem directory beside the legacy file, and a same-stem file
+        // beside the shard directory, each invalidate the base policy.
+        for (policy, added) in [
+            (file_policy, ".shipyard/changed-surface-families/a.toml"),
+            (dir_policy, ".shipyard/changed-surface-families.toml"),
+        ] {
+            let receipt = plan_selection(&input(&[added]), Ok(policy)).expect("receipt");
+            assert_eq!(
+                receipt.fallback_reason,
+                Some(FallbackReason::SelectorPolicyChanged),
+                "{added}"
+            );
+        }
     }
 
     fn behind(paths: &[&str]) -> ExactHeadInput {
