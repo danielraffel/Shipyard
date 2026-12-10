@@ -1031,6 +1031,7 @@ fn git_optional(cwd: &Path, args: &[&str]) -> Option<String> {
 
 fn git_status_success(cwd: &Path, args: &[&str]) -> bool {
     Command::new("git")
+        .arg("--no-replace-objects")
         .args(args)
         .current_dir(cwd)
         .status()
@@ -1450,6 +1451,17 @@ mod tests {
         git_bytes(cwd, &["replace", &original, &forged_tree]).expect("replace tree");
         let policy = families_policy(cwd, &base, FAMILIES_DIR_DECLARATION).expect("policy");
         assert_eq!(policy.families[0].name, "original");
+        // Ancestry decisions ignore replacement refs: grafting the base onto an
+        // unrelated root must not make that root an ancestor.
+        let root = git_required(cwd, &["rev-parse", "HEAD"], "root").expect("root");
+        git_bytes(cwd, &["checkout", "-q", "--orphan", "other"]).expect("orphan");
+        git_bytes(cwd, &["commit", "-q", "--allow-empty", "-m", "other"]).expect("other");
+        let other = git_required(cwd, &["rev-parse", "HEAD"], "other").expect("other sha");
+        git_bytes(cwd, &["replace", "--graft", &other, &root]).expect("graft");
+        assert!(!git_status_success(
+            cwd,
+            &["merge-base", "--is-ancestor", &root, &other]
+        ));
         // The shared plain-`git show` readers (reuse rederivation, pre-push,
         // executable-reuse planning) ignore replacement refs as well.
         let shown =
