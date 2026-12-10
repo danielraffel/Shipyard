@@ -31,6 +31,20 @@ fn record() -> OwnerRecord {
 }
 
 #[test]
+fn a_newer_body_marker_cannot_replace_an_active_local_registration() {
+    let local = record();
+    let mut marker = local.clone();
+    marker.source = Source::BodyMarker;
+    marker.registered_at = at(8);
+    marker.host = "m3".to_owned();
+    assert_eq!(
+        reconcile_marker(Some(local.clone()), marker.clone(), at(9)),
+        local
+    );
+    assert_eq!(reconcile_marker(None, marker.clone(), at(9)), marker);
+}
+
+#[test]
 fn the_session_is_read_from_the_client_environment() {
     let claude = SessionIdentity::from_env(
         "m3".to_owned(),

@@ -22,6 +22,8 @@ pub(crate) const FROM: &str = "shipyard-relay";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CmuxResult {
     pub(crate) ok: bool,
+    pub(crate) deadline_before_launch: bool,
+    pub(crate) failed_before_launch: bool,
     pub(crate) output: String,
 }
 
@@ -29,7 +31,13 @@ pub(crate) struct CmuxResult {
 /// script the answers.
 pub(crate) trait CmuxRunner {
     /// Run `cmux <args>` on `route`, with `stdin` when given.
-    fn run(&self, route: &HostRoute, args: &[String], stdin: Option<&str>) -> CmuxResult;
+    fn run(
+        &self,
+        route: &HostRoute,
+        args: &[String],
+        stdin: Option<&str>,
+        deadline: Option<Instant>,
+    ) -> CmuxResult;
 }
 
 /// Quote `text` for a POSIX shell.
@@ -76,11 +84,18 @@ pub(crate) struct ProcessRunner {
 }
 
 impl CmuxRunner for ProcessRunner {
-    fn run(&self, route: &HostRoute, args: &[String], stdin: Option<&str>) -> CmuxResult {
+    fn run(
+        &self,
+        route: &HostRoute,
+        args: &[String],
+        stdin: Option<&str>,
+        deadline: Option<Instant>,
+    ) -> CmuxResult {
         let command_argv = command_line(route, args);
         let mut command = Command::new(&command_argv[0]);
         command.args(&command_argv[1..]);
-        let deadline = Instant::now() + self.timeout;
+        let timeout = Instant::now() + self.timeout;
+        let deadline = deadline.map_or(timeout, |deadline| deadline.min(timeout));
         let label = format!("cmux on {}", route.name);
         let result = match stdin {
             #[cfg(unix)]
@@ -94,6 +109,8 @@ impl CmuxRunner for ProcessRunner {
             Some(_) => {
                 return CmuxResult {
                     ok: false,
+                    deadline_before_launch: false,
+                    failed_before_launch: true,
                     output: "stdin delivery needs a unix host".to_owned(),
                 };
             }
@@ -105,6 +122,8 @@ impl CmuxRunner for ProcessRunner {
         match result {
             Ok(output) => CmuxResult {
                 ok: output.status.success(),
+                deadline_before_launch: false,
+                failed_before_launch: false,
                 output: format!(
                     "{}{}",
                     String::from_utf8_lossy(&output.stdout),
@@ -113,6 +132,26 @@ impl CmuxRunner for ProcessRunner {
             },
             Err(error) => CmuxResult {
                 ok: false,
+                deadline_before_launch: matches!(
+                    error,
+                    crate::process::BoundedOutputError::TimedOut {
+                        launched: false,
+                        ..
+                    }
+                ),
+                failed_before_launch: matches!(
+                    error,
+                    crate::process::BoundedOutputError::Unreadable {
+                        operation: "stdout capture"
+                            | "stderr capture"
+                            | "stdin capture"
+                            | "stdin clone"
+                            | "stdout clone"
+                            | "stderr clone"
+                            | "spawn",
+                        ..
+                    }
+                ),
                 output: error.to_string(),
             },
         }
@@ -166,6 +205,17 @@ pub(crate) fn resolve(
     address: &Address,
     routes: &mut Routes,
 ) -> Option<String> {
+    resolve_before(runner, config, local_host, address, routes, None)
+}
+
+pub(crate) fn resolve_before(
+    runner: &dyn CmuxRunner,
+    config: &RelayConfig,
+    local_host: &str,
+    address: &Address,
+    routes: &mut Routes,
+    deadline: Option<Instant>,
+) -> Option<String> {
     if !config.knows_host(&address.host, local_host) {
         return None;
     }
@@ -183,8 +233,16 @@ pub(crate) fn resolve(
         }
     }
     for socket in order {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return None;
+        }
         if runner
-            .run(&route, &probe_args(&socket, &address.surface), None)
+            .run(
+                &route,
+                &probe_args(&socket, &address.surface),
+                None,
+                deadline,
+            )
             .ok
         {
             routes.insert(key, socket.clone());
@@ -213,6 +271,49 @@ pub(crate) fn send(
     text: &str,
     routes: &mut Routes,
 ) -> Result<String, String> {
+    send_before(
+        runner,
+        config,
+        local_host,
+        address,
+        text,
+        routes,
+        SendGuard {
+            deadline: None,
+            before_send: &mut || Ok(()),
+        },
+    )
+}
+
+pub(crate) const SEND_NOT_LAUNCHED: &str = "cmux message command could not start";
+
+/// Returned only when the deadline prevents launching the send.
+pub(crate) const DEADLINE_SPENT: &str = "steward pass time budget spent";
+
+pub(crate) struct SendGuard<'a> {
+    /// One deadline for resolution and delivery.
+    pub(crate) deadline: Option<Instant>,
+    /// Runs after socket resolution, before launching the message command.
+    pub(crate) before_send: &'a mut dyn FnMut() -> Result<(), String>,
+}
+
+pub(crate) fn send_before(
+    runner: &dyn CmuxRunner,
+    config: &RelayConfig,
+    local_host: &str,
+    address: &Address,
+    text: &str,
+    routes: &mut Routes,
+    guard: SendGuard<'_>,
+) -> Result<String, String> {
+    let SendGuard {
+        deadline,
+        before_send,
+    } = guard;
+    let deadline_spent = || deadline.is_some_and(|end| Instant::now() >= end);
+    if deadline_spent() {
+        return Err(DEADLINE_SPENT.to_owned());
+    }
     if super::refuses_verdict_text(text) {
         return Err("refused: the message contains verdict text".to_owned());
     }
@@ -230,14 +331,29 @@ pub(crate) fn send(
             address.host, address.surface, address.host
         ));
     }
-    let Some(socket) = resolve(runner, config, local_host, address, routes) else {
+    let socket = resolve_before(runner, config, local_host, address, routes, deadline);
+    if deadline_spent() {
+        return Err(DEADLINE_SPENT.to_owned());
+    }
+    let Some(socket) = socket else {
         return Err(format!(
             "{}/{}: no cmux socket on {} knows this surface (session closed or moved)",
             address.host, address.surface, address.host
         ));
     };
     let route = config.route(&address.host, local_host);
-    let result = runner.run(&route, &message_args(&socket, &address.surface), Some(text));
+    let args = message_args(&socket, &address.surface);
+    before_send()?;
+    if deadline_spent() {
+        return Err(DEADLINE_SPENT.to_owned());
+    }
+    let result = runner.run(&route, &args, Some(text), deadline);
+    if result.deadline_before_launch {
+        return Err(DEADLINE_SPENT.to_owned());
+    }
+    if result.failed_before_launch {
+        return Err(SEND_NOT_LAUNCHED.to_owned());
+    }
     if result.ok {
         Ok(format!(
             "cmux {} {} via {}{}",

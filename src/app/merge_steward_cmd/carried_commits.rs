@@ -129,7 +129,9 @@ const MAX_LISTING_PAGES: usize = 20;
 /// Shared shas named in one detail line.
 const SHAS_NAMED: usize = 10;
 
-/// Every open pull request with its first commits, paged.
+/// Every open pull request with its first commits, paged. Bodies stay out of
+/// this census because one large body can fail the whole response. The dwell
+/// pager reads markers on its capped candidates.
 const OPEN_PULL_COMMITS_QUERY: &str = "query($owner:String!,$name:String!,$cursor:String){\
      repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:50,after:$cursor){\
      pageInfo{hasNextPage endCursor} nodes{number state headRefName headRefOid baseRefName \
