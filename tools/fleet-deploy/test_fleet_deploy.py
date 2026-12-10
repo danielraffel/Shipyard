@@ -41,6 +41,15 @@ if [ "${1:-}" = --print-lists ]; then
     exit 0
 fi
 [ -f "$(dirname "$0")/FAIL" ] && { echo "self-test failed" >&2; exit 3; }
+if [ "${1:-}" = --self-test-only ]; then
+    if [ -f scripts/pass-runner/check_assembly.py ]; then
+        python3 scripts/pass-runner/check_assembly.py
+    fi
+    exit 0
+fi
+if [ -f scripts/pass-runner/check_assembly.py ]; then
+    python3 scripts/pass-runner/check_assembly.py
+fi
 for f in scripts/pass-runner/*.py; do install -m 0755 "$f" "$FLEET_PASS_LIVE/"; done
 echo "$(git rev-parse --short=12 HEAD)" >> "$FIXTURE_PASS_LIVE/installs"
 """
@@ -161,12 +170,41 @@ class FleetDeployTests(unittest.TestCase):
 
     def test_first_pass_deploy_records_installed_shas(self):
         runner = self.live / "review-workspace.py"
-        runner.write_text("WORKSPACE = 0\n")
         result = self.run_deploy()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(runner.read_text(), "WORKSPACE = 1\n")
         self.assertTrue(self.manifest_path.is_file())
         self.assertEqual(self.pass_manifest()["installed"][runner.name], hashlib.sha256(runner.read_bytes()).hexdigest())
+
+    def test_first_deploy_baselines_differing_live_files_until_force_or_upstream_match(self):
+        runner = self.live / "review-workspace.py"
+        trust = self.live / "pr_trust.py"
+        for path in (runner, trust):
+            path.write_text("LOCAL = True\n")
+        baseline = hashlib.sha256(runner.read_bytes()).hexdigest()
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.pass_manifest()["installed"], {runner.name: baseline, trust.name: baseline})
+        self.assertIn(f"INCIDENT hot-patch preserved {runner.name}", result.stderr)
+        self.assertEqual(self.run_deploy().returncode, 1)
+        self.assertEqual(runner.read_text(), "LOCAL = True\n")
+        result = self.run_deploy("--force-overwrite", runner.name)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(runner.read_text(), "WORKSPACE = 1\n")
+        self.assertEqual(trust.read_text(), "LOCAL = True\n")
+        self.update_runner(trust.name, "LOCAL = True\n")
+        self.assertEqual(self.run_deploy().returncode, 0)
+        self.assertFalse(self.pass_manifest()["hot_patches"])
+
+    def test_first_deploy_force_overwrites_only_the_named_file(self):
+        runner = self.live / "review-workspace.py"
+        trust = self.live / "pr_trust.py"
+        for path in (runner, trust):
+            path.write_text("LOCAL = True\n")
+        result = self.run_deploy("--force-overwrite", runner.name)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(runner.read_text(), "WORKSPACE = 1\n")
+        self.assertEqual(trust.read_text(), "LOCAL = True\n")
 
     def test_unchanged_pass_file_is_replaced_and_recorded(self):
         self.assertEqual(self.run_deploy().returncode, 0)
@@ -234,8 +272,11 @@ class FleetDeployTests(unittest.TestCase):
         self.assertEqual(self.pass_manifest()["installed"][runner.name], hashlib.sha256(patch.encode()).hexdigest())
 
     def test_pass_guard_upgrade_uses_previous_revision_as_baseline(self):
-        self.assertEqual(self.run_deploy().returncode, 0)
-        self.manifest_path.unlink(missing_ok=True)
+        (self.t / "deploy").mkdir()
+        previous = subprocess.check_output(["git", "--git-dir", str(self.handbook), "rev-parse", "--short=12", "main"],
+                                           text=True)
+        (self.t / "deploy/pass-runner.rev").write_text(previous)
+        (self.live / "pr_trust.py").write_text("TRUST = 1\n")
         runner = self.live / "review-workspace.py"
         runner.write_text("WORKSPACE = 'local'\n")
         self.update_runner("pr_trust.py", "TRUST = 2\n")
@@ -243,6 +284,147 @@ class FleetDeployTests(unittest.TestCase):
         self.assertEqual(runner.read_text(), "WORKSPACE = 'local'\n")
         self.assertEqual((self.live / "pr_trust.py").read_text(), "TRUST = 2\n")
         self.assertEqual(result.returncode, 1, result.stderr)
+
+    def test_missing_manifest_after_partial_rollout_refuses_even_with_force(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        runner = self.live / "review-workspace.py"
+        trust = self.live / "pr_trust.py"
+        runner.write_text("WORKSPACE = 'local'\n")
+        self.update_runner(runner.name, "WORKSPACE = 2\n")
+        self.update_runner(trust.name, "TRUST = 2\n")
+        self.assertEqual(self.run_deploy().returncode, 1)
+        self.assertEqual(trust.read_text(), "TRUST = 2\n")
+        self.manifest_path.unlink()
+        self.update_runner(trust.name, "TRUST = 3\n")
+        result = self.run_deploy("--force-overwrite", runner.name)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("manifest missing after migration", result.stderr)
+        self.assertEqual(runner.read_text(), "WORKSPACE = 'local'\n")
+        self.assertEqual(trust.read_text(), "TRUST = 2\n")
+        self.assertFalse(self.manifest_path.exists())
+
+    def test_migration_marker_blocks_missing_manifest_without_a_generation_pointer(self):
+        deploy = self.t / "deploy"
+        deploy.mkdir()
+        (deploy / "pass-runner.migrated").write_text("1\n")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("manifest missing after migration", result.stderr)
+        self.assertFalse((self.live / "review-workspace.py").exists())
+
+    def test_incompatible_assembled_runner_keeps_the_previous_generation(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        runner = self.live / "review-workspace.py"
+        trust = self.live / "pr_trust.py"
+        runner.write_text("WORKSPACE = 'local'\n")
+        prior_manifest = self.manifest_path.read_bytes()
+        self.update_runner(runner.name, "WORKSPACE = 2\n")
+        self.update_runner(trust.name, "TRUST = 2\n")
+        self.update_runner("check_assembly.py",
+                           "import runpy\nfrom pathlib import Path\n"
+                           "assert runpy.run_path(str(Path(__file__).with_name('review-workspace.py')))['WORKSPACE'] == 2\n")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("assembled pass-runner self-test failed", result.stderr)
+        self.assertEqual(runner.read_text(), "WORKSPACE = 'local'\n")
+        self.assertEqual(trust.read_text(), "TRUST = 1\n")
+        self.assertFalse((self.live / "check_assembly.py").exists())
+        self.assertEqual(self.manifest_path.read_bytes(), prior_manifest)
+        result = self.run_deploy("--force-overwrite", runner.name)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(trust.read_text(), "TRUST = 2\n")
+        self.assertEqual(runner.read_text(), "WORKSPACE = 2\n")
+
+    def test_failed_publish_keeps_old_files_and_can_retry(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        state_dir = self.live / "review-claims"
+        state_dir.mkdir()
+        claim = state_dir / "claim.txt"
+        claim.write_text("in progress\n")
+        state_inode = state_dir.stat().st_ino
+        active = self.live / ".fleet-deploy-active"
+        previous = active.readlink()
+        previous_manifest = self.manifest_path.read_bytes()
+        self.update_runner("review-workspace.py", "WORKSPACE = 2\n")
+        self.update_runner("pr_trust.py", "TRUST = 2\n")
+        self.update_runner("new_helper.py", "HELPER = True\n")
+        (self.t / "sitecustomize.py").write_text(
+            "from pathlib import Path\n"
+            "replace = Path.replace\n"
+            "def fail_publish(self, target):\n"
+            "    if Path(target).name == '.fleet-deploy-active':\n"
+            "        raise OSError('injected publish failure')\n"
+            "    return replace(self, target)\n"
+            "Path.replace = fail_publish\n"
+        )
+        result = self.run_deploy(PYTHONPATH=str(self.t))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("injected publish failure", result.stderr)
+        self.assertEqual(active.readlink(), previous)
+        self.assertEqual((self.live / "pr_trust.py").read_text(), "TRUST = 1\n")
+        self.assertEqual((self.live / "review-workspace.py").read_text(), "WORKSPACE = 1\n")
+        self.assertFalse((self.live / "new_helper.py").exists())
+        self.assertEqual(self.manifest_path.read_bytes(), previous_manifest)
+        self.assertEqual(self.run_deploy().returncode, 0)
+        self.assertNotEqual(active.readlink(), previous)
+        self.assertEqual((self.live / "pr_trust.py").read_text(), "TRUST = 2\n")
+        self.assertEqual((self.live / "review-workspace.py").read_text(), "WORKSPACE = 2\n")
+        self.assertTrue((self.live / "new_helper.py").exists())
+        self.assertEqual(state_dir.stat().st_ino, state_inode)
+        self.assertEqual(claim.read_text(), "in progress\n")
+
+    def test_edit_during_validation_aborts_publication(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        runner = self.live / "review-workspace.py"
+        trust = self.live / "pr_trust.py"
+        runner.write_text("WORKSPACE = 'local'\n")
+        self.update_runner(trust.name, "TRUST = 2\n")
+        installer = FAKE_INSTALLER.replace('if [ "${1:-}" = --self-test-only ]; then',
+                                           'if [ "${1:-}" = --self-test-only ]; then\n'
+                                           '    printf "TRUST = 99\\n" > "$FIXTURE_PASS_LIVE/pr_trust.py"')
+        self.commit("fleet-handbook", "scripts/install-pass-runner.sh", installer)
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(f"pass-runner file changed during deploy: {trust.name}", result.stderr)
+        self.assertEqual(runner.read_text(), "WORKSPACE = 'local'\n")
+        self.assertEqual(trust.read_text(), "TRUST = 99\n")
+
+    def test_removed_hot_patch_incident_requires_explicit_retirement(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        runner = self.live / "review-workspace.py"
+        runner.write_text("WORKSPACE = 'local'\n")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        checkout = self.t / "fleet-handbook-work"
+        git(checkout, "rm", f"scripts/pass-runner/{runner.name}")
+        git(checkout, "commit", "-qm", "remove runner")
+        git(checkout, "push", "-q", "origin", "main")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("source=removed", result.stderr)
+        self.assertEqual(runner.read_text(), "WORKSPACE = 'local'\n")
+        self.assertEqual(self.run_deploy("--retire-hot-patch", runner.name).returncode, 2)
+        runner.unlink()
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        result = self.run_deploy("--retire-hot-patch", runner.name)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(runner.name, self.pass_manifest()["hot_patches"])
+        self.assertFalse((self.live / ".fleet-deploy-active" / runner.name).exists())
+
+    def test_lock_serializes_manual_edits_and_forced_publication(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        runner = self.live / "review-workspace.py"
+        lock = self.t / "deploy/lock"
+        lock.mkdir()
+        runner.write_text("WORKSPACE = 'local'\n")
+        result = self.run_deploy("--force-overwrite", runner.name)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("could not acquire the deploy lock", result.stderr)
+        self.assertEqual(runner.read_text(), "WORKSPACE = 'local'\n")
+        lock.rmdir()
+        self.assertEqual(self.run_deploy().returncode, 1)
+        self.assertEqual(runner.read_text(), "WORKSPACE = 'local'\n")
 
     def test_new_upstream_file_does_not_replace_a_different_local_copy(self):
         self.assertEqual(self.run_deploy().returncode, 0)

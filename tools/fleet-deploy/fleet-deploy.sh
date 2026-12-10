@@ -24,13 +24,15 @@
 set -uo pipefail
 [ "${SHIPYARD_FLEET_DEPLOY:-on}" = off ] && exit 0
 
-force_file=""
+action=""
+action_file=""
 if [ "$#" -ne 0 ]; then
-  if [ "$#" -ne 2 ] || [ "$1" != --force-overwrite ] || ! [[ "$2" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]]; then
-    printf 'usage: %s [--force-overwrite <pass-runner-file>]\n' "$0" >&2
+  if [ "$#" -ne 2 ] || { [ "$1" != --force-overwrite ] && [ "$1" != --retire-hot-patch ]; } || ! [[ "$2" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]]; then
+    printf 'usage: %s [--force-overwrite FILE | --retire-hot-patch FILE]\n' "$0" >&2
     exit 2
   fi
-  force_file=$2
+  action=$1
+  action_file=$2
 fi
 
 root="${FLEET_DEPLOY_ROOT:-$HOME/.local/share/shipyard-steward/deploy}"
@@ -49,16 +51,16 @@ stamp=$(date -u +%Y%m%dT%H%M%SZ)
 say() { echo "$stamp fleet-deploy $*" >> "$log" 2>/dev/null || true; }
 
 if ! mkdir -p "$root" 2>/dev/null; then
-  [ -z "$force_file" ] && exit 0
+  [ -z "$action_file" ] && exit 0
   printf 'fleet-deploy could not create the deploy directory\n' >&2
   exit 2
 fi
 now=$(date +%s)
 last=$(cat "$root/last-run" 2>/dev/null || echo 0)
 case "$last" in ''|*[!0-9]*) last=0 ;; esac
-[ -z "$force_file" ] && [ $((now - last)) -lt "$interval" ] && exit 0
+[ -z "$action_file" ] && [ $((now - last)) -lt "$interval" ] && exit 0
 if ! mkdir "$root/lock" 2>/dev/null; then
-  [ -z "$force_file" ] && exit 0
+  [ -z "$action_file" ] && exit 0
   printf 'fleet-deploy could not acquire the deploy lock\n' >&2
   exit 2
 fi
@@ -298,7 +300,7 @@ bind_tick() {
 }
 
 install_pass_runner() {
-  /usr/bin/python3 - "$root" "$log" "$stamp" "$1" "$force_file" <<'PYPASS'
+  /usr/bin/python3 - "$root" "$log" "$stamp" "$1" "$action" "$action_file" <<'PYPASS'
 import hashlib
 import json
 import os
@@ -311,11 +313,16 @@ import sys
 import tempfile
 
 root, log = map(Path, sys.argv[1:3])
-stamp, rev, force = sys.argv[3:]
+stamp, rev, action, target = sys.argv[3:]
+force = target if action == "--force-overwrite" else ""
+retire = target if action == "--retire-hot-patch" else ""
 repo = root / "fleet-handbook"
 source = repo / "scripts/pass-runner"
 live = Path(os.environ.get("FLEET_PASS_LIVE") or Path.home() / ".local/share/shipyard-steward/pass-runner")
 manifest = live / ".fleet-deploy.json"
+active = live / ".fleet-deploy-active"
+generation_prefix = ".fleet-deploy-generation-"
+migration = root / "pass-runner.migrated"
 revision = root / "pass-runner.rev"
 installer = ["bash", "scripts/install-pass-runner.sh"]
 
@@ -352,134 +359,247 @@ def write_atomic(path, content):
             temp.unlink(missing_ok=True)
 
 
+def active_generation():
+    if not active.is_symlink():
+        if active.exists():
+            raise ValueError(f"expected a generation link at {active}")
+        return None
+    name = os.readlink(active)
+    if not re.fullmatch(re.escape(generation_prefix) + r"[a-zA-Z0-9_]+", name):
+        raise ValueError(f"invalid pass-runner generation: {name}")
+    path = live / name
+    if path.is_symlink() or not path.is_dir():
+        raise ValueError(f"missing pass-runner generation: {path}")
+    return path
+
+
+def live_file(name):
+    path = live / name
+    if path.is_symlink() and os.readlink(path) == f"{active.name}/{name}":
+        return active / name
+    return path
+
+
+def set_link(path, target):
+    with tempfile.TemporaryDirectory(prefix=".fleet-deploy-link-", dir=live) as tmp:
+        link = Path(tmp) / "link"
+        link.symlink_to(target)
+        link.replace(path)
+
+
+def manifest_bytes(state):
+    return (json.dumps(state, sort_keys=True, indent=2) + "\n").encode()
+
+
+def new_generation():
+    return Path(tempfile.mkdtemp(prefix=generation_prefix, dir=live))
+
+
+def publish(candidate, generation, snapshot, recorded, baseline):
+    if recorded is None:
+        write_atomic(manifest, manifest_bytes(baseline))
+    if not migration.exists():
+        write_atomic(migration, b"1\n")
+
+    if generation is None:
+        generation = new_generation()
+        generation.chmod(stat.S_IMODE(live.stat().st_mode))
+        set_link(active, generation.name)
+
+    # Each alias serves the old bytes until the generation pointer moves.
+    for name, before in snapshot.items():
+        path = live / name
+        backing = live_file(name)
+        if sha(backing) != before:
+            raise ValueError(f"pass-runner file changed during deploy: {name}")
+        if backing == path and (before is not None or (candidate / name).exists()):
+            if before is None:
+                (generation / name).unlink(missing_ok=True)
+            else:
+                with tempfile.TemporaryDirectory(prefix=".fleet-deploy-link-", dir=live) as tmp:
+                    entry = Path(tmp) / name
+                    os.link(path, entry)
+                    entry.replace(generation / name)
+            set_link(path, f"{active.name}/{name}")
+    if live_file(manifest.name) == manifest:
+        shutil.copy2(manifest, generation / manifest.name)
+        set_link(manifest, f"{active.name}/{manifest.name}")
+    for name, before in snapshot.items():
+        if sha(live_file(name)) != before:
+            raise ValueError(f"pass-runner file changed during deploy: {name}")
+    candidate.chmod(stat.S_IMODE(live.stat().st_mode))
+    set_link(active, candidate.name)
+
+
 def deploy():
+    if live.is_symlink() or not live.is_dir():
+        raise ValueError(f"expected a pass-runner live directory at {live}")
+    generation = active_generation()
+    recorded = sha(live_file(manifest.name))
+    if recorded is None and (migration.exists() or generation is not None):
+        raise ValueError(f"pass-runner manifest missing after migration: {manifest}; restore a verified backup")
     previous = revision.read_text().strip() if revision.exists() else ""
     listing = subprocess.run([*installer, "--print-lists"], cwd=repo, capture_output=True, text=True, check=True)
     files = [line[6:] for line in listing.stdout.splitlines() if line.startswith("FILES ")]
-    if not files or len(files) != len(set(files)) or any(not re.fullmatch(r"[\w][\w.-]*", name) for name in files):
+    valid_name = r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*"
+    if not files or len(files) != len(set(files)) or any(not re.fullmatch(valid_name, name) for name in files):
         raise ValueError("invalid pass-runner install list")
     if force and force not in files:
         raise ValueError(f"--force-overwrite target is absent from the install list: {force}")
 
-    state = {"installed": {}, "hot_patches": {}, "pending": {}}
-    try:
-        recorded = manifest.read_text()
-    except FileNotFoundError:
-        recorded = None
-    first = recorded is None and not previous
-    if recorded is not None:
-        state = json.loads(recorded)
-        if not isinstance(state, dict) or any(not isinstance(state.get(key), dict)
-                                              for key in ("installed", "hot_patches", "pending")):
-            raise ValueError("invalid pass-runner manifest")
-    elif previous:
-        # Upgrade from the revision recorded by deploys that had no manifest.
-        if not re.fullmatch(r"[0-9a-f]{12,64}", previous):
-            raise ValueError("invalid previous pass-runner revision")
-        old_files = subprocess.check_output(
-            ["git", "ls-tree", "--name-only", f"{previous}:scripts/pass-runner"], cwd=repo, text=True
-        ).splitlines()
-        for name in files:
-            if name in old_files:
-                old = subprocess.check_output(["git", "show", f"{previous}:scripts/pass-runner/{name}"], cwd=repo)
-                state["installed"][name] = hashlib.sha256(old).hexdigest()
-    installed, hot_patches, pending = (state[key] for key in ("installed", "hot_patches", "pending"))
-
-    def save():
-        content = json.dumps(state, sort_keys=True, indent=2) + "\n"
-        if not manifest.exists() or manifest.read_text() != content:
-            write_atomic(manifest, content.encode())
-
     sources = {name: sha(source / name) for name in files}
     if None in sources.values():
         raise ValueError("pass-runner install list contains a missing source")
+    state = {"installed": {}, "hot_patches": {}, "pending": {}}
+    if recorded is not None:
+        state = json.loads(live_file(manifest.name).read_text())
+        if not isinstance(state, dict) or any(
+            not isinstance(state.get(key), dict)
+            or any(not re.fullmatch(valid_name, name) for name in state[key])
+            for key in ("installed", "hot_patches", "pending")
+        ):
+            raise ValueError("invalid pass-runner manifest")
+        previous = state.get("revision", previous)
+        if any(not isinstance(note, dict) for note in state["hot_patches"].values()):
+            raise ValueError("invalid pass-runner hot-patch notes")
+    if previous and (not isinstance(previous, str) or not re.fullmatch(r"[0-9a-f]{12,64}", previous)):
+        raise ValueError("invalid previous pass-runner revision")
+    installed, hot_patches, pending = (state[key] for key in ("installed", "hot_patches", "pending"))
+    if recorded is None and previous:
+        old_files = subprocess.check_output(
+            ["git", "ls-tree", "--name-only", f"{previous}:scripts/pass-runner"], cwd=repo, text=True
+        ).splitlines()
+        for name in sources.keys() & set(old_files):
+            old = subprocess.check_output(["git", "show", f"{previous}:scripts/pass-runner/{name}"], cwd=repo)
+            installed[name] = hashlib.sha256(old).hexdigest()
 
-    def plan():
-        changes, preserved = {}, {}
-        for name, want in sources.items():
-            have = sha(live / name)
-            if have == want:
-                installed[name] = want
-                pending.pop(name, None)
-                continue
-            # A prior deploy can stop between renaming the file and recording its SHA.
-            if have is not None and have == pending.get(name):
-                installed[name] = have
-            pending.pop(name, None)
-            if have is None or have == installed.get(name) or first or name == force:
-                changes[name] = have
-            else:
-                preserved[name] = {"live": have, "source": want}
-        return changes, preserved
+    snapshot = {name: sha(live_file(name)) for name in dict.fromkeys([*files, *installed, *hot_patches])}
+    if retire and (retire in sources or retire not in hot_patches or snapshot[retire] is not None):
+        raise ValueError(f"--retire-hot-patch requires an incident with no upstream or live file: {retire}")
 
-    def record_notes(preserved, awaiting):
-        for name in sorted(hot_patches.keys() - preserved.keys() - awaiting.keys()):
-            del hot_patches[name]
-            log_line(f"hot-patch cleared {name}")
+    if recorded is None and not previous:
+        installed.update({name: have for name, have in snapshot.items() if have is not None})
+        hot_patches.update({name: {"live": have, "source": sources[name], "baseline_unverified": True}
+                            for name, have in snapshot.items() if have is not None and have != sources[name]})
+        content = manifest_bytes(state)
+        write_atomic(manifest, content)
+        recorded = hashlib.sha256(content).hexdigest()
+        write_atomic(migration, b"1\n")
+
+    changes, preserved = {}, {}
+    for name, have in snapshot.items():
+        want = sources.get(name)
+        unverified = hot_patches.get(name, {}).get("baseline_unverified", False)
+        if name == retire:
+            installed.pop(name, None)
+        elif want is None:
+            if name in hot_patches:
+                preserved[name] = {"live": have, "source": None}
+        elif have == want:
+            installed[name] = want
+        elif have is None or name == force or have == pending.get(name) or (not unverified and have == installed.get(name)):
+            changes[name] = have
+        else:
+            preserved[name] = {"live": have, "source": want}
+        if unverified and name in preserved:
+            preserved[name]["baseline_unverified"] = True
+    state["hot_patches"] = preserved
+    state["pending"] = {}
+
+    def notes(published):
+        if published:
+            for name in sorted(hot_patches.keys() - preserved.keys()):
+                log_line(f"hot-patch cleared {name}")
         for name, note in preserved.items():
-            detail = f"hot-patch preserved {name} live={note['live']} source={note['source']}"
+            detail = f"hot-patch preserved {name} live={note['live'] or 'missing'} source={note['source'] or 'removed'}"
             log_line(detail)
             log_line(f"INCIDENT {detail}", visible=True)
-        hot_patches.update(preserved)
 
-    changes, preserved = plan()
-    if rev != previous or changes:
-        out = root / f"pass-runner-install-{stamp}.log"
-        with tempfile.TemporaryDirectory(prefix="pass-runner-stage-", dir=root) as stage_dir:
+    needs_alias = any(have is not None and live_file(name) == live / name for name, have in snapshot.items())
+    if rev == previous and not changes and not retire and not needs_alias and live_file(manifest.name) != manifest:
+        content = manifest_bytes(state)
+        if sha(live_file(manifest.name)) != recorded:
+            raise ValueError(f"pass-runner manifest changed during deploy: {manifest}")
+        if hashlib.sha256(content).hexdigest() != recorded:
+            write_atomic(live_file(manifest.name), content)
+        if not revision.exists() or revision.read_text().strip() != rev:
+            write_atomic(revision, f"{rev}\n".encode())
+        notes(published=True)
+        return 1 if preserved else 0
+
+    out = root / f"pass-runner-install-{stamp}.log"
+    baseline = {**state, "installed": installed.copy(), "hot_patches": hot_patches, "pending": pending}
+    candidate = new_generation()
+    try:
+        with tempfile.TemporaryDirectory(prefix="pass-runner-stage-", dir=root) as stage_dir, out.open("w") as output:
             stage = Path(stage_dir)
-            if not live.is_dir():
-                raise ValueError(f"pass-runner live directory does not exist: {live}")
-            with out.open("w") as output:
-                run = subprocess.run(installer, cwd=repo, env={**os.environ, "FLEET_PASS_LIVE": stage_dir},
-                                     stdout=output, stderr=subprocess.STDOUT)
-            logs = sorted(root.glob("pass-runner-install-*.log"), key=lambda path: path.name, reverse=True)
-            for old_log in logs[20:]:
-                old_log.unlink()
+            run = subprocess.run(installer, cwd=repo, env={**os.environ, "FLEET_PASS_LIVE": stage_dir},
+                                 stdout=output, stderr=subprocess.STDOUT)
             if run.returncode:
                 log_line(f"unit=pass-runner refused rev={rev} rc={run.returncode} installed={previous or 'none'} log={out}")
-                record_notes(preserved, changes)
-                if not first:
-                    save()
-                return 1 if preserved or force else 0
+                notes(published=False)
+                return 1 if preserved or action else 0
             if any(sha(stage / name) != want for name, want in sources.items()):
                 raise ValueError(f"staged pass-runner files differ from source, log={out}")
+            for name, before in snapshot.items():
+                if sha(live_file(name)) != before:
+                    raise ValueError(f"pass-runner file changed during deploy: {name}")
+                if name in changes:
+                    shutil.copy2(stage / name, candidate / name)
+                    installed[name] = sources[name]
+                elif before is not None:
+                    shutil.copy2(live_file(name), candidate / name)
+            expected = {name: sources[name] if name in changes else before for name, before in snapshot.items()}
+            if any(expected[name] != sources.get(name) for name in expected if expected[name] is not None):
+                # Keep the installer and its test fixtures at their checkout-relative paths.
+                validation = stage / "validation"
+                subprocess.run(["git", "clone", "-q", "--shared", str(repo.resolve()), str(validation)],
+                               stdout=output, stderr=subprocess.STDOUT, check=True)
+                test_source = validation / "scripts/pass-runner"
+                for entry in candidate.iterdir():
+                    shutil.copy2(entry, test_source / entry.name)
+                output.flush()
+                run = subprocess.run([*installer, "--self-test-only"], cwd=validation,
+                                     env={**os.environ, "FLEET_PASS_LIVE": stage_dir},
+                                     stdout=output, stderr=subprocess.STDOUT)
+                if run.returncode:
+                    notes(published=False)
+                    raise ValueError(f"assembled pass-runner self-test failed, log={out}")
 
-            changes, preserved = plan()
-            if first:
-                installed.update({name: have for name, have in changes.items() if have is not None})
-            record_notes(preserved, changes)
-            for name, have in changes.items():
-                dest = live / name
-                want = sources[name]
-                with tempfile.NamedTemporaryFile(prefix=f".{name}.", dir=live, delete=False) as out_file:
-                    temp = Path(out_file.name)
-                try:
-                    shutil.copy2(stage / name, temp)
-                    if sha(dest) != have:
-                        raise ValueError(f"pass-runner file changed during deploy: {name}")
-                    if have is not None:
-                        shutil.copy2(dest, live / f"{name}.bak-{stamp}")
-                    pending[name] = want
-                    save()
-                    if sha(dest) != have:
-                        raise ValueError(f"pass-runner file changed during deploy: {name}")
-                    temp.replace(dest)
-                    if name == force:
-                        log_line(f"pass-runner overwritten {name} live={have} source={want} reason=--force-overwrite")
-                    if name in hot_patches:
-                        del hot_patches[name]
-                        log_line(f"hot-patch cleared {name}")
-                    installed[name] = want
-                    pending.pop(name)
-                    save()
-                finally:
-                    temp.unlink(missing_ok=True)
-            save()
-            write_atomic(revision, f"{rev}\n".encode())
+            expected_files = {name for name, want in expected.items() if want is not None}
+            if ({entry.name for entry in candidate.iterdir()} != expected_files
+                    or any(sha(candidate / name) != expected[name] for name in expected_files)):
+                raise ValueError(f"assembled pass-runner files changed during validation, log={out}")
+            if sha(live_file(manifest.name)) != recorded:
+                raise ValueError(f"pass-runner manifest changed during deploy: {manifest}")
+            for name, before in changes.items():
+                if before is not None:
+                    backup = live / f"{name}.bak-{stamp}"
+                    if backup.exists():
+                        with tempfile.NamedTemporaryFile(prefix=backup.name + "-", dir=live, delete=False) as unique:
+                            backup = Path(unique.name)
+                    shutil.copy2(live_file(name), backup)
+            state["revision"] = rev
+            write_atomic(candidate / manifest.name, manifest_bytes(state))
+            publish(candidate, generation, snapshot, recorded, baseline)
+        write_atomic(revision, f"{rev}\n".encode())
+        if force in changes:
+            log_line(f"pass-runner overwritten {force} live={changes[force]} source={sources[force]} reason=--force-overwrite")
         log_line(f"unit=pass-runner installed rev={rev} from={previous or 'none'}")
-    else:
-        record_notes(preserved, changes)
-        save()
+        notes(published=True)
+    finally:
+        current = active_generation()
+        if candidate != current:
+            shutil.rmtree(candidate)
+        else:
+            backups = sorted((p for p in live.glob(generation_prefix + "*")
+                              if p != current and p.is_dir() and not p.is_symlink()),
+                             key=lambda p: p.stat().st_mtime_ns, reverse=True)
+            for old in backups[5:]:
+                shutil.rmtree(old)
+        logs = sorted(root.glob("pass-runner-install-*.log"), reverse=True)
+        for old_log in logs[20:]:
+            old_log.unlink()
     return 1 if preserved else 0
 
 
@@ -506,7 +626,7 @@ if rev=$(sync_clone fleet-handbook "$handbook_remote"); then
   install_pass_runner "$rev" || pass_status=$?
 else
   say "unit=pass-runner refused reason=fetch_failed"
-  [ -z "$force_file" ] || pass_status=2
+  [ -z "$action_file" ] || pass_status=2
 fi
 
 # fleet-loop: the loop's modules are installed by a separate owner-step script, so
