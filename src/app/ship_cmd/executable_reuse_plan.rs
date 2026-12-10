@@ -473,7 +473,10 @@ mod tests {
                 .output()
                 .expect("git");
             assert!(out.status.success(), "{args:?}");
-            String::from_utf8(out.stdout).expect("utf8").trim().to_owned()
+            String::from_utf8(out.stdout)
+                .expect("utf8")
+                .trim()
+                .to_owned()
         };
         git(&["init", "-q"]);
         let commit = |msg: &str| {
