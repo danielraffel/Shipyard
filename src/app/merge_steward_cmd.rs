@@ -2571,8 +2571,10 @@ pub(super) fn pr_next_action_snapshot_for_base(
     let observation = observation::observe_pull_request(actions, &settings, &base, &row)?;
     let (mut pr, merge_state, required_contexts, errors) =
         single_pr_dry_run(actions, state_dir, global_dir, &observation, number)?;
-    if let Some(advice) = next_action::red_after_repair(actions, &observation, &pr) {
-        pr.blocked.next_action = Some(advice);
+    match next_action::red_after_repair(actions, &observation, &pr) {
+        Ok(Some(advice)) => pr.blocked.next_action = Some(advice),
+        Ok(None) => {}
+        Err(status) => snapshot["repair_comment_read"] = json!(status),
     }
     let actionable = pr
         .blocked

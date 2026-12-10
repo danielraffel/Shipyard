@@ -13,12 +13,13 @@
 //! act, or the pull request is merged or closed.
 
 use chrono::{DateTime, Duration, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::blocked_on::Stall;
 use super::{PrReport, RepoObservation, observation::gh_json};
 use crate::cloud::GitHubActions;
+use crate::work_claim::{ClaimAct, claim_acts, claim_expiry};
 
 /// The opt-out hold label, released through `shipyard advance --release-hold`.
 const NO_AUTO_MERGE_LABEL: &str = crate::pr_watch::flags::HOLD_LABELS[0];
@@ -221,14 +222,27 @@ impl NextAction {
     }
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RepairCommentRead {
+    ReadFailed,
+    Truncated,
+    Invalid,
+    HeadChanged,
+}
+
 /// Attribute a red head in the single-PR snapshot, outside the scheduled pass.
 pub(super) fn red_after_repair(
     actions: &GitHubActions,
     observation: &RepoObservation,
     report: &PrReport,
-) -> Option<NextAction> {
-    report.blocked.blocked_on.strip_prefix("required_failed:")?;
-    let pr = &observation.prs.first()?.fact;
+) -> Result<Option<NextAction>, RepairCommentRead> {
+    if !report.blocked.blocked_on.starts_with("required_failed:") {
+        return Ok(None);
+    }
+    let Some(pr) = observation.prs.first().map(|observed| &observed.fact) else {
+        return Ok(None);
+    };
     let failed: std::collections::BTreeSet<_> = observation
         .required_checks
         .iter()
@@ -243,77 +257,196 @@ pub(super) fn red_after_repair(
         })
         .collect();
     if failed.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let pages = gh_json(
+    let comments = read_repair_comments(actions, &observation.repo, pr.number, &pr.head_sha)?;
+    Ok(latest_repair_owner(&comments, &pr.head_sha).map(|owner| {
+        let checks = failed.into_iter().collect::<Vec<_>>().join(", ");
+        NextAction::new(
+            Actor::Author,
+            format!(
+                "{owner}, fix the red checks on your repaired head. Failed required checks: {checks}."
+            ),
+        )
+    }))
+}
+
+const REPAIR_COMMENTS_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid comments(last:100){pageInfo{hasPreviousPage} nodes{fullDatabaseId body createdAt updatedAt lastEditedAt authorAssociation author{__typename login}}}}}}";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RepairComment {
+    full_database_id: String,
+    body: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    last_edited_at: Option<DateTime<Utc>>,
+    author_association: String,
+    author: Option<CommentAuthor>,
+}
+
+#[derive(Deserialize)]
+struct CommentAuthor {
+    #[serde(rename = "__typename")]
+    kind: String,
+    login: String,
+}
+
+impl RepairComment {
+    fn unedited(&self) -> bool {
+        self.last_edited_at.is_none() && self.created_at == self.updated_at
+    }
+
+    fn trusted_claim_author(&self) -> bool {
+        crate::head_approval::TRUSTED_ASSOCIATIONS.contains(&self.author_association.as_str())
+            || self
+                .author
+                .as_ref()
+                .is_some_and(|author| author.kind == "Bot")
+    }
+}
+
+fn read_repair_comments(
+    actions: &GitHubActions,
+    repo: &str,
+    number: u64,
+    head: &str,
+) -> Result<Vec<RepairComment>, RepairCommentRead> {
+    let (owner, name) = repo.split_once('/').ok_or(RepairCommentRead::Invalid)?;
+    let response = gh_json(
         actions,
         &[
             "api".to_owned(),
-            "--paginate".to_owned(),
-            "--slurp".to_owned(),
-            format!(
-                "repos/{}/issues/{}/comments?per_page=100",
-                observation.repo, pr.number
-            ),
+            "graphql".to_owned(),
+            "-f".to_owned(),
+            format!("query={REPAIR_COMMENTS_QUERY}"),
+            "-f".to_owned(),
+            format!("owner={owner}"),
+            "-f".to_owned(),
+            format!("name={name}"),
+            "-F".to_owned(),
+            format!("number={number}"),
         ],
         "repair comments",
     )
-    .ok()?;
-    let owner = latest_repair_owner(&pages, &pr.head_sha)?;
-    let checks = failed.into_iter().collect::<Vec<_>>().join(", ");
-    Some(NextAction::new(
-        Actor::Author,
-        format!(
-            "@{owner}, fix the red checks on your repaired head. Failed required checks: {checks}."
-        ),
-    ))
-}
-
-fn latest_repair_owner<'a>(pages: &'a Value, head: &str) -> Option<&'a str> {
-    let mut latest = None;
-    // GitHub lists issue comments in ascending ID order.
-    for page in pages.as_array()?.iter().rev() {
-        for comment in page.as_array()?.iter().rev() {
-            let line = comment.get("body")?.as_str()?.lines().next().unwrap_or("");
-            let Some(repair) = line.strip_prefix("repaired:") else {
-                continue;
-            };
-            let time = comment
-                .get("created_at")?
-                .as_str()?
-                .parse::<DateTime<Utc>>()
-                .ok()?;
-            if let Some((latest_time, latest_line, latest_owner)) = latest {
-                if time < latest_time {
-                    return Some(latest_owner);
-                }
-                if time != latest_time || line != latest_line {
-                    return None;
-                }
-            }
-            let (description, sha) = repair.strip_prefix(' ')?.rsplit_once(" at ")?;
-            if description.trim().is_empty()
-                || !crate::object_id::is_full_object_id(sha)
-                || sha != head
-            {
-                return None;
-            }
-            let owner = comment.pointer("/user/login")?.as_str()?;
-            let login = owner.strip_suffix("[bot]").unwrap_or(owner);
-            if login.is_empty()
-                || !login
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            {
-                return None;
-            }
-            if latest.is_some_and(|(_, _, latest_owner)| latest_owner != owner) {
-                return None;
-            }
-            latest = Some((time, line, owner));
+    .map_err(|_| RepairCommentRead::ReadFailed)?;
+    if response.get("errors").is_some() {
+        return Err(RepairCommentRead::ReadFailed);
+    }
+    let pr = response
+        .pointer("/data/repository/pullRequest")
+        .ok_or(RepairCommentRead::Invalid)?;
+    let observed_head = pr
+        .get("headRefOid")
+        .and_then(Value::as_str)
+        .ok_or(RepairCommentRead::Invalid)?;
+    if observed_head != head {
+        return Err(RepairCommentRead::HeadChanged);
+    }
+    match pr
+        .pointer("/comments/pageInfo/hasPreviousPage")
+        .and_then(Value::as_bool)
+    {
+        Some(false) => {}
+        Some(true) => return Err(RepairCommentRead::Truncated),
+        None => return Err(RepairCommentRead::Invalid),
+    }
+    let comments = pr
+        .pointer("/comments/nodes")
+        .and_then(Value::as_array)
+        .filter(|comments| comments.len() <= 100)
+        .ok_or(RepairCommentRead::Invalid)?;
+    let mut ordered = std::collections::BTreeMap::new();
+    for record in comments {
+        let comment: RepairComment =
+            serde_json::from_value(record.clone()).map_err(|_| RepairCommentRead::Invalid)?;
+        let id = comment
+            .full_database_id
+            .parse::<u64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or(RepairCommentRead::Invalid)?;
+        if ordered.insert(id, comment).is_some() {
+            return Err(RepairCommentRead::Invalid);
         }
     }
-    latest.map(|(_, _, owner)| owner)
+    Ok(ordered.into_values().collect())
+}
+
+fn latest_repair_owner(comments: &[RepairComment], head: &str) -> Option<String> {
+    let (repair_index, repair) = comments.iter().enumerate().rev().find(|(_, comment)| {
+        comment.unedited()
+            && comment
+                .body
+                .lines()
+                .next()
+                .is_some_and(|line| line.starts_with("repaired:"))
+    })?;
+    let line = repair.body.lines().next()?.strip_prefix("repaired: ")?;
+    let (description, sha) = line.rsplit_once(" at ")?;
+    if description.trim().is_empty() || !crate::object_id::is_full_object_id(sha) || sha != head {
+        return None;
+    }
+    if let Some(owner) = repair_claim_owner(comments, repair_index)
+        .or_else(|| repair_trailer_owner(&repair.body).map(str::to_owned))
+    {
+        return Some(format!("@{owner}"));
+    }
+    let author = repair.author.as_ref()?;
+    let login = author.login.strip_suffix("[bot]").unwrap_or(&author.login);
+    if login.is_empty()
+        || !login
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return None;
+    }
+    let suffix = if author.kind == "Bot" { "[bot]" } else { "" };
+    Some(format!("@{login}{suffix} (no claim owner)"))
+}
+
+fn repair_claim_owner(comments: &[RepairComment], repair_index: usize) -> Option<String> {
+    let mut released = std::collections::BTreeSet::new();
+    for (index, comment) in comments.iter().enumerate().rev() {
+        if !comment.unedited() || !comment.trusted_claim_author() {
+            continue;
+        }
+        for act in claim_acts(&comment.body).into_iter().rev() {
+            match act {
+                ClaimAct::Release { owner: Some(owner) } => {
+                    released.insert(owner);
+                }
+                ClaimAct::Release { owner: None } => return None,
+                ClaimAct::Claim { owner, until }
+                    if index < repair_index
+                        && valid_repair_owner(&owner)
+                        && claim_expiry(&until).is_some()
+                        && !released.contains(&owner) =>
+                {
+                    return Some(owner);
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn repair_trailer_owner(body: &str) -> Option<&str> {
+    let trailer = body.trim_end().lines().next_back()?;
+    let (session, agent) = trailer
+        .strip_prefix("<!-- session: ")?
+        .strip_suffix(" -->")?
+        .split_once(" agent: ")?;
+    (!session.is_empty() && !session.chars().any(char::is_whitespace) && valid_repair_owner(agent))
+        .then_some(agent)
+}
+
+fn valid_repair_owner(owner: &str) -> bool {
+    (1..=64).contains(&owner.len())
+        && owner
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._/-".contains(&byte))
 }
 
 /// What the row's next action is derived from.
