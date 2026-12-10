@@ -11,7 +11,7 @@ private clones under `~/.local/share/shipyard-steward/deploy/` and installs:
 | --- | --- | --- | --- |
 | `tick` | `tools/steward-tick/shipyard-steward-tick.sh` | `~/.local/libexec/shipyard-steward-tick.sh` | `bash -n` |
 | `deploy` | `tools/fleet-deploy/fleet-deploy.sh` | `~/.local/libexec/shipyard-fleet-deploy.sh` | `bash -n` |
-| `pass-runner` | fleet-handbook `scripts/pass-runner` | `~/.local/share/shipyard-steward/pass-runner` | fleet-handbook's `install-pass-runner.sh` tests the staged source and any assembled tree that differs |
+| `pass-runner` | fleet-handbook `scripts/pass-runner` | `~/.local/share/shipyard-steward/pass-runner` | fleet-handbook's `install-pass-runner.sh` tests the staged source and assembled changes. Deploy runs the runner self-test in the installed layout |
 | `fleet-loop` | fleet-handbook `scripts/fleet-loop` and `scripts/pass-runner/pr_trust.py` | the live fleet-loop directory | fleet-handbook's `install-fleet-loop.sh` (self-tests first). Runs only on a host that already has `~/.config/fleet-loop/config.json`; the installer keeps that file, and the mode (`--backup-for <primary_host>` for a backup host) and `--webhook` (when the webhook agent is installed) are read back from the host. Runs last, bounded by `FLEET_DEPLOY_FLEET_LOOP_TIMEOUT_S`; it changes only when the source tree hashes change |
 | `launcher` | a signed bundle staged at `~/.local/share/shipyard/launcher/staged/ShipyardLauncher.app` (macOS only) | `~/.local/libexec/ShipyardLauncher.app` | `tools/shipyard-launcher/shipyard-launcher-check --verify-bundle` on the staged bundle and again on the copy: Developer ID by the pinned team, the launcher's bundle identifier, notarized, and a CFBundleVersion at or above the highest installed; then `--activate` once the owner's grant is in place |
 
@@ -41,6 +41,8 @@ after migration, deploy refuses until an operator restores a verified manifest.
 
 A live file that differs from both its installed hash and upstream is a hot
 patch. Deploy preserves it, reports an `INCIDENT` with both hashes, and exits 1.
+An unmanaged symlink also raises an incident. Force overwrite replaces the link
+without writing to its target.
 When upstream matches the live file, deploy updates the hash and clears the
 incident. If upstream removes the file, the incident persists. After saving a
 copy of the patch and removing the live file, use `--retire-hot-patch FILE`.
@@ -49,7 +51,8 @@ list and the live path.
 
 Deploy stages the installed files and preserved hot patches together. If this
 tree differs from upstream, the installer runs its self-tests against the
-assembled files in a private checkout. A failed test leaves the current
+assembled files in a private checkout. Deploy also runs the runner self-test
+with only the candidate files in scope. A failed test leaves the current
 generation active. Live script paths point through `.fleet-deploy-active`,
 which changes by atomic rename. Runner state stays in the live directory.
 Deploy keeps up to five previous generations and saves a per-file backup

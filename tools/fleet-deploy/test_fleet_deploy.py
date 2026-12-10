@@ -37,11 +37,12 @@ FAKE_INSTALLER = """#!/bin/bash
 # Stand-in for fleet-handbook's install-pass-runner.sh.
 set -e
 if [ "${1:-}" = --print-lists ]; then
-    for f in scripts/pass-runner/*.py; do printf 'FILES %s\\n' "${f##*/}"; done
+    for f in scripts/pass-runner/*.{py,sh}; do [ -f "$f" ] || continue; printf 'FILES %s\\n' "${f##*/}"; done
     exit 0
 fi
 [ -f "$(dirname "$0")/FAIL" ] && { echo "self-test failed" >&2; exit 3; }
 if [ "${1:-}" = --self-test-only ]; then
+    bash scripts/pass-runner/fleet-pass.sh --selftest
     if [ -f scripts/pass-runner/check_assembly.py ]; then
         python3 scripts/pass-runner/check_assembly.py
     fi
@@ -50,7 +51,7 @@ fi
 if [ -f scripts/pass-runner/check_assembly.py ]; then
     python3 scripts/pass-runner/check_assembly.py
 fi
-for f in scripts/pass-runner/*.py; do install -m 0755 "$f" "$FLEET_PASS_LIVE/"; done
+for f in scripts/pass-runner/*.{py,sh}; do [ -f "$f" ] || continue; install -m 0755 "$f" "$FLEET_PASS_LIVE/"; done
 echo "$(git rev-parse --short=12 HEAD)" >> "$FIXTURE_PASS_LIVE/installs"
 """
 
@@ -87,6 +88,7 @@ class FleetDeployTests(unittest.TestCase):
             "scripts/fleet-loop/install-fleet-loop.sh": FAKE_LOOP_INSTALLER,
             "scripts/fleet-loop/fleet_loop.py": "print(1)\n",
             "scripts/pass-runner/pr_trust.py": "TRUST = 1\n",
+            "scripts/pass-runner/fleet-pass.sh": '[[ "$1" = --selftest ]] && echo "SELFTEST OK"\n',
             "scripts/pass-runner/review-workspace.py": "WORKSPACE = 1\n",
         })
         self.tick_dest = t / "libexec" / "shipyard-steward-tick.sh"
@@ -184,7 +186,9 @@ class FleetDeployTests(unittest.TestCase):
         baseline = hashlib.sha256(runner.read_bytes()).hexdigest()
         result = self.run_deploy()
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertEqual(self.pass_manifest()["installed"], {runner.name: baseline, trust.name: baseline})
+        installed = self.pass_manifest()["installed"]
+        self.assertEqual(installed[runner.name], baseline)
+        self.assertEqual(installed[trust.name], baseline)
         self.assertIn(f"INCIDENT hot-patch preserved {runner.name}", result.stderr)
         self.assertEqual(self.run_deploy().returncode, 1)
         self.assertEqual(runner.read_text(), "LOCAL = True\n")
@@ -335,6 +339,22 @@ class FleetDeployTests(unittest.TestCase):
         self.assertEqual(trust.read_text(), "TRUST = 2\n")
         self.assertEqual(runner.read_text(), "WORKSPACE = 2\n")
 
+    def test_checkout_only_helper_cannot_satisfy_installed_smoke_test(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        runner = self.live / "fleet-pass.sh"
+        active = self.live / ".fleet-deploy-active"
+        prior_generation = active.readlink()
+        prior_manifest = self.manifest_path.read_bytes()
+        runner.write_text('test -f "$(dirname "$0")/checkout-only.txt" && echo "SELFTEST OK"\n')
+        self.update_runner("checkout-only.txt", "source fixture\n")
+        self.update_runner("pr_trust.py", "TRUST = 2\n")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("installed pass-runner smoke test failed", result.stderr)
+        self.assertEqual(active.readlink(), prior_generation)
+        self.assertEqual(self.manifest_path.read_bytes(), prior_manifest)
+        self.assertEqual((self.live / "pr_trust.py").read_text(), "TRUST = 1\n")
+
     def test_failed_publish_keeps_old_files_and_can_retry(self):
         self.assertEqual(self.run_deploy().returncode, 0)
         state_dir = self.live / "review-claims"
@@ -411,6 +431,42 @@ class FleetDeployTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn(runner.name, self.pass_manifest()["hot_patches"])
         self.assertFalse((self.live / ".fleet-deploy-active" / runner.name).exists())
+
+    def test_unmanaged_symlink_is_preserved_until_forced(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        runner = self.live / "review-workspace.py"
+        target = self.t / "outside-runner.py"
+        target.write_text("OUTSIDE = True\n")
+        runner.unlink()
+        runner.symlink_to("../outside-runner.py")
+        self.update_runner(runner.name, "WORKSPACE = 2\n")
+        self.update_runner("pr_trust.py", "TRUST = 2\n")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual((self.live / "pr_trust.py").read_text(), "TRUST = 2\n")
+        self.assertEqual(runner.readlink(), pathlib.Path("../outside-runner.py"))
+        self.assertEqual(runner.resolve(), target)
+        self.assertEqual(target.read_text(), "OUTSIDE = True\n")
+        self.assertIn("hot-patch preserved review-workspace.py", result.stderr)
+        result = self.run_deploy("--force-overwrite", runner.name)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(runner.is_symlink())
+        self.assertNotEqual(runner.resolve(), target)
+        self.assertEqual(runner.read_text(), "WORKSPACE = 2\n")
+        self.assertEqual(target.read_text(), "OUTSIDE = True\n")
+
+    def test_removed_upstream_edit_creates_an_incident(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        runner = self.live / "review-workspace.py"
+        runner.write_text("WORKSPACE = 'local'\n")
+        checkout = self.t / "fleet-handbook-work"
+        git(checkout, "rm", f"scripts/pass-runner/{runner.name}")
+        git(checkout, "commit", "-qm", "remove runner")
+        git(checkout, "push", "-q", "origin", "main")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("source=removed", result.stderr)
+        self.assertIn(runner.name, self.pass_manifest()["hot_patches"])
 
     def test_lock_serializes_manual_edits_and_forced_publication(self):
         self.assertEqual(self.run_deploy().returncode, 0)

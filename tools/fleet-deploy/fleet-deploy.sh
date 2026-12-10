@@ -348,6 +348,19 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+link_prefix = "symlink:"
+
+
+def live_fingerprint(path):
+    if path.is_symlink():
+        return link_prefix + os.readlink(path)
+    return sha(path)
+
+
+def is_link(fingerprint):
+    return fingerprint is not None and fingerprint.startswith(link_prefix)
+
+
 def write_atomic(path, content):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
         temp = Path(out.name)
@@ -406,26 +419,36 @@ def publish(candidate, generation, snapshot, recorded, baseline):
         generation.chmod(stat.S_IMODE(live.stat().st_mode))
         set_link(active, generation.name)
 
-    # Each alias serves the old bytes until the generation pointer moves.
+    # Each alias serves the old entry until the generation pointer moves.
+    snapshot = snapshot.copy()
     for name, before in snapshot.items():
         path = live / name
         backing = live_file(name)
-        if sha(backing) != before:
+        if live_fingerprint(backing) != before:
             raise ValueError(f"pass-runner file changed during deploy: {name}")
-        if backing == path and (before is not None or (candidate / name).exists()):
-            if before is None:
-                (generation / name).unlink(missing_ok=True)
-            else:
-                with tempfile.TemporaryDirectory(prefix=".fleet-deploy-link-", dir=live) as tmp:
-                    entry = Path(tmp) / name
-                    os.link(path, entry)
-                    entry.replace(generation / name)
-            set_link(path, f"{active.name}/{name}")
+        if backing != path or (is_link(before) and not (candidate / name).exists()):
+            continue
+        if before is None:
+            if not (candidate / name).exists():
+                continue
+            (generation / name).unlink(missing_ok=True)
+        elif is_link(before):
+            link_target = before[len(link_prefix):]
+            if not os.path.isabs(link_target):
+                link_target = "../" + link_target
+            set_link(generation / name, link_target)
+            snapshot[name] = link_prefix + link_target
+        else:
+            with tempfile.TemporaryDirectory(prefix=".fleet-deploy-link-", dir=live) as tmp:
+                entry = Path(tmp) / name
+                os.link(path, entry)
+                entry.replace(generation / name)
+        set_link(path, f"{active.name}/{name}")
     if live_file(manifest.name) == manifest:
         shutil.copy2(manifest, generation / manifest.name)
         set_link(manifest, f"{active.name}/{manifest.name}")
     for name, before in snapshot.items():
-        if sha(live_file(name)) != before:
+        if live_fingerprint(live_file(name)) != before:
             raise ValueError(f"pass-runner file changed during deploy: {name}")
     candidate.chmod(stat.S_IMODE(live.stat().st_mode))
     set_link(active, candidate.name)
@@ -473,7 +496,7 @@ def deploy():
             old = subprocess.check_output(["git", "show", f"{previous}:scripts/pass-runner/{name}"], cwd=repo)
             installed[name] = hashlib.sha256(old).hexdigest()
 
-    snapshot = {name: sha(live_file(name)) for name in dict.fromkeys([*files, *installed, *hot_patches])}
+    snapshot = {name: live_fingerprint(live_file(name)) for name in dict.fromkeys([*files, *installed, *hot_patches])}
     if retire and (retire in sources or retire not in hot_patches or snapshot[retire] is not None):
         raise ValueError(f"--retire-hot-patch requires an incident with no upstream or live file: {retire}")
 
@@ -493,11 +516,12 @@ def deploy():
         if name == retire:
             installed.pop(name, None)
         elif want is None:
-            if name in hot_patches:
+            if name in hot_patches or (have is not None and have != installed.get(name)):
                 preserved[name] = {"live": have, "source": None}
         elif have == want:
             installed[name] = want
-        elif have is None or name == force or have == pending.get(name) or (not unverified and have == installed.get(name)):
+        elif (have is None or name == force or (not is_link(have)
+              and (have == pending.get(name) or (not unverified and have == installed.get(name))))):
             changes[name] = have
         else:
             preserved[name] = {"live": have, "source": want}
@@ -515,7 +539,8 @@ def deploy():
             log_line(detail)
             log_line(f"INCIDENT {detail}", visible=True)
 
-    needs_alias = any(have is not None and live_file(name) == live / name for name, have in snapshot.items())
+    needs_alias = any(have is not None and not is_link(have)
+                      and live_file(name) == live / name for name, have in snapshot.items())
     if rev == previous and not changes and not retire and not needs_alias and live_file(manifest.name) != manifest:
         content = manifest_bytes(state)
         if sha(live_file(manifest.name)) != recorded:
@@ -541,23 +566,25 @@ def deploy():
                 return 1 if preserved or action else 0
             if any(sha(stage / name) != want for name, want in sources.items()):
                 raise ValueError(f"staged pass-runner files differ from source, log={out}")
+            expected = {}
             for name, before in snapshot.items():
-                if sha(live_file(name)) != before:
+                backing = live_file(name)
+                if live_fingerprint(backing) != before:
                     raise ValueError(f"pass-runner file changed during deploy: {name}")
                 if name in changes:
                     shutil.copy2(stage / name, candidate / name)
-                    installed[name] = sources[name]
-                elif before is not None:
-                    shutil.copy2(live_file(name), candidate / name)
-            expected = {name: sources[name] if name in changes else before for name, before in snapshot.items()}
-            if any(expected[name] != sources.get(name) for name in expected if expected[name] is not None):
-                # Keep the installer and its test fixtures at their checkout-relative paths.
+                    installed[name] = expected[name] = sources[name]
+                elif before is not None and (not is_link(before) or backing != live / name):
+                    shutil.copy2(backing, candidate / name, follow_symlinks=False)
+                    expected[name] = before
+            if expected != sources:
                 validation = stage / "validation"
                 subprocess.run(["git", "clone", "-q", "--shared", str(repo.resolve()), str(validation)],
                                stdout=output, stderr=subprocess.STDOUT, check=True)
                 test_source = validation / "scripts/pass-runner"
                 for entry in candidate.iterdir():
-                    shutil.copy2(entry, test_source / entry.name)
+                    if not entry.is_symlink():
+                        shutil.copy2(entry, test_source / entry.name)
                 output.flush()
                 run = subprocess.run([*installer, "--self-test-only"], cwd=validation,
                                      env={**os.environ, "FLEET_PASS_LIVE": stage_dir},
@@ -566,14 +593,35 @@ def deploy():
                     notes(published=False)
                     raise ValueError(f"assembled pass-runner self-test failed, log={out}")
 
-            expected_files = {name for name, want in expected.items() if want is not None}
-            if ({entry.name for entry in candidate.iterdir()} != expected_files
-                    or any(sha(candidate / name) != expected[name] for name in expected_files)):
+            smoke = stage / "installed"
+            smoke.mkdir()
+            for entry in candidate.iterdir():
+                if not entry.is_symlink():
+                    shutil.copy2(entry, smoke / entry.name)
+            smoke_home = stage / "smoke-home"
+            smoke_home.mkdir()
+            smoke_env = {**os.environ, "HOME": str(smoke_home), "FLEET_PASS_LIVE": str(smoke),
+                         "STATE_DIR": str(smoke_home / "state"),
+                         "FLEET_PASS_STATE": str(smoke_home / "state"),
+                         "FLEET_PASS_LOGDIR": str(smoke_home / "logs"),
+                         "FLEET_SESSION_ROOT": str(smoke_home / "sessions")}
+            smoke_env.pop("PYTHONPATH", None)
+            for path in ("state", "logs", "sessions"):
+                (smoke_home / path).mkdir()
+            run = subprocess.run(["bash", "fleet-pass.sh", "--selftest"], cwd=smoke,
+                                 env=smoke_env, capture_output=True, text=True)
+            output.write(run.stdout + run.stderr)
+            if run.returncode or run.stdout.splitlines()[-1:] != ["SELFTEST OK"]:
+                notes(published=False)
+                raise ValueError(f"installed pass-runner smoke test failed, log={out}")
+
+            if ({entry.name for entry in candidate.iterdir()} != set(expected)
+                    or any(live_fingerprint(candidate / name) != want for name, want in expected.items())):
                 raise ValueError(f"assembled pass-runner files changed during validation, log={out}")
             if sha(live_file(manifest.name)) != recorded:
                 raise ValueError(f"pass-runner manifest changed during deploy: {manifest}")
             for name, before in changes.items():
-                if before is not None:
+                if before is not None and not is_link(before):
                     backup = live / f"{name}.bak-{stamp}"
                     if backup.exists():
                         with tempfile.NamedTemporaryFile(prefix=backup.name + "-", dir=live, delete=False) as unique:
