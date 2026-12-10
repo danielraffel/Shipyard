@@ -298,3 +298,36 @@ fn fork_marker_does_not_let_a_feed_only_notice_spend_the_comment_slot() {
     assert_eq!(comments.len(), 1, "the authorized fallback was dropped");
     assert!(comments[0].contains("overdue:"));
 }
+
+#[test]
+fn surface_less_owner_does_not_let_a_feed_only_notice_spend_the_comment_slot() {
+    let pr = Pr::open(7);
+    let mut h = Harness::new(std::slice::from_ref(&pr), FakeCmux::default());
+    h.config.sockets = vec![String::new()];
+    h.config.comment_fallback = true;
+    // A same-repo registration with no cmux surface: the delivery chain skips
+    // its owner route, so it is no owner for the no-lead dwell filter.
+    let mut surface_less = owner(7, "m5", "SURFACE");
+    surface_less.surface = None;
+    h.gh.open_bodies
+        .borrow_mut()
+        .insert(7, owner_registry::render_marker(&surface_less));
+    h.pass(0, Mode::Send);
+    // A lower-level notice the steward routed to the feed only.
+    h.overdue.insert(7, vec![overdue_event(HEAD_A, 1)]);
+    h.pass(1, Mode::Send);
+    assert!(
+        h.gh.comments.borrow().is_empty(),
+        "a feed-only notice spent the head's one comment"
+    );
+    // The steward then authorizes the fallback at the same head.
+    let mut authorized = overdue_event(HEAD_A, 3);
+    if let RelayEvent::Overdue { fallback, .. } = &mut authorized {
+        *fallback = true;
+    }
+    h.overdue.insert(7, vec![authorized]);
+    h.pass(20, Mode::Send);
+    let comments = h.gh.comments.borrow();
+    assert_eq!(comments.len(), 1, "the authorized fallback was dropped");
+    assert!(comments[0].contains("overdue:"));
+}

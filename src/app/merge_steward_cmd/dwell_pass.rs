@@ -534,13 +534,26 @@ pub(super) fn run(
     // A stacked page needs the base it was queued against. A tick with no
     // open-PR listing and no recorded base (an entry from an older ledger)
     // cannot name it, so the level stays unemitted until a tick can.
-    for row in &mut planned {
-        if row.escalate
-            && row.overdue.state == DwellState::StackedBaseMerged
+    let base_less = |row: &Planned| {
+        row.overdue.state == DwellState::StackedBaseMerged
             && !stacked_base_known(input, &state, row)
-        {
+    };
+    for row in &mut planned {
+        if row.escalate && base_less(row) {
             row.escalate = false;
             row.escalation_deferred = true;
+            // The slot goes back to the next overdue row, not to the outage.
+            escalations_left += 1;
+        }
+    }
+    for row in &mut planned {
+        if escalations_left == 0 {
+            break;
+        }
+        if row.escalation_deferred && !row.escalate && !base_less(row) {
+            row.escalate = true;
+            row.escalation_deferred = false;
+            escalations_left -= 1;
         }
     }
     if input.apply {

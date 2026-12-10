@@ -280,3 +280,43 @@ fn legacy_stack_entry_defers_its_first_max_level_page_until_a_base_is_known() {
     pass.run_with_page(&mut reload_dwell_ledger(&temp), &acts, &page);
     assert_eq!(runner.messages.borrow().len(), 1);
 }
+
+#[test]
+fn base_less_stack_entry_does_not_hold_an_escalation_slot_during_a_listing_outage() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(&temp, vec![pr(1, None, None, &[])], vec![]);
+    pass.observation.prs.clear();
+    pass.dwell_policy.act = ActMode::Off;
+    pass.dwell_policy.max_escalations_per_pass = 1;
+    pass.listing = Some(vec![stacked(20, "branch-7", 7), stacked(22, "branch-7", 7)]);
+    let read = |_| {
+        let mut live = unowned_live_pr();
+        live["base"]["ref"] = json!("branch-7");
+        Ok(live)
+    };
+    pass.read_page_pr = Some(&read);
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    let acts = FakeActs::default();
+    pass.run_with_page(&mut established(), &acts, &page);
+    // #20 comes from an older ledger and records no base; #22 does.
+    forget_entry_base(&temp);
+
+    pass.listing = None;
+    pass.now += chrono::Duration::minutes(81);
+    let mut ledger = reload_dwell_ledger(&temp);
+    let outage = pass.run_with_page(&mut ledger, &acts, &page);
+    let entries = &ledger.dwell["owner/repo@main"].entries;
+    assert_eq!(
+        entries[&20].escalated_level, 0,
+        "the base-less row escalated"
+    );
+    assert!(
+        entries[&22].escalated_level > 0,
+        "the base-less row kept the slot from #22"
+    );
+    assert_eq!(outage.escalations_new, 1);
+    let row = outage.overdue.iter().find(|row| row.pr == 20).unwrap();
+    assert!(row.escalation_deferred);
+}

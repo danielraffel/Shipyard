@@ -367,11 +367,12 @@ fn run_repo(
             .and_then(|n| n.get("isDraft"))
             .and_then(Value::as_bool)
             == Some(true);
-        // A released registration is not an owner: the delivery chain skips it.
+        // A released registration, or one with no cmux surface, is not an owner: the
+        // delivery chain skips its owner route.
         // Only an owner the dwell route accepts counts: a fork's body marker
         // is tracked but never receives a dwell notice.
         let unowned_without_lead = dwell_owner(input, tracked, node.as_ref())
-            .is_none_or(|owner| owner.released)
+            .is_none_or(|owner| owner.released || owner.surface.is_none())
             && input.config.fallbacks(repo).lead.is_none();
         let current_notices: Vec<_> = overdue
             .events
