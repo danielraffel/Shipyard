@@ -95,6 +95,78 @@ fn green_rollup() -> String {
 
 #[cfg(unix)]
 #[test]
+fn repaired_head_advice_requires_a_current_comment_and_failed_required_checks() {
+    let current = format!("repaired: restore runner setup at {HEAD}");
+    let older = format!("repaired: restore runner setup at {}", "b".repeat(40));
+    let malformed = format!("repaired: restore runner setup at {HEAD} needs re-review");
+    let abbreviated = format!("repaired: restore runner setup at {}", &HEAD[..12]);
+    for (case, conclusion, newest, latest_at, owner_expected) in [
+        ("red", "FAILURE", current.as_str(), "10:01:00", true),
+        ("green", "SUCCESS", current.as_str(), "10:01:00", false),
+        ("older head", "FAILURE", older.as_str(), "10:01:00", false),
+        (
+            "malformed",
+            "FAILURE",
+            malformed.as_str(),
+            "10:01:00",
+            false,
+        ),
+        (
+            "abbreviated",
+            "FAILURE",
+            abbreviated.as_str(),
+            "10:01:00",
+            false,
+        ),
+        ("tied", "FAILURE", current.as_str(), "10:00:00", false),
+    ] {
+        let temp = tempfile::tempdir().expect("temp");
+        let rollup = format!(
+            "{},{},{}",
+            check("macos", conclusion, "2026-11-01T10:05:00Z"),
+            check("review-verdict", "SUCCESS", "2026-11-01T10:05:00Z"),
+            check("advisory", "FAILURE", "2026-11-01T10:05:00Z")
+        );
+        let row = pr_row("OPEN", "main", "CLEAN", 3, &rollup);
+        let comments = json!([[
+            {"id": 6_133_406_039_u64, "user": {"login": "earlier-repairer"}, "body": current,
+             "created_at": "2026-11-01T10:00:00Z"},
+            {"id": 6_133_406_040_u64, "user": {"login": "repairer"}, "body": newest,
+             "created_at": format!("2026-11-01T{latest_at}Z")},
+            {"id": 6_133_406_041_u64, "user": {"login": "observer"}, "body": "Watching CI",
+             "created_at": "2026-11-01T10:02:00Z"}
+        ]])
+        .to_string();
+        let body = script(&temp.path().join("calls"), &row, &comments, "");
+        let (snapshot, calls) = read_snapshot(&temp, &body);
+        let action = snapshot["next_action"]["action"].as_str().expect("action");
+        if owner_expected {
+            assert_eq!(
+                action,
+                "@repairer, fix the red checks on your repaired head. Failed required checks: macos.",
+                "{case}: {snapshot:#}"
+            );
+            assert_eq!(snapshot["actionable"], true, "{snapshot:#}");
+            assert_eq!(snapshot["next_action"]["stop"], false, "{snapshot:#}");
+        } else {
+            assert!(
+                !action.contains("your repaired head"),
+                "{case}: {snapshot:#}"
+            );
+            if conclusion == "FAILURE" {
+                assert!(
+                    action.starts_with("Required check(s) macos failed"),
+                    "{case}: {snapshot:#}"
+                );
+            } else {
+                assert!(!calls.contains("comments?per_page=100"), "{calls}");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_dry_run_reads_the_machine_global_quarantine_file() {
     let temp = tempfile::tempdir().expect("temp");
     let log = temp.path().join("calls");

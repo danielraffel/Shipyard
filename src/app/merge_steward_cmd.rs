@@ -2569,8 +2569,11 @@ pub(super) fn pr_next_action_snapshot_for_base(
         return Ok(snapshot);
     }
     let observation = observation::observe_pull_request(actions, &settings, &base, &row)?;
-    let (pr, merge_state, required_contexts, errors) =
+    let (mut pr, merge_state, required_contexts, errors) =
         single_pr_dry_run(actions, state_dir, global_dir, &observation, number)?;
+    if let Some(advice) = next_action::red_after_repair(actions, &observation, &pr) {
+        pr.blocked.next_action = Some(advice);
+    }
     let actionable = pr
         .blocked
         .next_action

@@ -4,7 +4,7 @@
 //! `blocked_on` names why a pull request is not merging; this names who moves
 //! it and what that party does, in a form an agent can follow without reading
 //! GitHub itself. It is derived from the same row the admission pass judged,
-//! so it cannot say something admission would refuse. Pure: no reads.
+//! so it cannot say something admission would refuse.
 //!
 //! `actor` is who acts. `author` means the caller (the agent that owns the
 //! branch) acts now; `owner` means the repository owner decides and the
@@ -14,13 +14,17 @@
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
+use serde_json::Value;
 
 use super::blocked_on::Stall;
+use super::{PrReport, RepoObservation, observation::gh_json};
+use crate::cloud::GitHubActions;
 
 /// The opt-out hold label, released through `shipyard advance --release-hold`.
 const NO_AUTO_MERGE_LABEL: &str = crate::pr_watch::flags::HOLD_LABELS[0];
 use crate::merge_steward::{
     OWNER_DECISION_LABEL, PARKED_LABEL_PREFIX, SUPERSEDED_LABEL, StewardPolicy, StewardPullRequest,
+    selected_required_check,
 };
 
 /// Who moves the pull request next.
@@ -215,6 +219,101 @@ impl NextAction {
                 .to_owned(),
         )
     }
+}
+
+/// Attribute a red head in the single-PR snapshot, outside the scheduled pass.
+pub(super) fn red_after_repair(
+    actions: &GitHubActions,
+    observation: &RepoObservation,
+    report: &PrReport,
+) -> Option<NextAction> {
+    report.blocked.blocked_on.strip_prefix("required_failed:")?;
+    let pr = &observation.prs.first()?.fact;
+    let failed: std::collections::BTreeSet<_> = observation
+        .required_checks
+        .iter()
+        .filter_map(|required| {
+            let check = selected_required_check(&pr.checks, required)?;
+            (check.status.eq_ignore_ascii_case("completed")
+                && check
+                    .conclusion
+                    .as_deref()
+                    .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("failure")))
+            .then_some(required.context.as_str())
+        })
+        .collect();
+    if failed.is_empty() {
+        return None;
+    }
+    let pages = gh_json(
+        actions,
+        &[
+            "api".to_owned(),
+            "--paginate".to_owned(),
+            "--slurp".to_owned(),
+            format!(
+                "repos/{}/issues/{}/comments?per_page=100",
+                observation.repo, pr.number
+            ),
+        ],
+        "repair comments",
+    )
+    .ok()?;
+    let owner = latest_repair_owner(&pages, &pr.head_sha)?;
+    let checks = failed.into_iter().collect::<Vec<_>>().join(", ");
+    Some(NextAction::new(
+        Actor::Author,
+        format!(
+            "@{owner}, fix the red checks on your repaired head. Failed required checks: {checks}."
+        ),
+    ))
+}
+
+fn latest_repair_owner<'a>(pages: &'a Value, head: &str) -> Option<&'a str> {
+    let mut latest = None;
+    // GitHub lists issue comments in ascending ID order.
+    for page in pages.as_array()?.iter().rev() {
+        for comment in page.as_array()?.iter().rev() {
+            let line = comment.get("body")?.as_str()?.lines().next().unwrap_or("");
+            let Some(repair) = line.strip_prefix("repaired:") else {
+                continue;
+            };
+            let time = comment
+                .get("created_at")?
+                .as_str()?
+                .parse::<DateTime<Utc>>()
+                .ok()?;
+            if let Some((latest_time, latest_line, latest_owner)) = latest {
+                if time < latest_time {
+                    return Some(latest_owner);
+                }
+                if time != latest_time || line != latest_line {
+                    return None;
+                }
+            }
+            let (description, sha) = repair.strip_prefix(' ')?.rsplit_once(" at ")?;
+            if description.trim().is_empty()
+                || !crate::object_id::is_full_object_id(sha)
+                || sha != head
+            {
+                return None;
+            }
+            let owner = comment.pointer("/user/login")?.as_str()?;
+            let login = owner.strip_suffix("[bot]").unwrap_or(owner);
+            if login.is_empty()
+                || !login
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            {
+                return None;
+            }
+            if latest.is_some_and(|(_, _, latest_owner)| latest_owner != owner) {
+                return None;
+            }
+            latest = Some((time, line, owner));
+        }
+    }
+    latest.map(|(_, _, owner)| owner)
 }
 
 /// What the row's next action is derived from.

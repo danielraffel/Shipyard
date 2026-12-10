@@ -4114,6 +4114,10 @@ The full token list is in `docs/automated-draining.md`. Each row also carries
 actionable --timeout <s> --json` gives one pull request that answer live and
 returns only when the caller must act or may stop (exit 1 on timeout: nothing
 to do yet). Agents run it before declaring themselves blocked.
+When the actionable wait attributes a failed required check to a repair
+commenter, it keeps `actor: author` and names the commenter in `action`.
+See the [CI skill](../ci/SKILL.md) for the repair comment format.
+
 A required context bound to an app counts that app's check run or its commit
 status (newest wins), as GitHub does: a status created by
 `github-actions[bot]` satisfies a rule bound to GitHub Actions (15368), and a
