@@ -921,6 +921,7 @@ fn gh_api_json<T: DeserializeOwned>(
 
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
+        .arg("--no-replace-objects")
         .args(args)
         .current_dir(cwd)
         .output()
@@ -933,6 +934,7 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
 
 fn git_nul_paths(cwd: &Path, args: &[&str]) -> Option<Vec<String>> {
     let output = Command::new("git")
+        .arg("--no-replace-objects")
         .args(args)
         .current_dir(cwd)
         .output()

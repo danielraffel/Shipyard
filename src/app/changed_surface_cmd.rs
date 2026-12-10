@@ -188,7 +188,13 @@ fn synthesize_integration_tree(
     head: &str,
 ) -> (Option<String>, Option<String>, bool) {
     let output = Command::new("git")
-        .args(["merge-tree", "--write-tree", live_base, head])
+        .args([
+            "--no-replace-objects",
+            "merge-tree",
+            "--write-tree",
+            live_base,
+            head,
+        ])
         .current_dir(cwd)
         .output();
     let Ok(output) = output else {
@@ -220,7 +226,15 @@ fn synthesize_integration_commit(
     head: &str,
 ) -> Option<String> {
     let mut child = Command::new("git")
-        .args(["commit-tree", tree, "-p", live_base, "-p", head])
+        .args([
+            "--no-replace-objects",
+            "commit-tree",
+            tree,
+            "-p",
+            live_base,
+            "-p",
+            head,
+        ])
         .current_dir(cwd)
         .env("GIT_AUTHOR_NAME", "Shipyard integration")
         .env("GIT_AUTHOR_EMAIL", "shipyard@example.invalid")
@@ -820,6 +834,7 @@ fn fetch_changed_paths(
 
 fn git_required(cwd: &Path, args: &[&str], context: &str) -> Result<String, CliFailure> {
     let output = Command::new("git")
+        .arg("--no-replace-objects")
         .args(args)
         .current_dir(cwd)
         .output()
@@ -1004,7 +1019,7 @@ fn read_base_families_dir(
 pub(crate) fn read_base_file(cwd: &Path, sha: &str, path: &str) -> Result<String, String> {
     git_required(
         cwd,
-        &["--no-replace-objects", "show", &format!("{sha}:{path}")],
+        &["show", &format!("{sha}:{path}")],
         "read selector families_file from authenticated base",
     )
     .map_err(|error| error.message)
@@ -1024,6 +1039,7 @@ fn git_status_success(cwd: &Path, args: &[&str]) -> bool {
 
 fn git_nul_paths(cwd: &Path, args: &[&str]) -> Result<Vec<String>, CliFailure> {
     let output = Command::new("git")
+        .arg("--no-replace-objects")
         .args(args)
         .current_dir(cwd)
         .output()
