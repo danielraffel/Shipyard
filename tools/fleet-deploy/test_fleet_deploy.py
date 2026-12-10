@@ -1,4 +1,5 @@
 """Tests for tools/fleet-deploy/fleet-deploy.sh against local git remotes."""
+import hashlib
 import json
 import os
 import pathlib
@@ -34,8 +35,14 @@ echo "source=Notarized Developer ID"
 
 FAKE_INSTALLER = """#!/bin/bash
 # Stand-in for fleet-handbook's install-pass-runner.sh.
+set -e
+if [ "${1:-}" = --print-lists ]; then
+    for f in scripts/pass-runner/*.py; do printf 'FILES %s\\n' "${f##*/}"; done
+    exit 0
+fi
 [ -f "$(dirname "$0")/FAIL" ] && { echo "self-test failed" >&2; exit 3; }
-echo "$(git rev-parse --short=12 HEAD)" >> "$FLEET_PASS_LIVE/installs"
+for f in scripts/pass-runner/*.py; do install -m 0755 "$f" "$FLEET_PASS_LIVE/"; done
+echo "$(git rev-parse --short=12 HEAD)" >> "$FIXTURE_PASS_LIVE/installs"
 """
 
 FAKE_LOOP_INSTALLER = """#!/bin/bash
@@ -58,6 +65,7 @@ class FleetDeployTests(unittest.TestCase):
         self.t = t
         self.live = t / "live"
         self.live.mkdir()
+        self.manifest_path = self.live / ".fleet-deploy.json"
         (t / "logs").mkdir()
         self.log = t / "logs" / "summary.log"
         self.shipyard = self.make_repo("Shipyard", {
@@ -70,6 +78,7 @@ class FleetDeployTests(unittest.TestCase):
             "scripts/fleet-loop/install-fleet-loop.sh": FAKE_LOOP_INSTALLER,
             "scripts/fleet-loop/fleet_loop.py": "print(1)\n",
             "scripts/pass-runner/pr_trust.py": "TRUST = 1\n",
+            "scripts/pass-runner/review-workspace.py": "WORKSPACE = 1\n",
         })
         self.tick_dest = t / "libexec" / "shipyard-steward-tick.sh"
         self.self_dest = t / "libexec" / "shipyard-fleet-deploy.sh"
@@ -84,6 +93,7 @@ class FleetDeployTests(unittest.TestCase):
             "FLEET_DEPLOY_TICK_DEST": str(self.tick_dest),
             "FLEET_DEPLOY_SELF_DEST": str(self.self_dest),
             "FLEET_PASS_LIVE": str(self.live),
+            "FIXTURE_PASS_LIVE": str(self.live),
             "GIT_CONFIG_GLOBAL": str(t / "gitconfig"),
             "FAKE_TOOLS": str(t / "tools"),
             "SHIPYARD_LAUNCHER_CHECK_CODESIGN": str(t / "tools" / "codesign"),
@@ -134,14 +144,138 @@ class FleetDeployTests(unittest.TestCase):
         git(work, "commit", "-q", "-m", "change")
         git(work, "push", "-q", "origin", "main")
 
-    def run_deploy(self, **env):
+    def run_deploy(self, *args, **env):
         e = self.env.copy()
         e.update(env)
-        return subprocess.run(["bash", str(SCRIPT)], env=e, capture_output=True, text=True)
+        return subprocess.run(["bash", str(SCRIPT), *args], env=e, capture_output=True, text=True)
 
     def installs(self):
         p = self.live / "installs"
         return p.read_text().split() if p.exists() else []
+
+    def pass_manifest(self):
+        return json.loads(self.manifest_path.read_text())
+
+    def update_runner(self, name, content):
+        self.commit("fleet-handbook", "scripts/pass-runner/" + name, content)
+
+    def test_first_pass_deploy_records_installed_shas(self):
+        runner = self.live / "review-workspace.py"
+        runner.write_text("WORKSPACE = 0\n")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(runner.read_text(), "WORKSPACE = 1\n")
+        self.assertTrue(self.manifest_path.is_file())
+        self.assertEqual(self.pass_manifest()["installed"][runner.name], hashlib.sha256(runner.read_bytes()).hexdigest())
+
+    def test_unchanged_pass_file_is_replaced_and_recorded(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        self.update_runner("review-workspace.py", "WORKSPACE = 2\n")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        runner = self.live / "review-workspace.py"
+        self.assertEqual(runner.read_text(), "WORKSPACE = 2\n")
+        self.assertTrue(os.access(runner, os.X_OK))
+        self.assertEqual([p.read_text() for p in self.live.glob(runner.name + ".bak-*")], ["WORKSPACE = 1\n"])
+        self.assertEqual(self.pass_manifest()["installed"][runner.name], hashlib.sha256(runner.read_bytes()).hexdigest())
+
+    def test_pass_hot_patch_is_preserved_while_other_files_deploy(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        runner = self.live / "review-workspace.py"
+        baseline = hashlib.sha256(runner.read_bytes()).hexdigest()
+        runner.write_text("WORKSPACE = 'local'\n")
+        source = "WORKSPACE = 2\n"
+        self.update_runner(runner.name, source)
+        self.update_runner("pr_trust.py", "TRUST = 2\n")
+        result = self.run_deploy()
+        self.assertEqual(runner.read_text(), "WORKSPACE = 'local'\n")
+        self.assertEqual((self.live / "pr_trust.py").read_text(), "TRUST = 2\n")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        live_sha = hashlib.sha256(runner.read_bytes()).hexdigest()
+        source_sha = hashlib.sha256(source.encode()).hexdigest()
+        log = self.log.read_text()
+        self.assertIn(f"hot-patch preserved {runner.name} live={live_sha} source={source_sha}", log)
+        self.assertIn(f"INCIDENT hot-patch preserved {runner.name}", log)
+        self.assertIn(f"INCIDENT hot-patch preserved {runner.name}", result.stderr)
+        manifest = self.pass_manifest()
+        self.assertEqual(manifest["installed"][runner.name], baseline)
+        self.assertEqual(manifest["hot_patches"][runner.name], {"live": live_sha, "source": source_sha})
+        self.assertEqual(self.run_deploy().returncode, 1)
+        self.assertEqual(len(self.installs()), 2)
+
+    def test_force_overwrite_replaces_only_the_named_hot_patch(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        runner = self.live / "review-workspace.py"
+        runner.write_text("WORKSPACE = 'local'\n")
+        trust = self.live / "pr_trust.py"
+        trust.write_text("TRUST = 'local'\n")
+        result = self.run_deploy("--force-overwrite", runner.name, FLEET_DEPLOY_INTERVAL_S="3600")
+        self.assertEqual(runner.read_text(), "WORKSPACE = 1\n")
+        self.assertEqual(trust.read_text(), "TRUST = 'local'\n")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"pass-runner overwritten {runner.name}", self.log.read_text())
+        self.assertIn("reason=--force-overwrite", self.log.read_text())
+        self.assertEqual(set(self.pass_manifest()["hot_patches"]), {trust.name})
+        self.assertEqual(self.run_deploy("--force-overwrite", trust.name).returncode, 0)
+        self.assertEqual(self.pass_manifest()["hot_patches"], {})
+
+    def test_pass_hot_patch_note_clears_when_source_matches_live(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        runner = self.live / "review-workspace.py"
+        patch = "WORKSPACE = 'local'\n"
+        runner.write_text(patch)
+        first = self.run_deploy()
+        self.update_runner(runner.name, patch)
+        result = self.run_deploy()
+        self.assertIn(f"hot-patch cleared {runner.name}", self.log.read_text())
+        self.assertEqual(first.returncode, 1, first.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.pass_manifest()["hot_patches"], {})
+        self.assertEqual(self.pass_manifest()["installed"][runner.name], hashlib.sha256(patch.encode()).hexdigest())
+
+    def test_pass_guard_upgrade_uses_previous_revision_as_baseline(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        self.manifest_path.unlink(missing_ok=True)
+        runner = self.live / "review-workspace.py"
+        runner.write_text("WORKSPACE = 'local'\n")
+        self.update_runner("pr_trust.py", "TRUST = 2\n")
+        result = self.run_deploy()
+        self.assertEqual(runner.read_text(), "WORKSPACE = 'local'\n")
+        self.assertEqual((self.live / "pr_trust.py").read_text(), "TRUST = 2\n")
+        self.assertEqual(result.returncode, 1, result.stderr)
+
+    def test_new_upstream_file_does_not_replace_a_different_local_copy(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        runner = self.live / "repair_preclaim.py"
+        runner.write_text("RULE = 'local'\n")
+        self.update_runner(runner.name, "RULE = 'main'\n")
+        result = self.run_deploy()
+        self.assertEqual(runner.read_text(), "RULE = 'local'\n")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn(runner.name, self.pass_manifest()["installed"])
+
+    def test_pass_deploy_recovers_a_rename_interrupted_before_recording_the_sha(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        runner = self.live / "review-workspace.py"
+        intermediate = "WORKSPACE = 2\n"
+        manifest = self.pass_manifest()
+        manifest["pending"][runner.name] = hashlib.sha256(intermediate.encode()).hexdigest()
+        self.manifest_path.write_text(json.dumps(manifest))
+        runner.write_text(intermediate)
+        self.update_runner(runner.name, "WORKSPACE = 3\n")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(runner.read_text(), "WORKSPACE = 3\n")
+        self.assertEqual(self.pass_manifest()["pending"], {})
+
+    def test_corrupt_pass_manifest_refuses_to_overwrite(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        self.manifest_path.write_text("{invalid JSON")
+        self.update_runner("review-workspace.py", "WORKSPACE = 2\n")
+        result = self.run_deploy()
+        self.assertEqual((self.live / "review-workspace.py").read_text(), "WORKSPACE = 1\n")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("INCIDENT unit=pass-runner refused", self.log.read_text())
 
     def test_first_run_installs_every_unit(self):
         r = self.run_deploy()
