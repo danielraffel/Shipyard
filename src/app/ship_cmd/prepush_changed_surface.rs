@@ -950,6 +950,7 @@ fn git_nul_paths(cwd: &Path, args: &[&str]) -> Option<Vec<String>> {
 
 fn git_bytes(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let output = Command::new("git")
+        .arg("--no-replace-objects")
         .args(args)
         .current_dir(cwd)
         .output()

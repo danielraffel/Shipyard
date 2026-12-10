@@ -1434,6 +1434,11 @@ mod tests {
         git_bytes(cwd, &["replace", &original, &forged_tree]).expect("replace tree");
         let policy = families_policy(cwd, &base, FAMILIES_DIR_DECLARATION).expect("policy");
         assert_eq!(policy.families[0].name, "original");
+        // The shared plain-`git show` readers (reuse rederivation, pre-push,
+        // executable-reuse planning) ignore replacement refs as well.
+        let shown =
+            git_bytes(cwd, &["show", &format!("{base}:.shipyard/families/a.toml")]).expect("show");
+        assert!(String::from_utf8(shown).unwrap().contains("original"));
     }
 
     #[test]

@@ -1273,8 +1273,12 @@ pub(crate) fn run_base_command(
 }
 
 /// A tracked file's exact bytes at a commit.
+///
+/// Replacement refs are disabled: a local `refs/replace/*` entry must not
+/// change the bytes an authenticated commit resolves to.
 pub(crate) fn git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = Command::new("git")
+        .arg("--no-replace-objects")
         .args(args)
         .current_dir(cwd)
         .output()
