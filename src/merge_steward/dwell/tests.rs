@@ -16,6 +16,7 @@ fn now() -> DateTime<Utc> {
 fn token(state: DwellState) -> &'static str {
     match state {
         DwellState::NeedsReview => "no_verdict",
+        DwellState::ReviewQuarantined => "review_quarantined",
         DwellState::RequiredPending => "required_pending",
         DwellState::RequiredFailedInfra => "transient_rerun",
         DwellState::RequiredFailed => "required_failed:macos",
@@ -37,6 +38,7 @@ fn sighting(number: u64, token: &str, head: &str, minutes_ago: Option<i64>) -> S
     Sighting {
         number,
         head: head.to_owned(),
+        base_ref: None,
         token: token.to_owned(),
         since: minutes_ago.map(|minutes| minutes_before(now(), minutes)),
     }
@@ -72,10 +74,64 @@ fn tracked_once(sightings: &[Sighting], policy: &DwellPolicy) -> DwellRepoState 
 }
 
 #[test]
+fn an_interrupted_quarantine_requires_the_same_head_state_and_timestamp() {
+    let policy = DwellPolicy::default();
+    let quarantine = sighting(1, "review_quarantined", HEAD, Some(481));
+    let mut initial = tracked_once(std::slice::from_ref(&quarantine), &policy);
+    initial.entries.get_mut(&1).unwrap().escalated_level = 3;
+    let page = PendingLeadPage {
+        number: 1,
+        state: DwellState::ReviewQuarantined,
+        head: HEAD.to_owned(),
+        base_ref: Some("main".to_owned()),
+        entered_at: quarantine.since.unwrap(),
+        level: 3,
+    };
+    for (interruption, returned) in [
+        (
+            sighting(1, "required_pending", HEAD2, None),
+            quarantine.clone(),
+        ),
+        (sighting(1, "held", HEAD, None), quarantine.clone()),
+        (
+            sighting(1, "required_pending", HEAD, None),
+            sighting(1, "review_quarantined", HEAD, Some(482)),
+        ),
+        (
+            sighting(1, "required_pending", HEAD, None),
+            sighting(1, "review_quarantined", HEAD2, Some(481)),
+        ),
+        (
+            sighting(1, "required_pending", HEAD, None),
+            sighting(1, "review_quarantined", HEAD, None),
+        ),
+    ] {
+        let mut state = initial.clone();
+        let mut pending = BTreeSet::from([page.clone()]);
+        for sighting in [interruption, returned] {
+            track(
+                &mut state,
+                &[sighting],
+                &observed(&[1]),
+                &BTreeSet::new(),
+                true,
+                &policy,
+                APPROVAL,
+                now(),
+            );
+            pending.retain(|page| page.is_tracked(&state));
+        }
+        assert_eq!(state.entries[&1].escalated_level, 0);
+        assert!(pending.is_empty());
+    }
+}
+
+#[test]
 fn defaults_are_the_specified_limits() {
     let policy = DwellPolicy::default();
     let expected = [
         (DwellState::NeedsReview, 20),
+        (DwellState::ReviewQuarantined, 120),
         (DwellState::RequiredPending, 60),
         (DwellState::RequiredFailedInfra, 10),
         (DwellState::RequiredFailed, 45),

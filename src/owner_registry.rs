@@ -449,6 +449,22 @@ pub(crate) fn newest(current: Option<OwnerRecord>, candidate: OwnerRecord) -> Ow
     }
 }
 
+/// Active local registrations take precedence over PR body text.
+pub(crate) fn reconcile_marker(
+    current: Option<OwnerRecord>,
+    mut marker: OwnerRecord,
+    now: DateTime<Utc>,
+) -> OwnerRecord {
+    if marker.registered_at > now {
+        marker.registered_at = DateTime::<Utc>::MIN_UTC;
+    }
+    let local = current.filter(|record| record.source != Source::BodyMarker);
+    match local {
+        Some(record) if !record.released => record,
+        _ => newest(local, marker),
+    }
+}
+
 /// GraphQL: one pull request's node id and body.
 pub(crate) const PR_BODY_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id number state body}}}";
 /// GraphQL: the open pull request whose head is `$branch`.

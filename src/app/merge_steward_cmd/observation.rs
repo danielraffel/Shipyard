@@ -659,9 +659,9 @@ fn merge_queue_next_cursor(queue: &Value) -> Result<Option<&str>, String> {
         })
 }
 
-/// Fields read for every open pull request in one bulk `gh pr list`.
+/// Fields shared by open-PR listing and live admission revalidation.
 ///
-/// Only scalar fields and single-node or flat connections belong here. Two
+/// Only scalar fields and single-node or flat connections belong here. Some
 /// fields are deliberately absent because their cost multiplies across every
 /// open pull request and the whole read then fails wholesale exactly when the
 /// backlog is deepest -- which is when admission is needed most:
@@ -670,8 +670,8 @@ fn merge_queue_next_cursor(queue: &Value) -> Result<Option<&str>, String> {
 ///   GitHub's response budget. Checks are reconstructed per head in
 ///   `hydrate_required_check_identities`, for the only pull requests that can
 ///   have them consulted.
-/// - `body` can make a bulk GraphQL response unnecessarily large under the
-///   restricted Actions token. Owner resolution already has a per-PR fallback.
+/// - `body` can make the bulk response too large for the restricted
+///   token. Owner markers are read for capped page candidates.
 /// - `commits` nests an `authors` connection inside the commit connection, so a
 ///   page of pull requests requests over 500,000 possible nodes and GitHub
 ///   refuses the query outright. The only consumer is the owner fallback for an

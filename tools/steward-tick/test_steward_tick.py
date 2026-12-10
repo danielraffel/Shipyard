@@ -389,6 +389,18 @@ class StewardTickArchiveTests(unittest.TestCase):
             "#9:structured:merged:o/r#6:lift_failed"), line)
         self.assertNotIn("#10:", line)
 
+    def test_summary_keeps_holds_and_undelivered_pages(self):
+        self.steward_prints_repo({
+            "prs": [{"number": 7, "structured_hold": {
+                "kind": "manual", "outcome": "manual",
+            }}],
+            "dwell": {"overdue": [{"pr": 8, "level": 3, "page_undelivered": "relay off"}]},
+        })
+        self.run_tick()
+        line = self.summary_line()
+        self.assertIn(" holds=#7:manual:manual", line)
+        self.assertIn(" page_undelivered=#8:level3:relay_off", line)
+
     def test_no_holds_field_without_a_held_row(self):
         self.steward_prints([{"number": 1, "mutation": "enqueued"}], rc=0)
         self.run_tick()
