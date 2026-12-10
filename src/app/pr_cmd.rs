@@ -521,39 +521,49 @@ pub(super) fn pr_command<W: Write>(
     writeln!(messages, "▸ Handing off to `shipyard ship`")
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
     ship_command(
-        ShipCommandArgs {
-            pr: None,
-            base: args.base,
-            auto_create_base: None,
-            no_warm: false,
-            resume_from: None,
-            merge_command: None,
-            merge_result: None,
-            gh_command: None,
-            pr_snapshot_file: None,
-            allow_unreachable_targets: args.allow_unreachable_targets,
-            allow_fleet_epoch_drift: args.allow_fleet_epoch_drift,
-            allow_unserved_lanes: args.allow_unserved_lanes,
-            allow_unreachable_triggers: args.allow_unreachable_triggers,
-            skip_landability: args.skip_landability,
-            skip_targets: args.skip_targets,
-            targets: args.targets,
-            adopt_head: args.adopt_head,
-            steward_handoff,
-            invocation: ship_invocation(args.refuse_no_patch, args.refuse_oversize),
-            foreground: false,
-            arm_auto_merge: args.arm_auto_merge,
-            leave_unarmed: args.arm_auto_merge.leaves_unarmed(),
-            body_append: args.body_append,
-            stacked_on: args.stacked_on,
-            next_steps: Some(next_steps),
-        },
+        ship_command_args(args, steward_handoff, next_steps),
         config,
         cwd,
         runtime_paths,
         json_mode,
         stdout,
     )
+}
+
+/// The `shipyard ship` arguments `shipyard pr` hands off with. Kept separate so a
+/// test can prove every CLI flag reaches the production ship invocation.
+fn ship_command_args(
+    args: PrCommandArgs,
+    steward_handoff: Option<super::ship_cmd::ShipStewardHandoff>,
+    next_steps: NextSteps,
+) -> ShipCommandArgs {
+    ShipCommandArgs {
+        pr: None,
+        base: args.base,
+        auto_create_base: None,
+        no_warm: false,
+        resume_from: None,
+        merge_command: None,
+        merge_result: None,
+        gh_command: None,
+        pr_snapshot_file: None,
+        allow_unreachable_targets: args.allow_unreachable_targets,
+        allow_fleet_epoch_drift: args.allow_fleet_epoch_drift,
+        allow_unserved_lanes: args.allow_unserved_lanes,
+        allow_unreachable_triggers: args.allow_unreachable_triggers,
+        skip_landability: args.skip_landability,
+        skip_targets: args.skip_targets,
+        targets: args.targets,
+        adopt_head: args.adopt_head,
+        steward_handoff,
+        invocation: ship_invocation(args.refuse_no_patch, args.refuse_oversize),
+        foreground: false,
+        arm_auto_merge: args.arm_auto_merge,
+        leave_unarmed: args.arm_auto_merge.leaves_unarmed(),
+        body_append: args.body_append,
+        stacked_on: args.stacked_on,
+        next_steps: Some(next_steps),
+    }
 }
 
 /// Read-only: how the base admits an approved head, for the next-steps block.
@@ -1575,6 +1585,25 @@ mod tests {
                 refuse_oversize: false,
             }
         );
+    }
+
+    #[test]
+    fn pr_command_hands_each_refusal_flag_to_ship_command_args() {
+        for (no_patch, oversize) in [(false, true), (true, false), (true, true), (false, false)] {
+            let args = PrCommandArgs {
+                refuse_no_patch: no_patch,
+                refuse_oversize: oversize,
+                ..pr_args()
+            };
+            let ship = ship_command_args(args, None, NextSteps::unavailable("test"));
+            assert_eq!(
+                ship.invocation,
+                ShipInvocation::PrCommand {
+                    refuse_no_patch: no_patch,
+                    refuse_oversize: oversize,
+                }
+            );
+        }
     }
 
     fn pr_args() -> PrCommandArgs {
