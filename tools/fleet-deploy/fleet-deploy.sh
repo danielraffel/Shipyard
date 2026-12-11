@@ -325,6 +325,12 @@ generation_prefix = ".fleet-deploy-generation-"
 migration = root / "pass-runner.migrated"
 revision = root / "pass-runner.rev"
 installer = ["bash", "scripts/install-pass-runner.sh"]
+try:
+    pass_runner_timeout = float(os.environ.get("FLEET_DEPLOY_PASS_RUNNER_TIMEOUT_S", "900"))
+except ValueError:
+    raise ValueError("invalid FLEET_DEPLOY_PASS_RUNNER_TIMEOUT_S")
+if pass_runner_timeout <= 0:
+    raise ValueError("FLEET_DEPLOY_PASS_RUNNER_TIMEOUT_S must be positive")
 
 
 def log_line(message, visible=False):
@@ -336,6 +342,15 @@ def log_line(message, visible=False):
         visible = True
     if visible:
         print(line, file=sys.stderr)
+
+
+def run_pass_runner(command, **kwargs):
+    try:
+        return subprocess.run(command, timeout=pass_runner_timeout, **kwargs)
+    except subprocess.TimeoutExpired as error:
+        raise TimeoutError(
+            f"pass-runner command timed out after {pass_runner_timeout:g}s: {command}"
+        ) from error
 
 
 def sha(path):
@@ -462,7 +477,7 @@ def deploy():
     if recorded is None and (migration.exists() or generation is not None):
         raise ValueError(f"pass-runner manifest missing after migration: {manifest}; restore a verified backup")
     previous = revision.read_text().strip() if revision.exists() else ""
-    listing = subprocess.run([*installer, "--print-lists"], cwd=repo, capture_output=True, text=True, check=True)
+    listing = run_pass_runner([*installer, "--print-lists"], cwd=repo, capture_output=True, text=True, check=True)
     files = [line[6:] for line in listing.stdout.splitlines() if line.startswith("FILES ")]
     valid_name = r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*"
     if not files or len(files) != len(set(files)) or any(not re.fullmatch(valid_name, name) for name in files):
@@ -558,8 +573,14 @@ def deploy():
     try:
         with tempfile.TemporaryDirectory(prefix="pass-runner-stage-", dir=root) as stage_dir, out.open("w") as output:
             stage = Path(stage_dir)
-            run = subprocess.run(installer, cwd=repo, env={**os.environ, "FLEET_PASS_LIVE": stage_dir},
-                                 stdout=output, stderr=subprocess.STDOUT)
+            try:
+                run = run_pass_runner(installer, cwd=repo,
+                                      env={**os.environ, "FLEET_PASS_LIVE": stage_dir},
+                                      stdout=output, stderr=subprocess.STDOUT)
+            except TimeoutError as error:
+                log_line(f"unit=pass-runner refused rev={rev} reason=timeout detail={error}", visible=True)
+                notes(published=False)
+                return 1 if preserved or action else 0
             if run.returncode:
                 log_line(f"unit=pass-runner refused rev={rev} rc={run.returncode} installed={previous or 'none'} log={out}")
                 notes(published=False)
@@ -586,9 +607,9 @@ def deploy():
                     if not entry.is_symlink():
                         shutil.copy2(entry, test_source / entry.name)
                 output.flush()
-                run = subprocess.run([*installer, "--self-test-only"], cwd=validation,
-                                     env={**os.environ, "FLEET_PASS_LIVE": stage_dir},
-                                     stdout=output, stderr=subprocess.STDOUT)
+                run = run_pass_runner([*installer, "--self-test-only"], cwd=validation,
+                                      env={**os.environ, "FLEET_PASS_LIVE": stage_dir},
+                                      stdout=output, stderr=subprocess.STDOUT)
                 if run.returncode:
                     notes(published=False)
                     raise ValueError(f"assembled pass-runner self-test failed, log={out}")
@@ -608,8 +629,8 @@ def deploy():
             smoke_env.pop("PYTHONPATH", None)
             for path in ("state", "logs", "sessions"):
                 (smoke_home / path).mkdir()
-            run = subprocess.run(["bash", "fleet-pass.sh", "--selftest"], cwd=smoke,
-                                 env=smoke_env, capture_output=True, text=True)
+            run = run_pass_runner(["bash", "fleet-pass.sh", "--selftest"], cwd=smoke,
+                                  env=smoke_env, capture_output=True, text=True)
             output.write(run.stdout + run.stderr)
             if run.returncode or run.stdout.splitlines()[-1:] != ["SELFTEST OK"]:
                 notes(published=False)
