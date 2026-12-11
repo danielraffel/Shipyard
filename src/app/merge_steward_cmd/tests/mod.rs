@@ -160,6 +160,7 @@ fn observation_for(pr: ObservedPr, merge_queue: bool) -> RepoObservation {
         base_sha: None,
         capacity_preemption_policy: CapacityPreemptionPolicy::pulp(),
         preemption_error: None,
+        merge_queue_grouping: None,
     }
 }
 
@@ -252,6 +253,7 @@ mod flake_requeue;
 mod head_rollup;
 #[cfg(unix)]
 mod held_withdrawal;
+mod merge_group_failed;
 mod merge_group_stall;
 mod mq_stall;
 #[cfg(unix)]

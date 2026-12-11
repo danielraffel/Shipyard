@@ -17,14 +17,15 @@ use crate::landability::gate;
 use crate::output::write_json_envelope;
 use crate::paths::RuntimePaths;
 use crate::who::{
-    Attribution, LedgerEntry, TIMELINE_QUERY, attribute, parse_ledgers, timeline_events,
+    Attribution, LedgerEntry, TIMELINE_QUERY, attribute, parse_ledgers_with_receipts,
+    timeline_events,
 };
 
 /// Each GitHub read may take this long.
 const GITHUB_READ_TIMEOUT: Duration = Duration::from_mins(1);
 /// Each host's ledgers must arrive within this.
 const HOST_READ_TIMEOUT_SECS: u64 = 20;
-/// Separates the two ledgers in a host's answer.
+/// Separates the ledgers in a host's answer.
 const MARK: &str = "@@shipyard-who-ledger ";
 
 /// What the caller asked for.
@@ -37,27 +38,43 @@ pub(super) struct WhoArgs {
 /// One host's read.
 struct HostRead {
     class: String,
-    result: Result<(String, String), String>,
+    result: Result<HostLedgers, String>,
 }
 
-/// The shell that prints both ledgers on a host, each after a marker line.
-fn read_script() -> String {
+struct HostLedgers {
+    arms: String,
+    removals: String,
+    steward: String,
+}
+
+/// The shell that prints the host's ledgers, each after a marker line.
+fn read_script(mode: RuntimeMode) -> String {
+    let state = crate::identity::ProductIdentity::for_mode(mode).state_stem;
     format!(
         "d=\"${{XDG_STATE_HOME:-$HOME/.local/state}}/shipyard\"; \
          for f in queue-arms queue-removals; do printf '{MARK}%s\\n' \"$f\"; \
-         [ ! -f \"$d/$f.jsonl\" ] || cat \"$d/$f.jsonl\"; done"
+         [ ! -f \"$d/$f.jsonl\" ] || cat \"$d/$f.jsonl\"; done; \
+         printf '{MARK}merge-steward\\n'; \
+         case $(uname -s) in \
+           Darwin) s=\"$HOME/Library/Application Support/{state}\" ;; \
+           Linux) s=\"$HOME/.local/state/{state}\" ;; \
+           *) exit 0 ;; \
+         esac; \
+         [ ! -r \"$s/merge-steward.json\" ] || cat \"$s/merge-steward.json\" || true"
     )
 }
 
-fn split_ledgers(text: &str) -> Result<(String, String), String> {
+fn split_ledgers(text: &str) -> Result<HostLedgers, String> {
     let mut arms = None;
     let mut removals = None;
+    let mut steward = None;
     let mut current: Option<&mut Option<String>> = None;
     for line in text.lines() {
         if let Some(name) = line.strip_prefix(MARK) {
             current = match name.trim() {
                 "queue-arms" => Some(&mut arms),
                 "queue-removals" => Some(&mut removals),
+                "merge-steward" => Some(&mut steward),
                 _ => None,
             };
             if let Some(slot) = current.as_deref_mut() {
@@ -71,7 +88,11 @@ fn split_ledgers(text: &str) -> Result<(String, String), String> {
         }
     }
     match (arms, removals) {
-        (Some(arms), Some(removals)) => Ok((arms, removals)),
+        (Some(arms), Some(removals)) => Ok(HostLedgers {
+            arms,
+            removals,
+            steward: steward.unwrap_or_default(),
+        }),
         _ => Err("the host answered without both ledgers".to_owned()),
     }
 }
@@ -84,17 +105,17 @@ fn ssh_binary() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("ssh"))
 }
 
-fn read_host(class: String, ssh: Option<&str>) -> HostRead {
+fn read_host(class: String, ssh: Option<&str>, mode: RuntimeMode) -> HostRead {
     let mut command = if let Some(host) = ssh {
         let mut command = Command::new(ssh_binary());
         command
             .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"])
             .arg(host)
-            .arg(read_script());
+            .arg(read_script(mode));
         command
     } else {
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", &read_script()]);
+        command.args(["-c", &read_script(mode)]);
         command
     };
     command.stdin(Stdio::null());
@@ -148,7 +169,7 @@ pub(super) fn who_command<W: Write>(
     }
     let readers: Vec<_> = hosts
         .into_iter()
-        .map(|(class, ssh)| std::thread::spawn(move || read_host(class, ssh.as_deref())))
+        .map(|(class, ssh)| std::thread::spawn(move || read_host(class, ssh.as_deref(), mode)))
         .collect();
 
     let actions = crate::cloud::GitHubActions::from_loaded_config(cwd, &config);
@@ -210,8 +231,13 @@ fn collect(readers: Vec<std::thread::JoinHandle<HostRead>>) -> Result<Ledgers, C
             .join()
             .map_err(|_| CliFailure::new(1, "a host reader panicked"))?;
         match read.result {
-            Ok((arms, removals)) => {
-                let (found, bad) = parse_ledgers(&read.class, &arms, &removals);
+            Ok(HostLedgers {
+                arms,
+                removals,
+                steward,
+            }) => {
+                let (found, bad) =
+                    parse_ledgers_with_receipts(&read.class, &arms, &removals, &steward);
                 ledgers.entries.extend(found);
                 ledgers.skipped += bad;
                 ledgers.read_hosts.push(read.class);
@@ -329,14 +355,17 @@ fn render_text<W: Write>(report: &Report<'_>, stdout: &mut W) -> Result<ExitCode
 
 #[cfg(test)]
 mod tests {
-    use super::{MARK, read_script, split_ledgers};
+    use super::{MARK, RuntimeMode, read_script, split_ledgers};
 
     #[test]
-    fn a_hosts_answer_splits_into_its_two_ledgers() {
-        let text = format!("{MARK}queue-arms\n{{\"a\":1}}\n{{\"a\":2}}\n{MARK}queue-removals\n");
-        let (arms, removals) = split_ledgers(&text).expect("split");
-        assert_eq!(arms.lines().count(), 2);
-        assert!(removals.is_empty());
+    fn a_hosts_answer_splits_into_its_ledgers() {
+        let text = format!(
+            "{MARK}queue-arms\n{{\"a\":1}}\n{{\"a\":2}}\n{MARK}queue-removals\n{MARK}merge-steward\n{{\"doomed_dequeues\":{{}}}}\n"
+        );
+        let ledgers = split_ledgers(&text).expect("split");
+        assert_eq!(ledgers.arms.lines().count(), 2);
+        assert!(ledgers.removals.is_empty());
+        assert_eq!(ledgers.steward.trim(), r#"{"doomed_dequeues":{}}"#);
         assert!(
             split_ledgers("{\"a\":1}\n").is_err(),
             "no markers is not two empty ledgers"
@@ -347,10 +376,11 @@ mod tests {
     fn the_read_script_reads_both_ledgers_from_the_guards_state_dir() {
         // The script runs on remote hosts; its execution is proven live, and
         // here its text is pinned to the paths queue-arm-guard writes.
-        let script = read_script();
+        let script = read_script(RuntimeMode::Shipyard);
         assert!(script.contains("${XDG_STATE_HOME:-$HOME/.local/state}/shipyard"));
         assert!(script.contains("for f in queue-arms queue-removals;"));
         assert!(script.contains(&format!("printf '{MARK}%s\\n'")));
         assert!(script.contains("cat \"$d/$f.jsonl\""));
+        assert!(script.contains("cat \"$s/merge-steward.json\""));
     }
 }

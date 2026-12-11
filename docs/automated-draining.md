@@ -291,11 +291,16 @@ A label also withdraws a landing already in flight, on the steward's next pass
   that completes within about 12 minutes of the label (one tick plus one pass
   on m3) can still land: no label event triggers the withdrawal
   (`shipyard pr-watch rules` reports a labelled pull request but writes
-  nothing). When a hold cannot wait, the owner pushes a new commit to the
-  branch (GitHub removes a queued pull request whose head changes) or closes
-  the pull request and reopens it once the hold is released. A reviewer's
-  HOLD verdict at that exact head also withdraws it at once (the verdict hook
-  dequeues it), but an author cannot post a verdict on its own pull request.
+  nothing). Neither the owner nor the author can withdraw a queued pull
+  request by hand: GitHub locks a queued pull request's head branch, and a
+  push is refused with `GH006` ("Branches that are queued for merging cannot
+  be updated"); closing it is refused by the `ghapp` pr-close guard. A queued
+  pull request leaves the queue only through a steward dequeue (this
+  withdrawal, or a doomed group's `defect-fix` dequeue), a reviewer's HOLD
+  verdict at that exact head (the verdict hook dequeues it at once; an author
+  cannot post a verdict on its own pull request), or its merge group's
+  ejection by GitHub. When a hold cannot wait, ask the reviewer for a HOLD at
+  that head.
 
 The row reads `excluded_label:<label>` with an `in flight:` detail while the
 entry or arm is still there, and `next_action` repeats it.
@@ -514,8 +519,10 @@ close anything. See [superseded-close.md](superseded-close.md).
 | `admission_pending` | Admission returned an outcome with no token of its own; see `blocked_detail` | next pass |
 | `queued` | In the merge queue | queue |
 | `merge_group_stalled:<contexts>` | In the merge queue, but its merge group can never finish: every workflow run on the group head completed and a required context (from the app its rule names) never reported. Reported at once when the run that produces the context failed (`blocked_detail` starts `doomed:` and names the run), otherwise after 30 minutes. See [Merge groups that can never finish](#merge-groups-that-can-never-finish) | steward under `dequeue_doomed_groups = "on"`, else operator |
+| `merge_group_failed:<context>` | In the merge queue, and a required context reported a failing conclusion on its merge group while every entry ahead passed it, but `dequeue_doomed_groups` is not `on`: reported only (`would_dequeue_doomed_group` in the mutation). The scheduling loop keeps it queued. See [Merge groups that can never finish](#merge-groups-that-can-never-finish) | operator; GitHub's ejection or a reviewer HOLD at that head removes it |
 | `merge_group_never_started:<contexts>` | In the merge queue, but no `merge_group` workflow run ever started on its group head and a required context is still absent 30 minutes after it was enqueued: no runner, or a workflow that did not trigger. Never doomed or dequeued as a defect. See [Merge groups that can never finish](#merge-groups-that-can-never-finish) | repair lane checks runners and the workflow trigger and reports; the steward re-admits the same head |
-| `defect_fix_removed:<reason>` | This exact head was removed from the merge queue for a defect (a `defect-fix` line in the queue-removals ledger, written by the ghapp queue-removal guard or by the steward's own `dequeue_doomed_groups`), so the steward does not enqueue or arm it again; `blocked_detail` names when, from which host, and the note. `defect_fix_removed:unjudged` means the ledger could not be read and this head left the queue after its last good read. A new head is admitted as usual | repair lane: fix the defect and push a new head |
+| `defect_fix_removed:<reason>` | This exact head was removed from the merge queue for a defect (a `defect-fix` line in the queue-removals ledger, written by the ghapp queue-removal guard or backed by a confirmed steward receipt), so the steward does not enqueue or arm it again; `blocked_detail` names when, from which host, and the note. `defect_fix_removed:unjudged` means the ledger could not be read and this head left the queue after its last good read. A new head is admitted as usual | repair lane: fix the defect and push a new head |
+| `defect_fix_removal_pending` | A saved dequeue intent holds this exact head. The outcome is unresolved | steward reconciles the exact entry |
 | `admitted` | Enqueued or merged this pass (outranks any label) | nobody |
 | `ready` | Approved and green; a dry run would admit it | steward |
 | `draft`, `unmanaged`, `handoff_missing`, `invalid_head`, `direct_merge_refused`, `required_policy_unknown` | The steward does not own or cannot admit it yet | author or config |
@@ -925,8 +932,9 @@ on some bases) and blocks every entry behind it.
 
 Each pass, for every queue entry whose group head has no workflow run of any
 event still active, the steward reads the group's runs, check runs and
-statuses (three reads per such entry when each listing fits one page; none for
-an entry whose group is still building) through the shared check-run selector
+statuses (three reads per such entry when each listing fits one page; an
+entry whose group is still building gets only the two reads of the failed
+required context rule below, none under `off`) through the shared check-run selector
 (see [One check-run selector](#one-check-run-selector)), up to five pages
 each. Only the group's own `event=merge_group` workflow runs can be a failed
 producer, so a later `push` run on the same commit never dooms the group.
@@ -953,6 +961,53 @@ concluded `success`; a newer cancelled or skipped run replaces nothing. A run st
 check run named for a required context that cannot be placed in a check suite
 decides nothing.
 
+A group is also doomed, even while its other runs are still going, when a
+required context reported a failing conclusion on its head and that same
+context passed on the group of every entry ahead of it. Required means the
+steward's full set: the base's rulesets and its classic branch protection
+(on Vellum that is 9 contexts, 6 of them from classic protection, such as
+`product-quality`). The newest check run or status of the context, from the
+app its rule names, must conclude `failure`, `timed_out`, `startup_failure`
+or (a status) `error`, with nothing of that name passing; `cancelled` and
+`action_required` do not count, and a newer re-run still going or passed
+replaces an older failure. A group with a run still going gets a light
+reading for this, two reads (its check runs and its statuses), none under
+`off`.
+
+It is doomed only when all of this holds as well:
+
+- the queue groups `ALLGREEN` (read from the evaluated branch rules). Under
+  `HEADGREEN`, or when the grouping could not be read, it is reported only;
+- it is not at the front of the queue: with nothing ahead to compare, a red
+  base or a flake would read as its own failure;
+- the failing job's log shows no environment failure: the signature layer of
+  the environment re-enqueue (`environment_requeue::live_failure_environment`,
+  two more reads, the job and its log) finds no network or interruption
+  signature near the failing step's `##[error]`. Its widened attribution
+  ("passed on the pull request's own head") is not used: a head combined with
+  the base fails exactly that way. A status (no job log), a log that cannot
+  be read, or a failing step that cannot be located in its log (a truncated
+  log) keeps the entry waiting. A pull request whose own output prints an
+  environment signature near its failure only keeps its entry waiting, so
+  the worst a faked signature buys is GitHub's own ejection, as before this
+  rule.
+
+When an entry ahead failed the same context too, has not passed it yet, or
+could not be read, the blame goes to that earlier entry: the later one is not
+dequeued, its row keeps its token with a `blocked_detail` naming the earlier
+entry, and the line reads `merge-group-failed`. A failing check the rules do
+not require never dooms a group. A doomed row reads
+`merge_group_stalled:<context>` only under `on`; under `dry-run` or `off` it
+reads `merge_group_failed:<context>`, which the scheduling loop keeps queued,
+so a shadow pass never escalates it to the repair lane.
+
+On 2026-12-06 Vellum #1031's group `ab8626df` failed the required
+`product-quality` at 05:10:27Z while #1022's group ahead had passed it at
+05:08:58Z; GitHub kept the entry `UNMERGEABLE` behind #1022 and its GPU job
+held a runner from 05:41Z. Under this rule it is doomed at 05:10:27Z, and
+#1037 behind it (which carried #1031 and failed the same check) waits on
+#1031.
+
 ```toml
 [merge_queue]
 dequeue_doomed_groups = "dry-run"   # off | dry-run (default) | on
@@ -960,23 +1015,73 @@ dequeue_doomed_groups = "dry-run"   # off | dry-run (default) | on
 
 Under `on` a doomed entry, and only a doomed one, is removed from the queue
 through the steward's guarded dequeue (audit `defect-fix`; it never counts
-toward the head's ejection cap), after a fresh read shows the same pull
-request head and the same group head still queued. One comment on the pull
-request names the context, the failed run and its conclusion. It happens once
-per pull request and group head; a failed dequeue is retried next pass, and
-a comment that failed is retried until posted. The pull request is never
-closed. `dry-run` reports `would_dequeue_doomed_group:<context>:<group>`.
+toward the head's ejection cap). The steward verifies the pull request head,
+group head, and stable queue entry ID after its guarded policy reads. For a
+reported failure, the final queue-prefix read also verifies the entries ahead
+after the required-result reads. GitHub's
+`DequeuePullRequestInput.id` accepts the pull request node ID and exposes no
+entry, head or group precondition. A replacement can still be removed between
+the final read and dispatch. The steward requires the returned queue entry ID
+to match before confirming the removal. A mismatch leaves the dispatch
+unresolved. See [GitHub's GraphQL input reference](https://docs.github.com/en/graphql/reference/input-objects#dequeuepullrequestinput).
+
+The steward saves the confirmed receipt before posting a comment with the
+failed context, run and conclusion. It retries an unposted comment from that
+receipt. The pull request stays open. `dry-run` reports `would_dequeue_doomed_group:<context>:<group>`.
+
+Under the guard, the steward re-reads the required check and App binding.
+A missing context also requires a fresh workflow listing across all events on
+the group SHA. Any active run defers the dequeue even before it posts checks.
+A reported failure also requires live `ALLGREEN` grouping. The steward
+re-reads the failing context and every entry ahead, then verifies the queue
+prefix. A policy change, a rerun, or a changed entry produces
+`doomed_group_not_dequeued`. At most
+one confirmed reported-failure dequeue reserves the context per repository for
+240 minutes (Vellum's `check_response_timeout`). An unresolved dispatch
+reserves the context until it is reconciled. It also blocks another dispatch
+against the same queue entry across group rebuilds. A cap on a reported
+context leaves other eligible contexts available, including a missing context
+whose producer failed. The check suite and workflow evidence must identify a
+different producer from each reported required failure. An outage that fails
+the same context on every rebuilt group dequeues one at most, and the rest read
+`doomed_group_capped:<context>:<group>` (not an error) with the row
+`merge_group_failed:<context>` and a next action that leaves them to GitHub's
+ejection. A host autonomy clamp that holds the dequeue reads the same way. Before the
+dequeue the steward saves an `intent` receipt in its ledger and appends the
+`defect-fix` line to `queue-removals.jsonl` (write-ahead); a pass that stops
+after dispatch checks the saved intent on the next pass before considering another dequeue.
+A refusal before the dequeue process starts releases the reservation once
+any provisional removal is voided and the refusal is saved. If the steward
+stops after saving the void, `settle_intents` releases the reservation from
+that exact correlation on restart. For an ambiguous dispatch without a void,
+`settle_intents` looks for the same stable entry ID and PR head still queued
+at least 30 seconds after the recorded transport completion, with a readable,
+complete timeline. A legacy intent or an interrupted dispatch without a
+durable completion time stays pending. The group SHA can change while the
+entry survives. Once survival is proved,
+`append_void_intent` writes a correlated `defect-fix-void`. Queue absence,
+a replacement entry, unreadable evidence, or a manual removal by the shared
+App leaves the dispatch reserved. An uncorrelated or
+malformed void is ignored. A correlated void releases only its own intent.
+On restart, a saved receipt describes the current queue row only when a
+fresh read still matches the receipt's entry ID, PR head, and group.
 
 A head removed for a defect stays out. The ghapp queue-removal guard records
 every removal it allows in `$XDG_STATE_HOME/shipyard/queue-removals.jsonl`
 (default `~/.local/state/shipyard/`), and the steward's own doomed-group
-dequeue appends there too. Each pass reads it once; a `defect-fix` removal of
-head X of a pull request refuses the steward's enqueue, exact-head merge and
-native-arm backstop for X until the head changes
-(`defect_fix_removed:<reason>`, repair lane next). A missing file is no
-record. A file that cannot be read never stalls the queue: the last good read
-(kept in the steward ledger) is still honoured, and for 30 minutes after it
-only a head that left the queue since that read is held
+dequeue appends there too. Each apply pass reads it before and after intent
+reconciliation. A `defect-fix` removal of head X blocks the steward's
+enqueue, exact-head merge and native-arm backstop for X until the head changes
+(`defect_fix_removed:<reason>`, repair lane next). A provisional line holds
+admission as `defect_fix_removal_pending` until a matching confirmation or
+correlated void is available. For a steward dequeue, `shipyard who` requires
+a matching `defect-fix-confirmed` row in the shared removal ledger or a
+legacy receipt in the host's default steward ledger. A correlated void
+excludes the attempt. The steward publishes confirmation after saving the
+accepted receipt and retries publication on restart. Both `--ledger` and
+`--state-dir` overrides use the shared removal ledger. If the file cannot be read, the steward honours the last
+good read from its ledger. For 30 minutes after that read, it also holds heads
+that have since left the queue
 (`defect_fix_removed:unjudged`); after that the error is only logged.
 
 

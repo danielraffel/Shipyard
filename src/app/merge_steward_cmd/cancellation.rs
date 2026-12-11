@@ -283,17 +283,6 @@ pub(super) fn apply_repo_plan(
         &policy.ejection_guards.base_poison.control_workflows,
         Utc::now(),
     );
-    // Defect-fix removals: read once, honoured by every admission below.
-    // Only an applying pass updates the cached last good read.
-    let mut removal_cache = ledger.removal_ledger.clone();
-    stall_pass.defect_fix = super::defect_fix_removals::read(
-        &super::defect_fix_removals::ledger_path(),
-        &mut removal_cache,
-        Utc::now(),
-    );
-    if args.apply {
-        ledger.removal_ledger = removal_cache;
-    }
     // The flake breaker, before any admission: a re-enqueued head the queue
     // ejected again trips its signature (the approval gate stops that head
     // at the ejection cap, so admission never sees it). Reads only.
@@ -314,6 +303,52 @@ pub(super) fn apply_repo_plan(
             },
         },
     );
+    let mut stall_lines = stall_pass.lines();
+    let removal_path = super::defect_fix_removals::ledger_path();
+    stall_lines.extend(reconcile_stall_removals(
+        &mut stall_pass,
+        ledger,
+        args.apply,
+        &removal_path,
+        |ledger, removals| {
+            let mut lines = super::defect_fix_removals::reconcile_confirmations(
+                &removal_path,
+                &observation.repo,
+                ledger,
+                removals,
+                Utc::now(),
+            );
+            lines.extend(super::merge_group_stall::settle_intents(
+                ledger,
+                observation,
+                &|pr| super::pr_mutations::read_pr_queue_state_strict(actions, observation, pr),
+                removals,
+                &|pr, head, intent| {
+                    super::defect_fix_removals::append_void_intent(
+                        &removal_path,
+                        &observation.repo,
+                        pr,
+                        head,
+                        "dequeue intent reconciled",
+                        Utc::now(),
+                        intent,
+                    )
+                },
+                Utc::now(),
+            ));
+            lines
+        },
+        Utc::now(),
+    ));
+    if args.apply {
+        stall_lines.extend(super::merge_group_stall::retry_comments(
+            ledger,
+            &observation.repo,
+            &|pr, body| {
+                super::merge_group_stall::post_comment(actions, &observation.repo, pr, body)
+            },
+        ));
+    }
     let (mut reports, pr_mutation_failed, listing) = apply_pr_plans_with_poison(
         actions,
         args,
@@ -326,6 +361,21 @@ pub(super) fn apply_repo_plan(
         Some(&stall_pass),
         Some(&solo_gate),
     );
+    for report in &reports {
+        if report.mutation.as_deref().is_some_and(|mutation| {
+            mutation
+                .split(',')
+                .any(|part| part.starts_with("doomed_group_not_dequeued:"))
+        }) {
+            let prefix = format!("merge-group-stalled #{} ", report.number);
+            stall_lines.retain(|line| !line.starts_with(prefix.as_str()));
+            stall_lines.push(format!(
+                "merge-group-stalled #{}: dequeue not confirmed: {}",
+                report.number,
+                report.error.as_deref().unwrap_or("intent unresolved")
+            ));
+        }
+    }
     // The solo pull request's own outcome this pass: a head the gate
     // admitted and nothing enqueued is counted, and after three such passes
     // the hold lets go of it. See `solo_entry::settle`.
@@ -337,17 +387,6 @@ pub(super) fn apply_repo_plan(
         args.apply,
         ledger,
     );
-    let mut stall_lines = stall_pass.lines();
-    stall_lines.extend(stall_pass.defect_fix.lines());
-    if args.apply {
-        stall_lines.extend(super::merge_group_stall::retry_comments(
-            ledger,
-            &observation.repo,
-            &|pr, body| {
-                super::merge_group_stall::post_comment(actions, &observation.repo, pr, body)
-            },
-        ));
-    }
     let superseded_rate_limit = ledger
         .superseded_rate_limit
         .take()
@@ -922,7 +961,7 @@ pub(super) fn apply_repo_plan(
                 "config_error": policy.ejection_guards.dequeue_doomed_groups_error,
                 "lines": stall_lines,
                 "entries": stall_pass.entries,
-                "reads": "three per queue entry whose group head has no active run",
+                "reads": "three per queue entry whose group head has no active run; two (check runs, statuses) per entry whose group head has one, none under off; two more (job, log) per reported-failure candidate",
             })),
             uncertain_mutations,
             api_calls: None,
@@ -1475,6 +1514,7 @@ pub(super) fn apply_pr_plans_with_poison(
         super::merge_group_stall::annotate_defect_fix(
             &stall.defect_fix,
             &observation.repo,
+            ledger,
             &mut reports,
         );
     }
@@ -1906,4 +1946,59 @@ fn definitive_cancel_rejection(message: &str) -> bool {
         || lower.contains("cannot cancel")
         || lower.contains("can't cancel")
         || lower.contains("not in progress")
+}
+
+fn reconcile_stall_removals(
+    pass: &mut super::merge_group_stall::StallPass,
+    ledger: &mut StewardLedger,
+    apply: bool,
+    path: &std::path::Path,
+    settle: impl FnOnce(&mut StewardLedger, &super::defect_fix_removals::Reading) -> Vec<String>,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let mut cache = ledger.removal_ledger.clone();
+    let mut lines = if apply {
+        let removals = super::defect_fix_removals::read(path, &mut cache, now);
+        settle(ledger, &removals)
+    } else {
+        Vec::new()
+    };
+    pass.defect_fix = super::defect_fix_removals::read(path, &mut cache, now);
+    if apply {
+        ledger.removal_ledger = cache;
+    }
+    lines.extend(pass.defect_fix.lines());
+    lines
+}
+
+#[cfg(test)]
+mod stall_removal_tests {
+    use super::*;
+    use crate::app::merge_steward_cmd::defect_fix_removals;
+
+    #[test]
+    fn current_pass_snapshot_excludes_removal_voided_during_reconciliation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("removals.jsonl");
+        let now = Utc::now();
+        let head = "1111111111111111111111111111111111111111";
+        defect_fix_removals::append_intent(&path, "o/r", 1, head, "initial", now, "intent")
+            .unwrap();
+        let mut stall = super::super::merge_group_stall::StallPass::default();
+        reconcile_stall_removals(
+            &mut stall,
+            &mut StewardLedger::default(),
+            true,
+            &path,
+            |_, _| {
+                defect_fix_removals::append_void_intent(
+                    &path, "o/r", 1, head, "survived", now, "intent",
+                )
+                .unwrap();
+                Vec::new()
+            },
+            now,
+        );
+        assert!(stall.defect_fix.blocking("o/r", 1, head).is_none());
+    }
 }

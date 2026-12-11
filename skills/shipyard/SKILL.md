@@ -4242,9 +4242,11 @@ and push; dispatching the workflow is not offered.
   (Generous-Corp/pulp#13207 merged 11 minutes after `superseded` because a
   label used to stop only new admission). It is group A: the host clamp and
   `unapproved_dequeue = "report"` do not lower it; `merge_queue/HOLD` does
-  stop it. The window is about 12 minutes on m3 (one tick plus one pass);
-  for a hold that cannot wait, the owner pushes a new commit or closes the
-  PR. The infra re-run sweep reads the same function, so a held
+  stop it. The window is about 12 minutes on m3 (one tick plus one pass).
+  A queued PR cannot be withdrawn by hand: GitHub refuses a push to its
+  branch (`GH006`) and the `ghapp` pr-close guard refuses closing it; it
+  leaves the queue only through a steward dequeue, a reviewer HOLD at that
+  head, or its group's ejection. The infra re-run sweep reads the same function, so a held
   PR gets no infra re-runs. The base-fix `jump` enqueue and the `runner
   carrier` planner (`ExcludedLabel` hold: no re-arm, re-dispatch or branch
   update) read it too, and the `ghapp` queue-arm guard refuses the same labels
@@ -6564,19 +6566,90 @@ produces one (unless a newer run of the same workflow file concluded
 `STALL_MINUTES` (30) since the last run completed. Rows get
 `merge_group_stalled:<contexts>`; report `merge_group_stalled.lines` carry
 `merge-group-stalled ...` (drain watch kind `merge_group_stalled`).
+A required context that reported failure decides first, even while runs are
+going (`judge_failed`): a queued group head with an active run gets the light
+`read_results` (commit check runs plus statuses, two reads; none under `off`),
+a completed one reuses `read_group`'s `results`. When the newest result of a
+required context (ruleset and classic protection alike, from the rule's app)
+has a failing conclusion (`failure`, `timed_out`, `startup_failure`, status
+`error`; not `cancelled` or `action_required`) and none passes, the verdict is
+`Failed`. `vet_failed` then keeps it waiting unless the queue groups
+`ALLGREEN` (`RepoObservation::merge_queue_grouping`) and
+`environment_requeue::live_failure_environment` finds no environment
+signature in the failing job's log (a status or an unread log waits). It is doomed (`waits_on: None`, row
+`merge_group_stalled:<context>`, dequeued like a stalled doomed group, comment
+says the check concluded failing) only when the same context passed on the
+group of every entry ahead (positions 1..n-1 all visible and read; the front
+entry is never doomed this way); otherwise
+`waits_on` names the earliest entry ahead that failed it, has not passed it,
+or could not be read, the row keeps its token and gets a next action that is
+not "Nothing to do", and the line reads `merge-group-failed ...`. Doomed and
+stalled rows' next action names who removes the entry in this mode (the
+steward only under `on`) and never says to push while it is queued (GH006).
+A doomed reported failure reads `merge_group_failed:<context>` (loop state
+`Queued`) unless the mode is `on`. `decide` re-reads it (`rejudge`, through
+`Acts::read_results`) before the act, caps it at one per context per repo in
+`REPORTED_FAILURE_WINDOW_MINUTES` (`doomed_group_capped`), and saves an
+`intent` receipt (`Acts::save`) and the `queue-removals.jsonl` line before
+the dequeue. An ambiguous dispatch remains pending until evidence identifies
+its effect; queue absence or a matching manual removal by the shared App does
+not attribute it. A directly accepted mutation confirms the dequeue and its
+comment is retried until posted. Reconciliation runs before new acts.
+`live_failure_environment` returns `Err` when a failing step reads
+`NotLocated` (truncated log). `rejudge` refuses unless the newest failing
+result's id is `failed.run_id`. The cap counts recent confirmed dequeues
+and every unresolved intent. It applies to each context independently and
+leaves a missing context eligible when the check suite and workflow evidence
+identify a different producer from each reported required failure. An
+unresolved intent also fences the same queue entry across group rebuilds. A cap
+hit with no other eligible context or an autonomy clamp is reported as
+`merge_group_failed:<context>` with a "left to GitHub's ejection" next
+action. `settle_intents` releases an ambiguous dispatch only when a complete
+timeline and a fresh queue read show the exact entry ID and PR head still
+queued at least 30 seconds after durable transport completion. A missing or
+unreadable completion time keeps the intent pending. The group SHA may change.
+Queue absence, replacement, or unreadable evidence leaves the intent reserved.
+`append_void_intent` writes a correlated `defect-fix-void`, which releases
+only its own provisional line. On restart, `settle_intents` can release the
+reservation from the durable void even if the refusal receipt was never saved.
+A saved dequeue receipt produces a correlated `defect-fix-confirmed` row
+in the shared removal ledger. The steward retries an unpublished confirmation
+on restart. Admission and `shipyard who` honor a later confirmation for the
+same repository, PR, head, and intent, including with `--ledger` and
+`--state-dir` overrides. A later correlated void still retracts the intent.
+A local spawn failure is definitive when the transport knows the command did
+not start.
 `[merge_queue] dequeue_doomed_groups` (`EjectionGuards::dequeue_doomed_groups`,
 default dry-run with a merge queue, typo keeps dry-run in
 `dequeue_doomed_groups_error`): `decide` dequeues doomed entries only, after a
-GraphQL re-read binds PR head and group head, via `dequeue_under_guard`
-(audit `defect-fix`) under the PR mutation guard, then one comment; ledger
-`doomed_dequeues` (`repo#pr@group`) makes it once per group head, failed
-outcomes retry, `retry_comments` reposts a failed comment.
+guarded read verifies the PR head, queue entry, and current required check
+and App binding. An absent context requires the same full set of required
+check and App bindings used to decide whether its producer was independent.
+The guard rereads the group's checks, statuses, and workflow runs without
+caches. The context must remain absent, with the same independent failed
+producer and run attempt. The guard also checks for active workflow runs
+across all events on the group SHA before its final queue read.
+A reported failure also requires live `ALLGREEN` grouping,
+a fresh result, and the same queue prefix. Each path checks the entry identity
+again after its policy and result reads, then calls the shared guarded dequeue
+writer (audit `defect-fix`). GitHub
+takes the PR node ID, so a replacement can still be removed after the final
+read. The returned entry ID must match before the steward saves a confirmed
+receipt. A saved receipt is shown as confirmation for the current queue row
+only when a fresh read matches the receipt's entry ID, PR head, and group.
+`retry_comments` works from the saved receipt after restart. See the
+[operator guide](../../docs/automated-draining.md) for the retry rules.
 `defect_fix_removals.rs`: reads `$XDG_STATE_HOME/shipyard/queue-removals.jsonl`
 (the ghapp queue-removal guard's ledger; `targets[{repo,pr,head}]`) once per
-pass into `StallPass.defect_fix`; a `defect-fix` removal of the exact head
-refuses `mutate_pr_with_recovery` for `ArmMergeQueue` (census head before any
+pass into `StallPass.defect_fix` after intent reconciliation. A `defect-fix`
+removal of the exact head refuses `mutate_pr_with_recovery` for `ArmMergeQueue` (census head before any
 read, live head after revalidation) and drops the row from the native-arm
-backstop's reports; rows read `defect_fix_removed:<reason>`, actor repair.
+backstop's reports. Confirmed rows read `defect_fix_removed:<reason>` with
+repair as the next actor. An unresolved intent reads
+`defect_fix_removal_pending` and keeps admission held for the steward.
+`shipyard who` also accepts a matching receipt from that host's default
+steward ledger. Both appenders lock the removal log and repair a torn final
+line before writing the next record.
 Missing file = no record; unreadable = honour `StewardLedger.removal_ledger`
 (last good read) and, within `FRESH_ERROR_MINUTES` (30) of it, hold a head
 whose latest queue removal is after that read (`defect_fix_ledger_unjudged`,

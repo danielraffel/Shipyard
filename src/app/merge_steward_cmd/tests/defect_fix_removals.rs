@@ -34,6 +34,168 @@ fn the_guard_ledger_is_parsed_defect_fix_only_and_malformed_lines_counted() {
 }
 
 #[test]
+fn a_correlated_void_preserves_an_independent_removal() {
+    let temp = tempfile::tempdir().expect("temp");
+    let path = temp.path().join("queue-removals.jsonl");
+    let head = "a".repeat(40);
+    defect_fix_removals::append_intent(
+        &path,
+        "o/r",
+        7,
+        &head,
+        "provisional",
+        at("2026-12-06T05:10:30Z"),
+        "intent-7",
+    )
+    .expect("provisional");
+    defect_fix_removals::append(
+        &path,
+        "o/r",
+        7,
+        &head,
+        "independent",
+        at("2026-12-06T05:10:31Z"),
+    )
+    .expect("independent");
+    defect_fix_removals::append_void_intent(
+        &path,
+        "o/r",
+        7,
+        &head,
+        "survived",
+        at("2026-12-06T05:10:32Z"),
+        "intent-7",
+    )
+    .expect("void");
+    let mut cache = Cache::default();
+    let reading = defect_fix_removals::read(&path, &mut cache, at("2026-12-06T05:10:33Z"));
+    assert_eq!(
+        reading
+            .blocking("o/r", 7, &head)
+            .and_then(|removal| removal.note.as_deref()),
+        Some("independent")
+    );
+    assert_eq!(reading.removals.len(), 3);
+}
+
+#[test]
+fn malformed_and_uncorrelated_voids_cannot_release_an_independent_removal() {
+    let head = "a".repeat(40);
+    let removal = serde_json::json!({"at":"2026-12-06T05:10:31Z", "reason":"defect-fix", "targets":[{"repo":"o/r","pr":7,"head":head}]}).to_string();
+    for intent in [
+        serde_json::Value::Null,
+        serde_json::json!(""),
+        serde_json::json!("  "),
+        serde_json::json!(7),
+    ] {
+        let mut void = serde_json::json!({"at":"2026-12-06T05:10:32Z", "reason":"defect-fix-void", "targets":[{"repo":"o/r","pr":7,"head":head}]});
+        void["intent"] = intent;
+        let (removals, skipped) = defect_fix_removals::parse(&format!("{removal}\n{void}\n"));
+        assert_eq!(skipped, 1);
+        assert_eq!(removals.len(), 1);
+        assert!(
+            Reading {
+                removals,
+                ..Reading::default()
+            }
+            .blocking("o/r", 7, &head)
+            .is_some()
+        );
+    }
+}
+
+#[test]
+fn admission_and_who_agree_on_ordered_confirmation_and_voids() {
+    let head = "a".repeat(40);
+    let other_head = "c".repeat(40);
+    let intent = format!("o/r#7@{}:1", "b".repeat(40));
+    let other_intent = format!("o/r#7@{}:2", "b".repeat(40));
+    let row = |reason, repo, pr, head: &str, intent: &str| {
+        serde_json::json!({
+            "at": "2026-12-06T05:10:30Z",
+            "reason": reason,
+            "intent": intent,
+            "targets": [{"repo": repo, "pr": pr, "head": head}],
+        })
+        .to_string()
+    };
+    let provisional = row("defect-fix", "o/r", 7, &head, &intent);
+    let confirmed = row("defect-fix-confirmed", "O/R", 7, &head, &intent);
+    let voided = row("defect-fix-void", "O/R", 7, &head, &intent);
+    let verify = |rows: &[String], token, attributed| {
+        let text = rows.join("\n");
+        let reading = Reading {
+            removals: defect_fix_removals::parse(&text).0,
+            ..Reading::default()
+        };
+        let refusal = reading.refusal("o/r", 7, &head, &StewardLedger::default());
+        assert_eq!(refusal.as_ref().map(|(token, _)| token.as_str()), token);
+        assert_eq!(
+            crate::who::parse_ledgers("host", "", &text).0.len(),
+            attributed
+        );
+    };
+    let pending = Some(defect_fix_removals::PENDING);
+    let uppercase_head = head.to_ascii_uppercase();
+    verify(&[confirmed.clone(), provisional.clone()], pending, 0);
+    for mismatch in [
+        row("defect-fix-confirmed", "o/other", 7, &head, &intent),
+        row("defect-fix-confirmed", "o/r", 8, &head, &intent),
+        row("defect-fix-confirmed", "o/r", 7, &other_head, &intent),
+        row("defect-fix-confirmed", "o/r", 7, &head, &other_intent),
+        row("defect-fix-confirmed", "o/r", 7, &uppercase_head, &intent),
+    ] {
+        verify(&[provisional.clone(), mismatch], pending, 0);
+    }
+    verify(
+        &[provisional.clone(), confirmed.clone()],
+        Some("defect_fix_removed:defect-fix"),
+        1,
+    );
+    verify(
+        &[
+            provisional.clone(),
+            confirmed.clone(),
+            row("defect-fix-void", "o/r", 7, &uppercase_head, &intent),
+        ],
+        Some("defect_fix_removed:defect-fix"),
+        1,
+    );
+    verify(&[provisional, voided, confirmed], None, 0);
+}
+
+#[test]
+fn concurrent_removal_appends_preserve_a_legacy_row_without_a_newline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("removals.jsonl");
+    let alias = dir.path().join("alias.jsonl");
+    let first = GUARD_LINES.lines().next().unwrap();
+    fs::write(&path, first).unwrap();
+    fs::hard_link(&path, &alias).unwrap();
+    let now = at("2026-12-06T05:10:30Z");
+    let head = "a".repeat(40);
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for pr in 1..=8 {
+            let log = if pr % 2 == 0 { &path } else { &alias };
+            let (barrier, head) = (&barrier, &head);
+            scope.spawn(move || {
+                barrier.wait();
+                defect_fix_removals::append(log, "o/r", pr, head, "defect", now).unwrap();
+            });
+        }
+    });
+    let raw = fs::read_to_string(path).unwrap();
+    assert_eq!(raw.lines().next(), Some(first));
+    let (rows, skipped) = defect_fix_removals::parse(&raw);
+    assert_eq!(skipped, 0);
+    assert_eq!(rows.len(), 9);
+    for pr in 1..=8 {
+        assert!(rows.iter().any(|row| row.repo == "o/r" && row.pr == pr));
+    }
+}
+
+#[test]
 fn a_missing_ledger_is_no_record_and_an_unreadable_one_keeps_the_last_good_read() {
     let temp = tempfile::tempdir().expect("temp");
     let mut cache = Cache::default();
@@ -153,6 +315,7 @@ fn a_defect_fix_removal_refuses_re_enqueue_of_that_head_and_a_new_head_proceeds(
     let mut observation = observation_for(pr.clone(), true);
     observation.repo = "Generous-Corp/vellum".to_owned();
     let ledger_file = temp.path().join("queue-removals.jsonl");
+    let syncs = crate::durable_file::syncs_on_this_thread();
     defect_fix_removals::append(
         &ledger_file,
         "Generous-Corp/vellum",
@@ -162,6 +325,7 @@ fn a_defect_fix_removal_refuses_re_enqueue_of_that_head_and_a_new_head_proceeds(
         at("2026-11-13T17:05:03Z"),
     )
     .expect("append");
+    assert_eq!(crate::durable_file::syncs_on_this_thread() - syncs, 2);
     let mut cache = Cache::default();
     let reading = defect_fix_removals::read(&ledger_file, &mut cache, at("2026-11-13T17:05:43Z"));
     let control = mutation_control(&temp, "studio", "studio");
@@ -225,6 +389,7 @@ fn a_refused_row_reads_defect_fix_removed_with_the_repair_lane_next() {
     crate::app::merge_steward_cmd::merge_group_stall::annotate_defect_fix(
         &reading,
         "owner/repo",
+        &StewardLedger::default(),
         &mut reports,
     );
     assert_eq!(

@@ -210,6 +210,53 @@ fn read_all(
     ))
 }
 
+pub(crate) fn workflow_is_active_on(sha: &str, head: &str, status: &str) -> bool {
+    head.eq_ignore_ascii_case(sha) && !status.eq_ignore_ascii_case("completed")
+}
+
+/// Read workflow runs on this commit across all events.
+pub(crate) fn workflow_runs_on_head(
+    gh: &GhReader<'_>,
+    repo: &str,
+    sha: &str,
+) -> Result<Vec<Value>, String> {
+    let path = format!("repos/{repo}/actions/runs?head_sha={sha}&per_page={RUN_PAGE}");
+    let rows = read_all(
+        gh,
+        &|page| {
+            if page == 1 {
+                path.clone()
+            } else {
+                format!("{path}&page={page}")
+            }
+        },
+        "workflow_runs",
+        MAX_RUN_PAGES,
+        RUN_PAGE,
+        &format!("workflow runs of {sha}"),
+    )?;
+    let mut exact = Vec::new();
+    for row in rows {
+        let head = row
+            .get("head_sha")
+            .and_then(Value::as_str)
+            .filter(|head| crate::object_id::is_full_object_id(&head.to_ascii_lowercase()))
+            .ok_or_else(|| "workflow run has an unreadable head SHA".to_owned())?;
+        if head.eq_ignore_ascii_case(sha) {
+            if !row["event"].as_str().is_some_and(|event| {
+                !event.is_empty()
+                    && event
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+            }) {
+                return Err("workflow run has an unreadable event".to_owned());
+            }
+            exact.push(row);
+        }
+    }
+    Ok(exact)
+}
+
 /// The workflow runs of `event` on `sha`, with their check suites.
 ///
 /// GitHub's filters are re-checked, so another commit's or another event's

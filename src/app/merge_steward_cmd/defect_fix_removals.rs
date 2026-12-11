@@ -35,8 +35,16 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::who::{
+    DEFECT_FIX_CONFIRMED, RemovalResolutions, exact_removal_correlation, removal_receipt_key,
+};
+
 /// The removal reason this module honours.
 pub(super) const DEFECT_FIX: &str = "defect-fix";
+pub(super) const PENDING: &str = "defect_fix_removal_pending";
+/// Retracts the latest `defect-fix` line of a head: the steward wrote it
+/// ahead of a dequeue that then failed while the entry stayed queued.
+pub(super) const DEFECT_FIX_VOID: &str = "defect-fix-void";
 /// How long after the last good read an unreadable ledger still fails closed
 /// for heads it cannot judge.
 pub(super) const FRESH_ERROR_MINUTES: i64 = 30;
@@ -54,6 +62,11 @@ pub(super) struct Removal {
     pub(super) note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) intent: Option<String>,
+    /// A `defect-fix-void` line: it cancels only its correlated intent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) void: bool,
 }
 
 /// What the steward ledger keeps between passes.
@@ -123,7 +136,18 @@ pub(super) fn parse(text: &str) -> (Vec<Removal>, usize) {
             skipped += 1;
             continue;
         };
-        if reason != DEFECT_FIX {
+        if !matches!(
+            reason.as_str(),
+            DEFECT_FIX | DEFECT_FIX_VOID | DEFECT_FIX_CONFIRMED
+        ) {
+            continue;
+        }
+        let void = reason == DEFECT_FIX_VOID;
+        let intent =
+            text(&value, "intent").filter(|intent| !intent.chars().any(char::is_whitespace));
+        let correlated_event = reason != DEFECT_FIX;
+        if correlated_event && (intent.is_none() || DateTime::parse_from_rfc3339(&at).is_err()) {
+            skipped += 1;
             continue;
         }
         for target in value
@@ -140,6 +164,16 @@ pub(super) fn parse(text: &str) -> (Vec<Removal>, usize) {
                 skipped += 1;
                 continue;
             };
+            if correlated_event && (pr == 0 || !crate::object_id::is_full_object_id(&head))
+                || reason == DEFECT_FIX_CONFIRMED
+                    && intent
+                        .as_deref()
+                        .and_then(|id| removal_receipt_key(id, &repo, pr))
+                        .is_none()
+            {
+                skipped += 1;
+                continue;
+            }
             out.push(Removal {
                 repo,
                 pr,
@@ -148,6 +182,8 @@ pub(super) fn parse(text: &str) -> (Vec<Removal>, usize) {
                 at: at.clone(),
                 note: text(&value, "note"),
                 host: text(&value, "host"),
+                intent: intent.clone(),
+                void,
             });
         }
     }
@@ -187,12 +223,71 @@ pub(super) fn read(path: &Path, cache: &mut Cache, now: DateTime<Utc>) -> Readin
 
 impl Reading {
     /// The `defect-fix` removal that blocks this exact head, if any.
+    /// A void retracts only its own provisional removal. Uncorrelated
+    /// removals remain in force regardless of subsequent malformed voids.
     pub(super) fn blocking(&self, repo: &str, pr: u64, head: &str) -> Option<&Removal> {
-        self.removals.iter().rev().find(|removal| {
+        self.blocking_with_confirmation(repo, pr, head)
+            .map(|(removal, _)| removal)
+    }
+
+    fn blocking_with_confirmation(
+        &self,
+        repo: &str,
+        pr: u64,
+        head: &str,
+    ) -> Option<(&Removal, bool)> {
+        let mut resolutions = RemovalResolutions::default();
+        for removal in self.removals.iter().rev().filter(|removal| {
             removal.repo.eq_ignore_ascii_case(repo)
                 && removal.pr == pr
                 && removal.head.eq_ignore_ascii_case(head)
-        })
+        }) {
+            let key = removal.intent.as_deref().and_then(|intent| {
+                exact_removal_correlation(intent, &removal.repo, removal.pr, &removal.head)
+            });
+            if removal.reason == DEFECT_FIX && !removal.void {
+                if key.as_ref().is_none_or(|key| !resolutions.is_voided(key)) {
+                    return Some((
+                        removal,
+                        key.as_ref().is_some_and(|key| {
+                            resolutions.is_confirmed(key)
+                                && DateTime::parse_from_rfc3339(&removal.at).is_ok()
+                        }),
+                    ));
+                }
+            } else if let Some(key) = key {
+                resolutions.record(&removal.reason, key);
+            }
+        }
+        None
+    }
+
+    /// The admission refusal for this exact head, if any.
+    pub(super) fn refusal(
+        &self,
+        repo: &str,
+        pr: u64,
+        head: &str,
+        ledger: &super::StewardLedger,
+    ) -> Option<(String, String)> {
+        let (removal, confirmed) = self.blocking_with_confirmation(repo, pr, head)?;
+        Some(refusal(removal, confirmed, ledger))
+    }
+
+    /// A fresh, correlated void can settle an intent without a queue read.
+    pub(super) fn has_void(&self, repo: &str, pr: u64, head: &str, intent: &str) -> bool {
+        self.error.is_none()
+            && self
+                .removals
+                .iter()
+                .rev()
+                .find(|removal| {
+                    removal.repo.eq_ignore_ascii_case(repo)
+                        && removal.pr == pr
+                        && removal.head.eq_ignore_ascii_case(head)
+                        && removal.intent.as_deref() == Some(intent)
+                })
+                .is_some_and(|removal| removal.void)
     }
 
     /// Report lines.
@@ -219,7 +314,17 @@ impl Reading {
 }
 
 /// The refusal for an admission of `head`: `(token, detail)`.
-pub(super) fn refusal(removal: &Removal) -> (String, String) {
+fn refusal(removal: &Removal, confirmed: bool, ledger: &super::StewardLedger) -> (String, String) {
+    if !confirmed
+        && let Some(intent) = removal.intent.as_deref()
+        && !confirmed_intent(removal, ledger, intent)
+    {
+        return (
+            PENDING.to_owned(),
+            "Dequeue outcome unresolved. Admission is held for this head.".to_owned(),
+        );
+    }
+
     (
         format!("defect_fix_removed:{}", removal.reason),
         format!(
@@ -236,6 +341,24 @@ pub(super) fn refusal(removal: &Removal) -> (String, String) {
                 .map_or_else(String::new, |note| format!(": {note}"))
         ),
     )
+}
+
+fn confirmed_intent(removal: &Removal, ledger: &super::StewardLedger, intent: &str) -> bool {
+    let Some(key) = removal_receipt_key(intent, &removal.repo, removal.pr) else {
+        return false;
+    };
+    ledger.doomed_dequeues.get(key).is_some_and(|receipt| {
+        receipt.outcome == "dequeued"
+            && receipt.intent_id.as_deref() == Some(intent)
+            && receipt
+                .entry_id
+                .as_ref()
+                .is_some_and(|id| !id.trim().is_empty())
+            && receipt
+                .head
+                .as_ref()
+                .is_some_and(|head| head.eq_ignore_ascii_case(&removal.head))
+    })
 }
 
 /// Whether, under a fresh read error, the head's latest queue removal in
@@ -257,6 +380,7 @@ pub(super) fn unjudgeable(reading: &Reading, queue: &Value, head: &str) -> bool 
 }
 
 /// Append the steward's own `defect-fix` removal, in the guard's format.
+#[cfg(test)]
 pub(super) fn append(
     path: &Path,
     repo: &str,
@@ -265,22 +389,156 @@ pub(super) fn append(
     note: &str,
     now: DateTime<Utc>,
 ) -> Result<(), String> {
-    use std::io::Write as _;
+    append_reason(path, DEFECT_FIX, repo, pr, head, note, now, None)
+}
+
+pub(super) fn append_intent(
+    path: &Path,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    note: &str,
+    now: DateTime<Utc>,
+    intent: &str,
+) -> Result<(), String> {
+    append_reason(path, DEFECT_FIX, repo, pr, head, note, now, Some(intent))
+}
+
+pub(super) fn append_confirmation(
+    path: &Path,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    now: DateTime<Utc>,
+    intent: &str,
+) -> Result<(), String> {
+    append_reason(
+        path,
+        DEFECT_FIX_CONFIRMED,
+        repo,
+        pr,
+        head,
+        "dequeue accepted",
+        now,
+        Some(intent),
+    )
+}
+
+/// Publish confirmations left in the steward ledger by a stopped pass.
+pub(super) fn reconcile_confirmations(
+    path: &Path,
+    repo: &str,
+    ledger: &super::StewardLedger,
+    reading: &Reading,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if reading.error.is_some() {
+        return lines;
+    }
+    let mut settled = std::collections::HashSet::new();
+    for removal in reading
+        .removals
+        .iter()
+        .rev()
+        .filter(|row| row.repo.eq_ignore_ascii_case(repo))
+    {
+        let Some(intent) = removal.intent.as_deref() else {
+            continue;
+        };
+        let key = (removal.pr, removal.head.as_str(), intent);
+        if removal.void || removal.reason == DEFECT_FIX_CONFIRMED {
+            settled.insert(key);
+        } else if !settled.contains(&key) && confirmed_intent(removal, ledger, intent) {
+            match append_confirmation(path, repo, removal.pr, &removal.head, now, intent) {
+                Ok(()) => {
+                    settled.insert(key);
+                }
+                Err(error) => lines.push(format!(
+                    "merge-group-stalled #{}: dequeue confirmation could not be published: {error}",
+                    removal.pr
+                )),
+            }
+        }
+    }
+    lines
+}
+
+pub(super) fn append_void_intent(
+    path: &Path,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    note: &str,
+    now: DateTime<Utc>,
+    intent: &str,
+) -> Result<(), String> {
+    append_reason(
+        path,
+        DEFECT_FIX_VOID,
+        repo,
+        pr,
+        head,
+        note,
+        now,
+        Some(intent),
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // One ledger line's path, identity, note, time and correlation.
+fn append_reason(
+    path: &Path,
+    reason: &str,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    note: &str,
+    now: DateTime<Utc>,
+    intent: Option<&str>,
+) -> Result<(), String> {
+    use crate::durable_file::{line_tail_start, sync_file, sync_parent_directory};
+    use fs2::FileExt;
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let line = json!({
         "at": now.to_rfc3339(),
-        "reason": DEFECT_FIX,
+        "reason": reason,
         "note": note,
         "host": "shipyard-merge-steward",
+        "intent": intent,
         "fix_pr": null,
         "targets": [{"repo": repo, "pr": pr, "head": head}],
     });
-    let mut file = std::fs::OpenOptions::new()
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    options.append(true);
+    let mut file = options
         .create(true)
-        .append(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
         .open(path)
         .map_err(|error| error.to_string())?;
-    writeln!(file, "{line}").map_err(|error| error.to_string())
+    // The manual removal guard takes the same inode lock.
+    let mut append = || -> std::io::Result<()> {
+        FileExt::lock_exclusive(&file)?;
+        if let Some(start) = line_tail_start(&mut file)? {
+            file.seek(SeekFrom::Start(start))?;
+            let mut tail = Vec::new();
+            file.read_to_end(&mut tail)?;
+            if serde_json::from_slice::<Value>(&tail).is_ok() {
+                file.write_all(b"\n")?;
+            } else {
+                file.set_len(start)?;
+            }
+        }
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(format!("{line}\n").as_bytes())?;
+        sync_file(&file)?;
+        sync_parent_directory(path)
+    };
+    append().map_err(|error| error.to_string())
 }

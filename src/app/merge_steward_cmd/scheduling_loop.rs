@@ -295,6 +295,12 @@ pub(crate) fn state_for(
     if kind == "merge_group_never_started" {
         return Some(LoopState::GroupNeverStarted);
     }
+    // A reported required failure outside `dequeue_doomed_groups = "on"`:
+    // reported only, so the row stays queued and never escalates to the
+    // stuck group's defect-fix act.
+    if kind == "merge_group_failed" {
+        return Some(LoopState::Queued);
+    }
     if matches!(decision, StewardDecision::Queued { .. }) || matches!(kind, "queued" | "admitted") {
         return Some(LoopState::Queued);
     }

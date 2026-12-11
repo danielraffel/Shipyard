@@ -53,6 +53,9 @@ fn run(
 ) -> GroupRun {
     GroupRun {
         id,
+        attempt: Some(1),
+        suite_id: None,
+        workflow_id: None,
         name: name.to_owned(),
         path: format!(".github/workflows/{path}"),
         status: status.to_owned(),
@@ -98,6 +101,7 @@ fn vellum_406() -> GroupFacts {
         statuses: vec![("release-path-review".to_owned(), Some(ACTIONS))],
         pending_checks: false,
         no_group_runs: false,
+        results: Vec::new(),
     }
 }
 
@@ -258,6 +262,8 @@ fn doomed_pass(mode: PoisonHold) -> StallPass {
     );
     StallPass {
         mode,
+        observed_required: required(),
+        producers: BTreeMap::new(),
         entries: BTreeMap::from([(
             406,
             Entry {
@@ -265,16 +271,18 @@ fn doomed_pass(mode: PoisonHold) -> StallPass {
                 pr_head: pr.fact.head_sha.clone(),
                 group_sha: GROUP.to_owned(),
                 verdict,
+                ahead: Vec::new(),
             },
         )]),
+        other_doomed: BTreeMap::new(),
         unread: BTreeMap::new(),
         defect_fix: crate::app::merge_steward_cmd::defect_fix_removals::Reading::default(),
     }
 }
 
 struct FakeActs {
-    reread: Result<(String, Option<String>), String>,
-    dequeue: Result<Option<String>, String>,
+    reread: Result<(String, Option<(String, String)>), String>,
+    dequeue: Result<Option<String>, merge_group_stall::DequeueError>,
     comment: Result<(), String>,
     dequeued: RefCell<u32>,
     comments: RefCell<Vec<String>>,
@@ -283,7 +291,10 @@ struct FakeActs {
 impl FakeActs {
     fn ok(head: &str) -> Self {
         Self {
-            reread: Ok((head.to_owned(), Some(GROUP.to_owned()))),
+            reread: Ok((
+                head.to_owned(),
+                Some(("entry-406".to_owned(), GROUP.to_owned())),
+            )),
             dequeue: Ok(None),
             comment: Ok(()),
             dequeued: RefCell::new(0),
@@ -293,14 +304,20 @@ impl FakeActs {
 }
 
 impl Acts for FakeActs {
-    fn reread(&self, _pr: &ObservedPr) -> Result<(String, Option<String>), String> {
+    fn reread(&self, _pr: &ObservedPr) -> Result<(String, Option<(String, String)>), String> {
         self.reread.clone()
+    }
+    fn save(&self, _ledger: &StewardLedger) -> Result<(), String> {
+        Ok(())
     }
     fn dequeue(
         &self,
         _pr: &ObservedPr,
+        _target: merge_group_stall::DequeueTarget<'_>,
+        _reason: &str,
+        _intent_id: &str,
         _ledger: &mut StewardLedger,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, merge_group_stall::DequeueError> {
         *self.dequeued.borrow_mut() += 1;
         self.dequeue.clone()
     }
@@ -371,7 +388,7 @@ fn under_on_the_doomed_entry_is_dequeued_once_with_one_comment() {
         again
             .mutation
             .as_deref()
-            .is_some_and(|m| m.starts_with("doomed_group_already_decided"))
+            .is_some_and(|m| m.starts_with("doomed_group_dequeued:"))
     );
     assert_eq!(*acts.dequeued.borrow(), 1);
 }
@@ -440,7 +457,10 @@ fn a_moved_head_or_group_or_a_failed_reread_never_dequeues_and_a_failure_retries
     );
     assert_eq!(*moved.dequeued.borrow(), 0);
     let mut ledger = StewardLedger::default();
-    moved.reread = Ok((pr.fact.head_sha.clone(), Some("c".repeat(40))));
+    moved.reread = Ok((
+        pr.fact.head_sha.clone(),
+        Some(("entry-406".to_owned(), "c".repeat(40))),
+    ));
     let report = merge_group_stall::decide(
         &pass,
         true,
@@ -593,9 +613,12 @@ fn a_stalled_row_reads_merge_group_stalled_and_reports_a_line() {
     );
 }
 
-/// The pass reads only queue entries whose group head has no active run.
+/// A queue entry whose group head has an active run gets only the light
+/// reading (check runs and statuses, for a required context that already
+/// failed), never the workflow-run listing the absent-context rules need;
+/// under `off` it is not read at all.
 #[test]
-fn an_entry_with_an_active_run_is_not_read() {
+fn an_entry_with_an_active_run_gets_only_the_light_reading() {
     let mut observation = observation_for(queued_pr(), true);
     observation.merge_group_heads = BTreeMap::from([(406, GROUP.to_owned())]);
     observation.runs = vec![crate::merge_steward::StewardRun {
@@ -614,6 +637,31 @@ fn an_entry_with_an_active_run_is_not_read() {
     let pass = merge_group_stall::observe(
         &|argv: &[String]| Err(format!("no read expected: {}", argv.join(" "))),
         &observation,
+        PoisonHold::Off,
+        &BTreeMap::new(),
+        Utc::now(),
+    );
+    assert!(
+        pass.entries.is_empty() && pass.unread.is_empty(),
+        "{pass:?}"
+    );
+    let lines = RefCell::new(Vec::new());
+    let pass = merge_group_stall::observe(
+        &|argv: &[String]| {
+            let line = argv.join(" ");
+            lines.borrow_mut().push(line.clone());
+            if line.contains("/check-runs") {
+                return Ok(serde_json::json!({"total_count": 1, "check_runs": [
+                    {"id": 1, "name": "macos", "status": "in_progress", "conclusion": null, "app": {"id": ACTIONS}},
+                ]})
+                .to_string());
+            }
+            if line.contains("/statuses") {
+                return Ok("[]".to_owned());
+            }
+            Err(format!("unexpected {line}"))
+        },
+        &observation,
         PoisonHold::On,
         &BTreeMap::new(),
         Utc::now(),
@@ -621,6 +669,12 @@ fn an_entry_with_an_active_run_is_not_read() {
     assert!(
         pass.entries.is_empty() && pass.unread.is_empty(),
         "{pass:?}"
+    );
+    let lines = lines.into_inner();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        !lines.iter().any(|line| line.contains("actions/runs")),
+        "{lines:?}"
     );
 }
 
@@ -670,10 +724,16 @@ fn a_receipt_without_its_comment_text_is_not_retried_generically() {
     ledger.doomed_dequeues.insert(
         merge_group_stall::receipt_key(REPO, 406, GROUP),
         merge_group_stall::Receipt {
+            dispatch_completed_at: None,
             at: "2026-11-13T17:05:03Z".to_owned(),
             outcome: "dequeued".to_owned(),
             commented: false,
             comment: None,
+            context: None,
+            reported: false,
+            head: None,
+            intent_id: None,
+            entry_id: None,
         },
     );
     let lines = merge_group_stall::retry_comments(&mut ledger, REPO, &|_, _| {
@@ -726,7 +786,7 @@ fn a_completed_run_in_the_census_does_not_suppress_the_reading() {
         }
         if line.contains("/statuses") {
             return Ok(serde_json::json!([
-                {"context": "release-path-review", "creator": {"login": "github-actions[bot]", "id": 41_898_282}},
+                {"id": 1, "context": "release-path-review", "state": "success", "creator": {"login": "github-actions[bot]", "id": 41_898_282}},
             ]).to_string());
         }
         Err(format!("unexpected {line}"))
@@ -792,7 +852,7 @@ fn another_events_active_run_in_the_census_defers_the_reading() {
         }
         if line.contains("/statuses") {
             return Ok(serde_json::json!([
-                {"context": "release-path-review", "creator": {"login": "github-actions[bot]", "id": 41_898_282}},
+                {"id": 1, "context": "release-path-review", "state": "success", "creator": {"login": "github-actions[bot]", "id": 41_898_282}},
             ]).to_string());
         }
         Err(format!("unexpected {line}"))
@@ -804,7 +864,11 @@ fn another_events_active_run_in_the_census_defers_the_reading() {
         &BTreeMap::new(),
         at("2026-11-13T14:00:00Z"),
     );
-    assert_eq!(*reads.borrow(), 0, "the reading is deferred");
+    assert_eq!(
+        *reads.borrow(),
+        2,
+        "only the light reading: the absent-context rules are deferred"
+    );
     assert!(pass.stalled(406).is_none(), "{:?}", pass.entries);
 }
 
@@ -867,7 +931,7 @@ fn group_reader(
         }
         if line.contains("/statuses") {
             return Ok(serde_json::json!([
-                {"context": "release-path-review", "creator": {"login": "github-actions[bot]", "id": 41_898_282}},
+                {"id": 1, "context": "release-path-review", "state": "success", "creator": {"login": "github-actions[bot]", "id": 41_898_282}},
             ])
             .to_string());
         }
@@ -1131,6 +1195,7 @@ fn a_group_whose_workflows_never_started_is_reported_after_the_wait_and_never_do
             pr_head: queued_pr().fact.head_sha,
             group_sha: GROUP.to_owned(),
             verdict: late,
+            ahead: Vec::new(),
         },
     );
     assert!(pass.stalled(406).is_none(), "never doomed, never dequeued");
@@ -1182,6 +1247,9 @@ fn a_group_whose_workflows_never_started_is_reported_after_the_wait_and_never_do
 fn a_run_without_a_workflow_key_is_never_superseded() {
     let keyless = |id: u64, conclusion: &str| GroupRun {
         id,
+        attempt: Some(1),
+        suite_id: None,
+        workflow_id: None,
         name: String::new(),
         path: String::new(),
         status: "completed".to_owned(),
@@ -1213,15 +1281,21 @@ fn a_run_without_a_workflow_key_is_never_superseded() {
 struct ClampedActs(FakeActs);
 
 impl Acts for ClampedActs {
-    fn reread(&self, pr: &ObservedPr) -> Result<(String, Option<String>), String> {
+    fn reread(&self, pr: &ObservedPr) -> Result<(String, Option<(String, String)>), String> {
         self.0.reread(pr)
+    }
+    fn save(&self, ledger: &StewardLedger) -> Result<(), String> {
+        self.0.save(ledger)
     }
     fn dequeue(
         &self,
         pr: &ObservedPr,
+        target: merge_group_stall::DequeueTarget<'_>,
+        reason: &str,
+        intent_id: &str,
         ledger: &mut StewardLedger,
-    ) -> Result<Option<String>, String> {
-        self.0.dequeue(pr, ledger)
+    ) -> Result<Option<String>, merge_group_stall::DequeueError> {
+        self.0.dequeue(pr, target, reason, intent_id, ledger)
     }
     fn comment(&self, pr: u64, body: &str) -> Result<(), String> {
         self.0.comment(pr, body)

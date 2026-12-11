@@ -616,8 +616,33 @@ pub(super) fn dequeue_under_guard(
     ledger: &mut StewardLedger,
     audit: &str,
 ) -> Result<(), String> {
+    dequeue_with_receipt(context, pr, head, ledger, audit, None).map_err(|error| match error {
+        DequeueWriteError::BeforeSpawn(detail)
+        | DequeueWriteError::OutcomeUnknown { detail, .. } => detail,
+    })
+}
+
+pub(super) enum DequeueWriteError {
+    BeforeSpawn(String),
+    OutcomeUnknown {
+        detail: String,
+        transport_completed: bool,
+    },
+}
+
+pub(super) fn dequeue_with_receipt(
+    context: &MutationApplyContext<'_>,
+    pr: &ObservedPr,
+    head: &str,
+    ledger: &mut StewardLedger,
+    audit: &str,
+    expected_entry: Option<&str>,
+) -> Result<(), DequeueWriteError> {
     if pr.node_id.is_empty() {
-        return Err(format!("PR #{} node ID unavailable", pr.fact.number));
+        return Err(DequeueWriteError::BeforeSpawn(format!(
+            "PR #{} node ID unavailable",
+            pr.fact.number
+        )));
     }
     let args = vec![
         "api".to_owned(),
@@ -630,20 +655,23 @@ pub(super) fn dequeue_under_guard(
     let raw = context
         .actions
         .run_gh_internal_queue_mutation(&args)
-        .map_err(|error| format!("PR #{} could not be dequeued: {error}", pr.fact.number))?;
-    let accepted = serde_json::from_str::<Value>(&raw).is_ok_and(|value| {
-        value.get("errors").is_none()
-            && value
-                .pointer("/data/dequeuePullRequest")
-                .is_some_and(|result| !result.is_null())
-    });
-    if !accepted {
-        return Err(format!(
-            "PR #{} dequeue was not accepted: {}",
-            pr.fact.number,
-            first_graphql_error(&raw).unwrap_or_else(|| "no errors reported".to_owned())
-        ));
-    }
+        .map_err(|error| {
+            let detail = format!("PR #{} could not be dequeued: {error}", pr.fact.number);
+            if error.is_before_spawn() {
+                DequeueWriteError::BeforeSpawn(detail)
+            } else {
+                DequeueWriteError::OutcomeUnknown {
+                    detail,
+                    transport_completed: error.command_exited(),
+                }
+            }
+        })?;
+    check_dequeue_response(&raw, pr.fact.number, expected_entry).map_err(|detail| {
+        DequeueWriteError::OutcomeUnknown {
+            detail,
+            transport_completed: true,
+        }
+    })?;
     record_audit(
         ledger,
         &context.observation.repo,
@@ -655,6 +683,41 @@ pub(super) fn dequeue_under_guard(
         .entry(head_key(&context.observation.repo, pr.fact.number, head))
         .or_default()
         .push(Utc::now().to_rfc3339());
+    Ok(())
+}
+
+pub(super) fn check_dequeue_response(
+    raw: &str,
+    pr: u64,
+    expected_entry: Option<&str>,
+) -> Result<(), String> {
+    let value = serde_json::from_str::<Value>(raw);
+    let accepted = value.as_ref().is_ok_and(|value| {
+        value.get("errors").is_none()
+            && value
+                .pointer("/data/dequeuePullRequest")
+                .is_some_and(|result| !result.is_null())
+    });
+    if !accepted {
+        return Err(format!(
+            "PR #{pr} dequeue was not accepted: {}",
+            first_graphql_error(raw).unwrap_or_else(|| "no errors reported".to_owned())
+        ));
+    }
+    // GitHub accepts a PR node ID. The returned entry ID identifies the effect,
+    // but cannot prevent a replacement from being removed after the last read.
+    if let Some(expected) = expected_entry {
+        let removed = value
+            .as_ref()
+            .ok()
+            .and_then(|value| value.pointer("/data/dequeuePullRequest/mergeQueueEntry/id"))
+            .and_then(Value::as_str);
+        if removed != Some(expected) {
+            return Err(format!(
+                "PR #{pr} dequeue returned queue entry {removed:?}, expected {expected}"
+            ));
+        }
+    }
     Ok(())
 }
 

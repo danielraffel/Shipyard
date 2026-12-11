@@ -531,6 +531,7 @@ fn a_defect_fix_removed_flake_head_is_never_requeued() {
     let mut ledger = seeded();
     let reading = Reading {
         removals: vec![Removal {
+            intent: None,
             repo: "owner/repo".to_owned(),
             pr: 42,
             head: HEAD.to_owned(),
@@ -538,6 +539,7 @@ fn a_defect_fix_removed_flake_head_is_never_requeued() {
             at: ts(0, 21, 20),
             note: None,
             host: None,
+            void: false,
         }],
         ..Reading::default()
     };

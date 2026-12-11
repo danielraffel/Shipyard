@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
@@ -539,7 +539,12 @@ pub fn append_transition(path: &Path, transition: &Transition) -> Result<(), Str
     let mut payload = serde_json::to_vec(transition)
         .map_err(|error| format!("encode transition log: {error}"))?;
     payload.push(b'\n');
-    repair_incomplete_transition_tail(path, &mut file)?;
+    let tail = crate::durable_file::line_tail_start(&mut file)
+        .map_err(|error| format!("inspect transition log tail {}: {error}", path.display()))?;
+    if let Some(start) = tail {
+        file.set_len(start)
+            .map_err(|error| format!("repair transition log {}: {error}", path.display()))?;
+    }
     // The exclusive file lock serializes all collector writers, including
     // hard-link aliases, so a final seek preserves append semantics while
     // retaining the write access Windows requires for tail repair.
@@ -549,53 +554,6 @@ pub fn append_transition(path: &Path, transition: &Transition) -> Result<(), Str
     file.sync_data()
         .map_err(|error| format!("sync transition log: {error}"))?;
     Ok(())
-}
-
-fn repair_incomplete_transition_tail(path: &Path, file: &mut fs::File) -> Result<(), String> {
-    let len = file
-        .metadata()
-        .map_err(|error| format!("inspect transition log {}: {error}", path.display()))?
-        .len();
-    if len == 0 {
-        return Ok(());
-    }
-    file.seek(SeekFrom::End(-1))
-        .and_then(|_| {
-            let mut last = [0_u8; 1];
-            file.read_exact(&mut last).map(|()| last)
-        })
-        .map_err(|error| format!("inspect transition log tail {}: {error}", path.display()))
-        .and_then(|last| {
-            if last == *b"\n" {
-                Ok(())
-            } else {
-                truncate_to_last_complete_line(path, file, len)
-            }
-        })
-}
-
-fn truncate_to_last_complete_line(
-    path: &Path,
-    file: &mut fs::File,
-    mut end: u64,
-) -> Result<(), String> {
-    let mut buffer = [0_u8; 8192];
-    let complete_len = loop {
-        if end == 0 {
-            break 0;
-        }
-        let chunk_len = usize::try_from(end.min(buffer.len() as u64)).expect("bounded chunk");
-        let start = end - chunk_len as u64;
-        file.seek(SeekFrom::Start(start))
-            .and_then(|_| file.read_exact(&mut buffer[..chunk_len]))
-            .map_err(|error| format!("scan transition log {}: {error}", path.display()))?;
-        if let Some(index) = buffer[..chunk_len].iter().rposition(|byte| *byte == b'\n') {
-            break start + index as u64 + 1;
-        }
-        end = start;
-    };
-    file.set_len(complete_len)
-        .map_err(|error| format!("repair transition log {}: {error}", path.display()))
 }
 
 /// Default state and transition-log paths for a repository/base pair.
