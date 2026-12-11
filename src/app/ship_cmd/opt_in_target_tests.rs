@@ -824,6 +824,28 @@ fn shipyard_pr_cli_refuses_oversize_on_either_limit_alone_before_creating() {
 
 #[test]
 #[cfg(unix)]
+fn shipyard_pr_cli_refuses_a_file_without_a_patch_before_creating() {
+    let (code, created, output) = run_pr_patch_check_through_pr_command(
+        Some(compare_patch_fixture()),
+        &["--refuse-no-patch"],
+    );
+    assert_eq!(
+        code.expect_err("the CLI flag must reach the refusal").code,
+        2,
+        "{output}"
+    );
+    assert!(!created, "no PR may be created: {output}");
+    let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
+    assert_eq!(output["status"], "refused-no-patch");
+    // Without the flag the same PR is created: the refusal is the flag's doing.
+    let (code, created, _) =
+        run_pr_patch_check_through_pr_command(Some(compare_patch_fixture()), &[]);
+    assert_eq!(code.expect("warn only"), ExitCode::SUCCESS);
+    assert!(created);
+}
+
+#[test]
+#[cfg(unix)]
 fn pr_patch_check_refuses_oversize_when_the_size_is_unverified() {
     // Compare unavailable.
     let (code, created, output) = run_pr_patch_check(None, &["--refuse-oversize"], true, false);
