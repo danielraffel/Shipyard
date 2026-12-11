@@ -19,6 +19,7 @@ pub(crate) struct Finding {
     pub file: Option<String>,
     pub line: Option<u32>,
     pub problem: String,
+    pub blocking: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +45,7 @@ pub(crate) struct FindingResult {
     pub line: Option<u32>,
     pub status: Status,
     pub evidence: String,
+    pub blocking: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -90,6 +92,10 @@ pub(crate) fn parse_findings(body: &str) -> Vec<Finding> {
                     file,
                     line: line_no,
                     problem,
+                    blocking: !line
+                        .trim_start()
+                        .to_ascii_lowercase()
+                        .starts_with("- [note]"),
                 });
                 continue;
             }
@@ -111,6 +117,7 @@ pub(crate) fn parse_findings(body: &str) -> Vec<Finding> {
                 file: None,
                 line: None,
                 problem: line.trim().to_owned(),
+                blocking: !line.to_ascii_lowercase().contains("[note]"),
             });
             continue;
         }
@@ -127,6 +134,7 @@ pub(crate) fn parse_findings(body: &str) -> Vec<Finding> {
                 file: Some(file),
                 line: line_no,
                 problem,
+                blocking: !line.to_ascii_lowercase().contains("[note]"),
             });
         }
     }
@@ -199,6 +207,7 @@ pub(crate) fn evaluate(
                     line: finding.line,
                     status: Status::Answered,
                     evidence: answer.clone(),
+                    blocking: finding.blocking,
                 };
             }
             let touched = finding
@@ -247,6 +256,7 @@ pub(crate) fn evaluate(
                     Status::Open
                 },
                 evidence,
+                blocking: finding.blocking,
             }
         })
         .collect()
@@ -298,12 +308,14 @@ mod tests {
             file: Some("src/a.rs".to_owned()),
             line: Some(125),
             problem: "x".to_owned(),
+            blocking: true,
         };
         let far = Finding {
             id: "far".to_owned(),
             file: Some("src/a.rs".to_owned()),
             line: Some(200),
             problem: "x".to_owned(),
+            blocking: true,
         };
         let results = evaluate(&[near, far], &changed, &BTreeMap::new());
         assert_eq!(results[0].status, Status::Addressed);
@@ -325,6 +337,7 @@ mod tests {
             file: Some("src/a.rs".to_owned()),
             line: Some(100 + distance_below_hunk),
             problem: "x".to_owned(),
+            blocking: true,
         };
         evaluate(&[finding], &changed, &BTreeMap::new())[0]
             .status
@@ -363,6 +376,27 @@ mod tests {
     }
 
     #[test]
+    fn notes_do_not_keep_a_repaired_blocker_open() {
+        let findings = parse_findings(
+            "FINDINGS:\n- [blocking] src/a.rs:10 | fixed\n- [note] src/a.rs:100 | follow up",
+        );
+        let changed = vec![ChangedFile {
+            name: "src/a.rs".to_owned(),
+            hunks: vec![Hunk {
+                old_start: 1,
+                old_count: 10,
+                new_start: 1,
+                new_count: 10,
+            }],
+        }];
+        let results = evaluate(&findings, &changed, &BTreeMap::new());
+        assert!(results[0].blocking);
+        assert!(!results[1].blocking);
+        assert_eq!(results[0].status, Status::Addressed);
+        assert_eq!(results[1].status, Status::Open);
+    }
+
+    #[test]
     fn trailer_closes_the_findings_block() {
         let body = "FINDINGS:\n- garbled\nreviewer: x\n- bullet after trailer";
         assert_eq!(parse_findings(body).len(), 1);
@@ -380,6 +414,7 @@ mod tests {
             file: None,
             line: None,
             problem: "x".to_owned(),
+            blocking: true,
         }];
         assert_eq!(
             evaluate(&findings, &[], &BTreeMap::new())[0].status,
@@ -435,6 +470,7 @@ mod tests {
             file: Some("src/a.rs".to_owned()),
             line: Some(line),
             problem: "x".to_owned(),
+            blocking: true,
         };
         let at_held = evaluate(&[finding(10)], &changed, &BTreeMap::new());
         assert_eq!(at_held[0].status, Status::Addressed);

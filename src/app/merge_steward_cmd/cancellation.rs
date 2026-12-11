@@ -1388,7 +1388,7 @@ pub(super) fn apply_pr_plans_with_poison(
         policy,
         ledger,
         &approval_blockers,
-        !args.apply,
+        true,
         &mut reports,
     );
     unhealthy |= super::structured_holds::attach(&structured_holds, &mut reports);

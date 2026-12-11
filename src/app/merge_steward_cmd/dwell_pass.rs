@@ -420,7 +420,7 @@ pub(super) fn run(
             serde_json::json!({
                 "number": number,
                 "blocked_on": blocked_on,
-                "owner": pr.owner.as_deref(),
+                "owner": pr.owner.as_deref().or(pr.fact.author.as_deref()),
                 "age_minutes": age_minutes,
                 "hold_age_minutes": hold_age,
                 "hold_push_since": push_since,

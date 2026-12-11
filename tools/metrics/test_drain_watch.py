@@ -366,6 +366,11 @@ class DetectionTests(Base):
         # The steward names the red approval context after the family.
         self.assert_unread_hold_census_preserves_the_alert("approval_unread:review-verdict")
 
+    def test_mixed_red_approval_failure_preserves_the_alert(self):
+        self.assert_unread_hold_census_preserves_the_alert(
+            "required_failed:macos,review-verdict"
+        )
+
     def assert_unread_hold_census_preserves_the_alert(self, token):
         issue, tick, command = self.open_actionable_hold_issue()
         key = f"stale_hold:{REPO}"

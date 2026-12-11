@@ -81,6 +81,14 @@ OWNER_STOP = {"excluded_label", "direct_merge_refused", "owner_decision"}
 HOLD_UNOBSERVED = {"deferred_pass_budget", "unknown", "unclassified", "approval_unread"}
 
 
+def hold_unobserved_token(token):
+    """Whether a blocked token cannot prove that a HOLD cleared."""
+    family = token.split(":", 1)[0]
+    return family in HOLD_UNOBSERVED or (
+        family == "required_failed" and "review-verdict" in token_contexts(token)
+    )
+
+
 def classify(token, actor, stop):
     fam = token.split(":", 1)[0]
     if fam in INTENTIONAL:
@@ -807,7 +815,7 @@ def collect(a, now, state):
     state["_stuck_open"] = stuck_open(per_repo, now)
     state["_hold_unobserved_prs"] = {
         repo: {pr for pr, row in rows.items() if isinstance(pr, int)
-               and (row["deferred"] or row["token"].split(":", 1)[0] in HOLD_UNOBSERVED)}
+               and (row["deferred"] or hold_unobserved_token(row["token"]))}
         for repo, ticks in per_repo.items()
         for t_last, rows in ticks[-1:]
         if rows is not None and now - t_last <= TICK_FRESH

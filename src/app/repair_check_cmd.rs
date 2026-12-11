@@ -365,16 +365,18 @@ fn compare_files(value: &Value) -> Result<Vec<ChangedFile>, CliFailure> {
                     .filter(|line| line.starts_with(prefix))
                     .count() as u64
             };
-            for (key, prefix) in [("additions", '+'), ("deletions", '-')] {
-                if file
-                    .get(key)
-                    .and_then(Value::as_u64)
-                    .is_some_and(|total| total != counted(prefix))
-                {
-                    return Err(CliFailure::new(
-                        2,
-                        format!("compare file {name} patch does not match its reported {key}"),
-                    ));
+            if !(patch.is_empty() && file.get("changes").and_then(Value::as_u64) == Some(0)) {
+                for (key, prefix) in [("additions", '+'), ("deletions", '-')] {
+                    if !file
+                        .get(key)
+                        .and_then(Value::as_u64)
+                        .is_some_and(|total| total == counted(prefix))
+                    {
+                        return Err(CliFailure::new(
+                            2,
+                            format!("compare file {name} patch does not match its reported {key}"),
+                        ));
+                    }
                 }
             }
             Ok(ChangedFile {
@@ -439,7 +441,9 @@ fn render<W: Write>(
     comment_body: bool,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
-    let open = results.iter().any(|result| result.status == Status::Open);
+    let open = results
+        .iter()
+        .any(|result| result.blocking && result.status == Status::Open);
     if json_output {
         serde_json::to_writer(
             &mut *stdout,
@@ -510,6 +514,7 @@ mod tests {
             "base_commit": {"sha": old}, "merge_base_commit": {"sha": old},
             "commits": [{"sha": head}],
             "files": [{"filename": "a.rs",
+                "additions": 1, "deletions": 1,
                 "patch": "@@ -1,4 +1,4 @@\n one\n two\n-old\n+fixed\n four"}]})
     }
 
@@ -1058,6 +1063,14 @@ mod tests {
         let cut = files(serde_json::json!({"filename": "a.rs", "changes": 4,
             "additions": 2, "deletions": 2, "patch": "@@ -1,2 +1,2 @@\n-a\n+b"}));
         assert_eq!(compare_files(&cut).expect_err("cut").code, 2);
+        let missing_totals = files(serde_json::json!({"filename": "a.rs", "changes": 2,
+            "patch": "@@ -1,1 +1,1 @@\n-a\n+b"}));
+        assert_eq!(
+            compare_files(&missing_totals)
+                .expect_err("missing totals")
+                .code,
+            2
+        );
         let empty = files(serde_json::json!({"filename": "a.rs", "changes": 4,
             "additions": 2, "deletions": 2, "patch": ""}));
         assert_eq!(compare_files(&empty).expect_err("empty").code, 2);
@@ -1069,6 +1082,31 @@ mod tests {
             .map(|i| serde_json::json!({"filename": format!("f{i}"), "changes": 0}))
             .collect::<Vec<_>>()});
         assert_eq!(compare_files(&page).expect_err("page").code, 2);
+    }
+
+    #[test]
+    fn an_open_note_does_not_fail_repair_check() {
+        let results = vec![FindingResult {
+            id: "note".to_owned(),
+            file: "a.rs".to_owned(),
+            line: Some(1),
+            status: Status::Open,
+            evidence: "follow up".to_owned(),
+            blocking: false,
+        }];
+        let exit = render(
+            &results,
+            &CheckedComment {
+                id: 1,
+                hold_head: "old",
+                current_head: "new",
+            },
+            true,
+            false,
+            &mut Vec::new(),
+        )
+        .expect("render succeeds");
+        assert_eq!(exit, ExitCode::SUCCESS);
     }
 
     #[test]
