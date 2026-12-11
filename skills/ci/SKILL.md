@@ -2941,6 +2941,16 @@ authoritative snapshot.
 | `gh pr checks 151 --watch` (blocking; no structured output) | `shipyard wait pr 151 --state green --timeout 1800 --json` |
 | Reading PR state yourself to decide whether you are blocked (stale head, missed HOLD, merged hours ago, advisory checks, merging main for BEHIND) | `shipyard wait pr 151 --state actionable --timeout 1800 --json`: the steward's own `blocked_on` plus `next_action` (`actor`, `action`, `stop`); exit 0 means act or stop, exit 1 means nothing is yours yet. Before declaring yourself blocked, run it; stop only on `stop: true`. `capacity_queued` means a required job is waiting for a runner: not blocked, take other work. A `superseded` PR answers `actor: author`: confirm the successor, close it with a comment naming it, and move on; it never needs the owner. Each tick is a full admission read on the shared App installation budget: run one wait per PR (never a loop of short waits), and expect the tick to back off from 120 to 600 s while nothing changes. `data.github_reads` in `--json` shows what the wait spent. |
 
+When a required check fails, the actionable wait reads one page of the newest
+PR comments. Start the repair comment with `repaired: <what> at <full sha>` on
+its own line. The newest unedited repair comment by GitHub ID must name the
+current head. The advice names the newest unreleased claim owner from before
+the repair, or the agent in the repair comment's session trailer. Without
+either, it shows the GitHub login with `(no claim owner)`. A stale or malformed
+repair marker leaves the usual CI advice in place. If the comment read fails,
+is incomplete, or sees another head, the JSON reports `repair_comment_read`
+and keeps that same CI advice.
+
 ### Detection gate (when to use it vs hand-rolled `gh`)
 
 Only use `shipyard wait` when:
@@ -3480,10 +3490,13 @@ after that boundary, missing/malformed policy, stale or mismatched base
 provenance, incomplete/mismatched diffs, unmapped paths, and head-side
 policy/schema/test-topology changes force a full-suite receipt.
 
-Generated families may live in `families_file = ".shipyard/<name>.toml"`
-(only `[[families]]` tables), read from the authenticated base commit and
-appended to inline families; editing that file selects the full suite, and a
-merge conflict in it is resolved by regenerating it.
+Set `families_file = ".shipyard/<name>.toml"` or
+`families_dir = ".shipyard/<name>"` to load generated families from the
+authenticated base. A directory holds regular TOML shards with only
+`[[families]]` tables. Shipyard appends families in shard path order and
+rejects duplicate names. Remove the matching legacy file when switching the
+selector to a directory. The file path and the recursive directory glob
+trigger the full suite when their respective source is active.
 
 A head behind its recorded base (merge base a strict ancestor of `pr_base_sha`)
 is planned against that merge base rather than refused with

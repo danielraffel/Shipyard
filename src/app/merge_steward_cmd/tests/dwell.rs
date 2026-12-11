@@ -1,6 +1,8 @@
 //! Dwell-time limits and the next-to-admit ranking inside a steward pass.
 use std::cell::RefCell;
 
+use std::time::{Duration, Instant};
+
 use super::*;
 use crate::app::merge_steward_cmd::blocked_on::Stall;
 use crate::app::merge_steward_cmd::carried_commits::{CommitList, OpenPr};
@@ -8,6 +10,9 @@ use crate::app::merge_steward_cmd::dwell_pass::{self, ActOutcome, DwellActs, Dwe
 use crate::app::merge_steward_cmd::next_action::{Actor, NextAction};
 use crate::merge_steward::dwell::{ActMode, Disposition, DwellPolicy, DwellState};
 use crate::merge_steward::next_admit::Tier;
+use crate::relay::config::{HostRoute, RelayConfig};
+use crate::relay::pass::RelayState;
+use crate::relay::transport::{CmuxResult, CmuxRunner, Routes, SendGuard};
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const REPAIR_HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -449,32 +454,73 @@ struct Pass<'a> {
     apply: bool,
     temp: &'a tempfile::TempDir,
     now: DateTime<Utc>,
+    deadline: Option<std::time::Instant>,
     census: Option<&'a dyn Fn(DateTime<Utc>) -> Vec<StewardRun>>,
+    read_page_pr: Option<&'a dyn Fn(u64) -> Result<Value, String>>,
+    marker_socket_allowed: Option<&'a dwell_pass::MarkerSocketAllowed<'a>>,
     autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control,
 }
 
 impl Pass<'_> {
     fn run(&self, ledger: &mut StewardLedger, acts: &FakeActs) -> dwell_pass::DwellRepoReport {
+        self.run_pass(ledger, acts, &|_, _, _, _| Err("no lead target".to_owned()))
+    }
+
+    fn run_with_page(
+        &self,
+        ledger: &mut StewardLedger,
+        acts: &FakeActs,
+        page_lead: &dwell_pass::LeadPage<'_>,
+    ) -> dwell_pass::DwellRepoReport {
+        let report = self.run_pass(ledger, acts, page_lead);
+        if self.apply {
+            crate::app::merge_steward_cmd::save_ledger(
+                &self.temp.path().join("ledger.json"),
+                ledger,
+            )
+            .unwrap();
+        }
+        report
+    }
+
+    fn run_pass(
+        &self,
+        ledger: &mut StewardLedger,
+        acts: &FakeActs,
+        page_lead: &dwell_pass::LeadPage<'_>,
+    ) -> dwell_pass::DwellRepoReport {
+        self.with_input(page_lead, |input| {
+            let mut report = dwell_pass::run(input, &self.reports, ledger, acts);
+            dwell_pass::deliver_pages(input, ledger, &mut report);
+            report
+        })
+    }
+
+    fn with_input<T>(
+        &self,
+        page_lead: &dwell_pass::LeadPage<'_>,
+        run: impl FnOnce(&DwellInput<'_>) -> T,
+    ) -> T {
         let policy = policy();
         let state_dir = self.temp.path().join("state");
-        dwell_pass::run(
-            &DwellInput {
-                autonomy: &self.autonomy,
-                observation: &self.observation,
-                policy: &policy,
-                dwell_policy: &self.dwell_policy,
-                listing: self.listing.as_deref(),
-                apply: self.apply,
-                ledger_path: &self.temp.path().join("ledger.json"),
-                state_dir: Some(&state_dir),
-                now: self.now,
-                deadline: None,
-                completed_merge_group_runs: self.census,
-            },
-            &self.reports,
-            ledger,
-            acts,
-        )
+        let input = DwellInput {
+            autonomy: &self.autonomy,
+            observation: &self.observation,
+            policy: &policy,
+            dwell_policy: &self.dwell_policy,
+            listing: self.listing.as_deref(),
+            apply: self.apply,
+            ledger_path: &self.temp.path().join("ledger.json"),
+            state_dir: Some(&state_dir),
+            page_lead,
+            read_page_pr: self.read_page_pr.unwrap_or(&|_| Ok(unowned_live_pr())),
+            marker_socket_allowed: self.marker_socket_allowed.unwrap_or(&|_| Ok(false)),
+            marker_route_active: &|owner, _| Ok(owner.host == "m5" && owner.surface.is_some()),
+            now: self.now,
+            deadline: self.deadline,
+            completed_merge_group_runs: self.census,
+        };
+        run(&input)
     }
 }
 
@@ -488,6 +534,10 @@ fn established() -> StewardLedger {
         .or_default()
         .initialized = true;
     ledger
+}
+
+fn unowned_live_pr() -> Value {
+    json!({"state":"open", "base":{"ref":"main"}, "head":{"sha":HEAD, "repo":{"full_name":"owner/repo"}}, "body":""})
 }
 
 fn pass(temp: &tempfile::TempDir, prs: Vec<ObservedPr>, reports: Vec<PrReport>) -> Pass<'_> {
@@ -504,7 +554,10 @@ fn pass(temp: &tempfile::TempDir, prs: Vec<ObservedPr>, reports: Vec<PrReport>) 
         apply: true,
         temp,
         now: now(),
+        deadline: None,
         census: None,
+        read_page_pr: None,
+        marker_socket_allowed: None,
         autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
     }
 }
@@ -695,7 +748,12 @@ fn never_acts_on_dirty_held_or_carried_heads_and_escalates_them_to_the_feed() {
         report(2, "held", Some(10_000)),
         report(3, "carries_unapproved_commits:#9", Some(10_000)),
     ];
-    let pass = pass(&temp, prs, reports);
+    let mut pass = pass(&temp, prs, reports);
+    pass.dwell_policy = DwellPolicy::from_table(
+        &"[auto_merge.dwell]\npage_lead_from_level = 0"
+            .parse()
+            .unwrap(),
+    );
     let mut ledger = established();
     let acts = FakeActs::default();
     let report = pass.run(&mut ledger, &acts);
@@ -719,6 +777,1663 @@ fn never_acts_on_dirty_held_or_carried_heads_and_escalates_them_to_the_feed() {
         3,
         "no repeat escalation at the same level"
     );
+}
+
+#[derive(Default)]
+struct PageRunner {
+    messages: RefCell<Vec<String>>,
+    calls: RefCell<Vec<(bool, Option<Instant>)>>,
+    feed_path: Option<std::path::PathBuf>,
+    fail_first_probe: bool,
+    expire_on_probe: bool,
+    fail_send: bool,
+}
+
+impl CmuxRunner for PageRunner {
+    fn run(
+        &self,
+        _route: &HostRoute,
+        args: &[String],
+        stdin: Option<&str>,
+        deadline: Option<Instant>,
+    ) -> CmuxResult {
+        let mut calls = self.calls.borrow_mut();
+        calls.push((stdin.is_some(), deadline));
+        if let Some(message) = stdin {
+            assert!(
+                args.windows(3)
+                    .any(|args| args == ["agent", "message", "surface:lead"])
+            );
+            if let Some(path) = &self.feed_path {
+                let feed = fs::read_to_string(path).expect("feed exists before transport");
+                assert_eq!(
+                    feed.lines()
+                        .filter(|line| line.contains("\"page_lead\":true"))
+                        .count(),
+                    1
+                );
+            }
+            self.messages.borrow_mut().push(message.to_owned());
+            return CmuxResult {
+                deadline_before_launch: false,
+                failed_before_launch: false,
+                ok: !self.fail_send,
+                output: "acknowledgement lost".to_owned(),
+            };
+        }
+        if self.expire_on_probe {
+            std::thread::sleep(
+                deadline
+                    .expect("probe deadline")
+                    .saturating_duration_since(Instant::now()),
+            );
+        }
+        CmuxResult {
+            deadline_before_launch: false,
+            failed_before_launch: false,
+            ok: !(self.expire_on_probe || self.fail_first_probe && calls.len() == 1),
+            output: String::new(),
+        }
+    }
+}
+
+fn lead_pager<'a>(
+    config: &'a RelayConfig,
+    runner: &'a dyn CmuxRunner,
+) -> impl Fn(&str, &str, &mut Routes, SendGuard<'_>) -> Result<String, String> + 'a {
+    |repo, message, routes, guard| {
+        dwell_pass::page_lead(config, runner, repo, message, routes, guard)
+    }
+}
+
+fn lead_config(mode: &str) -> crate::relay::config::RelayConfig {
+    crate::relay::config::parse(
+        &format!(
+            r#"[relay]
+mode = "{mode}"
+host_name = "m3"
+sockets = [""]
+[relay.repo."owner/repo"]
+lead = "m3/surface:lead"
+"#
+        )
+        .parse()
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn dwell_lead_pages_only_from_level_three_and_once_even_after_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[]), pr(2, None, None, &[])],
+        vec![
+            report(1, "no_verdict", Some(120)),
+            report(2, "held", Some(60)),
+        ],
+    );
+    let config = lead_config("send");
+    let runner = PageRunner {
+        feed_path: Some(temp.path().join("state/steward-dwell/overdue.jsonl")),
+        ..PageRunner::default()
+    };
+    let page_lead = lead_pager(&config, &runner);
+    let report = pass.run_with_page(&mut established(), &FakeActs::default(), &page_lead);
+    assert_eq!(report.overdue[0].owner.route, "feed");
+    assert_eq!(report.overdue[0].level, 3);
+    assert_eq!(report.overdue[1].level, 2);
+    assert!(report.overdue[0].page_delivered.is_some());
+    let snapshot = json!({"repos": [{"dwell": report}]});
+    let relay_events = crate::relay::steward_overdue(&snapshot).events;
+    assert!(
+        !relay_events.contains_key(&1),
+        "relay must not repeat the page"
+    );
+    assert!(
+        relay_events.contains_key(&2),
+        "existing lower-level relay events remain"
+    );
+
+    let mut ledger: StewardLedger =
+        serde_json::from_str(&fs::read_to_string(temp.path().join("ledger.json")).unwrap())
+            .unwrap();
+    pass.run_with_page(&mut ledger, &FakeActs::default(), &page_lead);
+    assert_eq!(
+        *runner.messages.borrow(),
+        [
+            "shipyard-relay: owner/repo#1 state=needs_review over_minutes=100 level=3 next_action=next for #1"
+        ]
+    );
+}
+
+fn reload_dwell_ledger(temp: &tempfile::TempDir) -> StewardLedger {
+    serde_json::from_str(&fs::read_to_string(temp.path().join("ledger.json")).unwrap()).unwrap()
+}
+
+fn dwell_feed(temp: &tempfile::TempDir) -> Vec<Value> {
+    fs::read_to_string(temp.path().join("state/steward-dwell/overdue.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn dwell_lead_retries_pages_deferred_by_the_cap_after_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let pass = pass(
+        &temp,
+        (1..=6).map(|n| pr(n, None, None, &[])).collect(),
+        (1..=6).map(|n| report(n, "no_verdict", Some(80))).collect(),
+    );
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    let first = pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+    let sent = runner.messages.borrow().len();
+    assert!(sent > 0 && sent < 6);
+    assert!(
+        first
+            .overdue
+            .iter()
+            .any(|row| row.page_state == Some("deferred"))
+    );
+
+    let second = pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
+    assert!(
+        second
+            .overdue
+            .iter()
+            .any(|row| row.page_delivered.is_some())
+    );
+    assert_eq!(runner.messages.borrow().len(), 6);
+}
+
+#[test]
+fn dwell_lead_retries_a_page_after_a_tick_with_no_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "no_verdict", Some(80))],
+    );
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    pass.deadline = Some(Instant::now());
+    let first = pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+    assert_eq!(first.overdue[0].page_state, Some("deferred"));
+    assert!(runner.calls.borrow().is_empty());
+
+    pass.deadline = None;
+    let second = pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
+    assert!(second.overdue[0].page_delivered.is_some());
+    assert_eq!(runner.messages.borrow().len(), 1);
+}
+
+#[test]
+fn dwell_pending_author_page_stays_with_the_steward_until_paging_is_disabled() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "merge_state:DIRTY", Some(120))],
+    );
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    pass.deadline = Some(Instant::now());
+    let deferred = pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+    assert_eq!(deferred.pending_lead_pages.len(), 1);
+    let snapshot = json!({"repos": [{"dwell": deferred}]});
+    assert!(crate::relay::steward_overdue(&snapshot).events.is_empty());
+
+    pass.deadline = None;
+    pass.dwell_policy.page_lead_from_level = 0;
+    let disabled = pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
+    assert!(disabled.pending_lead_pages.is_empty());
+    assert!(runner.calls.borrow().is_empty());
+    let snapshot = json!({"repos": [{"dwell": disabled}]});
+    assert!(
+        crate::relay::steward_overdue(&snapshot)
+            .events
+            .contains_key(&1)
+    );
+
+    pass.dwell_policy.page_lead_from_level = 3;
+    let resumed = pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
+    assert!(resumed.pending_lead_pages.is_empty());
+    assert!(runner.calls.borrow().is_empty());
+}
+
+#[test]
+fn dwell_lead_restores_pending_on_disk_before_the_final_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "no_verdict", Some(80))],
+    );
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = |repo: &str, message: &str, routes: &mut Routes, guard: SendGuard<'_>| {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        dwell_pass::page_lead(
+            &config,
+            &runner,
+            repo,
+            message,
+            routes,
+            SendGuard {
+                deadline: Some(deadline),
+                before_send: &mut || {
+                    (guard.before_send)()?;
+                    let ledger = reload_dwell_ledger(&temp);
+                    assert!(
+                        !ledger.dwell["owner/repo@main"]
+                            .pending_lead_pages
+                            .is_empty()
+                    );
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    Ok(())
+                },
+            },
+        )
+    };
+    let report = pass.run_pass(&mut established(), &FakeActs::default(), &page);
+    assert_eq!(report.overdue[0].page_state, Some("deferred"));
+    assert!(runner.messages.borrow().is_empty());
+    let mut restarted = reload_dwell_ledger(&temp);
+    let disk = &restarted.dwell["owner/repo@main"];
+    assert_eq!(disk.pending_lead_pages.len(), 1);
+    assert!(disk.attempted_lead_pages.is_empty());
+    pass.run_with_page(
+        &mut restarted,
+        &FakeActs::default(),
+        &lead_pager(&config, &runner),
+    );
+    assert_eq!(runner.messages.borrow().len(), 1);
+}
+
+#[test]
+fn dwell_restart_preserves_an_ambiguous_legacy_attempt_without_a_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "merge_state:DIRTY", Some(120))],
+    );
+    let mut ledger = established();
+    pass.deadline = Some(Instant::now());
+    pass.run_with_page(
+        &mut ledger,
+        &FakeActs::default(),
+        &|_, _, _, _| unreachable!(),
+    );
+
+    let state = ledger.dwell.get_mut("owner/repo@main").unwrap();
+    state.attempted_lead_pages = std::mem::take(&mut state.pending_lead_pages);
+    save_ledger(&temp.path().join("ledger.json"), &ledger).unwrap();
+
+    pass.deadline = None;
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
+    assert!(runner.messages.borrow().is_empty());
+    let restarted = reload_dwell_ledger(&temp);
+    assert_eq!(
+        restarted.dwell["owner/repo@main"]
+            .attempted_lead_pages
+            .len(),
+        1,
+        "an ambiguous old attempt remains fenced"
+    );
+}
+
+#[test]
+fn dwell_restart_at_the_receipt_and_launch_boundaries() {
+    for (receipt_written, launched) in [(false, false), (true, false), (true, true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let pass = pass(
+            &temp,
+            vec![pr(1, None, None, &[])],
+            vec![report(1, "merge_state:DIRTY", Some(120))],
+        );
+        let sends = std::cell::Cell::new(0);
+        let receipt_root = temp.path().join("state/relay/dwell-delivery");
+        let crash = |_: &str, _: &str, _: &mut Routes, guard: SendGuard<'_>| {
+            if !receipt_written {
+                let lock = fs::read_dir(&receipt_root)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap();
+                fs::create_dir(lock.path().with_extension("json")).unwrap();
+            }
+            assert_eq!((guard.before_send)().is_ok(), receipt_written);
+            if launched {
+                sends.set(sends.get() + 1);
+            }
+            panic!("interrupt delivery");
+        };
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pass.run_pass(&mut established(), &FakeActs::default(), &crash);
+        }));
+        assert!(interrupted.is_err());
+        let mut ledger = reload_dwell_ledger(&temp);
+        assert_eq!(ledger.dwell["owner/repo@main"].pending_lead_pages.len(), 1);
+
+        if !receipt_written {
+            let lock = fs::read_dir(&receipt_root)
+                .unwrap()
+                .flatten()
+                .find(|entry| entry.path().extension().is_some_and(|ext| ext == "lock"))
+                .unwrap();
+            fs::remove_dir(lock.path().with_extension("json")).unwrap();
+        }
+        let retry = |_: &str, _: &str, _: &mut Routes, guard: SendGuard<'_>| {
+            (guard.before_send)()?;
+            sends.set(sends.get() + 1);
+            Ok("cmux".to_owned())
+        };
+        let restarted = pass.run_with_page(&mut ledger, &FakeActs::default(), &retry);
+        assert_eq!(
+            restarted.overdue[0].page_state,
+            Some(if receipt_written {
+                "already_attempted"
+            } else {
+                "delivered"
+            })
+        );
+        assert_eq!(sends.get(), usize::from(!receipt_written || launched));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dwell_lead_restores_only_a_prelaunch_timeout() {
+    use crate::relay::transport::ProcessRunner;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct LocalCmux {
+        executable: String,
+        skip_launch: bool,
+    }
+
+    impl CmuxRunner for LocalCmux {
+        fn run(
+            &self,
+            route: &HostRoute,
+            args: &[String],
+            stdin: Option<&str>,
+            deadline: Option<Instant>,
+        ) -> CmuxResult {
+            if stdin.is_none() {
+                return PageRunner::default().run(route, args, stdin, deadline);
+            }
+            assert!(route.ssh.is_none());
+            ProcessRunner {
+                timeout: Duration::from_millis(500),
+            }
+            .run(
+                &HostRoute {
+                    cmux: self.executable.clone(),
+                    ..route.clone()
+                },
+                args,
+                stdin,
+                self.skip_launch.then(Instant::now),
+            )
+        }
+    }
+
+    for skip_launch in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("fake-cmux");
+        let launched = temp.path().join("launched");
+        fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nprintf started > '{}'\nexec /bin/sleep 30\n",
+                launched.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let pass = pass(
+            &temp,
+            vec![pr(1, None, None, &[])],
+            vec![report(1, "merge_state:DIRTY", Some(120))],
+        );
+        let config = lead_config("send");
+        let runner = LocalCmux {
+            executable: executable.to_str().unwrap().to_owned(),
+            skip_launch,
+        };
+        let first = pass.run_pass(
+            &mut established(),
+            &FakeActs::default(),
+            &lead_pager(&config, &runner),
+        );
+        assert_eq!(launched.exists(), !skip_launch);
+        if skip_launch {
+            assert_eq!(first.overdue[0].page_state, Some("deferred"));
+        } else {
+            assert_eq!(first.overdue[0].page_state, Some("undelivered"));
+            assert!(
+                first.overdue[0]
+                    .page_undelivered
+                    .as_ref()
+                    .unwrap()
+                    .contains("timed out")
+            );
+        }
+        let mut restarted = reload_dwell_ledger(&temp);
+        let disk = &restarted.dwell["owner/repo@main"];
+        assert_eq!(disk.pending_lead_pages.len(), usize::from(skip_launch));
+        assert_eq!(disk.attempted_lead_pages.len(), usize::from(!skip_launch));
+        let retry = PageRunner::default();
+        pass.run_with_page(
+            &mut restarted,
+            &FakeActs::default(),
+            &lead_pager(&config, &retry),
+        );
+        assert_eq!(retry.messages.borrow().len(), usize::from(skip_launch));
+    }
+}
+
+#[test]
+fn dwell_lead_attempt_fences_relay_after_success_or_lost_acknowledgement() {
+    for fail_send in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut pass = pass(
+            &temp,
+            (1..=4).map(|n| pr(n, None, None, &[])).collect(),
+            vec![
+                report(1, "merge_state:DIRTY", Some(120)),
+                report(2, "merge_state:DIRTY", Some(120)),
+                report(3, "merge_state:DIRTY", Some(35)),
+                report(4, "merge_state:DIRTY", Some(120)),
+            ],
+        );
+        let state_dir = temp.path().join("state");
+        let owner = crate::owner_registry::OwnerRecord {
+            schema: 1,
+            pr: 2,
+            repo: "owner/repo".to_owned(),
+            host: "m3".to_owned(),
+            client: crate::owner_registry::Client::Codex,
+            cmux_socket: None,
+            surface: Some("surface:owner".to_owned()),
+            agent: None,
+            session: Some("session-2".to_owned()),
+            registered_at: now(),
+            source: crate::owner_registry::Source::Ship,
+            released: false,
+        };
+        crate::owner_registry::save(&state_dir, &owner).unwrap();
+        let remote = crate::owner_registry::OwnerRecord {
+            pr: 4,
+            host: "m5".to_owned(),
+            ..owner
+        };
+        let marker = crate::owner_registry::render_marker(&remote);
+        let owner_read = |number: u64| {
+            if number == 4 {
+                Ok(
+                    json!({"state":"open", "base":{"ref":"main"}, "head":{"sha":HEAD, "repo":{"full_name":"owner/repo"}}, "body":marker}),
+                )
+            } else {
+                Ok(unowned_live_pr())
+            }
+        };
+        pass.read_page_pr = Some(&owner_read);
+        let config = lead_config("send");
+        let runner = PageRunner {
+            fail_send,
+            ..PageRunner::default()
+        };
+        let page = lead_pager(&config, &runner);
+        let first = pass.run_pass(&mut established(), &FakeActs::default(), &page);
+        assert_eq!(runner.messages.borrow().len(), 1);
+        let remote_row = first.overdue.iter().find(|row| row.pr == 4).unwrap();
+        assert_eq!(remote_row.owner.route, "relay");
+        assert_eq!(remote_row.owner.host.as_deref(), Some("m5"));
+        assert!(!remote_row.page_lead);
+        assert_eq!(
+            first
+                .overdue
+                .iter()
+                .find(|row| row.pr == 1)
+                .unwrap()
+                .page_delivered
+                .is_some(),
+            !fail_send
+        );
+        pass.now += chrono::Duration::minutes(1);
+        let later = pass.run_pass(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
+        assert_eq!(runner.messages.borrow().len(), 1);
+        assert!(later.overdue.iter().all(|row| row.page_state.is_none()));
+        for report in [first, later] {
+            let snapshot = json!({"repos": [{"dwell": report}]});
+            let notices = crate::relay::steward_overdue(&snapshot);
+            assert_eq!(
+                notices.events.keys().copied().collect::<Vec<_>>(),
+                [2, 3, 4]
+            );
+        }
+    }
+}
+
+#[test]
+fn dwell_lead_unreachable_pages_do_not_starve_a_reachable_page() {
+    let temp = tempfile::tempdir().unwrap();
+    let pass = pass(
+        &temp,
+        (1..=6).map(|n| pr(n, None, None, &[])).collect(),
+        (1..=6)
+            .zip((84..=89).rev())
+            .map(|(n, age)| report(n, "no_verdict", Some(age)))
+            .collect(),
+    );
+    let probes = RefCell::new(Vec::new());
+    let page = |_: &str, message: &str, _: &mut Routes, guard: SendGuard<'_>| {
+        probes.borrow_mut().push(message.to_owned());
+        if message.contains("owner/repo#6 ") {
+            (guard.before_send)()?;
+            Ok("cmux".to_owned())
+        } else {
+            Err("no cmux socket knows the surface".to_owned())
+        }
+    };
+    pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+    assert_eq!(probes.borrow().len(), 5);
+    assert!(
+        probes
+            .borrow()
+            .iter()
+            .all(|message| !message.contains("owner/repo#6 "))
+    );
+    probes.borrow_mut().clear();
+    let later = pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
+    assert_eq!(probes.borrow().len(), 5);
+    assert!(probes.borrow()[0].contains("owner/repo#6 "));
+    assert_eq!(
+        later
+            .overdue
+            .iter()
+            .find(|row| row.pr == 6)
+            .unwrap()
+            .page_state,
+        Some("delivered")
+    );
+}
+
+#[test]
+fn dwell_lead_planning_leaves_the_deadline_for_native_arm_before_paging() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "no_verdict", Some(80))],
+    );
+    let calls = std::cell::Cell::new(0);
+    let reads = std::cell::Cell::new(0);
+    let read = |_| {
+        reads.set(reads.get() + 1);
+        Ok(unowned_live_pr())
+    };
+    pass.read_page_pr = Some(&read);
+    let page = |_: &str, _: &str, _: &mut Routes, _: SendGuard<'_>| {
+        calls.set(calls.get() + 1);
+        Err("unreachable".to_owned())
+    };
+    pass.with_input(&page, |input| {
+        let mut ledger = established();
+        let mut report = dwell_pass::run(input, &pass.reports, &mut ledger, &FakeActs::default());
+        assert_eq!(calls.get(), 0);
+        assert_eq!(reads.get(), 0);
+        assert_eq!(report.escalations_new, 1);
+        dwell_pass::deliver_pages(input, &mut ledger, &mut report);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(reads.get(), 1);
+    });
+}
+
+#[test]
+fn page_owner_read_failure_or_moved_head_keeps_the_page_pending() {
+    for live in [
+        Err("HTTP 502".to_owned()),
+        Ok(
+            json!({"state":"open", "base":{"ref":"main"}, "head":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "repo":{"full_name":"owner/repo"}}, "body":""}),
+        ),
+        Ok(
+            json!({"state":"open", "base":{"ref":"main"}, "head":{"sha":HEAD, "repo":{"full_name":"owner/repo"}}}),
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut pass = pass(
+            &temp,
+            vec![pr(1, None, None, &[])],
+            vec![report(1, "no_verdict", Some(80))],
+        );
+        let read = |_: u64| live.clone();
+        pass.read_page_pr = Some(&read);
+        let sends = std::cell::Cell::new(0);
+        let page = |_: &str, _: &str, _: &mut Routes, _: SendGuard<'_>| {
+            sends.set(sends.get() + 1);
+            Ok("cmux".to_owned())
+        };
+        let result = pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+        assert_eq!(sends.get(), 0);
+        assert_eq!(result.pending_lead_pages.len(), 1);
+        assert_eq!(result.overdue[0].page_state, Some("deferred"));
+        assert!(result.overdue[0].page_lead);
+    }
+}
+
+#[test]
+fn an_open_fork_at_the_observed_head_can_page_the_lead() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "no_verdict", Some(80))],
+    );
+    let read_fork = |_| {
+        let mut live = unowned_live_pr();
+        live["head"]["repo"]["full_name"] = json!("contributor/fork");
+        Ok(live)
+    };
+    pass.read_page_pr = Some(&read_fork);
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    let result = pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+    assert_eq!(result.overdue[0].page_state, Some("delivered"));
+    assert!(result.pending_lead_pages.is_empty());
+}
+
+#[test]
+fn fork_marker_cannot_suppress_the_lead_without_an_owner_route() {
+    for (token, fork) in [
+        ("no_verdict", true),
+        ("merge_state:DIRTY", true),
+        ("merge_state:DIRTY", false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut pass = pass(
+            &temp,
+            vec![pr(1, None, None, &[])],
+            vec![report(1, token, Some(240))],
+        );
+        let read = |_| {
+            let mut live = unowned_live_pr();
+            if fork {
+                live["head"]["repo"]["full_name"] = json!("contributor/fork");
+            }
+            live["body"] =
+                json!("<!-- shipyard-owner: host=unknown surface=surface:unroutable -->");
+            Ok(live)
+        };
+        pass.read_page_pr = Some(&read);
+        let config = lead_config("send");
+        let runner = PageRunner::default();
+        pass.run_with_page(
+            &mut established(),
+            &FakeActs::default(),
+            &lead_pager(&config, &runner),
+        );
+        assert_eq!(
+            runner.messages.borrow().len(),
+            1,
+            "fork marker suppressed {token}"
+        );
+    }
+}
+
+#[test]
+fn retargeted_pr_at_same_head_defers_main_and_stacked_pages() {
+    for stacked_pr in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut pass = pass(
+            &temp,
+            vec![pr(1, None, None, &[])],
+            vec![report(1, "no_verdict", Some(240))],
+        );
+        pass.dwell_policy.page_lead_from_level = 1;
+        pass.dwell_policy.act = ActMode::Off;
+        let read = |_| {
+            let mut live = unowned_live_pr();
+            live["base"]["ref"] = json!("new-base");
+            Ok(live)
+        };
+        pass.read_page_pr = Some(&read);
+        let mut ledger = established();
+        if stacked_pr {
+            pass.observation.prs.clear();
+            pass.reports.clear();
+            pass.listing = Some(vec![stacked(20, "branch-7", 7)]);
+            pass.run(&mut ledger, &FakeActs::default());
+            pass.now += chrono::Duration::days(1);
+        }
+        let config = lead_config("send");
+        let runner = PageRunner::default();
+        let result = pass.run_with_page(
+            &mut ledger,
+            &FakeActs::default(),
+            &lead_pager(&config, &runner),
+        );
+        assert_eq!(
+            runner.messages.borrow().len(),
+            0,
+            "retargeted PR received a page"
+        );
+        assert_eq!(result.pending_lead_pages.len(), 1);
+        assert_eq!(
+            result.overdue[0].page_undelivered.as_deref(),
+            Some("page no longer current: base changed or unreadable")
+        );
+    }
+}
+
+#[test]
+fn owner_registered_after_planning_receives_the_author_notice() {
+    let temp = tempfile::tempdir().unwrap();
+    let pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "merge_state:DIRTY", Some(240))],
+    );
+    let page = |_: &str, _: &str, _: &mut Routes, _: SendGuard<'_>| {
+        panic!("an owned PR must not page the lead")
+    };
+    pass.with_input(&page, |input| {
+        let mut ledger = established();
+        let mut result = dwell_pass::run(input, &pass.reports, &mut ledger, &FakeActs::default());
+        let record = crate::owner_registry::OwnerRecord {
+            schema: 1,
+            pr: 1,
+            repo: "owner/repo".to_owned(),
+            host: "m5".to_owned(),
+            client: crate::owner_registry::Client::Codex,
+            cmux_socket: None,
+            surface: Some("surface:owner".to_owned()),
+            agent: None,
+            session: Some("session-1".to_owned()),
+            registered_at: now(),
+            source: crate::owner_registry::Source::Ship,
+            released: false,
+        };
+        crate::owner_registry::save(&temp.path().join("state"), &record).unwrap();
+        dwell_pass::deliver_pages(input, &mut ledger, &mut result);
+        assert_eq!(result.overdue[0].owner.route, "relay");
+        assert!(result.pending_lead_pages.is_empty());
+        let feed = dwell_feed(&temp);
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0]["owner"]["route"], "relay");
+        let snapshot = json!({"repos": [{"dwell": result}]});
+        assert_eq!(crate::relay::steward_overdue(&snapshot).events[&1].len(), 1);
+    });
+}
+
+#[test]
+fn page_owner_read_is_capped_and_shared_across_pending_levels() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        (1..=6).map(|n| pr(n, None, None, &[])).collect(),
+        (1..=6).map(|n| report(n, "no_verdict", Some(80))).collect(),
+    );
+    let reads = RefCell::new(Vec::new());
+    let read = |number: u64| {
+        reads.borrow_mut().push(number);
+        Ok(unowned_live_pr())
+    };
+    pass.read_page_pr = Some(&read);
+    let page = |_: &str, _: &str, _: &mut Routes, _: SendGuard<'_>| Err("unreachable".to_owned());
+    pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+    assert_eq!(reads.borrow().len(), 5);
+    reads.borrow_mut().clear();
+
+    pass.reports = vec![report(1, "no_verdict", Some(160))];
+    pass.observation.prs.truncate(1);
+    pass.now += chrono::Duration::minutes(80);
+    pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
+    assert_eq!(
+        reads.borrow().iter().filter(|&&number| number == 1).count(),
+        1
+    );
+}
+
+#[test]
+fn body_marker_socket_is_checked_and_never_saved_as_a_local_registration() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "merge_state:DIRTY", Some(120))],
+    );
+    let read = |_| {
+        let mut live = unowned_live_pr();
+        live["body"] =
+            json!("<!-- shipyard-owner: host=m5 surface=surface:owner socket=/unchecked.sock -->");
+        Ok(live)
+    };
+    let checked = std::cell::Cell::new(false);
+    let socket = |value: &str| {
+        checked.set(true);
+        Ok(value == "/allowed.sock")
+    };
+    pass.read_page_pr = Some(&read);
+    pass.marker_socket_allowed = Some(&socket);
+    let result = pass.run_with_page(&mut established(), &FakeActs::default(), &|_, _, _, _| {
+        panic!("marker owner should receive the notice")
+    });
+    assert!(checked.get());
+    assert_eq!(result.overdue[0].owner.route, "relay");
+    assert!(crate::owner_registry::load(&temp.path().join("state"), "owner/repo", 1).is_none());
+}
+
+#[test]
+fn simultaneous_dwells_keep_separate_feed_records_on_owner_transfer() {
+    use crate::merge_steward::dwell::DwellState::{ApprovedStuck, Dirty};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, Some("SUCCESS"), Some("SUCCESS"), &[])],
+        vec![report(1, "merge_state:DIRTY", None)],
+    );
+    pass.dwell_policy.page_lead_from_level = 1;
+    pass.dwell_policy.limits.insert(Dirty, 60);
+    pass.dwell_policy.limits.insert(ApprovedStuck, 60);
+    let read = |_| {
+        let mut live = unowned_live_pr();
+        live["body"] = json!("<!-- shipyard-owner: host=m5 surface=surface:owner -->");
+        Ok(live)
+    };
+    pass.read_page_pr = Some(&read);
+    let mut ledger = established();
+    pass.run(&mut ledger, &FakeActs::default());
+    pass.now += chrono::Duration::minutes(61);
+    for number in 2..=5 {
+        pass.observation.prs.push(pr(number, None, None, &[]));
+        pass.reports.push(report(number, "no_verdict", Some(240)));
+    }
+    pass.run(&mut ledger, &FakeActs::default());
+
+    let mut feed: Vec<_> = dwell_feed(&temp)
+        .into_iter()
+        .filter(|row| row["pr"] == 1)
+        .collect();
+    feed.sort_by_key(|row| row["state"].as_str().unwrap().to_owned());
+    assert_eq!(
+        feed.iter()
+            .map(|row| row["state"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["approved_stuck", "dirty"]
+    );
+    assert_eq!(feed[0]["entered_at"], feed[1]["entered_at"]);
+    assert_eq!(feed[0]["level"], feed[1]["level"]);
+    assert_eq!(feed[0]["head"], feed[1]["head"]);
+    assert_eq!(feed[0]["owner"]["route"], "feed");
+    assert_eq!(feed[0]["page_lead"], true);
+    assert_eq!(feed[1]["owner"]["route"], "relay");
+    assert!(feed[1].get("page_lead").is_none());
+}
+
+#[test]
+fn a_late_owner_transfer_updates_the_original_feed_row() {
+    for rotated in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut pass = pass(
+            &temp,
+            vec![pr(1, None, None, &[])],
+            vec![report(1, "merge_state:DIRTY", Some(120))],
+        );
+        let read = |_| {
+            let mut live = unowned_live_pr();
+            live["body"] = json!("<!-- shipyard-owner: host=m5 surface=surface:owner -->");
+            Ok(live)
+        };
+        pass.deadline = Some(Instant::now());
+        let mut ledger = established();
+        pass.run(&mut ledger, &FakeActs::default());
+        let initial = dwell_feed(&temp);
+        assert_eq!(initial[0]["page_lead"], true);
+
+        let current = temp.path().join("state/steward-dwell/overdue.jsonl");
+        let archived = current.with_extension("jsonl.1");
+        let path = if rotated {
+            fs::rename(&current, &archived).unwrap();
+            fs::write(&current, "").unwrap();
+            &archived
+        } else {
+            &current
+        };
+        pass.now += chrono::Duration::minutes(1);
+        pass.deadline = None;
+        pass.read_page_pr = Some(&read);
+        let report = pass.run(&mut ledger, &FakeActs::default());
+        assert_eq!(report.escalations_new, 0);
+        let feed: Vec<Value> = fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0]["owner"]["route"], "relay");
+        assert!(feed[0].get("page_lead").is_none());
+        assert_eq!(feed[0]["at"], initial[0]["at"]);
+        assert_eq!(feed[0]["escalated"], true);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OwnerSend {
+    Accepted,
+    Unreachable,
+    Unknown,
+}
+
+struct DwellRelayRunner {
+    owner: OwnerSend,
+    sent_to: RefCell<Vec<String>>,
+}
+
+impl CmuxRunner for DwellRelayRunner {
+    fn run(
+        &self,
+        _: &HostRoute,
+        args: &[String],
+        stdin: Option<&str>,
+        _: Option<Instant>,
+    ) -> CmuxResult {
+        let surface = if stdin.is_some() {
+            &args[args.len() - 5]
+        } else {
+            &args[args.len() - 3]
+        };
+        let ok = if surface == "surface:owner" {
+            if stdin.is_some() {
+                self.sent_to.borrow_mut().push(surface.clone());
+                matches!(self.owner, OwnerSend::Accepted)
+            } else {
+                !matches!(self.owner, OwnerSend::Unreachable)
+            }
+        } else {
+            if stdin.is_some() {
+                self.sent_to.borrow_mut().push(surface.clone());
+            }
+            surface == "surface:repair"
+        };
+        CmuxResult {
+            ok,
+            deadline_before_launch: false,
+            failed_before_launch: false,
+            output: String::new(),
+        }
+    }
+}
+
+fn run_dwell_relay(
+    temp: &tempfile::TempDir,
+    config: &RelayConfig,
+    report: &dwell_pass::DwellRepoReport,
+    live: &Value,
+    runner: &DwellRelayRunner,
+    state: &mut RelayState,
+) -> crate::relay::pass::PassReport {
+    use crate::relay::pass::{PassInput, run_pass};
+    let body = &live["body"];
+    let gh = |args: &[String]| {
+        assert!(!args.iter().any(|arg| arg.contains("mutation")));
+        Ok(json!({"data": {"repository": {
+            "defaultBranchRef": {"name": "main"},
+            "open": {"nodes": [{"number": 1, "body": body, "isDraft": false}]},
+            "pr1": {"id": "PR_1", "number": 1, "state": "OPEN", "isDraft": false,
+                "headRefOid": live["head"]["sha"], "baseRefName": live["base"]["ref"],
+                "baseRefOid": live["base"]["sha"], "body": body,
+                "headRepository": {"nameWithOwner": live["head"]["repo"]["full_name"]},
+                "mergeStateStatus": "CLEAN"},
+        }}})
+        .to_string())
+    };
+    let state_dir = temp.path().join("state");
+    let notices = crate::relay::steward_overdue(&json!({"repos": [{"dwell": report}]}));
+    run_pass(
+        &PassInput {
+            config,
+            repos: &["owner/repo".to_owned()],
+            local_host: "m3",
+            mode: crate::relay::config::Mode::Send,
+            state_dir: &state_dir,
+            now: now(),
+            gh: &gh,
+            runner,
+            steward: &|_| BTreeMap::default(),
+            steward_overdue: &|_| notices.clone(),
+            persist: None,
+            ready: None,
+        },
+        state,
+    )
+}
+
+#[test]
+fn only_unattempted_owner_notices_return_to_the_lead() {
+    let body = "<!-- shipyard-owner: host=m5 surface=surface:owner -->";
+    for owner in [
+        OwnerSend::Accepted,
+        OwnerSend::Unreachable,
+        OwnerSend::Unknown,
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut pass = pass(
+            &temp,
+            vec![pr(1, None, None, &[])],
+            vec![report(1, "merge_state:DIRTY", Some(120))],
+        );
+        let read = |_| {
+            let mut live = unowned_live_pr();
+            live["body"] = json!(body);
+            Ok(live)
+        };
+        pass.read_page_pr = Some(&read);
+        let config = crate::relay::config::parse(
+            &r#"[relay]
+mode = "send"
+host_name = "m3"
+sockets = [""]
+comment_fallback = false
+[relay.hosts.m5]
+ssh = "m5"
+[relay.repo."owner/repo"]
+lead = "m3/surface:lead"
+"#
+            .parse()
+            .unwrap(),
+        )
+        .unwrap();
+        let direct = PageRunner::default();
+        let page = lead_pager(&config, &direct);
+        let first = pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+        assert_eq!(first.overdue[0].owner.route, "relay");
+        let runner = DwellRelayRunner {
+            owner,
+            sent_to: RefCell::new(Vec::new()),
+        };
+        let row = &first.overdue[0];
+        let mut relay_state = serde_json::from_value(json!({"prs": {"owner/repo#1": {
+            "repo": "owner/repo",
+            "pr": 1,
+            "pending": [{"event": "overdue", "state": row.state, "head": row.head, "level": row.level}]
+        }}})).unwrap();
+        let relay = run_dwell_relay(
+            &temp,
+            &config,
+            &first,
+            &read(1).unwrap(),
+            &runner,
+            &mut relay_state,
+        );
+        assert_eq!(
+            relay.repos[0].deliveries,
+            usize::from(matches!(owner, OwnerSend::Accepted)),
+            "{:?}",
+            relay.log
+        );
+        assert_eq!(
+            runner.sent_to.borrow().len(),
+            usize::from(!matches!(owner, OwnerSend::Unreachable))
+        );
+        let restarted = run_dwell_relay(
+            &temp,
+            &config,
+            &first,
+            &read(1).unwrap(),
+            &runner,
+            &mut RelayState::default(),
+        );
+        assert_eq!(restarted.repos[0].deliveries, 0);
+        assert_eq!(
+            runner.sent_to.borrow().len(),
+            usize::from(!matches!(owner, OwnerSend::Unreachable))
+        );
+
+        pass.read_page_pr = None;
+        pass.now += chrono::Duration::minutes(1);
+        pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
+        assert_eq!(
+            direct.messages.borrow().len(),
+            usize::from(matches!(owner, OwnerSend::Unreachable)),
+            "an owner notice with a send attempt paged the lead again"
+        );
+    }
+}
+
+#[test]
+fn unreachable_lead_allows_the_relay_to_send_to_a_repair_lane() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "merge_state:DIRTY", Some(120))],
+    );
+    let config = crate::relay::config::parse(
+        &r#"[relay]
+mode = "send"
+host_name = "m3"
+sockets = [""]
+[relay.hosts.m5]
+ssh = "m5"
+[relay.repo."owner/repo"]
+lead = "m3/surface:lead"
+repair_lane = "m3/surface:repair"
+"#
+        .parse()
+        .unwrap(),
+    )
+    .unwrap();
+    let runner = DwellRelayRunner {
+        owner: OwnerSend::Accepted,
+        sent_to: RefCell::new(Vec::new()),
+    };
+    let mut fork = unowned_live_pr();
+    fork["body"] = json!("<!-- shipyard-owner: host=m5 surface=surface:owner -->");
+    fork["head"]["repo"]["full_name"] = json!("fork/repo");
+    let fork_read = |_| Ok(fork.clone());
+    pass.read_page_pr = Some(&fork_read);
+    let page = lead_pager(&config, &runner);
+    let first = pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+    assert!(runner.sent_to.borrow().is_empty());
+    assert_eq!(first.overdue[0].page_state, Some("fallback"));
+    let relay = run_dwell_relay(
+        &temp,
+        &config,
+        &first,
+        &fork,
+        &runner,
+        &mut RelayState::default(),
+    );
+    assert_eq!(relay.repos[0].deliveries, 1, "{:?}", relay.log);
+    assert_eq!(&*runner.sent_to.borrow(), &["surface:repair"]);
+    let restarted = run_dwell_relay(
+        &temp,
+        &config,
+        &first,
+        &fork,
+        &runner,
+        &mut RelayState::default(),
+    );
+    assert_eq!(restarted.repos[0].deliveries, 0);
+    assert_eq!(&*runner.sent_to.borrow(), &["surface:repair"]);
+}
+
+#[test]
+fn removed_or_released_body_marker_restores_direct_lead_page() {
+    for body in [
+        "",
+        "<!-- shipyard-owner: host=m5 surface=surface:owner released=true -->",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut pass = pass(
+            &temp,
+            vec![pr(1, None, None, &[])],
+            vec![report(1, "merge_state:DIRTY", Some(120))],
+        );
+        let current = std::cell::RefCell::new(
+            "<!-- shipyard-owner: host=m5 surface=surface:owner -->".to_owned(),
+        );
+        let read = |_| {
+            let mut live = unowned_live_pr();
+            live["body"] = json!(current.borrow().clone());
+            Ok(live)
+        };
+        pass.read_page_pr = Some(&read);
+        let page = |_: &str, _: &str, _: &mut Routes, _: SendGuard<'_>| Ok("cmux".to_owned());
+        let first = pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+        assert_eq!(first.overdue[0].owner.route, "relay");
+        let old_marker = crate::owner_registry::parse_marker(
+            "owner/repo",
+            1,
+            "<!-- shipyard-owner: host=m5 surface=surface:owner socket=/unchecked.sock -->",
+        )
+        .unwrap();
+        crate::owner_registry::save(&temp.path().join("state"), &old_marker).unwrap();
+        *current.borrow_mut() = body.to_owned();
+        pass.now += chrono::Duration::minutes(1);
+        let second =
+            pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
+        assert!(
+            second
+                .overdue
+                .iter()
+                .any(|row| row.level == first.overdue[0].level
+                    && row.page_state == Some("delivered"))
+        );
+    }
+}
+
+#[test]
+fn failed_owner_probes_rotate_without_clearing_pending_pages() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        (1..=6).map(|n| pr(n, None, None, &[])).collect(),
+        (1..=6).map(|n| report(n, "no_verdict", Some(80))).collect(),
+    );
+    let reads = RefCell::new(Vec::new());
+    let read = |number: u64| {
+        reads.borrow_mut().push(number);
+        if number < 6 {
+            Err("HTTP 502".to_owned())
+        } else {
+            Ok(unowned_live_pr())
+        }
+    };
+    pass.read_page_pr = Some(&read);
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    let first = pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+    assert_eq!(reads.borrow().as_slice(), &[1, 2, 3, 4, 5]);
+    assert_eq!(first.pending_lead_pages.len(), 6);
+    reads.borrow_mut().clear();
+    let second = pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
+    assert!(reads.borrow().contains(&6));
+    assert_eq!(second.pending_lead_pages.len(), 5);
+}
+
+#[test]
+fn null_rest_body_is_an_unowned_open_pr() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "no_verdict", Some(80))],
+    );
+    let read = |_| {
+        let mut live = unowned_live_pr();
+        live["body"] = Value::Null;
+        Ok(live)
+    };
+    pass.read_page_pr = Some(&read);
+    let page = |_: &str, _: &str, _: &mut Routes, _: SendGuard<'_>| Ok("cmux".to_owned());
+    let result = pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+    assert_eq!(result.overdue[0].page_state, Some("delivered"));
+}
+
+#[test]
+fn dwell_lead_older_pending_level_survives_a_new_escalation() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "no_verdict", Some(80))],
+    );
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    pass.deadline = Some(Instant::now());
+    pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+
+    pass.deadline = None;
+    pass.now += chrono::Duration::minutes(80);
+    let second = pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
+    assert_eq!(second.escalations_new, 1);
+    assert!(
+        second
+            .overdue
+            .iter()
+            .all(|row| row.page_delivered.is_some())
+    );
+    let messages = runner.messages.borrow();
+    assert_eq!(messages.len(), 2);
+    assert!(messages[0].contains("level=3"));
+    assert!(messages[1].contains("level=4"));
+    assert_eq!(
+        dwell_feed(&temp)
+            .iter()
+            .map(|row| row["level"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [3, 4]
+    );
+}
+
+#[test]
+fn dwell_lead_defers_to_a_new_owner_at_the_same_or_higher_level() {
+    for (elapsed, expected_levels) in [(1, vec![3]), (120, vec![3, 4])] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut pass = pass(
+            &temp,
+            vec![pr(1, None, None, &[])],
+            vec![report(1, "merge_state:DIRTY", Some(120))],
+        );
+        let config = lead_config("send");
+        let runner = PageRunner::default();
+        let page = lead_pager(&config, &runner);
+        let acts = FakeActs::default();
+        pass.deadline = Some(Instant::now());
+        let deferred = pass.run_with_page(&mut established(), &acts, &page);
+        let pending = deferred.pending_lead_pages.iter().next().unwrap();
+        assert_eq!(pending.level, 3);
+        assert_eq!(deferred.pending_lead_pages.len(), 1);
+        let snapshot = json!({"repos": [{"dwell": deferred}]});
+        assert!(crate::relay::steward_overdue(&snapshot).events.is_empty());
+
+        pass.deadline = None;
+        pass.now += chrono::Duration::minutes(elapsed);
+        let owner_reads = std::cell::Cell::new(0);
+        let owner_read = |_: u64| {
+            owner_reads.set(owner_reads.get() + 1);
+            Ok(
+                json!({"state":"open", "base":{"ref":"main"}, "head":{"sha":HEAD, "repo":{"full_name":"owner/repo"}}, "body":"<!-- shipyard-owner: host=m5 surface=surface:owner -->"}),
+            )
+        };
+        pass.read_page_pr = Some(&owner_read);
+        for _ in 0..2 {
+            let mut ledger = reload_dwell_ledger(&temp);
+            let owned = pass.run_with_page(&mut ledger, &acts, &page);
+            assert_eq!(owned.overdue[0].owner.host.as_deref(), Some("m5"));
+            assert_eq!(owned.overdue[0].level, *expected_levels.last().unwrap());
+            let snapshot = json!({"repos": [{"dwell": owned}]});
+            let notices = crate::relay::steward_overdue(&snapshot);
+            let mut levels: Vec<_> = notices.events[&1]
+                .iter()
+                .map(|event| match event {
+                    crate::relay::RelayEvent::Overdue { level, .. } => *level,
+                    _ => panic!("expected an overdue notice"),
+                })
+                .collect();
+            levels.sort_unstable();
+            assert_eq!(levels, expected_levels, "owner relay omitted a dwell level");
+            let state = &ledger.dwell["owner/repo@main"];
+            assert!(state.pending_lead_pages.is_empty());
+            assert!(state.attempted_lead_pages.is_empty());
+            assert!(runner.calls.borrow().is_empty());
+            pass.now += chrono::Duration::minutes(1);
+        }
+        assert_eq!(owner_reads.get(), 2);
+    }
+}
+
+#[test]
+fn dwell_owner_relay_keeps_a_transfer_when_registration_precedes_the_threshold() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "merge_state:DIRTY", Some(239))],
+    );
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    let acts = FakeActs::default();
+    pass.deadline = Some(Instant::now());
+    let deferred = pass.run_with_page(&mut established(), &acts, &page);
+    assert_eq!(deferred.pending_lead_pages.iter().next().unwrap().level, 3);
+
+    pass.deadline = None;
+    let owner_read = |_: u64| {
+        Ok(
+            json!({"state":"open", "base":{"ref":"main"}, "head":{"sha":HEAD, "repo":{"full_name":"owner/repo"}}, "body":"<!-- shipyard-owner: host=m5 surface=surface:owner -->"}),
+        )
+    };
+    pass.read_page_pr = Some(&owner_read);
+    let owned = pass.run_with_page(&mut reload_dwell_ledger(&temp), &acts, &page);
+    assert_eq!(owned.overdue.len(), 1);
+    assert_eq!(owned.overdue[0].level, 3);
+    assert!(owned.pending_lead_pages.is_empty());
+
+    pass.now += chrono::Duration::minutes(1);
+    let advanced = pass.run_with_page(&mut reload_dwell_ledger(&temp), &acts, &page);
+    assert_eq!(advanced.overdue[0].level, 4);
+    let snapshot = json!({"repos": [{"dwell": advanced}]});
+    let notices = crate::relay::steward_overdue(&snapshot);
+    let mut levels: Vec<_> = notices.events[&1]
+        .iter()
+        .map(|event| match event {
+            crate::relay::RelayEvent::Overdue { level, .. } => *level,
+            _ => panic!("expected an overdue notice"),
+        })
+        .collect();
+    levels.sort_unstable();
+    assert_eq!(levels, [3, 4], "relay missed the registration tick");
+    assert!(runner.calls.borrow().is_empty());
+}
+
+#[test]
+fn dwell_lead_does_not_replay_levels_from_a_legacy_ledger() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "no_verdict", Some(80))],
+    );
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    pass.deadline = Some(Instant::now());
+    pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+    let path = temp.path().join("ledger.json");
+    let mut legacy: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let repo = legacy["dwell"]["owner/repo@main"].as_object_mut().unwrap();
+    assert!(repo.remove("pending_lead_pages").is_some());
+
+    pass.deadline = None;
+    let mut ledger = serde_json::from_value(legacy).unwrap();
+    let second = pass.run_with_page(&mut ledger, &FakeActs::default(), &page);
+    assert_eq!(second.overdue[0].escalated_level, 3);
+    assert_eq!(second.escalations_new, 0);
+    assert!(runner.calls.borrow().is_empty());
+    assert_eq!(dwell_feed(&temp).len(), 1);
+}
+
+#[test]
+fn dwell_lead_shares_one_deadline_across_probes_and_send() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "no_verdict", Some(80))],
+    );
+    pass.deadline = Some(Instant::now() + Duration::from_secs(5));
+    let mut config = lead_config("send");
+    config.sockets.insert(0, "/mock-first.sock".to_owned());
+    let runner = PageRunner {
+        fail_first_probe: true,
+        ..PageRunner::default()
+    };
+    let first = pass.run_with_page(
+        &mut established(),
+        &FakeActs::default(),
+        &lead_pager(&config, &runner),
+    );
+    assert!(first.overdue[0].page_delivered.is_some());
+    assert_eq!(
+        &*runner.calls.borrow(),
+        &[
+            (false, pass.deadline),
+            (false, pass.deadline),
+            (true, pass.deadline)
+        ]
+    );
+}
+
+#[test]
+fn dwell_lead_retries_after_a_probe_exhausts_the_budget_but_never_after_a_send() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "no_verdict", Some(80))],
+    );
+    pass.deadline = Some(Instant::now() + Duration::from_millis(300));
+    let mut config = lead_config("send");
+    config.sockets.push("/mock-second.sock".to_owned());
+    let probe = PageRunner {
+        expire_on_probe: true,
+        ..PageRunner::default()
+    };
+    let first = pass.run_with_page(
+        &mut established(),
+        &FakeActs::default(),
+        &lead_pager(&config, &probe),
+    );
+    assert_eq!(first.overdue[0].page_state, Some("deferred"));
+    assert_eq!(&*probe.calls.borrow(), &[(false, pass.deadline)]);
+
+    pass.deadline = None;
+    let failed = PageRunner {
+        fail_send: true,
+        ..PageRunner::default()
+    };
+    let send = |repo: &str, message: &str, routes: &mut Routes, guard: SendGuard<'_>| {
+        let SendGuard {
+            deadline,
+            before_send,
+        } = guard;
+        let before_send = &mut || {
+            before_send()?;
+            let persisted = reload_dwell_ledger(&temp);
+            assert!(
+                !persisted.dwell["owner/repo@main"]
+                    .pending_lead_pages
+                    .is_empty()
+            );
+            Ok(())
+        };
+        dwell_pass::page_lead(
+            &config,
+            &failed,
+            repo,
+            message,
+            routes,
+            SendGuard {
+                deadline,
+                before_send,
+            },
+        )
+    };
+    let second = pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &send);
+    assert_eq!(second.overdue[0].page_state, Some("undelivered"));
+    assert_eq!(failed.messages.borrow().len(), 1);
+
+    let healthy = PageRunner::default();
+    pass.run_with_page(
+        &mut reload_dwell_ledger(&temp),
+        &FakeActs::default(),
+        &lead_pager(&config, &healthy),
+    );
+    assert!(healthy.calls.borrow().is_empty());
+    assert_eq!(dwell_feed(&temp).len(), 1);
+}
+
+#[test]
+fn dwell_lead_emits_each_feed_row_once_across_passes() {
+    let temp = tempfile::tempdir().unwrap();
+    let pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[]), pr(2, None, None, &[])],
+        vec![
+            report(1, "no_verdict", Some(80)),
+            report(2, "held", Some(60)),
+        ],
+    );
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    let first = pass.run_with_page(&mut established(), &FakeActs::default(), &page);
+    assert!(first.overdue[0].page_delivered.is_some());
+    pass.run_with_page(&mut reload_dwell_ledger(&temp), &FakeActs::default(), &page);
+    let feed = dwell_feed(&temp);
+    assert_eq!(
+        feed.iter()
+            .map(|row| row["pr"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+}
+
+#[test]
+fn dwell_lead_shadow_is_recorded_in_the_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[])],
+        vec![report(1, "no_verdict", Some(80))],
+    );
+    let config = lead_config("shadow");
+    let runner = PageRunner::default();
+    let page_lead = lead_pager(&config, &runner);
+    let report = pass.run_with_page(&mut established(), &FakeActs::default(), &page_lead);
+    let reason = "relay mode is shadow";
+    assert_eq!(report.overdue[0].page_undelivered.as_deref(), Some(reason));
+    let state_dir = temp.path().join("state");
+    dwell_pass::write_snapshot(&state_dir, "owner/repo", "main", &report, None, pass.now).unwrap();
+    let path = dwell_pass::snapshot_path(&state_dir, "owner/repo", "main");
+    let snapshot: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(snapshot["overdue"][0]["page_undelivered"], reason);
+    assert_eq!(dwell_feed(&temp).len(), 1);
+    assert!(runner.messages.borrow().is_empty());
+
+    pass.dwell_policy = DwellPolicy::from_table(
+        &"[auto_merge.dwell]\npage_lead_from_level = 0"
+            .parse()
+            .unwrap(),
+    );
+    let disabled = pass.run_with_page(&mut established(), &FakeActs::default(), &page_lead);
+    assert!(disabled.overdue[0].page_undelivered.is_none());
+}
+
+#[test]
+fn dwell_lead_page_text_is_prefixed_bounded_and_strips_controls() {
+    let text = dwell_pass::sanitize_page_message("a\u{001b}[31m\u{202e}b\u{0085}c");
+    assert!(text.starts_with("shipyard-relay: "));
+    assert!(!text.contains('\u{001b}'));
+    assert!(!text.contains('\u{202e}'));
+    assert!(!text.contains('\u{0085}'));
+    assert!(text.len() <= 300);
+    assert_eq!(
+        dwell_pass::sanitize_page_message(&"x".repeat(500))
+            .chars()
+            .count(),
+        300
+    );
+}
+
+#[test]
+fn dwell_lead_tracks_quarantined_heads_from_the_recorded_quarantine_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut row = report(1, "review_quarantined", Some(481));
+    row.blocked.since_source = Some("review_quarantine");
+    let pass = pass(&temp, vec![pr(1, None, None, &[])], vec![row]);
+    let mut ledger = established();
+    // A prior steward saw this PR before dwell tracked quarantines.
+    ledger
+        .dwell
+        .get_mut("owner/repo@main")
+        .unwrap()
+        .seen
+        .insert(1, now() - chrono::Duration::minutes(5));
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let acts = FakeActs::default();
+    let report = pass.run_with_page(&mut ledger, &acts, &lead_pager(&config, &runner));
+    assert_eq!(report.overdue.len(), 1);
+    let row = &report.overdue[0];
+    assert_eq!(row.state.key(), "review_quarantined");
+    assert_eq!(row.limit_minutes, 120);
+    assert_eq!(row.level, 3);
+    assert!(row.escalated);
+    assert_eq!(row.act, Disposition::NoAct);
+    assert!(acts.calls.borrow().is_empty());
+    assert_eq!(runner.messages.borrow().len(), 1);
 }
 
 #[test]
@@ -836,6 +2551,42 @@ fn a_pull_request_stacked_on_a_merged_base_is_retargeted_once() {
     pass.run(&mut ledger, &acts);
     assert!(ledger.dwell["owner/repo@main"].entries.contains_key(&20));
     assert_eq!(*acts.calls.borrow(), vec!["retarget #20".to_owned()]);
+}
+
+#[test]
+fn a_stacked_pull_request_uses_a_live_body_marker_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(&temp, vec![pr(1, None, None, &[])], vec![]);
+    pass.observation.prs.clear();
+    pass.listing = Some(vec![stacked(20, "branch-7", 7)]);
+    let owner_read = |_: u64| {
+        Ok(
+            json!({"state":"open", "base":{"ref":"branch-7"}, "head":{"sha":HEAD, "repo":{"full_name":"owner/repo"}}, "body":"<!-- shipyard-owner: host=m5 surface=S -->"}),
+        )
+    };
+    pass.read_page_pr = Some(&owner_read);
+    pass.dwell_policy.act = ActMode::Off;
+    let acts = FakeActs::default();
+    let mut ledger = established();
+    pass.run(&mut ledger, &acts);
+
+    pass.now += chrono::Duration::days(1);
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    let report = pass.run_with_page(&mut ledger, &acts, &page);
+    let row = &report.overdue[0];
+    assert_eq!(row.pr, 20);
+    assert!(row.level >= 3);
+    assert_eq!(row.owner.host.as_deref(), Some("m5"));
+    assert!(!row.page_lead);
+    assert!(runner.calls.borrow().is_empty());
+    let snapshot = json!({"repos": [{"dwell": report}]});
+    assert!(
+        crate::relay::steward_overdue(&snapshot)
+            .events
+            .contains_key(&20)
+    );
 }
 
 #[test]
@@ -1100,6 +2851,44 @@ fn quota_deferred_base_alarm_does_not_read_census_until_capacity() {
                 && row.blocked_on == "base_stalled:macOS merge gate")
     );
     assert_eq!(reads.get(), 1);
+}
+
+#[test]
+fn level_one_base_page_checks_waiting_pr_head_and_keeps_base_incident_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut queued = pr(1, Some("SUCCESS"), Some("SUCCESS"), &[]);
+    queued.fact.queue_position = Some(0);
+    let mut pass = pass(&temp, vec![queued], vec![report(1, "queued", None)]);
+    let base = "b".repeat(40);
+    pass.observation.base_sha = Some(base.clone());
+    pass.dwell_policy.page_lead_from_level = 1;
+    let mut ledger = established();
+    pass.run(&mut ledger, &FakeActs::default());
+    pass.now += chrono::Duration::minutes(61);
+    let live_base = RefCell::new("c".repeat(40));
+    let read = |_| {
+        let mut live = unowned_live_pr();
+        live["base"]["sha"] = json!(*live_base.borrow());
+        Ok(live)
+    };
+    pass.read_page_pr = Some(&read);
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page = lead_pager(&config, &runner);
+    let stale = pass.run_with_page(&mut ledger, &FakeActs::default(), &page);
+    assert!(runner.messages.borrow().is_empty());
+    assert_eq!(stale.overdue[0].page_state, Some("deferred"));
+
+    *live_base.borrow_mut() = base.clone();
+    let result = pass.run_with_page(&mut ledger, &FakeActs::default(), &page);
+    let base_row = result
+        .overdue
+        .iter()
+        .find(|row| row.state == DwellState::BaseStalled)
+        .unwrap();
+    assert_eq!(base_row.head, base);
+    assert_eq!(base_row.page_state, Some("delivered"));
+    assert_eq!(runner.messages.borrow().len(), 1);
 }
 
 #[test]
@@ -1975,7 +3764,7 @@ fn an_approved_green_pull_request_the_steward_did_not_merge_is_alerted_once() {
     // The row the relay reads delivers, with the reason.
     let tick =
         serde_json::json!({"repos": [{"dwell": serde_json::to_value(&later).expect("json")}]});
-    let events = crate::relay::steward_overdue(&tick);
+    let events = crate::relay::steward_overdue(&tick).events;
     assert_eq!(
         events[&1][0].describe(),
         "overdue: approved_stuck for 75 min (limit 60 min); blocked on merge_state:UNSTABLE"
@@ -2236,3 +4025,9 @@ fn parked_draft_and_queued_pull_requests_never_alert() {
     }
     assert_eq!(alerted, vec![6]);
 }
+
+#[path = "dwell_hold.rs"]
+mod hold_regressions;
+
+#[path = "dwell_upgrade.rs"]
+mod stack_entry_upgrade;

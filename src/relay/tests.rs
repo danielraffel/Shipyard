@@ -1,14 +1,21 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
 
 use chrono::{DateTime, TimeZone, Utc};
+use fs2::FileExt as _;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 use super::config::{self, Address, HostRoute, Mode, RelayConfig};
 use super::pass::{PassInput, RelayState, run_pass};
 use super::transport::{self, CmuxResult, CmuxRunner};
 use super::*;
 use crate::owner_registry::{self, OwnerRecord, SessionIdentity, Source};
+
+mod delivery_regressions;
+
+mod discovery_upgrade;
 
 const REPO: &str = "Generous-Corp/pulp";
 const HEAD_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -380,6 +387,7 @@ fn a_rendered_message_is_one_line_even_from_a_multi_line_steward_action() {
 struct FakeCmux {
     surfaces: BTreeSet<(String, String, String)>,
     refuse_send: bool,
+    reject_surface: Option<String>,
     calls: RefCell<Vec<Call>>,
 }
 
@@ -408,7 +416,13 @@ impl FakeCmux {
 }
 
 impl CmuxRunner for FakeCmux {
-    fn run(&self, route: &HostRoute, args: &[String], stdin: Option<&str>) -> CmuxResult {
+    fn run(
+        &self,
+        route: &HostRoute,
+        args: &[String],
+        stdin: Option<&str>,
+        _deadline: Option<std::time::Instant>,
+    ) -> CmuxResult {
         self.calls
             .borrow_mut()
             .push((route.name.clone(), args.to_vec(), stdin.map(str::to_owned)));
@@ -421,16 +435,22 @@ impl CmuxRunner for FakeCmux {
             Some("read-screen" | "agent") => rest[2].clone(),
             _ => {
                 return CmuxResult {
+                    deadline_before_launch: false,
+                    failed_before_launch: false,
                     ok: false,
                     output: "unknown".to_owned(),
                 };
             }
         };
+        let rejected = rest[0] == "agent"
+            && (self.refuse_send || self.reject_surface.as_deref() == Some(surface.as_str()));
         let exists = self
             .surfaces
             .contains(&(route.name.clone(), socket, surface));
-        let ok = exists && !(rest[0] == "agent" && self.refuse_send);
+        let ok = exists && !rejected;
         CmuxResult {
+            deadline_before_launch: false,
+            failed_before_launch: false,
             ok,
             output: if ok {
                 String::new()
@@ -707,7 +727,14 @@ impl FakeGitHub {
         let alias = regex::Regex::new(r"pr(\d+): pullRequest").unwrap();
         for found in alias.captures_iter(query) {
             let number: u64 = found[1].parse().unwrap();
-            let node = self.prs.borrow().get(&number).map_or(Value::Null, Pr::node);
+            let mut node = self.prs.borrow().get(&number).map_or(Value::Null, Pr::node);
+            if let Some(object) = node.as_object_mut() {
+                object.insert("headRepository".to_owned(), json!({"nameWithOwner": REPO}));
+                object.insert(
+                    "body".to_owned(),
+                    json!(self.open_bodies.borrow().get(&number)),
+                );
+            }
             repository.insert(format!("pr{number}"), node);
         }
         if query.contains("open: pullRequests") {
@@ -754,6 +781,7 @@ struct Harness {
     log: Vec<Value>,
     steward: BTreeMap<u64, (String, String)>,
     overdue: BTreeMap<u64, Vec<RelayEvent>>,
+    steward_report: Option<Value>,
     /// `Some` runs the ready admission hook and records each call.
     admissions: Option<Admissions>,
 }
@@ -769,6 +797,7 @@ impl Harness {
             log: Vec::new(),
             steward: BTreeMap::new(),
             overdue: BTreeMap::new(),
+            steward_report: None,
             admissions: None,
         }
     }
@@ -783,7 +812,14 @@ impl Harness {
         let steward_map = self.steward.clone();
         let steward = move |_: &str| steward_map.clone();
         let overdue_map = self.overdue.clone();
-        let steward_overdue = move |_: &str| overdue_map.clone();
+        let report = self.steward_report.clone();
+        let steward_overdue = move |_: &str| match &report {
+            Some(report) => super::steward_overdue(report),
+            None => OverdueNotices {
+                events: overdue_map.clone(),
+                ..OverdueNotices::default()
+            },
+        };
         let admissions = self.admissions.clone();
         let admit = move |repo: &str, pr: u64, head: &str, base: &str| {
             if let Some(calls) = admissions.as_ref() {
@@ -953,6 +989,76 @@ fn an_unreachable_owner_falls_back_to_the_lead_then_the_repair_lane_then_a_comme
     assert_eq!(comments.len(), 1);
     assert!(comments[0].starts_with(MESSAGE_PREFIX));
     assert!(!refuses_verdict_text(&comments[0]));
+}
+
+#[test]
+fn mixed_ordinary_and_dwell_events_share_one_comment_when_cmux_is_unavailable() {
+    let pr = Pr::open(7);
+    let mut h = Harness::new(std::slice::from_ref(&pr), FakeCmux::default());
+    h.own(&owner(7, "m5", "GONE"));
+    h.pass(0, Mode::Send);
+    let mut red_pr = pr;
+    red_pr.checks = red();
+    h.gh.set(red_pr);
+    h.overdue.insert(7, vec![overdue_event(HEAD_A, 1)]);
+
+    h.pass(1, Mode::Send);
+    assert_eq!(h.gh.comments.borrow().len(), 1);
+    let delivery = h
+        .deliveries()
+        .into_iter()
+        .find(|record| record["tier"] == "comment")
+        .expect("mixed batch uses the comment fallback");
+    assert!(
+        delivery["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| { event["event"] == "overdue" })
+    );
+    assert!(
+        delivery["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| { event["event"] == "required_check" })
+    );
+}
+
+#[test]
+fn a_contended_dwell_receipt_does_not_delay_another_pull_request() {
+    let first = Pr::open(7);
+    let second = Pr::open(8);
+    let mut h = Harness::new(
+        &[first, second.clone()],
+        FakeCmux::with(&[("m5", "/tmp/cmux-nightly.sock", "S8")]),
+    );
+    h.own(&owner(7, "m5", "S7"));
+    h.own(&owner(8, "m5", "S8"));
+    h.pass(0, Mode::Send);
+
+    let root = h.temp.path().join("relay/dwell-delivery");
+    std::fs::create_dir_all(&root).unwrap();
+    let slug = format!("{:x}", Sha256::digest(REPO.to_ascii_lowercase()));
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(format!("{slug}.lock")))
+        .unwrap();
+    lock.lock_exclusive().unwrap();
+    let mut red_second = second;
+    red_second.checks = red();
+    h.gh.set(red_second);
+    h.overdue.insert(7, vec![overdue_event(HEAD_A, 1)]);
+    let report = h.pass(20, Mode::Send);
+    assert!(
+        report.repos[0]
+            .errors
+            .iter()
+            .any(|error| error.contains("dwell delivery lock"))
+    );
+    assert!(h.deliveries().iter().any(|record| record["pr"] == 8));
 }
 
 #[test]
@@ -1210,7 +1316,7 @@ fn a_recorded_day_replays_into_the_expected_deliveries() {
             Ok(json!({"data": {"repository": repository}}).to_string())
         };
         let steward = |_: &str| BTreeMap::new();
-        let steward_overdue = |_: &str| BTreeMap::new();
+        let steward_overdue = |_: &str| OverdueNotices::default();
         let input = PassInput {
             config: &h.config,
             repos: &repos,
@@ -1520,6 +1626,34 @@ fn a_marker_cannot_outrank_by_a_future_time_or_name_an_unknown_socket() {
     assert!(h2.state.prs.values().next().unwrap().owner.is_none());
 }
 
+#[test]
+fn a_saved_body_marker_is_not_a_trusted_local_registration() {
+    let pr = Pr::open(5);
+    let mut h = Harness::new(
+        std::slice::from_ref(&pr),
+        FakeCmux::with(&[("m5", "/tmp/cmux-nightly.sock", "S")]),
+    );
+    let mut saved = owner(5, "m5", "S");
+    saved.source = Source::BodyMarker;
+    saved.cmux_socket = Some("/tmp/attacker.sock".to_owned());
+    h.own(&saved);
+    let mut closed = pr.clone();
+    closed.state = "CLOSED";
+    h.gh.set(closed);
+    h.gh.open_bodies.borrow_mut().clear();
+    h.pass(0, Mode::Send);
+    assert!(h.state.prs.is_empty());
+    h.gh.set(pr);
+
+    h.gh.open_bodies
+        .borrow_mut()
+        .insert(5, owner_registry::render_marker(&saved));
+    h.pass(1, Mode::Send);
+    let current = h.state.prs.values().next().unwrap().owner.clone().unwrap();
+    assert_eq!(current.source, Source::BodyMarker);
+    assert_eq!(current.cmux_socket, None);
+}
+
 /// A harness whose repository has a lead on m1 and one open pull request
 /// that nobody registered (no marker, no stored record).
 fn unowned_harness(pr: &Pr, with_lead: bool) -> Harness {
@@ -1752,6 +1886,97 @@ fn an_unowned_overdue_notice_waits_inside_the_rate_limit_window() {
 }
 
 #[test]
+fn a_direct_lead_page_fences_relay_in_either_order() {
+    for direct_first in [false, true] {
+        let mut unowned = Pr::open(543);
+        unowned.comments.push(verdict("HOLD", HEAD_A));
+        let mut h = unowned_harness(&unowned, true);
+        h.gh.set(Pr::open(7));
+        h.own(&owner(7, "m5", "S"));
+        h.gh.set(Pr::open(8));
+        h.gh.open_bodies
+            .borrow_mut()
+            .insert(8, owner_registry::render_marker(&owner(8, "m5", "REMOTE")));
+        h.cmux = FakeCmux::with(&[
+            ("m1", "", "LEAD"),
+            ("m5", "/tmp/cmux-nightly.sock", "S"),
+            ("m5", "/tmp/cmux-nightly.sock", "REMOTE"),
+        ]);
+        h.pass(0, Mode::Send);
+        assert_eq!(h.deliveries().len(), 1);
+
+        let row = |pr, level, route, page_lead| {
+            json!({
+                "pr": pr, "state": "dirty", "head": HEAD_A, "level": level,
+                "entered_at": at(0), "base_ref": "main", "escalated_level": level,
+                "age_minutes": 120, "limit_minutes": 30,
+                "owner": {"role": "author", "route": route}, "page_lead": page_lead,
+                "act": {"disposition": "no_act"}
+            })
+        };
+        // Exercise a notice already queued while the relay was rate-limited.
+        h.steward_report = Some(json!({"repos": [{"dwell": {
+            "overdue": [row(543_u64, 3_u32, "feed", false)]
+        }}]}));
+        h.pass(1, Mode::Send);
+        assert_eq!(h.deliveries().len(), 1);
+        assert!(h.state.prs.values().any(|pr| {
+            pr.pending
+                .iter()
+                .any(|event| matches!(event, RelayEvent::Overdue { level: 3, .. }))
+        }));
+
+        let page = json!({
+            "number": 543, "head": HEAD_A, "state": "dirty", "level": 3, "entered_at": at(0)
+        });
+        let mut dwell = json!({
+            "overdue": [
+                row(543, 3, "feed", true), row(543, 2, "feed", false),
+                row(7, 3, "relay", false), row(8, 3, "relay", false)
+            ]
+        });
+        let field = if direct_first {
+            "attempted_lead_pages"
+        } else {
+            "pending_lead_pages"
+        };
+        dwell[field] = json!([page]);
+        h.steward_report = Some(json!({"repos": [{"dwell": dwell}]}));
+        h.pass(10, Mode::Send);
+        let deliveries = h.deliveries();
+        assert_eq!(deliveries.len(), 4, "{deliveries:?}");
+        for pr in [7, 8] {
+            assert!(
+                deliveries
+                    .iter()
+                    .any(|record| record["pr"] == pr && record["tier"] == "owner")
+            );
+        }
+        let lead = deliveries
+            .iter()
+            .find(|record| {
+                record["pr"] == 543
+                    && record["events"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|event| event["level"] == 2)
+            })
+            .unwrap();
+        assert_eq!(lead["tier"], "lead");
+        assert_eq!(lead["events"].as_array().unwrap().len(), 1);
+        assert_eq!(h.cmux.sends().len(), 4);
+
+        // The pending page becomes an attempt after the relay-first pass.
+        dwell["attempted_lead_pages"] = json!([page]);
+        dwell["pending_lead_pages"] = json!([]);
+        h.steward_report = Some(json!({"repos": [{"dwell": dwell}]}));
+        h.pass(20, Mode::Send);
+        assert_eq!(h.cmux.sends().len(), 4);
+    }
+}
+
+#[test]
 fn a_red_check_delivered_to_the_owner_is_not_resent_to_the_lead_when_the_marker_goes() {
     let pr = Pr::open(543);
     let mut h = Harness::new(
@@ -1860,7 +2085,7 @@ fn each_delivery_is_persisted_before_the_next_one_is_sent() {
     let repos = vec![REPO.to_owned()];
     let gh = |args: &[String]| h.gh.run(args);
     let steward = |_: &str| BTreeMap::new();
-    let steward_overdue = |_: &str| BTreeMap::new();
+    let steward_overdue = |_: &str| OverdueNotices::default();
     let input = PassInput {
         config: &h.config,
         repos: &repos,
@@ -2022,7 +2247,11 @@ fn overdue_event(head: &str, level: u32) -> RelayEvent {
     RelayEvent::Overdue {
         state: "dirty".to_owned(),
         head: head.to_owned(),
+        base_head: None,
+        base_ref: Some("main".to_owned()),
         level,
+        entered_at: Some(at(0)),
+        fallback: false,
         age_minutes: 45,
         limit_minutes: 30,
         blocked_on: None,
@@ -2063,6 +2292,206 @@ fn a_steward_overdue_row_reaches_the_owner_once_per_level_at_the_current_head() 
 }
 
 #[test]
+fn a_same_head_retarget_invalidates_current_and_queued_dwell_notices() {
+    let pr = Pr::open(7);
+    let mut h = Harness::new(
+        std::slice::from_ref(&pr),
+        FakeCmux::with(&[("m5", "/tmp/cmux-nightly.sock", "S")]),
+    );
+    h.own(&owner(7, "m5", "S"));
+    h.pass(0, Mode::Send);
+    let tracked = h.state.prs.get_mut(&format!("{REPO}#7")).unwrap();
+    tracked.last_sent_at = Some(at(0));
+    h.overdue.insert(7, vec![overdue_event(HEAD_A, 1)]);
+    h.pass(1, Mode::Send);
+    assert_eq!(h.state.prs[&format!("{REPO}#7")].pending.len(), 1);
+
+    h.gh.set(Pr {
+        base: "release",
+        ..pr
+    });
+    h.pass(15, Mode::Send);
+    assert!(
+        h.cmux.sends().is_empty(),
+        "same-head retarget delivered a stale notice"
+    );
+    assert!(h.state.prs[&format!("{REPO}#7")].pending.is_empty());
+}
+
+#[test]
+fn a_same_head_retarget_has_a_distinct_dwell_receipt_identity() {
+    let pr = Pr::open(7);
+    let mut h = Harness::new(
+        std::slice::from_ref(&pr),
+        FakeCmux::with(&[("m5", "/tmp/cmux-nightly.sock", "S")]),
+    );
+    h.own(&owner(7, "m5", "S"));
+    let mut first = overdue_event(HEAD_A, 1);
+    h.overdue.insert(7, vec![first.clone()]);
+    h.pass(0, Mode::Send);
+    assert_eq!(h.cmux.sends().len(), 1);
+
+    let mut retargeted = pr;
+    retargeted.base = "release";
+    h.gh.set(retargeted);
+    if let RelayEvent::Overdue { base_ref, .. } = &mut first {
+        *base_ref = Some("release".to_owned());
+    }
+    h.overdue.insert(7, vec![first]);
+    h.pass(20, Mode::Send);
+    assert_eq!(
+        h.cmux.sends().len(),
+        2,
+        "the observed base is part of the receipt identity: {:?}",
+        h.deliveries()
+    );
+}
+
+#[test]
+fn a_page_for_the_previous_base_does_not_hide_the_current_dwell() {
+    let report = json!({"repos": [{"dwell": {
+        "attempted_lead_pages": [{
+            "number": 7, "state": "dirty", "head": HEAD_A, "level": 3,
+            "base_ref": "previous", "entered_at": at(0)
+        }],
+        "overdue": [{
+            "pr": 7, "state": "dirty", "head": HEAD_A, "level": 3,
+            "base_ref": "main", "entered_at": at(0), "escalated_level": 3,
+            "owner": {"role": "author", "route": "relay"}, "act": {"disposition": "no_act"}
+        }]
+    }}]});
+    let notices = crate::relay::steward_overdue(&report);
+    assert!(
+        notices
+            .events
+            .get(&7)
+            .is_some_and(|events| events.iter().any(|event| {
+                matches!(event, RelayEvent::Overdue { base_ref: Some(base), .. } if base == "main")
+            }))
+    );
+}
+
+#[test]
+fn an_attempt_without_a_timestamp_fences_the_current_dwell() {
+    let report = json!({"repos": [{"dwell": {
+        "attempted_lead_pages": [{
+            "number": 7, "state": "dirty", "head": HEAD_A, "level": 3, "base_ref": "main"
+        }],
+        "overdue": [{
+            "pr": 7, "state": "dirty", "head": HEAD_A, "level": 3,
+            "base_ref": "main", "entered_at": at(0), "escalated_level": 3,
+            "owner": {"role": "author", "route": "relay"}, "act": {"disposition": "no_act"}
+        }]
+    }}]});
+    assert!(
+        !crate::relay::steward_overdue(&report)
+            .events
+            .contains_key(&7)
+    );
+}
+
+#[test]
+fn pending_lead_pages_stay_with_the_lead_for_other_owner_roles() {
+    for role in ["reviewer", "operator"] {
+        let report = json!({"repos": [{"dwell": {
+            "pending_lead_pages": [{
+                "number": 7, "state": "dirty", "head": HEAD_A, "level": 3,
+                "base_ref": "main", "entered_at": at(0)
+            }],
+            "overdue": [{
+                "pr": 7, "state": "dirty", "head": HEAD_A, "level": 3,
+                "base_ref": "main", "entered_at": at(0), "escalated_level": 3,
+                "owner": {"role": role, "route": "lead"}, "act": {"disposition": "no_act"}
+            }]
+        }}]});
+        assert!(
+            !crate::relay::steward_overdue(&report)
+                .events
+                .contains_key(&7),
+            "{role}"
+        );
+    }
+}
+
+#[test]
+fn a_legacy_pending_page_without_base_or_entry_metadata_stays_queued() {
+    let report = json!({"repos": [{"dwell": {
+        "pending_lead_pages": [{"number": 7, "state": "dirty", "head": HEAD_A, "level": 1}]
+    }}]});
+    let notices = crate::relay::steward_overdue(&report);
+    let event = &notices.events.get(&7).expect("legacy page is retained")[0];
+    assert!(matches!(event, RelayEvent::Overdue { base_ref: None, .. }));
+}
+
+#[test]
+fn a_rejected_dwell_send_does_not_consume_ordinary_fallback() {
+    let mut pr = Pr::open(7);
+    let mut h = Harness::new(
+        std::slice::from_ref(&pr),
+        FakeCmux::with(&[("m5", "/tmp/cmux-nightly.sock", "S"), ("m1", "", "REPAIR")]),
+    );
+    h.cmux.reject_surface = Some("S".to_owned());
+    h.config.repo.insert(
+        REPO.to_owned(),
+        config::RepoFallbacks {
+            lead: None,
+            repair_lane: Some(address("m1", "REPAIR")),
+        },
+    );
+    h.own(&owner(7, "m5", "S"));
+    h.pass(0, Mode::Send);
+    pr.checks = red();
+    h.gh.set(pr);
+    h.overdue.insert(7, vec![overdue_event(HEAD_A, 1)]);
+    h.pass(1, Mode::Send);
+
+    let records = h.deliveries();
+    assert_eq!(records.len(), 2, "{records:?}");
+    let ordinary = records
+        .iter()
+        .find(|record| record["delivered"] == true)
+        .unwrap();
+    assert_eq!(ordinary["tier"], "repair_lane");
+    assert!(ordinary["message"].as_str().unwrap().contains("red"));
+    assert!(!ordinary["message"].as_str().unwrap().contains("overdue:"));
+    let dwell = records
+        .iter()
+        .find(|record| record["delivered"] == false)
+        .unwrap();
+    assert_eq!(dwell["refused"], "delivery outcome unknown");
+    assert!(dwell["message"].as_str().unwrap().contains("overdue:"));
+    h.pass(20, Mode::Send);
+    assert_eq!(h.deliveries().len(), 2);
+}
+
+#[test]
+fn a_base_incident_reaches_the_waiting_owner_at_its_observed_pr_head() {
+    let pr = Pr::open(7);
+    let mut h = Harness::new(
+        &[pr],
+        FakeCmux::with(&[("m5", "/tmp/cmux-nightly.sock", "S")]),
+    );
+    h.own(&owner(7, "m5", "S"));
+    let report = |waiting_head, base_head| {
+        json!({"repos": [{"dwell": {"overdue": [{
+            "pr": 7, "state": "base_stalled", "head": base_head,
+            "base_ref": "main", "entered_at": at(0),
+            "observed_pr_head": waiting_head, "level": 1, "escalated_level": 1,
+            "owner": {"role": "author"},
+        }]}}]})
+    };
+    h.steward_report = Some(report(HEAD_B, BASE_1));
+    h.pass(0, Mode::Send);
+    assert!(h.cmux.sends().is_empty());
+    h.steward_report = Some(report(HEAD_A, BASE_2));
+    h.pass(1, Mode::Send);
+    assert!(h.cmux.sends().is_empty(), "sent a stale base incident");
+    h.steward_report = Some(report(HEAD_A, BASE_1));
+    h.pass(2, Mode::Send);
+    assert_eq!(h.cmux.sends().len(), 1);
+}
+
+#[test]
 fn steward_overdue_relays_only_emitted_author_levels_not_being_acted_on() {
     let row = |pr: u64, state: &str, role: &str, level: u64, emitted: u64, act: &str| {
         json!({"pr": pr, "state": state, "head": HEAD_A, "level": level, "escalated_level": emitted,
@@ -2076,7 +2505,7 @@ fn steward_overdue_relays_only_emitted_author_levels_not_being_acted_on() {
         row(10, "needs_review", "reviewer", 1, 1, "no_act"),
         row(11, "dirty", "author", 2, 1, "no_act"),
     ]}}]});
-    let rows = steward_overdue(&report);
+    let rows = steward_overdue(&report).events;
     assert_eq!(
         rows.keys().copied().collect::<Vec<_>>(),
         vec![7, 9],
@@ -2084,8 +2513,34 @@ fn steward_overdue_relays_only_emitted_author_levels_not_being_acted_on() {
     );
     assert_eq!(
         rows[&7][0].key(REPO, 7),
-        format!("{REPO}#7:overdue:{HEAD_A}:held:1")
+        format!("{REPO}#7:overdue:{HEAD_A}::held:1")
     );
+}
+
+#[test]
+fn steward_overdue_keeps_author_notice_when_lead_page_was_not_delivered() {
+    let row = |delivered: bool| {
+        let mut value = json!({
+            "pr": 7,
+            "state": "held",
+            "head": HEAD_A,
+            "level": 3,
+            "escalated_level": 3,
+            "age_minutes": 91,
+            "limit_minutes": 30,
+            "owner": {"role": "author"},
+            "act": {"disposition": "no_act"},
+            "page_lead": true
+        });
+        if delivered {
+            value["page_delivered"] = json!("cmux");
+        }
+        value
+    };
+    let pending = steward_overdue(&json!({"repos": [{"dwell": {"overdue": [row(false)]}}]}));
+    assert!(pending.events.contains_key(&7));
+    let delivered = steward_overdue(&json!({"repos": [{"dwell": {"overdue": [row(true)]}}]}));
+    assert!(!delivered.events.contains_key(&7));
 }
 
 #[test]
@@ -2326,18 +2781,19 @@ fn an_approved_stuck_row_is_relayed_with_its_blocking_reason() {
     };
     let rows =
         steward_overdue(&json!({"repos": [{"dwell": {"overdue": [row("merge_state:UNSTABLE")]}}]}));
-    let event = &rows[&69][0];
+    let event = &rows.events[&69][0];
     assert_eq!(
         event.describe(),
         "overdue: approved_stuck for 75 min (limit 60 min); blocked on merge_state:UNSTABLE"
     );
     let other = &steward_overdue(
         &json!({"repos": [{"dwell": {"overdue": [row("excluded_label:owner-decision")]}}]}),
-    )[&69][0];
+    )
+    .events[&69][0];
     assert_eq!(event.key(REPO, 69), other.key(REPO, 69));
     assert_eq!(
         event.key(REPO, 69),
-        format!("{REPO}#69:overdue:{HEAD_A}:approved_stuck:1")
+        format!("{REPO}#69:overdue:{HEAD_A}::approved_stuck:1")
     );
 }
 
