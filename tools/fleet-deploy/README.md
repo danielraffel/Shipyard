@@ -11,7 +11,7 @@ private clones under `~/.local/share/shipyard-steward/deploy/` and installs:
 | --- | --- | --- | --- |
 | `tick` | `tools/steward-tick/shipyard-steward-tick.sh` | `~/.local/libexec/shipyard-steward-tick.sh` | `bash -n` |
 | `deploy` | `tools/fleet-deploy/fleet-deploy.sh` | `~/.local/libexec/shipyard-fleet-deploy.sh` | `bash -n` |
-| `pass-runner` | fleet-handbook `scripts/pass-runner` | `~/.local/share/shipyard-steward/pass-runner` | fleet-handbook's `install-pass-runner.sh` tests the staged source and assembled changes. Deploy runs the runner self-test in the installed layout |
+| `pass-runner` | fleet-handbook `scripts/pass-runner` | `~/.local/share/shipyard-steward/pass-runner` | fleet-handbook's `install-pass-runner.sh` tests the source and the staged installation |
 | `fleet-loop` | fleet-handbook `scripts/fleet-loop` and `scripts/pass-runner/pr_trust.py` | the live fleet-loop directory | fleet-handbook's `install-fleet-loop.sh` (self-tests first). Runs only on a host that already has `~/.config/fleet-loop/config.json`; the installer keeps that file, and the mode (`--backup-for <primary_host>` for a backup host) and `--webhook` (when the webhook agent is installed) are read back from the host. Runs last, bounded by `FLEET_DEPLOY_FLEET_LOOP_TIMEOUT_S`; it changes only when the source tree hashes change |
 | `launcher` | a signed bundle staged at `~/.local/share/shipyard/launcher/staged/ShipyardLauncher.app` (macOS only) | `~/.local/libexec/ShipyardLauncher.app` | `tools/shipyard-launcher/shipyard-launcher-check --verify-bundle` on the staged bundle and again on the copy: Developer ID by the pinned team, the launcher's bundle identifier, notarized, and a CFBundleVersion at or above the highest installed; then `--activate` once the owner's grant is in place |
 
@@ -32,43 +32,54 @@ Every action is one line in the steward tick's `summary.log`:
 
 ## Pass-runner hot patches
 
-Deploy records SHA-256 hashes in `.fleet-deploy.json` in the live directory.
-During migration it uses the last recorded handbook revision as the baseline.
-Without a recorded revision, it records the live hashes and reports differences
-from upstream as incidents. A later run keeps those files until upstream matches
-or an operator names them with `--force-overwrite`. If the manifest disappears
-after migration, deploy refuses until an operator restores a verified manifest.
+Deploy records SHA-256 hashes of files it installs in `.fleet-deploy.json` in
+the live directory. A revision receipt identifies the previous deployment. A
+manifest identifies which files it owns. If the manifest disappears after
+migration, deploy refuses until an operator restores a verified manifest.
 
 A live file that differs from both its installed hash and upstream is a hot
 patch. Deploy preserves it, reports an `INCIDENT` with both hashes, and exits 1.
-An unmanaged symlink also raises an incident. Force overwrite replaces the link
-without writing to its target.
-When upstream matches the live file, deploy updates the hash and clears the
-incident. If upstream removes the file, the incident persists. After saving a
+When upstream matches the live file, deploy clears the incident. A matching
+unmanaged file stays unmanaged until deploy installs it with `--force-overwrite`.
+If upstream removes the file, the incident persists. After saving a
 copy of the patch and removing the live file, use `--retire-hot-patch FILE`.
 That command requires the file to be absent from both the upstream install
 list and the live path.
 
-Deploy stages the installed files and preserved hot patches together. If this
-tree differs from upstream, the installer runs its self-tests against the
-assembled files in a private checkout. Deploy also runs the runner self-test
-with only the candidate files in scope. A failed test leaves the current
-generation active. Live script paths point through `.fleet-deploy-active`,
-which changes by atomic rename. Runner state stays in the live directory.
-Deploy keeps up to five previous generations and saves a per-file backup
+Deploy assembles the installed files and preserved hot patches in a staging
+directory with the same generation links used by the live directory. It runs
+`fleet-pass.sh --selftest` through its installed alias, then runs the installer
+suite with the suite's source-only files beside the aliases. A failed test
+leaves the current generation active.
+
+Deploy prepares existing aliases while they still resolve to the old files.
+One atomic rename of `.fleet-deploy-active` publishes the candidate. Deploy
+creates aliases for new files after the rename. If interrupted, the next run
+restores missing aliases from the active generation. Runner state stays in the
+live directory. Deploy keeps up to five previous generations and saves a backup
 before replacing a live file.
 
-Hold the deploy lock for the full duration of a manual edit, replacement, or
-removal. Use the same `FLEET_DEPLOY_ROOT` as the scheduled deploy. For example:
+A scheduled run logs `unit=lock refused reason=held` when another run or editor
+holds the lock. It logs `unit=lock recovered reason=stale_owner` when it recovers
+an interrupted run and skips the usual interval for that retry. A legacy
+`lock` directory requires an operator to verify that its holder has exited
+before removing the directory.
+
+Hold the same file lock for the full duration of a manual edit, replacement,
+or removal. Leave the lock file in place so every caller locks the same inode.
 
 ```bash
-(
-  root="${FLEET_DEPLOY_ROOT:-$HOME/.local/share/shipyard-steward/deploy}"
-  mkdir "$root/lock" || exit 1
-  trap 'rmdir "$root/lock"' EXIT
-  live="${FLEET_PASS_LIVE:-$HOME/.local/share/shipyard-steward/pass-runner}"
-  "${EDITOR:-vi}" "$live/review-workspace.py"
-)
+root="${FLEET_DEPLOY_ROOT:-$HOME/.local/share/shipyard-steward/deploy}"
+live="${FLEET_PASS_LIVE:-$HOME/.local/share/shipyard-steward/pass-runner}"
+python3 - "$root/lock" "${EDITOR:-vi}" "$live/review-workspace.py" <<'PYLOCK'
+import fcntl
+import subprocess
+import sys
+
+with open(sys.argv[1], "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    subprocess.run(sys.argv[2:], pass_fds=(lock.fileno(),), check=True)
+PYLOCK
 ```
 
 After releasing the lock, use the following command to replace one hot patch

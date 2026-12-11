@@ -4,6 +4,7 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import time
 import sys
@@ -33,25 +34,31 @@ echo "$4: accepted"
 echo "source=Notarized Developer ID"
 """
 
+FAKE_PS = """#!/bin/bash
+[ "$#" = 4 ] && [ "$1" = -p ] && [ "$3" = -o ] && [ "$4" = lstart= ] || exit 2
+kill -0 "$2" 2>/dev/null || exit 1
+echo 'Fri Jan  2 03:04:05 2026'
+"""
+
 FAKE_INSTALLER = """#!/bin/bash
 # Stand-in for fleet-handbook's install-pass-runner.sh.
 set -e
 if [ "${1:-}" = --print-lists ]; then
-    for f in scripts/pass-runner/*.{py,sh}; do [ -f "$f" ] || continue; printf 'FILES %s\\n' "${f##*/}"; done
+    for f in scripts/pass-runner/*.py; do printf 'FILES %s\\n' "${f##*/}"; done
     exit 0
 fi
 [ -f "$(dirname "$0")/FAIL" ] && { echo "self-test failed" >&2; exit 3; }
 if [ "${1:-}" = --self-test-only ]; then
-    bash scripts/pass-runner/fleet-pass.sh --selftest
-    if [ -f scripts/pass-runner/check_assembly.py ]; then
-        python3 scripts/pass-runner/check_assembly.py
+    source_dir="${2:-scripts/pass-runner}"
+    if [ -f "$source_dir/check_assembly.py" ]; then
+        TEST_INSTALLED=1 python3 "$source_dir/check_assembly.py"
     fi
     exit 0
 fi
 if [ -f scripts/pass-runner/check_assembly.py ]; then
     python3 scripts/pass-runner/check_assembly.py
 fi
-for f in scripts/pass-runner/*.{py,sh}; do [ -f "$f" ] || continue; install -m 0755 "$f" "$FLEET_PASS_LIVE/"; done
+for f in scripts/pass-runner/*.py; do install -m 0755 "$f" "$FLEET_PASS_LIVE/"; done
 echo "$(git rev-parse --short=12 HEAD)" >> "$FIXTURE_PASS_LIVE/installs"
 """
 
@@ -88,7 +95,6 @@ class FleetDeployTests(unittest.TestCase):
             "scripts/fleet-loop/install-fleet-loop.sh": FAKE_LOOP_INSTALLER,
             "scripts/fleet-loop/fleet_loop.py": "print(1)\n",
             "scripts/pass-runner/pr_trust.py": "TRUST = 1\n",
-            "scripts/pass-runner/fleet-pass.sh": '[[ "$1" = --selftest ]] && echo "SELFTEST OK"\n',
             "scripts/pass-runner/review-workspace.py": "WORKSPACE = 1\n",
         })
         self.tick_dest = t / "libexec" / "shipyard-steward-tick.sh"
@@ -119,6 +125,11 @@ class FleetDeployTests(unittest.TestCase):
         for name, text in (("codesign", FAKE_CODESIGN), ("spctl", FAKE_SPCTL), ("open", FAKE_OPEN)):
             (t / "tools" / name).write_text(text)
             (t / "tools" / name).chmod(0o755)
+        if os.environ.get("FLEET_DEPLOY_TEST_REAL_PS") != "1":
+            ps = t / "tools" / "ps"
+            ps.write_text(FAKE_PS)
+            ps.chmod(0o755)
+        self.env["PATH"] = os.pathsep.join((str(t / "tools"), self.env["PATH"]))
         (t / ".local" / "bin").mkdir(parents=True)
         (t / ".local" / "bin" / "shipyard").write_text("#!/bin/sh\n")
         self.staged = t / ".local" / "share" / "shipyard" / "launcher" / "staged" / "ShipyardLauncher.app"
@@ -178,17 +189,14 @@ class FleetDeployTests(unittest.TestCase):
         self.assertTrue(self.manifest_path.is_file())
         self.assertEqual(self.pass_manifest()["installed"][runner.name], hashlib.sha256(runner.read_bytes()).hexdigest())
 
-    def test_first_deploy_baselines_differing_live_files_until_force_or_upstream_match(self):
+    def test_first_deploy_preserves_unmanaged_files_until_force_or_upstream_match(self):
         runner = self.live / "review-workspace.py"
         trust = self.live / "pr_trust.py"
         for path in (runner, trust):
             path.write_text("LOCAL = True\n")
-        baseline = hashlib.sha256(runner.read_bytes()).hexdigest()
         result = self.run_deploy()
         self.assertEqual(result.returncode, 1, result.stderr)
-        installed = self.pass_manifest()["installed"]
-        self.assertEqual(installed[runner.name], baseline)
-        self.assertEqual(installed[trust.name], baseline)
+        self.assertEqual(self.pass_manifest()["installed"], {})
         self.assertIn(f"INCIDENT hot-patch preserved {runner.name}", result.stderr)
         self.assertEqual(self.run_deploy().returncode, 1)
         self.assertEqual(runner.read_text(), "LOCAL = True\n")
@@ -275,7 +283,7 @@ class FleetDeployTests(unittest.TestCase):
         self.assertEqual(self.pass_manifest()["hot_patches"], {})
         self.assertEqual(self.pass_manifest()["installed"][runner.name], hashlib.sha256(patch.encode()).hexdigest())
 
-    def test_pass_guard_upgrade_uses_previous_revision_as_baseline(self):
+    def test_pass_guard_upgrade_preserves_files_without_ownership_records(self):
         (self.t / "deploy").mkdir()
         previous = subprocess.check_output(["git", "--git-dir", str(self.handbook), "rev-parse", "--short=12", "main"],
                                            text=True)
@@ -286,8 +294,9 @@ class FleetDeployTests(unittest.TestCase):
         self.update_runner("pr_trust.py", "TRUST = 2\n")
         result = self.run_deploy()
         self.assertEqual(runner.read_text(), "WORKSPACE = 'local'\n")
-        self.assertEqual((self.live / "pr_trust.py").read_text(), "TRUST = 2\n")
+        self.assertEqual((self.live / "pr_trust.py").read_text(), "TRUST = 1\n")
         self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.pass_manifest()["installed"], {})
 
     def test_missing_manifest_after_partial_rollout_refuses_even_with_force(self):
         self.assertEqual(self.run_deploy().returncode, 0)
@@ -322,6 +331,14 @@ class FleetDeployTests(unittest.TestCase):
         trust = self.live / "pr_trust.py"
         runner.write_text("WORKSPACE = 'local'\n")
         prior_manifest = self.manifest_path.read_bytes()
+        installer = FAKE_INSTALLER.replace(
+            "for f in scripts/pass-runner/*.py; do printf 'FILES %s\\n' \"${f##*/}\"; done",
+            "for f in scripts/pass-runner/*.py; do [ \"${f##*/}\" = check_assembly.py ] || printf 'FILES %s\\n' \"${f##*/}\"; done",
+        ).replace(
+            'for f in scripts/pass-runner/*.py; do install -m 0755 "$f" "$FLEET_PASS_LIVE/"; done',
+            'for f in scripts/pass-runner/*.py; do [ "${f##*/}" = check_assembly.py ] || install -m 0755 "$f" "$FLEET_PASS_LIVE/"; done',
+        )
+        self.commit("fleet-handbook", "scripts/install-pass-runner.sh", installer)
         self.update_runner(runner.name, "WORKSPACE = 2\n")
         self.update_runner(trust.name, "TRUST = 2\n")
         self.update_runner("check_assembly.py",
@@ -339,21 +356,302 @@ class FleetDeployTests(unittest.TestCase):
         self.assertEqual(trust.read_text(), "TRUST = 2\n")
         self.assertEqual(runner.read_text(), "WORKSPACE = 2\n")
 
-    def test_checkout_only_helper_cannot_satisfy_installed_smoke_test(self):
-        self.assertEqual(self.run_deploy().returncode, 0)
-        runner = self.live / "fleet-pass.sh"
+    def test_bootstrap_pointer_already_has_the_old_files_and_manifest(self):
+        runner = self.live / "review-workspace.py"
+        runner.write_text("WORKSPACE = 'local'\n")
+        (self.t / "sitecustomize.py").write_text(
+            """import os
+from pathlib import Path
+replace = Path.replace
+live = Path(os.environ["FIXTURE_PASS_LIVE"])
+
+def stop_at_bootstrap(self, destination):
+    result = replace(self, destination)
+    if destination == live / ".fleet-deploy-active":
+        os._exit(73)
+    return result
+
+Path.replace = stop_at_bootstrap
+"""
+        )
+        result = self.run_deploy("--force-overwrite", runner.name, PYTHONPATH=str(self.t))
+        self.assertEqual(result.returncode, 73, result.stderr)
         active = self.live / ".fleet-deploy-active"
-        prior_generation = active.readlink()
-        prior_manifest = self.manifest_path.read_bytes()
-        runner.write_text('test -f "$(dirname "$0")/checkout-only.txt" && echo "SELFTEST OK"\n')
-        self.update_runner("checkout-only.txt", "source fixture\n")
+        self.assertEqual((active / runner.name).read_bytes(), runner.read_bytes())
+        self.assertEqual((active / self.manifest_path.name).read_bytes(), self.manifest_path.read_bytes())
+        self.assertFalse((self.live / "pr_trust.py").is_symlink())
+        self.assertEqual(self.run_deploy("--force-overwrite", runner.name).returncode, 0)
+        self.assertEqual(runner.read_text(), "WORKSPACE = 1\n")
+        self.assertEqual((self.live / "pr_trust.py").read_text(), "TRUST = 1\n")
+
+    def test_force_publication_has_one_visible_commit_point(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        runner = self.live / "review-workspace.py"
+        outside = self.t / "outside.py"
+        outside.write_text("OUTSIDE = True\n")
+        runner.unlink()
+        runner.symlink_to("../outside.py")
+        self.update_runner(runner.name, "WORKSPACE = 2\n")
         self.update_runner("pr_trust.py", "TRUST = 2\n")
+        self.update_runner("new_helper.py", "HELPER = True\n")
+        self.assertEqual(self.run_deploy().returncode, 1)
+        self.update_runner("pr_trust.py", "TRUST = 3\n")
+        self.update_runner("newest_helper.py", "NEWEST = True\n")
+        old_manifest = self.manifest_path.read_bytes()
+        baseline = self.t / "baseline"
+        shutil.copytree(self.live, baseline, symlinks=True)
+
+        (self.t / "sitecustomize.py").write_text(
+            r"""import json
+import os
+from pathlib import Path
+replace = Path.replace
+live = Path(os.environ["FIXTURE_PASS_LIVE"])
+active = live / ".fleet-deploy-active"
+old_generation = active.resolve()
+fault = os.environ["PASS_PUBLISH_FAULT"]
+
+def read_tree():
+    def read(name):
+        path = live / name
+        return path.read_text() if path.exists() else None
+
+    manifest = json.loads(read(".fleet-deploy.json"))
+    snapshot = (read("review-workspace.py"), read("pr_trust.py"), read("newest_helper.py"),
+                "review-workspace.py" in manifest["hot_patches"])
+    old = ("OUTSIDE = True\n", "TRUST = 2\n", None, True)
+    new = ("WORKSPACE = 2\n", "TRUST = 3\n", "NEWEST = True\n", False)
+    new_before_alias = (*new[:2], None, new[3])
+    if snapshot not in (old, new_before_alias, new):
+        raise OSError("mixed pass-runner tree: " + repr(snapshot))
+    path = live / "newest_helper.py"
+    if path.is_symlink() and not path.exists():
+        raise OSError("dangling alias: " + path.name)
+
+def inject(self, destination):
+    parent, name = destination.parent, destination.name
+    step = {
+        (old_generation, "review-workspace.py"): "old-backing",
+        (live, "review-workspace.py"): "forced-alias",
+        (live, "newest_helper.py"): "new-alias",
+        (live, active.name): "active",
+        ((live.parent / "deploy").resolve(), "pass-runner.rev"): "receipt",
+    }.get((parent.resolve() if parent != live else live, name))
+    if step:
+        read_tree()
+        if step == fault:
+            raise OSError("injected at " + step)
+    result = replace(self, destination)
+    if step:
+        read_tree()
+    return result
+
+symlink_to = Path.symlink_to
+
+def inject_alias(self, target, *args, **kwargs):
+    if self == live / "newest_helper.py":
+        read_tree()
+        if fault == "new-alias":
+            raise OSError("injected at new-alias")
+    result = symlink_to(self, target, *args, **kwargs)
+    if self == live / "newest_helper.py":
+        read_tree()
+    return result
+
+Path.replace = inject
+Path.symlink_to = inject_alias
+"""
+        )
+        for step in ("old-backing", "forced-alias", "new-alias", "active", "receipt"):
+            with self.subTest(step=step):
+                shutil.rmtree(self.live)
+                shutil.copytree(baseline, self.live, symlinks=True)
+                result = self.run_deploy("--force-overwrite", runner.name, PYTHONPATH=str(self.t),
+                                         PASS_PUBLISH_FAULT=step)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("injected at " + step, result.stderr)
+                committed = step in ("new-alias", "receipt")
+                self.assertEqual(runner.read_text(), "WORKSPACE = 2\n" if committed else outside.read_text())
+                self.assertEqual((self.live / "pr_trust.py").read_text(),
+                                 "TRUST = 3\n" if committed else "TRUST = 2\n")
+                if step == "receipt":
+                    self.assertEqual((self.live / "newest_helper.py").read_text(), "NEWEST = True\n")
+                else:
+                    self.assertFalse((self.live / "newest_helper.py").is_symlink())
+                if not committed:
+                    self.assertEqual(self.manifest_path.read_bytes(), old_manifest)
+                self.assertEqual(self.run_deploy("--force-overwrite", runner.name).returncode, 0)
+                self.assertEqual(runner.read_text(), "WORKSPACE = 2\n")
+                self.assertEqual(outside.read_text(), "OUTSIDE = True\n")
+
+    def test_sigkill_at_each_publication_step_recovers_without_dangling_aliases(self):
+        self.update_runner("new_helper.py", "HELPER = True\n")
+        runner = self.live / "review-workspace.py"
+        upstream = "WORKSPACE = 1\n"
+        local = "WORKSPACE = 'local'\n"
+        helper = self.live / "new_helper.py"
+        trust = self.live / "pr_trust.py"
+        active = self.live / ".fleet-deploy-active"
+        root = self.t / "deploy"
+        (self.t / "sitecustomize.py").write_text(
+            """import os
+from pathlib import Path
+import shutil
+import signal
+
+live = Path(os.environ["FIXTURE_PASS_LIVE"])
+root = live.parent / "deploy"
+fault = os.environ["PASS_PUBLISH_FAULT"]
+replace = Path.replace
+symlink_to = Path.symlink_to
+copytree = shutil.copytree
+copy2 = shutil.copy2
+
+def kill_at(step):
+    if step == fault:
+        os.killpg(os.getpgrp(), signal.SIGKILL)
+
+def replace_at(self, path):
+    step = None
+    if path == live / ".fleet-deploy-active":
+        step = "swap" if path.is_symlink() else "bootstrap"
+    elif path.parent == live:
+        step = {".fleet-deploy.json": "manifest", "review-workspace.py": "existing-alias"}.get(path.name)
+    elif path.parent.parent == live and path.parent.name.startswith(".fleet-deploy-generation-"):
+        step = "old-link" if path.name == "review-workspace.py" else "old-manifest"
+    elif path.parent == root:
+        step = {"pass-runner.migrated": "migration", "pass-runner.rev": "receipt"}.get(path.name)
+    result = replace(self, path)
+    kill_at(step)
+    return result
+
+def symlink_at(self, target, *args, **kwargs):
+    result = symlink_to(self, target, *args, **kwargs)
+    if self in (live / "new_helper.py", live / "pr_trust.py"):
+        kill_at(self.name)
+    return result
+
+def copy_at(src, dst, *args, **kwargs):
+    result = copytree(src, dst, *args, **kwargs)
+    if Path(dst).parent == live:
+        kill_at("candidate")
+    return result
+
+def backup_at(src, dst, *args, **kwargs):
+    result = copy2(src, dst, *args, **kwargs)
+    if Path(dst).parent == live and Path(dst).name.startswith("review-workspace.py.bak-"):
+        kill_at("backup")
+    return result
+
+Path.replace = replace_at
+Path.symlink_to = symlink_at
+shutil.copytree = copy_at
+shutil.copy2 = backup_at
+"""
+        )
+        steps = ("manifest", "migration", "backup", "candidate", "old-link", "old-manifest", "bootstrap",
+                 "existing-alias", "swap", "new_helper.py", "pr_trust.py", "receipt")
+        for step in steps:
+            with self.subTest(step=step):
+                if root.exists():
+                    shutil.rmtree(root)
+                shutil.rmtree(self.live)
+                self.live.mkdir()
+                runner.write_text(local)
+                args = ["bash", str(SCRIPT), "--force-overwrite", runner.name]
+                with subprocess.Popen(
+                    args, env={**self.env, "PYTHONPATH": str(self.t), "PASS_PUBLISH_FAULT": step},
+                    start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                ) as deploy:
+                    try:
+                        _, stderr = deploy.communicate(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(deploy.pid, signal.SIGKILL)
+                        deploy.communicate()
+                        raise
+                self.assertEqual(deploy.returncode, -signal.SIGKILL, stderr)
+                for path in (runner, helper, trust, active, self.manifest_path):
+                    self.assertFalse(path.is_symlink() and not path.exists(), path.name)
+                swapped = step in ("swap", "new_helper.py", "pr_trust.py", "receipt")
+                self.assertEqual(runner.read_text(), upstream if swapped else local)
+                self.assertEqual(helper.exists(), step in ("new_helper.py", "pr_trust.py", "receipt"))
+                self.assertEqual(trust.exists(), step in ("pr_trust.py", "receipt"))
+
+                count = len(self.installs())
+                args = () if swapped else ("--force-overwrite", runner.name)
+                result = self.run_deploy(*args, FLEET_DEPLOY_INTERVAL_S="3600")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(runner.read_text(), upstream)
+                self.assertEqual(helper.read_text(), "HELPER = True\n")
+                self.assertEqual(trust.read_text(), "TRUST = 1\n")
+                self.assertEqual(len(self.installs()), count + (not swapped))
+                self.assertEqual((root / "pass-runner.rev").read_text().strip(), self.pass_manifest()["revision"])
+                self.assertFalse((root / "lock.owner").exists())
+
+    def test_self_test_resolves_a_sibling_through_the_installed_alias(self):
+        self.update_runner("check_assembly.py",
+                           "import os, runpy\nfrom pathlib import Path\n"
+                           "runner = Path(__file__)\n"
+                           "assert runpy.run_path(str(runner.with_name('pr_trust.py')))['TRUST'] == 1\n"
+                           "if os.getenv('TEST_INSTALLED'):\n"
+                           "    assert runner.is_symlink()\n"
+                           "    assert runner.parent == Path(os.environ['FLEET_PASS_LIVE'])\n"
+                           "    assert runner.resolve().with_name('pr_trust.py').is_file()\n"
+                           "    assert runner.with_name('.fleet-deploy-active').is_symlink()\n"
+                           "    print('installed self-test ran')\n")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        logs = list((self.t / "deploy").glob("pass-runner-install-*.log"))
+        self.assertEqual(len(logs), 1)
+        self.assertIn("installed self-test ran", logs[0].read_text())
+
+    def test_a_runner_that_requires_checkout_paths_is_refused(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        runner = self.live / "review-workspace.py"
+        runner.write_text("WORKSPACE = 'local'\n")
+        active = self.live / ".fleet-deploy-active"
+        before = active.readlink()
+        self.update_runner("check_assembly.py",
+                           "from pathlib import Path\n"
+                           "runner = Path(__file__)\n"
+                           "assert (runner.parent.parent / 'pass-runner/pr_trust.py').is_file()\n")
         result = self.run_deploy()
         self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn("installed pass-runner smoke test failed", result.stderr)
-        self.assertEqual(active.readlink(), prior_generation)
-        self.assertEqual(self.manifest_path.read_bytes(), prior_manifest)
-        self.assertEqual((self.live / "pr_trust.py").read_text(), "TRUST = 1\n")
+        self.assertIn("assembled pass-runner self-test failed", result.stderr)
+        self.assertEqual(active.readlink(), before)
+        self.assertFalse((self.live / "check_assembly.py").exists())
+
+    def test_runner_self_test_cannot_use_installer_only_siblings(self):
+        installer = FAKE_INSTALLER.replace(
+            "    for f in scripts/pass-runner/*.py;",
+            "    printf 'FILES fleet-pass.sh\\n'\n    for f in scripts/pass-runner/*.py;",
+        ).replace(
+            'echo "$(git rev-parse',
+            'bash scripts/pass-runner/fleet-pass.sh --selftest\n'
+            'install -m 0755 scripts/pass-runner/fleet-pass.sh "$FLEET_PASS_LIVE/"\n'
+            'echo "$(git rev-parse',
+        ).replace('if [ -f "$source_dir/check_assembly.py" ]; then',
+                  'bash "$source_dir/fleet-pass.sh" --selftest\n'
+                  '    if [ -f "$source_dir/check_assembly.py" ]; then')
+        self.commit("fleet-handbook", "scripts/install-pass-runner.sh", installer)
+        self.update_runner("checkout-only.sh", "")
+        self.update_runner("fleet-pass.sh", '#!/bin/bash\ntest -f "$(dirname "$0")/checkout-only.sh"\n')
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("assembled pass-runner self-test failed", result.stderr)
+        self.assertFalse((self.live / ".fleet-deploy-active").exists())
+
+    def test_an_absolute_alias_through_a_resolved_parent_stays_managed(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        alternate = self.t / "alternate"
+        alternate.symlink_to(self.live)
+        runner = self.live / "review-workspace.py"
+        runner.unlink()
+        runner.symlink_to(alternate / ".fleet-deploy-active" / runner.name)
+        self.update_runner(runner.name, "WORKSPACE = 2\n")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(runner.read_text(), "WORKSPACE = 2\n")
 
     def test_failed_publish_keeps_old_files_and_can_retry(self):
         self.assertEqual(self.run_deploy().returncode, 0)
@@ -438,20 +736,18 @@ class FleetDeployTests(unittest.TestCase):
         target = self.t / "outside-runner.py"
         target.write_text("OUTSIDE = True\n")
         runner.unlink()
-        runner.symlink_to("../outside-runner.py")
+        runner.symlink_to(target)
         self.update_runner(runner.name, "WORKSPACE = 2\n")
-        self.update_runner("pr_trust.py", "TRUST = 2\n")
         result = self.run_deploy()
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertEqual((self.live / "pr_trust.py").read_text(), "TRUST = 2\n")
-        self.assertEqual(runner.readlink(), pathlib.Path("../outside-runner.py"))
-        self.assertEqual(runner.resolve(), target)
+        self.assertTrue(runner.is_symlink())
+        self.assertEqual(runner.resolve(), target.resolve())
         self.assertEqual(target.read_text(), "OUTSIDE = True\n")
         self.assertIn("hot-patch preserved review-workspace.py", result.stderr)
         result = self.run_deploy("--force-overwrite", runner.name)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(runner.is_symlink())
-        self.assertNotEqual(runner.resolve(), target)
+        self.assertNotEqual(runner.resolve(), target.resolve())
         self.assertEqual(runner.read_text(), "WORKSPACE = 2\n")
         self.assertEqual(target.read_text(), "OUTSIDE = True\n")
 
@@ -468,19 +764,77 @@ class FleetDeployTests(unittest.TestCase):
         self.assertIn("source=removed", result.stderr)
         self.assertIn(runner.name, self.pass_manifest()["hot_patches"])
 
-    def test_lock_serializes_manual_edits_and_forced_publication(self):
+    def test_malformed_lock_owner_refuses_forced_publication(self):
         self.assertEqual(self.run_deploy().returncode, 0)
         runner = self.live / "review-workspace.py"
-        lock = self.t / "deploy/lock"
-        lock.mkdir()
+        lock = self.t / "deploy/lock.owner"
+        lock.write_text("null")
         runner.write_text("WORKSPACE = 'local'\n")
         result = self.run_deploy("--force-overwrite", runner.name)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("could not acquire the deploy lock", result.stderr)
         self.assertEqual(runner.read_text(), "WORKSPACE = 'local'\n")
-        lock.rmdir()
+        lock.unlink()
         self.assertEqual(self.run_deploy().returncode, 1)
         self.assertEqual(runner.read_text(), "WORKSPACE = 'local'\n")
+
+    def test_live_holder_blocks_and_sigkill_lock_is_recovered(self):
+        root = self.t / "deploy"
+        owner = root / "lock.owner"
+        ready = self.t / "lock-ready"
+        (self.t / "sitecustomize.py").write_text(
+            """import os
+from pathlib import Path
+import signal
+
+replace = os.replace
+
+def pause_after_record(src, dst, *args, **kwargs):
+    result = replace(src, dst, *args, **kwargs)
+    if Path(dst) == Path(os.environ["FLEET_DEPLOY_ROOT"]) / "lock.owner":
+        Path(os.environ["LOCK_READY"]).touch()
+        signal.pause()
+    return result
+
+os.replace = pause_after_record
+"""
+        )
+        env = {**self.env, "PYTHONPATH": str(self.t), "LOCK_READY": str(ready)}
+        with subprocess.Popen(["bash", str(SCRIPT)], env=env, start_new_session=True) as holder:
+            try:
+                deadline = time.monotonic() + 10
+                while not ready.exists() and holder.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists())
+                pid, start = json.loads(owner.read_text())
+                self.assertEqual(pid, holder.pid)
+                self.assertTrue(start)
+                self.assertEqual(self.run_deploy().returncode, 0)
+                result = self.run_deploy("--force-overwrite", "pr_trust.py")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(self.log.read_text().count("unit=lock refused reason=held\n"), 2)
+                self.assertFalse(self.tick_dest.exists())
+                self.assertEqual(json.loads(owner.read_text()), [pid, start])
+            finally:
+                if holder.poll() is None:
+                    os.killpg(holder.pid, signal.SIGKILL)
+                holder.wait(timeout=10)
+        self.assertEqual(holder.returncode, -signal.SIGKILL)
+        self.assertTrue(owner.exists())
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.tick_dest.exists())
+        self.assertFalse(owner.exists())
+        self.assertIn("unit=lock recovered reason=stale_owner\n", self.log.read_text())
+
+    def test_lock_with_reused_pid_is_recovered(self):
+        root = self.t / "deploy"
+        root.mkdir()
+        (root / "lock.owner").write_text(json.dumps([os.getpid(), "Thu Jan  1 00:00:00 1970"]))
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.tick_dest.exists())
+        self.assertIn("unit=lock recovered reason=stale_owner\n", self.log.read_text())
 
     def test_new_upstream_file_does_not_replace_a_different_local_copy(self):
         self.assertEqual(self.run_deploy().returncode, 0)
@@ -491,6 +845,30 @@ class FleetDeployTests(unittest.TestCase):
         self.assertEqual(runner.read_text(), "RULE = 'local'\n")
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertNotIn(runner.name, self.pass_manifest()["installed"])
+
+    def test_matching_local_file_stays_unmanaged_until_forced(self):
+        for initial in (True, False):
+            with self.subTest(initial=initial):
+                name = "pr_trust.py" if initial else "new_local.py"
+                runner = self.live / name
+                local = "TRUST = 1\n"
+                runner.write_text(local)
+                if not initial:
+                    self.update_runner(name, local)
+                result = self.run_deploy()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.update_runner(name, "TRUST = 2\n")
+                result = self.run_deploy()
+                self.assertEqual(runner.read_text(), local)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertNotIn(name, self.pass_manifest()["installed"])
+                self.update_runner(name, local)
+                result = self.run_deploy("--force-overwrite", name)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.pass_manifest()["installed"][name], hashlib.sha256(local.encode()).hexdigest())
+                self.update_runner(name, "TRUST = 3\n")
+                self.assertEqual(self.run_deploy().returncode, 0)
+                self.assertEqual(runner.read_text(), "TRUST = 3\n")
 
     def test_pass_deploy_recovers_a_rename_interrupted_before_recording_the_sha(self):
         self.assertEqual(self.run_deploy().returncode, 0)

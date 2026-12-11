@@ -38,7 +38,11 @@ fn io_failure(error: impl std::fmt::Display) -> CliFailure {
 pub(super) fn machine_relay_config(
     runtime_paths: &RuntimePaths,
 ) -> Result<RelayConfig, CliFailure> {
-    let machine = LoadedConfig::load_machine_global_from_dir(runtime_paths.global_dir.clone())
+    machine_relay_config_from_dir(&runtime_paths.global_dir)
+}
+
+pub(super) fn machine_relay_config_from_dir(global_dir: &Path) -> Result<RelayConfig, CliFailure> {
+    let machine = LoadedConfig::load_machine_global_from_dir(global_dir.to_path_buf())
         .map_err(|error| CliFailure::new(2, format!("config error: {error}")))?;
     crate::relay::config::parse(&machine.data)
         .map_err(|error| CliFailure::new(2, format!("config error: {error}")))

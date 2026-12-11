@@ -93,6 +93,249 @@ fn green_rollup() -> String {
     )
 }
 
+fn repair_comment(id: u64, at: &str, login: &str, body: &str) -> Value {
+    let (kind, login) = login
+        .strip_suffix("[bot]")
+        .map_or(("User", login), |bot| ("Bot", bot));
+    json!({
+        "fullDatabaseId": id.to_string(),
+        "author": {"__typename": kind, "login": login},
+        "authorAssociation": "CONTRIBUTOR",
+        "body": body,
+        "createdAt": format!("2026-12-09T{at}Z"),
+        "updatedAt": format!("2026-12-09T{at}Z"),
+        "lastEditedAt": null
+    })
+}
+
+fn repair_comments_response(head: &str, truncated: bool, comments: &[Value]) -> String {
+    let response = json!({"data":{"repository":{"pullRequest":{
+        "headRefOid": head,
+        "comments": {"pageInfo":{"hasPreviousPage": truncated},"nodes": comments}
+    }}}});
+    format!("  *\"comments(last:100)\"*) printf '%s' '{response}' ;;\n")
+}
+
+fn repaired_red_snapshot(cases: &str) -> (Value, String) {
+    let temp = tempfile::tempdir().expect("temp");
+    let rollup = format!(
+        "{},{}",
+        check("macos", "FAILURE", "2026-12-09T02:05:00Z"),
+        check("review-verdict", "SUCCESS", "2026-12-09T02:05:00Z")
+    );
+    let row = pr_row("OPEN", "main", "CLEAN", 3, &rollup);
+    let body = script(&temp.path().join("calls"), &row, "", cases);
+    read_snapshot(&temp, &body)
+}
+
+fn repair_action(snapshot: &Value) -> &str {
+    snapshot["next_action"]["action"].as_str().expect("action")
+}
+
+#[cfg(unix)]
+#[test]
+fn repaired_head_comment_read_is_bounded_and_reports_unavailable_evidence() {
+    let repair = repair_comment(
+        7_572_404_231,
+        "02:04:55",
+        "shipyard-local[bot]",
+        &format!("repaired: red lint and python-39-tests at {HEAD}"),
+    );
+    let comments = &[repair];
+    for (cases, status) in [
+        (repair_comments_response(HEAD, true, comments), "truncated"),
+        (
+            repair_comments_response(&"b".repeat(40), false, comments),
+            "head_changed",
+        ),
+        (
+            repair_comments_response(HEAD, false, &[Value::Null]),
+            "invalid",
+        ),
+        (
+            "  *\"comments(last:100)\"*) exit 1 ;;\n".to_owned(),
+            "read_failed",
+        ),
+    ] {
+        let (snapshot, calls) = repaired_red_snapshot(&cases);
+        let comment_calls: Vec<_> = calls
+            .lines()
+            .filter(|call| {
+                call.contains("comments(last:100)") || call.contains("issues/42/comments")
+            })
+            .collect();
+        assert_eq!(comment_calls.len(), 1, "{calls}");
+        assert!(comment_calls[0].contains("comments(last:100)"), "{calls}");
+        assert!(!comment_calls[0].contains("--paginate"), "{calls}");
+        let result =
+            crate::app::wait_cmd::evaluate_pr_actionable(Some(&snapshot)).expect("wait result");
+        assert_eq!(
+            result.observed.get("repair_comment_read"),
+            Some(&json!(status)),
+            "{snapshot:#}"
+        );
+        assert!(
+            repair_action(&snapshot).starts_with("Required check(s) macos failed"),
+            "{snapshot:#}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn repaired_head_skips_edited_comments() {
+    let repair = format!("repaired: red lint and python-39-tests at {HEAD}");
+    let original = repair_comment(7_572_388_921, "02:04:05", "original", &repair);
+    let mut edited = repair_comment(7_572_404_231, "02:04:55", "editor", &repair);
+    edited["updatedAt"] = json!("2026-12-09T02:05:00Z");
+    let (snapshot, _) =
+        repaired_red_snapshot(&repair_comments_response(HEAD, false, &[original, edited]));
+    assert!(
+        repair_action(&snapshot).starts_with("@original (no claim owner),"),
+        "{snapshot:#}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn repaired_head_uses_the_latest_unreleased_claim() {
+    let bot = "shipyard-local[bot]";
+    let comments = [
+        repair_comment(
+            7_572_388_920,
+            "02:04:00",
+            bot,
+            "repair-claim: repair-lane/repair-2 until 2026-12-09 04:03 UTC",
+        ),
+        repair_comment(
+            7_572_388_921,
+            "02:04:05",
+            bot,
+            "repair-claim: shipyard-74 until 2026-12-09T04:03Z",
+        ),
+        repair_comment(
+            7_572_404_231,
+            "02:04:55",
+            bot,
+            &format!("repaired: red lint and python-39-tests at {HEAD}"),
+        ),
+        repair_comment(
+            7_572_404_232,
+            "02:04:56",
+            bot,
+            "repair-claim-released: shipyard-74 (pushed and commented)",
+        ),
+        repair_comment(
+            7_572_404_233,
+            "02:04:57",
+            bot,
+            "repair-claim: pr-driver until 2026-12-09T05:03Z",
+        ),
+    ];
+    let (snapshot, _) =
+        repaired_red_snapshot(&repair_comments_response(HEAD, false, &comments[..3]));
+    assert!(
+        repair_action(&snapshot).starts_with("@shipyard-74,"),
+        "{snapshot:#}"
+    );
+    let (snapshot, _) = repaired_red_snapshot(&repair_comments_response(HEAD, false, &comments));
+    assert!(
+        repair_action(&snapshot).starts_with("@repair-lane/repair-2,"),
+        "{snapshot:#}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn repaired_head_uses_a_valid_agent_trailer_or_marks_the_login_as_fallback() {
+    let bot = "shipyard-local[bot]";
+    for (agent, owner) in [
+        ("infra-review2", "@infra-review2"),
+        ("infra@review2", "@shipyard-local[bot] (no claim owner)"),
+        (&"x".repeat(65), "@shipyard-local[bot] (no claim owner)"),
+    ] {
+        let repair = format!(
+            "repaired: red lint and python-39-tests at {HEAD}\n\n<!-- session: Daniels-Mac-Studio-m3/fleet-pass-reviewer-Daniels-Mac-Studio-m3-20261210T020452Z-60817 agent: {agent} -->"
+        );
+        let comments = [repair_comment(7_572_404_231, "02:04:55", bot, &repair)];
+        let (snapshot, _) =
+            repaired_red_snapshot(&repair_comments_response(HEAD, false, &comments));
+        assert!(
+            repair_action(&snapshot).starts_with(&format!("{owner},")),
+            "{snapshot:#}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn repaired_head_advice_requires_a_current_comment_and_failed_required_checks() {
+    let current = format!("repaired: restore runner setup at {HEAD}");
+    let older = format!("repaired: restore runner setup at {}", "b".repeat(40));
+    let malformed = format!("repaired: restore runner setup at {HEAD} needs re-review");
+    let abbreviated = format!("repaired: restore runner setup at {}", &HEAD[..12]);
+    for (case, conclusion, newest, latest_at, owner_expected) in [
+        ("red", "FAILURE", current.as_str(), "10:01:00", true),
+        ("green", "SUCCESS", current.as_str(), "10:01:00", false),
+        ("older head", "FAILURE", older.as_str(), "10:01:00", false),
+        (
+            "malformed",
+            "FAILURE",
+            malformed.as_str(),
+            "10:01:00",
+            false,
+        ),
+        (
+            "abbreviated",
+            "FAILURE",
+            abbreviated.as_str(),
+            "10:01:00",
+            false,
+        ),
+        ("tied", "FAILURE", current.as_str(), "10:00:00", true),
+    ] {
+        let temp = tempfile::tempdir().expect("temp");
+        let rollup = format!(
+            "{},{},{}",
+            check("macos", conclusion, "2026-11-01T10:05:00Z"),
+            check("review-verdict", "SUCCESS", "2026-11-01T10:05:00Z"),
+            check("advisory", "FAILURE", "2026-11-01T10:05:00Z")
+        );
+        let row = pr_row("OPEN", "main", "CLEAN", 3, &rollup);
+        let comments = [
+            repair_comment(6_133_406_039, "10:00:00", "earlier-repairer", &current),
+            repair_comment(6_133_406_040, latest_at, "repairer", newest),
+            repair_comment(6_133_406_041, "10:02:00", "observer", "Watching CI"),
+        ];
+        let cases = repair_comments_response(HEAD, false, &comments);
+        let body = script(&temp.path().join("calls"), &row, "", &cases);
+        let (snapshot, calls) = read_snapshot(&temp, &body);
+        let action = snapshot["next_action"]["action"].as_str().expect("action");
+        if owner_expected {
+            assert_eq!(
+                action,
+                "@repairer (no claim owner), fix the red checks on your repaired head. Failed required checks: macos.",
+                "{case}: {snapshot:#}"
+            );
+            assert_eq!(snapshot["actionable"], true, "{snapshot:#}");
+            assert_eq!(snapshot["next_action"]["stop"], false, "{snapshot:#}");
+        } else {
+            assert!(
+                !action.contains("your repaired head"),
+                "{case}: {snapshot:#}"
+            );
+            if conclusion == "FAILURE" {
+                assert!(
+                    action.starts_with("Required check(s) macos failed"),
+                    "{case}: {snapshot:#}"
+                );
+            } else {
+                assert!(!calls.contains("comments(last:100)"), "{calls}");
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_dry_run_reads_the_machine_global_quarantine_file() {
