@@ -367,8 +367,7 @@ fn compare_files(value: &Value) -> Result<Vec<ChangedFile>, CliFailure> {
             };
             if !(patch.is_empty() && file.get("changes").and_then(Value::as_u64) == Some(0)) {
                 for (key, prefix) in [("additions", '+'), ("deletions", '-')] {
-                    if file.get(key).and_then(Value::as_u64) != Some(counted(prefix))
-                    {
+                    if file.get(key).and_then(Value::as_u64) != Some(counted(prefix)) {
                         return Err(CliFailure::new(
                             2,
                             format!("compare file {name} patch does not match its reported {key}"),
