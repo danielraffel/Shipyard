@@ -322,12 +322,39 @@ fn run_pr_patch_check(
     (code, created, String::from_utf8(stdout).expect("UTF-8"))
 }
 
+/// Like `run_pr_patch_check`, but enters through the production `pr_command`
+/// (flags parsed from the real CLI, then handed to `ship_command`) instead of
+/// constructing the ship invocation by hand.
+#[cfg(unix)]
+fn run_pr_patch_check_through_pr_command(
+    files: Option<Vec<serde_json::Value>>,
+    refusal_flags: &[&str],
+) -> (Result<ExitCode, super::CliFailure>, bool, String) {
+    let mut stdout = Vec::new();
+    let (code, created) =
+        run_pr_patch_check_inner(files, refusal_flags, true, false, true, &mut stdout);
+    (code, created, String::from_utf8(stdout).expect("UTF-8"))
+}
+
 #[cfg(unix)]
 fn run_pr_patch_check_with_output(
     files: Option<Vec<serde_json::Value>>,
     refusal_flags: &[&str],
     json: bool,
     remote_drifts: bool,
+    stdout: &mut impl std::io::Write,
+) -> (Result<ExitCode, super::CliFailure>, bool) {
+    run_pr_patch_check_inner(files, refusal_flags, json, remote_drifts, false, stdout)
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+fn run_pr_patch_check_inner(
+    files: Option<Vec<serde_json::Value>>,
+    refusal_flags: &[&str],
+    json: bool,
+    remote_drifts: bool,
+    through_pr_command: bool,
     stdout: &mut impl std::io::Write,
 ) -> (Result<ExitCode, super::CliFailure>, bool) {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -392,14 +419,73 @@ esac
         Some(temp.path().join("global")),
         Some(temp.path().join("state")),
     );
-    let config = config_from(
-        temp.path(),
-        &format!(
-            "{}\n[github.auth]\nambient_gh_binary = {}\n",
-            OPT_IN_MAC.replace("default = false", ""),
-            toml::Value::String(gh.to_string_lossy().into_owned())
-        ),
+    let gh_auth_toml = format!(
+        "[github.auth]\nambient_gh_binary = {}\n",
+        toml::Value::String(gh.to_string_lossy().into_owned())
     );
+    let config_toml = format!(
+        "{}\n{gh_auth_toml}",
+        OPT_IN_MAC.replace("default = false", "")
+    );
+    if through_pr_command {
+        // Drive the real CLI dispatcher: flags are parsed by clap, mapped by
+        // `handle_pr_variant`, handed to `pr_command`, then to `ship_command`.
+        // `gh` resolves from the repository's own config, which also opts out
+        // of the Python PR gates.
+        let project = repo.join(".shipyard");
+        std::fs::create_dir_all(&project).expect("project dir");
+        std::fs::write(
+            project.join("config.toml"),
+            format!(
+                "{}\n[validation]\npr_gates = false\n",
+                OPT_IN_MAC.replace("default = false", "")
+            ),
+        )
+        .expect("project config");
+        // A tracked layer may not set github.auth; the untracked overlay may.
+        let local = repo.join(".shipyard-dev.local");
+        std::fs::create_dir_all(&local).expect("local dir");
+        // Any `gh` call that does not use the injected fake is refused, not run.
+        std::fs::write(
+            local.join("config.toml"),
+            crate::test_support::refusing_gh_config(),
+        )
+        .expect("local config");
+        std::fs::write(
+            repo.join(".git/info/exclude"),
+            ".shipyard/\n.shipyard-dev.local/\n",
+        )
+        .expect("exclude");
+        let command = {
+            use crate::app::cli::Cli;
+            use clap::Parser;
+            Cli::try_parse_from(
+                [
+                    "shipyard",
+                    "pr",
+                    "--skip-target",
+                    "mac",
+                    "--skip-landability",
+                ]
+                .into_iter()
+                .chain(refusal_flags.iter().copied()),
+            )
+            .expect("parse pr flags")
+            .command
+        };
+        crate::app::pr_cmd::TEST_HANDOFF_GH.with(|slot| *slot.borrow_mut() = Some(gh));
+        let code = crate::app::handle_pr_variant(
+            command,
+            RuntimeMode::Isolated,
+            &repo,
+            &paths,
+            json,
+            stdout,
+        );
+        crate::app::pr_cmd::TEST_HANDOFF_GH.with(|slot| *slot.borrow_mut() = None);
+        return (code, created.is_file());
+    }
+    let config = config_from(temp.path(), &config_toml);
     let mut args = ship_args(None, Some(gh));
     args.skip_targets = vec!["mac".to_owned()];
     args.invocation = fixture_pr_invocation(refusal_flags);
@@ -710,6 +796,30 @@ fn pr_patch_check_refuses_oversize_on_either_limit_alone() {
         1
     );
     assert_eq!(output["review_limits_exceeded"][0]["unit"], "changed files");
+}
+
+#[test]
+#[cfg(unix)]
+fn shipyard_pr_cli_refuses_oversize_on_either_limit_alone_before_creating() {
+    for (files, unit) in [
+        (compare_size_fixture(2, 2_000, 1), "changed lines"),
+        (compare_size_fixture(151, 1, 0), "changed files"),
+    ] {
+        let (code, created, output) =
+            run_pr_patch_check_through_pr_command(Some(files), &["--refuse-oversize"]);
+        assert_eq!(
+            code.expect_err("the CLI flag must reach the refusal").code,
+            2,
+            "{output}"
+        );
+        assert!(!created, "no PR may be created: {output}");
+        assert!(output.contains(unit), "{output}");
+    }
+    // Without the flag the same oversize PR is created: the refusal is the flag's doing.
+    let (code, created, _) =
+        run_pr_patch_check_through_pr_command(Some(compare_size_fixture(151, 1, 0)), &[]);
+    assert_eq!(code.expect("warn only"), ExitCode::SUCCESS);
+    assert!(created);
 }
 
 #[test]

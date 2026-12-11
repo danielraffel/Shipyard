@@ -530,6 +530,27 @@ pub(super) fn pr_command<W: Write>(
     )
 }
 
+/// The `gh` binary override `shipyard pr` hands to `shipyard ship`: always none
+/// in production, so `gh` resolves from the configured auth. Tests that drive
+/// the whole `shipyard pr` command through the CLI dispatcher set a fake `gh`
+/// per thread (a configured ambient `gh` must be a native executable, which a
+/// scripted stub is not).
+#[cfg(not(test))]
+fn handoff_gh_command() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_HANDOFF_GH: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn handoff_gh_command() -> Option<PathBuf> {
+    TEST_HANDOFF_GH.with(|gh| gh.borrow().clone())
+}
+
 /// The `shipyard ship` arguments `shipyard pr` hands off with. Kept separate so a
 /// test can prove every CLI flag reaches the production ship invocation.
 fn ship_command_args(
@@ -545,7 +566,7 @@ fn ship_command_args(
         resume_from: None,
         merge_command: None,
         merge_result: None,
-        gh_command: None,
+        gh_command: handoff_gh_command(),
         pr_snapshot_file: None,
         allow_unreachable_targets: args.allow_unreachable_targets,
         allow_fleet_epoch_drift: args.allow_fleet_epoch_drift,
