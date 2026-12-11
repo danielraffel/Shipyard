@@ -124,6 +124,7 @@ pub(super) struct DwellRepoReport {
 /// One overdue pull request, as the tick report, the feed and `shipyard
 /// overdue` show it.
 #[derive(Clone, Debug, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct OverdueRecord {
     /// Always `overdue`.
     pub kind: &'static str,
