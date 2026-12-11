@@ -1784,6 +1784,9 @@ reviewed high-risk families and `full_required_paths` select full. Medium-risk
 families add only protected-base-declared literal integration/co-failure tests.
 Schema v1 remains accepted as affected-only. Never infer risk from mutable
 head-side policy or use an unknown path to narrow the suite.
+Use `families_file` for a generated TOML file or `families_dir` for regular
+TOML shards. Shipyard reads either source from the authenticated base. Changes
+under the shard directory select the full suite.
 Release-only families under a Debug target require fresh, non-reused,
 same-exact-head evidence no more than 24 hours old from their base-declared
 Release target. The evidence must carry that target's own
