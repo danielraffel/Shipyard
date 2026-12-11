@@ -417,7 +417,7 @@ fn repair_claim_owner(comments: &[RepairComment], repair_index: usize) -> Option
                     released.insert(owner);
                 }
                 ClaimAct::Release { owner: None } => return None,
-                ClaimAct::Claim { owner, until }
+                ClaimAct::Claim { owner, until, .. }
                     if index < repair_index
                         && valid_repair_owner(&owner)
                         && claim_expiry(&until).is_some()
