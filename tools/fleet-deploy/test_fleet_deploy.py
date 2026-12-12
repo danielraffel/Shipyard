@@ -881,6 +881,10 @@ shutil.copy2 = backup_at
         result = self.run_deploy()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("self-test failed", self.log.read_text())
+        # The fixtures stay beside the candidate for the self-test; they never enter the published generation.
+        generation = (self.live / ".fleet-deploy-active").resolve()
+        self.assertFalse((generation / "fixtures").exists())
+        self.assertFalse((self.live / "fixtures").exists())
 
     def test_history_lookup_failure_preserves(self):
         self.assertEqual(self.run_deploy().returncode, 0)
