@@ -630,38 +630,72 @@ shutil.copy2 = backup_at
                 self.assertEqual((root / "pass-runner.rev").read_text().strip(), self.pass_manifest()["revision"])
                 self.assertFalse((root / "lock.owner").exists())
 
-    def test_self_test_resolves_a_sibling_through_the_installed_alias(self):
+    def install_log(self):
+        logs = sorted((self.t / "deploy").glob("pass-runner-install-*.log"))
+        return logs[-1].read_text() if logs else ""
+
+    def test_candidate_self_test_runs_in_a_copy_of_the_deploy_checkout(self):
+        # The installer's self-tests run against real files in a checkout of the revision being deployed,
+        # never the live directory: FLEET_PASS_LIVE names the copy and siblings resolve inside it.
         self.update_runner("check_assembly.py",
                            "import os, runpy\nfrom pathlib import Path\n"
-                           "runner = Path(__file__)\n"
+                           "runner = Path(__file__).resolve()\n"
                            "assert runpy.run_path(str(runner.with_name('pr_trust.py')))['TRUST'] == 1\n"
                            "if os.getenv('TEST_INSTALLED'):\n"
-                           "    assert runner.is_symlink()\n"
-                           "    assert runner.parent == Path(os.environ['FLEET_PASS_LIVE'])\n"
-                           "    assert runner.resolve().with_name('pr_trust.py').is_file()\n"
-                           "    assert runner.with_name('.fleet-deploy-active').is_symlink()\n"
+                           "    assert not Path(__file__).is_symlink()\n"
+                           "    assert runner.parent == Path(os.environ['FLEET_PASS_LIVE']).resolve()\n"
+                           "    assert runner.parent != Path(os.environ['FIXTURE_PASS_LIVE']).resolve()\n"
+                           "    assert (runner.parents[2] / '.git').exists()\n"
                            "    print('installed self-test ran')\n")
         result = self.run_deploy()
         self.assertEqual(result.returncode, 0, result.stderr)
-        logs = list((self.t / "deploy").glob("pass-runner-install-*.log"))
-        self.assertEqual(len(logs), 1)
-        self.assertIn("installed self-test ran", logs[0].read_text())
+        self.assertIn("installed self-test ran", self.install_log())
 
-    def test_a_runner_that_requires_checkout_paths_is_refused(self):
+    def test_candidate_self_tests_see_the_full_repository_layout(self):
+        # fleet-handbook self-tests read sibling directories of scripts/pass-runner, CI workflow files and
+        # fixtures/ exactly as CI lays them out. All three must exist for the candidate check.
+        self.assertEqual(self.run_deploy().returncode, 0)
+        self.commit("fleet-handbook", ".github/workflows/ci.yml", "name: ci\n")
+        self.commit("fleet-handbook", "scripts/pass-runner/fixtures/probe/data.json", '{"ok": true}\n')
+        self.update_runner("check_assembly.py",
+                           "import json, os\nfrom pathlib import Path\n"
+                           "if os.environ.get('TEST_INSTALLED'):\n"
+                           "    here = Path(__file__).resolve().parent\n"
+                           "    root = Path(__file__).resolve().parents[2]\n"
+                           "    assert (here.parent / 'fleet-loop' / 'fleet_loop.py').read_text() == 'print(1)\\n'\n"
+                           "    assert (root / '.github' / 'workflows' / 'ci.yml').read_text() == 'name: ci\\n'\n"
+                           "    assert json.loads((here / 'fixtures' / 'probe' / 'data.json').read_text())['ok'] is True\n"
+                           "    print('repository layout self-test ran')\n")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("repository layout self-test ran", self.install_log())
+        generation = (self.live / ".fleet-deploy-active").resolve()
+        for name in ("fixtures", "fleet-loop", ".github"):
+            self.assertFalse((generation / name).exists(), name)
+            self.assertFalse((self.live / name).exists(), name)
+        self.assertEqual(list((self.t / "deploy").glob("pass-runner-stage-*")), [])
+
+    def test_candidate_self_test_reads_the_preserved_hot_patch_not_the_source(self):
         self.assertEqual(self.run_deploy().returncode, 0)
         runner = self.live / "review-workspace.py"
         runner.write_text("WORKSPACE = 'local'\n")
-        active = self.live / ".fleet-deploy-active"
-        before = active.readlink()
+        self.update_runner(runner.name, "WORKSPACE = 2\n")
         self.update_runner("check_assembly.py",
-                           "from pathlib import Path\n"
-                           "runner = Path(__file__)\n"
-                           "assert (runner.parent.parent / 'pass-runner/pr_trust.py').is_file()\n")
+                           "import os, runpy\nfrom pathlib import Path\n"
+                           "if os.environ.get('TEST_INSTALLED'):\n"
+                           "    here = Path(__file__).resolve().parent\n"
+                           "    assert not (here / 'review-workspace.py').is_symlink()\n"
+                           "    seen = runpy.run_path(str(here / 'review-workspace.py'))['WORKSPACE']\n"
+                           "    assert (here.parent / 'fleet-loop').is_dir()\n"
+                           "    print(f'self-test saw WORKSPACE={seen!r}')\n")
         result = self.run_deploy()
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn("assembled pass-runner self-test failed", result.stderr)
-        self.assertEqual(active.readlink(), before)
-        self.assertFalse((self.live / "check_assembly.py").exists())
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("self-test saw WORKSPACE='local'", self.install_log())
+        self.assertEqual(runner.read_text(), "WORKSPACE = 'local'\n")
+        self.assertIn(f"INCIDENT hot-patch preserved {runner.name}", self.log.read_text())
+        # The deploy checkout itself still holds the source; the overlay lived only in the private copy.
+        clone = self.t / "deploy" / "fleet-handbook" / "scripts" / "pass-runner" / runner.name
+        self.assertEqual(clone.read_text(), "WORKSPACE = 2\n")
 
     def test_runner_self_test_cannot_use_installer_only_siblings(self):
         installer = FAKE_INSTALLER.replace(

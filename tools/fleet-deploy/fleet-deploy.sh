@@ -667,23 +667,41 @@ def validate_candidate(candidate, snapshot, output):
             if run.returncode:
                 return run
 
-    # The installer discovers its tests and exclusions in the supplied source directory.
-    # Keep those inputs beside the aliases, outside the installed generation.
-    for entry in source.iterdir():
-        if (entry.suffix in {".py", ".sh", ".json"} and entry.name not in snapshot
-                and not entry.is_symlink() and entry.is_file()):
-            shutil.copy2(entry, installed / entry.name)
-    # Self-tests read fixture data from a fixtures/ directory beside them; the installed copy holds only
-    # top-level files, so without it every fixture-reading self-test fails the candidate.
-    fixtures = source / "fixtures"
-    if fixtures.is_dir() and not fixtures.is_symlink():
-        shutil.copytree(fixtures, installed / "fixtures", symlinks=True, dirs_exist_ok=True)
-    installer_source = repo / installer[1]
-    installer_copy = installed.parent / installer_source.name
-    shutil.copy2(installer_source, installer_copy)
+    # The installer's self-tests assume the full fleet-handbook checkout: sibling directories of
+    # scripts/pass-runner, .github/workflows, fixtures/, git metadata. Run them in a private clone of the
+    # deploy checkout at the revision being deployed, with the candidate's files overlaid as real bytes
+    # onto scripts/pass-runner, so every repo-relative path exists exactly as in CI while the tests
+    # exercise the content that will be installed (preserved hot patches included).
+    head = run_pass_runner(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
+                           check=True).stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{40,64}", head) or not head.startswith(rev):
+        raise ValueError(f"deploy checkout is not at the revision being deployed: {head or 'unknown'}")
+    checkout = installed.parent / "fleet-handbook"
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    for command in (["git", "clone", "-q", "--shared", "--no-checkout", str(repo), str(checkout)],
+                    ["git", "-C", str(checkout), "-c", "core.hooksPath=/dev/null",
+                     "checkout", "-q", "--detach", head]):
+        run_pass_runner(command, env=git_env, stdout=output, stderr=subprocess.STDOUT, check=True)
+    copy = checkout / "scripts" / "pass-runner"
+    if copy.is_symlink() or not copy.is_dir():
+        raise ValueError(f"expected scripts/pass-runner in the deploy checkout at {head}")
+    entries = {entry.name: entry for entry in candidate.iterdir() if entry.name != manifest.name}
+    for name in snapshot:
+        target = copy / name
+        if name not in entries and (target.exists() or target.is_symlink()):
+            target.unlink()
+    for name, entry in entries.items():
+        target = copy / name
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        elif target.exists():
+            raise ValueError(f"cannot overlay pass-runner file onto a directory: {target}")
+        # follow_symlinks copies a managed symlink's resolved bytes, so resolve() never leaves the copy.
+        shutil.copy2(entry, target)
     output.flush()
-    return run_pass_runner(["bash", str(installer_copy), "--self-test-only", str(installed)],
-                           cwd=installed, env=env, stdout=output, stderr=subprocess.STDOUT)
+    return run_pass_runner(["bash", str(checkout / installer[1]), "--self-test-only", str(copy)],
+                           cwd=checkout, env={**env, "FLEET_PASS_LIVE": str(copy)},
+                           stdout=output, stderr=subprocess.STDOUT)
 
 
 def deploy():
