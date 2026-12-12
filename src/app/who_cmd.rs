@@ -452,7 +452,10 @@ mod tests {
             split_ledgers(&String::from_utf8_lossy(&output.stdout)).expect("every marker");
         assert!(ledgers.arms.is_empty(), "no arms ledger is an empty one");
         assert_eq!(ledgers.removals, "{\"r\":1}\n");
-        assert!(ledgers.steward.is_empty(), "no steward ledger is an empty one");
+        assert!(
+            ledgers.steward.is_empty(),
+            "no steward ledger is an empty one"
+        );
     }
     #[cfg(unix)]
     #[test]
