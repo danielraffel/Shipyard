@@ -294,9 +294,11 @@ class FleetDeployTests(unittest.TestCase):
         self.update_runner("pr_trust.py", "TRUST = 2\n")
         result = self.run_deploy()
         self.assertEqual(runner.read_text(), "WORKSPACE = 'local'\n")
-        self.assertEqual((self.live / "pr_trust.py").read_text(), "TRUST = 1\n")
+        # The unrecorded copy matches a commit on main, so it is a stale install.
+        self.assertEqual((self.live / "pr_trust.py").read_text(), "TRUST = 2\n")
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertEqual(self.pass_manifest()["installed"], {})
+        self.assertEqual(list(self.pass_manifest()["installed"]), ["pr_trust.py"])
+        self.assertEqual(list(self.pass_manifest()["hot_patches"]), [runner.name])
 
     def test_missing_manifest_after_partial_rollout_refuses_even_with_force(self):
         self.assertEqual(self.run_deploy().returncode, 0)
@@ -791,6 +793,107 @@ shutil.copy2 = backup_at
         self.assertEqual(runner.read_text(), "WORKSPACE = 2\n")
         self.assertEqual(target.read_text(), "OUTSIDE = True\n")
 
+    def handbook_head(self):
+        return subprocess.check_output(["git", "--git-dir", str(self.handbook), "rev-parse", "main"],
+                                       text=True).strip()
+
+    def test_stale_live_copy_from_main_history_is_superseded(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        runner = self.live / "review-workspace.py"
+        # A direct installer run puts main's v2 in place without telling deploy.
+        self.update_runner(runner.name, "WORKSPACE = 2\n")
+        v2 = self.handbook_head()
+        runner.unlink()
+        runner.write_text("WORKSPACE = 2\n")
+        self.update_runner(runner.name, "WORKSPACE = 3\n")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(runner.read_text(), "WORKSPACE = 3\n")
+        live_sha = hashlib.sha256(b"WORKSPACE = 2\n").hexdigest()
+        self.assertIn(f"hot-patch superseded {runner.name} live={live_sha} matched={v2}", self.log.read_text())
+        self.assertNotIn("INCIDENT", self.log.read_text())
+        manifest = self.pass_manifest()
+        self.assertEqual(manifest["hot_patches"], {})
+        self.assertEqual(manifest["installed"][runner.name], hashlib.sha256(b"WORKSPACE = 3\n").hexdigest())
+
+    def test_unique_live_edit_is_still_preserved(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        runner = self.live / "review-workspace.py"
+        self.update_runner(runner.name, "WORKSPACE = 2\n")
+        runner.unlink()
+        runner.write_text("WORKSPACE = 'never on main'\n")
+        self.update_runner(runner.name, "WORKSPACE = 3\n")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(runner.read_text(), "WORKSPACE = 'never on main'\n")
+        self.assertIn(f"INCIDENT hot-patch preserved {runner.name}", result.stderr)
+        self.assertNotIn("hot-patch superseded", self.log.read_text())
+        self.assertIn(runner.name, self.pass_manifest()["hot_patches"])
+
+    def test_several_superseded_files_publish_together(self):
+        # Mirrors a host whose files came from a direct installer run: the
+        # first deploy has no record and every live copy is an older main.
+        self.update_runner("review-workspace.py", "WORKSPACE = 2\n")
+        self.update_runner("pr_trust.py", "TRUST = 2\n")
+        self.update_runner("must_review.py", "REVIEW = 2\n")
+        for name, text in (("review-workspace.py", "WORKSPACE = 2\n"), ("pr_trust.py", "TRUST = 2\n"),
+                           ("must_review.py", "REVIEW = 2\n")):
+            (self.live / name).write_text(text)
+        installer = FAKE_INSTALLER.replace(
+            "for f in scripts/pass-runner/*.py; do printf 'FILES %s\\n' \"${f##*/}\"; done",
+            "for f in scripts/pass-runner/*.py; do [ \"${f##*/}\" = check_assembly.py ] || printf 'FILES %s\\n' \"${f##*/}\"; done",
+        ).replace(
+            'for f in scripts/pass-runner/*.py; do install -m 0755 "$f" "$FLEET_PASS_LIVE/"; done',
+            'for f in scripts/pass-runner/*.py; do [ "${f##*/}" = check_assembly.py ] || install -m 0755 "$f" "$FLEET_PASS_LIVE/"; done',
+        )
+        self.assertNotEqual(installer, FAKE_INSTALLER)
+        self.commit("fleet-handbook", "scripts/install-pass-runner.sh", installer)
+        self.update_runner("review-workspace.py", "WORKSPACE = 3\n")
+        self.update_runner("pr_trust.py", "TRUST = 3\n")
+        self.update_runner("must_review.py", "REVIEW = 3\n")
+        # The new self-test needs all three files at v3 at once.
+        self.update_runner("check_assembly.py",
+                           "import runpy\nfrom pathlib import Path\n"
+                           "here = Path(__file__).parent\n"
+                           "assert runpy.run_path(str(here / 'review-workspace.py'))['WORKSPACE'] == 3\n"
+                           "assert runpy.run_path(str(here / 'pr_trust.py'))['TRUST'] == 3\n"
+                           "assert runpy.run_path(str(here / 'must_review.py'))['REVIEW'] == 3\n")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = self.log.read_text()
+        for name, text in (("review-workspace.py", "WORKSPACE = 3\n"), ("pr_trust.py", "TRUST = 3\n"),
+                           ("must_review.py", "REVIEW = 3\n")):
+            self.assertEqual((self.live / name).read_text(), text)
+            self.assertIn(f"hot-patch superseded {name}", log)
+        self.assertEqual(self.pass_manifest()["hot_patches"], {})
+        self.assertNotIn("INCIDENT", log)
+
+    def test_history_lookup_failure_preserves(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        runner = self.live / "review-workspace.py"
+        self.update_runner(runner.name, "WORKSPACE = 2\n")
+        runner.unlink()
+        runner.write_text("WORKSPACE = 2\n")
+        self.update_runner(runner.name, "WORKSPACE = 3\n")
+        real_git = shutil.which("git")
+        wrapper = self.t / "tools" / "git"
+        wrapper.write_text(
+            "#!/bin/bash\n"
+            "for arg in \"$@\"; do\n"
+            "  case \"$arg\" in rev-list|cat-file) echo 'fatal: history unavailable' >&2; exit 128 ;; esac\n"
+            "done\n"
+            f"exec {real_git} \"$@\"\n")
+        wrapper.chmod(0o755)
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(runner.read_text(), "WORKSPACE = 2\n")
+        self.assertIn(f"INCIDENT hot-patch preserved {runner.name}", result.stderr)
+        self.assertNotIn("hot-patch superseded", self.log.read_text())
+        wrapper.unlink()
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(runner.read_text(), "WORKSPACE = 3\n")
+
     def test_removed_upstream_edit_creates_an_incident(self):
         self.assertEqual(self.run_deploy().returncode, 0)
         runner = self.live / "review-workspace.py"
@@ -897,11 +1000,16 @@ os.replace = pause_after_record
                     self.update_runner(name, local)
                 result = self.run_deploy()
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(name, self.pass_manifest()["installed"])
                 self.update_runner(name, "TRUST = 2\n")
                 result = self.run_deploy()
-                self.assertEqual(runner.read_text(), local)
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertNotIn(name, self.pass_manifest()["installed"])
+                # The local copy is content main once shipped: superseded, not a hot patch.
+                self.assertEqual(runner.read_text(), "TRUST = 2\n")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"hot-patch superseded {name}", self.log.read_text())
+                self.assertEqual(self.pass_manifest()["installed"][name],
+                                 hashlib.sha256(b"TRUST = 2\n").hexdigest())
+                runner.write_text(local)
                 self.update_runner(name, local)
                 result = self.run_deploy("--force-overwrite", name)
                 self.assertEqual(result.returncode, 0, result.stderr)

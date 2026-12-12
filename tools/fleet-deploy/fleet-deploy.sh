@@ -473,6 +473,63 @@ def live_sha(path):
     return sha(path)
 
 
+# A live file whose content some commit on main once shipped is a stale
+# install, not a local edit. Search a bounded slice of the file's history in
+# the deploy clone, which is detached at the revision being deployed, so every
+# commit found is an ancestor of it. Any git failure answers None: preserve.
+history_limit = 2000
+history_timeout = 120
+
+
+def superseded_by(name, digest):
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return None
+    path = f"scripts/pass-runner/{name}"
+    git = ["git", "-C", str(repo)]
+    try:
+        commits = subprocess.run(
+            [*git, "rev-list", f"--max-count={history_limit}", "HEAD", "--", path],
+            capture_output=True, check=True, timeout=history_timeout,
+        ).stdout.decode().split()
+        if not commits:
+            return None
+        objects = subprocess.run(
+            [*git, "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            input="".join(f"{commit}:{path}\n" for commit in commits).encode(),
+            capture_output=True, check=True, timeout=history_timeout,
+        ).stdout.decode().splitlines()
+        if len(objects) != len(commits):
+            return None
+        blobs = {}
+        for commit, line in zip(commits, objects):
+            fields = line.split()
+            if len(fields) == 2 and fields[1] == "blob":
+                blobs.setdefault(fields[0], commit)
+        if not blobs:
+            return None
+        batch = subprocess.run(
+            [*git, "cat-file", "--batch"],
+            input="".join(f"{blob}\n" for blob in blobs).encode(),
+            capture_output=True, check=True, timeout=history_timeout,
+        ).stdout
+        offset = 0
+        for blob, commit in blobs.items():
+            end = batch.index(b"\n", offset)
+            header = batch[offset:end].split()
+            if len(header) != 3 or header[0].decode() != blob or header[1] != b"blob":
+                return None
+            size = int(header[2])
+            content = batch[end + 1:end + 1 + size]
+            if len(content) != size:
+                return None
+            offset = end + 1 + size + 1
+            if hashlib.sha256(content).hexdigest() == digest:
+                return commit
+    except (OSError, ValueError, subprocess.SubprocessError, UnicodeDecodeError):
+        return None
+    return None
+
+
 def write_atomic(path, content):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
         temp = Path(out.name)
@@ -677,7 +734,7 @@ def deploy():
         recorded = hashlib.sha256(content).hexdigest()
         write_atomic(migration, b"1\n")
 
-    changes, preserved = {}, {}
+    changes, preserved, superseded = {}, {}, {}
     for name, have in snapshot.items():
         want = sources.get(name)
         unverified = hot_patches.get(name, {}).get("baseline_unverified", False)
@@ -691,6 +748,9 @@ def deploy():
                 installed[name] = want
         elif have is None or name == force or have == pending.get(name) or (not unverified and have == installed.get(name)):
             changes[name] = have
+        elif (matched := superseded_by(name, have)) is not None:
+            changes[name] = have
+            superseded[name] = matched
         else:
             preserved[name] = {"live": have, "source": want}
         if unverified and name in preserved:
@@ -792,6 +852,8 @@ def deploy():
         write_atomic(revision, f"{rev}\n".encode())
         if force in changes:
             log_line(f"pass-runner overwritten {force} live={changes[force]} source={sources[force]} reason=--force-overwrite")
+        for name, matched in sorted(superseded.items()):
+            log_line(f"hot-patch superseded {name} live={changes[name]} matched={matched}")
         log_line(f"unit=pass-runner installed rev={rev} from={previous or 'none'}")
         notes(published=True)
     finally:
