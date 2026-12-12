@@ -3685,8 +3685,7 @@ pub fn merge_only_carry_record(
     let pin = newest_merged.as_deref().unwrap_or(base.as_str());
     let (before, base_before, before_sources) =
         compare_files(run_gh, repo, &format!("{pin}...{from}"))?;
-    let (after, base_after, after_sources) =
-        compare_files(run_gh, repo, &format!("{pin}...{to}"))?;
+    let (after, base_after, after_sources) = compare_files(run_gh, repo, &format!("{pin}...{to}"))?;
     let changed: std::collections::BTreeSet<&str> = before
         .keys()
         .chain(after.keys())

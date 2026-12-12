@@ -3436,6 +3436,31 @@ class ReviewBeforeArm(unittest.TestCase):
         # The listing is pinned to the base commit the update merged, not "main".
         self.assertIn(f"compare/{history.git('rev-parse', 'main')}...{history.approved}", self.calls())
 
+    def test_a_carry_holds_after_the_base_lands_a_commit_the_pr_shares(self) -> None:
+        # pulp 13540: the pull request carried a sibling's commit; after the
+        # approval carried across a merge of the base, the base landed that
+        # sibling, so the live branch had two merge bases with the head and the
+        # three-dot listing against it saw a different file set. The head had
+        # not moved, so the carry must still hold.
+        history = CarryHistory(self.root / "repo")
+        base0 = history.git("rev-parse", "main~1")
+        history.git("checkout", "-q", "-b", "sibling", base0)
+        history.write("sib.txt", b"sibling\n")
+        history.git("add", "sib.txt")
+        history.git("commit", "-qm", "sibling change")
+        history.git("checkout", "-q", "-B", "pr", "sibling")
+        history.git("cherry-pick", history.approved)
+        history.approved = history.git("rev-parse", "HEAD")
+        head = history.merge()
+        result = self.land(history, head)
+        self.assertEqual(result.returncode, 0, result.stderr)  # control: carries before
+        history.git("checkout", "-q", "main")
+        history.git("merge", "-q", "--no-ff", "-m", "Merge the sibling", "sibling")
+        bases = history.git("merge-base", "--all", "main", head).split()
+        self.assertEqual(len(bases), 2, "the scenario needs two merge bases")
+        result = self.land(history, head)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_a_merge_that_moves_the_prs_guard_line_needs_a_new_verdict(self) -> None:
         history = CarryHistory(self.root / "repo")
         head = history.merge(edit=lambda: history.move_guard_line(49))

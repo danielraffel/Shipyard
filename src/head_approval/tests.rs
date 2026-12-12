@@ -4263,6 +4263,51 @@ fn a_merge_carry_refuses_a_pull_request_touching_an_excluded_path() {
     assert_ne!(carried.old_base, carried.new_base);
 }
 
+/// pulp 13540: the pull request carried a sibling's commit. After the approval
+/// carried across a merge of the base, the base landed that sibling, so the
+/// live branch had two merge bases with the head and a three-dot listing
+/// against it saw a different file set. The head did not move, so the carry
+/// must still hold.
+#[test]
+fn a_merge_carry_holds_after_the_base_lands_a_commit_the_pr_shares() {
+    let mut history = History::new(false);
+    let base0 = history.git(&["rev-parse", "main~1"]);
+    history.git(&["checkout", "-q", "-b", "sibling", &base0]);
+    history.write("sib.txt", b"sibling\n");
+    history.git(&["add", "sib.txt"]);
+    history.git(&["commit", "-qm", "sibling change"]);
+    history.git(&["checkout", "-q", "-B", "pr", "sibling"]);
+    let approved = history.approved.clone();
+    history.git(&["cherry-pick", &approved]);
+    history.approved = history.git(&["rev-parse", "HEAD"]);
+    let head = history.merge(|_| {});
+    let excluded = super::ApprovalPolicy::default().carry_excluded_paths();
+    // Control: the carry holds before the base lands the sibling.
+    assert_eq!(
+        history.carry_record(&head, &excluded).map(|c| c.merges),
+        Ok(1)
+    );
+    history.git(&["checkout", "-q", "main"]);
+    history.git(&[
+        "merge",
+        "-q",
+        "--no-ff",
+        "-m",
+        "Merge the sibling",
+        "sibling",
+    ]);
+    let bases = history.git(&["merge-base", "--all", "main", &head]);
+    assert_eq!(
+        bases.lines().count(),
+        2,
+        "the scenario needs two merge bases"
+    );
+    assert_eq!(
+        history.carry_record(&head, &excluded).map(|c| c.merges),
+        Ok(1)
+    );
+}
+
 #[test]
 fn an_approval_carries_across_at_most_three_base_merges() {
     let history = History::new(false);
