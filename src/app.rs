@@ -688,13 +688,15 @@ where
         Command::RepairCheck {
             pr,
             repo,
+            expect_hold_comment,
             answers,
             comment_body,
         } => {
             return repair_check_cmd::repair_check_command(
-                repair_check_cmd::RepairCheckArgs {
+                &repair_check_cmd::RepairCheckArgs {
                     pr,
                     repo,
+                    expect_hold_comment,
                     answers,
                     comment_body,
                 },

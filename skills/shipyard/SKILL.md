@@ -27,11 +27,17 @@ uses the exact-identity index, without changing duplicate or attempt policy.
 ## Review pickup is computed, not chosen by the model
 
 Repair lanes can run `shipyard repair-check --pr N --repo OWNER/REPO` before
-posting `repaired:`. It reads the latest `shipyard-local[bot]` HOLD, compares
+posting `repaired:`. It reads HOLDs from `shipyard-local[bot]` issue comments, compares
 that exact head with the current PR head, and reports each finding as
 `ADDRESSED`, `ANSWERED`, or `OPEN`. Use repeatable `--answer ID=REASON` for a
-finding that is resolved by an explanation. The command is read-only and exits
-1 while any finding remains open, or 2 when GitHub evidence is unreadable.
+finding that is resolved by an explanation. When verifying a linked HOLD,
+pass `--expect-hold-comment ID` to require the check to use that bot issue
+comment. GitHub's edit history must show that the verdict is unedited.
+The comparison must identify both full object IDs and use the held commit
+as its merge base. JSON reports the issue-comment scope, checked comment ID,
+and both full object IDs. Check the pushed head separately for formal
+reviews. The read-only command exits 1 while any finding remains open, or 2
+when the evidence is unreadable or the expected comment is unavailable.
 
 After merging the base into a PR branch, run `shipyard merge-check` (local,
 read-only) before pushing: `shipyard merge-check --base origin/main` with
@@ -198,6 +204,30 @@ seen only through the open-pull-request listing the carried-commit check reads
 in the same pass, so a pass with no admission candidate holds stacked entries
 (`stack_listing: not_read_this_pass`) rather than reading GitHub again. Full
 reference: `docs/automated-draining.md`, "Dwell-time limits".
+
+For a `held:review-verdict` row, the dwell snapshot reports the age from the
+verified HOLD posting time (`since_source: hold_posted`). A ledger first
+sighting uses `hold_first_seen` and does not start the repair clock.
+`hold_age_max` and `holds_over_60_no_push` appear on each repository. Fleet
+rows carry `hold_age_minutes`, `hold_push_since`, and `stale_hold`.
+
+A different observed head counts as activity. A newer
+`repaired: <what> at <sha>` comment naming the held head counts when it comes
+from the PR author or a verified direct claimant with readable expiry.
+GraphQL edit history must confirm that the marker and any direct claim used
+are unedited. Timing-only evidence leaves `hold_push_since` null and excludes
+the row from `holds_over_60_no_push`.
+
+After 60 minutes, fleet and overdue views give push instructions only when
+the open PR's live head matches a bot issue-comment HOLD with parseable
+findings and GraphQL confirms the comment is unedited. For a formal review,
+an edited comment, or missing evidence, verify the original HOLD before
+deciding what to repair.
+Use `shipyard repair-check --expect-hold-comment` when the guidance cites it.
+Check the pushed head for newer HOLDs, including formal reviews, before
+commenting. After 120 minutes, drain-watch includes the instruction from the
+marked overdue row. Snapshot readers retire cached HOLD instructions after
+30 minutes or when the timestamp is unreadable or in the future.
 
 ### Per-repository CI-health overdue rows
 

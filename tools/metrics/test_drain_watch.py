@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -36,7 +37,10 @@ for i, x in enumerate(a):
         fields.setdefault(k, v)
 out = {}
 if method == "GET":
-    out = db["issues"]
+    if path.rsplit("/", 1)[-1].isdigit():
+        out = next(it for it in db["issues"] if it["number"] == int(path.rsplit("/", 1)[-1]))
+    else:
+        out = db["issues"]
 elif path.endswith("/comments"):
     out = {}
 elif method == "POST":
@@ -167,6 +171,508 @@ class DetectionTests(Base):
                         (8, "h", "held:review-verdict", "author", NOW - dt.timedelta(minutes=10))])
         _, _, f = self.run_once()
         self.assertEqual([(x["kind"], x["detail"].split(":")[1].strip()) for x in f], [("stale_hold", "#7")])
+
+    def test_stale_reviewer_hold_emits_one_alert_with_the_overdue_action(self):
+        old = (NOW - dt.timedelta(minutes=121)).isoformat()
+        head = "a" * 40
+        action = ("owner: push once, then run shipyard repair-check --repo acme/repo"
+                  " --pr 7 --expect-hold-comment 42")
+        tick = {"repos": [{
+            "repo": REPO, "errors": [], "required_contexts": ["review-verdict"],
+            "prs": [{"number": 7, "head_sha": head, "blocked_on": "held:review-verdict",
+                     "since": old, "since_source": "hold_posted",
+                     "next_action": {"actor": "repair", "action": "generic repair", "stop": False}}],
+            "dwell": {"stale_holds": [7], "overdue": [{
+                "kind": "overdue", "repo": REPO, "pr": 7, "head": head, "state": "held",
+                "blocked_on": "held:review-verdict", "entered_at": old, "age_minutes": 121,
+                "stale_hold": True, "next_action": {"actor": "repair", "action": action, "stop": False},
+            }]},
+        }]}
+        (self.log / f"acme_repo-{stamp(NOW)}.json").write_text(json.dumps(tick))
+        for _ in range(2):
+            _, _, findings = self.run_once()
+            self.assertEqual([f["key"] for f in findings], [f"stale_hold:{REPO}"])
+            self.assertIn(action, findings[0]["evidence"][0])
+        self.assertEqual(len(self.summary()), 1)
+        issues = self.store()["issues"]
+        self.assertEqual(len(issues), 1)
+        self.assertIn(action, issues[0]["body"])
+
+        later = NOW + dt.timedelta(minutes=1)
+        new_head = "b" * 40
+        new_action = ("owner: push once, then run shipyard repair-check --repo acme/repo"
+                      " --pr 8 --expect-hold-comment 43")
+        repo = tick["repos"][0]
+        repo["prs"][0].update(number=8, head_sha=new_head)
+        repo["dwell"]["stale_holds"] = [8]
+        overdue = repo["dwell"]["overdue"][0]
+        overdue.update(pr=8, head=new_head)
+        overdue["next_action"]["action"] = new_action
+        (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps(tick))
+
+        self.run_once(later)
+        self.assertEqual(len(self.summary()), 1)
+        updated, = self.store()["issues"]
+        self.assertEqual(updated["number"], issues[0]["number"])
+        self.assertIn("PR(s) with overdue HOLDs: #8", updated["body"])
+        self.assertIn(new_action, updated["body"])
+        self.assertNotIn(action, updated["body"])
+
+    def test_a_missing_stale_hold_does_not_retry_an_obsolete_issue_write(self):
+        key = f"stale_hold:{REPO}"
+        pending = dict(kind="stale_hold", repo=REPO, lane="-", key=key,
+                       detail="old HOLD", evidence=["verify the old HOLD"])
+        state = {"findings": {key: {"first_seen": NOW.isoformat(), "runs": 2,
+                                   "absent": 0, "issue": None, "pending": pending}}}
+        Path(self.args.state).write_text(json.dumps(state))
+        self.tick(NOW, [])
+        self.run_once()
+        self.assertNotIn("pending", self.state()["findings"][key])
+        self.assertEqual(self.store().get("issues", []), [])
+
+    def test_an_unreadable_newest_tick_preserves_the_alarm_without_writing_the_issue(self):
+        key = f"stale_hold:{REPO}"
+        pending = dict(kind="stale_hold", repo=REPO, lane="-", key=key,
+                       detail="old HOLD", evidence=["verify the old HOLD"])
+        state = {"findings": {key: {"first_seen": NOW.isoformat(), "runs": 2,
+                                   "absent": 0, "occurrences": 2, "issue": None, "pending": pending}}}
+        self.tick(NOW - dt.timedelta(minutes=1), [
+            (7, "a" * 40, "held:review-verdict", "repair", NOW - dt.timedelta(hours=3)),
+        ])
+        error = json.dumps({"repos": [{"repo": REPO, "prs": [], "errors": ["HTTP 503"]}]})
+        for contents in (error, "", '{"repos": []}'):
+            with self.subTest(contents=contents):
+                Path(self.args.state).write_text(json.dumps(state))
+                (self.log / f"acme_REPO-{stamp(NOW)}.json").write_text(contents)
+                _, _, findings = self.run_once()
+                self.assertEqual([finding["key"] for finding in findings], [key])
+                self.assertNotIn("pending", self.state()["findings"][key])
+                self.assertEqual(self.store().get("issues", []), [])
+
+    def test_stale_hold_issue_survives_a_sustained_read_outage(self):
+        self.tick(NOW, [(7, "a" * 40, "held:review-verdict", "repair", NOW - dt.timedelta(hours=3))])
+        self.run_once()
+        self.run_once()
+        for minute in (31, 32, 33):
+            later = NOW + dt.timedelta(minutes=minute)
+            (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps({
+                "repos": [{"repo": REPO, "errors": ["HTTP 503"]}],
+            }))
+            self.run_once(later)
+        self.assertEqual(self.store()["issues"][0]["state"], "open")
+
+    def actionable_hold_tick(self):
+        old = (NOW - dt.timedelta(minutes=121)).isoformat()
+        command = "push once, then run shipyard repair-check --repo acme/repo --pr 7"
+        tick = {"repos": [{"repo": REPO, "errors": [], "prs": [{
+            "number": 7, "head_sha": "a" * 40, "blocked_on": "held:review-verdict",
+            "since": old, "since_source": "hold_posted"}], "dwell": {
+            "stale_holds": [7], "overdue": [{"pr": 7, "head": "a" * 40,
+                "state": "held", "blocked_on": "held:review-verdict", "entered_at": old,
+                "stale_hold": True, "next_action": {"actor": "repair", "action": command}}]}}]}
+        return tick, command
+
+    def open_actionable_hold_issue(self):
+        tick, command = self.actionable_hold_tick()
+        (self.log / f"acme_repo-{stamp(NOW)}.json").write_text(json.dumps(tick))
+        self.run_once()
+        self.run_once()
+        issue = self.store()["issues"][0]
+        self.assertIn(command, issue["body"])
+        return issue, tick, command
+
+    def test_pending_hold_reopens_the_closed_issue_after_restart(self):
+        issue, tick, command = self.open_actionable_hold_issue()
+        key = f"stale_hold:{REPO}"
+        for minute in range(1, dw.CLEAR_RUNS + 1):
+            later = NOW + dt.timedelta(minutes=minute)
+            self.tick(later, [])
+            self.run_once(later)
+        self.assertEqual(self.store()["issues"][0]["state"], "closed")
+
+        later += dt.timedelta(minutes=1)
+        (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps(tick))
+        self.run_once(later)
+        api = dw.Issues.api
+
+        def exit_before_reopen(issues, *args):
+            if "state=open" in args:
+                raise SystemExit("interrupted before reopening")
+            return api(issues, *args)
+
+        with patch.object(dw.Issues, "api", autospec=True, side_effect=exit_before_reopen):
+            with self.assertRaises(SystemExit):
+                self.run_once(later)
+        self.assertIn("pending", self.state()["findings"][key])
+        self.assertIsNone(self.state()["findings"][key]["issue"])
+
+        def delay_open_readback(issues, *args):
+            result = api(issues, *args)
+            if args == (f"repos/{issues.repo}/issues/{issue['number']}",):
+                return dict(result, state="closed")
+            return result
+
+        with patch.object(dw.Issues, "api", autospec=True, side_effect=delay_open_readback):
+            lines, _, _ = self.run_once(later)
+        self.assertEqual(self.store()["issues"][0]["state"], "open",
+                         "the pending episode must reopen its prior issue")
+        self.assertTrue(any("reopened HOLD issue could not be verified" in line for line in lines))
+        self.assertIn("pending", self.state()["findings"][key])
+        self.assertIsNone(self.state()["findings"][key]["issue"])
+        self.run_once(later)
+        self.run_once(later)
+        db = self.store()
+        reopened, = db["issues"]
+        self.assertEqual(reopened["number"], issue["number"])
+        self.assertEqual(reopened["state"], "open", "the pending episode must reopen its prior issue")
+        self.assertIn(command, reopened["body"])
+        self.assertNotIn("pending", self.state()["findings"][key])
+        reopen_calls = [i for i, call in enumerate(db["calls"]) if "state=open" in call]
+        self.assertEqual(len(reopen_calls), 1)
+        self.assertEqual(db["calls"][reopen_calls[0] + 1], [db["calls"][reopen_calls[0]][0]])
+
+    def test_unknown_hold_census_retires_guidance_and_keeps_the_alert_open(self):
+        issue, tick, command = self.open_actionable_hold_issue()
+        key = f"stale_hold:{REPO}"
+        row = tick["repos"][0]["prs"][0]
+        for minute, token in enumerate((None, "", "unknown", None), 1):
+            later = NOW + dt.timedelta(minutes=minute)
+            row.pop("blocked_on", None)
+            if token is not None or minute == 4:
+                row["blocked_on"] = token
+            (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps(tick))
+            self.run_once(later)
+            updated, = self.store()["issues"]
+            self.assertEqual(updated["number"], issue["number"])
+            self.assertEqual(updated["state"], "open")
+            self.assertIn("HOLD status could not be verified", updated["body"])
+            self.assertNotIn(command, updated["body"])
+            self.assertEqual(self.state()["findings"][key]["absent"], 0)
+
+        for _ in range(dw.CLEAR_RUNS):
+            later += dt.timedelta(minutes=1)
+            self.tick(later, [])
+            self.run_once(later)
+        self.assertEqual(self.store()["issues"][0]["state"], "closed")
+        self.assertNotIn(key, self.state()["findings"])
+
+    def test_unclassified_hold_census_preserves_the_alert(self):
+        self.assert_unread_hold_census_preserves_the_alert("unclassified")
+
+    def test_unread_approval_census_preserves_the_alert(self):
+        self.assert_unread_hold_census_preserves_the_alert("approval_unread")
+
+    def test_unread_approval_gate_with_context_preserves_the_alert(self):
+        # The steward names the red approval context after the family.
+        self.assert_unread_hold_census_preserves_the_alert("approval_unread:review-verdict")
+
+    def test_mixed_red_approval_failure_preserves_the_alert(self):
+        self.assert_unread_hold_census_preserves_the_alert(
+            "required_failed:macos,review-verdict"
+        )
+
+    def assert_unread_hold_census_preserves_the_alert(self, token):
+        issue, tick, command = self.open_actionable_hold_issue()
+        key = f"stale_hold:{REPO}"
+        tick["repos"][0]["prs"][0]["blocked_on"] = token
+        for minute in range(1, dw.CLEAR_RUNS + 1):
+            later = NOW + dt.timedelta(minutes=minute)
+            (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps(tick))
+            self.run_once(later)
+
+        updated, = self.store()["issues"]
+        self.assertEqual(updated["number"], issue["number"])
+        self.assertEqual(updated["state"], "open")
+        self.assertIn("HOLD status could not be verified", updated["body"])
+        self.assertNotIn(command, updated["body"])
+        self.assertEqual(self.state()["findings"][key]["absent"], 0)
+
+    def test_retained_hold_issue_reopens_after_close_and_restart(self):
+        issue, tick, command = self.open_actionable_hold_issue()
+        key = f"stale_hold:{REPO}"
+        for minute in range(1, dw.CLEAR_RUNS):
+            later = NOW + dt.timedelta(minutes=minute)
+            self.tick(later, [])
+            self.run_once(later)
+
+        api = dw.Issues.api
+
+        def exit_after_close(issues, *args):
+            result = api(issues, *args)
+            if "state=closed" in args:
+                raise SystemExit("interrupted after closing")
+            return result
+
+        later += dt.timedelta(minutes=1)
+        self.tick(later, [])
+        with patch.object(dw.Issues, "api", autospec=True, side_effect=exit_after_close):
+            with self.assertRaises(SystemExit):
+                self.run_once(later)
+        self.assertEqual(self.store()["issues"][0]["state"], "closed")
+        self.assertEqual(self.state()["findings"][key]["issue"], issue["number"])
+
+        later += dt.timedelta(minutes=1)
+        (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps(tick))
+        self.run_once(later)
+        self.run_once(later)
+        db = self.store()
+        updated, = db["issues"]
+        self.assertEqual(updated["number"], issue["number"])
+        self.assertEqual(updated["state"], "open")
+        self.assertIn(command, updated["body"])
+        self.assertNotIn("pending", self.state()["findings"][key])
+        reopen, = [i for i, call in enumerate(db["calls"]) if "state=open" in call]
+        self.assertEqual(db["calls"][reopen + 1], [db["calls"][reopen][0]])
+
+    def test_lost_hold_issue_create_response_reconciles_on_restart(self):
+        key = f"stale_hold:{REPO}"
+        tick, command = self.actionable_hold_tick()
+        api = dw.Issues.api
+        for outcome in ("cleared", "expired"):
+            with self.subTest(outcome=outcome):
+                for path in self.log.glob("*.json"):
+                    path.unlink()
+                Path(self.args.state).unlink(missing_ok=True)
+                Path(str(self.ghapp) + ".store").unlink(missing_ok=True)
+                (self.log / f"acme_repo-{stamp(NOW)}.json").write_text(json.dumps(tick))
+                self.run_once()
+
+                def lose_acknowledgement(issues, *args):
+                    result = api(issues, *args)
+                    if args[0] == f"repos/{issues.repo}/issues" and "-f" in args:
+                        raise TimeoutError("create response lost")
+                    return result
+
+                with patch.object(dw.Issues, "api", autospec=True, side_effect=lose_acknowledgement):
+                    self.run_once()
+                self.assertIsNone(self.state()["findings"][key]["issue"])
+                self.assertIn("pending", self.state()["findings"][key])
+                issue, = self.store()["issues"]
+                self.assertIn(command, issue["body"])
+
+                later = NOW + dw.TICK_FRESH + dt.timedelta(seconds=1)
+                if outcome == "cleared":
+                    self.tick(later, [])
+                with patch.object(dw.Issues, "find", side_effect=TimeoutError):
+                    self.run_once(later)
+                self.assertIn("pending", self.state()["findings"][key])
+                self.run_once(later)
+                updated, = self.store()["issues"]
+                self.assertEqual(updated["number"], issue["number"])
+                self.assertNotIn(command, updated["body"])
+                self.assertNotIn("pending", self.state()["findings"][key])
+                expected = ("no overdue HOLDs" if outcome == "cleared"
+                            else "HOLD status could not be verified")
+                self.assertIn(expected, updated["body"])
+
+    def test_hold_create_intent_survives_exit_before_acknowledgement(self):
+        key = f"stale_hold:{REPO}"
+        tick, command = self.actionable_hold_tick()
+        (self.log / f"acme_repo-{stamp(NOW)}.json").write_text(json.dumps(tick))
+        log = self.fleet / "repair.log"
+        log.write_text("")
+        self.run_once()
+        offsets = self.state()["offsets"]
+        log.write_text("Traceback\n")
+        api = dw.Issues.api
+
+        def exit_after_create(issues, *args):
+            result = api(issues, *args)
+            if args[0] == f"repos/{issues.repo}/issues" and "-f" in args:
+                raise SystemExit(1)
+            return result
+
+        with patch.object(dw.Issues, "api", autospec=True, side_effect=exit_after_create):
+            with self.assertRaises(SystemExit):
+                self.run_once()
+        self.assertIn("pending", self.state()["findings"][key])
+        self.assertEqual(self.state()["offsets"], offsets)
+        later = NOW + dt.timedelta(minutes=1)
+        self.tick(later, [])
+        _, _, findings = self.run_once(later)
+        self.assertTrue(any(f["kind"] == "pass_fault" for f in findings))
+        updated, = self.store()["issues"]
+        self.assertNotIn(command, updated["body"])
+
+    def test_legacy_hold_issue_stays_unresolved_on_deferred_tick(self):
+        issue, _, command = self.open_actionable_hold_issue()
+        key = f"stale_hold:{REPO}"
+        state = self.state()
+        del state["findings"][key]["hold_prs"]
+        Path(self.args.state).write_text(json.dumps(state))
+        later = NOW + dt.timedelta(minutes=1)
+        self.tick(later, [(7, "a" * 40, "deferred_pass_budget", "steward", later)])
+        self.run_once(later)
+        updated, = self.store()["issues"]
+        self.assertEqual(updated["number"], issue["number"])
+        self.assertIn("HOLD status could not be verified", updated["body"])
+        self.assertNotIn(command, updated["body"])
+        self.assertEqual(self.state()["findings"][key]["absent"], 0)
+
+    def test_issue_marker_lookup_reads_past_first_page(self):
+        issues = dw.Issues(str(self.ghapp))
+        key = f"stale_hold:{REPO}"
+        prior = {"number": 105, "body": issues.marker(key)}
+        with patch.object(issues, "api", side_effect=[[{}] * 100, [prior]]) as api:
+            self.assertEqual(issues.find(key), prior)
+        self.assertEqual(api.call_count, 2)
+
+    def test_issue_marker_lookup_ignores_quoted_markers_and_pull_requests(self):
+        issues = dw.Issues(str(self.ghapp))
+        key = f"stale_hold:{REPO}"
+        marker = issues.marker(key)
+        with patch.object(issues, "api", return_value=[
+            {"number": 103, "body": f"Quoted alert:\n{marker}"},
+            {"number": 104, "body": marker, "pull_request": {}},
+            {"number": 105, "body": marker},
+        ]):
+            self.assertEqual(issues.find(key)["number"], 105)
+
+    def test_existing_hold_issue_loses_push_command_during_repo_read_outage(self):
+        issue, tick, command = self.open_actionable_hold_issue()
+        unavailable = json.dumps({"repos": [{"repo": REPO, "errors": ["HTTP 503"]}]})
+        malformed_action = json.loads(json.dumps(tick))
+        malformed_action["repos"][0]["dwell"]["overdue"][0]["next_action"] = "broken"
+        malformed = [
+            {"repos": [None]},
+            {"repos": [{}]},
+            {"repos": [{"repo": REPO, "prs": [None]}]},
+            malformed_action,
+        ]
+        late = [(240 + offset, json.dumps(tick)) for offset, tick in enumerate(malformed)]
+        for minute, content in [(31, unavailable), (239, "{"), *late]:
+            self.run_once()
+            self.assertIn(command, self.store()["issues"][0]["body"])
+            later = NOW + dt.timedelta(minutes=minute)
+            (self.log / f"acme_repo-{stamp(later)}.json").write_text(content)
+            self.run_once(later)
+            updated = self.store()["issues"][0]
+            self.assertEqual(updated["number"], issue["number"])
+            self.assertIn("HOLD status could not be verified", updated["body"])
+            self.assertNotIn(command, updated["body"])
+        for minute in (244, 245, 246):
+            later = NOW + dt.timedelta(minutes=minute)
+            (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps({
+                "repos": [{"repo": REPO, "prs": [
+                    {"number": 7, "error_kind": "read", "error": "HTTP 503"},
+                ]}],
+            }))
+            self.run_once(later)
+        self.assertEqual(self.store()["issues"][0]["state"], "open")
+
+    def test_missing_or_expired_hold_tick_retires_published_push_command(self):
+        issue, tick, command = self.open_actionable_hold_issue()
+
+        def assert_verification_only():
+            updated, = self.store()["issues"]
+            self.assertEqual(updated["number"], issue["number"])
+            self.assertEqual(updated["state"], "open")
+            self.assertIn("HOLD status could not be verified", updated["body"])
+            self.assertNotIn(command, updated["body"])
+
+        expired = NOW + dw.TICK_FRESH + dt.timedelta(seconds=1)
+        self.run_once(expired)
+        assert_verification_only()
+
+        fresh = expired + dt.timedelta(minutes=1)
+        (self.log / f"acme_repo-{stamp(fresh)}.json").write_text(json.dumps(tick))
+        self.run_once(fresh)
+        self.assertIn(command, self.store()["issues"][0]["body"])
+        with patch.object(dw.os, "listdir", side_effect=PermissionError):
+            self.run_once(fresh)
+        assert_verification_only()
+
+        self.run_once(NOW + dt.timedelta(hours=24))
+        assert_verification_only()
+
+    def test_first_clear_tick_retires_push_and_replaces_a_stale_retry(self):
+        issue, _, command = self.open_actionable_hold_issue()
+        key = f"stale_hold:{REPO}"
+        state = self.state()
+        state["findings"][key]["pending"] = dict(
+            kind="stale_hold", repo=REPO, lane="-", key=key,
+            detail="old HOLD", evidence=[command],
+        )
+        Path(self.args.state).write_text(json.dumps(state))
+        for minute in range(1, dw.CLEAR_RUNS + 1):
+            later = NOW + dt.timedelta(minutes=minute)
+            self.tick(later, [])
+            self.run_once(later)
+            updated, = self.store()["issues"]
+            self.assertEqual(updated["number"], issue["number"])
+            self.assertEqual(updated["state"], "closed" if minute == dw.CLEAR_RUNS else "open")
+            self.assertIn("reported no overdue HOLDs", updated["body"])
+            self.assertNotIn(command, updated["body"])
+            self.assertNotIn("pending", self.state()["findings"].get(key, {}))
+
+    def test_clear_write_failure_retries_the_safe_body_before_closing(self):
+        _, _, command = self.open_actionable_hold_issue()
+        key = f"stale_hold:{REPO}"
+        with patch.object(dw.Issues, "upsert", side_effect=RuntimeError("write failed")):
+            for minute in range(1, dw.CLEAR_RUNS + 1):
+                later = NOW + dt.timedelta(minutes=minute)
+                self.tick(later, [])
+                self.run_once(later)
+        self.assertEqual(self.store()["issues"][0]["state"], "open")
+        pending = self.state()["findings"][key]["pending"]
+        self.assertNotIn(command, " ".join(pending["evidence"]))
+        self.run_once(later)
+        closed, = self.store()["issues"]
+        self.assertEqual(closed["state"], "closed")
+        self.assertNotIn(command, closed["body"])
+
+    def test_overdue_hold_action_requires_matching_full_heads(self):
+        tick, command = self.actionable_hold_tick()
+        repo = tick["repos"][0]
+        pr = repo["prs"][0]
+        overdue = repo["dwell"]["overdue"][0]
+        for head, other, forwards in [
+            (None, None, False), ("short", "short", False),
+            ("z" * 40, "z" * 40, False), ("a" * 41, "a" * 41, False),
+            ("a" * 40, "b" * 40, False), ("a" * 40, "a" * 40, True),
+            ("a" * 64, "a" * 64, True),
+        ]:
+            with self.subTest(head=head, other=other):
+                pr.pop("head_sha", None)
+                overdue.pop("head", None)
+                if head is not None:
+                    pr["head_sha"] = head
+                if other is not None:
+                    overdue["head"] = other
+                (self.log / f"acme_repo-{stamp(NOW)}.json").write_text(json.dumps(tick))
+                _, _, findings = self.run_once()
+                self.assertEqual(command in findings[0]["evidence"][0], forwards)
+
+    def test_stale_hold_issue_survives_pass_budget_deferral(self):
+        self.tick(NOW, [(7, "a" * 40, "held:review-verdict", "repair", NOW - dt.timedelta(hours=3))])
+        self.run_once()
+        self.run_once()
+        for minute in (1, 2, 3):
+            later = NOW + dt.timedelta(minutes=minute)
+            self.tick(later, [(7, "a" * 40, "deferred_pass_budget", "steward", later)])
+            self.run_once(later)
+        self.assertEqual(self.store()["issues"][0]["state"], "open")
+        self.assertEqual(self.state()["findings"][f"stale_hold:{REPO}"]["absent"], 0)
+
+    def test_partial_outage_replaces_obsolete_hold_instructions(self):
+        old = NOW - dt.timedelta(hours=3)
+        self.tick(NOW, [(7, "a" * 40, "held:review-verdict", "repair", old)])
+        self.run_once()
+        self.run_once()
+        for minute, active in ((1, True), (2, False)):
+            later = NOW + dt.timedelta(minutes=minute)
+            prs = [{"number": 7, "error_kind": "read", "error": "HTTP 503"}]
+            if active:
+                prs.append({"number": 8, "head_sha": "b" * 40, "blocked_on": "held:review-verdict",
+                            "since": old.isoformat()})
+            (self.log / f"acme_repo-{stamp(later)}.json").write_text(json.dumps({
+                "repos": [{"repo": REPO, "prs": prs}],
+            }))
+            self.run_once(later)
+            body = self.store()["issues"][0]["body"]
+            self.assertIn(f"[{REPO}#7](https://github.com/{REPO}/pull/7) HOLD status could not be verified", body)
+            self.assertEqual(f"{REPO}#8 held:review-verdict" in body, active)
+        self.assertEqual(self.state()["findings"][f"stale_hold:{REPO}"]["hold_prs"], [7])
 
     def test_merge_group_stalled_rows_are_found(self):
         self.tick(NOW, [(406, "h", "merge_group_stalled:framework-trusted-verify", "steward", NOW - dt.timedelta(minutes=65)),

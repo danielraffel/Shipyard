@@ -23,7 +23,7 @@ use super::{
     ApprovalBlockers, GitHubActions, ObservedPr, PrReport, RepoObservation, StewardDecision,
     StewardLedger, StewardPolicy, gh_json,
 };
-use crate::head_approval::ApprovalBlocker;
+use crate::head_approval::{ApprovalBlocker, HoldEvidence};
 use crate::merge_steward::{StewardPullRequest, selected_required_check};
 
 // The hold labels live beside admission so both read one definition.
@@ -56,7 +56,7 @@ pub(super) struct Stall {
     pub blocked_on: String,
     /// UTC time the state began, best effort; `null` when nothing dates it.
     pub since: Option<String>,
-    /// Which GitHub timestamp `since` came from.
+    /// The source of `since`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since_source: Option<&'static str>,
     /// Contexts, reason text or other detail behind the token.
@@ -65,6 +65,9 @@ pub(super) struct Stall {
     /// The HOLD behind a `held` token.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held_by: Option<HeldBy>,
+    /// Report-only evidence from the gate's HOLD record.
+    #[serde(skip)]
+    pub hold_activity: Option<HoldActivity>,
     /// Who moves the pull request next, and what they do
     /// ([`super::next_action`]). Filled by [`annotate`].
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,6 +90,14 @@ pub(super) struct Stall {
     /// ([`super::structured_holds`]). Never changes `blocked_on`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub structured_hold: Option<super::structured_holds::Row>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct HoldActivity {
+    pub head: String,
+    pub repair_commented: Option<bool>,
+    pub repair_check_comment: Option<u64>,
+    pub live_head: Option<String>,
 }
 
 /// The HOLD behind a `held` token.
@@ -156,8 +167,11 @@ pub(super) enum GateRead<'a> {
 pub(super) struct GateRecord {
     /// The head the gate judged.
     pub head: String,
+    /// The live head of an open pull request.
+    pub observed_head: Option<String>,
     /// Why the gate refuses the head; `None` when it admits it.
     pub blocker: Option<ApprovalBlocker>,
+    hold: Option<HoldEvidence>,
     /// The queue removed this exact head and no new head followed.
     pub ejection: Option<SameHeadEjection>,
     /// A dry run's `waiting_code_owner:<owners>` token for a head the gate
@@ -169,6 +183,7 @@ impl GateRecord {
     /// Record one gate read of `head` with the queue state it read.
     #[must_use]
     pub fn new(
+        number: u64,
         head: &str,
         blocker: Option<ApprovalBlocker>,
         queue: &serde_json::Value,
@@ -192,10 +207,48 @@ impl GateRecord {
         };
         Self {
             head: head.to_owned(),
+            observed_head: queue
+                .pointer("/data/repository/pullRequest")
+                .filter(|_| queue.get("errors").is_none_or(serde_json::Value::is_null))
+                .filter(|pr| pr.get("number").and_then(serde_json::Value::as_u64) == Some(number))
+                .filter(|pr| pr.get("state").and_then(serde_json::Value::as_str) == Some("OPEN"))
+                .and_then(|pr| pr.get("headRefOid"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|head| crate::object_id::is_full_object_id(head))
+                .map(str::to_owned),
             blocker,
+            hold: None,
             ejection,
             code_owner_wait: None,
         }
+    }
+
+    pub fn with_hold(mut self, hold: Option<HoldEvidence>) -> Self {
+        self.hold = hold;
+        self
+    }
+
+    pub(super) fn annotate_hold(&self, stall: &mut Stall) {
+        let Some(hold) = &self.hold else { return };
+        if stall.blocked_detail.as_deref() != Some(HELD_DETAIL) {
+            return;
+        }
+        if let Some(posted_at) = &hold.ledger_posted_at {
+            stall.since = Some(posted_at.clone());
+            stall.since_source = Some("hold_posted");
+        }
+        stall.hold_activity = Some(HoldActivity {
+            head: hold.head.clone(),
+            repair_commented: hold.repair_commented,
+            repair_check_comment: hold.repair_check_comment,
+            live_head: self.observed_head.clone(),
+        });
+    }
+
+    fn approval(&self) -> GateRead<'_> {
+        self.blocker
+            .as_ref()
+            .map_or(GateRead::Admits, GateRead::Refused)
     }
 }
 
@@ -679,8 +732,11 @@ fn approval_context_only(
         GateRead::Unread if !failed => None,
         GateRead::Unread => Some(
             unread_gate_from_status(facts, policy, since.clone()).unwrap_or_else(|| {
+                // Unread evidence, not a failure: whether a HOLD is behind the red
+                // context is unknown, so the drain watcher must not read this row
+                // as a cleared HOLD.
                 dated(
-                    format!("required_failed:{}", context_names(policy, contexts)),
+                    format!("approval_unread:{}", context_names(policy, contexts)),
                     since,
                     "check_completed",
                     Some(
@@ -915,13 +971,25 @@ fn unread_gate_from_status(
         if !names_head(rest) {
             return None;
         }
+        let held_by = held_by_from_status(rest);
+        let posted = held_by.as_ref().and_then(|held| {
+            let id = held.id.filter(|id| *id > 0)?;
+            let prefix = format!("(held by {} at {} {id}, posted ", held.holder, held.record);
+            let clause = rest.split_once(" makes it un-approvable ")?.1;
+            let (posted, _) = clause.strip_prefix(&prefix)?.split_once(')')?;
+            DateTime::parse_from_rfc3339(posted).ok()?;
+            Some(posted.to_owned())
+        });
+        let (since, source) = posted.map_or((since, "check_completed"), |posted| {
+            (Some(posted), "hold_posted")
+        });
         let (mut stall, hint) = dated(
             "held".to_owned(),
             since,
-            "check_completed",
+            source,
             Some(description.to_owned()),
         );
-        stall.held_by = held_by_from_status(rest);
+        stall.held_by = held_by;
         return Some((stall, hint));
     }
     if let Some(rest) = description.strip_prefix(NO_VERDICT_STATUS_PREFIX) {
@@ -1049,6 +1117,7 @@ fn approval_blocked(blocker: &ApprovalBlocker, green_since: Option<String>) -> (
             since,
             blocked_detail: detail,
             held_by,
+            hold_activity: None,
             next_action: None,
             superseded: None,
             red_everywhere: None,
@@ -1059,8 +1128,11 @@ fn approval_blocked(blocker: &ApprovalBlocker, green_since: Option<String>) -> (
     )
 }
 
-const fn approval_since_source(blocker: &ApprovalBlocker) -> &'static str {
+fn approval_since_source(blocker: &ApprovalBlocker) -> &'static str {
     match blocker {
+        ApprovalBlocker::Held {
+            record: "ledger", ..
+        } => "hold_first_seen",
         ApprovalBlocker::Held { .. } => "hold_posted",
         ApprovalBlocker::EjectionCap { .. } => "queue_removed",
         ApprovalBlocker::Void { .. } => "base_changed",
@@ -1324,6 +1396,7 @@ fn dated(
             since,
             blocked_detail: detail,
             held_by: None,
+            hold_activity: None,
             next_action: None,
             superseded: None,
             red_everywhere: None,
@@ -1499,11 +1572,14 @@ pub(super) fn annotate(
         if read_gate
             && dry_run_reads_gate(&report.decision, policy)
             && !blockers.contains_key(&report.number)
-            && let Ok((_, queue, blocker)) =
+            && let Ok((_, queue, blocker, hold)) =
                 super::pr_mutations::read_head_gate_for_report(actions, observation, pr, ledger)
         {
+            let number = pr.fact.number;
+            let head = &pr.fact.head_sha;
             let discipline = policy.ejection_guards.infra_only_retry;
-            let mut record = GateRecord::new(&pr.fact.head_sha, blocker, &queue, discipline);
+            let mut record =
+                GateRecord::new(number, head, blocker, &queue, discipline).with_hold(hold);
             if let Some(ejection) = record.ejection.as_mut() {
                 ejection.retry = super::pr_mutations::same_head_retry_verdict(
                     actions,
@@ -1535,12 +1611,6 @@ pub(super) fn annotate(
             .get(&report.number)
             .or_else(|| dry_run_blockers.get(&report.number))
             .filter(|record| record.head.eq_ignore_ascii_case(&pr.fact.head_sha));
-        let approval = record.map_or(GateRead::Unread, |record| {
-            record
-                .blocker
-                .as_ref()
-                .map_or(GateRead::Admits, GateRead::Refused)
-        });
         let enqueued_at = observation.merge_group_enqueued_at.get(&report.number);
         let (mut blocked, hint) = classify(
             &RowFacts {
@@ -1548,12 +1618,15 @@ pub(super) fn annotate(
                 decision: &report.decision,
                 mutation: report.mutation.as_deref(),
                 error: report.error.as_deref(),
-                approval,
+                approval: record.map_or(GateRead::Unread, GateRecord::approval),
                 enqueued_at: enqueued_at.map(String::as_str),
                 ejection: record.and_then(|record| record.ejection.as_ref()),
             },
             policy,
         );
+        if let Some(record) = record {
+            record.annotate_hold(&mut blocked);
+        }
         if blocked.blocked_on == "ready"
             && let Some(waiting) = record.and_then(|record| record.code_owner_wait.as_ref())
         {

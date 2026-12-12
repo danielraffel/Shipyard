@@ -15,11 +15,307 @@ use crate::relay::pass::RelayState;
 use crate::relay::transport::{CmuxResult, CmuxRunner, Routes, SendGuard};
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const REPAIR_HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 fn now() -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-11-09T12:00:00Z")
         .unwrap()
         .with_timezone(&Utc)
+}
+
+#[test]
+fn reviewer_hold_age_uses_hold_posted_timestamp() {
+    let blocked = Stall {
+        blocked_on: "held:review-verdict".to_owned(),
+        since: Some(ago(75)),
+        since_source: Some("hold_posted"),
+        ..Stall::default()
+    };
+    assert_eq!(dwell_pass::hold_age_minutes(&blocked, now()), Some(75));
+}
+
+#[test]
+fn hold_push_evidence_uses_the_observed_head_across_passes() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut row = report(1, "held:review-verdict", Some(121));
+    row.blocked.since_source = Some("hold_posted");
+    row.blocked.hold_activity = Some(crate::app::merge_steward_cmd::blocked_on::HoldActivity {
+        head: HEAD.to_owned(),
+        repair_commented: Some(false),
+        repair_check_comment: None,
+        live_head: None,
+    });
+    row.mutation = Some("pushed_merge_main".to_owned());
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, Some("SUCCESS"), Some("FAILURE"), &[])],
+        vec![row],
+    );
+    let mut ledger = established();
+    let acts = FakeActs::default();
+    let mut evidence = Vec::new();
+    for (head, live_head, repair_commented) in [
+        (HEAD, Some(HEAD), Some(false)),
+        (HEAD, Some(REPAIR_HEAD), None),
+        (REPAIR_HEAD, None, Some(false)),
+        (HEAD, Some(HEAD), Some(true)),
+        (HEAD, Some(HEAD), None),
+    ] {
+        pass.observation.prs[0].fact.head_sha = head.to_owned();
+        let activity = pass.reports[0].blocked.hold_activity.as_mut().unwrap();
+        activity.live_head = live_head.map(str::to_owned);
+        activity.repair_commented = repair_commented;
+        let dwell = pass.run(&mut ledger, &acts);
+        evidence.push((
+            dwell.fleet_rows[0]["hold_push_since"].clone(),
+            dwell.holds_over_60_no_push,
+        ));
+        pass.reports[0].mutation = None;
+        pass.now += chrono::Duration::minutes(5);
+    }
+    assert_eq!(
+        evidence,
+        vec![
+            (json!(false), 1),
+            (json!(true), 0),
+            (json!(null), 0),
+            (json!(true), 0),
+            (json!(null), 0),
+        ]
+    );
+}
+
+fn stale_hold_pass(temp: &tempfile::TempDir) -> Pass<'_> {
+    let mut row = report(1, "held:review-verdict", Some(121));
+    row.blocked.since_source = Some("hold_posted");
+    row.blocked.held_by = Some(crate::app::merge_steward_cmd::blocked_on::HeldBy {
+        holder: "reviewer".to_owned(),
+        record: "comment",
+        id: Some(7),
+    });
+    pass(
+        temp,
+        vec![pr(1, Some("SUCCESS"), Some("FAILURE"), &[])],
+        vec![row],
+    )
+}
+
+#[test]
+fn stale_hold_with_unknown_activity_keeps_its_age_and_route() {
+    let temp = tempfile::tempdir().unwrap();
+    let pass = stale_hold_pass(&temp);
+    let mut ledger = established();
+    let report = pass.run(&mut ledger, &FakeActs::default());
+    assert_eq!(report.hold_age_max.as_deref(), Some("#1:121"));
+    assert_eq!(report.holds_over_60_no_push, 0);
+    assert_eq!(report.stale_holds, vec![1]);
+    let row = &report.fleet_rows[0];
+    assert_eq!(row["hold_age_minutes"], 121);
+    assert_eq!(row["hold_push_since"], Value::Null);
+    assert_eq!(row["stale_hold"], true);
+    assert_eq!(row["next_action"]["actor"], "repair");
+}
+
+#[test]
+fn reviewer_hold_verification_uses_its_exact_record_after_one_push() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = stale_hold_pass(&temp);
+    pass.reports[0].blocked.hold_activity =
+        Some(crate::app::merge_steward_cmd::blocked_on::HoldActivity {
+            head: HEAD.to_owned(),
+            repair_commented: Some(false),
+            repair_check_comment: Some(7),
+            live_head: Some(HEAD.to_owned()),
+        });
+    let report = pass.run(&mut established(), &FakeActs::default());
+    let action = report.fleet_rows[0]["next_action"]["action"]
+        .as_str()
+        .unwrap();
+    let push = action.find("push once").unwrap();
+    let check = action
+        .find("shipyard repair-check --repo owner/repo --pr 1 --expect-hold-comment 7")
+        .unwrap();
+    let comment = action.find("repaired:").unwrap();
+    assert!(action.contains("https://github.com/owner/repo/pull/1#issuecomment-7"));
+    assert!(action.contains("cited issue comment against the diff"));
+    assert!(action.contains("Verify each fix independently"));
+    assert!(action.contains("newer HOLDs, including formal reviews"));
+    assert!(push < check && check < comment, "{action}");
+    assert_eq!(action.matches("push once").count(), 1);
+}
+
+#[test]
+fn hold_without_unchanged_comment_evidence_routes_to_manual_verification() {
+    let temp = tempfile::tempdir().unwrap();
+    for record in ["comment", "review"] {
+        let mut pass = stale_hold_pass(&temp);
+        let blocked = &mut pass.reports[0].blocked;
+        blocked.held_by.as_mut().unwrap().record = record;
+        blocked.hold_activity = Some(crate::app::merge_steward_cmd::blocked_on::HoldActivity {
+            head: HEAD.to_owned(),
+            repair_commented: Some(false),
+            repair_check_comment: None,
+            live_head: Some(HEAD.to_owned()),
+        });
+        let report = pass.run(&mut established(), &FakeActs::default());
+        let json = serde_json::to_value(&report).unwrap();
+        for row in [&report.fleet_rows[0], &json["overdue"][0]] {
+            let action = row["next_action"]["action"].as_str().unwrap();
+            assert!(
+                action.contains("verify the original HOLD and its findings"),
+                "{action}"
+            );
+            assert!(!action.contains("push once"), "{action}");
+            assert!(!action.contains("repair-check"), "{action}");
+            assert!(!action.contains("issuecomment-7"), "{action}");
+        }
+    }
+}
+
+#[test]
+fn stale_hold_action_and_marker_reach_the_overdue_feed() {
+    let temp = tempfile::tempdir().unwrap();
+    let pass = stale_hold_pass(&temp);
+    let mut ledger = established();
+    let acts = FakeActs::default();
+    let report = pass.run(&mut ledger, &acts);
+    let repeated = pass.run(&mut ledger, &acts);
+    assert_eq!(repeated.escalations_new, 0);
+    let feed =
+        std::fs::read_to_string(temp.path().join("state/steward-dwell/overdue.jsonl")).unwrap();
+    let records: Vec<Value> = feed
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record["pr"], 1);
+    assert_eq!(record["state"], "held");
+    assert_eq!(record["head"], HEAD);
+    assert_eq!(record["stale_hold"], true);
+    assert_eq!(record["next_action"], report.fleet_rows[0]["next_action"]);
+    // Delivery state is a property of this pass's relay attempt; the feed
+    // keeps only the record the page describes.
+    let mut reported = serde_json::to_value(&report).unwrap()["overdue"][0].clone();
+    let reported = reported.as_object_mut().unwrap();
+    reported.remove("page_state");
+    reported.remove("page_undelivered");
+    assert_eq!(&serde_json::Value::Object(reported.clone()), record);
+}
+
+#[test]
+fn unverified_live_hold_head_withholds_push_and_repair_check() {
+    for live_head in [None, Some("invalid".to_owned())] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut pass = stale_hold_pass(&temp);
+        pass.reports[0].blocked.hold_activity =
+            Some(crate::app::merge_steward_cmd::blocked_on::HoldActivity {
+                head: HEAD.to_owned(),
+                repair_commented: Some(false),
+                repair_check_comment: Some(7),
+                live_head,
+            });
+        let report = pass.run(&mut established(), &FakeActs::default());
+        let value = serde_json::to_value(&report).unwrap();
+        for action in [
+            &report.fleet_rows[0]["next_action"]["action"],
+            &value["overdue"][0]["next_action"]["action"],
+        ] {
+            let action = action.as_str().unwrap();
+            assert!(action.contains("verify the current head"), "{action}");
+            assert!(!action.contains("push once"), "{action}");
+            assert!(!action.contains("repair-check"), "{action}");
+        }
+    }
+}
+
+#[test]
+fn same_head_hold_routes_push_only_for_an_open_live_pr() {
+    use crate::app::merge_steward_cmd::blocked_on::{GateRecord, HELD_DETAIL};
+    use crate::head_approval::HoldEvidence;
+
+    let temp = tempfile::tempdir().unwrap();
+    for (number, state, push) in [
+        (json!(1), json!("OPEN"), true),
+        (json!(2), json!("OPEN"), false),
+        (Value::Null, json!("OPEN"), false),
+        (json!(1), json!("CLOSED"), false),
+        (json!(1), json!("MERGED"), false),
+        (json!(1), Value::Null, false),
+    ] {
+        let mut pass = stale_hold_pass(&temp);
+        let blocked = &mut pass.reports[0].blocked;
+        blocked.blocked_detail = Some(HELD_DETAIL.to_owned());
+        let queue = json!({"data": {"repository": {"pullRequest": {
+            "number": number, "state": state, "headRefOid": HEAD
+        }}}});
+        let mut queue = queue;
+        if number.is_null() {
+            queue["data"]["repository"]["pullRequest"]
+                .as_object_mut()
+                .unwrap()
+                .remove("number");
+        }
+        GateRecord::new(1, HEAD, None, &queue, false)
+            .with_hold(Some(HoldEvidence {
+                head: HEAD.to_owned(),
+                repair_commented: Some(false),
+                repair_check_comment: Some(7),
+                ledger_posted_at: None,
+            }))
+            .annotate_hold(blocked);
+        let report = pass.run(&mut established(), &FakeActs::default());
+        let value = serde_json::to_value(&report).unwrap();
+        for row in [&report.fleet_rows[0], &value["overdue"][0]] {
+            let action = row["next_action"]["action"].as_str().unwrap();
+            assert_eq!(action.contains("push once"), push, "{state}: {action}");
+            assert_eq!(action.contains("repair-check"), push, "{state}: {action}");
+        }
+    }
+}
+
+#[test]
+fn moved_hold_head_withholds_push_in_fleet_and_overdue_actions() {
+    let temp = tempfile::tempdir().unwrap();
+    for live_head in [Some(REPAIR_HEAD.to_owned()), None] {
+        let mut pass = stale_hold_pass(&temp);
+        let inspection = if live_head.is_none() {
+            REPAIR_HEAD.clone_into(&mut pass.observation.prs[0].fact.head_sha);
+            "verify the current head"
+        } else {
+            "Inspect the current head"
+        };
+        pass.reports[0].blocked.hold_activity =
+            Some(crate::app::merge_steward_cmd::blocked_on::HoldActivity {
+                head: HEAD.to_owned(),
+                repair_commented: Some(false),
+                repair_check_comment: Some(7),
+                live_head,
+            });
+        let report = pass.run(&mut established(), &FakeActs::default());
+        let value = serde_json::to_value(&report).unwrap();
+        for action in [
+            &report.fleet_rows[0]["next_action"]["action"],
+            &value["overdue"][0]["next_action"]["action"],
+        ] {
+            let action = action.as_str().unwrap();
+            assert!(action.contains(inspection), "{action}");
+            assert!(!action.contains("push once"), "{action}");
+        }
+    }
+}
+
+#[test]
+fn missing_pr_owner_does_not_route_repair_to_reviewer() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = stale_hold_pass(&temp);
+    pass.observation.prs[0].owner = None;
+    pass.observation.prs[0].fact.author = Some("unverified-author".to_owned());
+    let report = pass.run(&mut established(), &FakeActs::default());
+    let action = report.fleet_rows[0]["next_action"]["action"]
+        .as_str()
+        .unwrap();
+    assert!(action.starts_with("the PR owner,"), "{action}");
 }
 
 fn ago(minutes: i64) -> String {

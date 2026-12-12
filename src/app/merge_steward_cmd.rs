@@ -445,6 +445,8 @@ struct StewardLedger {
     /// later deleted or edited still holds. See `held_ledger`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     held_heads: held_ledger::HeldHeads,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    held_posted_at: held_ledger::HeldHeads,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
