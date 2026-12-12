@@ -4,6 +4,39 @@ use std::process::Stdio;
 use super::*;
 use crate::capacity::HostClassConfig;
 
+#[cfg(unix)]
+#[test]
+fn local_generation_evidence_rechecks_the_paired_stamper() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("verdict-session-stamp");
+    assert!(
+        take_generation_stamper(&mut std::collections::BTreeMap::new(), dir.path())
+            .unwrap()
+            .is_none()
+    );
+    crate::test_support::write_executable_script_with_mode(&path, "#!/bin/sh\nexit 0\n", 0o700);
+    let digest = sha256_file(&path).unwrap();
+    let manifest = std::collections::BTreeMap::from([
+        ("stamper_sha256".to_owned(), digest.clone()),
+        ("stamper_mode".to_owned(), "700".to_owned()),
+    ]);
+    let mut values = manifest.clone();
+    let evidence = take_generation_stamper(&mut values, dir.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(evidence.sha256, digest);
+    assert!(values.is_empty());
+    crate::test_support::write_executable_script_with_mode(&path, "#!/bin/sh\nexit 1\n", 0o700);
+    assert!(take_generation_stamper(&mut manifest.clone(), dir.path()).is_err());
+    assert!(
+        take_generation_stamper(
+            &mut std::collections::BTreeMap::from([("stamper_mode".to_owned(), "700".to_owned()),]),
+            dir.path()
+        )
+        .is_err()
+    );
+}
+
 #[test]
 fn local_refresh_pid_accepts_current_and_legacy_typed_receipts_only() {
     assert_eq!(
@@ -253,6 +286,12 @@ fn auth_support(verified: bool) -> AuthSupportEvidence {
                 0o700,
             ),
             close_guard: generation_member(&generation_dir, "pr-close-guard", '0', 0o700),
+            stamper: Some(generation_member(
+                &generation_dir,
+                "verdict-session-stamp",
+                '1',
+                0o700,
+            )),
             binary: generation_member(&generation_dir, "shipyard", 'a', 0o700),
             companion: Some(generation_member(
                 &generation_dir,
@@ -357,9 +396,29 @@ fn remote_evidence_is_typed_and_proves_repo_preservation() {
         "SHIPYARD_FLEET_GENERATION_CONTRACT=auth-selector-v1",
         "SHIPYARD_FLEET_GENERATION_CONTRACT=auth-selector-v2",
     );
+    assert!(
+        parse_remote_evidence(&plan, stdout.as_bytes()).is_err(),
+        "missing stamper marker"
+    );
+    let stdout = format!(
+        "{stdout}{REMOTE_GENERATION_STAMPER_SHA_PREFIX}{}\n",
+        "1".repeat(64)
+    );
     let evidence = parse_remote_evidence(&plan, stdout.as_bytes()).expect("evidence");
     assert_eq!(evidence.daemon_pid, 4242);
     assert_eq!(evidence.configured_repos_preserved, Some(true));
+    assert_eq!(
+        evidence
+            .auth_support_after
+            .generation
+            .as_ref()
+            .unwrap()
+            .stamper
+            .as_ref()
+            .unwrap()
+            .sha256,
+        "1".repeat(64)
+    );
     validate_evidence(&plan, &evidence).expect("valid evidence");
 }
 

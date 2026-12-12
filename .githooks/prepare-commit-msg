@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Add the session identity to agent-created commits when the session exports it.
+set -euo pipefail
+message_file="${1:?commit message file is required}"
+
+trimmed_env() {
+    local value="${!1:-}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    printf '%s' "${value%"${value##*[![:space:]]}"}"
+}
+claude="$(trimmed_env CLAUDE_CODE_SESSION_ID)"
+companion="$(trimmed_env CODEX_COMPANION_SESSION_ID)"
+thread="$(trimmed_env CODEX_THREAD_ID)"
+codex="$(trimmed_env CODEX_SESSION_ID)"
+session="$(trimmed_env SHIPYARD_STAMP_SESSION_ID)"
+session="${session:-${claude:-${companion:-${thread:-$codex}}}}"
+agent="$(trimmed_env SHIPYARD_AGENT_ID)"
+fallback_provider="$(trimmed_env SHIPYARD_PROVIDER)"
+if [[ -z "$session" && -z "$agent" && -z "$fallback_provider" ]]; then
+    exit 0
+fi
+host="$(/bin/hostname | cut -d. -f1)"
+if [[ -n "$claude" ]]; then
+    provider=claude
+elif [[ -n "$companion$thread$codex" ]]; then
+    provider=codex
+else
+    provider="${fallback_provider:-unknown}"
+fi
+agent="${agent:-unknown}"
+session="${session:-unattributed}"
+# Use the same token characters as the claim reader.
+for value in "$agent" "$session" "$host" "$provider"; do
+    if [[ ! "$value" =~ ^[A-Za-z0-9._:@/-]+$ ]]; then
+        exit 0
+    fi
+done
+trailer="Agent-Identity: agent=${agent} session=${session} host=${host} provider=${provider}"
+# One identity per commit: an amend by another session replaces the old trailer.
+if ! git interpret-trailers --parse "$message_file" | grep -Fqx "$trailer" \
+        || [[ "$(git interpret-trailers --parse "$message_file" | grep -c '^Agent-Identity:')" != 1 ]]; then
+    git interpret-trailers --in-place --where before --if-exists replace --if-missing add \
+        --trailer "$trailer" "$message_file"
+fi

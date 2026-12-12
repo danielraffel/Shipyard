@@ -28,6 +28,56 @@ guard = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(guard)
 
 
+class ApiFieldAgreement(unittest.TestCase):
+    def test_effective_api_help_controls_whether_the_arm_guard_classifies(self) -> None:
+        endpoint = "repos/o/r/issues"
+        for options, classifies in (
+            (["--help", "--help=F"], True),
+            (["--help=F", "--help"], False),
+            (["-h=F", "--help=false"], False),
+            (["--help=invalid", "--help=false"], False),
+            (["--jq", "--help"], True),
+        ):
+            args = ["api", *options, endpoint]
+            with self.subTest(options=options), mock.patch.object(guard, "rest_merge_request") as classify:
+                guard.arm_request(args)
+                if classifies:
+                    classify.assert_called_once_with(args, endpoint)
+                else:
+                    classify.assert_not_called()
+
+    def test_option_values_do_not_add_dispatch_fields(self) -> None:
+        import getopt
+        head = "a" * 40
+        body = f"verdict: HOLD head:{head}"
+        query = "mutation { addComment(input:{subjectId:$id,body:$body}){clientMutationId} }"
+        args = ["api", "-f", "id=PR_fixture", "-f", f"head={head}",
+                "-f", f"query={query}", "-f", f"body={body}",
+                "--jq", "-fid=display", "--", "graphql"]
+        options, endpoints = getopt.gnu_getopt(args[1:], "f:", ["jq="])
+        dispatched = dict(value.split("=", 1) for flag, value in options
+                          if flag == "-f" and not value.startswith("query="))
+        self.assertEqual(endpoints, ["graphql"])
+        for reader in (guard.graphql_variables, guard.PARSER._graphql_variables):
+            with self.subTest(reader=reader.__module__):
+                self.assertEqual(reader(args), dispatched)
+        self.assertEqual(guard.PARSER.api_target(args), ("graphql", {}))
+        spec = importlib.util.spec_from_file_location(
+            "hold_hook", SCRIPT.with_name("ghapp_verdict_hold_hook.py"),
+        )
+        assert spec is not None and spec.loader is not None
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        node = {"number": 7, "repository": {"nameWithOwner": "o/r"}}
+        with mock.patch.object(hook.PARSER, "run_real_gh", return_value={"data": {"node": node}}) as read:
+            self.assertEqual(hook.posted_hold(args), {"repo": "o/r", "pr": 7, "head": head})
+        self.assertEqual(read.call_args.args[0][-1], f"id={dispatched['id']}")
+
+        rest = ["api", "--jq", "-fbody=display", "--raw-field", f"body={body}",
+                "--", "repos/o/r/issues/7/comments"]
+        self.assertEqual(hook.posted_hold(rest), {"repo": "o/r", "pr": 7, "head": head})
+
+
 def issue_nonce(directory: pathlib.Path, *purposes: str) -> dict[str, str]:
     """What Shipyard does for one of its own calls: a fresh nonce, a 0600
     record per purpose in a 0700 directory, and the two variables naming

@@ -167,6 +167,13 @@ impl Fixture {
         let mut lines = vec![
             "#!/bin/sh".to_owned(),
             "set -eu".to_owned(),
+            format!(
+                "if [ \"$1\" = guards ]; then /bin/cp {} \"$4/verdict-session-stamp\"; exit 0; fi",
+                shlex_quote(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/scripts/ghapp_verdict_session_stamp.py"
+                ))
+            ),
             "test \"$1\" = --mode".to_owned(),
             "test \"$2\" = shipyard".to_owned(),
             "test \"$3\" = --global-dir".to_owned(),
@@ -353,6 +360,27 @@ fn committed_transaction_frames_the_remote_refresh_marker_exactly() {
 }
 
 #[test]
+fn wrapper_without_a_sibling_stamper_gets_the_legacy_manifest() {
+    let fixture = Fixture::new();
+    let output = fixture.run_output(RunOptions::default());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let wrapper_target = std::fs::read_link(fixture.wrapper.with_extension("shipyard-generation"))
+        .expect("installed generation");
+    let manifest = std::fs::read_to_string(wrapper_target.with_file_name("generation.manifest"))
+        .expect("legacy generation manifest");
+    assert_eq!(manifest.lines().count(), 17);
+    assert!(
+        !wrapper_target
+            .with_file_name("verdict-session-stamp")
+            .exists()
+    );
+}
+
+#[test]
 fn legacy_pair_is_migrated_helper_first_to_exact_private_files() {
     let fixture = Fixture::new();
     std::fs::write(&fixture.helper, b"legacy fixed installation helper\n").expect("old helper");
@@ -362,7 +390,12 @@ fn legacy_pair_is_migrated_helper_first_to_exact_private_files() {
     std::fs::set_permissions(&fixture.wrapper, std::fs::Permissions::from_mode(0o755))
         .expect("mode");
 
-    assert!(fixture.run(RunOptions::default()).success());
+    let output = fixture.run_output(RunOptions::default());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(
         std::fs::read(&fixture.helper).expect("helper"),
         b"new helper\n"

@@ -17,7 +17,8 @@ fn at(hour: u32, minute: u32) -> DateTime<Utc> {
 }
 
 fn record(id: u64, at: &str, body: &str) -> String {
-    json!({"id": id, "type": "Bot", "association": "NONE", "at": at, "body": body}).to_string()
+    json!({"id": id, "type": "Bot", "login": "shipyard-local[bot]", "association": "NONE", "at": at, "edited": false, "body": body})
+        .to_string()
 }
 
 /// A GitHub that has PR 462 open on `fix` with `comments`. Each read takes
@@ -34,6 +35,8 @@ struct FakeGitHub {
     clock: Cell<Duration>,
     read_cost: Duration,
     timeouts: RefCell<Vec<Duration>>,
+    /// PR 462's head commit message; the head is unreadable when unset.
+    head_message: RefCell<Option<String>>,
 }
 
 impl FakeGitHub {
@@ -50,6 +53,7 @@ impl FakeGitHub {
             clock: Cell::new(Duration::ZERO),
             read_cost: Duration::from_millis(100),
             timeouts: RefCell::new(Vec::new()),
+            head_message: RefCell::new(None),
         }
     }
 
@@ -79,6 +83,19 @@ impl FakeGitHub {
         }
         if path.starts_with(&format!("repos/{REPO}/pulls?")) {
             return Ok(String::new());
+        }
+        if path == &format!("repos/{REPO}/pulls/463") {
+            return Ok(String::new());
+        }
+        if path == &format!("repos/{REPO}/pulls/462") {
+            return Ok(if self.head_message.borrow().is_some() {
+                HEAD.to_owned()
+            } else {
+                String::new()
+            });
+        }
+        if path == &format!("repos/{REPO}/commits/{HEAD}") {
+            return Ok(self.head_message.borrow().clone().unwrap_or_default());
         }
         if path == &format!("repos/{REPO}/issues/462/comments") {
             return Ok(self.comments.join("\n"));
@@ -1055,4 +1072,133 @@ fn an_unset_owner_passing_a_repair_lane_claim_is_warned_it_may_be_a_lane() {
         "{:?}",
         outcome.notes
     );
+}
+
+#[test]
+fn a_live_claim_check_labels_the_head_commit_trailer_as_metadata() {
+    let github = FakeGitHub::new(&[(1, "2026-11-16T18:17:00Z", INCIDENT)]);
+    *github.head_message.borrow_mut() = Some(
+        "fix: x\n\nbody\n\nAgent-Identity: agent=lane-a session=s-1 host=m5 provider=codex\n"
+            .to_owned(),
+    );
+    let (outcome, _) = run(&github, &on(Some("team-lead")), at(18, 36));
+    let note = outcome
+        .notes
+        .iter()
+        .find(|note| note.contains("metadata of the head commit Generous-Corp/vellum#462"))
+        .unwrap_or_else(|| panic!("{:?}", outcome.notes));
+    assert!(note.contains("not proof of who pushed"), "{note}");
+    assert!(
+        note.contains("Agent-Identity: agent=lane-a session=s-1"),
+        "{note}"
+    );
+}
+
+#[test]
+fn an_expired_claim_skips_head_commit_diagnostics() {
+    let github = FakeGitHub::new(&[(1, "2026-11-16T18:17:00Z", INCIDENT)]);
+    let (outcome, _) = run(&github, &on(Some("team-lead")), at(23, 0));
+    assert_eq!(outcome.fence, Fence::Allow);
+    assert_eq!(
+        github.calls.get(),
+        2,
+        "only the PR list and comments are read"
+    );
+}
+
+#[test]
+fn only_a_real_trailer_is_a_head_commit_identity() {
+    let id = "agent=a session=s host=h provider=p";
+    let want = Some(format!("Agent-Identity: {id}"));
+    assert_eq!(
+        commit_trailer_identity(&format!(
+            "s\n\nb\n\nCo-Authored-By: x <y>\nAgent-Identity: {id}\n"
+        )),
+        want
+    );
+    for message in [
+        // The line in the subject or the body is message text.
+        format!("Agent-Identity: {id}"),
+        format!("s\n\nAgent-Identity: {id}\n\nnot a trailer block"),
+        format!("fix Agent-Identity: {id}\n\nmore text"),
+        // A trailer paragraph that holds prose is not a trailer block.
+        format!("s\n\nsome prose\nAgent-Identity: {id}"),
+        // Two trailers, a malformed value, a forged extra key.
+        format!("s\n\nAgent-Identity: {id}\nAgent-Identity: {id}"),
+        "s\n\nAgent-Identity: agent=a host=h".to_owned(),
+        format!("s\n\nAgent-Identity: {id} x=y"),
+    ] {
+        assert_eq!(commit_trailer_identity(&message), None, "{message:?}");
+    }
+}
+
+#[test]
+fn optional_diagnostics_never_spend_the_time_a_later_ref_needs() {
+    // Each read costs 4s of the 15s deadline. PR 462's claim check takes
+    // two reads after listing; if its head and commit reads came first, PR
+    // 463's would run out of time and the push would fail open.
+    let mut github = FakeGitHub::new(&[(1, "2026-11-16T18:17:00Z", INCIDENT)]);
+    github.read_cost = Duration::from_secs(4);
+    github.other = vec![record(
+        10,
+        "2026-11-16T18:00:00Z",
+        "repair-claim: someone-else until 2026-11-16T22:00Z",
+    )];
+    *github.head_message.borrow_mut() = Some("fix: x\n".to_owned());
+    let read = |repo: &str, args: &[String], timeout: Duration| github.read(repo, args, timeout);
+    let sleep = |delay: Duration| github.clock.set(github.clock.get() + delay);
+    let elapsed = || github.clock.get();
+    let io = FenceIo {
+        read: &read,
+        sleep: &sleep,
+        elapsed: &elapsed,
+        now: at(18, 36),
+    };
+    let outcome = check_push(
+        &io,
+        &on(Some("team-lead")),
+        REPO,
+        &["fix".to_owned(), "other".to_owned()],
+    );
+    assert!(
+        matches!(outcome.fence, Fence::Refuse(_)),
+        "the later ref's claim must be decided, got {outcome:?}"
+    );
+}
+
+#[test]
+fn a_refusal_names_the_claimant_identity_the_comment_carries() {
+    let github = FakeGitHub::new(&[(
+        1,
+        "2026-11-16T18:17:00Z",
+        "<!-- shipyard-identity: agent=lane-a session=s-1 host=m5 provider=codex -->\nrepair-claim: team-lead (repair-462-allowlist) until 2026-11-16T22:00Z",
+    )]);
+    let fence = check(&github, None, at(18, 36));
+    assert!(
+        refused(&fence).contains("(text on the comment; unverified, GitHub timestamps cannot rule out an edit in the second it was posted) agent=lane-a session=s-1 host=m5 provider=codex"),
+        "{fence:?}"
+    );
+}
+
+#[test]
+fn a_refusal_names_no_claimant_without_a_known_bot_poster() {
+    let body = "<!-- shipyard-identity: agent=lane-a session=s-1 host=m5 provider=codex -->\nrepair-claim: team-lead (x) until 2026-11-16T22:00Z";
+    for (kind, login) in [
+        ("Bot", None),
+        ("User", Some("x[bot]")),
+        ("Bot", Some("someone")),
+    ] {
+        let mut github = FakeGitHub::new(&[(1, "2026-11-16T18:17:00Z", body)]);
+        let mut value = json!({"id": 1, "type": kind, "association": "OWNER",
+            "at": "2026-11-16T18:17:00Z", "edited": false, "body": body});
+        if let Some(login) = login {
+            value["login"] = login.into();
+        }
+        github.comments = vec![value.to_string()];
+        let fence = check(&github, None, at(18, 36));
+        assert!(
+            !refused(&fence).contains("claimant"),
+            "{kind} {login:?}: {fence:?}"
+        );
+    }
 }

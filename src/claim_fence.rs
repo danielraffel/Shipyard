@@ -46,7 +46,7 @@ pub(crate) const DEADLINE: Duration = Duration::from_secs(15);
 pub(crate) const UNREADABLE_TIME_LIFETIME_HOURS: i64 = 4;
 
 /// The same record shape `shipyard advance` reads comments in.
-const COMMENT_RECORD_JQ: &str = ".[] | {id: .id, type: .user.type, association: .author_association, at: .created_at, body: .body}";
+const COMMENT_RECORD_JQ: &str = ".[] | {id: .id, type: .user.type, login: .user.login, association: .author_association, at: .created_at, edited: (.updated_at != .created_at), body: .body}";
 
 /// A GitHub read scoped to a repository: `(repo, gh argv, timeout)`.
 pub(crate) type Read<'a> = &'a dyn Fn(&str, &[String], Duration) -> Result<String, String>;
@@ -357,6 +357,8 @@ fn judge(
     let lifetime = chrono::Duration::hours(UNREADABLE_TIME_LIFETIME_HOURS);
     // Noted only when the whole push is allowed.
     let mut superseded = Vec::new();
+    // Pull requests whose claims were decided, for the optional diagnostics.
+    let mut examined: Vec<(String, u64)> = Vec::new();
     for branch in branches {
         let prs = match open_prs(io, repo, branch) {
             Ok(prs) => prs,
@@ -387,6 +389,9 @@ fn judge(
                 .iter()
                 .filter(|claim| claim.live_at(io.now, Some(lifetime)))
                 .collect();
+            if !live.is_empty() {
+                examined.push((repo.to_owned(), pr));
+            }
             for record in env
                 .records
                 .iter()
@@ -422,7 +427,77 @@ fn judge(
         }
     }
     notes.append(&mut superseded);
+    // Optional diagnostics come last, from what is left of the deadline: they
+    // never spend the time a later ref's claim check needs, and a failed read
+    // here changes nothing.
+    for (repo, pr) in examined {
+        if let Some(metadata) = head_commit_identity(io, &repo, pr) {
+            notes.push(format!(
+                "claim-fence: metadata of the head commit {repo}#{pr} has on GitHub now, before this push lands (a trailer the committing session wrote, not proof of who pushed): {metadata}"
+            ));
+        }
+    }
     Fence::Allow
+}
+
+fn head_commit_identity(io: &FenceIo<'_>, repo: &str, pr: u64) -> Option<String> {
+    let head = read_retry(
+        io,
+        repo,
+        &[
+            "api".to_owned(),
+            format!("repos/{repo}/pulls/{pr}"),
+            "--jq".to_owned(),
+            ".head.sha".to_owned(),
+        ],
+    )
+    .ok()?;
+    let sha = head.trim();
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let message = read_retry(
+        io,
+        repo,
+        &[
+            "api".to_owned(),
+            format!("repos/{repo}/commits/{sha}"),
+            "--jq".to_owned(),
+            ".commit.message".to_owned(),
+        ],
+    )
+    .ok()?;
+    commit_trailer_identity(&message)
+}
+
+/// The `Agent-Identity` trailer of a commit message: one `Key: value` line in
+/// the message's final paragraph (a paragraph made only of trailers), whose
+/// value is the canonical `agent= session= host= provider=` form. A matching
+/// line in the subject or body, a second trailer, or a malformed value is
+/// not an identity.
+pub(crate) fn commit_trailer_identity(message: &str) -> Option<String> {
+    let message = message.trim_end();
+    let last = message.rsplit("\n\n").next()?;
+    // A message with no blank line is only a subject: it has no trailers.
+    if last.len() == message.len() {
+        return None;
+    }
+    let mut found = None;
+    for line in last.lines() {
+        let (key, value) = line.split_once(": ")?;
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return None;
+        }
+        if key.eq_ignore_ascii_case("Agent-Identity") {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(value);
+        }
+    }
+    let value = found?;
+    crate::work_claim::parse_identity_fields(value)?;
+    Some(format!("Agent-Identity: {value}"))
 }
 
 /// The note for a push that goes ahead over a repair lane's live claim. The
@@ -455,15 +530,22 @@ fn superseded_note(env: &FenceEnv, repo: &str, pr: u64, claim: &HeldClaim) -> St
 
 /// No override is named here: a refusal points only at the take.
 fn refusal(repo: &str, branch: &str, pr: u64, claim: &HeldClaim) -> String {
+    let identity = claim.identity.as_ref().map_or_else(String::new, |id| {
+        format!(
+            " claimant marker (text on the comment; unverified, GitHub timestamps cannot rule out an edit in the second it was posted) agent={} session={} host={} provider={}",
+            id.agent, id.session, id.host, id.provider
+        )
+    });
     format!(
         "claim-fence: refusing push to {repo} {branch}: pull request #{pr} has a live \
-         repair claim by {owner} until {until} (comment {id}).\n\
+         repair claim by {owner} until {until} (comment {id}).{identity}\n\
          claim-fence: to take it over, run `shipyard claim take --repo {repo} --pr {pr} --from \
          {owner} --reason \"...\"`, naming the owner exactly as written (owner names can \
          collide), then push again.",
         owner = claim.owner,
         until = claim.until,
         id = claim.comment_id,
+        identity = identity,
     )
 }
 

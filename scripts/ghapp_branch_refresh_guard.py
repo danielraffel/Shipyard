@@ -594,13 +594,15 @@ def graphql_refresh_targets(args: list[str], document: str) -> list[tuple[str, s
 
 def refresh_request(args: list[str]) -> list[tuple[str, str, int]] | None:
     """``None`` when ``args`` cannot refresh a branch; else the targeted PRs."""
-    if "--help" in args or "-h" in args:
-        return None
     if len(args) >= 2 and args[0] == "pr" and args[1] == "update-branch":
+        if "--help" in args or "-h" in args:
+            return None
         return [update_branch_target(args)]
     if not args or args[0] != "api" or PARSER is None:
         return None
     try:
+        if PARSER.api_help_stops_dispatch(args):
+            return None
         endpoint, query = PARSER.api_target(args)
     except PARSER.GuardError:
         return None

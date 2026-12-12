@@ -2825,3 +2825,25 @@ fn an_edited_approve_is_not_relayed_and_an_edited_hold_is() {
         Some("HOLD")
     );
 }
+
+#[test]
+fn a_stamped_relay_fallback_leaves_owner_activity_unchanged() {
+    let marker = "<!-- shipyard-identity: agent=a session=s host=h provider=p -->";
+    let pr = json!({"comments": {"nodes": [
+        {"body": "owner note", "createdAt": "2026-01-01T00:00:00Z",
+         "author": {"login": "owner"}, "authorAssociation": "OWNER"},
+        {"body": format!("{marker}\n{MESSAGE_PREFIX} o/r#1 moved"), "createdAt": "2026-01-01T01:00:00Z",
+         "author": {"login": "bot"}, "authorAssociation": "OWNER"},
+        {"body": format!("{MESSAGE_PREFIX} o/r#1 moved\n\n{marker}"), "createdAt": "2026-01-01T02:00:00Z",
+         "author": {"login": "bot"}, "authorAssociation": "OWNER"},
+    ]}});
+    let head = "a".repeat(40);
+    assert_eq!(
+        super::scan_comments(&pr, &head).2.as_deref(),
+        Some("2026-01-01T00:00:00Z"),
+        "a stamped relay message is not owner activity"
+    );
+    assert!(!super::is_relay_message(
+        "a human wrote shipyard-relay: later"
+    ));
+}

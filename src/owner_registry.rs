@@ -469,8 +469,6 @@ pub(crate) fn reconcile_marker(
 pub(crate) const PR_BODY_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id number state body}}}";
 /// GraphQL: the open pull request whose head is `$branch`.
 pub(crate) const PR_FOR_BRANCH_QUERY: &str = "query($owner:String!,$name:String!,$branch:String!){repository(owner:$owner,name:$name){pullRequests(headRefName:$branch,states:OPEN,first:2){nodes{id number state body}}}}";
-/// GraphQL: replace a pull request's body.
-pub(crate) const UPDATE_BODY_MUTATION: &str = "mutation($id:ID!,$body:String!){updatePullRequest(input:{pullRequestId:$id,body:$body}){pullRequest{number}}}";
 
 /// One pull request as the registry reads it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -500,6 +498,20 @@ fn pr_body_from(node: &Value) -> Option<PrBody> {
 
 /// A `gh` runner: argv after `gh`, answer on stdout.
 pub(crate) type Gh<'a> = &'a dyn Fn(&[String]) -> Result<String, String>;
+
+/// REST PATCH: replace a pull request's body (not a GraphQL mutation).
+pub(crate) fn update_body_args(repo: &str, number: u64, body: &str) -> Vec<String> {
+    vec![
+        "api".to_owned(),
+        "-X".to_owned(),
+        "PATCH".to_owned(),
+        format!("repos/{repo}/pulls/{number}"),
+        // A raw field: gh sends the text as is (`-F` would read `@file` and
+        // turn `true` or `5` into JSON).
+        "--raw-field".to_owned(),
+        format!("body={body}"),
+    ]
+}
 
 fn graphql_args(query: &str, fields: &[(&str, String, bool)]) -> Vec<String> {
     let mut args = vec![
@@ -610,7 +622,8 @@ pub(crate) enum MarkerWrite {
     Unchanged,
 }
 
-/// Put `record`'s marker into `pr`'s body over GraphQL.
+/// Put `record`'s marker into `pr`'s body with a REST `PATCH` of the pull
+/// request.
 pub(crate) fn write_marker(
     gh: Gh<'_>,
     pr: &PrBody,
@@ -628,10 +641,9 @@ pub(crate) fn write_marker(
     let Some(next) = upsert_marker(&pr.body, &marker) else {
         return Ok(MarkerWrite::Unchanged);
     };
-    gh(&graphql_args(
-        UPDATE_BODY_MUTATION,
-        &[("id", pr.id.clone(), false), ("body", next, false)],
-    ))?;
+    // REST, not GraphQL: ghapp's GraphQL allowlist takes `updatePullRequest`
+    // only without a `body`, and a description edit is a plain pulls PATCH.
+    gh(&update_body_args(&record.repo, pr.number, &next))?;
     Ok(MarkerWrite::Written)
 }
 

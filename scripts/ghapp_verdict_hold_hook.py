@@ -18,8 +18,9 @@ recognises a HOLD being posted on a pull request, in any of these forms:
   (a JSON object with `body`) or `-f/-F body=...` (`body=@FILE` reads a file);
 * `api repos/O/R/issues/comments/ID` (PATCH, editing a comment into a HOLD):
   the pull request comes from that comment's `issue_url`;
-* `api repos/O/R/pulls/N/reviews` with `event: REQUEST_CHANGES` (on its
-  `commit_id`, else the current head), or a body that is a HOLD;
+* `api repos/O/R/pulls/N/reviews` or `api repos/O/R/pulls/N/reviews/ID/events`
+  (POST for submission) with `event: REQUEST_CHANGES` (on its `commit_id`,
+  else the current head), or a body that is a HOLD;
 * `api graphql` with `addComment` (a HOLD body on a pull request subject) or
   `addPullRequestReview` (`REQUEST_CHANGES`, or a HOLD body), the subject and
   body read from the document or its variables.
@@ -72,6 +73,7 @@ SHA = re.compile(r"(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{40})")
 COMMENTS_PATH = re.compile(r"^repos/([^/]+/[^/]+)/issues/(\d+)/comments$")
 COMMENT_PATH = re.compile(r"^repos/([^/]+/[^/]+)/issues/comments/(\d+)$")
 REVIEWS_PATH = re.compile(r"^repos/([^/]+/[^/]+)/pulls/(\d+)/reviews$")
+REVIEW_SUBMISSION_PATH = re.compile(r"^repos/([^/]+/[^/]+)/pulls/(\d+)/reviews/\d+/events$")
 PULL_URL = re.compile(r"^https?://github\.com/([^/]+/[^/]+)/pull/(\d+)(?:[/?#].*)?$")
 ISSUE_URL = re.compile(r"/repos/([^/]+/[^/]+)/issues/(\d+)$")
 STATE_QUERY = (
@@ -87,8 +89,6 @@ DISARM = (
     "mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id})"
     "{pullRequest{number}}}"
 )
-# `pr comment` / `pr review` options that take a value.
-PR_VALUE_OPTIONS = {"--body", "-b", "--body-file", "-F", "--repo", "-R"}
 CURRENT = "current"  # A HOLD on whatever head the pull request has now.
 
 
@@ -111,8 +111,10 @@ def _load_request_parser() -> ModuleType | None:
             loader.exec_module(module)
         except Exception:  # noqa: BLE001 - any failure means "parser unavailable"
             continue
-        if all(hasattr(module, name) for name in ("api_target", "option_values", "run_real_gh",
-                                                   "graphql_document", "GuardError")):
+        if all(hasattr(module, name) for name in (
+            "api_target", "option_values", "field_options", "run_real_gh",
+            "graphql_document", "pr_body_options", "GuardError",
+        )):
             return module
     return None
 
@@ -166,10 +168,10 @@ def _read(path: str) -> str:
 
 
 def _field(args: list[str], name: str) -> str | None:
-    for value in PARSER.option_values(args, {"-f", "-F", "--field", "--raw-field"}):
-        if value.startswith(f"{name}="):
-            text = value[len(name) + 1:]
-            return _read(text[1:]) if text.startswith("@") else text
+    for flag, value in PARSER.field_options(args):
+        key, separator, text = value.partition("=")
+        if separator and key == name:
+            return _read(text[1:]) if flag in ("-F", "--field") and text.startswith("@") else text
     return None
 
 
@@ -180,57 +182,48 @@ def _input_json(args: list[str]) -> dict[str, Any] | None:
     return None
 
 
-def _pr_selector(args: list[str]) -> tuple[str | None, int | None]:
-    """`(repo, number)` from a `pr comment|review` selector; Nones when absent."""
-    rest = args[2:]
-    index = 0
-    while index < len(rest):
-        arg = rest[index]
-        if arg in PR_VALUE_OPTIONS:
-            index += 2
-            continue
-        index += 1
-        if arg.startswith("-"):
-            continue
-        if match := PULL_URL.match(arg):
-            return match.group(1), int(match.group(2))
-        digits = arg.removeprefix("#")
-        if digits.isdigit():
-            return None, int(digits)
-    return None, None
-
-
-def _current_pr(repo: str | None) -> tuple[str, int]:
-    """The current branch's pull request, as `gh pr view` resolves it."""
+def _view_pr(repo: str | None, selector: str | None) -> tuple[str, int]:
     arguments = ["pr", "view", "--json", "number,url"]
     if repo:
         arguments += ["--repo", repo]
+    if selector is not None:
+        arguments += ["--", selector]
     answer = PARSER.run_real_gh(arguments)
     match = PULL_URL.match(str((answer or {}).get("url") or ""))
     if not match:
-        raise PARSER.GuardError("the current branch has no pull request")
+        raise PARSER.GuardError("the selector did not resolve to a pull request")
     return match.group(1), int(match.group(2))
 
 
 def _pr_command(args: list[str]) -> dict[str, Any] | None:
-    review = args[1] == "review"
-    files = PARSER.option_values(args, {"--body-file", "-F"})
-    bodies = PARSER.option_values(args, {"--body", "-b"})
-    if bodies:
-        body: str | None = bodies[0]
-    elif files:
-        body = _read(files[0])
-    else:
-        body = None
+    options = PARSER.pr_body_options(args)
+    flags = {flag for flag, _ in options}
+    if flags & {"-h", "--help", "--delete-last", "-w", "--web"}:
+        return None
+    selectors = [value for flag, value in options if not flag]
+    actions = sum(bool(flags & pair) for pair in (
+        {"-a", "--approve"}, {"-c", "--comment"}, {"-r", "--request-changes"},
+    ))
+    if len(selectors) > 1 or (args[1] == "review" and actions != 1):
+        return None
+    bodies = [value for flag, value in options if flag in {"--body", "-b"}]
+    files = [value for flag, value in options if flag in {"--body-file", "-F"}]
+    body = _read(files[-1]) if files else bodies[-1] if bodies else None
     head = hold_head(body)
-    if head is None and review and any(arg in ("--request-changes", "-r") for arg in args[2:]):
+    if head is None and flags & {"--request-changes", "-r"}:
         head = CURRENT
     if head is None:
         return None
-    repo, number = _pr_selector(args)
-    repo = repo or (PARSER.option_values(args, {"--repo", "-R"}) or [os.environ.get("GH_REPO") or None])[0]
-    if number is None:
-        repo, number = _current_pr(repo)
+    repos = [value for flag, value in options if flag in {"--repo", "-R"}]
+    repo = repos[-1] if repos else os.environ.get("GH_REPO") or None
+    selector = selectors[0] if selectors else None
+    digits = selector.removeprefix("#") if selector else ""
+    if selector and (match := PULL_URL.fullmatch(selector)):
+        repo, number = match.group(1), int(match.group(2))
+    elif digits.isascii() and digits.isdigit():
+        number = int(digits)
+    else:
+        repo, number = _view_pr(repo, selector)
     if not repo:
         raise PARSER.GuardError(f"cannot tell which repository #{number} is in")
     return {"repo": repo, "pr": number, "head": head}
@@ -246,10 +239,11 @@ def _graphql_hold(args: list[str]) -> dict[str, Any] | None:
     data = _input_json(args)
     if data and isinstance(data.get("variables"), dict):
         variables.update(data["variables"])
-    for value in PARSER.option_values(args, {"-f", "-F", "--field", "--raw-field"}):
-        key, _, text = value.partition("=")
-        if key != "query":
-            variables[key] = _read(text[1:]) if text.startswith("@") else text
+    for flag, value in PARSER.field_options(args):
+        key, separator, text = value.partition("=")
+        if separator and key != "query":
+            variables[key] = (_read(text[1:]) if flag in ("-F", "--field")
+                              and text.startswith("@") else text)
 
     def inline(name: str) -> str | None:
         match = re.search(r"\b" + name + r'\s*:\s*"((?:[^"\\]|\\.)*)"', document)
@@ -288,25 +282,40 @@ def posted_hold(args: list[str]) -> dict[str, Any] | None:
         return _pr_command(args)
     if args[:1] != ["api"]:
         return None
-    path, _ = PARSER.api_target(args)
+    if PARSER.api_help_stops_dispatch(args):
+        return None
+    methods = PARSER.option_values(args, {"-X", "--method"})
+    method = methods[-1].upper() if methods else (
+        "POST" if PARSER.field_options(args) or PARSER.option_values(args, {"--input"}) else "GET"
+    )
+    if method not in {"POST", "PATCH"}:
+        return None
+    path, _ = PARSER.api_target(args, resolve_placeholders=False)
     if path == "graphql":
-        return _graphql_hold(args)
-    for pattern in (COMMENTS_PATH, COMMENT_PATH, REVIEWS_PATH):
+        return _graphql_hold(args) if method == "POST" else None
+    for pattern in (COMMENTS_PATH, COMMENT_PATH, REVIEWS_PATH, REVIEW_SUBMISSION_PATH):
         match = pattern.match(path)
         if not match:
             continue
+        if method != ("PATCH" if pattern is COMMENT_PATH else "POST"):
+            return None
         body = _field(args, "body")
         data = _input_json(args) if body is None else None
         if body is None and data:
             body = data.get("body")
         head = hold_head(body)
-        if pattern is REVIEWS_PATH and head is None:
+        if pattern in (REVIEWS_PATH, REVIEW_SUBMISSION_PATH) and head is None:
             event = (data or {}).get("event") or _field(args, "event")
             if event == "REQUEST_CHANGES":
                 commit = (data or {}).get("commit_id") or _field(args, "commit_id")
                 head = commit.lower() if isinstance(commit, str) and SHA.fullmatch(commit) else CURRENT
         if head is None:
             return None
+        if "{" in path or "}" in path:
+            resolved, _ = PARSER.api_target(args)
+            match = pattern.fullmatch(resolved)
+            if not match:
+                return None
         repo, number = match.group(1), int(match.group(2))
         if pattern is COMMENT_PATH:
             comment = PARSER.run_real_gh(["api", f"repos/{repo}/issues/comments/{number}"])

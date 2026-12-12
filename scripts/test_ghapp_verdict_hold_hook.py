@@ -20,16 +20,16 @@ HERE = pathlib.Path(__file__).resolve().parent
 HOOK = HERE / "ghapp_verdict_hold_hook.py"
 
 
-def _load_hook():
+def _load_script(path):
     import importlib.util
-    spec = importlib.util.spec_from_file_location("ghapp_verdict_hold_hook", HOOK)
+    spec = importlib.util.spec_from_file_location(path.stem, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-hook = _load_hook()
+hook = _load_script(HOOK)
 REMOVAL = HERE / "ghapp_queue_removal_guard.py"
 HEAD = "a" * 40
 OLD = "b" * 40
@@ -145,6 +145,15 @@ class VerdictHoldHook(unittest.TestCase):
         self.assertIn("dequeuePullRequest", mutations[0])
         self.assertEqual(self.holds()[0]["action"], "dequeued")
 
+    def test_rest_review_submission_dequeues_the_exact_head(self) -> None:
+        args = ["api", "repos/o/r/pulls/7/reviews/9/events", "-X", "POST",
+                "--raw-field", f"body=verdict: HOLD head:{HEAD}",
+                "--raw-field", "event=REQUEST_CHANGES"]
+        result = self.run_hook(args, self.state(armed=True, queued=True))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.holds()[0]["action"], "dequeued")
+        self.assertEqual(len([call for call in self.logged() if "dequeuePullRequest" in call]), 1)
+
     def test_a_hold_on_an_older_head_touches_nothing(self) -> None:
         result = self.run_hook(self.comment(f"verdict: HOLD head:{OLD}"),
                                self.state(armed=True, queued=True))
@@ -217,7 +226,7 @@ class VerdictHoldHook(unittest.TestCase):
                                       "body": "see inline"}), encoding="utf-8")
         forms = [
             ["api", "-X", "POST", "repos/o/r/issues/7/comments", "-f",
-             f"body=verdict: HOLD head:{HEAD}"],
+             f"body=@reviewer Holding.\nverdict: HOLD head:{HEAD}"],
             ["api", "repos/o/r/issues/7/comments", "-F", f"body=@{body_file}"],
             ["pr", "comment", "7", "--repo", "o/r", "--body-file", str(body_file)],
             ["pr", "comment", "7", "--body", f"verdict: HOLD head:{HEAD}"],
@@ -284,6 +293,111 @@ class VerdictHoldHook(unittest.TestCase):
             self.assertIn("it was NOT acted on", result.stderr, form)
         self.assertFalse([call for call in self.logged() if "mutation" in call])
 
+    def test_review_submission_requires_effective_post(self) -> None:
+        endpoint = "repos/o/r/pulls/7/reviews/9/events"
+        fields = ["-f", "event=REQUEST_CHANGES", "-f", f"body=verdict: HOLD head:{HEAD}"]
+        payload = self.root / "review.json"
+        payload.write_text(json.dumps({"event": "REQUEST_CHANGES", "commit_id": HEAD}))
+        for args in ([], ["--method=GET", *fields], ["-X", "GET", "--input", str(payload)],
+                     ["-X", "POST", "--method", "GET", *fields]):
+            with self.subTest(read=args):
+                result = self.run_hook(["api", endpoint, *args], self.state(queued=True))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.logged(), [])
+                self.assertEqual(self.holds(), [])
+                self.calls.unlink(missing_ok=True)
+        for args in (fields, ["-X", "post", *fields], ["--input", str(payload)]):
+            with self.subTest(post=args):
+                result = self.run_hook(["api", endpoint, *args], self.state(queued=True))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                mutations = [call for call in self.logged() if "dequeuePullRequest" in call]
+                self.assertEqual(len(mutations), 1, self.logged())
+                self.assertEqual(self.holds()[-1]["hold_head"], HEAD)
+                self.calls.unlink()
+
+    def test_non_write_methods_never_resolve_or_act_on_a_hold(self) -> None:
+        hold = f"verdict: HOLD head:{HEAD}"
+        rest_fields = ["-f", f"body={hold}"]
+        graphql_fields = ["-f", "query=mutation($body:String!){addComment(input:"
+                          "{subjectId:\"PR_8\",body:$body}){clientMutationId}}",
+                          "-f", f"body={hold}"]
+        for endpoint, write_method, fields in (
+            ("repos/o/r/issues/7/comments", "POST", rest_fields),
+            ("repos/o/r/issues/comments/99", "PATCH", rest_fields),
+            ("repos/o/r/pulls/7/reviews", "POST", rest_fields),
+            ("repos/o/r/pulls/7/reviews/9/events", "POST", rest_fields),
+            ("graphql", "POST", graphql_fields),
+        ):
+            wrong_write = "PATCH" if write_method == "POST" else "POST"
+            for args in (["-X", "GET", *fields], ["-X", wrong_write, *fields],
+                         ["-X", write_method, "--method=GET", "--input", str(self.root / "absent")],
+                         ["-X", write_method, *fields, "--help"],
+                         ["-X", write_method, "-h", "--input", str(self.root / "absent")]):
+                with self.subTest(endpoint=endpoint, args=args):
+                    self.calls.unlink(missing_ok=True)
+                    result = self.run_hook(["api", endpoint, *args], self.state(armed=True))
+                    calls = self.logged()
+                    self.assertEqual(len(calls), 0, calls)
+                    self.assertEqual(result.stderr, "")
+                    self.assertEqual(self.holds(), [])
+        with mock.patch.object(hook.PARSER, "current_repo_identity", return_value=("o", "r")) as resolve:
+            target = hook.posted_hold([
+                "api", "repos/{owner}/{repo}/issues/7/comments", "-X", "PATCH", *rest_fields,
+            ])
+            resolve.assert_not_called()
+            self.assertIsNone(target)
+
+    def test_pr_non_posting_forms_skip_body_files(self) -> None:
+        for command, flags in (("comment", ["--help"]), ("comment", ["--delete-last"]),
+                               ("comment", ["--web"]), ("review", ["-r", "-h"])):
+            with self.subTest(command=command, flags=flags):
+                result = self.run_hook(["pr", command, *flags, "--body-file",
+                                        str(self.root / "absent")], self.state(armed=True))
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(self.logged(), [])
+                self.assertEqual(self.holds(), [])
+
+    def test_api_help_and_invalid_help_values_skip_hold_detection(self) -> None:
+        endpoint = "repos/o/r/issues/7/comments"
+        for flags in (["--help=False", "--help=TRUE"], ["--help=0", "-h=t"],
+                      ["--help=TrUe", "--help=false"], ["-h=", "--help"], ["--help="]):
+            with self.subTest(flags=flags):
+                result = self.run_hook(
+                    ["api", endpoint, "--input", str(self.root / "absent"), *flags],
+                    self.state(armed=True),
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(self.logged(), [])
+                self.assertEqual(self.holds(), [])
+
+    def test_api_false_help_and_help_operands_leave_hold_detection_active(self) -> None:
+        endpoint = "repos/o/r/issues/7/comments"
+        fields = ["-f", f"body=verdict: HOLD head:{HEAD}"]
+        for flags in (["--help=true", "--help=0"], ["--help", "--help=F"], ["--jq", "-h"]):
+            with self.subTest(flags=flags):
+                self.calls.unlink(missing_ok=True)
+                result = self.run_hook(
+                    ["api", endpoint, *fields, *flags], self.state(queued=True),
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("dequeued", result.stderr)
+                self.assertEqual(sum("dequeuePullRequest" in call for call in self.logged()), 1)
+                self.assertEqual(self.holds()[-1]["hold_head"], HEAD)
+
+    def test_review_action_and_selector_use_parsed_options(self) -> None:
+        for argv in (["8", "--comment", "--body", "-r"],
+                     ["--comment", "--body", "Looks good.", "--", "--request-changes"]):
+            with self.subTest(argv=argv):
+                self.run_hook(["pr", "review", *argv], self.state(queued=True))
+                self.assertEqual(self.logged(), [])
+                self.calls.unlink(missing_ok=True)
+        result = self.run_hook(["pr", "review", "-r", "-b", "7", "--", "8"],
+                               self.state(queued=True))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([(row["pr"], row["action"]) for row in self.holds()], [(8, "dequeued")])
+        self.assertEqual(len(self.logged()), 2)
+
     def test_ghapp_runs_the_hook_without_letting_it_refuse(self) -> None:
         wrapper = (HERE / "ghapp").read_text(encoding="utf-8")
         self.assertIn('"$guards/verdict-hold-hook" "$@" || true', wrapper)
@@ -295,10 +409,14 @@ class VerdictHoldHook(unittest.TestCase):
 
 class HoldHeadWidths(unittest.TestCase):
     def test_uppercase_40_and_64_hex_hold_heads_are_recognised_and_lowered(self) -> None:
+        stamper = _load_script(HERE / "ghapp_verdict_session_stamp.py")
         for width in (40, 64):
             head = "AB" * (width // 2)
             body = f"reason\nverdict: HOLD head: {head}"
             self.assertEqual(hook.hold_head(body), head.lower())
+            stamped = stamper.stamped(body, comment=True)
+            self.assertEqual(hook.hold_head(stamped), head.lower())
+            self.assertIsNone(stamper.marker_verdict(stamped))
 
     def test_hold_heads_of_any_other_width_are_rejected(self) -> None:
         for width in (41, 63, 65):

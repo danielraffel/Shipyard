@@ -70,6 +70,8 @@ pub(super) struct GenerationEvidence {
     pub(super) wrapper: GenerationMemberEvidence,
     pub(super) public_trampoline: GenerationMemberEvidence,
     pub(super) close_guard: GenerationMemberEvidence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) stamper: Option<GenerationMemberEvidence>,
     pub(super) binary: GenerationMemberEvidence,
     pub(super) companion: Option<GenerationMemberEvidence>,
     pub(super) context: Option<GenerationMemberEvidence>,
@@ -98,6 +100,8 @@ pub(super) const REMOTE_GENERATION_PUBLIC_TRAMPOLINE_SHA_PREFIX: &str =
     "SHIPYARD_FLEET_GENERATION_PUBLIC_TRAMPOLINE_SHA256=";
 pub(super) const REMOTE_GENERATION_CLOSE_GUARD_SHA_PREFIX: &str =
     "SHIPYARD_FLEET_GENERATION_CLOSE_GUARD_SHA256=";
+pub(super) const REMOTE_GENERATION_STAMPER_SHA_PREFIX: &str =
+    "SHIPYARD_FLEET_GENERATION_STAMPER_SHA256=";
 pub(super) const REMOTE_GENERATION_BINARY_SHA_PREFIX: &str =
     "SHIPYARD_FLEET_GENERATION_BINARY_SHA256=";
 pub(super) const REMOTE_GENERATION_COMPANION_SHA_PREFIX: &str =
@@ -654,7 +658,8 @@ fn collect_local_generation(
         .ok_or_else(|| PlanExecutionError::Failed("generation identity was not UTF-8".to_owned()))?
         .to_owned();
     let manifest = collect_generation_member(&generation_dir.join("generation.manifest"), 0o600)?;
-    let manifest_values = parse_generation_manifest(&manifest.path)?;
+    let mut manifest_values = parse_generation_manifest(&manifest.path)?;
+    let stamper = take_generation_stamper(&mut manifest_values, &generation_dir)?;
     let helper =
         collect_generation_member(&generation_dir.join("shipyard-github-app-token"), 0o700)?;
     let wrapper = collect_generation_member(&generation_dir.join("ghapp"), 0o700)?;
@@ -696,6 +701,7 @@ fn collect_local_generation(
         Some(&wrapper),
         Some(&public_trampoline),
         Some(&close_guard),
+        stamper.as_ref(),
         Some(&binary),
         companion.as_ref(),
         context.as_ref(),
@@ -732,6 +738,7 @@ fn collect_local_generation(
         wrapper,
         public_trampoline,
         close_guard,
+        stamper,
         binary,
         companion,
         context,
@@ -860,6 +867,29 @@ fn parse_generation_manifest(
         }
     }
     Ok(values)
+}
+
+fn take_generation_stamper(
+    values: &mut std::collections::BTreeMap<String, String>,
+    generation_dir: &Path,
+) -> Result<Option<GenerationMemberEvidence>, PlanExecutionError> {
+    let path = generation_dir.join("verdict-session-stamp");
+    match (
+        values.remove("stamper_sha256"),
+        values.remove("stamper_mode"),
+    ) {
+        (None, None) if !path_present_no_follow(&path)? => return Ok(None),
+        (Some(digest), Some(mode)) if mode == "700" => {
+            let stamper = collect_generation_member(&path, 0o700)?;
+            if stamper.sha256 == digest {
+                return Ok(Some(stamper));
+            }
+        }
+        _ => {}
+    }
+    Err(PlanExecutionError::Failed(
+        "generation manifest did not bind the paired stamper".to_owned(),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)] // Every immutable generation member is an explicit manifest binding.
@@ -1586,6 +1616,12 @@ fn generation_from_markers(
             REMOTE_GENERATION_CLOSE_GUARD_SHA_PREFIX,
             0o700,
         )?,
+        stamper: optional_member(
+            "verdict-session-stamp",
+            REMOTE_GENERATION_STAMPER_SHA_PREFIX,
+            0o700,
+            unique_marker(text, REMOTE_GENERATION_STAMPER_SHA_PREFIX)? != "absent",
+        )?,
         binary: member("shipyard", REMOTE_GENERATION_BINARY_SHA_PREFIX, 0o700)?,
         companion: optional_member(
             COMPANION_BINARY_NAME,
@@ -2193,6 +2229,9 @@ fn validate_generation_evidence(
         0o700,
     )?;
     validate_member(&generation.close_guard, "pr-close-guard", 0o700)?;
+    if let Some(stamper) = &generation.stamper {
+        validate_member(stamper, "verdict-session-stamp", 0o700)?;
+    }
     validate_member(&generation.binary, "shipyard", 0o700)?;
     if generation.helper.sha256 != support.helper.sha256.as_deref().unwrap_or_default()
         || generation.wrapper.sha256 != support.wrapper.sha256.as_deref().unwrap_or_default()

@@ -297,6 +297,75 @@ pub(crate) struct HeldClaim {
     pub(crate) claimed_at: String,
     /// Order of the act that put it in these hands, oldest first.
     pub(crate) seq: usize,
+    /// Identity marker written by ghapp on the comment, when present.
+    pub(crate) identity: Option<ClaimIdentity>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ClaimIdentity {
+    pub(crate) agent: String,
+    pub(crate) session: String,
+    pub(crate) host: String,
+    pub(crate) provider: String,
+}
+
+/// A value in an identity marker: the characters ghapp's stamper writes.
+fn identity_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:@/-".contains(&b))
+}
+
+/// `agent=<a> session=<s> host=<h> provider=<p>`, exactly those four keys in
+/// that order, each a plain token. Anything else (a repeated, missing,
+/// reordered or extra key, or a value with other characters) names no one.
+pub(crate) fn parse_identity_fields(fields: &str) -> Option<ClaimIdentity> {
+    let mut parts = fields.split(' ');
+    let mut take = |key: &str| -> Option<String> {
+        let value = parts.next()?.strip_prefix(key)?.strip_prefix('=')?;
+        identity_token(value).then(|| value.to_owned())
+    };
+    let identity = ClaimIdentity {
+        agent: take("agent")?,
+        session: take("session")?,
+        host: take("host")?,
+        provider: take("provider")?,
+    };
+    parts.next().is_none().then_some(identity)
+}
+
+/// The Apps the fleet posts claim comments as. Another App with access to
+/// the repository can post a marker naming any session, so only these count.
+const FLEET_APP_LOGINS: [&str; 2] = ["shipyard-local[bot]", "shipyard-review[bot]"];
+
+const IDENTITY_OPEN: &str = "<!-- shipyard-identity: ";
+
+/// The identity ghapp stamped on a comment. Only the canonical marker on a
+/// line of its own counts, exactly once, and never on an edited comment: an
+/// edit keeps the author, so the marker may be anyone's text. Everything else
+/// is unknown (`None`).
+fn claim_identity(comment: &ClaimComment<'_>) -> Option<ClaimIdentity> {
+    // REST timestamps have one-second resolution, so an unedited-looking
+    // comment may still have been edited in the second it was posted: the
+    // marker is the comment's own text, never proof, and the caller labels
+    // it so. A comment whose poster is not a known bot names no one.
+    if comment.edited || !comment.fleet_bot {
+        return None;
+    }
+    let mut markers = comment.body.lines().filter(|line| {
+        line.trim_start().strip_prefix("<!--").is_some_and(|text| {
+            text.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("shipyard-identity:")
+        })
+    });
+    let line = markers.next()?;
+    if markers.next().is_some() {
+        return None;
+    }
+    let fields = line.strip_prefix(IDENTITY_OPEN)?.strip_suffix(" -->")?;
+    parse_identity_fields(fields)
 }
 
 /// A held claim that is live at the time asked about.
@@ -324,6 +393,14 @@ pub(crate) struct ClaimComment<'a> {
     /// GitHub's `created_at` (RFC 3339, UTC), which orders the comments.
     pub(crate) at: &'a str,
     pub(crate) body: &'a str,
+    /// The comment was edited after it was posted. A token with
+    /// `pull-requests: write` can edit a comment and keep its author, so an
+    /// edited comment's identity marker is not the original author's word.
+    pub(crate) edited: bool,
+    /// The record names the posting principal and it is a bot account
+    /// (`type` Bot and one of [`FLEET_APP_LOGINS`]). A marker on a comment whose
+    /// poster is unknown, or is a user, is only text.
+    pub(crate) fleet_bot: bool,
 }
 
 /// The claims held after trusted comments in any order, expired or not.
@@ -352,6 +429,7 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
                             comment_id: comment.id,
                             claimed_at: comment.at.to_owned(),
                             seq,
+                            identity: claim_identity(comment),
                         },
                     );
                 }
@@ -367,6 +445,7 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
                                 owner,
                                 comment_id: comment.id,
                                 seq,
+                                identity: claim_identity(comment),
                                 ..taken
                             },
                         );
@@ -401,6 +480,15 @@ pub(crate) fn held_claims_in_records(comments: &[serde_json::Value]) -> Vec<Held
                 .get("body")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(""),
+            edited: comment
+                .get("edited")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true),
+            fleet_bot: comment.get("type").and_then(serde_json::Value::as_str) == Some("Bot")
+                && comment
+                    .get("login")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|login| FLEET_APP_LOGINS.contains(&login)),
         })
         .collect();
     held_claims(&trusted)
@@ -594,5 +682,170 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_claim_keeps_the_ghapp_identity_marker() {
+        let comments = [ClaimComment {
+            id: 17,
+            at: "2026-12-05T20:00:00Z",
+            body: "<!-- shipyard-identity: agent=lane-a session=s-1 host=m5 provider=codex -->\nrepair-claim: lane-a until 2099-01-01T00:00Z",
+            edited: false,
+            fleet_bot: true,
+        }];
+        let claims = held_claims(&comments);
+        assert_eq!(
+            claims[0].identity,
+            Some(ClaimIdentity {
+                agent: "lane-a".to_owned(),
+                session: "s-1".to_owned(),
+                host: "m5".to_owned(),
+                provider: "codex".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn ordinary_prose_does_not_count_as_an_identity_marker() {
+        let comment = ClaimComment {
+            id: 17,
+            at: "2026-12-05T20:00:00Z",
+            body: "<!-- shipyard-identity: agent=a session=s host=h provider=p -->\nrepair-claim: a until 2099-01-01T00:00Z\nThe shipyard-identity marker belongs above the claim.",
+            edited: false,
+            fleet_bot: true,
+        };
+        assert!(claim_identity(&comment).is_some());
+    }
+
+    #[test]
+    fn identity_accepts_long_tokens_supported_by_the_stamper() {
+        let session = "s".repeat(129);
+        let fields = format!("agent=a session={session} host=h provider=p");
+        assert_eq!(parse_identity_fields(&fields).unwrap().session, session);
+    }
+
+    #[test]
+    fn a_marker_with_a_repeated_key_names_no_identity() {
+        for marker in [
+            "<!-- shipyard-identity: agent=a session=s host=h provider=p provider=victim -->",
+            "<!-- shipyard-identity: agent=a agent=victim session=s host=h provider=p -->",
+        ] {
+            let body = format!("{marker}\nrepair-claim: a until 2099-01-01T00:00Z");
+            let comments = [ClaimComment {
+                id: 18,
+                at: "2026-12-05T20:00:00Z",
+                body: &body,
+                edited: false,
+                fleet_bot: true,
+            }];
+            assert_eq!(held_claims(&comments)[0].identity, None, "{marker}");
+        }
+    }
+
+    #[test]
+    fn identity_is_unknown_for_malformed_edited_or_repeated_markers() {
+        let good = "<!-- shipyard-identity: agent=a session=s host=h provider=p -->";
+        let claim = "repair-claim: a until 2099-01-01T00:00Z";
+        let cases = [
+            // Malformed: a missing key, a reordered key, an extra key, a bad value.
+            (
+                "<!-- shipyard-identity: agent=a session=s host=h -->".to_owned(),
+                false,
+            ),
+            (
+                "<!-- shipyard-identity: session=s agent=a host=h provider=p -->".to_owned(),
+                false,
+            ),
+            (
+                "<!-- shipyard-identity: agent=a session=s host=h provider=p x=y -->".to_owned(),
+                false,
+            ),
+            (
+                "<!-- shipyard-identity: agent=a b session=s host=h provider=p -->".to_owned(),
+                false,
+            ),
+            (
+                "<!-- shipyard-identity: agent=a session=s host=h provider=p>x -->".to_owned(),
+                false,
+            ),
+            // Edited: the author is not necessarily who wrote the marker.
+            (good.to_owned(), true),
+            // Two markers, even when one is canonical.
+            (
+                format!("{good}\n<!-- shipyard-identity: agent=v session=s host=h provider=p -->"),
+                false,
+            ),
+            // Not on a line of its own.
+            (format!("quoted: {good}"), false),
+        ];
+        for (marker, edited) in cases {
+            let body = format!("{marker}\n{claim}");
+            let comments = [ClaimComment {
+                id: 19,
+                at: "2026-12-05T20:00:00Z",
+                body: &body,
+                edited,
+                fleet_bot: true,
+            }];
+            assert_eq!(
+                held_claims(&comments)[0].identity,
+                None,
+                "{marker} edited={edited}"
+            );
+        }
+        let body = format!("{good}\n{claim}");
+        let comments = [ClaimComment {
+            id: 20,
+            at: "2026-12-05T20:00:00Z",
+            body: &body,
+            edited: false,
+            fleet_bot: true,
+        }];
+        assert!(held_claims(&comments)[0].identity.is_some());
+    }
+
+    #[test]
+    fn identity_needs_a_known_bot_poster() {
+        let marker = "<!-- shipyard-identity: agent=a session=s host=h provider=p -->";
+        let body = format!("{marker}\nrepair-claim: a until 2099-01-01T00:00Z");
+        let record = |kind: Option<&str>, login: Option<&str>| {
+            let mut value = serde_json::json!({
+                "id": 1, "association": "NONE", "at": "2026-12-05T20:00:00Z",
+                "edited": false, "body": body,
+            });
+            if let Some(kind) = kind {
+                value["type"] = kind.into();
+            }
+            if let Some(login) = login {
+                value["login"] = login.into();
+            }
+            value
+        };
+        // Missing metadata, a user, and a bot-shaped login on a user all
+        // name no one; so does a record with no login at all.
+        for value in [
+            record(Some("Bot"), None),
+            record(Some("User"), Some("fleet[bot]")),
+            record(Some("Bot"), Some("[bot]")),
+            record(Some("Bot"), Some("mallory")),
+            record(Some("Bot"), Some("another-app[bot]")),
+        ] {
+            let mut value = value;
+            // Trusted by association so the claim itself still counts.
+            value["association"] = "OWNER".into();
+            assert_eq!(
+                held_claims_in_records(&[value.clone()])[0].identity,
+                None,
+                "{value}"
+            );
+        }
+        // Same-second timestamps (edited=false) from a fleet bot still read
+        // as unverified marker text: the identity is returned for the
+        // caller to label, never presented as proof.
+        assert!(
+            held_claims_in_records(&[record(Some("Bot"), Some("shipyard-local[bot]"))])[0]
+                .identity
+                .is_some()
+        );
     }
 }

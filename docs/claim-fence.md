@@ -408,13 +408,36 @@ open pull request is not fenced, so the first push of a new branch is one read.
 `repair-claim-taken:` line with this session, above its last non-blank line, so
 a take names who took the claim.
 
-`repaired:` comments are not stamped here. A stamp there wakes two dormant
-readers in fleet-handbook's `must-review.py`, `owner_activity`'s
-`fleet_pushed` and `adversary_pushed`, and changes `shipyard who --contact`'s
-last stamped actor. That change gets its own follow-up.
+Every issue and pull-request comment written through `ghapp`, including
+`repair-claim:`, `repair-claim-released:`, `repair-claim-taken:` and
+`repaired:` comments, carries this hidden marker:
 
-Commits carry no session trailer: `shipyard pr` does not create the commits it
-pushes, and a pre-push hook cannot add a trailer without changing the SHA.
+```text
+<!-- shipyard-identity: agent=<name> session=<id> host=<host> provider=<claude|codex> -->
+```
+
+Missing or failed stamping refuses the comment write. The marker uses
+`SHIPYARD_AGENT_ID`, `SHIPYARD_STAMP_SESSION_ID` (then the client session
+variables), the short hostname and the inferred client provider. Missing agent
+identity is recorded as `unknown`, and missing session identity as
+`unattributed`.
+
+Agent-created commits carry an `Agent-Identity:` trailer from the installed
+`.githooks/prepare-commit-msg` hook. The hook leaves human commits without an
+identity environment unchanged. The trailer names the session that prepared
+the commit, not who pushed it: another session can push the same commit. The
+fence therefore reports the head commit's trailer only as "head commit
+metadata", read from the final trailer paragraph in the canonical form, and
+only after every claim decision for the push is made, so those optional reads
+never spend the time a later ref's check needs.
+
+The fence displays a claim's identity marker when it appears once in
+canonical form on its own line, GitHub reports equal creation and update
+timestamps, and the author has type `Bot` and login `shipyard-local[bot]` or
+`shipyard-review[bot]`. GitHub timestamps have one-second resolution, so
+the display labels the marker as unverified comment text. Other markers
+are treated as unknown. Comment writes require a versioned (`V3`)
+stamper response carrying the marker.
 
 ## Rollback
 
