@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Classify silent open-PR stalls from a steward tick.
+
+This pass is deliberately provider-free: it consumes the steward's JSON tick and
+local pass-runner evidence, never checks out or executes pull-request code, and
+never writes GitHub.  Actions are shadow by default; apply mode only records a
+structured dispatch in the local steward state for the repair lane.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+UTC = dt.timezone.utc
+CLASSES = (
+    "quarantine_probe_false_positive", "quarantine_long", "repair_abandoned",
+    "hold_unnoticed", "red_ci_unowned", "hold_loop", "stack_base_merged",
+)
+THRESHOLD = dt.timedelta(minutes=60)
+QUARANTINE_LONG = dt.timedelta(hours=6)
+
+
+def parse_time(value: Any) -> dt.datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _age(row: dict[str, Any], now: dt.datetime) -> tuple[dt.datetime | None, int]:
+    since = parse_time(row.get("since") or row.get("loop", {}).get("since"))
+    if since is None:
+        return None, 0
+    return since, max(0, int((now - since).total_seconds() // 60))
+
+
+def _claim_live(row: dict[str, Any], claims: set[tuple[int, str]]) -> bool:
+    return (int(row.get("number", 0)), str(row.get("head_sha", "")).lower()) in claims
+
+
+def _owner(row: dict[str, Any]) -> str:
+    action = row.get("next_action") or {}
+    return str(action.get("owner") or action.get("author") or row.get("author") or action.get("actor") or "repair")
+
+
+def classify(rows: list[dict[str, Any]], now: dt.datetime, claims: set[tuple[int, str]] = set()) -> list[dict[str, Any]]:
+    """Return at most one deterministic stall row per open non-draft PR."""
+    output: list[dict[str, Any]] = []
+    for row in rows:
+        if row.get("draft") or (row.get("blocked_on") or "") == "draft":
+            continue
+        token = str(row.get("blocked_on") or "")
+        detail = str(row.get("blocked_detail") or "")
+        loop = row.get("loop") or {}
+        state = str(loop.get("state") or "")
+        since, age = _age(row, now)
+        held = token == "held" or token.startswith("held:") or state == "hold" or row.get("held_by") is not None
+        quarantine = token == "review_quarantined" or state == "quarantined"
+        # Probe false positives require affirmative reviewer text and no blocking finding.
+        lower = detail.lower()
+        approve = "approve" in lower or "safe" in lower
+        blocking = ("no blocking" not in lower) and any(word in lower for word in ("blocking", "hold", "fail", "must-fix", "must fix", "changes requested"))
+        if quarantine and approve and not blocking and age >= 0:
+            kind = "quarantine_probe_false_positive"
+            action = "review_unverified clear" if age >= 0 else "report"
+        elif quarantine and age >= int(QUARANTINE_LONG.total_seconds() // 60):
+            kind, action = "quarantine_long", "page review owner"
+        elif held and int(loop.get("level", 0) or 0) >= 2:
+            kind, action = "hold_loop", "strong-model repair with reviewer preflight"
+        elif held and age >= 60 and not _claim_live(row, claims) and not row.get("repair_claim"):
+            # A repair claim is not inferred from prose: the local ledger is the fence.
+            kind = "repair_abandoned" if row.get("repair_claim_expired") or row.get("repair_claim") else "hold_unnoticed"
+            action = "repair dispatch"
+        elif (token.startswith("required_failed") or token in {"required_red", "red_ci"}) and age >= 60 and not _claim_live(row, claims) and not row.get("repair_claim"):
+            kind, action = "red_ci_unowned", "repair dispatch"
+        elif token.startswith("stack_base_merged") or token == "stale_stack_base" or (token == "merge_state:BEHIND" and row.get("base_pr_merged")):
+            kind, action = "stack_base_merged", "repair dispatch (merge main)"
+        else:
+            continue
+        output.append({
+            "class": kind, "pr": int(row.get("number", 0)), "head": row.get("head_sha"),
+            "owner": _owner(row), "since": since.isoformat().replace("+00:00", "Z") if since else None,
+            "age_minutes": age, "action": action,
+            "mode": os.environ.get("SHIPYARD_STALL_CLASSIFIER_" + kind.upper(), "shadow").lower(),
+        })
+    return output
+
+
+def _claims(path: Path) -> set[tuple[int, str]]:
+    """Read optional JSON claim rows; malformed files fail closed."""
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return set()
+    out = set()
+    for item in value if isinstance(value, list) else value.get("claims", []):
+        try:
+            out.add((int(item["pr"]), str(item["head"]).lower()))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def run(tick_path: Path, summary_path: Path, state_dir: Path, now: dt.datetime | None = None, claims_path: Path | None = None) -> list[dict[str, Any]]:
+    now = now or dt.datetime.now(UTC)
+    try:
+        payload = json.loads(tick_path.read_text())
+    except (OSError, ValueError):
+        return []
+    all_rows: list[dict[str, Any]] = []
+    for repo in payload.get("repos", []):
+        repo_name = repo.get("repo", "")
+        claims = _claims(claims_path) if claims_path else set()
+        rows = classify(repo.get("prs", []), now, claims)
+        for item in rows:
+            item["repo"] = repo_name
+        all_rows.extend(rows)
+    if all_rows:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        stamp = now.strftime("%Y%m%dT%H%M%SZ")
+        (state_dir / f"{tick_path.stem}-{stamp}.json").write_text(json.dumps({"stalls": all_rows}, sort_keys=True) + "\n")
+        counts: dict[str, int] = {}
+        for item in all_rows:
+            counts[item["class"]] = counts.get(item["class"], 0) + 1
+        census = ",".join(f"{kind}:{counts[kind]}" for kind in CLASSES if kind in counts)
+        with summary_path.open("a") as handle:
+            handle.write(f"{now.strftime('%Y%m%dT%H%M%SZ')} stalls={census}\n")
+        actions_path = state_dir / "actions.json"
+        try:
+            actions = json.loads(actions_path.read_text())
+        except (OSError, ValueError):
+            actions = {}
+        for item in all_rows:
+            if item["mode"] != "apply" or item["action"] == "page review owner":
+                continue
+            key = f"{item['repo']}#{item['pr']}@{item.get('head')}:{item['class']}"
+            previous = parse_time(actions.get(key))
+            if item["class"] == "quarantine_probe_false_positive" and previous and now - previous < dt.timedelta(hours=6):
+                continue
+            actions[key] = now.isoformat()
+            dispatch = state_dir / "repair-dispatches.jsonl"
+            with dispatch.open("a") as handle:
+                handle.write(json.dumps({"at": now.isoformat(), **item}, sort_keys=True) + "\n")
+        actions_path.write_text(json.dumps(actions, sort_keys=True) + "\n")
+    return all_rows
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tick", required=True, type=Path)
+    parser.add_argument("--summary", required=True, type=Path)
+    parser.add_argument("--state-dir", required=True, type=Path)
+    parser.add_argument("--claims", type=Path)
+    args = parser.parse_args()
+    print(json.dumps(run(args.tick, args.summary, args.state_dir, claims_path=args.claims), sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
