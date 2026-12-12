@@ -673,6 +673,11 @@ def validate_candidate(candidate, snapshot, output):
         if (entry.suffix in {".py", ".sh", ".json"} and entry.name not in snapshot
                 and not entry.is_symlink() and entry.is_file()):
             shutil.copy2(entry, installed / entry.name)
+    # Self-tests read fixture data from a fixtures/ directory beside them; the installed copy holds only
+    # top-level files, so without it every fixture-reading self-test fails the candidate.
+    fixtures = source / "fixtures"
+    if fixtures.is_dir() and not fixtures.is_symlink():
+        shutil.copytree(fixtures, installed / "fixtures", symlinks=True, dirs_exist_ok=True)
     installer_source = repo / installer[1]
     installer_copy = installed.parent / installer_source.name
     shutil.copy2(installer_source, installer_copy)

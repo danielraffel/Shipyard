@@ -868,6 +868,24 @@ shutil.copy2 = backup_at
         self.assertEqual(self.pass_manifest()["hot_patches"], {})
         self.assertNotIn("INCIDENT", log)
 
+    def test_candidate_self_tests_can_read_their_fixtures(self):
+        # fleet-handbook self-tests read data from scripts/pass-runner/fixtures/; the candidate check
+        # must give them that directory, or every fixture-reading self-test refuses the deploy.
+        self.assertEqual(self.run_deploy().returncode, 0)
+        self.commit("fleet-handbook", "scripts/pass-runner/fixtures/probe/data.json", '{"ok": true}\n')
+        self.update_runner("check_assembly.py",
+                           "import json, os\nfrom pathlib import Path\n"
+                           "if os.environ.get('TEST_INSTALLED'):\n"
+                           "    data = Path(__file__).parent / 'fixtures' / 'probe' / 'data.json'\n"
+                           "    assert json.loads(data.read_text())['ok'] is True\n")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("self-test failed", self.log.read_text())
+        # The fixtures stay beside the candidate for the self-test; they never enter the published generation.
+        generation = (self.live / ".fleet-deploy-active").resolve()
+        self.assertFalse((generation / "fixtures").exists())
+        self.assertFalse((self.live / "fixtures").exists())
+
     def test_history_lookup_failure_preserves(self):
         self.assertEqual(self.run_deploy().returncode, 0)
         runner = self.live / "review-workspace.py"
