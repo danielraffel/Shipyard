@@ -444,7 +444,7 @@ fn oldest_last_good(cache: &Cache, unread: &[String]) -> Option<DateTime<Utc>> {
         .flatten()
 }
 
-/// One row per (repo, pull request, head, time): the same ledger can be read
+/// One row per (repo, pull request, head, time, reason, intent): the same ledger can be read
 /// twice, as `local` and over ssh, when this host is in the host table.
 fn dedup(rows: Vec<Removal>) -> Vec<Removal> {
     let mut seen = BTreeSet::new();
@@ -455,6 +455,9 @@ fn dedup(rows: Vec<Removal>) -> Vec<Removal> {
                 removal.pr,
                 removal.head.to_ascii_lowercase(),
                 removal.at.clone(),
+                removal.reason.clone(),
+                removal.intent.clone(),
+                removal.void,
             ))
         })
         .collect()

@@ -750,7 +750,7 @@ fn the_unjudged_hold_persists_past_thirty_minutes() {
     let ledger_path = temp.path().join("ledger.json");
     let mut context = mutation_apply_context(&actions, &observation, &ledger_path, &control);
     context.defect_fix = Some(&reading);
-    let refused = defect_fix_refusal_live(&context, &pr);
+    let refused = defect_fix_refusal_live(&context, &pr, &StewardLedger::default());
     assert_eq!(
         refused.and_then(|(token, _)| token).as_deref(),
         Some("defect_fix_ledger_unjudged")
