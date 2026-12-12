@@ -90,6 +90,22 @@ non-main reviewer path exists (fleet-handbook PR 140, parked).
 `shipyard pr --base release/...` prints this before opening and proceeds
 without `--stacked-on`.
 
+Before opening, `shipyard pr` warns about any changed text file GitHub gives
+no per-file patch for. The fleet reviewer reconciles each file's patch, so an
+omission usually blocks its verdict. Generate large files at build time or
+split them. `--refuse-no-patch` stops PR creation when the check finds such a
+file. An unavailable, capped, or incomplete Compare response warns about coverage.
+
+The same Compare response supplies file counts and additions plus deletions.
+`shipyard pr` warns above 4,000 changed lines or 150 changed files.
+Split the PR into changes under about 2,500 changed lines each and within the
+file limit. Use `--refuse-oversize` to stop before opening an oversized PR;
+it also stops when Compare is unavailable, capped, or lacks line counts, since
+the limits are then unverified. In `--json`, `review_limits_exceeded` lists the
+counts and limits, and `size_check_complete` says whether they were verified.
+Compare counts exclude context and diff headers. The check covers only the
+line and file limits; it does not measure diff or per-file byte size.
+
 ## PR stacking and admission
 
 `shipyard pr` requires `--stacked-on <n>` for a non-default base that is not
@@ -109,9 +125,41 @@ A repository's base `.shipyard/config.toml` may carry `[autonomy] mode = "off" |
 
 `KNOBS` in `src/autonomy.rs` classifies every knob into four groups: A safety and restrictions (never lowered), B landing (runs under off), C autonomous acts (a host clamp forces them down), D signals (always run). `shipyard autonomy status --repo OWNER/REPO [--json]` prints, per knob, the group, the explicit value, the mode value, the effective value and its source, from the snapshot the steward's `--apply` pass writes (`<state>/autonomy/<owner>__<repo>.status.json`); it makes no GitHub read. `--all` lists every fleet repository; `--config-file PATH [--merge-queue]` resolves a local config before it merges. Never turn the mode on by hand-editing the base config outside a reviewed pull request. See `docs/autonomy-mode.md`.
 
+The dwell pass pages the configured relay lead for overdue reviewer and
+operator states and for author states without an eligible owner route. It
+trusts an active local registration with a surface. A PR body marker can
+route an author notice when the head branch belongs to the repository and
+the configured cmux route answers. Set `page_lead_from_level` in
+`[auto_merge.dwell]` to choose the first level to page. The default is 3.
+Set it to `0` to disable direct paging. See the
+[overdue pull request behavior](#overdue-pull-requests-and-what-lands-next-shipyard-overdue-shipyard-next)
+for delivery and retry details.
+
+The steward checks the native-arm backstop before probing lead routes. It
+handles at most five pending pages per repository per pass, giving pages
+that have yet to be probed priority over retries. Probes and sends share
+the pass deadline. Both senders check the PR head and base branch. A base
+stall notice also checks the incident's base commit. The steward persists
+the pending page before reserving the send in the shared state directory.
+A restart can retry an unreserved page. A lost acknowledgement keeps the
+attempt reserved. The relay rebuilds legacy queued notices from a current
+steward row and sends dwell notices separately from ordinary events. A
+definitive lead route failure lets an author notice use the relay fallback
+chain. The steward appends one row per new escalation and updates its route
+in place if an owner takes it.
+
 The off switch is a host clamp, on the steward host: `shipyard autonomy off --repo OWNER/REPO --reason "..."` (or `--all`, which also writes the fleet clamp `_all` so repositories added later start clamped) writes `<state>/autonomy/<owner>__<repo>.clamp.json` and a row in `switch.jsonl`, with no GitHub read. From each repository's next steward pass, every group C act is forced to shadow, report, dry-run or off, explicit base keys included (`flake_requeue = "apply"` reads as shadow, `environment_requeue` as off, `--infra-rerun` as shadow); groups A, B and D are untouched, so the sweep, the disarm, holds, landing and signals keep running. The steward re-reads the clamp before each dwell act and each removal, cancel and re-enqueue write (including the `--arm-unqueued` re-arm of an ejected head); infra and transient re-runs keep the pass-start read, and reads that settle an unknown outcome always run. `off` and `resume` run only on the host `[merge_queue] mutation_machine` names and exit 1 elsewhere. Deleting the file does not lift it (the steward binds it at the highest base epoch it has read, never on a pass that read no epoch, and reports `autonomy_clamp_missing`); `shipyard autonomy resume --repo OWNER/REPO --reason "..."` (`--all --yes`; alias `clear`) lifts every manual clamp in that scope, and a higher base `[autonomy] epoch` lifts any. `off` and `resume` hold an exclusive `switch.lock` in that directory, so they never interleave: an `off` sent during a `resume` waits for it and stays in force. A malformed clamp means off. For a repository whose base mode is not off, an open issue labelled `autonomy:off` clamps the pass too. Never use `fleet-repos.txt`, `merge-queue hold` or booting out the tick as an off switch: they stop the sweep and the reviewer. Release workflows and tartci host agents are outside the clamp.
 
 ## Overdue pull requests and what lands next: `shipyard overdue`, `shipyard next`
+
+`shipyard wait pr --state actionable` shows a one-hour repair deadline when its
+next action names a dated review HOLD on the current head. After the deadline,
+the action starts with `repair-deadline-exceeded`. When opening a PR against the
+default branch, `shipyard pr` warns about these overdue HOLDs on open PRs from
+the same session. The open-PR advisory shares a 15-second GitHub read budget
+across listing, deadline checks and fold suggestions. It reports when either
+scan leaves matching PRs unchecked. Follow the existing CI, stack and release guidance for those
+cases.
 
 `shipyard fleet-report [--format md|json] [--hosts-file PATH]` combines the
 steward's per-repository snapshots into one read-only page. It lists all PRs
@@ -1736,6 +1784,9 @@ reviewed high-risk families and `full_required_paths` select full. Medium-risk
 families add only protected-base-declared literal integration/co-failure tests.
 Schema v1 remains accepted as affected-only. Never infer risk from mutable
 head-side policy or use an unknown path to narrow the suite.
+Use `families_file` for a generated TOML file or `families_dir` for regular
+TOML shards. Shipyard reads either source from the authenticated base. Changes
+under the shard directory select the full suite.
 Release-only families under a Debug target require fresh, non-reused,
 same-exact-head evidence no more than 24 hours old from their base-declared
 Release target. The evidence must carry that target's own
@@ -3453,7 +3504,7 @@ from (`WHENCE_SESSION_ID`, then `CLAUDE_CODE_SESSION_ID`, `CODEX_SESSION_ID`,
 shared first-two-component directory families with `pr.fold.noise_paths`
 removed (default `.claude-plugin`, `.agents/skills`, `skills`, `planning`,
 because the version and skill gates force every change to touch them). It is
-advisory; a read failure prints one "Fold check skipped" line.
+advisory and reports when it cannot start or complete the scan.
 `src/app/pr_cmd/fold.rs` owns `shipyard pr --fold <branch>`: it runs before
 trailers and gates, requires a clean tracked tree, resolves a local branch or
 fetches `origin/<branch>`, and cherry-picks (`-x`) the non-merge commits of
@@ -3463,6 +3514,13 @@ fetches `origin/<branch>`, and cherry-picks (`-x`) the non-merge commits of
 starting commit.
 
 When local validation is required, normal `shipyard run`, `shipyard ship`, and
+`shipyard pr` records `deferred_targets` in repository-scoped ship state when
+`--skip-target` removes every selected target. This state has no dispatched
+runs and supplies no validation verdict. `shipyard ship --pr <n> --no-arm`
+from the PR checkout dispatches the eligible targets and replaces the deferred
+marker when execution begins. Use `shipyard ship-state show <n>` to read the
+stored skip reasons.
+
 `shipyard pr` submissions persist their resolved request and exact
 checkout/configuration provenance, ensure the matching-version daemon is live,
 and return after the daemon accepts durable ownership. (`shipyard pr` may
@@ -4092,6 +4150,10 @@ The full token list is in `docs/automated-draining.md`. Each row also carries
 actionable --timeout <s> --json` gives one pull request that answer live and
 returns only when the caller must act or may stop (exit 1 on timeout: nothing
 to do yet). Agents run it before declaring themselves blocked.
+When the actionable wait attributes a failed required check to a repair owner,
+it keeps `actor: author` and names the owner in `action`. See the
+[CI skill](../ci/SKILL.md) for the comment format and fallback behavior.
+
 A required context bound to an app counts that app's check run or its commit
 status (newest wins), as GitHub does: a status created by
 `github-actions[bot]` satisfies a rule bound to GitHub Actions (15368), and a
@@ -4979,7 +5041,10 @@ as before. `shipyard who --contact N` names and probes the cmux address of the s
 that owns PR N (`shipyard owner register|release`; `shipyard relay` delivers
 PR events to it, docs/owner-relay.md; `relay::derive_events` never emits a red `required_check` while the PR is `in_queue`, and an ejection at the same head names the red instead). `shipyard who --pr N` names the host and session (and agent, when
 recorded) behind each
-queue and merge event from the guards' ledgers on every host. `shipyard
+queue and merge event from the guards' ledgers on every host (each at
+`$SHIPYARD_QUEUE_ARMS_LOG` / `$GHAPP_QUEUE_REMOVAL_LOG` when set, as the
+guards write them; a host whose answer lacks the end marker counts as
+unreachable). `shipyard
 review-verdict --pr N [--head SHA] --json` gives the same decision with the
 host taken out (`read_policy_repository_side`: review on for the default
 repositories whatever a host's opt-out says, the rebase carry on unless
@@ -6509,16 +6574,31 @@ GraphQL re-read binds PR head and group head, via `dequeue_under_guard`
 (audit `defect-fix`) under the PR mutation guard, then one comment; ledger
 `doomed_dequeues` (`repo#pr@group`) makes it once per group head, failed
 outcomes retry, `retry_comments` reposts a failed comment.
-`defect_fix_removals.rs`: reads `$XDG_STATE_HOME/shipyard/queue-removals.jsonl`
-(the ghapp queue-removal guard's ledger; `targets[{repo,pr,head}]`) once per
-pass into `StallPass.defect_fix`; a `defect-fix` removal of the exact head
+`defect_fix_removals.rs`: reads the ghapp queue-removal guard's ledger
+(`$GHAPP_QUEUE_REMOVAL_LOG`, else `$XDG_STATE_HOME/shipyard/queue-removals.jsonl`;
+`targets[{repo,pr,head}]`) once per pass into `StallPass.defect_fix`, from
+this host and from every `ssh` host in the machine host table (`read_fleet`,
+hosts in parallel with `shipyard who`'s reader, 20 s each), since the guard
+writes on the host that dequeued while the steward may run elsewhere. A
+remote answer must carry its marker lines and end marker, or it is an error,
+never "no removals". Each row's `host` is set to the source that served it
+(`local` or the ssh target). A `defect-fix` removal of the exact head
 refuses `mutate_pr_with_recovery` for `ArmMergeQueue` (census head before any
 read, live head after revalidation) and drops the row from the native-arm
 backstop's reports; rows read `defect_fix_removed:<reason>`, actor repair.
-Missing file = no record; unreadable = honour `StewardLedger.removal_ledger`
-(last good read) and, within `FRESH_ERROR_MINUTES` (30) of it, hold a head
-whose latest queue removal is after that read (`defect_fix_ledger_unjudged`,
-one queue-state read). The doomed-group dequeue appends its own line.
+Rows never expire; a new head clears one, and a mistaken row is cleared by
+deleting its line on the host the refusal names (`from <host>`).
+A missing local file retains cached local removals as an unreadable source;
+an explicitly readable empty file clears them. Directories and dangling
+symlinks are unreadable, never empty ledgers. Applying ready events persist
+the removal cache and per-source read times just as ticks do.
+A source that cannot be read keeps its own cached
+rows in `StewardLedger.removal_ledger` (per source; the others' rows are this
+pass's), keeps `error` set and does not advance `last_good_at`; for as long
+as the error lasts (no time limit), a head with a non-merge queue removal
+after the oldest last good read of an unread source, or any such removal
+when that source was never read, is held (`defect_fix_ledger_unjudged`, one
+queue-state read). The doomed-group dequeue appends its own line.
 `src/app/merge_steward_cmd/poison_pause.rs` adds a queue pause behind its
 own key, `[base_health] merge_group_pause` (default `dry-run`: reports
 `would_pause` and removes nothing; it removes entries only when it and the

@@ -17,5 +17,5 @@ The pass never arms, enqueues, merges, approves or posts a verdict.
 Run the replay and negative-control suite with:
 
 ```sh
-python3 -I tools/metrics/test_stall_classifier.py
+python3 tools/metrics/test_stall_classifier.py
 ```

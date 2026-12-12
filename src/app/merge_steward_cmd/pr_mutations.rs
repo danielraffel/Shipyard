@@ -148,17 +148,20 @@ pub(super) fn mutate_pr_with_recovery(
     }
 }
 
-/// The live-head check: a `defect-fix` removal of this head, or, while the
-/// removal ledger's read error is fresh, a head that left the queue after
-/// the last good read (one queue-state read).
-fn defect_fix_refusal_live(
+/// The live-head check: a `defect-fix` removal of this head, or, for as long
+/// as a removal ledger source is unreadable, a head that left the queue after
+/// the last good read (one queue-state read). The hold has no time limit: it
+/// lasts while the error does.
+pub(super) fn defect_fix_refusal_live(
     context: &MutationApplyContext<'_>,
     pr: &ObservedPr,
 ) -> Option<(Option<String>, Option<String>)> {
     if let Some(token) = defect_fix_block(context, pr) {
         return Some((Some(token), None));
     }
-    let reading = context.defect_fix.filter(|reading| reading.fresh_error)?;
+    let reading = context
+        .defect_fix
+        .filter(|reading| reading.error.is_some())?;
     match super::native_arm::read_queue_state(
         context.actions,
         &context.observation.repo,

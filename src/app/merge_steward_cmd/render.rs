@@ -106,6 +106,18 @@ pub(super) fn render_report<W: Write>(
             writeln!(stdout, "  ci-health diagnostic: {diagnostic}")
                 .map_err(|error| io_failure(&error))?;
         }
+        if let Some(dwell) = &repo.dwell {
+            for row in &dwell.overdue {
+                if let Some(reason) = &row.page_undelivered {
+                    writeln!(
+                        stdout,
+                        "  page_undelivered #{} level={} {reason}",
+                        row.pr, row.level
+                    )
+                    .map_err(|error| io_failure(&error))?;
+                }
+            }
+        }
         writeln!(
             stdout,
             "  stale-pr-run-wedge policy={} candidates={} receipts={}",

@@ -1,11 +1,15 @@
 //! Defect-fix removals are honoured: the 2026-11-13 Generous-Corp/vellum#406
 //! sequence. The coordinator removed head `ef8a1db2` with reason `defect-fix`
 //! at 17:05:03Z; 40 seconds later the steward enqueued the same head again.
+use std::path::Path;
+
 use chrono::{DateTime, Utc};
 
 use super::*;
 use crate::app::merge_steward_cmd::defect_fix_removals::{self, Cache, Reading};
-use crate::app::merge_steward_cmd::pr_mutations::mutate_pr_with_recovery;
+use crate::app::merge_steward_cmd::pr_mutations::{
+    defect_fix_refusal_live, mutate_pr_with_recovery,
+};
 
 fn at(text: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(text)
@@ -33,11 +37,25 @@ fn the_guard_ledger_is_parsed_defect_fix_only_and_malformed_lines_counted() {
     assert_eq!(skipped, 2, "the non-JSON line and the target with no head");
 }
 
+/// No remote hosts: only the local ledger is read.
+fn read_local_only(path: &Path, cache: &mut Cache, now: DateTime<Utc>) -> Reading {
+    defect_fix_removals::read_fleet_with(&Ok(Vec::new()), path, cache, now, &|_: &str| {
+        Err("no remote host expected".to_owned())
+    })
+}
+
+/// One guard line removing `head` of `owner/repo#pr` for a defect.
+fn removal_line(pr: u64, head: &str, at: &str, host: &str) -> String {
+    format!(
+        r#"{{"at": "{at}", "reason": "defect-fix", "host": "{host}", "targets": [{{"repo": "owner/repo", "pr": {pr}, "head": "{head}"}}]}}"#
+    ) + "\n"
+}
+
 #[test]
 fn a_missing_ledger_is_no_record_and_an_unreadable_one_keeps_the_last_good_read() {
     let temp = tempfile::tempdir().expect("temp");
     let mut cache = Cache::default();
-    let missing = defect_fix_removals::read(
+    let missing = read_local_only(
         &temp.path().join("absent.jsonl"),
         &mut cache,
         at("2026-11-13T17:00:00Z"),
@@ -46,23 +64,297 @@ fn a_missing_ledger_is_no_record_and_an_unreadable_one_keeps_the_last_good_read(
     assert!(missing.removals.is_empty());
     let good = temp.path().join("queue-removals.jsonl");
     fs::write(&good, GUARD_LINES).expect("ledger");
-    let read = defect_fix_removals::read(&good, &mut cache, at("2026-11-13T17:00:00Z"));
+    let read = read_local_only(&good, &mut cache, at("2026-11-13T17:00:00Z"));
     assert_eq!(read.removals.len(), 1);
-    // A directory cannot be read as a file: the last good read is honoured.
+    assert_eq!(
+        read.removals[0].host.as_deref(),
+        Some("local"),
+        "the source, not the line's own host"
+    );
+    // A directory cannot be read as a file: the last good read is honoured,
+    // and the error never lapses into "no removals".
     let unreadable = temp.path().join("dir.jsonl");
     fs::create_dir_all(&unreadable).expect("dir");
-    let fresh = defect_fix_removals::read(&unreadable, &mut cache, at("2026-11-13T17:10:00Z"));
-    assert!(fresh.error.is_some());
-    assert!(fresh.fresh_error, "ten minutes after the last good read");
+    let later = read_local_only(&unreadable, &mut cache, at("2026-11-13T18:00:00Z"));
+    assert!(later.error.is_some());
+    assert_eq!(later.last_good_at, Some(at("2026-11-13T17:00:00Z")));
     assert_eq!(
-        fresh.removals.len(),
+        later.removals.len(),
         1,
         "the cached removal is still honoured"
     );
-    let stale = defect_fix_removals::read(&unreadable, &mut cache, at("2026-11-13T18:00:00Z"));
-    assert!(!stale.fresh_error, "an old error is only logged");
-    assert_eq!(stale.removals.len(), 1);
-    assert!(stale.lines()[0].starts_with("queue-removals ledger unreadable"));
+    assert!(later.lines()[0].starts_with("queue-removals ledger unreadable"));
+}
+
+/// A removal recorded on another host blocks its head here, tagged with the
+/// ssh target that served it.
+#[test]
+fn a_remote_hosts_removal_blocks_its_head() {
+    let temp = tempfile::tempdir().expect("temp");
+    let head = "a".repeat(40);
+    let line = removal_line(7, &head, "2026-12-06T10:00:00Z", "Some-Other-Name");
+    let mut cache = Cache::default();
+    let reading = defect_fix_removals::read_fleet_with(
+        &Ok(vec!["m3".to_owned()]),
+        &temp.path().join("absent.jsonl"),
+        &mut cache,
+        at("2026-12-06T10:01:00Z"),
+        &|target: &str| {
+            assert_eq!(target, "m3");
+            Ok(line.clone())
+        },
+    );
+    assert_eq!(reading.error, None);
+    let removal = reading.blocking("owner/repo", 7, &head).expect("blocked");
+    assert_eq!(removal.host.as_deref(), Some("m3"));
+    assert!(reading.blocking("owner/repo", 7, &"b".repeat(40)).is_none());
+}
+
+/// One dead host: the local ledger and the hosts that answered are still
+/// honoured, the dead host keeps only its own cached rows, `error` stays set
+/// and the last good read does not move.
+#[test]
+fn a_partial_failure_keeps_the_rows_read_and_the_dead_hosts_cached_rows() {
+    let temp = tempfile::tempdir().expect("temp");
+    let local = temp.path().join("queue-removals.jsonl");
+    let (local_head, m3_head, m5_head, m5_new) = (
+        "1".repeat(40),
+        "3".repeat(40),
+        "5".repeat(40),
+        "6".repeat(40),
+    );
+    let targets = || Ok(vec!["m3".to_owned(), "m5".to_owned()]);
+    let mut cache = Cache::default();
+    // A full good read at 10:00: m5 holds one row.
+    let first = defect_fix_removals::read_fleet_with(
+        &targets(),
+        &local,
+        &mut cache,
+        at("2026-12-06T10:00:00Z"),
+        &|target: &str| match target {
+            "m5" => Ok(removal_line(5, &m5_head, "2026-12-06T09:00:00Z", "m5")),
+            _ => Ok(String::new()),
+        },
+    );
+    assert_eq!(first.error, None);
+    // At 11:00 m5 is down; the local ledger and m3 have new rows.
+    fs::write(
+        &local,
+        removal_line(1, &local_head, "2026-12-06T10:30:00Z", "x"),
+    )
+    .expect("local");
+    let second = defect_fix_removals::read_fleet_with(
+        &targets(),
+        &local,
+        &mut cache,
+        at("2026-12-06T11:00:00Z"),
+        &|target: &str| match target {
+            "m3" => Ok(removal_line(3, &m3_head, "2026-12-06T10:40:00Z", "m3")),
+            _ => Err("ssh: connect to host m5 port 22: Operation timed out".to_owned()),
+        },
+    );
+    assert!(
+        second
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("host m5"))
+    );
+    assert!(
+        second.blocking("owner/repo", 1, &local_head).is_some(),
+        "local row"
+    );
+    assert!(
+        second.blocking("owner/repo", 3, &m3_head).is_some(),
+        "m3 row"
+    );
+    assert!(
+        second.blocking("owner/repo", 5, &m5_head).is_some(),
+        "m5 cached row"
+    );
+    assert_eq!(second.last_good_at, Some(at("2026-12-06T10:00:00Z")));
+    assert_eq!(
+        cache.last_good_at.as_deref(),
+        Some("2026-12-06T10:00:00+00:00")
+    );
+    // m3 then loses its row (the line was deleted) while m5 is still down:
+    // m3's row goes, m5's cached row stays.
+    let third = defect_fix_removals::read_fleet_with(
+        &targets(),
+        &local,
+        &mut cache,
+        at("2026-12-06T11:05:00Z"),
+        &|target: &str| match target {
+            "m3" => Ok(String::new()),
+            _ => Err("down".to_owned()),
+        },
+    );
+    assert!(third.blocking("owner/repo", 3, &m3_head).is_none());
+    assert!(third.blocking("owner/repo", 5, &m5_head).is_some());
+    // m5 answers again with a new row: its old row is replaced.
+    let fourth = defect_fix_removals::read_fleet_with(
+        &targets(),
+        &local,
+        &mut cache,
+        at("2026-12-06T11:10:00Z"),
+        &|target: &str| match target {
+            "m5" => Ok(removal_line(5, &m5_new, "2026-12-06T11:01:00Z", "m5")),
+            _ => Ok(String::new()),
+        },
+    );
+    assert_eq!(fourth.error, None);
+    assert!(fourth.blocking("owner/repo", 5, &m5_head).is_none());
+    assert!(fourth.blocking("owner/repo", 5, &m5_new).is_some());
+    assert_eq!(
+        cache.last_good_at.as_deref(),
+        Some("2026-12-06T11:10:00+00:00")
+    );
+}
+
+/// An unreadable host table still reads the local ledger, and keeps every
+/// cached remote row.
+#[test]
+fn an_unreadable_host_table_still_honours_the_local_ledger_and_the_cache() {
+    let temp = tempfile::tempdir().expect("temp");
+    let local = temp.path().join("queue-removals.jsonl");
+    let (local_head, m5_head) = ("1".repeat(40), "5".repeat(40));
+    let mut cache = Cache::default();
+    defect_fix_removals::read_fleet_with(
+        &Ok(vec!["m5".to_owned()]),
+        &local,
+        &mut cache,
+        at("2026-12-06T10:00:00Z"),
+        &|_: &str| Ok(removal_line(5, &m5_head, "2026-12-06T09:00:00Z", "m5")),
+    );
+    fs::write(
+        &local,
+        removal_line(1, &local_head, "2026-12-06T10:30:00Z", "x"),
+    )
+    .expect("local");
+    let reading = defect_fix_removals::read_fleet_with(
+        &Err("machine host config: bad toml".to_owned()),
+        &local,
+        &mut cache,
+        at("2026-12-06T11:00:00Z"),
+        &|_: &str| panic!("no host is read without a host table"),
+    );
+    assert!(reading.error.is_some());
+    assert!(reading.blocking("owner/repo", 1, &local_head).is_some());
+    assert!(reading.blocking("owner/repo", 5, &m5_head).is_some());
+    assert_eq!(reading.last_good_at, Some(at("2026-12-06T10:00:00Z")));
+}
+
+/// The same ledger read twice (as `local` and over ssh, when this host is in
+/// the host table) yields one row per removal; rows from different hosts
+/// are joined.
+#[test]
+fn rows_from_every_host_are_joined_and_duplicates_dropped() {
+    let temp = tempfile::tempdir().expect("temp");
+    let local = temp.path().join("queue-removals.jsonl");
+    let shared = removal_line(1, &"1".repeat(40), "2026-12-06T10:00:00Z", "m3");
+    fs::write(&local, &shared).expect("local");
+    let mut cache = Cache::default();
+    let reading = defect_fix_removals::read_fleet_with(
+        &Ok(vec!["m3".to_owned(), "m5".to_owned()]),
+        &local,
+        &mut cache,
+        at("2026-12-06T10:01:00Z"),
+        &|target: &str| match target {
+            "m3" => Ok(shared.clone()),
+            _ => Ok(removal_line(
+                2,
+                &"2".repeat(40),
+                "2026-12-06T10:00:00Z",
+                "m5",
+            )),
+        },
+    );
+    assert_eq!(reading.error, None);
+    assert_eq!(reading.removals.len(), 2, "{:?}", reading.removals);
+}
+
+/// A steward ledger written before per-source times still loads, and its
+/// last good read stands in for every source's.
+#[test]
+fn a_cache_from_before_per_source_times_still_loads() {
+    let cache: Cache = serde_json::from_str(
+        r#"{"last_good_at": "2026-12-06T10:00:00+00:00", "removals": [{"repo": "owner/repo", "pr": 5, "head": "5555", "reason": "defect-fix", "at": "2026-12-06T09:00:00Z", "host": "Daniels-M5-Studio"}]}"#,
+    )
+    .expect("old cache shape");
+    assert!(cache.host_last_good_at.is_empty());
+    let temp = tempfile::tempdir().expect("temp");
+    let mut cache = cache;
+    let reading = defect_fix_removals::read_fleet_with(
+        &Ok(vec!["m5".to_owned()]),
+        &temp.path().join("absent.jsonl"),
+        &mut cache,
+        at("2026-12-06T11:00:00Z"),
+        &|_: &str| Err("down".to_owned()),
+    );
+    assert!(reading.blocking("owner/repo", 5, "5555").is_some());
+    assert_eq!(reading.last_good_at, Some(at("2026-12-06T10:00:00Z")));
+    // A later pass keeps that time for m5; a host added since, never read,
+    // has no last good read.
+    let later = defect_fix_removals::read_fleet_with(
+        &Ok(vec!["m1".to_owned(), "m5".to_owned()]),
+        &temp.path().join("absent.jsonl"),
+        &mut cache,
+        at("2026-12-06T11:05:00Z"),
+        &|target: &str| match target {
+            "m1" => Ok(String::new()),
+            _ => Err("down".to_owned()),
+        },
+    );
+    assert_eq!(later.last_good_at, Some(at("2026-12-06T10:00:00Z")));
+    let added = defect_fix_removals::read_fleet_with(
+        &Ok(vec!["m5".to_owned(), "m9".to_owned()]),
+        &temp.path().join("absent.jsonl"),
+        &mut cache,
+        at("2026-12-06T11:10:00Z"),
+        &|target: &str| match target {
+            "m5" => Ok(String::new()),
+            _ => Err("down".to_owned()),
+        },
+    );
+    assert!(added.error.is_some());
+    assert_eq!(added.last_good_at, None, "m9 was never read");
+}
+
+/// The ledger path is resolved as the guard resolves it.
+#[test]
+fn the_ledger_path_follows_the_guards_variables() {
+    let env = |pairs: &'static [(&'static str, &'static str)]| {
+        move |key: &str| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| std::ffi::OsString::from(value))
+        }
+    };
+    let path = |pairs| defect_fix_removals::ledger_path_from(env(pairs));
+    assert_eq!(
+        path(&[("HOME", "/h")]),
+        Path::new("/h/.local/state/shipyard/queue-removals.jsonl")
+    );
+    assert_eq!(
+        path(&[("HOME", "/h"), ("XDG_STATE_HOME", "")]),
+        Path::new("/h/.local/state/shipyard/queue-removals.jsonl")
+    );
+    assert_eq!(
+        path(&[("HOME", "/h"), ("XDG_STATE_HOME", "/s")]),
+        Path::new("/s/shipyard/queue-removals.jsonl")
+    );
+    assert_eq!(
+        path(&[
+            ("HOME", "/h"),
+            ("XDG_STATE_HOME", "/s"),
+            ("GHAPP_QUEUE_REMOVAL_LOG", "/x/removals.jsonl")
+        ]),
+        Path::new("/x/removals.jsonl")
+    );
+    assert_eq!(
+        path(&[("HOME", "/h"), ("GHAPP_QUEUE_REMOVAL_LOG", "")]),
+        Path::new("/h/.local/state/shipyard/queue-removals.jsonl")
+    );
 }
 
 #[test]
@@ -70,7 +362,6 @@ fn a_fresh_error_holds_only_a_head_removed_since_the_last_good_read() {
     let reading = Reading {
         error: Some("EIO".to_owned()),
         last_good_at: Some(at("2026-11-13T17:00:00Z")),
-        fresh_error: true,
         ..Reading::default()
     };
     let head = "e".repeat(40);
@@ -90,13 +381,31 @@ fn a_fresh_error_holds_only_a_head_removed_since_the_last_good_read() {
         &queue("2026-11-13T16:00:00Z"),
         &head
     ));
-    let stale = Reading {
-        fresh_error: false,
-        ..reading
+}
+
+#[test]
+fn an_unreadable_configured_host_fails_closed_without_a_prior_good_read() {
+    let reading = Reading {
+        error: Some("host m5studio: unreachable".to_owned()),
+        ..Reading::default()
     };
+    let head = "e".repeat(40);
+    let queue = serde_json::json!({"data": {"repository": {"pullRequest": {
+        "timelineItems": {"nodes": [{
+            "__typename": "RemovedFromMergeQueueEvent",
+            "createdAt": "2026-12-06T14:55:49Z",
+            "beforeCommit": {"oid": head}
+        }]}
+    }}}});
+    assert!(defect_fix_removals::unjudgeable(&reading, &queue, &head));
+    // A head never removed from the queue is judged: one dead host with no
+    // prior good read does not hold every admission.
+    let never_removed = serde_json::json!({"data": {"repository": {"pullRequest": {
+        "timelineItems": {"nodes": []}
+    }}}});
     assert!(!defect_fix_removals::unjudgeable(
-        &stale,
-        &queue("2026-11-13T17:05:03Z"),
+        &reading,
+        &never_removed,
         &head
     ));
 }
@@ -109,7 +418,6 @@ fn a_fresh_error_holds_a_head_removed_from_a_merge_group() {
     let reading = Reading {
         error: Some("EIO".to_owned()),
         last_good_at: Some(at("2026-11-13T17:00:00Z")),
-        fresh_error: true,
         ..Reading::default()
     };
     let head = "e".repeat(40);
@@ -163,7 +471,7 @@ fn a_defect_fix_removal_refuses_re_enqueue_of_that_head_and_a_new_head_proceeds(
     )
     .expect("append");
     let mut cache = Cache::default();
-    let reading = defect_fix_removals::read(&ledger_file, &mut cache, at("2026-11-13T17:05:43Z"));
+    let reading = read_local_only(&ledger_file, &mut cache, at("2026-11-13T17:05:43Z"));
     let control = mutation_control(&temp, "studio", "studio");
     let ledger_path = temp.path().join("ledger.json");
     let mut context = mutation_apply_context(&actions, &observation, &ledger_path, &control);
@@ -246,4 +554,74 @@ fn a_refused_row_reads_defect_fix_removed_with_the_repair_lane_next() {
             .as_deref()
             .is_some_and(|detail| detail.contains("from m3: doomed group"))
     );
+}
+
+/// While a host stays unreadable the live check keeps holding a head
+/// removed from the queue after the last good read, an hour later as much as
+/// a minute later: the hold does not lapse after 30 minutes.
+#[cfg(unix)]
+#[test]
+fn the_unjudged_hold_persists_past_thirty_minutes() {
+    let temp = tempfile::tempdir().expect("temp");
+    let pr = ready_pr();
+    let removed_at = (Utc::now() - chrono::Duration::minutes(50)).to_rfc3339();
+    let queue = serde_json::json!({"data": {"repository": {"pullRequest": {"timelineItems": {"nodes": [
+        {"__typename": "RemovedFromMergeQueueEvent", "reason": "manual",
+         "createdAt": removed_at, "beforeCommit": {"oid": pr.fact.head_sha}}
+    ]}}}}});
+    let actions = fake_gh(
+        &temp,
+        &format!(
+            "case \"$*\" in *graphql*) printf '%s' '{queue}'; exit 0;; esac\necho unexpected >&2\nexit 2"
+        ),
+    );
+    let observation = observation_for(pr.clone(), true);
+    let reading = Reading {
+        error: Some("host m5: ssh: connect timed out".to_owned()),
+        last_good_at: Some(Utc::now() - chrono::Duration::minutes(90)),
+        ..Reading::default()
+    };
+    let control = mutation_control(&temp, "studio", "studio");
+    let ledger_path = temp.path().join("ledger.json");
+    let mut context = mutation_apply_context(&actions, &observation, &ledger_path, &control);
+    context.defect_fix = Some(&reading);
+    let refused = defect_fix_refusal_live(&context, &pr);
+    assert_eq!(
+        refused.and_then(|(token, _)| token).as_deref(),
+        Some("defect_fix_ledger_unjudged")
+    );
+}
+
+#[test]
+fn a_disappeared_local_ledger_keeps_known_removals_until_an_explicit_empty_read() {
+    let temp = tempfile::tempdir().expect("temp");
+    let path = temp.path().join("removals");
+    let mut cache = Cache::default();
+    let now = at("2026-12-06T10:00:00Z");
+    fs::write(
+        &path,
+        removal_line(7, &"a".repeat(40), &now.to_rfc3339(), "local"),
+    )
+    .expect("row");
+    read_local_only(&path, &mut cache, now);
+    let saved = cache.clone();
+    fs::remove_file(&path).expect("remove");
+    let missing = read_local_only(&path, &mut cache, now + chrono::Duration::minutes(1));
+    assert!(missing.error.is_some());
+    assert_eq!(cache, saved);
+    assert!(missing.blocking("owner/repo", 7, &"a".repeat(40)).is_some());
+    fs::write(&path, "").expect("explicit clear");
+    let cleared = read_local_only(&path, &mut cache, now + chrono::Duration::minutes(2));
+    assert!(cleared.error.is_none());
+    assert!(cleared.removals.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_local_ledger_is_unreadable_even_without_cached_rows() {
+    let temp = tempfile::tempdir().expect("temp");
+    let path = temp.path().join("removals");
+    std::os::unix::fs::symlink(temp.path().join("missing"), &path).expect("symlink");
+    let reading = read_local_only(&path, &mut Cache::default(), Utc::now());
+    assert!(reading.error.is_some());
 }

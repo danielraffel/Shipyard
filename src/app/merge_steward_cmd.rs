@@ -2485,6 +2485,17 @@ pub(super) fn pr_next_action_snapshot(
     repo: &str,
     number: u64,
 ) -> Result<Value, String> {
+    pr_next_action_snapshot_for_base(actions, state_dir, global_dir, repo, number, None)
+}
+
+pub(super) fn pr_next_action_snapshot_for_base(
+    actions: &GitHubActions,
+    state_dir: &Path,
+    global_dir: &Path,
+    repo: &str,
+    number: u64,
+    expected_base: Option<&str>,
+) -> Result<Value, String> {
     let row = gh_json(
         actions,
         &[
@@ -2528,6 +2539,9 @@ pub(super) fn pr_next_action_snapshot(
         "baseRefName": base,
         "default_branch": default_branch,
     });
+    if expected_base.is_some_and(|expected| base != expected) {
+        return Ok(snapshot);
+    }
     let pre_admission = match state.as_str() {
         "MERGED" => Some((
             "merged".to_owned(),
@@ -2555,8 +2569,13 @@ pub(super) fn pr_next_action_snapshot(
         return Ok(snapshot);
     }
     let observation = observation::observe_pull_request(actions, &settings, &base, &row)?;
-    let (pr, merge_state, required_contexts, errors) =
+    let (mut pr, merge_state, required_contexts, errors) =
         single_pr_dry_run(actions, state_dir, global_dir, &observation, number)?;
+    match next_action::red_after_repair(actions, &observation, &pr) {
+        Ok(Some(advice)) => pr.blocked.next_action = Some(advice),
+        Ok(None) => {}
+        Err(status) => snapshot["repair_comment_read"] = json!(status),
+    }
     let actionable = pr
         .blocked
         .next_action

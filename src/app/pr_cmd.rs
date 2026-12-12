@@ -15,6 +15,7 @@ use crate::gh::{GhAuthPolicy, GhClient, GhSupervision};
 use crate::paths::RuntimePaths;
 use crate::pr_fold;
 use crate::pr_next_steps::NextSteps;
+use crate::writer_domain_lease::LeasedStderr;
 
 mod fold;
 
@@ -38,6 +39,8 @@ pub(super) struct PrCommandArgs {
     /// `--stacked-on <n>`: the author intends a pull request stacked on open
     /// pull request `n`, whose head branch is the non-default base.
     pub(super) stacked_on: Option<u64>,
+    pub(super) refuse_no_patch: bool,
+    pub(super) refuse_oversize: bool,
     pub(super) skip_targets: Vec<String>,
     /// Opt-in targets to validate in addition to the default set.
     pub(super) targets: Vec<String>,
@@ -406,13 +409,16 @@ pub(super) fn pr_command<W: Write>(
     json_mode: bool,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
+    // Keep PR preparation messages out of the JSON envelope from ship.
+    let mut progress = LeasedStderr;
+    let mut messages: &mut dyn Write = if json_mode { &mut progress } else { stdout };
     // `clone_into(&mut args.base)` would alias-violate because the source
     // slice points INTO args.base; introduce a temporary to decouple.
     let normalized = normalize_base(&args.base).to_owned();
     args.base = normalized;
 
     // Before ANY side effect — no trailer, no bump, no push, no pull request.
-    stacked_base_guard(&args, config, cwd, stdout)?;
+    stacked_base_guard(&args, config, cwd, &mut messages)?;
     if let Some(parent) = args.stacked_on {
         verify_stacked_parent(config, cwd, parent, &args.base)?;
         let note = stacked_body_note(
@@ -452,14 +458,14 @@ pub(super) fn pr_command<W: Write>(
             .map_err(|error| CliFailure::new(2, format!("--fold: {error}")))?;
         for branch in folded {
             writeln!(
-                stdout,
+                messages,
                 "▸ Folded {}: {} commit(s) picked, {} already here, {} version bump(s) left behind",
                 branch.branch, branch.picked, branch.skipped_present, branch.skipped_bumps
             )
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
         }
         writeln!(
-            stdout,
+            messages,
             "▸ Close the folded branches' pull requests once this one merges; their commits ride here."
         )
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
@@ -470,7 +476,7 @@ pub(super) fn pr_command<W: Write>(
         let added = append_trailers_to_tip(cwd, &trailers)
             .map_err(|error| CliFailure::new(2, error.to_string()))?;
         for trailer in added {
-            writeln!(stdout, "▸ Added trailer: {trailer}")
+            writeln!(messages, "▸ Added trailer: {trailer}")
                 .map_err(|error| CliFailure::new(1, error.to_string()))?;
         }
     }
@@ -488,17 +494,17 @@ pub(super) fn pr_command<W: Write>(
         .as_deref()
         .map_or_else(|| PathBuf::from("python3"), Path::to_path_buf);
 
-    warn_missing_release_bot_token(stdout, cwd, config);
-    print_fold_suggestions(stdout, cwd, config, &args.base);
+    warn_missing_release_bot_token(&mut messages, cwd, config);
+    print_open_pr_advice(&mut messages, cwd, config, &args.base, runtime_paths);
     if let Some(gates) = &gates {
-        run_skill_sync(stdout, &python, gates, &repo_root, &args.base)?;
+        run_skill_sync(&mut messages, &python, gates, &repo_root, &args.base)?;
         // Version numbers are assigned by the single writer after the merge.
         // Keep the gate as a read-only check so this command can never create a
         // competing version commit on an author branch.
-        run_version_bump(stdout, &python, gates, &repo_root, &args)?;
+        run_version_bump(&mut messages, &python, gates, &repo_root, &args)?;
     } else {
         writeln!(
-            stdout,
+            messages,
             "▸ Skill-sync and version-bump gates skipped: this repository sets validation.pr_gates = false"
         )
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
@@ -510,48 +516,75 @@ pub(super) fn pr_command<W: Write>(
     if args.explicit_arm
         && let Some(warning) = next_steps.arm_warning()
     {
-        if json_mode {
-            let _ = crate::writer_domain_lease::write_stderr(format_args!("{warning}"));
-        } else {
-            writeln!(stdout, "{warning}").map_err(|error| CliFailure::new(1, error.to_string()))?;
-        }
+        writeln!(messages, "{warning}").map_err(|error| CliFailure::new(1, error.to_string()))?;
     }
-    writeln!(stdout, "▸ Handing off to `shipyard ship`")
+    writeln!(messages, "▸ Handing off to `shipyard ship`")
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
     ship_command(
-        ShipCommandArgs {
-            pr: None,
-            base: args.base,
-            auto_create_base: None,
-            no_warm: false,
-            resume_from: None,
-            merge_command: None,
-            merge_result: None,
-            gh_command: None,
-            pr_snapshot_file: None,
-            allow_unreachable_targets: args.allow_unreachable_targets,
-            allow_fleet_epoch_drift: args.allow_fleet_epoch_drift,
-            allow_unserved_lanes: args.allow_unserved_lanes.clone(),
-            allow_unreachable_triggers: args.allow_unreachable_triggers.clone(),
-            skip_landability: args.skip_landability,
-            skip_targets: args.skip_targets,
-            targets: args.targets,
-            adopt_head: args.adopt_head,
-            steward_handoff,
-            invocation: ShipInvocation::PrCommand,
-            foreground: false,
-            arm_auto_merge: args.arm_auto_merge,
-            leave_unarmed: args.arm_auto_merge.leaves_unarmed(),
-            body_append: args.body_append,
-            stacked_on: args.stacked_on,
-            next_steps: Some(next_steps),
-        },
+        ship_command_args(args, steward_handoff, next_steps),
         config,
         cwd,
         runtime_paths,
         json_mode,
         stdout,
     )
+}
+
+/// The `gh` binary override `shipyard pr` hands to `shipyard ship`: always none
+/// in production, so `gh` resolves from the configured auth. Tests that drive
+/// the whole `shipyard pr` command through the CLI dispatcher set a fake `gh`
+/// per thread (a configured ambient `gh` must be a native executable, which a
+/// scripted stub is not).
+#[cfg(not(test))]
+fn handoff_gh_command() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_HANDOFF_GH: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn handoff_gh_command() -> Option<PathBuf> {
+    TEST_HANDOFF_GH.with(|gh| gh.borrow().clone())
+}
+
+/// The `shipyard ship` arguments `shipyard pr` hands off with. Kept separate so a
+/// test can prove every CLI flag reaches the production ship invocation.
+fn ship_command_args(
+    args: PrCommandArgs,
+    steward_handoff: Option<super::ship_cmd::ShipStewardHandoff>,
+    next_steps: NextSteps,
+) -> ShipCommandArgs {
+    ShipCommandArgs {
+        pr: None,
+        base: args.base,
+        auto_create_base: None,
+        no_warm: false,
+        resume_from: None,
+        merge_command: None,
+        merge_result: None,
+        gh_command: handoff_gh_command(),
+        pr_snapshot_file: None,
+        allow_unreachable_targets: args.allow_unreachable_targets,
+        allow_fleet_epoch_drift: args.allow_fleet_epoch_drift,
+        allow_unserved_lanes: args.allow_unserved_lanes,
+        allow_unreachable_triggers: args.allow_unreachable_triggers,
+        skip_landability: args.skip_landability,
+        skip_targets: args.skip_targets,
+        targets: args.targets,
+        adopt_head: args.adopt_head,
+        steward_handoff,
+        invocation: ship_invocation(args.refuse_no_patch, args.refuse_oversize),
+        foreground: false,
+        arm_auto_merge: args.arm_auto_merge,
+        leave_unarmed: args.arm_auto_merge.leaves_unarmed(),
+        body_append: args.body_append,
+        stacked_on: args.stacked_on,
+        next_steps: Some(next_steps),
+    }
 }
 
 /// Read-only: how the base admits an approved head, for the next-steps block.
@@ -657,18 +690,22 @@ fn run_skill_sync<W: Write>(
 ) -> Result<(), CliFailure> {
     writeln!(stdout, "▸ Skill-sync check")
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
-    let skill_status = Command::new(python)
+    let skill_output = Command::new(python)
         .arg(&gates.skill_sync)
         .args(["--base", &format!("origin/{base}")])
         .arg("--config")
         .arg(&gates.versioning_config)
         .arg("--mode=report")
         .current_dir(repo_root)
-        .status()
+        .output()
         .map_err(|error| CliFailure::new(1, format!("failed to run skill-sync gate: {error}")))?;
-    if !skill_status.success() {
+    stdout
+        .write_all(&skill_output.stdout)
+        .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    let _ = LeasedStderr.write_all(&skill_output.stderr);
+    if !skill_output.status.success() {
         return Err(CliFailure::new(
-            status_code(skill_status.code()),
+            status_code(skill_output.status.code()),
             "skill-sync gate failed. Update the listed SKILL.md(s) or add a `Skill-Update: skip skill=<name> reason=\"...\"` trailer on the tip commit, then retry.",
         ));
     }
@@ -698,9 +735,7 @@ fn run_version_bump<W: Write>(
             .write_all(&version_output.stdout)
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
     }
-    if !version_output.stderr.is_empty() {
-        eprint!("{}", String::from_utf8_lossy(&version_output.stderr));
-    }
+    let _ = LeasedStderr.write_all(&version_output.stderr);
     if !version_output.status.success() {
         return Err(CliFailure::new(
             status_code(version_output.status.code()),
@@ -943,29 +978,87 @@ fn warn_missing_release_bot_token<W: Write>(stdout: &mut W, cwd: &Path, config: 
     }
 }
 
-/// Name open pull requests from this agent session that could ship with this
-/// one. Advisory: any failure prints one line and the command continues.
-fn print_fold_suggestions<W: Write>(stdout: &mut W, cwd: &Path, config: &LoadedConfig, base: &str) {
-    let Some(session) = pr_fold::current_session(|name| std::env::var(name).ok()) else {
-        return;
-    };
-    let lines = match fold_suggestions(cwd, config, base, &session) {
-        Ok(suggestions) => pr_fold::render(&suggestions),
-        Err(error) => vec![format!("▸ Fold check skipped: {error}")],
-    };
-    for line in lines {
-        let _ = writeln!(stdout, "{line}");
-    }
-}
-
-fn fold_suggestions(
+/// Diagnose the current agent's open pull requests before opening another.
+fn print_open_pr_advice<W: Write>(
+    messages: &mut W,
     cwd: &Path,
     config: &LoadedConfig,
     base: &str,
+    paths: &RuntimePaths,
+) {
+    let Some(session) = pr_fold::current_session(|name| std::env::var(name).ok()) else {
+        return;
+    };
+    let mut warn = |line: &str| {
+        let _ = writeln!(messages, "{line}");
+    };
+    let actions = crate::cloud::GitHubActions::from_loaded_config(cwd, config);
+    if let Err(error) = open_pr_advice(actions, cwd, config, base, paths, &session, &mut warn) {
+        warn(&format!("▸ Open PR check skipped: {error}"));
+    }
+}
+
+pub(super) fn open_pr_advice(
+    actions: crate::cloud::GitHubActions,
+    cwd: &Path,
+    config: &LoadedConfig,
+    base: &str,
+    paths: &RuntimePaths,
     session: &str,
-) -> Result<Vec<pr_fold::FoldSuggestion>, String> {
+    warn: &mut impl FnMut(&str),
+) -> Result<(), String> {
     let repo = detect_repo_from_remote(cwd, None).ok_or("no GitHub origin remote")?;
     let branch = git_output(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let deadline = std::time::Instant::now() + PR_ADVICE_TIME_LIMIT;
+    let actions = actions.with_absolute_deadline(deadline);
+    let read = |path: String| -> Result<Value, String> {
+        let raw = actions
+            .run_gh(&["api".to_owned(), path])
+            .map_err(|error| error.to_string())?;
+        serde_json::from_str(&raw).map_err(|error| error.to_string())
+    };
+    let raw = actions
+        .run_gh(&[
+            "api".to_owned(),
+            open_prs_endpoint(&repo, base),
+            "--paginate".to_owned(),
+            "--slurp".to_owned(),
+        ])
+        .map_err(|error| error.to_string())?;
+    let pages: Vec<Value> = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    if pages.iter().any(|page| !page.is_array()) {
+        return Err("open PR list is not an array of pages".to_owned());
+    }
+    let open: Vec<_> = pages.iter().flat_map(pr_fold::parse_open_prs).collect();
+    let overdue = repair_deadline_candidates(&open, session, chrono::Utc::now());
+    let default_base = pages
+        .iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .find_map(|pr| {
+            pr.pointer("/base/repo/default_branch")
+                .and_then(Value::as_str)
+        });
+    if default_base == Some(base) {
+        warn_overdue_repairs(
+            &repo,
+            &overdue,
+            || std::time::Instant::now() >= deadline,
+            |number| {
+                super::merge_steward_cmd::pr_next_action_snapshot_for_base(
+                    &actions,
+                    &paths.state_dir,
+                    &paths.global_dir,
+                    &repo,
+                    number,
+                    Some(base),
+                )
+            },
+            warn,
+        );
+    } else if default_base.is_none() && !overdue.is_empty() {
+        warn("▸ Repair deadline scan incomplete. The repository default branch is unavailable.");
+    }
     let noise: Vec<String> = config
         .get(pr_fold::NOISE_CONFIG_KEY)
         .and_then(toml::Value::as_array)
@@ -990,34 +1083,275 @@ fn fold_suggestions(
     )?;
     let here = pr_fold::families(diff.lines(), &noise);
     if here.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let actions = crate::cloud::GitHubActions::from_loaded_config(cwd, config);
-    let read = |path: String| -> Result<Value, String> {
-        let raw = actions
-            .run_gh(&["api".to_owned(), path])
-            .map_err(|error| error.to_string())?;
-        serde_json::from_str(&raw).map_err(|error| error.to_string())
-    };
-    let open = pr_fold::parse_open_prs(&read(format!(
-        "repos/{repo}/pulls?state=open&base={base}&per_page=100"
-    ))?);
     let candidates = pr_fold::session_candidates(&open, session, &branch, chrono::Utc::now());
+    print_fold_advice(&here, &candidates, &repo, &noise, &read, warn);
+    Ok(())
+}
+
+fn print_fold_advice(
+    here: &std::collections::BTreeSet<String>,
+    candidates: &[&pr_fold::OpenPr],
+    repo: &str,
+    noise: &[String],
+    read: &impl Fn(String) -> Result<Value, String>,
+    warn: &mut impl FnMut(&str),
+) {
     let mut with_families = Vec::new();
-    for pr in candidates {
-        let files = read(format!(
+    for pr in candidates.iter().take(PR_ADVICE_PR_LIMIT) {
+        let Ok(files) = read(format!(
             "repos/{repo}/pulls/{}/files?per_page=100",
             pr.number
-        ))?;
+        )) else {
+            break;
+        };
         let names: Vec<&str> = files
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|file| file.get("filename").and_then(Value::as_str))
             .collect();
-        with_families.push((pr, pr_fold::families(names, &noise)));
+        with_families.push((*pr, pr_fold::families(names, noise)));
     }
-    Ok(pr_fold::suggestions(&here, &with_families))
+    for line in pr_fold::render(&pr_fold::suggestions(here, &with_families)) {
+        warn(&line);
+    }
+    if with_families.len() < candidates.len() {
+        warn("▸ Fold scan incomplete. The other matching PRs were not checked.");
+    }
+}
+
+fn open_prs_endpoint(repo: &str, base: &str) -> String {
+    let base = crate::pr::url_encode(base);
+    format!("repos/{repo}/pulls?state=open&base={base}&per_page=100")
+}
+
+fn repair_deadline_candidates<'a>(
+    open: &'a [pr_fold::OpenPr],
+    session: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<&'a pr_fold::OpenPr> {
+    let mut older: Vec<_> = open
+        .iter()
+        .filter(|pr| pr.session.as_deref() == Some(session))
+        .filter(|pr| now - pr.created_at > chrono::Duration::hours(1))
+        .collect();
+    older.sort_by_key(|pr| (pr.created_at, pr.number));
+    older.dedup_by_key(|pr| pr.number);
+    older
+}
+
+const PR_ADVICE_PR_LIMIT: usize = 8;
+const PR_ADVICE_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn warn_overdue_repairs(
+    repo: &str,
+    candidates: &[&pr_fold::OpenPr],
+    expired: impl Fn() -> bool,
+    snapshot: impl Fn(u64) -> Result<Value, String>,
+    warn: &mut impl FnMut(&str),
+) {
+    for pr in candidates.iter().take(PR_ADVICE_PR_LIMIT) {
+        if expired() {
+            warn("▸ Repair deadline scan incomplete. GitHub read time limit reached.");
+            return;
+        }
+        let snapshot = snapshot(pr.number);
+        if expired() {
+            warn("▸ Repair deadline scan incomplete. GitHub read time limit reached.");
+            return;
+        }
+        match snapshot {
+            Ok(snapshot) => {
+                if let Some(warning) = repair_deadline_warning(repo, pr.number, &snapshot) {
+                    warn(&warning);
+                }
+            }
+            Err(_) => warn(&format!(
+                "▸ Repair deadline unavailable for https://github.com/{repo}/pull/{}.",
+                pr.number
+            )),
+        }
+    }
+    if candidates.len() > PR_ADVICE_PR_LIMIT {
+        warn(&format!(
+            "▸ Repair deadline scan incomplete. Checked the oldest {PR_ADVICE_PR_LIMIT} matching PRs."
+        ));
+    }
+}
+
+pub(super) fn repair_deadline_warning(repo: &str, number: u64, snapshot: &Value) -> Option<String> {
+    use super::merge_steward_cmd::next_action::REPAIR_DEADLINE_EXCEEDED;
+
+    let action = snapshot.pointer("/next_action/action")?.as_str()?;
+    if snapshot.get("state")?.as_str()? != "OPEN"
+        || !snapshot.get("blocked_on")?.as_str()?.starts_with("held:")
+        || snapshot.pointer("/next_action/actor")?.as_str()? != "repair"
+        || !action.starts_with(REPAIR_DEADLINE_EXCEEDED)
+    {
+        return None;
+    }
+    Some(format!(
+        "▸ https://github.com/{repo}/pull/{number} {action}"
+    ))
+}
+
+#[derive(Debug, serde::Serialize)]
+struct NoPatchFile<'a> {
+    filename: &'a str,
+    additions: u64,
+    deletions: u64,
+}
+
+/// Flag a missing or null patch only when GitHub supplies a status and all
+/// three line counts. Removed files are exempt. Zero changes, additions, and
+/// deletions on an added or modified file are treated as binary.
+fn no_patch_file(file: &Value) -> Result<Option<NoPatchFile<'_>>, ()> {
+    match file.get("patch") {
+        Some(Value::String(_)) => return Ok(None),
+        None | Some(Value::Null) => {}
+        Some(_) => return Err(()),
+    }
+    let status = file.get("status").and_then(Value::as_str).ok_or(())?;
+    let changes = file.get("changes").and_then(Value::as_u64).ok_or(())?;
+    let additions = file.get("additions").and_then(Value::as_u64).ok_or(())?;
+    let deletions = file.get("deletions").and_then(Value::as_u64).ok_or(())?;
+    if status == "removed"
+        || (matches!(status, "added" | "modified") && (changes, additions, deletions) == (0, 0, 0))
+    {
+        return Ok(None);
+    }
+    Ok(Some(NoPatchFile {
+        filename: file.get("filename").and_then(Value::as_str).ok_or(())?,
+        additions,
+        deletions,
+    }))
+}
+
+// The fleet-handbook scripts/pass-runner/review-workspace.py sets these limits.
+// Additions and deletions exclude diff headers and context.
+const REVIEW_LINE_LIMIT: u64 = 4_000;
+const REVIEW_FILE_LIMIT: u64 = 150;
+
+#[derive(Default)]
+pub(super) struct PrCompareCheck {
+    pub(super) no_patch_files: Vec<Value>,
+    pub(super) no_patch_check_complete: bool,
+    /// True only when every changed file was returned with both line counts,
+    /// so the limits are established rather than merely not seen exceeded.
+    pub(super) size_check_complete: bool,
+    pub(super) oversize: Vec<ReviewLimitExceeded>,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct ReviewLimitExceeded {
+    unit: &'static str,
+    actual: u64,
+    limit: u64,
+}
+
+fn ship_invocation(refuse_no_patch: bool, refuse_oversize: bool) -> ShipInvocation {
+    ShipInvocation::PrCommand {
+        refuse_no_patch,
+        refuse_oversize,
+    }
+}
+
+pub(super) fn check_pr_patches(
+    repo: &str,
+    base: &str,
+    head: &str,
+    read: impl FnOnce(&[String]) -> Result<String, String>,
+    mut warn: impl FnMut(&str),
+) -> PrCompareCheck {
+    // GitHub includes files only on the first compare page. Request a single
+    // commit on that page since paging retrieves commits, not more files.
+    let base = crate::required_check_policy::encode_path_segment(base);
+    let path = format!("repos/{repo}/compare/{base}...{head}?per_page=1&page=1");
+    let response = read(&["api".to_owned(), path])
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|error| error.to_string()));
+    let files = match response
+        .as_ref()
+        .map(|value| value.get("files").and_then(Value::as_array))
+    {
+        Ok(Some(files)) => files,
+        result => {
+            let detail = result
+                .err()
+                .map_or("response omitted the files array", String::as_str);
+            warn(&format!(
+                "warning: could not check GitHub per-file patches: {detail}"
+            ));
+            return PrCompareCheck::default();
+        }
+    };
+
+    let complete = files.len() < 300;
+    if !complete {
+        warn(
+            "warning: GitHub compare returned the 300-file cap; the per-file patch check could not see all changed files.",
+        );
+    }
+    let mut unclassified = 0;
+    let mut missing = Vec::new();
+    let mut changed_lines = 0_u64;
+    let mut unknown_counts = 0;
+    for file in files {
+        for key in ["additions", "deletions"] {
+            if let Some(count) = file.get(key).and_then(Value::as_u64) {
+                changed_lines = changed_lines.saturating_add(count);
+            } else {
+                unknown_counts += 1;
+            }
+        }
+        match no_patch_file(file) {
+            Ok(Some(finding)) => missing.push(finding),
+            Ok(None) => {}
+            Err(()) => unclassified += 1,
+        }
+    }
+    if unclassified != 0 {
+        warn(&format!(
+            "warning: GitHub compare returned {unclassified} file row(s) with malformed or missing patch metadata; the per-file patch check has partial coverage."
+        ));
+    }
+    for file in &missing {
+        warn(&format!(
+            "warning: {:?} (+{}/-{}): GitHub returns no per-file patch for this file, which usually blocks the fleet reviewer from verifying the diff and issuing a verdict. Generate the file at build time or split it.",
+            file.filename, file.additions, file.deletions
+        ));
+    }
+    if unknown_counts != 0 {
+        warn(
+            "warning: GitHub compare omitted valid line counts for some changes. The PR size check has partial coverage.",
+        );
+    }
+    let mut oversize = Vec::new();
+    for (unit, actual, limit) in [
+        ("changed lines", changed_lines, REVIEW_LINE_LIMIT),
+        ("changed files", files.len() as u64, REVIEW_FILE_LIMIT),
+    ] {
+        if actual > limit {
+            warn(&format!(
+                "warning: GitHub compare reports at least {actual} {unit}, above the fleet reviewer limit of {limit}. Split the PR into changes under about 2,500 changed lines each and within the file limit."
+            ));
+            oversize.push(ReviewLimitExceeded {
+                unit,
+                actual,
+                limit,
+            });
+        }
+    }
+    PrCompareCheck {
+        no_patch_files: missing
+            .into_iter()
+            .map(|file| serde_json::json!(file))
+            .collect(),
+        no_patch_check_complete: complete && unclassified == 0,
+        size_check_complete: complete && unknown_counts == 0,
+        oversize,
+    }
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> Result<String, String> {
@@ -1048,6 +1382,150 @@ mod tests {
     use super::*;
 
     #[test]
+    fn open_pr_advice_encodes_the_base_query() {
+        assert_eq!(
+            open_prs_endpoint("o/r", "releases/dev&test%2Fstable"),
+            "repos/o/r/pulls?state=open&base=releases%2Fdev%26test%252Fstable&per_page=100"
+        );
+    }
+
+    #[test]
+    fn repair_deadline_warning_checks_all_older_matching_prs() {
+        let now = "2026-11-01T10:00:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        let open: Vec<_> = (1..=6)
+            .rev()
+            .map(|number| pr_fold::OpenPr {
+                number,
+                branch: format!("branch-{number}"),
+                created_at: now - chrono::Duration::minutes(if number == 5 { 30 } else { 120 }),
+                session: Some(if number == 6 { "other" } else { "session" }.to_owned()),
+            })
+            .collect();
+        let candidates = repair_deadline_candidates(&open, "session", now);
+        assert_eq!(
+            candidates.iter().map(|pr| pr.number).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn repair_advice_reports_when_the_pr_read_limit_is_reached() {
+        let open: Vec<_> = (1..=20)
+            .map(|number| pr_fold::OpenPr {
+                number,
+                branch: format!("branch-{number}"),
+                created_at: chrono::Utc::now() - chrono::Duration::hours(2),
+                session: Some("session".to_owned()),
+            })
+            .collect();
+        let mut lines = Vec::new();
+        warn_overdue_repairs(
+            "owner/repo",
+            &repair_deadline_candidates(&open, "session", chrono::Utc::now()),
+            || false,
+            |_| Err("unavailable".to_owned()),
+            &mut |line| lines.push(line.to_owned()),
+        );
+        assert_eq!(lines.len(), 9, "{lines:?}");
+        assert!(
+            lines.last().unwrap().contains("scan incomplete"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn repair_advice_reports_a_timeout_inside_the_last_snapshot() {
+        let pr = pr_fold::OpenPr {
+            number: 42,
+            branch: "hold".to_owned(),
+            created_at: chrono::Utc::now() - chrono::Duration::hours(2),
+            session: Some("session".to_owned()),
+        };
+        let expired = std::cell::Cell::new(false);
+        let mut lines = Vec::new();
+        warn_overdue_repairs(
+            "owner/repo",
+            &[&pr],
+            || expired.get(),
+            |_| {
+                // A timed-out record read leaves the HOLD actionable with no deadline.
+                expired.set(true);
+                Ok(serde_json::json!({
+                    "state": "OPEN",
+                    "blocked_on": "held:release-path-review",
+                    "next_action": {"actor": "repair", "action": "Fix the HOLD."}
+                }))
+            },
+            &mut |line| lines.push(line.to_owned()),
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("scan incomplete")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn fold_advice_reports_when_the_pr_read_limit_is_reached() {
+        let open: Vec<_> = (1..=20)
+            .map(|number| pr_fold::OpenPr {
+                number,
+                branch: format!("branch-{number}"),
+                created_at: chrono::Utc::now(),
+                session: Some("session".to_owned()),
+            })
+            .collect();
+        let reads = std::cell::Cell::new(0);
+        let read = |_| {
+            reads.set(reads.get() + 1);
+            Ok(serde_json::json!([]))
+        };
+        let mut lines = Vec::new();
+        let here = pr_fold::families(["src/app/mod.rs"], &[]);
+        print_fold_advice(
+            &here,
+            &open.iter().collect::<Vec<_>>(),
+            "owner/repo",
+            &[],
+            &read,
+            &mut |line| lines.push(line.to_owned()),
+        );
+        assert_eq!(reads.get(), 8);
+        assert!(
+            lines.last().unwrap().contains("Fold scan incomplete"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn repair_deadline_warning_only_names_an_overdue_open_pr() {
+        let overdue = serde_json::json!({
+            "state": "OPEN",
+            "blocked_on": "held:review-verdict",
+            "next_action": {"actor": "repair", "action": "repair-deadline-exceeded (due 2026-11-01T11:00:00Z). Fix it."}
+        });
+        let warning = repair_deadline_warning("owner/repo", 42, &overdue).expect("warning");
+        assert!(warning.contains("https://github.com/owner/repo/pull/42"));
+        assert!(warning.contains("Fix it."));
+        let mut ci = overdue.clone();
+        ci["blocked_on"] = Value::from("required_failed:macos");
+        assert!(repair_deadline_warning("owner/repo", 42, &ci).is_none());
+        for (state, action) in [
+            ("MERGED", "repair-deadline-exceeded"),
+            ("OPEN", "Repair due 2026-11-01T11:00:00Z."),
+            ("OPEN", "CI is running."),
+        ] {
+            let row = serde_json::json!({
+                "state": state,
+                "blocked_on": "held:review-verdict",
+                "next_action": {"actor": "repair", "action": action}
+            });
+            assert!(repair_deadline_warning("owner/repo", 42, &row).is_none());
+        }
+    }
+
+    #[test]
     fn normalize_base_strips_origin_prefix() {
         // Both forms a CLAUDE.md-following user would type must resolve
         // to the same internal base. See issue #301 (1/3).
@@ -1061,6 +1539,94 @@ mod tests {
         assert_eq!(normalize_base("origin/"), "");
     }
 
+    #[test]
+    fn no_patch_file_requires_known_counts_and_accepts_null_patch() {
+        let mut file = serde_json::json!({
+            "filename":"text.txt", "status":"modified", "changes":1,
+            "additions":0, "deletions":1, "patch":null
+        });
+        let flagged = no_patch_file(&file)
+            .expect("known fields")
+            .expect("null text patch");
+        assert_eq!(
+            (flagged.filename, flagged.additions, flagged.deletions),
+            ("text.txt", 0, 1)
+        );
+        file.as_object_mut().expect("file object").remove("changes");
+        assert!(no_patch_file(&file).is_err());
+        file["changes"] = Value::from(0);
+        assert!(
+            no_patch_file(&file).expect("known fields").is_some(),
+            "all three counts must be zero"
+        );
+        file["deletions"] = Value::from(0);
+        assert!(no_patch_file(&file).expect("known fields").is_none());
+    }
+
+    #[test]
+    fn pr_patch_check_reports_a_non_string_patch_as_partial_coverage() {
+        let mut warnings = Vec::new();
+        let check = check_pr_patches(
+            "o/r",
+            "main",
+            "head",
+            |_| {
+                Ok(serde_json::json!({
+                "files": [
+                    {"filename":"malformed.txt","status":"modified","changes":1,"additions":1,"deletions":0,"patch":7},
+                    {"filename":"normal.txt","status":"modified","changes":1,"additions":1,"deletions":0,"patch":"+new"}
+                ]
+            }).to_string())
+            },
+            |warning| warnings.push(warning.to_owned()),
+        );
+        assert!(
+            !check.no_patch_check_complete,
+            "non-string patches must make coverage partial"
+        );
+        assert!(check.no_patch_files.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("1 file row(s)"), "{warnings:?}");
+        assert!(warnings[0].contains("partial coverage"), "{warnings:?}");
+    }
+
+    #[test]
+    fn pr_command_forwards_each_refusal_flag_to_the_ship_invocation() {
+        assert_eq!(
+            ship_invocation(false, true),
+            ShipInvocation::PrCommand {
+                refuse_no_patch: false,
+                refuse_oversize: true,
+            }
+        );
+        assert_eq!(
+            ship_invocation(true, false),
+            ShipInvocation::PrCommand {
+                refuse_no_patch: true,
+                refuse_oversize: false,
+            }
+        );
+    }
+
+    #[test]
+    fn pr_command_hands_each_refusal_flag_to_ship_command_args() {
+        for (no_patch, oversize) in [(false, true), (true, false), (true, true), (false, false)] {
+            let args = PrCommandArgs {
+                refuse_no_patch: no_patch,
+                refuse_oversize: oversize,
+                ..pr_args()
+            };
+            let ship = ship_command_args(args, None, NextSteps::unavailable("test"));
+            assert_eq!(
+                ship.invocation,
+                ShipInvocation::PrCommand {
+                    refuse_no_patch: no_patch,
+                    refuse_oversize: oversize,
+                }
+            );
+        }
+    }
+
     fn pr_args() -> PrCommandArgs {
         PrCommandArgs {
             base: String::from("main"),
@@ -1071,6 +1637,8 @@ mod tests {
             skip_landability: false,
             stacked: false,
             stacked_on: None,
+            refuse_no_patch: false,
+            refuse_oversize: false,
             skip_targets: Vec::new(),
             targets: Vec::new(),
             skip_bump: Vec::new(),
