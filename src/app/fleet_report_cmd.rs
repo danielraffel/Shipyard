@@ -545,10 +545,14 @@ pub(super) fn run_with_options<W: Write>(
     publish: Option<&str>,
     dry_run: bool,
 ) -> Result<ExitCode, CliFailure> {
-    let (snapshots, snapshot_source) = match dwell_cmd::snapshots_for_report(state_dir, None) {
+    let (mut snapshots, snapshot_source) = match dwell_cmd::snapshots_for_report(state_dir, None) {
         Ok(snapshots) => (snapshots, json!("available")),
         Err(error) => (Vec::new(), unavailable(error)),
     };
+    let now = chrono::Utc::now();
+    for snapshot in &mut snapshots {
+        dwell_cmd::expire_hold_advice(snapshot, now);
+    }
     let data = report_with_snapshot_source(snapshots, hosts_file, &snapshot_source);
     let markdown_body = markdown(&data);
     if let Some(target) = publish {
@@ -734,6 +738,33 @@ mod tests {
         let error = publish_issue(&actions, "o/r#7", "newer", false).unwrap_err();
         assert!(error.contains("PATCH repos/o/r/issues/7"));
         assert!(error.contains("patch failed"));
+    }
+
+    #[test]
+    fn fleet_report_expires_hold_guidance_before_rendering() {
+        let temp = tempfile::tempdir().unwrap();
+        let path =
+            super::super::merge_steward_cmd::dwell_pass::snapshot_path(temp.path(), "o/a", "main");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let next = json!({"actor": "repair", "action": "push once"});
+        let mut snapshot = json!({
+            "repo": "o/a", "at": "2000-01-01T00:00:00Z",
+            "overdue": [{"pr": 7, "state": "held", "next_action": next}],
+            "fleet_rows": [{"number": 7, "blocked_on": "held:review-verdict", "next_action": next}],
+        });
+        for legacy in [false, true] {
+            if legacy {
+                snapshot.as_object_mut().unwrap().remove("fleet_rows");
+            }
+            std::fs::write(&path, snapshot.to_string()).unwrap();
+            for format in ["md", "json"] {
+                let mut out = Vec::new();
+                run(temp.path(), format, None, &mut out).unwrap();
+                let text = String::from_utf8(out).unwrap();
+                assert!(text.contains("Verify the current head and HOLD"), "{text}");
+                assert!(!text.contains("push once"), "{text}");
+            }
+        }
     }
 
     #[test]

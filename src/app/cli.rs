@@ -594,6 +594,9 @@ pub(super) enum Command {
         /// Exact OWNER/REPO.
         #[arg(long)]
         repo: Option<String>,
+        /// Require this bot issue comment as the HOLD being checked. Formal reviews are outside this check.
+        #[arg(long)]
+        expect_hold_comment: Option<u64>,
         /// Answer a finding without changing code. Repeatable.
         #[arg(long = "answer", value_name = "ID=REASON")]
         answers: Vec<String>,
@@ -621,7 +624,8 @@ pub(super) enum Command {
     ///
     /// Reads the snapshot the merge steward's last `--apply` pass wrote
     /// (`<state>/steward-dwell/<repo>.json`); never reads GitHub. Limits come
-    /// from `[auto_merge.dwell]` in the base's `.shipyard/config.toml`.
+    /// from `[auto_merge.dwell]` in the base's `.shipyard/config.toml`. The
+    /// report also shows reviewer HOLD age, stale HOLDs and repair routing.
     /// Without `--repo`, every repository the steward wrote a snapshot for.
     Overdue {
         /// Exact OWNER/REPO.

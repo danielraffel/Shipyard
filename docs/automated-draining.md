@@ -449,13 +449,14 @@ Per row, beside `decision`, `mutation` and `error`:
 
 - `blocked_on`: one stable token (below).
 - `since`: when that state began, UTC, or `null` when nothing dates it.
-- `since_source`: which GitHub time it came from: `checks_green` (the newest
-  required check finished), `check_started`, `check_completed`,
-  `approval_posted`, `hold_posted`, `base_changed`, `queue_removed`, `merge_queue_enqueued`,
-  `label_added` or `head_commit`. `head_commit` is the head commit's
-  committer date: a best-effort stand-in that can predate the push (and a
-  `BEHIND`/`DIRTY` state, which starts when the base moves): the state may
-  have begun later, so the age it implies is an upper bound.
+- `since_source` identifies the clock behind `since`. Sources include
+  `checks_green` (the newest required check finished), `check_started`,
+  `check_completed`, `approval_posted`, `hold_posted`, `base_changed`,
+  `queue_removed`, `merge_queue_enqueued`, `label_added` and `head_commit`.
+  A ledger-backed HOLD without a verified posting time uses `hold_first_seen`.
+  `head_commit` is the head commit's committer date. It can predate the push
+  or a base move that makes the head `BEHIND` or `DIRTY`, so the reported
+  age is an upper bound.
 - `blocked_detail`: the contexts, reason or record id behind the token.
 - `held_by`: `{holder, record, id}` whenever a HOLD names the head, even when a
   label or another state outranks it in `blocked_on`.
@@ -1439,6 +1440,32 @@ merges, closes or moves to a new head.
 
 No act arms, enqueues, merges, updates a branch or approves; the act interface
 has no method that could.
+
+Reviewer HOLDs also carry a report-only repair clock. Rows with
+`blocked_on = held:review-verdict` reuse `since` when its `since_source` is
+`hold_posted` and expose `hold_age_minutes`, `hold_push_since`, and
+`stale_hold` in `dwell.fleet_rows`. The per-repository summary prints
+`hold_age_max=#<pr>:<minutes>` and `holds_over_60_no_push`. A different
+observed head or a newer, unedited `repaired: <what> at <sha>` comment from
+the PR author or a verified direct claimant naming the held head counts as
+activity. The claim must have a readable expiry and predate the marker. When the gate supplies only HOLD timing,
+`hold_push_since` is null and the row is excluded from `holds_over_60_no_push`.
+The age is rounded down to whole minutes, so the strict `>60` and `>120`
+routes begin at 61 and 121 displayed minutes. Fleet and overdue rows give push
+instructions only for the exact open PR at the held head with an unchanged bot
+issue-comment HOLD and parseable findings. A moved head calls for inspecting
+the current head and review status. A formal review, edited comment, or missing
+evidence calls for verifying the original HOLD before deciding what to repair.
+
+The `shipyard repair-check --expect-hold-comment` diagnostic checks diff
+coverage near each finding. Its result identifies the checked issue comment
+and both full object IDs. Validate each fix independently and check for newer
+HOLDs, including formal reviews, before posting `repaired:`.
+
+After 120 minutes, matching overdue rows carry `stale_hold` and drain-watch
+includes the instruction in its HOLD alert. The `shipyard overdue` and
+`shipyard fleet-report` readers retire saved HOLD guidance after 30 minutes
+and when the snapshot time is unreadable or in the future.
 
 **Ranking.** The same pass ranks every open pull request by closeness to
 mergeable: stack bases (pull requests others are stacked on or carry) that are

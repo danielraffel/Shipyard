@@ -109,9 +109,39 @@ pub(super) fn snapshots_for_report(
 }
 
 fn age_seconds(snapshot: &Value, now: DateTime<Utc>) -> Option<i64> {
-    let at = snapshot.get("at")?.as_str()?;
-    let at = DateTime::parse_from_rfc3339(at).ok()?.with_timezone(&Utc);
-    Some((now - at).num_seconds().max(0))
+    Some(snapshot_age(snapshot, now)?.num_seconds().max(0))
+}
+
+fn snapshot_age(snapshot: &Value, now: DateTime<Utc>) -> Option<chrono::TimeDelta> {
+    let at = DateTime::parse_from_rfc3339(snapshot.get("at")?.as_str()?).ok()?;
+    Some(now.signed_duration_since(at))
+}
+
+pub(super) fn expire_hold_advice(snapshot: &mut Value, now: DateTime<Utc>) {
+    // Use the same freshness window as drain-watch.
+    if snapshot_age(snapshot, now).is_some_and(|age| {
+        (chrono::TimeDelta::zero()..=chrono::TimeDelta::minutes(30)).contains(&age)
+    }) {
+        return;
+    }
+    for key in ["overdue", "fleet_rows"] {
+        let Some(rows) = snapshot.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for row in rows {
+            let blocked = row.get("blocked_on").and_then(Value::as_str);
+            if blocked == Some("held:review-verdict")
+                || row.get("stale_hold").and_then(Value::as_bool) == Some(true)
+                || (blocked.is_none() && row.get("state").and_then(Value::as_str) == Some("held"))
+            {
+                row["next_action"] = serde_json::json!({
+                    "actor": "repair",
+                    "action": "The saved HOLD guidance has expired. Verify the current head and HOLD before acting.",
+                    "stop": false,
+                });
+            }
+        }
+    }
 }
 
 /// Run `shipyard overdue` or `shipyard next`.
@@ -124,7 +154,12 @@ pub(super) fn dwell_view_command<W: Write>(
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
     let repo = repo.map(str::trim).filter(|repo| !repo.is_empty());
-    let snapshots = snapshots(state_dir, repo);
+    let mut snapshots = snapshots(state_dir, repo);
+    if view == View::Overdue {
+        for snapshot in &mut snapshots {
+            expire_hold_advice(snapshot, now);
+        }
+    }
     let key = match view {
         View::Overdue => "overdue",
         View::Next => "next_to_admit",
@@ -298,6 +333,52 @@ mod tests {
         assert_eq!(value["repos"][0]["next_to_admit"][0]["number"], 9);
         assert_eq!(value["repos"][0]["age_seconds"], 120);
         assert!(value["repos"][0].get("overdue").is_none());
+    }
+
+    #[test]
+    fn overdue_expires_hold_guidance_in_text_and_json() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = super::super::merge_steward_cmd::dwell_pass::snapshot_path(
+            temp.path(),
+            "Owner/Repo",
+            "main",
+        );
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for (at, fresh) in [
+            ("2026-11-09T11:30:00Z", true),
+            ("2026-11-09T11:29:59Z", false),
+            ("2026-11-09T12:00:01Z", false),
+            ("unreadable", false),
+        ] {
+            std::fs::write(
+                &path,
+                serde_json::json!({
+                    "repo": "Owner/Repo", "at": at,
+                    "overdue": [
+                        {"pr": 7, "state": "held", "next_action": {"action": "push once"}},
+                        {"pr": 8, "state": "dirty", "next_action": {"action": "merge main"}},
+                        {"pr": 9, "state": "held", "blocked_on": "held:other-review",
+                         "next_action": {"action": "read other review"}}
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            for json in [false, true] {
+                let mut out = Vec::new();
+                dwell_view_command(View::Overdue, temp.path(), None, json, now(), &mut out)
+                    .unwrap();
+                let text = String::from_utf8(out).unwrap();
+                assert_eq!(text.contains("push once"), fresh, "{at}: {text}");
+                assert_eq!(
+                    text.contains("Verify the current head and HOLD"),
+                    !fresh,
+                    "{at}: {text}"
+                );
+                assert!(text.contains("merge main"));
+                assert!(text.contains("read other review"));
+            }
+        }
     }
 
     #[test]

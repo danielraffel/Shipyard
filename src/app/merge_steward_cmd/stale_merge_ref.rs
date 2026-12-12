@@ -131,7 +131,7 @@ pub(super) fn annotate(
     let approves = |pr: &ObservedPr| {
         matches!(
             super::pr_mutations::read_head_gate_for_report(actions, observation, pr, gate_ledger),
-            Ok((crate::head_approval::HeadGate::Approved { .. }, _, None))
+            Ok((crate::head_approval::HeadGate::Approved { .. }, _, None, ..))
         )
     };
     annotate_with(

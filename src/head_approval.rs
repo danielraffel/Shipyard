@@ -114,6 +114,7 @@ pub mod trusted_signal;
 
 pub use base_change::BaseChange;
 pub use blocker::ApprovalBlocker;
+pub(crate) use blocker::HoldEvidence;
 pub use rebase::{
     CarryRecord, REBASE_CARRY_ENV, REBASE_CARRY_FILE, REBASE_CARRY_LOG, patch_id, rebase_carry,
     rebase_carry_enabled,
@@ -2906,11 +2907,27 @@ fn edit_checked(
             "approval comment {id} carries no readable edit metadata (at, updated_at)"
         ));
     }
+    if comment_was_edited(run_gh, record).map_err(|error| format!("approval {error}"))? {
+        Ok(HeadGate::NotApproved {
+            head: head.to_owned(),
+        })
+    } else {
+        Ok(gate)
+    }
+}
+
+/// Read edit history for the REST record's GraphQL node.
+pub(crate) fn comment_was_edited(run_gh: RunGh<'_>, record: &Value) -> Result<bool, String> {
+    let id = record
+        .get("id")
+        .and_then(Value::as_u64)
+        .filter(|id| *id > 0)
+        .ok_or("issue comment has no readable ID")?;
     let node_id = record
         .get("node_id")
         .and_then(Value::as_str)
-        .filter(|node| !node.is_empty())
-        .ok_or_else(|| format!("approval comment {id} carries no node id"))?;
+        .filter(|node| !node.trim().is_empty())
+        .ok_or_else(|| format!("issue comment {id} carries no node ID"))?;
     let answer = gh_json(
         run_gh,
         &[
@@ -2922,20 +2939,18 @@ fn edit_checked(
             format!("id={node_id}"),
         ],
     )
-    .map_err(|error| format!("approval comment {id} edit history unreadable: {error}"))?;
+    .map_err(|error| format!("issue comment {id} edit history unreadable: {error}"))?;
     // Partial data next to errors is not an answer.
     if answer.get("errors").is_some_and(|errors| !errors.is_null()) {
         return Err(format!(
-            "approval comment {id} edit history unreadable: {}",
+            "issue comment {id} edit history unreadable: {}",
             answer["errors"]
         ));
     }
     match answer.pointer("/data/node/lastEditedAt") {
-        Some(Value::Null) => Ok(gate),
-        Some(Value::String(_)) => Ok(HeadGate::NotApproved {
-            head: head.to_owned(),
-        }),
-        _ => Err(format!("approval comment {id} edit history unreadable")),
+        Some(Value::Null) => Ok(false),
+        Some(Value::String(_)) => Ok(true),
+        _ => Err(format!("issue comment {id} edit history unreadable")),
     }
 }
 
@@ -3012,7 +3027,7 @@ pub fn evaluate_with_policy_for_author_with_events(
     author: Option<&str>,
 ) -> Result<(HeadGate, Vec<String>), String> {
     evaluate_events(run_gh, repo, pr, head, policy, queue, author, true)
-        .map(|(gate, events, _)| (gate, events))
+        .map(|(gate, events, _, _)| (gate, events))
 }
 
 /// [`evaluate_with_policy_for_author_with_events`], also naming why a refused
@@ -3027,6 +3042,26 @@ pub fn evaluate_with_policy_for_author_with_diagnosis(
     queue: &Value,
     author: Option<&str>,
 ) -> Result<(HeadGate, Vec<String>, Option<ApprovalBlocker>), String> {
+    evaluate_with_hold_evidence(run_gh, repo, pr, head, policy, queue, author)
+        .map(|(gate, events, blocker, _)| (gate, events, blocker))
+}
+
+pub(crate) type GateEvaluation = (
+    HeadGate,
+    Vec<String>,
+    Option<ApprovalBlocker>,
+    Option<HoldEvidence>,
+);
+
+pub(crate) fn evaluate_with_hold_evidence(
+    run_gh: RunGh<'_>,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    policy: &ApprovalPolicy,
+    queue: &Value,
+    author: Option<&str>,
+) -> Result<GateEvaluation, String> {
     evaluate_events(run_gh, repo, pr, head, policy, queue, author, true)
 }
 
@@ -3042,17 +3077,20 @@ fn evaluate_events(
     queue: &Value,
     author: Option<&str>,
     rollups: bool,
-) -> Result<(HeadGate, Vec<String>, Option<ApprovalBlocker>), String> {
-    let (gate, events, blocker) =
+) -> Result<GateEvaluation, String> {
+    let (gate, events, blocker, mut hold) =
         evaluate_events_by_source(run_gh, repo, pr, head, policy, queue, author, rollups)?;
     let gate = trusted_signal::apply(run_gh, repo, pr, head, &policy.trusted_signals, gate)?;
     let blocker = match &gate {
-        HeadGate::UntrustedSignal { detail, .. } => Some(ApprovalBlocker::AdmissionMissing {
-            detail: detail.clone(),
-        }),
+        HeadGate::UntrustedSignal { detail, .. } => {
+            hold = None;
+            Some(ApprovalBlocker::AdmissionMissing {
+                detail: detail.clone(),
+            })
+        }
         _ => blocker,
     };
-    Ok((gate, events, blocker))
+    Ok((gate, events, blocker, hold))
 }
 
 /// [`evaluate_events`] before the trusted signals are required.
@@ -3066,12 +3104,13 @@ fn evaluate_events_by_source(
     queue: &Value,
     author: Option<&str>,
     rollups: bool,
-) -> Result<(HeadGate, Vec<String>, Option<ApprovalBlocker>), String> {
+) -> Result<GateEvaluation, String> {
     if let Some(outcome) = guard::evaluate(run_gh, repo, head, &policy.source, queue, false)? {
-        return Ok(outcome);
+        let (gate, events, blocker) = outcome;
+        return Ok((gate, events, blocker, None));
     }
     if !policy.required {
-        return Ok((HeadGate::NotRequired, Vec::new(), None));
+        return Ok((HeadGate::NotRequired, Vec::new(), None, None));
     }
     let author = pr_author(run_gh, repo, pr, policy, author)?;
     let author = author.as_deref();
@@ -3088,29 +3127,7 @@ fn evaluate_events_by_source(
     verdict_records_checked(&reviews, &comments, policy)
         .map_err(|error| format!("PR #{pr}'s verdicts are unreadable: {error}"))?;
     let all_comments = comments.clone();
-    let comments = if comments.iter().any(|comment| {
-        comment
-            .get("body")
-            .and_then(Value::as_str)
-            .and_then(marker_verdict)
-            .is_some_and(|(_, marker_head)| marker_head.eq_ignore_ascii_case(head))
-    }) {
-        let created_at = run_gh(&[
-            "api".to_owned(),
-            format!("repos/{repo}/commits/{head}"),
-            "--jq".to_owned(),
-            ".commit.committer.date".to_owned(),
-        ])?
-        .trim()
-        .parse::<DateTime<Utc>>()
-        .map_err(|error| format!("head commit timestamp unreadable: {error}"))?;
-        comments
-            .into_iter()
-            .filter(|comment| at(comment).is_some_and(|comment_at| comment_at > created_at))
-            .collect()
-    } else {
-        comments
-    };
+    let comments = comments_after_head(run_gh, repo, head, comments)?;
     let events = verdict_audit_events(head, &reviews, &comments, policy, author);
     // The diagnosis of a refusal judges every record, voided ones included.
     let (judged_reviews, judged_comments) = (reviews.clone(), comments.clone());
@@ -3133,9 +3150,8 @@ fn evaluate_events_by_source(
     } else {
         gate
     };
-    let allowed_by_comments = gate.allows();
-    let gate = edit_checked(run_gh, head, &comments, gate)?;
-    let edited_away = allowed_by_comments && !gate.allows();
+    let (allowed, gate) = (gate.allows(), edit_checked(run_gh, head, &comments, gate)?);
+    let edited_away = allowed && !gate.allows();
     let gate = match (gate, voided) {
         // A HOLD is reported as a HOLD: only a new head moves it.
         (HeadGate::NotApproved { head }, Some(change))
@@ -3145,6 +3161,7 @@ fn evaluate_events_by_source(
         }
         (gate, _) => gate,
     };
+    let mut hold = None;
     let blocker = blocker::diagnose(
         &gate,
         &blocker::Records {
@@ -3152,11 +3169,14 @@ fn evaluate_events_by_source(
             reviews: &judged_reviews,
             comments: &judged_comments,
             all_comments: &all_comments,
+            run_gh,
         },
         policy,
         author,
+        &mut hold,
     );
     let blocker = if edited_away {
+        hold = None;
         Some(ApprovalBlocker::Excluded {
             reason: "edited",
             detail: format!("{EDITED_REFUSAL} (GraphQL `lastEditedAt`)"),
@@ -3166,7 +3186,38 @@ fn evaluate_events_by_source(
     } else {
         blocker
     };
-    Ok((gate, events, blocker))
+    Ok((gate, events, blocker, hold))
+}
+
+fn comments_after_head(
+    run_gh: RunGh<'_>,
+    repo: &str,
+    head: &str,
+    comments: Vec<Value>,
+) -> Result<Vec<Value>, String> {
+    if comments.iter().any(|comment| {
+        comment
+            .get("body")
+            .and_then(Value::as_str)
+            .and_then(marker_verdict)
+            .is_some_and(|(_, marker_head)| marker_head.eq_ignore_ascii_case(head))
+    }) {
+        let created_at = run_gh(&[
+            "api".to_owned(),
+            format!("repos/{repo}/commits/{head}"),
+            "--jq".to_owned(),
+            ".commit.committer.date".to_owned(),
+        ])?
+        .trim()
+        .parse::<DateTime<Utc>>()
+        .map_err(|error| format!("head commit timestamp unreadable: {error}"))?;
+        Ok(comments
+            .into_iter()
+            .filter(|comment| at(comment).is_some_and(|comment_at| comment_at > created_at))
+            .collect())
+    } else {
+        Ok(comments)
+    }
 }
 
 /// One rollup member's gate ([`crate::rollup`]): this rule at its own exact
@@ -3185,7 +3236,7 @@ pub(crate) fn evaluate_member(
     let mut policy = policy.clone();
     policy.dry_run = true;
     evaluate_events(run_gh, repo, pr, head, &policy, &Value::Null, None, false)
-        .map(|(gate, _, _)| gate)
+        .map(|(gate, _, _, _)| gate)
 }
 
 /// `gate`, or the acceptance of a rollup ([`crate::rollup::guard_accept`])

@@ -732,7 +732,7 @@ impl Reads for GitHubReads<'_> {
 
     fn approved(&self, pr: &ObservedPr, ledger: &StewardLedger) -> bool {
         super::pr_mutations::read_head_gate_for_report(self.actions, self.observation, pr, ledger)
-            .is_ok_and(|(gate, _, _)| gate.allows())
+            .is_ok_and(|(gate, ..)| gate.allows())
     }
 
     fn same_repo(&self, pr: &ObservedPr) -> Result<bool, String> {

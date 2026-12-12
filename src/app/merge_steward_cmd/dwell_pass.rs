@@ -80,6 +80,16 @@ pub(super) struct DwellRepoReport {
     pub next_to_admit: Vec<Ranked>,
     /// Compact census for read-only fleet reporting, including rows outside the top five.
     pub fleet_rows: Vec<Value>,
+    /// Oldest reviewer HOLD in this repository, formatted for the tick
+    /// summary as `#<pr>:<minutes>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold_age_max: Option<String>,
+    /// Reviewer HOLDs older than 60 minutes with no repair push/comment seen.
+    pub holds_over_60_no_push: usize,
+    /// Pull requests whose reviewer HOLD has exceeded the 120-minute stale
+    /// threshold.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_holds: Vec<u64>,
     /// Every ranked pull request, closest first: the order the next pass
     /// evaluates admission candidates in.
     pub ranking: Vec<u64>,
@@ -114,6 +124,7 @@ pub(super) struct DwellRepoReport {
 /// One overdue pull request, as the tick report, the feed and `shipyard
 /// overdue` show it.
 #[derive(Clone, Debug, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct OverdueRecord {
     /// Always `overdue`.
     pub kind: &'static str,
@@ -147,6 +158,8 @@ pub(crate) struct OverdueRecord {
     /// The steward's next action for the row, when the census classified it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_action: Option<NextAction>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stale_hold: bool,
     /// Who should move it.
     pub owner: OwnerRef,
     /// The mechanical act, if any, and what became of it.
@@ -430,6 +443,9 @@ pub(super) fn run(
         rank_inputs.iter().map(|row| (row.number, row)).collect();
     let reports_by_number: BTreeMap<u64, &PrReport> =
         reports.iter().map(|row| (row.number, row)).collect();
+    let mut hold_age_max: Option<(u64, i64)> = None;
+    let mut holds_over_60_no_push = 0usize;
+    let mut hold_routes = BTreeMap::new();
     report.fleet_rows = observation
         .prs
         .iter()
@@ -440,6 +456,33 @@ pub(super) fn run(
             let rank_input = inputs_by_number.get(&number);
             let blocked_on = report_row.map_or("unknown", |row| row.blocked.blocked_on.as_str());
             let next = report_row.and_then(|row| row.blocked.next_action.as_ref());
+            let hold_age = report_row.and_then(|row| hold_age_minutes(&row.blocked, input.now));
+            let push_since = hold_age
+                .and(report_row)
+                .and_then(|row| hold_push_since(&row.blocked));
+            let stale_hold = hold_age.is_some_and(|minutes| minutes > 120);
+            if let Some(minutes) = hold_age {
+                if hold_age_max.is_none_or(|(_, oldest)| minutes > oldest) {
+                    hold_age_max = Some((number, minutes));
+                }
+                if minutes > 60 && push_since == Some(false) {
+                    holds_over_60_no_push += 1;
+                }
+            }
+            let routed_next = report_row.and_then(|row| {
+                hold_age.filter(|age| *age > 60).map(|_| {
+                    hold_next_action(
+                        observation.repo.as_str(),
+                        number,
+                        pr,
+                        &row.blocked,
+                    )
+                })
+            });
+            if let Some(action) = &routed_next {
+                hold_routes.insert(number, (stale_hold, action.clone()));
+            }
+            let next = routed_next.as_ref().or(next);
             let age_minutes = state
                 .entries
                 .get(&number)
@@ -453,6 +496,9 @@ pub(super) fn run(
                 "blocked_on": blocked_on,
                 "owner": pr.owner.as_deref().or(pr.fact.author.as_deref()),
                 "age_minutes": age_minutes,
+                "hold_age_minutes": hold_age,
+                "hold_push_since": push_since,
+                "stale_hold": stale_hold,
                 "state": state.entries.get(&number).map(|entry| entry.state),
                 "next_action": next,
                 "tier": ranked_row.map(|row| row.tier),
@@ -462,6 +508,12 @@ pub(super) fn run(
                     .or_else(|| ranked_row.map(|row| row.actor.as_str())),
             })
         })
+        .collect();
+    report.hold_age_max = hold_age_max.map(|(number, minutes)| format!("#{number}:{minutes}"));
+    report.holds_over_60_no_push = holds_over_60_no_push;
+    report.stale_holds = hold_routes
+        .iter()
+        .filter_map(|(&number, (stale, _))| stale.then_some(number))
         .collect();
     state.admission_rank.clone_from(&report.ranking);
 
@@ -576,7 +628,7 @@ pub(super) fn run(
                     0
                 }
             });
-            overdue_record(
+            let mut record = overdue_record(
                 input,
                 by_number.get(&row.overdue.number).copied(),
                 row,
@@ -587,7 +639,14 @@ pub(super) fn run(
                     .get(&row.overdue.number)
                     .filter(|entry| entry.head.eq_ignore_ascii_case(&row.overdue.head))
                     .and_then(|entry| entry.base_ref.as_deref()),
-            )
+            );
+            if record.state == DwellState::Held
+                && let Some((stale, action)) = hold_routes.get(&record.pr)
+            {
+                record.stale_hold = *stale;
+                record.next_action = Some(action.clone());
+            }
+            record
         })
         .collect();
     // Approved, required-green, still unmerged: alerted once per head past
@@ -1295,6 +1354,101 @@ fn sightings(reports: &[PrReport], stacked: &[OpenPr]) -> (Vec<Sighting>, BTreeS
     (out, skipped)
 }
 
+/// Age of a reviewer HOLD, using the authoritative HOLD timestamp already
+/// attached by `blocked_on`. Other blocked states must not enter this clock.
+pub(super) fn hold_age_minutes(
+    blocked: &super::blocked_on::Stall,
+    now: DateTime<Utc>,
+) -> Option<i64> {
+    if blocked.blocked_on != "held:review-verdict" || blocked.since_source != Some("hold_posted") {
+        return None;
+    }
+    blocked
+        .since
+        .as_deref()
+        .and_then(|since| DateTime::parse_from_rfc3339(since).ok())
+        .map(|since| (now - since.with_timezone(&Utc)).num_minutes().max(0))
+}
+
+pub(super) fn hold_push_since(blocked: &super::blocked_on::Stall) -> Option<bool> {
+    let activity = blocked.hold_activity.as_ref()?;
+    let live = verified_hold_head(activity);
+    if activity.repair_commented == Some(true)
+        || live.is_some_and(|head| !head.eq_ignore_ascii_case(&activity.head))
+    {
+        Some(true)
+    } else {
+        live.and(activity.repair_commented)
+    }
+}
+
+fn verified_hold_head(activity: &super::blocked_on::HoldActivity) -> Option<&str> {
+    activity.live_head.as_deref().filter(|head| {
+        crate::object_id::is_full_object_id(head)
+            && crate::object_id::is_full_object_id(&activity.head)
+    })
+}
+
+fn hold_next_action(
+    repo: &str,
+    number: u64,
+    pr: &ObservedPr,
+    blocked: &super::blocked_on::Stall,
+) -> NextAction {
+    let owner = pr.owner.as_deref().unwrap_or("the PR owner");
+    if blocked.hold_activity.as_ref().is_some_and(|activity| {
+        verified_hold_head(activity).is_some_and(|head| !head.eq_ignore_ascii_case(&activity.head))
+    }) {
+        return NextAction {
+            actor: super::next_action::Actor::Repair,
+            action: format!(
+                "{owner}, the live head moved since the HOLD on https://github.com/{repo}/pull/{number}. Inspect the current head and its review status before deciding what to repair."
+            ),
+            stop: false,
+        };
+    }
+    let verified = blocked.hold_activity.as_ref().is_some_and(|activity| {
+        verified_hold_head(activity).is_some_and(|head| {
+            head.eq_ignore_ascii_case(&activity.head)
+                && head.eq_ignore_ascii_case(&pr.fact.head_sha)
+        })
+    });
+    if !verified {
+        return NextAction {
+            actor: super::next_action::Actor::Repair,
+            action: format!(
+                "{owner}, verify the current head and HOLD on https://github.com/{repo}/pull/{number} before deciding what to repair."
+            ),
+            stop: false,
+        };
+    }
+    let Some(id) = blocked
+        .hold_activity
+        .as_ref()
+        .and_then(|activity| activity.repair_check_comment)
+    else {
+        return NextAction {
+            actor: super::next_action::Actor::Repair,
+            action: format!(
+                "{owner}, verify the original HOLD and its findings on https://github.com/{repo}/pull/{number} before deciding what to repair."
+            ),
+            stop: false,
+        };
+    };
+    let link = format!("https://github.com/{repo}/pull/{number}#issuecomment-{id}");
+    NextAction {
+        actor: super::next_action::Actor::Repair,
+        action: format!(
+            "{owner}, see the HOLD at {link}. Fix the findings, run the gates, and push once. \
+             After the push, run `shipyard repair-check --repo {repo} --pr {number} --expect-hold-comment {id}` to check the cited issue comment against the diff. \
+             Verify each fix independently and check the pushed head for newer HOLDs, including formal reviews, before commenting. \
+             If each fix is validated and all findings are addressed or answered, comment `repaired: <what> at <sha>`. \
+             To contest a finding, comment `dispute: <reason>`."
+        ),
+        stop: false,
+    }
+}
+
 pub(super) fn is_failed_merge_group_job(job: &StewardJob) -> bool {
     job.conclusion.as_deref().is_some_and(|conclusion| {
         ["failure", "timed_out", "startup_failure", "action_required"]
@@ -1641,6 +1795,7 @@ fn overdue_record(
         level: row.overdue.level,
         escalated_level,
         next_action: report.and_then(|report| report.blocked.next_action.clone()),
+        stale_hold: false,
         owner,
         act: row.act.clone(),
         act_outcome,
@@ -1972,6 +2127,9 @@ pub(super) fn write_snapshot(
         "overdue": report.overdue,
         "next_to_admit": report.next_to_admit,
         "fleet_rows": report.fleet_rows,
+        "hold_age_max": report.hold_age_max,
+        "holds_over_60_no_push": report.holds_over_60_no_push,
+        "stale_holds": report.stale_holds,
         "ranking": report.ranking,
         "stack_listing": report.stack_listing,
         "api_calls": api_calls.map_or(Value::Null, |api| serde_json::json!({
@@ -2263,8 +2421,8 @@ impl DwellActs for GitHubDwellActs<'_> {
             Err(error) => {
                 return ActOutcome::Deferred(format!("approval gate unreadable: {error}"));
             }
-            Ok((crate::head_approval::HeadGate::Approved { .. }, _, None)) => {}
-            Ok((gate, _, _)) => {
+            Ok((crate::head_approval::HeadGate::Approved { .. }, _, None, ..)) => {}
+            Ok((gate, ..)) => {
                 return ActOutcome::Refused(format!(
                     "the head is no longer approved: {}",
                     gate.explain()
@@ -2296,7 +2454,7 @@ impl DwellActs for GitHubDwellActs<'_> {
             Err(error) => {
                 return ActOutcome::Deferred(format!("approval gate unreadable: {error}"));
             }
-            Ok((gate, _, blocker)) => {
+            Ok((gate, _, blocker, ..)) => {
                 if let Err(why) = gate_allows_rerun(&gate, blocker.as_ref()) {
                     return ActOutcome::Refused(why);
                 }

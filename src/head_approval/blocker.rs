@@ -5,15 +5,16 @@
 //! not count (an `unattributed` session stamp, a signer no list names, the
 //! PR's own author), an approval predates the head, or the only approval names
 //! an older head. Each needs a different fix by a different party, so the
-//! steward reports them apart. The diagnosis reads only the records the gate
-//! already read.
+//! steward reports them apart. The diagnosis uses the gate's records and
+//! checks edit history for eligible repair evidence.
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
 use super::{
     ApprovalPolicy, EDITED_REFUSAL, HeadGate, Verdict, app_approval_refusal_reason,
-    approver_allowed, comment_edited, head_hold, hold_signer, is_fleet_author, login,
+    approver_allowed, at, comment_edited, head_hold, hold_signer, is_fleet_author, login,
     marker_verdict, normalized_login, reviewer_allowed,
 };
 
@@ -124,6 +125,16 @@ impl ApprovalBlocker {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HoldEvidence {
+    pub head: String,
+    /// Whether a repair comment was verified. Absent when evidence is unreadable
+    /// or the HOLD comes only from the ledger.
+    pub repair_commented: Option<bool>,
+    pub repair_check_comment: Option<u64>,
+    pub ledger_posted_at: Option<String>,
+}
+
 /// The review and comment records the gate judged.
 pub(super) struct Records<'a> {
     /// The head being judged.
@@ -135,6 +146,7 @@ pub(super) struct Records<'a> {
     pub comments: &'a [Value],
     /// Every comment, before that drop.
     pub all_comments: &'a [Value],
+    pub run_gh: super::RunGh<'a>,
 }
 
 /// Why `gate` refuses the head, or `None` when it allows it.
@@ -143,6 +155,7 @@ pub(super) fn diagnose(
     records: &Records<'_>,
     policy: &ApprovalPolicy,
     author: Option<&str>,
+    hold_evidence: &mut Option<HoldEvidence>,
 ) -> Option<ApprovalBlocker> {
     match gate {
         HeadGate::NotRequired | HeadGate::Approved { .. } => None,
@@ -152,7 +165,7 @@ pub(super) fn diagnose(
         HeadGate::EjectionCap { ejections, .. } => Some(ApprovalBlocker::EjectionCap {
             at: ejections.last().and_then(|ejection| ejection.at.clone()),
         }),
-        HeadGate::NotApproved { .. } => Some(not_approved(records, policy, author)),
+        HeadGate::NotApproved { .. } => Some(not_approved(records, policy, author, hold_evidence)),
         HeadGate::BaseChanged { change, .. } => Some(ApprovalBlocker::Void {
             reason: super::base_change::BASE_CHANGED,
             detail: format!(
@@ -176,17 +189,44 @@ pub(super) fn not_approved(
     records: &Records<'_>,
     policy: &ApprovalPolicy,
     author: Option<&str>,
+    hold_evidence: &mut Option<HoldEvidence>,
 ) -> ApprovalBlocker {
     let head = records.head;
     if let Some(hold) = head_hold(head, records.reviews, records.comments, policy, author) {
+        let id = hold.get("id").and_then(Value::as_u64);
+        let is_review = hold.get("state").is_some();
+        let repair_check_comment = id.filter(|id| {
+            *id > 0
+                && !is_review
+                && login(hold) == Some(crate::repair_check::VERDICT_BOT)
+                && matches!(super::comment_edit_stamps(hold), Ok(Some((created, updated)))
+                    if created == updated)
+                && hold
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .is_some_and(|body| {
+                        crate::repair_check::verdict_trailer(body)
+                            .is_some_and(|(verdict, named)| verdict == "HOLD" && named == head)
+                            && !crate::repair_check::parse_findings(body).is_empty()
+                    })
+                && matches!(super::comment_was_edited(records.run_gh, hold), Ok(false))
+        });
+        *hold_evidence = Some(HoldEvidence {
+            head: head.to_owned(),
+            repair_commented: repair_comment_activity(
+                head,
+                hold,
+                records.all_comments,
+                author,
+                records.run_gh,
+            ),
+            repair_check_comment,
+            ledger_posted_at: None,
+        });
         return ApprovalBlocker::Held {
             holder: hold_signer(hold),
-            record: if hold.get("state").is_some() {
-                "review"
-            } else {
-                "comment"
-            },
-            id: hold.get("id").and_then(Value::as_u64),
+            record: if is_review { "review" } else { "comment" },
+            id,
             at: at_text(hold),
         };
     }
@@ -236,6 +276,132 @@ pub(super) fn not_approved(
         };
     }
     ApprovalBlocker::NoVerdict
+}
+
+fn repair_comment_activity(
+    head: &str,
+    hold: &Value,
+    comments: &[Value],
+    author: Option<&str>,
+    run_gh: super::RunGh<'_>,
+) -> Option<bool> {
+    let Some(posted) = at(hold) else {
+        return Some(false);
+    };
+    any_verified_activity(comments.iter().map(|comment| {
+        let marker_matches = comment
+            .get("body")
+            .and_then(Value::as_str)
+            .and_then(repair_comment_head)
+            .is_some_and(|named| named.eq_ignore_ascii_case(head));
+        if !marker_matches {
+            return Some(false);
+        }
+        let Some(who) = login(comment).filter(|who| !who.is_empty()) else {
+            return Some(false);
+        };
+        let Some(marked_at) = at(comment) else {
+            return Some(false);
+        };
+        if marked_at <= posted
+            || !matches!(super::comment_edit_stamps(comment), Ok(Some((created, updated)))
+            if created == updated && created > posted)
+        {
+            return Some(false);
+        }
+        let is_author = !is_fleet_author(who)
+            && author.is_some_and(|author| normalized_login(author) == normalized_login(who));
+        let attribution = if is_author {
+            Some(true)
+        } else {
+            repair_claim_activity(comments, comment, who, marked_at, run_gh)
+        };
+        if attribution == Some(false) {
+            return Some(false);
+        }
+        match super::comment_was_edited(run_gh, comment) {
+            Ok(true) => Some(false),
+            Ok(false) => attribution,
+            Err(_) => None,
+        }
+    }))
+}
+
+fn repair_claim_activity(
+    comments: &[Value],
+    marker: &Value,
+    who: &str,
+    marked_at: DateTime<Utc>,
+    run_gh: super::RunGh<'_>,
+) -> Option<bool> {
+    let prior: Vec<Value> = comments
+        .iter()
+        .filter(|record| at(record).is_some_and(|time| time <= marked_at))
+        .cloned()
+        .collect();
+    let claims = crate::work_claim::held_claims_in_records(&prior);
+    let eligible = claims
+        .iter()
+        .filter(|claim| claim.direct && claim.comment_id > 0)
+        .filter(|claim| claim.expires(None).is_some_and(|until| until > marked_at))
+        .flat_map(|claim| {
+            prior.iter().filter(move |record| {
+                record.get("id").and_then(Value::as_u64) == Some(claim.comment_id)
+                    && at(record).is_some_and(|claimed_at| claimed_at < marked_at)
+                    && same_repair_claimant(record, marker, who)
+            })
+        });
+    any_verified_activity(eligible.map(|record| {
+        super::comment_was_edited(run_gh, record)
+            .ok()
+            .map(|edited| !edited)
+    }))
+}
+
+fn any_verified_activity(evidence: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    let mut activity = Some(false);
+    for observed in evidence {
+        match observed {
+            Some(true) => return Some(true),
+            Some(false) => (),
+            None => activity = None,
+        }
+    }
+    activity
+}
+
+fn same_repair_claimant(claim: &Value, comment: &Value, who: &str) -> bool {
+    if !matches!(super::comment_edit_stamps(claim), Ok(Some((created, updated))) if created == updated)
+    {
+        return false;
+    }
+    if login(claim).is_none_or(|login| normalized_login(login) != normalized_login(who)) {
+        return false;
+    }
+    if !is_fleet_author(who) {
+        return claim
+            .get("association")
+            .and_then(Value::as_str)
+            .is_some_and(|association| super::TRUSTED_ASSOCIATIONS.contains(&association));
+    }
+    // The App login is shared by the lanes. Require the same stamped agent and session.
+    let identity = |record: &Value| {
+        let body = record.get("body")?.as_str()?;
+        super::stamped_identity(body).zip(super::stamped_session(body))
+    };
+    [claim, comment]
+        .iter()
+        .all(|record| record.get("type").and_then(Value::as_str) == Some("Bot"))
+        && identity(claim).is_some_and(|claimed| identity(comment) == Some(claimed))
+}
+
+fn repair_comment_head(body: &str) -> Option<&str> {
+    let (marker, repair) = body.trim_start().lines().next()?.split_once(':')?;
+    let (description, head) = repair.trim().rsplit_once(" at ")?;
+    (marker.trim_end().eq_ignore_ascii_case("repaired")
+        && !description.trim().is_empty()
+        && crate::object_id::is_full_object_id(head))
+    .then_some(head)
 }
 
 /// Why an approval record does not count, with a stable token.
