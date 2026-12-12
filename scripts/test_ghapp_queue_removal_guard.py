@@ -218,8 +218,12 @@ class QueueRemovalGuardTests(unittest.TestCase):
             request = pathlib.Path(directory) / "mutation.graphql"
             request.write_text(mutation)
             self.assertEqual(
-                self.run_guard(["api", "graphql", "-f", f"query=@{request}"])[0],
+                self.run_guard(["api", "graphql", "-F", f"query=@{request}"])[0],
                 1,
+            )
+            self.assertEqual(
+                self.run_guard(["api", "graphql", "-f", f"query=@{request}"])[0],
+                0,
             )
 
     def nonce(self, *purposes: str, directory: pathlib.Path | None = None) -> dict[str, str]:

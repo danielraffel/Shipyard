@@ -7,7 +7,7 @@ use super::evidence::{
     REMOTE_GENERATION_HELPER_SHA_PREFIX, REMOTE_GENERATION_ID_PREFIX,
     REMOTE_GENERATION_MANIFEST_SHA_PREFIX, REMOTE_GENERATION_PUBLIC_TRAMPOLINE_SHA_PREFIX,
     REMOTE_GENERATION_SELECTOR_PREFIX, REMOTE_GENERATION_SELECTOR_RECHECK_PREFIX,
-    REMOTE_GENERATION_WRAPPER_SHA_PREFIX,
+    REMOTE_GENERATION_STAMPER_SHA_PREFIX, REMOTE_GENERATION_WRAPPER_SHA_PREFIX,
 };
 use super::{
     BTreeMap, COMPANION_BINARY_NAME, CliFailure, HostUpdateEvidence, HostUpdatePlan,
@@ -162,6 +162,7 @@ pub(super) fn remote_update_command(
          printf '%s%s\\n' {} \"$auth_generation_manifest_sha256\"; printf '%s%s\\n' {} \"$auth_generation_helper_sha256\"\n\
          printf '%s%s\\n' {} \"$auth_generation_wrapper_sha256\"; printf '%s%s\\n' {} \"$auth_generation_public_trampoline_sha256\"\n\
          printf '%s%s\\n' {} \"$auth_generation_close_guard_sha256\"; printf '%s%s\\n' {} \"$auth_generation_binary_sha256\"\n\
+         printf '%s%s\\n' {} \"$auth_generation_stamper_sha256\"\n\
          printf '%s%s\\n' {} \"$auth_generation_companion_sha256\"; printf '%s%s\\n' {} \"$auth_generation_context_sha256\"\n\
          printf '%s%s\\n' {} \"$daemon_observed_pid\"; printf '%s%s\\n' {} \"$daemon_loaded_executable\"\n\
          printf '%s%s\\n' {} \"$daemon_loaded_executable_sha256\"; printf '%s%s\\n' {} \"$daemon_loaded_launch\"\n\
@@ -239,6 +240,7 @@ pub(super) fn remote_update_command(
         shlex_quote(REMOTE_GENERATION_PUBLIC_TRAMPOLINE_SHA_PREFIX),
         shlex_quote(REMOTE_GENERATION_CLOSE_GUARD_SHA_PREFIX),
         shlex_quote(REMOTE_GENERATION_BINARY_SHA_PREFIX),
+        shlex_quote(REMOTE_GENERATION_STAMPER_SHA_PREFIX),
         shlex_quote(REMOTE_GENERATION_COMPANION_SHA_PREFIX),
         shlex_quote(REMOTE_GENERATION_CONTEXT_SHA_PREFIX),
         shlex_quote(REMOTE_DAEMON_PID_PREFIX),
@@ -318,7 +320,19 @@ for auth_generation_parent in "$auth_generation_private_root" "$auth_generation_
 done
 auth_generation_manifest="$auth_generation_dir/generation.manifest"
 test -f "$auth_generation_manifest"; test ! -L "$auth_generation_manifest"
-test "$(/usr/bin/wc -l < "$auth_generation_manifest" | /usr/bin/tr -d ' ')" = 17
+auth_expected_keys=17
+auth_generation_stamper_sha256=absent
+if /usr/bin/grep -Fxq '# Shipyard-Sibling-Stamper-Contract: sibling-stamper-v1' "$auth_generation_dir/ghapp"; then
+  auth_expected_keys=19
+  auth_stamper="$auth_generation_dir/verdict-session-stamp"
+  test -f "$auth_stamper"; test ! -L "$auth_stamper"
+  test "$(/usr/bin/stat -f '%u' "$auth_stamper")" = "$(/usr/bin/id -u)"
+  test "$(/usr/bin/stat -f '%Lp' "$auth_stamper")" = 700
+  auth_generation_stamper_sha256="$(/usr/bin/shasum -a 256 "$auth_stamper" | /usr/bin/awk '{{print $1}}')"
+else
+  test ! -e "$auth_generation_dir/verdict-session-stamp"; test ! -L "$auth_generation_dir/verdict-session-stamp"
+fi
+test "$(/usr/bin/wc -l < "$auth_generation_manifest" | /usr/bin/tr -d ' ')" = "$auth_expected_keys"
 auth_manifest_value() {{ /usr/bin/awk -F= -v key="$1" '$1 == key {{ if (++count > 1) exit 2; value=$2 }} END {{ if (count != 1 || value == "") exit 3; print value }}' "$auth_generation_manifest"; }}
 auth_generation_id="$(auth_manifest_value generation_id)"
 auth_generation_authority="$(auth_manifest_value authority_identity)"
@@ -361,6 +375,10 @@ test "$(/usr/bin/stat -f '%Lp' {wrapper})" = 700
 test "$(/usr/bin/shasum -a 256 {wrapper} | /usr/bin/awk '{{print $1}}')" = "$auth_generation_public_trampoline_sha256"
 test "$(auth_manifest_value close_guard_sha256)" = "$auth_generation_close_guard_sha256"
 test "$(auth_manifest_value close_guard_mode)" = 700
+if [ "$auth_expected_keys" = 19 ]; then
+  test "$(auth_manifest_value stamper_sha256)" = "$auth_generation_stamper_sha256"
+  test "$(auth_manifest_value stamper_mode)" = 700
+fi
 test "$(auth_manifest_value binary_sha256)" = "$auth_generation_binary_sha256"
 test "$(auth_manifest_value binary_mode)" = 700
 if [ {companion_required} = 1 ]; then
@@ -408,6 +426,7 @@ test "$(/usr/bin/shasum -a 256 "$auth_generation_dir/shipyard-github-app-token" 
 test "$(/usr/bin/shasum -a 256 "$auth_generation_dir/ghapp" | /usr/bin/awk '{{print $1}}')" = "$auth_generation_wrapper_sha256"
 test "$(/usr/bin/shasum -a 256 "$auth_generation_dir/ghapp.public-trampoline" | /usr/bin/awk '{{print $1}}')" = "$auth_generation_public_trampoline_sha256"
 test "$(/usr/bin/shasum -a 256 "$auth_generation_dir/pr-close-guard" | /usr/bin/awk '{{print $1}}')" = "$auth_generation_close_guard_sha256"
+if [ "$auth_expected_keys" = 19 ]; then test "$(/usr/bin/shasum -a 256 "$auth_generation_dir/verdict-session-stamp" | /usr/bin/awk '{{print $1}}')" = "$auth_generation_stamper_sha256"; else test ! -e "$auth_generation_dir/verdict-session-stamp"; test ! -L "$auth_generation_dir/verdict-session-stamp"; fi
 test "$(/usr/bin/shasum -a 256 "$auth_generation_dir/shipyard" | /usr/bin/awk '{{print $1}}')" = "$auth_generation_binary_sha256"
 if [ {companion_required} = 1 ]; then test "$(/usr/bin/shasum -a 256 "$auth_generation_dir/shipyard-workstream-provider" | /usr/bin/awk '{{print $1}}')" = "$auth_generation_companion_sha256"; fi
 if [ {context_required} = 1 ]; then test "$(/usr/bin/shasum -a 256 "$auth_generation_dir/ghapp.shipyard-context.json" | /usr/bin/awk '{{print $1}}')" = "$auth_generation_context_sha256"; fi

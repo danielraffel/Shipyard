@@ -79,7 +79,8 @@ impl Fixture {
         Self::write_executable(
             &binary_source,
             format!(
-                "#!/usr/bin/python3\nimport json,sys\nif 'auth' in sys.argv:\n w=sys.argv[sys.argv.index('--wrapper')+1]; r=sys.argv[sys.argv.index('--repo')+1]; print(json.dumps({{'schema_version':1,'command':'auth.helper-argv','wrapper':w,'repo':r,'credential_argv':['--app-id','123','--private-key',{:?}]}}))\nelse: print(json.dumps({{'schema_version':1,'command':'daemon:refresh'}}))\n",
+                "#!/usr/bin/python3\nimport json,shutil,sys\nif sys.argv[1:3] == ['guards','install']:\n shutil.copyfile({:?},sys.argv[4]+'/verdict-session-stamp'); sys.exit()\nif 'auth' in sys.argv:\n w=sys.argv[sys.argv.index('--wrapper')+1]; r=sys.argv[sys.argv.index('--repo')+1]; print(json.dumps({{'schema_version':1,'command':'auth.helper-argv','wrapper':w,'repo':r,'credential_argv':['--app-id','123','--private-key',{:?}]}}))\nelse: print(json.dumps({{'schema_version':1,'command':'daemon:refresh'}}))\n",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/ghapp_verdict_session_stamp.py"),
                 private_key.display().to_string()
             )
             .as_bytes(),
@@ -411,6 +412,107 @@ fn v3_recovery_refuses_a_target_generation_missing_its_guard() {
             .join("fleet-auth-support.transaction")
             .exists()
     );
+}
+
+#[test]
+#[ignore = "requires a locally built pre-stamper release and its matching wrapper"]
+fn legacy_resolver_remediates_selected_generation_alias() {
+    let mut fixture = Fixture::new();
+    let release = std::env::var_os("SHIPYARD_TEST_LEGACY_BINARY").expect("legacy binary");
+    let wrapper = std::env::var_os("SHIPYARD_TEST_LEGACY_WRAPPER").expect("legacy wrapper");
+    std::fs::copy(release, &fixture.binary_source).unwrap();
+    std::fs::copy(wrapper, &fixture.wrapper_source).unwrap();
+    fixture.authority.auth_wrapper.sha256 =
+        digest(&std::fs::read(&fixture.wrapper_source).unwrap());
+    let script = fixture.script();
+    let (prepare, _) = script
+        .split_once("auth_write_phase generation-installed")
+        .unwrap();
+    let output = fixture.run_output(&format!(
+        "{prepare}\n/bin/cp \"$auth_generation/ghapp.public-trampoline\" \"$auth_wrapper\"\n/bin/ln -s \"$auth_generation/ghapp\" \"$auth_wrapper.shipyard-generation\""
+    ));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let selected =
+        std::fs::read_link(fixture.wrapper.with_extension("shipyard-generation")).unwrap();
+    let config = fixture.state().join("config.toml");
+    let public = fixture.wrapper.to_str().unwrap();
+    let alias = selected.to_str().unwrap();
+    std::fs::write(
+        &config,
+        std::fs::read_to_string(&config)
+            .unwrap()
+            .replace(public, alias),
+    )
+    .unwrap();
+    let output = Command::new(selected.with_file_name("shipyard"))
+        .args(["--mode", "shipyard", "--global-dir"])
+        .arg(fixture.state())
+        .args([
+            "auth",
+            "helper-argv",
+            "--wrapper",
+            public,
+            "--repo",
+            "owner/repo",
+        ])
+        .env_clear()
+        .env("HOME", fixture.root.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["wrapper"], public);
+    assert!(std::fs::read_to_string(config).unwrap().contains(public));
+}
+
+#[test]
+fn recovery_refuses_unpaired_stamper_members() {
+    let fixture = Fixture::new();
+    let script = fixture.script();
+    assert!(fixture.run(&script).success());
+    let selected =
+        std::fs::read_link(fixture.wrapper.with_extension("shipyard-generation")).unwrap();
+    let generation = selected.parent().unwrap();
+    let manifest = generation.join("generation.manifest");
+    let complete = std::fs::read_to_string(&manifest).unwrap();
+    let start = script.find("auth_manifest_value() {").unwrap();
+    let end = script.find("auth_cleanup_markers() {").unwrap();
+    let validate = |contents: &str| {
+        std::fs::write(&manifest, contents).unwrap();
+        let sha = digest(contents.as_bytes());
+        fixture.run(&format!(
+            "auth_generation_root={}\nauth_recovery_companion_required=1\nauth_recovery_resolver_required=1\n{}\nauth_validate_recovery_generation {} {} {} target {} 1",
+            shlex_quote(&generation.parent().unwrap().display().to_string()),
+            &script[start..end],
+            generation.file_name().unwrap().to_str().unwrap(),
+            shlex_quote(&selected.display().to_string()),
+            sha,
+            fixture.authority.identity_sha256,
+        )).success()
+    };
+    assert!(validate(&complete));
+    let mode_only = complete
+        .lines()
+        .filter(|line| !line.starts_with("stamper_sha256="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!validate(&mode_only));
+    let legacy = mode_only
+        .lines()
+        .filter(|line| !line.starts_with("stamper_mode="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!validate(&legacy));
+    std::fs::remove_file(generation.join("verdict-session-stamp")).unwrap();
+    assert!(validate(&legacy));
 }
 
 #[test]

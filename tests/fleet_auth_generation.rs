@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 const GHAPP: &[u8] = include_bytes!("../scripts/ghapp");
 const PR_CLOSE_GUARD: &[u8] = include_bytes!("../scripts/ghapp_pr_close_guard.py");
+const STAMPER: &[u8] = include_bytes!("../scripts/ghapp_verdict_session_stamp.py");
 const PUBLIC_TRAMPOLINE_END: &[u8] = b"# Shipyard-Stable-Public-Trampoline-END\n";
 
 fn public_trampoline() -> Vec<u8> {
@@ -75,6 +76,7 @@ fn installed_generation_uses_real_sibling_shipyard_and_machine_global_auth_under
     write_private(&generation_wrapper, GHAPP, 0o700);
     write_private(&generation_public_trampoline, &public_trampoline, 0o700);
     write_private(&generation.join("pr-close-guard"), PR_CLOSE_GUARD, 0o700);
+    write_private(&generation.join("verdict-session-stamp"), STAMPER, 0o700);
     fs::copy(env!("CARGO_BIN_EXE_shipyard"), &generation_binary).expect("real sibling binary");
     fs::set_permissions(&generation_binary, fs::Permissions::from_mode(0o700))
         .expect("binary mode");
@@ -100,11 +102,12 @@ fn installed_generation_uses_real_sibling_shipyard_and_machine_global_auth_under
     write_private(
         &generation.join("generation.manifest"),
         format!(
-            "schema_version=1\ngeneration_contract=auth-selector-v2\ngeneration_id={generation_id}\nauthority_identity={authority_id}\nhelper_sha256={}\nhelper_mode=700\nwrapper_sha256={}\nwrapper_mode=700\npublic_trampoline_sha256={}\npublic_trampoline_mode=700\nclose_guard_sha256={}\nclose_guard_mode=700\nbinary_sha256={}\nbinary_mode=700\ncompanion_sha256=absent\ncontext_sha256={}\ncontext_template_sha256={}\n",
+            "schema_version=1\ngeneration_contract=auth-selector-v2\ngeneration_id={generation_id}\nauthority_identity={authority_id}\nhelper_sha256={}\nhelper_mode=700\nwrapper_sha256={}\nwrapper_mode=700\npublic_trampoline_sha256={}\npublic_trampoline_mode=700\nclose_guard_sha256={}\nclose_guard_mode=700\nstamper_sha256={}\nstamper_mode=700\nbinary_sha256={}\nbinary_mode=700\ncompanion_sha256=absent\ncontext_sha256={}\ncontext_template_sha256={}\n",
             sha256_file(&generation_helper),
             sha256_file(&generation_wrapper),
             sha256_file(&generation_public_trampoline),
             sha256_file(&generation.join("pr-close-guard")),
+            sha256_file(&generation.join("verdict-session-stamp")),
             sha256_file(&generation_binary),
             sha256_file(&generation_context),
             "6".repeat(64),
@@ -195,35 +198,37 @@ fn installed_generation_uses_real_sibling_shipyard_and_machine_global_auth_under
         "atomic remediation must preserve private machine-global config permissions",
     );
 
-    let close_guard = generation.join("pr-close-guard");
-    let close_guard_bytes = fs::read(&close_guard).expect("close guard bytes");
-    write_private(&close_guard, b"tampered-close-guard\n", 0o700);
-    write_private(
-        &global_dir.join("config.toml"),
-        format!(
-            "[github.auth]\nsource = \"command\"\ntoken_command = [{:?}, \"token\", \"--app-id\", \"123456\", \"--private-key\", {:?}, \"--repo\", \"{{repo_slug}}\"]\n",
-            generation_wrapper.display().to_string(),
-            private_key.display().to_string(),
-        )
-        .as_bytes(),
-        0o600,
-    );
-    let rejected = Command::new(&public_wrapper)
-        .args(["auth", "token"])
-        .current_dir(&checkout)
-        .env_clear()
-        .env("HOME", home)
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .output()
-        .expect("tampered manifest member");
-    assert!(!rejected.status.success());
-    assert!(
-        fs::read_to_string(global_dir.join("config.toml"))
-            .expect("preserved tampered-member config")
-            .contains(&generation_wrapper.display().to_string()),
-        "a manifest member mismatch must refuse without mutation",
-    );
-    write_private(&close_guard, &close_guard_bytes, 0o700);
+    for name in ["pr-close-guard", "verdict-session-stamp"] {
+        let member = generation.join(name);
+        let original = fs::read(&member).expect("generation member bytes");
+        write_private(&member, b"tampered generation member\n", 0o700);
+        write_private(
+            &global_dir.join("config.toml"),
+            format!(
+                "[github.auth]\nsource = \"command\"\ntoken_command = [{:?}, \"token\", \"--app-id\", \"123456\", \"--private-key\", {:?}, \"--repo\", \"{{repo_slug}}\"]\n",
+                generation_wrapper.display().to_string(),
+                private_key.display().to_string(),
+            )
+            .as_bytes(),
+            0o600,
+        );
+        let rejected = Command::new(&public_wrapper)
+            .args(["auth", "token"])
+            .current_dir(&checkout)
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .output()
+            .expect("tampered manifest member");
+        assert!(!rejected.status.success());
+        assert!(
+            fs::read_to_string(global_dir.join("config.toml"))
+                .expect("preserved tampered-member config")
+                .contains(&generation_wrapper.display().to_string()),
+            "a manifest member mismatch must refuse without mutation",
+        );
+        write_private(&member, &original, 0o700);
+    }
 
     let spoofed_generation = generation_store.join("f".repeat(64));
     fs::create_dir(&spoofed_generation).expect("spoofed generation directory");
@@ -235,6 +240,7 @@ fn installed_generation_uses_real_sibling_shipyard_and_machine_global_auth_under
         ("ghapp.public-trampoline", 0o700),
         ("shipyard-github-app-token", 0o700),
         ("pr-close-guard", 0o700),
+        ("verdict-session-stamp", 0o700),
         ("shipyard", 0o700),
         ("ghapp.shipyard-context.json", 0o600),
         ("generation.manifest", 0o600),

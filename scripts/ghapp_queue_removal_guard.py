@@ -11,6 +11,7 @@ import re
 import socket
 import subprocess
 import sys
+from functools import lru_cache
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -23,27 +24,101 @@ class GuardError(RuntimeError):
     """The wrapper cannot prove a raw API request is harmless."""
 
 
+_API_VALUES = {
+    "--cache", "-F", "--field", "-H", "--header", "--hostname", "--input",
+    "-q", "--jq", "-X", "--method", "-p", "--preview", "-f", "--raw-field",
+    "-t", "--template",
+}
+_GO_TRUE = {"1", "t", "T", "true", "TRUE", "True"}
+_GO_FALSE = {"0", "f", "F", "false", "FALSE", "False"}
+_API_BOOL = {"-i", "--include", "--paginate", "--silent", "--slurp", "--verbose",
+             "--allow-escape-sequences"}
+_FIELDS = {"-f", "-F", "--field", "--raw-field"}
+_PR_BODY_VALUES = {"-b", "--body", "-F", "--body-file", "-R", "--repo"}
+_PR_REVIEW_ACTIONS = {"-a", "--approve", "-c", "--comment", "-r", "--request-changes"}
+_PR_COMMENT_FLAGS = {"-e", "--edit-last", "--create-if-none", "--delete-last", "--yes", "-w", "--web"}
+
+
+@lru_cache(maxsize=8)
+def _arguments(args: tuple[str, ...], extra: frozenset[str] = frozenset()) -> tuple[tuple[str, str], ...]:
+    api = args[:1] == ("api",)
+    pr_body = args[:2] in (("pr", "comment"), ("pr", "review"))
+    if api:
+        options, start = _API_VALUES, 1
+    elif pr_body:
+        options, start = _PR_BODY_VALUES, 2
+    else:
+        options, start = PR_MERGE_VALUE_OPTIONS | extra, 0
+    items = iter(args[start:])
+    parsed = []
+    for arg in items:
+        if arg == "--":
+            parsed.extend(("", value) for value in items)
+            break
+        flag, equals, value = arg.partition("=")
+        if flag in options:
+            if not equals:
+                value = next(items, None)
+                if value is None:
+                    if not (api or pr_body):
+                        break
+                    raise GuardError(f"{flag} needs a value")
+        elif arg[:2] in options and len(arg) > 2:
+            flag, value = arg[:2], arg[2:].removeprefix("=")
+        elif arg.startswith("-"):
+            if pr_body:
+                allowed = _PR_REVIEW_ACTIONS if args[1] == "review" else _PR_COMMENT_FLAGS
+                if arg in allowed or arg in ("-h", "--help"):
+                    parsed.append((arg, ""))
+                elif re.fullmatch(r"-[0-9]+", arg):
+                    parsed.append(("", arg))
+                else:
+                    raise GuardError(f"unmodeled PR option {arg}")
+            if api:
+                if flag in ("-h", "--help"):
+                    if flag == "-h" and equals:
+                        value = ""
+                    elif not equals or value in _GO_TRUE:
+                        value = "true"
+                    elif value in _GO_FALSE:
+                        value = "false"
+                    else:
+                        value = ""
+                    parsed.append((flag, value))
+                elif flag not in _API_BOOL or (equals and value not in _GO_TRUE | _GO_FALSE):
+                    raise GuardError(f"unmodeled api option {arg}")
+            continue
+        else:
+            flag, value = "", arg
+        parsed.append((flag, value))
+    return tuple(parsed)
+
+
+def pr_body_options(args: list[str]) -> tuple[tuple[str, str], ...]:
+    return _arguments(tuple(args))
+
+
 def option_values(args: list[str], names: set[str]) -> list[str]:
-    values: list[str] = []
-    for index, arg in enumerate(args):
-        for name in names:
-            if arg == name and index + 1 < len(args):
-                values.append(args[index + 1])
-                break
-            if name.startswith("--") and arg.startswith(f"{name}="):
-                values.append(arg.removeprefix(f"{name}="))
-                break
-            if len(name) == 2 and arg.startswith(name) and len(arg) > 2:
-                values.append(arg[len(name) :].removeprefix("="))
-                break
-    return values
+    # Older HOLD hooks pass a field option and its value without the api command.
+    extra = frozenset() if args[:1] == ["api"] else frozenset(names)
+    return [value for flag, value in _arguments(tuple(args), extra) if flag in names]
 
 
-def query_value(value: str) -> str:
+def field_options(args: list[str]) -> list[tuple[str, str]]:
+    return [(flag, value) for flag, value in _arguments(tuple(args)) if flag in _FIELDS]
+
+
+def api_help_stops_dispatch(args: list[str]) -> bool:
+    """Match help and invalid help values that stop native API dispatch."""
+    values = option_values(args, {"-h", "--help"})
+    return bool(values) and ("" in values or values[-1] == "true")
+
+
+def query_value(value: str, typed: bool = True) -> str:
     query = value.removeprefix("query=")
-    if query == "@-":
+    if typed and query == "@-":
         raise GuardError("cannot inspect a GraphQL body read from stdin")
-    if query.startswith("@"):
+    if typed and query.startswith("@"):
         try:
             return pathlib.Path(query[1:]).read_text(encoding="utf-8")
         except OSError as error:
@@ -53,8 +128,8 @@ def query_value(value: str) -> str:
 
 def graphql_document(args: list[str]) -> str:
     documents = [
-        query_value(value)
-        for value in option_values(args, {"-f", "-F", "--field", "--raw-field"})
+        query_value(value, flag in ("-F", "--field"))
+        for flag, value in field_options(args)
         if value.startswith("query=")
     ]
     inputs = option_values(args, {"--input"})
@@ -73,28 +148,11 @@ def graphql_document(args: list[str]) -> str:
     return "\n".join(documents)
 
 
-def api_target(args: list[str]) -> tuple[str, dict[str, list[str]]]:
-    value_options = {
-        "--cache", "-F", "--field", "-H", "--header", "--hostname", "--input",
-        "-q", "--jq", "-X", "--method", "-p", "--preview", "-f", "--raw-field",
-        "-t", "--template",
-    }
-    skip_next = False
-    for arg in args[1:]:
-        if skip_next:
-            skip_next = False
-            continue
-        if arg in value_options:
-            skip_next = True
-            continue
-        if any(
-            (name.startswith("--") and arg.startswith(f"{name}="))
-            or (len(name) == 2 and arg.startswith(name) and len(arg) > 2)
-            for name in value_options
-        ):
-            continue
-        if arg.startswith("-"):
-            continue
+def api_target(args: list[str], *, resolve_placeholders: bool = True) -> tuple[str, dict[str, list[str]]]:
+    endpoints = option_values(args, {""})
+    if len(endpoints) > 1:
+        raise GuardError("ambiguous API endpoint")
+    for arg in endpoints:
         parts = urlsplit(arg)
         if parts.scheme or parts.netloc:
             try:
@@ -113,7 +171,7 @@ def api_target(args: list[str]) -> tuple[str, dict[str, list[str]]]:
         if re.search(r"%(?![0-9A-Fa-f]{2})", parts.path):
             raise GuardError("cannot inspect malformed encoded API endpoint")
         path = posixpath.normpath(unquote(parts.path)).lstrip("/")
-        if "{" in path or "}" in path:
+        if resolve_placeholders and ("{" in path or "}" in path):
             owner, repo = current_repo_identity()
             branch = ""
             if "{branch}" in path:
@@ -348,13 +406,14 @@ def _merge_target(args: list[str]) -> dict[str, str]:
 
 def _graphql_variables(args: list[str]) -> dict[str, Any]:
     variables: dict[str, Any] = {}
-    for value in option_values(args, {"-f", "-F", "--field", "--raw-field"}):
+    for flag, value in field_options(args):
         key, separator, raw = value.partition("=")
         if not separator or key == "query":
             continue
-        if raw == "@-":
+        typed = flag in ("-F", "--field")
+        if typed and raw == "@-":
             raise GuardError("cannot inspect a GraphQL variable read from stdin")
-        if raw.startswith("@"):
+        if typed and raw.startswith("@"):
             try:
                 raw = pathlib.Path(raw[1:]).read_text(encoding="utf-8").strip()
             except OSError as error:

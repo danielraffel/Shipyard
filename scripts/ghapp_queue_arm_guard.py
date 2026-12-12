@@ -5516,13 +5516,14 @@ def resolve_merge_pr(args: list[str]) -> tuple[str, str, int]:
 def graphql_variables(args: list[str]) -> dict[str, Any]:
     parser = _require_parser()
     variables: dict[str, Any] = {}
-    for value in parser.option_values(args, {"-f", "-F", "--field", "--raw-field"}):
+    for flag, value in parser.field_options(args):
         key, separator, raw = value.partition("=")
         if not separator or key == "query":
             continue
-        if raw == "@-":
+        typed = flag in ("-F", "--field")
+        if typed and raw == "@-":
             raise GuardError("cannot inspect a GraphQL variable read from stdin")
-        if raw.startswith("@"):
+        if typed and raw.startswith("@"):
             try:
                 raw = pathlib.Path(raw[1:]).read_text(encoding="utf-8").strip()
             except OSError as error:
@@ -5654,7 +5655,7 @@ def arm_request(args: list[str]) -> list[dict[str, Any]] | None:
     Each target carries ``action`` (``arm`` or ``merge``) and the head the
     request binds (``bound_head``), when it binds one.
     """
-    if "--help" in args or "-h" in args:
+    if args[:1] != ["api"] and ("--help" in args or "-h" in args):
         return None
     if len(args) >= 2 and args[0] == "pr" and args[1] == "merge":
         if "--disable-auto" in args:
@@ -5676,6 +5677,8 @@ def arm_request(args: list[str]) -> list[dict[str, Any]] | None:
     if args and args[0] == "api":
         parser = _require_parser()
         try:
+            if parser.api_help_stops_dispatch(args):
+                return None
             endpoint, query = parser.api_target(args)
         except parser.GuardError as error:
             if any("graphql" in arg.lower() or arg.rstrip("/").endswith("/merge") for arg in args):
