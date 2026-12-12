@@ -42,7 +42,16 @@
 //! unstable_advisory_checks = ["zizmor (report only)"]  # default: unset
 //! mq_stall_recover = "off"            # off (default) | shadow, report only (see `mq_stall`)
 //! adopt_bot_authors = ["dependabot"]  # default: none (see below)
+//! structured_holds = "shadow"         # off | shadow (default) | enforce (see below)
 //! ```
+//!
+//! `structured_holds` is not an ejection guard either. It says what the
+//! steward does with a `shipyard:hold` label whose `shipyard-hold:` marker
+//! names a condition that is now met: `shadow` reports `would_lift` or
+//! `would_close` on the row, `enforce` lifts the hold or closes the pull
+//! request, and `off` reads nothing. A value that does not parse keeps
+//! `shadow` and is reported in [`EjectionGuards::structured_holds_error`].
+//! See [`crate::structured_hold`] and `docs/structured-holds.md`.
 //!
 //! `red_everywhere` is not an ejection guard but lives in the same table: it
 //! reports (and under `enforce` holds) pull requests that fail a required
@@ -211,6 +220,13 @@ pub struct EjectionGuards {
     /// Why `adopt_bot_authors` did not parse, when it did not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adopt_bot_authors_error: Option<String>,
+    /// What the steward does with a structured hold whose condition is met
+    /// (`[auto_merge] structured_holds`, default shadow). See
+    /// [`crate::structured_hold`].
+    pub structured_holds: crate::structured_hold::Mode,
+    /// Why `structured_holds` did not parse, when it did not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured_holds_error: Option<String>,
     /// Why the base config could not be read, when it could not. The guards
     /// then keep their merge-queue defaults (on) with no generated paths.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -219,6 +235,25 @@ pub struct EjectionGuards {
     /// this pass, whatever the base says ([`crate::autonomy::clamp`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub environment_requeue_clamped: bool,
+}
+
+/// `[auto_merge] structured_holds`: the mode and, for a value that does not
+/// parse, why (shadow is kept).
+fn structured_holds_mode(section: &toml::Table) -> (crate::structured_hold::Mode, Option<String>) {
+    let shadow = crate::structured_hold::Mode::Shadow;
+    let Some(value) = section.get(crate::structured_hold::MODE_KEY) else {
+        return (shadow, None);
+    };
+    match value.as_str().and_then(crate::structured_hold::Mode::parse) {
+        Some(mode) => (mode, None),
+        None => (
+            shadow,
+            Some(format!(
+                "{CONFIG_TABLE}.{} must be \"off\", \"shadow\" or \"enforce\"; shadow is used",
+                crate::structured_hold::MODE_KEY
+            )),
+        ),
+    }
 }
 
 /// `[merge_queue]` key selecting [`EjectionGuards::dequeue_doomed_groups`].
@@ -251,6 +286,8 @@ impl EjectionGuards {
             derived_files: crate::apply_derived::DerivedFilesConfig::default(),
             adopt_bot_authors: Vec::new(),
             adopt_bot_authors_error: None,
+            structured_holds: crate::structured_hold::Mode::Shadow,
+            structured_holds_error: None,
             read_error: None,
             environment_requeue_clamped: false,
         }
@@ -313,6 +350,7 @@ impl EjectionGuards {
                 }
             }
         }
+        (guards.structured_holds, guards.structured_holds_error) = structured_holds_mode(section);
         guards.batch_guard = flag(BATCH_GUARD_KEY, guards.batch_guard);
         guards.repair_unstable_reds = !merge_queue && flag(REPAIR_UNSTABLE_REDS_KEY, false);
         guards.red_outranks_pending = flag(RED_OUTRANKS_PENDING_KEY, guards.red_outranks_pending);
@@ -527,7 +565,43 @@ generated_paths = [
         );
         let direct = EjectionGuards::from_table(&toml::Table::new(), false);
         assert!(!direct.batch_guard && !direct.red_outranks_pending && !direct.infra_only_retry);
-        assert_eq!(EjectionGuards::default(), EjectionGuards::for_base(false));
+        // Default is every guard off; the steward's base default reads
+        // structured holds in shadow.
+        assert_eq!(
+            EjectionGuards {
+                structured_holds: crate::structured_hold::Mode::Shadow,
+                ..EjectionGuards::default()
+            },
+            EjectionGuards::for_base(false)
+        );
+    }
+
+    #[test]
+    fn structured_holds_default_to_shadow_and_parse_the_three_modes() {
+        use crate::structured_hold::Mode;
+        assert_eq!(EjectionGuards::default().structured_holds, Mode::Off);
+        for merge_queue in [false, true] {
+            let unset = EjectionGuards::from_table(&toml::Table::new(), merge_queue);
+            assert_eq!(unset.structured_holds, Mode::Shadow);
+            for (raw, mode) in [
+                ("off", Mode::Off),
+                ("shadow", Mode::Shadow),
+                ("enforce", Mode::Enforce),
+            ] {
+                let guards = EjectionGuards::from_table(
+                    &table(&format!("[auto_merge]\nstructured_holds = \"{raw}\"\n")),
+                    merge_queue,
+                );
+                assert_eq!(guards.structured_holds, mode);
+                assert!(guards.structured_holds_error.is_none());
+            }
+            let bad = EjectionGuards::from_table(
+                &table("[auto_merge]\nstructured_holds = \"apply\"\n"),
+                merge_queue,
+            );
+            assert_eq!(bad.structured_holds, Mode::Shadow);
+            assert!(bad.structured_holds_error.is_some());
+        }
     }
 
     #[test]

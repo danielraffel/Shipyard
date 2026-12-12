@@ -454,13 +454,14 @@ Per row, beside `decision`, `mutation` and `error`:
 
 - `blocked_on`: one stable token (below).
 - `since`: when that state began, UTC, or `null` when nothing dates it.
-- `since_source`: which GitHub time it came from: `checks_green` (the newest
-  required check finished), `check_started`, `check_completed`,
-  `approval_posted`, `hold_posted`, `base_changed`, `queue_removed`, `merge_queue_enqueued`,
-  `label_added` or `head_commit`. `head_commit` is the head commit's
-  committer date: a best-effort stand-in that can predate the push (and a
-  `BEHIND`/`DIRTY` state, which starts when the base moves): the state may
-  have begun later, so the age it implies is an upper bound.
+- `since_source` identifies the clock behind `since`. Sources include
+  `checks_green` (the newest required check finished), `check_started`,
+  `check_completed`, `approval_posted`, `hold_posted`, `base_changed`,
+  `queue_removed`, `merge_queue_enqueued`, `label_added` and `head_commit`.
+  A ledger-backed HOLD without a verified posting time uses `hold_first_seen`.
+  `head_commit` is the head commit's committer date. It can predate the push
+  or a base move that makes the head `BEHIND` or `DIRTY`, so the reported
+  age is an upper bound.
 - `blocked_detail`: the contexts, reason or record id behind the token.
 - `held_by`: `{holder, record, id}` whenever a HOLD names the head, even when a
   label or another state outranks it in `blocked_on`.
@@ -1422,6 +1423,7 @@ that state):
 ```toml
 [auto_merge.dwell]
 needs_review = 20               # no_verdict, approval_excluded:stale_head|predates_head, approval_void:*
+review_quarantined = 120        # exhausted review attempts on this head: escalate only
 required_pending = 60
 required_failed_infra = 10      # transient_rerun: an interruption the steward is re-running
 required_failed = 45
@@ -1438,6 +1440,7 @@ act = "shadow"                  # "apply" runs the GitHub-writing acts; "off" ru
 max_acts_per_pass = 3           # GitHub-writing acts per repository per pass
 max_escalations_per_pass = 25
 max_level = 4
+page_lead_from_level = 3       # first level that pages the lead for an unowned PR; 0 disables
 
 [auto_merge.dwell.dispatch]     # required context -> workflow file, for required_never_ran
 macos = "build.yml"
@@ -1480,14 +1483,32 @@ then twice, four and eight times it; each level is emitted once, worst first,
 at most `max_escalations_per_pass` per repository per pass (the rest wait for
 the next pass). An escalation goes to the overdue feed
 (`<state>/steward-dwell/overdue.jsonl`, rotated past 4 MiB) for fleet-loop or a
-model pass. The author's own states (failed checks, DIRTY, HOLD, a stack to
-retarget), when an owner record names the pull request (`shipyard owner
+model pass. The author's own states (failed checks, DIRTY, HOLD, review
+quarantine, a stack to retarget), when an owner record names the pull request (`shipyard owner
 register`), also go to the owning session through `shipyard relay` (event
 `overdue`, once per state, head and level the steward has emitted, inside the
 relay's per-pull-request rate limit; a notice for a head that has since moved is
-dropped). Review, CI and steward states go only to the feed, where the party
-that can act reads them, and rows the steward is acting on this pass are not
-relayed. The GitHub-writing acts ship in `shadow`: they are reported as
+dropped). Review, CI and steward states also go to the feed. Rows the steward
+is acting on this pass are omitted from the ordinary owner relay.
+
+The steward pages the machine's `[relay.repo."OWNER/REPO"].lead` at level 3
+and higher by default. An author escalation with an active local registration
+and a surface goes to the relay. A PR body marker can take the same route
+when the head branch belongs to the repository and the configured cmux route
+answers. Reviewer and operator escalations stay eligible for lead paging.
+Before paging, the steward checks that the PR is open at the observed head
+and base, including the listed base branch of a stacked PR.
+
+The steward and relay share delivery receipts under the same state directory.
+An attempted send stays reserved when the acknowledgement is lost. If an
+owner removes or releases a marker, the steward can page levels that have no
+send attempt. A definitive lead route failure before send lets an author
+notice use the relay's repair lane or comment fallback. A page deferred by
+the cap or deadline stays pending. Each escalation has one feed row, and a
+later transfer to an owner updates that row in place. The tick snapshot
+reports delivery outcomes.
+
+The GitHub-writing acts ship in `shadow`: they are reported as
 `would_act` and escalate until the base sets `act = "apply"`.
 
 **Approved but stuck** (`approved_stuck`). Beside the token states, every pass
@@ -1524,6 +1545,32 @@ merges, closes or moves to a new head.
 
 No act arms, enqueues, merges, updates a branch or approves; the act interface
 has no method that could.
+
+Reviewer HOLDs also carry a report-only repair clock. Rows with
+`blocked_on = held:review-verdict` reuse `since` when its `since_source` is
+`hold_posted` and expose `hold_age_minutes`, `hold_push_since`, and
+`stale_hold` in `dwell.fleet_rows`. The per-repository summary prints
+`hold_age_max=#<pr>:<minutes>` and `holds_over_60_no_push`. A different
+observed head or a newer, unedited `repaired: <what> at <sha>` comment from
+the PR author or a verified direct claimant naming the held head counts as
+activity. The claim must have a readable expiry and predate the marker. When the gate supplies only HOLD timing,
+`hold_push_since` is null and the row is excluded from `holds_over_60_no_push`.
+The age is rounded down to whole minutes, so the strict `>60` and `>120`
+routes begin at 61 and 121 displayed minutes. Fleet and overdue rows give push
+instructions only for the exact open PR at the held head with an unchanged bot
+issue-comment HOLD and parseable findings. A moved head calls for inspecting
+the current head and review status. A formal review, edited comment, or missing
+evidence calls for verifying the original HOLD before deciding what to repair.
+
+The `shipyard repair-check --expect-hold-comment` diagnostic checks diff
+coverage near each finding. Its result identifies the checked issue comment
+and both full object IDs. Validate each fix independently and check for newer
+HOLDs, including formal reviews, before posting `repaired:`.
+
+After 120 minutes, matching overdue rows carry `stale_hold` and drain-watch
+includes the instruction in its HOLD alert. The `shipyard overdue` and
+`shipyard fleet-report` readers retire saved HOLD guidance after 30 minutes
+and when the snapshot time is unreadable or in the future.
 
 **Ranking.** The same pass ranks every open pull request by closeness to
 mergeable: stack bases (pull requests others are stacked on or carry) that are

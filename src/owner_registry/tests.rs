@@ -31,6 +31,20 @@ fn record() -> OwnerRecord {
 }
 
 #[test]
+fn a_newer_body_marker_cannot_replace_an_active_local_registration() {
+    let local = record();
+    let mut marker = local.clone();
+    marker.source = Source::BodyMarker;
+    marker.registered_at = at(8);
+    marker.host = "m3".to_owned();
+    assert_eq!(
+        reconcile_marker(Some(local.clone()), marker.clone(), at(9)),
+        local
+    );
+    assert_eq!(reconcile_marker(None, marker.clone(), at(9)), marker);
+}
+
+#[test]
 fn the_session_is_read_from_the_client_environment() {
     let claude = SessionIdentity::from_env(
         "m3".to_owned(),
@@ -220,7 +234,7 @@ fn pr_answer(body: &str) -> String {
 }
 
 #[test]
-fn registering_stores_the_record_and_writes_the_marker_over_graphql() {
+fn registering_stores_the_record_and_writes_the_marker_with_a_rest_patch() {
     let temp = tempfile::tempdir().expect("temp");
     let gh = FakeGh::new(vec![Ok(pr_answer("Summary")), Ok("{}".to_owned())]);
     let run = |args: &[String]| gh.run(args);
@@ -234,10 +248,25 @@ fn registering_stores_the_record_and_writes_the_marker_over_graphql() {
     );
     let calls = gh.calls.borrow();
     assert_eq!(calls.len(), 2);
-    // Both are GraphQL: the registry spends no REST budget.
-    assert!(calls.iter().all(|c| c[0] == "api" && c[1] == "graphql"));
+    // The read is GraphQL; the body write is one REST PATCH, which ghapp's
+    // GraphQL allowlist would refuse as `updatePullRequest` with a body.
+    assert!(calls[0][0] == "api" && calls[0][1] == "graphql");
     assert!(calls[0].iter().any(|a| a == "number=11796"));
-    assert!(calls[1][3].contains("updatePullRequest"));
+    assert_eq!(
+        calls[1][..5],
+        [
+            "api",
+            "-X",
+            "PATCH",
+            "repos/Generous-Corp/pulp/pulls/11796",
+            "--raw-field"
+        ]
+    );
+    assert!(
+        !calls[1]
+            .iter()
+            .any(|a| a.contains("graphql") || a.contains("mutation"))
+    );
     let body = calls[1]
         .iter()
         .find(|a| a.starts_with("body="))
@@ -392,4 +421,21 @@ fn a_value_left_out_of_the_marker_does_not_make_the_address_look_changed() {
     let mut read = parse_marker("Generous-Corp/pulp", 11796, &marker).expect("parses");
     read.registered_at = at(30);
     assert!(same_address(&read, &local), "{marker}");
+}
+
+#[test]
+fn a_body_update_is_sent_as_a_raw_field_whatever_the_text_looks_like() {
+    for body in ["@/etc/hosts", "true", "5", "null"] {
+        let args = update_body_args("o/r", 3, body);
+        let at = args
+            .iter()
+            .position(|a| a == "--raw-field")
+            .expect("raw field");
+        assert_eq!(args[at + 1], format!("body={body}"));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a == "-F" || a == "--field" || a == "-f")
+        );
+    }
 }

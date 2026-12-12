@@ -51,6 +51,7 @@ mod governance_audit_cmd;
 mod governance_cmd;
 mod governance_onboard_cmd;
 mod guards_cmd;
+mod hold_cmd;
 mod init_cmd;
 mod inspect_cmd;
 mod landability_cmd;
@@ -536,6 +537,26 @@ where
                 stdout,
             );
         }
+        Command::Hold {
+            target,
+            until,
+            reason,
+            placer,
+            dry_run,
+        } => {
+            return hold_cmd::hold_command(
+                &hold_cmd::HoldArgs {
+                    target,
+                    until,
+                    reason,
+                    placer,
+                    dry_run,
+                    json: cli.json,
+                },
+                cli.mode.into(),
+                stdout,
+            );
+        }
         Command::Diagnose {
             pr,
             pr_flag,
@@ -667,13 +688,15 @@ where
         Command::RepairCheck {
             pr,
             repo,
+            expect_hold_comment,
             answers,
             comment_body,
         } => {
             return repair_check_cmd::repair_check_command(
-                repair_check_cmd::RepairCheckArgs {
+                &repair_check_cmd::RepairCheckArgs {
                     pr,
                     repo,
+                    expect_hold_comment,
                     answers,
                     comment_body,
                 },
@@ -1183,6 +1206,7 @@ fn handle_operational_variant<W: Write>(
         | Command::BaseHealth { .. }
         | Command::Diagnose { .. }
         | Command::ApplyDerived { .. }
+        | Command::Hold { .. }
         | Command::Doctor { .. }
         | Command::Daemon { .. }
         | Command::MergeQueue { .. }
@@ -1629,6 +1653,8 @@ fn handle_pr_variant<W: Write>(
         skip_landability,
         stacked,
         stacked_on,
+        refuse_no_patch,
+        refuse_oversize,
         skip_targets,
         targets,
         skip_bump,
@@ -1678,6 +1704,8 @@ fn handle_pr_variant<W: Write>(
             skip_landability,
             stacked,
             stacked_on,
+            refuse_no_patch,
+            refuse_oversize,
             skip_targets,
             targets,
             skip_bump,

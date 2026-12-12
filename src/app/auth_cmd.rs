@@ -287,10 +287,9 @@ fn is_valid_generation_manifest(
             return Ok(false);
         }
     }
-    if values.len() != REQUIRED_GENERATION_MANIFEST_KEYS.len()
-        || !REQUIRED_GENERATION_MANIFEST_KEYS
-            .iter()
-            .all(|key| values.contains_key(key))
+    if !REQUIRED_GENERATION_MANIFEST_KEYS
+        .iter()
+        .all(|key| values.contains_key(key))
     {
         return Ok(false);
     }
@@ -303,6 +302,17 @@ fn is_valid_generation_manifest(
             values.get(digest_key).copied(),
             mode,
         )
+    };
+    let legacy_count = REQUIRED_GENERATION_MANIFEST_KEYS.len();
+    let stamper_matches = match values.len() {
+        count if count == legacy_count => {
+            path_absent_no_follow(&generation_dir.join("verdict-session-stamp"))
+        }
+        count if count == legacy_count + 2 => {
+            values.get("stamper_mode") == Some(&"700")
+                && member_matches("verdict-session-stamp", "stamper_sha256", 0o700)?
+        }
+        _ => false,
     };
     let companion_matches = match values.get("companion_sha256").copied() {
         Some("absent") => {
@@ -348,6 +358,7 @@ fn is_valid_generation_manifest(
         && member_matches("ghapp.public-trampoline", "public_trampoline_sha256", 0o700)?
         && member_matches("pr-close-guard", "close_guard_sha256", 0o700)?
         && member_matches("shipyard", "binary_sha256", 0o700)?
+        && stamper_matches
         && companion_matches
         && context_matches
         && public_wrapper_matches)

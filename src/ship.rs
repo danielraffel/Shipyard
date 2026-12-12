@@ -2923,6 +2923,10 @@ fn load_or_create_state(
             existing.merge_queue_enqueue_succeeded_at = None;
             existing.merge_queue_enqueue_started_at = None;
         }
+        if existing.is_deferred() {
+            existing.policy_signature = policy;
+            existing.deferred_targets.clear();
+        }
         existing.commit_subject.clone_from(&request.commit_subject);
         refresh_pr_metadata(&mut existing, request);
         // Beginning a ship execution is the intended recovery from an opt-in
@@ -3020,7 +3024,7 @@ fn validate_existing_state(
             current: base_branch.to_owned(),
         });
     }
-    if state.policy_signature != policy {
+    if !state.is_deferred() && state.policy_signature != policy {
         return Err(ShipExecutionError::PolicyDrift {
             existing: state.policy_signature.clone(),
             current: policy.to_owned(),

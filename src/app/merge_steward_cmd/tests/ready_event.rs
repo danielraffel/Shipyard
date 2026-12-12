@@ -785,6 +785,45 @@ fn a_head_removed_for_a_defect_is_refused_by_the_admission() {
 }
 
 #[test]
+fn an_applying_event_preserves_removals_and_source_times_across_restart() {
+    let harness = Harness::new(&Fixture::approved());
+    let now = Utc::now();
+    super::super::defect_fix_removals::append(
+        &harness.defect_fix_ledger(),
+        "owner/repo",
+        42,
+        HEAD,
+        "defect",
+        now,
+    )
+    .expect("removal");
+    let outcome = harness.admit_at(HEAD, &observed(HEAD), true, now);
+    assert_eq!(outcome.outcome, "refused", "{outcome:?}");
+    let saved = load_ledger(&harness.ledger_path).expect("restart");
+    assert_eq!(saved.removal_ledger.removals.len(), 1);
+    assert_eq!(
+        saved.removal_ledger.host_last_good_at["local"],
+        now.to_rfc3339()
+    );
+    // An unreadable source on the next event must retain the persisted row.
+    fs::remove_file(harness.defect_fix_ledger()).expect("remove fixture");
+    fs::create_dir(harness.defect_fix_ledger()).expect("unreadable fixture");
+    let later = now + chrono::Duration::seconds(90);
+    let outcome = harness.admit_at(HEAD, &observed(HEAD), true, later);
+    assert_eq!(outcome.outcome, "refused", "{outcome:?}");
+    assert!(
+        outcome
+            .mutation
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("defect_fix_removed")
+    );
+    let restarted = load_ledger(&harness.ledger_path).expect("restart again");
+    assert_eq!(restarted.removal_ledger, saved.removal_ledger);
+    assert_eq!(harness.enqueues(), 0);
+}
+
+#[test]
 fn an_armed_pull_request_is_left_to_the_tick() {
     let harness = Harness::new(&Fixture::approved());
     let mut armed = observed(HEAD);

@@ -134,7 +134,7 @@ pub fn ship_terminal_verdict(state: &ShipState) -> Option<bool> {
     if state.is_abandoned() {
         return Some(false);
     }
-    if state.evidence_snapshot.is_empty() {
+    if state.is_deferred() || state.evidence_snapshot.is_empty() {
         return None;
     }
 

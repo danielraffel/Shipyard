@@ -95,6 +95,21 @@ pub(super) fn watch_with_fetcher<W: Write, F: DiagnosticsFetcher + ?Sized>(
             return Ok(exit_code);
         };
 
+        if state.is_deferred() {
+            let message = format!(
+                "PR #{target_pr} validation deferred. Run shipyard ship --pr {target_pr} --no-arm from the PR checkout."
+            );
+            emit_watch_event(
+                "validation-deferred",
+                Some(target_pr),
+                Some(&message),
+                options.json,
+                stdout,
+            )
+            .map_err(|error| CliFailure::new(1, error.to_string()))?;
+            return Ok(ExitCode::from(3));
+        }
+
         observed_any_state = true;
         let reuse_map = reused_evidence_map(context.evidence_store, &state);
         let signature = watch_event_signature(&state, &reuse_map);

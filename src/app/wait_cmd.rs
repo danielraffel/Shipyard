@@ -299,22 +299,26 @@ pub(super) fn evaluate_pr_actionable(
         .get("actionable")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let mut observed = BTreeMap::from([
+        ("pr".to_owned(), field("number")),
+        ("state".to_owned(), field("state")),
+        ("head_sha".to_owned(), field("headRefOid")),
+        ("merge_state".to_owned(), field("merge_state")),
+        ("blocked_on".to_owned(), field("blocked_on")),
+        ("blocked_detail".to_owned(), field("blocked_detail")),
+        ("since".to_owned(), field("since")),
+        ("held_by".to_owned(), field("held_by")),
+        ("next_action".to_owned(), field("next_action")),
+        ("actionable".to_owned(), Value::Bool(actionable)),
+        ("required_contexts".to_owned(), field("required_contexts")),
+        ("pass_errors".to_owned(), field("pass_errors")),
+    ]);
+    if let Some(status) = snapshot.get("repair_comment_read") {
+        observed.insert("repair_comment_read".to_owned(), status.clone());
+    }
     Ok(wait_logic::TruthResult {
         matched: actionable,
-        observed: BTreeMap::from([
-            ("pr".to_owned(), field("number")),
-            ("state".to_owned(), field("state")),
-            ("head_sha".to_owned(), field("headRefOid")),
-            ("merge_state".to_owned(), field("merge_state")),
-            ("blocked_on".to_owned(), field("blocked_on")),
-            ("blocked_detail".to_owned(), field("blocked_detail")),
-            ("since".to_owned(), field("since")),
-            ("held_by".to_owned(), field("held_by")),
-            ("next_action".to_owned(), field("next_action")),
-            ("actionable".to_owned(), Value::Bool(actionable)),
-            ("required_contexts".to_owned(), field("required_contexts")),
-            ("pass_errors".to_owned(), field("pass_errors")),
-        ]),
+        observed,
     })
 }
 

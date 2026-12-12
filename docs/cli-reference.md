@@ -93,6 +93,13 @@ shipyard apply-derived --pr 123              # dry run in a clean checkout at th
 shipyard apply-derived --pr 123 --push       # write, commit "chore: apply CI's expected derived files from run <id>", push
                                              # config: base branch [derived_files] paths / artifacts / drift_tests / carry_trailers
 
+# Hold a pull request until a condition, and let the steward lift it (see docs/structured-holds.md)
+shipyard hold OWNER/REPO#N --until merged:OWNER/REPO#M --reason "needs the base fix"   # label + marker comment
+shipyard hold OWNER/REPO#N --until superseded-by:OWNER/REPO#M --reason "..."          # closed as superseded once #M merges
+shipyard hold OWNER/REPO#N --until head-changed --reason "wait for a new push"         # the current head is filled in
+shipyard hold ... --dry-run                  # read the pull request, print what would be done, write nothing
+                                             # config: base branch [auto_merge] structured_holds = off | shadow (default) | enforce
+
 # Name a failed job's cause (ci.cause/v1, a superset of C2's c2.cause.v0) and keep it; see docs/cause-records.md
 shipyard cause extract --log FILE            # the job's record as JSON; where it ran from --repo/--run-id/--attempt/--job/
                                              #   --head-sha/--event/--pr, else GITHUB_*; --job-json FILE reads the failing step

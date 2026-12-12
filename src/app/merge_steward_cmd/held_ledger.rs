@@ -19,7 +19,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 
 use super::{ApprovalBlockers, StewardLedger};
-use crate::head_approval::{Approval, ApprovalBlocker, HeadGate};
+use crate::head_approval::{Approval, ApprovalBlocker, GateEvaluation, HeadGate, HoldEvidence};
 
 /// Held heads per pull request: `repo#pr` (lowercase repository) to each
 /// held head (lowercase) and when a pass first saw it held (RFC 3339).
@@ -41,13 +41,26 @@ pub(super) fn record(
     now: DateTime<Utc>,
 ) {
     for (number, gate) in blockers {
-        if matches!(gate.blocker, Some(ApprovalBlocker::Held { .. })) {
+        if let Some(ApprovalBlocker::Held { record, at, .. }) = &gate.blocker {
+            let head = gate.head.to_ascii_lowercase();
+            let pr = key(repo, *number);
             ledger
                 .held_heads
-                .entry(key(repo, *number))
+                .entry(pr.clone())
                 .or_default()
-                .entry(gate.head.to_ascii_lowercase())
+                .entry(head.clone())
                 .or_insert_with(|| now.to_rfc3339());
+            if matches!(*record, "comment" | "review")
+                && let Some(at) = at
+                    .as_ref()
+                    .filter(|at| DateTime::parse_from_rfc3339(at).is_ok())
+            {
+                ledger
+                    .held_posted_at
+                    .entry(pr)
+                    .or_default()
+                    .insert(head, at.clone());
+            }
         }
     }
     let floor = now - Duration::days(RETENTION_DAYS);
@@ -57,6 +70,13 @@ pub(super) fn record(
         });
     }
     ledger.held_heads.retain(|_, heads| !heads.is_empty());
+    ledger.held_posted_at.retain(|pr, posted| {
+        let Some(held) = ledger.held_heads.get(pr) else {
+            return false;
+        };
+        posted.retain(|head, _| held.contains_key(head));
+        !posted.is_empty()
+    });
 }
 
 /// When a pass first saw `head` of `repo#pr` held, if it ever did.
@@ -206,9 +226,9 @@ pub(super) fn apply(
     repo: &str,
     pr: u64,
     head: &str,
-    outcome: (HeadGate, Vec<String>, Option<ApprovalBlocker>),
-) -> Result<(HeadGate, Vec<String>, Option<ApprovalBlocker>), String> {
-    apply_with_holds(
+    outcome: GateEvaluation,
+) -> Result<GateEvaluation, String> {
+    apply_with_evidence(
         ledger,
         crate::head_approval::guards_dir().as_deref(),
         repo,
@@ -218,18 +238,38 @@ pub(super) fn apply(
     )
 }
 
-/// [`apply`] with the guards directory given.
-pub(super) fn apply_with_holds(
+#[cfg(test)]
+fn apply_with_holds(
     ledger: &StewardLedger,
     guards: Option<&Path>,
     repo: &str,
     pr: u64,
     head: &str,
-    outcome: (HeadGate, Vec<String>, Option<ApprovalBlocker>),
+    (gate, events, blocker): (HeadGate, Vec<String>, Option<ApprovalBlocker>),
 ) -> Result<(HeadGate, Vec<String>, Option<ApprovalBlocker>), String> {
-    let (gate, mut events, blocker) = outcome;
+    apply_with_evidence(
+        ledger,
+        guards,
+        repo,
+        pr,
+        head,
+        (gate, events, blocker, None),
+    )
+    .map(|(gate, events, blocker, _)| (gate, events, blocker))
+}
+
+/// [`apply`] with the guards directory given.
+fn apply_with_evidence(
+    ledger: &StewardLedger,
+    guards: Option<&Path>,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    outcome: GateEvaluation,
+) -> Result<GateEvaluation, String> {
+    let (gate, mut events, blocker, hold) = outcome;
     if !gate.allows() {
-        return Ok((gate, events, blocker));
+        return Ok((gate, events, blocker, hold));
     }
     let mut found = None;
     for judged in judged_heads(&gate, head) {
@@ -243,7 +283,7 @@ pub(super) fn apply_with_holds(
         }
     }
     let Some((source, held_head, since)) = found else {
-        return Ok((gate, events, blocker));
+        return Ok((gate, events, blocker, hold));
     };
     let carried = !held_head.eq_ignore_ascii_case(head);
     events.push(format!("head_held:held by {source}"));
@@ -264,6 +304,17 @@ pub(super) fn apply_with_holds(
             record: "ledger",
             id: None,
             at: Some(since),
+        }),
+        Some(HoldEvidence {
+            ledger_posted_at: ledger
+                .held_posted_at
+                .get(&key(repo, pr))
+                .and_then(|heads| heads.get(&held_head))
+                .filter(|at| DateTime::parse_from_rfc3339(at).is_ok())
+                .cloned(),
+            head: held_head,
+            repair_commented: None,
+            repair_check_comment: None,
         }),
     ))
 }
@@ -291,6 +342,7 @@ mod tests {
     /// A pass's gate read that found `head` held by a comment HOLD.
     fn held_gate(head: &str) -> super::super::blocked_on::GateRecord {
         super::super::blocked_on::GateRecord::new(
+            7,
             head,
             Some(ApprovalBlocker::Held {
                 holder: "pulp-review".to_owned(),

@@ -458,6 +458,7 @@ mod tests {
                 phase: None,
                 required: true,
             }],
+            deferred_targets: std::collections::BTreeMap::new(),
             evidence_snapshot: BTreeSet::new()
                 .into_iter()
                 .collect::<std::collections::BTreeMap<String, String>>(),

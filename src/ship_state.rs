@@ -247,6 +247,9 @@ pub struct ShipState {
     /// Recorded remote runs.
     #[serde(default)]
     pub dispatched_runs: Vec<DispatchedRun>,
+    /// Targets explicitly skipped when opening a PR before validation could run.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deferred_targets: BTreeMap<String, String>,
     /// Snapshot of evidence statuses by target.
     #[serde(default)]
     pub evidence_snapshot: BTreeMap<String, String>,
@@ -322,6 +325,7 @@ impl ShipState {
             pr_title: String::new(),
             commit_subject: String::new(),
             dispatched_runs: Vec::new(),
+            deferred_targets: BTreeMap::new(),
             evidence_snapshot: BTreeMap::new(),
             attempt: default_attempt(),
             source_job_id: None,
@@ -335,6 +339,12 @@ impl ShipState {
             reviewer_claim_epoch: 0,
             active_reviewer_claim: None,
         }
+    }
+
+    /// Whether validation is waiting for an explicit ship invocation.
+    #[must_use]
+    pub fn is_deferred(&self) -> bool {
+        !self.deferred_targets.is_empty()
     }
 
     /// Whether this state has been terminally abandoned by the resume sweep.
@@ -1173,7 +1183,9 @@ impl ShipStateStore {
     pub fn list_in_flight(&self) -> Vec<ShipState> {
         self.list_active()
             .into_iter()
-            .filter(|state| crate::watch::ship_terminal_verdict(state).is_none())
+            .filter(|state| {
+                !state.is_deferred() && crate::watch::ship_terminal_verdict(state).is_none()
+            })
             .collect()
     }
 
@@ -1214,6 +1226,7 @@ impl ShipStateStore {
             attempt: new_attempt.unwrap_or(state.attempt + 1),
             source_job_id: None,
             dispatched_runs: Vec::new(),
+            deferred_targets: BTreeMap::new(),
             evidence_snapshot: BTreeMap::new(),
             created_at: now,
             updated_at: now,

@@ -132,15 +132,23 @@ represents a concrete validation execution. Evidence from an explicit or
 warm-pool stage resume is also rejected; the required target must run its full
 declared validation contract.
 
-A repository that generates its families can keep them out of the
-hand-edited config. `families_file = ".shipyard/<name>.toml"` names a tracked
-file that holds only `[[families]]` tables, read from the same authenticated
-commit as the config (never from the checkout). Its families are appended to
-any inline ones and validated together, so a duplicate name across the two is
-rejected, and the file's path joins `policy_paths`: a pull request that edits
-it selects the full suite like one that edits the config. The path must be a
-relative `.toml` path under `.shipyard/` with no `.` or `..` component; an
-unreadable, empty or malformed file fails the declaration closed. Both files
+Generated families can live in one file or in a directory of shards. Use
+`families_file = ".shipyard/<name>.toml"` for a single file or
+`families_dir = ".shipyard/<name>"` for shards. Declare only one source per
+selector. The authenticated base cannot contain both a directory and its
+sibling `.toml` file with the same stem.
+
+Shipyard reads the source from the same authenticated commit as the config.
+For a directory, it reads direct `*.toml` files in path order. It ignores
+other regular files and rejects symlinks, submodules, nested directories,
+and directories without shards. Each file must contain a nonempty list of
+`[[families]]` tables. Shipyard appends them to any inline families and
+rejects duplicate names across the combined list. The source path must be
+relative to the repository under `.shipyard/`, with no `.` or `..` components.
+Unreadable or invalid sources invalidate the declaration.
+
+The file path or the directory's recursive glob joins `policy_paths`. Changes
+to either source select the full suite. The merged families and policy paths
 feed the policy digest.
 
 ## Planning an exact PR head

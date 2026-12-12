@@ -15,7 +15,8 @@
 //!   stacked pull request whose base merged;
 //! * otherwise an **escalation**: one overdue record per level (the limit,
 //!   then twice it, four times, ...), delivered to the owning session through
-//!   the relay when an owner record exists, else to the overdue feed.
+//!   the relay when an owner record exists, else to the overdue feed and,
+//!   from the configured level, the lead.
 //!
 //! Hard rules, enforced here and pinned by tests:
 //!
@@ -48,6 +49,8 @@ pub const STACKED_BASE_MERGED: &str = "stacked_base_merged";
 pub enum DwellState {
     /// No counting verdict names the current head.
     NeedsReview,
+    /// The standing reviewer exhausted its attempts on this head.
+    ReviewQuarantined,
     /// Required checks still run.
     RequiredPending,
     /// A required check failed on an infrastructure interruption the steward
@@ -83,8 +86,9 @@ pub enum DwellState {
 
 impl DwellState {
     /// Every state, in report order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::NeedsReview,
+        Self::ReviewQuarantined,
         Self::RequiredPending,
         Self::RequiredFailedInfra,
         Self::RequiredFailed,
@@ -105,6 +109,7 @@ impl DwellState {
     pub const fn key(self) -> &'static str {
         match self {
             Self::NeedsReview => "needs_review",
+            Self::ReviewQuarantined => "review_quarantined",
             Self::RequiredPending => "required_pending",
             Self::RequiredFailedInfra => "required_failed_infra",
             Self::RequiredFailed => "required_failed",
@@ -126,6 +131,7 @@ impl DwellState {
     pub const fn default_limit_minutes(self) -> u32 {
         match self {
             Self::NeedsReview => 20,
+            Self::ReviewQuarantined => 120,
             Self::StackedBaseMerged
             | Self::RequiredFailedInfra
             | Self::StaleVerdictCheck
@@ -153,6 +159,7 @@ impl DwellState {
             Self::StackedBaseMerged => Some(ActKind::RetargetStacked),
             Self::StaleMergeRef => Some(ActKind::RetriggerStaleRef),
             Self::NeedsReview
+            | Self::ReviewQuarantined
             | Self::RequiredPending
             | Self::RequiredFailedInfra
             | Self::RequiredFailed
@@ -175,6 +182,7 @@ impl DwellState {
             | Self::StaleMergeRef => "operator",
             Self::ApprovedGreenNotQueued => "steward",
             Self::RequiredFailed
+            | Self::ReviewQuarantined
             | Self::Dirty
             | Self::Held
             | Self::StackedBaseMerged
@@ -261,6 +269,8 @@ pub struct DwellPolicy {
     pub max_acts_per_pass: usize,
     /// Highest escalation level: level `n` fires at `limit * 2^(n-1)`.
     pub max_level: u32,
+    /// First level that pages the lead for an unowned escalation (0 disables paging).
+    pub page_lead_from_level: u32,
     /// Why the config could not be read, when it could not; the defaults
     /// apply.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,6 +289,7 @@ impl Default for DwellPolicy {
             max_escalations_per_pass: 25,
             max_acts_per_pass: 3,
             max_level: 4,
+            page_lead_from_level: 3,
             read_error: None,
         }
     }
@@ -333,6 +344,13 @@ impl DwellPolicy {
             .filter(|level| (1..=10).contains(level))
         {
             policy.max_level = level;
+        }
+        if let Some(level) = section
+            .get("page_lead_from_level")
+            .and_then(toml::Value::as_integer)
+            .and_then(|level| u32::try_from(level).ok())
+        {
+            policy.page_lead_from_level = level;
         }
         policy.dispatch = section
             .get(DISPATCH_TABLE)
@@ -401,6 +419,7 @@ pub fn state_for_token(token: &str, approval_context: &str) -> Option<DwellState
         }
         "merge_state" if arg.eq_ignore_ascii_case("DIRTY") => Some(DwellState::Dirty),
         "held" => Some(DwellState::Held),
+        "review_quarantined" => Some(DwellState::ReviewQuarantined),
         "required_never_ran" => Some(DwellState::RequiredNeverRan),
         "ready" | "admission_pending" => Some(DwellState::ApprovedGreenNotQueued),
         "carries_unapproved_commits" => Some(DwellState::CarriesUnapproved),
@@ -419,6 +438,9 @@ pub struct DwellEntry {
     pub token: String,
     /// The head it was observed at.
     pub head: String,
+    /// The observed stack base; absent for ordinary dwell states and old ledgers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
     /// When the pull request entered the state.
     pub entered_at: DateTime<Utc>,
     /// The last pass that saw it in the state.
@@ -481,6 +503,9 @@ pub struct DwellRepoState {
     /// The current dwell of every tracked pull request.
     #[serde(default)]
     pub entries: BTreeMap<u64, DwellEntry>,
+    /// Quarantines interrupted by a required-check rerun at the same head.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    interrupted_quarantines: BTreeMap<u64, DwellEntry>,
     /// Acts taken, per pull request, newest last. An act is never repeated
     /// for a `(state, head)` it already names, even if the state comes back.
     #[serde(default)]
@@ -520,6 +545,80 @@ pub struct DwellRepoState {
     /// Base heads for which an eligible PR has been observed.
     #[serde(default)]
     pub base_stalled: BTreeMap<String, BaseStalled>,
+    /// Lead pages waiting for a send attempt. Absent in older ledgers.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) pending_lead_pages: BTreeSet<PendingLeadPage>,
+    /// Lead attempts reserved before cmux starts, including ambiguous sends.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) attempted_lead_pages: BTreeSet<PendingLeadPage>,
+    /// Pending pages already probed in the current sweep.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) probed_lead_pages: BTreeSet<PendingLeadPage>,
+    /// Pages transferred to the owner relay for the current dwell.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) owner_relay_pages: BTreeSet<PendingLeadPage>,
+}
+
+/// The identity of an emitted lead escalation.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub(crate) struct PendingLeadPage {
+    pub(crate) number: u64,
+    pub(crate) state: DwellState,
+    pub(crate) head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) base_ref: Option<String>,
+    #[serde(default = "legacy_page_time")]
+    pub(crate) entered_at: DateTime<Utc>,
+    pub(crate) level: u32,
+}
+
+fn legacy_page_time() -> DateTime<Utc> {
+    DateTime::from_timestamp(0, 0).expect("Unix epoch is a valid UTC timestamp")
+}
+
+impl PendingLeadPage {
+    pub(crate) fn delivery_key(&self, repo: &str) -> String {
+        format!(
+            "{}#{}:overdue:{}:{}:{}:{}:{}",
+            repo.to_ascii_lowercase(),
+            self.number,
+            self.head,
+            self.base_ref.as_deref().unwrap_or_default(),
+            self.state.key(),
+            self.level,
+            self.entered_at.to_rfc3339()
+        )
+    }
+
+    /// Keep pending pages only while their original dwell is tracked.
+    pub(crate) fn is_tracked(&self, repo: &DwellRepoState) -> bool {
+        match self.state {
+            DwellState::BaseStalled => repo
+                .base_stalled
+                .get(&self.head)
+                .is_some_and(|entry| entry.first_seen == self.entered_at),
+            DwellState::ApprovedStuck => {
+                repo.stuck_approved.get(&self.number).is_some_and(|entry| {
+                    entry.head.eq_ignore_ascii_case(&self.head)
+                        && entry.first_eligible_at == self.entered_at
+                })
+            }
+            _ => repo
+                .entries
+                .get(&self.number)
+                .into_iter()
+                .chain(repo.interrupted_quarantines.get(&self.number))
+                .any(|entry| {
+                    entry.state == self.state
+                        && entry.head.eq_ignore_ascii_case(&self.head)
+                        && entry.entered_at == self.entered_at
+                        && (self.state != DwellState::StackedBaseMerged
+                            // An unseen legacy entry has not bound its base yet.
+                            || entry.base_ref.is_none()
+                            || entry.base_ref == self.base_ref)
+                }),
+        }
+    }
 }
 
 /// Durable state for one unchanged base head.
@@ -923,17 +1022,103 @@ pub struct Sighting {
     pub number: u64,
     /// Current head.
     pub head: String,
+    /// The observed stack base, when this is a stacked pull request.
+    pub base_ref: Option<String>,
     /// Its `blocked_on` token.
     pub token: String,
     /// When GitHub dates the state, if it does.
     pub since: Option<DateTime<Utc>>,
 }
 
+fn reconcile_quarantine(
+    state: &mut DwellRepoState,
+    sighting: &Sighting,
+    dwell: Option<DwellState>,
+    interrupted: Option<DwellEntry>,
+) -> Option<DwellEntry> {
+    let same_head = |entry: &DwellEntry| entry.head.eq_ignore_ascii_case(&sighting.head);
+    if dwell == Some(DwellState::RequiredPending) {
+        let previous = state
+            .entries
+            .get(&sighting.number)
+            .filter(|entry| entry.state == DwellState::ReviewQuarantined && same_head(entry));
+        if let Some(entry) = previous.cloned().or(interrupted.filter(same_head)) {
+            state.interrupted_quarantines.insert(sighting.number, entry);
+        }
+        return None;
+    }
+    interrupted.filter(|entry| {
+        dwell == Some(DwellState::ReviewQuarantined)
+            && entry.state == DwellState::ReviewQuarantined
+            && sighting.since == Some(entry.entered_at)
+            && same_head(entry)
+    })
+}
+
+// Previous ledgers already record exact bases on pages, but not on entries.
+// Bind that missing field once. An entry no page names keeps its dwell and
+// takes the observed base; ambiguous or different page bases start a new dwell.
+fn bind_legacy_stack_base(state: &mut DwellRepoState, sighting: &Sighting) {
+    let Some(base_ref) = sighting.base_ref.as_deref() else {
+        return;
+    };
+    let Some(entry) = state.entries.get(&sighting.number).filter(|entry| {
+        entry.state == DwellState::StackedBaseMerged
+            && entry.base_ref.is_none()
+            && entry.head.eq_ignore_ascii_case(&sighting.head)
+    }) else {
+        return;
+    };
+    let bases: BTreeSet<_> = state
+        .pending_lead_pages
+        .iter()
+        .chain(&state.attempted_lead_pages)
+        .chain(&state.owner_relay_pages)
+        .filter(|page| {
+            page.number == sighting.number
+                && page.state == entry.state
+                && page.head.eq_ignore_ascii_case(&entry.head)
+                && page.entered_at == entry.entered_at
+        })
+        .filter_map(|page| page.base_ref.as_deref())
+        .collect();
+    if bases.is_empty() || (bases.len() == 1 && bases.contains(base_ref)) {
+        state.entries.get_mut(&sighting.number).unwrap().base_ref = Some(base_ref.to_owned());
+    }
+}
+
+fn entry_start(
+    state: &DwellRepoState,
+    sighting: &Sighting,
+    dwell: DwellState,
+    now: DateTime<Utc>,
+) -> DateTime<Utc> {
+    let floor = state
+        .entries
+        .get(&sighting.number)
+        .map(|entry| entry.last_seen_at)
+        .into_iter()
+        .chain(state.seen.get(&sighting.number).copied())
+        .max();
+    // The quarantine marker dates the transition even if earlier steward
+    // passes saw it before dwell tracked the state.
+    sighting
+        .since
+        .map_or(now, |since| {
+            if dwell == DwellState::ReviewQuarantined {
+                since
+            } else {
+                floor.map_or(since, |floor| since.max(floor))
+            }
+        })
+        .min(now)
+}
+
 /// Fold one pass's sightings into `state`.
 ///
 /// A pull request in an untracked state loses its entry; one that changed
-/// state or head starts a new entry, dated by GitHub's `since` when that is
-/// no earlier than the last pass that saw the pull request in any state
+/// state, head, or observed stack base starts a new entry, dated by GitHub's
+/// `since` when it is no earlier than the last pass that saw the PR in any state
 /// (else by that pass) and never later than `now`. `observed` is every pull
 /// request this pass could see; entries for any other are removed. Act
 /// records are kept for [`ACT_TTL_DAYS`] whatever is observed, so an act is
@@ -959,53 +1144,61 @@ pub fn track(
     let first_pass = !state.initialized;
     state.initialized = true;
     let mut current = BTreeMap::new();
+    let mut interrupted = std::mem::take(&mut state.interrupted_quarantines);
     for sighting in sightings {
-        let Some(dwell) = state_for_token(&sighting.token, approval_context)
-            .filter(|dwell| policy.limit(*dwell).is_some())
-        else {
+        let classified = state_for_token(&sighting.token, approval_context);
+        let quarantine = reconcile_quarantine(
+            state,
+            sighting,
+            classified,
+            interrupted.remove(&sighting.number),
+        );
+        let Some(dwell) = classified.filter(|dwell| policy.limit(*dwell).is_some()) else {
             continue;
         };
+        bind_legacy_stack_base(state, sighting);
         let previous = state.entries.get(&sighting.number);
-        let entry = match previous {
-            Some(entry)
-                if entry.state == dwell && entry.head.eq_ignore_ascii_case(&sighting.head) =>
-            {
-                DwellEntry {
-                    token: sighting.token.clone(),
-                    last_seen_at: now,
-                    ..entry.clone()
-                }
+        let quarantine_since = sighting
+            .since
+            .filter(|_| dwell == DwellState::ReviewQuarantined);
+        let matching = previous
+            .filter(|entry| {
+                entry.state == dwell
+                    && entry.head.eq_ignore_ascii_case(&sighting.head)
+                    && entry.base_ref == sighting.base_ref
+                    && quarantine_since.is_none_or(|since| since.min(now) == entry.entered_at)
+            })
+            .or(quarantine.as_ref());
+        let entry = if let Some(entry) = matching {
+            DwellEntry {
+                token: sighting.token.clone(),
+                last_seen_at: now,
+                ..entry.clone()
             }
-            _ => {
-                let floor = previous
-                    .map(|entry| entry.last_seen_at)
-                    .into_iter()
-                    .chain(state.seen.get(&sighting.number).copied())
-                    .max();
-                let entered = sighting
-                    .since
-                    .map_or(now, |since| floor.map_or(since, |floor| since.max(floor)))
-                    .min(now);
-                let escalated_level = if first_pass {
-                    policy.limit(dwell).map_or(0, |limit| {
-                        level((now - entered).num_minutes(), limit, policy.max_level)
-                    })
-                } else {
-                    0
-                };
-                DwellEntry {
-                    state: dwell,
-                    token: sighting.token.clone(),
-                    head: sighting.head.clone(),
-                    entered_at: entered,
-                    last_seen_at: now,
-                    escalated_level,
-                    seeded_level: escalated_level,
-                }
+        } else {
+            let entered = entry_start(state, sighting, dwell, now);
+            let escalated_level = if first_pass {
+                policy.limit(dwell).map_or(0, |limit| {
+                    level((now - entered).num_minutes(), limit, policy.max_level)
+                })
+            } else {
+                0
+            };
+            DwellEntry {
+                state: dwell,
+                token: sighting.token.clone(),
+                head: sighting.head.clone(),
+                base_ref: sighting.base_ref.clone(),
+                entered_at: entered,
+                last_seen_at: now,
+                escalated_level,
+                seeded_level: escalated_level,
             }
         };
         current.insert(sighting.number, entry);
     }
+    interrupted.retain(|number, _| skipped.contains(number));
+    state.interrupted_quarantines.append(&mut interrupted);
     let seen: BTreeSet<u64> = sightings.iter().map(|sighting| sighting.number).collect();
     let kept: Vec<(u64, DwellEntry)> = state
         .entries

@@ -18,6 +18,20 @@ use super::{
     },
 };
 
+pub(super) fn read_page_pr_before(
+    actions: &GitHubActions,
+    repo: &str,
+    number: u64,
+    deadline: Option<std::time::Instant>,
+) -> Result<serde_json::Value, String> {
+    super::observation::gh_json_before(
+        actions,
+        &["api".to_owned(), format!("repos/{repo}/pulls/{number}")],
+        "page owner",
+        deadline.unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(10)),
+    )
+}
+
 /// The admission policy a pass applies to `observation`: the repository's
 /// merge path and required checks, the pass's labels and approval context,
 /// and the base's ejection guards. Shared by the tick and the ready-on-event
@@ -295,6 +309,7 @@ pub(super) fn apply_repo_plan(
         &mut stall_pass,
         ledger,
         args.apply,
+        global_dir,
         &removal_path,
         |ledger, removals| {
             let mut lines = super::defect_fix_removals::reconcile_confirmations(
@@ -377,6 +392,7 @@ pub(super) fn apply_repo_plan(
         .superseded_rate_limit
         .take()
         .map(|error| format!("superseded check stopped: {error}"));
+    let structured_hold_rate_limit = ledger.structured_hold_rate_limit.take();
     let base_poison_report = base_poison.as_ref().map(|poison| {
         // The fast-track mutates (it cancels other runs and starts a review),
         // so it runs only under `merge_group_hold = "on"`; dry-run reports.
@@ -571,20 +587,77 @@ pub(super) fn apply_repo_plan(
         )
         .unwrap_or_default()
     };
-    let dwell_report = super::dwell_pass::run(
-        &super::dwell_pass::DwellInput {
-            observation,
-            policy: &policy,
-            dwell_policy: &dwell_policy,
-            listing: listing.as_deref(),
-            apply: args.apply,
-            ledger_path,
-            state_dir: mutation_control.map(|control| control.state_dir.as_path()),
-            now: Utc::now(),
-            deadline: args.pass_deadline,
-            completed_merge_group_runs: Some(&completed_merge_group_runs),
-            autonomy: &args.autonomy,
+    let relay = std::cell::OnceCell::new();
+    let runner = crate::relay::transport::ProcessRunner {
+        timeout: crate::app::relay_cmd::CMUX_TIMEOUT,
+    };
+    let relay_config = || {
+        relay
+            .get_or_init(|| {
+                let dir = global_dir
+                    .or_else(|| mutation_control.map(|control| control.global_dir.as_path()))
+                    .ok_or_else(|| "no machine config directory".to_owned())?;
+                crate::app::owner_cmd::machine_relay_config_from_dir(dir)
+                    .map_err(|error| error.message)
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    };
+    let page_lead = |repo: &str,
+                     message: &str,
+                     routes: &mut crate::relay::transport::Routes,
+                     guard: crate::relay::transport::SendGuard<'_>| {
+        let config = relay_config()?;
+        super::dwell_pass::page_lead(config, &runner, repo, message, routes, guard)
+    };
+    let dwell_input = super::dwell_pass::DwellInput {
+        observation,
+        policy: &policy,
+        dwell_policy: &dwell_policy,
+        listing: listing.as_deref(),
+        apply: args.apply,
+        ledger_path,
+        state_dir: mutation_control.map(|control| control.state_dir.as_path()),
+        page_lead: &page_lead,
+        read_page_pr: &|number| {
+            read_page_pr_before(actions, &observation.repo, number, args.pass_deadline)
         },
+        marker_socket_allowed: &|socket| {
+            Ok(relay_config()?
+                .sockets
+                .iter()
+                .any(|allowed| allowed == socket))
+        },
+        marker_route_active: &|owner, routes| {
+            let Some(surface) = &owner.surface else {
+                return Ok(false);
+            };
+            let config = relay_config()?;
+            if !config.enabled || config.mode != crate::relay::config::Mode::Send {
+                return Ok(false);
+            }
+            let address = crate::relay::config::Address {
+                host: owner.host.clone(),
+                surface: surface.clone(),
+                socket: owner.cmux_socket.clone(),
+            };
+            Ok(crate::relay::transport::resolve_before(
+                &runner,
+                config,
+                &crate::app::owner_cmd::local_host(config),
+                &address,
+                routes,
+                args.pass_deadline,
+            )
+            .is_some())
+        },
+        now: Utc::now(),
+        deadline: args.pass_deadline,
+        completed_merge_group_runs: Some(&completed_merge_group_runs),
+        autonomy: &args.autonomy,
+    };
+    let mut dwell_report = super::dwell_pass::run(
+        &dwell_input,
         &reports,
         ledger,
         &super::dwell_pass::GitHubDwellActs {
@@ -686,6 +759,7 @@ pub(super) fn apply_repo_plan(
         ledger,
     );
     super::native_arm::annotate_carried_refusals(&native_arm_status, &mut reports);
+    super::dwell_pass::deliver_pages(&dwell_input, ledger, &mut dwell_report);
     // Infra reruns act on every open pull request, owned or not. A dry run
     // never writes, so it reports what an enforcing pass would re-run.
     let infra_mode = match args.infra_rerun {
@@ -934,6 +1008,7 @@ pub(super) fn apply_repo_plan(
                 .chain(wedge_reconcile_error)
                 .chain(wedge_observation_error)
                 .chain(superseded_rate_limit)
+                .chain(structured_hold_rate_limit)
                 .chain(mq_stall_errors)
                 .chain(bot_adoption_errors)
                 .collect(),
@@ -1380,6 +1455,25 @@ pub(super) fn apply_pr_plans_with_poison(
         .map(|(_, report)| report)
         .collect::<Vec<_>>();
     super::pass_budget::record_deferred(ledger, &observation.repo, &reports);
+    // Structured holds: one read per held pull request, and under enforce
+    // the lift or close its met condition asks for. Attached after
+    // `blocked_on` fills each row. See `structured_holds`.
+    let structured_holds = {
+        let stop = || budget.exhausted().is_some();
+        super::structured_holds::run(
+            actions,
+            &observation.repo,
+            &observation.prs,
+            policy,
+            args.apply,
+            mutation_context.as_ref(),
+            &mut ledger.structured_holds,
+            &stop,
+        )
+    };
+    ledger
+        .structured_hold_rate_limit
+        .clone_from(&structured_holds.rate_limit);
     let listing = mutation_context
         .as_ref()
         .and_then(|context| context.carried_commits.borrow_mut().take_open());
@@ -1406,9 +1500,10 @@ pub(super) fn apply_pr_plans_with_poison(
         policy,
         ledger,
         &approval_blockers,
-        !args.apply,
+        true,
         &mut reports,
     );
+    unhealthy |= super::structured_holds::attach(&structured_holds, &mut reports);
     // A red row whose checks ran on a long-stale merge ref, on an approved
     // head, reads `stale_merge_ref`; the dwell pass retriggers it.
     super::stale_merge_ref::annotate(actions, observation, policy, ledger, &mut reports);
@@ -1858,18 +1953,19 @@ fn reconcile_stall_removals(
     pass: &mut super::merge_group_stall::StallPass,
     ledger: &mut StewardLedger,
     apply: bool,
+    global_dir: Option<&std::path::Path>,
     path: &std::path::Path,
     settle: impl FnOnce(&mut StewardLedger, &super::defect_fix_removals::Reading) -> Vec<String>,
     now: DateTime<Utc>,
 ) -> Vec<String> {
     let mut cache = ledger.removal_ledger.clone();
     let mut lines = if apply {
-        let removals = super::defect_fix_removals::read(path, &mut cache, now);
+        let removals = super::defect_fix_removals::read_fleet(global_dir, path, &mut cache, now);
         settle(ledger, &removals)
     } else {
         Vec::new()
     };
-    pass.defect_fix = super::defect_fix_removals::read(path, &mut cache, now);
+    pass.defect_fix = super::defect_fix_removals::read_fleet(global_dir, path, &mut cache, now);
     if apply {
         ledger.removal_ledger = cache;
     }
@@ -1895,6 +1991,7 @@ mod stall_removal_tests {
             &mut stall,
             &mut StewardLedger::default(),
             true,
+            None,
             &path,
             |_, _| {
                 defect_fix_removals::append_void_intent(

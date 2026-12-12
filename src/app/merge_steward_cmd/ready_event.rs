@@ -504,12 +504,6 @@ pub(super) fn admit_ready_event(
     if super::poison_pause::waiting_report(&ledger, &observation, pr, &decision).is_some() {
         return ReadyEventOutcome::skipped(event, apply, "poison_paused");
     }
-    // The queue-removals ledger, read the way the tick reads it; a head a
-    // defect-fix removal blocks is refused inside the admission. The cached
-    // last good read is the tick's to update.
-    let mut removal_cache = ledger.removal_ledger.clone();
-    let defect_fix =
-        super::defect_fix_removals::read(&reads.defect_fix_ledger, &mut removal_cache, now);
     // The base's merge groups again, under the lock: the reading above was
     // taken before it, and a pass that held the lock may have seen the base
     // turn poisoned since.
@@ -519,6 +513,19 @@ pub(super) fn admit_ready_event(
         && !matches!(poison.health, MergeGroupHealth::Clear { .. })
     {
         return ReadyEventOutcome::skipped(event, apply, "base_poison_not_clear");
+    }
+    // The queue-removals ledger, read the way the tick reads it; a head a
+    // defect-fix removal blocks is refused inside the admission. The cached
+    // last good read must survive the next event or controller restart.
+    let mut removal_cache = ledger.removal_ledger.clone();
+    let defect_fix = super::defect_fix_removals::read_fleet(
+        Some(&control.global_dir),
+        &reads.defect_fix_ledger,
+        &mut removal_cache,
+        now,
+    );
+    if apply {
+        ledger.removal_ledger = removal_cache;
     }
     let context = MutationApplyContext {
         actions,

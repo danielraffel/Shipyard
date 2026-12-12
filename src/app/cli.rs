@@ -594,6 +594,9 @@ pub(super) enum Command {
         /// Exact OWNER/REPO.
         #[arg(long)]
         repo: Option<String>,
+        /// Require this bot issue comment as the HOLD being checked. Formal reviews are outside this check.
+        #[arg(long)]
+        expect_hold_comment: Option<u64>,
         /// Answer a finding without changing code. Repeatable.
         #[arg(long = "answer", value_name = "ID=REASON")]
         answers: Vec<String>,
@@ -621,7 +624,8 @@ pub(super) enum Command {
     ///
     /// Reads the snapshot the merge steward's last `--apply` pass wrote
     /// (`<state>/steward-dwell/<repo>.json`); never reads GitHub. Limits come
-    /// from `[auto_merge.dwell]` in the base's `.shipyard/config.toml`.
+    /// from `[auto_merge.dwell]` in the base's `.shipyard/config.toml`. The
+    /// report also shows reviewer HOLD age, stale HOLDs and repair routing.
     /// Without `--repo`, every repository the steward wrote a snapshot for.
     Overdue {
         /// Exact OWNER/REPO.
@@ -773,6 +777,47 @@ pub(super) enum Command {
         /// Write, commit and push. Without it nothing is written.
         #[arg(long)]
         push: bool,
+    },
+    /// Place a structured hold that the merge steward lifts by itself.
+    ///
+    /// Adds the `shipyard:hold` label (unless it is already on) and posts one
+    /// marker comment:
+    ///
+    ///   shipyard-hold: until=<cond> reason="<text>" placer=<id>
+    ///
+    /// Conditions: `merged:<owner/repo>#<n>` lifts the hold once that pull
+    /// request merges into its default branch; `superseded-by:<owner/repo>#<n>`
+    /// reports this pull request superseded once that one merges (report
+    /// only: closing waits on the superseded-close policy);
+    /// `head-changed[:<sha>]` lifts it once the head is no longer <sha> (the
+    /// live head when no SHA is given; a SHA that is not the live head is
+    /// refused). A closed target never counts, only a merged one.
+    ///
+    /// The steward reads the marker on every pass. Under `[auto_merge]
+    /// structured_holds = "shadow"` (the default) it only reports
+    /// `would_lift`/`would_close` on the row; under `"enforce"` it lifts. A
+    /// label with no marker stays a manual hold. See
+    /// docs/structured-holds.md.
+    #[command(name = "hold")]
+    Hold {
+        /// The pull request, as OWNER/REPO#NUMBER.
+        #[arg(value_name = "OWNER/REPO#N")]
+        target: String,
+        /// What lifts the hold: `merged:<owner/repo>#<n>`,
+        /// `superseded-by:<owner/repo>#<n>` or `head-changed[:<sha>]`.
+        #[arg(long, value_name = "COND")]
+        until: String,
+        /// Why the hold is placed (no `"` or line breaks, at most 300
+        /// characters).
+        #[arg(long)]
+        reason: String,
+        /// Who placed it. Defaults to `$SHIPYARD_CLAIM_OWNER`, else
+        /// `<user>@<host>`.
+        #[arg(long, value_name = "ID")]
+        placer: Option<String>,
+        /// Read the pull request and print what would be done; write nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Bounded diagnosis of a red pull request or workflow run.
     ///
@@ -1049,7 +1094,15 @@ pub(super) enum Command {
         /// run only after it is retargeted onto the base.
         #[arg(long = "stacked-on", value_name = "PR")]
         stacked_on: Option<u64>,
-        /// Skip a target after preflight.
+        /// Refuse to open a PR when GitHub withholds a per-file patch needed for review.
+        #[arg(long = "refuse-no-patch")]
+        refuse_no_patch: bool,
+        /// Refuse to open a PR that exceeds the fleet reviewer’s line or file limit,
+        /// or whose size GitHub Compare cannot verify.
+        #[arg(long = "refuse-oversize")]
+        refuse_oversize: bool,
+        /// Skip a validation target. If every selected target is skipped,
+        /// open the PR with validation deferred and print how to dispatch later.
         #[arg(long = "skip-target")]
         skip_targets: Vec<String>,
         /// Also validate this opt-in target (`default = false`). Repeatable.
@@ -4777,6 +4830,37 @@ mod tests {
     }
 
     #[test]
+    fn hold_takes_a_target_condition_and_reason() {
+        let cli = Cli::try_parse_from([
+            "shipyard",
+            "hold",
+            "o/r#7",
+            "--until",
+            "merged:o/r#5",
+            "--reason",
+            "base fix first",
+            "--dry-run",
+        ])
+        .expect("hold parses");
+        let Command::Hold {
+            target,
+            until,
+            reason,
+            placer,
+            dry_run,
+        } = cli.command
+        else {
+            panic!("not hold");
+        };
+        assert_eq!(
+            (target.as_str(), until.as_str(), reason.as_str()),
+            ("o/r#7", "merged:o/r#5", "base fix first")
+        );
+        assert!(placer.is_none() && dry_run);
+        assert!(Cli::try_parse_from(["shipyard", "hold", "o/r#7", "--reason", "x"]).is_err());
+    }
+
+    #[test]
     fn diagnose_accepts_the_pr_as_positional_or_flag() {
         for args in [
             &["shipyard", "diagnose", "1520", "--repo", "o/r"][..],
@@ -5662,6 +5746,20 @@ mod tests {
         assert_eq!(source_run_id, 33_439_971_439);
         assert_eq!(min_age_minutes, 45);
         assert!(!apply);
+    }
+
+    #[test]
+    fn pr_refuses_missing_patches_only_when_requested() {
+        for (args, expected) in [
+            (vec!["shipyard", "pr"], false),
+            (vec!["shipyard", "pr", "--refuse-no-patch"], true),
+        ] {
+            let cli = Cli::try_parse_from(args).expect("parse PR options");
+            assert!(matches!(
+                cli.command,
+                Command::Pr { refuse_no_patch, .. } if refuse_no_patch == expected
+            ));
+        }
     }
 
     /// Arming must be the DEFAULT on every route into `ship`, and `--no-arm`

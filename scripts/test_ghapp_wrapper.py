@@ -5,7 +5,9 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -195,6 +197,18 @@ class GhappWrapperTests(unittest.TestCase):
             stand_in = guards / name
             stand_in.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             stand_in.chmod(0o755)
+        # A comment write is refused without a versioned stamper answer, so
+        # these cases install a stamper that answers for every request and
+        # changes none: each case tests only what it names.
+        stamper = guards / "verdict-session-stamp"
+        stamper.write_text(
+            "#!/usr/bin/env python3\nimport sys\n"
+            "fields = ['SHIPYARD-STAMP-V3', *sys.argv[1:], 'SHIPYARD-STAMP-OWN', '', "
+            "'SHIPYARD-STAMP-IDENT', '-', 'SHIPYARD-STAMP-END']\n"
+            "sys.stdout.buffer.write(('\\0'.join(fields) + '\\0').encode())\n",
+            encoding="utf-8",
+        )
+        stamper.chmod(0o755)
         self.environment = {
             **os.environ,
             "SHIPYARD_GITHUB_APP_TOKEN_HELPER": str(self.helper),
@@ -265,11 +279,18 @@ class GhappWrapperTests(unittest.TestCase):
         generation_binary.write_bytes(self.shipyard.read_bytes())
         generation_close_guard = generation / "pr-close-guard"
         generation_close_guard.write_bytes((self.root / "guards/pr-close-guard").read_bytes())
+        generation_stamper = generation / "verdict-session-stamp"
+        generation_stamper.write_bytes(WRAPPER.with_name("ghapp_verdict_session_stamp.py").read_bytes())
+        (generation / "generation.manifest").write_text(
+            "stamper_sha256=" + hashlib.sha256(generation_stamper.read_bytes()).hexdigest() + "\n",
+            encoding="utf-8",
+        )
         for executable in (
             generation_wrapper,
             generation_helper,
             generation_binary,
             generation_close_guard,
+            generation_stamper,
         ):
             executable.chmod(0o700)
         context = generation / "ghapp.shipyard-context.json"
@@ -363,6 +384,41 @@ class GhappWrapperTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('"kind":"github-app-installation"', result.stdout)
+
+    def test_generation_uses_its_paired_stamper_with_conflicting_shared_guard(self) -> None:
+        self.install_generation_wrapper()
+        shared = self.root / "guards/verdict-session-stamp"
+        shared.write_text("#!/bin/sh\nexit 43\n", encoding="utf-8")
+        self.environment["SHIPYARD_GHAPP_GUARDS_DIR"] = str(self.root / "guards")
+        result = self.run_wrapper("api", "repos/owner/repo/issues/5/comments", "-f", "body=note")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("shipyard-identity:", self.gh_log.read_text())
+        paired = self.wrapper.resolve().parent / "verdict-session-stamp"
+        paired.write_text("#!/bin/sh\nexit 44\n", encoding="utf-8")
+        result = self.run_wrapper("api", "repos/owner/repo/issues/5/comments", "-f", "body=note")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not paired", result.stderr)
+
+    def test_selector_rollback_retains_the_shared_stamper_for_an_older_generation(self) -> None:
+        _, selector, selected_wrapper = self.install_public_trampoline()
+        self.use_real_stamper()
+        old_generation = selected_wrapper.parent.parent / ("b" * 64)
+        old_generation.mkdir(mode=0o700)
+        old_wrapper = old_generation / "ghapp"
+        old_wrapper.write_text(
+            "#!/bin/bash\nset -e\n"
+            "IFS= read -r -d '' protocol < <(\"$SHIPYARD_GHAPP_GUARDS_DIR/verdict-session-stamp\" \"$@\")\n"
+            "[[ \"$protocol\" == SHIPYARD-STAMP-V2 ]]\n"
+            "printf '%s\\n' \"$protocol\"\n",
+            encoding="utf-8",
+        )
+        old_wrapper.chmod(0o700)
+        selector.unlink()
+        selector.symlink_to(old_wrapper)
+        result = self.run_wrapper("api", "repos/owner/repo/issues/5/comments",
+                                  "-f", "body=note")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "SHIPYARD-STAMP-V2\n")
 
     def test_generation_wrapper_accepts_gnu_stat_fallback(self) -> None:
         self.install_generation_wrapper()
@@ -531,6 +587,110 @@ class GhappWrapperTests(unittest.TestCase):
         helper_args = self.helper_log.read_text()
         self.assertNotIn("--cache-dir", helper_args)
         self.assertIn("--repo danielraffel/Shipyard", helper_args)
+
+    def test_api_help_runs_without_inputs_or_app_token(self) -> None:
+        self.gh.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "with open(os.environ['GH_LOG'], 'w') as log:\n"
+            "    json.dump(sys.argv[1:], log)\n"
+            "tokens = {k: os.environ[k] for k in ('GH_TOKEN', 'GITHUB_TOKEN',\n"
+            "          'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN') if k in os.environ}\n"
+            "with open(os.environ['GH_ENV_LOG'], 'w') as log:\n"
+            "    json.dump(tokens, log)\n"
+            "for arg in sys.argv[2:]:\n"
+            "    if arg in ('--paginate=invalid', '--help=TrUe', '--help='):\n"
+            "        sys.exit('invalid boolean: ' + arg)\n"
+            "print('API help' if not tokens else 'authenticated API')\n",
+            encoding="utf-8",
+        )
+        self.environment.update(dict.fromkeys(
+            ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"),
+            "ambient_fixture",
+        ))
+        endpoint = "repos/o/r/issues/5/comments"
+        cases = [
+            (["--help"], "", False),
+            (["-h", "graphql", "--input", "absent file.json"], "", False),
+            ([endpoint, "-F", "body=@absent file.txt", "--help"], "", False),
+            ([endpoint, "--help=false", "--help=true"], "", False),
+            ([endpoint, "--help=true", "--help=false"], "", True),
+            ([endpoint, "--help=false", "--help=T"], "", False),
+            ([endpoint, "-h", "--help=0"], "", True),
+            ([endpoint, "--help=T", "--", "--help=false"], "", False),
+            ([endpoint, "--jq=-h"], "", True),
+            ([endpoint, "--help", "--paginate=invalid"], "--paginate=invalid", False),
+            ([endpoint, "--help=TrUe", "--help=false"], "--help=TrUe", False),
+            ([endpoint, "--help=", "-h"], "--help=", False),
+        ]
+        cases.extend(([endpoint, f"--help={value}"], "", False)
+                     for value in ("1", "t", "T", "true", "TRUE", "True"))
+        cases.extend(([endpoint, "--help", f"--help={value}"], "", True)
+                     for value in ("0", "f", "F", "false", "FALSE", "False"))
+        for args, invalid, authenticated in cases:
+            with self.subTest(args=args):
+                for log in (self.helper_log, self.guard_log, self.gh_log, self.gh_env_log):
+                    log.unlink(missing_ok=True)
+                result = self.run_wrapper("api", *args, timeout=20)
+                self.assertEqual(result.returncode, int(bool(invalid)), result.stderr)
+                self.assertTrue(self.gh_log.is_file(), result.stderr)
+                self.assertEqual(json.loads(self.gh_log.read_text()), ["api", *args])
+                tokens = json.loads(self.gh_env_log.read_text())
+                self.assertEqual(self.helper_log.exists(), authenticated)
+                if authenticated:
+                    self.assertTrue(self.guard_log.exists())
+                    self.assertEqual(tokens, {"GH_TOKEN": "ghs_private_fixture"})
+                    self.assertEqual(result.stdout, "authenticated API\n")
+                else:
+                    self.assertFalse(self.guard_log.exists())
+                    self.assertEqual(tokens, {})
+                    if invalid:
+                        self.assertEqual(result.stderr, f"invalid boolean: {invalid}\n")
+                    else:
+                        self.assertEqual(result.stdout, "API help\n")
+
+    def test_api_help_still_checks_the_privileged_grammar(self) -> None:
+        result = self.run_wrapper("api", "--help=true", "--unknown-option")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("outside privileged grammar", result.stderr)
+        self.assertFalse(self.helper_log.exists())
+        self.assertFalse(self.gh_log.exists())
+
+    def test_api_help_after_end_of_options_does_not_override_operand_validation(self) -> None:
+        result = self.run_wrapper("api", "repos/o/r/issues", "--", "--help")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected one API endpoint", result.stderr)
+        self.assertFalse(self.gh_log.exists())
+
+    def test_api_explicit_false_help_before_endpoint_routes_to_its_repo(self) -> None:
+        self.use_real_stamper()
+        self.environment["GH_REPO"] = "ambient/wrong"
+        args = ("api", "--help=F", "repos/o/r/issues")
+        result = self.run_wrapper(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--repo o/r", self.helper_log.read_text())
+        self.assertEqual(self.gh_log.read_text().strip(), " ".join(args))
+
+    def test_api_attached_short_help_stops_before_credentials(self) -> None:
+        for flags in (("-h=F",), ("--help", "-h=false"), ("-h=0", "--help=false")):
+            with self.subTest(flags=flags):
+                result = self.run_wrapper("api", *flags, "repos/o/r/issues")
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertIn("outside privileged grammar", result.stderr)
+                self.assertFalse(self.helper_log.exists())
+                self.assertFalse(self.gh_log.exists())
+
+    def test_api_explicit_boolean_read_passes_both_queue_guards(self) -> None:
+        self.use_real_stamper()
+        for source, name in (("ghapp_queue_removal_guard.py", "queue-removal-guard"),
+                             ("ghapp_queue_arm_guard.py", "queue-arm-guard")):
+            target = self.root / "guards" / name
+            target.write_bytes(WRAPPER.with_name(source).read_bytes())
+            target.chmod(0o755)
+        args = ("api", "repos/o/r/issues", "--paginate=false", "--include=F")
+        result = self.run_wrapper(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.gh_log.read_text().strip(), " ".join(args))
 
     def test_token_mode_rejects_api_host_override_before_helper(self) -> None:
         self.environment["GITHUB_API_URL"] = "https://attacker.example"
@@ -1295,6 +1455,389 @@ class GhappWrapperTests(unittest.TestCase):
         self.assertFalse(self.helper_log.exists())
         self.assertFalse(self.gh_log.exists())
 
+    def use_real_stamper(self) -> None:
+        target = self.root / "guards/verdict-session-stamp"
+        target.write_bytes(WRAPPER.with_name("ghapp_verdict_session_stamp.py").read_bytes())
+
+    def test_guarded_api_dispatch_uses_only_final_inline_fields(self) -> None:
+        self.environment["GH_REPO"] = "owner/repo"
+        self.use_real_stamper()
+        query = self.root / "query.graphql"
+        document = "mutation{updatePullRequest(input:{pullRequestId:\"fixture\"}){clientMutationId}}"
+        query.write_text(document, encoding="utf-8")
+        queue_log = self.root / "queue-requests.jsonl"
+        guard = self.root / "guards/queue-arm-guard"
+        guard.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            f"with open({str(queue_log)!r}, 'a') as log:\n"
+            "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            f"pathlib.Path({str(query)!r}).unlink(missing_ok=True)\n",
+            encoding="utf-8",
+        )
+        expected = ["api", "graphql", "--raw-field", f"query={document}"]
+        result = self.run_wrapper("api", "graphql", "-F", f"query=@{query}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([json.loads(line) for line in queue_log.read_text().splitlines()], [expected])
+        self.assertEqual(self.gh_log.read_text(), " ".join(expected) + "\n")
+
+    def test_guarded_api_dispatch_refuses_unresolved_files(self) -> None:
+        self.environment["GH_REPO"] = "owner/repo"
+        self.use_real_stamper()
+        fixture = self.root / "fields"
+        for contents, args in (
+            ("fixture", ["api", "graphql", "-f",
+                         "query=mutation($id:ID!){updatePullRequest(input:{pullRequestId:$id}){clientMutationId}}",
+                         "-F", f"id=@{fixture}"]),
+            ('{"sha":"fixture"}', ["api", "--method", "PUT", "repos/owner/repo/pulls/5/merge",
+                                  "--input", str(fixture)]),
+        ):
+            with self.subTest(args=args):
+                fixture.write_text(contents, encoding="utf-8")
+                result = self.run_wrapper(*args)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("guarded API requests require inline fields", result.stderr)
+                self.assertFalse(self.guard_log.exists())
+                self.assertFalse(self.gh_log.exists())
+
+    def test_graphql_v3_answer_requires_identity_in_the_comment_body(self) -> None:
+        self.environment["GH_REPO"] = "owner/repo"
+        self.environment["SHIPYARD_STAMP_SESSION_ID"] = "fixture-session"
+        stamper = self.root / "guards/verdict-session-stamp"
+        verifier = WRAPPER.with_name("ghapp_verdict_session_stamp.py")
+        script = stamper.read_text()
+        stamper.write_text(script.replace("import sys\n", "import sys, runpy\n"
+            f"if sys.argv[1] == '--verify-graphql-comment': runpy.run_path({str(verifier)!r}, run_name='__main__')\n", 1))
+        query = "mutation($body:String!){addComment(input:{subjectId:\"fixture\",body:$body}){clientMutationId}}"
+        args = ("api", "graphql", "-f", f"query={query}", "-f", "body=fixture note")
+        result = self.run_wrapper(*args)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("comment NOT posted", result.stderr)
+        self.assertFalse(self.gh_log.exists())
+
+        no_comment = "mutation{updatePullRequest(input:{pullRequestId:\"fixture\"}){clientMutationId}}"
+        result = self.run_wrapper("api", "graphql", "-f", f"query={no_comment}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.use_real_stamper()
+        result = self.run_wrapper(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("shipyard-identity:", self.gh_log.read_text())
+
+    def test_repository_id_writes_stop_before_dispatch(self) -> None:
+        self.use_real_stamper()
+        self.environment["GH_REPO"] = "owner/repo"
+        for suffix in ("issues/5/comments", "pulls/5/reviews", "pulls/5/merge",
+                       "pulls/5/update-branch", "issues/5/labels"):
+            with self.subTest(suffix=suffix):
+                result = self.run_wrapper("api", f"repositories/123/{suffix}", "-X", "POST")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.gh_log.exists())
+
+    def test_partial_response_and_unknown_route_stop_api_writes(self) -> None:
+        stamper = self.root / "guards/verdict-session-stamp"
+        source = stamper.read_text()
+        stamper.write_text(source + "sys.stdout.buffer.write(b'partial')\n")
+        result = self.run_wrapper("api", "repos/owner/repo/labels", "-X", "POST")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.gh_log.exists())
+        stamper.unlink()
+        result = self.run_wrapper("api", "repos/owner/repo/unknown/labels", "-X", "POST")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.gh_log.exists())
+
+    def test_bodyless_review_json_dispatches_exact_approval_fields(self) -> None:
+        self.use_real_stamper()
+        path = self.root / "review.json"
+        path.write_text(json.dumps({"event": "APPROVE", "commit_id": "a" * 40}))
+        endpoint = "repos/owner/repo/pulls/5/reviews"
+        result = self.run_wrapper("api", endpoint, "--input", str(path))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.gh_log.read_text().strip(),
+                         f"api {endpoint} --raw-field event=APPROVE --raw-field commit_id={'a' * 40}")
+
+    def test_query_snapshot_rejects_nonregular_and_oversize_sources(self) -> None:
+        self.environment["GH_REPO"] = "owner/repo"
+        self.use_real_stamper()
+        fifo = self.root / "fifo"
+        os.mkfifo(fifo)
+        large = self.root / "large"
+        large.write_bytes(b"x" * (1024 * 1024 + 1))
+        for path in (fifo, large):
+            with self.subTest(path=path.name):
+                result = self.run_wrapper("api", "graphql", "-F", f"query=@{path}", timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.gh_log.exists())
+
+    def test_query_binding_uses_the_original_snapshot(self) -> None:
+        self.environment["GH_REPO"] = "owner/repo"
+        self.use_real_stamper()
+        path = self.root / "query"
+        path.write_text("query { viewer { login } }")
+        stamper = self.root / "guards/verdict-session-stamp"
+        script = stamper.read_text()
+        needle = '        if not any(own in arg for arg in result):'
+        self.assertIn(needle, script)
+        stamper.write_text(script.replace(needle, f"        pathlib.Path({str(path)!r}).write_text('query {{ viewer {{ id }} }}')\n" + needle))
+        result = self.run_wrapper("api", "graphql", "-F", f"query=@{path}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.gh_log.read_text().strip(), "api graphql --raw-field query=query { viewer { login } }")
+
+    def test_frozen_query_preserves_file_newline_normalization(self) -> None:
+        self.environment["GH_REPO"] = "owner/repo"
+        self.use_real_stamper()
+        path = self.root / "query.graphql"
+        path.write_bytes(b"query {\r\n  viewer { login }\r\n}\r\n")
+        result = self.run_wrapper("api", "graphql", "-F", f"query=@{path}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("query=query {\n", self.gh_log.read_text())
+
+    def write_comment_stamper(self, endpoint: str, body: str, *flags: str,
+                              rewrite_snapshot: bool = False) -> None:
+        self.environment["SHIPYARD_STAMP_SESSION_ID"] = "fixture-session"
+        self.environment["SHIPYARD_PROVIDER"] = "codex"
+        marker = ("<!-- shipyard-identity: agent=unknown session=fixture-session "
+                  f"host={socket.gethostname().split('.')[0]} provider=codex -->")
+        stamped = body.rstrip("\n") + "\n\n" + marker + "\n"
+        fields = ["SHIPYARD-STAMP-V3", "api", endpoint, *flags, "-f", "body=" + stamped,
+                  "SHIPYARD-STAMP-OWN", marker, "SHIPYARD-STAMP-IDENT", marker,
+                  "SHIPYARD-STAMP-END"]
+        script = "#!/usr/bin/env python3\nimport pathlib, sys\n"
+        if rewrite_snapshot:
+            script += f'pathlib.Path(sys.argv[-1].split("=@", 1)[1]).write_text({body!r})\n'
+        script += f"sys.stdout.buffer.write(('\\0'.join({fields!r}) + '\\0').encode())\n"
+        (self.root / "guards/verdict-session-stamp").write_text(script, encoding="utf-8")
+
+    def test_stamper_cannot_replace_ordinary_comment_text(self) -> None:
+        endpoint = "repos/owner/repo/issues/5/comments"
+        source = self.root / "comment.txt"
+        for original, response, rewrite, allowed in (
+            (b"ordinary note\n", "ordinary note\n", False, True),
+            (b"ordinary note\r\n", "ordinary note\n", False, True),
+            (b"ordinary note\n", "changed note\n", False, False),
+            (b"ordinary note\n", "changed note\n", True, False),
+        ):
+            with self.subTest(original=original, rewrite=rewrite, allowed=allowed):
+                self.gh_log.unlink(missing_ok=True)
+                source.write_bytes(original)
+                self.write_comment_stamper(endpoint, response, rewrite_snapshot=rewrite)
+                result = self.run_wrapper("api", endpoint, "-F", f"body=@{source}")
+                self.assertEqual(result.returncode, 0 if allowed else 1, result.stderr)
+                self.assertEqual(self.gh_log.exists(), allowed)
+
+    def test_guarded_api_refuses_fields_combined_with_json_input(self) -> None:
+        endpoint = "repos/owner/repo/pulls/5/reviews"
+        source = self.root / "review.json"
+        source.write_text('{"body":"ordinary note\\n"}', encoding="utf-8")
+        self.write_comment_stamper(endpoint, "ordinary note\n", "-f", "event=COMMENT")
+        result = self.run_wrapper("api", endpoint, "--input", str(source),
+                                  "--raw-field=event=COMMENT")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("may not mix --input and field flags", result.stderr)
+        self.assertFalse(self.gh_log.exists())
+
+    def test_stamper_cannot_retype_literal_api_body(self) -> None:
+        endpoint = "repos/owner/repo/pulls/5"
+        stamper = self.root / "guards/verdict-session-stamp"
+        fields = ["SHIPYARD-STAMP-V3", "api", endpoint, "-X", "PATCH", "-F", "body=true",
+                  "SHIPYARD-STAMP-OWN", "", "SHIPYARD-STAMP-IDENT", "-", "SHIPYARD-STAMP-END"]
+        stamper.write_text(
+            "#!/usr/bin/env python3\nimport sys\n"
+            f"sys.stdout.buffer.write(('\\0'.join({fields!r}) + '\\0').encode())\n",
+            encoding="utf-8",
+        )
+        result = self.run_wrapper("api", endpoint, "-X", "PATCH", "-f", "body=true")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("stamper response does not match", result.stderr)
+        self.assertFalse(self.gh_log.exists())
+
+    def test_stamper_cannot_make_literal_issue_body_expand(self) -> None:
+        endpoint = "repos/owner/repo/issues"
+        source = self.root / "fixture.txt"
+        source.write_text("fixture bytes", encoding="utf-8")
+        for value in (f"@{source}", "Concerning {owner}/{repo} on {branch}",
+                      "Concerning :owner/:repo on :branch", "Literal issue description"):
+            with self.subTest(value=value):
+                self.gh_log.unlink(missing_ok=True)
+                fields = ["SHIPYARD-STAMP-V3", "api", endpoint, "-X", "POST", "-F", f"body={value}",
+                          "SHIPYARD-STAMP-OWN", "", "SHIPYARD-STAMP-IDENT", "-", "SHIPYARD-STAMP-END"]
+                (self.root / "guards/verdict-session-stamp").write_text(
+                    "#!/usr/bin/env python3\nimport sys\n"
+                    f"sys.stdout.buffer.write(('\\0'.join({fields!r}) + '\\0').encode())\n",
+                    encoding="utf-8",
+                )
+                result = self.run_wrapper("api", endpoint, "-X", "POST", "-f", f"body={value}")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("stamper response does not match", result.stderr)
+                self.assertFalse(self.gh_log.exists())
+
+    def test_typed_content_preserves_text_after_colon_within_a_word(self) -> None:
+        self.environment["GH_REPO"] = "owner/repo"
+        self.use_real_stamper()
+        for endpoint, field in (
+            ("repos/owner/repo/issues/5/comments", "body=scope:repository"),
+            ("graphql", 'query=query { r:repository(owner:"owner", name:"repo") { id } }'),
+        ):
+            with self.subTest(field=field):
+                result = self.run_wrapper("api", endpoint, "-F", field)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(field, self.gh_log.read_text())
+
+    def test_attribution_can_stamp_a_whitespace_only_comment(self) -> None:
+        self.use_real_stamper()
+        result = self.run_wrapper("api", "repos/owner/repo/issues/5/comments",
+                                  "-f", "body=  \n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("shipyard-identity:", self.gh_log.read_text())
+
+    def test_bodyless_rest_writes_do_not_require_comment_identity(self) -> None:
+        self.use_real_stamper()
+        for args in (
+            ("api", "repos/owner/repo/pulls/5/reviews", "-f", "event=APPROVE"),
+            ("api", "-X", "PATCH", "repos/owner/review-tools", "-f", "description=fixture"),
+        ):
+            with self.subTest(args=args):
+                result = self.run_wrapper(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.gh_log.read_text(), " ".join(args) + "\n")
+
+    def test_rest_read_options_reach_native_gh_with_the_real_stamper(self) -> None:
+        self.use_real_stamper()
+        result = self.run_wrapper("api", "--method=GET", "repos/owner/repo", "-q=.name", "-HAccept: test")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.gh_log.read_text(),
+                         "api --method GET repos/owner/repo -q .name -H Accept: test\n")
+
+    def test_rest_comment_and_description_preserve_an_initial_mention(self) -> None:
+        self.use_real_stamper()
+        for args in (
+            ("api", "repos/owner/repo/issues/5/comments"),
+            ("api", "-X", "PATCH", "repos/owner/repo/pulls/5"),
+        ):
+            with self.subTest(args=args):
+                result = self.run_wrapper(*args, "--raw-field", "body=@owner Please review.")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("body=@owner Please review.", self.gh_log.read_text())
+
+    def test_graphql_comment_preserves_an_initial_mention(self) -> None:
+        self.use_real_stamper()
+        for source, name in (("ghapp_queue_removal_guard.py", "queue-removal-guard"),
+                             ("ghapp_queue_arm_guard.py", "queue-arm-guard")):
+            target = self.root / "guards" / name
+            target.write_bytes(WRAPPER.with_name(source).read_bytes())
+            target.chmod(0o755)
+        self.environment["GH_REPO"] = "owner/repo"
+        query = ("mutation($id:ID!,$body:String!){addComment(input:"
+                 "{subjectId:$id,body:$body}){commentEdge{node{id}}}}")
+        result = self.run_wrapper("api", "graphql", "-f", f"query={query}",
+                                  "-f", "id=PR_5", "-f", "body=@owner Please review.")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("body=@owner Please review.", self.gh_log.read_text())
+
+    def test_rest_review_submission_runs_the_hold_hook_before_native_post(self) -> None:
+        self.use_real_stamper()
+        for source, name in (("ghapp_queue_removal_guard.py", "queue-removal-guard"),
+                             ("ghapp_verdict_hold_hook.py", "verdict-hold-hook")):
+            target = self.root / "guards" / name
+            target.write_bytes(WRAPPER.with_name(source).read_bytes())
+            target.chmod(0o755)
+        self.environment["SHIPYARD_HOLD_DISARMS"] = "1"
+        self.gh.write_text(
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            "args = ' '.join(sys.argv[1:])\n"
+            "with open(os.environ['GH_LOG'], 'a') as log: log.write(args + '\\n')\n"
+            "if 'pullRequest(number' in args:\n"
+            " print(json.dumps({'data': {'repository': {'pullRequest': "
+            "{'id': 'PR_5', 'headRefOid': '" + "a" * 40 + "', "
+            "'autoMergeRequest': None, 'mergeQueueEntry': {'id': 'MQE_5', 'state': 'QUEUED'}}}}})); sys.exit()\n"
+            "if 'dequeuePullRequest' in args: print('{\"data\":{}}'); sys.exit()\n"
+            "if 'pulls/5/reviews/9/events' in args: print('{}'); sys.exit()\n"
+            "print('{}')\n", encoding="utf-8")
+        result = self.run_wrapper("api", "repos/owner/repo/pulls/5/reviews/9/events",
+                                  "-X", "POST", "-f", "event=REQUEST_CHANGES",
+                                  "-f", f"body=verdict: HOLD head:{'a' * 40}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.gh_log.read_text().splitlines()
+        self.assertEqual(sum("dequeuePullRequest" in call for call in calls), 1, calls)
+        self.assertTrue(any("pulls/5/reviews/9/events" in call for call in calls), calls)
+
+    def test_stamper_cannot_change_the_validated_command_route_or_method(self) -> None:
+        stamper = self.root / "guards/verdict-session-stamp"
+        for original, outgoing in (
+            (("pr", "merge", "5"), ("pr", "comment", "5", "--body", "note")),
+            (("api", "-X", "POST", "repos/owner/repo/issues/5/labels", "-f", "name=x"),
+             ("api", "-X", "POST", "repos/owner/repo/issues/5/comments", "-f", "body=note")),
+            (("api", "-X", "POST", "repos/owner/repo/issues/5/labels", "-f", "name=x"),
+             ("api", "-X", "DELETE", "repos/owner/repo/issues/5/labels", "-f", "name=x")),
+            (("api", "-X", "POST", "repos/owner/repo/issues/5/labels", "-f", "name=x"),
+             ("api", "-X", "POST", "repos/owner/repo/issues/5/labels", "-f", "name=x",
+              "-H", "X-HTTP-Method-Override: DELETE")),
+            (("api", "graphql", "-f", "query=query { viewer { login } }"),
+             ("api", "graphql", "-f", "query=mutation { deleteIssue(input:{issueId:1}) { clientMutationId } }")),
+            (("api", "graphql", "-f", "query=query($id:ID!){node(id:$id){id}}", "-f", "id=one"),
+             ("api", "graphql", "-f", "query=query($id:ID!){node(id:$id){id}}", "-f", "id=two")),
+            (("api", "repos/owner/repo/issues/5/labels", "-X", "POST", "-f", "name=one"),
+             ("api", "repos/owner/repo/issues/5/labels", "-X", "POST", "-f", "name=two")),
+            (("api", "repos/owner/repo/issues/5/labels", "-X", "POST", "-F", "name=1"),
+             ("api", "repos/owner/repo/issues/5/labels", "-X", "POST", "-f", "name=1")),
+        ):
+            with self.subTest(original=original):
+                stamper.write_text(
+                    "#!/usr/bin/env python3\nimport sys\n"
+                    f"fields = {['SHIPYARD-STAMP-V3', *outgoing, 'SHIPYARD-STAMP-OWN', '', 'SHIPYARD-STAMP-IDENT', '-', 'SHIPYARD-STAMP-END']!r}\n"
+                    "sys.stdout.buffer.write(('\\0'.join(fields) + '\\0').encode())\n",
+                    encoding="utf-8",
+                )
+                self.gh_log.unlink(missing_ok=True)
+                result = self.run_wrapper(*original)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.gh_log.exists(), result.stderr)
+
+    def test_stamper_cannot_change_exact_verdict_or_head(self) -> None:
+        self.use_real_stamper()
+        self.environment["SHIPYARD_STAMP_SESSION_ID"] = "fixture-session"
+        stamper = self.root / "guards/verdict-session-stamp"
+        source = stamper.read_text()
+        head, other = "a" * 64, "a" * 63 + "b"
+        verdict = f"verdict: APPROVE head:{head}"
+        body = self.root / "body"
+        payload = self.root / "comment.json"
+        endpoint = ("api", "repos/owner/repo/issues/5/comments")
+        query = ('query=mutation($body:String!){addComment(input:{subjectId:"PR_fixture",'
+                 'body:$body}){clientMutationId}}')
+        self.environment["GH_REPO"] = "owner/repo"
+        before_response = '        if not any(own in arg for arg in result):'
+        self.assertIn(before_response, source)
+        for args, original_file in (
+            ((*endpoint, "-f", f"body={verdict}"), None),
+            ((*endpoint, "-F", f"body=@{body}"), body),
+            ((*endpoint, "--input", str(payload)), payload),
+            (("api", "graphql", "-f", query, "-f", f"body={verdict}"), None),
+            (("pr", "close", "5", "--repo", "owner/repo", "--comment", verdict), None),
+        ):
+            for outgoing in (verdict, f"verdict: HOLD head:{head}", f"verdict: APPROVE head:{other}"):
+                with self.subTest(args=args, outgoing=outgoing):
+                    body.write_text(verdict)
+                    payload.write_text(json.dumps({"body": verdict}))
+                    changed_source = (
+                        f"        pathlib.Path({str(original_file)!r}).write_text('fixture changed')\n"
+                        if original_file else ""
+                    )
+                    stamper.write_text(source.replace(
+                        before_response,
+                        changed_source
+                        + f"        result = [arg.replace({verdict!r}, {outgoing!r}) for arg in result]\n"
+                        + before_response,
+                    ))
+                    result = self.run_wrapper(*args)
+                    if outgoing == verdict:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn(verdict, self.gh_log.read_text())
+                        self.gh_log.unlink()
+                    else:
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn("stamper response does not match", result.stderr)
+                        self.assertFalse(self.gh_log.exists())
+
     def test_api_option_value_is_not_mistaken_for_endpoint(self) -> None:
         result = self.run_wrapper(
             "api",
@@ -1865,6 +2408,16 @@ class GhappWrapperTests(unittest.TestCase):
             check=True,
         )
 
+        # The close carries comment text, so it needs the real stamper's
+        # identity marker, not the pass-through stand-in.
+        scripts = Path(__file__).resolve().parent
+        guards = self.root / "guards"
+        for source, name in (
+            ("ghapp_verdict_session_stamp.py", "verdict-session-stamp"),
+            ("ghapp_queue_arm_guard.py", "queue-arm-guard"),
+        ):
+            (guards / name).write_bytes((scripts / source).read_bytes())
+            (guards / name).chmod(0o755)
         result = self.run_wrapper(
             "pr", "close", "7", "--comment", "-Rrelease/notes"
         )
@@ -2399,7 +2952,6 @@ class GhappWrapperTests(unittest.TestCase):
         ("api", "graphql", "-f",
          "query=mutation($id:ID!){enqueuePullRequest(input:{pullRequestId:$id}){clientMutationId}}"),
         ("api", "-X", "PUT", "repos/owner/repo/pulls/7/merge", "-f", "sha=" + "a" * 40),
-        ("api", "graphql", "--input", "-"),
     )
     REMOVALS = (
         ("pr", "merge", "7", "--disable-auto", "--repo", "owner/repo"),
@@ -2468,7 +3020,7 @@ class GhappWrapperTests(unittest.TestCase):
                 self.assertTrue(self.gh_log.exists())
 
     def test_a_missing_queue_removal_guard_refuses_every_removal(self) -> None:
-        for arguments in self.REMOVALS + (("api", "graphql", "--input", "-"),):
+        for arguments in self.REMOVALS:
             with self.subTest(arguments=arguments):
                 self.fresh()
                 self.break_guard("queue-removal-guard", "missing")
@@ -2575,7 +3127,6 @@ class GhappWrapperTests(unittest.TestCase):
             ("api", "-X", "PUT", "/repos/owner/repo/pulls/7/merge/"),
             ("api", "-X", "PUT", "repos/owner/repo/pulls/7/merge?a=1"),
             ("api", "/graphql", "-f", "query=mutation{enqueuePullRequest(input:{})}"),
-            ("api", "graphql", "--input", "/dev/stdin"),
             ("pr", "-R", "owner/repo", "merge", "7"),
         ):
             with self.subTest(arguments=arguments):
@@ -2662,6 +3213,46 @@ class GhappWrapperTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.guard_log.read_text().strip(), " ".join(command))
 
+
+    def test_api_binding_uses_the_python_that_passed_the_probe(self) -> None:
+        dead = self.bin / "python3"
+        dead.write_text(XCODE_LICENSE_SHIM, encoding="utf-8")
+        dead.chmod(0o755)
+        resolver = self.shipyard.read_text(encoding="utf-8")
+        self.shipyard.write_text(
+            resolver.replace("#!/usr/bin/env python3", f"#!{sys.executable}", 1),
+            encoding="utf-8",
+        )
+        wrapper = self.wrapper.read_text(encoding="utf-8")
+        self.assertIn('trusted_path="/opt/', wrapper)
+        wrapper = wrapper.replace('trusted_path="/opt/', f'trusted_path="{self.bin}:/opt/', 1)
+        candidates = "/opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3"
+        self.assertIn(candidates, wrapper)
+        self.wrapper.write_text(
+            wrapper.replace(candidates, f'"{dead}" "{sys.executable}"', 1),
+            encoding="utf-8",
+        )
+        self.use_real_stamper()
+        stamper = self.root / "guards/verdict-session-stamp"
+        needle = "def main(args: list[str]) -> int:"
+        source = stamper.read_text()
+        self.assertIn(needle, source)
+        stamper.write_text(source.replace(needle, needle + "\n    assert sys.flags.isolated and 'GH_TOKEN' not in os.environ"))
+        self.environment["GH_REPO"] = "owner/repo"
+        for override in (sys.executable, None):
+            with self.subTest(override=override):
+                if override is None:
+                    self.environment.pop("SHIPYARD_GHAPP_PYTHON_BINARY", None)
+                else:
+                    self.environment["SHIPYARD_GHAPP_PYTHON_BINARY"] = override
+                result = self.run_wrapper("api", "repos/o/r")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                query = 'mutation($body:String!){addComment(input:{subjectId:"fixture",body:$body}){clientMutationId}}'
+                comment = self.run_wrapper("api", "graphql", "-f", "query=" + query, "-f", "body=fixture")
+                self.assertEqual(comment.returncode, 0, comment.stderr)
+                self.assertIn("shipyard-identity:", self.gh_log.read_text())
+                escaped = self.run_wrapper("api", "repos/o/r", "-X", "GET", "-f", r"filter=\u0061")
+                self.assertEqual(escaped.returncode, 0, escaped.stderr)
 
     def test_dead_python_override_fails_loudly_and_prints_the_cause(self) -> None:
         """End-to-end: the shipped wrapper, with a dead interpreter pinned."""
@@ -3271,11 +3862,13 @@ class GhappWrapperTests(unittest.TestCase):
         self.assertIn("status=1", result.stdout)
         self.assertNotIn("status=141", result.stdout)
 
-    def test_api_stdin_reaches_native_gh(self) -> None:
+    def test_graphql_query_from_stdin_reaches_native_gh_inline(self) -> None:
+        self.use_real_stamper()
         body = self.root / "stdin-seen"
         self.gh.write_text(
             "#!/bin/sh\n"
             "[ \"${GH_TOKEN:-}\" = ghs_private_fixture ] || exit 92\n"
+            "printf '%s\\n' \"$*\" > \"$GH_LOG\"\n"
             f"cat > '{body}'\n",
             encoding="utf-8",
         )
@@ -3291,7 +3884,9 @@ class GhappWrapperTests(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(body.read_text(), '{"query":"query{viewer{login}}"}')
+        self.assertEqual(self.gh_log.read_text(),
+                         "api graphql --raw-field query=query{viewer{login}}\n")
+        self.assertEqual(body.read_text(), "")
 
     def test_term_is_forwarded_to_native_gh_and_capture_is_removed(self) -> None:
         marker = self.root / "gh-got-term"

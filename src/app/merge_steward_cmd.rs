@@ -374,6 +374,14 @@ struct StewardLedger {
     /// sees it. Never persisted.
     #[serde(skip)]
     superseded_rate_limit: Option<String>,
+    /// Structured holds: cached outcomes and failed-lift attempts. See
+    /// `structured_holds`.
+    #[serde(default, skip_serializing_if = "structured_holds::State::is_empty")]
+    structured_holds: structured_holds::State,
+    /// This pass only: the rate-limit error that stopped the structured-hold
+    /// pass, reported in the repository's `errors`. Never persisted.
+    #[serde(skip)]
+    structured_hold_rate_limit: Option<String>,
     /// Queue entries removed while the base was poisoned, in queue order,
     /// keyed `repo@base`; restored first once the poison clears. See
     /// `poison_pause`.
@@ -440,6 +448,8 @@ struct StewardLedger {
     /// later deleted or edited still holds. See `held_ledger`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     held_heads: held_ledger::HeldHeads,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    held_posted_at: held_ledger::HeldHeads,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -2416,6 +2426,7 @@ mod shadow_ledger;
 pub(super) mod solo_entry;
 mod stale_merge_ref;
 mod stale_stacked_label;
+mod structured_holds;
 mod superseded;
 mod terminal_handoff;
 mod unapproved_admission;
@@ -2479,6 +2490,17 @@ pub(super) fn pr_next_action_snapshot(
     repo: &str,
     number: u64,
 ) -> Result<Value, String> {
+    pr_next_action_snapshot_for_base(actions, state_dir, global_dir, repo, number, None)
+}
+
+pub(super) fn pr_next_action_snapshot_for_base(
+    actions: &GitHubActions,
+    state_dir: &Path,
+    global_dir: &Path,
+    repo: &str,
+    number: u64,
+    expected_base: Option<&str>,
+) -> Result<Value, String> {
     let row = gh_json(
         actions,
         &[
@@ -2522,6 +2544,9 @@ pub(super) fn pr_next_action_snapshot(
         "baseRefName": base,
         "default_branch": default_branch,
     });
+    if expected_base.is_some_and(|expected| base != expected) {
+        return Ok(snapshot);
+    }
     let pre_admission = match state.as_str() {
         "MERGED" => Some((
             "merged".to_owned(),
@@ -2549,8 +2574,13 @@ pub(super) fn pr_next_action_snapshot(
         return Ok(snapshot);
     }
     let observation = observation::observe_pull_request(actions, &settings, &base, &row)?;
-    let (pr, merge_state, required_contexts, errors) =
+    let (mut pr, merge_state, required_contexts, errors) =
         single_pr_dry_run(actions, state_dir, global_dir, &observation, number)?;
+    match next_action::red_after_repair(actions, &observation, &pr) {
+        Ok(Some(advice)) => pr.blocked.next_action = Some(advice),
+        Ok(None) => {}
+        Err(status) => snapshot["repair_comment_read"] = json!(status),
+    }
     let actionable = pr
         .blocked
         .next_action

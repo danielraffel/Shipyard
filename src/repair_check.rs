@@ -4,12 +4,22 @@ use regex::Regex;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+pub(crate) const VERDICT_BOT: &str = "shipyard-local[bot]";
+
+pub(crate) fn verdict_trailer(body: &str) -> Option<(&str, &str)> {
+    let last = body.lines().rev().find(|line| !line.trim().is_empty())?;
+    let rest = last.trim().strip_prefix("verdict: ")?;
+    let (verdict, head) = rest.split_once(" head:")?;
+    Some((verdict.trim(), head.split_whitespace().next()?))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Finding {
     pub id: String,
     pub file: Option<String>,
     pub line: Option<u32>,
     pub problem: String,
+    pub blocking: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +30,10 @@ pub(crate) struct ChangedFile {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Hunk {
+    /// Start and length on the held side. Findings cite lines of the held
+    /// commit, and compare patches start there, so coverage uses these.
+    pub old_start: u32,
+    pub old_count: u32,
     pub new_start: u32,
     pub new_count: u32,
 }
@@ -31,6 +45,7 @@ pub(crate) struct FindingResult {
     pub line: Option<u32>,
     pub status: Status,
     pub evidence: String,
+    pub blocking: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -77,6 +92,10 @@ pub(crate) fn parse_findings(body: &str) -> Vec<Finding> {
                     file,
                     line: line_no,
                     problem,
+                    blocking: !line
+                        .trim_start()
+                        .to_ascii_lowercase()
+                        .starts_with("- [note]"),
                 });
                 continue;
             }
@@ -98,6 +117,7 @@ pub(crate) fn parse_findings(body: &str) -> Vec<Finding> {
                 file: None,
                 line: None,
                 problem: line.trim().to_owned(),
+                blocking: !line.to_ascii_lowercase().contains("[note]"),
             });
             continue;
         }
@@ -114,22 +134,62 @@ pub(crate) fn parse_findings(body: &str) -> Vec<Finding> {
                 file: Some(file),
                 line: line_no,
                 problem,
+                blocking: !line.to_ascii_lowercase().contains("[note]"),
             });
         }
     }
     findings
 }
 
-pub(crate) fn parse_hunks(patch: &str) -> Vec<Hunk> {
-    let re = Regex::new(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@").expect("hunk regex");
-    re.captures_iter(patch)
-        .filter_map(|c| {
-            Some(Hunk {
-                new_start: c[1].parse().ok()?,
-                new_count: c.get(2).map_or(1, |m| m.as_str().parse().ok().unwrap_or(1)),
-            })
-        })
-        .collect()
+/// Parse a unified patch, requiring every hunk body to match its header
+/// counts. An incomplete or truncated patch returns `None` so the caller treats
+/// the evidence as unreadable instead of claiming coverage from it.
+pub(crate) fn parse_hunks(patch: &str) -> Option<Vec<Hunk>> {
+    let re = Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@").expect("hunk regex");
+    let mut hunks = Vec::new();
+    // (old lines still expected, new lines still expected)
+    let mut remaining: Option<(u32, u32)> = None;
+    for line in patch.lines() {
+        // `\ No newline at end of file` follows the body line it qualifies,
+        // including the line that completes a hunk.
+        if line.starts_with('\\') && remaining.is_some() {
+            continue;
+        }
+        if let Some((old, new)) = remaining.as_mut()
+            && (*old > 0 || *new > 0)
+        {
+            match line.chars().next() {
+                Some('\\') => {}
+                Some('-') if *old > 0 => *old -= 1,
+                Some('+') if *new > 0 => *new -= 1,
+                Some(' ') | None if *old > 0 && *new > 0 => {
+                    *old -= 1;
+                    *new -= 1;
+                }
+                _ => return None,
+            }
+            continue;
+        }
+        if remaining.is_some_and(|(old, new)| old > 0 || new > 0) {
+            return None;
+        }
+        let c = re.captures(line)?;
+        let num = |i: usize, default: u32| -> Option<u32> {
+            c.get(i).map_or(Some(default), |m| m.as_str().parse().ok())
+        };
+        let hunk = Hunk {
+            old_start: num(1, 0)?,
+            old_count: num(2, 1)?,
+            new_start: num(3, 0)?,
+            new_count: num(4, 1)?,
+        };
+        remaining = Some((hunk.old_count, hunk.new_count));
+        hunks.push(hunk);
+    }
+    if remaining.is_some_and(|(old, new)| old > 0 || new > 0) {
+        return None;
+    }
+    Some(hunks)
 }
 
 pub(crate) fn evaluate(
@@ -147,6 +207,7 @@ pub(crate) fn evaluate(
                     line: finding.line,
                     status: Status::Answered,
                     evidence: answer.clone(),
+                    blocking: finding.blocking,
                 };
             }
             let touched = finding
@@ -154,20 +215,33 @@ pub(crate) fn evaluate(
                 .as_ref()
                 .and_then(|file| changed.iter().find(|item| item.name == *file));
             let addressed = match (finding.file.as_ref(), touched) {
-                (None, _) => !changed.is_empty(),
+                // Without a file and line, a changed file proves nothing about
+                // this finding: it needs an explicit --answer.
                 (Some(_), Some(item)) => match finding.line {
                     Some(line) => item.hunks.iter().any(|h| {
-                        let end = h.new_start.saturating_add(h.new_count.saturating_sub(1));
-                        line.saturating_add(30) >= h.new_start && line.saturating_sub(30) <= end
+                        let end = h.old_start.saturating_add(h.old_count.saturating_sub(1));
+                        line.saturating_add(30) >= h.old_start && line.saturating_sub(30) <= end
                     }),
                     None => true,
                 },
-                (Some(_), None) => false,
+                (None, _) | (Some(_), None) => false,
             };
             let evidence = if addressed {
-                touched.and_then(|item| item.hunks.first()).map_or_else(
+                let matched = touched.and_then(|item| match finding.line {
+                    Some(line) => item.hunks.iter().find(|h| {
+                        let end = h.old_start.saturating_add(h.old_count.saturating_sub(1));
+                        line.saturating_add(30) >= h.old_start && line.saturating_sub(30) <= end
+                    }),
+                    None => item.hunks.first(),
+                });
+                matched.map_or_else(
                     || "changed file".to_owned(),
-                    |h| format!("@@ +{},{} @@", h.new_start, h.new_count),
+                    |h| {
+                        format!(
+                            "@@ -{},{} +{},{} @@",
+                            h.old_start, h.old_count, h.new_start, h.new_count
+                        )
+                    },
                 )
             } else {
                 "no matching changed hunk".to_owned()
@@ -182,6 +256,7 @@ pub(crate) fn evaluate(
                     Status::Open
                 },
                 evidence,
+                blocking: finding.blocking,
             }
         })
         .collect()
@@ -222,6 +297,8 @@ mod tests {
         let changed = vec![ChangedFile {
             name: "src/a.rs".to_owned(),
             hunks: vec![Hunk {
+                old_start: 100,
+                old_count: 1,
                 new_start: 100,
                 new_count: 1,
             }],
@@ -231,12 +308,14 @@ mod tests {
             file: Some("src/a.rs".to_owned()),
             line: Some(125),
             problem: "x".to_owned(),
+            blocking: true,
         };
         let far = Finding {
             id: "far".to_owned(),
             file: Some("src/a.rs".to_owned()),
             line: Some(200),
             problem: "x".to_owned(),
+            blocking: true,
         };
         let results = evaluate(&[near, far], &changed, &BTreeMap::new());
         assert_eq!(results[0].status, Status::Addressed);
@@ -247,6 +326,8 @@ mod tests {
         let changed = vec![ChangedFile {
             name: "src/a.rs".to_owned(),
             hunks: vec![Hunk {
+                old_start: 100,
+                old_count: 1,
                 new_start: 100,
                 new_count: 1,
             }],
@@ -256,6 +337,7 @@ mod tests {
             file: Some("src/a.rs".to_owned()),
             line: Some(100 + distance_below_hunk),
             problem: "x".to_owned(),
+            blocking: true,
         };
         evaluate(&[finding], &changed, &BTreeMap::new())[0]
             .status
@@ -294,6 +376,27 @@ mod tests {
     }
 
     #[test]
+    fn notes_do_not_keep_a_repaired_blocker_open() {
+        let findings = parse_findings(
+            "FINDINGS:\n- [blocking] src/a.rs:10 | fixed\n- [note] src/a.rs:100 | follow up",
+        );
+        let changed = vec![ChangedFile {
+            name: "src/a.rs".to_owned(),
+            hunks: vec![Hunk {
+                old_start: 1,
+                old_count: 10,
+                new_start: 1,
+                new_count: 10,
+            }],
+        }];
+        let results = evaluate(&findings, &changed, &BTreeMap::new());
+        assert!(results[0].blocking);
+        assert!(!results[1].blocking);
+        assert_eq!(results[0].status, Status::Addressed);
+        assert_eq!(results[1].status, Status::Open);
+    }
+
+    #[test]
     fn trailer_closes_the_findings_block() {
         let body = "FINDINGS:\n- garbled\nreviewer: x\n- bullet after trailer";
         assert_eq!(parse_findings(body).len(), 1);
@@ -311,6 +414,7 @@ mod tests {
             file: None,
             line: None,
             problem: "x".to_owned(),
+            blocking: true,
         }];
         assert_eq!(
             evaluate(&findings, &[], &BTreeMap::new())[0].status,
@@ -325,13 +429,16 @@ mod tests {
         let changed = vec![ChangedFile {
             name: "src/any.rs".to_owned(),
             hunks: vec![Hunk {
+                old_start: 1,
+                old_count: 1,
                 new_start: 1,
                 new_count: 1,
             }],
         }];
+        // A changed file does not answer an unlocated finding.
         assert_eq!(
             evaluate(&findings, &changed, &BTreeMap::new())[0].status,
-            Status::Addressed
+            Status::Open
         );
     }
 
@@ -346,5 +453,47 @@ mod tests {
         assert!(comments.iter().all(|entry| {
             !parse_findings(entry["comment"]["body"].as_str().unwrap_or_default()).is_empty()
         }));
+    }
+
+    #[test]
+    fn hunks_use_held_side_coordinates() {
+        // A preceding insertion shifts new-side lines by 50; the finding's
+        // line 10 is in the held commit.
+        let patch = "@@ -10,1 +60,1 @@\n-a\n+b\n";
+        let hunks = parse_hunks(patch).expect("complete patch");
+        let changed = vec![ChangedFile {
+            name: "src/a.rs".to_owned(),
+            hunks,
+        }];
+        let finding = |line| Finding {
+            id: "f".to_owned(),
+            file: Some("src/a.rs".to_owned()),
+            line: Some(line),
+            problem: "x".to_owned(),
+            blocking: true,
+        };
+        let at_held = evaluate(&[finding(10)], &changed, &BTreeMap::new());
+        assert_eq!(at_held[0].status, Status::Addressed);
+        assert!(at_held[0].evidence.starts_with("@@ -10,1 +60,1 @@"));
+        // Line 60 matches only if new-side coordinates were used.
+        assert_eq!(
+            evaluate(&[finding(60)], &changed, &BTreeMap::new())[0].status,
+            Status::Open
+        );
+    }
+
+    #[test]
+    fn no_newline_marker_after_the_last_body_line_is_valid() {
+        let patch = "@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+c\n\\ No newline at end of file";
+        assert_eq!(parse_hunks(patch).expect("valid patch").len(), 1);
+    }
+
+    #[test]
+    fn incomplete_patch_bodies_are_unreadable() {
+        assert!(parse_hunks("").expect("empty patch").is_empty());
+        assert!(parse_hunks("@@ -1,2 +1,2 @@\n a\n-b\n+c").is_some());
+        assert!(parse_hunks("@@ -1,4 +1,4 @@\n a\n-b\n+c").is_none());
+        assert!(parse_hunks("@@ -1,2 +1,2 @@\n a\n-b\n+c\n@@ -9,3 +9,3 @@\n x").is_none());
+        assert!(parse_hunks("not a hunk header").is_none());
     }
 }

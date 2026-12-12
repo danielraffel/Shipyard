@@ -71,6 +71,20 @@ pub(super) fn load_existing_ledger(path: &Path) -> Result<Option<StewardLedger>,
 pub(super) fn save_ledger(path: &Path, ledger: &StewardLedger) -> Result<(), CliFailure> {
     let _writer_domain = crate::writer_domain_lease::acquire_for_protected_path(path)
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    write_ledger(path, ledger)
+}
+
+/// Save advisory intent without waiting for the production writer domain.
+pub(super) fn try_save_ledger(path: &Path, ledger: &StewardLedger) -> Result<(), CliFailure> {
+    let _writer_domain = crate::writer_domain_lease::acquire_for_protected_path_with_timeout(
+        path,
+        std::time::Duration::ZERO,
+    )
+    .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    write_ledger(path, ledger)
+}
+
+fn write_ledger(path: &Path, ledger: &StewardLedger) -> Result<(), CliFailure> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())

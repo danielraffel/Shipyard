@@ -358,6 +358,7 @@ pub(super) fn annotate_carried_refusals(status: &NativeArmRepoStatus, reports: &
             report.blocked = super::blocked_on::Stall {
                 blocked_on: blocked_on.clone(),
                 blocked_detail: Some(detail.clone()),
+                structured_hold: report.blocked.structured_hold.take(),
                 ..super::blocked_on::Stall::default()
             };
         }

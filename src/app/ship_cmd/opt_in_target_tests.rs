@@ -64,7 +64,7 @@ fn select(toml: &str, requested: &[&str], skip: &[&str]) -> Result<Vec<String>, 
         .iter()
         .map(|name| (*name).to_owned())
         .collect::<Vec<_>>();
-    select_targets(resolved, &opt_in, &requested, &skip)
+    select_targets(resolved, &opt_in, &requested, &skip, false)
         .map(|targets| names(&targets).into_iter().map(ToOwned::to_owned).collect())
 }
 
@@ -281,6 +281,796 @@ fn ship_with_requested_opt_in_target_validates_it() {
     assert!(output.get("validation").is_none());
 }
 
+#[cfg(unix)]
+fn fake_pr_origin(repo: &std::path::Path, remote: &std::path::Path, ssh: &std::path::Path) {
+    fake_gh(
+        ssh,
+        &format!(
+            r#"
+for arg do
+    case "$arg" in
+        git-upload-pack\ *) exec git upload-pack '{}' ;;
+        git-receive-pack\ *) exec git receive-pack '{}' ;;
+    esac
+done
+exit 2
+"#,
+            remote.display(),
+            remote.display()
+        ),
+    );
+    super::test_support::git(
+        &["config", "core.sshCommand", &format!("'{}'", ssh.display())],
+        repo,
+    );
+    super::test_support::git(
+        &["remote", "set-url", "origin", "git@github.com:o/r.git"],
+        repo,
+    );
+}
+
+#[cfg(unix)]
+fn run_pr_patch_check(
+    files: Option<Vec<serde_json::Value>>,
+    refusal_flags: &[&str],
+    json: bool,
+    remote_drifts: bool,
+) -> (Result<ExitCode, super::CliFailure>, bool, String) {
+    let mut stdout = Vec::new();
+    let (code, created) =
+        run_pr_patch_check_with_output(files, refusal_flags, json, remote_drifts, &mut stdout);
+    (code, created, String::from_utf8(stdout).expect("UTF-8"))
+}
+
+/// Like `run_pr_patch_check`, but enters through the production `pr_command`
+/// (flags parsed from the real CLI, then handed to `ship_command`) instead of
+/// constructing the ship invocation by hand.
+#[cfg(unix)]
+fn run_pr_patch_check_through_pr_command(
+    files: Option<Vec<serde_json::Value>>,
+    refusal_flags: &[&str],
+) -> (Result<ExitCode, super::CliFailure>, bool, String) {
+    let mut stdout = Vec::new();
+    let (code, created) =
+        run_pr_patch_check_inner(files, refusal_flags, true, false, true, &mut stdout);
+    (code, created, String::from_utf8(stdout).expect("UTF-8"))
+}
+
+#[cfg(unix)]
+fn run_pr_patch_check_with_output(
+    files: Option<Vec<serde_json::Value>>,
+    refusal_flags: &[&str],
+    json: bool,
+    remote_drifts: bool,
+    stdout: &mut impl std::io::Write,
+) -> (Result<ExitCode, super::CliFailure>, bool) {
+    run_pr_patch_check_inner(files, refusal_flags, json, remote_drifts, false, stdout)
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+fn run_pr_patch_check_inner(
+    files: Option<Vec<serde_json::Value>>,
+    refusal_flags: &[&str],
+    json: bool,
+    remote_drifts: bool,
+    through_pr_command: bool,
+    stdout: &mut impl std::io::Write,
+) -> (Result<ExitCode, super::CliFailure>, bool) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    let remote = temp.path().join("remote.git");
+    let created = temp.path().join("created");
+    seed_repo_with_local_origin(&repo, &remote);
+    let head = git_capture(&["rev-parse", "HEAD"], &repo);
+    let (compare_head, drift) = if remote_drifts {
+        super::test_support::git(
+            &["commit", "-q", "--allow-empty", "-m", "Remote drift"],
+            &repo,
+        );
+        let advanced = git_capture(&["rev-parse", "HEAD"], &repo);
+        super::test_support::git(&["push", "origin", "HEAD:refs/heads/advanced"], &repo);
+        super::test_support::git(&["reset", "--hard", &head], &repo);
+        let drift = format!(
+            "git --git-dir='{}' update-ref refs/heads/feature/test {advanced} || exit 8",
+            remote.display()
+        );
+        (advanced, drift)
+    } else {
+        (head, String::new())
+    };
+    fake_pr_origin(&repo, &remote, &temp.path().join("fake-ssh"));
+    let compare = temp.path().join("compare.json");
+    if let Some(files) = files {
+        std::fs::write(&compare, serde_json::json!({"files": files}).to_string())
+            .expect("compare fixture");
+    }
+    let gh = temp.path().join("gh");
+    fake_gh(
+        &gh,
+        &format!(
+            r#"
+case "$1 $2" in
+    'api repos/o/r/compare/main...{compare_head}?per_page=1&page=1')
+        test "$(git --git-dir='{remote}' rev-parse refs/heads/feature/test)" = '{compare_head}' || exit 9
+        cat '{compare}' ;;
+    'pr list')
+        {drift}
+        echo '[]' ;;
+    'pr create')
+        touch '{created}'
+        echo 'https://github.com/o/r/pull/88' ;;
+    'pr view') echo '{snapshot}' ;;
+    *) echo "unexpected gh args: $@" >&2; exit 2 ;;
+esac
+"#,
+            remote = remote.display(),
+            created = created.display(),
+            compare = compare.display(),
+            snapshot = serde_json::json!({
+                "number": 88, "url": "https://github.com/o/r/pull/88",
+                "title": "New PR", "state": "OPEN", "headRefName": "feature/test",
+                "headRefOid": compare_head, "baseRefName": "main",
+            }),
+        ),
+    );
+    let paths = RuntimePaths::current_with_overrides(
+        RuntimeMode::Isolated,
+        Some(temp.path().join("global")),
+        Some(temp.path().join("state")),
+    );
+    let gh_auth_toml = format!(
+        "[github.auth]\nambient_gh_binary = {}\n",
+        toml::Value::String(gh.to_string_lossy().into_owned())
+    );
+    let config_toml = format!(
+        "{}\n{gh_auth_toml}",
+        OPT_IN_MAC.replace("default = false", "")
+    );
+    if through_pr_command {
+        // Drive the real CLI dispatcher: flags are parsed by clap, mapped by
+        // `handle_pr_variant`, handed to `pr_command`, then to `ship_command`.
+        // `gh` resolves from the repository's own config, which also opts out
+        // of the Python PR gates.
+        let project = repo.join(".shipyard");
+        std::fs::create_dir_all(&project).expect("project dir");
+        std::fs::write(
+            project.join("config.toml"),
+            format!(
+                "{}\n[validation]\npr_gates = false\n",
+                OPT_IN_MAC.replace("default = false", "")
+            ),
+        )
+        .expect("project config");
+        // A tracked layer may not set github.auth; the untracked overlay may.
+        let local = repo.join(".shipyard-dev.local");
+        std::fs::create_dir_all(&local).expect("local dir");
+        // Any `gh` call that does not use the injected fake is refused, not run.
+        std::fs::write(
+            local.join("config.toml"),
+            crate::test_support::refusing_gh_config(),
+        )
+        .expect("local config");
+        std::fs::write(
+            repo.join(".git/info/exclude"),
+            ".shipyard/\n.shipyard-dev.local/\n",
+        )
+        .expect("exclude");
+        let command = {
+            use crate::app::cli::Cli;
+            use clap::Parser;
+            Cli::try_parse_from(
+                [
+                    "shipyard",
+                    "pr",
+                    "--skip-target",
+                    "mac",
+                    "--skip-landability",
+                ]
+                .into_iter()
+                .chain(refusal_flags.iter().copied()),
+            )
+            .expect("parse pr flags")
+            .command
+        };
+        crate::app::pr_cmd::TEST_HANDOFF_GH.with(|slot| *slot.borrow_mut() = Some(gh));
+        let code = crate::app::handle_pr_variant(
+            command,
+            RuntimeMode::Isolated,
+            &repo,
+            &paths,
+            json,
+            stdout,
+        );
+        crate::app::pr_cmd::TEST_HANDOFF_GH.with(|slot| *slot.borrow_mut() = None);
+        return (code, created.is_file());
+    }
+    let config = config_from(temp.path(), &config_toml);
+    let mut args = ship_args(None, Some(gh));
+    args.skip_targets = vec!["mac".to_owned()];
+    args.invocation = fixture_pr_invocation(refusal_flags);
+    args.merge_result = None;
+    args.leave_unarmed = true;
+    let code = ship_command(args, &config, &repo, &paths, json, stdout);
+    (code, created.is_file())
+}
+
+#[cfg(unix)]
+fn fixture_pr_invocation(refusal_flags: &[&str]) -> ShipInvocation {
+    use crate::app::cli::{Cli, Command};
+    use clap::Parser;
+
+    let cli = Cli::try_parse_from(
+        ["shipyard", "pr"]
+            .into_iter()
+            .chain(refusal_flags.iter().copied()),
+    )
+    .expect("parse fixture flags");
+    let Command::Pr {
+        refuse_no_patch,
+        refuse_oversize,
+        ..
+    } = cli.command
+    else {
+        panic!("expected the pr command");
+    };
+    ShipInvocation::PrCommand {
+        refuse_no_patch,
+        refuse_oversize,
+    }
+}
+
+#[cfg(unix)]
+fn compare_patch_fixture() -> Vec<serde_json::Value> {
+    serde_json::from_str(r#"[
+        {"filename":"ledger.tsv","status":"added","changes":2167,"additions":2167,"deletions":0},
+        {"filename":"sound.wav","status":"modified","changes":0,"additions":0,"deletions":0},
+        {"filename":"removed.tsv","status":"removed","changes":9,"additions":0,"deletions":9},
+        {"filename":"normal.txt","status":"modified","changes":2,"additions":1,"deletions":1,"patch":"@@ -1 +1 @@\n-old\n+new"},
+        {"filename":"new.png","status":"added","changes":0,"additions":0,"deletions":0,"patch":null}
+    ]"#).expect("fixture JSON")
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_leases_protected_stdout_for_warning_and_refusal() {
+    use crate::writer_domain_lease::{
+        PROTECTED_STDIO_PATH_ENV, is_current_protected_path, thread_lease_depth,
+    };
+    use std::io::{self, Write};
+
+    #[derive(Default)]
+    struct WarningProbe(usize);
+
+    impl Write for WarningProbe {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn write_fmt(&mut self, args: std::fmt::Arguments<'_>) -> io::Result<()> {
+            if args
+                .to_string()
+                .contains("GitHub returns no per-file patch")
+            {
+                assert!(
+                    thread_lease_depth() > 0,
+                    "protected stdout warning lacked the writer lease"
+                );
+                self.0 += 1;
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct EnvelopeProbe(Vec<u8>);
+
+    impl Write for EnvelopeProbe {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert!(
+                thread_lease_depth() > 0,
+                "protected stdout JSON lacked the writer lease"
+            );
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            assert!(
+                thread_lease_depth() > 0,
+                "protected stdout flush lacked the writer lease"
+            );
+            Ok(())
+        }
+    }
+
+    const CHILD: &str = "SHIPYARD_TEST_PROTECTED_PATCH_STDOUT";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().expect("test home");
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", "app::ship_cmd::opt_in_target_tests::pr_patch_check_leases_protected_stdout_for_warning_and_refusal"])
+            .env(CHILD, "1")
+            .env("SHIPYARD_TEST_HOME", home.path())
+            .env(PROTECTED_STDIO_PATH_ENV, home.path().join(".shipyard/pr.log"))
+            .output()
+            .expect("run test with protected stdout marker");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+
+    let path = std::env::var_os(PROTECTED_STDIO_PATH_ENV).expect("protected path");
+    assert!(is_current_protected_path(std::path::Path::new(&path)).expect("classify path"));
+    let mut stdout = WarningProbe::default();
+    let (code, created) = run_pr_patch_check_with_output(
+        Some(compare_patch_fixture()),
+        &[],
+        false,
+        false,
+        &mut stdout,
+    );
+    assert_eq!(code.expect("create with warning"), ExitCode::SUCCESS);
+    assert!(created);
+    assert_eq!(stdout.0, 1, "expected a missing-patch warning");
+
+    let mut stdout = EnvelopeProbe::default();
+    let (code, created) = run_pr_patch_check_with_output(
+        Some(compare_patch_fixture()),
+        &["--refuse-no-patch"],
+        true,
+        false,
+        &mut stdout,
+    );
+    assert_eq!(code.expect_err("strict patch check must refuse").code, 2);
+    assert!(!created);
+    let envelope: serde_json::Value = serde_json::from_slice(&stdout.0).expect("JSON stdout");
+    assert_eq!(envelope["status"], "refused-no-patch");
+    assert_eq!(thread_lease_depth(), 0);
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_warns_and_creates_by_default() {
+    let (code, created, output) =
+        run_pr_patch_check(Some(compare_patch_fixture()), &[], false, false);
+    assert_eq!(code.expect("create with warning"), ExitCode::SUCCESS);
+    assert!(created);
+    assert!(output.contains("ledger.tsv\" (+2167/-0)"), "{output}");
+    assert!(
+        output.contains("usually blocks the fleet reviewer"),
+        "{output}"
+    );
+    assert_eq!(
+        output.matches("GitHub returns no per-file patch").count(),
+        1
+    );
+
+    let (code, created, output) =
+        run_pr_patch_check(Some(compare_patch_fixture()), &[], true, false);
+    assert_eq!(code.expect("create with JSON findings"), ExitCode::SUCCESS);
+    assert!(created);
+    let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
+    assert_eq!(output["validation"], "deferred");
+    assert_eq!(output["no_patch_check_complete"], true);
+    assert_eq!(
+        output["no_patch_files"],
+        serde_json::json!([{"filename":"ledger.tsv","additions":2167,"deletions":0}]),
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_refuses_and_lists_only_the_text_file_in_json() {
+    let (code, created, output) = run_pr_patch_check(
+        Some(compare_patch_fixture()),
+        &["--refuse-no-patch"],
+        true,
+        false,
+    );
+    assert_eq!(code.expect_err("strict patch check must refuse").code, 2);
+    assert!(!created, "the PR create call must never happen");
+    let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
+    assert_eq!(output["status"], "refused-no-patch");
+    assert_eq!(output["no_patch_check_complete"], true);
+    assert_eq!(
+        output["no_patch_files"],
+        serde_json::json!([{"filename":"ledger.tsv","additions":2167,"deletions":0}]),
+    );
+}
+
+#[cfg(unix)]
+fn compare_size_fixture(
+    file_count: usize,
+    additions: u64,
+    deletions: u64,
+) -> Vec<serde_json::Value> {
+    (0..file_count)
+        .map(|i| {
+            let (additions, deletions) = if i < 2 {
+                (additions, deletions)
+            } else {
+                (1, 0)
+            };
+            serde_json::json!({
+                "filename": format!("file-{i}.txt"),
+                "status": "modified",
+                "changes": additions + deletions,
+                "additions": additions,
+                "deletions": deletions,
+                "patch": "@@ -1 +1 @@\n-old\n+new"
+            })
+        })
+        .collect()
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_warns_above_the_line_limit() {
+    let files = compare_size_fixture(2, 1_005, 996);
+    let (code, created, output) = run_pr_patch_check(Some(files), &[], false, false);
+    assert_eq!(code.expect("create with a warning"), ExitCode::SUCCESS);
+    assert!(created);
+    assert!(
+        output.contains("4002 changed lines, above the fleet reviewer limit of 4000"),
+        "{output}"
+    );
+    assert!(
+        output.contains("under about 2,500 changed lines"),
+        "{output}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_warns_above_the_file_limit() {
+    let files = compare_size_fixture(151, 1, 0);
+    let (code, created, output) = run_pr_patch_check(Some(files), &[], false, false);
+    assert_eq!(code.expect("create with a warning"), ExitCode::SUCCESS);
+    assert!(created);
+    assert!(
+        output.contains("151 changed files, above the fleet reviewer limit of 150"),
+        "{output}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_refuses_oversize_before_creation() {
+    let files = compare_size_fixture(151, 1_005, 996);
+    let (code, created, output) =
+        run_pr_patch_check(Some(files), &["--refuse-oversize"], true, false);
+    let error = code.expect_err("strict size check must refuse");
+    assert_eq!(error.code, 2);
+    assert!(error.message.contains("--refuse-oversize"));
+    assert!(!created, "the PR create call must never happen");
+    let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
+    assert_eq!(output["status"], "refused-oversize");
+    assert_eq!(
+        output["review_limits_exceeded"],
+        serde_json::json!([
+            {"unit": "changed lines", "actual": 4151, "limit": 4000},
+            {"unit": "changed files", "actual": 151, "limit": 150}
+        ]),
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_refuses_oversize_on_either_limit_alone() {
+    // Lines only: 4,001 lines in 2 files.
+    let (code, created, output) = run_pr_patch_check(
+        Some(compare_size_fixture(2, 2_000, 1)),
+        &["--refuse-oversize"],
+        true,
+        false,
+    );
+    assert_eq!(code.expect_err("line overage must refuse").code, 2);
+    assert!(!created);
+    let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
+    assert_eq!(output["status"], "refused-oversize");
+    assert_eq!(
+        output["review_limits_exceeded"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(output["review_limits_exceeded"][0]["unit"], "changed lines");
+
+    // Files only: 151 files, 151 lines.
+    let (code, created, output) = run_pr_patch_check(
+        Some(compare_size_fixture(151, 1, 0)),
+        &["--refuse-oversize"],
+        true,
+        false,
+    );
+    assert_eq!(code.expect_err("file overage must refuse").code, 2);
+    assert!(!created);
+    let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
+    assert_eq!(output["status"], "refused-oversize");
+    assert_eq!(
+        output["review_limits_exceeded"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(output["review_limits_exceeded"][0]["unit"], "changed files");
+}
+
+#[test]
+#[cfg(unix)]
+fn shipyard_pr_cli_refuses_oversize_on_either_limit_alone_before_creating() {
+    for (files, unit) in [
+        (compare_size_fixture(2, 2_000, 1), "changed lines"),
+        (compare_size_fixture(151, 1, 0), "changed files"),
+    ] {
+        let (code, created, output) =
+            run_pr_patch_check_through_pr_command(Some(files), &["--refuse-oversize"]);
+        assert_eq!(
+            code.expect_err("the CLI flag must reach the refusal").code,
+            2,
+            "{output}"
+        );
+        assert!(!created, "no PR may be created: {output}");
+        assert!(output.contains(unit), "{output}");
+    }
+    // Without the flag the same oversize PR is created: the refusal is the flag's doing.
+    let (code, created, _) =
+        run_pr_patch_check_through_pr_command(Some(compare_size_fixture(151, 1, 0)), &[]);
+    assert_eq!(code.expect("warn only"), ExitCode::SUCCESS);
+    assert!(created);
+}
+
+#[test]
+#[cfg(unix)]
+fn shipyard_pr_cli_refuses_a_file_without_a_patch_before_creating() {
+    let (code, created, output) = run_pr_patch_check_through_pr_command(
+        Some(compare_patch_fixture()),
+        &["--refuse-no-patch"],
+    );
+    assert_eq!(
+        code.expect_err("the CLI flag must reach the refusal").code,
+        2,
+        "{output}"
+    );
+    assert!(!created, "no PR may be created: {output}");
+    let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
+    assert_eq!(output["status"], "refused-no-patch");
+    // Without the flag the same PR is created: the refusal is the flag's doing.
+    let (code, created, _) =
+        run_pr_patch_check_through_pr_command(Some(compare_patch_fixture()), &[]);
+    assert_eq!(code.expect("warn only"), ExitCode::SUCCESS);
+    assert!(created);
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_refuses_oversize_when_the_size_is_unverified() {
+    // Compare unavailable.
+    let (code, created, output) = run_pr_patch_check(None, &["--refuse-oversize"], true, false);
+    assert_eq!(code.expect_err("unverified size must refuse").code, 2);
+    assert!(!created);
+    let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
+    assert_eq!(output["status"], "refused-oversize-unverified");
+    assert_eq!(output["size_check_complete"], false);
+
+    // A row without line counts.
+    let files = vec![serde_json::json!({
+        "filename":"unknown.txt","status":"modified","patch":"@@ -1 +1 @@\n-a\n+b"
+    })];
+    let (code, created, output) =
+        run_pr_patch_check(Some(files.clone()), &["--refuse-oversize"], true, false);
+    assert_eq!(code.expect_err("missing counts must refuse").code, 2);
+    assert!(!created);
+    let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
+    assert_eq!(output["status"], "refused-oversize-unverified");
+
+    // Without the flag the PR is still created.
+    let (code, created, _) = run_pr_patch_check(Some(files), &[], false, false);
+    assert_eq!(code.expect("warn only"), ExitCode::SUCCESS);
+    assert!(created);
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_allows_both_exact_limits_without_warning() {
+    let files = compare_size_fixture(150, 1_000, 926);
+    let (code, created, output) =
+        run_pr_patch_check(Some(files), &["--refuse-oversize"], false, false);
+    assert_eq!(code.expect("create at both limits"), ExitCode::SUCCESS);
+    assert!(created);
+    assert!(!output.contains("fleet reviewer limit"), "{output}");
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_reports_the_compare_file_cap() {
+    let files = (0..300)
+        .map(|i| {
+            serde_json::json!({
+                "filename":format!("file-{i}.txt"),"status":"added",
+                "changes":1,"additions":1,"deletions":0,"patch":"+content"
+            })
+        })
+        .collect();
+    let (code, created, output) =
+        run_pr_patch_check(Some(files), &["--refuse-no-patch"], false, false);
+    assert_eq!(
+        code.expect("create with partial coverage"),
+        ExitCode::SUCCESS
+    );
+    assert!(created);
+    assert!(
+        output.contains("could not see all changed files"),
+        "{output}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_reports_partial_coverage_for_unclassifiable_rows() {
+    let files = vec![serde_json::json!({
+        "filename":"unknown.txt","status":"modified","additions":2,"deletions":0
+    })];
+    let (code, created, output) =
+        run_pr_patch_check(Some(files.clone()), &["--refuse-no-patch"], true, false);
+    assert_eq!(
+        code.expect("create with partial coverage"),
+        ExitCode::SUCCESS
+    );
+    assert!(created);
+    let output: serde_json::Value = serde_json::from_str(&output).expect("JSON output");
+    assert_eq!(output["no_patch_check_complete"], false);
+    assert_eq!(output["no_patch_files"], serde_json::json!([]));
+
+    let (_, _, output) = run_pr_patch_check(Some(files), &["--refuse-no-patch"], false, false);
+    assert!(
+        output.contains("patch check has partial coverage"),
+        "{output}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_uses_the_remote_head_after_push() {
+    let (code, created, output) = run_pr_patch_check(
+        Some(compare_patch_fixture()),
+        &["--refuse-no-patch"],
+        false,
+        true,
+    );
+    assert_eq!(code.expect_err("advanced head has a missing patch").code, 2);
+    assert!(!created);
+    assert!(
+        output.contains("checking per-file patches at that head"),
+        "{output}"
+    );
+    assert!(output.contains("ledger.tsv"), "{output}");
+
+    let (code, created, output) = run_pr_patch_check(Some(Vec::new()), &[], false, true);
+    let error = code.expect_err("advanced head needs fresh preflight before PR creation");
+    assert!(error.message.contains("pushed head changed"), "{output}");
+    assert!(!created);
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_patch_check_read_error_warns_and_creates_even_with_refusal_enabled() {
+    let (code, created, output) = run_pr_patch_check(None, &["--refuse-no-patch"], false, false);
+    assert_eq!(code.expect("create after read failure"), ExitCode::SUCCESS);
+    assert!(created);
+    assert!(
+        output.contains("could not check GitHub per-file patches"),
+        "{output}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn pr_skipping_its_only_target_opens_and_records_deferred_validation() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    let remote = temp.path().join("remote.git");
+    seed_repo_with_local_origin(&repo, &remote);
+    let head = git_capture(&["rev-parse", "HEAD"], &repo);
+    fake_pr_origin(&repo, &remote, &temp.path().join("fake-ssh"));
+    let gh = temp.path().join("gh");
+    fake_gh(
+        &gh,
+        &format!(
+            r#"
+case "$1 $2" in
+    'api repos/o/r/compare/main...{head}?per_page=1&page=1')
+        echo '{{"files":[]}}' ;;
+    'pr list')
+        if [ -f '{created}' ]; then
+            echo '[{snapshot}]'
+        else
+            echo '[]'
+        fi ;;
+    'pr create')
+        git --git-dir='{remote}' rev-parse --verify refs/heads/feature/test >/dev/null || exit 3
+        if [ -f '{created}' ]; then exit 4; fi
+        touch '{created}'
+        echo 'https://github.com/o/r/pull/88' ;;
+    'pr view')
+        test -f '{created}' || exit 5
+        echo '{snapshot}' ;;
+    *) echo "unexpected gh args: $@" >&2; exit 2 ;;
+esac
+"#,
+            created = temp.path().join("created").display(),
+            remote = remote.display(),
+            snapshot = serde_json::json!({
+                "number": 88, "url": "https://github.com/o/r/pull/88",
+                "title": "New PR", "state": "OPEN", "headRefName": "feature/test",
+                "headRefOid": head, "baseRefName": "main",
+            }),
+        ),
+    );
+    let paths = RuntimePaths::current_with_overrides(
+        RuntimeMode::Isolated,
+        Some(temp.path().join("global")),
+        Some(temp.path().join("state")),
+    );
+    let config = config_from(
+        temp.path(),
+        &format!(
+            "{}\n[github.auth]\nambient_gh_binary = {}\n",
+            OPT_IN_MAC.replace("default = false", ""),
+            toml::Value::String(gh.to_string_lossy().into_owned())
+        ),
+    );
+    let run = || {
+        let mut args = ship_args(None, Some(gh.clone()));
+        args.skip_targets = vec!["mac".to_owned()];
+        args.invocation = fixture_pr_invocation(&[]);
+        args.foreground = false;
+        args.merge_result = None;
+        args.arm_auto_merge = crate::app::cli::ArmRequest::Default;
+        let mut stdout = Vec::new();
+        let code = ship_command(args, &config, &repo, &paths, true, &mut stdout)
+            .expect("PR should open with deferred validation");
+        assert_eq!(code, ExitCode::SUCCESS);
+        serde_json::from_slice::<serde_json::Value>(&stdout).expect("JSON output")
+    };
+
+    let output = run();
+    assert!(temp.path().join("created").is_file());
+    assert_eq!(output["validation"], "deferred");
+    assert_eq!(output["dispatch"], "shipyard ship --pr 88 --no-arm");
+    let store =
+        crate::ship_state::ShipStateStore::new(paths.state_dir.join("ship")).expect("store");
+    let state = store.get_scoped("o/r", 88).expect("persisted ship state");
+    assert_eq!(state.head_sha, head);
+    let persisted = serde_json::to_value(&state).expect("serialize");
+    assert_eq!(
+        persisted["deferred_targets"]["mac"],
+        "explicitly skipped with --skip-target"
+    );
+    assert!(state.dispatched_runs.is_empty());
+    assert!(state.evidence_snapshot.is_empty());
+    assert!(!paths.state_dir.join("queue.json").exists());
+    assert_eq!(run()["validation"], "deferred");
+    assert_eq!(store.get_scoped("o/r", 88).as_ref(), Some(&state));
+    assert!(store.list_in_flight().is_empty());
+    assert_eq!(crate::watch::ship_terminal_verdict(&state), None);
+
+    let mut args = ship_args(Some(88), Some(gh.clone()));
+    args.merge_result = None;
+    args.leave_unarmed = true;
+    let code = ship_command(args, &config, &repo, &paths, true, &mut Vec::new())
+        .expect("dispatch deferred validation from the exact checkout");
+    assert_eq!(code, ExitCode::SUCCESS);
+    let validated = store.get_scoped("o/r", 88).expect("validated ship state");
+    assert!(!validated.is_deferred());
+    assert!(!validated.policy_signature.is_empty());
+    assert_eq!(validated.evidence_snapshot["mac"], "pass");
+    assert_eq!(run()["validation"], "already-tracked");
+    assert_eq!(store.get_scoped("o/r", 88).as_ref(), Some(&validated));
+}
+
 #[test]
 fn ship_skipping_the_only_default_target_exits_two_before_any_push() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -399,6 +1189,7 @@ fn delegated_human_output_names_each_opt_in_target() {
         88,
         &super::PrepushShadow::Disabled,
         None,
+        &[],
         false,
         &mut out,
     )

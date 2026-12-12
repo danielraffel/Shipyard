@@ -3330,6 +3330,7 @@ mod tests {
             created_at: envelope.created_at,
             updated_at: envelope.created_at,
             dispatched_runs: Vec::<DispatchedRun>::new(),
+            deferred_targets: std::collections::BTreeMap::new(),
             evidence_snapshot: BTreeMap::new(),
             attempt: 1,
             source_job_id: Some(envelope.job_id.clone()),

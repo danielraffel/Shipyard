@@ -148,10 +148,11 @@ pub(super) fn mutate_pr_with_recovery(
     }
 }
 
-/// The live-head check: a `defect-fix` removal of this head, or, while the
-/// removal ledger's read error is fresh, a head that left the queue after
-/// the last good read (one queue-state read).
-fn defect_fix_refusal_live(
+/// The live-head check: a `defect-fix` removal of this head, or, for as long
+/// as a removal ledger source is unreadable, a head that left the queue after
+/// the last good read (one queue-state read). The hold has no time limit: it
+/// lasts while the error does.
+pub(super) fn defect_fix_refusal_live(
     context: &MutationApplyContext<'_>,
     pr: &ObservedPr,
     ledger: &StewardLedger,
@@ -159,7 +160,9 @@ fn defect_fix_refusal_live(
     if let Some(token) = defect_fix_block(context, pr, ledger) {
         return Some((Some(token), None));
     }
-    let reading = context.defect_fix.filter(|reading| reading.fresh_error)?;
+    let reading = context
+        .defect_fix
+        .filter(|reading| reading.error.is_some())?;
     match super::native_arm::read_queue_state(
         context.actions,
         &context.observation.repo,
@@ -217,19 +220,29 @@ pub(super) fn read_head_gate_with_queue_state(
     pr: &ObservedPr,
     ledger: &StewardLedger,
 ) -> Result<(crate::head_approval::HeadGate, Vec<String>, Value), String> {
-    let (gate, events, queue, blocker) =
+    let (gate, events, queue, blocker, hold) =
         read_head_gate_for(context.actions, context.observation, pr, ledger)?;
     context.approval_blockers.borrow_mut().insert(
         pr.fact.number,
         super::blocked_on::GateRecord::new(
+            pr.fact.number,
             &pr.fact.head_sha,
             blocker,
             &queue,
             context.ejection_guards.infra_only_retry,
-        ),
+        )
+        .with_hold(hold),
     );
     Ok((gate, events, queue))
 }
+
+type HeadGateEvaluation = (
+    crate::head_approval::HeadGate,
+    Vec<String>,
+    Value,
+    Option<crate::head_approval::ApprovalBlocker>,
+    Option<crate::head_approval::HoldEvidence>,
+);
 
 /// [`read_head_gate_with_queue_state`] from read-only inputs, so an audit
 /// (dry-run) pass can judge a head without mutation control.
@@ -238,18 +251,10 @@ pub(super) fn read_head_gate_for(
     observation: &RepoObservation,
     pr: &ObservedPr,
     ledger: &StewardLedger,
-) -> Result<
-    (
-        crate::head_approval::HeadGate,
-        Vec<String>,
-        Value,
-        Option<crate::head_approval::ApprovalBlocker>,
-    ),
-    String,
-> {
+) -> Result<HeadGateEvaluation, String> {
     let approval_policy = read_approval_policy(actions, observation)?;
     let queue = read_pr_queue_state(actions, observation, pr.fact.number)?;
-    let (gate, events, blocker) = evaluate_head_gate_diagnosed(
+    let (gate, events, blocker, hold) = evaluate_head_gate_diagnosed(
         actions,
         observation,
         pr,
@@ -258,7 +263,7 @@ pub(super) fn read_head_gate_for(
         &queue,
         ledger,
     )?;
-    Ok((gate, events, queue, blocker))
+    Ok((gate, events, queue, blocker, hold))
 }
 
 /// The base's reviewer policy, read strictly: an absent or unreadable config
@@ -350,7 +355,7 @@ pub(super) fn evaluate_head_gate(
         queue,
         ledger,
     )
-    .map(|(gate, events, _)| (gate, events))
+    .map(|(gate, events, _, _)| (gate, events))
 }
 
 /// [`evaluate_head_gate`], also naming why a refused head is refused.
@@ -362,14 +367,7 @@ fn evaluate_head_gate_diagnosed(
     approval_policy: &crate::head_approval::ApprovalPolicy,
     queue: &Value,
     ledger: &StewardLedger,
-) -> Result<
-    (
-        crate::head_approval::HeadGate,
-        Vec<String>,
-        Option<crate::head_approval::ApprovalBlocker>,
-    ),
-    String,
-> {
+) -> Result<crate::head_approval::GateEvaluation, String> {
     let run_gh = |argv: &[String]| actions.run_gh(argv).map_err(|error| error.to_string());
     evaluate_head_gate_with(
         &run_gh,
@@ -391,14 +389,7 @@ pub(super) fn evaluate_head_gate_with(
     approval_policy: &crate::head_approval::ApprovalPolicy,
     queue: &Value,
     ledger: &StewardLedger,
-) -> Result<
-    (
-        crate::head_approval::HeadGate,
-        Vec<String>,
-        Option<crate::head_approval::ApprovalBlocker>,
-    ),
-    String,
-> {
+) -> Result<crate::head_approval::GateEvaluation, String> {
     let recorded = super::unapproved_admission::steward_removal_times(
         ledger,
         &observation.repo,
@@ -415,7 +406,7 @@ pub(super) fn evaluate_head_gate_with(
         head,
         queue,
     );
-    crate::head_approval::evaluate_with_policy_for_author_with_diagnosis(
+    crate::head_approval::evaluate_with_hold_evidence(
         run_gh,
         &observation.repo,
         pr.fact.number,
@@ -444,15 +435,16 @@ pub(super) fn read_head_gate_for_report(
         crate::head_approval::HeadGate,
         Value,
         Option<crate::head_approval::ApprovalBlocker>,
+        Option<crate::head_approval::HoldEvidence>,
     ),
     String,
 > {
     let approval_policy = read_approval_policy(actions, observation)?;
     let queue = read_pr_queue_state(actions, observation, pr.fact.number)?;
     let run_gh = |argv: &[String]| actions.run_gh(argv).map_err(|error| error.to_string());
-    let (gate, blocker) =
+    let (gate, blocker, hold) =
         report_gate_with(&run_gh, observation, pr, &approval_policy, &queue, ledger)?;
-    Ok((gate, queue, blocker))
+    Ok((gate, queue, blocker, hold))
 }
 
 /// [`read_head_gate_for_report`]'s evaluation over any `gh` runner.
@@ -467,6 +459,7 @@ pub(super) fn report_gate_with(
     (
         crate::head_approval::HeadGate,
         Option<crate::head_approval::ApprovalBlocker>,
+        Option<crate::head_approval::HoldEvidence>,
     ),
     String,
 > {
@@ -481,7 +474,7 @@ pub(super) fn report_gate_with(
         queue,
         ledger,
     )
-    .map(|(gate, _events, blocker)| (gate, blocker))
+    .map(|(gate, _events, blocker, hold)| (gate, blocker, hold))
 }
 
 #[cfg(all(test, unix))]

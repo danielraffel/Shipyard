@@ -248,6 +248,8 @@ pub enum Lever {
     PrStallRecover,
     /// `[auto_merge] adopt_bot_authors`.
     AdoptBotAuthors,
+    /// `[auto_merge] structured_holds`.
+    StructuredHolds,
     /// `--infra-rerun`.
     InfraRerun,
     /// `--max-transient-reruns`.
@@ -296,6 +298,7 @@ impl Lever {
             Self::MqStallRecover => &["auto_merge", "mq_stall_recover"],
             Self::PrStallRecover => &["auto_merge", "pr_stall_recover"],
             Self::AdoptBotAuthors => &["auto_merge", "adopt_bot_authors"],
+            Self::StructuredHolds => &["auto_merge", "structured_holds"],
             Self::RepairUnstableReds => &["auto_merge", "repair_unstable_reds"],
             Self::NotifyFixPr => &["base_health", "notify_fix_pr"],
             Self::UnapprovedDequeue
@@ -479,6 +482,7 @@ pub const KNOBS: &[Knob] = &[
     ),
     read("pr_stall_recover", Autonomous, BaseConfig, "[auto_merge] pr_stall_recover", Lever::PrStallRecover),
     read("adopt_bot_authors", Autonomous, BaseConfig, "[auto_merge] adopt_bot_authors", Lever::AdoptBotAuthors),
+    read("structured_holds", Autonomous, BaseConfig, "[auto_merge] structured_holds (lift or close a shipyard:hold whose marker condition is met)", Lever::StructuredHolds),
     read("infra_rerun", Autonomous, StewardFlag, "runner steward --infra-rerun", Lever::InfraRerun),
     read("transient_reruns", Autonomous, StewardFlag, "runner steward --max-transient-reruns", Lever::TransientReruns),
     read("preempt_capacity", Autonomous, StewardFlag, "runner steward --no-preempt-capacity", Lever::PreemptCapacity),
@@ -584,6 +588,11 @@ fn lower(lever: Lever, guards: &mut EjectionGuards, dwell: Option<&mut DwellPoli
                 poison.acts.reenqueue_red_base_ejections.min_dry_run();
         }
         Lever::AdoptBotAuthors => guards.adopt_bot_authors.clear(),
+        Lever::StructuredHolds => {
+            if guards.structured_holds == crate::structured_hold::Mode::Enforce {
+                guards.structured_holds = crate::structured_hold::Mode::Shadow;
+            }
+        }
         // Report only already (`apply` is read as shadow); steward flags,
         // which the steward lowers on its own arguments; and restrictions,
         // landing and signals, which a clamp never lowers.
@@ -804,6 +813,7 @@ pub fn lever_value(
         Lever::BatchGuard => guards.batch_guard.to_string(),
         Lever::RedOutranksPending => guards.red_outranks_pending.to_string(),
         Lever::InfraOnlyRetry => guards.infra_only_retry.to_string(),
+        Lever::StructuredHolds => guards.structured_holds.label().to_owned(),
         Lever::AdoptBotAuthors => {
             if guards.adopt_bot_authors.is_empty() {
                 "none".to_owned()

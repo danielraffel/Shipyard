@@ -94,6 +94,23 @@ impl ReaderFixture {
         );
     }
 
+    fn with_legacy_shared_stamper(mut wrapper: String) -> String {
+        let start = wrapper
+            .find("    generation_stamper_digest=")
+            .expect("paired stamper check");
+        let end = wrapper
+            .find("    unset -f validate_generation_directory")
+            .expect("paired stamper check end");
+        wrapper.replace_range(start..end, "");
+        wrapper
+            .replace(
+                "$generation_dir/verdict-session-stamp",
+                "$guards/verdict-session-stamp",
+            )
+            .replace(" \"$stamper\"; do", "; do")
+            .replace(" SHIPYARD_STAMP_PROTOCOL=3", "")
+    }
+
     fn legacy_direct_wrapper() -> Vec<u8> {
         let wrapper = String::from_utf8(REAL_GHAPP.to_vec()).expect("UTF-8 wrapper");
         let begin = wrapper
@@ -118,7 +135,7 @@ impl ReaderFixture {
                 "# Shipyard-Stable-Public-Trampoline-Contract: stable-selector-v1\n",
                 "",
             );
-        legacy.into_bytes()
+        Self::with_legacy_shared_stamper(legacy).into_bytes()
     }
 
     fn write_helper_source(path: &Path, release: &str) {
@@ -135,7 +152,8 @@ impl ReaderFixture {
         Self::write_executable(
             path,
             format!(
-                "#!/usr/bin/python3\nimport json, os, sys, time\ntime.sleep(0.02)\npath_generation = os.path.basename(os.path.dirname(__file__))\nexpected = os.environ.get('SHIPYARD_GHAPP_GENERATION_ID')\ngeneration = expected or path_generation\nif expected is not None and expected != path_generation:\n    raise SystemExit('mixed binary generation')\ncontext_path = os.path.join(os.path.dirname(__file__), 'ghapp.shipyard-context.json')\nif os.path.exists(context_path):\n    with open(context_path, encoding='utf-8') as stream:\n        context = json.load(stream)\n    if expected is not None and context.get('schema_version') == 2 and context.get('generation_id') != expected:\n        raise SystemExit('mixed context generation')\nif 'auth' in sys.argv:\n    wrapper = sys.argv[sys.argv.index('--wrapper') + 1]\n    repo = sys.argv[sys.argv.index('--repo') + 1]\n    print(json.dumps({{\"schema_version\": 1, \"command\": \"auth.helper-argv\", \"wrapper\": wrapper, \"repo\": repo, \"credential_argv\": [\"--app-id\", \"123456\", \"--private-key\", {:?}]}}))\nelse:\n    print(json.dumps({{\"schema_version\": 1, \"command\": \"daemon:refresh\", \"new_pid\": 4242}}))\n",
+                "#!/usr/bin/python3\nimport json, os, shutil, sys, time\nif sys.argv[1:3] == ['guards', 'install']:\n    shutil.copyfile({:?}, os.path.join(sys.argv[4], 'verdict-session-stamp'))\n    sys.exit(0)\ntime.sleep(0.02)\npath_generation = os.path.basename(os.path.dirname(__file__))\nexpected = os.environ.get('SHIPYARD_GHAPP_GENERATION_ID')\ngeneration = expected or path_generation\nif expected is not None and expected != path_generation:\n    raise SystemExit('mixed binary generation')\ncontext_path = os.path.join(os.path.dirname(__file__), 'ghapp.shipyard-context.json')\nif os.path.exists(context_path):\n    with open(context_path, encoding='utf-8') as stream:\n        context = json.load(stream)\n    if expected is not None and context.get('schema_version') == 2 and context.get('generation_id') != expected:\n        raise SystemExit('mixed context generation')\nif 'auth' in sys.argv:\n    wrapper = sys.argv[sys.argv.index('--wrapper') + 1]\n    repo = sys.argv[sys.argv.index('--repo') + 1]\n    print(json.dumps({{\"schema_version\": 1, \"command\": \"auth.helper-argv\", \"wrapper\": wrapper, \"repo\": repo, \"credential_argv\": [\"--app-id\", \"123456\", \"--private-key\", {:?}]}}))\nelse:\n    print(json.dumps({{\"schema_version\": 1, \"command\": \"daemon:refresh\", \"new_pid\": 4242}}))\n",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/ghapp_verdict_session_stamp.py"),
                 private_key.display().to_string()
             )
             .as_bytes(),
@@ -210,14 +228,19 @@ impl ReaderFixture {
                 "    close_guard=\"$generation_dir/pr-close-guard\"\n",
                 "    close_guard=\"$guards/pr-close-guard\"\n",
             );
+        let wrapper = Self::with_legacy_shared_stamper(wrapper);
         Self::write_executable(&generation.join("ghapp"), wrapper.as_bytes());
         std::fs::remove_file(generation.join("pr-close-guard")).expect("remove sibling guard");
+        std::fs::remove_file(generation.join("verdict-session-stamp"))
+            .expect("remove sibling stamper");
         let wrapper_sha = digest(wrapper.as_bytes());
 
         let seed = std::fs::read_to_string(generation.join("generation.seed"))
             .expect("generation seed")
             .lines()
-            .filter(|line| !line.starts_with("close_guard_sha256="))
+            .filter(|line| {
+                !line.starts_with("close_guard_sha256=") && !line.starts_with("stamper_sha256=")
+            })
             .map(|line| match line.split_once('=') {
                 Some(("generation_contract", _)) => {
                     "generation_contract=auth-selector-v1".to_owned()
@@ -247,7 +270,10 @@ impl ReaderFixture {
             .expect("generation manifest")
             .lines()
             .filter(|line| {
-                !line.starts_with("close_guard_sha256=") && !line.starts_with("close_guard_mode=")
+                !line.starts_with("close_guard_sha256=")
+                    && !line.starts_with("close_guard_mode=")
+                    && !line.starts_with("stamper_sha256=")
+                    && !line.starts_with("stamper_mode=")
             })
             .map(|line| match line.split_once('=') {
                 Some(("generation_contract", _)) => {

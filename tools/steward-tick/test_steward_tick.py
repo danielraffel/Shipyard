@@ -370,6 +370,64 @@ class StewardTickArchiveTests(unittest.TestCase):
         self.run_tick()
         self.assertNotIn("advisory_not_green", self.summary_line())
 
+    def test_held_rows_are_one_token_each(self):
+        self.steward_prints([
+            {"number": 7, "mutation": None, "structured_hold": {
+                "kind": "structured", "condition": "merged:o/r#5",
+                "outcome": "would_lift:merged:o/r#5", "mode": "shadow"}},
+            {"number": 8, "mutation": None, "structured_hold": {
+                "kind": "manual", "outcome": "manual", "mode": "shadow"}},
+            {"number": 9, "mutation": None, "structured_hold": {
+                "kind": "structured", "condition": "merged:o/r#6",
+                "outcome": "lift_failed:merged:o/r#6", "mode": "enforce"}},
+            {"number": 10, "mutation": "enqueued"},
+        ], rc=0)
+        self.run_tick()
+        line = self.summary_line()
+        self.assertTrue(line.endswith(
+            " holds=#7:structured:merged:o/r#5:would_lift,#8:manual:manual,"
+            "#9:structured:merged:o/r#6:lift_failed"), line)
+        self.assertNotIn("#10:", line)
+
+    def test_summary_keeps_holds_and_undelivered_pages(self):
+        self.steward_prints_repo({
+            "prs": [{"number": 7, "structured_hold": {
+                "kind": "manual", "outcome": "manual",
+            }}],
+            "dwell": {"overdue": [{"pr": 8, "level": 3, "page_undelivered": "relay off"}]},
+        })
+        self.run_tick()
+        line = self.summary_line()
+        self.assertIn(" holds=#7:manual:manual", line)
+        self.assertIn(" page_undelivered=#8:level3:relay_off", line)
+
+    def stalled_held_row(self):
+        # The steward's serialized row shape: `since` and `blocked_on` are
+        # flattened from the stall record, and a drafted row never carries
+        # the `draft` key.
+        return {"number": 21, "head_sha": "a" * 40, "blocked_on": "held:review-verdict",
+                "since": "2020-01-01T00:00:00Z", "held_by": {"holder": "infra-review2",
+                "record": "comment", "id": 5}}
+
+    def test_stall_classifier_census_reaches_summary_without_writing_github(self):
+        classifier = SCRIPT.parent.parent / "metrics" / "stall_classifier.py"
+        self.steward_prints_repo({"prs": [self.stalled_held_row()]})
+        self.run_tick(SHIPYARD_STALL_CLASSIFIER_SCRIPT=str(classifier))
+        self.assertIn("stalls=hold_unnoticed:1", (self.log_dir / "summary.log").read_text())
+        state = self.home / ".local" / "share" / "shipyard-steward" / "stall-classifier"
+        self.assertFalse((state / "repair-dispatches.jsonl").exists())
+
+    def test_stall_classifier_switch_off_skips_the_pass(self):
+        classifier = SCRIPT.parent.parent / "metrics" / "stall_classifier.py"
+        self.steward_prints_repo({"prs": [self.stalled_held_row()]})
+        self.run_tick(SHIPYARD_STALL_CLASSIFIER_SCRIPT=str(classifier), SHIPYARD_STALL_CLASSIFIER="off")
+        self.assertNotIn("stalls=", (self.log_dir / "summary.log").read_text())
+
+    def test_no_holds_field_without_a_held_row(self):
+        self.steward_prints([{"number": 1, "mutation": "enqueued"}], rc=0)
+        self.run_tick()
+        self.assertNotIn(" holds=", self.summary_line())
+
     def steward_prints_repo(self, repo_fields):
         body = json.dumps({"repos": [dict({"repo": "acme/repo", "prs": [], "errors": []}, **repo_fields)]})
         (self.home / "pass.json").write_text(body)

@@ -19,8 +19,8 @@ pub(crate) const DEADLINE_TEARDOWN_BUDGET: Duration = Duration::from_millis(500)
 /// Failure from a descendant-safe command observation bounded by one deadline.
 #[derive(Debug)]
 pub(crate) enum BoundedOutputError {
-    /// The shared deadline elapsed before the command completed.
-    TimedOut { label: String },
+    /// The deadline elapsed. `launched` records whether the child was spawned.
+    TimedOut { label: String, launched: bool },
     /// The command could not be spawned, waited, or captured.
     Unreadable {
         label: String,
@@ -34,7 +34,7 @@ pub(crate) enum BoundedOutputError {
 impl fmt::Display for BoundedOutputError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TimedOut { label } => write!(formatter, "{label} timed out"),
+            Self::TimedOut { label, .. } => write!(formatter, "{label} timed out"),
             Self::Unreadable {
                 label,
                 operation,
@@ -82,7 +82,10 @@ fn run_output_with_optional_input_until(
 ) -> Result<Output, BoundedOutputError> {
     let label = label.into();
     if Instant::now() >= deadline {
-        return Err(BoundedOutputError::TimedOut { label });
+        return Err(BoundedOutputError::TimedOut {
+            label,
+            launched: false,
+        });
     }
     let mut stdout = tempfile::tempfile().map_err(|source| BoundedOutputError::Unreadable {
         label: label.clone(),
@@ -135,6 +138,12 @@ fn run_output_with_optional_input_until(
                 source,
             }
         })?));
+    if Instant::now() >= deadline {
+        return Err(BoundedOutputError::TimedOut {
+            label,
+            launched: false,
+        });
+    }
     let mut tree =
         ProcessTree::spawn(command).map_err(|source| BoundedOutputError::Unreadable {
             label: label.clone(),
@@ -178,7 +187,10 @@ fn run_output_with_optional_input_until(
             }
             Ok(None) => {
                 tree.terminate_until(deadline);
-                return Err(BoundedOutputError::TimedOut { label });
+                return Err(BoundedOutputError::TimedOut {
+                    label,
+                    launched: true,
+                });
             }
             Err(source) => {
                 tree.terminate_until(deadline);
