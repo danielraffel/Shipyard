@@ -57,14 +57,38 @@ fn deadline_held(error: Option<&str>) -> bool {
     })
 }
 
+/// Revalidate with a growing budget until the hung PR read has actually
+/// started, returning the budget that reached it with the outcome.
+///
+/// A budget that expires before the hung read begins (a loaded host can spend
+/// a second just spawning the first `gh`) proves nothing about killing a
+/// running read, so that attempt is not judged: the test waits on the event
+/// that matters, the hung read starting, and retries with more room.
+fn revalidate_until_hung_read_starts() -> (Duration, Option<String>, Duration) {
+    let mut budget = Duration::from_secs(1);
+    for _ in 0..5 {
+        let (error, elapsed, calls) = revalidate_within(budget);
+        if calls.iter().any(|call| call.contains("pr view")) {
+            return (budget, error, elapsed);
+        }
+        assert!(
+            deadline_held(error.as_deref()),
+            "a starved attempt must still fail closed: {error:?}"
+        );
+        budget *= 2;
+    }
+    panic!("the hung read never started, even with a {budget:?} budget");
+}
+
 #[test]
 fn recovery_revalidation_kills_a_hung_github_read_at_one_absolute_deadline() {
-    let (error, elapsed, calls) = revalidate_within(Duration::from_secs(1));
+    let (budget, error, elapsed) = revalidate_until_hung_read_starts();
     assert!(deadline_held(error.as_deref()), "{error:?}");
-    assert!(!calls.is_empty(), "control: the call log records reads");
+    // The fake read sleeps 30s; a deadline that is not enforced shows as an
+    // elapsed time near that, far beyond the budget plus kill and spawn slack.
     assert!(
-        elapsed < Duration::from_secs(5),
-        "the hung read outlived the deadline: {elapsed:?}"
+        elapsed < budget + Duration::from_secs(10),
+        "the hung read outlived its {budget:?} deadline: {elapsed:?}"
     );
 }
 
