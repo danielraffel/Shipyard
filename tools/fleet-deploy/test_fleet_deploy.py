@@ -356,6 +356,46 @@ class FleetDeployTests(unittest.TestCase):
         self.assertEqual(trust.read_text(), "TRUST = 2\n")
         self.assertEqual(runner.read_text(), "WORKSPACE = 2\n")
 
+    def test_assembled_self_test_receives_the_installer(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        self.update_runner(
+            "check_assembly.py",
+            "from pathlib import Path\n"
+            "assert (Path(__file__).parent.parent / 'install-pass-runner.sh').is_file()\n",
+        )
+        self.update_runner("review-workspace.py", "WORKSPACE = 2\n")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_hung_pass_runner_is_bounded_and_logged(self):
+        self.assertEqual(self.run_deploy().returncode, 0)
+        installer = FAKE_INSTALLER.replace(
+            '[ -f "$(dirname "$0")/FAIL" ]',
+            'if [ "${1:-}" != --self-test-only ]; then sleep 10; fi\n'
+            '[ -f "$(dirname "$0")/FAIL" ]',
+        )
+        installer = installer.replace(
+            'if [ "${1:-}" != --self-test-only ]; then sleep 10; fi',
+            'if [ "${1:-}" != --self-test-only ]; then '
+            '(sleep 2; echo escaped > "$FIXTURE_PASS_LIVE/escaped") & sleep 10; fi',
+        )
+        self.commit("fleet-handbook", "scripts/install-pass-runner.sh", installer)
+        self.update_runner("review-workspace.py", "WORKSPACE = 2\n")
+        started = time.time()
+        result = self.run_deploy(FLEET_DEPLOY_PASS_RUNNER_TIMEOUT_S="1")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertLess(time.time() - started, 8)
+        self.assertIn("reason=timeout", result.stderr)
+        self.assertIn("timed out after 1s", self.log.read_text())
+        time.sleep(3)
+        self.assertFalse((self.live / "escaped").exists())
+
+    def test_pass_runner_rejects_nonfinite_timeout_with_a_receipt(self):
+        result = self.run_deploy(FLEET_DEPLOY_PASS_RUNNER_TIMEOUT_S="nan")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("finite and positive", result.stderr)
+        self.assertIn("FLEET_DEPLOY_PASS_RUNNER_TIMEOUT_S must be finite and positive", self.log.read_text())
+
     def test_bootstrap_pointer_already_has_the_old_files_and_manifest(self):
         runner = self.live / "review-workspace.py"
         runner.write_text("WORKSPACE = 'local'\n")

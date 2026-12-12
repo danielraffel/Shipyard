@@ -401,6 +401,28 @@ class StewardTickArchiveTests(unittest.TestCase):
         self.assertIn(" holds=#7:manual:manual", line)
         self.assertIn(" page_undelivered=#8:level3:relay_off", line)
 
+    def stalled_held_row(self):
+        # The steward's serialized row shape: `since` and `blocked_on` are
+        # flattened from the stall record, and a drafted row never carries
+        # the `draft` key.
+        return {"number": 21, "head_sha": "a" * 40, "blocked_on": "held:review-verdict",
+                "since": "2020-01-01T00:00:00Z", "held_by": {"holder": "infra-review2",
+                "record": "comment", "id": 5}}
+
+    def test_stall_classifier_census_reaches_summary_without_writing_github(self):
+        classifier = SCRIPT.parent.parent / "metrics" / "stall_classifier.py"
+        self.steward_prints_repo({"prs": [self.stalled_held_row()]})
+        self.run_tick(SHIPYARD_STALL_CLASSIFIER_SCRIPT=str(classifier))
+        self.assertIn("stalls=hold_unnoticed:1", (self.log_dir / "summary.log").read_text())
+        state = self.home / ".local" / "share" / "shipyard-steward" / "stall-classifier"
+        self.assertFalse((state / "repair-dispatches.jsonl").exists())
+
+    def test_stall_classifier_switch_off_skips_the_pass(self):
+        classifier = SCRIPT.parent.parent / "metrics" / "stall_classifier.py"
+        self.steward_prints_repo({"prs": [self.stalled_held_row()]})
+        self.run_tick(SHIPYARD_STALL_CLASSIFIER_SCRIPT=str(classifier), SHIPYARD_STALL_CLASSIFIER="off")
+        self.assertNotIn("stalls=", (self.log_dir / "summary.log").read_text())
+
     def test_no_holds_field_without_a_held_row(self):
         self.steward_prints([{"number": 1, "mutation": "enqueued"}], rc=0)
         self.run_tick()

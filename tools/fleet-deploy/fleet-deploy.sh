@@ -382,10 +382,12 @@ install_pass_runner() {
   /usr/bin/python3 - "$root" "$log" "$stamp" "$1" "$action" "$action_file" <<'PYPASS'
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -404,6 +406,14 @@ generation_prefix = ".fleet-deploy-generation-"
 migration = root / "pass-runner.migrated"
 revision = root / "pass-runner.rev"
 installer = ["bash", "scripts/install-pass-runner.sh"]
+pass_runner_timeout_error = None
+try:
+    pass_runner_timeout = float(os.environ.get("FLEET_DEPLOY_PASS_RUNNER_TIMEOUT_S", "900"))
+except ValueError:
+    pass_runner_timeout = None
+    pass_runner_timeout_error = "invalid FLEET_DEPLOY_PASS_RUNNER_TIMEOUT_S"
+if pass_runner_timeout is not None and (not math.isfinite(pass_runner_timeout) or pass_runner_timeout <= 0):
+    pass_runner_timeout_error = "FLEET_DEPLOY_PASS_RUNNER_TIMEOUT_S must be finite and positive"
 
 
 def log_line(message, visible=False):
@@ -415,6 +425,33 @@ def log_line(message, visible=False):
         visible = True
     if visible:
         print(line, file=sys.stderr)
+
+
+def run_pass_runner(command, **kwargs):
+    check = kwargs.pop("check", False)
+    if kwargs.pop("capture_output", False):
+        kwargs["stdout"] = subprocess.PIPE
+        kwargs["stderr"] = subprocess.PIPE
+    process = subprocess.Popen(command, start_new_session=True, **kwargs)
+    try:
+        stdout, stderr = process.communicate(timeout=pass_runner_timeout)
+    except subprocess.TimeoutExpired as error:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = process.communicate()
+        raise PassRunnerTimeout(
+            f"pass-runner command timed out after {pass_runner_timeout:g}s: {command}"
+        ) from error
+    result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    if check and result.returncode:
+        raise subprocess.CalledProcessError(result.returncode, command, stdout, stderr)
+    return result
+
+
+class PassRunnerTimeout(TimeoutError):
+    pass
 
 
 def sha(path):
@@ -568,8 +605,8 @@ def validate_candidate(candidate, snapshot, output):
                 directory = Path(isolated) / name
                 directory.mkdir(exist_ok=True)
                 test_env[variable] = str(directory)
-            run = subprocess.run(["bash", str(runner), "--selftest"], cwd=installed, env=test_env,
-                                 stdout=output, stderr=subprocess.STDOUT)
+            run = run_pass_runner(["bash", str(runner), "--selftest"], cwd=installed, env=test_env,
+                                  stdout=output, stderr=subprocess.STDOUT)
             if run.returncode:
                 return run
 
@@ -579,12 +616,17 @@ def validate_candidate(candidate, snapshot, output):
         if (entry.suffix in {".py", ".sh", ".json"} and entry.name not in snapshot
                 and not entry.is_symlink() and entry.is_file()):
             shutil.copy2(entry, installed / entry.name)
+    installer_source = repo / installer[1]
+    installer_copy = installed.parent / installer_source.name
+    shutil.copy2(installer_source, installer_copy)
     output.flush()
-    return subprocess.run(["bash", str(repo / installer[1]), "--self-test-only", str(installed)],
-                          cwd=installed, env=env, stdout=output, stderr=subprocess.STDOUT)
+    return run_pass_runner(["bash", str(installer_copy), "--self-test-only", str(installed)],
+                           cwd=installed, env=env, stdout=output, stderr=subprocess.STDOUT)
 
 
 def deploy():
+    if pass_runner_timeout_error:
+        raise ValueError(pass_runner_timeout_error)
     if live.is_symlink() or not live.is_dir():
         raise ValueError(f"expected a pass-runner live directory at {live}")
     generation = active_generation()
@@ -613,7 +655,7 @@ def deploy():
     if generation is not None:
         finish_aliases(generation, installed)
 
-    listing = subprocess.run([*installer, "--print-lists"], cwd=repo, capture_output=True, text=True, check=True)
+    listing = run_pass_runner([*installer, "--print-lists"], cwd=repo, capture_output=True, text=True, check=True)
     files = [line[6:] for line in listing.stdout.splitlines() if line.startswith("FILES ")]
     if not files or len(files) != len(set(files)) or any(not re.fullmatch(valid_name, name) for name in files):
         raise ValueError("invalid pass-runner install list")
@@ -684,8 +726,13 @@ def deploy():
     try:
         with tempfile.TemporaryDirectory(prefix="pass-runner-stage-", dir=root) as stage_dir, out.open("w") as output:
             stage = Path(stage_dir)
-            run = subprocess.run(installer, cwd=repo, env={**os.environ, "FLEET_PASS_LIVE": stage_dir},
-                                 stdout=output, stderr=subprocess.STDOUT)
+            try:
+                run = run_pass_runner(installer, cwd=repo, env={**os.environ, "FLEET_PASS_LIVE": stage_dir},
+                                      stdout=output, stderr=subprocess.STDOUT)
+            except PassRunnerTimeout as error:
+                notes(published=False)
+                log_line(f"INCIDENT unit=pass-runner refused rev={rev} reason=timeout detail={error} log={out}", visible=True)
+                raise
             if run.returncode:
                 log_line(f"unit=pass-runner refused rev={rev} rc={run.returncode} installed={previous or 'none'} log={out}")
                 notes(published=False)
@@ -713,7 +760,12 @@ def deploy():
             state["revision"] = rev
             content = manifest_bytes(state)
             write_atomic(assembled / manifest.name, content)
-            run = validate_candidate(assembled, snapshot, output)
+            try:
+                run = validate_candidate(assembled, snapshot, output)
+            except PassRunnerTimeout as error:
+                notes(published=False)
+                log_line(f"INCIDENT unit=pass-runner refused rev={rev} reason=timeout detail={error} log={out}", visible=True)
+                raise
             if run.returncode:
                 notes(published=False)
                 raise ValueError(f"assembled pass-runner self-test failed, log={out}")
@@ -760,6 +812,9 @@ def deploy():
 
 try:
     sys.exit(deploy())
+except PassRunnerTimeout as error:
+    log_line(f"INCIDENT unit=pass-runner refused rev={rev} reason=timeout detail={error}", visible=True)
+    sys.exit(2)
 except (OSError, ValueError, subprocess.CalledProcessError) as error:
     log_line(f"INCIDENT unit=pass-runner refused rev={rev} reason={error}", visible=True)
     sys.exit(2)

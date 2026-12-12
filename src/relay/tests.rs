@@ -2151,6 +2151,26 @@ fn a_null_alias_under_partial_errors_is_not_a_missing_pull_request() {
     );
 }
 
+#[test]
+fn a_truncated_chunk_is_retried_without_discarding_the_pass() {
+    let calls = std::cell::Cell::new(0);
+    let run = |_: &[String]| -> Result<String, String> {
+        let call = calls.get();
+        calls.set(call + 1);
+        if call == 0 {
+            return Ok("{\"data\":\"".to_owned());
+        }
+        Ok(json!({
+            "data": {"repository": {"defaultBranchRef": {"name": "main"}, "pr1": null}}
+        })
+        .to_string())
+    };
+    let read = fetch(&run, REPO, &[1], false).expect("retry succeeds");
+    assert_eq!(calls.get(), 2);
+    assert_eq!(read.default_branch, "main");
+    assert_eq!(read.prs.get(&1), Some(&None));
+}
+
 // ---------------------------------------------------------------- config
 
 #[test]

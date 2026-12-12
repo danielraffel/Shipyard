@@ -102,6 +102,16 @@ omission usually blocks its verdict. Generate large files at build time or
 split them. `--refuse-no-patch` stops PR creation when the check finds such a
 file. An unavailable, capped, or incomplete Compare response warns about coverage.
 
+The same Compare response supplies file counts and additions plus deletions.
+`shipyard pr` warns above 4,000 changed lines or 150 changed files.
+Split the PR into changes under about 2,500 changed lines each and within the
+file limit. Use `--refuse-oversize` to stop before opening an oversized PR;
+it also stops when Compare is unavailable, capped, or lacks line counts, since
+the limits are then unverified. In `--json`, `review_limits_exceeded` lists the
+counts and limits, and `size_check_complete` says whether they were verified.
+Compare counts exclude context and diff headers. The check covers only the
+line and file limits; it does not measure diff or per-file byte size.
+
 ## PR stacking and admission
 
 `shipyard pr` requires `--stacked-on <n>` for a non-default base that is not
@@ -5061,7 +5071,10 @@ as before. `shipyard who --contact N` names and probes the cmux address of the s
 that owns PR N (`shipyard owner register|release`; `shipyard relay` delivers
 PR events to it, docs/owner-relay.md; `relay::derive_events` never emits a red `required_check` while the PR is `in_queue`, and an ejection at the same head names the red instead). `shipyard who --pr N` names the host and session (and agent, when
 recorded) behind each
-queue and merge event from the guards' ledgers on every host. `shipyard
+queue and merge event from the guards' ledgers on every host (each at
+`$SHIPYARD_QUEUE_ARMS_LOG` / `$GHAPP_QUEUE_REMOVAL_LOG` when set, as the
+guards write them; a host whose answer lacks the end marker counts as
+unreachable). `shipyard
 review-verdict --pr N [--head SHA] --json` gives the same decision with the
 host taken out (`read_policy_repository_side`: review on for the default
 repositories whatever a host's opt-out says, the rebase carry on unless
@@ -6591,16 +6604,31 @@ GraphQL re-read binds PR head and group head, via `dequeue_under_guard`
 (audit `defect-fix`) under the PR mutation guard, then one comment; ledger
 `doomed_dequeues` (`repo#pr@group`) makes it once per group head, failed
 outcomes retry, `retry_comments` reposts a failed comment.
-`defect_fix_removals.rs`: reads `$XDG_STATE_HOME/shipyard/queue-removals.jsonl`
-(the ghapp queue-removal guard's ledger; `targets[{repo,pr,head}]`) once per
-pass into `StallPass.defect_fix`; a `defect-fix` removal of the exact head
+`defect_fix_removals.rs`: reads the ghapp queue-removal guard's ledger
+(`$GHAPP_QUEUE_REMOVAL_LOG`, else `$XDG_STATE_HOME/shipyard/queue-removals.jsonl`;
+`targets[{repo,pr,head}]`) once per pass into `StallPass.defect_fix`, from
+this host and from every `ssh` host in the machine host table (`read_fleet`,
+hosts in parallel with `shipyard who`'s reader, 20 s each), since the guard
+writes on the host that dequeued while the steward may run elsewhere. A
+remote answer must carry its marker lines and end marker, or it is an error,
+never "no removals". Each row's `host` is set to the source that served it
+(`local` or the ssh target). A `defect-fix` removal of the exact head
 refuses `mutate_pr_with_recovery` for `ArmMergeQueue` (census head before any
 read, live head after revalidation) and drops the row from the native-arm
 backstop's reports; rows read `defect_fix_removed:<reason>`, actor repair.
-Missing file = no record; unreadable = honour `StewardLedger.removal_ledger`
-(last good read) and, within `FRESH_ERROR_MINUTES` (30) of it, hold a head
-whose latest queue removal is after that read (`defect_fix_ledger_unjudged`,
-one queue-state read). The doomed-group dequeue appends its own line.
+Rows never expire; a new head clears one, and a mistaken row is cleared by
+deleting its line on the host the refusal names (`from <host>`).
+A missing local file retains cached local removals as an unreadable source;
+an explicitly readable empty file clears them. Directories and dangling
+symlinks are unreadable, never empty ledgers. Applying ready events persist
+the removal cache and per-source read times just as ticks do.
+A source that cannot be read keeps its own cached
+rows in `StewardLedger.removal_ledger` (per source; the others' rows are this
+pass's), keeps `error` set and does not advance `last_good_at`; for as long
+as the error lasts (no time limit), a head with a non-merge queue removal
+after the oldest last good read of an unread source, or any such removal
+when that source was never read, is held (`defect_fix_ledger_unjudged`, one
+queue-state read). The doomed-group dequeue appends its own line.
 `src/app/merge_steward_cmd/poison_pause.rs` adds a queue pause behind its
 own key, `[base_health] merge_group_pause` (default `dry-run`: reports
 `would_pause` and removes nothing; it removes entries only when it and the
@@ -6960,3 +6988,13 @@ steward's own `--jq` projections are evaluated (`ALLOWED_FILTERS` in
 that cannot be matched exactly (floats, integers above 2^53, an error inside
 `//`) runs through `gh` unchanged. A new filter needs an entry in the list and
 a recorded `gh` comparison in `fixtures/gh_paged_commits.json`.
+# Silent PR stall classifier
+
+The steward tick includes a shadow-first `stall_classifier` pass. It reads the
+tick JSON and local ledgers only, reports one row per stalled PR, and adds a
+`stalls=<class>:<count>,...` field to the tick summary. The supported classes are
+quarantine false positives and long quarantines, abandoned or unnoticed HOLDs,
+unowned red CI, HOLD loops, and merged stack bases. Actions default to `shadow`;
+an explicit `SHIPYARD_STALL_CLASSIFIER_<CLASS>=apply` records a repair dispatch
+locally. The classifier never runs PR code or performs admission, review, queue,
+merge or verdict writes. See `docs/stall-classifier.md`.

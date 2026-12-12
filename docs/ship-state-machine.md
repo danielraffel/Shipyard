@@ -75,6 +75,16 @@ Failed verdicts (`STATE_VERDICT_FAIL`), refused merges, and merge
 attempts that hit a GhError all leave the active file in place for
 inspection. `shipyard cleanup --ship-state` ages these out (see T12).
 
+### Review size check before PR creation
+
+After pushing a branch for a new PR, `shipyard pr` reads GitHub Compare for
+the pushed head and target base. If `--refuse-oversize` is set and the
+reported line or file count exceeds the reviewer limit, the command exits
+2 before creating the PR or saving its ship state. It also exits 2 when the
+Compare response is unavailable or lacks counts, since the limits are then
+unverified. With the default warning,
+PR creation and validation continue.
+
 ### Deferred validation
 
 When `shipyard pr --skip-target` removes every selected target, it verifies
