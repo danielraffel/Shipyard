@@ -194,10 +194,13 @@ fn stale_hold_action_and_marker_reach_the_overdue_feed() {
     assert_eq!(record["head"], HEAD);
     assert_eq!(record["stale_hold"], true);
     assert_eq!(record["next_action"], report.fleet_rows[0]["next_action"]);
-    assert_eq!(
-        serde_json::to_value(&report).unwrap()["overdue"][0],
-        *record
-    );
+    // Delivery state is a property of this pass's relay attempt; the feed
+    // keeps only the record the page describes.
+    let mut reported = serde_json::to_value(&report).unwrap()["overdue"][0].clone();
+    let reported = reported.as_object_mut().unwrap();
+    reported.remove("page_state");
+    reported.remove("page_undelivered");
+    assert_eq!(&serde_json::Value::Object(reported.clone()), record);
 }
 
 #[test]
