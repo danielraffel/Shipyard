@@ -4793,6 +4793,33 @@ mod tests {
         assert!(supervisor.receipt_path("unknown-owner").exists());
     }
 
+    /// Block until the spawned worker is observable as the exec'd
+    /// `execution-worker` process, not the forked-but-not-yet-exec'd child.
+    /// Until then `ps` reports the parent's command line, which the
+    /// termination path (correctly) refuses to treat as the exact worker, so a
+    /// tick taken in that window fails on a loaded host. The wait is on the
+    /// observable event with a generous ceiling, never a fixed sleep.
+    #[cfg(unix)]
+    fn wait_until_worker_has_exec_ed(supervisor: &ExecutionSupervisor, job_id: &str) {
+        let ceiling = Instant::now() + StdDuration::from_secs(120);
+        loop {
+            let alive = fs::read(supervisor.receipt_path(job_id))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<WorkerReceipt>(&bytes).ok())
+                .is_some_and(|receipt| {
+                    matches!(process_liveness(&receipt), ProcessLiveness::Alive)
+                });
+            if alive {
+                return;
+            }
+            assert!(
+                Instant::now() < ceiling,
+                "worker for {job_id} never became observable as execution-worker"
+            );
+            thread::sleep(StdDuration::from_millis(10));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn scheduler_defer_deadline_prevents_immediate_worker_relaunch() {
@@ -4805,6 +4832,7 @@ mod tests {
             temp.path().into(),
         );
         supervisor.tick().expect("start worker");
+        wait_until_worker_has_exec_ed(&supervisor, "deferred");
         let lease_store = HostPoolLeaseStore::new(default_lease_path(temp.path()));
         lease_store
             .acquire(&host_pool_lease_request("deferred"))
