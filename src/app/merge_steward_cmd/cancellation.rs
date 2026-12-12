@@ -286,7 +286,8 @@ pub(super) fn apply_repo_plan(
     // Defect-fix removals: read once, honoured by every admission below.
     // Only an applying pass updates the cached last good read.
     let mut removal_cache = ledger.removal_ledger.clone();
-    stall_pass.defect_fix = super::defect_fix_removals::read(
+    stall_pass.defect_fix = super::defect_fix_removals::read_fleet(
+        global_dir,
         &super::defect_fix_removals::ledger_path(),
         &mut removal_cache,
         Utc::now(),
