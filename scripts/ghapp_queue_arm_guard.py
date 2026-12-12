@@ -2709,6 +2709,7 @@ def merge_only_carry(repo: str, base: str, approved: str, head: str,
         # back to the approved one; the rest arrived through merged parents.
         sha = head.lower()
         merges = 0
+        newest_merged = None
         while sha != approved.lower():
             merges += 1
             if merges > MAX_CARRY_MERGES:
@@ -2722,13 +2723,23 @@ def merge_only_carry(repo: str, base: str, approved: str, head: str,
             on_base = run_real_gh(["api", f"repos/{repo}/compare/{parents[1]}...{base}"])
             if not isinstance(on_base, dict) or on_base.get("status") not in ("ahead", "identical"):
                 return f"merged parent {parents[1][:12]} is not on {base}"
+            newest_merged = newest_merged or parents[1]
             sha = parents[0]
-        before_compare = run_real_gh(["api", f"repos/{repo}/compare/{base}...{approved}"])
-        after_compare = run_real_gh(["api", f"repos/{repo}/compare/{base}...{head}"])
+        # Both listings are taken against the base commit the newest update
+        # merged, not the live base branch: the carry is a fact about the two
+        # heads and must not change while they do not. Once the base absorbs a
+        # commit the pull request also carries (a stacked or sibling pull
+        # request landing), the live branch has two merge bases with the head,
+        # the three-dot listing can pick the other one, and a carried approval
+        # stops carrying with no new push (pulp 13540). Same as
+        # src/head_approval.rs ``merge_only_carry_record``.
+        pin = newest_merged or base
+        before_compare = run_real_gh(["api", f"repos/{repo}/compare/{pin}...{approved}"])
+        after_compare = run_real_gh(["api", f"repos/{repo}/compare/{pin}...{head}"])
         if not isinstance(before_compare, dict) or not isinstance(after_compare, dict):
             return "the pull request's files are unreadable"
-        before = _pr_files(before_compare, f"compare/{base}...{approved[:12]}")
-        after = _pr_files(after_compare, f"compare/{base}...{head[:12]}")
+        before = _pr_files(before_compare, f"compare/{pin[:12]}...{approved[:12]}")
+        after = _pr_files(after_compare, f"compare/{pin[:12]}...{head[:12]}")
         excluded_path = carry_excluded(
             set(before) | set(after) | set(_rename_sources(before_compare).values())
             | set(_rename_sources(after_compare).values()), list(excluded))

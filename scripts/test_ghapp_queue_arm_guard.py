@@ -3433,7 +3433,8 @@ class ReviewBeforeArm(unittest.TestCase):
         history = CarryHistory(self.root / "repo")
         result = self.land(history, history.merge())
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"compare/main...{history.approved}", self.calls())
+        # The listing is pinned to the base commit the update merged, not "main".
+        self.assertIn(f"compare/{history.git('rev-parse', 'main')}...{history.approved}", self.calls())
 
     def test_a_merge_that_moves_the_prs_guard_line_needs_a_new_verdict(self) -> None:
         history = CarryHistory(self.root / "repo")
@@ -4533,9 +4534,9 @@ class MergeCarryRenames(unittest.TestCase):
                     {"sha": self.HEAD, "parents": [{"sha": self.APPROVED}, {"sha": self.BASE_TIP}]}]}
             if path.endswith(f"compare/{self.BASE_TIP}...main"):
                 return {"status": "identical"}
-            if path.endswith(f"compare/main...{self.APPROVED}"):
+            if path.endswith(f"compare/{self.BASE_TIP}...{self.APPROVED}"):
                 return {"merge_base_commit": {"sha": self.OLD}, "files": rename(approved_source)}
-            if path.endswith(f"compare/main...{self.HEAD}"):
+            if path.endswith(f"compare/{self.BASE_TIP}...{self.HEAD}"):
                 return {"merge_base_commit": {"sha": self.NEW}, "files": rename(head_source)}
             if path.endswith(f"compare/{self.OLD}...{self.NEW}"):
                 return {"status": "ahead", "files": base_files}
