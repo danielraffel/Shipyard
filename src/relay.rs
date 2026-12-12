@@ -834,7 +834,9 @@ pub(crate) fn pr_fields(number: u64) -> String {
 }
 
 /// Owned pull requests per batched query: bounds the query cost.
-pub(crate) const MAX_PRS_PER_QUERY: usize = 40;
+// Keep the response small enough that the read-only App does not truncate a
+// repository response when a busy repo has many owned pull requests.
+pub(crate) const MAX_PRS_PER_QUERY: usize = 10;
 
 /// One repository's query: the default branch, every number in `numbers`
 /// and, with `discover`, the bodies of the open pull requests (newest
@@ -896,9 +898,23 @@ pub(crate) fn fetch(
             "-f".to_owned(),
             format!("name={name}"),
         ];
+        // A truncated read is safe to retry because this query has no side
+        // effects. Retry the individual chunk so a transport problem does not
+        // discard the other chunks from the same repository pass.
         let raw = gh(&args)?;
-        let value: Value = serde_json::from_str(&raw)
-            .map_err(|error| format!("unparseable GraphQL answer: {error}"))?;
+        let value: Value = match serde_json::from_str(&raw) {
+            Ok(value) => value,
+            Err(first_error) => {
+                let retry_raw = gh(&args).map_err(|error| {
+                    format!("unparseable GraphQL answer ({first_error}); retry failed: {error}")
+                })?;
+                serde_json::from_str(&retry_raw).map_err(|retry_error| {
+                    format!(
+                        "unparseable GraphQL answer ({first_error}); retry failed: {retry_error}"
+                    )
+                })?
+            }
+        };
         if let Some(errors) = value.get("errors").and_then(Value::as_array)
             && value.pointer("/data/repository").is_none_or(Value::is_null)
         {
