@@ -38,9 +38,18 @@ manifest identifies which files it owns. If the manifest disappears after
 migration, deploy refuses until an operator restores a verified manifest.
 
 A live file that differs from both its installed hash and upstream is a hot
-patch. Deploy preserves it, reports an `INCIDENT` with both hashes, and exits 1.
-When upstream matches the live file, deploy clears the incident. A matching
-unmanaged file stays unmanaged until deploy installs it with `--force-overwrite`.
+patch, unless its content matches the file at some commit on fleet-handbook
+`main` (searching the last 2000 commits that touch it, all ancestors of the
+revision being deployed). Such a file is a stale install, for example one left
+by a direct `install-pass-runner.sh` run, so deploy replaces it like any other
+change and logs `hot-patch superseded <file> live=<sha> matched=<commit>`.
+Several superseded files publish together in one run. If the history search
+fails for any reason, the file is treated as a hot patch.
+
+Deploy preserves a hot patch, reports an `INCIDENT` with both hashes, and exits 1.
+When upstream matches the live file, deploy clears the incident. An unmanaged
+file that matches upstream stays unmanaged until upstream changes it or deploy
+installs it with `--force-overwrite`.
 If upstream removes the file, the incident persists. After saving a
 copy of the patch and removing the live file, use `--retire-hot-patch FILE`.
 That command requires the file to be absent from both the upstream install
