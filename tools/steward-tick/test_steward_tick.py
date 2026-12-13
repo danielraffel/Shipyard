@@ -472,7 +472,7 @@ class StewardTickArchiveTests(unittest.TestCase):
         classifier = SCRIPT.parent.parent / "metrics" / "stall_classifier.py"
         self.steward_prints_repo({"prs": [self.stalled_held_row()]})
         self.run_tick(SHIPYARD_STALL_CLASSIFIER_SCRIPT=str(classifier))
-        self.assertIn("stalls=hold_unnoticed:1", (self.log_dir / "summary.log").read_text())
+        self.assertIn("stalls=ownerless:1", (self.log_dir / "summary.log").read_text())
         state = self.home / ".local" / "share" / "shipyard-steward" / "stall-classifier"
         self.assertFalse((state / "repair-dispatches.jsonl").exists())
 

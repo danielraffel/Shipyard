@@ -2161,6 +2161,22 @@ through a curl shim that also serves a `checksums.sha256` with the SHA-256 the
 controller pinned, so an install.sh that refuses releases without a checksums
 manifest still installs over fleet-update.
 
+Set `[fleet_update] rollout_order = ["canary", "next", ...]` in machine-global
+config to choose the canary; unset keeps host-class declaration order. A name
+declared but not selected for the run is skipped, an undeclared name is
+refused, and the local controller still rolls last. Before a staged `ghapp`
+generation publishes its selector it must pass `api rate_limit` and a GraphQL
+`viewer` probe on that host, so a broken wrapper never replaces a working one.
+`shipyard status` warns when the CLI and the active `ghapp` generation differ.
+A failed rollback files one `fleet-reconcile: <tag> could not reach the fleet`
+issue per tag. Nothing closes it when the condition clears, so run
+`shipyard runner fleet-update --close-stale` (a dry run that lists the open
+issues whose tag has no terminal record or quarantine in this controller's
+ledger) and add `--apply` to comment with the clearing evidence and close them.
+It refuses when this host has no rollout ledger, when the search matches more
+issues than one page returns, and on any open issue whose title is not an exact
+alert title; each is a fail-closed stop, not a guess.
+
 On macOS the transaction **activates only the Developer ID release**. Right
 after the release binary is staged, and before anything public moves, it runs
 `/usr/bin/codesign --verify --strict -R=<requirement>` on it. The requirement
