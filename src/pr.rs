@@ -782,6 +782,116 @@ pub fn create_pr(
     get_pr_status_with_client(&client, cwd, gh_command, &selector)
 }
 
+/// Close a pull request whose head was not checked before creation.
+pub(crate) fn quarantine_unchecked_pr(
+    config: &LoadedConfig,
+    cwd: &Path,
+    gh_command: Option<&Path>,
+    info: &PrInfo,
+    reason: &str,
+) -> Result<(), PrError> {
+    let client = gh_client(config)?;
+    let selector = info.number.to_string();
+    let mut last_close_error = None;
+    for _ in 0..3 {
+        // A command that cannot be prepared or started is a failed attempt like
+        // any other: the retry, state re-check, and draft fence still have to run.
+        let attempt = gh(&client, cwd, gh_command)
+            .map_err(|error| error.to_string())
+            .and_then(|mut command| {
+                command
+                    .args(["pr", "close", &selector, "--comment", reason])
+                    .output()
+                    .map_err(|error| format!("gh pr close failed to start: {error}"))
+            });
+        match attempt {
+            Ok(output) if output.status.success() => {
+                // A zero exit is an acknowledgement, not proof: read the PR back.
+                let closed = get_pr_status_with_client(&client, cwd, gh_command, &selector)
+                    .is_ok_and(|pr| !pr.state.eq_ignore_ascii_case("OPEN"));
+                if closed {
+                    return Ok(());
+                }
+                last_close_error =
+                    Some("gh pr close succeeded but the PR still reads OPEN".to_owned());
+            }
+            Ok(output) => last_close_error = Some(stderr_or_stdout(&output)),
+            Err(error) => last_close_error = Some(error),
+        }
+    }
+
+    let state = get_pr_status_with_client(&client, cwd, gh_command, &selector);
+    if state
+        .as_ref()
+        .is_ok_and(|pr| !pr.state.eq_ignore_ascii_case("OPEN"))
+    {
+        return Ok(());
+    }
+
+    let draft_error = gh(&client, cwd, gh_command)
+        .map_err(|error| error.to_string())
+        .and_then(|mut command| {
+            command
+                .args(["pr", "ready", &selector, "--undo"])
+                .output()
+                .map_err(|error| format!("gh pr ready --undo failed to start: {error}"))
+        })
+        .and_then(|output| {
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "gh pr ready --undo failed: {}",
+                    stderr_or_stdout(&output)
+                ))
+            }
+        })
+        .and_then(
+            |()| match pr_is_draft(&client, cwd, gh_command, &selector) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err("the PR still reads ready for review".to_owned()),
+                Err(error) => Err(format!("the draft state could not be read back: {error}")),
+            },
+        )
+        .err();
+    let state_error = state.err().map_or_else(
+        || "the PR is still open".to_owned(),
+        |error| error.to_string(),
+    );
+    Err(PrError::new(format!(
+        "unchecked pull request {} ({}) remains open after 3 close attempts ({}) and state re-check ({state_error}); draft fence{}; it must be closed by hand",
+        info.number,
+        info.url,
+        last_close_error.unwrap_or_else(|| "unknown close failure".to_owned()),
+        draft_error.map_or_else(
+            || " applied".to_owned(),
+            |error| format!(" failed ({error})"),
+        ),
+    )))
+}
+
+/// Read whether a PR is currently a draft.
+fn pr_is_draft(
+    client: &GhClient,
+    cwd: &Path,
+    gh_command: Option<&Path>,
+    selector: &str,
+) -> Result<bool, String> {
+    let output = gh(client, cwd, gh_command)
+        .map_err(|error| error.to_string())?
+        .args(["pr", "view", selector, "--json", "isDraft"])
+        .output()
+        .map_err(|error| format!("gh pr view failed to start: {error}"))?;
+    if !output.status.success() {
+        return Err(stderr_or_stdout(&output));
+    }
+    serde_json::from_slice::<Value>(&output.stdout)
+        .map_err(|error| format!("unreadable gh pr view JSON: {error}"))?
+        .get("isDraft")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "gh pr view did not report isDraft".to_owned())
+}
+
 /// Return normalized PR metadata for a PR selector.
 pub fn get_pr_status(
     config: &LoadedConfig,
