@@ -479,10 +479,12 @@ case "$1 $2" in
         {during_create}
         echo 'https://github.com/o/r/pull/88' ;;
     'pr close')
-        if [ '{close_fails}' = 'true' ]; then echo 'close failed' >&2; exit 7; fi ;;
+        if [ '{close_fails}' = 'true' ]; then echo 'close failed' >&2; exit 7; fi
+        touch '{created}.closed' ;;
     'pr ready')
         true ;;
-    'pr view') echo '{snapshot}' ;;
+    'pr view')
+        if [ -e '{created}.closed' ]; then echo '{closed_snapshot}'; else echo '{snapshot}'; fi ;;
     *) echo "unexpected gh args: $@" >&2; exit 2 ;;
 esac
 "#,
@@ -494,6 +496,11 @@ esac
             snapshot = serde_json::json!({
                 "number": 88, "url": "https://github.com/o/r/pull/88",
                 "title": "New PR", "state": "OPEN", "headRefName": "feature/test",
+                "headRefOid": view_head, "baseRefName": "main",
+            }),
+            closed_snapshot = serde_json::json!({
+                "number": 88, "url": "https://github.com/o/r/pull/88",
+                "title": "New PR", "state": "CLOSED", "headRefName": "feature/test",
                 "headRefOid": view_head, "baseRefName": "main",
             }),
         ),
@@ -941,7 +948,7 @@ fn a_close_failure_retries_rechecks_drafts_and_reports_the_open_pull_request_imp
         error.message
     );
     assert!(
-        error.message.contains("draft fence applied"),
+        error.message.contains("draft fence requested"),
         "{}",
         error.message
     );
