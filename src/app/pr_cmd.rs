@@ -326,6 +326,11 @@ fn refuse_implicit_stack(
     let head_sha =
         git_output(cwd, &["rev-parse", "HEAD"]).map_err(|error| CliFailure::new(2, error))?;
     let actions = crate::cloud::GitHubActions::from_loaded_config(cwd, config);
+    #[cfg(all(test, unix))]
+    let actions = match handoff_gh_command() {
+        Some(gh) => actions.with_gh_binary_for_tests(gh),
+        None => actions,
+    };
     let mut cache = super::merge_steward_cmd::PassCache::default();
     let Some(refusal) = super::merge_steward_cmd::preflight_refusal(
         &actions, &repo, &args.base, &head_ref, &head_sha, &mut cache,
