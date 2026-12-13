@@ -194,10 +194,7 @@ where
             let Some(mut row) = read(state).into_iter().find(|row| row.id == id) else {
                 return Ok(());
             };
-            if row
-                .status
-                .as_deref()
-                .is_some_and(|status| status == "ORPHANED" || status == "RELEASING")
+            if row.status.as_deref() == Some("ORPHANED")
                 || row.last_active > now - chrono::Duration::minutes(45)
                 || row.pr.is_none()
             {
@@ -293,5 +290,7 @@ mod tests {
             Err("release failed".into())
         );
         assert_eq!(read(temp.path())[0].status.as_deref(), Some("RELEASING"));
+        assert_eq!(release_orphans(temp.path(), Utc::now(), |_| Ok(())), Ok(1));
+        assert_eq!(read(temp.path())[0].status.as_deref(), Some("ORPHANED"));
     }
 }

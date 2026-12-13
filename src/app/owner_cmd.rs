@@ -264,6 +264,10 @@ pub(super) fn owner_command<W: Write>(
                     format!("owner session changed for {repo}#{pr}; refusing release"),
                 ));
             }
+            if current.released {
+                writeln!(stdout, "owner already released for {repo}#{pr}").map_err(io_failure)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let released = OwnerRecord {
                 released: true,
                 registered_at: now,
