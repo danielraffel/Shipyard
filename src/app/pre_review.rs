@@ -31,6 +31,14 @@ pub(super) struct PreReviewOptions {
     pub timeout_secs: u64,
 }
 
+/// A pre-review to run inside `pr_command`, once folding and tip-trailer
+/// amends have settled the head that the pull request will carry.
+#[derive(Clone, Debug)]
+pub(super) struct PreReviewRun {
+    pub options: PreReviewOptions,
+    pub config: LoadedConfig,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct PreReviewResult {
     pub head: String,

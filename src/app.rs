@@ -1735,34 +1735,18 @@ fn handle_pr_variant<W: Write>(
         .map_err(|error| CliFailure::new(2, error))?;
     let config = LoadedConfig::load_from_cwd(mode, cwd)
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
-    let pre_review_result = if pre_review {
-        let machine_config = LoadedConfig::load_machine_global(mode)
-            .map_err(|error| CliFailure::new(1, error.to_string()))?;
-        Some(
-            pre_review::run(
-                &pre_review::PreReviewOptions {
-                    prompt_path: pre_review_prompt,
-                    agent: pre_review_agent,
-                    timeout_secs: pre_review_timeout,
-                },
-                &machine_config,
-                cwd,
-                &base,
-                stdout,
-            )
-            .map_err(|error| CliFailure::new(1, error))?,
-        )
-    } else {
-        None
-    };
-    let body_append = if let Some(result) = &pre_review_result {
-        let footer = pre_review::footer(result);
-        Some(match body_append {
-            Some(existing) => format!("{footer}\n\n{existing}"),
-            None => footer,
+    let pre_review = if pre_review {
+        Some(pre_review::PreReviewRun {
+            options: pre_review::PreReviewOptions {
+                prompt_path: pre_review_prompt,
+                agent: pre_review_agent,
+                timeout_secs: pre_review_timeout,
+            },
+            config: LoadedConfig::load_machine_global(mode)
+                .map_err(|error| CliFailure::new(1, error.to_string()))?,
         })
     } else {
-        body_append
+        None
     };
     pr_command(
         PrCommandArgs {
@@ -1795,6 +1779,7 @@ fn handle_pr_variant<W: Write>(
             explicit_arm: arm,
             fold,
             body_append,
+            pre_review,
         },
         &config,
         cwd,
