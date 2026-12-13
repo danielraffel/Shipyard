@@ -19,7 +19,7 @@ use crate::output::{SCHEMA_VERSION, write_json_envelope, write_pretty_json};
 
 use super::{
     CliFailure,
-    cli::{AuthCommand, AuthConfigScope},
+    cli::{AuthCommand, AuthConfigScope, AuthGenerationsCommand},
 };
 
 pub(super) fn auth_command<W: Write>(
@@ -31,6 +31,32 @@ pub(super) fn auth_command<W: Write>(
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
     match command {
+        AuthCommand::Generations { command } => match command {
+            AuthGenerationsCommand::Prune { dry_run } => {
+                let root = crate::paths::home_dir().join(".local/share/shipyard/auth-generations");
+                let current =
+                    crate::auth_generation::selected_generation(&crate::paths::home_dir())
+                        .and_then(|path| {
+                            path.file_name()
+                                .and_then(|name| name.to_str())
+                                .map(str::to_owned)
+                        });
+                let deleted =
+                    crate::auth_generation::prune_generations(&root, current.as_deref(), dry_run)
+                        .map_err(|error| {
+                        CliFailure::new(1, format!("failed to prune auth generations: {error}"))
+                    })?;
+                for path in deleted {
+                    writeln!(
+                        stdout,
+                        "{}{}",
+                        if dry_run { "would delete " } else { "deleted " },
+                        path.display()
+                    )
+                    .map_err(|error| CliFailure::new(1, error.to_string()))?;
+                }
+            }
+        },
         AuthCommand::HelperArgv { wrapper, repo } => {
             auth_helper_argv(global_dir, &wrapper, &repo, stdout)?;
         }

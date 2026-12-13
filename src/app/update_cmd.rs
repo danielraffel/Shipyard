@@ -129,6 +129,18 @@ pub(super) fn update_command<W: Write>(
     }
     verify_installed_version(&installed_binary, &target)?;
 
+    let auth_root = home_dir().join(".local/share/shipyard/auth-generations");
+    let current_generation =
+        crate::auth_generation::selected_generation(&home_dir()).and_then(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        });
+    crate::auth_generation::prune_generations(&auth_root, current_generation.as_deref(), false)
+        .map_err(|error| {
+            CliFailure::new(1, format!("failed to prune auth generations: {error}"))
+        })?;
+
     refresh_guards_after_update(&installed_binary, json, stdout)?;
     warn_if_ghapp_generation_lags(args.unattended_fleet, &target, json, stdout)?;
 

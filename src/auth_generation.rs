@@ -10,6 +10,8 @@
 //! wrapper while every version check of the CLI reads current, which is how
 //! a released wrapper fix stayed off a host that believed it had it.
 
+use std::collections::BTreeSet;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -18,6 +20,142 @@ use wait_timeout::ChildExt;
 
 /// Selector symlink naming the live generation's wrapper, under `~/.local/bin`.
 pub const SELECTOR: &str = "ghapp.shipyard-generation";
+const GENERATION_ID_LEN: usize = 64;
+const EXTRA_GENERATIONS_TO_KEEP: usize = 5;
+
+/// Remove old immutable auth generations below `root`.
+///
+/// Only direct, non-symlink directories named by a lowercase 64-hex
+/// generation ID are eligible. The selected generation, the newest other
+/// generation, five further newest generations, and IDs found in small
+/// pointer/state files are retained. Set `dry_run` to return the deletions
+/// without removing them.
+pub fn prune_generations(
+    root: &Path,
+    current: Option<&str>,
+    dry_run: bool,
+) -> io::Result<Vec<PathBuf>> {
+    let mut candidates = Vec::new();
+    let mut referenced = BTreeSet::new();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = entry.path().symlink_metadata()?;
+        if metadata.file_type().is_symlink() {
+            if let Ok(target) = std::fs::read_link(&path) {
+                if let Some(id) = generation_id_from_path(&target) {
+                    referenced.insert(id);
+                }
+            }
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(id) = file_name.to_str().and_then(valid_generation_id) else {
+            if metadata.is_file() {
+                collect_references(&path, &mut referenced)?;
+            }
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        candidates.push((
+            id.to_owned(),
+            metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
+        ));
+    }
+    collect_process_references(root, &mut referenced);
+    candidates.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| right.0.cmp(&left.0)));
+    let mut keep = referenced;
+    if let Some(current) = current.and_then(valid_generation_id) {
+        keep.insert(current.to_owned());
+    }
+    let newest_other = candidates
+        .iter()
+        .filter(|(id, _)| !keep.contains(id))
+        .take(1 + EXTRA_GENERATIONS_TO_KEEP)
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    for id in newest_other {
+        keep.insert(id);
+    }
+    let deletions = candidates
+        .into_iter()
+        .filter(|(id, _)| !keep.contains(id))
+        .map(|(id, _)| root.join(id))
+        .collect::<Vec<_>>();
+    if !dry_run {
+        for path in &deletions {
+            let metadata = path.symlink_metadata()?;
+            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                std::fs::remove_dir_all(path)?;
+            }
+        }
+    }
+    Ok(deletions)
+}
+
+fn valid_generation_id(value: &str) -> Option<&str> {
+    (value.len() == GENERATION_ID_LEN
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then_some(value)
+}
+
+fn generation_id_from_path(path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    let id = parent.file_name()?.to_str()?;
+    valid_generation_id(id).map(str::to_owned)
+}
+
+fn collect_references(path: &Path, referenced: &mut BTreeSet<String>) -> io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.len() > 4096 || !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    for token in text.split(|character: char| !character.is_ascii_hexdigit()) {
+        if let Some(id) = valid_generation_id(token) {
+            referenced.insert(id.to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn collect_process_references(root: &Path, referenced: &mut BTreeSet<String>) {
+    #[cfg(target_os = "linux")]
+    {
+        let root = root.to_string_lossy();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let command = entry.path().join("cmdline");
+            let Ok(bytes) = std::fs::read(command) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let Some(start) = text.find(root.as_ref()) else {
+                continue;
+            };
+            if let Some(id) = text[start + root.len()..]
+                .strip_prefix('/')
+                .and_then(|tail| tail.split('/').next())
+                .and_then(valid_generation_id)
+            {
+                referenced.insert(id.to_owned());
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (root, referenced);
+}
 
 /// The directory of the live auth generation, when this host has one.
 ///
@@ -185,5 +323,38 @@ mod tests {
             Some("0.224.0")
         );
         assert_eq!(parse_version("ghapp: nope"), None);
+    }
+
+    #[test]
+    fn pruning_keeps_current_previous_recent_referenced_and_ignores_other_entries() {
+        use std::os::unix::fs::symlink;
+        use std::thread;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().expect("root");
+        let ids = (0..9)
+            .map(|number| format!("{number:064x}"))
+            .collect::<Vec<_>>();
+        for id in &ids {
+            std::fs::create_dir(temp.path().join(id)).expect("generation");
+            thread::sleep(Duration::from_millis(2));
+        }
+        std::fs::write(temp.path().join("pointer.state"), &ids[0]).expect("pointer");
+        std::fs::write(temp.path().join("README"), "leave me").expect("non-matching");
+        symlink(temp.path().join(&ids[0]), temp.path().join("outside-link")).expect("symlink");
+
+        let current = ids[8].as_str();
+        let dry_run = prune_generations(temp.path(), Some(current), true).expect("dry run");
+        assert_eq!(
+            dry_run.len(),
+            1,
+            "current + previous + five recent + reference"
+        );
+        assert!(dry_run[0].ends_with(&ids[1]));
+        prune_generations(temp.path(), Some(current), false).expect("prune");
+        assert!(!temp.path().join(&ids[1]).exists());
+        assert!(temp.path().join(&ids[0]).exists());
+        assert!(temp.path().join("outside-link").is_symlink());
+        assert!(temp.path().join("README").exists());
     }
 }

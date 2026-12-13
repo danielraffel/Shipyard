@@ -3954,6 +3954,11 @@ pub(super) enum ConfigCommand {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum AuthCommand {
+    /// Inspect and prune immutable GitHub App auth generations.
+    Generations {
+        #[command(subcommand)]
+        command: AuthGenerationsCommand,
+    },
     /// Resolve the release-matched ghapp helper credentials from machine policy.
     #[command(name = "helper-argv", hide = true)]
     HelperArgv {
@@ -3991,6 +3996,16 @@ pub(super) enum AuthCommand {
         /// Destination config layer.
         #[arg(long, value_enum, default_value_t = AuthConfigScope::Local)]
         scope: AuthConfigScope,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(super) enum AuthGenerationsCommand {
+    /// Remove generations outside the rollback and recent-retention set.
+    Prune {
+        /// List deletions without removing anything.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
