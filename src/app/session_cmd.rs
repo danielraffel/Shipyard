@@ -163,13 +163,26 @@ pub(super) fn run<W: Write>(
                 - chrono::Duration::hours(i64::try_from(older_than_hours).unwrap_or(i64::MAX / 4));
             let mut removed = 0;
             for row in read(state) {
-                if row.last_active < cutoff
-                    && row
-                        .status
-                        .as_deref()
-                        .is_none_or(|s| s == "stopped" || s == "ORPHANED")
-                    && std::fs::remove_file(path(state, &row.id)).is_ok()
-                {
+                let id = row.id.clone();
+                let did_remove = with_lock(state, &id, || {
+                    let Some(current) = read(state).into_iter().find(|current| current.id == id)
+                    else {
+                        return Ok(false);
+                    };
+                    if current.last_active < cutoff
+                        && current
+                            .status
+                            .as_deref()
+                            .is_none_or(|s| s == "stopped" || s == "ORPHANED")
+                    {
+                        std::fs::remove_file(path(state, &id))
+                            .map_err(|error| error.to_string())?;
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })
+                .map_err(|error| CliFailure::new(1, error))?;
+                if did_remove {
                     removed += 1;
                 }
             }

@@ -2,13 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
-use std::sync::mpsc;
-use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use serde_json::{Value, json};
 use wait_timeout::ChildExt;
@@ -132,37 +129,43 @@ fn remote_sessions(hosts_file: Option<&Path>) -> Vec<Value> {
         let Some(host) = row.get("host").and_then(Value::as_str) else {
             continue;
         };
+        let Ok(capture) = tempfile::tempfile() else {
+            result.push(json!({"host": host, "status": "UNREACHABLE"}));
+            continue;
+        };
+        let Ok(stdout) = capture.try_clone() else {
+            result.push(json!({"host": host, "status": "UNREACHABLE"}));
+            continue;
+        };
         let Ok(mut child) = Command::new("ssh")
             .args(ssh_session_args(host))
-            .stdout(Stdio::piped())
+            .stdout(Stdio::from(stdout))
             .stderr(Stdio::null())
             .spawn()
         else {
             result.push(json!({"host": host, "status": "UNREACHABLE"}));
             continue;
         };
-        let Some(stdout) = child.stdout.take() else {
-            result.push(json!({"host": host, "status": "UNREACHABLE"}));
-            continue;
-        };
-        let (sender, receiver) = mpsc::sync_channel(1);
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = stdout.take(4 * 1024 * 1024).read_to_end(&mut bytes);
-            let _ = sender.send(bytes);
-        });
-        let deadline = Instant::now() + Duration::from_secs(5);
         let Ok(Some(status)) = child.wait_timeout(Duration::from_secs(5)) else {
             let _ = child.kill();
             let _ = child.wait();
             result.push(json!({"host": host, "status": "UNREACHABLE"}));
             continue;
         };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let Ok(bytes) = receiver.recv_timeout(remaining) else {
+        let mut capture = capture;
+        if capture.seek(SeekFrom::Start(0)).is_err() {
             result.push(json!({"host": host, "status": "UNREACHABLE"}));
             continue;
-        };
+        }
+        let mut bytes = Vec::new();
+        if capture
+            .take(4 * 1024 * 1024)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            result.push(json!({"host": host, "status": "UNREACHABLE"}));
+            continue;
+        }
         if !status.success() {
             result.push(json!({"host": host, "status": "UNREACHABLE"}));
             continue;
