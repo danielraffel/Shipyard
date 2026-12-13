@@ -132,6 +132,17 @@ where
     F: FnOnce(&SpawnRequest) -> Result<u32, DaemonSpawnFailedError>,
 {
     let current = env!("CARGO_PKG_VERSION");
+    // Hold the enqueue fence across the idle check, the stop and the spawn:
+    // a concurrent submission either lands before the check and is counted,
+    // or waits until the new daemon is up.
+    let _fence = crate::queue::DaemonReplacementFence::acquire(&runtime_paths.state_dir)
+        .map_err(|error| CliFailure::new(3, error.to_string()))?;
+    // Another submitter may have replaced the daemon while this one waited.
+    if let Some(status) = read_daemon_status(&runtime_paths.state_dir)
+        && status.get("shipyard_version").and_then(Value::as_str) == Some(current)
+    {
+        return Ok(0);
+    }
     match stale_daemon_action(in_flight_job_count(&runtime_paths.state_dir)) {
         StaleDaemonAction::Refresh => {}
         StaleDaemonAction::Wait(count) => {
@@ -2054,6 +2065,9 @@ mod tests {
 #[cfg(test)]
 mod stale_daemon_tests {
     use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     use super::{
         StaleDaemonAction, in_flight_job_count, replace_stale_daemon, stale_daemon_action,
@@ -2161,5 +2175,40 @@ mod stale_daemon_tests {
             "{}",
             error.message
         );
+    }
+
+    #[test]
+    fn a_submission_during_replacement_waits_for_the_new_daemon() {
+        let dir = tempfile::tempdir().expect("dir");
+        let state_dir = dir.path().to_path_buf();
+        let spawn_returned = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicBool::new(false));
+        let submitter = Cell::new(None);
+        let spawn = |_: &crate::daemon_runtime::SpawnRequest| {
+            let (dir, returned, seen) = (
+                state_dir.clone(),
+                Arc::clone(&spawn_returned),
+                Arc::clone(&observed),
+            );
+            submitter.set(Some(std::thread::spawn(move || {
+                Queue::new(&dir)
+                    .expect("queue")
+                    .enqueue(job("raced"))
+                    .expect("enqueue");
+                // The enqueue only completes once the replacement is done.
+                seen.store(returned.load(Ordering::SeqCst), Ordering::SeqCst);
+            })));
+            std::thread::sleep(Duration::from_millis(300));
+            spawn_returned.store(true, Ordering::SeqCst);
+            Ok(7)
+        };
+        replace_stale_daemon(RuntimeMode::Isolated, &paths(dir.path()), "0.1.0", spawn)
+            .expect("replaced");
+        submitter.take().expect("thread").join().expect("join");
+        assert!(
+            observed.load(Ordering::SeqCst),
+            "the racing submission must wait for the replacement daemon"
+        );
+        assert_eq!(in_flight_job_count(dir.path()), Ok(1), "the job is queued");
     }
 }
