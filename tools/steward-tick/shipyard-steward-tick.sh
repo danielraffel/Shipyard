@@ -214,10 +214,11 @@ steward_one() {
     # A pass whose only per-PR outcome is waiting for review or a transient
     # read remains a successful tick even when the steward returns rc=1.
     # Repository-level causes (`repos[].exit_reasons`: repo_errors, rate_limited,
-    # uncertain_mutations, cancellation_errors, unclassified) keep rc=1; only
-    # `pr_errors:` is covered by pr_refused/read_deferred above.
-    repo_exit_reasons=$(jq -r '[.repos[]?.exit_reasons[]? | tostring | select(startswith("pr_errors:") | not)] | length' "$out" 2>/dev/null || echo 1)
-    if [ "$rc" = 1 ] && [[ "$counts" == *"errors=0 pr_refused=0"* ]] && [ "$repo_exit_reasons" = 0 ]; then rc=0; fi
+    # uncertain_mutations, cancellation_errors, unclassified) keep rc=1. Only a
+    # pass whose reasons are all `pr_errors:` (covered by pr_refused/read_deferred
+    # above) is normalized; an older binary that names no reason keeps rc=1.
+    pr_only_reasons=$(jq -r '[.repos[]?.exit_reasons[]? | tostring] as $r | if ($r|length) > 0 and ($r | all(startswith("pr_errors:"))) then 1 else 0 end' "$out" 2>/dev/null || echo 0)
+    if [ "$rc" = 1 ] && [[ "$counts" == *"errors=0 pr_refused=0"* ]] && [ "$pr_only_reasons" = 1 ]; then rc=0; fi
     # ok, FAIL:<id>,<id>, or off when the pass reported none (an older binary,
     # --no-invariants, or a repository it could not observe).
     invariants=$(jq -r '[.repos[]? | select(has("invariants"))] as $r | if ($r|length)==0 then "off" else ([$r[].invariants[] | select(.ok==false and (.skipped|not)) | .id + (if (.fix_hint_token // "") != "" then "(" + (.fix_hint_token | gsub("[ ;]+";"_")) + ")" else "" end)] | if length==0 then "ok" else "FAIL:"+join(",") end) end' "$out" 2>/dev/null || echo ERROR)
