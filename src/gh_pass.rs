@@ -288,14 +288,14 @@ impl GhPass {
     /// Count a child that used the trusted native binary, excluding it from wrapper timing.
     pub(crate) fn record_native(&self, args: &[String], elapsed: Duration) {
         self.record(args, elapsed);
-        if let Ok(mut inner) = self.inner.lock() {
-            if crate::github_read::argv::is_read_only(args) {
-                inner.wrapper.reads = inner.wrapper.reads.saturating_sub(1);
-                inner.wrapper.read_millis = inner
-                    .wrapper
-                    .read_millis
-                    .saturating_sub(elapsed.as_millis());
-            }
+        if let Ok(mut inner) = self.inner.lock()
+            && crate::github_read::argv::is_read_only(args)
+        {
+            inner.wrapper.reads = inner.wrapper.reads.saturating_sub(1);
+            inner.wrapper.read_millis = inner
+                .wrapper
+                .read_millis
+                .saturating_sub(elapsed.as_millis());
         }
     }
 
@@ -359,12 +359,15 @@ impl GhPass {
             .collect::<Vec<_>>();
         keys.sort();
         keys.dedup();
-        let mut report = GhPassReport::default();
-        report.wrapper = WrapperTimingReport {
-            reads: inner.wrapper.reads,
-            read_seconds: (inner.wrapper.read_millis / 1000) as u64,
-            writes: inner.wrapper.writes,
-            write_seconds: (inner.wrapper.write_millis / 1000) as u64,
+        let seconds = |millis: u128| u64::try_from(millis / 1000).unwrap_or(u64::MAX);
+        let mut report = GhPassReport {
+            wrapper: WrapperTimingReport {
+                reads: inner.wrapper.reads,
+                read_seconds: seconds(inner.wrapper.read_millis),
+                writes: inner.wrapper.writes,
+                write_seconds: seconds(inner.wrapper.write_millis),
+            },
+            ..GhPassReport::default()
         };
         for key in keys {
             let (calls, millis) = inner

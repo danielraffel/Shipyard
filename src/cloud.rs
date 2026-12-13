@@ -1828,12 +1828,10 @@ impl GitHubActions {
         let selected = routed.as_ref().unwrap_or(client);
         if self.native_reads
             && crate::github_read::argv::classify(args, self.repo_override.as_deref()).is_some()
-        {
-            if let Ok(command) =
+            && let Ok(command) =
                 selected.prepare_privileged_command(&self.cwd, GhSupervision::Unsupervised)
-            {
-                return Ok(command);
-            }
+        {
+            return Ok(command);
         }
         selected
             .prepare_command(
@@ -1858,14 +1856,13 @@ impl GitHubActions {
         let selected = routed.as_ref().unwrap_or(client);
         if self.native_reads
             && crate::github_read::argv::classify(args, self.repo_override.as_deref()).is_some()
-        {
-            if let Ok(command) = selected.prepare_privileged_command_with_auth_timeout(
+            && let Ok(command) = selected.prepare_privileged_command_with_auth_timeout(
                 &self.cwd,
                 GhSupervision::Unsupervised,
                 timeout,
-            ) {
-                return Ok(command);
-            }
+            )
+        {
+            return Ok(command);
         }
         selected
             .prepare_command_with_auth_timeout(
