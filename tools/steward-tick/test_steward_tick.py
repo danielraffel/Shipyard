@@ -260,7 +260,10 @@ class StewardTickArchiveTests(unittest.TestCase):
 
     def steward_prints(self, prs, rc):
         import json
-        body = json.dumps({"repos": [{"repo": "acme/repo", "prs": prs, "errors": []}]})
+        repo = {"repo": "acme/repo", "prs": prs, "errors": []}
+        if rc == 1 and any(pr.get("error") for pr in prs):
+            repo["exit_reasons"] = ["pr_errors:" + ",".join(f"#{pr['number']}" for pr in prs if pr.get("error"))]
+        body = json.dumps({"repos": [repo]})
         (self.home / "pass.json").write_text(body)
         stub = self.home / ".local" / "bin" / "shipyard"
         stub.write_text(
@@ -298,6 +301,62 @@ class StewardTickArchiveTests(unittest.TestCase):
                              {"number": 6, "error": "HTTP 503 in a policy text", "error_kind": "policy"}], rc=1)
         self.run_tick()
         self.assertIn("pr_refused=#6 read_deferred=#5", self.summary_line())
+
+    def test_no_verdict_is_waiting_approval_and_does_not_fail_the_tick(self):
+        self.steward_prints([
+            {"number": 13, "mutation": "waiting_head_approval", "blocked_on": "no_verdict",
+             "error": "needs an exact-head approval", "error_kind": "policy"},
+            {"number": 14, "mutation": "none", "blocked_on": "awaiting_review:review-verdict",
+             "error": "needs an exact-head approval", "error_kind": "policy"},
+        ], rc=1)
+        self.run_tick()
+        line = self.summary_line()
+        self.assertIn("waiting_approval=2", line)
+        self.assertIn("pr_refused=0", line)
+        self.assertIn("rc=0", line)
+
+    def test_a_repo_level_exit_reason_still_fails_the_tick(self):
+        import json
+        for reason in (None, "rate_limited", "uncertain_mutations", "cancellation_errors:42", "unclassified"):
+            body = json.dumps({"repos": [{"repo": "acme/repo", "prs": [], "errors": [],
+                                          **({"exit_reasons": [reason]} if reason else {})}]})
+            (self.home / "pass.json").write_text(body)
+            stub = self.home / ".local" / "bin" / "shipyard"
+            stub.write_text(
+                "#!/bin/bash\n"
+                "if [ \"$1\" = --version ]; then echo 'shipyard 1.0'; exit 0; fi\n"
+                f"cat '{self.home / 'pass.json'}'\nexit 1\n"
+            )
+            stub.chmod(0o755)
+            self.run_tick()
+            self.assertIn("rc=1", self.summary_line(), reason)
+
+    def test_pr_errors_exit_reason_alone_is_not_a_failed_tick(self):
+        import json
+        body = json.dumps({"repos": [{"repo": "acme/repo", "errors": [], "exit_reasons": ["pr_errors:#13"],
+                                      "prs": [{"number": 13, "mutation": "waiting_head_approval",
+                                               "blocked_on": "no_verdict", "error": "needs an exact-head approval",
+                                               "error_kind": "policy"}]}]})
+        (self.home / "pass.json").write_text(body)
+        stub = self.home / ".local" / "bin" / "shipyard"
+        stub.write_text(
+            "#!/bin/bash\n"
+            "if [ \"$1\" = --version ]; then echo 'shipyard 1.0'; exit 0; fi\n"
+            f"cat '{self.home / 'pass.json'}'\nexit 1\n"
+        )
+        stub.chmod(0o755)
+        self.run_tick()
+        self.assertIn("rc=0", self.summary_line())
+
+    def test_a_real_refusal_still_fails_the_tick(self):
+        self.steward_prints([
+            {"number": 15, "mutation": "none", "blocked_on": "held:review-verdict",
+             "error": "HOLD names this head", "error_kind": "policy"},
+        ], rc=1)
+        self.run_tick()
+        line = self.summary_line()
+        self.assertIn("pr_refused=#15", line)
+        self.assertIn("rc=1", line)
 
     def steward_prints_invariants(self, invariants):
         import json
