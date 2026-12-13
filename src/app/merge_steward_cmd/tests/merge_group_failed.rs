@@ -1059,6 +1059,55 @@ fn an_unreadable_failing_job_is_not_doomed() {
     assert!(pass.doomed(1031).is_none(), "{:?}", pass.entries);
 }
 
+/// (1996-r6-f1) A `timed_out` or `startup_failure` required context is a
+/// reported failure no job log can classify: it waits with an explicit reason
+/// and no log is read, instead of failing inside the log reader.
+#[test]
+fn a_timed_out_or_unstarted_context_waits_without_reading_a_log() {
+    for conclusion in ["timed_out", "startup_failure"] {
+        let reads = RefCell::new(Vec::new());
+        let inner = fixture_reader(&reads);
+        let swapped = |argv: &[String]| {
+            inner(argv).map(|body| {
+                if argv.join(" ").contains("/check-runs") {
+                    body.replace(
+                        "\"conclusion\":\"failure\"",
+                        &format!("\"conclusion\":\"{conclusion}\""),
+                    )
+                } else {
+                    body
+                }
+            })
+        };
+        let pass = merge_group_stall::observe(
+            &swapped,
+            &observation(required_nine()),
+            PoisonHold::On,
+            &BTreeMap::new(),
+            at("2026-12-06T05:10:30Z"),
+        );
+        assert!(
+            pass.doomed(1031).is_none(),
+            "{conclusion}: {:?}",
+            pass.entries
+        );
+        let waits = format!("{:?}", pass.entries);
+        assert!(
+            waits.contains(&format!(
+                "concluded `{conclusion}`, which no job log can show"
+            )),
+            "{conclusion}: {waits}"
+        );
+        assert!(
+            !reads
+                .borrow()
+                .iter()
+                .any(|read| read.contains("actions/jobs/")),
+            "{conclusion}: no job log is read"
+        );
+    }
+}
+
 /// (Fable 2) An outage that fails the same context on entries 2 and 3 in
 /// turn dequeues at most one: after #1031's dequeue, #1037 (now second, its
 /// group rebuilt) is capped inside the window.

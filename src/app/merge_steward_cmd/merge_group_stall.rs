@@ -1201,6 +1201,16 @@ fn vet_failed(
             "`{}` is a commit status, which has no job log to rule out an environment failure",
             failed.context
         ))
+    } else if failed.conclusion != "failure" {
+        // A job log can only explain a plain `failure`. A timeout or a
+        // workflow that never started is as likely a runner or platform
+        // fault as a defect of the group, and no log rules that out, so the
+        // entry waits (reported only) instead of reading a log that cannot
+        // be classified.
+        Some(format!(
+            "`{}` concluded `{}`, which no job log can show to be a defect rather than an environment failure; reported only",
+            failed.context, failed.conclusion
+        ))
     } else {
         match crate::environment_requeue::live_failure_environment(
             run_gh,
