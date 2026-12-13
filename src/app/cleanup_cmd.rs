@@ -2222,10 +2222,7 @@ mod retention_tests {
     }
 
     fn protected_state_dir() -> tempfile::TempDir {
-        let root =
-            crate::paths::RuntimePaths::current(crate::identity::RuntimeMode::Shipyard).state_dir;
-        fs::create_dir_all(&root).expect("protected state root");
-        tempfile::tempdir_in(root).expect("protected temp state")
+        tempfile::tempdir().expect("protected state root")
     }
 
     fn observed_phases() -> Vec<(&'static str, usize, bool)> {
@@ -2251,8 +2248,10 @@ mod retention_tests {
         );
         fs::create_dir_all(staging.join(".shipyard-retire-b")).expect("empty quarantine");
         observed_phases();
-        cleanup_retention(recovery.path(), false, LogRetentionPolicy::default())
-            .expect("recovery apply");
+        crate::writer_domain_lease::with_test_state_dir(recovery.path(), || {
+            cleanup_retention(recovery.path(), false, LogRetentionPolicy::default())
+                .expect("recovery apply");
+        });
         let recovered = observed_phases();
 
         // Scan phases: bundle, evidence, and abandoned staging file.
@@ -2263,7 +2262,10 @@ mod retention_tests {
         fs::write(scan.path().join("evidence/e.json"), "{}").expect("evidence file");
         fs::create_dir_all(scan.path().join("cleanup-staging")).expect("staging");
         fs::write(scan.path().join("cleanup-staging/abandoned.tmp"), "p").expect("tmp");
-        cleanup_retention(scan.path(), false, LogRetentionPolicy::default()).expect("scan apply");
+        crate::writer_domain_lease::with_test_state_dir(scan.path(), || {
+            cleanup_retention(scan.path(), false, LogRetentionPolicy::default())
+                .expect("scan apply");
+        });
         let scanned = observed_phases();
 
         for expected in [
@@ -2297,7 +2299,9 @@ mod retention_tests {
         fs::create_dir_all(temp.path().join("bundles")).expect("bundles");
         fs::write(temp.path().join("bundles/x.bundle"), "b").expect("bundle");
         observed_phases();
-        cleanup_retention(temp.path(), true, LogRetentionPolicy::default()).expect("dry run");
+        crate::writer_domain_lease::with_test_state_dir(temp.path(), || {
+            cleanup_retention(temp.path(), true, LogRetentionPolicy::default()).expect("dry run");
+        });
         assert!(observed_phases().is_empty());
         assert!(temp.path().join("bundles/x.bundle").exists());
     }
