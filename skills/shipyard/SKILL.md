@@ -7035,6 +7035,18 @@ steward's own `--jq` projections are evaluated (`ALLOWED_FILTERS` in
 that cannot be matched exactly (floats, integers above 2^53, an error inside
 `//`) runs through `gh` unchanged. A new filter needs an entry in the list and
 a recorded `gh` comparison in `fixtures/gh_paged_commits.json`.
+
+Reads the in-process reader does not answer still go through the `ghapp`
+wrapper, which costs about 1.8 s a call against about 0.27 s for native `gh`.
+The runner pass pins one App installation token once and sends reads that
+`github_read::argv::classify` accepts (GET REST, GraphQL without a mutation or
+subscription) to the trusted native `gh` with that token in `GH_TOKEN`. Writes,
+mutations and anything unclassified stay on `ghapp`, and a failed token pin
+leaves the whole pass on the wrapper. A read whose native `gh` then fails is
+not retried through `ghapp`. The pass summary reports wrapper and native read
+and write counts with elapsed seconds; the native count comes from
+classification, so a read that fell back to the wrapper before spawning is
+counted as native.
 # Silent PR stall classifier
 
 The steward tick includes a shadow-first `stall_classifier` pass. It reads the

@@ -61,6 +61,64 @@ pub(crate) fn classify(args: &[String], scope_repo: Option<&str>) -> Option<Clas
     classify_with(args, scope_repo, Program::parse_allowed)
 }
 
+/// Whether argv is a read-only GitHub request, independent of repository scope.
+pub(crate) fn is_read_only(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("pr") => {
+            args.get(1).map(String::as_str) == Some("view") && args.iter().any(|a| a == "--json")
+        }
+        Some("api") if args.get(1).map(String::as_str) == Some("graphql") => {
+            let query = args
+                .iter()
+                .find_map(|arg| arg.strip_prefix("query="))
+                .or_else(|| {
+                    args.windows(2)
+                        .find(|pair| {
+                            matches!(pair[0].as_str(), "-f" | "-F" | "--field" | "--raw-field")
+                        })
+                        .and_then(|pair| pair[1].strip_prefix("query="))
+                })
+                .or_else(|| {
+                    args.iter().find_map(|arg| {
+                        attached_field_value(arg).and_then(|v| v.strip_prefix("query="))
+                    })
+                });
+            query.is_some_and(|query| !query.to_ascii_lowercase().contains("mutation"))
+        }
+        Some("api") => !args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "-X" | "--method" | "-f" | "--raw-field" | "-F" | "--field" | "--input"
+            ) || is_attached_write_flag(arg)
+        }),
+        _ => false,
+    }
+}
+
+/// The value of a field flag written in one argument (`--field=k=v`,
+/// `--raw-field=k=v`, `-fk=v`, `-Fk=v`).
+fn attached_field_value(arg: &str) -> Option<&str> {
+    ["--field=", "--raw-field="]
+        .iter()
+        .find_map(|flag| arg.strip_prefix(flag))
+        .or_else(|| {
+            arg.strip_prefix("-f")
+                .or_else(|| arg.strip_prefix("-F"))
+                .filter(|value| !value.is_empty() && !value.starts_with('-'))
+        })
+}
+
+/// A method, field or body flag with its value attached (`--method=POST`,
+/// `-XPOST`, `--input=file`, `-fk=v`): the wrapper executes these as writes.
+fn is_attached_write_flag(arg: &str) -> bool {
+    arg.starts_with("--method=")
+        || arg.starts_with("--input=")
+        || attached_field_value(arg).is_some()
+        || arg
+            .strip_prefix("-X")
+            .is_some_and(|value| !value.is_empty())
+}
+
 /// [`classify`] with its own rule for which `--jq` filters may be parsed.
 pub(crate) fn classify_with(
     args: &[String],

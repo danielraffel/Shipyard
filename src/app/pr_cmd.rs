@@ -64,6 +64,9 @@ pub(super) struct PrCommandArgs {
     pub(super) fold: Vec<String>,
     /// Forwarded to `ship`: text appended to the pull request body once.
     pub(super) body_append: Option<String>,
+    /// Advisory pre-review, run after folding and trailer amends so its
+    /// footer names the head that is actually submitted.
+    pub(super) pre_review: Option<super::pre_review::PreReviewRun>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -537,6 +540,19 @@ pub(super) fn pr_command<W: Write>(
             writeln!(messages, "▸ Added trailer: {trailer}")
                 .map_err(|error| CliFailure::new(1, error.to_string()))?;
         }
+    }
+
+    // The head is final here: folding and tip-trailer amends are done, and no
+    // push, bump, pull request or body edit has happened yet.
+    if let Some(run) = args.pre_review.take() {
+        let result =
+            super::pre_review::run(&run.options, &run.config, cwd, &args.base, &mut messages)
+                .map_err(|error| CliFailure::new(1, error))?;
+        let footer = super::pre_review::footer(&result);
+        args.body_append = Some(match args.body_append.take() {
+            Some(existing) => format!("{footer}\n\n{existing}"),
+            None => footer,
+        });
     }
 
     let repo_root = git_output(cwd, &["rev-parse", "--show-toplevel"])
@@ -1712,6 +1728,7 @@ mod tests {
             explicit_arm: false,
             fold: Vec::new(),
             body_append: None,
+            pre_review: None,
         }
     }
 
@@ -2469,6 +2486,84 @@ exit 0
         let message = git_output(temp.path(), &["log", "-1", "--format=%B"]).expect("message");
         assert!(message.contains("Version-Bump: sdk=skip reason=\"manual\""));
         assert!(!message.contains("Version-Bump: sdk=patch"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_review_runs_on_the_folded_head() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let origin = root.path().join("origin.git");
+        let work = root.path().join("work");
+        git(
+            root.path(),
+            &["init", "--quiet", "--bare", origin.to_str().expect("utf8")],
+        );
+        git(
+            root.path(),
+            &[
+                "clone",
+                "--quiet",
+                origin.to_str().expect("utf8"),
+                work.to_str().expect("utf8"),
+            ],
+        );
+        for (key, value) in [
+            ("user.email", "t@example.test"),
+            ("user.name", "t"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&work, &["config", key, value]);
+        }
+        let commit = |file: &str, subject: &str| {
+            fs::write(work.join(file), "x\n").expect("write");
+            git(&work, &["add", file]);
+            git(&work, &["commit", "--quiet", "-m", subject]);
+        };
+        git(&work, &["checkout", "--quiet", "-b", "main"]);
+        commit("base.txt", "base");
+        git(&work, &["push", "--quiet", "origin", "main"]);
+        git(&work, &["checkout", "--quiet", "-b", "sibling"]);
+        commit("sibling.txt", "sibling feature");
+        git(&work, &["push", "--quiet", "origin", "sibling"]);
+        git(&work, &["checkout", "--quiet", "-b", "here", "main"]);
+        commit("here.txt", "here feature");
+        let before = git_output(&work, &["rev-parse", "HEAD"]).expect("head");
+
+        let seen = root.path().join("head-seen-by-agent");
+        let prompt = root.path().join("prompt.txt");
+        fs::write(&prompt, "review prompt\n").expect("prompt");
+        let args = PrCommandArgs {
+            fold: vec![String::from("sibling")],
+            pre_review: Some(crate::app::pre_review::PreReviewRun {
+                options: crate::app::pre_review::PreReviewOptions {
+                    prompt_path: Some(prompt),
+                    agent: Some(format!(
+                        "cat >/dev/null; git rev-parse HEAD > '{}'; echo 'verdict: APPROVE'",
+                        seen.display()
+                    )),
+                    timeout_secs: 10,
+                },
+                config: empty_config(),
+            }),
+            ..pr_args()
+        };
+        let mut output = Vec::new();
+        // Later gates fail in this bare fixture; only the order matters here.
+        let _ = pr_command(
+            args,
+            &empty_config(),
+            &work,
+            &RuntimePaths::current(crate::identity::RuntimeMode::Isolated),
+            false,
+            &mut output,
+        );
+        let folded = git_output(&work, &["rev-parse", "HEAD"]).expect("head");
+        assert_ne!(folded, before, "folding must change the head");
+        assert_eq!(
+            fs::read_to_string(&seen).expect("agent ran").trim(),
+            folded,
+            "pre-review must see the head the pull request will carry"
+        );
     }
 
     #[cfg(unix)]
