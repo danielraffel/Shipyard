@@ -5,14 +5,15 @@ description: One-shot push-a-PR — skill-sync and read-only version gate, then 
 
 Run `shipyard pr` to orchestrate the full push-a-PR flow:
 
-Pass `--pre-review` to run the configured fleet standing-review prompt against
-the local `origin/<base>...HEAD` diff before any PR side effect. A blocking
-`HOLD` stops the command; `--pre-review-advisory` records the result and
-continues. `shipyard pre-review` runs the same check without opening a PR.
-The prompt source defaults to the installed pass-runner (or a
-fleet-handbook checkout); configure `[pre_review] prompt_path`, `agent`, and
-the timeout as needed. This is an author-side check only: it never posts a
-verdict or writes `review-verdict`.
+Pass `--pre-review` for an advisory author-side check before any PR side
+effect: deterministic checks on the local `origin/<base>...HEAD` diff, plus one
+model pass with the standing-review prompt when the diff is 400 counted lines
+or fewer. Findings are printed and recorded in the PR body footer. They never
+stop the command, and a timed-out or failed agent is a printed skip. Only a
+missing prompt source fails. `shipyard pre-review` runs the same check without
+opening a PR. Configure `[pre_review] prompt_path` and `agent` in machine-global
+config; the timeout is `--pre-review-timeout`. It never posts a verdict or
+writes `review-verdict`.
 
 1. `scripts/skill_sync_check.py --mode=report` — hard-fails if a mapped path was touched without updating the corresponding `SKILL.md` (or without a `Skill-Update: skip skill=<name> reason="..."` trailer on a commit in the PR range).
 2. `scripts/version_bump_check.py --mode=report` confirms the branch does not edit the single-writer version files (dependency and feature edits in `Cargo.toml` and `Cargo.lock` pass).

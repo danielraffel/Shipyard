@@ -1131,19 +1131,19 @@ fn handle_operational_variant<W: Write>(
         }
         Command::PreReview {
             base,
-            advisory,
             prompt,
             agent,
             timeout,
         } => {
-            let config = LoadedConfig::load_from_cwd(mode, cwd)
+            // The agent command comes from machine policy only: a tracked
+            // project config must not choose what runs on the author's machine.
+            let config = LoadedConfig::load_machine_global(mode)
                 .map_err(|error| CliFailure::new(1, error.to_string()))?;
             let result = pre_review::run(
                 &pre_review::PreReviewOptions {
                     prompt_path: prompt,
                     agent,
                     timeout_secs: timeout,
-                    advisory,
                 },
                 &config,
                 cwd,
@@ -1153,9 +1153,11 @@ fn handle_operational_variant<W: Write>(
             .map_err(|error| CliFailure::new(1, error))?;
             writeln!(
                 stdout,
-                "pre-review: head={} findings={} provider={}",
+                "pre-review: head={} lines={} checks={} model={} provider={}",
                 result.head,
-                result.findings.len(),
+                result.lines,
+                result.deterministic.len(),
+                result.model.len(),
                 result.provider
             )
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
@@ -1705,7 +1707,6 @@ fn handle_pr_variant<W: Write>(
         fold,
         body_append,
         pre_review,
-        pre_review_advisory,
         pre_review_prompt,
         pre_review_agent,
         pre_review_timeout,
@@ -1735,15 +1736,16 @@ fn handle_pr_variant<W: Write>(
     let config = LoadedConfig::load_from_cwd(mode, cwd)
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
     let pre_review_result = if pre_review {
+        let machine_config = LoadedConfig::load_machine_global(mode)
+            .map_err(|error| CliFailure::new(1, error.to_string()))?;
         Some(
             pre_review::run(
                 &pre_review::PreReviewOptions {
                     prompt_path: pre_review_prompt,
                     agent: pre_review_agent,
                     timeout_secs: pre_review_timeout,
-                    advisory: pre_review_advisory,
                 },
-                &config,
+                &machine_config,
                 cwd,
                 &base,
                 stdout,

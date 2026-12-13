@@ -1165,12 +1165,10 @@ pub(super) enum Command {
         /// the text from a file. Re-running with the same text changes nothing.
         #[arg(long = "body-append", value_name = "TEXT|@FILE")]
         body_append: Option<String>,
-        /// Run the standing reviewer locally before opening the pull request.
+        /// Run the advisory pre-review (deterministic checks plus one model
+        /// pass on diffs of 400 lines or fewer) before opening the pull request.
         #[arg(long = "pre-review")]
         pre_review: bool,
-        /// Print pre-review findings but continue to open the pull request.
-        #[arg(long = "pre-review-advisory", requires = "pre_review")]
-        pre_review_advisory: bool,
         /// Override the pass-runner prompt source.
         #[arg(long = "pre-review-prompt", requires = "pre_review")]
         pre_review_prompt: Option<PathBuf>,
@@ -1185,13 +1183,11 @@ pub(super) enum Command {
         )]
         pre_review_timeout: u64,
     },
-    /// Run the standing reviewer against the local diff without opening a PR.
+    /// Run the advisory pre-review against the local diff without opening a PR.
     #[command(name = "pre-review")]
     PreReview {
         #[arg(long, default_value = "main")]
         base: String,
-        #[arg(long)]
-        advisory: bool,
         #[arg(long)]
         prompt: Option<PathBuf>,
         #[arg(long)]
