@@ -39,8 +39,6 @@ pub mod base_health;
 pub mod boot_identity;
 /// Remote branch creation and branch-protection application.
 pub mod branch;
-/// Durable repeated-action circuit breaker used by steward and repair lanes.
-pub mod breaker;
 /// Bundle transfer command construction and path normalization.
 pub mod bundle;
 /// VM-slot-aware macOS capacity accounting across host-class members.

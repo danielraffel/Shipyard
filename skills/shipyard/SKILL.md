@@ -7073,15 +7073,3 @@ unowned red CI, HOLD loops, and merged stack bases. Actions default to `shadow`;
 an explicit `SHIPYARD_STALL_CLASSIFIER_<CLASS>=apply` records a repair dispatch
 locally. The classifier never runs PR code or performs admission, review, queue,
 merge or verdict writes. See `docs/stall-classifier.md`.
-
-# Durable circuit breaker: `shipyard breaker`
-
-`shipyard breaker check|list|clear` keeps a durable record of repeated action
-signatures (for example the same ejection reason) so steward and repair lanes
-stop repeating an action that keeps failing. `check` reads `alerts.jsonl` from
-the state directory (or `--alerts`), opens a breaker for any signature and scope
-with three alerts in 24 hours, five in 7 days, or two unrelated PRs in 7 days,
-and writes one file per breaker under `breaker/`. A malformed alerts line fails
-the whole check rather than being skipped. The default mode is `shadow`: it
-records and reports and exits 0. `--mode enforce` exits 3 when any breaker is
-open. `clear` refuses a signature and scope that has no open breaker.

@@ -135,12 +135,24 @@ pub(super) struct State {
     /// Flake re-enqueues taken, keyed `repo#pr@head`: one per head, ever.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) requeued: BTreeMap<String, Receipt>,
-    /// Signatures whose breaker tripped, keyed [`issue_key`].
+    /// Every open breaker: a flake signature's, keyed [`issue_key`], and a
+    /// repeated failure's ([`breaker`]), keyed [`breaker::key`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) tripped: BTreeMap<String, Trip>,
-    /// The root-cause issue per signature, keyed [`issue_key`].
+    /// The issue per signature or breaker, keyed as in `tripped`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) issues: BTreeMap<String, IssueRecord>,
+    /// Failures the breaker counts ([`breaker`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) alerts: Vec<breaker::Alert>,
+    /// Breakers cleared by closing their issue, keyed [`breaker::key`]:
+    /// only failures after the clear count again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) acks: BTreeMap<String, breaker::Ack>,
+    /// This pass only: what the breaker would have blocked, and failures
+    /// it could not count. Never persisted.
+    #[serde(skip)]
+    pub(super) breaker_pass: Vec<breaker::Block>,
     /// This pass's decisions, reported and dropped. Never persisted.
     #[serde(skip)]
     pub(super) pass: Vec<Decision>,
@@ -158,6 +170,8 @@ impl State {
             && self.requeued.is_empty()
             && self.tripped.is_empty()
             && self.issues.is_empty()
+            && self.alerts.is_empty()
+            && self.acks.is_empty()
     }
 }
 
@@ -241,6 +255,9 @@ pub(super) struct Trip {
     /// The second ejection's signature could not be read: tripped closed.
     #[serde(default)]
     pub(super) unread: bool,
+    /// The [`breaker`] rule that opened it; `None` for a flake re-ejection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) rule: Option<String>,
 }
 
 impl Trip {
@@ -334,6 +351,8 @@ pub(crate) struct RepoStatus {
     /// Signatures the breaker sweep could not check this pass, and why.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) breaker_unread: Vec<String>,
+    /// Repeated failures ([`breaker`]).
+    pub(super) breaker: breaker::Status,
 }
 
 /// The signature of a classifier verdict, when it has one: every failing
@@ -567,13 +586,17 @@ pub(super) fn receipt_key(repo: &str, pr: u64, head: &str) -> String {
 /// The key of one signature (issue and breaker): the repository and a
 /// digest of the signature, so the marker never carries a test name.
 pub(super) fn issue_key(repo: &str, signature: &str) -> String {
+    format!("{}|{}", repo.to_ascii_lowercase(), digest(signature))
+}
+
+/// The first 8 bytes of a signature's SHA-256, in hex.
+fn digest(signature: &str) -> String {
     let digest = Sha256::digest(signature.as_bytes());
-    let hex = digest.iter().take(8).fold(String::new(), |mut hex, byte| {
+    digest.iter().take(8).fold(String::new(), |mut hex, byte| {
         use std::fmt::Write as _;
         let _ = write!(hex, "{byte:02x}");
         hex
-    });
-    format!("{}|{hex}", repo.to_ascii_lowercase())
+    })
 }
 
 /// The other pull requests whose heads the same signature ejected, from a
@@ -839,6 +862,7 @@ fn trip_on_second_ejection(state: &mut State, this: &Sighting, key: &str) {
             head: this.head.clone(),
             at: this.at.clone(),
             unread: false,
+            rule: None,
         });
 }
 
@@ -995,6 +1019,7 @@ pub(super) fn sweep(
                 head: head.clone(),
                 at: removal.at.clone().unwrap_or_default(),
                 unread,
+                rule: None,
             });
         }
     }
@@ -1192,6 +1217,7 @@ fn prune(state: &mut State, now: DateTime<Utc>) {
     state
         .issues
         .retain(|_, issue| time(&issue.at).is_some_and(|at| at >= floor));
+    breaker::prune(state, now);
 }
 
 /// One flake signature in this repository: its sightings, every one
@@ -1258,11 +1284,13 @@ pub(super) fn finish(
             .filter(|(key, _)| key.starts_with(&format!("{}|", repo.to_ascii_lowercase())))
             .map(|(_, why)| why.clone())
             .collect(),
+        breaker: breaker::Status::default(),
     };
+    prune(state, now);
+    status.breaker = breaker::finish(run_gh, repo, state, apply, now);
     if policy.mode == FlakeMode::Off {
         return status;
     }
-    prune(state, now);
     let window = Duration::hours(i64::from(policy.window_hours));
     let mut open_issues: OpenIssues = None;
     for class in classes(state, repo, window) {
@@ -1634,6 +1662,8 @@ pub(super) fn green_base(checks: &[&str]) -> RepoPoison {
         red_everywhere: BTreeMap::new(),
     }
 }
+
+pub(super) mod breaker;
 
 #[cfg(test)]
 mod tests;

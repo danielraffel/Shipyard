@@ -822,6 +822,35 @@ dwell acts already apply (`[auto_merge.dwell] act = "apply"`).
   `"retry_later"` for six hours) and never routed around; the
   `flake_root_cause` record is the coordinator's copy either way.
 
+### Failure breaker: the same failure, again and again
+
+Each same-head ejection the steward reads is counted under its failure
+signature: every failing required check with the tests its failing steps
+named, or the environment or interruption signature a step printed. The
+same ejection read on later passes counts once, and a removal dated more
+than 10 minutes ahead of the steward's clock is refused. A signature's
+breaker opens at 3 ejections within 24 hours, 5 within 7 days, or ejections
+of 3 different pull requests within 7 days.
+
+The breaker shares the flake class's ledger section and its `tripped` map,
+so the steward reads one store. An open breaker is listed in the repository
+report under `flake_requeue.breaker.open` (signature, rule, opened time,
+pull requests, issue), counted on the `summary.log` line, and, on an
+applying pass, filed as one issue per signature, found again by a marker on
+its last line. Closing that issue clears the breaker: the steward records
+the close time and reason, and only ejections after the close count again.
+An issue that cannot be read keeps the breaker open.
+
+It runs in shadow. When the steward is about to re-enqueue an ejected head
+(the classifier's one retry or the flake re-enqueue) and the head's
+signature has an open breaker, the report lists `would_block`; when the
+signature could not be read, `would_block_unread`. Nothing is blocked yet.
+
+| Where | What it shows |
+|---|---|
+| repository report `flake_requeue.breaker` | `mode` (`shadow`), `open`, `cleared` (this pass), `would_block` (`would_block`, `would_block_unread`, or `uncounted` for an ejection whose removal time was missing or ahead of the clock) |
+| `summary.log` | `breaker=open:<n>,would_block:<n>,uncounted:<n>,cleared:<n>`, each part only when non-zero, and the token only when one is |
+
 ## When the base itself is red: land the fix first
 
 When a required check is broken on the base, every merge group formed on top

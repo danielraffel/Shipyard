@@ -785,6 +785,7 @@ fn a_tripped_breaker_is_added_to_the_issue() {
             head: "b".repeat(40),
             at: "2026-11-13T22:50:00Z".to_owned(),
             unread: false,
+            rule: None,
         },
     );
     let gh = FakeGh::new("");
