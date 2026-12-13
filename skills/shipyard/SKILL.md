@@ -7073,3 +7073,15 @@ unowned red CI, HOLD loops, and merged stack bases. Actions default to `shadow`;
 an explicit `SHIPYARD_STALL_CLASSIFIER_<CLASS>=apply` records a repair dispatch
 locally. The classifier never runs PR code or performs admission, review, queue,
 merge or verdict writes. See `docs/stall-classifier.md`.
+
+# CI triage records: `shipyard::triage`
+
+`triage::build` turns deterministic evidence (runner, bounded log tail, whether
+the same job failed on the base branch, how many PRs share the signature) into a
+`ci.triage/v1` record with a class and an advisory action. A model suggestion
+may fill in owner and failing line but never chooses the class or permits an
+action: a suggested class that differs from the deterministic one escalates, and
+a rerun of an infrastructure or host failure needs either no runner with a
+known infrastructure signature or corroboration from the base branch or two
+other PRs. The record authorizes no GitHub write. `triage::scoreboard` counts
+per-class agreement between predicted and later-observed classes.

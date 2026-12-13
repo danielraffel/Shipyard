@@ -13,11 +13,17 @@ pub const SCHEMA: &str = "ci.triage/v1";
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Class {
+    /// A failure the pull request itself caused.
     Pr,
+    /// The same job already failed on the base branch.
     MainBreak,
+    /// A transient infrastructure failure.
     InfraFlaky,
+    /// A runner or host problem.
     Host,
+    /// A gate or policy refusal.
     GatePolicy,
+    /// A job that ran out of time.
     Timeout,
 }
 
@@ -25,49 +31,73 @@ pub enum Class {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
+    /// Send the failure to a repair lane.
     RouteRepair,
+    /// Rerun the same head.
     SameHeadRerun,
+    /// Re-enter the pull request.
     Reentry,
+    /// Quarantine the pull request.
     Quarantine,
+    /// Hand the failure to a human or the lead.
     Escalate,
 }
 
 /// Deterministic facts assembled from the job, runner, and bounded log tail.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Evidence {
+    /// Runner that ran the job, when known.
     pub runner: Option<String>,
+    /// Bounded tail of the job log.
     pub log_tail: String,
+    /// The same job failed on the base branch recently.
     pub main_same_job_failed_recently: bool,
+    /// Pull requests with this failure signature in the last 24 hours.
     pub same_signature_prs_24h: u32,
+    /// The base tip is green.
     pub base_tip_green: bool,
 }
 
 /// Advisory model output. It cannot supply evidence or an action.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ModelSuggestion {
+    /// Suggested class.
     pub class: Option<Class>,
+    /// Suggested owner.
     pub owner: Option<String>,
+    /// Suggested failing line.
     pub failing_line: Option<String>,
 }
 
 /// Durable triage result.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Record {
+    /// Schema identifier, always [`SCHEMA`].
     pub schema: String,
+    /// Deterministic class.
     pub class: Class,
+    /// Advisory action.
     pub action: Action,
+    /// Owner suggested by the model.
     pub owner: Option<String>,
+    /// Failing line suggested by the model.
     pub failing_line: Option<String>,
+    /// Name of the deterministic rule that chose the class.
     pub deterministic_rule: String,
+    /// A model suggestion was supplied.
     pub model_used: bool,
+    /// Model endpoint used, or why none was.
     pub endpoint: String,
 }
 
 /// One class's rolling agreement numerator and denominator.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct Score {
+    /// Class scored.
     pub class: Class,
+    /// Predictions later confirmed.
     pub agreed: u32,
+    /// Predictions made.
     pub total: u32,
 }
 
@@ -116,8 +146,9 @@ pub fn scoreboard(rows: &[(Class, Class)]) -> Vec<Score> {
                 .collect();
             Score {
                 class,
-                agreed: matching.iter().filter(|(_, later)| *later == class).count() as u32,
-                total: matching.len() as u32,
+                agreed: u32::try_from(matching.iter().filter(|(_, later)| *later == class).count())
+                    .unwrap_or(u32::MAX),
+                total: u32::try_from(matching.len()).unwrap_or(u32::MAX),
             }
         })
         .collect()
@@ -197,5 +228,18 @@ mod tests {
         let record = build(&evidence, None);
         assert_eq!(record.class, Class::InfraFlaky);
         assert_eq!(record.action, Action::SameHeadRerun);
+    }
+    #[test]
+    fn scoreboard_counts_agreement_per_predicted_class() {
+        let rows = [
+            (Class::Pr, Class::Pr),
+            (Class::Pr, Class::MainBreak),
+            (Class::InfraFlaky, Class::InfraFlaky),
+        ];
+        let board = scoreboard(&rows);
+        let pr = board.iter().find(|s| s.class == Class::Pr).unwrap();
+        assert_eq!((pr.agreed, pr.total), (1, 2));
+        let host = board.iter().find(|s| s.class == Class::Host).unwrap();
+        assert_eq!((host.agreed, host.total), (0, 0));
     }
 }
