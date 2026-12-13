@@ -156,6 +156,74 @@ impl<'a> GitHubReleaseAuthorityVerifier<'a> {
         run(&mut command, "fleet alert issue").map(|_| ())
     }
 
+    pub(super) fn open_alert_issues(&self) -> Result<Vec<(u64, String)>, String> {
+        let repository = release_repository()?;
+        let mut search = self.command()?;
+        search
+            .args([
+                "api",
+                "-X",
+                "GET",
+                "search/issues",
+                "-f",
+                &format!("q=repo:{repository} is:issue is:open in:title \"fleet-reconcile:\""),
+                "-f",
+                "per_page=100",
+            ])
+            .stdin(Stdio::null());
+        let output = run(&mut search, "fleet stale alert search")?;
+        let found: Value = serde_json::from_slice(&output.stdout)
+            .map_err(|error| format!("issue search returned invalid JSON: {error}"))?;
+        if found.get("incomplete_results").and_then(Value::as_bool) == Some(true) {
+            return Err("issue search returned incomplete results".to_owned());
+        }
+        let items = found
+            .get("items")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "issue search response had no items".to_owned())?;
+        if found.get("total_count").and_then(Value::as_u64) > Some(items.len() as u64) {
+            return Err("issue search matched more issues than one page returned".to_owned());
+        }
+        Ok(items
+            .iter()
+            .filter(|issue| issue.get("pull_request").is_none())
+            .filter_map(|issue| {
+                Some((
+                    issue.get("number")?.as_u64()?,
+                    issue.get("title")?.as_str()?.to_owned(),
+                ))
+            })
+            .collect())
+    }
+
+    pub(super) fn close_alert_issue(&self, number: u64, comment: &str) -> Result<(), String> {
+        let repository = release_repository()?;
+        let mut comment_command = self.command()?;
+        comment_command
+            .args([
+                "api",
+                "-X",
+                "POST",
+                &format!("repos/{repository}/issues/{number}/comments"),
+                "-f",
+                &format!("body={comment}"),
+            ])
+            .stdin(Stdio::null());
+        run(&mut comment_command, "fleet stale alert comment")?;
+        let mut close_command = self.command()?;
+        close_command
+            .args([
+                "api",
+                "-X",
+                "PATCH",
+                &format!("repos/{repository}/issues/{number}"),
+                "-f",
+                "state=closed",
+            ])
+            .stdin(Stdio::null());
+        run(&mut close_command, "fleet stale alert close").map(|_| ())
+    }
+
     fn download_asset(&self, asset: &ObservedAsset) -> Result<DownloadedAsset, String> {
         let endpoint = format!(
             "repos/{}/releases/assets/{}",

@@ -2631,6 +2631,7 @@ fn fleet_update_apply_refuses_while_another_rollout_holds_the_lock() {
         lagging_only: true,
         skip_canary_smoke: false,
         clear_host: None,
+        close_stale: false,
     };
     let mut output = Vec::new();
     let error = fleet_update_command(
@@ -2650,6 +2651,59 @@ fn fleet_update_apply_refuses_while_another_rollout_holds_the_lock() {
     );
     assert!(output.is_empty(), "nothing was planned or touched");
     drop(held);
+}
+
+#[test]
+fn filed_alert_becomes_stale_after_ledger_condition_is_cleared() {
+    let tag = "v0.209.0";
+    let title = fleet_state::alert_title(tag);
+    let issues = vec![(17, title.clone())];
+    let mut ledger = fleet_state::RolloutLedger::default();
+    ledger.tags.insert(
+        tag.to_owned(),
+        fleet_state::TagRecord {
+            terminal: Some("rollback failed on m5: host unreachable".to_owned()),
+        },
+    );
+    assert!(
+        stale_alerts(issues.clone(), &ledger)
+            .expect("valid alert title")
+            .is_empty()
+    );
+    ledger.tags.remove(tag);
+    assert_eq!(
+        stale_alerts(issues, &ledger).expect("valid alert title"),
+        vec![(17, tag.to_owned())]
+    );
+}
+
+#[test]
+fn still_present_alert_stays_open_and_dedupe_title_is_unchanged() {
+    let tag = "v0.209.0";
+    let title = fleet_state::alert_title(tag);
+    let mut ledger = fleet_state::RolloutLedger::default();
+    ledger.quarantined.insert(
+        "m5".to_owned(),
+        fleet_state::Quarantine {
+            tag: tag.to_owned(),
+            reason: "host unreachable".to_owned(),
+            since: chrono::Utc::now(),
+        },
+    );
+    assert!(
+        stale_alerts(vec![(17, title.clone())], &ledger)
+            .expect("valid alert title")
+            .is_empty()
+    );
+    let found = serde_json::json!({
+        "incomplete_results": false,
+        "items": [{"number": 17, "title": title, "state": "open"}]
+    });
+    assert_eq!(
+        release_authority::existing_alert_issue(&found, &fleet_state::alert_title(tag)),
+        Ok(Some(17))
+    );
+    assert!(stale_alerts(vec![(18, "fleet-reconcile: malformed".to_owned())], &ledger).is_err());
 }
 
 #[test]
@@ -3336,4 +3390,19 @@ fn the_canary_is_the_first_host_that_can_be_smoked() {
     };
     apply_plans(&plans, &[], "v0.137.0", true, &mut Vec::new(), &mut ops).expect("rollout");
     assert_eq!(ops.smoked, ["m1", "m3"]);
+}
+
+#[test]
+fn a_host_without_a_ledger_cannot_declare_alerts_cleared() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let err = fleet_state::read_existing_ledger(dir.path()).expect_err("no ledger");
+    assert!(err.contains("no fleet rollout ledger"), "{err}");
+    let path = fleet_state::ledger_path(dir.path());
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        &path,
+        serde_json::to_string(&fleet_state::RolloutLedger::default()).expect("json"),
+    )
+    .expect("write ledger");
+    assert!(fleet_state::read_existing_ledger(dir.path()).is_ok());
 }
