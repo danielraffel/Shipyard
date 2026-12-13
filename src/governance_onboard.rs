@@ -68,6 +68,7 @@ on:
     types: [completed]
   check_run:
     types: [completed]
+  merge_group:
 
 permissions:
   contents: read
