@@ -71,6 +71,7 @@ mod pr_cmd;
 mod pr_status_cmd;
 mod pr_watch_cmd;
 mod pr_watch_rules_cmd;
+mod pre_review;
 mod profile_apply_cmd;
 mod quarantine_cmd;
 mod queue_cmd;
@@ -1109,6 +1110,7 @@ where
         .unwrap_or_else(|| current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_operational_variant<W: Write>(
     command: Command,
     mode: RuntimeMode,
@@ -1126,6 +1128,40 @@ fn handle_operational_variant<W: Write>(
         }
         command @ Command::Pr { .. } => {
             handle_pr_variant(command, mode, cwd, runtime_paths, json, stdout)
+        }
+        Command::PreReview {
+            base,
+            prompt,
+            agent,
+            timeout,
+        } => {
+            // The agent command comes from machine policy only: a tracked
+            // project config must not choose what runs on the author's machine.
+            let config = LoadedConfig::load_machine_global(mode)
+                .map_err(|error| CliFailure::new(1, error.to_string()))?;
+            let result = pre_review::run(
+                &pre_review::PreReviewOptions {
+                    prompt_path: prompt,
+                    agent,
+                    timeout_secs: timeout,
+                },
+                &config,
+                cwd,
+                &base,
+                stdout,
+            )
+            .map_err(|error| CliFailure::new(1, error))?;
+            writeln!(
+                stdout,
+                "pre-review: head={} lines={} checks={} model={} provider={}",
+                result.head,
+                result.lines,
+                result.deterministic.len(),
+                result.model.len(),
+                result.provider
+            )
+            .map_err(|error| CliFailure::new(1, error.to_string()))?;
+            Ok(ExitCode::SUCCESS)
         }
         command @ Command::Cloud { .. } => {
             handle_cloud_variant(command, mode, cwd, &runtime_paths.state_dir, json, stdout)
@@ -1633,6 +1669,7 @@ fn handle_ship_variant<W: Write>(
     )
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_pr_variant<W: Write>(
     command: Command,
     mode: RuntimeMode,
@@ -1669,6 +1706,10 @@ fn handle_pr_variant<W: Write>(
         arm,
         fold,
         body_append,
+        pre_review,
+        pre_review_prompt,
+        pre_review_agent,
+        pre_review_timeout,
     } = command
     else {
         unreachable!("pr variant required")
@@ -1694,6 +1735,19 @@ fn handle_pr_variant<W: Write>(
         .map_err(|error| CliFailure::new(2, error))?;
     let config = LoadedConfig::load_from_cwd(mode, cwd)
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    let pre_review = if pre_review {
+        Some(pre_review::PreReviewRun {
+            options: pre_review::PreReviewOptions {
+                prompt_path: pre_review_prompt,
+                agent: pre_review_agent,
+                timeout_secs: pre_review_timeout,
+            },
+            config: LoadedConfig::load_machine_global(mode)
+                .map_err(|error| CliFailure::new(1, error.to_string()))?,
+        })
+    } else {
+        None
+    };
     pr_command(
         PrCommandArgs {
             base,
@@ -1725,6 +1779,7 @@ fn handle_pr_variant<W: Write>(
             explicit_arm: arm,
             fold,
             body_append,
+            pre_review,
         },
         &config,
         cwd,
