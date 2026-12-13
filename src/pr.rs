@@ -474,6 +474,29 @@ pub fn create_pr(
     get_pr_status_with_client(&client, cwd, gh_command, &selector)
 }
 
+/// Close a pull request with a comment saying why.
+pub(crate) fn close_pr(
+    config: &LoadedConfig,
+    cwd: &Path,
+    gh_command: Option<&Path>,
+    selector: &str,
+    comment: &str,
+) -> Result<(), PrError> {
+    let client = gh_client(config)?;
+    let output = gh(&client, cwd, gh_command)?
+        .args(["pr", "close", selector, "--comment", comment])
+        .output()
+        .map_err(|error| PrError::new(format!("gh pr close failed to start: {error}")))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(PrError::new(format!(
+            "gh pr close failed: {}",
+            stderr_or_stdout(&output)
+        )))
+    }
+}
+
 /// Return normalized PR metadata for a PR selector.
 pub fn get_pr_status(
     config: &LoadedConfig,

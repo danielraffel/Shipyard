@@ -331,8 +331,16 @@ fn run_pr_patch_check_through_pr_command(
     refusal_flags: &[&str],
 ) -> (Result<ExitCode, super::CliFailure>, bool, String) {
     let mut stdout = Vec::new();
-    let (code, created) =
-        run_pr_patch_check_inner(files, refusal_flags, true, false, true, "", &mut stdout);
+    let (code, created) = run_pr_patch_check_inner(
+        files,
+        refusal_flags,
+        true,
+        false,
+        true,
+        "",
+        BranchRace::None,
+        &mut stdout,
+    );
     (code, created, String::from_utf8(stdout).expect("UTF-8"))
 }
 
@@ -344,11 +352,31 @@ fn run_pr_patch_check_with_output(
     remote_drifts: bool,
     stdout: &mut impl std::io::Write,
 ) -> (Result<ExitCode, super::CliFailure>, bool) {
-    run_pr_patch_check_inner(files, refusal_flags, json, remote_drifts, false, "", stdout)
+    run_pr_patch_check_inner(
+        files,
+        refusal_flags,
+        json,
+        remote_drifts,
+        false,
+        "",
+        BranchRace::None,
+        stdout,
+    )
 }
 
 #[cfg(unix)]
-#[allow(clippy::too_many_lines)]
+/// A force-push to the pushed branch landing at a chosen moment.
+#[derive(Clone, Copy, PartialEq)]
+enum BranchRace {
+    None,
+    /// After the carried-commit guard read the compare, before creation.
+    BeforeCreate,
+    /// While `gh pr create` runs, so only the created PR's head shows it.
+    DuringCreate,
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_pr_patch_check_inner(
     files: Option<Vec<serde_json::Value>>,
     refusal_flags: &[&str],
@@ -356,6 +384,7 @@ fn run_pr_patch_check_inner(
     remote_drifts: bool,
     through_pr_command: bool,
     base_policy_toml: &str,
+    race: BranchRace,
     stdout: &mut impl std::io::Write,
 ) -> (Result<ExitCode, super::CliFailure>, bool) {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -380,6 +409,40 @@ fn run_pr_patch_check_inner(
     } else {
         (head, String::new())
     };
+    let raced = if race == BranchRace::None {
+        String::new()
+    } else {
+        super::test_support::git(&["commit", "-q", "--allow-empty", "-m", "Raced"], &repo);
+        let raced = git_capture(&["rev-parse", "HEAD"], &repo);
+        super::test_support::git(&["push", "origin", "HEAD:refs/heads/raced"], &repo);
+        super::test_support::git(&["reset", "--hard", &compare_head], &repo);
+        raced
+    };
+    let move_branch = format!(
+        "git --git-dir='{}' update-ref refs/heads/feature/test {raced} || exit 8",
+        remote.display()
+    );
+    let (after_compare, during_create) = match race {
+        BranchRace::None => (String::new(), String::new()),
+        BranchRace::BeforeCreate => (move_branch, String::new()),
+        BranchRace::DuringCreate => (String::new(), move_branch),
+    };
+    // A readable, clean carried-commit answer, so the race alone decides the
+    // outcome; without a race the guard stays unreadable.
+    let guard_case = if race == BranchRace::None {
+        String::new()
+    } else {
+        format!(
+            "'api repos/o/r/compare/main...{compare_head}?per_page=100&page=1')\n        {after_compare}\n        printf '%s' '{{\"total\":0,\"shas\":[]}}' ;;"
+        )
+    };
+    let guard_case = guard_case.as_str();
+    let closed = temp.path().join("closed");
+    let view_head = if race == BranchRace::DuringCreate {
+        raced.clone()
+    } else {
+        compare_head.clone()
+    };
     fake_pr_origin(&repo, &remote, &temp.path().join("fake-ssh"));
     let compare = temp.path().join("compare.json");
     if let Some(files) = files {
@@ -402,12 +465,16 @@ case "$1 $2" in
     'api repos/o/r/compare/main...{compare_head}?per_page=1&page=1')
         test "$(git --git-dir='{remote}' rev-parse refs/heads/feature/test)" = '{compare_head}' || exit 9
         cat '{compare}' ;;
+    {guard_case}
     'pr list')
         {drift}
         echo '[]' ;;
     'pr create')
         touch '{created}'
+        {during_create}
         echo 'https://github.com/o/r/pull/88' ;;
+    'pr close')
+        touch '{closed}' ;;
     'pr view') echo '{snapshot}' ;;
     *) echo "unexpected gh args: $@" >&2; exit 2 ;;
 esac
@@ -415,11 +482,12 @@ esac
             remote = remote.display(),
             created = created.display(),
             compare = compare.display(),
+            closed = closed.display(),
             base_policy_toml = base_policy_toml,
             snapshot = serde_json::json!({
                 "number": 88, "url": "https://github.com/o/r/pull/88",
                 "title": "New PR", "state": "OPEN", "headRefName": "feature/test",
-                "headRefOid": compare_head, "baseRefName": "main",
+                "headRefOid": view_head, "baseRefName": "main",
             }),
         ),
     );
@@ -750,6 +818,7 @@ fn the_implicit_stack_guard_refuses_after_the_push_and_before_creation_when_it_c
         false,
         false,
         "[auto_merge]\narm_requires_head_approval = true\nreviewer_identities = [\"someone\"]\n",
+        BranchRace::None,
         &mut stdout,
     );
     let error = code.expect_err("an unreadable guard refuses");
@@ -761,6 +830,63 @@ fn the_implicit_stack_guard_refuses_after_the_push_and_before_creation_when_it_c
     );
     assert!(error.message.contains("No pull request was created"));
     assert!(!created, "the PR create call must never happen");
+}
+
+/// A force-push landing after the carried-commit guard read its compare but
+/// before creation must not let the new head through: nothing is created.
+#[test]
+#[cfg(unix)]
+fn a_branch_moved_after_the_guard_creates_no_pull_request() {
+    let mut stdout = Vec::new();
+    let (code, created) = run_pr_patch_check_inner(
+        Some(compare_patch_fixture()),
+        &[],
+        true,
+        false,
+        false,
+        "[auto_merge]\narm_requires_head_approval = true\nreviewer_identities = [\"someone\"]\n",
+        BranchRace::BeforeCreate,
+        &mut stdout,
+    );
+    let error = code.expect_err("a moved branch refuses");
+    assert_eq!(error.code, 2);
+    assert!(error.message.contains("moved from"), "{}", error.message);
+    assert!(error.message.contains("No pull request was created"));
+    assert!(!created, "the PR create call must never happen");
+}
+
+/// A force-push landing while creation runs is caught by the created PR's own
+/// head, and that PR is closed rather than left to carry an unchecked head.
+#[test]
+#[cfg(unix)]
+fn a_branch_moved_during_creation_closes_the_created_pull_request() {
+    let mut stdout = Vec::new();
+    let (code, created) = run_pr_patch_check_inner(
+        Some(compare_patch_fixture()),
+        &[],
+        true,
+        false,
+        false,
+        "[auto_merge]\narm_requires_head_approval = true\nreviewer_identities = [\"someone\"]\n",
+        BranchRace::DuringCreate,
+        &mut stdout,
+    );
+    let error = code.expect_err("a head that differs from the checked one refuses");
+    assert_eq!(error.code, 2);
+    assert!(
+        error.message.contains("not the checked"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("it has been closed"),
+        "{}",
+        error.message
+    );
+    assert!(
+        created,
+        "creation ran, so the close is what protects the head"
+    );
 }
 
 /// Control: with approval not required, the same flow creates the pull request.
