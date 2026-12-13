@@ -1203,15 +1203,21 @@ fn prune(state: &mut State, now: DateTime<Utc>) {
     state
         .requeued
         .retain(|_, receipt| time(&receipt.at).is_some_and(|at| at >= floor));
-    // A failure breaker (`rule`) closes in `breaker::finish` once its rule
-    // lapses, so its opened time is kept however long that takes.
+    breaker::prune(state, now);
+    // A failure breaker whose rule still holds keeps its opened time; one
+    // that lapsed in a repository that no longer runs ages out like a flake.
+    let holding = state
+        .tripped
+        .iter()
+        .filter(|(key, trip)| trip.rule.is_some() && breaker::rule(state, key, now).is_some())
+        .map(|(key, _)| key.clone())
+        .collect::<BTreeSet<_>>();
     state
         .tripped
-        .retain(|_, trip| trip.rule.is_some() || time(&trip.at).is_some_and(|at| at >= floor));
+        .retain(|key, trip| holding.contains(key) || time(&trip.at).is_some_and(|at| at >= floor));
     state
         .issues
         .retain(|_, issue| time(&issue.at).is_some_and(|at| at >= floor));
-    breaker::prune(state, now);
 }
 
 /// One flake signature in this repository: its sightings, every one

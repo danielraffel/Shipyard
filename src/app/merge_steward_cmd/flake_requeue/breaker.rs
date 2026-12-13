@@ -3,7 +3,7 @@
 //! ([`key`]) so it never reads as a flake `repo|digest` key. Shadow only:
 //! it reports what it would block and blocks nothing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};

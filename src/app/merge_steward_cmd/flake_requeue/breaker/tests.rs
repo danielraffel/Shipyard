@@ -321,7 +321,8 @@ fn an_open_breaker_is_reported_until_its_rule_lapses() {
 }
 
 /// A breaker whose rule still holds survives the flake class's 30-day prune
-/// with its opened time.
+/// with its opened time; a lapsed one no pass closes (another repository's)
+/// ages out with it.
 #[test]
 fn a_long_open_breaker_survives_the_flake_prune() {
     let mut state = State::default();
@@ -335,6 +336,11 @@ fn a_long_open_breaker_survives_the_flake_prune() {
         .expect("open")
         .at
         .clone_from(&opened);
+    let gone = key("other/repo", EJECTION, SIG);
+    let mut trip = state.tripped[&k()].clone();
+    trip.at.clone_from(&opened);
+    state.tripped.insert(gone.clone(), trip);
     super::super::prune(&mut state, now());
     assert_eq!(state.tripped.get(&k()).map(|trip| &trip.at), Some(&opened));
+    assert!(!state.tripped.contains_key(&gone), "a lapsed breaker stuck");
 }
