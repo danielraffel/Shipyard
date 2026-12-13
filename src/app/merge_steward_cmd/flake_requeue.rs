@@ -1203,9 +1203,11 @@ fn prune(state: &mut State, now: DateTime<Utc>) {
     state
         .requeued
         .retain(|_, receipt| time(&receipt.at).is_some_and(|at| at >= floor));
+    // A failure breaker (`rule`) closes in `breaker::finish` once its rule
+    // lapses, so its opened time is kept however long that takes.
     state
         .tripped
-        .retain(|_, trip| time(&trip.at).is_some_and(|at| at >= floor));
+        .retain(|_, trip| trip.rule.is_some() || time(&trip.at).is_some_and(|at| at >= floor));
     state
         .issues
         .retain(|_, issue| time(&issue.at).is_some_and(|at| at >= floor));

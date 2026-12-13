@@ -319,3 +319,22 @@ fn an_open_breaker_is_reported_until_its_rule_lapses() {
     );
     assert!(state.tripped.contains_key(&k()));
 }
+
+/// A breaker whose rule still holds survives the flake class's 30-day prune
+/// with its opened time.
+#[test]
+fn a_long_open_breaker_survives_the_flake_prune() {
+    let mut state = State::default();
+    for (pr, head) in [(1, "a"), (2, "b"), (3, "c")] {
+        record(&mut state, alert(pr, head, &ago(60)), now()).expect("counted");
+    }
+    let opened = ago(40 * 24 * 60);
+    state
+        .tripped
+        .get_mut(&k())
+        .expect("open")
+        .at
+        .clone_from(&opened);
+    super::super::prune(&mut state, now());
+    assert_eq!(state.tripped.get(&k()).map(|trip| &trip.at), Some(&opened));
+}
