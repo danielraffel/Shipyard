@@ -104,7 +104,7 @@ fn keys_cannot_collide_with_flake_keys() {
     let flake = super::super::issue_key(REPO, SIG);
     let breaker = k();
     assert!(breaker.ends_with(flake.rsplit('|').next().expect("digest")));
-    assert_eq!(breaker.split('|').count(), 4, "owner/repo|ejection|digest");
+    assert_eq!(breaker.split('|').count(), 3, "owner/repo|ejection|digest");
     assert_eq!(flake.split('|').count(), 2);
 }
 
