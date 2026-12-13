@@ -38,6 +38,16 @@ pub enum ApiKind {
     Graphql,
 }
 
+/// What one named phase of a pass spent: its wall time and its reads.
+#[derive(Default)]
+struct PhaseStats {
+    wall_millis: u128,
+    rest: u64,
+    graphql: u64,
+    millis: u128,
+    sites: BTreeMap<String, (u64, u128)>,
+}
+
 #[derive(Default)]
 struct SiteStats {
     calls: u64,
@@ -77,6 +87,9 @@ struct Inner {
     cache: HashMap<Vec<String>, String>,
     cache_hits: BTreeMap<(ApiKind, String), u64>,
     fallbacks: BTreeMap<String, (u64, String)>,
+    /// The phase reads are being attributed to, and when it began.
+    phase: Option<(&'static str, std::time::Instant)>,
+    phases: BTreeMap<&'static str, PhaseStats>,
 }
 
 /// Counters, and optionally a read cache, for one pass.
@@ -155,6 +168,27 @@ pub struct GhPassReport {
     /// pass will use. Absent when the size is fixed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rollup_batch: Option<RollupBatchReport>,
+    /// Wall time and reads per named phase of the pass, longest first. Empty
+    /// when the pass names no phases.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub phases: Vec<PhaseReport>,
+}
+
+/// One named phase of a pass.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct PhaseReport {
+    /// The phase name.
+    pub phase: String,
+    /// Wall time in the phase, in milliseconds.
+    pub wall_ms: u128,
+    /// REST children spawned in the phase.
+    pub rest: u64,
+    /// GraphQL children spawned in the phase.
+    pub graphql: u64,
+    /// Summed wall time of those children, in milliseconds.
+    pub read_ms: u128,
+    /// The phase's three most-called sites: `[site, calls, milliseconds]`.
+    pub top_sites: Vec<(String, u64, u128)>,
 }
 
 /// The adaptive check-rollup batch size ([`crate::github_read::batch`]).
@@ -268,10 +302,37 @@ impl GhPass {
         }
     }
 
+    /// Attribute the reads that follow to the named phase of the pass, and
+    /// close the previous phase's wall clock. Phases are sequential; reads
+    /// that run on worker threads inside a phase belong to it.
+    pub(crate) fn set_phase(&self, name: &'static str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            let now = std::time::Instant::now();
+            if let Some((previous, began)) = inner.phase.take() {
+                inner.phases.entry(previous).or_default().wall_millis +=
+                    now.duration_since(began).as_millis();
+            }
+            inner.phases.entry(name).or_default();
+            inner.phase = Some((name, now));
+        }
+    }
+
     /// Count one spawned child.
     pub(crate) fn record(&self, args: &[String], elapsed: Duration) {
         if let Ok(mut inner) = self.inner.lock() {
-            let stats = inner.sites.entry(site(args)).or_default();
+            let key = site(args);
+            if let Some((phase, _)) = inner.phase {
+                let stats = inner.phases.entry(phase).or_default();
+                match key.0 {
+                    ApiKind::Rest => stats.rest += 1,
+                    ApiKind::Graphql => stats.graphql += 1,
+                }
+                stats.millis += elapsed.as_millis();
+                let site_stats = stats.sites.entry(key.1.clone()).or_default();
+                site_stats.0 += 1;
+                site_stats.1 += elapsed.as_millis();
+            }
+            let stats = inner.sites.entry(key).or_default();
             stats.calls += 1;
             stats.millis += elapsed.as_millis();
             let millis = elapsed.as_millis();
@@ -435,6 +496,40 @@ impl GhPass {
                     .collect(),
             });
         }
+        let now = std::time::Instant::now();
+        report.phases = inner
+            .phases
+            .iter()
+            .map(|(name, stats)| {
+                let open = match inner.phase {
+                    Some((current, began)) if current == *name => {
+                        now.duration_since(began).as_millis()
+                    }
+                    _ => 0,
+                };
+                let mut sites = stats
+                    .sites
+                    .iter()
+                    .map(|(site, (calls, millis))| (site.clone(), *calls, *millis))
+                    .collect::<Vec<_>>();
+                sites.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+                sites.truncate(3);
+                PhaseReport {
+                    phase: (*name).to_owned(),
+                    wall_ms: stats.wall_millis + open,
+                    rest: stats.rest,
+                    graphql: stats.graphql,
+                    read_ms: stats.millis,
+                    top_sites: sites,
+                }
+            })
+            .collect();
+        report.phases.sort_by(|left, right| {
+            right
+                .wall_ms
+                .cmp(&left.wall_ms)
+                .then(left.phase.cmp(&right.phase))
+        });
         report.sites.sort_by(|left, right| {
             right
                 .calls
@@ -733,6 +828,52 @@ mod tests {
             site(&argv(&["pr", "list", "--repo", "o/r"])),
             (ApiKind::Graphql, "gh pr list".to_owned())
         );
+    }
+
+    #[test]
+    fn reads_are_attributed_to_the_named_phase() {
+        let pass = GhPass::default();
+        let reviews = argv(&["api", "repos/o/r/pulls/7/reviews"]);
+        let view = argv(&["pr", "view", "7", "--repo", "o/r"]);
+        pass.record(&reviews, Duration::from_millis(10));
+        pass.set_phase("observe");
+        pass.record(&reviews, Duration::from_millis(20));
+        pass.set_phase("dwell");
+        pass.record(&view, Duration::from_millis(30));
+        pass.record(&view, Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(5));
+        let report = pass.report();
+        // A read before any phase is counted in the totals but in no phase.
+        assert_eq!(report.rest + report.graphql, 4);
+        let by_name = |name: &str| {
+            report
+                .phases
+                .iter()
+                .find(|phase| phase.phase == name)
+                .unwrap()
+        };
+        assert_eq!(
+            (by_name("observe").rest, by_name("observe").graphql),
+            (1, 0)
+        );
+        assert_eq!((by_name("dwell").rest, by_name("dwell").graphql), (0, 2));
+        assert_eq!(by_name("dwell").read_ms, 70);
+        assert_eq!(
+            by_name("dwell").top_sites,
+            vec![("gh pr view".to_owned(), 2, 70)]
+        );
+        // The open phase reports its wall time so far.
+        assert!(by_name("dwell").wall_ms >= 5);
+    }
+
+    #[test]
+    fn a_pass_without_phases_reports_none() {
+        let pass = GhPass::default();
+        pass.record(
+            &argv(&["api", "repos/o/r/pulls/7/reviews"]),
+            Duration::from_millis(1),
+        );
+        assert!(pass.report().phases.is_empty());
     }
 
     #[test]
