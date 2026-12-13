@@ -70,10 +70,12 @@ fn parse_help(text: &str) -> Node {
         }
         match section {
             "commands" => {
-                if let Some(name) = line.trim_start().split_whitespace().next() {
-                    if line.starts_with("  ") && !line.starts_with("   ") && name != "help" {
-                        node.subcommands.insert(name.to_owned());
-                    }
+                if let Some(name) = line.split_whitespace().next()
+                    && line.starts_with("  ")
+                    && !line.starts_with("   ")
+                    && name != "help"
+                {
+                    node.subcommands.insert(name.to_owned());
                 }
             }
             "options" => {
@@ -100,7 +102,7 @@ struct Tree {
 
 impl Tree {
     /// Hidden subcommands are absent from `--help` listings but still run.
-    fn hidden_exists(&self, parent: &[String], name: &str) -> bool {
+    fn hidden_exists(parent: &[String], name: &str) -> bool {
         let mut path = parent.to_vec();
         path.push(name.to_owned());
         Command::new(BIN)
@@ -130,7 +132,7 @@ fn invocations(line: &str) -> Vec<String> {
             continue;
         }
         let end = tail
-            .find(|c| matches!(c, '`' | '|' | ';' | '&' | ')' | '>' | '#'))
+            .find(['`', '|', ';', '&', ')', '>', '#'])
             .unwrap_or(tail.len());
         out.push(format!("shipyard{}", &tail[..end]));
         rest = &tail[end..];
@@ -143,9 +145,8 @@ fn find_word(hay: &str, word: &str) -> Option<usize> {
     while let Some(pos) = hay[from..].find(word) {
         let at = from + pos;
         let before = hay[..at].chars().next_back();
-        let ok_before = before.map_or(true, |c| {
-            !(c.is_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
-        });
+        let ok_before =
+            before.is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '/' | '.')));
         if ok_before {
             return Some(at);
         }
@@ -181,15 +182,13 @@ fn check(tree: &mut Tree, invocation: &str) -> Option<String> {
             }
             flags.push(tok);
         } else if tok.starts_with('-') || tok.starts_with('<') || tok.starts_with('[') {
-            continue;
-        } else if !positional_seen && node.subcommands.contains(*tok) {
-            path.push((*tok).to_owned());
-            node = tree.node(&path);
+            // Short flags and placeholders carry no checkable name.
         } else if !positional_seen
-            && (path.is_empty() || node.requires_subcommand)
-            && tok.chars().all(|c| c.is_ascii_lowercase() || c == '-')
-            && !node.subcommands.is_empty()
-            && tree.hidden_exists(&path, tok)
+            && (node.subcommands.contains(*tok)
+                || ((path.is_empty() || node.requires_subcommand)
+                    && tok.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+                    && !node.subcommands.is_empty()
+                    && Tree::hidden_exists(&path, tok)))
         {
             path.push((*tok).to_owned());
             node = tree.node(&path);
