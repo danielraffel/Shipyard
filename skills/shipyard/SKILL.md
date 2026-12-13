@@ -2176,7 +2176,7 @@ generation stays selected. There is no override. The install runs with
 `SHIPYARD_NO_ADHOC_FALLBACK=1`, so install.sh never strips the release
 signature to get a binary to launch. `shipyard doctor` reports the active
 `~/.local/bin/shipyard` against the same requirement (`release-identity`,
-advisory). `shipyard fleet status` prints one `shipyard:` line per host: the
+advisory). `shipyard runner fleet-status` prints one `shipyard:` line per host: the
 version, whether it is the Developer ID release, and that host's TartCI
 tool-freshness verdict (`current`/`behind` and the latest release). The line
 is informational and never makes a host unroutable.
@@ -2545,7 +2545,7 @@ shipyard metrics gate-cost --scorecard --repo Generous-Corp/pulp --workflow buil
 shipyard metrics gate-cost --scorecard --flakes --repo Generous-Corp/pulp --workflow build.yml --gate-job macos --since 14d --no-cache --json
 shipyard metrics watch --project pulp --since 14d --json   # required gates first; --required <check> overrides config
 shipyard metrics advise --project pulp --json
-shipyard metrics compare --project pulp --baseline github-hosted --candidate macstudio --json
+shipyard metrics compare --project pulp --split-days-ago 14 --json
 ```
 
 `gate-cost --scorecard --flakes` (use `--since 14d`) adds same-SHA flakes to
