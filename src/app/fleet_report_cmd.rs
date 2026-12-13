@@ -10,6 +10,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use wait_timeout::ChildExt;
 
+use super::session_cmd;
 use super::{CliFailure, dwell_cmd};
 use crate::cloud::GitHubActions;
 use crate::identity::RuntimeMode;
@@ -93,6 +94,68 @@ fn hosts(path: Option<&Path>) -> Value {
         Ok(_) => unavailable("expected a JSON array of {host, status} objects"),
         Err(error) => unavailable(error),
     }
+}
+
+fn remote_sessions(hosts_file: Option<&Path>) -> Vec<Value> {
+    let Some(path) = hosts_file else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(rows) = serde_json::from_str::<Vec<Value>>(&text) else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for row in rows {
+        let Some(host) = row.get("host").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut child = match Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                host,
+                "shipyard",
+                "session",
+                "list",
+                "--json",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => {
+                result.push(json!({"host": host, "status": "UNREACHABLE"}));
+                continue;
+            }
+        };
+        let status = match child.wait_timeout(Duration::from_secs(5)) {
+            Ok(Some(status)) => status,
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                result.push(json!({"host": host, "status": "UNREACHABLE"}));
+                continue;
+            }
+        };
+        let mut bytes = Vec::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_end(&mut bytes);
+        }
+        if !status.success() {
+            result.push(json!({"host": host, "status": "UNREACHABLE"}));
+            continue;
+        }
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Array(items)) => result.extend(items),
+            _ => result.push(json!({"host": host, "status": "UNREACHABLE"})),
+        }
+    }
+    result
 }
 
 fn owner_action(row: &Value) -> bool {
@@ -467,6 +530,28 @@ fn markdown(data: &Value) -> String {
     } else {
         let _ = writeln!(out, "{}", source_line(&data["hosts"]));
     }
+    if let Some(sessions) = data.get("sessions").and_then(Value::as_array) {
+        out.push_str("\n## Sessions\n\n| Host | Agent | Lead | PR or task | Stage | Waiting on | Last active |\n| --- | --- | --- | --- | --- | --- | --- |\n");
+        for row in sessions {
+            let target = row
+                .get("pr")
+                .and_then(Value::as_u64)
+                .map(|pr| format!("PR {pr}"))
+                .or_else(|| row.get("task").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| "—".to_owned());
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} | {} | {} |",
+                cell(row.get("host")),
+                cell(row.get("agent")),
+                cell(row.get("lead")),
+                target,
+                cell(row.get("stage")),
+                cell(row.get("waiting_on")),
+                cell(row.get("last_active"))
+            );
+        }
+    }
     out
 }
 
@@ -531,6 +616,8 @@ pub(super) fn run<W: Write>(
         RuntimeMode::Shipyard,
         None,
         false,
+        false,
+        false,
     )
 }
 
@@ -544,7 +631,34 @@ pub(super) fn run_with_options<W: Write>(
     mode: RuntimeMode,
     publish: Option<&str>,
     dry_run: bool,
+    include_sessions: bool,
+    release_orphans: bool,
 ) -> Result<ExitCode, CliFailure> {
+    if release_orphans {
+        let cwd = cwd.unwrap_or_else(|| Path::new("."));
+        let state_arg = state_dir.display().to_string();
+        let _ = session_cmd::release_orphans(&state_dir, chrono::Utc::now(), |row| {
+            let (Some(repo), Some(pr)) = (row.repo.as_deref(), row.pr) else {
+                return false;
+            };
+            std::process::Command::new(
+                std::env::current_exe().unwrap_or_else(|_| "shipyard".into()),
+            )
+            .args([
+                "--state-dir",
+                &state_arg,
+                "owner",
+                "release",
+                "--repo",
+                repo,
+                "--pr",
+                &pr.to_string(),
+            ])
+            .current_dir(cwd)
+            .status()
+            .is_ok_and(|status| status.success())
+        });
+    }
     let (mut snapshots, snapshot_source) = match dwell_cmd::snapshots_for_report(state_dir, None) {
         Ok(snapshots) => (snapshots, json!("available")),
         Err(error) => (Vec::new(), unavailable(error)),
@@ -553,7 +667,21 @@ pub(super) fn run_with_options<W: Write>(
     for snapshot in &mut snapshots {
         dwell_cmd::expire_hold_advice(snapshot, now);
     }
-    let data = report_with_snapshot_source(snapshots, hosts_file, &snapshot_source);
+    let mut data = report_with_snapshot_source(snapshots, hosts_file, &snapshot_source);
+    if include_sessions {
+        let mut rows = session_cmd::read(state_dir)
+            .into_iter()
+            .map(|row| serde_json::to_value(row).unwrap())
+            .collect::<Vec<_>>();
+        rows.extend(remote_sessions(hosts_file));
+        rows.sort_by_key(|row| {
+            row.get("last_active")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        });
+        data["sessions"] = Value::Array(rows);
+    }
     let markdown_body = markdown(&data);
     if let Some(target) = publish {
         let cwd = cwd.ok_or_else(|| CliFailure::new(2, "publishing requires a checkout"))?;

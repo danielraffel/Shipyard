@@ -659,6 +659,17 @@ pub(super) enum Command {
         /// Render and read the report without publishing it.
         #[arg(long)]
         dry_run: bool,
+        /// Include local and cross-host session heartbeats.
+        #[arg(long)]
+        sessions: bool,
+        /// Release silent owners of non-terminal pull requests.
+        #[arg(long)]
+        release_orphans: bool,
+    },
+    /// Record and inspect durable agent session heartbeats.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
     },
     /// Which host and agent session armed, enqueued, merged or removed a
     /// pull request. Read-only.
@@ -1330,6 +1341,44 @@ pub(super) enum Command {
         /// Runner subcommand.
         #[command(subcommand)]
         command: RunnerCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(super) enum SessionCommand {
+    Beat {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        client: String,
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        lead: String,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        pr: Option<u64>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        stage: String,
+        #[arg(long)]
+        waiting_on: Option<String>,
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        surface: Option<String>,
+    },
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Prune {
+        #[arg(long, default_value_t = 72)]
+        older_than_hours: u64,
     },
 }
 
