@@ -39,6 +39,13 @@ host (the fleet today: m1, m3, m5 and m5s):
 2. `shipyard guards install`, which places this build's guards;
 3. `shipyard guards status` and `shipyard doctor` to confirm both.
 
+A generation carries its own `verdict-session-stamp` only when its
+`generation.manifest` declares `stamper_sha256`. An installer older than that
+contract builds the generation without the member or the keys, and `ghapp`
+then runs the shared stamper in `~/.config/shipyard/guards`. A generation that
+declares the stamper but lacks it, or carries one its manifest does not
+declare, is refused.
+
 Until both steps run on a host, its `ghapp` paths keep the previous guards and
 wrapper behaviour, so the protections a release adds there are not in effect.
 Shipyard's own review check before each of its landings runs from the copy in

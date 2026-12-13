@@ -258,7 +258,7 @@ class GhappWrapperTests(unittest.TestCase):
         )
         self.resolver_context.chmod(0o600)
 
-    def install_generation_wrapper(self) -> list[Path]:
+    def install_generation_wrapper(self, *, sibling_stamper: bool = True) -> list[Path]:
         home = self.root / "home"
         local = home / ".local"
         share = local / "share"
@@ -279,19 +279,20 @@ class GhappWrapperTests(unittest.TestCase):
         generation_binary.write_bytes(self.shipyard.read_bytes())
         generation_close_guard = generation / "pr-close-guard"
         generation_close_guard.write_bytes((self.root / "guards/pr-close-guard").read_bytes())
-        generation_stamper = generation / "verdict-session-stamp"
-        generation_stamper.write_bytes(WRAPPER.with_name("ghapp_verdict_session_stamp.py").read_bytes())
-        (generation / "generation.manifest").write_text(
-            "stamper_sha256=" + hashlib.sha256(generation_stamper.read_bytes()).hexdigest() + "\n",
-            encoding="utf-8",
-        )
-        for executable in (
-            generation_wrapper,
-            generation_helper,
-            generation_binary,
-            generation_close_guard,
-            generation_stamper,
-        ):
+        executables = [generation_wrapper, generation_helper, generation_binary, generation_close_guard]
+        if sibling_stamper:
+            generation_stamper = generation / "verdict-session-stamp"
+            generation_stamper.write_bytes(WRAPPER.with_name("ghapp_verdict_session_stamp.py").read_bytes())
+            (generation / "generation.manifest").write_text(
+                "stamper_sha256=" + hashlib.sha256(generation_stamper.read_bytes()).hexdigest() + "\n",
+                encoding="utf-8",
+            )
+            executables.append(generation_stamper)
+        else:
+            # What an installer that predates the sibling-stamper contract
+            # writes: no stamper member and no stamper keys in the manifest.
+            (generation / "generation.manifest").write_text("schema_version=1\n", encoding="utf-8")
+        for executable in executables:
             executable.chmod(0o700)
         context = generation / "ghapp.shipyard-context.json"
         context.write_text(
@@ -338,6 +339,50 @@ class GhappWrapperTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(self.wrapper.is_symlink())
         self.assertTrue(selected_wrapper.is_file())
+
+    def test_generation_from_pre_stamper_installer_still_authenticates(self) -> None:
+        # An older installer selects a generation around this wrapper without
+        # the sibling stamper. Refusing it cut every GitHub call on the host.
+        self.install_generation_wrapper(sibling_stamper=False)
+        generation = Path(os.readlink(self.wrapper)).parent
+        self.assertFalse((generation / "verdict-session-stamp").exists())
+
+        result = self.run_wrapper("token", "--repo", "danielraffel/Shipyard")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("malformed or unsafe", result.stderr)
+
+    def test_generation_declaring_stamper_without_member_is_refused(self) -> None:
+        self.install_generation_wrapper()
+        generation = Path(os.readlink(self.wrapper)).parent
+        (generation / "verdict-session-stamp").unlink()
+
+        result = self.run_wrapper("token", "--repo", "danielraffel/Shipyard")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("installed generation member is malformed or unsafe", result.stderr)
+
+    def test_generation_with_undeclared_stamper_member_is_refused(self) -> None:
+        self.install_generation_wrapper(sibling_stamper=False)
+        generation = Path(os.readlink(self.wrapper)).parent
+        stray = generation / "verdict-session-stamp"
+        stray.write_bytes(WRAPPER.with_name("ghapp_verdict_session_stamp.py").read_bytes())
+        stray.chmod(0o700)
+
+        result = self.run_wrapper("token", "--repo", "danielraffel/Shipyard")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("stamper is not declared by its manifest", result.stderr)
+
+    def test_generation_without_manifest_is_refused(self) -> None:
+        self.install_generation_wrapper(sibling_stamper=False)
+        generation = Path(os.readlink(self.wrapper)).parent
+        (generation / "generation.manifest").unlink()
+
+        result = self.run_wrapper("token", "--repo", "danielraffel/Shipyard")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("installed generation manifest is malformed or unsafe", result.stderr)
 
     def test_public_trampoline_rejects_missing_selector(self) -> None:
         _, selector, _ = self.install_public_trampoline()

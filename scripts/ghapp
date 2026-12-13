@@ -207,10 +207,36 @@ if [[ -n "$opened_generation_root" && "$opened_wrapper_path" == "$opened_generat
     wrapper_path="$generation_wrapper"
     helper="$generation_dir/shipyard-github-app-token"
     close_guard="$generation_dir/pr-close-guard"
-    stamper="$generation_dir/verdict-session-stamp"
     generation_binary="$generation_dir/shipyard"
     resolver_context="$generation_dir/ghapp.shipyard-context.json"
-    for executable_member in "$generation_wrapper" "$helper" "$close_guard" "$generation_binary" "$stamper"; do
+    # The manifest, not this wrapper, says whether the generation carries a
+    # sibling stamper. An installer older than the sibling-stamper contract
+    # builds a generation around this wrapper with no stamper member and no
+    # stamper keys; refusing it would cut every GitHub call on the host. Such a
+    # generation keeps the shared guards stamper, as its installer expected.
+    # A generation whose manifest declares the stamper must carry it.
+    generation_manifest="$generation_dir/generation.manifest"
+    if [[ ! -f "$generation_manifest" || -L "$generation_manifest" ]]; then
+        echo "ghapp: installed generation manifest is malformed or unsafe" >&2
+        exit 1
+    fi
+    generation_stamper_digest="$(/usr/bin/awk -F= '$1 == "stamper_sha256" { print $2 }' "$generation_manifest")"
+    generation_stamper_declared=0
+    if [[ -n "$generation_stamper_digest" ]] || \
+       /usr/bin/grep -Eq '^stamper_(sha256|mode)=' "$generation_manifest"; then
+        generation_stamper_declared=1
+    fi
+    generation_members=("$generation_wrapper" "$helper" "$close_guard" "$generation_binary")
+    if [[ "$generation_stamper_declared" == 1 ]]; then
+        stamper="$generation_dir/verdict-session-stamp"
+        generation_members+=("$stamper")
+    elif [[ -e "$generation_dir/verdict-session-stamp" || -L "$generation_dir/verdict-session-stamp" ]]; then
+        echo "ghapp: installed generation stamper is not declared by its manifest" >&2
+        exit 1
+    else
+        stamper="$guards/verdict-session-stamp"
+    fi
+    for executable_member in "${generation_members[@]}"; do
         executable_identity="$(generation_owner_mode "$executable_member")" || executable_identity=""
         if [[ ! -f "$executable_member" || -L "$executable_member" || ! -x "$executable_member" || \
               "$executable_identity" != "$generation_owner|700" ]]; then
@@ -224,8 +250,8 @@ if [[ -n "$opened_generation_root" && "$opened_wrapper_path" == "$opened_generat
         echo "ghapp: installed generation context is malformed or unsafe" >&2
         exit 1
     fi
-    generation_stamper_digest="$(/usr/bin/awk -F= '$1 == "stamper_sha256" { print $2 }' "$generation_dir/generation.manifest")"
-    if [[ ! "$generation_stamper_digest" =~ ^[0-9a-f]{64}$ ||
+    if [[ "$generation_stamper_declared" == 1 ]] && \
+       [[ ! "$generation_stamper_digest" =~ ^[0-9a-f]{64}$ ||
           "$(/usr/bin/shasum -a 256 "$stamper" | /usr/bin/awk '{print $1}')" != "$generation_stamper_digest" ]]; then
         echo "ghapp: installed generation stamper is not paired with the wrapper" >&2
         exit 1

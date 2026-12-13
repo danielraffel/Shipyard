@@ -233,6 +233,19 @@ class InstallChecksumTests(unittest.TestCase):
         fetched = self.curl_log.read_text(encoding="utf-8")
         self.assertIn("checksums.sha256", fetched)
 
+    def test_alias_survives_moving_the_install_directory(self) -> None:
+        # Fleet update installs into a staging directory and renames it into
+        # the generation; an absolute alias then dangled into the stage.
+        self.publish(self.linux_assets())
+        result = self.run_install("Linux", "x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        alias = self.install_dir / "sy"
+        self.assertEqual(os.readlink(alias), "shipyard")
+        moved = self.install_dir.with_name(self.install_dir.name + "-moved")
+        self.install_dir.rename(moved)
+        self.assertTrue((moved / "sy").exists())
+        self.assertEqual((moved / "sy").resolve(), (moved / "shipyard").resolve())
+
     def test_tampered_cli_is_refused_before_it_runs(self) -> None:
         self.publish(self.linux_assets(), tamper="shipyard-linux-x64")
         result = self.run_install("Linux", "x86_64")

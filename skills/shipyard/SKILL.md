@@ -2319,6 +2319,18 @@ generation count, total bytes, and free disk in each host receipt; any future
 reader-aware garbage collector remains a separately reviewed, dry-run-only
 operation.
 
+A fleet update runs the transaction script of the binary already installed,
+while the wrapper and installer in the new generation come from the target
+release. So a host updating from a release that predates the sibling stamper
+can build a generation with no `verdict-session-stamp` member and no
+`stamper_sha256` or `stamper_mode` keys in its manifest. The `ghapp` wrapper
+follows the manifest: a generation that declares `stamper_sha256` must carry a
+member with that digest, a generation that declares neither key uses the
+shared guards stamper, and a stamper member the manifest does not declare, or
+a missing manifest, is refused. The installer also writes the `sy` alias as a
+relative link, because the update stages into a temporary directory that is
+renamed into place.
+
 Machine-global `token_command[0]` must name the stable public `ghapp`
 trampoline, not a path inside `auth-generations`. To repair a v0.137-era direct
 generation binding, run `shipyard auth helper-argv --wrapper <public-ghapp>
