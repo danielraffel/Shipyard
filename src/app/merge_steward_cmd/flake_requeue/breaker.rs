@@ -1,64 +1,27 @@
 //! The failure breaker: a failure the merge queue keeps repeating is raised
 //! as an alert to fix, and the steward stops feeding heads into it.
 //!
-//! ## Why
+//! One store: breakers live in the flake class's `tripped` map
+//! ([`super::State`]) with the same [`Trip`] and issue records. A flake
+//! breaker keeps its `repo|digest` key ([`super::issue_key`]), so its issues
+//! are still found; one opened here has a `repo|kind|digest` key ([`key`])
+//! and a `rule`.
 //!
-//! The steward retries a same-head ejection when its classifier says the
-//! failure is not the head's fault, and the flake class re-enqueues a head
-//! once when the same test ejected another pull request too. Each decision
-//! is sound alone. When one failure (a broken runner image, an expired
-//! certificate, a test that fails every batch) ejects head after head, the
-//! retries repeat the same failing action and nobody is told. This module
-//! counts the repeats and opens a breaker.
+//! Each same-head ejection is one alert per pull request, head and removal
+//! time, under its failure signature ([`signature`]); one dated more than
+//! [`SKEW_MINUTES`] ahead of the clock is refused. Counting alerts after the
+//! last clear, a breaker opens at [`SHORT_COUNT`] within
+//! [`SHORT_WINDOW_HOURS`] hours, [`LONG_COUNT`] within [`LONG_WINDOW_DAYS`]
+//! days, or [`DISTINCT_PRS`] pull requests (one more than the flake class's
+//! corroboration) within [`LONG_WINDOW_DAYS`] days. Its opened time is kept.
 //!
-//! ## One store
+//! An open breaker is reported, counted on `summary.log` and, on an applying
+//! pass, filed as one issue. Closing the issue clears it ([`Ack`]): only
+//! later ejections count. The steward stays the only ledger writer.
 //!
-//! It shares the flake class's ledger section ([`super::State`]): breakers
-//! live in its `tripped` map beside the flake breaker's, with the same
-//! [`super::Trip`] record, issue records and fail-closed reading. A flake
-//! breaker keeps its two-part `repo|digest` key ([`super::issue_key`]), so
-//! the issues it filed are still found by their markers; a breaker opened
-//! here has a three-part `repo|kind|digest` key ([`key`]) and names the
-//! [`Trip::rule`](super::Trip) that opened it. Neither key can be read as
-//! the other, and a repository name cannot contain `|`.
-//!
-//! ## Alerts
-//!
-//! Each same-head ejection the steward reads is one alert, once per pull
-//! request, head and removal time, under its failure signature
-//! ([`signature`]): every failing required check with the tests its failing
-//! steps named, or the environment or interruption signature a step printed.
-//! A step that names neither gives no signature. A removal dated more than
-//! [`SKEW_MINUTES`] after the steward's clock is refused, so a bad clock
-//! cannot hold a breaker open.
-//!
-//! ## Rules
-//!
-//! A signature's breaker opens when, counting only alerts after its last
-//! clear: [`SHORT_COUNT`] ejections within [`SHORT_WINDOW_HOURS`], or
-//! [`LONG_COUNT`] within [`LONG_WINDOW_DAYS`] days, or ejections of
-//! [`DISTINCT_PRS`] different pull requests within [`LONG_WINDOW_DAYS`]
-//! days. Two pull requests is the flake class's own corroboration, so the
-//! breaker opens one pull request later. Its `opened` time is kept, not
-//! rewritten.
-//!
-//! ## Alert and clear
-//!
-//! Each open breaker is in the pass report (`flake_requeue.breaker.open`)
-//! and on the tick's `summary.log` line (`breaker=`). On an applying pass
-//! the steward files one issue per breaker, found again by a marker on its
-//! last line. Closing that issue clears the breaker: the steward records the
-//! close time and reason as an ack, and only ejections after it count again.
-//! The steward is the only writer of the ledger, so a clear cannot race it.
-//!
-//! ## Consumer (shadow)
-//!
-//! When the steward is about to re-enqueue an ejected head (the classifier's
-//! retry or the flake re-enqueue) and the head's signature has an open
-//! breaker, the pass reports `would_block`. When the signature could not be
-//! read or the alert could not be counted, it reports `would_block_unread`:
-//! an enforcing breaker will refuse on what it cannot read. Nothing is
-//! blocked yet.
+//! Shadow: a re-enqueue of an ejected head whose signature has an open
+//! breaker is reported `would_block`, or `would_block_unread` when the
+//! ejection could not be counted. Nothing is blocked yet.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,33 +29,31 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{IssueRecord, ISSUE_RETRY_HOURS, RunGh, State, Trip, clean, digest, short, time};
+use super::{ISSUE_RETRY_HOURS, IssueRecord, RunGh, State, Trip, clean, digest, short, time};
 use crate::environment_requeue::{EnvironmentRequeue, StepReading};
 
 /// How far ahead of the steward's clock a removal time may be.
-pub(in crate::app::merge_steward_cmd) const SKEW_MINUTES: i64 = 10;
+pub(super) const SKEW_MINUTES: i64 = 10;
 /// The short window and the ejections within it that open a breaker.
-pub(in crate::app::merge_steward_cmd) const SHORT_WINDOW_HOURS: i64 = 24;
-pub(in crate::app::merge_steward_cmd) const SHORT_COUNT: usize = 3;
+pub(super) const SHORT_WINDOW_HOURS: i64 = 24;
+pub(super) const SHORT_COUNT: usize = 3;
 /// The long window and the ejections within it that open a breaker.
-pub(in crate::app::merge_steward_cmd) const LONG_WINDOW_DAYS: i64 = 7;
-pub(in crate::app::merge_steward_cmd) const LONG_COUNT: usize = 5;
+pub(super) const LONG_WINDOW_DAYS: i64 = 7;
+pub(super) const LONG_COUNT: usize = 5;
 /// Distinct pull requests ejected within the long window that open one.
-pub(in crate::app::merge_steward_cmd) const DISTINCT_PRS: usize = 3;
+pub(super) const DISTINCT_PRS: usize = 3;
 /// How long a clear is kept.
 const ACK_DAYS: i64 = 30;
 /// The marker that finds a breaker issue again: the last line of its body.
-pub(in crate::app::merge_steward_cmd) const ISSUE_MARKER: &str = "<!-- shipyard-breaker-signature: ";
+pub(super) const ISSUE_MARKER: &str = "<!-- shipyard-breaker-signature: ";
 /// The alert kind of a same-head merge-queue ejection.
 pub(in crate::app::merge_steward_cmd) const EJECTION: &str = "ejection";
 
 /// One counted failure.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(in crate::app::merge_steward_cmd) struct Alert {
-    /// [`key`].
+    /// [`key`]: the repository and kind are in it.
     pub(in crate::app::merge_steward_cmd) key: String,
-    pub(in crate::app::merge_steward_cmd) repo: String,
-    pub(in crate::app::merge_steward_cmd) kind: String,
     pub(in crate::app::merge_steward_cmd) signature: String,
     pub(in crate::app::merge_steward_cmd) pr: u64,
     /// Lowercase head.
@@ -162,20 +123,16 @@ pub(in crate::app::merge_steward_cmd) fn key(repo: &str, kind: &str, signature: 
 /// the tests, or the environment or interruption signatures, its failing
 /// steps printed. `None` when there is no evidence or a step printed
 /// neither.
-pub(in crate::app::merge_steward_cmd) fn signature(verdict: &EnvironmentRequeue) -> Option<String> {
+pub(super) fn signature(verdict: &EnvironmentRequeue) -> Option<String> {
     let mut by_check: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for step in &verdict.evidence {
-        let part = if step.failed_tests.is_empty() {
-            match (&step.reading, &step.infra) {
-                (StepReading::Environment(hit), _) => vec![format!("environment {}", hit.signature)],
-                (StepReading::Interruption(hit), _) => {
-                    vec![format!("interruption {}", hit.signature)]
-                }
-                (_, Some(hit)) => vec![format!("environment {}", hit.signature)],
-                _ => return None,
+        let part = match (&step.reading, &step.infra) {
+            _ if !step.failed_tests.is_empty() => step.failed_tests.clone(),
+            (StepReading::Environment(hit) | StepReading::Interruption(hit), _)
+            | (_, Some(hit)) => {
+                vec![format!("printed {}", hit.signature)]
             }
-        } else {
-            step.failed_tests.clone()
+            _ => return None,
         };
         by_check.entry(&step.check).or_default().extend(part);
     }
@@ -211,8 +168,6 @@ pub(in crate::app::merge_steward_cmd) fn record_ejection(
         .ok_or_else(|| "the ejection's failure signature could not be read".to_owned())?;
     let alert = Alert {
         key: key(repo, EJECTION, &signature),
-        repo: repo.to_ascii_lowercase(),
-        kind: EJECTION.to_owned(),
         signature,
         pr,
         head: head.to_ascii_lowercase(),
@@ -231,7 +186,11 @@ pub(in crate::app::merge_steward_cmd) fn record_ejection(
 
 /// Count one alert (once per key, pull request, head and time) and open
 /// its breaker when a rule holds. An open breaker is never rewritten.
-pub(in crate::app::merge_steward_cmd) fn record(state: &mut State, alert: Alert, now: DateTime<Utc>) -> Result<String, String> {
+pub(super) fn record(
+    state: &mut State,
+    alert: Alert,
+    now: DateTime<Utc>,
+) -> Result<String, String> {
     let at = time(&alert.at)
         .ok_or_else(|| format!("removal time `{}` is not RFC 3339", clean(&alert.at)))?;
     if at > now + Duration::minutes(SKEW_MINUTES) {
@@ -242,7 +201,10 @@ pub(in crate::app::merge_steward_cmd) fn record(state: &mut State, alert: Alert,
     }
     let key = alert.key.clone();
     if !state.alerts.iter().any(|seen| {
-        seen.key == alert.key && seen.pr == alert.pr && seen.head == alert.head && seen.at == alert.at
+        seen.key == alert.key
+            && seen.pr == alert.pr
+            && seen.head == alert.head
+            && seen.at == alert.at
     }) {
         state.alerts.push(alert.clone());
     }
@@ -261,7 +223,7 @@ pub(in crate::app::merge_steward_cmd) fn record(state: &mut State, alert: Alert,
 
 /// The rule an alert key's counted alerts meet, if any. Counted: at or
 /// before `now` (plus [`SKEW_MINUTES`]) and after the key's last clear.
-pub(in crate::app::merge_steward_cmd) fn rule(state: &State, key: &str, now: DateTime<Utc>) -> Option<String> {
+pub(super) fn rule(state: &State, key: &str, now: DateTime<Utc>) -> Option<String> {
     let cleared = state.acks.get(key).and_then(|ack| time(&ack.at));
     let counted = state
         .alerts
@@ -325,12 +287,12 @@ pub(in crate::app::merge_steward_cmd) fn shadow_requeue(
 }
 
 /// Drop alerts past the long window or dated in the future, and old clears.
-pub(in crate::app::merge_steward_cmd) fn prune(state: &mut State, now: DateTime<Utc>) {
+pub(super) fn prune(state: &mut State, now: DateTime<Utc>) {
     let floor = now - Duration::days(LONG_WINDOW_DAYS);
     let ceiling = now + Duration::minutes(SKEW_MINUTES);
-    state.alerts.retain(|alert| {
-        time(&alert.at).is_some_and(|at| at >= floor && at <= ceiling)
-    });
+    state
+        .alerts
+        .retain(|alert| time(&alert.at).is_some_and(|at| at >= floor && at <= ceiling));
     let ack_floor = now - Duration::days(ACK_DAYS);
     state
         .acks
@@ -344,7 +306,7 @@ type OpenIssues = Option<Result<Vec<crate::marked_issue::MarkedIssue>, String>>;
 /// The end of a pass for `repo`: clear each breaker whose issue was closed,
 /// file an issue for each other open breaker on an applying pass, and
 /// report the open breakers and this pass's would-blocks.
-pub(in crate::app::merge_steward_cmd) fn finish(
+pub(super) fn finish(
     run_gh: RunGh<'_>,
     repo: &str,
     state: &mut State,
@@ -413,24 +375,18 @@ pub(in crate::app::merge_steward_cmd) fn finish(
                 open.issue_error = recorded.and_then(|record| record.error);
             } else {
                 let filed = file_issue(run_gh, &mut open_issues, repo, &key, &trip, &open);
+                (open.issue, open.issue_action, open.issue_error) = match filed {
+                    Ok((number, action)) => (Some(number), action, None),
+                    Err(error) => (None, "failed", Some(error)),
+                };
                 let record = IssueRecord {
-                    number: filed.as_ref().map_or(0, |(number, _)| *number),
+                    number: open.issue.unwrap_or(0),
                     prs: open.prs.clone(),
                     tripped: true,
                     closed: false,
                     at: now.to_rfc3339(),
-                    error: filed.as_ref().err().cloned(),
+                    error: open.issue_error.clone(),
                 };
-                match filed {
-                    Ok((number, action)) => {
-                        open.issue = Some(number);
-                        open.issue_action = action;
-                    }
-                    Err(error) => {
-                        open.issue_action = "failed";
-                        open.issue_error = Some(error);
-                    }
-                }
                 state.issues.insert(key.clone(), record);
             }
         }
@@ -499,12 +455,11 @@ fn file_issue(
     if let Some(issue) = listed.iter().find(|issue| issue.key == key) {
         return Ok((issue.number, "found"));
     }
-    let title = format!("Breaker open: the same failure keeps ejecting PRs: {}", open.signature);
-    let title = if title.chars().count() > 200 {
-        title.chars().take(197).collect::<String>() + "..."
-    } else {
-        title
-    };
+    // `open.signature` is cleaned, so at most 120 characters.
+    let title = format!(
+        "Breaker open: one failure keeps ejecting PRs: {}",
+        open.signature
+    );
     let prs = open
         .prs
         .iter()
@@ -542,29 +497,24 @@ pass report lists each re-enqueue it would block.\n\n{ISSUE_MARKER}{key} -->",
         .ok_or_else(|| "the new issue's number was not returned".to_owned())
 }
 
-/// The key of a body whose breaker marker is its last line and appears
-/// once, in the [`key`] shape.
+/// The key of a body whose breaker marker, in the [`key`] shape, is its
+/// last line and appears once.
 fn marker_on_last_line(body: &str) -> Option<&str> {
-    if body.matches(ISSUE_MARKER).count() != 1 {
-        return None;
-    }
     let key = body
         .trim_end()
         .lines()
         .last()?
         .trim()
-        .strip_prefix(ISSUE_MARKER)?
-        .strip_suffix("-->")?
-        .trim();
-    let mut parts = key.split('|');
-    let (repo, kind, hex) = (parts.next()?, parts.next()?, parts.next()?);
-    (parts.next().is_none()
-        && !repo.is_empty()
-        && !repo.contains(char::is_whitespace)
-        && !kind.is_empty()
-        && kind.chars().all(|c| c.is_ascii_lowercase() || c == '_')
-        && hex.len() == 16
-        && hex.chars().all(|c| c.is_ascii_hexdigit()))
+        .strip_prefix(ISSUE_MARKER)?;
+    let key = key.strip_suffix("-->")?.trim();
+    let parts = key.split('|').collect::<Vec<_>>();
+    (body.matches(ISSUE_MARKER).count() == 1
+        && parts.len() == 3
+        && !parts[0].is_empty()
+        && !parts[0].contains(char::is_whitespace)
+        && parts[1].chars().all(|c| c.is_ascii_lowercase())
+        && parts[2].len() == 16
+        && parts[2].chars().all(|c| c.is_ascii_hexdigit()))
     .then_some(key)
 }
 

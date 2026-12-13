@@ -490,12 +490,9 @@ class StewardTickArchiveTests(unittest.TestCase):
         ])
         self.run_tick()
         self.assertIn(" breaker=open:1,would_block:2,uncounted:1", self.summary_line())
-
-    def test_a_quiet_failure_breaker_prints_no_token(self):
-        self.steward_prints_pass([
-            {"repo": "acme/repo", "prs": [], "errors": [],
-             "flake_requeue": {"breaker": {"mode": "shadow"}}},
-        ])
+        # A quiet breaker prints no token.
+        self.steward_prints_pass([{"repo": "acme/repo", "prs": [], "errors": [],
+                                   "flake_requeue": {"breaker": {"mode": "shadow"}}}])
         self.run_tick()
         self.assertNotIn("breaker=", self.summary_line())
 
