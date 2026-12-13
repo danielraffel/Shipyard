@@ -323,6 +323,8 @@ mod terminal_delivery_authority;
 pub mod transient_interruption;
 /// Working-tree drift detection shared by future `shipyard run` wiring.
 pub mod tree_drift;
+/// Fail-closed deterministic CI triage records and corroboration predicates.
+pub mod triage;
 /// Tunnel readiness, Tailscale probe decoding, and supervisor retry policy.
 pub mod tunnel;
 pub mod tunnel_ingress;
