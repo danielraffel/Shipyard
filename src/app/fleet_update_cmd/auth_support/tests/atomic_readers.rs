@@ -94,21 +94,44 @@ impl ReaderFixture {
         );
     }
 
-    fn with_legacy_shared_stamper(mut wrapper: String) -> String {
-        let start = wrapper
-            .find("    generation_stamper_digest=")
-            .expect("paired stamper check");
-        let end = wrapper
-            .find("    unset -f validate_generation_directory")
-            .expect("paired stamper check end");
-        wrapper.replace_range(start..end, "");
-        wrapper
-            .replace(
-                "$generation_dir/verdict-session-stamp",
-                "$guards/verdict-session-stamp",
-            )
-            .replace(" \"$stamper\"; do", "; do")
-            .replace(" SHIPYARD_STAMP_PROTOCOL=3", "")
+    /// Rewrites the current wrapper into one that predates the sibling-stamper
+    /// contract: it uses the shared guards stamper, checks four generation
+    /// members, and never reads the manifest for a paired stamper digest.
+    fn with_legacy_shared_stamper(wrapper: String) -> String {
+        let mut wrapper = Self::replace_span_once(
+            wrapper,
+            "    # The manifest, not this wrapper, says whether the generation carries a\n",
+            "    for executable_member in \"${generation_members[@]}\"; do\n",
+            "    stamper=\"$guards/verdict-session-stamp\"\n    for executable_member in \"$generation_wrapper\" \"$helper\" \"$close_guard\" \"$generation_binary\"; do\n",
+        );
+        wrapper = Self::replace_span_once(
+            wrapper,
+            "    if [[ \"$generation_stamper_declared\" == 1 ]] && \\\n",
+            "    unset -f validate_generation_directory",
+            "    unset -f validate_generation_directory",
+        );
+        assert!(
+            !wrapper.contains("generation_stamper"),
+            "legacy wrapper still reads the generation stamper"
+        );
+        Self::replace_once(&wrapper, " SHIPYARD_STAMP_PROTOCOL=3", "")
+    }
+
+    /// Replaces the text from `begin` up to and including `end` with
+    /// `replacement`, refusing when either anchor is absent or repeated, so a
+    /// restructured wrapper fails here rather than as a broken script later.
+    fn replace_span_once(mut text: String, begin: &str, end: &str, replacement: &str) -> String {
+        assert_eq!(text.matches(begin).count(), 1, "span anchor: {begin:?}");
+        let start = text.find(begin).expect("span start");
+        assert_eq!(text[start..].matches(end).count(), 1, "span end: {end:?}");
+        let stop = start + text[start..].find(end).expect("span end") + end.len();
+        text.replace_range(start..stop, replacement);
+        text
+    }
+
+    fn replace_once(text: &str, from: &str, to: &str) -> String {
+        assert_eq!(text.matches(from).count(), 1, "anchor: {from:?}");
+        text.replacen(from, to, 1)
     }
 
     fn legacy_direct_wrapper() -> Vec<u8> {
