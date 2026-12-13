@@ -490,6 +490,15 @@ pub(super) fn pr_command<W: Write>(
         let result =
             super::pre_review::run(&run.options, &run.config, cwd, &args.base, &mut messages)
                 .map_err(|error| CliFailure::new(1, error))?;
+        if run.options.enforce && !result.blocking().is_empty() {
+            return Err(CliFailure::new(
+                1,
+                format!(
+                    "pre-review predicts {} blocking finding(s); refusing (--pre-review-enforce)",
+                    result.blocking().len()
+                ),
+            ));
+        }
         let footer = super::pre_review::footer(&result);
         args.body_append = Some(match args.body_append.take() {
             Some(existing) => format!("{footer}\n\n{existing}"),
@@ -2470,6 +2479,7 @@ exit 0
                         seen.display()
                     )),
                     timeout_secs: 10,
+                    ..Default::default()
                 },
                 config: empty_config(),
             }),

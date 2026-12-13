@@ -1182,6 +1182,14 @@ pub(super) enum Command {
             requires = "pre_review"
         )]
         pre_review_timeout: u64,
+        /// Refuse to open the pull request when the pre-review predicts
+        /// blocking findings. Off by default: pre-review only reports.
+        #[arg(long = "pre-review-enforce", requires = "pre_review")]
+        pre_review_enforce: bool,
+        /// Append the prediction record to this JSONL file instead of the
+        /// default under the state directory.
+        #[arg(long = "pre-review-log", requires = "pre_review", value_name = "FILE")]
+        pre_review_log: Option<PathBuf>,
     },
     /// Run the advisory pre-review against the local diff without opening a PR.
     #[command(name = "pre-review")]
@@ -1194,6 +1202,15 @@ pub(super) enum Command {
         agent: Option<String>,
         #[arg(long, default_value_t = 900)]
         timeout: u64,
+        /// Exit 1 when blocking findings are predicted. Off by default.
+        #[arg(long)]
+        enforce: bool,
+        /// Prediction JSONL file; defaults to the state directory.
+        #[arg(long, value_name = "FILE")]
+        log: Option<PathBuf>,
+        /// The pull request this head belongs to, recorded with the prediction.
+        #[arg(long)]
+        pr: Option<u64>,
     },
     /// Cloud runner operations.
     Cloud {
