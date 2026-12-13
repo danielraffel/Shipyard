@@ -467,31 +467,6 @@ class StewardTickArchiveTests(unittest.TestCase):
         self.run_tick()
         self.assertIn(" recovery_store=1024/1024!FULL", self.summary_line())
 
-    def steward_prints_pass(self, repos):
-        self.steward_prints([], rc=0)
-        (self.home / "pass.json").write_text(json.dumps({"repos": repos}))
-
-    def test_an_open_failure_breaker_is_named_in_the_summary_line(self):
-        self.steward_prints_pass([
-            {"repo": "acme/repo", "prs": [], "errors": [],
-             "flake_requeue": {"breaker": {
-                 "mode": "shadow", "counted": 2,
-                 "open": [{"key": "k", "issue_action": "unread"}, {"key": "j", "issue_action": "retry_later"}],
-                 "would_block": [{"pr": 1, "outcome": "would_block"},
-                                 {"pr": 2, "outcome": "would_block_unread"},
-                                 {"pr": 3, "outcome": "uncounted"}],
-             }}},
-        ])
-        self.run_tick()
-        self.assertIn(" breaker=counted:2,open:2,unread:1,issue_failed:1,uncounted:1,would_block:1,would_block_unread:1",
-                      self.summary_line())
-        # A quiet breaker is armed; an off one (empty mode) or none prints no token.
-        quiet, off = {"breaker": {"mode": "shadow", "counted": 0}}, {"breaker": {"mode": "", "counted": 0}}
-        for section, tokens in ((quiet, ["breaker=armed"]), (off, []), ({}, [])):
-            self.steward_prints_pass([{"repo": "acme/repo", "prs": [], "errors": [], "flake_requeue": section}])
-            self.run_tick()
-            self.assertEqual([t for t in self.summary_line().split() if t.startswith("breaker=")], tokens)
-
     def test_a_pass_without_recovery_publication_reports_the_store_off(self):
         self.steward_prints([], rc=0)
         self.run_tick()

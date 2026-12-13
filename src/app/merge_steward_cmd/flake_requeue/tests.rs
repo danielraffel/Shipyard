@@ -902,27 +902,30 @@ fn shadow_reports_the_root_cause_without_filing() {
     );
 }
 
-/// Breaker issues are the alert, so shadow files them; off reports nothing.
-/// The report carries the fields the tick's `breaker=` token reads.
+/// The breaker reports in shadow and is absent when the flake class is off,
+/// so a disarmed breaker never reads as a quiet one.
 #[test]
-fn shadow_files_breaker_issues_and_off_reports_nothing() {
-    for (mode, filed) in [(FlakeMode::Shadow, true), (FlakeMode::Off, false)] {
+fn the_breaker_reports_in_shadow_and_is_absent_when_off() {
+    for mode in [FlakeMode::Shadow, FlakeMode::Off] {
         let mut ledger = StewardLedger::default();
         let state = &mut ledger.flake_requeue;
         let key = breaker::key(REPO, breaker::EJECTION, "macos: T");
-        let trip = Trip {
-            signature: "macos: T".to_owned(),
-            pr: 1,
-            head: "h".to_owned(),
-            at: now().to_rfc3339(),
-            unread: false,
-            rule: Some("3_in_24h".to_owned()),
-        };
-        state.tripped.insert(key, trip);
+        for (pr, head) in [(1, "a"), (2, "b"), (3, "c")] {
+            let alert = breaker::Alert {
+                key: key.clone(),
+                signature: "macos: T".to_owned(),
+                pr,
+                head: head.to_owned(),
+                at: now().to_rfc3339(),
+                group: head.to_owned(),
+                members: vec![pr],
+            };
+            breaker::record(state, alert, now()).expect("counted");
+        }
         let block = breaker::Block {
             repo: REPO.to_owned(),
             pr: 1,
-            head: "h".to_owned(),
+            head: "a".to_owned(),
             outcome: "would_block",
             detail: String::new(),
         };
@@ -938,18 +941,18 @@ fn shadow_files_breaker_issues_and_off_reports_nothing() {
             true,
             now(),
         );
-        assert_eq!(gh.calls.borrow().is_empty(), !filed, "{mode:?}");
+        assert!(gh.calls.borrow().is_empty(), "{mode:?}");
         let json = serde_json::to_value(&status).expect("json");
-        let read = |path: &str| json.pointer(&format!("/breaker{path}")).cloned();
-        assert_eq!(
-            read("/mode"),
-            Some(serde_json::json!(if filed { "shadow" } else { "" }))
-        );
-        assert_eq!(read("/counted"), Some(serde_json::json!(0)));
-        let filed_action =
-            read("/open/0/issue_action").is_some_and(|action| action != "would_file");
-        assert_eq!(filed_action, filed);
-        assert_eq!(read("/would_block/0/outcome").is_some(), filed);
+        let breaker = json.get("breaker");
+        if mode == FlakeMode::Off {
+            assert_eq!(breaker, None);
+            continue;
+        }
+        let breaker = breaker.expect("breaker");
+        assert_eq!(breaker["mode"], "shadow");
+        assert_eq!(breaker["counted"], 0);
+        assert_eq!(breaker["open"][0]["prs"], serde_json::json!([1, 2, 3]));
+        assert_eq!(breaker["would_block"][0]["outcome"], "would_block");
     }
 }
 

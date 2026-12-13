@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use chrono::{DateTime, Duration, Utc};
 
 use super::*;
@@ -102,20 +100,12 @@ fn a_repeat_read_counts_once_and_an_open_breaker_keeps_its_opened_time() {
 }
 
 #[test]
-fn keys_cannot_collide_with_flake_keys_and_markers_need_the_breaker_shape() {
+fn keys_cannot_collide_with_flake_keys() {
     let flake = super::super::issue_key(REPO, SIG);
     let breaker = k();
     assert!(breaker.ends_with(flake.rsplit('|').next().expect("digest")));
-    let issue = |key: &str, body: String| crate::marked_issue::MarkedIssue {
-        number: 1,
-        key: key.to_owned(),
-        body,
-    };
-    let last = |key: &str| format!("text\n\n{ISSUE_MARKER}{key} -->");
-    assert!(marks(&issue(&breaker, last(&breaker)), &breaker));
-    assert!(!marks(&issue(&flake, last(&flake)), &breaker));
-    let quoted = format!("{ISSUE_MARKER}{breaker} -->\nquoted later");
-    assert!(!marks(&issue(&breaker, quoted), &breaker));
+    assert_eq!(breaker.split('|').count(), 4, "owner/repo|ejection|digest");
+    assert_eq!(flake.split('|').count(), 2);
 }
 
 fn step(check: &str, tests: &[&str], reading: StepReading) -> StepEvidence {
@@ -212,10 +202,7 @@ fn record_ejection_reports_what_it_cannot_count() {
     }
     assert_eq!(state.alerts.len(), 1);
     assert!(state.tripped.is_empty());
-    assert_eq!(
-        finish_with(&fake("", ""), &mut state, false, now()).counted,
-        4
-    );
+    assert_eq!(finish("shadow", REPO, &mut state, now()).counted, 4);
 }
 
 /// Stacked groups P, P+Q and P+Q+R fail together: one failure. P's members
@@ -302,131 +289,33 @@ fn the_shadow_consumer_reports_open_and_unread_breakers_only() {
     assert_eq!(outcomes, ["would_block", "would_block_unread"]);
 }
 
-fn fake(issue: &str, open: &str) -> FakeGh {
-    FakeGh {
-        calls: RefCell::default(),
-        issue: issue.to_owned(),
-        open: open.to_owned(),
-    }
-}
-
-fn finish_with(gh: &FakeGh, state: &mut State, apply: bool, at: DateTime<Utc>) -> Status {
-    finish(
-        &|argv: &[String]| gh.run(argv),
-        "shadow",
-        REPO,
-        state,
-        apply,
-        at,
-    )
-}
-
-/// A fake `gh` for the breaker's issue.
-struct FakeGh {
-    calls: RefCell<Vec<String>>,
-    issue: String,
-    open: String,
-}
-
-impl FakeGh {
-    fn run(&self, argv: &[String]) -> Result<String, String> {
-        let line = argv.join(" ");
-        self.calls.borrow_mut().push(line.clone());
-        if line.contains("issues?state=open") {
-            Ok(self.open.clone())
-        } else if line == "api repos/owner/repo/issues/7" {
-            Ok(self.issue.clone())
-        } else if line.contains("--method POST") {
-            Ok(r#"{"number":7}"#.to_owned())
-        } else {
-            Err(format!("unexpected: {line}"))
-        }
-    }
-}
-
-fn tripped() -> State {
+/// An open breaker is reported until its rule stops holding, then closed:
+/// it can never stay open on old ejections.
+#[test]
+fn an_open_breaker_is_reported_until_its_rule_lapses() {
     let mut state = State::default();
     for head in ["a", "b", "c"] {
         record(&mut state, alert(1, head, &ago(60)), now()).expect("counted");
     }
-    state
-}
-
-#[test]
-fn an_open_breaker_files_one_issue_and_closing_it_clears_the_breaker() {
-    let mut state = tripped();
-    let gh = fake(r#"{"state":"open"}"#, "");
-    // Not applying: reported, nothing filed.
-    let status = finish_with(&gh, &mut state, false, now());
-    assert_eq!(status.open[0].issue_action, "would_file");
+    let status = finish("shadow", REPO, &mut state, now());
+    assert_eq!(status.open.len(), 1);
     assert!(status.open[0].rule.starts_with("3_in_24h@"));
-    assert!(gh.calls.borrow().is_empty());
-    let status = finish_with(&gh, &mut state, true, now());
-    assert_eq!(status.open[0].issue_action, "opened");
-    let body = gh.calls.borrow().last().cloned().expect("filed");
-    assert!(body.ends_with(&format!("{ISSUE_MARKER}{} -->", k())));
-    // Filed once, and not read again within the hour, nor by a dry run.
-    let calls = gh.calls.borrow().len();
-    let status = finish_with(&gh, &mut state, true, now());
-    assert_eq!(status.open[0].issue_action, "open");
-    let later = now() + Duration::days(1);
-    assert_eq!(
-        finish_with(&gh, &mut state, false, later).open[0].issue_action,
-        "open"
-    );
-    assert_eq!(gh.calls.borrow().len(), calls);
-    // An hour on, an issue that cannot be read keeps the breaker open.
-    let hour = now() + Duration::minutes(CLOSE_READ_MINUTES);
-    let status = finish_with(&fake("not json", ""), &mut state, true, hour);
-    assert_eq!(status.open[0].issue_action, "unread");
-    // Old trips with a rule survive the flake prune; only a close clears them.
-    super::super::prune(&mut state, now() + Duration::days(40));
-    assert!(state.tripped.contains_key(&k()));
-    state.issues.get_mut(&k()).expect("issue").at = ago(CLOSE_READ_MINUTES);
-    // Closed: cleared, with its reason, and the old ejections stop counting.
-    let closed = fake(
-        r#"{"state":"closed","closed_at":"2026-12-01T11:30:00Z","state_reason":"completed","closed_by":{"login":"owner"}}"#,
-        "",
-    );
-    let status = finish_with(&closed, &mut state, true, now());
+    assert_eq!(status.open[0].prs, [1].into());
+    assert!(status.cleared.is_empty());
+    // A day on, three ejections from one pull request meet no rule.
+    let day = now() + Duration::hours(SHORT_WINDOW_HOURS);
+    let status = finish("shadow", REPO, &mut state, day);
     assert!(status.open.is_empty());
-    assert_eq!(
-        status.cleared,
-        [format!("{}: issue #7 closed by owner as completed", k())]
-    );
+    assert_eq!(status.cleared, [k()]);
     assert!(state.tripped.is_empty());
+    // Other repositories' breakers are left alone.
     for head in ["a", "b", "c"] {
         record(&mut state, alert(1, head, &ago(60)), now()).expect("counted");
     }
     assert!(
-        state.tripped.is_empty(),
-        "ejections before the clear reopened it"
+        finish("shadow", "other/repo", &mut state, day)
+            .cleared
+            .is_empty()
     );
-    // Three ejections after the clear reopen it.
-    for head in ["d", "e", "f"] {
-        record(&mut state, alert(1, head, &ago(10)), now()).expect("counted");
-    }
     assert!(state.tripped.contains_key(&k()));
-}
-
-#[test]
-fn an_issue_the_ledger_lost_is_found_by_its_marker_and_a_failed_write_waits() {
-    let mut state = tripped();
-    let marker = format!(r#"{{"number":5,"body":"x\n\n{ISSUE_MARKER}{} -->"}}"#, k());
-    let status = finish_with(&fake("", &marker), &mut state, true, now());
-    assert_eq!(status.open[0].issue_action, "found");
-    assert_eq!(status.open[0].issue, Some(5));
-    let mut state = tripped();
-    let refuse = |_: &[String]| -> Result<String, String> { Err("refused".to_owned()) };
-    let status = finish(&refuse, "apply", REPO, &mut state, true, now());
-    assert_eq!(status.open[0].issue_action, "failed");
-    let hour = now() + Duration::hours(1);
-    let status = finish(&refuse, "apply", REPO, &mut state, true, hour);
-    assert_eq!(status.open[0].issue_action, "retry_later");
-    // A deleted issue is forgotten, so the next pass files it again.
-    let gone = |_: &[String]| -> Result<String, String> { Err("HTTP 404".to_owned()) };
-    state.issues.get_mut(&k()).expect("issue").number = 5;
-    let status = finish(&gone, "apply", REPO, &mut state, true, hour);
-    assert_eq!(status.open[0].issue_action, "gone");
-    assert!(!state.issues.contains_key(&k()));
 }

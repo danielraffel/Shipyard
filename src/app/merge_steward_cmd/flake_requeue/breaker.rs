@@ -1,15 +1,14 @@
 //! The failure breaker: a failure the merge queue keeps repeating opens a
 //! breaker in the flake class's `tripped` map, keyed `repo|kind|digest`
-//! ([`key`]) so it never reads as a flake `repo|digest` key. See
-//! `docs/automated-draining.md`, "Failure breaker".
+//! ([`key`]) so it never reads as a flake `repo|digest` key. Shadow only:
+//! it reports what it would block and blocks nothing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use super::{ISSUE_RETRY_HOURS, IssueRecord, RunGh, State, Trip, clean, issue_key, short, time};
+use super::{State, Trip, clean, issue_key, time};
 use crate::environment_requeue::{EnvironmentRequeue, StepReading};
 use crate::merge_steward::flake_requeue::FlakeMode;
 
@@ -23,13 +22,8 @@ pub(super) const SHORT_COUNT: usize = 3;
 pub(super) const LONG_WINDOW_DAYS: i64 = 7;
 pub(super) const LONG_COUNT: usize = 5;
 pub(super) const DISTINCT_PRS: usize = 3;
-/// How long a clear is kept, and how often an open breaker's issue is read.
-const ACK_DAYS: i64 = 30;
-pub(super) const CLOSE_READ_MINUTES: i64 = 60;
 /// Ejections of overlapping merge groups this close together are one failure.
 pub(super) const STACK_MINUTES: i64 = 60;
-/// The marker that finds a breaker issue again: the last line of its body.
-pub(super) const ISSUE_MARKER: &str = "<!-- shipyard-breaker-signature: ";
 /// The alert kind of a same-head merge-queue ejection.
 pub(in crate::app::merge_steward_cmd) const EJECTION: &str = "ejection";
 
@@ -50,14 +44,6 @@ pub(in crate::app::merge_steward_cmd) struct Alert {
     /// The group's pull requests, when the flake class read them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(in crate::app::merge_steward_cmd) members: Vec<u64>,
-}
-
-/// A breaker cleared by closing its issue.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub(in crate::app::merge_steward_cmd) struct Ack {
-    /// When it was cleared (RFC 3339): only alerts after it count.
-    pub(in crate::app::merge_steward_cmd) at: String,
-    pub(in crate::app::merge_steward_cmd) reason: String,
 }
 
 /// What the breaker would have done with one re-enqueue, or a failure it
@@ -82,13 +68,6 @@ pub(in crate::app::merge_steward_cmd) struct Open {
     /// The rule that opened it and when: `3_in_24h@<RFC 3339>`.
     pub(in crate::app::merge_steward_cmd) rule: String,
     pub(in crate::app::merge_steward_cmd) prs: BTreeSet<u64>,
-    /// `would_file`, `opened`, `found`, `open`, `retry_later`, `failed` or
-    /// `unread`.
-    pub(in crate::app::merge_steward_cmd) issue_action: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(in crate::app::merge_steward_cmd) issue: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(in crate::app::merge_steward_cmd) issue_error: Option<String>,
 }
 
 /// The repository report section.
@@ -100,7 +79,7 @@ pub(crate) struct Status {
     pub(in crate::app::merge_steward_cmd) counted: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(in crate::app::merge_steward_cmd) open: Vec<Open>,
-    /// Breakers cleared this pass: `key: reason`.
+    /// Breakers whose rule stopped holding this pass, now closed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(in crate::app::merge_steward_cmd) cleared: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -271,16 +250,14 @@ pub(super) fn record(
 }
 
 /// The rule an alert key's counted alerts meet, if any. Counted: at or
-/// before `now` (plus [`SKEW_MINUTES`]) and after the key's last clear.
+/// before `now` (plus [`SKEW_MINUTES`]).
 pub(super) fn rule(state: &State, key: &str, now: DateTime<Utc>) -> Option<String> {
-    let cleared = state.acks.get(key).and_then(|ack| time(&ack.at));
     let counted = state
         .alerts
         .iter()
         .filter(|alert| alert.key == key)
         .filter_map(|alert| Some((time(&alert.at)?, alert.pr)))
         .filter(|(at, _)| *at <= now + Duration::minutes(SKEW_MINUTES))
-        .filter(|(at, _)| cleared.is_none_or(|cleared| *at > cleared))
         .collect::<Vec<_>>();
     let within = |window: Duration| {
         counted
@@ -330,34 +307,18 @@ pub(in crate::app::merge_steward_cmd) fn shadow_requeue(
     });
 }
 
-/// Drop alerts past the long window or dated in the future, and old clears.
+/// Drop alerts past the long window or dated in the future.
 pub(super) fn prune(state: &mut State, now: DateTime<Utc>) {
     let floor = now - Duration::days(LONG_WINDOW_DAYS);
     let ceiling = now + Duration::minutes(SKEW_MINUTES);
     state
         .alerts
         .retain(|alert| time(&alert.at).is_some_and(|at| at >= floor && at <= ceiling));
-    let ack_floor = now - Duration::days(ACK_DAYS);
-    state
-        .acks
-        .retain(|_, ack| time(&ack.at).is_some_and(|at| at >= ack_floor));
 }
 
-/// Open issues carrying [`ISSUE_MARKER`] on their last line, listed at most
-/// once per pass.
-type OpenIssues = Option<Result<Vec<crate::marked_issue::MarkedIssue>, String>>;
-
-/// The end of a pass for `repo`: clear each breaker whose issue was closed,
-/// file an issue for each other open breaker on an applying pass, and
-/// report the open breakers and this pass's would-blocks.
-pub(super) fn finish(
-    run_gh: RunGh<'_>,
-    mode: &str,
-    repo: &str,
-    state: &mut State,
-    apply: bool,
-    now: DateTime<Utc>,
-) -> Status {
+/// The end of a pass for `repo`: close each breaker whose rule no longer
+/// holds, and report the open breakers and this pass's would-blocks.
+pub(super) fn finish(mode: &str, repo: &str, state: &mut State, now: DateTime<Utc>) -> Status {
     let (mut would_block, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut state.breaker_pass)
         .into_iter()
         .partition(|block| block.repo.eq_ignore_ascii_case(repo));
@@ -370,185 +331,33 @@ pub(super) fn finish(
         would_block,
         ..Status::default()
     };
-    let lower = repo.to_ascii_lowercase();
-    let prefix = format!("{lower}|");
+    let prefix = format!("{}|", repo.to_ascii_lowercase());
     let keys = state
         .tripped
         .iter()
         .filter(|(key, trip)| key.starts_with(&prefix) && trip.rule.is_some())
         .map(|(key, _)| key.clone())
         .collect::<Vec<_>>();
-    let mut open_issues: OpenIssues = None;
     for key in keys {
-        let trip = state.tripped[&key].clone();
-        let mut open = Open {
-            key: key.clone(),
-            signature: clean(&trip.signature),
+        if rule(state, &key, now).is_none() {
+            state.tripped.remove(&key);
+            status.cleared.push(key);
+            continue;
+        }
+        let trip = &state.tripped[&key];
+        status.open.push(Open {
             rule: format!("{}@{}", trip.rule.as_deref().unwrap_or_default(), trip.at),
+            signature: clean(&trip.signature),
             prs: state
                 .alerts
                 .iter()
                 .filter(|a| a.key == key)
                 .map(|a| a.pr)
                 .collect(),
-            issue_action: "would_file",
-            issue: None,
-            issue_error: None,
-        };
-        let recorded = state.issues.get(&key).cloned();
-        if let Some(record) = recorded.as_ref().filter(|record| record.number > 0) {
-            open.issue = Some(record.number);
-            let read_at = time(&record.at);
-            // A dry run reads nothing, so it cannot consume a close.
-            if !apply || read_at.is_some_and(|at| now - at < Duration::minutes(CLOSE_READ_MINUTES))
-            {
-                open.issue_action = "open";
-                status.open.push(open);
-                continue;
-            }
-            if let Some(record) = state.issues.get_mut(&key) {
-                record.at = now.to_rfc3339();
-            }
-            match closed(run_gh, repo, record.number, now) {
-                Ok(Some(ack)) => {
-                    status.cleared.push(format!("{key}: {}", ack.reason));
-                    state.acks.insert(key.clone(), ack);
-                    state.tripped.remove(&key);
-                    state.issues.remove(&key);
-                    continue;
-                }
-                Ok(None) => open.issue_action = "open",
-                // A deleted or transferred issue is filed again next pass.
-                Err(error) if error.contains("HTTP 404") || error.contains("HTTP 410") => {
-                    state.issues.remove(&key);
-                    open.issue_action = "gone";
-                    open.issue_error = Some(error);
-                }
-                Err(error) => {
-                    open.issue_action = "unread";
-                    open.issue_error = Some(error);
-                }
-            }
-        } else if apply {
-            let at = recorded.as_ref().and_then(|record| time(&record.at));
-            if at.is_some_and(|at| now - at < Duration::hours(ISSUE_RETRY_HOURS)) {
-                open.issue_action = "retry_later";
-            } else {
-                let filed = file_issue(run_gh, &mut open_issues, repo, &key, &trip, &open);
-                (open.issue, open.issue_action, open.issue_error) = match filed {
-                    Ok((number, action)) => (Some(number), action, None),
-                    Err(error) => (None, "failed", Some(error)),
-                };
-                let record = IssueRecord {
-                    number: open.issue.unwrap_or(0),
-                    prs: open.prs.iter().copied().collect(),
-                    tripped: true,
-                    closed: false,
-                    at: now.to_rfc3339(),
-                    error: open.issue_error.clone(),
-                };
-                state.issues.insert(key.clone(), record);
-            }
-        }
-        status.open.push(open);
+            key,
+        });
     }
     status
-}
-
-/// The breaker's issue read live: an [`Ack`] when it is closed, `None` when
-/// it is open.
-fn closed(
-    run_gh: RunGh<'_>,
-    repo: &str,
-    number: u64,
-    now: DateTime<Utc>,
-) -> Result<Option<Ack>, String> {
-    let raw = run_gh(&["api".to_owned(), format!("repos/{repo}/issues/{number}")])?;
-    let value = serde_json::from_str::<Value>(&raw)
-        .map_err(|error| format!("issue #{number} was not JSON: {error}"))?;
-    match value.get("state").and_then(Value::as_str) {
-        Some("open") => Ok(None),
-        Some("closed") => {
-            let at = value
-                .get("closed_at")
-                .and_then(Value::as_str)
-                .filter(|at| time(at).is_some())
-                .map_or_else(|| now.to_rfc3339(), str::to_owned);
-            let field = |path: &str, word: &str| {
-                let text = value.pointer(path).and_then(Value::as_str);
-                text.map_or_else(String::new, |text| format!(" {word} {}", clean(text)))
-            };
-            let (by, why) = (
-                field("/closed_by/login", "by"),
-                field("/state_reason", "as"),
-            );
-            let reason = format!("issue #{number} closed{by}{why}");
-            Ok(Some(Ack { at, reason }))
-        }
-        _ => Err(format!("issue #{number} state unreadable")),
-    }
-}
-
-/// File the breaker's issue, or find one an open issue's last-line marker
-/// names. Returns the number and `opened` or `found`.
-fn file_issue(
-    run_gh: RunGh<'_>,
-    open_issues: &mut OpenIssues,
-    repo: &str,
-    key: &str,
-    trip: &Trip,
-    open: &Open,
-) -> Result<(u64, &'static str), String> {
-    let listed = open_issues
-        .get_or_insert_with(|| {
-            let raw = run_gh(&crate::marked_issue::list_open_args(repo));
-            raw.map(|raw| crate::marked_issue::parse(&raw, ISSUE_MARKER))
-        })
-        .as_ref()
-        .map_err(|error| format!("open issues could not be listed: {error}"))?;
-    if let Some(issue) = listed.iter().find(|issue| marks(issue, key)) {
-        return Ok((issue.number, "found"));
-    }
-    // `open.signature` is cleaned, so at most 120 characters.
-    let sig = &open.signature;
-    let title = format!("Breaker open: one failure keeps ejecting PRs: {sig}");
-    let prs = open
-        .prs
-        .iter()
-        .map(|pr| format!("#{pr}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let body = format!(
-        "The Shipyard steward opened a breaker on {repo} ({rule}, opened after #{pr} at {head}): \
-the merge queue keeps ejecting heads with the same failure, and retrying repeats it.\n\n\
-**Signature:** {sig}\n\n**Pull requests:** {prs}\n\nFix the cause, then close this \
-issue: that clears the breaker, and only later ejections count.\n\n{ISSUE_MARKER}{key} -->",
-        repo = clean(repo),
-        rule = open.rule,
-        pr = trip.pr,
-        head = clean(short(&trip.head)),
-    );
-    let raw = run_gh(&[
-        "api".to_owned(),
-        "--method".to_owned(),
-        "POST".to_owned(),
-        format!("repos/{repo}/issues"),
-        "-f".to_owned(),
-        format!("title={title}"),
-        "-f".to_owned(),
-        format!("body={body}"),
-    ])?;
-    serde_json::from_str::<Value>(&raw)
-        .ok()
-        .and_then(|value| value.get("number").and_then(Value::as_u64))
-        .map(|number| (number, "opened"))
-        .ok_or_else(|| "the new issue's number was not returned".to_owned())
-}
-
-/// Whether `issue` is the breaker `key`'s: its marker, on its last line.
-fn marks(issue: &crate::marked_issue::MarkedIssue, key: &str) -> bool {
-    let last = format!("{ISSUE_MARKER}{key} -->");
-    issue.key == key && issue.body.trim_end().lines().last().map(str::trim) == Some(last.as_str())
 }
 
 #[cfg(test)]

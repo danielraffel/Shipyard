@@ -139,15 +139,12 @@ pub(super) struct State {
     /// [`breaker::key`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) tripped: BTreeMap<String, Trip>,
-    /// The issue per signature or breaker, keyed as in `tripped`.
+    /// The root-cause issue per signature, keyed [`issue_key`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) issues: BTreeMap<String, IssueRecord>,
     /// Failures the breaker counts ([`breaker`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) alerts: Vec<breaker::Alert>,
-    /// Breakers cleared by closing their issue, keyed [`breaker::key`].
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) acks: BTreeMap<String, breaker::Ack>,
     /// This pass only: what the breaker counted, could not count, or would
     /// block.
     #[serde(skip)]
@@ -170,7 +167,6 @@ impl State {
             && self.tripped.is_empty()
             && self.issues.is_empty()
             && self.alerts.is_empty()
-            && self.acks.is_empty()
     }
 }
 
@@ -350,8 +346,9 @@ pub(crate) struct RepoStatus {
     /// Signatures the breaker sweep could not check this pass, and why.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) breaker_unread: Vec<String>,
-    /// Repeated failures ([`breaker`]).
-    pub(super) breaker: breaker::Status,
+    /// Repeated failures ([`breaker`]); absent when the flake class is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) breaker: Option<breaker::Status>,
 }
 
 /// The signature of a classifier verdict, when it has one: every failing
@@ -1206,13 +1203,12 @@ fn prune(state: &mut State, now: DateTime<Utc>) {
     state
         .requeued
         .retain(|_, receipt| time(&receipt.at).is_some_and(|at| at >= floor));
-    // A failure breaker (`rule`) and its issue stay until the issue closes.
-    let tripped = &mut state.tripped;
-    tripped.retain(|_, trip| trip.rule.is_some() || time(&trip.at).is_some_and(|at| at >= floor));
-    state.issues.retain(|key, issue| {
-        tripped.get(key).is_some_and(|trip| trip.rule.is_some())
-            || time(&issue.at).is_some_and(|at| at >= floor)
-    });
+    state
+        .tripped
+        .retain(|_, trip| time(&trip.at).is_some_and(|at| at >= floor));
+    state
+        .issues
+        .retain(|_, issue| time(&issue.at).is_some_and(|at| at >= floor));
     breaker::prune(state, now);
 }
 
@@ -1280,14 +1276,13 @@ pub(super) fn finish(
             .filter(|(key, _)| key.starts_with(&format!("{}|", repo.to_ascii_lowercase())))
             .map(|(_, why)| why.clone())
             .collect(),
-        breaker: breaker::Status::default(),
+        breaker: None,
     };
     if policy.mode == FlakeMode::Off {
         return status;
     }
     prune(state, now);
-    // Breaker issues are the alert, so shadow files them too; `off` stops them.
-    status.breaker = breaker::finish(run_gh, policy.mode.label(), repo, state, apply, now);
+    status.breaker = Some(breaker::finish(policy.mode.label(), repo, state, now));
     let window = Duration::hours(i64::from(policy.window_hours));
     let mut open_issues: OpenIssues = None;
     for class in classes(state, repo, window) {
