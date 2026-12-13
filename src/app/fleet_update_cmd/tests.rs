@@ -1321,6 +1321,36 @@ fn fleet_plan_refuses_pre_atomic_generation_targets_before_rendering() {
 #[cfg(target_os = "macos")]
 #[test]
 fn real_auth_transaction_publishes_the_atomic_generation_contract() {
+    let (status, _temp, wrapper, binary, helper) =
+        run_auth_transaction("#!/bin/sh\nprintf '{}\\n'\n");
+    assert!(status.success());
+    assert_installed_auth_generation(&wrapper, &binary, &helper);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_failing_ghapp_smoke_aborts_before_the_selector_is_published() {
+    let (status, _temp, wrapper, _binary, _helper) = run_auth_transaction("#!/bin/sh\nexit 1\n");
+    assert!(
+        !status.success(),
+        "a failing smoke must fail the transaction"
+    );
+    assert!(
+        std::fs::read_link(wrapper.with_extension("shipyard-generation")).is_err(),
+        "no generation selector may be published after a failed smoke"
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn run_auth_transaction(
+    gh_script: &str,
+) -> (
+    std::process::ExitStatus,
+    tempfile::TempDir,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+) {
     let temp = tempfile::tempdir().expect("transaction home");
     let bin = temp.path().join(".local/bin");
     let helper_dir = temp.path().join(".config/shipyard/bin");
@@ -1349,7 +1379,7 @@ fn real_auth_transaction_publishes_the_atomic_generation_contract() {
         &helper_source,
         b"#!/usr/bin/env python3\nprint('{\"token\":\"fixture\"}')\n",
     );
-    executable(&gh, b"#!/bin/sh\nprintf '{}\\n'\n");
+    executable(&gh, gh_script.as_bytes());
     executable(&wrapper_source, include_bytes!("../../../scripts/ghapp"));
     executable(
         &close_guard_source,
@@ -1406,9 +1436,7 @@ fn real_auth_transaction_publishes_the_atomic_generation_contract() {
         .env("SHIPYARD_GHAPP_GH_BINARY", &gh)
         .status()
         .expect("real auth transaction");
-    assert!(status.success());
-
-    assert_installed_auth_generation(&wrapper, &binary, &helper);
+    (status, temp, wrapper, binary, helper)
 }
 
 #[cfg(target_os = "macos")]
@@ -1738,7 +1766,7 @@ fn configured_rollout_order_puts_the_declared_canary_first() {
     let config =
         toml::from_str::<toml::Table>("[fleet_update]\nrollout_order = [\"m5\", \"m1\"]\n")
             .expect("config");
-    order_rollout_plans(&mut plans, &config).expect("order");
+    order_rollout_plans(&mut plans, &config, &["m1", "m3", "m5"]).expect("order");
     assert_eq!(
         plans
             .iter()
@@ -1756,8 +1784,19 @@ fn configured_rollout_order_rejects_duplicates_and_unknown_hosts() {
         "[fleet_update]\nrollout_order = [\"m5\"]\n",
     ] {
         let config = toml::from_str::<toml::Table>(config).expect("config");
-        assert!(order_rollout_plans(&mut plans, &config).is_err());
+        assert!(order_rollout_plans(&mut plans, &config, &["m1"]).is_err());
     }
+}
+
+#[test]
+fn configured_rollout_order_serves_subset_rollouts() {
+    let mut plans = vec![host_update_plan(&named_host("m1"), "v0.137.0").expect("plan")];
+    let config =
+        toml::from_str::<toml::Table>("[fleet_update]\nrollout_order = [\"m5\", \"m1\", \"m3\"]\n")
+            .expect("config");
+    order_rollout_plans(&mut plans, &config, &["m1", "m3", "m5"]).expect("subset order");
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].class, "m1");
 }
 
 #[test]

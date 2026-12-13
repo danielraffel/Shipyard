@@ -72,8 +72,9 @@ impl Fixture {
         let private_key = root.path().join("private-key.pem");
         Self::write_executable(
             &helper_source,
-            b"#!/bin/bash\n/usr/bin/printf '{\"token\":\"fixture\"}\\n'\n",
+            b"#!/usr/bin/python3\nprint('{\"token\":\"fixture\"}')\n",
         );
+        Self::write_executable(&root.path().join("fake-gh"), b"#!/bin/sh\nprintf '{}\\n'\n");
         Self::write_executable(&wrapper_source, REAL_GHAPP);
         Self::write_executable(&close_guard_source, REAL_PR_CLOSE_GUARD);
         Self::write_executable(
@@ -192,7 +193,7 @@ impl Fixture {
     fn update_release(&mut self, marker: &str) {
         Self::write_executable(
             &self.helper_source,
-            format!("#!/bin/bash\n# {marker}\n/usr/bin/printf '{{\"token\":\"fixture\"}}\\n'\n")
+            format!("#!/usr/bin/python3\n# {marker}\nprint('{{\"token\":\"fixture\"}}')\n")
                 .as_bytes(),
         );
         self.authority.auth_helper.sha256 =
@@ -206,6 +207,7 @@ impl Fixture {
             .env_clear()
             .env("HOME", self.root.path())
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("SHIPYARD_GHAPP_GH_BINARY", self.root.path().join("fake-gh"))
             .status()
             .expect("run transaction")
     }
@@ -216,6 +218,7 @@ impl Fixture {
             .env_clear()
             .env("HOME", self.root.path())
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("SHIPYARD_GHAPP_GH_BINARY", self.root.path().join("fake-gh"))
             .output()
             .expect("run transaction")
     }
@@ -226,6 +229,7 @@ impl Fixture {
             .env_clear()
             .env("HOME", self.root.path())
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("SHIPYARD_GHAPP_GH_BINARY", self.root.path().join("fake-gh"))
             .output()
             .expect("run traced transaction")
     }
