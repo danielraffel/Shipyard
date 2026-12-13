@@ -35,7 +35,7 @@ const LOCK_WAIT: Duration = Duration::from_secs(60);
 /// rule runs: no attributes from any tree or file (a `merge=union` attribute
 /// would resolve a conflict silently), git's default rename handling, and a
 /// directory rename reported as a conflict rather than applied.
-const PINS: [&str; 10] = [
+const PINS: [&str; 12] = [
     "-c",
     "attr.tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904",
     "-c",
@@ -46,6 +46,38 @@ const PINS: [&str; 10] = [
     "merge.directoryRenames=conflict",
     "-c",
     "merge.renormalize=false",
+    "-c",
+    "core.useReplaceRefs=false",
+];
+
+/// The only local config keys a mirror may hold: what `git init --bare` and
+/// this rule write. Anything else (a merge driver, an include, a filter) was
+/// put there by someone else, and the proof does not run on it.
+const MIRROR_CONFIG_KEYS: [&str; 14] = [
+    "core.repositoryformatversion",
+    "core.filemode",
+    "core.bare",
+    "core.ignorecase",
+    "core.precomposeunicode",
+    "core.symlinks",
+    "core.logallrefupdates",
+    "gc.auto",
+    "remote.origin.url",
+    "remote.origin.promisor",
+    "remote.origin.partialclonefilter",
+    "remote.origin.fetch",
+    "credential.helper",
+    "extensions.partialclone",
+];
+
+/// Files that would change what the mirror's objects mean: attributes,
+/// grafts, a shallow boundary, or objects borrowed from another store.
+const MIRROR_STEERING_FILES: [&str; 5] = [
+    "info/attributes",
+    "info/grafts",
+    "shallow",
+    "objects/info/alternates",
+    "objects/info/http-alternates",
 ];
 
 /// What the merge-tree rule found.
@@ -158,7 +190,8 @@ fn git_with(
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "/usr/bin/false")
-        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+        .env("GIT_NO_REPLACE_OBJECTS", "1");
     if local_only {
         command.env("GIT_NO_LAZY_FETCH", "1");
     }
@@ -245,8 +278,11 @@ fn open(root: &Path, template: &str, repo: &str) -> Result<(PathBuf, std::fs::Fi
     let parent = root.join(owner);
     let mirror = parent.join(format!("{name}.git"));
     let remote = template.replace("{repo}", repo);
-    std::fs::create_dir_all(&parent)
-        .map_err(|error| format!("cannot create the mirror: {error}"))?;
+    if !parent.is_dir() {
+        std::fs::create_dir_all(&parent)
+            .map_err(|error| format!("cannot create the mirror: {error}"))?;
+        owner_only(&parent)?;
+    }
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -268,6 +304,7 @@ fn open(root: &Path, template: &str, repo: &str) -> Result<(PathBuf, std::fs::Fi
         if made.code != Some(0) {
             return Err(format!("cannot create the mirror: {}", tail(&made.stderr)));
         }
+        owner_only(&mirror)?;
     }
     let helper = if remote.starts_with("https://") {
         let gh = std::env::var("GHAPP_REAL_GH").unwrap_or_else(|_| "gh".to_owned());
@@ -290,7 +327,128 @@ fn open(root: &Path, template: &str, repo: &str) -> Result<(PathBuf, std::fs::Fi
             ));
         }
     }
+    if let Some(why) = tampered(&mirror)? {
+        return Err(why);
+    }
     Ok((mirror, lock))
+}
+
+fn owner_only(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("cannot restrict {}: {error}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Why `mirror` may not be trusted for a proof, or `None`. The proof trusts
+/// the mirror's objects, so a mirror another user can write, or one holding
+/// state this rule never writes, is refused.
+fn tampered(mirror: &Path) -> Result<Option<String>, String> {
+    #[cfg(unix)]
+    for path in [mirror.parent().unwrap_or(mirror), mirror] {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(path)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let euid = nix::unistd::geteuid().as_raw();
+        if meta.uid() != euid || meta.mode() & 0o022 != 0 {
+            return Ok(Some(format!(
+                "{} is writable by another user",
+                path.display()
+            )));
+        }
+    }
+    for name in MIRROR_STEERING_FILES {
+        let path = mirror.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && (!meta.is_file() || meta.len() > 0)
+        {
+            return Ok(Some(format!("the mirror holds {name}")));
+        }
+    }
+    let keys = git_with(
+        Some(mirror),
+        &["config", "--local", "--name-only", "--list"],
+        QUICK_TIMEOUT,
+        true,
+    )?;
+    if keys.code != Some(0) {
+        return Ok(Some("the mirror's config is unreadable".to_owned()));
+    }
+    let mut foreign: Vec<String> = keys
+        .stdout
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .filter(|key| !MIRROR_CONFIG_KEYS.contains(&key.as_str()))
+        .collect();
+    foreign.sort();
+    if let Some(key) = foreign.first() {
+        return Ok(Some(format!(
+            "the mirror's config holds {key}, which this rule never writes"
+        )));
+    }
+    let replaced = git_with(
+        Some(mirror),
+        &["for-each-ref", "--count=1", "refs/replace/"],
+        QUICK_TIMEOUT,
+        true,
+    )?;
+    if replaced.code != Some(0) || !replaced.stdout.trim().is_empty() {
+        return Ok(Some("the mirror holds replace refs".to_owned()));
+    }
+    Ok(None)
+}
+
+/// Why `approved` and `merged` do not meet at one commit on `merged`'s own
+/// first-parent history, or `None`. A merge base reached some other way (a
+/// sibling commit the pull request merged with `-s ours`, then the base
+/// landed) lets git's merge keep the pull request's side of a base change no
+/// reviewer was shown.
+fn foreign_merge_base(
+    mirror: &Path,
+    approved: &str,
+    merged: &str,
+) -> Result<Option<String>, String> {
+    let bases = git_with(
+        Some(mirror),
+        &["merge-base", "--all", approved, merged],
+        QUICK_TIMEOUT,
+        true,
+    )?;
+    let found: Vec<&str> = bases.stdout.split_whitespace().collect();
+    if bases.code != Some(0) || found.len() != 1 {
+        return Ok(Some(format!(
+            "{} and {} have {} merge bases, not one",
+            &approved[..12],
+            &merged[..12],
+            if found.is_empty() {
+                "no".to_owned()
+            } else {
+                found.len().to_string()
+            }
+        )));
+    }
+    let chain = git_with(
+        Some(mirror),
+        &["rev-list", "--first-parent", merged],
+        Duration::from_secs(120),
+        true,
+    )?;
+    if chain.code != Some(0) {
+        return Err(format!("cannot read {}'s history", &merged[..12]));
+    }
+    if !chain.stdout.split_whitespace().any(|sha| sha == found[0]) {
+        return Ok(Some(format!(
+            "the merge base {} is not on {}'s first-parent history",
+            &found[0][..12],
+            &merged[..12]
+        )));
+    }
+    Ok(None)
 }
 
 /// Fetch `shas` into `mirror` unless it holds them all.
@@ -358,6 +516,9 @@ fn prove(root: &Path, template: &str, repo: &str, shas: &[String; 3]) -> Result<
     )?;
     if tree.code != Some(0) {
         return Err(format!("cannot read {}'s tree", &head[..12]));
+    }
+    if let Some(why) = foreign_merge_base(&mirror, approved, merged)? {
+        return Ok(Outcome::Disagrees(why));
     }
     let merge = git(
         Some(&mirror),

@@ -564,7 +564,8 @@ head no verdict names. The approval carries to it only when all of these hold:
   two-parent merge whose merged parent is on the base (the other commits in
   the range arrived through those merges);
 * either the blob rule or the merge-tree rule holds (below);
-* the PR changes no binary file. A file GitHub shows no patch for is read as
+* the PR changes no binary file, at the approved head or, for a file the new
+  head changes otherwise, at the new head. A file GitHub shows no patch for is read as
   a blob and is binary only if a NUL byte appears in its first 8000 bytes,
   git's rule: GitHub also omits the patch of a text file too large to show,
   such as a one-line JSON fixture of hundreds of KB. In a public repository
@@ -595,9 +596,17 @@ is exactly the new head's tree. Every line at the new head is then reviewed
 content or base content, combined by git's own deterministic merge, which is
 what a merge queue does. So a base edit to a PR file in another hunk carries,
 while a conflict resolution, or any edit made in the merge commit, refuses.
-Git runs with no system or global configuration, attributes read from the
-empty tree (no `merge=union` or other driver from any tree or file), and
-directory renames reported as conflicts. The mirror lives under
+The approved head and the merged commit must also have exactly one merge base,
+on the base's own first-parent history: when the pull request had merged a
+sibling with `-s ours` and the base later landed that sibling, git's merge
+would keep the pull request's side of the sibling's change, which no reviewer
+was shown. Git runs with no system or global configuration, attributes read
+from the empty tree (no `merge=union` or other driver from any tree or file),
+replace refs off, and directory renames reported as conflicts. The proof
+trusts the mirror's objects, so it refuses to run on a mirror another user can
+write, or one holding state the guard never writes: `info/attributes`,
+`info/grafts`, `shallow`, alternates, replace refs, or a local config key
+other than the ones `git init --bare` and the guard set. The mirror lives under
 `SHIPYARD_CARRY_MIRROR_DIR` (default `~/.cache/shipyard/carry-mirror/<owner>/<repo>.git`)
 and fetches from `SHIPYARD_CARRY_MIRROR_REMOTE` (`{repo}` is replaced;
 default `https://github.com/{repo}.git`, authenticated through

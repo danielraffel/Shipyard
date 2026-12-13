@@ -5513,3 +5513,96 @@ fn a_merge_tree_that_cannot_run_leaves_the_blob_rule_deciding() {
     assert!(refused.contains("is not the blob approved"), "{refused}");
     assert!(refused.contains("cannot fetch the commits"), "{refused}");
 }
+
+/// A sibling commit the pull request merged with `-s ours`, later landed on
+/// the base by a real merge: git's merge of the base then keeps the pull
+/// request's side and drops the sibling's fix, which no reviewer was shown.
+/// The merge base is the sibling, off the base's first-parent history, so the
+/// merge-tree rule refuses.
+#[test]
+fn an_ours_merge_of_a_sibling_does_not_carry_by_merge_tree() {
+    let mut history = History::new(false);
+    history.serve_commits();
+    history.git(&["checkout", "-q", "-b", "sibling", "main~1"]);
+    let text = history
+        .read("guard.c")
+        .replace("line 40\n", "line 40 fixed\n");
+    history.write("guard.c", text.as_bytes());
+    history.git(&["commit", "-qam", "sibling fixes line 40"]);
+    history.git(&["checkout", "-q", "pr"]);
+    history.git(&["merge", "-q", "-s", "ours", "-m", "take sibling", "sibling"]);
+    history.approved = history.git(&["rev-parse", "HEAD"]);
+    history.git(&["checkout", "-q", "main"]);
+    history.git(&["merge", "-q", "--no-ff", "-m", "land sibling", "sibling"]);
+    let text = history
+        .read("guard.c")
+        .replace("line 55\n", "line 55 from the base\n");
+    history.write("guard.c", text.as_bytes());
+    history.git(&["commit", "-qam", "base edits line 55"]);
+    let head = history.merge(|_| {});
+    assert!(
+        !history
+            .git(&["show", &format!("{head}:guard.c")])
+            .contains("line 40 fixed"),
+        "the scenario needs the merge to drop the sibling's fix"
+    );
+    let mirrors = tempfile::tempdir().expect("tempdir");
+    let refused = history
+        .carry_with_mirror(mirrors.path(), None, &head, &default_exclusions())
+        .expect_err("refused");
+    assert!(
+        refused.contains("is not on") && refused.contains("first-parent history"),
+        "{refused}"
+    );
+}
+
+/// The proof trusts the mirror's objects, so state this rule never writes
+/// (attributes, a merge driver, replace refs) makes it refuse to run.
+#[test]
+fn a_tampered_mirror_does_not_carry_by_merge_tree() {
+    let history = History::new(false);
+    history.serve_commits();
+    history.base_edits_guard_far();
+    let head = history.merge(|_| {});
+    type Tamper = fn(&std::path::Path, &str);
+    let tampers: [(&str, Tamper); 3] = [
+        ("the mirror holds info/attributes", |mirror, _| {
+            std::fs::create_dir_all(mirror.join("info")).expect("mkdir");
+            std::fs::write(mirror.join("info/attributes"), "* merge=union\n").expect("write");
+        }),
+        ("which this rule never writes", |mirror, _| {
+            let done = std::process::Command::new("git")
+                .args(["-C"])
+                .arg(mirror)
+                .args(["config", "merge.evil.driver", "true"])
+                .status()
+                .expect("git runs");
+            assert!(done.success());
+        }),
+        ("the mirror holds replace refs", |mirror, head| {
+            let done = std::process::Command::new("git")
+                .args(["-C"])
+                .arg(mirror)
+                .args([
+                    "update-ref",
+                    "refs/replace/1111111111111111111111111111111111111111",
+                    head,
+                ])
+                .status()
+                .expect("git runs");
+            assert!(done.success());
+        }),
+    ];
+    for (expected, tamper) in tampers {
+        let mirrors = tempfile::tempdir().expect("tempdir");
+        history
+            .carry_with_mirror(mirrors.path(), None, &head, &default_exclusions())
+            .expect("an untouched mirror carries");
+        let mirror = mirrors.path().join("danielraffel/tartci.git");
+        tamper(&mirror, &head);
+        let refused = history
+            .carry_with_mirror(mirrors.path(), None, &head, &default_exclusions())
+            .expect_err("a tampered mirror refuses");
+        assert!(refused.contains(expected), "{expected}: {refused}");
+    }
+}

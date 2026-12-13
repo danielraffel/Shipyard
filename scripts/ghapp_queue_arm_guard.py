@@ -2705,7 +2705,46 @@ _MERGE_TREE_PINS = (
     "-c", "merge.renames=true",
     "-c", "merge.directoryRenames=conflict",
     "-c", "merge.renormalize=false",
+    "-c", "core.useReplaceRefs=false",
 )
+# The only local config keys a mirror may hold: what ``git init --bare`` and
+# this guard write. Anything else (a merge driver, an include, a filter) was
+# put there by someone else, and the proof does not run on it.
+_MIRROR_CONFIG_KEYS = frozenset({
+    "core.repositoryformatversion", "core.filemode", "core.bare", "core.ignorecase",
+    "core.precomposeunicode", "core.symlinks", "core.logallrefupdates", "gc.auto",
+    "remote.origin.url", "remote.origin.promisor", "remote.origin.partialclonefilter",
+    "remote.origin.fetch", "credential.helper", "extensions.partialclone",
+})
+# Files that would change what the mirror's objects mean: attributes, grafts, a
+# shallow boundary, or objects borrowed from another store.
+_MIRROR_STEERING_FILES = ("info/attributes", "info/grafts", "shallow",
+                          "objects/info/alternates", "objects/info/http-alternates")
+
+
+def _mirror_tampered(mirror: pathlib.Path) -> str | None:
+    """Why ``mirror`` may not be trusted for a proof, or None. The proof
+    trusts the mirror's objects, so a mirror another user can write, or one
+    holding state this guard never writes, is refused."""
+    for path in (mirror.parent, mirror):
+        info = path.stat()
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            return f"{path} is writable by another user"
+    for name in _MIRROR_STEERING_FILES:
+        path = mirror / name
+        if path.exists() and (not path.is_file() or path.stat().st_size):
+            return f"the mirror holds {name}"
+    keys = _mirror_git(mirror, ["config", "--local", "--name-only", "--list"], 60, local_only=True)
+    if keys.returncode != 0:
+        return "the mirror's config is unreadable"
+    foreign = sorted(set(keys.stdout.lower().split()) - _MIRROR_CONFIG_KEYS)
+    if foreign:
+        return f"the mirror's config holds {foreign[0]}, which this guard never writes"
+    replaced = _mirror_git(mirror, ["for-each-ref", "--count=1", "refs/replace/"], 60,
+                           local_only=True)
+    if replaced.returncode != 0 or replaced.stdout.strip():
+        return "the mirror holds replace refs"
+    return None
 
 
 def _mirror_git(mirror: pathlib.Path | None, args: list[str], timeout: int,
@@ -2717,7 +2756,7 @@ def _mirror_git(mirror: pathlib.Path | None, args: list[str], timeout: int,
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_ATTR_NOSYSTEM="1",
                GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/usr/bin/false",
-               GIT_SSH_COMMAND="ssh -o BatchMode=yes")
+               GIT_SSH_COMMAND="ssh -o BatchMode=yes", GIT_NO_REPLACE_OBJECTS="1")
     if local_only:
         env["GIT_NO_LAZY_FETCH"] = "1"
     where = ["-C", str(mirror)] if mirror is not None else []
@@ -2754,7 +2793,9 @@ def merge_tree_carry(repo: str, approved: str, merged: str, head: str) -> tuple[
     remote = template.replace("{repo}", repo)
     try:
         import fcntl
-        mirror.parent.mkdir(parents=True, exist_ok=True)
+        if not mirror.parent.is_dir():
+            mirror.parent.mkdir(parents=True)
+            mirror.parent.chmod(0o700)
         with open(mirror.parent / f"{name}.lock", "w", encoding="utf-8") as lock:
             # Another proof may hold the mirror through a long first fetch;
             # past CARRY_MIRROR_LOCK_WAIT_SECONDS this one gives way to the
@@ -2772,6 +2813,7 @@ def merge_tree_carry(repo: str, approved: str, merged: str, head: str) -> tuple[
                 made = _mirror_git(None, ["init", "-q", "--bare", str(mirror)], 60)
                 if made.returncode != 0:
                     return "unavailable", f"cannot create the mirror: {made.stderr.strip()[-200:]}"
+                mirror.chmod(0o700)
             settings = [["gc.auto", "0"], ["remote.origin.url", remote],
                         ["remote.origin.promisor", "true"],
                         ["remote.origin.partialclonefilter", "blob:none"]]
@@ -2784,6 +2826,9 @@ def merge_tree_carry(repo: str, approved: str, merged: str, head: str) -> tuple[
                 done = _mirror_git(mirror, ["config", key, value], 60)
                 if done.returncode != 0:
                     return "unavailable", f"cannot configure the mirror: {done.stderr.strip()[-200:]}"
+            tampered = _mirror_tampered(mirror)
+            if tampered is not None:
+                return "unavailable", tampered
             have = all(_mirror_git(mirror, ["cat-file", "-e", f"{sha}^{{commit}}"], 60,
                                    local_only=True).returncode == 0 for sha in shas)
             if not have:
@@ -2800,6 +2845,24 @@ def merge_tree_carry(repo: str, approved: str, merged: str, head: str) -> tuple[
                                local_only=True)
             if tree.returncode != 0:
                 return "unavailable", f"cannot read {head[:12]}'s tree"
+            # The approved head and the merged commit must meet at one commit
+            # on the base's own first-parent history. A merge base reached
+            # some other way (a sibling commit the pull request merged with
+            # `-s ours`, then the base landed) lets git's merge keep the pull
+            # request's side of a base change no reviewer was shown.
+            bases = _mirror_git(mirror, ["merge-base", "--all", approved, merged], 60,
+                                local_only=True)
+            found = bases.stdout.split()
+            if bases.returncode != 0 or len(found) != 1:
+                return "disagrees", (f"{approved[:12]} and {merged[:12]} have "
+                                     f"{len(found) or 'no'} merge bases, not one")
+            chain = _mirror_git(mirror, ["rev-list", "--first-parent", merged], 120,
+                                local_only=True)
+            if chain.returncode != 0:
+                return "unavailable", f"cannot read {merged[:12]}'s history"
+            if found[0] not in chain.stdout.split():
+                return "disagrees", (f"the merge base {found[0][:12]} is not on "
+                                     f"{merged[:12]}'s first-parent history")
             merge = _mirror_git(mirror, ["merge-tree", "--write-tree", "--no-messages",
                                          approved, merged], CARRY_MERGE_TREE_TIMEOUT_SECONDS)
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
@@ -2909,6 +2972,12 @@ def merge_only_carry(repo: str, base: str, approved: str, head: str,
         if excluded_path is not None:
             return excluded_path
         binary = binary_files(repo, before, approved)
+        if not binary:
+            # A file the head changes otherwise than the approved head did
+            # (git's merge followed a rename) is checked at the head.
+            moved = {name: entry for name, entry in after.items()
+                     if before.get(name, ("", "", False))[:2] != entry[:2]}
+            binary = binary_files(repo, moved, head) if moved else []
         if binary:
             return f"the pull request changes a binary file ({binary[0]})"
         base_before = (before_compare.get("merge_base_commit") or {}).get("sha")

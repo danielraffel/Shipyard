@@ -3707,6 +3707,18 @@ pub fn merge_only_carry_record(
             return Err(format!("the pull request changes a binary file ({name})"));
         }
     }
+    // A file the head changes otherwise than the approved head did (git's
+    // merge followed a rename) is checked too.
+    for (name, (status, sha, patch)) in &after {
+        let same = before
+            .get(name)
+            .is_some_and(|(before_status, before_sha, _)| {
+                before_status == status && before_sha == sha
+            });
+        if !same && !patch && blob_is_binary(run_gh, repo, sha)? {
+            return Err(format!("the pull request changes a binary file ({name})"));
+        }
+    }
     let before = (before, base_before, before_sources);
     let after = (after, base_after, after_sources);
     let (rule, tree) = match blob_rule(run_gh, repo, from, to, &before, &after) {

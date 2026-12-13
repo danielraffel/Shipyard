@@ -1162,9 +1162,13 @@ remote `SHIPYARD_CARRY_MIRROR_REMOTE`, default `https://github.com/{repo}.git`
 with gh's credential helper; `off` in either turns the rule off), and the head
 carries only when `git merge-tree --write-tree <approved> <merged>` exits clean
 with exactly the head's tree. A conflict resolution or a hand edit in the
-merge refuses. The proof runs git with no system or global config and
-attributes pinned to the empty tree, so no `merge=union` attribute or host
-setting can resolve a conflict for it. A proof that cannot run (fetch error,
+merge refuses, and so does a merge base that is not one commit on the base's
+first-parent history (a sibling merged with `-s ours` and later landed would
+otherwise drop the sibling's change unseen). The proof runs git with no system
+or global config, attributes pinned to the empty tree and replace refs off, so
+no `merge=union` attribute or host setting can resolve a conflict for it, and
+it refuses a mirror holding state it never writes (attributes, grafts,
+alternates, replace refs, foreign config keys) or writable by another user. A proof that cannot run (fetch error,
 timeout, the mirror locked for over 60s) leaves the blob rule's refusal
 standing; it is never a carry. Tests must keep the rule off unless they name
 a local remote: the default reaches the network.

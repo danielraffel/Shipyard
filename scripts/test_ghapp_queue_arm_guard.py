@@ -3374,6 +3374,59 @@ class ReviewBeforeArm(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("it changes .github/workflows/guard.yml", result.stderr)
 
+    def test_an_ours_merge_of_a_sibling_does_not_carry_by_merge_tree(self) -> None:
+        # The pull request merged a sibling with `-s ours`; the base later
+        # landed the sibling by a real merge. git's merge of the base then keeps
+        # the pull request's side and drops the sibling's fix, which no
+        # reviewer was shown. The merge base is the sibling, off the base's
+        # first-parent history, so the merge-tree rule refuses.
+        history = CarryHistory(self.root / "repo")
+        history.git("checkout", "-q", "-b", "sibling", "main~1")
+        history.replace("guard.c", "line 40\n", "line 40 fixed\n")
+        history.git("commit", "-qam", "sibling fixes line 40")
+        history.git("checkout", "-q", "pr")
+        history.git("merge", "-q", "-s", "ours", "-m", "take sibling", "sibling")
+        history.approved = history.git("rev-parse", "HEAD")
+        history.git("checkout", "-q", "main")
+        history.git("merge", "-q", "--no-ff", "-m", "land sibling", "sibling")
+        history.replace("guard.c", "line 55\n", "line 55 from the base\n")
+        history.git("commit", "-qam", "base edits line 55")
+        head = history.merge()
+        self.assertNotIn("line 40 fixed", history.git("show", f"{head}:guard.c"))
+        result = self.land_with_mirror(history, head)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("first-parent history", result.stderr)
+
+    def test_a_tampered_mirror_does_not_carry_by_merge_tree(self) -> None:
+        # The proof trusts the mirror's objects, so state the guard never
+        # writes (attributes, a merge driver, replace refs) stops it running.
+        history = CarryHistory(self.root / "repo")
+        history.base_edits_guard_far()
+        head = history.merge()
+        mirror = self.root / "mirrors" / "danielraffel" / "shipyard.git"
+
+        def git(*args: str) -> None:
+            subprocess.run(["git", "-C", str(mirror), *args], check=True,
+                           capture_output=True)
+        tampers = {
+            "the mirror holds info/attributes": lambda: (
+                (mirror / "info").mkdir(exist_ok=True),
+                (mirror / "info" / "attributes").write_text("* merge=union\n")),
+            "which this guard never writes": lambda: git("config", "merge.evil.driver", "true"),
+            "the mirror holds replace refs": lambda: git(
+                "update-ref", "refs/replace/" + "1" * 40, head),
+        }
+        for expected, tamper in tampers.items():
+            with self.subTest(tamper=expected):
+                shutil.rmtree(self.root / "mirrors", ignore_errors=True)
+                (self.guards / "carries.jsonl").unlink(missing_ok=True)
+                carried = self.land_with_mirror(history, head)
+                self.assertEqual(carried.returncode, 0, carried.stderr)
+                tamper()
+                refused = self.land_with_mirror(history, head)
+                self.assertEqual(refused.returncode, 1, refused.stderr)
+                self.assertIn(expected, refused.stderr)
+
     def test_a_binary_change_does_not_carry_by_merge_tree(self) -> None:
         history = CarryHistory(self.root / "repo", binary=True)
         history.base_edits_guard_far()
