@@ -1165,6 +1165,35 @@ pub(super) enum Command {
         /// the text from a file. Re-running with the same text changes nothing.
         #[arg(long = "body-append", value_name = "TEXT|@FILE")]
         body_append: Option<String>,
+        /// Run the advisory pre-review (deterministic checks plus one model
+        /// pass on diffs of 400 lines or fewer) before opening the pull request.
+        #[arg(long = "pre-review")]
+        pre_review: bool,
+        /// Override the pass-runner prompt source.
+        #[arg(long = "pre-review-prompt", requires = "pre_review")]
+        pre_review_prompt: Option<PathBuf>,
+        /// Override the reviewer command.
+        #[arg(long = "pre-review-agent", requires = "pre_review")]
+        pre_review_agent: Option<String>,
+        /// Pre-review timeout in seconds.
+        #[arg(
+            long = "pre-review-timeout",
+            default_value_t = 900,
+            requires = "pre_review"
+        )]
+        pre_review_timeout: u64,
+    },
+    /// Run the advisory pre-review against the local diff without opening a PR.
+    #[command(name = "pre-review")]
+    PreReview {
+        #[arg(long, default_value = "main")]
+        base: String,
+        #[arg(long)]
+        prompt: Option<PathBuf>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
     },
     /// Count the current branch's changed lines against the base branch.
     #[command(name = "pr-size")]
@@ -3258,7 +3287,7 @@ pub(super) enum RunnerCommand {
     #[command(name = "fleet-update")]
     FleetUpdate {
         /// Exact release tag to install, for example v0.127.2.
-        #[arg(long = "to", required_unless_present = "clear_host")]
+        #[arg(long = "to", required_unless_present_any = ["clear_host", "close_stale"])]
         to: Option<String>,
         /// Governed host class to update. Repeat to define fail-stop order.
         #[arg(long = "host-class")]
@@ -3288,6 +3317,10 @@ pub(super) enum RunnerCommand {
             conflicts_with_all = ["to", "apply", "all_hosts", "host_classes", "lagging_only", "skip_canary_smoke"]
         )]
         clear_host: Option<String>,
+        /// Reconcile open fleet-reconcile issues against the local ledger.
+        /// Dry-run unless --apply is supplied.
+        #[arg(long = "close-stale", conflicts_with_all = ["to", "clear_host", "host_classes", "all_hosts", "lagging_only", "skip_canary_smoke"])]
+        close_stale: bool,
     },
     /// Maintain an expiring repository-variable lease for an approved local
     /// Linux CI lane. Dry-run unless `--apply` is supplied.
