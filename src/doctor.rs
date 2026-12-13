@@ -1389,6 +1389,13 @@ fn check_ghapp_generation() -> Option<DoctorEntry> {
     ))
 }
 
+/// Advisory generation check shared by `doctor` and the lightweight status
+/// command. A missing selector is intentionally silent for installations that
+/// do not use the GitHub App wrapper.
+pub(crate) fn ghapp_generation_status_entry() -> Option<DoctorEntry> {
+    check_ghapp_generation()
+}
+
 /// Report the live ghapp wrapper generation against this CLI. Advisory: it
 /// does not affect readiness, because an older wrapper still works; it only
 /// lacks the wrapper fixes released since.

@@ -2166,6 +2166,13 @@ through a curl shim that also serves a `checksums.sha256` with the SHA-256 the
 controller pinned, so an install.sh that refuses releases without a checksums
 manifest still installs over fleet-update.
 
+Set `[fleet_update] rollout_order = ["canary", "next", ...]` in machine-global
+config to choose the canary; unset keeps host-class declaration order. A name
+declared but not selected for the run is skipped, an undeclared name is
+refused, and the local controller still rolls last. Before a staged `ghapp`
+generation publishes its selector it must pass `api rate_limit` and a GraphQL
+`viewer` probe on that host, so a broken wrapper never replaces a working one.
+`shipyard status` warns when the CLI and the active `ghapp` generation differ.
 A failed rollback files one `fleet-reconcile: <tag> could not reach the fleet`
 issue per tag. Nothing closes it when the condition clears, so run
 `shipyard runner fleet-update --close-stale` (a dry run that lists the open
@@ -7033,6 +7040,18 @@ steward's own `--jq` projections are evaluated (`ALLOWED_FILTERS` in
 that cannot be matched exactly (floats, integers above 2^53, an error inside
 `//`) runs through `gh` unchanged. A new filter needs an entry in the list and
 a recorded `gh` comparison in `fixtures/gh_paged_commits.json`.
+
+Reads the in-process reader does not answer still go through the `ghapp`
+wrapper, which costs about 1.8 s a call against about 0.27 s for native `gh`.
+The runner pass pins one App installation token once and sends reads that
+`github_read::argv::classify` accepts (GET REST, GraphQL without a mutation or
+subscription) to the trusted native `gh` with that token in `GH_TOKEN`. Writes,
+mutations and anything unclassified stay on `ghapp`, and a failed token pin
+leaves the whole pass on the wrapper. A read whose native `gh` then fails is
+not retried through `ghapp`. The pass summary reports wrapper and native read
+and write counts with elapsed seconds; the native count comes from
+classification, so a read that fell back to the wrapper before spawning is
+counted as native.
 # Silent PR stall classifier
 
 The steward tick includes a shadow-first `stall_classifier` pass. It reads the

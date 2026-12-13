@@ -422,6 +422,8 @@ pub(super) fn run_fleet_update<W: Write>(
         .iter()
         .map(|class| host_update_plan_with_authority(class, &target, &release_authority))
         .collect::<Result<Vec<_>, _>>()?;
+    let declared: Vec<&str> = classes.iter().map(|class| class.class.as_str()).collect();
+    order_rollout_plans(&mut plans, &config.data, &declared)?;
     order_controller_last(&mut plans);
     // A host that could not be restored after a failed rollout stays out of
     // every rollout, whichever path starts it, until an operator clears it.
@@ -669,6 +671,70 @@ fn select_host_classes<'a>(
             })
         })
         .collect()
+}
+
+/// Apply the optional machine-global rollout order. The list is deliberately
+/// a plain ordered host list: its first entry is the canary and the remaining
+/// entries are the rollout waves. When absent, host-class declaration order
+/// remains the compatibility behaviour. A name that is declared but not
+/// selected for this run is skipped, so one machine-wide order serves subset
+/// rollouts; a name that is not a declared host class is an error. The local
+/// controller still rolls last, even when listed first.
+fn order_rollout_plans(
+    plans: &mut Vec<HostUpdatePlan>,
+    config: &toml::Table,
+    declared: &[&str],
+) -> Result<(), CliFailure> {
+    let Some(section) = config.get("fleet_update").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    let Some(value) = section.get("rollout_order") else {
+        return Ok(());
+    };
+    let order = value.as_array().ok_or_else(|| {
+        CliFailure::new(
+            2,
+            "fleet_update.rollout_order must be an array of host class names",
+        )
+    })?;
+    let names =
+        order
+            .iter()
+            .map(|value| {
+                value.as_str().filter(|name| !name.is_empty()).ok_or_else(|| {
+                CliFailure::new(
+                    2,
+                    "fleet_update.rollout_order must be an array of non-empty host class names",
+                )
+            })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+    let mut seen = BTreeSet::new();
+    if names.iter().any(|name| !seen.insert(*name)) {
+        return Err(CliFailure::new(
+            2,
+            "fleet_update.rollout_order contains a duplicate host class",
+        ));
+    }
+    let mut ordered = Vec::with_capacity(plans.len());
+    for name in names {
+        if !declared.contains(&name) {
+            return Err(CliFailure::new(
+                2,
+                format!("fleet_update.rollout_order names unknown host class {name:?}"),
+            ));
+        }
+        if let Some(index) = plans.iter().position(|plan| plan.class == name) {
+            ordered.push(plans[index].clone());
+        }
+    }
+    for plan in plans.iter() {
+        if !seen.contains(plan.class.as_str()) {
+            ordered.push(plan.clone());
+        }
+    }
+    *plans = ordered;
+    Ok(())
 }
 
 /// The side effects of rolling one host, so the ordering and failure policy in
