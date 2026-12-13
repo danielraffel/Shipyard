@@ -846,6 +846,13 @@ pub(crate) fn quarantine_unchecked_pr(
                 ))
             }
         })
+        .and_then(
+            |()| match pr_is_draft(&client, cwd, gh_command, &selector) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err("the PR still reads ready for review".to_owned()),
+                Err(error) => Err(format!("the draft state could not be read back: {error}")),
+            },
+        )
         .err();
     let state_error = state.err().map_or_else(
         || "the PR is still open".to_owned(),
@@ -857,10 +864,32 @@ pub(crate) fn quarantine_unchecked_pr(
         info.url,
         last_close_error.unwrap_or_else(|| "unknown close failure".to_owned()),
         draft_error.map_or_else(
-            || " requested (not verified)".to_owned(),
+            || " applied".to_owned(),
             |error| format!(" failed ({error})"),
         ),
     )))
+}
+
+/// Read whether a PR is currently a draft.
+fn pr_is_draft(
+    client: &GhClient,
+    cwd: &Path,
+    gh_command: Option<&Path>,
+    selector: &str,
+) -> Result<bool, String> {
+    let output = gh(client, cwd, gh_command)
+        .map_err(|error| error.to_string())?
+        .args(["pr", "view", selector, "--json", "isDraft"])
+        .output()
+        .map_err(|error| format!("gh pr view failed to start: {error}"))?;
+    if !output.status.success() {
+        return Err(stderr_or_stdout(&output));
+    }
+    serde_json::from_slice::<Value>(&output.stdout)
+        .map_err(|error| format!("unreadable gh pr view JSON: {error}"))?
+        .get("isDraft")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "gh pr view did not report isDraft".to_owned())
 }
 
 /// Return normalized PR metadata for a PR selector.

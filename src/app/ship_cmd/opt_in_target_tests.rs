@@ -495,7 +495,7 @@ esac
             base_policy_toml = base_policy_toml,
             snapshot = serde_json::json!({
                 "number": 88, "url": "https://github.com/o/r/pull/88",
-                "title": "New PR", "state": "OPEN", "headRefName": "feature/test",
+                "title": "New PR", "state": "OPEN", "isDraft": true, "headRefName": "feature/test",
                 "headRefOid": view_head, "baseRefName": "main",
             }),
             closed_snapshot = serde_json::json!({
@@ -948,7 +948,7 @@ fn a_close_failure_retries_rechecks_drafts_and_reports_the_open_pull_request_imp
         error.message
     );
     assert!(
-        error.message.contains("draft fence requested"),
+        error.message.contains("draft fence applied"),
         "{}",
         error.message
     );
@@ -986,6 +986,42 @@ fn a_gh_that_cannot_start_still_runs_every_close_retry_and_the_fence() {
     assert!(message.contains("3 close attempts"), "{message}");
     assert!(message.contains("draft fence failed"), "{message}");
     assert!(message.contains("must be closed by hand"), "{message}");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_draft_request_that_leaves_the_pr_ready_for_review_is_reported_as_a_failed_fence() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config = config_from(temp.path(), "");
+    let gh = temp.path().join("gh");
+    fake_gh(
+        &gh,
+        r#"
+if [ "$1" = "pr" ] && [ "$2" = "close" ]; then echo 'close failed' >&2; exit 7; fi
+if [ "$1" = "pr" ] && [ "$2" = "ready" ]; then exit 0; fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  echo '{"number":88,"url":"https://github.com/o/r/pull/88","title":"t","state":"OPEN","isDraft":false,"headRefName":"b","headRefOid":"abc","baseRefName":"main"}'
+  exit 0
+fi
+exit 2
+"#,
+    );
+    let info = crate::pr::PrInfo {
+        number: 88,
+        url: "https://github.com/o/r/pull/88".to_owned(),
+        title: "t".to_owned(),
+        state: "OPEN".to_owned(),
+        branch: "b".to_owned(),
+        base: "main".to_owned(),
+    };
+    let error = crate::pr::quarantine_unchecked_pr(&config, temp.path(), Some(&gh), &info, "r")
+        .expect_err("an unfenced open PR must fail loudly");
+    let message = error.to_string();
+    assert!(message.contains("draft fence failed"), "{message}");
+    assert!(
+        message.contains("still reads ready for review"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -1326,7 +1362,7 @@ esac
             remote = remote.display(),
             snapshot = serde_json::json!({
                 "number": 88, "url": "https://github.com/o/r/pull/88",
-                "title": "New PR", "state": "OPEN", "headRefName": "feature/test",
+                "title": "New PR", "state": "OPEN", "isDraft": true, "headRefName": "feature/test",
                 "headRefOid": head, "baseRefName": "main",
             }),
         ),
