@@ -1169,11 +1169,13 @@ pub(super) enum Command {
     /// Count the current branch's changed lines against the base branch.
     #[command(name = "pr-size")]
     PrSize {
-        /// Base branch to compare with origin.
+        /// Base branch to compare with origin. For a stack slice this is the
+        /// parent pull request's head branch.
         #[arg(long, default_value = "main")]
         base: String,
-        /// Declare the branch as a slice of an existing pull request.
-        #[arg(long = "stack-base", value_name = "PR")]
+        /// Declare the branch as a slice of an existing pull request; requires
+        /// `--base` to name that pull request's head branch.
+        #[arg(long = "stack-base", value_name = "PR", requires = "base")]
         stack_base: Option<u64>,
     },
     /// Cloud runner operations.
