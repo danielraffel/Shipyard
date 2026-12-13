@@ -1137,6 +1137,9 @@ fn handle_operational_variant<W: Write>(
             prompt,
             agent,
             timeout,
+            enforce,
+            log,
+            pr,
         } => {
             // The agent command comes from machine policy only: a tracked
             // project config must not choose what runs on the author's machine.
@@ -1147,6 +1150,14 @@ fn handle_operational_variant<W: Write>(
                     prompt_path: prompt,
                     agent,
                     timeout_secs: timeout,
+                    enforce,
+                    log_path: Some(pre_review::resolve_log_path(
+                        log,
+                        &config,
+                        &runtime_paths.state_dir,
+                    )),
+                    pr,
+                    reviewer_provider: None,
                 },
                 &config,
                 cwd,
@@ -1164,6 +1175,15 @@ fn handle_operational_variant<W: Write>(
                 result.provider
             )
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
+            if enforce && !result.blocking().is_empty() {
+                return Err(CliFailure::new(
+                    1,
+                    format!(
+                        "pre-review predicts {} blocking finding(s); refusing (--enforce)",
+                        result.blocking().len()
+                    ),
+                ));
+            }
             Ok(ExitCode::SUCCESS)
         }
         command @ Command::Cloud { .. } => {
@@ -1737,6 +1757,8 @@ fn handle_pr_variant<W: Write>(
         pre_review_prompt,
         pre_review_agent,
         pre_review_timeout,
+        pre_review_enforce,
+        pre_review_log,
     } = command
     else {
         unreachable!("pr variant required")
@@ -1763,14 +1785,23 @@ fn handle_pr_variant<W: Write>(
     let config = LoadedConfig::load_from_cwd(mode, cwd)
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
     let pre_review = if pre_review {
+        let machine = LoadedConfig::load_machine_global(mode)
+            .map_err(|error| CliFailure::new(1, error.to_string()))?;
         Some(pre_review::PreReviewRun {
             options: pre_review::PreReviewOptions {
                 prompt_path: pre_review_prompt,
                 agent: pre_review_agent,
                 timeout_secs: pre_review_timeout,
+                enforce: pre_review_enforce,
+                log_path: Some(pre_review::resolve_log_path(
+                    pre_review_log,
+                    &machine,
+                    &runtime_paths.state_dir,
+                )),
+                pr: None,
+                reviewer_provider: None,
             },
-            config: LoadedConfig::load_machine_global(mode)
-                .map_err(|error| CliFailure::new(1, error.to_string()))?,
+            config: machine,
         })
     } else {
         None

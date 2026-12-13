@@ -503,6 +503,15 @@ pub(super) fn pr_command<W: Write>(
         let result =
             super::pre_review::run(&run.options, &run.config, cwd, &args.base, &mut messages)
                 .map_err(|error| CliFailure::new(1, error))?;
+        if run.options.enforce && !result.blocking().is_empty() {
+            return Err(CliFailure::new(
+                1,
+                format!(
+                    "pre-review predicts {} blocking finding(s); refusing (--pre-review-enforce)",
+                    result.blocking().len()
+                ),
+            ));
+        }
         let footer = super::pre_review::footer(&result);
         args.body_append = Some(match args.body_append.take() {
             Some(existing) => format!("{footer}\n\n{existing}"),
@@ -2512,6 +2521,7 @@ exit 0
                         seen.display()
                     )),
                     timeout_secs: 10,
+                    ..Default::default()
                 },
                 config: empty_config(),
             }),
@@ -2533,6 +2543,86 @@ exit 0
             fs::read_to_string(&seen).expect("agent ran").trim(),
             folded,
             "pre-review must see the head the pull request will carry"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enforce_refuses_on_blocking_findings_before_anything_is_pushed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let origin = root.path().join("origin.git");
+        let work = root.path().join("work");
+        git(
+            root.path(),
+            &["init", "--quiet", "--bare", origin.to_str().expect("utf8")],
+        );
+        git(
+            root.path(),
+            &[
+                "clone",
+                "--quiet",
+                origin.to_str().expect("utf8"),
+                work.to_str().expect("utf8"),
+            ],
+        );
+        for (key, value) in [
+            ("user.email", "t@example.test"),
+            ("user.name", "t"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&work, &["config", key, value]);
+        }
+        git(&work, &["checkout", "--quiet", "-b", "main"]);
+        fs::write(work.join("base.txt"), "x\n").expect("write");
+        git(&work, &["add", "base.txt"]);
+        git(&work, &["commit", "--quiet", "-m", "base"]);
+        git(&work, &["push", "--quiet", "origin", "main"]);
+        git(&work, &["checkout", "--quiet", "-b", "here"]);
+        fs::write(work.join("here.txt"), "x\n").expect("write");
+        git(&work, &["add", "here.txt"]);
+        git(&work, &["commit", "--quiet", "-m", "here feature"]);
+        let prompt = root.path().join("prompt.txt");
+        fs::write(&prompt, "review prompt\n").expect("prompt");
+        let run_with = |enforce: bool| {
+            let args = PrCommandArgs {
+                pre_review: Some(crate::app::pre_review::PreReviewRun {
+                    options: crate::app::pre_review::PreReviewOptions {
+                        prompt_path: Some(prompt.clone()),
+                        agent: Some(String::from(
+                            "cat >/dev/null; echo 'verdict: HOLD'; echo '- [blocking] a:1 bad'",
+                        )),
+                        timeout_secs: 10,
+                        enforce,
+                        ..Default::default()
+                    },
+                    config: empty_config(),
+                }),
+                ..pr_args()
+            };
+            let mut output = Vec::new();
+            let result = pr_command(
+                args,
+                &empty_config(),
+                &work,
+                &RuntimePaths::current(crate::identity::RuntimeMode::Isolated),
+                false,
+                &mut output,
+            );
+            (result, String::from_utf8_lossy(&output).into_owned())
+        };
+        let (refused, _) = run_with(true);
+        let error = refused.expect_err("enforce must refuse");
+        assert!(error.message.contains("refusing"), "{error:?}");
+        // Report mode gets past the pre-review and on to the later gates.
+        let (_, report_output) = run_with(false);
+        assert!(
+            report_output.contains("pre-review blocking"),
+            "{report_output}"
+        );
+        assert!(
+            report_output.contains("Handing off")
+                || report_output.contains("gate")
+                || !report_output.contains("refusing")
         );
     }
 

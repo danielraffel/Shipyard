@@ -24,6 +24,17 @@ for another repository are excluded as `archive_other_repo`, not malformed;
 `archive_rows` still counts all successfully decoded cause records. Attachment
 uses the exact-identity index, without changing duplicate or attempt policy.
 
+## Pre-review predictions are logged, and enforcement is reserved
+
+`shipyard pr --pre-review` and `shipyard pre-review` build the standing
+reviewer's packet (its brief plus the three-dot diff), run it through a
+provider other than the reviewer's (default `claude -p` while the reviewer runs on Codex), and append one
+line per run to `<state_dir>/pre-review/predictions.jsonl`. Report mode is the
+default and never refuses: a missing prompt, a crashed agent and an unwritable
+log are printed skips. `--pre-review-enforce` exists and stays off. The log is
+keyed by `head`, the same key as the reviewer's `verdict:` line. Details:
+`skills/ci/SKILL.md`.
+
 ## Review pickup is computed, not chosen by the model
 
 Repair lanes can run `shipyard repair-check --pr N --repo OWNER/REPO` before

@@ -355,16 +355,36 @@ text again is a no-op.
 
 ## `shipyard pr --pre-review` is advisory, never a gate
 
-`shipyard pr --pre-review` (and `shipyard pre-review`) runs deterministic
-checks on the local `origin/<base>...HEAD` diff (today: leaked agent tool
-markup on added lines), then at most one model pass with the standing-review
-prompt, and only when the diff is 400 counted lines (added plus deleted) or
-fewer. Findings are printed and recorded in the PR body footer; they never
-refuse the PR, and a timed-out or crashed agent is a printed skip. The one
-hard failure is a missing prompt source (`--pre-review-prompt`, or
-`pre_review.prompt_path` in machine-global config, else the installed
-pass-runner or a fleet-handbook checkout). `pre_review.agent` is read from
-machine-global config only. It is not a verdict and never posts one.
+`shipyard pr --pre-review` (and `shipyard pre-review`) predicts what the
+standing reviewer would HOLD on, before the push. It runs deterministic checks
+on the local `origin/<base>...HEAD` diff (today: leaked agent tool markup on
+added lines), then at most one model pass, only when the diff is 400 counted
+lines (added plus deleted) or fewer.
+
+- **Same packet as the reviewer.** The model reads the standing reviewer's
+  brief (the newest `*standing-reviewer-brief.md` in the pass-runner directory,
+  else `fleet-pass.sh`), then the three-dot diff, then the HOLD format
+  (`- [blocking] file:line ...` and a closing `verdict:` line). Override the
+  source with `--pre-review-prompt` or `pre_review.prompt_path`.
+- **Different provider.** With no agent configured, the default is the
+  provider other than the standing reviewer's: `claude -p` while the reviewer
+  runs on Codex (the assumed value), `sr codex exec -` if
+  `pre_review.reviewer_provider` says `claude`. An explicit `--pre-review-agent`
+  or `pre_review.agent` (machine-global config only) wins, with a printed note
+  when it matches the reviewer's provider.
+- **Report mode is the default.** Findings are printed and recorded in the PR
+  body footer; they never refuse the PR. A timed-out or crashed agent, a missing
+  prompt source and an unwritable prediction log are each a printed skip.
+- **Prediction log.** Every run appends one JSON line (`head`, `pr` when known,
+  `predicted_hold`, `blocking`, `model_skipped`, provider, base) to
+  `<state_dir>/pre-review/predictions.jsonl`, or to `--pre-review-log` /
+  `pre_review.log_path`. Join on `head` against the reviewer's
+  `verdict: ... head:<sha>` to measure predicted versus actual HOLDs.
+- **Reserved refusal.** `--pre-review-enforce` (`--enforce` on the standalone
+  command) refuses when blocking findings are predicted, and fails closed on a
+  missing prompt. It is off by default and not for agent use yet.
+
+It never posts to GitHub, is not a verdict, and never touches `review-verdict`.
 
 ## Defer all validation when opening a PR
 
