@@ -2064,9 +2064,10 @@ mod stale_daemon_tests {
     use crate::queue::Queue;
 
     fn job(sha: &str) -> Job {
+        // One branch per job: the queue supersedes older jobs on a branch.
         Job::create(
             sha,
-            "feat/x",
+            &format!("feat/{sha}"),
             vec!["mac".to_owned()],
             ValidationMode::Full,
             Priority::Normal,
