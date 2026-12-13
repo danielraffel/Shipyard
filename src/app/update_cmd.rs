@@ -124,22 +124,15 @@ pub(super) fn update_command<W: Write>(
         json,
         stdout,
     )?;
+    if applied {
+        verify_installed_version(&installed_binary, &target)?;
+    }
+    // Prune on every non-check update run, including the already-up-to-date
+    // no-op path, so stale generations are collected even with no new release.
+    prune_auth_generations_after_update()?;
     if !applied {
         return Ok(ExitCode::SUCCESS);
     }
-    verify_installed_version(&installed_binary, &target)?;
-
-    let auth_root = home_dir().join(".local/share/shipyard/auth-generations");
-    let current_generation =
-        crate::auth_generation::selected_generation(&home_dir()).and_then(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_owned)
-        });
-    crate::auth_generation::prune_generations(&auth_root, current_generation.as_deref(), false)
-        .map_err(|error| {
-            CliFailure::new(1, format!("failed to prune auth generations: {error}"))
-        })?;
 
     refresh_guards_after_update(&installed_binary, json, stdout)?;
     warn_if_ghapp_generation_lags(args.unattended_fleet, &target, json, stdout)?;
@@ -161,6 +154,12 @@ pub(super) fn update_command<W: Write>(
         })?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn prune_auth_generations_after_update() -> Result<(), CliFailure> {
+    crate::auth_generation::prune_home_generations(&home_dir(), false)
+        .map(|_| ())
+        .map_err(|error| CliFailure::new(1, format!("failed to prune auth generations: {error}")))
 }
 
 fn update_install_dir(

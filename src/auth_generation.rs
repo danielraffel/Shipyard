@@ -23,6 +23,18 @@ pub const SELECTOR: &str = "ghapp.shipyard-generation";
 const GENERATION_ID_LEN: usize = 64;
 const EXTRA_GENERATIONS_TO_KEEP: usize = 5;
 
+/// Prune the auth generations below `<home>/.local/share/shipyard/auth-generations`,
+/// retaining the generation currently selected for `home`.
+pub fn prune_home_generations(home: &Path, dry_run: bool) -> io::Result<Vec<PathBuf>> {
+    let root = home.join(".local/share/shipyard/auth-generations");
+    let current = selected_generation(home).and_then(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+    });
+    prune_generations(&root, current.as_deref(), dry_run)
+}
+
 /// Remove old immutable auth generations below `root`.
 ///
 /// Only direct, non-symlink directories named by a lowercase 64-hex
@@ -260,6 +272,22 @@ mod tests {
         )
         .expect("selector");
         home
+    }
+
+    #[test]
+    fn prune_home_generations_walks_the_home_store_and_keeps_the_newest() {
+        let home = tempfile::tempdir().expect("home");
+        let root = home.path().join(".local/share/shipyard/auth-generations");
+        for i in 0..9 {
+            std::fs::create_dir_all(root.join(format!("{i:064x}"))).expect("gen");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let planned = prune_home_generations(home.path(), true).expect("dry run");
+        assert!(!planned.is_empty());
+        assert!(planned.iter().all(|path| path.exists()));
+        let deleted = prune_home_generations(home.path(), false).expect("prune");
+        assert_eq!(deleted, planned);
+        assert!(deleted.iter().all(|path| !path.exists()));
     }
 
     #[cfg(unix)]

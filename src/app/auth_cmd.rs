@@ -33,19 +33,14 @@ pub(super) fn auth_command<W: Write>(
     match command {
         AuthCommand::Generations { command } => match command {
             AuthGenerationsCommand::Prune { dry_run } => {
-                let root = crate::paths::home_dir().join(".local/share/shipyard/auth-generations");
-                let current =
-                    crate::auth_generation::selected_generation(&crate::paths::home_dir())
-                        .and_then(|path| {
-                            path.file_name()
-                                .and_then(|name| name.to_str())
-                                .map(str::to_owned)
-                        });
-                let deleted =
-                    crate::auth_generation::prune_generations(&root, current.as_deref(), dry_run)
-                        .map_err(|error| {
-                        CliFailure::new(1, format!("failed to prune auth generations: {error}"))
-                    })?;
+                ensure_production_mode_for_prune(mode)?;
+                let deleted = crate::auth_generation::prune_home_generations(
+                    &crate::paths::home_dir(),
+                    dry_run,
+                )
+                .map_err(|error| {
+                    CliFailure::new(1, format!("failed to prune auth generations: {error}"))
+                })?;
                 for path in deleted {
                     writeln!(
                         stdout,
@@ -86,6 +81,22 @@ pub(super) fn auth_command<W: Write>(
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Auth generations live in the production home store; refuse to prune them
+/// from any other runtime mode (e.g. `--mode isolated`).
+fn ensure_production_mode_for_prune(mode: RuntimeMode) -> Result<(), CliFailure> {
+    if mode == RuntimeMode::Shipyard {
+        Ok(())
+    } else {
+        Err(CliFailure::new(
+            2,
+            format!(
+                "auth generations prune operates on the production store; refusing in {} mode",
+                mode.as_str()
+            ),
+        ))
+    }
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
@@ -911,6 +922,14 @@ fn io_err(error: std::io::Error) -> CliFailure {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prune_refuses_isolated_mode_and_allows_production() {
+        let error = super::ensure_production_mode_for_prune(RuntimeMode::Isolated)
+            .expect_err("isolated mode must not touch the production store");
+        assert!(format!("{error:?}").contains("isolated"));
+        assert!(super::ensure_production_mode_for_prune(RuntimeMode::Shipyard).is_ok());
+    }
+
     use std::fs;
     use std::path::{Path, PathBuf};
 
