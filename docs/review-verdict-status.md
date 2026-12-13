@@ -275,15 +275,19 @@ fails the job instead of standing in for the whole one.
 ### Merge-queue entries
 
 A merge-queue entry's check run sits on the queue's commit, which no review
-names. On `merge_group` the poster reads the queued pull request and head from
-the queue ref (`gh-readonly-queue/<base>/pr-<number>-<head>`) and judges that
-head exactly as above, so a HOLD posted after admission fails the entry rather
-than letting it merge. A batch is judged whole: every pull request the payload
-lists must pass at its live head. The ref must name the payload's base branch,
-and transient API reads are retried up to three times. A closed pull request,
-a head other than the queued one, or a ref it cannot read fails the job. It re-runs no head check. A repository
-whose merge-queue `review-verdict` job only echoes success does not get this:
-point that job at this script with `statuses: write`.
+names, and a `merge_group` payload lists no pull requests. The poster reads the
+merge queue for the base branch (GraphQL `mergeQueue.entries`), finds the entry
+whose commit is the group's `head_sha`, and judges every entry at or ahead of
+it, each at its own head, because a queue commit includes everything ahead of
+it. The queue ref (`gh-readonly-queue/<base>/pr-<number>-<head>`) must name the
+matched entry's pull request and the payload's base branch. A HOLD posted after
+admission fails the entry rather than letting it merge. No matching entry, a
+mismatch or an unreadable queue is retried three times over about 30 seconds,
+then fails the job; a read error is never a pass. A closed pull request, a head
+other than the queued one, or a ref it cannot read also fails the job. It
+re-runs no head check. A repository whose merge-queue `review-verdict` job only
+echoes success does not get this: point that job at this script with
+`statuses: write`.
 
 ## Trust
 

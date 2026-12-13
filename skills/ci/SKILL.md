@@ -4983,10 +4983,12 @@ GitHub read stops it with exit 9. Use `--gh-binary ghapp` for the reads, and
 ## `review-verdict` also runs on `merge_group`
 
 The workflow has a `merge_group` trigger, so a HOLD posted after admission
-fails the queue entry. The poster judges every pull request the payload lists,
-each at its live head, and fails on a closed one. The queue ref
-(`gh-readonly-queue/<base>/pr-<n>-<head>`) must name the payload's `base_ref`,
-and transient API reads are retried up to three times. A merge-group event has
-no pull request number, so the concurrency group falls back to
-`github.event.merge_group.head_sha`. `shipyard governance onboard` renders the
+fails the queue entry. GitHub's `merge_group` payload lists no pull requests, so
+the poster reads the base's merge queue, finds the entry whose commit is the
+group's `head_sha`, and judges every entry at or ahead of it at its own head.
+The queue ref must name that entry's pull request and the payload's base. No
+match, a mismatch or an unreadable queue is retried three times over about 30
+seconds, then fails closed. A merge-group event has no pull request number, so
+the concurrency group falls back to `github.event.merge_group.head_sha`.
+`shipyard governance onboard` renders the
 same trigger and group; keep the three (workflow, template, docs) in step.

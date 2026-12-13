@@ -352,19 +352,68 @@ def event_target(event_name: str, event: dict[str, Any]) -> tuple[int | None, st
     raise ValueError(f"unsupported event {event_name!r}")
 
 
-def merge_group_numbers(event: dict[str, Any]) -> list[int]:
-    """Return every pull request carried by a merge-group payload."""
-    group = event.get("merge_group")
-    listed = group.get("pull_requests") if isinstance(group, dict) else None
-    if not isinstance(listed, list) or not listed:
-        raise ValueError("the merge_group payload carries no pull request list")
-    numbers: list[int] = []
-    for pull in listed:
-        number = pull.get("number") if isinstance(pull, dict) else None
-        if not is_number(number) or number in numbers:
-            raise ValueError("the merge_group payload lists a malformed pull request")
-        numbers.append(number)
-    return numbers
+QUEUE_BATCH_QUERY = (
+    "query($owner:String!,$name:String!,$base:String!){repository(owner:$owner,name:$name)"
+    "{mergeQueue(branch:$base){entries(first:100){nodes{position headCommit{oid} "
+    "pullRequest{number headRefOid}}}}}}")
+# Pauses between the tries that look for a merge-queue entry (three tries).
+QUEUE_DISCOVERY_DELAYS = (10, 20)
+
+
+def queue_entries(response: Any) -> list[tuple[int, str, int, str]]:
+    """``(position, queue commit, pull request, head)`` for each entry in a
+    ``mergeQueue`` answer; anything unreadable raises ``ValueError``."""
+    try:
+        nodes = response["data"]["repository"]["mergeQueue"]["entries"]["nodes"]
+    except (KeyError, TypeError) as error:
+        raise ValueError("the merge queue is unreadable") from error
+    if not isinstance(nodes, list):
+        raise ValueError("the merge queue entries are unreadable")
+    entries = []
+    for node in nodes:
+        try:
+            position, commit = node["position"], node["headCommit"]["oid"]
+            number, head = node["pullRequest"]["number"], node["pullRequest"]["headRefOid"]
+        except (KeyError, TypeError) as error:
+            raise ValueError("a merge queue entry is unreadable") from error
+        if (not is_number(position) or not is_sha40(commit)
+                or not is_number(number) or not is_sha40(head)):
+            raise ValueError("a merge queue entry is malformed")
+        entries.append((position, commit, number, head))
+    return entries
+
+
+def queue_batch(guard: ModuleType, repo: str, base: str, queue_head: str,
+                number: int) -> list[tuple[int, str]]:
+    """Every pull request a merge group carries, as ``(number, head)``.
+
+    A ``merge_group`` payload lists no pull requests, so the batch is read from
+    the queue: the entry whose commit is the group's head, and every entry
+    ahead of it (a queue commit includes them). The ref's pull request must be
+    that entry's. No match, a mismatch or an unreadable queue is retried with
+    a pause, then fails closed with ``GuardError``."""
+    owner, name = repo.split("/", 1)
+    problem = "no merge queue entry has the group's commit"
+    for attempt in range(len(QUEUE_DISCOVERY_DELAYS) + 1):
+        try:
+            response = guard.run_real_gh(
+                ["api", "graphql", "-f", f"query={QUEUE_BATCH_QUERY}", "-f", f"owner={owner}",
+                 "-f", f"name={name}", "-f", f"base={base}"])
+            entries = queue_entries(response)
+            matched = [e for e in entries if e[1] == queue_head]
+            if not matched:
+                problem = "no merge queue entry has the group's commit"
+            elif matched[0][2] != number:
+                problem = (f"the group's ref names PR #{number} but its queue entry is "
+                           f"PR #{matched[0][2]}")
+            else:
+                return [(n, h) for position, _, n, h in sorted(entries)
+                        if position <= matched[0][0]]
+        except (guard.GuardError, ValueError) as error:
+            problem = str(error)
+        if attempt < len(QUEUE_DISCOVERY_DELAYS):
+            time.sleep(QUEUE_DISCOVERY_DELAYS[attempt])
+    raise guard.GuardError(f"cannot discover the merge group's pull requests: {problem}")
 
 
 def install_read_retries(guard: ModuleType) -> None:
@@ -734,24 +783,23 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
         print(f"review-verdict: PR #{number} has no readable head", file=sys.stderr)
         return 1
     if event_name in QUEUE_EVENTS:
-        numbers = merge_group_numbers(event)
+        group = event["merge_group"]
+        try:
+            if not is_sha40(group.get("head_sha")):
+                raise guard.GuardError("the merge_group payload carries no readable head_sha")
+            targets = queue_batch(guard, repo, group["base_ref"].removeprefix("refs/heads/"),
+                                  group["head_sha"], number)
+        except guard.GuardError as error:
+            print(f"review-verdict: {error}", file=sys.stderr)
+            return 1
     else:
         numbers = open_pulls_on(guard, repo, head)
         if number is not None and number not in numbers:
             numbers.append(number)
-    if not numbers:
-        print(f"review-verdict: no open pull request has head {head}; nothing to post")
-        return 0
-    targets = []
-    for n in sorted(numbers):
-        target_head = head
-        if event_name in QUEUE_EVENTS:
-            queued_pull = read_pull(guard, repo, n)
-            if queued_pull.state != "open":
-                print(f"review-verdict: queued PR #{n} is {queued_pull.state}", file=sys.stderr)
-                return 1
-            target_head = queued_pull.head
-        targets.append((n, target_head))
+        if not numbers:
+            print(f"review-verdict: no open pull request has head {head}; nothing to post")
+            return 0
+        targets = [(n, head) for n in sorted(numbers)]
     decisions = [(n, decide(guard, repo, n, target_head))
                  for n, target_head in targets]
     refused = [(n, d) for n, d in decisions if not d.allowed]
