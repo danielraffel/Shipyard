@@ -1837,4 +1837,84 @@ mod tests {
         assert!(!super::has_generated_marker("let s = \"@generated\";\n"));
         assert!(!super::has_generated_marker("x\ny\nz\n// @generated\n"));
     }
+
+    #[test]
+    fn a_stale_origin_base_is_refreshed_before_counting() {
+        let root = tempfile::tempdir().unwrap();
+        let remote = root.path().join("remote.git");
+        let work = root.path().join("work");
+        git_in(
+            root.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                remote.to_str().unwrap(),
+            ],
+        );
+        git_in(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                work.to_str().unwrap(),
+            ],
+        );
+        for args in [
+            ["config", "user.email", "t@example.com"],
+            ["config", "user.name", "t"],
+            ["config", "commit.gpgsign", "false"],
+        ] {
+            git_in(&work, &args);
+        }
+        std::fs::write(work.join("README"), "base\n").unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-qm", "base"]);
+        git_in(&work, &["push", "-q", "origin", "main"]);
+        let stale = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&work)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        git_in(&work, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(work.join("mine.rs"), "line\n".repeat(50)).unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-qm", "mine"]);
+        // Main moves on by 1,500 lines, and the branch merges it in.
+        git_in(&work, &["checkout", "-q", "main"]);
+        std::fs::write(work.join("landed.rs"), "line\n".repeat(1_500)).unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-qm", "landed"]);
+        git_in(&work, &["push", "-q", "origin", "main"]);
+        git_in(&work, &["checkout", "-q", "feature"]);
+        git_in(&work, &["merge", "-q", "--no-edit", "main"]);
+        // The local remote-tracking ref lags the remote, as after a long session.
+        git_in(
+            &work,
+            &["update-ref", "refs/remotes/origin/main", stale.trim()],
+        );
+        let config = crate::config::LoadedConfig {
+            data: toml::Table::new(),
+            global_dir: root.path().join("global"),
+            project_dir: None,
+            local_dir: None,
+            local_overlay_source: crate::config::LocalOverlaySource::None,
+        };
+        let stale_count = super::changed_line_count(&work, "main").unwrap();
+        assert!(
+            stale_count >= 1_500,
+            "control: the stale ref counts landed lines ({stale_count})"
+        );
+        assert_eq!(
+            super::check_pr_size(&config, &work, "main", None).unwrap(),
+            50
+        );
+    }
 }
