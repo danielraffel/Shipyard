@@ -387,6 +387,31 @@ class ReviewVerdictStatus(unittest.TestCase):
         self.assertEqual(self.posted()["url"], f"repos/{REPO}/statuses/{HEAD}")
         self.assertEqual(self.posted()["state"], "success")
 
+    def queue_event(self, number: int = 784, head: str = HEAD) -> dict[str, Any]:
+        return {"merge_group": {"head_ref": f"refs/heads/gh-readonly-queue/main/pr-{number}-{head}",
+                                "head_sha": "c" * 40, "base_ref": "refs/heads/main"}}
+
+    def test_a_hold_after_admission_fails_the_queue_entry(self) -> None:
+        trail = [self.comment(SIGNED_APPROVE.format(head=HEAD), "2026-10-12T15:00:00Z"),
+                 self.comment(HOLD_BODY, "2026-10-12T16:00:00Z", id=2)]
+        result = self.post(self.answers(trail, SIGNERS), "merge_group", self.queue_event())
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.posted()["state"], "failure")
+
+    def test_an_approved_queue_entry_passes(self) -> None:
+        trail = [self.comment(SIGNED_APPROVE.format(head=HEAD), "2026-10-12T15:00:00Z")]
+        result = self.post(self.answers(trail, SIGNERS), "merge_group", self.queue_event())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.posted()["state"], "success")
+        self.assertNotIn("/rerun", self.calls(), "a queue entry re-runs no head check")
+
+    def test_a_queue_entry_whose_pull_request_moved_fails(self) -> None:
+        trail = [self.comment(SIGNED_APPROVE.format(head=HEAD), "2026-10-12T15:00:00Z")]
+        result = self.post(self.answers(trail, SIGNERS), "merge_group",
+                           self.queue_event(head=arm.HOLD_784))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the queue entry is not judged", result.stderr)
+
     def test_a_fork_review_with_no_listed_pull_request_judges_its_head(self) -> None:
         trail = [self.comment(f"verdict: HOLD head:{HEAD}", "2026-10-12T15:00:00Z")]
         event = {"workflow_run": {"pull_requests": [], "head_sha": HEAD}}
@@ -1516,6 +1541,14 @@ class MalformedPayloadTable(unittest.TestCase):
         self.assert_table(lambda event: self.status.event_target("pull_request_target", event),
                           {"pull_request": {"number": 784}},
                           [(("pull_request", "number"), "number")], ValueError)
+        self.assert_table(lambda event: self.status.event_target("merge_group", event),
+                          {"merge_group": {"head_ref":
+                                           f"refs/heads/gh-readonly-queue/main/pr-784-{HEAD}"}},
+                          [(("merge_group", "head_ref"), "text")], ValueError)
+        for ref in ("refs/heads/main", f"refs/heads/gh-readonly-queue/main/pr-0-{HEAD}",
+                    f"refs/heads/gh-readonly-queue/main/pr-784-{HEAD[:39]}"):
+            with self.subTest(ref=ref), self.assertRaises(ValueError):
+                self.status.event_target("merge_group", {"merge_group": {"head_ref": ref}})
         for name in ("workflow_run", "check_run"):
             self.assert_table(lambda event, name=name: self.status.event_target(name, event),
                               {name: {"pull_requests": [{"number": 784}], "head_sha": HEAD}},

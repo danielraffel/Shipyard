@@ -81,6 +81,11 @@ WORKFLOW_NAME = "Review verdict"
 # gates nothing; those runs refresh the head's check instead (see
 # ``refresh_head_check``).
 HEAD_CHECK_EVENTS = frozenset({"pull_request_target"})
+# A merge-queue entry's check run sits on the queue's commit, which no review
+# can name, so the entry is judged by the pull request and head its ref names:
+# a HOLD posted after admission fails the entry instead of letting it merge.
+QUEUE_EVENTS = frozenset({"merge_group"})
+QUEUE_REF = re.compile(r"refs/heads/gh-readonly-queue/.+/pr-([1-9][0-9]*)-([0-9a-f]{40})")
 # The guard's refusal causes that mean "no counted verdict yet": the head has
 # no verdict, or only an earlier head's approval that does not carry. Every
 # other refusal (a HOLD, an unreadable review, a self-approval) is a failure.
@@ -314,6 +319,13 @@ def event_target(event_name: str, event: dict[str, Any]) -> tuple[int | None, st
         return number, None
     if event_name == "issue_comment":
         return comment_event(event).number, None
+    if event_name in QUEUE_EVENTS:
+        group = event.get("merge_group")
+        ref = group.get("head_ref") if isinstance(group, dict) else None
+        match = QUEUE_REF.fullmatch(ref) if isinstance(ref, str) else None
+        if match is None:
+            raise ValueError("the merge_group payload names no queued pull request and head")
+        return int(match.group(1)), match.group(2)
     if event_name in ("check_run", "workflow_run"):
         run = event.get(event_name)
         if not isinstance(run, dict):
@@ -665,6 +677,12 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
             # posts nothing and exits 0.
             print(f"review-verdict: {error}", file=sys.stderr)
             return 1
+        if event_name in QUEUE_EVENTS and (pull.state != "open" or pull.head != head):
+            # The queue entry must be judged at the head it carries; a closed
+            # pull request or a moved head is not that head's approval.
+            print(f"review-verdict: queued PR #{number} at {head} is {pull.state} with head "
+                  f"{pull.head}; the queue entry is not judged", file=sys.stderr)
+            return 1
         if pull.state != "open":
             print(f"review-verdict: PR #{number} is {pull.state}; nothing to post")
             return 0
@@ -748,7 +766,7 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
     if not app_posted and state != "success":
         print(f"::error title=review-verdict App leg::the verdict App could not post {state} on "
               f"{head}; its last status may still read success, so this job fails")
-    if event_name in HEAD_CHECK_EVENTS:
+    if event_name in HEAD_CHECK_EVENTS or event_name in QUEUE_EVENTS:
         # A refusal already fails this run; a success fails open.
         return 0 if allowed else 1
     refresh_head_check(guard, repo, head)
