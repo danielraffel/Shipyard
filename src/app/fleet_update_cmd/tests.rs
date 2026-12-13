@@ -3416,3 +3416,23 @@ fn a_host_without_a_ledger_cannot_declare_alerts_cleared() {
     .expect("write ledger");
     assert!(fleet_state::read_existing_ledger(dir.path()).is_ok());
 }
+
+#[test]
+fn a_rollout_with_every_quarantine_guard_blocks_when_all_hosts_quarantined() {
+    let failure = refuse_fully_quarantined(&[], &[], &["m5studio".to_owned()])
+        .expect("nothing applied or confirmed must fail");
+    assert_eq!(failure.code, fleet_state::EXIT_FLEET_BLOCKED);
+    assert!(failure.message.contains("m5studio"), "{}", failure.message);
+    assert!(failure.message.contains("--clear-host"), "{}", failure.message);
+}
+
+#[test]
+fn a_rollout_with_every_quarantine_guard_stays_quiet_when_work_remains() {
+    let plans = [host_update_plan(&named_host("m1"), "v0.137.0").expect("plan")];
+    // Negative controls: the guard must stay quiet for each healthy shape.
+    assert!(refuse_fully_quarantined(&plans, &[], &["m5studio".to_owned()]).is_none());
+    assert!(
+        refuse_fully_quarantined(&[], &["m1".to_owned()], &["m5studio".to_owned()]).is_none()
+    );
+    assert!(refuse_fully_quarantined(&[], &[], &[]).is_none());
+}
