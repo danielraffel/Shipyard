@@ -474,27 +474,65 @@ pub fn create_pr(
     get_pr_status_with_client(&client, cwd, gh_command, &selector)
 }
 
-/// Close a pull request with a comment saying why.
-pub(crate) fn close_pr(
+/// Close a pull request whose head was not checked before creation.
+pub(crate) fn quarantine_unchecked_pr(
     config: &LoadedConfig,
     cwd: &Path,
     gh_command: Option<&Path>,
-    selector: &str,
-    comment: &str,
+    info: &PrInfo,
+    reason: &str,
 ) -> Result<(), PrError> {
     let client = gh_client(config)?;
-    let output = gh(&client, cwd, gh_command)?
-        .args(["pr", "close", selector, "--comment", comment])
-        .output()
-        .map_err(|error| PrError::new(format!("gh pr close failed to start: {error}")))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(PrError::new(format!(
-            "gh pr close failed: {}",
-            stderr_or_stdout(&output)
-        )))
+    let selector = info.number.to_string();
+    let mut last_close_error = None;
+    for _ in 0..3 {
+        let output = gh(&client, cwd, gh_command)?
+            .args(["pr", "close", &selector, "--comment", reason])
+            .output()
+            .map_err(|error| PrError::new(format!("gh pr close failed to start: {error}")))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        last_close_error = Some(stderr_or_stdout(&output));
     }
+
+    let state = get_pr_status_with_client(&client, cwd, gh_command, &selector);
+    if state
+        .as_ref()
+        .is_ok_and(|pr| !pr.state.eq_ignore_ascii_case("OPEN"))
+    {
+        return Ok(());
+    }
+
+    let draft_error = gh(&client, cwd, gh_command)?
+        .args(["pr", "ready", &selector, "--undo"])
+        .output()
+        .map_err(|error| format!("gh pr ready --undo failed to start: {error}"))
+        .and_then(|output| {
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "gh pr ready --undo failed: {}",
+                    stderr_or_stdout(&output)
+                ))
+            }
+        })
+        .err();
+    let state_error = state.err().map_or_else(
+        || "the PR is still open".to_owned(),
+        |error| error.to_string(),
+    );
+    Err(PrError::new(format!(
+        "unchecked pull request {} ({}) remains open after 3 close attempts ({}) and state re-check ({state_error}); draft fence{}; it must be closed by hand",
+        info.number,
+        info.url,
+        last_close_error.unwrap_or_else(|| "unknown close failure".to_owned()),
+        draft_error.map_or_else(
+            || " applied".to_owned(),
+            |error| format!(" failed ({error})"),
+        ),
+    )))
 }
 
 /// Return normalized PR metadata for a PR selector.

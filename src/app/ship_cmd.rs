@@ -425,24 +425,12 @@ pub(super) fn ship_command<W: Write>(
                         Ok(head) => format!("its head is {head}, not the checked {approved}"),
                         Err(error) => format!("its head could not be read: {error}"),
                     };
-                    let closed = crate::pr::close_pr(
+                    return Err(unchecked_created_pr_failure(
                         config,
                         cwd,
                         args.gh_command.as_deref(),
-                        &created.number.to_string(),
-                        "Closed by shipyard pr: the branch moved after the carried-commit check, so this head was never checked.",
-                    );
-                    return Err(CliFailure::new(
-                        2,
-                        format!(
-                            "pull request {} was created but {reason}; {}. Rerun `shipyard pr`.",
-                            created.number,
-                            match closed {
-                                Ok(()) => "it has been closed".to_owned(),
-                                Err(error) =>
-                                    format!("closing it failed ({error}); close it by hand"),
-                            }
-                        ),
+                        &created,
+                        &reason,
                     ));
                 }
             }
@@ -982,6 +970,33 @@ pub(super) fn ship_command<W: Write>(
         )?;
     }
     Ok(render_state.exit_code())
+}
+
+fn unchecked_created_pr_failure(
+    config: &LoadedConfig,
+    cwd: &Path,
+    gh_command: Option<&Path>,
+    created: &PrInfo,
+    reason: &str,
+) -> CliFailure {
+    let fence = crate::pr::quarantine_unchecked_pr(
+        config,
+        cwd,
+        gh_command,
+        created,
+        "Closed by shipyard pr: the branch moved after the carried-commit check, so this head was never checked.",
+    );
+    CliFailure::new(
+        2,
+        format!(
+            "pull request {} was created but {reason}; {}. Rerun `shipyard pr`.",
+            created.number,
+            match fence {
+                Ok(()) => "it has been closed".to_owned(),
+                Err(error) => error.to_string(),
+            }
+        ),
+    )
 }
 
 fn record_deferred_ship<W: Write>(

@@ -373,6 +373,7 @@ enum BranchRace {
     BeforeCreate,
     /// While `gh pr create` runs, so only the created PR's head shows it.
     DuringCreate,
+    DuringCreateCloseFails,
 }
 
 #[cfg(unix)]
@@ -425,7 +426,9 @@ fn run_pr_patch_check_inner(
     let (after_compare, during_create) = match race {
         BranchRace::None => (String::new(), String::new()),
         BranchRace::BeforeCreate => (move_branch, String::new()),
-        BranchRace::DuringCreate => (String::new(), move_branch),
+        BranchRace::DuringCreate | BranchRace::DuringCreateCloseFails => {
+            (String::new(), move_branch)
+        }
     };
     // A readable, clean carried-commit answer, so the race alone decides the
     // outcome; without a race the guard stays unreadable.
@@ -437,8 +440,10 @@ fn run_pr_patch_check_inner(
         )
     };
     let guard_case = guard_case.as_str();
-    let closed = temp.path().join("closed");
-    let view_head = if race == BranchRace::DuringCreate {
+    let view_head = if matches!(
+        race,
+        BranchRace::DuringCreate | BranchRace::DuringCreateCloseFails
+    ) {
         raced.clone()
     } else {
         compare_head.clone()
@@ -474,7 +479,9 @@ case "$1 $2" in
         {during_create}
         echo 'https://github.com/o/r/pull/88' ;;
     'pr close')
-        touch '{closed}' ;;
+        if [ '{close_fails}' = 'true' ]; then echo 'close failed' >&2; exit 7; fi ;;
+    'pr ready')
+        true ;;
     'pr view') echo '{snapshot}' ;;
     *) echo "unexpected gh args: $@" >&2; exit 2 ;;
 esac
@@ -482,7 +489,7 @@ esac
             remote = remote.display(),
             created = created.display(),
             compare = compare.display(),
-            closed = closed.display(),
+            close_fails = race == BranchRace::DuringCreateCloseFails,
             base_policy_toml = base_policy_toml,
             snapshot = serde_json::json!({
                 "number": 88, "url": "https://github.com/o/r/pull/88",
@@ -837,6 +844,11 @@ fn the_implicit_stack_guard_refuses_after_the_push_and_before_creation_when_it_c
 #[test]
 #[cfg(unix)]
 fn a_branch_moved_after_the_guard_creates_no_pull_request() {
+    run_on_large_stack(a_branch_moved_after_the_guard_creates_no_pull_request_impl);
+}
+
+#[cfg(unix)]
+fn a_branch_moved_after_the_guard_creates_no_pull_request_impl() {
     let mut stdout = Vec::new();
     let (code, created) = run_pr_patch_check_inner(
         Some(compare_patch_fixture()),
@@ -860,6 +872,11 @@ fn a_branch_moved_after_the_guard_creates_no_pull_request() {
 #[test]
 #[cfg(unix)]
 fn a_branch_moved_during_creation_closes_the_created_pull_request() {
+    run_on_large_stack(a_branch_moved_during_creation_closes_the_created_pull_request_impl);
+}
+
+#[cfg(unix)]
+fn a_branch_moved_during_creation_closes_the_created_pull_request_impl() {
     let mut stdout = Vec::new();
     let (code, created) = run_pr_patch_check_inner(
         Some(compare_patch_fixture()),
@@ -887,6 +904,63 @@ fn a_branch_moved_during_creation_closes_the_created_pull_request() {
         created,
         "creation ran, so the close is what protects the head"
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn a_close_failure_retries_rechecks_drafts_and_reports_the_open_pull_request() {
+    run_on_large_stack(
+        a_close_failure_retries_rechecks_drafts_and_reports_the_open_pull_request_impl,
+    );
+}
+
+#[cfg(unix)]
+fn a_close_failure_retries_rechecks_drafts_and_reports_the_open_pull_request_impl() {
+    let mut stdout = Vec::new();
+    let (code, created) = run_pr_patch_check_inner(
+        Some(compare_patch_fixture()),
+        &[],
+        true,
+        false,
+        false,
+        "[auto_merge]\narm_requires_head_approval = true\nreviewer_identities = [\"someone\"]\n",
+        BranchRace::DuringCreateCloseFails,
+        &mut stdout,
+    );
+    let error = code.expect_err("an open unchecked PR must fail loudly");
+    assert!(created);
+    assert!(error.message.contains("https://github.com/o/r/pull/88"));
+    assert!(
+        error.message.contains("3 close attempts"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("state re-check"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("draft fence applied"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("remains open"), "{}", error.message);
+    assert!(
+        error.message.contains("must be closed by hand"),
+        "{}",
+        error.message
+    );
+}
+
+#[cfg(unix)]
+fn run_on_large_stack(test: fn()) {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(test)
+        .expect("large test stack")
+        .join()
+        .expect("race test completed");
 }
 
 /// Control: with approval not required, the same flow creates the pull request.
