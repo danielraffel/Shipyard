@@ -278,8 +278,10 @@ A merge-queue entry's check run sits on the queue's commit, which no review
 names. On `merge_group` the poster reads the queued pull request and head from
 the queue ref (`gh-readonly-queue/<base>/pr-<number>-<head>`) and judges that
 head exactly as above, so a HOLD posted after admission fails the entry rather
-than letting it merge. A closed pull request, a head other than the queued one,
-or a ref it cannot read fails the job. It re-runs no head check. A repository
+than letting it merge. A batch is judged whole: every pull request the payload
+lists must pass at its live head. The ref must name the payload's base branch,
+and transient API reads are retried up to three times. A closed pull request,
+a head other than the queued one, or a ref it cannot read fails the job. It re-runs no head check. A repository
 whose merge-queue `review-verdict` job only echoes success does not get this:
 point that job at this script with `statuses: write`.
 
@@ -600,7 +602,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: review-verdict-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.event.check_run.pull_requests[0].number || github.event.workflow_run.head_sha || github.event.check_run.head_sha }}
+  group: review-verdict-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.event.check_run.pull_requests[0].number || github.event.workflow_run.head_sha || github.event.check_run.head_sha || github.event.merge_group.head_sha }}
   cancel-in-progress: false
 
 jobs:

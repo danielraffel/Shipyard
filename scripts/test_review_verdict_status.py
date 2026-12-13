@@ -450,7 +450,8 @@ class ReviewVerdictStatus(unittest.TestCase):
                 "group: review-verdict-${{ github.event.pull_request.number || "
                 "github.event.issue.number || github.event.workflow_run.pull_requests[0].number "
                 "|| github.event.check_run.pull_requests[0].number "
-                "|| github.event.workflow_run.head_sha || github.event.check_run.head_sha }}"],
+                "|| github.event.workflow_run.head_sha || github.event.check_run.head_sha "
+                "|| github.event.merge_group.head_sha }}"],
                 path)
 
     def test_a_head_two_open_pull_requests_share_needs_both_approved(self) -> None:
