@@ -121,6 +121,15 @@ class ClassifierTests(unittest.TestCase):
         control = self.stale_owner_row(21)
         self.assertIn("ownerless", self.kinds([control]))
 
+    def test_nested_activity_is_read_and_a_malformed_block_fails_closed(self):
+        recent = self.stale_owner_row(23)
+        recent["activity"] = {"push": (NOW - dt.timedelta(minutes=5)).isoformat()}
+        self.assertNotIn("ownerless", self.kinds([recent]))
+        for bad in ("garbage", ["x"], {"verdict": "not-a-time"}):
+            item = self.stale_owner_row(24)
+            item["activity"] = bad
+            self.assertNotIn("ownerless", self.kinds([item]), repr(bad))
+
     def test_generic_updated_at_is_not_owner_activity(self):
         item = self.stale_owner_row(22)
         item["updated_at"] = (NOW - dt.timedelta(minutes=5)).isoformat()

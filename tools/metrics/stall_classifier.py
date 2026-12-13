@@ -82,7 +82,8 @@ def _last_activity(row: dict[str, Any]) -> tuple[dt.datetime | None, bool]:
         values.extend(activity.get(key) for key in ("push", "verdict", "claim_transition"))
     supplied = [v for v in values if v not in (None, "")]
     parsed = [value for value in (parse_time(v) for v in supplied) if value is not None]
-    return (max(parsed) if parsed else None), len(parsed) != len(supplied)
+    malformed = activity not in (None, "") and not isinstance(activity, dict)
+    return (max(parsed) if parsed else None), malformed or len(parsed) != len(supplied)
 
 
 def _excluded(row: dict[str, Any]) -> bool:
