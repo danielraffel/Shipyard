@@ -2166,6 +2166,15 @@ through a curl shim that also serves a `checksums.sha256` with the SHA-256 the
 controller pinned, so an install.sh that refuses releases without a checksums
 manifest still installs over fleet-update.
 
+A failed rollback files one `fleet-reconcile: <tag> could not reach the fleet`
+issue per tag. Nothing closes it when the condition clears, so run
+`shipyard runner fleet-update --close-stale` (a dry run that lists the open
+issues whose tag has no terminal record or quarantine in this controller's
+ledger) and add `--apply` to comment with the clearing evidence and close them.
+It refuses when this host has no rollout ledger, when the search matches more
+issues than one page returns, and on any open issue whose title is not an exact
+alert title; each is a fail-closed stop, not a guess.
+
 On macOS the transaction **activates only the Developer ID release**. Right
 after the release binary is staged, and before anything public moves, it runs
 `/usr/bin/codesign --verify --strict -R=<requirement>` on it. The requirement
@@ -4210,7 +4219,7 @@ UTC), and each repository carries `blocked_summary` (counts per token and the
 three oldest blocked rows with `age_minutes`). Read those instead of inferring
 the state from `mutation`: `waiting_head_approval` alone does not say whether
 nobody reviewed the head, a reviewer holds it, or its approval is excluded.
-A row with an `error` also carries `error_kind`: `read` (a 5xx, timeout, dropped connection or rate limit while reading; the next pass retries it, so treat the row as unobserved, not refused) or `policy` (a decision or a failed action). The steward tick logs the first as `read_deferred=` and the second as `pr_refused=`.
+A row with an `error` also carries `error_kind`: `read` (a 5xx, timeout, dropped connection or rate limit while reading; the next pass retries it, so treat the row as unobserved, not refused) or `policy` (a decision or a failed action). The steward tick logs the first as `read_deferred=` and the second as `pr_refused=`, except a policy row whose blocker is `no_verdict` or `awaiting_review`, which is included only in `waiting_approval=`. A tick with only reviewer waits has exit code 0. HOLDs, failed required checks and unverifiable verdicts remain `pr_refused=` and retain the failure exit code.
 The full token list is in `docs/automated-draining.md`. Each row also carries
 `next_action` (`actor`, `action`, `stop`), and `shipyard wait pr <n> --state
 actionable --timeout <s> --json` gives one pull request that answer live and
