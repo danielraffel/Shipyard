@@ -3453,9 +3453,14 @@ fn host_switch(env: &[(&str, &std::path::Path)], switch: Option<&str>) -> bool {
         ])
         .env(PROBE, "1")
         .env_remove(super::HOST_ENABLE_ENV)
-        .env_remove("SHIPYARD_GHAPP_GUARDS_DIR");
+        .env_remove("SHIPYARD_GHAPP_GUARDS_DIR")
+        .env_remove("SHIPYARD_TEST_HOME");
     for (key, value) in env {
         command.env(key, value);
+        // The guards directory is read under the test home when one is set.
+        if *key == "HOME" {
+            command.env("SHIPYARD_TEST_HOME", value);
+        }
     }
     if let Some(switch) = switch {
         command.env(super::HOST_ENABLE_ENV, switch);
