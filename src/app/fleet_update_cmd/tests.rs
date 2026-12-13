@@ -3416,3 +3416,99 @@ fn a_host_without_a_ledger_cannot_declare_alerts_cleared() {
     .expect("write ledger");
     assert!(fleet_state::read_existing_ledger(dir.path()).is_ok());
 }
+
+fn pin_config(extra: &str) -> toml::Table {
+    format!(
+        "[fleet_pin.m3]\ntag = \"v0.497.0\"\nreason = \"steward managed\"\nexpires = \"2026-12-20T00:00:00Z\"\n{extra}"
+    )
+    .parse()
+    .expect("toml")
+}
+
+fn pin_host(version: Option<&str>) -> fleet_state::HostVersion {
+    fleet_state::HostVersion {
+        host_class: "m3".to_owned(),
+        ssh: Some("m3".to_owned()),
+        version: version.map(str::to_owned),
+        error: version.is_none().then(|| "ssh unreachable".to_owned()),
+        lagging: None,
+        declares_host_classes: None,
+    }
+}
+
+fn at(text: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .expect("time")
+        .with_timezone(&chrono::Utc)
+}
+
+#[test]
+fn fleet_pins_require_tag_reason_and_expiry() {
+    let pins = fleet_pin::parse_fleet_pins(&pin_config("")).expect("valid pin");
+    assert_eq!(pins["m3"].tag, "v0.497.0");
+    assert!(
+        fleet_pin::parse_fleet_pins(&toml::Table::new())
+            .expect("none")
+            .is_empty()
+    );
+    for missing in ["reason", "expires", "tag"] {
+        let mut table = pin_config("");
+        table["fleet_pin"]["m3"]
+            .as_table_mut()
+            .expect("table")
+            .remove(missing);
+        assert!(fleet_pin::parse_fleet_pins(&table).is_err(), "{missing}");
+    }
+    let bad: toml::Table =
+        "[fleet_pin.m3]\ntag = \"latest\"\nreason = \"x\"\nexpires = \"2026-12-20T00:00:00Z\"\n"
+            .parse()
+            .expect("toml");
+    assert!(fleet_pin::parse_fleet_pins(&bad).is_err());
+}
+
+#[test]
+fn a_live_pin_is_ok_only_while_the_host_runs_the_pinned_tag() {
+    let pin = &fleet_pin::parse_fleet_pins(&pin_config("")).expect("pin")["m3"];
+    let now = at("2026-12-14T00:00:00Z");
+    let ok = fleet_pin::pinned_row(&pin_host(Some("0.497.0")), pin, None, now);
+    assert!(ok.ok && ok.error.is_none());
+    assert!(
+        ok.detail
+            .as_deref()
+            .is_some_and(|d| d.contains("steward managed"))
+    );
+    let drift = fleet_pin::pinned_row(&pin_host(Some("0.494.0")), pin, None, now);
+    assert!(!drift.ok);
+    let unknown = fleet_pin::pinned_row(&pin_host(None), pin, None, now);
+    assert!(!unknown.ok);
+}
+
+#[test]
+fn an_expired_pin_fails_even_when_the_host_runs_the_pinned_tag() {
+    let pin = &fleet_pin::parse_fleet_pins(&pin_config("")).expect("pin")["m3"];
+    let expired = fleet_pin::pinned_row(
+        &pin_host(Some("0.497.0")),
+        pin,
+        None,
+        at("2026-12-21T00:00:00Z"),
+    );
+    assert!(!expired.ok);
+    assert_eq!(expired.error.as_deref(), Some("pin expired"));
+}
+
+#[test]
+fn fleet_update_skips_only_hosts_under_a_live_pin() {
+    let pins = fleet_pin::parse_fleet_pins(&pin_config("")).expect("pin");
+    let mk = |class: &str| host_update_plan(&named_host(class), "v0.137.0").expect("plan");
+    let mut live = vec![mk("m3"), mk("m1")];
+    let skipped = exclude_pinned(&mut live, &pins, at("2026-12-14T00:00:00Z"));
+    assert_eq!(skipped, ["m3"]);
+    assert_eq!(
+        live.iter().map(|p| p.class.as_str()).collect::<Vec<_>>(),
+        ["m1"]
+    );
+    // Negative control: once the pin expires the host rolls again.
+    let mut expired = vec![mk("m3"), mk("m1")];
+    assert!(exclude_pinned(&mut expired, &pins, at("2026-12-21T00:00:00Z")).is_empty());
+    assert_eq!(expired.len(), 2);
+}

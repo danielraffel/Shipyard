@@ -40,6 +40,8 @@ use release_authority::{
     GitHubReleaseAuthorityVerifier, ReleaseAuthority, ReleaseAuthorityVerifier,
 };
 
+mod fleet_pin;
+
 #[cfg(test)]
 mod tests;
 
@@ -431,6 +433,9 @@ pub(super) fn run_fleet_update<W: Write>(
     let ledger = fleet_state::read_ledger(&runtime_paths.state_dir)
         .map_err(|error| CliFailure::new(fleet_state::EXIT_FLEET_UNKNOWN, error))?;
     let quarantined = exclude_quarantined(&mut plans, &ledger);
+    let pins =
+        fleet_pin::parse_fleet_pins(&config.data).map_err(|error| CliFailure::new(2, error))?;
+    let pinned = exclude_pinned(&mut plans, &pins, chrono::Utc::now());
 
     if !args.apply {
         render_plan(stdout, json, &target, &plans, args.all_hosts)?;
@@ -458,6 +463,13 @@ pub(super) fn run_fleet_update<W: Write>(
         skip_canary_smoke: args.skip_canary_smoke,
     };
     let result = apply_plans(&plans, &skipped_current, &target, json, stdout, &mut ops);
+    if !pinned.is_empty() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "fleet-update: skipped pinned host(s) {}; see `shipyard doctor --fleet` for each pin's reason and expiry",
+            pinned.join(", ")
+        );
+    }
     if !quarantined.is_empty() {
         let _ = writeln!(
             std::io::stderr(),
@@ -480,6 +492,22 @@ fn exclude_quarantined(
         .collect::<Vec<_>>();
     plans.retain(|plan| !ledger.quarantined.contains_key(&plan.class));
     quarantined
+}
+
+/// Drop host classes under a live pin from `plans`, returning their names.
+/// An expired pin no longer excludes its host.
+fn exclude_pinned(
+    plans: &mut Vec<HostUpdatePlan>,
+    pins: &std::collections::BTreeMap<String, fleet_pin::FleetPin>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<String> {
+    let pinned = plans
+        .iter()
+        .filter(|plan| pins.get(&plan.class).is_some_and(|pin| pin.active(now)))
+        .map(|plan| plan.class.clone())
+        .collect::<Vec<_>>();
+    plans.retain(|plan| !pinned.contains(&plan.class));
+    pinned
 }
 
 /// Keep only the hosts behind `target`. A host at or ahead of it is skipped

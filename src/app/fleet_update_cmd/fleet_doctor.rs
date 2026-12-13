@@ -127,6 +127,16 @@ pub(in crate::app) fn fleet_version_doctor_section(
     if let Ok(latest) = &latest {
         fleet_state::classify_hosts(latest, &mut hosts);
     }
+    let pins = match super::fleet_pin::parse_fleet_pins(&config.data) {
+        Ok(pins) => pins,
+        Err(error) => {
+            rows.insert(
+                "config:fleet_pin".to_owned(),
+                entry(false, None, None, Some(error)),
+            );
+            BTreeMap::new()
+        }
+    };
     for host in hosts {
         if host.declares_host_classes == Some(true) {
             rows.insert(
@@ -143,7 +153,10 @@ pub(in crate::app) fn fleet_version_doctor_section(
                 ),
             );
         }
-        let row = fleet_version_row(&host, latest.as_ref().ok(), now, soak_minutes);
+        let row = match pins.get(&host.host_class) {
+            Some(pin) => super::fleet_pin::pinned_row(&host, pin, latest.as_ref().ok(), now),
+            None => fleet_version_row(&host, latest.as_ref().ok(), now, soak_minutes),
+        };
         rows.insert(format!("host:{}", host.host_class), row);
     }
     let answers: Vec<(String, Result<crate::pr_watch::liveness::Liveness, String>)> = classes
