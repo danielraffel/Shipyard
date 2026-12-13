@@ -1413,6 +1413,68 @@ mod tests {
         );
     }
 
+    /// Drives `update_command` end to end on the already-up-to-date path with
+    /// a stub `curl`, and proves it still prunes stale auth generations in
+    /// production mode but never touches the store in isolated mode.
+    #[cfg(unix)]
+    #[test]
+    fn already_up_to_date_update_prunes_only_in_production_mode() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let curl = temp.path().join("curl");
+        write_executable(
+            &curl,
+            &format!(
+                "#!/bin/sh\nprintf '{{\"tag_name\":\"v{}\"}}\\n200'\n",
+                installed_version()
+            ),
+        );
+        let root = home_dir().join(".local/share/shipyard/auth-generations");
+        let ids: Vec<PathBuf> = (0..9)
+            .map(|i| root.join(format!("{:064x}", 0xfeed_0000_u64 + i)))
+            .collect();
+        let run = |mode: RuntimeMode| {
+            let runtime_paths = RuntimePaths::current_with_overrides(
+                mode,
+                Some(temp.path().join("config")),
+                Some(temp.path().join("state")),
+            );
+            let args = UpdateArgs {
+                check: false,
+                to: None,
+                dry_run: false,
+                refresh_daemon: false,
+                unattended_fleet: false,
+                install_script_url: None,
+                releases_api_base: Some("https://stub.invalid/releases".to_owned()),
+                curl_bin: Some(curl.clone()),
+                shell_bin: Some(PathBuf::from("/bin/sh")),
+            };
+            let mut out = Vec::new();
+            update_command(&args, mode, temp.path(), &runtime_paths, false, &mut out)
+                .expect("no-op update");
+            assert!(String::from_utf8_lossy(&out).contains("no update applied"));
+        };
+        for id in &ids {
+            std::fs::create_dir_all(id).expect("generation");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        run(RuntimeMode::Isolated);
+        assert!(
+            ids.iter().all(|id| id.exists()),
+            "isolated mode must not prune"
+        );
+
+        run(RuntimeMode::Shipyard);
+        assert!(
+            ids.iter().any(|id| !id.exists()),
+            "production no-op update must prune stale generations"
+        );
+        for id in &ids {
+            let _ = std::fs::remove_dir_all(id);
+        }
+    }
+
     #[test]
     fn implicit_non_newer_release_is_a_true_noop() {
         let args = UpdateArgs {
