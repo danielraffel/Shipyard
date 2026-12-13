@@ -268,10 +268,56 @@ steward_one() {
   fi
 }
 
+# Cadence tiers. Every pass takes the one steward state lock, so repos are
+# visited one after another and a tick lasts as long as all its passes
+# together. Repos that land work are visited on every tick; the repos listed
+# in fleet-repos-cold.txt (one per line, same form as fleet-repos.txt, which
+# stays the list of what is admitted and reviewed) are visited only when
+# SHIPYARD_STEWARD_COLD_INTERVAL_S (default 1200) have passed since their last
+# visit, at most SHIPYARD_STEWARD_COLD_PER_TICK (default 2) per tick, most
+# overdue first. Each repo still runs in exactly this one loop. Without the
+# file, or with SHIPYARD_STEWARD_COLD=off, every repo is visited every tick.
+cold_file="${SHIPYARD_STEWARD_COLD_FILE:-$clones/fleet-repos-cold.txt}"
+cold_interval="${SHIPYARD_STEWARD_COLD_INTERVAL_S:-1200}"
+cold_per_tick="${SHIPYARD_STEWARD_COLD_PER_TICK:-2}"
+cold_state="$clones/cold-visits"
+case "$cold_interval" in ''|*[!0-9]*) cold_interval=1200 ;; esac
+case "$cold_per_tick" in ''|*[!0-9]*) cold_per_tick=2 ;; esac
+now_epoch=$(date +%s)
+hot_repos=()
+due_lines=()
+cold_total=0
 for repo in "${repos[@]}"; do
+  if [ "${SHIPYARD_STEWARD_COLD:-on}" != off ] && [ -f "$cold_file" ] && grep -qxF -- "$repo" "$cold_file" 2>/dev/null; then
+    cold_total=$((cold_total + 1))
+    last=$(cat "$cold_state/${repo//\//_}" 2>/dev/null || echo 0)
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    if [ $((now_epoch - last)) -ge "$cold_interval" ]; then
+      due_lines+=("$last $repo")
+    fi
+  else
+    hot_repos+=("$repo")
+  fi
+done
+cold_visit=()
+if [ "${#due_lines[@]}" -gt 0 ]; then
+  while IFS= read -r line; do
+    cold_visit+=("${line#* }")
+  done < <(printf '%s\n' "${due_lines[@]}" | sort -n | head -n "$cold_per_tick")
+fi
+if [ "$cold_total" -gt 0 ]; then
+  echo "$stamp cadence hot=${#hot_repos[@]} cold_visited=${#cold_visit[@]} cold_deferred=$((cold_total - ${#cold_visit[@]}))" >> "$log_dir/summary.log"
+fi
+
+for repo in ${hot_repos[@]+"${hot_repos[@]}"} ${cold_visit[@]+"${cold_visit[@]}"}; do
   [ -d "$clones/${repo#*/}/.git" ] || { echo "$stamp $repo missing config clone at $clones/${repo#*/}" >> "$log_dir/summary.log"; continue; }
   # Sequential: every repo's pass takes the same steward state lock.
   steward_one "$repo"
+  if [ -n "${cold_visit[*]-}" ] && printf '%s\n' "${cold_visit[@]}" | grep -qxF -- "$repo"; then
+    mkdir -p "$cold_state" 2>/dev/null \
+      && date +%s > "$cold_state/.${repo//\//_}.tmp" 2>/dev/null \
+      && mv -f "$cold_state/.${repo//\//_}.tmp" "$cold_state/${repo//\//_}" 2>/dev/null || true
+  fi
 done
 
 # Optional fleet report publication. It is bounded and never fails the tick.

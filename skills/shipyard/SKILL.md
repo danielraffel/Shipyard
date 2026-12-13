@@ -2306,7 +2306,10 @@ operator's `fleet-update --apply`, is terminal for that tag immediately and
 alerts at once. The host is **quarantined** in the controller's ledger. Every
 fleet-update skips it until `shipyard runner fleet-update --clear-host
 <class>` is run after the host is fixed; that also makes its tag
-eligible again. Rollback follows only failures that may have changed the host:
+eligible again. When every selected host is quarantined, `fleet-update --apply`
+exits 10 (blocked) instead of reporting an empty verified rollout, so an
+unattended caller sees the stall at once rather than release after release.
+Rollback follows only failures that may have changed the host:
 - a timeout of the update command;
 - evidence that could not be collected after the command exited 0 (the host runs an unverified build, which is never treated as current);
 - rejected evidence, pair-hash drift, or a failed verification.
