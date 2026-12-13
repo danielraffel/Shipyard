@@ -815,7 +815,7 @@ fn the_failure_breaker_counts_the_ejection_and_only_shadows_an_open_breaker() {
     assert!(pass.enqueued(), "shadow must not block\n{}", pass.calls);
     let alerts = &ledger.flake_requeue.alerts[..];
     assert!(
-        matches!(alerts, [a] if a.key == open && a.pr == 42),
+        matches!(alerts, [a] if a.key == open && a.pr == 42 && !a.members.is_empty()),
         "{alerts:?}"
     );
     let blocks = &ledger.flake_requeue.breaker_pass[..];

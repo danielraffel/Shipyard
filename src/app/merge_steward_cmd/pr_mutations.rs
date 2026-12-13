@@ -1306,18 +1306,6 @@ fn same_head_enqueue_refusal(
                 &report,
                 &context.ejection_guards,
             );
-            // The failure breaker counts every same-head ejection under its
-            // failure signature. See `flake_requeue::breaker`.
-            let counted = super::flake_requeue::breaker::record_ejection(
-                context.ejection_guards.flake_requeue.mode,
-                &mut ledger.flake_requeue,
-                &context.observation.repo,
-                pr.fact.number,
-                &pr.fact.head_sha,
-                at.as_deref(),
-                verdict.as_ref(),
-                chrono::Utc::now(),
-            );
             let mut retry = verdict
                 .as_ref()
                 .map(super::blocked_on::SameHeadRetry::from_verdict);
@@ -1338,6 +1326,19 @@ fn same_head_enqueue_refusal(
                     }
                 }
             }
+            // The failure breaker counts every same-head ejection under its
+            // failure signature, after the flake class read its merge group. See
+            // `flake_requeue::breaker`.
+            let counted = super::flake_requeue::breaker::record_ejection(
+                context.ejection_guards.flake_requeue.mode,
+                &mut ledger.flake_requeue,
+                &context.observation.repo,
+                pr.fact.number,
+                &pr.fact.head_sha,
+                at.as_deref(),
+                verdict.as_ref(),
+                chrono::Utc::now(),
+            );
             if let Some(ejection) = context
                 .approval_blockers
                 .borrow_mut()

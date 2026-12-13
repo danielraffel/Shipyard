@@ -485,8 +485,9 @@ class StewardTickArchiveTests(unittest.TestCase):
         self.run_tick()
         self.assertIn(" breaker=counted:2,open:1,unread:1,uncounted:1,would_block:1,would_block_unread:1",
                       self.summary_line())
-        # A quiet breaker is armed; a pass without one prints no token.
-        for section, tokens in (({"breaker": {"counted": 0}}, ["breaker=armed"]), ({}, [])):
+        # A quiet breaker is armed; an off one (empty mode) or none prints no token.
+        quiet, off = {"breaker": {"mode": "shadow", "counted": 0}}, {"breaker": {"mode": "", "counted": 0}}
+        for section, tokens in ((quiet, ["breaker=armed"]), (off, []), ({}, [])):
             self.steward_prints_pass([{"repo": "acme/repo", "prs": [], "errors": [], "flake_requeue": section}])
             self.run_tick()
             self.assertEqual([t for t in self.summary_line().split() if t.startswith("breaker=")], tokens)

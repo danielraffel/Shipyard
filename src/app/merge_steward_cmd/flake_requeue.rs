@@ -1286,8 +1286,8 @@ pub(super) fn finish(
         return status;
     }
     prune(state, now);
-    let file = policy.mode == FlakeMode::Apply && apply;
-    status.breaker = breaker::finish(run_gh, policy.mode.label(), repo, state, file, now);
+    // Breaker issues are the alert, so shadow files them too; `off` stops them.
+    status.breaker = breaker::finish(run_gh, policy.mode.label(), repo, state, apply, now);
     let window = Duration::hours(i64::from(policy.window_hours));
     let mut open_issues: OpenIssues = None;
     for class in classes(state, repo, window) {

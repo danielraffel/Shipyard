@@ -902,6 +902,57 @@ fn shadow_reports_the_root_cause_without_filing() {
     );
 }
 
+/// Breaker issues are the alert, so shadow files them; off reports nothing.
+/// The report carries the fields the tick's `breaker=` token reads.
+#[test]
+fn shadow_files_breaker_issues_and_off_reports_nothing() {
+    for (mode, filed) in [(FlakeMode::Shadow, true), (FlakeMode::Off, false)] {
+        let mut ledger = StewardLedger::default();
+        let state = &mut ledger.flake_requeue;
+        let key = breaker::key(REPO, breaker::EJECTION, "macos: T");
+        let trip = Trip {
+            signature: "macos: T".to_owned(),
+            pr: 1,
+            head: "h".to_owned(),
+            at: now().to_rfc3339(),
+            unread: false,
+            rule: Some("3_in_24h".to_owned()),
+        };
+        state.tripped.insert(key, trip);
+        let block = breaker::Block {
+            repo: REPO.to_owned(),
+            pr: 1,
+            head: "h".to_owned(),
+            outcome: "would_block",
+            detail: String::new(),
+        };
+        state.breaker_pass.push(block);
+        let gh = FakeGh::new("");
+        let policy = FlakePolicy { mode, ..apply() };
+        let status = finish(
+            &|argv: &[String]| gh.run(argv),
+            &policy,
+            REPO,
+            "main",
+            &mut ledger,
+            true,
+            now(),
+        );
+        assert_eq!(gh.calls.borrow().is_empty(), !filed, "{mode:?}");
+        let json = serde_json::to_value(&status).expect("json");
+        let read = |path: &str| json.pointer(&format!("/breaker{path}")).cloned();
+        assert_eq!(
+            read("/mode"),
+            Some(serde_json::json!(if filed { "shadow" } else { "" }))
+        );
+        assert_eq!(read("/counted"), Some(serde_json::json!(0)));
+        let filed_action =
+            read("/open/0/issue_action").is_some_and(|action| action != "would_file");
+        assert_eq!(filed_action, filed);
+        assert_eq!(read("/would_block/0/outcome").is_some(), filed);
+    }
+}
+
 #[test]
 fn a_stacked_group_does_not_corroborate_its_own_bottom_entry() {
     // P (12201) failed its own group g1; Q (12202) is stacked on P, so its

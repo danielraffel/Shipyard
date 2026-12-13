@@ -26,6 +26,8 @@ pub(super) const DISTINCT_PRS: usize = 3;
 /// How long a clear is kept, and how often an open breaker's issue is read.
 const ACK_DAYS: i64 = 30;
 pub(super) const CLOSE_READ_MINUTES: i64 = 60;
+/// Ejections of overlapping merge groups this close together are one failure.
+pub(super) const STACK_MINUTES: i64 = 60;
 /// The marker that finds a breaker issue again: the last line of its body.
 pub(super) const ISSUE_MARKER: &str = "<!-- shipyard-breaker-signature: ";
 /// The alert kind of a same-head merge-queue ejection.
@@ -45,6 +47,9 @@ pub(in crate::app::merge_steward_cmd) struct Alert {
     /// The ejecting merge group, lowercase; empty when unknown.
     #[serde(default)]
     pub(in crate::app::merge_steward_cmd) group: String,
+    /// The group's pull requests, when the flake class read them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(in crate::app::merge_steward_cmd) members: Vec<u64>,
 }
 
 /// A breaker cleared by closing its issue.
@@ -170,6 +175,11 @@ pub(in crate::app::merge_steward_cmd) fn record_ejection(
                     .and_then(|verdict| verdict.merge_group_commit.as_deref())
                     .unwrap_or_default()
                     .to_ascii_lowercase(),
+                members: Vec::new(),
+            };
+            let alert = Alert {
+                members: members(state, repo, &alert),
+                ..alert
             };
             record(state, alert, now)
         });
@@ -189,9 +199,37 @@ pub(in crate::app::merge_steward_cmd) fn record_ejection(
     Some(counted)
 }
 
-/// Count one alert (once per key and merge group, or per pull request, head
-/// and time when the group is unknown) and open its breaker when a rule
-/// holds. An open breaker is never rewritten.
+/// The members the flake class read for this ejection's merge group.
+fn members(state: &State, repo: &str, alert: &Alert) -> Vec<u64> {
+    state
+        .sightings
+        .iter()
+        .find(|seen| {
+            seen.repo.eq_ignore_ascii_case(repo)
+                && (seen.pr, &seen.head) == (alert.pr, &alert.head)
+                && seen.merge_group.eq_ignore_ascii_case(&alert.group)
+        })
+        .and_then(|seen| seen.members.clone())
+        .unwrap_or_default()
+}
+
+/// Whether `seen` and `alert` are one failure: the same read, the same merge
+/// group, or stacked groups (another pull request's group overlapping this
+/// one, within `STACK_MINUTES`).
+fn one_failure(seen: &Alert, alert: &Alert) -> bool {
+    let near = time(&seen.at)
+        .zip(time(&alert.at))
+        .is_some_and(|(a, b)| (a - b).abs() <= Duration::minutes(STACK_MINUTES));
+    seen.key == alert.key
+        && ((seen.pr, &seen.head, &seen.at) == (alert.pr, &alert.head, &alert.at)
+            || (!alert.group.is_empty() && seen.group == alert.group)
+            || (seen.pr != alert.pr
+                && near
+                && seen.members.iter().any(|m| alert.members.contains(m))))
+}
+
+/// Count one alert, once per failure ([`one_failure`]), and open its breaker
+/// when a rule holds. An open breaker is never rewritten.
 pub(super) fn record(
     state: &mut State,
     alert: Alert,
@@ -205,14 +243,7 @@ pub(super) fn record(
         ));
     }
     let key = alert.key.clone();
-    if !state.alerts.iter().any(|seen| {
-        seen.key == alert.key
-            && if alert.group.is_empty() {
-                (seen.pr, &seen.head, &seen.at) == (alert.pr, &alert.head, &alert.at)
-            } else {
-                seen.group == alert.group
-            }
-    }) {
+    if !state.alerts.iter().any(|seen| one_failure(seen, &alert)) {
         state.alerts.push(alert.clone());
     }
     if let Some(rule) = rule(state, &key, now) {

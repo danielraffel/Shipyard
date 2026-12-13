@@ -824,11 +824,12 @@ dwell acts already apply (`[auto_merge.dwell] act = "apply"`).
 
 ### Failure breaker: the same failure, again and again
 
-Each same-head ejection counts once per merge group under its failure
-signature. A signature's breaker opens at 3 in 24 hours, 5 in 7 days, or 3
-pull requests in 7 days. Under `flake_requeue = "shadow"` it reports each
-re-enqueue it would refuse (`would_block`); `apply` also files one issue per
-breaker, and closing it clears the breaker; `off` counts nothing. The tick
+Each same-head ejection counts once per failure under its failure signature
+(stacked merge groups that fail together count once). A signature's breaker
+opens at 3 in 24 hours, 5 in 7 days, or 3 pull requests in 7 days, and files
+one issue; closing the issue clears it. Under `flake_requeue = "shadow"` or
+`"apply"` it reports each re-enqueue it would refuse (`would_block`); `off`
+counts and files nothing. The tick
 logs `breaker=` with non-zero counts, or `armed`. Nothing is blocked yet.
 
 ## When the base itself is red: land the fix first

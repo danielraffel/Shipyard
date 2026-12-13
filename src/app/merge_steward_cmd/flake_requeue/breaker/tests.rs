@@ -28,6 +28,7 @@ fn alert(pr: u64, head: &str, at: &str) -> Alert {
         head: head.to_owned(),
         at: at.to_owned(),
         group: String::new(),
+        members: Vec::new(),
     }
 }
 
@@ -202,6 +203,52 @@ fn record_ejection_reports_what_it_cannot_count() {
         finish_with(&fake("", ""), &mut state, false, now()).counted,
         4
     );
+}
+
+/// Stacked groups P, P+Q and P+Q+R fail together: one failure, with each
+/// group's members read from the flake class's sighting. A disjoint group,
+/// the same pull request again, or the chain an hour apart, is another.
+#[test]
+fn stacked_merge_groups_count_once_and_disjoint_ones_apart() {
+    let mut state = State::default();
+    let tests = verdict(vec![step("macos", &["MidiTest"], StepReading::NoSignature)]);
+    let mut eject_in = |pr: u64, members: &[u64], minutes: i64| {
+        let group = format!("g{pr}{minutes}");
+        state.sightings.push(super::super::Sighting {
+            repo: REPO.to_owned(),
+            pr,
+            head: "h".to_owned(),
+            signature: super::super::Signature {
+                text: SIG.to_owned(),
+                checks: vec![],
+                tests: vec![],
+            },
+            merge_group: group.clone(),
+            at: ago(minutes),
+            seen_epoch: 0,
+            members: Some(members.to_vec()),
+        });
+        let v = EnvironmentRequeue {
+            merge_group_commit: Some(group),
+            ..tests.clone()
+        };
+        eject(&mut state, FlakeMode::Shadow, pr, "h", Some(minutes), &v)
+            .expect("on")
+            .expect("counted");
+        state.alerts.len()
+    };
+    assert_eq!(
+        [
+            eject_in(1, &[1], 5),
+            eject_in(2, &[1, 2], 6),
+            eject_in(3, &[1, 2, 3], 7)
+        ],
+        [1, 1, 1]
+    );
+    assert_eq!(eject_in(4, &[4], 5), 2);
+    // The same pull request again is a new failure, even inside the hour.
+    assert_eq!(eject_in(1, &[1], 30), 3);
+    assert_eq!(eject_in(2, &[1, 2], 30 + STACK_MINUTES + 1), 4);
 }
 
 #[test]
