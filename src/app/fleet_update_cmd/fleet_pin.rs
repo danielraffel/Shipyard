@@ -94,16 +94,7 @@ pub(super) fn pinned_row(
         .and_then(fleet_state::parse_version)
         .zip(fleet_state::parse_version(&pin.tag))
         .map(|(installed, pinned)| installed == pinned);
-    let (ok, detail, error) = if !pin.active(now) {
-        (
-            false,
-            Some(format!(
-                "{pin_text}; the pin has expired, so the host must follow {} again",
-                latest.map_or("the latest release", |l| l.tag.as_str())
-            )),
-            Some("pin expired".to_owned()),
-        )
-    } else {
+    let (ok, detail, error) = if pin.active(now) {
         match runs_pin {
             Some(true) => (true, Some(pin_text), None),
             Some(false) => (
@@ -126,6 +117,15 @@ pub(super) fn pinned_row(
                 )),
             ),
         }
+    } else {
+        (
+            false,
+            Some(format!(
+                "{pin_text}; the pin has expired, so the host must follow {} again",
+                latest.map_or("the latest release", |l| l.tag.as_str())
+            )),
+            Some("pin expired".to_owned()),
+        )
     };
     DoctorEntry {
         ok,
