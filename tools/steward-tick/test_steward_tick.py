@@ -282,6 +282,73 @@ class StewardTickArchiveTests(unittest.TestCase):
     READ = {"number": 12, "mutation": "none",
             "error": "queue-arm-guard: cannot read live PR state: gh: HTTP 503 refusing to land it unreviewed"}
 
+    def cadence_fleet(self, hot, cold, cold_listed=True):
+        """A fleet of acme/<name> repos whose steward stub logs each --repo it is run for."""
+        base = self.home / ".local" / "share" / "shipyard-steward"
+        for name in hot + cold:
+            (base / name).mkdir(exist_ok=True)
+            (base / name / ".git").mkdir(exist_ok=True)
+        (base / "fleet-repos.txt").write_text("".join(f"acme/{n}\n" for n in hot + cold))
+        if cold_listed:
+            (base / "fleet-repos-cold.txt").write_text("# idle repos\n" + "".join(f"acme/{n}\n" for n in cold))
+        self.visits = self.home / "visits"
+        self.visits.write_text("")
+        stub = self.home / ".local" / "bin" / "shipyard"
+        stub.write_text(
+            "#!/bin/bash\n"
+            "if [ \"$1\" = --version ]; then echo 'shipyard 1.0'; exit 0; fi\n"
+            "if [ \"$1 $2\" = 'runner steward' ]; then\n"
+            f"  echo \"$4\" >> '{self.visits}'\n"
+            "fi\n"
+            "printf '%s\\n' '{\"repos\":[]}'\n"
+        )
+        stub.chmod(0o755)
+
+    def visited(self):
+        seen = self.visits.read_text().split()
+        self.visits.write_text("")
+        return seen
+
+    def test_cold_repos_are_visited_two_per_tick_and_hot_repos_every_tick(self):
+        self.cadence_fleet(["pulp", "vellum"], ["a", "b", "c"])
+        self.assertEqual(self.run_tick().returncode, 0)
+        self.assertEqual(self.visited(), ["acme/pulp", "acme/vellum", "acme/a", "acme/b"])
+        self.run_tick()
+        # a and b were just visited, so only the never-visited c is due.
+        self.assertEqual(self.visited(), ["acme/pulp", "acme/vellum", "acme/c"])
+        self.run_tick()
+        self.assertEqual(self.visited(), ["acme/pulp", "acme/vellum"])
+        self.assertIn("cadence hot=2 cold_visited=0 cold_deferred=3",
+                      (self.log_dir / "summary.log").read_text())
+
+    def test_a_cold_repo_comes_due_again_after_its_interval(self):
+        self.cadence_fleet(["pulp"], ["a"])
+        self.run_tick()
+        self.visited()
+        self.run_tick(SHIPYARD_STEWARD_COLD_INTERVAL_S="0")
+        self.assertEqual(self.visited(), ["acme/pulp", "acme/a"])
+
+    def test_the_most_overdue_cold_repo_goes_first(self):
+        self.cadence_fleet(["pulp"], ["a", "b", "c"])
+        state = self.home / ".local" / "share" / "shipyard-steward" / "cold-visits"
+        state.mkdir()
+        (state / "acme_a").write_text(str(int(time.time()) - 5000))
+        (state / "acme_b").write_text(str(int(time.time()) - 9000))
+        (state / "acme_c").write_text(str(int(time.time()) - 100))
+        self.run_tick()
+        self.assertEqual(self.visited(), ["acme/pulp", "acme/b", "acme/a"])
+
+    def test_without_a_cold_list_every_repo_is_visited_every_tick(self):
+        self.cadence_fleet(["pulp"], ["a", "b", "c"], cold_listed=False)
+        self.run_tick()
+        self.assertEqual(self.visited(), ["acme/pulp", "acme/a", "acme/b", "acme/c"])
+        self.assertNotIn("cadence", (self.log_dir / "summary.log").read_text())
+
+    def test_the_cold_switch_off_visits_every_repo_every_tick(self):
+        self.cadence_fleet(["pulp"], ["a", "b", "c"])
+        self.run_tick(SHIPYARD_STEWARD_COLD="off")
+        self.assertEqual(self.visited(), ["acme/pulp", "acme/a", "acme/b", "acme/c"])
+
     def test_a_read_error_is_read_deferred_not_a_refusal(self):
         self.steward_prints([self.POLICY, self.READ], rc=1)
         self.run_tick()
