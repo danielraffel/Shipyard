@@ -686,10 +686,7 @@ fn guards_dir_from_env() -> Option<std::path::PathBuf> {
     std::env::var_os("SHIPYARD_GHAPP_GUARDS_DIR")
         .filter(|dir| !dir.is_empty())
         .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(|home| std::path::PathBuf::from(home).join(".config/shipyard/guards"))
-        })
+        .or_else(|| Some(crate::paths::home_dir().join(".config/shipyard/guards")))
 }
 
 /// Guards-directory file naming who may sign the fleet App's APPROVE:
