@@ -1663,6 +1663,7 @@ fn repo_pass_actions(
     let scoped = actions
         .clone()
         .with_repo_override(repo)
+        .with_native_reads()
         .with_pass(std::sync::Arc::clone(&pass));
     (scoped, pass)
 }
