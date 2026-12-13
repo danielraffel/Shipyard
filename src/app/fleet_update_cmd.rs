@@ -462,6 +462,11 @@ pub(super) fn run_fleet_update<W: Write>(
         skipped_current = current;
     }
 
+    if let Some(failure) = refuse_fully_quarantined(&plans, &skipped_current, &quarantined, &pinned)
+    {
+        return Err(failure.into());
+    }
+
     let mut ops = LiveOps {
         config: &config,
         cwd,
@@ -522,6 +527,33 @@ fn exclude_pinned(
         .collect::<Vec<_>>();
     plans.retain(|plan| !pinned.contains(&plan.class));
     pinned
+}
+
+/// A rollout whose every selected host is quarantined has nothing to apply
+/// and nothing it could confirm. Reporting that as a verified, exit-0 rollout
+/// let a single failed canary rollback hide every later release from the
+/// caller for as long as the quarantine stood, so it is a failure instead.
+/// Hosts skipped because they are already current still count as confirmed.
+fn refuse_fully_quarantined(
+    plans: &[HostUpdatePlan],
+    skipped_current: &[String],
+    quarantined: &[String],
+    skipped_pinned: &[String],
+) -> Option<CliFailure> {
+    if !plans.is_empty()
+        || !skipped_current.is_empty()
+        || !skipped_pinned.is_empty()
+        || quarantined.is_empty()
+    {
+        return None;
+    }
+    Some(CliFailure::new(
+        fleet_state::EXIT_FLEET_BLOCKED,
+        format!(
+            "fleet update blocked: every selected host is quarantined ({}); nothing was applied or verified. Fix the host, then `shipyard runner fleet-update --clear-host <class>`",
+            quarantined.join(", ")
+        ),
+    ))
 }
 
 /// Keep only the hosts behind `target`. A host at or ahead of it is skipped

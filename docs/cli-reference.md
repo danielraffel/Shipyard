@@ -187,6 +187,7 @@ shipyard runner fleet-update --to vX.Y.Z --all-hosts --apply  # roll out + verif
 shipyard runner fleet-update --to vX.Y.Z --all-hosts --apply --skip-canary-smoke  # emergency rollback while GitHub itself cannot be observed
 shipyard runner fleet-update --close-stale [--apply]  # dry-run list, then close, fleet-reconcile issues whose rollback condition cleared
 shipyard runner fleet-update --clear-host <class>  # release a host quarantined after a failed rollback, once it is fixed
+# --apply exits 10 (blocked) when every selected host is quarantined, so a caller never reads an empty rollout as verified
 shipyard doctor --fleet                        # each host's version vs the latest release; a host under `[fleet_pin.<class>]` (tag, reason, expires) shows its pin and fails once the pin expires or the host drifts off it; fleet-update skips a live-pinned host
 
 # Monitor
