@@ -3304,3 +3304,18 @@ fn the_canary_is_the_first_host_that_can_be_smoked() {
     apply_plans(&plans, &[], "v0.137.0", true, &mut Vec::new(), &mut ops).expect("rollout");
     assert_eq!(ops.smoked, ["m1", "m3"]);
 }
+
+#[test]
+fn a_host_without_a_ledger_cannot_declare_alerts_cleared() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let err = fleet_state::read_existing_ledger(dir.path()).expect_err("no ledger");
+    assert!(err.contains("no fleet rollout ledger"), "{err}");
+    let path = fleet_state::ledger_path(dir.path());
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        &path,
+        serde_json::to_string(&fleet_state::RolloutLedger::default()).expect("json"),
+    )
+    .expect("write ledger");
+    assert!(fleet_state::read_existing_ledger(dir.path()).is_ok());
+}

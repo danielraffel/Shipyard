@@ -177,22 +177,23 @@ impl<'a> GitHubReleaseAuthorityVerifier<'a> {
         if found.get("incomplete_results").and_then(Value::as_bool) == Some(true) {
             return Err("issue search returned incomplete results".to_owned());
         }
-        found
+        let items = found
             .get("items")
             .and_then(Value::as_array)
-            .ok_or_else(|| "issue search response had no items".to_owned())
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|issue| issue.get("pull_request").is_none())
-                    .filter_map(|issue| {
-                        Some((
-                            issue.get("number")?.as_u64()?,
-                            issue.get("title")?.as_str()?.to_owned(),
-                        ))
-                    })
-                    .collect()
+            .ok_or_else(|| "issue search response had no items".to_owned())?;
+        if found.get("total_count").and_then(Value::as_u64) > Some(items.len() as u64) {
+            return Err("issue search matched more issues than one page returned".to_owned());
+        }
+        Ok(items
+            .iter()
+            .filter(|issue| issue.get("pull_request").is_none())
+            .filter_map(|issue| {
+                Some((
+                    issue.get("number")?.as_u64()?,
+                    issue.get("title")?.as_str()?.to_owned(),
+                ))
             })
+            .collect())
     }
 
     pub(super) fn close_alert_issue(&self, number: u64, comment: &str) -> Result<(), String> {

@@ -241,7 +241,7 @@ fn reconcile_stale_alerts<W: Write>(
     let _lock = if args.apply {
         Some(
             controller_lock::try_acquire(&runtime_paths.state_dir)
-                .map_err(|error| CliFailure::new(1, error.to_string()))?
+                .map_err(|error| CliFailure::new(1, error.clone()))?
                 .ok_or_else(|| {
                     CliFailure::new(
                         EXIT_CONTROLLER_BUSY,
@@ -252,7 +252,7 @@ fn reconcile_stale_alerts<W: Write>(
     } else {
         None
     };
-    let ledger = fleet_state::read_ledger(&runtime_paths.state_dir)
+    let ledger = fleet_state::read_existing_ledger(&runtime_paths.state_dir)
         .map_err(|error| CliFailure::new(fleet_state::EXIT_FLEET_UNKNOWN, error))?;
     let authority = GitHubReleaseAuthorityVerifier::new(&config, cwd);
     let issues = authority

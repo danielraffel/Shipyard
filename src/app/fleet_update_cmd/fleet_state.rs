@@ -177,6 +177,20 @@ pub(super) fn read_ledger(state_dir: &Path) -> Result<RolloutLedger, String> {
     }
 }
 
+/// Read the ledger for a decision that acts on its absence of a record.
+///
+/// A host with no ledger file has never recorded a rollout, so it cannot say a
+/// condition cleared; an empty default would read every alert as stale.
+pub(super) fn read_existing_ledger(state_dir: &Path) -> Result<RolloutLedger, String> {
+    if !ledger_path(state_dir).is_file() {
+        return Err(format!(
+            "no fleet rollout ledger at {}; refusing to treat every alert as cleared",
+            ledger_path(state_dir).display()
+        ));
+    }
+    read_ledger(state_dir)
+}
+
 fn write_ledger(state_dir: &Path, ledger: &RolloutLedger) -> Result<(), String> {
     let path = ledger_path(state_dir);
     let parent = path
