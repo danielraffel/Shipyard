@@ -340,6 +340,19 @@ To add a note to a PR body (a proxy reading, a follow-up), use
 once, after the attribution line and before the `<!-- whence` block; the same
 text again is a no-op.
 
+## `shipyard pr --pre-review` is advisory, never a gate
+
+`shipyard pr --pre-review` (and `shipyard pre-review`) runs deterministic
+checks on the local `origin/<base>...HEAD` diff (today: leaked agent tool
+markup on added lines), then at most one model pass with the standing-review
+prompt, and only when the diff is 400 counted lines (added plus deleted) or
+fewer. Findings are printed and recorded in the PR body footer; they never
+refuse the PR, and a timed-out or crashed agent is a printed skip. The one
+hard failure is a missing prompt source (`--pre-review-prompt`, or
+`pre_review.prompt_path` in machine-global config, else the installed
+pass-runner or a fleet-handbook checkout). `pre_review.agent` is read from
+machine-global config only. It is not a verdict and never posts one.
+
 ## Defer all validation when opening a PR
 
 When explicit `--skip-target` flags remove every selected target,

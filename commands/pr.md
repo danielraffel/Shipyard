@@ -5,6 +5,16 @@ description: One-shot push-a-PR — skill-sync and read-only version gate, then 
 
 Run `shipyard pr` to orchestrate the full push-a-PR flow:
 
+Pass `--pre-review` for an advisory author-side check before any PR side
+effect: deterministic checks on the local `origin/<base>...HEAD` diff, plus one
+model pass with the standing-review prompt when the diff is 400 counted lines
+or fewer. Findings are printed and recorded in the PR body footer. They never
+stop the command, and a timed-out or failed agent is a printed skip. Only a
+missing prompt source fails. `shipyard pre-review` runs the same check without
+opening a PR. Configure `[pre_review] prompt_path` and `agent` in machine-global
+config; the timeout is `--pre-review-timeout`. It never posts a verdict or
+writes `review-verdict`.
+
 1. `scripts/skill_sync_check.py --mode=report` — hard-fails if a mapped path was touched without updating the corresponding `SKILL.md` (or without a `Skill-Update: skip skill=<name> reason="..."` trailer on a commit in the PR range).
 2. `scripts/version_bump_check.py --mode=report` confirms the branch does not edit the single-writer version files (dependency and feature edits in `Cargo.toml` and `Cargo.lock` pass).
 3. The post-merge `version-at-land` workflow assigns versions through one coalesced bump pull request; its merge triggers the release tag.
