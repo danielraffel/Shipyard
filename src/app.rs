@@ -1154,6 +1154,7 @@ fn handle_operational_variant<W: Write>(
                         &runtime_paths.state_dir,
                     )),
                     pr,
+                    reviewer_provider: None,
                 },
                 &config,
                 cwd,
@@ -1771,6 +1772,7 @@ fn handle_pr_variant<W: Write>(
                     &runtime_paths.state_dir,
                 )),
                 pr: None,
+                reviewer_provider: None,
             },
             config: machine,
         })

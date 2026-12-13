@@ -41,11 +41,22 @@ pub(super) struct PreReviewOptions {
     pub log_path: Option<PathBuf>,
     /// The pull request number, when it is already known.
     pub pr: Option<u64>,
+    /// The standing reviewer's provider, when known, so the default agent can
+    /// be the other one. Falls back to `pre_review.reviewer_provider`.
+    pub reviewer_provider: Option<String>,
 }
 
-/// The agent when nothing is configured. The standing reviewer runs on Claude,
-/// so the author-side pass defaults to Codex for an independent second read.
-pub(super) const DEFAULT_AGENT: &str = "sr codex exec -";
+/// The standing reviewer currently runs on Codex.
+const ASSUMED_REVIEWER_PROVIDER: &str = "codex";
+
+/// The agent when none is configured: the provider other than the standing
+/// reviewer's, so the author-side pass is an independent second read.
+pub(super) fn default_agent(reviewer_provider: Option<&str>) -> &'static str {
+    match reviewer_provider.unwrap_or(ASSUMED_REVIEWER_PROVIDER) {
+        "claude" => "sr codex exec -",
+        _ => "claude -p",
+    }
+}
 
 /// Where predictions go unless `--pre-review-log` or `pre_review.log_path`
 /// (machine-global config) says otherwise.
@@ -152,6 +163,23 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn reviewer_of<'a>(options: &'a PreReviewOptions, config: &'a LoadedConfig) -> Option<&'a str> {
+    options
+        .reviewer_provider
+        .as_deref()
+        .or_else(|| config.get_str("pre_review.reviewer_provider"))
+}
+
+/// The agent command: an explicit one, else the configured one, else the
+/// provider other than the standing reviewer's.
+fn resolve_agent(options: &PreReviewOptions, config: &LoadedConfig) -> String {
+    options
+        .agent
+        .clone()
+        .or_else(|| config.get_str("pre_review.agent").map(str::to_owned))
+        .unwrap_or_else(|| default_agent(reviewer_of(options, config)).to_owned())
 }
 
 /// What the packet asks of the model after the diff. It mirrors the standing
@@ -357,11 +385,14 @@ pub(super) fn run<W: Write>(
             Some(format!("could not read {range}: {why}")),
         ),
     };
-    let command = options
-        .agent
-        .clone()
-        .or_else(|| config.get_str("pre_review.agent").map(str::to_owned))
-        .unwrap_or_else(|| DEFAULT_AGENT.to_owned());
+    let command = resolve_agent(options, config);
+    if reviewer_of(options, config).is_some_and(|reviewer| reviewer == provider(&command)) {
+        writeln!(
+            out,
+            "pre-review: the agent is the standing reviewer's provider; the second read is not independent"
+        )
+        .ok();
+    }
 
     let deterministic = markup_leaks(&patch);
     for finding in &deterministic {
@@ -797,8 +828,22 @@ mod tests {
     }
 
     #[test]
-    fn default_agent_is_not_the_standing_reviewers_provider() {
-        assert_ne!(provider(DEFAULT_AGENT), "claude");
+    fn default_agent_is_the_provider_other_than_the_reviewers() {
+        assert_eq!(provider(default_agent(Some("codex"))), "claude");
+        assert_eq!(provider(default_agent(Some("claude"))), "sr");
+        assert!(default_agent(Some("claude")).contains("codex"));
+        // Unknown reviewer: assume codex, the current one.
+        assert_eq!(default_agent(None), "claude -p");
+        // The choice reaches the command the run would use.
+        let mut opts = PreReviewOptions {
+            reviewer_provider: Some("claude".into()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_agent(&opts, &config()), "sr codex exec -");
+        opts.reviewer_provider = Some("codex".into());
+        assert_eq!(resolve_agent(&opts, &config()), "claude -p");
+        opts.agent = Some("mine".into());
+        assert_eq!(resolve_agent(&opts, &config()), "mine");
         let log = resolve_log_path(None, &config(), Path::new("/state"));
         assert_eq!(log, Path::new("/state/pre-review/predictions.jsonl"));
         let explicit = resolve_log_path(Some("/x.jsonl".into()), &config(), Path::new("/state"));

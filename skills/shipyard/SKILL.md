@@ -28,7 +28,7 @@ uses the exact-identity index, without changing duplicate or attempt policy.
 
 `shipyard pr --pre-review` and `shipyard pre-review` build the standing
 reviewer's packet (its brief plus the three-dot diff), run it through a
-provider other than the reviewer's (default `sr codex exec -`), and append one
+provider other than the reviewer's (default `claude -p` while the reviewer runs on Codex), and append one
 line per run to `<state_dir>/pre-review/predictions.jsonl`. Report mode is the
 default and never refuses: a missing prompt, a crashed agent and an unwritable
 log are printed skips. `--pre-review-enforce` exists and stays off. The log is

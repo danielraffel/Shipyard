@@ -353,9 +353,12 @@ lines (added plus deleted) or fewer.
   else `fleet-pass.sh`), then the three-dot diff, then the HOLD format
   (`- [blocking] file:line ...` and a closing `verdict:` line). Override the
   source with `--pre-review-prompt` or `pre_review.prompt_path`.
-- **Different provider.** The default agent is `sr codex exec -`, since the
-  standing reviewer runs on Claude. Change it with `--pre-review-agent` or
-  `pre_review.agent` (machine-global config only).
+- **Different provider.** With no agent configured, the default is the
+  provider other than the standing reviewer's: `claude -p` while the reviewer
+  runs on Codex (the assumed value), `sr codex exec -` if
+  `pre_review.reviewer_provider` says `claude`. An explicit `--pre-review-agent`
+  or `pre_review.agent` (machine-global config only) wins, with a printed note
+  when it matches the reviewer's provider.
 - **Report mode is the default.** Findings are printed and recorded in the PR
   body footer; they never refuse the PR. A timed-out or crashed agent, a missing
   prompt source and an unwritable prediction log are each a printed skip.
