@@ -2036,11 +2036,9 @@ fn mixed_failing_steps_keep_environment_failure_out_of_dequeue() {
         "started_at":"2026-12-06T05:11:00Z"
     }));
     let log = job["log"].as_str().unwrap().to_owned()
-        + "
-2026-12-06T05:11:00.0000000Z ##[group]Run npm install
-2026-12-06T05:11:00.0000000Z ##[endgroup]
-2026-12-06T05:11:01.0000000Z ##[error]curl: (6) Could not resolve host: registry.npmjs.org
-";
+        + "\n2026-12-06T05:11:00.0000000Z ##[group]Run npm install\n\
+           2026-12-06T05:11:00.0000000Z ##[endgroup]\n\
+           2026-12-06T05:11:01.0000000Z ##[error]curl: (6) Could not resolve host: registry.npmjs.org\n";
     let reads = RefCell::new(Vec::new());
     let base = reader_with_log(&reads, Some(log));
     let reader = |argv: &[String]| {
