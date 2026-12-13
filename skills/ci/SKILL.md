@@ -306,7 +306,8 @@ it in any repository whose gate scripts exist.
 
 After any `--fold` and before it adds trailers or pushes, `shipyard pr` counts changed lines against
 `origin/<base>` (lockfiles, vendored paths, fixtures, generated files and `[pr.size] exclude_globs`
-do not count). Over 400 counted lines it warns with the measured first-review HOLD rates. Over 1,000
+do not count; configured globs add to the built-in exclusions and never replace them). A refusal after
+a `--fold` puts the branch back at its pre-fold commit. Over 400 counted lines it warns with the measured first-review HOLD rates. Over 1,000
 counted lines, or over the reviewer packet's 150 changed files, it exits 2 and opens nothing: the
 reviewer withholds a verdict it cannot post. Split into a stack with `--stacked-on <pr>`; each slice
 is judged alone. Only `[pr.size] exempt_repositories`, `warn_threshold` and `refuse_threshold` in

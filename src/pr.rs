@@ -46,8 +46,28 @@ pub struct PrError {
 /// `FILE_LIMIT` in fleet-handbook `scripts/pass-runner/review-workspace.py`.
 pub const REVIEW_FILE_LIMIT: usize = 150;
 
-const SIZE_RULE: &str =
-    "One concern per PR. Over 400 counted lines, split the change into a stack.";
+/// Exclusions every policy keeps. A configured `exclude_globs` adds to these and
+/// never replaces them, so a base policy that names one extra glob still
+/// excludes vendored paths and minified files.
+const BUILTIN_EXCLUDE_GLOBS: &[&str] = &[
+    "**/Cargo.lock",
+    "**/package-lock.json",
+    "**/yarn.lock",
+    "**/pnpm-lock.yaml",
+    "**/*.lock",
+    "**/*.min.*",
+    "vendor/**",
+    "vendored/**",
+    "**/fixtures/**",
+    "**/testdata/**",
+];
+
+fn size_rule(policy: &PrSizePolicy) -> String {
+    format!(
+        "One concern per PR. Over {} counted lines, split the change into a stack; over {} it is refused.",
+        policy.warn_threshold, policy.refuse_threshold
+    )
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Repository policy for counted pull-request lines.
@@ -67,18 +87,10 @@ impl Default for PrSizePolicy {
         Self {
             warn_threshold: 400,
             refuse_threshold: 1_000,
-            exclude_globs: vec![
-                "**/Cargo.lock".into(),
-                "**/package-lock.json".into(),
-                "**/yarn.lock".into(),
-                "**/pnpm-lock.yaml".into(),
-                "**/*.lock".into(),
-                "**/*.min.*".into(),
-                "vendor/**".into(),
-                "vendored/**".into(),
-                "**/fixtures/**".into(),
-                "**/testdata/**".into(),
-            ],
+            exclude_globs: BUILTIN_EXCLUDE_GLOBS
+                .iter()
+                .map(|glob| (*glob).to_owned())
+                .collect(),
             exempt_repositories: Vec::new(),
         }
     }
@@ -148,7 +160,7 @@ impl PrSizePolicy {
             ));
         }
         if let Some(value) = table.get("exclude_globs") {
-            policy.exclude_globs = value
+            let configured = value
                 .as_array()
                 .ok_or_else(|| PrError::new("[pr.size] exclude_globs must be an array of strings"))?
                 .iter()
@@ -158,6 +170,11 @@ impl PrSizePolicy {
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            for glob in configured {
+                if !policy.exclude_globs.contains(&glob) {
+                    policy.exclude_globs.push(glob);
+                }
+            }
         }
         if let Some(value) = table
             .get("exempt_repositories")
@@ -297,20 +314,30 @@ pub fn changed_line_count_with_policy(
     }
     let mut total = 0usize;
     for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let Some((added, rest)) = line.split_once('\t') else {
-            continue;
-        };
-        let Some((deleted, path)) = rest.split_once('\t') else {
-            continue;
-        };
+        let malformed = || PrError::new(format!("unreadable `git diff --numstat` line: {line:?}"));
+        let (added, rest) = line.split_once('\t').ok_or_else(malformed)?;
+        let (deleted, path) = rest.split_once('\t').ok_or_else(malformed)?;
         if excluded_size_path_with_policy(cwd, &format!("origin/{base}"), path, policy) {
             continue;
         }
-        let added = added.parse::<usize>().unwrap_or(0);
-        let deleted = deleted.parse::<usize>().unwrap_or(0);
+        let added = numstat_count(added, path)?;
+        let deleted = numstat_count(deleted, path)?;
         total = total.saturating_add(added).saturating_add(deleted);
     }
     Ok(total)
+}
+
+/// A numstat count; binary files report `-` and count as zero lines. Any other
+/// non-number is an unreadable diff, which refuses rather than counting zero.
+fn numstat_count(field: &str, path: &str) -> Result<usize, PrError> {
+    if field == "-" {
+        return Ok(0);
+    }
+    field.parse::<usize>().map_err(|_| {
+        PrError::new(format!(
+            "unreadable `git diff --numstat` count {field:?} for {path}"
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -397,13 +424,14 @@ fn is_generated_file(cwd: &Path, base_ref: &str, path: &str) -> bool {
     git_show_blob(cwd, base_ref, path).is_none_or(|old| has_generated_marker(&old))
 }
 
-fn size_guidance(_body: &str, count: Option<usize>) -> String {
+fn size_guidance(_body: &str, count: Option<usize>, policy: &PrSizePolicy) -> String {
     let shown = count.map_or_else(
         || "unavailable (diff against base failed)".to_string(),
         |n| n.to_string(),
     );
     let note = format!(
-        "\n\n## PR size\n\nChanged lines (excluding generated files, lockfiles, vendored paths, fixtures, version files, and the base configuration's `exclude_globs`): **{shown}**.\n\n{SIZE_RULE}"
+        "\n\n## PR size\n\nChanged lines (excluding generated files, lockfiles, vendored paths, fixtures, version files, and the base configuration's `exclude_globs`): **{shown}**.\n\n{}",
+        size_rule(policy)
     );
     note
 }
@@ -717,12 +745,11 @@ pub fn create_pr(
     body: &str,
 ) -> Result<PrInfo, PrError> {
     let policy = PrSizePolicy::from_base_ref(config, cwd, base)?;
-    let count = changed_line_count_with_policy(cwd, base, &policy).ok();
-    let body = format!("{body}{}", size_guidance(body, count));
-    match count {
-        Some(count) => eprintln!("▸ PR size: {count} changed lines"),
-        None => eprintln!("▸ PR size: unavailable (diff against origin/{base} failed)"),
-    }
+    // An unreadable diff refuses: a pull request is never opened without its
+    // size having been measured against the trusted policy.
+    let count = changed_line_count_with_policy(cwd, base, &policy)?;
+    let body = format!("{body}{}", size_guidance(body, Some(count), &policy));
+    eprintln!("▸ PR size: {count} changed lines");
     let client = gh_client(config)?;
     let output = gh(&client, cwd, gh_command)?
         .args([
@@ -1625,12 +1652,17 @@ mod tests {
 
     #[test]
     fn size_guidance_includes_count_and_rule() {
-        let warning = size_guidance("Body", Some(1_001));
+        let warning = size_guidance("Body", Some(1_001), &PrSizePolicy::default());
         assert!(warning.contains("**1001**"));
         assert!(
-            size_guidance("Why not split: generated together", Some(1_001)).contains("**1001**")
+            size_guidance(
+                "Why not split: generated together",
+                Some(1_001),
+                &PrSizePolicy::default()
+            )
+            .contains("**1001**")
         );
-        let unknown = size_guidance("Body", None);
+        let unknown = size_guidance("Body", None, &PrSizePolicy::default());
         assert!(unknown.contains("unavailable"));
         assert!(!unknown.contains("**0**"));
     }
@@ -1845,6 +1877,68 @@ mod tests {
         git_in(dir, &["commit", "-qm", "weaken the size policy"]);
         config.data = pr_edit.parse::<toml::Table>().unwrap();
         config.project_dir = Some(dir.join(".shipyard"));
+    }
+
+    #[test]
+    fn a_configured_exclude_glob_adds_to_the_builtin_exclusions() {
+        let toml = "[pr.size]\nwarn_threshold = 50\nrefuse_threshold = 200\nexclude_globs = [\"gen/**\"]\n";
+        let (dir, config) = size_repo(
+            &[
+                ("src/a.rs", 150),
+                ("gen/out.rs", 5_000),
+                ("vendor/big.rs", 5_000),
+                ("dist/app.min.js", 5_000),
+                ("web/yarn.lock", 5_000),
+            ],
+            toml,
+        );
+        assert_eq!(
+            super::check_pr_size(&config, dir.path(), "main", None).unwrap(),
+            150
+        );
+        let policy = PrSizePolicy::from_config(&config).unwrap();
+        assert!(policy.exclude_globs.iter().any(|glob| glob == "gen/**"));
+        assert!(policy.exclude_globs.iter().any(|glob| glob == "vendor/**"));
+    }
+
+    #[test]
+    fn guidance_renders_the_configured_thresholds() {
+        let policy = PrSizePolicy {
+            warn_threshold: 50,
+            refuse_threshold: 200,
+            ..PrSizePolicy::default()
+        };
+        let text = size_guidance("Body", Some(75), &policy);
+        assert!(text.contains("Over 50 counted lines"), "{text}");
+        assert!(text.contains("over 200 it is refused"), "{text}");
+        assert!(!text.contains("400"), "{text}");
+    }
+
+    #[test]
+    fn create_pr_refuses_when_the_diff_cannot_be_counted() {
+        let (dir, config) = size_repo(&[("src/a.rs", 10)], "");
+        git_in(
+            dir.path(),
+            &["update-ref", "-d", "refs/remotes/origin/main"],
+        );
+        let error = super::create_pr(
+            &config,
+            dir.path(),
+            Some(std::path::Path::new("/nonexistent/gh")),
+            "feature",
+            "main",
+            "title",
+            "body",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("numstat"), "{error}");
+    }
+
+    #[test]
+    fn an_unreadable_numstat_count_is_an_error_but_binary_files_count_zero() {
+        assert_eq!(super::numstat_count("-", "a.png").unwrap(), 0);
+        assert_eq!(super::numstat_count("12", "a.rs").unwrap(), 12);
+        assert!(super::numstat_count("twelve", "a.rs").is_err());
     }
 
     #[test]
