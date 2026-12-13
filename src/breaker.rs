@@ -6,37 +6,57 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Default alerts file name under the state directory.
 pub const DEFAULT_ALERTS_FILE: &str = "alerts.jsonl";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// One recorded action alert.
 pub struct Alert {
+    /// Action signature the alert belongs to.
     pub signature: String,
+    /// Repository or other scope of the alert.
     #[serde(default)]
     pub scope: String,
+    /// When the alert happened.
     pub at: DateTime<Utc>,
+    /// Pull request the alert concerned, if any.
     #[serde(default)]
     pub pr: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// A breaker opened for one signature and scope.
 pub struct BreakerState {
+    /// Action signature the breaker covers.
     pub signature: String,
+    /// Scope the breaker covers.
     pub scope: String,
+    /// Alerts in the last 24 hours.
     pub count_24h: usize,
+    /// Alerts in the last 7 days.
     pub count_7d: usize,
+    /// Distinct pull requests alerted in the last 7 days.
     pub unrelated_prs: usize,
+    /// When this evaluation opened the breaker.
     pub opened_at: DateTime<Utc>,
+    /// Operator-supplied reason recorded with the breaker.
     pub reason: String,
+    /// Mode the breaker was evaluated in.
     pub mode: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Whether an open breaker only reports or also blocks.
 pub enum Mode {
+    /// Record and report only.
     Shadow,
+    /// Record, report, and signal callers to stop.
     Enforce,
 }
 
 impl Mode {
+    #[must_use]
+    /// Stable lowercase name.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Shadow => "shadow",
@@ -53,10 +73,16 @@ fn key(signature: &str, scope: &str) -> String {
     hex::encode(h.finalize())
 }
 
+/// Directory holding one file per open breaker.
+#[must_use]
 pub fn state_dir(root: &Path) -> PathBuf {
     root.join("breaker")
 }
 
+/// Parse a JSON-lines alerts file; any malformed line fails the whole read.
+///
+/// # Errors
+/// Returns a message when the file cannot be read or a line is malformed.
 pub fn parse_alerts(path: &Path) -> Result<Vec<Alert>, String> {
     let text =
         fs::read_to_string(path).map_err(|e| format!("read alerts {}: {e}", path.display()))?;
@@ -70,6 +96,8 @@ pub fn parse_alerts(path: &Path) -> Result<Vec<Alert>, String> {
         .collect()
 }
 
+/// Open a breaker for every signature and scope over a threshold at `now`.
+#[must_use]
 pub fn evaluate(
     alerts: &[Alert],
     now: DateTime<Utc>,
@@ -118,6 +146,10 @@ pub fn evaluate(
     out
 }
 
+/// Write one state file per breaker.
+///
+/// # Errors
+/// Returns a message when the directory or a file cannot be written.
 pub fn persist(root: &Path, states: &[BreakerState]) -> Result<(), String> {
     let dir = state_dir(root);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -129,6 +161,10 @@ pub fn persist(root: &Path, states: &[BreakerState]) -> Result<(), String> {
     Ok(())
 }
 
+/// List the open breakers sorted by signature.
+///
+/// # Errors
+/// Returns a message when a state file cannot be read or parsed.
 pub fn list(root: &Path) -> Result<Vec<BreakerState>, String> {
     let dir = state_dir(root);
     if !dir.exists() {
@@ -147,6 +183,10 @@ pub fn list(root: &Path) -> Result<Vec<BreakerState>, String> {
     Ok(out)
 }
 
+/// Remove one breaker; returns whether it was open.
+///
+/// # Errors
+/// Returns a message when the state file cannot be removed.
 pub fn clear(root: &Path, signature: &str, scope: &str) -> Result<bool, String> {
     let path = state_dir(root).join(format!("{}.json", key(signature, scope)));
     if !path.exists() {
