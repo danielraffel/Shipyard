@@ -36,6 +36,15 @@ fn path(state: &Path, id: &str) -> PathBuf {
     dir(state).join(format!("{id}.json"))
 }
 
+/// A session id becomes a file name, so it must not carry a path separator.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('.')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 pub(super) fn read(state: &Path) -> Vec<SessionRecord> {
     let Ok(entries) = std::fs::read_dir(dir(state)) else {
         return Vec::new();
@@ -72,6 +81,12 @@ pub(super) fn run<W: Write>(
             pid,
             surface,
         } => {
+            if !valid_id(&id) {
+                return Err(CliFailure::new(
+                    2,
+                    format!("invalid session id '{id}': use letters, digits, '.', '_' or '-'"),
+                ));
+            }
             std::fs::create_dir_all(dir(state)).map_err(|e| CliFailure::new(1, e.to_string()))?;
             let record = SessionRecord {
                 id: id.clone(),
@@ -112,7 +127,8 @@ pub(super) fn run<W: Write>(
             }
         }
         SessionCommand::Prune { older_than_hours } => {
-            let cutoff = Utc::now() - chrono::Duration::hours(older_than_hours as i64);
+            let cutoff = Utc::now()
+                - chrono::Duration::hours(i64::try_from(older_than_hours).unwrap_or(i64::MAX / 4));
             let mut removed = 0;
             for row in read(state) {
                 if row.last_active < cutoff
@@ -120,10 +136,9 @@ pub(super) fn run<W: Write>(
                         .status
                         .as_deref()
                         .is_none_or(|s| s == "stopped" || s == "ORPHANED")
+                    && std::fs::remove_file(path(state, &row.id)).is_ok()
                 {
-                    if std::fs::remove_file(path(state, &row.id)).is_ok() {
-                        removed += 1;
-                    }
+                    removed += 1;
                 }
             }
             writeln!(out, "pruned {removed}").unwrap();
@@ -140,7 +155,7 @@ where
     for mut row in read(state) {
         if row.status.as_deref() == Some("ORPHANED")
             || row.last_active > now - chrono::Duration::minutes(45)
-            || row.pr == None
+            || row.pr.is_none()
         {
             continue;
         }
@@ -179,6 +194,14 @@ mod tests {
             status: None,
         };
         std::fs::write(path(state, "s1"), serde_json::to_vec(&row).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn session_ids_cannot_escape_the_sessions_directory() {
+        assert!(valid_id("lane-1.codex_2"));
+        for bad in ["", "../x", "a/b", ".hidden", "a b"] {
+            assert!(!valid_id(bad), "{bad:?} must be refused");
+        }
     }
 
     #[test]

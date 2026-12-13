@@ -1345,6 +1345,7 @@ pub(super) enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)] // Clap argument structs are built once per invocation.
 pub(super) enum SessionCommand {
     Beat {
         #[arg(long)]

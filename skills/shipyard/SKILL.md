@@ -7073,3 +7073,15 @@ unowned red CI, HOLD loops, and merged stack bases. Actions default to `shadow`;
 an explicit `SHIPYARD_STALL_CLASSIFIER_<CLASS>=apply` records a repair dispatch
 locally. The classifier never runs PR code or performs admission, review, queue,
 merge or verdict writes. See `docs/stall-classifier.md`.
+
+# Fleet sessions: `shipyard session` and `fleet-report --sessions`
+
+`shipyard session beat|list|prune` keeps one heartbeat file per agent session
+under `sessions/` in the state directory; `beat` takes an id of letters, digits,
+`.`, `_` and `-` because the id becomes the file name. `fleet-report --sessions`
+adds a Sessions table, merging local records with those read over `ssh` from the
+hosts file; a host that does not answer within 5 seconds is listed as
+`UNREACHABLE`, never omitted. `fleet-report --release-orphans` runs
+`shipyard owner release` for a session that holds a PR and has been silent for
+45 minutes, then marks it `ORPHANED`, so a second pass releases nothing. `prune`
+removes only records that are stopped or orphaned, or that carry no status.

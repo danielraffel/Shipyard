@@ -111,7 +111,7 @@ fn remote_sessions(hosts_file: Option<&Path>) -> Vec<Value> {
         let Some(host) = row.get("host").and_then(Value::as_str) else {
             continue;
         };
-        let mut child = match Command::new("ssh")
+        let Ok(mut child) = Command::new("ssh")
             .args([
                 "-o",
                 "BatchMode=yes",
@@ -126,21 +126,15 @@ fn remote_sessions(hosts_file: Option<&Path>) -> Vec<Value> {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-        {
-            Ok(child) => child,
-            Err(_) => {
-                result.push(json!({"host": host, "status": "UNREACHABLE"}));
-                continue;
-            }
+        else {
+            result.push(json!({"host": host, "status": "UNREACHABLE"}));
+            continue;
         };
-        let status = match child.wait_timeout(Duration::from_secs(5)) {
-            Ok(Some(status)) => status,
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                result.push(json!({"host": host, "status": "UNREACHABLE"}));
-                continue;
-            }
+        let Ok(Some(status)) = child.wait_timeout(Duration::from_secs(5)) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            result.push(json!({"host": host, "status": "UNREACHABLE"}));
+            continue;
         };
         let mut bytes = Vec::new();
         if let Some(mut stdout) = child.stdout.take() {
@@ -531,28 +525,32 @@ fn markdown(data: &Value) -> String {
         let _ = writeln!(out, "{}", source_line(&data["hosts"]));
     }
     if let Some(sessions) = data.get("sessions").and_then(Value::as_array) {
-        out.push_str("\n## Sessions\n\n| Host | Agent | Lead | PR or task | Stage | Waiting on | Last active |\n| --- | --- | --- | --- | --- | --- | --- |\n");
-        for row in sessions {
-            let target = row
-                .get("pr")
-                .and_then(Value::as_u64)
-                .map(|pr| format!("PR {pr}"))
-                .or_else(|| row.get("task").and_then(Value::as_str).map(str::to_owned))
-                .unwrap_or_else(|| "—".to_owned());
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} | {} | {} | {} | {} |",
-                cell(row.get("host")),
-                cell(row.get("agent")),
-                cell(row.get("lead")),
-                target,
-                cell(row.get("stage")),
-                cell(row.get("waiting_on")),
-                cell(row.get("last_active"))
-            );
-        }
+        sessions_markdown(&mut out, sessions);
     }
     out
+}
+
+fn sessions_markdown(out: &mut String, sessions: &[Value]) {
+    out.push_str("\n## Sessions\n\n| Host | Agent | Lead | PR or task | Stage | Waiting on | Last active |\n| --- | --- | --- | --- | --- | --- | --- |\n");
+    for row in sessions {
+        let target = row
+            .get("pr")
+            .and_then(Value::as_u64)
+            .map(|pr| format!("PR {pr}"))
+            .or_else(|| row.get("task").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_else(|| "—".to_owned());
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} | {} | {} | {} |",
+            cell(row.get("host")),
+            cell(row.get("agent")),
+            cell(row.get("lead")),
+            target,
+            cell(row.get("stage")),
+            cell(row.get("waiting_on")),
+            cell(row.get("last_active"))
+        );
+    }
 }
 
 fn parse_issue_target(target: &str) -> Result<(&str, u64), String> {
@@ -637,7 +635,7 @@ pub(super) fn run_with_options<W: Write>(
     if release_orphans {
         let cwd = cwd.unwrap_or_else(|| Path::new("."));
         let state_arg = state_dir.display().to_string();
-        let _ = session_cmd::release_orphans(&state_dir, chrono::Utc::now(), |row| {
+        let _ = session_cmd::release_orphans(state_dir, chrono::Utc::now(), |row| {
             let (Some(repo), Some(pr)) = (row.repo.as_deref(), row.pr) else {
                 return false;
             };
