@@ -1477,6 +1477,11 @@ if [ "$auth_resolver_required" = 1 ]; then
   auth_publish_link "$auth_context" "$auth_generation/ghapp.shipyard-context.json"
 fi
 auth_write_phase projections-published
+# The new wrapper is still private in the staged generation. Exercise both
+# read-only API surfaces before publishing its selector, so a broken token
+# helper or wrapper cannot cut this host off from GitHub and defeat rollback.
+GH_REPO="$auth_probe_repo" "$auth_generation/ghapp" api rate_limit >/dev/null
+GH_REPO="$auth_probe_repo" "$auth_generation/ghapp" api graphql -f query='query {{ viewer {{ login }} }}' >/dev/null
 auth_write_phase target-select-intent
 auth_publish_link "$auth_selector" "$auth_generation/ghapp"
 if [ "$auth_public_trampoline_active" = 0 ]; then auth_publish_file "$auth_wrapper" "$auth_generation/ghapp.public-trampoline"; fi

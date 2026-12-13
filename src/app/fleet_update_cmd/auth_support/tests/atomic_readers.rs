@@ -372,6 +372,7 @@ impl ReaderFixture {
             .env_clear()
             .env("HOME", self.root.path())
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("SHIPYARD_GHAPP_GH_BINARY", &self.fake_gh)
             .status()
             .expect("auth transaction")
     }
@@ -399,6 +400,7 @@ impl ReaderFixture {
             .env_clear()
             .env("HOME", self.root.path())
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("SHIPYARD_GHAPP_GH_BINARY", &self.fake_gh)
             .output()
             .expect("traced auth transaction")
     }
@@ -565,12 +567,14 @@ fn first_migration_selects_anchor_before_enumerating_direct_readers() {
     );
     let transaction_script = script.replacen(anchor_publish, &injected, 1);
     let transaction_home = fixture.root.path().to_path_buf();
+    let transaction_fake_gh = fixture.fake_gh.clone();
     let transaction = thread::spawn(move || {
         Command::new("/bin/bash")
             .args(["-c", &format!("set -Eeuo pipefail\n{transaction_script}")])
             .env_clear()
             .env("HOME", transaction_home)
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("SHIPYARD_GHAPP_GH_BINARY", transaction_fake_gh)
             .status()
             .expect("latched transaction")
     });
@@ -809,6 +813,7 @@ fn changed_generation_wrapper_preserves_stable_public_trampoline_and_probe_recei
         .env_clear()
         .env("HOME", fixture.root.path())
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("SHIPYARD_GHAPP_GH_BINARY", &fixture.fake_gh)
         .output()
         .expect("generation receipt probe");
     assert!(

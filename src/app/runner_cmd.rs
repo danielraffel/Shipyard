@@ -318,6 +318,7 @@ fn runner_command_with_actions<W: Write>(
             lagging_only,
             skip_canary_smoke,
             clear_host,
+            close_stale,
         } => super::fleet_update_cmd::fleet_update_command(
             &super::fleet_update_cmd::FleetUpdateArgs {
                 to: to.unwrap_or_default(),
@@ -327,6 +328,7 @@ fn runner_command_with_actions<W: Write>(
                 apply,
                 lagging_only,
                 skip_canary_smoke,
+                close_stale,
             },
             mode,
             cwd,
