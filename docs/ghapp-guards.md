@@ -563,6 +563,18 @@ head no verdict names. The approval carries to it only when all of these hold:
 * every commit on the first-parent chain back to the approved head is a
   two-parent merge whose merged parent is on the base (the other commits in
   the range arrived through those merges);
+* either the blob rule or the merge-tree rule holds (below);
+* the PR changes no binary file. A file GitHub shows no patch for is read as
+  a blob and is binary only if a NUL byte appears in its first 8000 bytes,
+  git's rule: GitHub also omits the patch of a text file too large to show,
+  such as a one-line JSON fixture of hundreds of KB. In a public repository
+  the guard reads just those bytes with a ranged request to
+  raw.githubusercontent.com; a private repository (gh sends no credentials
+  there) and the Rust twin read the whole blob and require its exact size.
+  A blob that cannot be read refuses as unknown, never as binary.
+
+The **blob rule**:
+
 * every file the PR changes has the same blob at the new head as at the
   approved head (`files[].sha` of `compare/<base>...<head>`), so a merge that
   moves a line or swaps content cannot pass;
@@ -573,15 +585,26 @@ head no verdict names. The approval carries to it only when all of these hold:
 * no file the PR changes was also changed by the base between the two merge
   bases, a rename counting under both names on either side (so a base edit to
   a file the PR renames from refuses), and each renamed file keeps the source
-  it was approved with;
-* the PR changes no binary file. A file GitHub shows no patch for is read as
-  a blob and is binary only if a NUL byte appears in its first 8000 bytes,
-  git's rule: GitHub also omits the patch of a text file too large to show,
-  such as a one-line JSON fixture of hundreds of KB. In a public repository
-  the guard reads just those bytes with a ranged request to
-  raw.githubusercontent.com; a private repository (gh sends no credentials
-  there) and the Rust twin read the whole blob and require its exact size.
-  A blob that cannot be read refuses as unknown, never as binary.
+  it was approved with.
+
+The **merge-tree rule**, tried only when the blob rule refuses: the guard
+fetches the approved head, the newest merged parent and the new head into a
+bare blob-less mirror and runs `git merge-tree --write-tree <approved>
+<newest merged parent>`. The approval carries only on a clean exit whose tree
+is exactly the new head's tree. Every line at the new head is then reviewed
+content or base content, combined by git's own deterministic merge, which is
+what a merge queue does. So a base edit to a PR file in another hunk carries,
+while a conflict resolution, or any edit made in the merge commit, refuses.
+Git runs with no system or global configuration, attributes read from the
+empty tree (no `merge=union` or other driver from any tree or file), and
+directory renames reported as conflicts. The mirror lives under
+`SHIPYARD_CARRY_MIRROR_DIR` (default `~/.cache/shipyard/carry-mirror/<owner>/<repo>.git`)
+and fetches from `SHIPYARD_CARRY_MIRROR_REMOTE` (`{repo}` is replaced;
+default `https://github.com/{repo}.git`, authenticated through
+`"$GHAPP_REAL_GH" auth git-credential`). `off` in either variable turns the
+rule off. When the proof cannot run (a fetch error, a timeout, the mirror
+locked by another proof for over 60 seconds, an unreadable tree), the blob
+rule's refusal stands, with the reason appended; it is never a carry.
 
 Anything else, or anything the guard cannot read (including a comparison at
 GitHub's 300-file cap), needs a new verdict. A HOLD naming the new head is
@@ -632,7 +655,8 @@ Three guardrails apply to every carry, merge-only or across a rebase:
 Every merge-only carry a landing accepts is appended to the guards directory's
 `carries.jsonl`, as rebase carries already were, with `kind: merge`:
 `approved` and `head`, both merge bases (`old_base`, `new_base`), the number
-of `merges`, and the deciding verdict's `verdict_comment_id` (or
+of `merges`, the `rule` that carried (`blob` or `merge-tree`, the latter with
+the `tree` git wrote), and the deciding verdict's `verdict_comment_id` (or
 `verdict_review_id`) and `signer`. The Rust twin (`head_approval`) applies the
 same three guardrails and logs its merge carries the same way. Only landings
 log: a read-only evaluation judges the carry without appending a row, rebase

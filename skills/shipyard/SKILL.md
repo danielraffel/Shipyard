@@ -1154,9 +1154,25 @@ Three guardrails bound every carry, in the guard and in `head_approval`:
   head.
 - **A cap:** at most 3 base merges or 48 hours since the verdict.
 
+When the blob rule refuses (the base changed a PR file, or a blob moved),
+the carry tries the merge-tree rule: the approved head, the newest merged
+parent and the head are fetched into a bare blob-less mirror
+(`SHIPYARD_CARRY_MIRROR_DIR`, default `~/.cache/shipyard/carry-mirror`;
+remote `SHIPYARD_CARRY_MIRROR_REMOTE`, default `https://github.com/{repo}.git`
+with gh's credential helper; `off` in either turns the rule off), and the head
+carries only when `git merge-tree --write-tree <approved> <merged>` exits clean
+with exactly the head's tree. A conflict resolution or a hand edit in the
+merge refuses. The proof runs git with no system or global config and
+attributes pinned to the empty tree, so no `merge=union` attribute or host
+setting can resolve a conflict for it. A proof that cannot run (fetch error,
+timeout, the mirror locked for over 60s) leaves the blob rule's refusal
+standing; it is never a carry. Tests must keep the rule off unless they name
+a local remote: the default reaches the network.
+
 Every merge carry a landing accepts is logged to `carries.jsonl` with its
-verdict id and both merge bases. Read-only evaluations (`dry_run`: the
-`review-verdict` status) never append a row.
+verdict id, both merge bases and the `rule` that decided (`blob` or
+`merge-tree`, the latter with the `tree` it wrote). Read-only evaluations
+(`dry_run`: the `review-verdict` status) never append a row.
 
 ## A required check bound to Actions is not bound to a workflow
 
