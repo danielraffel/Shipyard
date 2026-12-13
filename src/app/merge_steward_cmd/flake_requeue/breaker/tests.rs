@@ -259,19 +259,26 @@ fn an_open_breaker_files_one_issue_and_closing_it_clears_the_breaker() {
     assert_eq!(status.open[0].issue_action, "opened");
     let body = gh.calls.borrow().last().cloned().expect("filed");
     assert!(body.ends_with(&format!("{ISSUE_MARKER}{} -->", k())));
-    // Filed once: the next pass reads it.
+    // Filed once, and not read again within the hour.
+    let calls = gh.calls.borrow().len();
     let status = finish_with(&gh, &mut state, true);
     assert_eq!(status.open[0].issue_action, "open");
-    let posts = gh
-        .calls
-        .borrow()
-        .iter()
-        .filter(|call| call.contains("--method POST"))
-        .count();
-    assert_eq!(posts, 1);
-    // An issue that cannot be read keeps the breaker open.
-    let status = finish_with(&fake("not json", ""), &mut state, true);
+    assert_eq!(gh.calls.borrow().len(), calls);
+    // An hour on, an issue that cannot be read keeps the breaker open.
+    let hour = now() + Duration::minutes(CLOSE_READ_MINUTES);
+    let unread = fake("not json", "");
+    let status = finish(
+        &|argv: &[String]| unread.run(argv),
+        REPO,
+        &mut state,
+        true,
+        hour,
+    );
     assert_eq!(status.open[0].issue_action, "unread");
+    // Old trips with a rule survive the flake prune; only a close clears them.
+    super::super::prune(&mut state, now() + Duration::days(40));
+    assert!(state.tripped.contains_key(&k()));
+    state.issues.get_mut(&k()).expect("issue").at = ago(CLOSE_READ_MINUTES);
     // Closed: cleared, with its reason, and the old ejections stop counting.
     let closed = fake(
         r#"{"state":"closed","closed_at":"2026-12-01T11:30:00Z","state_reason":"completed","closed_by":{"login":"owner"}}"#,

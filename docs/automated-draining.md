@@ -824,26 +824,18 @@ dwell acts already apply (`[auto_merge.dwell] act = "apply"`).
 
 ### Failure breaker: the same failure, again and again
 
-Each same-head ejection is counted once under its failure signature: every
-failing required check with the tests, or the environment or interruption
-signature, its failing steps printed. A removal dated more than 10 minutes
-ahead of the steward's clock is refused. A signature's breaker opens at 3
-ejections within 24 hours, 5 within 7 days, or 3 different pull requests
-within 7 days. It shares the flake class's `tripped` map, so the steward
-reads one store.
+Each same-head ejection is counted once under its failure signature (each
+failing required check with the tests, or the environment signature, its
+steps printed); one dated over 10 minutes ahead of the clock is refused. A
+signature's breaker opens at 3 ejections in 24 hours, 5 in 7 days, or 3 pull
+requests in 7 days, in the flake class's `tripped` map. On an applying pass
+it gets one issue; closing the issue clears it, and only later ejections
+count. It runs in shadow: a re-enqueue it would refuse is reported
+`would_block` (`would_block_unread` when uncounted). Nothing is blocked yet.
 
-On an applying pass each open breaker gets one issue, found again by a
-marker on its last line. Closing the issue clears the breaker: the close
-time and reason are recorded and only later ejections count. An issue that
-cannot be read keeps the breaker open. It runs in shadow: a re-enqueue of an
-ejected head with an open breaker is reported `would_block`, or
-`would_block_unread` when its signature could not be counted. Nothing is
-blocked yet.
-
-| Where | What it shows |
-|---|---|
-| repository report `flake_requeue.breaker` | `mode` (`shadow`), `open`, `cleared` (this pass), `would_block` (`would_block`, `would_block_unread`, or `uncounted` for an ejection whose removal time was missing or ahead of the clock) |
-| `summary.log` | `breaker=open:<n>,would_block:<n>,uncounted:<n>,cleared:<n>`, each part only when non-zero, and the token only when one is |
+The repository report carries `flake_requeue.breaker` (`open`, `cleared`,
+`would_block`), and the `summary.log` line `breaker=open:<n>,would_block:<n>,uncounted:<n>,cleared:<n>`
+(non-zero parts only).
 
 ## When the base itself is red: land the fix first
 

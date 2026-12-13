@@ -1,27 +1,14 @@
-//! The failure breaker: a failure the merge queue keeps repeating is raised
-//! as an alert to fix, and the steward stops feeding heads into it.
+//! The failure breaker: a failure the merge queue keeps repeating opens a
+//! breaker, raised as one issue to fix, and the steward reports each
+//! re-enqueue into it it would refuse (shadow; nothing is blocked yet).
 //!
-//! One store: breakers live in the flake class's `tripped` map
-//! ([`super::State`]) with the same [`Trip`] and issue records. A flake
-//! breaker keeps its `repo|digest` key ([`super::issue_key`]), so its issues
-//! are still found; one opened here has a `repo|kind|digest` key ([`key`])
-//! and a `rule`.
-//!
-//! Each same-head ejection is one alert per pull request, head and removal
-//! time, under its failure signature ([`signature`]); one dated more than
-//! [`SKEW_MINUTES`] ahead of the clock is refused. Counting alerts after the
-//! last clear, a breaker opens at [`SHORT_COUNT`] within
-//! [`SHORT_WINDOW_HOURS`] hours, [`LONG_COUNT`] within [`LONG_WINDOW_DAYS`]
-//! days, or [`DISTINCT_PRS`] pull requests (one more than the flake class's
-//! corroboration) within [`LONG_WINDOW_DAYS`] days. Its opened time is kept.
-//!
-//! An open breaker is reported, counted on `summary.log` and, on an applying
-//! pass, filed as one issue. Closing the issue clears it ([`Ack`]): only
-//! later ejections count. The steward stays the only ledger writer.
-//!
-//! Shadow: a re-enqueue of an ejected head whose signature has an open
-//! breaker is reported `would_block`, or `would_block_unread` when the
-//! ejection could not be counted. Nothing is blocked yet.
+//! Breakers share the flake class's `tripped` map and issue records. A flake
+//! breaker keeps its `repo|digest` key ([`super::issue_key`]); one opened
+//! here has a `repo|kind|digest` key ([`key`]) and a `rule`, so neither key
+//! reads as the other. Each same-head ejection is one [`Alert`] under its
+//! [`signature`]; [`rule`] opens the breaker, and closing its issue records an
+//! [`Ack`] after which only later alerts count. The steward stays the only
+//! ledger writer. See `docs/automated-draining.md`, "Failure breaker".
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,6 +31,8 @@ pub(super) const LONG_COUNT: usize = 5;
 pub(super) const DISTINCT_PRS: usize = 3;
 /// How long a clear is kept.
 const ACK_DAYS: i64 = 30;
+/// How often an open breaker's issue is read for a close.
+pub(super) const CLOSE_READ_MINUTES: i64 = 60;
 /// The marker that finds a breaker issue again: the last line of its body.
 pub(super) const ISSUE_MARKER: &str = "<!-- shipyard-breaker-signature: ";
 /// The alert kind of a same-head merge-queue ejection.
@@ -103,8 +92,6 @@ pub(in crate::app::merge_steward_cmd) struct Open {
 /// The repository report section.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct Status {
-    /// `shadow`: reported, nothing blocked.
-    pub(in crate::app::merge_steward_cmd) mode: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(in crate::app::merge_steward_cmd) open: Vec<Open>,
     /// Breakers cleared this pass: `key: reason`.
@@ -318,7 +305,6 @@ pub(super) fn finish(
         .partition(|block| block.repo.eq_ignore_ascii_case(repo));
     state.breaker_pass = rest;
     let mut status = Status {
-        mode: "shadow".to_owned(),
         would_block,
         ..Status::default()
     };
@@ -352,6 +338,15 @@ pub(super) fn finish(
         let recorded = state.issues.get(&key).cloned();
         if let Some(record) = recorded.as_ref().filter(|record| record.number > 0) {
             open.issue = Some(record.number);
+            let read_at = time(&record.at);
+            if read_at.is_some_and(|at| now - at < Duration::minutes(CLOSE_READ_MINUTES)) {
+                open.issue_action = "open";
+                status.open.push(open);
+                continue;
+            }
+            if let Some(record) = state.issues.get_mut(&key) {
+                record.at = now.to_rfc3339();
+            }
             match closed(run_gh, repo, record.number, now) {
                 Ok(Some(ack)) => {
                     status.cleared.push(format!("{key}: {}", ack.reason));
@@ -414,18 +409,16 @@ fn closed(
                 .and_then(Value::as_str)
                 .filter(|at| time(at).is_some())
                 .map_or_else(|| now.to_rfc3339(), str::to_owned);
-            let by = value
-                .pointer("/closed_by/login")
-                .and_then(Value::as_str)
-                .map_or_else(String::new, |login| format!(" by {}", clean(login)));
-            let why = value
-                .get("state_reason")
-                .and_then(Value::as_str)
-                .map_or_else(String::new, |reason| format!(" as {}", clean(reason)));
-            Ok(Some(Ack {
-                at,
-                reason: format!("issue #{number} closed{by}{why}"),
-            }))
+            let field = |path: &str, word: &str| {
+                let text = value.pointer(path).and_then(Value::as_str);
+                text.map_or_else(String::new, |text| format!(" {word} {}", clean(text)))
+            };
+            let (by, why) = (
+                field("/closed_by/login", "by"),
+                field("/state_reason", "as"),
+            );
+            let reason = format!("issue #{number} closed{by}{why}");
+            Ok(Some(Ack { at, reason }))
         }
         _ => Err(format!("issue #{number} state unreadable")),
     }
@@ -463,9 +456,8 @@ fn file_issue(
     let prs = open
         .prs
         .iter()
-        .map(|pr| format!("#{pr}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .map(|pr| format!("#{pr}, "))
+        .collect::<String>();
     let body = format!(
         "The Shipyard steward opened a breaker on {repo}: the merge queue ejected heads with \
 the same failure ({rule}), and retrying them repeats the same failing action.\n\n\
@@ -475,6 +467,7 @@ breaker, and only ejections after the close count again. The breaker runs in sha
 pass report lists each re-enqueue it would block.\n\n{ISSUE_MARKER}{key} -->",
         repo = clean(repo),
         rule = open.rule,
+        prs = prs.trim_end_matches(", "),
         signature = open.signature,
         opened = clean(&trip.at),
         pr = trip.pr,
