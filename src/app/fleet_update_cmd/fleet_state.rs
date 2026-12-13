@@ -147,6 +147,19 @@ pub(super) fn rollback_failed_prefix(host_class: &str) -> String {
     format!("rollback failed on {host_class}: ")
 }
 
+/// Whether a rollback alert for `tag` still describes a live ledger condition.
+pub(super) fn alert_condition_present(ledger: &RolloutLedger, tag: &str) -> bool {
+    ledger
+        .tags
+        .get(tag)
+        .and_then(|record| record.terminal.as_ref())
+        .is_some()
+        || ledger
+            .quarantined
+            .values()
+            .any(|quarantine| quarantine.tag == tag)
+}
+
 /// The directory keeps its original name so ledgers written by earlier
 /// releases, including any quarantine, stay readable.
 pub(super) fn ledger_path(state_dir: &Path) -> PathBuf {
@@ -162,6 +175,20 @@ pub(super) fn read_ledger(state_dir: &Path) -> Result<RolloutLedger, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(RolloutLedger::default()),
         Err(error) => Err(format!("cannot read fleet rollout ledger: {error}")),
     }
+}
+
+/// Read the ledger for a decision that acts on its absence of a record.
+///
+/// A host with no ledger file has never recorded a rollout, so it cannot say a
+/// condition cleared; an empty default would read every alert as stale.
+pub(super) fn read_existing_ledger(state_dir: &Path) -> Result<RolloutLedger, String> {
+    if !ledger_path(state_dir).is_file() {
+        return Err(format!(
+            "no fleet rollout ledger at {}; refusing to treat every alert as cleared",
+            ledger_path(state_dir).display()
+        ));
+    }
+    read_ledger(state_dir)
 }
 
 fn write_ledger(state_dir: &Path, ledger: &RolloutLedger) -> Result<(), String> {

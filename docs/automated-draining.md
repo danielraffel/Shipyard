@@ -306,7 +306,12 @@ rather than leaving it open.
 
 That's the whole loop. When it stalls, the reason shows up in one place: the
 steward's per-pass summary (how many PRs it admitted, how many are waiting for
-approval, and any errors).
+approval, and any errors). In the m3 tick's `summary.log`, `waiting_approval`
+includes `waiting_head_approval` and rows blocked on `no_verdict` or
+`awaiting_review`; those reviewer waits do not count as `pr_refused` and do not
+make the tick fail. `pr_refused` names policy refusals such as HOLDs, failed
+required checks and unverifiable verdicts. `read_deferred` names pull requests
+whose required read was transiently unavailable.
 
 ## With or without a merge queue
 
