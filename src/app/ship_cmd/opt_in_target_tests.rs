@@ -981,6 +981,39 @@ fn a_gh_that_cannot_start_still_runs_every_close_retry_and_the_fence() {
     assert!(message.contains("must be closed by hand"), "{message}");
 }
 
+#[test]
+#[cfg(unix)]
+fn a_close_that_exits_zero_but_leaves_the_pr_open_is_not_reported_as_fenced() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config = config_from(temp.path(), "");
+    let gh = temp.path().join("gh");
+    fake_gh(
+        &gh,
+        r#"
+if [ "$1" = "pr" ] && [ "$2" = "close" ]; then exit 0; fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  echo '{"number":88,"url":"https://github.com/o/r/pull/88","title":"t","state":"OPEN","headRefName":"b","headRefOid":"abc","baseRefName":"main"}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "ready" ]; then exit 0; fi
+exit 2
+"#,
+    );
+    let info = crate::pr::PrInfo {
+        number: 88,
+        url: "https://github.com/o/r/pull/88".to_owned(),
+        title: "t".to_owned(),
+        state: "OPEN".to_owned(),
+        branch: "b".to_owned(),
+        base: "main".to_owned(),
+    };
+    let error = crate::pr::quarantine_unchecked_pr(&config, temp.path(), Some(&gh), &info, "r")
+        .expect_err("a PR that still reads OPEN must not count as closed");
+    let message = error.to_string();
+    assert!(message.contains("still reads OPEN"), "{message}");
+    assert!(message.contains("must be closed by hand"), "{message}");
+}
+
 #[cfg(unix)]
 fn run_on_large_stack(test: fn()) {
     std::thread::Builder::new()

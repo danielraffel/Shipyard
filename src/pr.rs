@@ -805,7 +805,16 @@ pub(crate) fn quarantine_unchecked_pr(
                     .map_err(|error| format!("gh pr close failed to start: {error}"))
             });
         match attempt {
-            Ok(output) if output.status.success() => return Ok(()),
+            Ok(output) if output.status.success() => {
+                // A zero exit is an acknowledgement, not proof: read the PR back.
+                let closed = get_pr_status_with_client(&client, cwd, gh_command, &selector)
+                    .is_ok_and(|pr| !pr.state.eq_ignore_ascii_case("OPEN"));
+                if closed {
+                    return Ok(());
+                }
+                last_close_error =
+                    Some("gh pr close succeeded but the PR still reads OPEN".to_owned());
+            }
             Ok(output) => last_close_error = Some(stderr_or_stdout(&output)),
             Err(error) => last_close_error = Some(error),
         }
@@ -848,7 +857,7 @@ pub(crate) fn quarantine_unchecked_pr(
         info.url,
         last_close_error.unwrap_or_else(|| "unknown close failure".to_owned()),
         draft_error.map_or_else(
-            || " applied".to_owned(),
+            || " requested (not verified)".to_owned(),
             |error| format!(" failed ({error})"),
         ),
     )))
