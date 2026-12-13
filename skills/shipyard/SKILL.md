@@ -2150,6 +2150,11 @@ the generation named by `~/.local/bin/ghapp.shipyard-generation`, and only
 version; `shipyard update` (outside a fleet rollout) and `shipyard doctor`
 (`ghapp-generation`, advisory) warn when it differs from the CLI and print the
 exact `shipyard runner fleet-update --to vX --all-hosts --apply` to run.
+Old generations accumulate (about 42 MB each), so `shipyard auth generations
+prune [--dry-run]` deletes them; it also runs after a generation switch and from
+`shipyard update` and the fleet update transaction. It keeps the current and
+rollback generations, any still referenced, and the five newest others, and
+touches only 64-hex directories directly inside the generation root.
 Also configure explicit `shipyard_mode`, `shipyard_global_dir`, and `shipyard_state_dir`
 on every remote `[host_class.<name>]`. Review `shipyard runner fleet-update
 --to vX.Y.Z --host-class <class>` and then use the same command with `--apply`;

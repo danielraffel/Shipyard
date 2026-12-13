@@ -47,10 +47,10 @@ pub fn prune_generations(
         let path = entry.path();
         let metadata = entry.path().symlink_metadata()?;
         if metadata.file_type().is_symlink() {
-            if let Ok(target) = std::fs::read_link(&path) {
-                if let Some(id) = generation_id_from_path(&target) {
-                    referenced.insert(id);
-                }
+            if let Ok(target) = std::fs::read_link(&path)
+                && let Some(id) = generation_id_from_path(&target)
+            {
+                referenced.insert(id);
             }
             continue;
         }
@@ -325,6 +325,7 @@ mod tests {
         assert_eq!(parse_version("ghapp: nope"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn pruning_keeps_current_previous_recent_referenced_and_ignores_other_entries() {
         use std::os::unix::fs::symlink;
