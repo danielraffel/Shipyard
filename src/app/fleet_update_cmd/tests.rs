@@ -806,8 +806,17 @@ fn local_plan_preserves_host_class_daemon_context() {
         .find("auth helper-argv --wrapper")
         .expect("resolver probe");
     let committed = command
-        .find("auth_write_phase committed")
+        .rfind("auth_write_phase committed")
         .expect("transaction commit");
+    let ghapp_rate_limit = command
+        .find("api rate_limit")
+        .expect("ghapp rate-limit smoke");
+    let ghapp_viewer = command
+        .find("api graphql -f query='query { viewer { login } }'")
+        .expect("ghapp viewer smoke");
+    let target_select = command
+        .find("auth_write_phase target-select-intent")
+        .expect("target selector phase");
     let daemon_refresh = command
         .find("--json daemon refresh")
         .expect("daemon refresh");
@@ -816,6 +825,8 @@ fn local_plan_preserves_host_class_daemon_context() {
     assert!(command.contains("--json daemon refresh 9>&-"));
     assert!(!command[..committed].contains("--json daemon refresh"));
     assert!(resolver_probe < committed);
+    assert!(ghapp_rate_limit < ghapp_viewer);
+    assert!(ghapp_viewer < target_select);
     assert!(committed < daemon_refresh);
     assert!(daemon_refresh < lock_release);
     assert!(command.contains("fleet-auth-support.transaction"));
@@ -1326,6 +1337,7 @@ fn real_auth_transaction_publishes_the_atomic_generation_contract() {
     let wrapper_source = temp.path().join("release-ghapp");
     let close_guard_source = temp.path().join("release-close-guard");
     let binary_source = temp.path().join("release-shipyard");
+    let gh = bin.join("gh");
     let executable = |path: &Path, bytes: &[u8]| {
         crate::test_support::write_executable_script_with_mode(
             path,
@@ -1335,8 +1347,9 @@ fn real_auth_transaction_publishes_the_atomic_generation_contract() {
     };
     executable(
         &helper_source,
-        b"#!/bin/sh\n/usr/bin/printf '{\"token\":\"fixture\"}\\n'\n",
+        b"#!/usr/bin/env python3\nprint('{\"token\":\"fixture\"}')\n",
     );
+    executable(&gh, b"#!/bin/sh\nprintf '{}\\n'\n");
     executable(&wrapper_source, include_bytes!("../../../scripts/ghapp"));
     executable(
         &close_guard_source,
@@ -1345,7 +1358,7 @@ fn real_auth_transaction_publishes_the_atomic_generation_contract() {
     executable(
         &binary_source,
         format!(
-            "#!/bin/sh\nif [ \"$1 $2\" = 'guards install' ]; then /bin/cp {} \"$4/verdict-session-stamp\"; fi\n",
+            "#!/bin/sh\ncase \"$*\" in *'auth helper-argv'*) wrapper= repo= prev=; for arg in \"$@\"; do if [ \"$prev\" = --wrapper ]; then wrapper=\"$arg\"; fi; if [ \"$prev\" = --repo ]; then repo=\"$arg\"; fi; prev=\"$arg\"; done; /usr/bin/printf '{{\"schema_version\":1,\"command\":\"auth.helper-argv\",\"wrapper\":\"%s\",\"repo\":\"%s\",\"credential_argv\":[\"--app-id\",\"1\",\"--private-key\",\"/tmp/key\"]}}\\n' \"$wrapper\" \"$repo\"; exit 0 ;; esac\nif [ \"$1 $2\" = 'guards install' ]; then /bin/cp {} \"$4/verdict-session-stamp\"; fi\n",
             shlex_quote(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/scripts/ghapp_verdict_session_stamp.py"
@@ -1386,7 +1399,11 @@ fn real_auth_transaction_publishes_the_atomic_generation_contract() {
         .args(["-c", &format!("set -Eeuo pipefail\n{script}")])
         .env_clear()
         .env("HOME", temp.path())
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display()),
+        )
+        .env("SHIPYARD_GHAPP_GH_BINARY", &gh)
         .status()
         .expect("real auth transaction");
     assert!(status.success());
@@ -1710,6 +1727,37 @@ fn host_selection_is_explicit_ordered_and_fail_closed() {
             .len(),
         3
     );
+}
+
+#[test]
+fn configured_rollout_order_puts_the_declared_canary_first() {
+    let mut plans = ["m1", "m3", "m5"]
+        .iter()
+        .map(|name| host_update_plan(&named_host(name), "v0.137.0").expect("plan"))
+        .collect::<Vec<_>>();
+    let config =
+        toml::from_str::<toml::Table>("[fleet_update]\nrollout_order = [\"m5\", \"m1\"]\n")
+            .expect("config");
+    order_rollout_plans(&mut plans, &config).expect("order");
+    assert_eq!(
+        plans
+            .iter()
+            .map(|plan| plan.class.as_str())
+            .collect::<Vec<_>>(),
+        ["m5", "m1", "m3"]
+    );
+}
+
+#[test]
+fn configured_rollout_order_rejects_duplicates_and_unknown_hosts() {
+    let mut plans = vec![host_update_plan(&named_host("m1"), "v0.137.0").expect("plan")];
+    for config in [
+        "[fleet_update]\nrollout_order = [\"m1\", \"m1\"]\n",
+        "[fleet_update]\nrollout_order = [\"m5\"]\n",
+    ] {
+        let config = toml::from_str::<toml::Table>(config).expect("config");
+        assert!(order_rollout_plans(&mut plans, &config).is_err());
+    }
 }
 
 #[test]
