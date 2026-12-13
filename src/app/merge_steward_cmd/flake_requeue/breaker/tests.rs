@@ -360,10 +360,12 @@ fn an_open_breaker_files_one_issue_and_closing_it_clears_the_breaker() {
         [format!("{}: issue #7 closed by owner as completed", k())]
     );
     assert!(state.tripped.is_empty());
-    record(&mut state, alert(1, "a", &ago(60)), now()).expect("counted");
+    for head in ["a", "b", "c"] {
+        record(&mut state, alert(1, head, &ago(60)), now()).expect("counted");
+    }
     assert!(
         state.tripped.is_empty(),
-        "an ejection before the clear reopened it"
+        "ejections before the clear reopened it"
     );
     // Three ejections after the clear reopen it.
     for head in ["d", "e", "f"] {
