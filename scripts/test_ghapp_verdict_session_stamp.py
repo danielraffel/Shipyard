@@ -31,7 +31,8 @@ VERDICT = f"Looks right.\n\nverdict: APPROVE head:{HEAD}\n"
 
 class Stamp(unittest.TestCase):
     def setUp(self) -> None:
-        patcher = mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "sess-A"}, clear=False)
+        patcher = mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "sess-A",
+                                               stamp.HOSTNAME_ENV: "neutral-host"}, clear=False)
         patcher.start()
         self.addCleanup(patcher.stop)
         for name in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_COMPANION_SESSION_ID",
@@ -449,9 +450,8 @@ class ForeignStamps(unittest.TestCase):
     """Posted from another machine, a body keeps only that machine's stamp."""
 
     def setUp(self) -> None:
-        patches = (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "sess-M5"}),
-                   mock.patch.object(stamp.socket, "gethostname",
-                                     return_value="Daniels-M5-Studio.local"))
+        patches = (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "sess-M5",
+                                                stamp.HOSTNAME_ENV: "Daniels-M5-Studio"}),)
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
@@ -643,12 +643,26 @@ class GhappStampWiring(unittest.TestCase):
                 capture_output=True, check=True, timeout=60,
                 env={"PATH": f"{os.path.dirname(sys.executable)}:/usr/bin:/bin",
                      "CLAUDE_CODE_SESSION_ID": "sess-M5", "TMPDIR": tmp,
+                     stamp.HOSTNAME_ENV: "neutral-host",
                      # The real stamper, with ghapp's real wait.
                      "SHIPYARD_STAMP_DEADLINE_SECONDS": "30"},
             )
             self.assertEqual(os.listdir(tmp), [], "the spooled body was left behind")
         out, _, rest = result.stdout.partition(b"STDIN\0")
         return [item.decode() for item in out.split(b"\0")[:-1]], rest
+
+    def test_hostname_override_handles_a_fleet_host_and_a_neutral_host(self) -> None:
+        for host in ("Daniels-Mac-Studio-m3", "neutral-host"):
+            with self.subTest(host=host), mock.patch.dict(
+                    os.environ, {stamp.HOSTNAME_ENV: host, "CLAUDE_CODE_SESSION_ID": "sess-M5"}):
+                self.assertIn(f"host={host}", stamp.identity())
+                self.assertIn(f"{host}/sess-M5", stamp.stamp())
+
+    def test_hostname_override_is_a_negative_control_for_socket_lookup(self) -> None:
+        with mock.patch.dict(os.environ, {stamp.HOSTNAME_ENV: "Daniels-Mac-Studio-m3",
+                                          "CLAUDE_CODE_SESSION_ID": "sess-M5"}), \
+                mock.patch.object(stamp.socket, "gethostname", return_value="socket-host.local"):
+            self.assertIn("Daniels-Mac-Studio-m3/sess-M5", stamp.stamp())
 
     def test_a_body_from_stdin_is_stamped_and_loses_a_foreign_stamp(self) -> None:
         body = f"{SIGNED}{FORGED}\nverdict: APPROVE head:{HEAD}\r\n"
