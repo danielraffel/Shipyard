@@ -2522,6 +2522,12 @@ pub(super) fn guarded_dequeue_refusal(
     if !group_runs.is_ok_and(|runs| producer_failure_is_current(attempt, &runs)) {
         return Some("failed producer changed in the guarded workflow listing".to_owned());
     }
+    // Entries ahead must still be the recorded prefix: if one left since the
+    // pass, this entry may now be at the front, and a front entry is never
+    // doomed.
+    if !acts.queue_prefix_matches(target.entry, target.entry_id) {
+        return Some("queue entries changed or could not be read".to_owned());
+    }
     let live = acts.reread(pr);
     (!matches_guarded_entry(&live, &target.entry.pr_head, expected))
         .then(|| format!("final guarded queue identity changed or could not be read: {live:?}"))

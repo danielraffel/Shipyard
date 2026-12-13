@@ -3320,6 +3320,15 @@ fn absent_context_fallback_refuses_a_now_dependent_producer() {
 }
 
 #[test]
+fn absent_context_fallback_refuses_when_the_queue_prefix_changed() {
+    let (pass, rules) = reported_and_absent_pass(501, Some(41));
+    let mut acts = Recorder::new(group(1031));
+    acts.policy.1 = rules;
+    acts.queue_changed = true;
+    assert_absent_fallback_refused(&acts, &pass, "queue entries changed");
+}
+
+#[test]
 fn missing_context_checks_queue_identity_after_the_active_workflow_read() {
     let (pass, rules) = reported_and_absent_pass(501, Some(41));
     let mut acts = Recorder::new(group(1031));

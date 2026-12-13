@@ -63,7 +63,7 @@ fn read_script(steward_state: Option<&str>) -> String {
             "printf '{MARK}%s\\n' merge-steward; \
              case $(uname -s) in \
                Darwin) s=\"$HOME/Library/Application Support/{state}\" ;; \
-               Linux) s=\"$HOME/.local/state/{state}\" ;; \
+               Linux) s=\"${{XDG_STATE_HOME:-$HOME/.local/state}}/{state}\" ;; \
                *) s= ;; \
              esac; \
              if [ -n \"$s\" ] && {{ [ -e \"$s/merge-steward.json\" ] || [ -L \"$s/merge-steward.json\" ]; }}; \
@@ -457,6 +457,38 @@ mod tests {
             "no steward ledger is an empty one"
         );
     }
+    /// On Linux the steward's ledger lives under `${XDG_STATE_HOME:-$HOME/.local/state}`;
+    /// a fake `uname` makes the script take its Linux branch on any host.
+    #[cfg(unix)]
+    #[test]
+    fn the_linux_steward_ledger_follows_xdg_state_home() {
+        let temp = tempfile::tempdir().expect("temp");
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).expect("bin");
+        crate::test_support::write_executable_script(&bin.join("uname"), "#!/bin/sh\necho Linux\n");
+        let custom = temp.path().join("custom-state");
+        std::fs::create_dir_all(custom.join("shipyard")).expect("state dir");
+        std::fs::write(custom.join("shipyard/merge-steward.json"), "{\"x\":1}\n").expect("ledger");
+        let script = temp.path().join("read-ledgers");
+        crate::test_support::write_executable_script(
+            &script,
+            &format!("#!/bin/sh\n{}\n", read_script(Some("shipyard"))),
+        );
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let output = std::process::Command::new(&script)
+            .env("HOME", temp.path())
+            .env("PATH", path)
+            .env("XDG_STATE_HOME", &custom)
+            .env_remove("GHAPP_QUEUE_REMOVAL_LOG")
+            .env_remove("SHIPYARD_QUEUE_ARMS_LOG")
+            .output()
+            .expect("sh");
+        assert!(output.status.success());
+        let ledgers =
+            split_ledgers(&String::from_utf8_lossy(&output.stdout)).expect("every marker");
+        assert_eq!(ledgers.steward, "{\"x\":1}\n");
+    }
+
     #[cfg(unix)]
     #[test]
     fn present_unreadable_ledger_paths_never_return_complete_empty_answers() {
