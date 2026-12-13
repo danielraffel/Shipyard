@@ -272,6 +272,17 @@ sharing the head is judged, and the head's own run is found on any page. A
 listing that is unreadable, malformed, or shorter than its `total_count`
 fails the job instead of standing in for the whole one.
 
+### Merge-queue entries
+
+A merge-queue entry's check run sits on the queue's commit, which no review
+names. On `merge_group` the poster reads the queued pull request and head from
+the queue ref (`gh-readonly-queue/<base>/pr-<number>-<head>`) and judges that
+head exactly as above, so a HOLD posted after admission fails the entry rather
+than letting it merge. A closed pull request, a head other than the queued one,
+or a ref it cannot read fails the job. It re-runs no head check. A repository
+whose merge-queue `review-verdict` job only echoes success does not get this:
+point that job at this script with `statuses: write`.
+
 ## Trust
 
 - `pull_request_target` and `issue_comment` use the default branch's definition;
