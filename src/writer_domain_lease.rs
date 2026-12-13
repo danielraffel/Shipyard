@@ -102,7 +102,7 @@ pub(crate) fn acquire_for_protected_path_with_timeout(
     if !is_current_protected_path(path)? {
         return Ok(None);
     }
-    let runtime_paths = RuntimePaths::current(RuntimeMode::Shipyard);
+    let runtime_paths = current_runtime_paths();
     acquire_thread_lease_at(&runtime_paths.state_dir, timeout).map(Some)
 }
 
@@ -113,8 +113,29 @@ pub(crate) fn thread_lease_depth() -> usize {
 }
 
 pub(crate) fn is_current_protected_path(path: &Path) -> io::Result<bool> {
-    let runtime_paths = RuntimePaths::current(RuntimeMode::Shipyard);
+    let runtime_paths = current_runtime_paths();
     is_protected_path(path, &home_dir(), &runtime_paths)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_STATE_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_state_dir<T>(state_dir: &Path, body: impl FnOnce() -> T) -> T {
+    TEST_STATE_DIR.with(|slot| slot.replace(Some(state_dir.to_path_buf())));
+    let result = body();
+    TEST_STATE_DIR.with(|slot| slot.replace(None));
+    result
+}
+
+fn current_runtime_paths() -> RuntimePaths {
+    #[cfg(test)]
+    if let Some(state_dir) = TEST_STATE_DIR.with(|slot| slot.borrow().clone()) {
+        return RuntimePaths::current_with_overrides(RuntimeMode::Shipyard, None, Some(state_dir));
+    }
+    RuntimePaths::current(RuntimeMode::Shipyard)
 }
 
 fn acquire_thread_lease_at(
