@@ -342,7 +342,7 @@ impl Acts for Recorder {
         let seen_id = if self.guarded.get() && self.replace_during_guard {
             "replacement-entry"
         } else {
-            "entry-1031"
+            self.entry_id
         };
         !self.queue_changed
             && merge_group_stall::matches_prefix_target(
@@ -819,6 +819,7 @@ fn result(
         completed,
         conclusion: conclusion.map(str::to_owned),
         at: Some(at("2026-12-06T05:10:27Z")),
+        reported_at: Some(at("2026-12-06T05:10:27Z")),
         url: None,
     }
 }
@@ -2950,7 +2951,7 @@ fn a_rebuilt_group_cannot_dispatch_another_context_for_the_same_pending_entry() 
     assert!(
         row.error
             .unwrap()
-            .contains("awaits timeline reconciliation for this queue entry")
+            .contains("awaits timeline reconciliation for this pull request")
     );
     assert_eq!(restarted.doomed_dequeues[&key], saved);
 }
@@ -3626,14 +3627,18 @@ fn a_newer_pending_result_of_the_other_kind_hides_an_older_failure_or_pass() {
     let rule = &required[0];
     let mut old_failed = result(10, "product-quality", ACTIONS, true, Some("failure"));
     old_failed.at = Some(at("2026-12-06T05:10:00Z"));
+    old_failed.reported_at = Some(at("2026-12-06T05:10:00Z"));
     let mut old_passed = result(10, "product-quality", ACTIONS, true, Some("success"));
     old_passed.at = Some(at("2026-12-06T05:10:00Z"));
+    old_passed.reported_at = Some(at("2026-12-06T05:10:00Z"));
     // A status id is from a different id space: its smaller id is still newer.
     let mut pending_status = result(3, "product-quality", ACTIONS, false, Some("pending"));
     pending_status.status = true;
     pending_status.at = Some(at("2026-12-06T05:20:00Z"));
+    pending_status.reported_at = Some(at("2026-12-06T05:20:00Z"));
     let mut pending_run = result(11, "product-quality", ACTIONS, false, None);
     pending_run.at = Some(at("2026-12-06T05:20:00Z"));
+    pending_run.reported_at = Some(at("2026-12-06T05:20:00Z"));
 
     assert!(
         merge_group_stall::failed_required(&[old_failed, pending_status.clone()], &required)
@@ -3647,4 +3652,89 @@ fn a_newer_pending_result_of_the_other_kind_hides_an_older_failure_or_pass() {
         &[old_passed, pending_status],
         rule
     ));
+}
+
+/// A rerun that has only been queued reports no time at all; it is still the
+/// newest result, so it hides an older finished result of either kind.
+#[test]
+fn a_queued_check_rerun_with_no_report_time_hides_an_older_status() {
+    let required = product_quality();
+    let rule = &required[0];
+    let mut old_failed = result(3, "product-quality", ACTIONS, true, Some("failure"));
+    old_failed.status = true;
+    let mut old_passed = result(4, "product-quality", ACTIONS, true, Some("success"));
+    old_passed.status = true;
+    let mut queued = result(11, "product-quality", ACTIONS, false, None);
+    queued.at = None;
+    queued.reported_at = None;
+    assert!(merge_group_stall::failed_required(&[old_failed, queued.clone()], &required).is_none());
+    assert!(!merge_group_stall::passed_context(
+        &[old_passed, queued],
+        rule
+    ));
+}
+
+/// A check run still in progress carries its start time, which orders it
+/// against a status reported later or earlier.
+#[test]
+fn an_in_progress_check_run_is_ordered_by_its_start_time() {
+    let required = product_quality();
+    let rule = &required[0];
+    let mut status_failed = result(3, "product-quality", ACTIONS, true, Some("failure"));
+    status_failed.status = true;
+    status_failed.at = Some(at("2026-12-06T05:10:00Z"));
+    status_failed.reported_at = status_failed.at;
+    let mut running = result(11, "product-quality", ACTIONS, false, None);
+    running.at = None;
+    running.reported_at = Some(at("2026-12-06T05:20:00Z"));
+    assert!(
+        merge_group_stall::failed_required(&[status_failed.clone(), running.clone()], &required)
+            .is_none(),
+        "a newer in-progress rerun hides the older failed status"
+    );
+    running.reported_at = Some(at("2026-12-06T05:00:00Z"));
+    assert!(
+        merge_group_stall::failed_required(&[status_failed, running], &required).is_some(),
+        "an older in-progress run does not hide a newer failure"
+    );
+    assert!(!merge_group_stall::passed_context(&[], rule));
+}
+
+#[test]
+fn a_replacement_queue_entry_cannot_dequeue_past_an_unresolved_intent_for_the_pull_request() {
+    let (mut pass, _) = replay(required_nine(), PoisonHold::On);
+    let original_group = group(1031);
+    let rebuilt_group = "d".repeat(40);
+    pass.entries
+        .get_mut(&1031)
+        .unwrap()
+        .group_sha
+        .clone_from(&rebuilt_group);
+    let mut acts = Recorder::new(rebuilt_group);
+    acts.entry_id = "replacement-entry";
+    let results = acts.results.get_mut();
+    let group_results = results.remove(&original_group).unwrap();
+    results.insert(acts.group.clone(), group_results);
+
+    let (mut ledger, key) = saved_intent();
+    // Another context, so the per-context cap is not what refuses.
+    ledger.doomed_dequeues.get_mut(&key).unwrap().context =
+        Some("another-required-context".to_owned());
+    let saved = ledger.doomed_dequeues[&key].clone();
+    let row = decide_at(
+        &pass,
+        1031,
+        true,
+        &acts,
+        &mut ledger,
+        "2026-12-06T05:12:01Z",
+    )
+    .unwrap();
+    assert!(acts.dequeued.borrow().is_empty(), "{row:?}");
+    assert!(
+        row.error
+            .unwrap()
+            .contains("awaits timeline reconciliation for this pull request")
+    );
+    assert_eq!(ledger.doomed_dequeues[&key], saved);
 }

@@ -128,6 +128,10 @@ pub(super) struct ContextResult {
     /// Check run conclusion, or status state.
     pub(super) conclusion: Option<String>,
     pub(super) at: Option<DateTime<Utc>>,
+    /// When the result was last reported, finished or not: a check run's
+    /// completion, else its start; a status's update. Orders results of
+    /// different kinds, which `at` cannot do for a rerun still in progress.
+    pub(super) reported_at: Option<DateTime<Utc>>,
     pub(super) url: Option<String>,
 }
 
@@ -263,8 +267,13 @@ fn newest_result<'a>(
     newest_results(results, rule)
         .into_iter()
         .flatten()
-        .max_by(|left, right| match (left.at, right.at) {
+        .max_by(|left, right| match (left.reported_at, right.reported_at) {
             (Some(l), Some(r)) if l != r => l.cmp(&r),
+            // A result with no report time is one that has not started
+            // (a queued rerun): it is pending, so it is the newest, never
+            // an older finished result of the other kind.
+            (None, Some(_)) if !left.completed => std::cmp::Ordering::Greater,
+            (Some(_), None) if !right.completed => std::cmp::Ordering::Less,
             // Ids of a check run and a status are separate id spaces, so
             // they only order results of one kind. Reported together, the
             // status wins: it has no job log to rule out an environment
@@ -765,6 +774,7 @@ fn check_result(row: &Value) -> Option<ContextResult> {
         completed: text("status").is_some_and(|status| status.eq_ignore_ascii_case("completed")),
         conclusion: text("conclusion"),
         at: time(row.get("completed_at")),
+        reported_at: time(row.get("completed_at")).or_else(|| time(row.get("started_at"))),
         url: text("html_url"),
     })
 }
@@ -784,6 +794,7 @@ fn status_result(row: &Value) -> Option<ContextResult> {
         completed: !state.eq_ignore_ascii_case("pending"),
         conclusion: Some(state),
         at: time(row.get("updated_at")),
+        reported_at: time(row.get("updated_at")),
         url: text("target_url"),
     })
 }
@@ -2462,13 +2473,12 @@ pub(super) fn guarded_dequeue_refusal(
         *key != current
             && key.starts_with(&prefix)
             && matches!(receipt.outcome.as_str(), "intent" | "void_pending")
-            && receipt
-                .entry_id
-                .as_deref()
-                .is_none_or(|id| id.trim().is_empty() || id == target.entry_id)
     }) {
+        // The dequeue mutation is issued by pull request, not by queue entry,
+        // so a delayed request recorded for an earlier entry can still remove
+        // this one; every unresolved intent of the pull request blocks.
         return Some(
-            "saved dequeue intent awaits timeline reconciliation for this queue entry".to_owned(),
+            "saved dequeue intent awaits timeline reconciliation for this pull request".to_owned(),
         );
     }
     let (grouping, required) = match acts.read_dequeue_policy() {
@@ -2849,6 +2859,7 @@ mod safety_tests {
             completed: true,
             conclusion: Some(conclusion.to_owned()),
             at: None,
+            reported_at: None,
             url: None,
         }
     }
