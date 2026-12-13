@@ -74,16 +74,15 @@ def _marker(row: dict[str, Any]) -> tuple[dt.datetime | None, bool]:
     return at, bool(fields.get("host") and (fields.get("sid") or fields.get("session")))
 
 
-def _last_activity(row: dict[str, Any]) -> dt.datetime | None:
-    values = [row.get(key) for key in (
-        "last_push_at", "last_verdict_at", "last_claim_transition_at", "activity_at",
-        "updated_at", "pushed_at",
-    )]
+def _last_activity(row: dict[str, Any]) -> tuple[dt.datetime | None, bool]:
+    """Latest owner transition (push, verdict, claim) and whether any supplied value was unreadable."""
+    values = [row.get(key) for key in ("last_push_at", "last_verdict_at", "last_claim_transition_at", "pushed_at")]
     activity = row.get("activity")
     if isinstance(activity, dict):
-        values.extend(activity.get(key) for key in ("push", "verdict", "claim_transition", "at"))
-    parsed = [value for value in (parse_time(v) for v in values) if value is not None]
-    return max(parsed) if parsed else None
+        values.extend(activity.get(key) for key in ("push", "verdict", "claim_transition"))
+    supplied = [v for v in values if v not in (None, "")]
+    parsed = [value for value in (parse_time(v) for v in supplied) if value is not None]
+    return (max(parsed) if parsed else None), len(parsed) != len(supplied)
 
 
 def _excluded(row: dict[str, Any]) -> bool:
@@ -104,8 +103,8 @@ def _ownerless_state(row: dict[str, Any]) -> str:
     return "awaiting review"
 
 
-def _notify_ownerless(item: dict[str, Any]) -> None:
-    """Send the lead notice through the existing cmux relay transport only."""
+def _notify_ownerless(item: dict[str, Any]) -> bool:
+    """Send the lead notice through the existing cmux relay transport only; True when it was handed off."""
     try:
         # Keep the classifier provider-free. The shared target parser and send
         # path are the same ones used by release-notify and never call GitHub.
@@ -115,10 +114,12 @@ def _notify_ownerless(item: dict[str, Any]) -> None:
         message = (f"Ownerless PR {item['repo']}#{item['pr']} ({item['state']}); "
                    f"owner activity is absent or stale ({item['age_minutes']}m). "
                    "Claim or repair it.")
-        for target in targets[:1]:
-            send({"to": target, "text": message}, os.environ.get("SHIPYARD_STALL_CLASSIFIER_CMUX", "cmux"))
+        if not targets:
+            return False
+        delivered, _ = send({"to": targets[0], "text": message}, os.environ.get("SHIPYARD_STALL_CLASSIFIER_CMUX", "cmux"))
+        return bool(delivered)
     except (ImportError, OSError, ValueError):
-        return
+        return False
 
 
 def classify(rows: list[dict[str, Any]], now: dt.datetime, claims: set[tuple[int, str]] = set()) -> list[dict[str, Any]]:
@@ -134,8 +135,8 @@ def classify(rows: list[dict[str, Any]], now: dt.datetime, claims: set[tuple[int
         since, age = _age(row, now)
         marker_at, marker_known = _marker(row)
         marker_age = max(0, int((now - marker_at).total_seconds() // 60)) if marker_at else None
-        activity = _last_activity(row)
-        stale_activity = activity is None or now - activity >= OWNERLESS_ACTIVITY
+        activity, activity_unreadable = _last_activity(row)
+        stale_activity = not activity_unreadable and (activity is None or now - activity >= OWNERLESS_ACTIVITY)
         owner_threshold = _duration("SHIPYARD_OWNERLESS_HOURS", dt.timedelta(hours=6))
         draft_threshold = _duration("SHIPYARD_OWNERLESS_DRAFT_HOURS", dt.timedelta(hours=72))
         row_age = parse_time(row.get("created_at") or row.get("createdAt") or row.get("since"))
@@ -189,8 +190,12 @@ def _claims(path: Path) -> set[tuple[int, str]]:
         value = json.loads(path.read_text())
     except (OSError, ValueError):
         return set()
+    if isinstance(value, dict):
+        value = value.get("claims", [])
+    if not isinstance(value, list):
+        return set()
     out = set()
-    for item in value if isinstance(value, list) else value.get("claims", []):
+    for item in value:
         try:
             out.add((int(item["pr"]), str(item["head"]).lower()))
         except (KeyError, TypeError, ValueError):
@@ -224,11 +229,10 @@ def run(tick_path: Path, summary_path: Path, state_dir: Path, now: dt.datetime |
         counts: dict[str, int] = {}
         ownerless = [item for item in all_rows if item["class"] == "ownerless"]
         for item in ownerless:
-            key = f"{item['repo']}#{item['pr']}@{item.get('head')}"
-            previous = parse_time(actions.get("ownerless:" + key))
-            if previous is None or now - previous >= OWNERLESS_REPEAT:
-                _notify_ownerless(item)
-                actions["ownerless:" + key] = now.isoformat()
+            key = f"ownerless:{item['repo']}#{item['pr']}"
+            previous = parse_time(actions.get(key))
+            if (previous is None or now - previous >= OWNERLESS_REPEAT) and _notify_ownerless(item):
+                actions[key] = now.isoformat()
         for item in all_rows:
             counts[item["class"]] = counts.get(item["class"], 0) + 1
         census = ",".join(f"{kind}:{counts[kind]}" for kind in CLASSES if kind in counts)

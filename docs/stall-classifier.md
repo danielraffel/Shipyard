@@ -16,8 +16,10 @@ transition. `superseded`, `owner-decision`, `PARKED/*` and `shipyard:hold`
 labels are excluded. Every action is shadow by default. Set the corresponding
 `SHIPYARD_STALL_CLASSIFIER_<CLASS>=apply` key only when the local repair lane is
 ready; apply mode records a structured dispatch in the classifier state ledger.
-Ownerless notices use the existing cmux relay target path and are throttled to
-one message per pull request every six hours. The pass never arms, enqueues,
+An unreadable push, verdict or claim timestamp suppresses the row instead of
+reading as stale. Ownerless notices use the existing cmux relay target path and
+are throttled to one message per pull request every six hours (a new head does
+not reset it); the throttle clock starts only after a delivered notice. The pass never arms, enqueues,
 merges, approves, comments on a pull request or posts a verdict.
 
 Run the replay and negative-control suite with:
