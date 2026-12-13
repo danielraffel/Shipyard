@@ -195,7 +195,9 @@ fn record_ejection_reports_what_it_cannot_count() {
     // One merge group ejecting three heads is one alert; the canary counts
     // each ejection read.
     for (pr, head) in [(3, "c"), (4, "d"), (5, "e")] {
-        eject(&mut state, Shadow, pr, head, Some(1), &tests).expect("on");
+        eject(&mut state, Shadow, pr, head, Some(1), &tests)
+            .expect("on")
+            .expect("counted");
     }
     assert_eq!(state.alerts.len(), 1);
     assert!(state.tripped.is_empty());

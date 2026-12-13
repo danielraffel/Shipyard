@@ -502,8 +502,9 @@ fn file_issue(
     let prs = open
         .prs
         .iter()
-        .map(|pr| format!("#{pr}, "))
-        .collect::<String>();
+        .map(|pr| format!("#{pr}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let body = format!(
         "The Shipyard steward opened a breaker on {repo} ({rule}, opened after #{pr} at {head}): \
 the merge queue keeps ejecting heads with the same failure, and retrying repeats it.\n\n\
@@ -511,7 +512,6 @@ the merge queue keeps ejecting heads with the same failure, and retrying repeats
 issue: that clears the breaker, and only later ejections count.\n\n{ISSUE_MARKER}{key} -->",
         repo = clean(repo),
         rule = open.rule,
-        prs = prs.trim_end_matches(", "),
         pr = trip.pr,
         head = clean(short(&trip.head)),
     );
