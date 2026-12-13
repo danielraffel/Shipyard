@@ -5,7 +5,10 @@ use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 use serde_json::{Value, json};
 use wait_timeout::ChildExt;
@@ -96,6 +99,24 @@ fn hosts(path: Option<&Path>) -> Value {
     }
 }
 
+fn ssh_session_args(host: &str) -> Vec<String> {
+    [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "--",
+        host,
+        "shipyard",
+        "session",
+        "list",
+        "--json",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
 fn remote_sessions(hosts_file: Option<&Path>) -> Vec<Value> {
     let Some(path) = hosts_file else {
         return Vec::new();
@@ -112,17 +133,7 @@ fn remote_sessions(hosts_file: Option<&Path>) -> Vec<Value> {
             continue;
         };
         let Ok(mut child) = Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=5",
-                host,
-                "shipyard",
-                "session",
-                "list",
-                "--json",
-            ])
+            .args(ssh_session_args(host))
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -130,16 +141,28 @@ fn remote_sessions(hosts_file: Option<&Path>) -> Vec<Value> {
             result.push(json!({"host": host, "status": "UNREACHABLE"}));
             continue;
         };
+        let Some(stdout) = child.stdout.take() else {
+            result.push(json!({"host": host, "status": "UNREACHABLE"}));
+            continue;
+        };
+        let (sender, receiver) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stdout.take(4 * 1024 * 1024).read_to_end(&mut bytes);
+            let _ = sender.send(bytes);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
         let Ok(Some(status)) = child.wait_timeout(Duration::from_secs(5)) else {
             let _ = child.kill();
             let _ = child.wait();
             result.push(json!({"host": host, "status": "UNREACHABLE"}));
             continue;
         };
-        let mut bytes = Vec::new();
-        if let Some(mut stdout) = child.stdout.take() {
-            let _ = stdout.read_to_end(&mut bytes);
-        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Ok(bytes) = receiver.recv_timeout(remaining) else {
+            result.push(json!({"host": host, "status": "UNREACHABLE"}));
+            continue;
+        };
         if !status.success() {
             result.push(json!({"host": host, "status": "UNREACHABLE"}));
             continue;
@@ -545,7 +568,7 @@ fn sessions_markdown(out: &mut String, sessions: &[Value]) {
             cell(row.get("host")),
             cell(row.get("agent")),
             cell(row.get("lead")),
-            target,
+            cell(Some(&Value::String(target))),
             cell(row.get("stage")),
             cell(row.get("waiting_on")),
             cell(row.get("last_active"))
@@ -635,9 +658,9 @@ pub(super) fn run_with_options<W: Write>(
     if release_orphans {
         let cwd = cwd.unwrap_or_else(|| Path::new("."));
         let state_arg = state_dir.display().to_string();
-        let _ = session_cmd::release_orphans(state_dir, chrono::Utc::now(), |row| {
+        let result = session_cmd::release_orphans(state_dir, chrono::Utc::now(), |row| {
             let (Some(repo), Some(pr)) = (row.repo.as_deref(), row.pr) else {
-                return false;
+                return Err("orphan session has no repository or pull request".to_owned());
             };
             std::process::Command::new(
                 std::env::current_exe().unwrap_or_else(|_| "shipyard".into()),
@@ -651,11 +674,27 @@ pub(super) fn run_with_options<W: Write>(
                 repo,
                 "--pr",
                 &pr.to_string(),
+                "--session-id",
+                &row.id,
             ])
             .current_dir(cwd)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
-            .is_ok_and(|status| status.success())
+            .map_err(|error| error.to_string())
+            .and_then(|status| {
+                status
+                    .success()
+                    .then_some(())
+                    .ok_or_else(|| "owner release failed".to_owned())
+            })
         });
+        if let Err(error) = result {
+            return Err(CliFailure::new(
+                1,
+                format!("releasing orphan sessions: {error}"),
+            ));
+        }
     }
     let (mut snapshots, snapshot_source) = match dwell_cmd::snapshots_for_report(state_dir, None) {
         Ok(snapshots) => (snapshots, json!("available")),
@@ -975,5 +1014,29 @@ mod tests {
             .read_to_end(&mut stdout)
             .unwrap();
         assert_eq!(pool_result(status, &stdout)["ready"], 1);
+    }
+
+    #[test]
+    fn ssh_host_is_after_option_terminator() {
+        let args = ssh_session_args("-oProxyCommand=touch /tmp/pwned");
+        assert_eq!(args[4], "--");
+        assert_eq!(args[5], "-oProxyCommand=touch /tmp/pwned");
+    }
+
+    #[test]
+    fn session_task_is_markdown_escaped() {
+        let mut out = String::new();
+        sessions_markdown(
+            &mut out,
+            &[json!({
+                "host": "m3",
+                "agent": "codex",
+                "lead": "repair",
+                "task": "review | retry\nnow",
+                "stage": "test",
+                "last_active": "now"
+            })],
+        );
+        assert!(out.contains("review \\| retry now"), "{out}");
     }
 }

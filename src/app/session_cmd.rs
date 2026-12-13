@@ -1,10 +1,13 @@
 //! Durable local session heartbeats used by fleet-report.
 
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use atomicwrites::{AtomicFile, OverwriteBehavior::AllowOverwrite};
 use chrono::{DateTime, Utc};
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -35,6 +38,9 @@ fn dir(state: &Path) -> PathBuf {
 fn path(state: &Path, id: &str) -> PathBuf {
     dir(state).join(format!("{id}.json"))
 }
+fn lock_path(state: &Path, id: &str) -> PathBuf {
+    dir(state).join(format!(".{id}.lock"))
+}
 
 /// A session id becomes a file name, so it must not carry a path separator.
 fn valid_id(id: &str) -> bool {
@@ -51,10 +57,39 @@ pub(super) fn read(state: &Path) -> Vec<SessionRecord> {
     };
     let mut rows = entries
         .flatten()
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_file())
+                && entry.path().extension().is_some_and(|ext| ext == "json")
+        })
         .filter_map(|entry| serde_json::from_str(&std::fs::read_to_string(entry.path()).ok()?).ok())
         .collect::<Vec<_>>();
     rows.sort_by(|a: &SessionRecord, b: &SessionRecord| a.id.cmp(&b.id));
     rows
+}
+
+fn with_lock<T>(
+    state: &Path,
+    id: &str,
+    action: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path(state, id))
+        .map_err(|error| error.to_string())?;
+    lock.lock_exclusive().map_err(|error| error.to_string())?;
+    let result = action();
+    let _ = lock.unlock();
+    result
+}
+
+fn write_record(state: &Path, record: &SessionRecord) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(record).map_err(|error| error.to_string())?;
+    AtomicFile::new(path(state, &record.id), AllowOverwrite)
+        .write(|file| file.write_all(&bytes).map_err(|error| error.to_string()))
+        .map_err(|error| error.to_string())
 }
 
 pub(super) fn records_json(state: &Path) -> Value {
@@ -104,11 +139,8 @@ pub(super) fn run<W: Write>(
                 surface,
                 status: None,
             };
-            let bytes = serde_json::to_vec_pretty(&record).expect("session record serialize");
-            let temp = path(state, &format!(".{id}.tmp"));
-            std::fs::write(&temp, bytes).map_err(|e| CliFailure::new(1, e.to_string()))?;
-            std::fs::rename(temp, path(state, &id))
-                .map_err(|e| CliFailure::new(1, e.to_string()))?;
+            with_lock(state, &id, || write_record(state, &record))
+                .map_err(|error| CliFailure::new(1, error))?;
             writeln!(out, "{}", serde_json::to_string(&record).unwrap())
                 .map_err(|e| CliFailure::new(1, e.to_string()))?;
         }
@@ -147,28 +179,40 @@ pub(super) fn run<W: Write>(
     Ok(ExitCode::SUCCESS)
 }
 
-pub(super) fn release_orphans<F>(state: &Path, now: DateTime<Utc>, mut release: F) -> usize
+pub(super) fn release_orphans<F>(
+    state: &Path,
+    now: DateTime<Utc>,
+    mut release: F,
+) -> Result<usize, String>
 where
-    F: FnMut(&SessionRecord) -> bool,
+    F: FnMut(&SessionRecord) -> Result<(), String>,
 {
     let mut count = 0;
-    for mut row in read(state) {
-        if row.status.as_deref() == Some("ORPHANED")
-            || row.last_active > now - chrono::Duration::minutes(45)
-            || row.pr.is_none()
-        {
-            continue;
-        }
-        if release(&row) {
+    for candidate in read(state) {
+        let id = candidate.id.clone();
+        with_lock(state, &id, || {
+            let Some(mut row) = read(state).into_iter().find(|row| row.id == id) else {
+                return Ok(());
+            };
+            if row
+                .status
+                .as_deref()
+                .is_some_and(|status| status == "ORPHANED" || status == "RELEASING")
+                || row.last_active > now - chrono::Duration::minutes(45)
+                || row.pr.is_none()
+            {
+                return Ok(());
+            }
+            row.status = Some("RELEASING".to_owned());
+            write_record(state, &row)?;
+            release(&row)?;
             row.status = Some("ORPHANED".to_owned());
-            let _ = std::fs::write(
-                path(state, &row.id),
-                serde_json::to_vec_pretty(&row).unwrap(),
-            );
+            write_record(state, &row)?;
             count += 1;
-        }
+            Ok(())
+        })?;
     }
-    count
+    Ok(count)
 }
 
 #[cfg(test)]
@@ -212,16 +256,16 @@ mod tests {
         assert_eq!(
             release_orphans(temp.path(), Utc::now(), |_| {
                 calls += 1;
-                true
+                Ok(())
             }),
-            1
+            Ok(1)
         );
         assert_eq!(
             release_orphans(temp.path(), Utc::now(), |_| {
                 calls += 1;
-                true
+                Ok(())
             }),
-            0
+            Ok(0)
         );
         assert_eq!(calls, 1);
         let current = read(temp.path());
@@ -234,7 +278,20 @@ mod tests {
         std::fs::write(path(temp.path(), "s1"), serde_json::to_vec(&live).unwrap()).unwrap();
         assert_eq!(
             release_orphans(temp.path(), Utc::now(), |_| panic!("live session released")),
-            0
+            Ok(0)
         );
+    }
+
+    #[test]
+    fn temporary_files_are_not_sessions_and_releasing_is_durable() {
+        let temp = tempfile::tempdir().unwrap();
+        stale(temp.path());
+        std::fs::write(dir(temp.path()).join(".s1.tmp"), b"not a finalized record").unwrap();
+        assert_eq!(read(temp.path()).len(), 1);
+        assert_eq!(
+            release_orphans(temp.path(), Utc::now(), |_| Err("release failed".into())),
+            Err("release failed".into())
+        );
+        assert_eq!(read(temp.path())[0].status.as_deref(), Some("RELEASING"));
     }
 }

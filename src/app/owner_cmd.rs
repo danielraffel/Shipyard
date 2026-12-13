@@ -243,7 +243,11 @@ pub(super) fn owner_command<W: Write>(
                 )));
             }
         }
-        OwnerCommand::Release { pr, repo } => {
+        OwnerCommand::Release {
+            pr,
+            repo,
+            session_id,
+        } => {
             let repo = resolve_repo(repo, &config, cwd)?;
             let actions = gh_for(cwd, &config, &repo);
             let gh = run_gh(&actions);
@@ -252,6 +256,14 @@ pub(super) fn owner_command<W: Write>(
             let current = owner_registry::load(&runtime_paths.state_dir, &repo, pr)
                 .or_else(|| owner_registry::parse_marker(&repo, pr, &body.body))
                 .unwrap_or_else(|| identity.record(&repo, pr, Source::Manual, now));
+            if let Some(expected) = session_id.as_deref()
+                && current.session.as_deref() != Some(expected)
+            {
+                return Err(CliFailure::new(
+                    1,
+                    format!("owner session changed for {repo}#{pr}; refusing release"),
+                ));
+            }
             let released = OwnerRecord {
                 released: true,
                 registered_at: now,

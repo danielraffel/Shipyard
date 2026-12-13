@@ -3903,6 +3903,9 @@ pub(super) enum OwnerCommand {
         /// Exact OWNER/REPO. Defaults to the `origin` remote.
         #[arg(long, value_name = "OWNER/REPO")]
         repo: Option<String>,
+        /// Require the current owner record to belong to this session.
+        #[arg(long = "session-id")]
+        session_id: Option<String>,
     },
 }
 
