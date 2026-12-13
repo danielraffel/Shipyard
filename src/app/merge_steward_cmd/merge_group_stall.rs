@@ -251,6 +251,29 @@ fn newest_results<'a>(
     [newest(false), newest(true)]
 }
 
+/// The single newest result of `rule`'s context across check runs and
+/// statuses. A result with a report time is newer than one reported earlier;
+/// otherwise the larger id is (a status over a check run when reported
+/// together). A newer pending result therefore hides an older failure or
+/// success: the context is being rerun.
+fn newest_result<'a>(
+    results: &'a [ContextResult],
+    rule: &RequiredCheck,
+) -> Option<&'a ContextResult> {
+    newest_results(results, rule)
+        .into_iter()
+        .flatten()
+        .max_by(|left, right| match (left.at, right.at) {
+            (Some(l), Some(r)) if l != r => l.cmp(&r),
+            // Ids of a check run and a status are separate id spaces, so
+            // they only order results of one kind. Reported together, the
+            // status wins: it has no job log to rule out an environment
+            // failure, so the caller must see it.
+            _ if left.status != right.status => left.status.cmp(&right.status),
+            _ => left.id.cmp(&right.id),
+        })
+}
+
 fn result_failed(result: &ContextResult) -> bool {
     result.completed
         && result
@@ -267,26 +290,17 @@ fn result_passed(result: &ContextResult) -> bool {
             .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("success"))
 }
 
-/// The first required context whose newest result on the head failed, with
-/// no newest result of the other kind passing it. Only required contexts
+/// The first required context whose single newest result on the head (check
+/// run or status) failed. Only required contexts
 /// count: a failing check the rules do not require never fails the group.
 pub(super) fn failed_required(
     results: &[ContextResult],
     required: &[RequiredCheck],
 ) -> Option<FailedProducer> {
     required.iter().find_map(|rule| {
-        let newest = newest_results(results, rule);
-        // A failing commit status wins over a failing check run: it has no
-        // job log to rule out an environment failure, so `vet_failed` must
-        // see it and refuse rather than read only the check run's job.
-        let failed = newest
-            .iter()
-            .flatten()
-            .filter(|result| result_failed(result))
-            .max_by_key(|result| result.status)?;
-        if newest.iter().flatten().any(|result| result_passed(result)) {
-            return None;
-        }
+        // One newest result across both kinds: a newer pending result of
+        // either kind means the context is rerunning, not failed.
+        let failed = newest_result(results, rule).filter(|result| result_failed(result))?;
         Some(FailedProducer {
             producer_run: None,
             context: rule.context.clone(),
@@ -304,9 +318,7 @@ pub(super) fn failed_required(
 /// Whether `context` (from `app`) passed on a group head: its newest result
 /// succeeded and none failed.
 pub(super) fn passed_context(results: &[ContextResult], rule: &RequiredCheck) -> bool {
-    let newest = newest_results(results, rule);
-    newest.iter().flatten().any(|result| result_passed(result))
-        && !newest.iter().flatten().any(|result| result_failed(result))
+    newest_result(results, rule).is_some_and(result_passed)
 }
 
 /// One entry ahead in the queue, as the pass read it.

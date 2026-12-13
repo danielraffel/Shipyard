@@ -3615,3 +3615,36 @@ fn a_restarted_cross_repo_dequeue_survives_a_torn_confirmation_tail() {
         "dispatch\ndispatch\n"
     );
 }
+
+/// (1996-r7-f1) The newest result is picked across check runs and statuses:
+/// a newer pending status hides an older failing check run, and a newer
+/// pending check run hides an older success, so neither is judged failed or
+/// passed while the context is rerunning.
+#[test]
+fn a_newer_pending_result_of_the_other_kind_hides_an_older_failure_or_pass() {
+    let required = product_quality();
+    let rule = &required[0];
+    let mut old_failed = result(10, "product-quality", ACTIONS, true, Some("failure"));
+    old_failed.at = Some(at("2026-12-06T05:10:00Z"));
+    let mut old_passed = result(10, "product-quality", ACTIONS, true, Some("success"));
+    old_passed.at = Some(at("2026-12-06T05:10:00Z"));
+    // A status id is from a different id space: its smaller id is still newer.
+    let mut pending_status = result(3, "product-quality", ACTIONS, false, Some("pending"));
+    pending_status.status = true;
+    pending_status.at = Some(at("2026-12-06T05:20:00Z"));
+    let mut pending_run = result(11, "product-quality", ACTIONS, false, None);
+    pending_run.at = Some(at("2026-12-06T05:20:00Z"));
+
+    assert!(
+        merge_group_stall::failed_required(&[old_failed, pending_status.clone()], &required)
+            .is_none()
+    );
+    assert!(!merge_group_stall::passed_context(
+        &[old_passed.clone(), pending_run],
+        rule
+    ));
+    assert!(!merge_group_stall::passed_context(
+        &[old_passed, pending_status],
+        rule
+    ));
+}
