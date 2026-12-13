@@ -129,7 +129,7 @@ pub(super) fn update_command<W: Write>(
     }
     // Prune on every non-check update run, including the already-up-to-date
     // no-op path, so stale generations are collected even with no new release.
-    prune_auth_generations_after_update()?;
+    prune_auth_generations_after_update(mode)?;
     if !applied {
         return Ok(ExitCode::SUCCESS);
     }
@@ -156,7 +156,11 @@ pub(super) fn update_command<W: Write>(
     Ok(ExitCode::SUCCESS)
 }
 
-fn prune_auth_generations_after_update() -> Result<(), CliFailure> {
+fn prune_auth_generations_after_update(mode: RuntimeMode) -> Result<(), CliFailure> {
+    // The generation store is production state; isolated runs never touch it.
+    if mode != RuntimeMode::Shipyard {
+        return Ok(());
+    }
     crate::auth_generation::prune_home_generations(&home_dir(), false)
         .map(|_| ())
         .map_err(|error| CliFailure::new(1, format!("failed to prune auth generations: {error}")))
