@@ -87,7 +87,7 @@ concurrency:
     contains(github.event.comment.body, 'reviewed:') ||
     (github.event.action == 'edited' && (
     contains(github.event.changes.body.from, 'verdict:') ||
-    contains(github.event.changes.body.from, 'reviewed:')))))) && format('noop-{0}', github.run_id) || github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.event.check_run.pull_requests[0].number || github.event.workflow_run.head_sha || github.event.check_run.head_sha }}
+    contains(github.event.changes.body.from, 'reviewed:')))))) && format('noop-{0}', github.run_id) || github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.event.check_run.pull_requests[0].number || github.event.workflow_run.head_sha || github.event.check_run.head_sha || github.event.merge_group.head_sha }}
   cancel-in-progress: false
 
 jobs:
