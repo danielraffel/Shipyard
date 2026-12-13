@@ -2161,6 +2161,15 @@ through a curl shim that also serves a `checksums.sha256` with the SHA-256 the
 controller pinned, so an install.sh that refuses releases without a checksums
 manifest still installs over fleet-update.
 
+A failed rollback files one `fleet-reconcile: <tag> could not reach the fleet`
+issue per tag. Nothing closes it when the condition clears, so run
+`shipyard runner fleet-update --close-stale` (a dry run that lists the open
+issues whose tag has no terminal record or quarantine in this controller's
+ledger) and add `--apply` to comment with the clearing evidence and close them.
+It refuses when this host has no rollout ledger, when the search matches more
+issues than one page returns, and on any open issue whose title is not an exact
+alert title; each is a fail-closed stop, not a guess.
+
 On macOS the transaction **activates only the Developer ID release**. Right
 after the release binary is staged, and before anything public moves, it runs
 `/usr/bin/codesign --verify --strict -R=<requirement>` on it. The requirement

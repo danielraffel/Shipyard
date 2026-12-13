@@ -3246,7 +3246,7 @@ pub(super) enum RunnerCommand {
     #[command(name = "fleet-update")]
     FleetUpdate {
         /// Exact release tag to install, for example v0.127.2.
-        #[arg(long = "to", required_unless_present = "clear_host")]
+        #[arg(long = "to", required_unless_present_any = ["clear_host", "close_stale"])]
         to: Option<String>,
         /// Governed host class to update. Repeat to define fail-stop order.
         #[arg(long = "host-class")]
@@ -3276,6 +3276,10 @@ pub(super) enum RunnerCommand {
             conflicts_with_all = ["to", "apply", "all_hosts", "host_classes", "lagging_only", "skip_canary_smoke"]
         )]
         clear_host: Option<String>,
+        /// Reconcile open fleet-reconcile issues against the local ledger.
+        /// Dry-run unless --apply is supplied.
+        #[arg(long = "close-stale", conflicts_with_all = ["to", "clear_host", "host_classes", "all_hosts", "lagging_only", "skip_canary_smoke"])]
+        close_stale: bool,
     },
     /// Maintain an expiring repository-variable lease for an approved local
     /// Linux CI lane. Dry-run unless `--apply` is supplied.
