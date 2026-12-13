@@ -456,6 +456,11 @@ pub(super) fn pr_command<W: Write>(
         ));
     }
 
+    let fold_start = if args.fold.is_empty() {
+        None
+    } else {
+        Some(git_output(cwd, &["rev-parse", "HEAD"]).map_err(|error| CliFailure::new(2, error))?)
+    };
     if !args.fold.is_empty() {
         let folded = fold::fold_branches(cwd, &args.base, &args.fold)
             .map_err(|error| CliFailure::new(2, format!("--fold: {error}")))?;
@@ -473,6 +478,14 @@ pub(super) fn pr_command<W: Write>(
         )
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
     }
+
+    enforce_size_after_fold(
+        config,
+        cwd,
+        &args.base,
+        args.stacked_on,
+        fold_start.as_deref(),
+    )?;
 
     let trailers = shortcut_trailers(&args);
     if !trailers.is_empty() {
@@ -1248,7 +1261,7 @@ fn no_patch_file(file: &Value) -> Result<Option<NoPatchFile<'_>>, ()> {
 // The fleet-handbook scripts/pass-runner/review-workspace.py sets these limits.
 // Additions and deletions exclude diff headers and context.
 const REVIEW_LINE_LIMIT: u64 = 4_000;
-const REVIEW_FILE_LIMIT: u64 = 150;
+const REVIEW_FILE_LIMIT: u64 = crate::pr::REVIEW_FILE_LIMIT as u64;
 
 #[derive(Default)]
 pub(super) struct PrCompareCheck {
@@ -1367,6 +1380,35 @@ pub(super) fn check_pr_patches(
         no_patch_check_complete: complete && unclassified == 0,
         size_check_complete: complete && unknown_counts == 0,
         oversize,
+    }
+}
+
+/// Check the size policy on the branch as it will be opened, folds included.
+/// An oversize refusal puts the branch back at `fold_start`, so a refused
+/// `shipyard pr --fold` leaves no commits behind.
+fn enforce_size_after_fold(
+    config: &LoadedConfig,
+    cwd: &Path,
+    base: &str,
+    stacked_on: Option<u64>,
+    fold_start: Option<&str>,
+) -> Result<usize, CliFailure> {
+    match crate::pr::check_pr_size(config, cwd, base, stacked_on) {
+        Ok(count) => Ok(count),
+        Err(error) => {
+            let mut message = error.to_string();
+            if let Some(start) = fold_start {
+                match git_output(cwd, &["reset", "--hard", "--quiet", start]) {
+                    Ok(_) => message.push_str(" The folded commits were removed again."),
+                    Err(reset) => {
+                        message = format!(
+                            "{message} Restoring the pre-fold commit {start} ALSO failed: {reset}"
+                        );
+                    }
+                }
+            }
+            Err(CliFailure::new(2, message))
+        }
     }
 }
 

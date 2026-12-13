@@ -1092,7 +1092,7 @@ pub(super) enum Command {
         /// only; the steward's carried-commit guard still judges it like any
         /// other open pull request), and its body says its required checks
         /// run only after it is retargeted onto the base.
-        #[arg(long = "stacked-on", value_name = "PR")]
+        #[arg(long = "stacked-on", visible_alias = "stack-base", value_name = "PR")]
         stacked_on: Option<u64>,
         /// Refuse to open a PR when GitHub withholds a per-file patch needed for review.
         #[arg(long = "refuse-no-patch")]
@@ -1194,6 +1194,18 @@ pub(super) enum Command {
         agent: Option<String>,
         #[arg(long, default_value_t = 900)]
         timeout: u64,
+    },
+    /// Count the current branch's changed lines against the base branch.
+    #[command(name = "pr-size")]
+    PrSize {
+        /// Base branch to compare with origin. For a stack slice this is the
+        /// parent pull request's head branch.
+        #[arg(long, default_value = "main")]
+        base: String,
+        /// Declare the branch as a slice of an existing pull request; requires
+        /// `--base` to name that pull request's head branch.
+        #[arg(long = "stack-base", value_name = "PR", requires = "base")]
+        stack_base: Option<u64>,
     },
     /// Cloud runner operations.
     Cloud {
