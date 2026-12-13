@@ -170,7 +170,18 @@ fn eject(
     v: &EnvironmentRequeue,
 ) -> Option<Result<String, String>> {
     let at = at.map(ago);
-    record_ejection(mode, state, REPO, pr, head, at.as_deref(), Some(v), now())
+    let unread = |_: &str| -> Result<Vec<u64>, String> { Err("unread".to_owned()) };
+    record_ejection(
+        mode,
+        state,
+        REPO,
+        pr,
+        head,
+        at.as_deref(),
+        Some(v),
+        &unread,
+        now(),
+    )
 }
 
 #[test]
@@ -207,50 +218,69 @@ fn record_ejection_reports_what_it_cannot_count() {
     );
 }
 
-/// Stacked groups P, P+Q and P+Q+R fail together: one failure, with each
-/// group's members read from the flake class's sighting. A disjoint group,
+/// Stacked groups P, P+Q and P+Q+R fail together: one failure. P's members
+/// come from the flake class's sighting; Q and R (classifier-allowed, so the
+/// flake class wrote none) are read by the breaker itself. A disjoint group,
 /// the same pull request again, or the chain an hour apart, is another.
 #[test]
 fn stacked_merge_groups_count_once_and_disjoint_ones_apart() {
     let mut state = State::default();
     let tests = verdict(vec![step("macos", &["MidiTest"], StepReading::NoSignature)]);
-    let mut eject_in = |pr: u64, members: &[u64], minutes: i64| {
+    let mut eject_in = |pr: u64, members: &[u64], minutes: i64, sighted: bool| {
         let group = format!("g{pr}{minutes}");
-        state.sightings.push(super::super::Sighting {
-            repo: REPO.to_owned(),
-            pr,
-            head: "h".to_owned(),
-            signature: super::super::Signature {
-                text: SIG.to_owned(),
-                checks: vec![],
-                tests: vec![],
-            },
-            merge_group: group.clone(),
-            at: ago(minutes),
-            seen_epoch: 0,
-            members: Some(members.to_vec()),
-        });
+        if sighted {
+            state.sightings.push(super::super::Sighting {
+                repo: REPO.to_owned(),
+                pr,
+                head: "h".to_owned(),
+                signature: super::super::Signature {
+                    text: SIG.to_owned(),
+                    checks: vec![],
+                    tests: vec![],
+                },
+                merge_group: group.clone(),
+                at: ago(minutes),
+                seen_epoch: 0,
+                members: Some(members.to_vec()),
+            });
+        }
         let v = EnvironmentRequeue {
-            merge_group_commit: Some(group),
+            merge_group_commit: Some(group.clone()),
             ..tests.clone()
         };
-        eject(&mut state, FlakeMode::Shadow, pr, "h", Some(minutes), &v)
-            .expect("on")
-            .expect("counted");
+        let read = |asked: &str| -> Result<Vec<u64>, String> {
+            assert!(!sighted && asked == group, "read {asked} needlessly");
+            Ok(members.to_vec())
+        };
+        let at = ago(minutes);
+        let mode = FlakeMode::Shadow;
+        record_ejection(
+            mode,
+            &mut state,
+            REPO,
+            pr,
+            "h",
+            Some(&at),
+            Some(&v),
+            &read,
+            now(),
+        )
+        .expect("on")
+        .expect("counted");
         state.alerts.len()
     };
     assert_eq!(
         [
-            eject_in(1, &[1], 5),
-            eject_in(2, &[1, 2], 6),
-            eject_in(3, &[1, 2, 3], 7)
+            eject_in(1, &[1], 5, true),
+            eject_in(2, &[1, 2], 6, false),
+            eject_in(3, &[1, 2, 3], 7, false)
         ],
         [1, 1, 1]
     );
-    assert_eq!(eject_in(4, &[4], 5), 2);
+    assert_eq!(eject_in(4, &[4], 5, false), 2);
     // The same pull request again is a new failure, even inside the hour.
-    assert_eq!(eject_in(1, &[1], 30), 3);
-    assert_eq!(eject_in(2, &[1, 2], 30 + STACK_MINUTES + 1), 4);
+    assert_eq!(eject_in(1, &[1], 30, true), 3);
+    assert_eq!(eject_in(2, &[1, 2], 30 + STACK_MINUTES + 1, false), 4);
 }
 
 #[test]
@@ -335,10 +365,15 @@ fn an_open_breaker_files_one_issue_and_closing_it_clears_the_breaker() {
     assert_eq!(status.open[0].issue_action, "opened");
     let body = gh.calls.borrow().last().cloned().expect("filed");
     assert!(body.ends_with(&format!("{ISSUE_MARKER}{} -->", k())));
-    // Filed once, and not read again within the hour.
+    // Filed once, and not read again within the hour, nor by a dry run.
     let calls = gh.calls.borrow().len();
     let status = finish_with(&gh, &mut state, true, now());
     assert_eq!(status.open[0].issue_action, "open");
+    let later = now() + Duration::days(1);
+    assert_eq!(
+        finish_with(&gh, &mut state, false, later).open[0].issue_action,
+        "open"
+    );
     assert_eq!(gh.calls.borrow().len(), calls);
     // An hour on, an issue that cannot be read keeps the breaker open.
     let hour = now() + Duration::minutes(CLOSE_READ_MINUTES);

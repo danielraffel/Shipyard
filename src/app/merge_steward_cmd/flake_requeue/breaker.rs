@@ -156,6 +156,7 @@ pub(in crate::app::merge_steward_cmd) fn record_ejection(
     head: &str,
     at: Option<&str>,
     verdict: Option<&EnvironmentRequeue>,
+    read: super::GroupMembers<'_>,
     now: DateTime<Utc>,
 ) -> Option<Result<String, String>> {
     if mode == FlakeMode::Off {
@@ -178,7 +179,7 @@ pub(in crate::app::merge_steward_cmd) fn record_ejection(
                 members: Vec::new(),
             };
             let alert = Alert {
-                members: members(state, repo, &alert),
+                members: members(state, repo, &alert, read),
                 ..alert
             };
             record(state, alert, now)
@@ -199,17 +200,27 @@ pub(in crate::app::merge_steward_cmd) fn record_ejection(
     Some(counted)
 }
 
-/// The members the flake class read for this ejection's merge group.
-fn members(state: &State, repo: &str, alert: &Alert) -> Vec<u64> {
-    state
-        .sightings
+/// This ejection's merge-group members: as the flake class or an earlier
+/// pass read them, else read once now (empty when unreadable).
+fn members(state: &State, repo: &str, alert: &Alert, read: super::GroupMembers<'_>) -> Vec<u64> {
+    let same = |pr: u64, head: &str, group: &str| {
+        (pr, head) == (alert.pr, alert.head.as_str()) && group.eq_ignore_ascii_case(&alert.group)
+    };
+    let sighting = state.sightings.iter().find(|seen| {
+        seen.repo.eq_ignore_ascii_case(repo) && same(seen.pr, &seen.head, &seen.merge_group)
+    });
+    let earlier = state
+        .alerts
         .iter()
-        .find(|seen| {
-            seen.repo.eq_ignore_ascii_case(repo)
-                && (seen.pr, &seen.head) == (alert.pr, &alert.head)
-                && seen.merge_group.eq_ignore_ascii_case(&alert.group)
-        })
+        .find(|seen| !seen.members.is_empty() && same(seen.pr, &seen.head, &seen.group));
+    sighting
         .and_then(|seen| seen.members.clone())
+        .or_else(|| earlier.map(|seen| seen.members.clone()))
+        .or_else(|| {
+            (!alert.group.is_empty())
+                .then(|| read(&alert.group).ok())
+                .flatten()
+        })
         .unwrap_or_default()
 }
 
@@ -388,7 +399,9 @@ pub(super) fn finish(
         if let Some(record) = recorded.as_ref().filter(|record| record.number > 0) {
             open.issue = Some(record.number);
             let read_at = time(&record.at);
-            if read_at.is_some_and(|at| now - at < Duration::minutes(CLOSE_READ_MINUTES)) {
+            // A dry run reads nothing, so it cannot consume a close.
+            if !apply || read_at.is_some_and(|at| now - at < Duration::minutes(CLOSE_READ_MINUTES))
+            {
                 open.issue_action = "open";
                 status.open.push(open);
                 continue;

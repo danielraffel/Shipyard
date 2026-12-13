@@ -476,14 +476,14 @@ class StewardTickArchiveTests(unittest.TestCase):
             {"repo": "acme/repo", "prs": [], "errors": [],
              "flake_requeue": {"breaker": {
                  "mode": "shadow", "counted": 2,
-                 "open": [{"key": "k", "issue_action": "unread"}],
+                 "open": [{"key": "k", "issue_action": "unread"}, {"key": "j", "issue_action": "retry_later"}],
                  "would_block": [{"pr": 1, "outcome": "would_block"},
                                  {"pr": 2, "outcome": "would_block_unread"},
                                  {"pr": 3, "outcome": "uncounted"}],
              }}},
         ])
         self.run_tick()
-        self.assertIn(" breaker=counted:2,open:1,unread:1,uncounted:1,would_block:1,would_block_unread:1",
+        self.assertIn(" breaker=counted:2,open:2,unread:1,issue_failed:1,uncounted:1,would_block:1,would_block_unread:1",
                       self.summary_line())
         # A quiet breaker is armed; an off one (empty mode) or none prints no token.
         quiet, off = {"breaker": {"mode": "shadow", "counted": 0}}, {"breaker": {"mode": "", "counted": 0}}
