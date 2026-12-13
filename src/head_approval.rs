@@ -109,6 +109,7 @@ use serde_json::Value;
 pub mod base_change;
 mod blocker;
 pub mod guard;
+pub mod mirror;
 mod rebase;
 pub mod trusted_signal;
 
@@ -3616,6 +3617,9 @@ fn rename_source_moved(
 /// mode it had at `from`. A file the base also changed since `from`, or any binary
 /// change in the pull request, needs a new verdict: a merge could move or
 /// swap content that a diff of the changed lines cannot see.
+/// Every merge base of `from` and the newest merged parent must also lie on
+/// that parent's first-parent history ([`mirror::merge_base_refusal`]), read
+/// from a local git mirror; a check that cannot run refuses.
 ///
 /// # Errors
 ///
@@ -3701,26 +3705,8 @@ pub fn merge_only_carry_record(
             return Err(format!("the pull request changes a binary file ({name})"));
         }
     }
-    if let Some(name) = before
-        .keys()
-        .find(|name| !after.contains_key(*name))
-        .or_else(|| after.keys().find(|name| !before.contains_key(*name)))
-    {
-        return Err(format!(
-            "the set of files the pull request changes moved ({name})"
-        ));
-    }
-    for (name, (status, sha, _)) in &before {
-        if after
-            .get(name)
-            .is_none_or(|(after_status, after_sha, _)| after_status != status || after_sha != sha)
-        {
-            return Err(format!(
-                "{name} at {} is not the blob approved at {}",
-                short(to),
-                short(from)
-            ));
-        }
+    if let Some(why) = blobs_moved(&before, &after, from, to) {
+        return Err(why);
     }
     if let Some(name) = rename_source_moved(&before_sources, &after_sources) {
         return Err(format!(
@@ -3765,11 +3751,49 @@ pub fn merge_only_carry_record(
             ));
         }
     }
+    // Last, since it may fetch: every merge base must be on the base's own
+    // first-parent history ([`mirror::merge_base_refusal`]).
+    if let Some(newest) = newest_merged.as_deref()
+        && let Some(why) = mirror::merge_base_refusal(repo, from, newest)
+    {
+        return Err(why);
+    }
     Ok(MergeCarry {
         merges,
         old_base: base_before,
         new_base: base_after,
         files: before.len(),
+    })
+}
+
+/// Why the files the pull request changes at `to` are not the ones, with
+/// the blobs, approved at `from`, or `None`.
+fn blobs_moved(
+    before: &std::collections::BTreeMap<String, (String, String, bool)>,
+    after: &std::collections::BTreeMap<String, (String, String, bool)>,
+    from: &str,
+    to: &str,
+) -> Option<String> {
+    if let Some(name) = before
+        .keys()
+        .find(|name| !after.contains_key(*name))
+        .or_else(|| after.keys().find(|name| !before.contains_key(*name)))
+    {
+        return Some(format!(
+            "the set of files the pull request changes moved ({name})"
+        ));
+    }
+    before.iter().find_map(|(name, (status, sha, _))| {
+        after
+            .get(name)
+            .is_none_or(|(after_status, after_sha, _)| after_status != status || after_sha != sha)
+            .then(|| {
+                format!(
+                    "{name} at {} is not the blob approved at {}",
+                    short(to),
+                    short(from)
+                )
+            })
     })
 }
 

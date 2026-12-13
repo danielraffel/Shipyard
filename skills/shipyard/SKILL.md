@@ -1151,6 +1151,16 @@ parent on the chain must be an ancestor of (or equal to) that newest one, or
 the carry refuses: a newest merge of an older base commit would pin both
 listings to that old commit and hide a head that dropped newer base content.
 
+Every merge base of the approved head and that newest merged parent must also
+lie on the parent's first-parent history, read with git from a blob-less
+mirror (`SHIPYARD_CARRY_MIRROR_DIR`, `SHIPYARD_CARRY_MIRROR_REMOTE`). A merge
+base reached through a merge's second parent (a sibling or stacked PR landing
+by a merge commit) moves the comparison past anything the PR did to that
+commit, so a PR that reverted an unlanded sibling would land the revert
+unreviewed. A check that cannot run refuses the carry; tests point the
+mirror at their own repository (`land` in the Python suite,
+`History::mirrored` in Rust).
+
 Three guardrails bound every carry, in the guard and in `head_approval`:
 - **Excluded paths:** a PR touching `[auto_merge] carry_excluded_paths` never
   carries, and never joins a rollup. The default list is workflows,
