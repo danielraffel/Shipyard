@@ -111,6 +111,7 @@ fn keys_cannot_collide_with_flake_keys_and_markers_need_the_breaker_shape() {
     let body = |key: &str| format!("text\n\n{ISSUE_MARKER}{key} -->");
     assert_eq!(marker_on_last_line(&body(&breaker)), Some(breaker.as_str()));
     assert_eq!(marker_on_last_line(&body(&flake)), None);
+    assert_eq!(marker_on_last_line(&body(&format!("{breaker}|x"))), None);
     assert_eq!(
         marker_on_last_line(&format!("{ISSUE_MARKER}{breaker} -->\nquoted later")),
         None
