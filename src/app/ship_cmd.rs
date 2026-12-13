@@ -371,6 +371,15 @@ pub(super) fn ship_command<W: Write>(
                         "the pushed head changed after preflight; rerun from the pushed checkout before opening a PR",
                     ));
                 }
+                super::pr_cmd::refuse_implicit_stack(
+                    &actions,
+                    &repo,
+                    &args.base,
+                    &crate::landability::gate::resolve_base(config),
+                    args.stacked_on,
+                    &branch,
+                    &pushed_head,
+                )?;
             }
             create_current_branch_pr(
                 config,

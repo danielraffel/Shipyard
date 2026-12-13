@@ -332,7 +332,7 @@ fn run_pr_patch_check_through_pr_command(
 ) -> (Result<ExitCode, super::CliFailure>, bool, String) {
     let mut stdout = Vec::new();
     let (code, created) =
-        run_pr_patch_check_inner(files, refusal_flags, true, false, true, &mut stdout);
+        run_pr_patch_check_inner(files, refusal_flags, true, false, true, "", &mut stdout);
     (code, created, String::from_utf8(stdout).expect("UTF-8"))
 }
 
@@ -344,7 +344,7 @@ fn run_pr_patch_check_with_output(
     remote_drifts: bool,
     stdout: &mut impl std::io::Write,
 ) -> (Result<ExitCode, super::CliFailure>, bool) {
-    run_pr_patch_check_inner(files, refusal_flags, json, remote_drifts, false, stdout)
+    run_pr_patch_check_inner(files, refusal_flags, json, remote_drifts, false, "", stdout)
 }
 
 #[cfg(unix)]
@@ -355,6 +355,7 @@ fn run_pr_patch_check_inner(
     json: bool,
     remote_drifts: bool,
     through_pr_command: bool,
+    base_policy_toml: &str,
     stdout: &mut impl std::io::Write,
 ) -> (Result<ExitCode, super::CliFailure>, bool) {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -395,7 +396,7 @@ case "$1 $2" in
         # The implicit-stack preflight reads the base's approval policy: an
         # empty config is a repository that does not require approval.
         case "$4" in
-            'repos/o/r/contents/.shipyard/config.toml?ref=main') exit 0 ;;
+            'repos/o/r/contents/.shipyard/config.toml?ref=main') printf '%s' '{base_policy_toml}'; exit 0 ;;
             *) echo "unexpected gh args: $@" >&2; exit 2 ;;
         esac ;;
     'api repos/o/r/compare/main...{compare_head}?per_page=1&page=1')
@@ -414,6 +415,7 @@ esac
             remote = remote.display(),
             created = created.display(),
             compare = compare.display(),
+            base_policy_toml = base_policy_toml,
             snapshot = serde_json::json!({
                 "number": 88, "url": "https://github.com/o/r/pull/88",
                 "title": "New PR", "state": "OPEN", "headRefName": "feature/test",
@@ -733,6 +735,43 @@ fn pr_patch_check_warns_above_the_line_limit() {
     );
 }
 
+/// The implicit-stack guard runs in `ship`, once the head is pushed and before
+/// the pull request exists. On a repository that requires head approval, a
+/// guard that cannot read what it needs refuses: the branch is on origin, no
+/// pull request was created.
+#[test]
+#[cfg(unix)]
+fn the_implicit_stack_guard_refuses_after_the_push_and_before_creation_when_it_cannot_read() {
+    let mut stdout = Vec::new();
+    let (code, created) = run_pr_patch_check_inner(
+        Some(compare_patch_fixture()),
+        &[],
+        true,
+        false,
+        false,
+        "[auto_merge]\narm_requires_head_approval = true\nreviewer_identities = [\"someone\"]\n",
+        &mut stdout,
+    );
+    let error = code.expect_err("an unreadable guard refuses");
+    assert_eq!(error.code, 2);
+    assert!(
+        error.message.contains("carried_commits_unreadable"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("No pull request was created"));
+    assert!(!created, "the PR create call must never happen");
+}
+
+/// Control: with approval not required, the same flow creates the pull request.
+#[test]
+#[cfg(unix)]
+fn the_implicit_stack_guard_admits_a_repository_without_required_approval() {
+    let (code, created, _) = run_pr_patch_check(Some(compare_patch_fixture()), &[], false, false);
+    assert_eq!(code.expect("admitted"), ExitCode::SUCCESS);
+    assert!(created);
+}
+
 #[test]
 #[cfg(unix)]
 fn pr_patch_check_warns_above_the_file_limit() {
@@ -975,6 +1014,7 @@ fn pr_patch_check_read_error_warns_and_creates_even_with_refusal_enabled() {
 
 #[test]
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)] // one scripted gh plus the whole ship flow
 fn pr_skipping_its_only_target_opens_and_records_deferred_validation() {
     let temp = tempfile::tempdir().expect("tempdir");
     let repo = temp.path().join("repo");
@@ -988,6 +1028,13 @@ fn pr_skipping_its_only_target_opens_and_records_deferred_validation() {
         &format!(
             r#"
 case "$1 $2" in
+    'api -H')
+        # The implicit-stack guard reads the base's approval policy: an empty
+        # config is a repository that does not require approval.
+        case "$4" in
+            'repos/o/r/contents/.shipyard/config.toml?ref=main') exit 0 ;;
+            *) echo "unexpected gh args: $@" >&2; exit 2 ;;
+        esac ;;
     'api repos/o/r/compare/main...{head}?per_page=1&page=1')
         echo '{{"files":[]}}' ;;
     'pr list')

@@ -309,34 +309,35 @@ fn verify_stacked_parent(
     check_stacked_parent(&raw, &repo, parent, base).map_err(refuse)
 }
 
-/// Refuse an implicit stack before `shipyard pr` can mutate the branch or
-/// create/update a pull request. Explicit `--stacked-on` is the supported
-/// retarget flow and has already been validated by the caller.
-fn refuse_implicit_stack(
-    args: &PrCommandArgs,
-    config: &LoadedConfig,
-    cwd: &Path,
+/// Refuse an implicit stack before a pull request is created. A branch that
+/// carries another open pull request's unapproved commits, opened against the
+/// configured base without `--stacked-on`, would be reviewed and merged as if
+/// it stood alone. The guard reads the pushed head through GitHub, so it runs
+/// once the head is final and on origin (see `ship_cmd`), and it fails closed:
+/// an unreadable policy, compare or listing refuses. An explicit
+/// `--stacked-on` or a base other than the configured one is the supported
+/// retarget flow and skips it.
+pub(super) fn refuse_implicit_stack(
+    actions: &crate::cloud::GitHubActions,
+    repo: &str,
+    base: &str,
+    configured_base: &str,
+    stacked_on: Option<u64>,
+    head_ref: &str,
+    head_sha: &str,
 ) -> Result<(), CliFailure> {
-    let configured = crate::landability::gate::resolve_base(config);
-    if args.base != configured || args.stacked_on.is_some() {
+    if base != configured_base || stacked_on.is_some() {
         return Ok(());
     }
-    let repo = detect_repo_from_remote(cwd, None).ok_or_else(|| {
-        CliFailure::new(2, "cannot check carried commits: no GitHub origin remote")
-    })?;
-    let head_ref = git_output(cwd, &["symbolic-ref", "--short", "HEAD"])
-        .map_err(|error| CliFailure::new(2, error))?;
-    let head_sha =
-        git_output(cwd, &["rev-parse", "HEAD"]).map_err(|error| CliFailure::new(2, error))?;
-    let actions = crate::cloud::GitHubActions::from_loaded_config(cwd, config);
-    #[cfg(all(test, unix))]
-    let actions = match handoff_gh_command() {
-        Some(gh) => actions.with_gh_binary_for_tests(gh),
-        None => actions,
-    };
+    if repo.is_empty() {
+        return Err(CliFailure::new(
+            2,
+            "cannot check carried commits: no GitHub origin remote",
+        ));
+    }
     let mut cache = super::merge_steward_cmd::PassCache::default();
     let Some(refusal) = super::merge_steward_cmd::preflight_refusal(
-        &actions, &repo, &args.base, &head_ref, &head_sha, &mut cache,
+        actions, repo, base, head_ref, head_sha, &mut cache,
     ) else {
         return Ok(());
     };
@@ -512,7 +513,6 @@ pub(super) fn pr_command<W: Write>(
             "--no-steward-handoff conflicts with --workstream-id/--context-url.",
         ));
     }
-    refuse_implicit_stack(&args, config, cwd)?;
 
     if !args.fold.is_empty() {
         let folded = fold::fold_branches(cwd, &args.base, &args.fold)
@@ -2529,23 +2529,6 @@ exit 0
         commit("here.txt", "here feature");
         let before = git_output(&work, &["rev-parse", "HEAD"]).expect("head");
 
-        // The implicit-stack preflight needs a GitHub-shaped origin and a
-        // scripted `gh` that reads an empty approval policy. Network
-        // protocols stay off, so the later best-effort base fetch fails fast
-        // instead of reaching the placeholder repository.
-        git(
-            &work,
-            &["remote", "set-url", "origin", "https://github.com/o/r.git"],
-        );
-        git(&work, &["config", "protocol.allow", "never"]);
-        let gh = root.path().join("gh");
-        crate::test_support::write_executable_script_with_mode(
-            &gh,
-            "#!/bin/sh\ncase \"$1 $2\" in\n    'api -H')\n        case \"$4\" in\n            'repos/o/r/contents/.shipyard/config.toml?ref=main') exit 0 ;;\n            *) exit 2 ;;\n        esac ;;\n    *) exit 2 ;;\nesac\n",
-            0o700,
-        );
-        TEST_HANDOFF_GH.with(|slot| *slot.borrow_mut() = Some(gh));
-
         let seen = root.path().join("head-seen-by-agent");
         let prompt = root.path().join("prompt.txt");
         fs::write(&prompt, "review prompt\n").expect("prompt");
@@ -2574,7 +2557,6 @@ exit 0
             false,
             &mut output,
         );
-        TEST_HANDOFF_GH.with(|slot| *slot.borrow_mut() = None);
         let folded = git_output(&work, &["rev-parse", "HEAD"]).expect("head");
         assert_ne!(folded, before, "folding must change the head");
         assert_eq!(
