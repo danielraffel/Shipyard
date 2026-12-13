@@ -4296,9 +4296,9 @@ fn a_merge_carry_holds_after_the_base_lands_a_commit_the_pr_shares() {
         "Merge the sibling",
         "sibling",
     ]);
-    let bases = history.git(&["merge-base", "--all", "main", &head]);
+    let merge_bases = history.git(&["merge-base", "--all", "main", &head]);
     assert_eq!(
-        bases.lines().count(),
+        merge_bases.lines().count(),
         2,
         "the scenario needs two merge bases"
     );
