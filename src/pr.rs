@@ -794,14 +794,21 @@ pub(crate) fn quarantine_unchecked_pr(
     let selector = info.number.to_string();
     let mut last_close_error = None;
     for _ in 0..3 {
-        let output = gh(&client, cwd, gh_command)?
-            .args(["pr", "close", &selector, "--comment", reason])
-            .output()
-            .map_err(|error| PrError::new(format!("gh pr close failed to start: {error}")))?;
-        if output.status.success() {
-            return Ok(());
+        // A command that cannot be prepared or started is a failed attempt like
+        // any other: the retry, state re-check, and draft fence still have to run.
+        let attempt = gh(&client, cwd, gh_command)
+            .map_err(|error| error.to_string())
+            .and_then(|mut command| {
+                command
+                    .args(["pr", "close", &selector, "--comment", reason])
+                    .output()
+                    .map_err(|error| format!("gh pr close failed to start: {error}"))
+            });
+        match attempt {
+            Ok(output) if output.status.success() => return Ok(()),
+            Ok(output) => last_close_error = Some(stderr_or_stdout(&output)),
+            Err(error) => last_close_error = Some(error),
         }
-        last_close_error = Some(stderr_or_stdout(&output));
     }
 
     let state = get_pr_status_with_client(&client, cwd, gh_command, &selector);
@@ -812,10 +819,14 @@ pub(crate) fn quarantine_unchecked_pr(
         return Ok(());
     }
 
-    let draft_error = gh(&client, cwd, gh_command)?
-        .args(["pr", "ready", &selector, "--undo"])
-        .output()
-        .map_err(|error| format!("gh pr ready --undo failed to start: {error}"))
+    let draft_error = gh(&client, cwd, gh_command)
+        .map_err(|error| error.to_string())
+        .and_then(|mut command| {
+            command
+                .args(["pr", "ready", &selector, "--undo"])
+                .output()
+                .map_err(|error| format!("gh pr ready --undo failed to start: {error}"))
+        })
         .and_then(|output| {
             if output.status.success() {
                 Ok(())

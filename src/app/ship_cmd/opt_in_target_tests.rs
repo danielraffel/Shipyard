@@ -953,6 +953,34 @@ fn a_close_failure_retries_rechecks_drafts_and_reports_the_open_pull_request_imp
     );
 }
 
+#[test]
+#[cfg(unix)]
+fn a_gh_that_cannot_start_still_runs_every_close_retry_and_the_fence() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config = config_from(temp.path(), "");
+    let missing_gh = temp.path().join("no-such-gh");
+    let info = crate::pr::PrInfo {
+        number: 88,
+        url: "https://github.com/o/r/pull/88".to_owned(),
+        title: "t".to_owned(),
+        state: "OPEN".to_owned(),
+        branch: "b".to_owned(),
+        base: "main".to_owned(),
+    };
+    let error = crate::pr::quarantine_unchecked_pr(
+        &config,
+        temp.path(),
+        Some(&missing_gh),
+        &info,
+        "unchecked head",
+    )
+    .expect_err("a PR that cannot be closed or fenced must fail loudly");
+    let message = error.to_string();
+    assert!(message.contains("3 close attempts"), "{message}");
+    assert!(message.contains("draft fence failed"), "{message}");
+    assert!(message.contains("must be closed by hand"), "{message}");
+}
+
 #[cfg(unix)]
 fn run_on_large_stack(test: fn()) {
     std::thread::Builder::new()
