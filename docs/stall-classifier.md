@@ -8,11 +8,17 @@ time, age and next action, and appends a compact `stalls=<class>:<count>,...`
 census to `summary.log`.
 
 The classes are `quarantine_probe_false_positive`, `quarantine_long`,
-`repair_abandoned`, `hold_unnoticed`, `red_ci_unowned`, `hold_loop` and
-`stack_base_merged`. Every action is shadow by default. Set the corresponding
+`repair_abandoned`, `hold_unnoticed`, `red_ci_unowned`, `hold_loop`,
+`stack_base_merged` and `ownerless`. An ownerless row has no live repair claim
+and no usable recent owner activity. Open drafts use a 72-hour age threshold;
+other rows use six hours and require two hours without a push, verdict or claim
+transition. `superseded`, `owner-decision`, `PARKED/*` and `shipyard:hold`
+labels are excluded. Every action is shadow by default. Set the corresponding
 `SHIPYARD_STALL_CLASSIFIER_<CLASS>=apply` key only when the local repair lane is
 ready; apply mode records a structured dispatch in the classifier state ledger.
-The pass never arms, enqueues, merges, approves or posts a verdict.
+Ownerless notices use the existing cmux relay target path and are throttled to
+one message per pull request every six hours. The pass never arms, enqueues,
+merges, approves, comments on a pull request or posts a verdict.
 
 Run the replay and negative-control suite with:
 

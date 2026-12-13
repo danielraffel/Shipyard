@@ -12,16 +12,31 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
+import sys
 from pathlib import Path
 from typing import Any
 
 UTC = dt.timezone.utc
 CLASSES = (
     "quarantine_probe_false_positive", "quarantine_long", "repair_abandoned",
-    "hold_unnoticed", "red_ci_unowned", "hold_loop", "stack_base_merged",
+    "hold_unnoticed", "red_ci_unowned", "hold_loop", "stack_base_merged", "ownerless",
 )
 THRESHOLD = dt.timedelta(minutes=60)
 QUARANTINE_LONG = dt.timedelta(hours=6)
+OWNER_MARKER = re.compile(r"<!--\s*shipyard-owner:\s*(.*?)\s*-->", re.I)
+OWNERLESS_ACTIVITY = dt.timedelta(hours=2)
+OWNERLESS_REPEAT = dt.timedelta(hours=6)
+
+
+def _duration(name: str, default: dt.timedelta) -> dt.timedelta:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return dt.timedelta(hours=float(raw))
+    except ValueError:
+        return default
 
 
 def parse_time(value: Any) -> dt.datetime | None:
@@ -50,24 +65,97 @@ def _owner(row: dict[str, Any]) -> str:
     return str(action.get("owner") or action.get("author") or row.get("author") or action.get("actor") or "repair")
 
 
+def _marker(row: dict[str, Any]) -> tuple[dt.datetime | None, bool]:
+    match = OWNER_MARKER.search(str(row.get("body") or ""))
+    if not match:
+        return None, False
+    fields = dict(re.findall(r"([A-Za-z][A-Za-z0-9_-]*)=([^\s]+)", match.group(1)))
+    at = parse_time(fields.get("at"))
+    return at, bool(fields.get("host") and (fields.get("sid") or fields.get("session")))
+
+
+def _last_activity(row: dict[str, Any]) -> dt.datetime | None:
+    values = [row.get(key) for key in (
+        "last_push_at", "last_verdict_at", "last_claim_transition_at", "activity_at",
+        "updated_at", "pushed_at",
+    )]
+    activity = row.get("activity")
+    if isinstance(activity, dict):
+        values.extend(activity.get(key) for key in ("push", "verdict", "claim_transition", "at"))
+    parsed = [value for value in (parse_time(v) for v in values) if value is not None]
+    return max(parsed) if parsed else None
+
+
+def _excluded(row: dict[str, Any]) -> bool:
+    labels = row.get("labels") or []
+    names = [label.get("name", "") if isinstance(label, dict) else str(label) for label in labels]
+    return any(name.lower() in {"superseded", "owner-decision", "shipyard:hold"}
+               or name.lower().startswith("parked/") for name in names)
+
+
+def _ownerless_state(row: dict[str, Any]) -> str:
+    if row.get("draft") or (row.get("blocked_on") or "") == "draft":
+        return "draft"
+    token = str(row.get("blocked_on") or "").lower()
+    if token.startswith("held") or row.get("held_by") is not None:
+        return "HOLD"
+    if token.startswith("required_failed") or token in {"required_red", "red_ci"}:
+        return "red"
+    return "awaiting review"
+
+
+def _notify_ownerless(item: dict[str, Any]) -> None:
+    """Send the lead notice through the existing cmux relay transport only."""
+    try:
+        # Keep the classifier provider-free. The shared target parser and send
+        # path are the same ones used by release-notify and never call GitHub.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from release_notify import read_targets, send
+        targets, _, _ = read_targets(os.environ.get("SHIPYARD_STALL_CLASSIFIER_TARGETS"))
+        message = (f"Ownerless PR {item['repo']}#{item['pr']} ({item['state']}); "
+                   f"owner activity is absent or stale ({item['age_minutes']}m). "
+                   "Claim or repair it.")
+        for target in targets[:1]:
+            send({"to": target, "text": message}, os.environ.get("SHIPYARD_STALL_CLASSIFIER_CMUX", "cmux"))
+    except (ImportError, OSError, ValueError):
+        return
+
+
 def classify(rows: list[dict[str, Any]], now: dt.datetime, claims: set[tuple[int, str]] = set()) -> list[dict[str, Any]]:
-    """Return at most one deterministic stall row per open non-draft PR."""
+    """Return deterministic stall rows, including ownerless drafts."""
     output: list[dict[str, Any]] = []
     for row in rows:
-        if row.get("draft") or (row.get("blocked_on") or "") == "draft":
+        if _excluded(row):
             continue
         token = str(row.get("blocked_on") or "")
         detail = str(row.get("blocked_detail") or "")
         loop = row.get("loop") or {}
         state = str(loop.get("state") or "")
         since, age = _age(row, now)
+        marker_at, marker_known = _marker(row)
+        marker_age = max(0, int((now - marker_at).total_seconds() // 60)) if marker_at else None
+        activity = _last_activity(row)
+        stale_activity = activity is None or now - activity >= OWNERLESS_ACTIVITY
+        owner_threshold = _duration("SHIPYARD_OWNERLESS_HOURS", dt.timedelta(hours=6))
+        draft_threshold = _duration("SHIPYARD_OWNERLESS_DRAFT_HOURS", dt.timedelta(hours=72))
+        row_age = parse_time(row.get("created_at") or row.get("createdAt") or row.get("since"))
+        owner_age = max(0, int((now - (marker_at or row_age)).total_seconds() // 60)) if (marker_at or row_age) else 0
         held = token == "held" or token.startswith("held:") or state == "hold" or row.get("held_by") is not None
         quarantine = token == "review_quarantined" or state == "quarantined"
+        draft = row.get("draft") or token == "draft"
+        ownerless_age = (owner_age >= int(draft_threshold.total_seconds() // 60) if draft else
+                         ((not marker_known and owner_age >= int(owner_threshold.total_seconds() // 60))
+                          or (marker_at is not None and marker_age is not None
+                              and marker_age >= int(owner_threshold.total_seconds() // 60))))
+        ownerless = (not quarantine and not _claim_live(row, claims) and not row.get("repair_claim")
+                     and stale_activity and ownerless_age)
         # Probe false positives require affirmative reviewer text and no blocking finding.
         lower = detail.lower()
         approve = "approve" in lower or "safe" in lower
         blocking = ("no blocking" not in lower) and any(word in lower for word in ("blocking", "hold", "fail", "must-fix", "must fix", "changes requested"))
-        if quarantine and approve and not blocking and age >= 0:
+        if ownerless:
+            kind, action = "ownerless", "page lead"
+        elif quarantine and approve and not blocking and age >= 0:
             kind = "quarantine_probe_false_positive"
             action = "review_unverified clear" if age >= 0 else "report"
         elif quarantine and age >= int(QUARANTINE_LONG.total_seconds() // 60):
@@ -88,6 +176,8 @@ def classify(rows: list[dict[str, Any]], now: dt.datetime, claims: set[tuple[int
             "class": kind, "pr": int(row.get("number", 0)), "head": row.get("head_sha"),
             "owner": _owner(row), "since": since.isoformat().replace("+00:00", "Z") if since else None,
             "age_minutes": age, "action": action,
+            "state": _ownerless_state(row) if kind == "ownerless" else None,
+            "owner_age_minutes": owner_age if kind == "ownerless" else None,
             "mode": os.environ.get("SHIPYARD_STALL_CLASSIFIER_" + kind.upper(), "shadow").lower(),
         })
     return output
@@ -126,17 +216,26 @@ def run(tick_path: Path, summary_path: Path, state_dir: Path, now: dt.datetime |
         state_dir.mkdir(parents=True, exist_ok=True)
         stamp = now.strftime("%Y%m%dT%H%M%SZ")
         (state_dir / f"{tick_path.stem}-{stamp}.json").write_text(json.dumps({"stalls": all_rows}, sort_keys=True) + "\n")
-        counts: dict[str, int] = {}
-        for item in all_rows:
-            counts[item["class"]] = counts.get(item["class"], 0) + 1
-        census = ",".join(f"{kind}:{counts[kind]}" for kind in CLASSES if kind in counts)
-        with summary_path.open("a") as handle:
-            handle.write(f"{now.strftime('%Y%m%dT%H%M%SZ')} stalls={census}\n")
         actions_path = state_dir / "actions.json"
         try:
             actions = json.loads(actions_path.read_text())
         except (OSError, ValueError):
             actions = {}
+        counts: dict[str, int] = {}
+        ownerless = [item for item in all_rows if item["class"] == "ownerless"]
+        for item in ownerless:
+            key = f"{item['repo']}#{item['pr']}@{item.get('head')}"
+            previous = parse_time(actions.get("ownerless:" + key))
+            if previous is None or now - previous >= OWNERLESS_REPEAT:
+                _notify_ownerless(item)
+                actions["ownerless:" + key] = now.isoformat()
+        for item in all_rows:
+            counts[item["class"]] = counts.get(item["class"], 0) + 1
+        census = ",".join(f"{kind}:{counts[kind]}" for kind in CLASSES if kind in counts)
+        oldest = max((item["owner_age_minutes"] for item in ownerless), default=None)
+        with summary_path.open("a") as handle:
+            suffix = f" oldest=ownerless:{oldest}m" if oldest is not None else ""
+            handle.write(f"{now.strftime('%Y%m%dT%H%M%SZ')} stalls={census}{suffix}\n")
         for item in all_rows:
             if item["mode"] != "apply" or item["action"] == "page review owner":
                 continue

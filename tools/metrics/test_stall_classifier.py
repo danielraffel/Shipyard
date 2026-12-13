@@ -32,7 +32,7 @@ class ClassifierTests(unittest.TestCase):
             row(13463, "held", level=2),
             row(1558, "stack_base_merged"),
         ]
-        self.assertEqual(self.kinds(rows), list(sc.CLASSES))
+        self.assertEqual(self.kinds(rows), [kind for kind in sc.CLASSES if kind != "ownerless"])
 
     def test_negative_controls_do_not_fire(self):
         rows = [
@@ -49,6 +49,44 @@ class ClassifierTests(unittest.TestCase):
     def test_live_claim_suppresses_repair_dispatch(self):
         item = row(8, "required_failed:macos")
         self.assertEqual(self.kinds([item], {(8, item["head_sha"])}), [])
+
+    def test_owned_pr_is_not_ownerless_when_recently_active(self):
+        item = row(12, "held", hours=8, body=(
+            "<!-- shipyard-owner: host=m3 sid=s1 at=2026-12-07T04:00:00Z -->"),
+            last_push_at="2026-12-07T11:00:00Z")
+        self.assertNotIn("ownerless", self.kinds([item]))
+
+    def test_lapsed_claim_and_stale_owner_is_ownerless(self):
+        item = row(13, "held", hours=8, repair_claim_expired=True,
+                   body="<!-- shipyard-owner: host=m3 sid=s1 at=2026-12-07T03:00:00Z -->",
+                   last_claim_transition_at="2026-12-07T08:00:00Z")
+        found = sc.classify([item], NOW)
+        self.assertEqual([entry["class"] for entry in found], ["ownerless"])
+        self.assertEqual(found[0]["state"], "HOLD")
+
+    def test_ownerless_notice_repeats_only_after_six_hours(self):
+        item = row(14, "required_failed:macos", hours=8,
+                   body="<!-- shipyard-owner: host=m3 sid=s1 at=2026-12-07T03:00:00Z -->")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tick, summary, state = root / "tick.json", root / "summary.log", root / "state"
+            tick.write_text(json.dumps({"repos": [{"repo": "acme/repo", "prs": [item]}]}))
+            first = sc.run(tick, summary, state, NOW)
+            second = sc.run(tick, summary, state, NOW + dt.timedelta(hours=1))
+            third = sc.run(tick, summary, state, NOW + dt.timedelta(hours=6))
+            self.assertEqual(len(first), len(second))
+            self.assertEqual(len(third), 1)
+            self.assertEqual(summary.read_text().count("ownerless:1"), 3)
+
+    def test_drafts_use_the_separate_seventy_two_hour_threshold(self):
+        young = row(15, "draft", hours=71, draft=True)
+        old = row(16, "draft", hours=73, draft=True)
+        self.assertEqual(self.kinds([young]), [])
+        self.assertEqual(self.kinds([old]), ["ownerless"])
+
+    def test_ownerless_excluded_labels_are_skipped(self):
+        item = row(17, "held", hours=100, labels=[{"name": "PARKED/windows"}])
+        self.assertEqual(self.kinds([item]), [])
 
     def test_run_writes_rows_and_shadow_does_not_dispatch(self):
         with tempfile.TemporaryDirectory() as tmp:
