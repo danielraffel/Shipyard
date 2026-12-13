@@ -3433,7 +3433,59 @@ class ReviewBeforeArm(unittest.TestCase):
         history = CarryHistory(self.root / "repo")
         result = self.land(history, history.merge())
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"compare/main...{history.approved}", self.calls())
+        # The listing is pinned to the base commit the update merged, not "main".
+        self.assertIn(f"compare/{history.git('rev-parse', 'main')}...{history.approved}", self.calls())
+
+    def test_a_carry_holds_after_the_base_lands_a_commit_the_pr_shares(self) -> None:
+        # pulp 13540: the pull request carried a sibling's commit; after the
+        # approval carried across a merge of the base, the base landed that
+        # sibling, so the live branch had two merge bases with the head and the
+        # three-dot listing against it saw a different file set. The head had
+        # not moved, so the carry must still hold.
+        history = CarryHistory(self.root / "repo")
+        base0 = history.git("rev-parse", "main~1")
+        history.git("checkout", "-q", "-b", "sibling", base0)
+        history.write("sib.txt", b"sibling\n")
+        history.git("add", "sib.txt")
+        history.git("commit", "-qm", "sibling change")
+        history.git("checkout", "-q", "-B", "pr", "sibling")
+        history.git("cherry-pick", history.approved)
+        history.approved = history.git("rev-parse", "HEAD")
+        head = history.merge()
+        result = self.land(history, head)
+        self.assertEqual(result.returncode, 0, result.stderr)  # control: carries before
+        history.git("checkout", "-q", "main")
+        history.git("merge", "-q", "--no-ff", "-m", "Merge the sibling", "sibling")
+        bases = history.git("merge-base", "--all", "main", head).split()
+        self.assertEqual(len(bases), 2, "the scenario needs two merge bases")
+        result = self.land(history, head)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_newest_merge_of_an_older_base_commit_needs_a_new_verdict(self) -> None:
+        # The newest merge merges the base commit the pull request forked from,
+        # older than what an earlier merge brought in, and keeps the approved
+        # tree: the head drops other.txt, which the base added. Listed against
+        # that old commit, the approved head and this one change the same file.
+        history = CarryHistory(self.root / "repo")
+        fork = history.git("rev-parse", "main~1")
+        honest = history.merge()
+        tree = history.git("rev-parse", f"{history.approved}^{{tree}}")
+        head = history.git("commit-tree", tree, "-p", honest, "-p", fork, "-m", "Merge main")
+        self.assertNotIn("other.txt", history.git("ls-tree", "--name-only", head))
+        result = self.land(history, head)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"merged parent {history.git('rev-parse', 'main')[:12]} is not an "
+                      f"ancestor of {fork[:12]}", result.stderr)
+
+    def test_sequential_merges_of_newer_base_commits_carry(self) -> None:
+        history = CarryHistory(self.root / "repo")
+        history.merge()
+        history.on_base(lambda: history.append("other.txt", "newer\n"))
+        head = history.merge_again()
+        self.assertEqual(len(history.git("rev-list", "--first-parent",
+                                         f"{history.approved}..{head}").split()), 2)
+        result = self.land(history, head)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_merge_that_moves_the_prs_guard_line_needs_a_new_verdict(self) -> None:
         history = CarryHistory(self.root / "repo")
@@ -4533,9 +4585,9 @@ class MergeCarryRenames(unittest.TestCase):
                     {"sha": self.HEAD, "parents": [{"sha": self.APPROVED}, {"sha": self.BASE_TIP}]}]}
             if path.endswith(f"compare/{self.BASE_TIP}...main"):
                 return {"status": "identical"}
-            if path.endswith(f"compare/main...{self.APPROVED}"):
+            if path.endswith(f"compare/{self.BASE_TIP}...{self.APPROVED}"):
                 return {"merge_base_commit": {"sha": self.OLD}, "files": rename(approved_source)}
-            if path.endswith(f"compare/main...{self.HEAD}"):
+            if path.endswith(f"compare/{self.BASE_TIP}...{self.HEAD}"):
                 return {"merge_base_commit": {"sha": self.NEW}, "files": rename(head_source)}
             if path.endswith(f"compare/{self.OLD}...{self.NEW}"):
                 return {"status": "ahead", "files": base_files}

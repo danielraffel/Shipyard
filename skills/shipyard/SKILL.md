@@ -1130,6 +1130,16 @@ head is not approval: a head that is a GitHub `Merge branch '<base>' into`
 commit gets no carrier action until a reviewer approves that head.
 
 
+The merge-only carry lists the PR's files against the base commit the newest
+update merged, never the live base branch. Against the live branch the answer
+changed with no push: once the base landed a commit the PR also carried (a
+stacked or sibling PR), the branch had two merge bases with the head, the
+three-dot compare picked the other one, and a carried approval flipped to
+`not_exact_head` and drew a full re-review (pulp 13540). Every older merged
+parent on the chain must be an ancestor of (or equal to) that newest one, or
+the carry refuses: a newest merge of an older base commit would pin both
+listings to that old commit and hide a head that dropped newer base content.
+
 Three guardrails bound every carry, in the guard and in `head_approval`:
 - **Excluded paths:** a PR touching `[auto_merge] carry_excluded_paths` never
   carries, and never joins a rollup. The default list is workflows,
