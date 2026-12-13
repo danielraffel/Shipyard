@@ -7076,3 +7076,12 @@ unowned red CI, HOLD loops, and merged stack bases. Actions default to `shadow`;
 an explicit `SHIPYARD_STALL_CLASSIFIER_<CLASS>=apply` records a repair dispatch
 locally. The classifier never runs PR code or performs admission, review, queue,
 merge or verdict writes. See `docs/stall-classifier.md`.
+
+# The verdict session stamp's host name is injectable
+
+`ghapp` and `ghapp_verdict_session_stamp.py` read the posting host from
+`SHIPYARD_STAMP_HOSTNAME` when it is set and non-blank, and from the system host
+name otherwise. The wrapper and the stamper use the same value, so a test that
+sets it sees one consistent host in the stamp and the identity line. It exists so
+the stamp tests pass on any machine instead of only on the fleet host they were
+written on; production never sets it.
