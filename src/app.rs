@@ -17,6 +17,7 @@ mod auth_cmd;
 mod auto_merge_cmd;
 mod base_health_cmd;
 mod branch_cmd;
+mod breaker_cmd;
 mod capacity_cmd;
 mod cause_cmd;
 
@@ -108,6 +109,7 @@ mod who_cmd;
 use self::auth_cmd::auth_command;
 use self::auto_merge_cmd::auto_merge;
 use self::branch_cmd::branch_command;
+use self::breaker_cmd::command as breaker_command;
 use self::changed_surface_cmd::{
     ChangedSurfacePlanArgs, changed_surface_plan_command, changed_surface_plan_record_command,
 };
@@ -383,6 +385,11 @@ where
         }
         Command::Paths => {
             handle_paths_command(cli.json, &runtime_paths, stdout)?;
+        }
+        Command::Breaker { command } => {
+            return breaker_command(command, &runtime_paths.state_dir, cli.json, stdout)
+                .map(ExitCode::from)
+                .map_err(|e| CliFailure::new(2, e));
         }
         Command::Pin { command } => {
             return pin_command(command, cli.mode.into(), &cwd, cli.json, stdout);
@@ -1228,6 +1235,7 @@ fn handle_operational_variant<W: Write>(
         | Command::ReleaseBot { .. }
         | Command::ReleaseCanary { .. }
         | Command::Status
+        | Command::Breaker { .. }
         | Command::Evidence { .. }
         | Command::Logs { .. }
         | Command::Cancel { .. }

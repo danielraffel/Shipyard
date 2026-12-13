@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
+use super::breaker_cmd::BreakerCommand;
 use crate::identity::RuntimeMode;
 
 /// Top-level command line for Shipyard.
@@ -215,6 +216,11 @@ pub(super) enum Command {
     },
     /// Show queue, active runs, and recent results.
     Status,
+    /// Inspect and update durable repeated-action circuit breakers.
+    Breaker {
+        #[command(subcommand)]
+        command: BreakerCommand,
+    },
     /// Show last-good-SHA evidence per target.
     Evidence {
         /// Evidence subcommand.
