@@ -2306,7 +2306,11 @@ operator's `fleet-update --apply`, is terminal for that tag immediately and
 alerts at once. The host is **quarantined** in the controller's ledger. Every
 fleet-update skips it until `shipyard runner fleet-update --clear-host
 <class>` is run after the host is fixed; that also makes its tag
-eligible again. Rollback follows only failures that may have changed the host:
+eligible again. A daemon left over from an older build is replaced automatically when
+a newer CLI submits a job and the queue holds no pending or running job; with jobs
+in flight (or a queue that cannot be read) the submission fails and says why, and
+`shipyard daemon refresh` stays the explicit override.
+Rollback follows only failures that may have changed the host:
 - a timeout of the update command;
 - evidence that could not be collected after the command exited 0 (the host runs an unverified build, which is never treated as current);
 - rejected evidence, pair-hash drift, or a failed verification.
