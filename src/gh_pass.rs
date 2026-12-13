@@ -319,9 +319,10 @@ impl GhPass {
 
     /// Count one spawned child.
     pub(crate) fn record(&self, args: &[String], elapsed: Duration) {
+        let is_read = crate::github_read::argv::is_read_only(args);
         if let Ok(mut inner) = self.inner.lock() {
             let key = site(args);
-            if let Some((phase, _)) = inner.phase {
+            if is_read && let Some((phase, _)) = inner.phase {
                 let stats = inner.phases.entry(phase).or_default();
                 match key.0 {
                     ApiKind::Rest => stats.rest += 1,
@@ -336,7 +337,7 @@ impl GhPass {
             stats.calls += 1;
             stats.millis += elapsed.as_millis();
             let millis = elapsed.as_millis();
-            if crate::github_read::argv::is_read_only(args) {
+            if is_read {
                 inner.wrapper.reads += 1;
                 inner.wrapper.read_millis += millis;
             } else {
@@ -834,7 +835,7 @@ mod tests {
     fn reads_are_attributed_to_the_named_phase() {
         let pass = GhPass::default();
         let reviews = argv(&["api", "repos/o/r/pulls/7/reviews"]);
-        let view = argv(&["pr", "view", "7", "--repo", "o/r"]);
+        let view = argv(&["pr", "view", "7", "--repo", "o/r", "--json", "state"]);
         pass.record(&reviews, Duration::from_millis(10));
         pass.set_phase("observe");
         pass.record(&reviews, Duration::from_millis(20));
@@ -864,6 +865,23 @@ mod tests {
         );
         // The open phase reports its wall time so far.
         assert!(by_name("dwell").wall_ms >= 5);
+    }
+
+    #[test]
+    fn writes_are_not_attributed_to_the_named_phase() {
+        let pass = GhPass::default();
+        pass.set_phase("apply");
+        let write = argv(&["api", "repos/o/r/issues/7/comments", "-f", "body=x"]);
+        pass.record(&write, Duration::from_millis(12));
+
+        let phase = pass
+            .report()
+            .phases
+            .into_iter()
+            .find(|phase| phase.phase == "apply")
+            .expect("named phase");
+        assert_eq!((phase.rest, phase.graphql, phase.read_ms), (0, 0, 0));
+        assert!(phase.top_sites.is_empty());
     }
 
     #[test]
