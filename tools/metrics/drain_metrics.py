@@ -31,6 +31,7 @@ UTC = dt.timezone.utc
 DEFAULT_SIGNERS = {"shipyard-local[bot]"}
 VERDICT_RE = re.compile(r"(?:^|\n)\s*verdict\s*:\s*(APPROVE|HOLD)(?:\s+head:\S+)?\s*$", re.I)
 BARE_RE = re.compile(r"(?:^|\n)\s*(APPROVE|HOLD)\s*$", re.I)
+_TRAILING_COMMENT_RE = re.compile(r"<!--(?:(?!-->).)*-->\s*\Z", re.S)
 REPAIRED_RE = re.compile(r"^\s*repaired\s*:", re.I)
 BUCKETS = ((0, 100, "<=100"), (101, 400, "101-400"), (401, 1000, "401-1000"), (1001, None, ">1000"))
 
@@ -54,6 +55,11 @@ def parse_verdict(body: str, signers: set[str] | None = None, login: str | None 
     if login is not None and login not in (signers or DEFAULT_SIGNERS):
         return None
     text = body.rstrip()
+    while True:
+        stripped = _TRAILING_COMMENT_RE.sub("", text).rstrip()
+        if stripped == text:
+            break
+        text = stripped
     match = VERDICT_RE.search(text) or BARE_RE.search(text)
     return match.group(1).upper() if match else None
 
@@ -77,14 +83,19 @@ class GitHubReader:
             raise ReadError(f"{self.command}: invalid JSON") from exc
 
 
-def _items(reader: GitHubReader, path: str) -> list[dict]:
+def _items(reader: GitHubReader, path: str, stop=None, max_pages: int = 10) -> list[dict]:
+    """Page a list endpoint. ``stop(item)`` true ends paging after that page.
+
+    Items are returned unfiltered; the caller drops the ones past the stop.
+    Hitting ``max_pages`` without a short page or a stop is an error.
+    """
     result = []
-    for page in range(1, 11):
+    for page in range(1, max_pages + 1):
         value = reader.get(path + ("&" if "?" in path else "?") + f"per_page=100&page={page}")
         if not isinstance(value, list):
             raise ReadError("expected a list")
         result.extend(value)
-        if len(value) < 100:
+        if len(value) < 100 or (stop is not None and any(stop(item) for item in value)):
             return result
     raise ReadError("pagination limit reached")
 
@@ -116,10 +127,7 @@ def _comments(reader: GitHubReader, number: int) -> list[dict]:
 
 
 def _events(reader: GitHubReader, number: int) -> list[dict]:
-    try:
-        return _items(reader, f"issues/{number}/events")
-    except ReadError:
-        return []
+    return _items(reader, f"issues/{number}/events")
 
 
 def _verdicts(comments: list[dict], signers: set[str]) -> list[tuple[dt.datetime, str]]:
@@ -174,19 +182,21 @@ def measure(repos: list[str], since: dt.datetime, until: dt.datetime, reader_fac
     days = max((until - since).total_seconds() / 86400, 1 / 24)
     for repo in repos:
         reader = reader_factory(repo)
-        prs = _items(reader, "pulls?state=all&sort=created&direction=desc")
+        # Closed PRs sorted by last update: a PR merged in the window was
+        # updated at or after its merge, so paging stops once a row predates it.
+        closed = _items(reader, "pulls?state=closed&sort=updated&direction=desc",
+                        stop=lambda row: (parse_time(row.get("updated_at")) or since) < since, max_pages=30)
         merged = []
-        open_rows = []
-        for summary in prs:
+        for summary in closed:
+            merged_at = parse_time(summary.get("merged_at"))
+            if not (merged_at and since <= merged_at < until):
+                continue
             detail = reader.get(f"pulls/{summary['number']}")
-            comments = _comments(reader, summary["number"])
-            detail["_comments"] = comments
-            detail["_events"] = _events(reader, summary["number"])
-            if detail.get("state") == "open":
-                open_rows.append(detail)
-            merged_at = parse_time(detail.get("merged_at"))
-            if merged_at and since <= merged_at < until:
-                merged.append(detail)
+            detail["_comments"] = _comments(reader, summary["number"])
+            merged.append(detail)
+        open_rows = _items(reader, "pulls?state=open&sort=created&direction=desc", max_pages=30)
+        for row in open_rows:
+            row["_comments"] = _comments(reader, row["number"])
         first = Counter()
         by_size = {label: {"total": 0, "approve": 0, "hold": 0, "approve_rate": None, "hold_rate": None} for _, _, label in BUCKETS}
         rounds, latencies = [], {key: [] for key in ("open_to_first_verdict", "hold_to_repaired", "repaired_to_next_verdict", "first_approve_to_merge")}
@@ -227,7 +237,11 @@ def measure(repos: list[str], since: dt.datetime, until: dt.datetime, reader_fac
         snapshot = 0
         for pr in open_rows:
             verdicts = _verdicts(pr["_comments"], signers)
-            if verdicts and verdicts[-1][1] == "APPROVE" and not _queue_state(pr, pr["_events"]) and _green(reader, pr.get("head", {}).get("sha", ""), pr):
+            if not (verdicts and verdicts[-1][1] == "APPROVE"):
+                continue
+            has_state = bool({"queued", "is_queued", "queue_state"} & pr.keys())
+            events = [] if has_state else _events(reader, pr["number"])
+            if not _queue_state(pr, events) and _green(reader, pr.get("head", {}).get("sha", ""), pr):
                 snapshot += 1
         output["repos"][repo] = {"first_review": {"approve": first["approve"], "hold": first["hold"], "by_size": by_size},
                                   "merged_prs": len(merged), "review_rounds": _summary(rounds),
