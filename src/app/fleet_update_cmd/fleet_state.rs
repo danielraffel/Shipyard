@@ -18,6 +18,9 @@ use crate::paths::{home_dir, unattended_tool_path};
 /// Exit code when a release or host version could not be read.
 pub(super) const EXIT_FLEET_UNKNOWN: u8 = 9;
 
+/// Exit code when quarantine left a rollout with no host to update or confirm.
+pub(super) const EXIT_FLEET_BLOCKED: u8 = 10;
+
 const PROBE_CONTROLLER_MARKER: &str = "SHIPYARD_PROBE_DECLARES_HOST_CLASSES=";
 
 const HOST_PROBE_TIMEOUT: Duration = Duration::from_secs(30);

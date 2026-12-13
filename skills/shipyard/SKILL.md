@@ -24,6 +24,17 @@ for another repository are excluded as `archive_other_repo`, not malformed;
 `archive_rows` still counts all successfully decoded cause records. Attachment
 uses the exact-identity index, without changing duplicate or attempt policy.
 
+## Pre-review predictions are logged, and enforcement is reserved
+
+`shipyard pr --pre-review` and `shipyard pre-review` build the standing
+reviewer's packet (its brief plus the three-dot diff), run it through a
+provider other than the reviewer's (default `claude -p` while the reviewer runs on Codex), and append one
+line per run to `<state_dir>/pre-review/predictions.jsonl`. Report mode is the
+default and never refuses: a missing prompt, a crashed agent and an unwritable
+log are printed skips. `--pre-review-enforce` exists and stays off. The log is
+keyed by `head`, the same key as the reviewer's `verdict:` line. Details:
+`skills/ci/SKILL.md`.
+
 ## Review pickup is computed, not chosen by the model
 
 Repair lanes can run `shipyard repair-check --pr N --repo OWNER/REPO` before
@@ -2150,6 +2161,11 @@ the generation named by `~/.local/bin/ghapp.shipyard-generation`, and only
 version; `shipyard update` (outside a fleet rollout) and `shipyard doctor`
 (`ghapp-generation`, advisory) warn when it differs from the CLI and print the
 exact `shipyard runner fleet-update --to vX --all-hosts --apply` to run.
+Old generations accumulate (about 42 MB each), so `shipyard auth generations
+prune [--dry-run]` deletes them; it also runs after a generation switch and from
+`shipyard update` and the fleet update transaction. It keeps the current and
+rollback generations, any still referenced, and the five newest others, and
+touches only 64-hex directories directly inside the generation root.
 Also configure explicit `shipyard_mode`, `shipyard_global_dir`, and `shipyard_state_dir`
 on every remote `[host_class.<name>]`. Review `shipyard runner fleet-update
 --to vX.Y.Z --host-class <class>` and then use the same command with `--apply`;
@@ -2290,7 +2306,10 @@ operator's `fleet-update --apply`, is terminal for that tag immediately and
 alerts at once. The host is **quarantined** in the controller's ledger. Every
 fleet-update skips it until `shipyard runner fleet-update --clear-host
 <class>` is run after the host is fixed; that also makes its tag
-eligible again. Rollback follows only failures that may have changed the host:
+eligible again. When every selected host is quarantined, `fleet-update --apply`
+exits 10 (blocked) instead of reporting an empty verified rollout, so an
+unattended caller sees the stall at once rather than release after release.
+Rollback follows only failures that may have changed the host:
 - a timeout of the update command;
 - evidence that could not be collected after the command exited 0 (the host runs an unverified build, which is never treated as current);
 - rejected evidence, pair-hash drift, or a failed verification.
@@ -6915,7 +6934,7 @@ Shipyard telemetry.
 
 ## Pull request size norm
 
-`shipyard pr` reports substantive changed lines against the base, excluding generated files, lockfiles, fixtures, and version files. Keep one concern per pull request and target 400 changed lines. Pull requests over 1,000 changed lines should include a `Why not split:` explanation in the body. The warning is advisory and never blocks opening the pull request.
+`shipyard pr` counts substantive changed lines against the base, excluding generated files, lockfiles, vendored paths, fixtures, and version files, plus any `[pr.size] exclude_globs` in `.shipyard/config.toml` (configured globs add to the built-in exclusions and never replace them). Over 400 counted lines it warns with the measured first-review HOLD rates and suggests a stack. Over 1,000 counted lines, or over the reviewer packet's 150 changed files, it refuses to open the pull request (exit 2) unless the repository is listed in `[pr.size] exempt_repositories`; a stack slice opened with `--stacked-on` names its parent's head branch as `--base`, so only the slice's own lines count against the same limit. Thresholds come from `[pr.size] warn_threshold` and `refuse_threshold` only; no flag or environment variable bypasses the refusal. The policy comes from the machine-global config and `.shipyard/config.toml` at `origin/<base>`; the branch's own copy and the local overlay are ignored (a differing `[pr.size]` prints a warning). `shipyard pr-size [--base <b>] [--stack-base <pr>]` runs the same check alone. A refusal after `--fold` puts the branch back at its pre-fold commit, and a diff that cannot be counted refuses rather than opening the pull request. The count and the active thresholds are printed in the pull request body.
 
 The pre-push hook selects the repository-pinned Rust channel on the current
 host. Any fleet host with that channel plus rustfmt and clippy may run local
@@ -7057,3 +7076,13 @@ unowned red CI, HOLD loops, and merged stack bases. Actions default to `shadow`;
 an explicit `SHIPYARD_STALL_CLASSIFIER_<CLASS>=apply` records a repair dispatch
 locally. The classifier never runs PR code or performs admission, review, queue,
 merge or verdict writes. See `docs/stall-classifier.md`.
+
+# Unit tests never touch the machine's state or guards directory
+
+A unit test resolves the guards directory and the protected state directory
+under the test home (`SHIPYARD_TEST_HOME`, or the `HOME` of a probe it spawns),
+never the machine's real `~/.config/shipyard`. The writer-domain lease reads the
+state directory a test injects with `with_test_state_dir`, so a test that takes
+a lease does not wait on the real queue lock. A test that spawns a probe sets
+both `HOME` and `SHIPYARD_TEST_HOME`, because the guards directory follows the
+test home when one is set.

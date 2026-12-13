@@ -8,8 +8,9 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::config::LoadedConfig;
+use crate::config::{LoadedConfig, ProjectLayerSource};
 use crate::gh::{GhAuthPolicy, GhClient, GhSupervision};
+use crate::identity::RuntimeMode;
 
 /// GitHub pull request metadata needed by ship orchestration.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -41,10 +42,264 @@ pub struct PrError {
     message: String,
 }
 
-const SIZE_RULE: &str = "One concern per PR. Target 400 changed lines. Over 1,000 changed lines, the PR body must state why it cannot be split with a `Why not split:` line.";
+/// Most changed files the fleet reviewer's packet holds; the limit is
+/// `FILE_LIMIT` in fleet-handbook `scripts/pass-runner/review-workspace.py`.
+pub const REVIEW_FILE_LIMIT: usize = 150;
+
+/// Exclusions every policy keeps. A configured `exclude_globs` adds to these and
+/// never replaces them, so a base policy that names one extra glob still
+/// excludes vendored paths and minified files.
+const BUILTIN_EXCLUDE_GLOBS: &[&str] = &[
+    "**/Cargo.lock",
+    "**/package-lock.json",
+    "**/yarn.lock",
+    "**/pnpm-lock.yaml",
+    "**/*.lock",
+    "**/*.min.*",
+    "vendor/**",
+    "vendored/**",
+    "**/fixtures/**",
+    "**/testdata/**",
+];
+
+fn size_rule(policy: &PrSizePolicy) -> String {
+    format!(
+        "One concern per PR. Over {} counted lines, split the change into a stack; over {} it is refused.",
+        policy.warn_threshold, policy.refuse_threshold
+    )
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// Repository policy for counted pull-request lines.
+pub struct PrSizePolicy {
+    /// Count above which Shipyard suggests a stack.
+    pub warn_threshold: usize,
+    /// Count above which opening a pull request is refused.
+    pub refuse_threshold: usize,
+    /// Repository-relative globs omitted from the count.
+    pub exclude_globs: Vec<String>,
+    /// Canonical repositories allowed to exceed the refusal threshold.
+    pub exempt_repositories: Vec<String>,
+}
+
+impl Default for PrSizePolicy {
+    fn default() -> Self {
+        Self {
+            warn_threshold: 400,
+            refuse_threshold: 1_000,
+            exclude_globs: BUILTIN_EXCLUDE_GLOBS
+                .iter()
+                .map(|glob| (*glob).to_owned())
+                .collect(),
+            exempt_repositories: Vec::new(),
+        }
+    }
+}
+
+impl PrSizePolicy {
+    /// Load the policy from sources the pull request cannot edit: the machine-global
+    /// configuration and the tracked project file as committed at `origin/<base>`.
+    /// The working tree's project file and the local overlay are never read, so a
+    /// branch cannot widen `exclude_globs`, raise a threshold or exempt its repository
+    /// in the same change it is measured on. A base without the file, or one that
+    /// cannot be read, gets the machine-global layer and defaults.
+    pub fn from_base_ref(config: &LoadedConfig, cwd: &Path, base: &str) -> Result<Self, PrError> {
+        let mut trusted = config.clone();
+        trusted.local_dir = None;
+        // Both runtime modes track the project file in the same directory.
+        let (layered, source) = trusted.with_project_layer_at_ref(
+            RuntimeMode::Shipyard,
+            cwd,
+            &format!("origin/{base}"),
+        );
+        let layered = match source {
+            ProjectLayerSource::GitRef(_) => layered,
+            ProjectLayerSource::WorkingTreeFallback { .. } => {
+                LoadedConfig::load_machine_global_from_dir(config.global_dir.clone())
+                    .map_err(|error| PrError::new(error.to_string()))?
+            }
+        };
+        if config.get("pr.size") != layered.get("pr.size") {
+            eprintln!(
+                "warning: [pr.size] in this checkout differs from origin/{base}; the size policy is read from origin/{base} and the machine-global config only"
+            );
+        }
+        Self::from_config(&layered)
+    }
+
+    /// Load the policy from `[pr.size]` of an already-resolved configuration,
+    /// applying safe defaults.
+    pub fn from_config(config: &LoadedConfig) -> Result<Self, PrError> {
+        let mut policy = Self::default();
+        let Some(table) = config.get("pr.size").and_then(toml::Value::as_table) else {
+            return Ok(policy);
+        };
+        let read_positive = |name: &str, default: usize| -> Result<usize, PrError> {
+            match table.get(name) {
+                None => Ok(default),
+                Some(value) => value
+                    .as_integer()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| {
+                        PrError::new(format!("[pr.size] {name} must be a positive integer"))
+                    }),
+            }
+        };
+        policy.warn_threshold = read_positive(
+            "warn_threshold",
+            read_positive("warn_lines", policy.warn_threshold)?,
+        )?;
+        policy.refuse_threshold = read_positive(
+            "refuse_threshold",
+            read_positive("refuse_lines", policy.refuse_threshold)?,
+        )?;
+        if policy.refuse_threshold <= policy.warn_threshold {
+            return Err(PrError::new(
+                "[pr.size] refuse_threshold must exceed warn_threshold",
+            ));
+        }
+        if let Some(value) = table.get("exclude_globs") {
+            let configured = value
+                .as_array()
+                .ok_or_else(|| PrError::new("[pr.size] exclude_globs must be an array of strings"))?
+                .iter()
+                .map(|value| {
+                    value.as_str().map(str::to_owned).ok_or_else(|| {
+                        PrError::new("[pr.size] exclude_globs must contain only strings")
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            for glob in configured {
+                if !policy.exclude_globs.contains(&glob) {
+                    policy.exclude_globs.push(glob);
+                }
+            }
+        }
+        if let Some(value) = table
+            .get("exempt_repositories")
+            .or_else(|| table.get("exempt_repos"))
+        {
+            policy.exempt_repositories = value
+                .as_array()
+                .ok_or_else(|| {
+                    PrError::new("[pr.size] exempt_repositories must be an array of strings")
+                })?
+                .iter()
+                .map(|value| {
+                    value.as_str().map(str::to_owned).ok_or_else(|| {
+                        PrError::new("[pr.size] exempt_repositories must contain only strings")
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+        Ok(policy)
+    }
+}
+
+/// Enforce and report the local pull-request size policy.
+pub fn check_pr_size(
+    config: &LoadedConfig,
+    cwd: &Path,
+    base: &str,
+    stack_base: Option<u64>,
+) -> Result<usize, PrError> {
+    refresh_base(cwd, base);
+    let policy = PrSizePolicy::from_base_ref(config, cwd, base)?;
+    let count = changed_line_count_with_policy(cwd, base, &policy)?;
+    let exempt = repo_slug(cwd).is_ok_and(|repo| {
+        policy
+            .exempt_repositories
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(&repo))
+    });
+    let files = changed_file_count(cwd, base)?;
+    if let Err(message) =
+        size_decision(&policy, count, exempt).and_then(|()| file_limit_decision(files, exempt))
+    {
+        let stack_detail = stack_base
+            .map(|pr| {
+                format!(
+                    " Stack slice {pr} is also over the {limit} line limit.",
+                    limit = policy.refuse_threshold
+                )
+            })
+            .unwrap_or_default();
+        return Err(PrError::new(format!(
+            "{message}{stack_detail} No pull request was created."
+        )));
+    }
+    if count > policy.warn_threshold {
+        eprintln!(
+            "WARNING: PR has {count} counted changed lines. Historical first-review HOLD rates are 18% at 1-100, 39% at 101-400, 70% at 401-1,000, and 90% above 1,000. Split this change into a stack."
+        );
+    }
+    Ok(count)
+}
+
+/// Update `origin/<base>` so lines already merged into the base are not counted. A
+/// stale ref can only inflate the count, so a failed fetch warns instead of blocking.
+fn refresh_base(cwd: &Path, base: &str) {
+    let refspec = format!("+refs/heads/{base}:refs/remotes/origin/{base}");
+    let fetched = crate::supervised::git_supervised()
+        .args(["fetch", "--quiet", "--no-tags", "origin", &refspec])
+        .current_dir(cwd)
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !fetched {
+        eprintln!(
+            "warning: could not refresh origin/{base}; the size count may include lines already merged into it"
+        );
+    }
+}
+
+fn file_limit_decision(files: usize, exempt: bool) -> Result<(), String> {
+    if files > REVIEW_FILE_LIMIT && !exempt {
+        return Err(format!(
+            "PR changes {files} files, above the fleet reviewer's packet limit of {REVIEW_FILE_LIMIT}; the review verdict would be withheld. Split it into a stack before opening it."
+        ));
+    }
+    Ok(())
+}
+
+/// Count every file changed against the base, which is what the reviewer packet counts.
+fn changed_file_count(cwd: &Path, base: &str) -> Result<usize, PrError> {
+    let spec = format!("origin/{base}...HEAD");
+    let output = crate::supervised::git_supervised()
+        .args(["diff", "--name-only", "--no-renames", &spec])
+        .current_dir(cwd)
+        .output()
+        .map_err(|error| PrError::new(format!("failed to list changed files: {error}")))?;
+    if !output.status.success() {
+        return Err(PrError::new(format!(
+            "cannot list changed files against origin/{base}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).lines().count())
+}
+
+fn size_decision(policy: &PrSizePolicy, count: usize, exempt: bool) -> Result<(), String> {
+    if count > policy.refuse_threshold && !exempt {
+        return Err(format!(
+            "PR has {count} counted changed lines, above the configured refusal threshold of {}. Split it into a stack before opening it.",
+            policy.refuse_threshold
+        ));
+    }
+    Ok(())
+}
 
 /// Count substantive changed lines for a branch against its base.
 pub fn changed_line_count(cwd: &Path, base: &str) -> Result<usize, PrError> {
+    changed_line_count_with_policy(cwd, base, &PrSizePolicy::default())
+}
+
+/// Count changed lines using a supplied policy.
+pub fn changed_line_count_with_policy(
+    cwd: &Path,
+    base: &str,
+    policy: &PrSizePolicy,
+) -> Result<usize, PrError> {
     let spec = format!("origin/{base}...HEAD");
     let output = crate::supervised::git_supervised()
         .args(["diff", "--numstat", "--no-renames", &spec])
@@ -59,26 +314,55 @@ pub fn changed_line_count(cwd: &Path, base: &str) -> Result<usize, PrError> {
     }
     let mut total = 0usize;
     for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let Some((added, rest)) = line.split_once('\t') else {
-            continue;
-        };
-        let Some((deleted, path)) = rest.split_once('\t') else {
-            continue;
-        };
-        if excluded_size_path(path) {
+        let malformed = || PrError::new(format!("unreadable `git diff --numstat` line: {line:?}"));
+        let (added, rest) = line.split_once('\t').ok_or_else(malformed)?;
+        let (deleted, path) = rest.split_once('\t').ok_or_else(malformed)?;
+        if excluded_size_path_with_policy(cwd, &format!("origin/{base}"), path, policy) {
             continue;
         }
-        let added = added.parse::<usize>().unwrap_or(0);
-        let deleted = deleted.parse::<usize>().unwrap_or(0);
+        let added = numstat_count(added, path)?;
+        let deleted = numstat_count(deleted, path)?;
         total = total.saturating_add(added).saturating_add(deleted);
     }
     Ok(total)
 }
 
+/// A numstat count; binary files report `-` and count as zero lines. Any other
+/// non-number is an unreadable diff, which refuses rather than counting zero.
+fn numstat_count(field: &str, path: &str) -> Result<usize, PrError> {
+    if field == "-" {
+        return Ok(0);
+    }
+    field.parse::<usize>().map_err(|_| {
+        PrError::new(format!(
+            "unreadable `git diff --numstat` count {field:?} for {path}"
+        ))
+    })
+}
+
+#[cfg(test)]
 fn excluded_size_path(path: &str) -> bool {
+    excluded_size_path_with_policy(
+        Path::new("."),
+        "origin/main",
+        path,
+        &PrSizePolicy::default(),
+    )
+}
+
+fn excluded_size_path_with_policy(
+    cwd: &Path,
+    base_ref: &str,
+    path: &str,
+    policy: &PrSizePolicy,
+) -> bool {
     let normalized = path.replace('\\', "/");
     let lower = normalized.to_ascii_lowercase();
-    lower.contains("/fixtures/")
+    policy
+        .exclude_globs
+        .iter()
+        .any(|glob| crate::head_approval::glob_match(glob, &normalized))
+        || lower.contains("/fixtures/")
         || lower.starts_with("fixtures/")
         || lower.contains("/testdata/")
         || lower.starts_with("testdata/")
@@ -96,27 +380,59 @@ fn excluded_size_path(path: &str) -> bool {
         || lower.split('/').any(|part| {
             part == "generated" || part.ends_with(".generated") || part.contains(".generated.")
         })
+        || is_generated_file(cwd, base_ref, &normalized)
         || matches!(
             lower.rsplit('/').next().unwrap_or(""),
             "version" | "version.txt" | "version.json"
         )
 }
 
-fn size_guidance(body: &str, count: Option<usize>) -> String {
+/// True when the file's first lines carry a comment-anchored generator marker.
+fn has_generated_marker(contents: &str) -> bool {
+    contents.lines().take(3).any(|line| {
+        let line = line.trim_start().to_ascii_lowercase();
+        let commented = ["//", "#", "/*", "--", ";"]
+            .iter()
+            .any(|leader| line.starts_with(leader));
+        commented
+            && (line.contains("@generated")
+                || (line.contains("code generated") && line.contains("do not edit")))
+    })
+}
+
+fn git_show_blob(cwd: &Path, rev: &str, path: &str) -> Option<String> {
+    let output = crate::supervised::git_supervised()
+        .args(["show", &format!("{rev}:{path}")])
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// A generated file is one whose committed header says so. A marker added to a file
+/// that already existed on the base without one does not exempt its lines.
+fn is_generated_file(cwd: &Path, base_ref: &str, path: &str) -> bool {
+    let Some(head) = git_show_blob(cwd, "HEAD", path) else {
+        return false;
+    };
+    if !has_generated_marker(&head) {
+        return false;
+    }
+    git_show_blob(cwd, base_ref, path).is_none_or(|old| has_generated_marker(&old))
+}
+
+fn size_guidance(_body: &str, count: Option<usize>, policy: &PrSizePolicy) -> String {
     let shown = count.map_or_else(
         || "unavailable (diff against base failed)".to_string(),
         |n| n.to_string(),
     );
-    let mut note = format!(
-        "\n\n## PR size\n\nChanged lines (excluding generated files, lockfiles, fixtures, and version files): **{shown}**.\n\n{SIZE_RULE}"
+    let note = format!(
+        "\n\n## PR size\n\nChanged lines (excluding generated files, lockfiles, vendored paths, fixtures, version files, and the base configuration's `exclude_globs`): **{shown}**.\n\n{}",
+        size_rule(policy)
     );
-    if count.is_some_and(|n| n > 1_000)
-        && !body
-            .lines()
-            .any(|line| line.trim_start().starts_with("Why not split:"))
-    {
-        note.push_str("\n\nWARNING: this PR is over 1,000 changed lines and its body does not explain why it cannot be split.");
-    }
     note
 }
 
@@ -428,20 +744,12 @@ pub fn create_pr(
     title: &str,
     body: &str,
 ) -> Result<PrInfo, PrError> {
-    let count = changed_line_count(cwd, base).ok();
-    let justified = body
-        .lines()
-        .any(|line| line.trim_start().starts_with("Why not split:"));
-    let body = format!("{body}{}", size_guidance(body, count));
-    match count {
-        Some(count) => eprintln!("▸ PR size: {count} changed lines"),
-        None => eprintln!("▸ PR size: unavailable (diff against origin/{base} failed)"),
-    }
-    if count.is_some_and(|n| n > 1_000) && !justified {
-        eprintln!(
-            "WARNING: PR is over 1,000 changed lines without a `Why not split:` line in the body"
-        );
-    }
+    let policy = PrSizePolicy::from_base_ref(config, cwd, base)?;
+    // An unreadable diff refuses: a pull request is never opened without its
+    // size having been measured against the trusted policy.
+    let count = changed_line_count_with_policy(cwd, base, &policy)?;
+    let body = format!("{body}{}", size_guidance(body, Some(count), &policy));
+    eprintln!("▸ PR size: {count} changed lines");
     let client = gh_client(config)?;
     let output = gh(&client, cwd, gh_command)?
         .args([
@@ -1012,12 +1320,12 @@ fn nested_string_field(value: &Value, path: &[&str]) -> Result<String, PrError> 
 #[cfg(test)]
 mod tests {
     use super::{
-        PrInfo, excluded_size_path, is_graphql_pr_create_integration_blocked,
+        PrInfo, PrSizePolicy, excluded_size_path, is_graphql_pr_create_integration_blocked,
         is_graphql_rate_limited, is_integration_blocked, parse_github_remote_slug,
         parse_pr_checkout_info, parse_pr_checkout_rest_info, parse_pr_info, parse_pr_list,
         parse_pr_rest_info, parse_pr_rest_list, push_branch_with_expected_head,
         scoped_push_environment, select_unique_head_match, selector_pr_number, shell_single_quote,
-        size_guidance, url_encode,
+        size_decision, size_guidance, url_encode,
     };
     use std::process::Command;
 
@@ -1404,16 +1712,35 @@ mod tests {
     }
 
     #[test]
-    fn size_guidance_warns_only_for_large_unjustified_prs() {
-        let warning = size_guidance("Body", Some(1_001));
-        assert!(warning.contains("WARNING"));
+    fn size_guidance_includes_count_and_rule() {
+        let warning = size_guidance("Body", Some(1_001), &PrSizePolicy::default());
+        assert!(warning.contains("**1001**"));
         assert!(
-            !size_guidance("Why not split: generated together", Some(1_001)).contains("WARNING")
+            size_guidance(
+                "Why not split: generated together",
+                Some(1_001),
+                &PrSizePolicy::default()
+            )
+            .contains("**1001**")
         );
-        assert!(!size_guidance("Body", Some(1_000)).contains("WARNING"));
-        let unknown = size_guidance("Body", None);
+        let unknown = size_guidance("Body", None, &PrSizePolicy::default());
         assert!(unknown.contains("unavailable"));
         assert!(!unknown.contains("**0**"));
+    }
+
+    #[test]
+    fn size_thresholds_warn_and_refuse_at_configured_counts() {
+        let policy = PrSizePolicy::default();
+        assert!(size_decision(&policy, 300, false).is_ok());
+        assert!(size_decision(&policy, 700, false).is_ok());
+        assert!(size_decision(&policy, 1_500, false).is_err());
+        assert!(size_decision(&policy, 1_500, true).is_ok());
+        let configured = PrSizePolicy {
+            warn_threshold: 200,
+            refuse_threshold: 600,
+            ..policy
+        };
+        assert!(size_decision(&configured, 700, false).is_err());
     }
 
     #[test]
@@ -1444,5 +1771,407 @@ mod tests {
         run(&["add", "."]);
         run(&["commit", "-qm", "rename"]);
         assert_eq!(super::changed_line_count(dir.path(), "main").unwrap(), 0);
+    }
+
+    fn size_repo(
+        files: &[(&str, usize)],
+        config_toml: &str,
+    ) -> (tempfile::TempDir, crate::config::LoadedConfig) {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "t"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.path().join("README"), "base\n").unwrap();
+        if !config_toml.is_empty() {
+            std::fs::create_dir_all(dir.path().join(".shipyard")).unwrap();
+            std::fs::write(dir.path().join(".shipyard/config.toml"), config_toml).unwrap();
+        }
+        run(&["add", "."]);
+        run(&["commit", "-qm", "base"]);
+        run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        for (path, lines) in files {
+            let full = dir.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, "line\n".repeat(*lines)).unwrap();
+        }
+        run(&["add", "."]);
+        run(&["commit", "-qm", "change"]);
+        let config = crate::config::LoadedConfig {
+            data: config_toml.parse::<toml::Table>().unwrap(),
+            global_dir: dir.path().join("global"),
+            project_dir: None,
+            local_dir: None,
+            local_overlay_source: crate::config::LocalOverlaySource::None,
+        };
+        (dir, config)
+    }
+
+    #[test]
+    fn check_pr_size_passes_700_and_refuses_1500_counted_lines() {
+        let (dir, config) = size_repo(&[("src/a.rs", 300)], "");
+        assert_eq!(
+            super::check_pr_size(&config, dir.path(), "main", None).unwrap(),
+            300
+        );
+        let (dir, config) = size_repo(&[("src/a.rs", 700)], "");
+        assert_eq!(
+            super::check_pr_size(&config, dir.path(), "main", None).unwrap(),
+            700
+        );
+        let (dir, config) = size_repo(&[("src/a.rs", 1_500)], "");
+        let error = super::check_pr_size(&config, dir.path(), "main", None).unwrap_err();
+        assert!(
+            error.to_string().contains("1500 counted changed lines"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("No pull request was created"));
+    }
+
+    #[test]
+    fn check_pr_size_does_not_count_excluded_paths() {
+        let (dir, config) = size_repo(
+            &[
+                ("src/a.rs", 100),
+                ("Cargo.lock", 2_000),
+                ("vendor/x/y.c", 2_000),
+                ("web/app.min.js", 2_000),
+            ],
+            "",
+        );
+        assert_eq!(
+            super::check_pr_size(&config, dir.path(), "main", None).unwrap(),
+            100
+        );
+    }
+
+    #[test]
+    fn configured_globs_and_thresholds_apply() {
+        let toml = "[pr.size]\nwarn_threshold = 50\nrefuse_threshold = 200\nexclude_globs = [\"gen/**\"]\n";
+        let (dir, config) = size_repo(&[("src/a.rs", 150), ("gen/out.rs", 5_000)], toml);
+        assert_eq!(
+            super::check_pr_size(&config, dir.path(), "main", None).unwrap(),
+            150
+        );
+        let (dir, config) = size_repo(&[("src/a.rs", 250)], toml);
+        assert!(super::check_pr_size(&config, dir.path(), "main", None).is_err());
+        let bad = "[pr.size]\nwarn_threshold = 500\nrefuse_threshold = 100\n";
+        let (dir, config) = size_repo(&[("src/a.rs", 10)], bad);
+        assert!(super::check_pr_size(&config, dir.path(), "main", None).is_err());
+    }
+
+    fn git_in(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    #[test]
+    fn stacked_slice_counts_against_its_parent_not_the_trunk() {
+        let (dir, config) = size_repo(&[("src/parent.rs", 900)], "");
+        // The parent branch is what `--base` names for a stacked PR.
+        git_in(
+            dir.path(),
+            &["update-ref", "refs/remotes/origin/parent", "HEAD"],
+        );
+        std::fs::write(dir.path().join("src/child.rs"), "line\n".repeat(900)).unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-qm", "child"]);
+        assert_eq!(
+            super::check_pr_size(&config, dir.path(), "parent", Some(7)).unwrap(),
+            900
+        );
+        let error = super::check_pr_size(&config, dir.path(), "main", Some(7)).unwrap_err();
+        assert!(
+            error.to_string().contains("1800 counted changed lines"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_generator_header_added_to_a_hand_written_file_still_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        git_in(dir.path(), &["config", "user.email", "t@example.com"]);
+        git_in(dir.path(), &["config", "user.name", "t"]);
+        git_in(dir.path(), &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.path().join("big.rs"), "old\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-qm", "base"]);
+        git_in(
+            dir.path(),
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        );
+        let body = format!("// @generated\n{}", "line\n".repeat(1_500));
+        std::fs::write(dir.path().join("big.rs"), &body).unwrap();
+        // A new file that is generated from the start is excluded.
+        std::fs::write(dir.path().join("out.rs"), &body).unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-qm", "change"]);
+        let count = super::changed_line_count(dir.path(), "main").unwrap();
+        assert_eq!(count, 1_502, "big.rs counts, out.rs does not");
+    }
+
+    /// The checkout's config as the pull request would leave it: `pr_edit` replaces the
+    /// project file in a commit on the branch, and the loaded configuration carries it.
+    fn edit_config_on_branch(
+        dir: &std::path::Path,
+        config: &mut crate::config::LoadedConfig,
+        pr_edit: &str,
+    ) {
+        std::fs::create_dir_all(dir.join(".shipyard")).unwrap();
+        std::fs::write(dir.join(".shipyard/config.toml"), pr_edit).unwrap();
+        git_in(dir, &["add", "."]);
+        git_in(dir, &["commit", "-qm", "weaken the size policy"]);
+        config.data = pr_edit.parse::<toml::Table>().unwrap();
+        config.project_dir = Some(dir.join(".shipyard"));
+    }
+
+    #[test]
+    fn a_configured_exclude_glob_adds_to_the_builtin_exclusions() {
+        let toml = "[pr.size]\nwarn_threshold = 50\nrefuse_threshold = 200\nexclude_globs = [\"gen/**\"]\n";
+        let (dir, config) = size_repo(
+            &[
+                ("src/a.rs", 150),
+                ("gen/out.rs", 5_000),
+                ("vendor/big.rs", 5_000),
+                ("dist/app.min.js", 5_000),
+                ("web/yarn.lock", 5_000),
+            ],
+            toml,
+        );
+        assert_eq!(
+            super::check_pr_size(&config, dir.path(), "main", None).unwrap(),
+            150
+        );
+        let policy = PrSizePolicy::from_config(&config).unwrap();
+        assert!(policy.exclude_globs.iter().any(|glob| glob == "gen/**"));
+        assert!(policy.exclude_globs.iter().any(|glob| glob == "vendor/**"));
+    }
+
+    #[test]
+    fn guidance_renders_the_configured_thresholds() {
+        let policy = PrSizePolicy {
+            warn_threshold: 50,
+            refuse_threshold: 200,
+            ..PrSizePolicy::default()
+        };
+        let text = size_guidance("Body", Some(75), &policy);
+        assert!(text.contains("Over 50 counted lines"), "{text}");
+        assert!(text.contains("over 200 it is refused"), "{text}");
+        assert!(!text.contains("400"), "{text}");
+    }
+
+    #[test]
+    fn create_pr_refuses_when_the_diff_cannot_be_counted() {
+        let (dir, config) = size_repo(&[("src/a.rs", 10)], "");
+        git_in(
+            dir.path(),
+            &["update-ref", "-d", "refs/remotes/origin/main"],
+        );
+        let error = super::create_pr(
+            &config,
+            dir.path(),
+            Some(std::path::Path::new("/nonexistent/gh")),
+            "feature",
+            "main",
+            "title",
+            "body",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("numstat"), "{error}");
+    }
+
+    #[test]
+    fn an_unreadable_numstat_count_is_an_error_but_binary_files_count_zero() {
+        assert_eq!(super::numstat_count("-", "a.png").unwrap(), 0);
+        assert_eq!(super::numstat_count("12", "a.rs").unwrap(), 12);
+        assert!(super::numstat_count("twelve", "a.rs").is_err());
+    }
+
+    #[test]
+    fn a_branch_cannot_weaken_the_size_policy_it_is_measured_by() {
+        let base = "[pr.size]\nwarn_threshold = 50\nrefuse_threshold = 200\n";
+        for weakened in [
+            "[pr.size]\nexclude_globs = [\"**/*\"]\n",
+            "[pr.size]\nwarn_threshold = 50\nrefuse_threshold = 100000\n",
+            "[pr.size]\nexempt_repositories = [\"o/r\"]\n",
+        ] {
+            let (dir, mut config) = size_repo(&[("src/a.rs", 250)], base);
+            git_in(
+                dir.path(),
+                &["remote", "add", "origin", "git@github.com:o/r.git"],
+            );
+            edit_config_on_branch(dir.path(), &mut config, weakened);
+            let error = super::check_pr_size(&config, dir.path(), "main", None).unwrap_err();
+            assert!(
+                error.to_string().contains("counted changed lines"),
+                "{weakened}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_overlay_cannot_weaken_the_size_policy() {
+        let base = "[pr.size]\nwarn_threshold = 50\nrefuse_threshold = 200\n";
+        let (dir, mut config) = size_repo(&[("src/a.rs", 250)], base);
+        let overlay = dir.path().join(".shipyard.local");
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::write(
+            overlay.join("config.toml"),
+            "[pr.size]\nrefuse_threshold = 100000\n",
+        )
+        .unwrap();
+        config.local_dir = Some(overlay);
+        config.data = "[pr.size]\nwarn_threshold = 50\nrefuse_threshold = 100000\n"
+            .parse::<toml::Table>()
+            .unwrap();
+        assert!(super::check_pr_size(&config, dir.path(), "main", None).is_err());
+    }
+
+    #[test]
+    fn the_base_policy_applies_when_the_checkout_has_no_project_file() {
+        let base = "[pr.size]\nwarn_threshold = 50\nrefuse_threshold = 200\n";
+        let (dir, mut config) = size_repo(&[("src/a.rs", 250)], base);
+        git_in(dir.path(), &["rm", "-q", ".shipyard/config.toml"]);
+        git_in(dir.path(), &["commit", "-qm", "drop the project file"]);
+        config.data = toml::Table::new();
+        config.project_dir = None;
+        assert!(super::check_pr_size(&config, dir.path(), "main", None).is_err());
+    }
+
+    #[test]
+    fn exempt_repository_may_exceed_the_limit() {
+        let (dir, config) = size_repo(
+            &[("src/a.rs", 1_500)],
+            "[pr.size]\nexempt_repositories = [\"o/r\"]\n",
+        );
+        let _ = std::process::Command::new("git")
+            .args(["remote", "add", "origin", "git@github.com:o/r.git"])
+            .current_dir(dir.path())
+            .status();
+        assert_eq!(
+            super::check_pr_size(&config, dir.path(), "main", None).unwrap(),
+            1_500
+        );
+    }
+
+    #[test]
+    fn more_files_than_the_reviewer_packet_holds_are_refused() {
+        let names: Vec<String> = (0..=super::REVIEW_FILE_LIMIT)
+            .map(|i| format!("f/{i}.txt"))
+            .collect();
+        let files: Vec<(&str, usize)> = names.iter().map(|n| (n.as_str(), 1)).collect();
+        let (dir, config) = size_repo(&files, "");
+        let error = super::check_pr_size(&config, dir.path(), "main", None).unwrap_err();
+        assert!(error.to_string().contains("packet limit of 150"), "{error}");
+        let (dir, config) = size_repo(&files[..super::REVIEW_FILE_LIMIT], "");
+        assert!(super::check_pr_size(&config, dir.path(), "main", None).is_ok());
+    }
+
+    #[test]
+    fn only_a_real_generated_marker_excludes_a_file() {
+        assert!(super::has_generated_marker("// @generated by tool\nx\n"));
+        assert!(super::has_generated_marker(
+            "// Code generated by x. DO NOT EDIT.\n"
+        ));
+        assert!(!super::has_generated_marker(
+            "// generated input is validated here\nx\n"
+        ));
+        assert!(!super::has_generated_marker("let s = \"@generated\";\n"));
+        assert!(!super::has_generated_marker("x\ny\nz\n// @generated\n"));
+    }
+
+    #[test]
+    fn a_stale_origin_base_is_refreshed_before_counting() {
+        let root = tempfile::tempdir().unwrap();
+        let remote = root.path().join("remote.git");
+        let work = root.path().join("work");
+        git_in(
+            root.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                remote.to_str().unwrap(),
+            ],
+        );
+        git_in(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                work.to_str().unwrap(),
+            ],
+        );
+        for args in [
+            ["config", "user.email", "t@example.com"],
+            ["config", "user.name", "t"],
+            ["config", "commit.gpgsign", "false"],
+        ] {
+            git_in(&work, &args);
+        }
+        std::fs::write(work.join("README"), "base\n").unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-qm", "base"]);
+        git_in(&work, &["push", "-q", "origin", "main"]);
+        let stale = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&work)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        git_in(&work, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(work.join("mine.rs"), "line\n".repeat(50)).unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-qm", "mine"]);
+        // Main moves on by 1,500 lines, and the branch merges it in.
+        git_in(&work, &["checkout", "-q", "main"]);
+        std::fs::write(work.join("landed.rs"), "line\n".repeat(1_500)).unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-qm", "landed"]);
+        git_in(&work, &["push", "-q", "origin", "main"]);
+        git_in(&work, &["checkout", "-q", "feature"]);
+        git_in(&work, &["merge", "-q", "--no-edit", "main"]);
+        // The local remote-tracking ref lags the remote, as after a long session.
+        git_in(
+            &work,
+            &["update-ref", "refs/remotes/origin/main", stale.trim()],
+        );
+        let config = crate::config::LoadedConfig {
+            data: toml::Table::new(),
+            global_dir: root.path().join("global"),
+            project_dir: None,
+            local_dir: None,
+            local_overlay_source: crate::config::LocalOverlaySource::None,
+        };
+        let stale_count = super::changed_line_count(&work, "main").unwrap();
+        assert!(
+            stale_count >= 1_500,
+            "control: the stale ref counts landed lines ({stale_count})"
+        );
+        assert_eq!(
+            super::check_pr_size(&config, &work, "main", None).unwrap(),
+            50
+        );
     }
 }

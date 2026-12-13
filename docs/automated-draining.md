@@ -609,6 +609,26 @@ in the steward host's machine-global config. `--no-invariants` (or
 `tools/steward-tick/`) turns all of it off. Full detail, costs and the heal
 rules: the [merge-steward reference](../skills/shipyard/references/merge-steward.md#tick-start-invariants).
 
+## Tick cadence tiers
+
+The reference tick (`tools/steward-tick/`) visits its repositories one after
+another, because every apply pass holds the one steward state lock, and a
+repository's interval is therefore the sum of every pass in the tick. A
+fleet of thirteen repositories, five of which land work, was visited every
+9.2 minutes on average, the idle ones costing about a quarter of the tick.
+
+Listing a repository in `fleet-repos-cold.txt`, next to `fleet-repos.txt`
+(same one-per-line form, `#` comments allowed), makes it a cold repository.
+`fleet-repos.txt` still decides what is admitted and reviewed. Every other
+repository is visited on every tick. A cold repository is visited when
+`SHIPYARD_STEWARD_COLD_INTERVAL_S` (default 1200) seconds have passed since its
+last visit, at most `SHIPYARD_STEWARD_COLD_PER_TICK` (default 2) per tick, the
+most overdue first; its last visit is the epoch in
+`cold-visits/<owner>_<repo>` beside the lists. Each tick that has a cold list
+logs `cadence hot=N cold_visited=N cold_deferred=N`. Without the file, or with
+`SHIPYARD_STEWARD_COLD=off`, every repository is visited on every tick. To
+revert, delete `fleet-repos-cold.txt`.
+
 ## Ejection guards
 
 An ejected pull request costs the batch it broke a rebuild and costs itself

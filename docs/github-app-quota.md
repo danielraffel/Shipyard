@@ -241,6 +241,16 @@ checkout, `GH_REPO`, or an explicit `SHIPYARD_GHAPP_REPO`. Repo-less
 organization or GraphQL calls should set `SHIPYARD_GHAPP_REPO` to a repository
 owned by the intended installation; the wrapper otherwise fails closed.
 
+### Generation retention
+
+After a successful generation switch, Shipyard prunes the immutable auth
+generation store. It retains the selected generation, the newest rollback
+target, five newer generations, and any generation named by a pointer or state
+file. `shipyard auth generations prune --dry-run` lists eligible deletions
+without changing the store. Only lowercase 64-hex generation directories
+directly under `~/.local/share/shipyard/auth-generations` are eligible, and
+symlinks are never followed.
+
 ### Which installation a `ghapp` token is minted for
 
 A GitHub App has one installation per account or org, and an installation
