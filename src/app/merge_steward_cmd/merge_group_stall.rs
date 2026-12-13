@@ -460,37 +460,41 @@ fn producer_failure_is_current(attempt: &GroupRun, runs: &[GroupRun]) -> bool {
 
 /// An absent context can bypass a reported failure's cap only if its
 /// producer is independent of every required failure on this group.
-fn independent_producer(run: &GroupRun, facts: &GroupFacts, required: &[RequiredCheck]) -> bool {
+pub(super) fn independent_producer(
+    run: &GroupRun,
+    facts: &GroupFacts,
+    required: &[RequiredCheck],
+) -> bool {
     required.iter().all(|rule| {
-        let newest = newest_results(&facts.results, rule);
-        newest.iter().flatten().any(|result| result_passed(result))
-            || newest
-                .iter()
-                .flatten()
-                .filter(|result| result_failed(result))
-                .all(|result| {
-                    let Some(suite) = result.suite_id else {
-                        return false;
+        match newest_result(&facts.results, rule) {
+            // No result for a required context leaves no observed producer
+            // relationship to the failed suite, so retain the existing
+            // independent-producer interpretation.
+            None => true,
+            Some(result) if result_passed(result) => true,
+            Some(result) if result_failed(result) => {
+                let Some(suite) = result.suite_id else {
+                    return false;
+                };
+                if run.suite_id == Some(suite) {
+                    return false;
+                }
+                let mut producers = facts
+                    .runs
+                    .iter()
+                    .filter(|other| other.suite_id == Some(suite));
+                let different_workflow =
+                    |other: &GroupRun| match (run.workflow_id, other.workflow_id) {
+                        (Some(left), Some(right)) => left != right,
+                        _ => {
+                            !run.path.is_empty() && !other.path.is_empty() && run.path != other.path
+                        }
                     };
-                    if run.suite_id == Some(suite) {
-                        return false;
-                    }
-                    let mut producers = facts
-                        .runs
-                        .iter()
-                        .filter(|other| other.suite_id == Some(suite));
-                    let different_workflow =
-                        |other: &GroupRun| match (run.workflow_id, other.workflow_id) {
-                            (Some(left), Some(right)) => left != right,
-                            _ => {
-                                !run.path.is_empty()
-                                    && !other.path.is_empty()
-                                    && run.path != other.path
-                            }
-                        };
-                    producers.next().is_some_and(different_workflow)
-                        && producers.all(different_workflow)
-                })
+                producers.next().is_some_and(different_workflow)
+                    && producers.all(different_workflow)
+            }
+            _ => false,
+        }
     })
 }
 

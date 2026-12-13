@@ -831,6 +831,38 @@ fn product_quality() -> Vec<RequiredCheck> {
     }]
 }
 
+#[test]
+fn independent_producer_uses_the_newest_cross_kind_result() {
+    let mut older_pass = result(10, "product-quality", ACTIONS, true, Some("success"));
+    older_pass.reported_at = Some(at("2026-12-06T05:10:00Z"));
+    let mut newer_failure = result(3, "product-quality", ACTIONS, true, Some("failure"));
+    newer_failure.status = true;
+    newer_failure.suite_id = Some(7);
+    newer_failure.reported_at = Some(at("2026-12-06T05:20:00Z"));
+    let facts = merge_group_stall::GroupFacts {
+        results: vec![older_pass, newer_failure],
+        ..Default::default()
+    };
+    let run = merge_group_stall::GroupRun {
+        id: 22,
+        attempt: None,
+        suite_id: Some(7),
+        workflow_id: Some(8),
+        name: "Missing workflow".to_owned(),
+        path: ".github/workflows/missing.yml".to_owned(),
+        status: "completed".to_owned(),
+        conclusion: None,
+        updated_at: None,
+        url: None,
+    };
+
+    assert!(!merge_group_stall::independent_producer(
+        &run,
+        &facts,
+        &product_quality()
+    ));
+}
+
 /// (Fable 4) A newer re-run of the failed context beats the older failure,
 /// whether it is still going or passed.
 #[test]
