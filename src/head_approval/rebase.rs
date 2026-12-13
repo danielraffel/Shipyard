@@ -602,6 +602,16 @@ mod tests {
     use super::{CarryRecord, carry_entry};
 
     #[test]
+    fn the_default_carry_log_is_under_the_isolated_test_home() {
+        let guards = crate::head_approval::guards_dir().expect("test guards directory");
+        assert!(
+            guards.starts_with(crate::paths::home_dir()),
+            "carry log escaped the test home: {}",
+            guards.display()
+        );
+    }
+
+    #[test]
     fn a_carry_row_says_which_process_wrote_it() {
         let row = carry_entry("o/r", 7, "a", "b", &CarryRecord::default());
         assert!(

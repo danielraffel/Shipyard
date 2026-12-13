@@ -271,4 +271,36 @@ mod tests {
         );
         assert_eq!(run(&work, &["rev-parse", "HEAD"]), start);
     }
+
+    #[test]
+    fn a_fold_that_makes_the_branch_oversize_is_refused_and_rolled_back() {
+        let (_root, work) = repo();
+        run(&work, &["checkout", "--quiet", "-b", "big", "main"]);
+        fs::write(work.join("huge.txt"), "line\n".repeat(1_200)).expect("write");
+        run(&work, &["add", "huge.txt"]);
+        run(&work, &["commit", "--quiet", "-m", "huge change"]);
+        run(&work, &["push", "--quiet", "origin", "big"]);
+        run(&work, &["checkout", "--quiet", "here"]);
+        let start = run(&work, &["rev-parse", "HEAD"]);
+        let config = crate::config::LoadedConfig {
+            data: toml::Table::new(),
+            global_dir: work.join("global"),
+            project_dir: None,
+            local_dir: None,
+            local_overlay_source: crate::config::LocalOverlaySource::None,
+        };
+
+        fold_branches(&work, "main", &["big".to_owned()]).expect("fold");
+        assert_ne!(run(&work, &["rev-parse", "HEAD"]), start, "fold moved HEAD");
+        let error =
+            super::super::enforce_size_after_fold(&config, &work, "main", None, Some(&start))
+                .expect_err("oversize refused");
+        assert!(
+            error.message().contains("removed again"),
+            "{}",
+            error.message()
+        );
+        assert_eq!(run(&work, &["rev-parse", "HEAD"]), start, "rolled back");
+        assert!(!work.join("huge.txt").exists());
+    }
 }

@@ -64,6 +64,9 @@ pub(super) struct PrCommandArgs {
     pub(super) fold: Vec<String>,
     /// Forwarded to `ship`: text appended to the pull request body once.
     pub(super) body_append: Option<String>,
+    /// Advisory pre-review, run after folding and trailer amends so its
+    /// footer names the head that is actually submitted.
+    pub(super) pre_review: Option<super::pre_review::PreReviewRun>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -453,6 +456,11 @@ pub(super) fn pr_command<W: Write>(
         ));
     }
 
+    let fold_start = if args.fold.is_empty() {
+        None
+    } else {
+        Some(git_output(cwd, &["rev-parse", "HEAD"]).map_err(|error| CliFailure::new(2, error))?)
+    };
     if !args.fold.is_empty() {
         let folded = fold::fold_branches(cwd, &args.base, &args.fold)
             .map_err(|error| CliFailure::new(2, format!("--fold: {error}")))?;
@@ -471,6 +479,14 @@ pub(super) fn pr_command<W: Write>(
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
     }
 
+    enforce_size_after_fold(
+        config,
+        cwd,
+        &args.base,
+        args.stacked_on,
+        fold_start.as_deref(),
+    )?;
+
     let trailers = shortcut_trailers(&args);
     if !trailers.is_empty() {
         let added = append_trailers_to_tip(cwd, &trailers)
@@ -479,6 +495,28 @@ pub(super) fn pr_command<W: Write>(
             writeln!(messages, "▸ Added trailer: {trailer}")
                 .map_err(|error| CliFailure::new(1, error.to_string()))?;
         }
+    }
+
+    // The head is final here: folding and tip-trailer amends are done, and no
+    // push, bump, pull request or body edit has happened yet.
+    if let Some(run) = args.pre_review.take() {
+        let result =
+            super::pre_review::run(&run.options, &run.config, cwd, &args.base, &mut messages)
+                .map_err(|error| CliFailure::new(1, error))?;
+        if run.options.enforce && !result.blocking().is_empty() {
+            return Err(CliFailure::new(
+                1,
+                format!(
+                    "pre-review predicts {} blocking finding(s); refusing (--pre-review-enforce)",
+                    result.blocking().len()
+                ),
+            ));
+        }
+        let footer = super::pre_review::footer(&result);
+        args.body_append = Some(match args.body_append.take() {
+            Some(existing) => format!("{footer}\n\n{existing}"),
+            None => footer,
+        });
     }
 
     let repo_root = git_output(cwd, &["rev-parse", "--show-toplevel"])
@@ -1232,7 +1270,7 @@ fn no_patch_file(file: &Value) -> Result<Option<NoPatchFile<'_>>, ()> {
 // The fleet-handbook scripts/pass-runner/review-workspace.py sets these limits.
 // Additions and deletions exclude diff headers and context.
 const REVIEW_LINE_LIMIT: u64 = 4_000;
-const REVIEW_FILE_LIMIT: u64 = 150;
+const REVIEW_FILE_LIMIT: u64 = crate::pr::REVIEW_FILE_LIMIT as u64;
 
 #[derive(Default)]
 pub(super) struct PrCompareCheck {
@@ -1351,6 +1389,35 @@ pub(super) fn check_pr_patches(
         no_patch_check_complete: complete && unclassified == 0,
         size_check_complete: complete && unknown_counts == 0,
         oversize,
+    }
+}
+
+/// Check the size policy on the branch as it will be opened, folds included.
+/// An oversize refusal puts the branch back at `fold_start`, so a refused
+/// `shipyard pr --fold` leaves no commits behind.
+fn enforce_size_after_fold(
+    config: &LoadedConfig,
+    cwd: &Path,
+    base: &str,
+    stacked_on: Option<u64>,
+    fold_start: Option<&str>,
+) -> Result<usize, CliFailure> {
+    match crate::pr::check_pr_size(config, cwd, base, stacked_on) {
+        Ok(count) => Ok(count),
+        Err(error) => {
+            let mut message = error.to_string();
+            if let Some(start) = fold_start {
+                match git_output(cwd, &["reset", "--hard", "--quiet", start]) {
+                    Ok(_) => message.push_str(" The folded commits were removed again."),
+                    Err(reset) => {
+                        message = format!(
+                            "{message} Restoring the pre-fold commit {start} ALSO failed: {reset}"
+                        );
+                    }
+                }
+            }
+            Err(CliFailure::new(2, message))
+        }
     }
 }
 
@@ -1654,6 +1721,7 @@ mod tests {
             explicit_arm: false,
             fold: Vec::new(),
             body_append: None,
+            pre_review: None,
         }
     }
 
@@ -2397,6 +2465,165 @@ exit 0
         let message = git_output(temp.path(), &["log", "-1", "--format=%B"]).expect("message");
         assert!(message.contains("Version-Bump: sdk=skip reason=\"manual\""));
         assert!(!message.contains("Version-Bump: sdk=patch"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_review_runs_on_the_folded_head() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let origin = root.path().join("origin.git");
+        let work = root.path().join("work");
+        git(
+            root.path(),
+            &["init", "--quiet", "--bare", origin.to_str().expect("utf8")],
+        );
+        git(
+            root.path(),
+            &[
+                "clone",
+                "--quiet",
+                origin.to_str().expect("utf8"),
+                work.to_str().expect("utf8"),
+            ],
+        );
+        for (key, value) in [
+            ("user.email", "t@example.test"),
+            ("user.name", "t"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&work, &["config", key, value]);
+        }
+        let commit = |file: &str, subject: &str| {
+            fs::write(work.join(file), "x\n").expect("write");
+            git(&work, &["add", file]);
+            git(&work, &["commit", "--quiet", "-m", subject]);
+        };
+        git(&work, &["checkout", "--quiet", "-b", "main"]);
+        commit("base.txt", "base");
+        git(&work, &["push", "--quiet", "origin", "main"]);
+        git(&work, &["checkout", "--quiet", "-b", "sibling"]);
+        commit("sibling.txt", "sibling feature");
+        git(&work, &["push", "--quiet", "origin", "sibling"]);
+        git(&work, &["checkout", "--quiet", "-b", "here", "main"]);
+        commit("here.txt", "here feature");
+        let before = git_output(&work, &["rev-parse", "HEAD"]).expect("head");
+
+        let seen = root.path().join("head-seen-by-agent");
+        let prompt = root.path().join("prompt.txt");
+        fs::write(&prompt, "review prompt\n").expect("prompt");
+        let args = PrCommandArgs {
+            fold: vec![String::from("sibling")],
+            pre_review: Some(crate::app::pre_review::PreReviewRun {
+                options: crate::app::pre_review::PreReviewOptions {
+                    prompt_path: Some(prompt),
+                    agent: Some(format!(
+                        "cat >/dev/null; git rev-parse HEAD > '{}'; echo 'verdict: APPROVE'",
+                        seen.display()
+                    )),
+                    timeout_secs: 10,
+                    ..Default::default()
+                },
+                config: empty_config(),
+            }),
+            ..pr_args()
+        };
+        let mut output = Vec::new();
+        // Later gates fail in this bare fixture; only the order matters here.
+        let _ = pr_command(
+            args,
+            &empty_config(),
+            &work,
+            &RuntimePaths::current(crate::identity::RuntimeMode::Isolated),
+            false,
+            &mut output,
+        );
+        let folded = git_output(&work, &["rev-parse", "HEAD"]).expect("head");
+        assert_ne!(folded, before, "folding must change the head");
+        assert_eq!(
+            fs::read_to_string(&seen).expect("agent ran").trim(),
+            folded,
+            "pre-review must see the head the pull request will carry"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enforce_refuses_on_blocking_findings_before_anything_is_pushed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let origin = root.path().join("origin.git");
+        let work = root.path().join("work");
+        git(
+            root.path(),
+            &["init", "--quiet", "--bare", origin.to_str().expect("utf8")],
+        );
+        git(
+            root.path(),
+            &[
+                "clone",
+                "--quiet",
+                origin.to_str().expect("utf8"),
+                work.to_str().expect("utf8"),
+            ],
+        );
+        for (key, value) in [
+            ("user.email", "t@example.test"),
+            ("user.name", "t"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&work, &["config", key, value]);
+        }
+        git(&work, &["checkout", "--quiet", "-b", "main"]);
+        fs::write(work.join("base.txt"), "x\n").expect("write");
+        git(&work, &["add", "base.txt"]);
+        git(&work, &["commit", "--quiet", "-m", "base"]);
+        git(&work, &["push", "--quiet", "origin", "main"]);
+        git(&work, &["checkout", "--quiet", "-b", "here"]);
+        fs::write(work.join("here.txt"), "x\n").expect("write");
+        git(&work, &["add", "here.txt"]);
+        git(&work, &["commit", "--quiet", "-m", "here feature"]);
+        let prompt = root.path().join("prompt.txt");
+        fs::write(&prompt, "review prompt\n").expect("prompt");
+        let run_with = |enforce: bool| {
+            let args = PrCommandArgs {
+                pre_review: Some(crate::app::pre_review::PreReviewRun {
+                    options: crate::app::pre_review::PreReviewOptions {
+                        prompt_path: Some(prompt.clone()),
+                        agent: Some(String::from(
+                            "cat >/dev/null; echo 'verdict: HOLD'; echo '- [blocking] a:1 bad'",
+                        )),
+                        timeout_secs: 10,
+                        enforce,
+                        ..Default::default()
+                    },
+                    config: empty_config(),
+                }),
+                ..pr_args()
+            };
+            let mut output = Vec::new();
+            let result = pr_command(
+                args,
+                &empty_config(),
+                &work,
+                &RuntimePaths::current(crate::identity::RuntimeMode::Isolated),
+                false,
+                &mut output,
+            );
+            (result, String::from_utf8_lossy(&output).into_owned())
+        };
+        let (refused, _) = run_with(true);
+        let error = refused.expect_err("enforce must refuse");
+        assert!(error.message.contains("refusing"), "{error:?}");
+        // Report mode gets past the pre-review and on to the later gates.
+        let (_, report_output) = run_with(false);
+        assert!(
+            report_output.contains("pre-review blocking"),
+            "{report_output}"
+        );
+        assert!(
+            report_output.contains("Handing off")
+                || report_output.contains("gate")
+                || !report_output.contains("refusing")
+        );
     }
 
     #[cfg(unix)]

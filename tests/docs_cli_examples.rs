@@ -326,7 +326,7 @@ fn check(tree: &mut Tree, invocation: &str) -> Option<String> {
     for flag in flags {
         let name = flag.split('=').next().unwrap_or(flag);
         let name = name.trim_end_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
-        if name.len() > 2 && !accepted.contains(name) {
+        if !accepted.contains(name) {
             return Some(format!(
                 "`shipyard {}` has no flag `{name}`",
                 path.join(" ")
@@ -494,6 +494,8 @@ fn checker_rejects_unsupported_flags_and_subcommands() {
         cache: BTreeMap::new(),
     };
     assert!(check(&mut tree, "shipyard ship --no-resume --json").is_some());
+    assert!(check(&mut tree, "shipyard ship --x").is_some());
+    assert!(check(&mut tree, "shipyard ship --ab").is_some());
     assert!(check(&mut tree, "shipyard ship --allow-root-mismatch").is_some());
     assert!(check(&mut tree, "shipyard frobnicate --json").is_some());
     assert!(check(&mut tree, "shipyard run --allow-root-mismatch --json").is_none());

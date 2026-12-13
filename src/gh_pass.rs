@@ -45,6 +45,14 @@ struct SiteStats {
 }
 
 #[derive(Default)]
+struct WrapperStats {
+    reads: u64,
+    read_millis: u128,
+    writes: u64,
+    write_millis: u128,
+}
+
+#[derive(Default)]
 struct TransportStats {
     millis: Vec<u64>,
     timeouts: u64,
@@ -63,6 +71,7 @@ struct CostStats {
 #[derive(Default)]
 struct Inner {
     sites: BTreeMap<(ApiKind, String), SiteStats>,
+    wrapper: WrapperStats,
     transports: BTreeMap<&'static str, TransportStats>,
     cost: CostStats,
     cache: HashMap<Vec<String>, String>,
@@ -101,6 +110,19 @@ pub struct SiteReport {
     pub millis: u128,
 }
 
+/// Timing for wrapper calls, split by read and write.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct WrapperTimingReport {
+    /// Read calls.
+    pub reads: u64,
+    /// Total read wall time in seconds.
+    pub read_seconds: u64,
+    /// Write calls.
+    pub writes: u64,
+    /// Total write wall time in seconds.
+    pub write_seconds: u64,
+}
+
 /// What one pass asked GitHub.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct GhPassReport {
@@ -115,6 +137,8 @@ pub struct GhPassReport {
     pub millis: u128,
     /// Per call site, most calls first.
     pub sites: Vec<SiteReport>,
+    /// Timing for calls that went through the ghapp wrapper.
+    pub wrapper: WrapperTimingReport,
     /// Faster reads that were refused and answered by a slower path instead,
     /// by reason. Empty on a healthy pass; a reason that keeps appearing is a
     /// schema change or a persistent failure, not noise.
@@ -250,6 +274,28 @@ impl GhPass {
             let stats = inner.sites.entry(site(args)).or_default();
             stats.calls += 1;
             stats.millis += elapsed.as_millis();
+            let millis = elapsed.as_millis();
+            if crate::github_read::argv::is_read_only(args) {
+                inner.wrapper.reads += 1;
+                inner.wrapper.read_millis += millis;
+            } else {
+                inner.wrapper.writes += 1;
+                inner.wrapper.write_millis += millis;
+            }
+        }
+    }
+
+    /// Count a child that used the trusted native binary, excluding it from wrapper timing.
+    pub(crate) fn record_native(&self, args: &[String], elapsed: Duration) {
+        self.record(args, elapsed);
+        if let Ok(mut inner) = self.inner.lock()
+            && crate::github_read::argv::is_read_only(args)
+        {
+            inner.wrapper.reads = inner.wrapper.reads.saturating_sub(1);
+            inner.wrapper.read_millis = inner
+                .wrapper
+                .read_millis
+                .saturating_sub(elapsed.as_millis());
         }
     }
 
@@ -313,7 +359,16 @@ impl GhPass {
             .collect::<Vec<_>>();
         keys.sort();
         keys.dedup();
-        let mut report = GhPassReport::default();
+        let seconds = |millis: u128| u64::try_from(millis / 1000).unwrap_or(u64::MAX);
+        let mut report = GhPassReport {
+            wrapper: WrapperTimingReport {
+                reads: inner.wrapper.reads,
+                read_seconds: seconds(inner.wrapper.read_millis),
+                writes: inner.wrapper.writes,
+                write_seconds: seconds(inner.wrapper.write_millis),
+            },
+            ..GhPassReport::default()
+        };
         for key in keys {
             let (calls, millis) = inner
                 .sites
@@ -695,6 +750,22 @@ mod tests {
         let counting = GhPass::counting();
         counting.remember(&policy, "[auto_merge]");
         assert_eq!(counting.cached(&policy), None);
+    }
+
+    #[test]
+    fn report_splits_wrapper_read_and_write_timing() {
+        let pass = GhPass::counting();
+        pass.record(
+            &argv(&["api", "repos/o/r/pulls/1"]),
+            Duration::from_millis(1_250),
+        );
+        pass.record(
+            &argv(&["api", "repos/o/r/issues/1/comments", "-f", "body=x"]),
+            Duration::from_millis(2_500),
+        );
+        let wrapper = pass.report().wrapper;
+        assert_eq!((wrapper.reads, wrapper.read_seconds), (1, 1));
+        assert_eq!((wrapper.writes, wrapper.write_seconds), (1, 2));
     }
 
     #[test]
