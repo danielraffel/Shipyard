@@ -474,7 +474,11 @@ mod tests {
             &script,
             &format!("#!/bin/sh\n{}\n", read_script(Some("shipyard"))),
         );
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
         let output = std::process::Command::new(&script)
             .env("HOME", temp.path())
             .env("PATH", path)
