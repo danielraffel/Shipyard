@@ -502,6 +502,7 @@ impl GitHubActions {
     /// A failed pin leaves the wrapper path active.
     #[must_use]
     pub(crate) fn with_native_reads(mut self) -> Self {
+        self.native_reads = false;
         let Ok(mut client) = self.gh.clone() else {
             return self;
         };
@@ -3113,6 +3114,12 @@ exit 2
         assert!(
             !actions.native_reads,
             "native routing stays off when the auth pin times out"
+        );
+        let mut sticky = actions;
+        sticky.native_reads = true;
+        assert!(
+            !sticky.with_native_reads().native_reads,
+            "a failed re-pin must clear earlier native routing"
         );
     }
 

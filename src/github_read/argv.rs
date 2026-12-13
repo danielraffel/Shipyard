@@ -73,7 +73,9 @@ pub(crate) fn is_read_only(args: &[String]) -> bool {
                 .find_map(|arg| arg.strip_prefix("query="))
                 .or_else(|| {
                     args.windows(2)
-                        .find(|pair| pair[0] == "-f" || pair[0] == "--field")
+                        .find(|pair| {
+                            matches!(pair[0].as_str(), "-f" | "-F" | "--field" | "--raw-field")
+                        })
                         .and_then(|pair| pair[1].strip_prefix("query="))
                 })
                 .or_else(|| {
