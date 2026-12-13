@@ -130,11 +130,18 @@ pub(crate) fn with_test_state_dir<T>(state_dir: &Path, body: impl FnOnce() -> T)
     result
 }
 
+#[cfg(test)]
 fn current_runtime_paths() -> RuntimePaths {
-    #[cfg(test)]
-    if let Some(state_dir) = TEST_STATE_DIR.with(|slot| slot.borrow().clone()) {
-        return RuntimePaths::current_with_overrides(RuntimeMode::Shipyard, None, Some(state_dir));
+    match TEST_STATE_DIR.with(|slot| slot.borrow().clone()) {
+        Some(state_dir) => {
+            RuntimePaths::current_with_overrides(RuntimeMode::Shipyard, None, Some(state_dir))
+        }
+        None => RuntimePaths::current(RuntimeMode::Shipyard),
     }
+}
+
+#[cfg(not(test))]
+fn current_runtime_paths() -> RuntimePaths {
     RuntimePaths::current(RuntimeMode::Shipyard)
 }
 
