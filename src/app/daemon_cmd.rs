@@ -2067,7 +2067,7 @@ mod stale_daemon_tests {
         // One branch per job: the queue supersedes older jobs on a branch.
         Job::create(
             sha,
-            &format!("feat/{sha}"),
+            format!("feat/{sha}"),
             vec!["mac".to_owned()],
             ValidationMode::Full,
             Priority::Normal,
