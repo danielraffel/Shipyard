@@ -2685,7 +2685,7 @@ def merge_only_carry(repo: str, base: str, approved: str, head: str,
 
     It carries only when every commit on the first-parent chain from ``head``
     back to ``approved`` is a two-parent merge whose merged parent is on
-    ``base``, and every file the pull request
+    ``base`` and inside the newest merged parent, and every file the pull request
     changes has, at ``head``, the same blob and mode it had at ``approved``. A file the
     base also changed since ``approved``, or any binary change in the pull
     request, needs a new verdict: a merge could move or swap content a diff of
@@ -2709,6 +2709,7 @@ def merge_only_carry(repo: str, base: str, approved: str, head: str,
         # back to the approved one; the rest arrived through merged parents.
         sha = head.lower()
         merges = 0
+        newest_merged = None
         while sha != approved.lower():
             merges += 1
             if merges > MAX_CARRY_MERGES:
@@ -2722,13 +2723,37 @@ def merge_only_carry(repo: str, base: str, approved: str, head: str,
             on_base = run_real_gh(["api", f"repos/{repo}/compare/{parents[1]}...{base}"])
             if not isinstance(on_base, dict) or on_base.get("status") not in ("ahead", "identical"):
                 return f"merged parent {parents[1][:12]} is not on {base}"
+            if newest_merged is None:
+                newest_merged = parents[1]
+            else:
+                # The listings below are pinned to the newest merged parent, so
+                # every older one must already be inside it. A newest merge of
+                # an older base commit would otherwise pin both listings to that
+                # old commit, and a head that dropped newer base content would
+                # list the same files as the approved one.
+                covered = run_real_gh(
+                    ["api", f"repos/{repo}/compare/{parents[1]}...{newest_merged}"])
+                if not isinstance(covered, dict) or covered.get("status") not in (
+                        "ahead", "identical"):
+                    return (f"merged parent {parents[1][:12]} is not an ancestor of "
+                            f"{newest_merged[:12]}, the base commit the newest merge brought "
+                            "in; the head needs a new verdict")
             sha = parents[0]
-        before_compare = run_real_gh(["api", f"repos/{repo}/compare/{base}...{approved}"])
-        after_compare = run_real_gh(["api", f"repos/{repo}/compare/{base}...{head}"])
+        # Both listings are taken against the base commit the newest update
+        # merged, not the live base branch: the carry is a fact about the two
+        # heads and must not change while they do not. Once the base absorbs a
+        # commit the pull request also carries (a stacked or sibling pull
+        # request landing), the live branch has two merge bases with the head,
+        # the three-dot listing can pick the other one, and a carried approval
+        # stops carrying with no new push (pulp 13540). Same as
+        # src/head_approval.rs ``merge_only_carry_record``.
+        pin = newest_merged or base
+        before_compare = run_real_gh(["api", f"repos/{repo}/compare/{pin}...{approved}"])
+        after_compare = run_real_gh(["api", f"repos/{repo}/compare/{pin}...{head}"])
         if not isinstance(before_compare, dict) or not isinstance(after_compare, dict):
             return "the pull request's files are unreadable"
-        before = _pr_files(before_compare, f"compare/{base}...{approved[:12]}")
-        after = _pr_files(after_compare, f"compare/{base}...{head[:12]}")
+        before = _pr_files(before_compare, f"compare/{pin[:12]}...{approved[:12]}")
+        after = _pr_files(after_compare, f"compare/{pin[:12]}...{head[:12]}")
         excluded_path = carry_excluded(
             set(before) | set(after) | set(_rename_sources(before_compare).values())
             | set(_rename_sources(after_compare).values()), list(excluded))

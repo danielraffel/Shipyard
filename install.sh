@@ -614,7 +614,9 @@ if [ "${REQUIRE_PROVIDER}" = "1" ]; then
 else
     rm -f "${PROVIDER_DEST}"
 fi
-ln -sf "${DEST}" "${INSTALL_DIR}/${ALIAS_NAME}"
+# Relative, so the alias survives the install directory being moved: fleet
+# update installs into a staging directory and renames it into place.
+ln -sf "${BINARY_NAME}" "${INSTALL_DIR}/${ALIAS_NAME}"
 require_release_identity "${DEST}" "${BINARY_VERSION_NAME}"
 INSTALLED_VERSION="$(smoke_binary_or_repair "${DEST}" "${BINARY_VERSION_NAME}")"
 if [ "${REQUIRE_PROVIDER}" = "1" ]; then

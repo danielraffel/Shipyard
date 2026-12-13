@@ -1130,6 +1130,16 @@ head is not approval: a head that is a GitHub `Merge branch '<base>' into`
 commit gets no carrier action until a reviewer approves that head.
 
 
+The merge-only carry lists the PR's files against the base commit the newest
+update merged, never the live base branch. Against the live branch the answer
+changed with no push: once the base landed a commit the PR also carried (a
+stacked or sibling PR), the branch had two merge bases with the head, the
+three-dot compare picked the other one, and a carried approval flipped to
+`not_exact_head` and drew a full re-review (pulp 13540). Every older merged
+parent on the chain must be an ancestor of (or equal to) that newest one, or
+the carry refuses: a newest merge of an older base commit would pin both
+listings to that old commit and hide a head that dropped newer base content.
+
 Three guardrails bound every carry, in the guard and in `head_approval`:
 - **Excluded paths:** a PR touching `[auto_merge] carry_excluded_paths` never
   carries, and never joins a rollup. The default list is workflows,
@@ -2308,6 +2318,18 @@ during rollout because an already-open reader may still require it. Preserve
 generation count, total bytes, and free disk in each host receipt; any future
 reader-aware garbage collector remains a separately reviewed, dry-run-only
 operation.
+
+A fleet update runs the transaction script of the binary already installed,
+while the wrapper and installer in the new generation come from the target
+release. So a host updating from a release that predates the sibling stamper
+can build a generation with no `verdict-session-stamp` member and no
+`stamper_sha256` or `stamper_mode` keys in its manifest. The `ghapp` wrapper
+follows the manifest: a generation that declares `stamper_sha256` must carry a
+member with that digest, a generation that declares neither key uses the
+shared guards stamper, and a stamper member the manifest does not declare, or
+a missing manifest, is refused. The installer also writes the `sy` alias as a
+relative link, because the update stages into a temporary directory that is
+renamed into place.
 
 Machine-global `token_command[0]` must name the stable public `ghapp`
 trampoline, not a path inside `auth-generations`. To repair a v0.137-era direct
