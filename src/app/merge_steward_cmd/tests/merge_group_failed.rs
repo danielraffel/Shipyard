@@ -847,6 +847,22 @@ fn a_newer_rerun_in_progress_or_passed_beats_an_older_failure() {
     assert!(merge_group_stall::failed_required(&[passed, failed], &product_quality()).is_none());
 }
 
+/// (1996-r4-f1) When both the check run and the commit status of a required
+/// context fail, the status is the one reported, so `vet_failed` refuses
+/// instead of reading only the check run's job log.
+#[test]
+fn a_failing_status_is_chosen_over_a_failing_check_run() {
+    let run = result(20, "product-quality", ACTIONS, true, Some("failure"));
+    let mut status = result(5, "product-quality", ACTIONS, true, Some("failure"));
+    status.status = true;
+    for results in [[run.clone(), status.clone()], [status.clone(), run.clone()]] {
+        let failed = merge_group_stall::failed_required(&results, &product_quality())
+            .expect("a required context failed");
+        assert!(failed.status, "the failing status must be the one judged");
+        assert_eq!(failed.run_id, 5);
+    }
+}
+
 /// (Fable 4) A check of the same name from another app is not the required
 /// context: its failure does not count, and does not hide the rule's pass.
 #[test]

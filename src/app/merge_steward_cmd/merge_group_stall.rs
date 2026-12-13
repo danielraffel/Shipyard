@@ -276,10 +276,14 @@ pub(super) fn failed_required(
 ) -> Option<FailedProducer> {
     required.iter().find_map(|rule| {
         let newest = newest_results(results, rule);
+        // A failing commit status wins over a failing check run: it has no
+        // job log to rule out an environment failure, so `vet_failed` must
+        // see it and refuse rather than read only the check run's job.
         let failed = newest
             .iter()
             .flatten()
-            .find(|result| result_failed(result))?;
+            .filter(|result| result_failed(result))
+            .max_by_key(|result| result.status)?;
         if newest.iter().flatten().any(|result| result_passed(result)) {
             return None;
         }
