@@ -2373,3 +2373,36 @@ fn a_new_page_behind_an_unchanged_one_is_not_missed() {
         "page 2 is read, not hidden by the cached 304"
     );
 }
+
+#[test]
+fn attached_write_flags_are_not_counted_as_reads() {
+    use super::argv::is_read_only;
+    let v = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert!(is_read_only(&v(&["api", "repos/o/r/pulls/1"])));
+    for write in [
+        &["api", "repos/o/r/issues", "--method=POST"][..],
+        &["api", "repos/o/r/issues", "-XPOST"],
+        &["api", "repos/o/r/issues", "--field=a=b"],
+        &["api", "repos/o/r/issues", "--raw-field=a=b"],
+        &["api", "repos/o/r/issues", "-fa=b"],
+        &["api", "repos/o/r/issues", "-Fa=b"],
+        &["api", "repos/o/r/issues", "--input=body.json"],
+    ] {
+        assert!(!is_read_only(&v(write)), "{write:?} is a write");
+    }
+    assert!(is_read_only(&v(&[
+        "api",
+        "graphql",
+        "--raw-field=query=query { viewer { login } }"
+    ])));
+    assert!(!is_read_only(&v(&[
+        "api",
+        "graphql",
+        "--raw-field=query=mutation { x }"
+    ])));
+    assert!(!is_read_only(&v(&[
+        "api",
+        "graphql",
+        "-fquery=mutation { x }"
+    ])));
+}

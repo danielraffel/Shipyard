@@ -505,7 +505,10 @@ impl GitHubActions {
         let Ok(mut client) = self.gh.clone() else {
             return self;
         };
-        if client.pin_command_auth(&self.cwd).is_ok() {
+        if client
+            .pin_command_auth_with_timeout(&self.cwd, NATIVE_READ_AUTH_TIMEOUT)
+            .is_ok()
+        {
             self.gh = Ok(client);
             self.native_reads = true;
         }
@@ -1879,6 +1882,9 @@ impl GitHubActions {
 /// Longest an in-process read may take when its caller set no timeout (a
 /// `gh` child in that position has none at all).
 const INPROC_UNBOUNDED_READ_TIMEOUT: Duration = Duration::from_mins(1);
+/// Bound on the one-time App auth pin that enables native reads, so a wedged
+/// token helper falls back to the wrapper instead of stalling the pass.
+const NATIVE_READ_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Less time than this left after an in-process read hands back is reported
 /// as the timeout it is, rather than starting a `gh` child that cannot finish.
@@ -3070,6 +3076,44 @@ exit 2
             .expect("paginated annotations");
         assert_eq!(annotations.as_array().expect("annotation array").len(), 31);
         assert_eq!(annotations[30]["message"], "spending limit reached");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_reads_stay_off_when_token_helper_wedges() {
+        let temp = TempDir::new().expect("tempdir");
+        let helper = temp.path().join("token-helper");
+        write_executable(&helper, "#!/bin/sh\nexec sleep 60\n");
+        let native = temp.path().join("native-gh");
+        std::fs::copy("/bin/echo", &native).expect("native gh");
+        let wrapper = temp.path().join("ghapp");
+        write_executable(&wrapper, "#!/bin/sh\nprintf '{}\\n'\n");
+        let config = LoadedConfig {
+            data: format!(
+                "[github.auth]\nsource=\"command\"\ntoken_command=[\"{}\"]\nprivileged_gh_binary=\"{}\"\n",
+                helper.display(),
+                native.display()
+            )
+            .parse()
+            .expect("config"),
+            global_dir: temp.path().to_path_buf(),
+            project_dir: None,
+            local_dir: None,
+            local_overlay_source: LocalOverlaySource::None,
+        };
+        let started = std::time::Instant::now();
+        let actions = GitHubActions::from_loaded_config(temp.path(), &config)
+            .with_gh_binary_for_tests(&wrapper)
+            .with_repo_override("o/r")
+            .with_native_reads();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "a wedged token helper must not stall native-read setup"
+        );
+        assert!(
+            !actions.native_reads,
+            "native routing stays off when the auth pin times out"
+        );
     }
 
     #[cfg(unix)]
