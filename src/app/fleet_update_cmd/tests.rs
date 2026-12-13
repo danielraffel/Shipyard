@@ -823,6 +823,16 @@ fn local_plan_preserves_host_class_daemon_context() {
     let lock_release = command.rfind("auth_release_lock").expect("lock release");
     assert_eq!(command.matches("--json daemon refresh").count(), 1);
     assert!(command.contains("--json daemon refresh 9>&-"));
+    // The prune guard refuses non-production modes, but the fleet transaction
+    // publishes generations into the production home store even for an
+    // isolated host class, so the prune must run in production mode.
+    assert!(
+        command
+            .contains("--mode shipyard --global-dir \"$auth_global_dir\" auth generations prune")
+    );
+    assert!(!command.contains(
+        "--mode \"$auth_mode\" --global-dir \"$auth_global_dir\" auth generations prune"
+    ));
     assert!(!command[..committed].contains("--json daemon refresh"));
     assert!(resolver_probe < committed);
     assert!(ghapp_rate_limit < ghapp_viewer);

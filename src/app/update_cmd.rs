@@ -40,6 +40,21 @@ pub(super) fn update_command<W: Write>(
     json: bool,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
+    update_command_in_home(args, mode, cwd, runtime_paths, &home_dir(), json, stdout)
+}
+
+/// `update_command` with the home that owns the auth-generation store named
+/// explicitly, so a test can aim the prune at a temporary store.
+#[allow(clippy::too_many_lines)] // one linear install transaction; each step is a named helper
+fn update_command_in_home<W: Write>(
+    args: &UpdateArgs,
+    mode: RuntimeMode,
+    cwd: &Path,
+    runtime_paths: &RuntimePaths,
+    home: &Path,
+    json: bool,
+    stdout: &mut W,
+) -> Result<ExitCode, CliFailure> {
     let installed = installed_version();
     // Self-update is machine policy, so only the trusted machine-global layer
     // may select credentials or executable paths. A configured auth source is
@@ -124,10 +139,15 @@ pub(super) fn update_command<W: Write>(
         json,
         stdout,
     )?;
+    if applied {
+        verify_installed_version(&installed_binary, &target)?;
+    }
+    // Prune on every non-check update run, including the already-up-to-date
+    // no-op path, so stale generations are collected even with no new release.
+    prune_auth_generations_after_update(mode, home)?;
     if !applied {
         return Ok(ExitCode::SUCCESS);
     }
-    verify_installed_version(&installed_binary, &target)?;
 
     refresh_guards_after_update(&installed_binary, json, stdout)?;
     warn_if_ghapp_generation_lags(args.unattended_fleet, &target, json, stdout)?;
@@ -149,6 +169,16 @@ pub(super) fn update_command<W: Write>(
         })?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn prune_auth_generations_after_update(mode: RuntimeMode, home: &Path) -> Result<(), CliFailure> {
+    // The generation store is production state; isolated runs never touch it.
+    if mode != RuntimeMode::Shipyard {
+        return Ok(());
+    }
+    crate::auth_generation::prune_home_generations(home, false)
+        .map(|_| ())
+        .map_err(|error| CliFailure::new(1, format!("failed to prune auth generations: {error}")))
 }
 
 fn update_install_dir(
@@ -1395,6 +1425,76 @@ mod tests {
             )
             .expect("read-only check"),
             ExitCode::SUCCESS
+        );
+    }
+
+    /// Drives `update_command` end to end on the already-up-to-date path with
+    /// a stub `curl`, and proves it still prunes stale auth generations in
+    /// production mode but never touches the store in isolated mode.
+    #[cfg(unix)]
+    #[test]
+    fn already_up_to_date_update_prunes_only_in_production_mode() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let curl = temp.path().join("curl");
+        write_executable(
+            &curl,
+            &format!(
+                "#!/bin/sh\nprintf '{{\"tag_name\":\"v{}\"}}\\n200'\n",
+                installed_version()
+            ),
+        );
+        let store_home = tempfile::tempdir().expect("store home");
+        let root = store_home
+            .path()
+            .join(".local/share/shipyard/auth-generations");
+        let ids: Vec<PathBuf> = (0..9)
+            .map(|i| root.join(format!("{:064x}", 0xfeed_0000_u64 + i)))
+            .collect();
+        let run = |mode: RuntimeMode| {
+            let runtime_paths = RuntimePaths::current_with_overrides(
+                mode,
+                Some(temp.path().join("config")),
+                Some(temp.path().join("state")),
+            );
+            let args = UpdateArgs {
+                check: false,
+                to: None,
+                dry_run: false,
+                refresh_daemon: false,
+                unattended_fleet: false,
+                install_script_url: None,
+                releases_api_base: Some("https://stub.invalid/releases".to_owned()),
+                curl_bin: Some(curl.clone()),
+                shell_bin: Some(PathBuf::from("/bin/sh")),
+            };
+            let mut out = Vec::new();
+            update_command_in_home(
+                &args,
+                mode,
+                temp.path(),
+                &runtime_paths,
+                store_home.path(),
+                false,
+                &mut out,
+            )
+            .expect("no-op update");
+            assert!(String::from_utf8_lossy(&out).contains("no update applied"));
+        };
+        for id in &ids {
+            std::fs::create_dir_all(id).expect("generation");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        run(RuntimeMode::Isolated);
+        assert!(
+            ids.iter().all(|id| id.exists()),
+            "isolated mode must not prune"
+        );
+
+        run(RuntimeMode::Shipyard);
+        assert!(
+            ids.iter().any(|id| !id.exists()),
+            "production no-op update must prune stale generations"
         );
     }
 

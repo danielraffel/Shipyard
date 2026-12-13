@@ -13,6 +13,7 @@ shipyard auth doctor           # show Shipyard's configured GitHub auth source
 shipyard doctor --rate-limit --repo OWNER/REPO  # resolve auth for an exact repo
 shipyard auth doctor --repo OWNER/REPO          # same override, auth-only
 shipyard auth export --output shipyard-auth.toml        # export non-secret auth config
+shipyard auth generations prune --dry-run              # list old ghapp generations
 shipyard auth import shipyard-auth.toml --scope local   # import auth config locally
 shipyard targets               # show targets + reachability
 shipyard targets add <name>    # interactively add a new target
