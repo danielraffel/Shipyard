@@ -471,7 +471,13 @@ fn runner_command_with_actions<W: Write>(
             cwd,
             mode,
             runtime_paths,
-            &actions.clone().with_native_reads(),
+            &actions
+                .clone()
+                .with_inproc_reads(crate::github_read::for_steward(
+                    config,
+                    &runtime_paths.state_dir,
+                ))
+                .with_native_reads(),
             json,
             stdout,
         ),

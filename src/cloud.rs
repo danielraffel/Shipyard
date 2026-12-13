@@ -3127,6 +3127,24 @@ privileged_gh_binary=\"{}\"
             read_command.get_program(),
             native.canonicalize().expect("native path")
         );
+        let second_read = actions
+            .prepare_gh_command(&["api".into(), "repos/o/r/pulls/2".into()])
+            .expect("second native read");
+        assert_eq!(second_read.get_program(), read_command.get_program());
+        let mutation = actions
+            .prepare_gh_command(&[
+                "api".into(),
+                "graphql".into(),
+                "-f".into(),
+                "query=mutation { addStar(input: {starrableId: \"x\"}) { clientMutationId } }"
+                    .into(),
+            ])
+            .expect("mutation command");
+        assert_ne!(
+            mutation.get_program(),
+            read_command.get_program(),
+            "a graphql mutation must stay on the wrapper"
+        );
         actions
             .run_gh(&[
                 "api".into(),
