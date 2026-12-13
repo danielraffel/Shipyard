@@ -344,6 +344,8 @@ pub struct GitHubActions {
     /// Reads this client may answer in process instead of spawning `gh`
     /// ([`crate::github_read`]). Writes never use it.
     inproc: Option<crate::github_read::InprocReads>,
+    /// Route classified steward reads through the trusted native gh binary.
+    native_reads: bool,
 }
 
 impl PartialEq for GitHubActions {
@@ -376,6 +378,7 @@ impl GitHubActions {
             read_cache: None,
             pass: None,
             inproc: None,
+            native_reads: false,
         }
     }
 
@@ -394,6 +397,7 @@ impl GitHubActions {
             read_cache: None,
             pass: None,
             inproc: None,
+            native_reads: false,
         }
     }
 
@@ -459,6 +463,7 @@ impl GitHubActions {
             read_cache: None,
             pass: None,
             inproc: None,
+            native_reads: false,
         }
         .with_gh_binary_for_tests(gh_binary)
     }
@@ -478,6 +483,7 @@ impl GitHubActions {
             read_cache: None,
             pass: None,
             inproc: None,
+            native_reads: false,
         }
     }
 
@@ -489,6 +495,20 @@ impl GitHubActions {
         reads: Option<crate::github_read::InprocReads>,
     ) -> Self {
         self.inproc = reads;
+        self
+    }
+
+    /// Enable native gh for classified reads after pinning App auth once.
+    /// A failed pin leaves the wrapper path active.
+    #[must_use]
+    pub(crate) fn with_native_reads(mut self) -> Self {
+        let Ok(mut client) = self.gh.clone() else {
+            return self;
+        };
+        if client.pin_command_auth(&self.cwd).is_ok() {
+            self.gh = Ok(client);
+            self.native_reads = true;
+        }
         self
     }
 
@@ -1305,7 +1325,13 @@ impl GitHubActions {
 
     fn record_pass_call(&self, args: &[String], started: Instant) {
         if let Some(pass) = self.pass.as_deref() {
-            pass.record(args, started.elapsed());
+            if self.native_reads
+                && crate::github_read::argv::classify(args, self.repo_override.as_deref()).is_some()
+            {
+                pass.record_native(args, started.elapsed());
+            } else {
+                pass.record(args, started.elapsed());
+            }
         }
     }
 
@@ -1799,9 +1825,17 @@ impl GitHubActions {
             .as_ref()
             .map_err(|error| GitHubError::new(error.clone()))?;
         let routed = target_repo(args).and_then(|slug| client.routed_for_target(&slug));
-        routed
-            .as_ref()
-            .unwrap_or(client)
+        let selected = routed.as_ref().unwrap_or(client);
+        if self.native_reads
+            && crate::github_read::argv::classify(args, self.repo_override.as_deref()).is_some()
+        {
+            if let Ok(command) =
+                selected.prepare_privileged_command(&self.cwd, GhSupervision::Unsupervised)
+            {
+                return Ok(command);
+            }
+        }
+        selected
             .prepare_command(
                 &self.cwd,
                 self.gh_binary_override.as_deref(),
@@ -1821,9 +1855,19 @@ impl GitHubActions {
             .as_ref()
             .map_err(|error| GitHubError::new(error.clone()))?;
         let routed = target_repo(args).and_then(|slug| client.routed_for_target(&slug));
-        routed
-            .as_ref()
-            .unwrap_or(client)
+        let selected = routed.as_ref().unwrap_or(client);
+        if self.native_reads
+            && crate::github_read::argv::classify(args, self.repo_override.as_deref()).is_some()
+        {
+            if let Ok(command) = selected.prepare_privileged_command_with_auth_timeout(
+                &self.cwd,
+                GhSupervision::Unsupervised,
+                timeout,
+            ) {
+                return Ok(command);
+            }
+        }
+        selected
             .prepare_command_with_auth_timeout(
                 &self.cwd,
                 self.gh_binary_override.as_deref(),
@@ -3029,6 +3073,78 @@ exit 2
             .expect("paginated annotations");
         assert_eq!(annotations.as_array().expect("annotation array").len(), 31);
         assert_eq!(annotations[30]["message"], "spending limit reached");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_reads_use_trusted_gh_and_writes_keep_wrapper() {
+        let temp = TempDir::new().expect("tempdir");
+        let helper = temp.path().join("token-helper");
+        let helper_count = temp.path().join("helper-count");
+        write_executable(
+            &helper,
+            &format!(
+                "#!/bin/sh\nprintf x >> '{}'\nprintf '{{\"token\":\"ghs_tick\",\"kind\":\"github-app-installation\",\"expires_at\":\"2099-01-01T00:00:00Z\"}}'\n",
+                helper_count.display()
+            ),
+        );
+        let native = temp.path().join("native-gh");
+        std::fs::copy("/bin/echo", &native).expect("native gh");
+        let wrapper = temp.path().join("ghapp");
+        let wrapper_log = temp.path().join("wrapper.log");
+        write_executable(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\nprintf '%s\n' \"$*\" >> '{}'\nprintf '{{}}\n'",
+                wrapper_log.display()
+            ),
+        );
+        let config = LoadedConfig {
+            data: format!(
+                "[github.auth]
+source=\"command\"
+token_command=[\"{}\"]
+privileged_gh_binary=\"{}\"
+",
+                helper.display(),
+                native.display()
+            )
+            .parse()
+            .expect("config"),
+            global_dir: temp.path().to_path_buf(),
+            project_dir: None,
+            local_dir: None,
+            local_overlay_source: LocalOverlaySource::None,
+        };
+        let actions = GitHubActions::from_loaded_config(temp.path(), &config)
+            .with_gh_binary_for_tests(&wrapper)
+            .with_repo_override("o/r")
+            .with_native_reads();
+        let read_command = actions
+            .prepare_gh_command(&["api".into(), "repos/o/r/pulls/1".into()])
+            .expect("native read command");
+        assert_eq!(
+            read_command.get_program(),
+            native.canonicalize().expect("native path")
+        );
+        actions
+            .run_gh(&[
+                "api".into(),
+                "repos/o/r/issues/1/comments".into(),
+                "-f".into(),
+                "body=note".into(),
+            ])
+            .expect("write");
+        assert_eq!(
+            std::fs::read_to_string(wrapper_log).expect("wrapper log"),
+            "api repos/o/r/issues/1/comments -f body=note\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(helper_count)
+                .expect("helper count")
+                .len(),
+            1
+        );
     }
 
     #[cfg(unix)]

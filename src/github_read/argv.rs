@@ -61,6 +61,33 @@ pub(crate) fn classify(args: &[String], scope_repo: Option<&str>) -> Option<Clas
     classify_with(args, scope_repo, Program::parse_allowed)
 }
 
+/// Whether argv is a read-only GitHub request, independent of repository scope.
+pub(crate) fn is_read_only(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("pr") => {
+            args.get(1).map(String::as_str) == Some("view") && args.iter().any(|a| a == "--json")
+        }
+        Some("api") if args.get(1).map(String::as_str) == Some("graphql") => {
+            let query = args
+                .iter()
+                .find_map(|arg| arg.strip_prefix("query="))
+                .or_else(|| {
+                    args.windows(2)
+                        .find(|pair| pair[0] == "-f" || pair[0] == "--field")
+                        .and_then(|pair| pair[1].strip_prefix("query="))
+                });
+            query.is_some_and(|query| !query.to_ascii_lowercase().contains("mutation"))
+        }
+        Some("api") => !args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "-X" | "--method" | "-f" | "--raw-field" | "-F" | "--field" | "--input"
+            )
+        }),
+        _ => false,
+    }
+}
+
 /// [`classify`] with its own rule for which `--jq` filters may be parsed.
 pub(crate) fn classify_with(
     args: &[String],
