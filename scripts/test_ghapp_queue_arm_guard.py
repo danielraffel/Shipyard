@@ -3461,6 +3461,32 @@ class ReviewBeforeArm(unittest.TestCase):
         result = self.land(history, head)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_a_newest_merge_of_an_older_base_commit_needs_a_new_verdict(self) -> None:
+        # The newest merge merges the base commit the pull request forked from,
+        # older than what an earlier merge brought in, and keeps the approved
+        # tree: the head drops other.txt, which the base added. Listed against
+        # that old commit, the approved head and this one change the same file.
+        history = CarryHistory(self.root / "repo")
+        fork = history.git("rev-parse", "main~1")
+        honest = history.merge()
+        tree = history.git("rev-parse", f"{history.approved}^{{tree}}")
+        head = history.git("commit-tree", tree, "-p", honest, "-p", fork, "-m", "Merge main")
+        self.assertNotIn("other.txt", history.git("ls-tree", "--name-only", head))
+        result = self.land(history, head)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"merged parent {history.git('rev-parse', 'main')[:12]} is not an "
+                      f"ancestor of {fork[:12]}", result.stderr)
+
+    def test_sequential_merges_of_newer_base_commits_carry(self) -> None:
+        history = CarryHistory(self.root / "repo")
+        history.merge()
+        history.on_base(lambda: history.append("other.txt", "newer\n"))
+        head = history.merge_again()
+        self.assertEqual(len(history.git("rev-list", "--first-parent",
+                                         f"{history.approved}..{head}").split()), 2)
+        result = self.land(history, head)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_a_merge_that_moves_the_prs_guard_line_needs_a_new_verdict(self) -> None:
         history = CarryHistory(self.root / "repo")
         head = history.merge(edit=lambda: history.move_guard_line(49))

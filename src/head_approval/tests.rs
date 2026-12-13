@@ -4308,6 +4308,54 @@ fn a_merge_carry_holds_after_the_base_lands_a_commit_the_pr_shares() {
     );
 }
 
+/// The newest merge merges the base commit the pull request forked from, older
+/// than what an earlier merge brought in, and keeps the approved tree: the head
+/// drops other.txt, which the base added. Listed against that old commit, the
+/// approved head and this one change the same file, so the walk must refuse.
+#[test]
+fn a_newest_merge_of_an_older_base_commit_needs_a_new_verdict() {
+    let history = History::new(false);
+    let fork = history.git(&["rev-parse", "main~1"]);
+    let newer = history.git(&["rev-parse", "main"]);
+    let honest = history.merge(|_| {});
+    let tree = history.git(&["rev-parse", &format!("{}^{{tree}}", history.approved)]);
+    let head = history.git(&[
+        "commit-tree",
+        &tree,
+        "-p",
+        &honest,
+        "-p",
+        &fork,
+        "-m",
+        "Merge main",
+    ]);
+    assert!(
+        !history
+            .git(&["ls-tree", "--name-only", &head])
+            .contains("other.txt")
+    );
+    let excluded = super::ApprovalPolicy::default().carry_excluded_paths();
+    let refused = history.carry_record(&head, &excluded).expect_err("refused");
+    let expected = format!(
+        "merged parent {} is not an ancestor of {}",
+        &newer[..12],
+        &fork[..12]
+    );
+    assert!(refused.contains(&expected), "{refused}");
+}
+
+#[test]
+fn sequential_merges_of_newer_base_commits_carry() {
+    let history = History::new(false);
+    history.merge(|_| {});
+    let head = history.merge_again(0);
+    let excluded = super::ApprovalPolicy::default().carry_excluded_paths();
+    assert_eq!(
+        history.carry_record(&head, &excluded).map(|c| c.merges),
+        Ok(2)
+    );
+}
+
 #[test]
 fn an_approval_carries_across_at_most_three_base_merges() {
     let history = History::new(false);

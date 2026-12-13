@@ -4104,7 +4104,27 @@ fn first_parent_merges(
         if !matches!(on_base.trim(), "ahead" | "identical") {
             return Err(format!("merged parent {} is not on {base}", short(merged)));
         }
-        if newest_merged.is_none() {
+        if let Some(pin) = &newest_merged {
+            // The listings are pinned to the newest merged parent, so every
+            // older one must already be inside it. A newest merge of an older
+            // base commit would otherwise pin both listings to that old commit,
+            // and a head that dropped newer base content would list the same
+            // files as the approved one.
+            let covered = run_gh(&[
+                "api".to_owned(),
+                format!("repos/{repo}/compare/{merged}...{pin}"),
+                "--jq".to_owned(),
+                ".status".to_owned(),
+            ])?;
+            if !matches!(covered.trim(), "ahead" | "identical") {
+                return Err(format!(
+                    "merged parent {} is not an ancestor of {}, the base commit the newest \
+                     merge brought in; the head needs a new verdict",
+                    short(merged),
+                    short(pin)
+                ));
+            }
+        } else {
             newest_merged = Some(merged.clone());
         }
         sha.clone_from(first);
