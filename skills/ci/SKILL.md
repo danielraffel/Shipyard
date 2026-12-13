@@ -310,7 +310,9 @@ do not count). Over 400 counted lines it warns with the measured first-review HO
 counted lines, or over the reviewer packet's 150 changed files, it exits 2 and opens nothing: the
 reviewer withholds a verdict it cannot post. Split into a stack with `--stacked-on <pr>`; each slice
 is judged alone. Only `[pr.size] exempt_repositories`, `warn_threshold` and `refuse_threshold` in
-config change this; no flag or environment variable bypasses it. `shipyard pr-size` runs the check alone.
+config change this; no flag or environment variable bypasses it. The policy is read from the machine-global
+config and `.shipyard/config.toml` as committed at `origin/<base>`, never from the branch's own copy or the
+local overlay, so a PR cannot loosen the limit it is measured by. `shipyard pr-size` runs the check alone.
 
 ## `shipyard pr` suggests folding same-session siblings
 

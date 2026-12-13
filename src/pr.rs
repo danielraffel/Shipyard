@@ -8,8 +8,9 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::config::LoadedConfig;
+use crate::config::{LoadedConfig, ProjectLayerSource};
 use crate::gh::{GhAuthPolicy, GhClient, GhSupervision};
+use crate::identity::RuntimeMode;
 
 /// GitHub pull request metadata needed by ship orchestration.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -84,7 +85,38 @@ impl Default for PrSizePolicy {
 }
 
 impl PrSizePolicy {
-    /// Load the policy from `[pr.size]`, applying safe defaults.
+    /// Load the policy from sources the pull request cannot edit: the machine-global
+    /// configuration and the tracked project file as committed at `origin/<base>`.
+    /// The working tree's project file and the local overlay are never read, so a
+    /// branch cannot widen `exclude_globs`, raise a threshold or exempt its repository
+    /// in the same change it is measured on. A base without the file, or one that
+    /// cannot be read, gets the machine-global layer and defaults.
+    pub fn from_base_ref(config: &LoadedConfig, cwd: &Path, base: &str) -> Result<Self, PrError> {
+        let mut trusted = config.clone();
+        trusted.local_dir = None;
+        // Both runtime modes track the project file in the same directory.
+        let (layered, source) = trusted.with_project_layer_at_ref(
+            RuntimeMode::Shipyard,
+            cwd,
+            &format!("origin/{base}"),
+        );
+        let layered = match source {
+            ProjectLayerSource::GitRef(_) => layered,
+            ProjectLayerSource::WorkingTreeFallback { .. } => {
+                LoadedConfig::load_machine_global_from_dir(config.global_dir.clone())
+                    .map_err(|error| PrError::new(error.to_string()))?
+            }
+        };
+        if config.get("pr.size") != layered.get("pr.size") {
+            eprintln!(
+                "warning: [pr.size] in this checkout differs from origin/{base}; the size policy is read from origin/{base} and the machine-global config only"
+            );
+        }
+        Self::from_config(&layered)
+    }
+
+    /// Load the policy from `[pr.size]` of an already-resolved configuration,
+    /// applying safe defaults.
     pub fn from_config(config: &LoadedConfig) -> Result<Self, PrError> {
         let mut policy = Self::default();
         let Some(table) = config.get("pr.size").and_then(toml::Value::as_table) else {
@@ -155,8 +187,8 @@ pub fn check_pr_size(
     base: &str,
     stack_base: Option<u64>,
 ) -> Result<usize, PrError> {
-    let policy = PrSizePolicy::from_config(config)?;
     refresh_base(cwd, base);
+    let policy = PrSizePolicy::from_base_ref(config, cwd, base)?;
     let count = changed_line_count_with_policy(cwd, base, &policy)?;
     let exempt = repo_slug(cwd).is_ok_and(|repo| {
         policy
@@ -371,7 +403,7 @@ fn size_guidance(_body: &str, count: Option<usize>) -> String {
         |n| n.to_string(),
     );
     let note = format!(
-        "\n\n## PR size\n\nChanged lines (excluding generated files, lockfiles, fixtures, and version files): **{shown}**.\n\n{SIZE_RULE}"
+        "\n\n## PR size\n\nChanged lines (excluding generated files, lockfiles, vendored paths, fixtures, version files, and the base configuration's `exclude_globs`): **{shown}**.\n\n{SIZE_RULE}"
     );
     note
 }
@@ -684,7 +716,7 @@ pub fn create_pr(
     title: &str,
     body: &str,
 ) -> Result<PrInfo, PrError> {
-    let policy = PrSizePolicy::from_config(config)?;
+    let policy = PrSizePolicy::from_base_ref(config, cwd, base)?;
     let count = changed_line_count_with_policy(cwd, base, &policy).ok();
     let body = format!("{body}{}", size_guidance(body, count));
     match count {
@@ -1667,6 +1699,10 @@ mod tests {
         run(&["config", "user.name", "t"]);
         run(&["config", "commit.gpgsign", "false"]);
         std::fs::write(dir.path().join("README"), "base\n").unwrap();
+        if !config_toml.is_empty() {
+            std::fs::create_dir_all(dir.path().join(".shipyard")).unwrap();
+            std::fs::write(dir.path().join(".shipyard/config.toml"), config_toml).unwrap();
+        }
         run(&["add", "."]);
         run(&["commit", "-qm", "base"]);
         run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
@@ -1794,6 +1830,72 @@ mod tests {
         git_in(dir.path(), &["commit", "-qm", "change"]);
         let count = super::changed_line_count(dir.path(), "main").unwrap();
         assert_eq!(count, 1_502, "big.rs counts, out.rs does not");
+    }
+
+    /// The checkout's config as the pull request would leave it: `pr_edit` replaces the
+    /// project file in a commit on the branch, and the loaded configuration carries it.
+    fn edit_config_on_branch(
+        dir: &std::path::Path,
+        config: &mut crate::config::LoadedConfig,
+        pr_edit: &str,
+    ) {
+        std::fs::create_dir_all(dir.join(".shipyard")).unwrap();
+        std::fs::write(dir.join(".shipyard/config.toml"), pr_edit).unwrap();
+        git_in(dir, &["add", "."]);
+        git_in(dir, &["commit", "-qm", "weaken the size policy"]);
+        config.data = pr_edit.parse::<toml::Table>().unwrap();
+        config.project_dir = Some(dir.join(".shipyard"));
+    }
+
+    #[test]
+    fn a_branch_cannot_weaken_the_size_policy_it_is_measured_by() {
+        let base = "[pr.size]\nwarn_threshold = 50\nrefuse_threshold = 200\n";
+        for weakened in [
+            "[pr.size]\nexclude_globs = [\"**/*\"]\n",
+            "[pr.size]\nwarn_threshold = 50\nrefuse_threshold = 100000\n",
+            "[pr.size]\nexempt_repositories = [\"o/r\"]\n",
+        ] {
+            let (dir, mut config) = size_repo(&[("src/a.rs", 250)], base);
+            git_in(
+                dir.path(),
+                &["remote", "add", "origin", "git@github.com:o/r.git"],
+            );
+            edit_config_on_branch(dir.path(), &mut config, weakened);
+            let error = super::check_pr_size(&config, dir.path(), "main", None).unwrap_err();
+            assert!(
+                error.to_string().contains("counted changed lines"),
+                "{weakened}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_overlay_cannot_weaken_the_size_policy() {
+        let base = "[pr.size]\nwarn_threshold = 50\nrefuse_threshold = 200\n";
+        let (dir, mut config) = size_repo(&[("src/a.rs", 250)], base);
+        let overlay = dir.path().join(".shipyard.local");
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::write(
+            overlay.join("config.toml"),
+            "[pr.size]\nrefuse_threshold = 100000\n",
+        )
+        .unwrap();
+        config.local_dir = Some(overlay);
+        config.data = "[pr.size]\nwarn_threshold = 50\nrefuse_threshold = 100000\n"
+            .parse::<toml::Table>()
+            .unwrap();
+        assert!(super::check_pr_size(&config, dir.path(), "main", None).is_err());
+    }
+
+    #[test]
+    fn the_base_policy_applies_when_the_checkout_has_no_project_file() {
+        let base = "[pr.size]\nwarn_threshold = 50\nrefuse_threshold = 200\n";
+        let (dir, mut config) = size_repo(&[("src/a.rs", 250)], base);
+        git_in(dir.path(), &["rm", "-q", ".shipyard/config.toml"]);
+        git_in(dir.path(), &["commit", "-qm", "drop the project file"]);
+        config.data = toml::Table::new();
+        config.project_dir = None;
+        assert!(super::check_pr_size(&config, dir.path(), "main", None).is_err());
     }
 
     #[test]
