@@ -76,6 +76,13 @@ pub(super) fn status_command<W: Write>(
                     .collect(),
             ),
         );
+        if let Some(entry) = crate::doctor::ghapp_generation_status_entry() {
+            data.insert(
+                "ghapp_generation".to_owned(),
+                serde_json::to_value(entry)
+                    .map_err(|error| CliFailure::new(1, error.to_string()))?,
+            );
+        }
         write_json_envelope(stdout, "status", data)
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
     } else {
@@ -87,6 +94,20 @@ pub(super) fn status_command<W: Write>(
             &targets,
             &orphaned,
         )?;
+        if let Some(entry) = crate::doctor::ghapp_generation_status_entry()
+            && !entry.ok
+        {
+            writeln!(
+                stdout,
+                "WARNING: {}",
+                entry
+                    .detail
+                    .as_deref()
+                    .or(entry.error.as_deref())
+                    .unwrap_or("ghapp wrapper generation is unavailable")
+            )
+            .map_err(|error| CliFailure::new(1, error.to_string()))?;
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
