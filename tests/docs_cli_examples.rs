@@ -18,18 +18,30 @@ const EXCLUDED_FILES: &[&str] = &[
     "docs/ship-state-machine.md",
 ];
 
-/// Invocations that are placeholders or deliberately fictional. Matched as an
-/// exact trimmed invocation prefix.
-const ALLOWED_PREFIXES: &[&str] = &[
+/// Invocations that are placeholders or deliberately fictional. An entry
+/// matches the whole trimmed invocation; the second field is true only for
+/// quoted output lines that carry a bracketed payload (`shipyard milestone
+/// [...]`). Anything else after the entry, such as another word or a flag, is
+/// checked like any other invocation.
+const ALLOWED_INVOCATIONS: &[(&str, bool)] = &[
     // Output lines and error text quoted in prose, not commands.
-    "shipyard is not on PATH",
-    "shipyard internal",
-    "shipyard milestone",
-    "shipyard terminal",
+    ("shipyard is not on PATH", false),
+    ("shipyard internal", false),
+    ("shipyard milestone", true),
+    ("shipyard terminal", true),
     // Subcommands the docs name only to say they were removed.
-    "shipyard rollup",
-    "shipyard train",
+    ("shipyard rollup", false),
+    ("shipyard train", false),
 ];
+
+fn is_allowed_invocation(invocation: &str) -> bool {
+    let invocation = invocation.trim();
+    ALLOWED_INVOCATIONS.iter().any(|(entry, bracketed_tail)| {
+        invocation
+            .strip_prefix(entry)
+            .is_some_and(|tail| tail.is_empty() || (*bracketed_tail && tail.starts_with(" [")))
+    })
+}
 
 /// Root options that take a value, so the value is not read as a subcommand.
 const VALUE_FLAGS: &[&str] = &["--mode", "--global-dir", "--state-dir"];
@@ -47,6 +59,12 @@ fn help(path: &[String]) -> String {
         .arg("--help")
         .output()
         .expect("run shipyard --help");
+    assert!(
+        out.status.success(),
+        "`shipyard {} --help` failed, so the CLI oracle is unusable: {}",
+        path.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
@@ -156,10 +174,7 @@ fn find_word(hay: &str, word: &str) -> Option<usize> {
 }
 
 fn check(tree: &mut Tree, invocation: &str) -> Option<String> {
-    if ALLOWED_PREFIXES
-        .iter()
-        .any(|a| invocation.trim().starts_with(a))
-    {
+    if is_allowed_invocation(invocation) {
         return None;
     }
     let invocation = invocation.split("...").next().unwrap_or(invocation);
@@ -223,14 +238,20 @@ fn check(tree: &mut Tree, invocation: &str) -> Option<String> {
     None
 }
 
+/// Gather every `.md` below `rel`. An unreadable directory or entry panics:
+/// a docs tree this test cannot walk must fail the check, not shrink it.
 fn collect(root: &Path, rel: &str, out: &mut Vec<PathBuf>) {
     let dir = root.join(rel);
-    let Ok(read) = std::fs::read_dir(&dir) else {
-        return;
-    };
-    for entry in read.flatten() {
+    let read = std::fs::read_dir(&dir)
+        .unwrap_or_else(|error| panic!("cannot read docs directory {}: {error}", dir.display()));
+    for entry in read {
+        let entry = entry
+            .unwrap_or_else(|error| panic!("cannot read an entry of {}: {error}", dir.display()));
         let p = entry.path();
-        if p.is_dir() {
+        let kind = entry
+            .file_type()
+            .unwrap_or_else(|error| panic!("cannot stat {}: {error}", p.display()));
+        if kind.is_dir() {
             collect(root, &p.strip_prefix(root).unwrap().to_string_lossy(), out);
         } else if p.extension().is_some_and(|e| e == "md") {
             out.push(p);
@@ -260,14 +281,20 @@ fn scan(root: &Path, files: &[PathBuf]) -> Vec<String> {
     };
     let mut problems = Vec::new();
     for file in files {
-        let Ok(text) = std::fs::read_to_string(file) else {
-            continue;
-        };
         let rel = file
             .strip_prefix(root)
             .unwrap_or(file)
             .display()
             .to_string();
+        let text = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(error) => {
+                problems.push(format!(
+                    "{rel}: unreadable doc, so it was not checked: {error}"
+                ));
+                continue;
+            }
+        };
         let mut fence = false;
         for (n, line) in text.lines().enumerate() {
             if line.trim_start().starts_with("```") {
@@ -320,24 +347,35 @@ const RETIRED_CLAIMS: &[&str] = &[
     "no `shipyard config` or `shipyard targets`",
 ];
 
-#[test]
-fn shipped_docs_make_no_retired_claims() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+/// Retired claims found in `files`, plus one entry per file that could not be
+/// read, so an unreadable doc fails the check instead of passing it.
+fn retired_claim_hits(root: &Path, files: &[PathBuf]) -> Vec<String> {
     let mut hits = Vec::new();
-    for file in doc_files(root) {
-        let Ok(text) = std::fs::read_to_string(&file) else {
-            continue;
+    for file in files {
+        let rel = file.strip_prefix(root).unwrap_or(file).display();
+        let text = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(error) => {
+                hits.push(format!(
+                    "{rel}: unreadable doc, so it was not checked: {error}"
+                ));
+                continue;
+            }
         };
         let lower = text.to_lowercase();
         for claim in RETIRED_CLAIMS {
             if lower.contains(&claim.to_lowercase()) {
-                hits.push(format!(
-                    "{}: {claim}",
-                    file.strip_prefix(root).unwrap().display()
-                ));
+                hits.push(format!("{rel}: {claim}"));
             }
         }
     }
+    hits
+}
+
+#[test]
+fn shipped_docs_make_no_retired_claims() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let hits = retired_claim_hits(root, &doc_files(root));
     assert!(
         hits.is_empty(),
         "retired claims remain:\n{}",
@@ -373,4 +411,66 @@ fn checker_flags_stale_claims_in_a_fixture_doc() {
     let problems = scan(&dir, &[doc]);
     std::fs::remove_dir_all(&dir).ok();
     assert_eq!(problems.len(), 2, "{problems:?}");
+}
+
+#[test]
+fn an_allowlisted_prefix_does_not_exempt_a_longer_command() {
+    let mut tree = Tree {
+        cache: BTreeMap::new(),
+    };
+    for allowed in [
+        "shipyard train",
+        "shipyard rollup",
+        "shipyard internal",
+        "shipyard is not on PATH",
+        "shipyard terminal [exit 0]",
+        "shipyard milestone [build]",
+    ] {
+        assert!(is_allowed_invocation(allowed), "{allowed}");
+    }
+    for not_allowed in [
+        "shipyard trainwreck",
+        "shipyard train --stale-flag",
+        "shipyard rollup now",
+        "shipyard internals",
+        "shipyard milestone-x [a]",
+        "shipyard milestone nope",
+    ] {
+        assert!(!is_allowed_invocation(not_allowed), "{not_allowed}");
+    }
+    assert!(check(&mut tree, "shipyard trainwreck").is_some());
+}
+
+#[test]
+fn an_unreadable_doc_is_a_problem_in_both_scans() {
+    let dir = std::env::temp_dir().join(format!("shipyard-docs-unreadable-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    let dangling = dir.join("docs/dangling.md");
+    std::os::unix::fs::symlink(dir.join("docs/missing-target.md"), &dangling).unwrap();
+    let files = vec![dangling];
+    let scanned = scan(&dir, &files);
+    let claims = retired_claim_hits(&dir, &files);
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(scanned.len(), 1, "{scanned:?}");
+    assert!(scanned[0].contains("unreadable"), "{scanned:?}");
+    assert_eq!(claims.len(), 1, "{claims:?}");
+    assert!(claims[0].contains("unreadable"), "{claims:?}");
+}
+
+#[test]
+#[should_panic(expected = "cannot read docs directory")]
+fn an_unreadable_docs_directory_is_a_failure() {
+    let mut out = Vec::new();
+    collect(
+        Path::new("/nonexistent-shipyard-docs-root"),
+        "docs",
+        &mut out,
+    );
+}
+
+#[test]
+fn the_shipped_doc_set_is_not_empty() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = doc_files(root);
+    assert!(files.len() > 5, "doc walk found only {} files", files.len());
 }
