@@ -5281,3 +5281,209 @@ fn full_object_id_markers_accept_sha256_and_reject_sha1_prefixes() {
     assert!(super::is_api_sha(&sha256));
     assert!(super::is_api_sha(prefix));
 }
+
+// ---------------------------------------------------------------------------
+// The merge-tree rule of the merge-only carry (the twin of the Python guard's
+// merge_tree_carry).
+// ---------------------------------------------------------------------------
+
+impl History {
+    /// Let the mirror fetch unadvertised commits from this repository.
+    fn serve_commits(&self) {
+        self.git(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        self.git(&["config", "uploadpack.allowFilter", "true"]);
+    }
+
+    /// A base commit that edits guard.c at line 50, far from the guard line
+    /// the pull request adds at line 10.
+    fn base_edits_guard_far(&self) {
+        self.git(&["checkout", "-q", "main"]);
+        let text = self
+            .read("guard.c")
+            .replace("line 50\n", "line 50 from the base\n");
+        self.write("guard.c", text.as_bytes());
+        self.git(&["commit", "-qam", "base edits guard.c"]);
+    }
+
+    /// `carry_record` with the mirror under `mirrors`, fetching from this
+    /// repository (or from `remote`).
+    fn carry_with_mirror(
+        &self,
+        mirrors: &std::path::Path,
+        remote: Option<&str>,
+        head: &str,
+        excluded: &[String],
+    ) -> Result<super::MergeCarry, String> {
+        let path = self.dir.path().to_string_lossy().into_owned();
+        super::merge_tree::with_mirror(mirrors, remote.unwrap_or(&path), || {
+            self.carry_record(head, excluded)
+        })
+    }
+}
+
+fn default_exclusions() -> Vec<String> {
+    super::ApprovalPolicy::default().carry_excluded_paths()
+}
+
+#[test]
+fn a_base_edit_to_a_pr_file_in_another_hunk_carries_by_merge_tree() {
+    let history = History::new(false);
+    history.serve_commits();
+    history.base_edits_guard_far();
+    let head = history.merge(|_| {});
+    // Control: the blob rule alone refuses this head.
+    let refused = history
+        .carry_record(&head, &default_exclusions())
+        .expect_err("the blob rule refuses");
+    assert!(refused.contains("is not the blob approved"), "{refused}");
+    assert!(!refused.contains("merge-tree"), "{refused}");
+    let mirrors = tempfile::tempdir().expect("tempdir");
+    let carried = history
+        .carry_with_mirror(mirrors.path(), None, &head, &default_exclusions())
+        .expect("carries");
+    assert_eq!(carried.rule, "merge-tree");
+    assert_eq!(
+        carried.tree.as_deref(),
+        Some(
+            history
+                .git(&["rev-parse", &format!("{head}^{{tree}}")])
+                .as_str()
+        )
+    );
+    // The mirror already holds the commits: a second proof fetches nothing.
+    let again = history
+        .carry_with_mirror(
+            mirrors.path(),
+            Some("/nonexistent/remote"),
+            &head,
+            &default_exclusions(),
+        )
+        .expect("carries from the mirror");
+    assert_eq!(again.rule, "merge-tree");
+}
+
+#[test]
+fn a_hand_edited_merge_does_not_carry_by_merge_tree() {
+    let history = History::new(false);
+    history.serve_commits();
+    history.base_edits_guard_far();
+    let head = history.merge(|history| {
+        let text = history
+            .read("guard.c")
+            .replace("line 30\n", "line 30\n  grant();\n");
+        history.write("guard.c", text.as_bytes());
+    });
+    let mirrors = tempfile::tempdir().expect("tempdir");
+    let refused = history
+        .carry_with_mirror(mirrors.path(), None, &head, &default_exclusions())
+        .expect_err("refused");
+    assert!(refused.contains("is not git's merge of"), "{refused}");
+}
+
+#[test]
+fn a_conflict_resolution_does_not_carry_by_merge_tree() {
+    let history = History::new(false);
+    history.serve_commits();
+    history.git(&["checkout", "-q", "main"]);
+    let text = history
+        .read("guard.c")
+        .replace("line 10\n", "line 10 from the base\n");
+    history.write("guard.c", text.as_bytes());
+    history.git(&["commit", "-qam", "base edits the guard's neighbour"]);
+    history.git(&["checkout", "-q", "-B", "head", &history.approved]);
+    let conflicted = std::process::Command::new("git")
+        .args(["merge", "-q", "--no-commit", "main"])
+        .current_dir(history.dir.path())
+        .output()
+        .expect("git runs");
+    assert!(
+        !conflicted.status.success(),
+        "the scenario needs a conflict"
+    );
+    // The resolution keeps both sides' lines: exactly what a reviewer of the
+    // two sides would expect, and still not git's merge.
+    let mut lines: Vec<String> = history
+        .git(&["show", "main:guard.c"])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    lines.insert(9, "  if (!authorized) return;".to_owned());
+    history.write("guard.c", (lines.join("\n") + "\n").as_bytes());
+    history.git(&["add", "-A"]);
+    history.git(&["commit", "-qm", "Merge branch 'main' into pr"]);
+    let head = history.git(&["rev-parse", "HEAD"]);
+    let mirrors = tempfile::tempdir().expect("tempdir");
+    let refused = history
+        .carry_with_mirror(mirrors.path(), None, &head, &default_exclusions())
+        .expect_err("refused");
+    assert!(
+        refused.contains("conflicts, so the head resolved a conflict"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_protected_path_does_not_carry_by_merge_tree() {
+    let mut history = History::new(false);
+    history.serve_commits();
+    history.git(&["checkout", "-q", "pr"]);
+    std::fs::create_dir_all(history.dir.path().join(".github/workflows")).expect("mkdir");
+    history.write(".github/workflows/ci.yml", b"on: push\n");
+    history.git(&["add", "-A"]);
+    history.git(&["commit", "-qm", "pr: workflow"]);
+    history.approved = history.git(&["rev-parse", "HEAD"]);
+    history.base_edits_guard_far();
+    let head = history.merge(|_| {});
+    let mirrors = tempfile::tempdir().expect("tempdir");
+    let refused = history
+        .carry_with_mirror(mirrors.path(), None, &head, &default_exclusions())
+        .expect_err("refused");
+    assert!(
+        refused.contains("it changes .github/workflows/ci.yml"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_binary_change_does_not_carry_by_merge_tree() {
+    let history = History::new(true);
+    history.serve_commits();
+    history.base_edits_guard_far();
+    let head = history.merge(|_| {});
+    let mirrors = tempfile::tempdir().expect("tempdir");
+    let refused = history
+        .carry_with_mirror(mirrors.path(), None, &head, &default_exclusions())
+        .expect_err("refused");
+    assert_eq!(refused, "the pull request changes a binary file (x.bin)");
+}
+
+#[test]
+fn a_merge_tree_that_cannot_run_leaves_the_blob_rule_deciding() {
+    let history = History::new(false);
+    let mirrors = tempfile::tempdir().expect("tempdir");
+    // The blob rule still carries an honest merge of an untouched base.
+    let honest = history.merge(|_| {});
+    let carried = history
+        .carry_with_mirror(
+            mirrors.path(),
+            Some("/nonexistent/remote"),
+            &honest,
+            &default_exclusions(),
+        )
+        .expect("the blob rule carries");
+    assert_eq!((carried.rule, carried.tree), ("blob", None));
+    // And still refuses a base edit to a pull request file: an error is never
+    // a carry.
+    history.base_edits_guard_far();
+    let head = history.merge(|_| {});
+    let refused = history
+        .carry_with_mirror(
+            mirrors.path(),
+            Some("/nonexistent/remote"),
+            &head,
+            &default_exclusions(),
+        )
+        .expect_err("refused");
+    assert!(refused.contains("is not the blob approved"), "{refused}");
+    assert!(refused.contains("cannot fetch the commits"), "{refused}");
+}

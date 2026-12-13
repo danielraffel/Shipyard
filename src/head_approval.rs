@@ -109,6 +109,7 @@ use serde_json::Value;
 pub mod base_change;
 mod blocker;
 pub mod guard;
+pub mod merge_tree;
 mod rebase;
 pub mod trusted_signal;
 
@@ -3645,6 +3646,11 @@ pub struct MergeCarry {
     pub new_base: String,
     /// Files the pull request changes.
     pub files: usize,
+    /// Which rule carried the approval: `blob` or `merge-tree`
+    /// ([`merge_tree::carry`]).
+    pub rule: &'static str,
+    /// The tree `git merge-tree` wrote, when the merge-tree rule carried.
+    pub tree: Option<String>,
 }
 
 /// [`merge_only_carry`] with the pull request's excluded paths, returning
@@ -3701,6 +3707,49 @@ pub fn merge_only_carry_record(
             return Err(format!("the pull request changes a binary file ({name})"));
         }
     }
+    let before = (before, base_before, before_sources);
+    let after = (after, base_after, after_sources);
+    let (rule, tree) = match blob_rule(run_gh, repo, from, to, &before, &after) {
+        Ok(()) => ("blob", None),
+        Err(refusal) => {
+            let Some(newest) = newest_merged.as_deref() else {
+                return Err(refusal);
+            };
+            match merge_tree::carry(repo, from, newest, to) {
+                merge_tree::Outcome::Carries(tree) => ("merge-tree", Some(tree)),
+                merge_tree::Outcome::Unavailable(why) if why == merge_tree::OFF => {
+                    return Err(refusal);
+                }
+                merge_tree::Outcome::Disagrees(why) | merge_tree::Outcome::Unavailable(why) => {
+                    return Err(format!("{refusal}; the merge-tree rule: {why}"));
+                }
+            }
+        }
+    };
+    Ok(MergeCarry {
+        merges,
+        files: before.0.len(),
+        old_base: before.1,
+        new_base: after.1,
+        rule,
+        tree,
+    })
+}
+
+/// The blob rule of the merge-only carry: every file the pull request changes
+/// keeps, at `to`, the blob, mode and rename source it had at `from`, and the
+/// base changed none of them. `before` and `after` are the two listings
+/// against the newest merged base commit.
+fn blob_rule(
+    run_gh: RunGh<'_>,
+    repo: &str,
+    from: &str,
+    to: &str,
+    before: &PrFiles,
+    after: &PrFiles,
+) -> Result<(), String> {
+    let (before, base_before, before_sources) = before;
+    let (after, base_after, after_sources) = after;
     if let Some(name) = before
         .keys()
         .find(|name| !after.contains_key(*name))
@@ -3710,7 +3759,7 @@ pub fn merge_only_carry_record(
             "the set of files the pull request changes moved ({name})"
         ));
     }
-    for (name, (status, sha, _)) in &before {
+    for (name, (status, sha, _)) in before {
         if after
             .get(name)
             .is_none_or(|(after_status, after_sha, _)| after_status != status || after_sha != sha)
@@ -3722,7 +3771,7 @@ pub fn merge_only_carry_record(
             ));
         }
     }
-    if let Some(name) = rename_source_moved(&before_sources, &after_sources) {
+    if let Some(name) = rename_source_moved(before_sources, after_sources) {
         return Err(format!(
             "{name} is renamed from {} at {}, from {} when approved",
             after_sources.get(&name).map_or("nothing", String::as_str),
@@ -3755,8 +3804,8 @@ pub fn merge_only_carry_record(
         let (moved, _, moved_sources) =
             compare_files(run_gh, repo, &format!("{base_before}...{base_after}"))?;
         if let Some(name) = touched_by_base(
-            &before,
-            &[&before_sources, &after_sources],
+            before,
+            &[before_sources, after_sources],
             &moved,
             &moved_sources,
         ) {
@@ -3765,12 +3814,7 @@ pub fn merge_only_carry_record(
             ));
         }
     }
-    Ok(MergeCarry {
-        merges,
-        old_base: base_before,
-        new_base: base_after,
-        files: before.len(),
-    })
+    Ok(())
 }
 
 /// Whether `path` matches `pattern`: `**` is any number of whole path

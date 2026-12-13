@@ -26,6 +26,9 @@ SPEC = importlib.util.spec_from_file_location("ghapp_queue_arm_guard", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 guard = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(guard)
+# The merge-tree proof never reaches the network in a test: a case that wants
+# it names a local remote (ReviewBeforeArm.land_with_mirror).
+guard.CARRY_MIRROR_REMOTE_DEFAULT = "off"
 
 
 class ApiFieldAgreement(unittest.TestCase):
@@ -2872,7 +2875,9 @@ class ReviewBeforeArm(unittest.TestCase):
                   repo: str, host: str | None = "1", **env: str) -> subprocess.CompletedProcess:
         fake = self.install(answers)
         environment = {"PATH": "/usr/bin:/bin", "GHAPP_REAL_GH": str(fake), "GH_REPO": repo,
-                       "SHIPYARD_GHAPP_GUARDS_DIR": str(self.guards), "HOME": str(self.root)}
+                       "SHIPYARD_GHAPP_GUARDS_DIR": str(self.guards), "HOME": str(self.root),
+                       # The merge-tree proof never reaches the network in a test.
+                       "SHIPYARD_CARRY_MIRROR_REMOTE": "off"}
         if host is not None:
             environment["SHIPYARD_REVIEW_BEFORE_ARM"] = host
         environment.update(env)
@@ -3284,10 +3289,96 @@ class ReviewBeforeArm(unittest.TestCase):
                 for needle, answer in answers]
 
     def land(self, history: "CarryHistory", head: str, comments: list | None = None,
-             config: str | None = None) -> subprocess.CompletedProcess:
+             config: str | None = None, **env: str) -> subprocess.CompletedProcess:
         return self.run_guard(["pr", "merge", "784", "--merge", "--match-head-commit", head],
                               self.carry_answers(history, head, comments, config),
-                              "danielraffel/Shipyard")
+                              "danielraffel/Shipyard", **env)
+
+    def land_with_mirror(self, history: "CarryHistory", head: str,
+                         remote: str | None = None) -> subprocess.CompletedProcess:
+        """``land`` with the merge-tree proof on, its mirror fetching from the
+        history's own repository (or ``remote``)."""
+        history.serve_commits()
+        return self.land(history, head,
+                         SHIPYARD_CARRY_MIRROR_REMOTE=remote or str(history.path),
+                         SHIPYARD_CARRY_MIRROR_DIR=str(self.root / "mirrors"))
+
+    # The merge-tree rule: a head that is exactly git's clean merge of the
+    # approved head and the base carries, even when the base changed a file the
+    # pull request changes.
+
+    def test_a_base_edit_to_a_pr_file_in_another_hunk_carries_by_merge_tree(self) -> None:
+        history = CarryHistory(self.root / "repo")
+        history.base_edits_guard_far()
+        head = history.merge()
+        refused = self.land(history, head)  # control: the blob rule alone refuses
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("is not the blob approved", refused.stderr)
+        self.assertNotIn("merge-tree", refused.stderr)
+        result = self.land_with_mirror(history, head)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [record] = self.logged_carries()
+        self.assertEqual((record["kind"], record["rule"], record["tree"]),
+                         ("merge", "merge-tree", history.git("rev-parse", f"{head}^{{tree}}")))
+
+    def test_a_hand_edited_merge_does_not_carry_by_merge_tree(self) -> None:
+        history = CarryHistory(self.root / "repo")
+        history.base_edits_guard_far()
+        head = history.merge(edit=lambda: history.replace("guard.c", "line 30\n",
+                                                          "line 30\n  grant();\n"))
+        result = self.land_with_mirror(history, head)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("is not git's merge of", result.stderr)
+        self.assertEqual(self.logged_carries(), [])
+
+    def test_a_conflict_resolution_does_not_carry_by_merge_tree(self) -> None:
+        history = CarryHistory(self.root / "repo")
+        history.on_base(lambda: history.replace("guard.c", "line 10\n",
+                                                "line 10 from the base\n"))
+        history.git("checkout", "-q", "-B", "head", history.approved)
+        conflicted = subprocess.run(["git", "merge", "-q", "--no-commit", "main"],
+                                    cwd=history.path, capture_output=True, check=False)
+        self.assertNotEqual(conflicted.returncode, 0, "the scenario needs a conflict")
+        # Keep both sides' lines: what a reader of the two sides would expect,
+        # and still not git's merge.
+        lines = history.git("show", "main:guard.c").splitlines(keepends=True)
+        lines = [line + "\n" if not line.endswith("\n") else line for line in lines]
+        lines.insert(9, "  if (!authorized) return;\n")
+        history.write("guard.c", "".join(lines).encode())
+        history.git("add", "-A")
+        history.git("commit", "-qm", "Merge branch 'main' into pr")
+        result = self.land_with_mirror(history, history.git("rev-parse", "HEAD"))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("conflicts, so the head resolved a conflict", result.stderr)
+
+    def test_a_protected_path_does_not_carry_by_merge_tree(self) -> None:
+        history = CarryHistory(self.root / "repo",
+                               extra={".github/workflows/ci.yml": b"on: push\n"})
+        history.base_edits_guard_far()
+        result = self.land_with_mirror(history, history.merge())
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("it changes .github/workflows/ci.yml", result.stderr)
+
+    def test_a_binary_change_does_not_carry_by_merge_tree(self) -> None:
+        history = CarryHistory(self.root / "repo", binary=True)
+        history.base_edits_guard_far()
+        result = self.land_with_mirror(history, history.merge())
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("changes a binary file (x.bin)", result.stderr)
+
+    def test_a_merge_tree_that_cannot_run_leaves_the_blob_rule_deciding(self) -> None:
+        history = CarryHistory(self.root / "repo")
+        honest = history.merge()
+        result = self.land_with_mirror(history, honest, remote="/nonexistent/remote")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([(r["rule"], "tree" in r) for r in self.logged_carries()],
+                         [("blob", False)])
+        history.base_edits_guard_far()
+        head = history.merge()
+        refused = self.land_with_mirror(history, head, remote="/nonexistent/remote")
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("is not the blob approved", refused.stderr)
+        self.assertIn("cannot fetch the commits", refused.stderr)
 
     def approve_with(self, history: "CarryHistory", body: str, minutes_ago: int = 2
                      ) -> list[dict[str, Any]]:
@@ -4427,6 +4518,21 @@ class CarryHistory:
 
     def write(self, name: str, data: bytes) -> None:
         (self.path / name).write_bytes(data)
+
+    def replace(self, name: str, old: str, new: str) -> None:
+        text = (self.path / name).read_text()
+        assert old in text, (name, old)
+        (self.path / name).write_text(text.replace(old, new, 1))
+
+    def serve_commits(self) -> None:
+        """Let a mirror fetch unadvertised commits from this repository."""
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true")
+        self.git("config", "uploadpack.allowFilter", "true")
+
+    def base_edits_guard_far(self) -> None:
+        """A base commit that edits guard.c at line 50, far from the guard line
+        the pull request adds at line 10."""
+        self.on_base(lambda: self.replace("guard.c", "line 50\n", "line 50 from the base\n"))
 
     def append(self, name: str, text: str, at_start: bool = False) -> None:
         old = (self.path / name).read_text() if (self.path / name).exists() else ""

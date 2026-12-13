@@ -553,8 +553,12 @@ fn merge_carry_entry(
         "new_base": carry.new_base,
         "merges": carry.merges,
         "files": carry.files,
+        "rule": carry.rule,
         "verdict_comment_id": verdict,
     });
+    if let (Some(tree), Some(map)) = (&carry.tree, entry.as_object_mut()) {
+        map.insert("tree".to_owned(), Value::String(tree.clone()));
+    }
     if let Some(map) = entry.as_object_mut() {
         map.extend(super::writer_identity());
     }

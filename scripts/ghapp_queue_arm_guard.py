@@ -2678,6 +2678,142 @@ def carry_limits(approved: str, author: str | None, comments: list[dict[str, Any
     return None
 
 
+# The merge-tree proof (merge_tree_carry). Its mirror is a bare blob-less
+# partial clone per repository under CARRY_MIRROR_DIR_ENV (default
+# ~/.cache/shipyard/carry-mirror), fetched from CARRY_MIRROR_REMOTE_ENV (a URL
+# or path, ``{repo}`` replaced; default CARRY_MIRROR_REMOTE_DEFAULT). ``off``
+# in either place turns the proof off, and the blob rule alone decides.
+CARRY_MIRROR_DIR_ENV = "SHIPYARD_CARRY_MIRROR_DIR"
+CARRY_MIRROR_REMOTE_ENV = "SHIPYARD_CARRY_MIRROR_REMOTE"
+CARRY_MIRROR_REMOTE_DEFAULT = "https://github.com/{repo}.git"
+CARRY_MIRROR_FETCH_TIMEOUT_SECONDS = 600
+CARRY_MERGE_TREE_TIMEOUT_SECONDS = 300
+CARRY_MIRROR_LOCK_WAIT_SECONDS = 60
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+# Why the proof did not run when it is turned off; the carry's refusal then
+# names only the blob rule.
+MERGE_TREE_OFF = "the merge-tree proof is off"
+_REPO_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*")
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
+# Configuration that could steer a merge, pinned for every git command the
+# proof runs: no attributes from any tree or file (a ``merge=union`` attribute
+# would resolve a conflict silently), git's default rename handling, and a
+# directory rename reported as a conflict rather than applied.
+_MERGE_TREE_PINS = (
+    "-c", f"attr.tree={EMPTY_TREE}",
+    "-c", "core.attributesFile=/dev/null",
+    "-c", "merge.renames=true",
+    "-c", "merge.directoryRenames=conflict",
+    "-c", "merge.renormalize=false",
+)
+
+
+def _mirror_git(mirror: pathlib.Path | None, args: list[str], timeout: int,
+                local_only: bool = False) -> subprocess.CompletedProcess:
+    """``git`` with no system or global configuration: only the mirror's own
+    config, which this guard writes, applies. ``local_only`` refuses the
+    partial clone's lazy fetch of a missing object: a presence check must not
+    fetch one commit without its history."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_ATTR_NOSYSTEM="1",
+               GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/usr/bin/false",
+               GIT_SSH_COMMAND="ssh -o BatchMode=yes")
+    if local_only:
+        env["GIT_NO_LAZY_FETCH"] = "1"
+    where = ["-C", str(mirror)] if mirror is not None else []
+    return subprocess.run(["git", *where, *_MERGE_TREE_PINS, *args], env=env, check=False,
+                          capture_output=True, text=True, timeout=timeout)
+
+
+def merge_tree_carry(repo: str, approved: str, merged: str, head: str) -> tuple[str, str]:
+    """Whether ``head`` is exactly git's merge of ``approved`` and ``merged``.
+
+    ``("carries", tree)`` when ``git merge-tree --write-tree approved merged``
+    exits clean and writes ``head``'s own tree: every line at ``head`` is then
+    reviewed content or base content, combined by git's deterministic merge,
+    the operation a merge queue performs. ``("disagrees", why)`` for a
+    conflict or a different tree. ``("unavailable", why)`` when the proof
+    cannot run (turned off, a fetch that fails, an old git, a timeout); never
+    a carry. Same as src/head_approval.rs ``merge_tree_carry``."""
+    template = os.environ.get(CARRY_MIRROR_REMOTE_ENV) or CARRY_MIRROR_REMOTE_DEFAULT
+    root_text = os.environ.get(CARRY_MIRROR_DIR_ENV) or ""
+    if template.strip().lower() == "off" or root_text.strip().lower() == "off":
+        return "unavailable", MERGE_TREE_OFF
+    shas = [sha.lower() for sha in (approved, merged, head)]
+    if not _REPO_NAME.fullmatch(repo) or ".." in repo:
+        return "unavailable", f"{repo!r} is not a repository name"
+    if not all(_FULL_SHA.fullmatch(sha) for sha in shas):
+        return "unavailable", "a commit is not a full SHA"
+    approved, merged, head = shas
+    root = (pathlib.Path(root_text) if root_text
+            else pathlib.Path.home() / ".cache" / "shipyard" / "carry-mirror")
+    owner, name = repo.lower().split("/")
+    mirror = root / owner / f"{name}.git"
+    remote = template.replace("{repo}", repo)
+    try:
+        import fcntl
+        mirror.parent.mkdir(parents=True, exist_ok=True)
+        with open(mirror.parent / f"{name}.lock", "w", encoding="utf-8") as lock:
+            # Another proof may hold the mirror through a long first fetch;
+            # past CARRY_MIRROR_LOCK_WAIT_SECONDS this one gives way to the
+            # blob rule rather than queue.
+            waited = time.monotonic()
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() - waited > CARRY_MIRROR_LOCK_WAIT_SECONDS:
+                        return "unavailable", "another proof holds the mirror"
+                    time.sleep(0.25)
+            if not (mirror / "HEAD").is_file():
+                made = _mirror_git(None, ["init", "-q", "--bare", str(mirror)], 60)
+                if made.returncode != 0:
+                    return "unavailable", f"cannot create the mirror: {made.stderr.strip()[-200:]}"
+            settings = [["gc.auto", "0"], ["remote.origin.url", remote],
+                        ["remote.origin.promisor", "true"],
+                        ["remote.origin.partialclonefilter", "blob:none"]]
+            if remote.startswith("https://"):
+                real_gh = os.environ.get("GHAPP_REAL_GH", "/opt/homebrew/bin/gh")
+                settings.append(["credential.helper", f"!'{real_gh}' auth git-credential"])
+            else:
+                settings.append(["credential.helper", ""])
+            for key, value in settings:
+                done = _mirror_git(mirror, ["config", key, value], 60)
+                if done.returncode != 0:
+                    return "unavailable", f"cannot configure the mirror: {done.stderr.strip()[-200:]}"
+            have = all(_mirror_git(mirror, ["cat-file", "-e", f"{sha}^{{commit}}"], 60,
+                                   local_only=True).returncode == 0 for sha in shas)
+            if not have:
+                fetched = _mirror_git(
+                    mirror, ["fetch", "-q", "--filter=blob:none", "--no-tags",
+                             "--no-write-fetch-head", "origin", *shas],
+                    CARRY_MIRROR_FETCH_TIMEOUT_SECONDS)
+                if fetched.returncode != 0:
+                    return "unavailable", f"cannot fetch the commits: {fetched.stderr.strip()[-200:]}"
+                # A ref on a base commit is what the next fetch offers as common
+                # history, so it downloads only what is new.
+                _mirror_git(mirror, ["update-ref", "refs/carry/base", merged], 60)
+            tree = _mirror_git(mirror, ["rev-parse", "--verify", f"{head}^{{tree}}"], 60,
+                               local_only=True)
+            if tree.returncode != 0:
+                return "unavailable", f"cannot read {head[:12]}'s tree"
+            merge = _mirror_git(mirror, ["merge-tree", "--write-tree", "--no-messages",
+                                         approved, merged], CARRY_MERGE_TREE_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return "unavailable", f"the merge-tree proof cannot run: {error}"
+    written = merge.stdout.split("\n", 1)[0].strip()
+    if merge.returncode == 1:
+        return "disagrees", (f"merging {merged[:12]} into {approved[:12]} conflicts, so "
+                             "the head resolved a conflict")
+    if merge.returncode != 0 or not _FULL_SHA.fullmatch(written):
+        return "unavailable", f"git merge-tree failed: {merge.stderr.strip()[-200:]}"
+    if written != tree.stdout.strip():
+        return "disagrees", (f"{head[:12]}'s tree is not git's merge of {approved[:12]} and "
+                             f"{merged[:12]} ({written[:12]})")
+    return "carries", written
+
+
 def merge_only_carry(repo: str, base: str, approved: str, head: str,
                      excluded: list[str] | tuple[str, ...] = DEFAULT_CARRY_EXCLUDED_PATHS,
                      record: dict[str, Any] | None = None) -> str | None:
@@ -2685,11 +2821,22 @@ def merge_only_carry(repo: str, base: str, approved: str, head: str,
 
     It carries only when every commit on the first-parent chain from ``head``
     back to ``approved`` is a two-parent merge whose merged parent is on
-    ``base`` and inside the newest merged parent, and every file the pull request
-    changes has, at ``head``, the same blob and mode it had at ``approved``. A file the
-    base also changed since ``approved``, or any binary change in the pull
-    request, needs a new verdict: a merge could move or swap content a diff of
-    the changed lines cannot see.
+    ``base`` and inside the newest merged parent, the pull request changes no
+    excluded path and no binary file, and one of two rules holds:
+
+    - the blob rule: every file the pull request changes has, at ``head``, the
+      same blob and mode it had at ``approved``, and the base changed none of
+      them since ``approved``;
+    - the merge-tree rule (merge_tree_carry): ``head``'s tree is exactly what
+      ``git merge-tree --write-tree`` makes of ``approved`` and the newest
+      merged parent, with no conflict. A base edit to a file the pull request
+      changes carries when git merges it cleanly; a hand edit or a conflict
+      resolution in the merge does not.
+
+    The blob rule is tried first (it needs no git); the merge-tree rule only
+    when it refuses, and a proof that cannot run leaves the blob rule's
+    refusal standing. ``record`` gets ``rule`` (``blob`` or ``merge-tree``)
+    and, for the merge-tree rule, the ``tree`` it wrote.
     """
     try:
         compare = run_real_gh(["api", f"repos/{repo}/compare/{approved}...{head}"])
@@ -2762,46 +2909,65 @@ def merge_only_carry(repo: str, base: str, approved: str, head: str,
         binary = binary_files(repo, before, approved)
         if binary:
             return f"the pull request changes a binary file ({binary[0]})"
-        if sorted(before) != sorted(after):
-            changed = sorted(set(before) ^ set(after))
-            return f"the set of files the pull request changes moved ({changed[0]})"
-        for name, (status, sha, _) in sorted(before.items()):
-            if after[name][:2] != (status, sha):
-                return f"{name} at {head[:12]} is not the blob approved at {approved[:12]}"
-        before_sources = _rename_sources(before_compare)
-        after_sources = _rename_sources(after_compare)
-        for name in sorted(before):
-            if before_sources.get(name) != after_sources.get(name):
-                return (f"{name} is renamed from {after_sources.get(name) or 'nothing'} at "
-                        f"{head[:12]}, from {before_sources.get(name) or 'nothing'} when approved")
-        # The comparison carries no file mode, so a merge that only flips a
-        # file's executable bit keeps its blob: read the modes themselves.
-        present = sorted(name for name, (status, _, _) in before.items() if status != "removed")
-        if present:
-            approved_modes = tree_modes(repo, approved, present)
-            head_modes = tree_modes(repo, head, present)
-            for name in present:
-                if approved_modes.get(name) != head_modes.get(name):
-                    return (f"{name} at {head[:12]} does not keep the mode approved at "
-                            f"{approved[:12]}")
         base_before = (before_compare.get("merge_base_commit") or {}).get("sha")
         base_after = (after_compare.get("merge_base_commit") or {}).get("sha")
         if not isinstance(base_before, str) or not isinstance(base_after, str):
             return "the merge bases are unreadable"
-        if base_before != base_after:
-            moved = run_real_gh(["api", f"repos/{repo}/compare/{base_before}...{base_after}"])
-            if not isinstance(moved, dict):
-                return "what the base changed is unreadable"
-            # A rename counts under both names, on either side: a base edit to
-            # a file the pull request renames from would be dropped by a merge
-            # that keeps the approved destination.
-            pr_paths = set(before) | set(before_sources.values()) | set(after_sources.values())
-            both = sorted(pr_paths & _base_touched(moved))
-            if both:
-                return f"{both[0]} was changed by both the pull request and the base"
+
+        def blob_rule() -> str | None:
+            if sorted(before) != sorted(after):
+                changed = sorted(set(before) ^ set(after))
+                return f"the set of files the pull request changes moved ({changed[0]})"
+            for name, (status, sha, _) in sorted(before.items()):
+                if after[name][:2] != (status, sha):
+                    return f"{name} at {head[:12]} is not the blob approved at {approved[:12]}"
+            before_sources = _rename_sources(before_compare)
+            after_sources = _rename_sources(after_compare)
+            for name in sorted(before):
+                if before_sources.get(name) != after_sources.get(name):
+                    return (f"{name} is renamed from {after_sources.get(name) or 'nothing'} "
+                            f"at {head[:12]}, from {before_sources.get(name) or 'nothing'} "
+                            "when approved")
+            # The comparison carries no file mode, so a merge that only flips a
+            # file's executable bit keeps its blob: read the modes themselves.
+            present = sorted(name for name, (status, _, _) in before.items()
+                             if status != "removed")
+            if present:
+                approved_modes = tree_modes(repo, approved, present)
+                head_modes = tree_modes(repo, head, present)
+                for name in present:
+                    if approved_modes.get(name) != head_modes.get(name):
+                        return (f"{name} at {head[:12]} does not keep the mode approved at "
+                                f"{approved[:12]}")
+            if base_before != base_after:
+                moved = run_real_gh(["api", f"repos/{repo}/compare/{base_before}...{base_after}"])
+                if not isinstance(moved, dict):
+                    return "what the base changed is unreadable"
+                # A rename counts under both names, on either side: a base edit
+                # to a file the pull request renames from would be dropped by a
+                # merge that keeps the approved destination.
+                pr_paths = (set(before) | set(before_sources.values())
+                            | set(after_sources.values()))
+                both = sorted(pr_paths & _base_touched(moved))
+                if both:
+                    return f"{both[0]} was changed by both the pull request and the base"
+            return None
+
+        rule, tree = "blob", None
+        refusal = blob_rule()
+        if refusal is not None:
+            if newest_merged is None:
+                return refusal
+            outcome, detail = merge_tree_carry(repo, approved, newest_merged, head)
+            if outcome != "carries":
+                return (refusal if detail == MERGE_TREE_OFF
+                        else f"{refusal}; the merge-tree rule: {detail}")
+            rule, tree = "merge-tree", detail
         if record is not None:
             record.update(kind="merge", approved=approved, head=head, old_base=base_before,
-                          new_base=base_after, merges=merges, files=len(before))
+                          new_base=base_after, merges=merges, files=len(before), rule=rule)
+            if tree is not None:
+                record["tree"] = tree
     except GuardError as error:
         return f"the carry cannot be checked ({error})"
     return None
