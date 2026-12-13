@@ -806,8 +806,17 @@ fn local_plan_preserves_host_class_daemon_context() {
         .find("auth helper-argv --wrapper")
         .expect("resolver probe");
     let committed = command
-        .find("auth_write_phase committed")
+        .rfind("auth_write_phase committed")
         .expect("transaction commit");
+    let ghapp_rate_limit = command
+        .find("api rate_limit")
+        .expect("ghapp rate-limit smoke");
+    let ghapp_viewer = command
+        .find("api graphql -f query='query { viewer { login } }'")
+        .expect("ghapp viewer smoke");
+    let target_select = command
+        .find("auth_write_phase target-select-intent")
+        .expect("target selector phase");
     let daemon_refresh = command
         .find("--json daemon refresh")
         .expect("daemon refresh");
@@ -816,6 +825,8 @@ fn local_plan_preserves_host_class_daemon_context() {
     assert!(command.contains("--json daemon refresh 9>&-"));
     assert!(!command[..committed].contains("--json daemon refresh"));
     assert!(resolver_probe < committed);
+    assert!(ghapp_rate_limit < ghapp_viewer);
+    assert!(ghapp_viewer < target_select);
     assert!(committed < daemon_refresh);
     assert!(daemon_refresh < lock_release);
     assert!(command.contains("fleet-auth-support.transaction"));
@@ -1310,6 +1321,36 @@ fn fleet_plan_refuses_pre_atomic_generation_targets_before_rendering() {
 #[cfg(target_os = "macos")]
 #[test]
 fn real_auth_transaction_publishes_the_atomic_generation_contract() {
+    let (status, _temp, wrapper, binary, helper) =
+        run_auth_transaction("#!/bin/sh\nprintf '{}\\n'\n");
+    assert!(status.success());
+    assert_installed_auth_generation(&wrapper, &binary, &helper);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_failing_ghapp_smoke_aborts_before_the_selector_is_published() {
+    let (status, _temp, wrapper, _binary, _helper) = run_auth_transaction("#!/bin/sh\nexit 1\n");
+    assert!(
+        !status.success(),
+        "a failing smoke must fail the transaction"
+    );
+    assert!(
+        std::fs::read_link(wrapper.with_extension("shipyard-generation")).is_err(),
+        "no generation selector may be published after a failed smoke"
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn run_auth_transaction(
+    gh_script: &str,
+) -> (
+    std::process::ExitStatus,
+    tempfile::TempDir,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+) {
     let temp = tempfile::tempdir().expect("transaction home");
     let bin = temp.path().join(".local/bin");
     let helper_dir = temp.path().join(".config/shipyard/bin");
@@ -1326,6 +1367,7 @@ fn real_auth_transaction_publishes_the_atomic_generation_contract() {
     let wrapper_source = temp.path().join("release-ghapp");
     let close_guard_source = temp.path().join("release-close-guard");
     let binary_source = temp.path().join("release-shipyard");
+    let gh = bin.join("gh");
     let executable = |path: &Path, bytes: &[u8]| {
         crate::test_support::write_executable_script_with_mode(
             path,
@@ -1335,8 +1377,9 @@ fn real_auth_transaction_publishes_the_atomic_generation_contract() {
     };
     executable(
         &helper_source,
-        b"#!/bin/sh\n/usr/bin/printf '{\"token\":\"fixture\"}\\n'\n",
+        b"#!/usr/bin/env python3\nprint('{\"token\":\"fixture\"}')\n",
     );
+    executable(&gh, gh_script.as_bytes());
     executable(&wrapper_source, include_bytes!("../../../scripts/ghapp"));
     executable(
         &close_guard_source,
@@ -1345,7 +1388,7 @@ fn real_auth_transaction_publishes_the_atomic_generation_contract() {
     executable(
         &binary_source,
         format!(
-            "#!/bin/sh\nif [ \"$1 $2\" = 'guards install' ]; then /bin/cp {} \"$4/verdict-session-stamp\"; fi\n",
+            "#!/bin/sh\ncase \"$*\" in *'auth helper-argv'*) wrapper= repo= prev=; for arg in \"$@\"; do if [ \"$prev\" = --wrapper ]; then wrapper=\"$arg\"; fi; if [ \"$prev\" = --repo ]; then repo=\"$arg\"; fi; prev=\"$arg\"; done; /usr/bin/printf '{{\"schema_version\":1,\"command\":\"auth.helper-argv\",\"wrapper\":\"%s\",\"repo\":\"%s\",\"credential_argv\":[\"--app-id\",\"1\",\"--private-key\",\"/tmp/key\"]}}\\n' \"$wrapper\" \"$repo\"; exit 0 ;; esac\nif [ \"$1 $2\" = 'guards install' ]; then /bin/cp {} \"$4/verdict-session-stamp\"; fi\n",
             shlex_quote(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/scripts/ghapp_verdict_session_stamp.py"
@@ -1386,12 +1429,14 @@ fn real_auth_transaction_publishes_the_atomic_generation_contract() {
         .args(["-c", &format!("set -Eeuo pipefail\n{script}")])
         .env_clear()
         .env("HOME", temp.path())
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display()),
+        )
+        .env("SHIPYARD_GHAPP_GH_BINARY", &gh)
         .status()
         .expect("real auth transaction");
-    assert!(status.success());
-
-    assert_installed_auth_generation(&wrapper, &binary, &helper);
+    (status, temp, wrapper, binary, helper)
 }
 
 #[cfg(target_os = "macos")]
@@ -1710,6 +1755,48 @@ fn host_selection_is_explicit_ordered_and_fail_closed() {
             .len(),
         3
     );
+}
+
+#[test]
+fn configured_rollout_order_puts_the_declared_canary_first() {
+    let mut plans = ["m1", "m3", "m5"]
+        .iter()
+        .map(|name| host_update_plan(&named_host(name), "v0.137.0").expect("plan"))
+        .collect::<Vec<_>>();
+    let config =
+        toml::from_str::<toml::Table>("[fleet_update]\nrollout_order = [\"m5\", \"m1\"]\n")
+            .expect("config");
+    order_rollout_plans(&mut plans, &config, &["m1", "m3", "m5"]).expect("order");
+    assert_eq!(
+        plans
+            .iter()
+            .map(|plan| plan.class.as_str())
+            .collect::<Vec<_>>(),
+        ["m5", "m1", "m3"]
+    );
+}
+
+#[test]
+fn configured_rollout_order_rejects_duplicates_and_unknown_hosts() {
+    let mut plans = vec![host_update_plan(&named_host("m1"), "v0.137.0").expect("plan")];
+    for config in [
+        "[fleet_update]\nrollout_order = [\"m1\", \"m1\"]\n",
+        "[fleet_update]\nrollout_order = [\"m5\"]\n",
+    ] {
+        let config = toml::from_str::<toml::Table>(config).expect("config");
+        assert!(order_rollout_plans(&mut plans, &config, &["m1"]).is_err());
+    }
+}
+
+#[test]
+fn configured_rollout_order_serves_subset_rollouts() {
+    let mut plans = vec![host_update_plan(&named_host("m1"), "v0.137.0").expect("plan")];
+    let config =
+        toml::from_str::<toml::Table>("[fleet_update]\nrollout_order = [\"m5\", \"m1\", \"m3\"]\n")
+            .expect("config");
+    order_rollout_plans(&mut plans, &config, &["m1", "m3", "m5"]).expect("subset order");
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].class, "m1");
 }
 
 #[test]
@@ -2544,6 +2631,7 @@ fn fleet_update_apply_refuses_while_another_rollout_holds_the_lock() {
         lagging_only: true,
         skip_canary_smoke: false,
         clear_host: None,
+        close_stale: false,
     };
     let mut output = Vec::new();
     let error = fleet_update_command(
@@ -2563,6 +2651,59 @@ fn fleet_update_apply_refuses_while_another_rollout_holds_the_lock() {
     );
     assert!(output.is_empty(), "nothing was planned or touched");
     drop(held);
+}
+
+#[test]
+fn filed_alert_becomes_stale_after_ledger_condition_is_cleared() {
+    let tag = "v0.209.0";
+    let title = fleet_state::alert_title(tag);
+    let issues = vec![(17, title.clone())];
+    let mut ledger = fleet_state::RolloutLedger::default();
+    ledger.tags.insert(
+        tag.to_owned(),
+        fleet_state::TagRecord {
+            terminal: Some("rollback failed on m5: host unreachable".to_owned()),
+        },
+    );
+    assert!(
+        stale_alerts(issues.clone(), &ledger)
+            .expect("valid alert title")
+            .is_empty()
+    );
+    ledger.tags.remove(tag);
+    assert_eq!(
+        stale_alerts(issues, &ledger).expect("valid alert title"),
+        vec![(17, tag.to_owned())]
+    );
+}
+
+#[test]
+fn still_present_alert_stays_open_and_dedupe_title_is_unchanged() {
+    let tag = "v0.209.0";
+    let title = fleet_state::alert_title(tag);
+    let mut ledger = fleet_state::RolloutLedger::default();
+    ledger.quarantined.insert(
+        "m5".to_owned(),
+        fleet_state::Quarantine {
+            tag: tag.to_owned(),
+            reason: "host unreachable".to_owned(),
+            since: chrono::Utc::now(),
+        },
+    );
+    assert!(
+        stale_alerts(vec![(17, title.clone())], &ledger)
+            .expect("valid alert title")
+            .is_empty()
+    );
+    let found = serde_json::json!({
+        "incomplete_results": false,
+        "items": [{"number": 17, "title": title, "state": "open"}]
+    });
+    assert_eq!(
+        release_authority::existing_alert_issue(&found, &fleet_state::alert_title(tag)),
+        Ok(Some(17))
+    );
+    assert!(stale_alerts(vec![(18, "fleet-reconcile: malformed".to_owned())], &ledger).is_err());
 }
 
 #[test]
@@ -3249,4 +3390,19 @@ fn the_canary_is_the_first_host_that_can_be_smoked() {
     };
     apply_plans(&plans, &[], "v0.137.0", true, &mut Vec::new(), &mut ops).expect("rollout");
     assert_eq!(ops.smoked, ["m1", "m3"]);
+}
+
+#[test]
+fn a_host_without_a_ledger_cannot_declare_alerts_cleared() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let err = fleet_state::read_existing_ledger(dir.path()).expect_err("no ledger");
+    assert!(err.contains("no fleet rollout ledger"), "{err}");
+    let path = fleet_state::ledger_path(dir.path());
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        &path,
+        serde_json::to_string(&fleet_state::RolloutLedger::default()).expect("json"),
+    )
+    .expect("write ledger");
+    assert!(fleet_state::read_existing_ledger(dir.path()).is_ok());
 }
