@@ -1465,7 +1465,12 @@ failure the steward already published costs no GitHub read in later passes;
 the pass cache reuses only base-policy and content-addressed reads, never a
 review, comment, check, status, queue or pull-request read. The census reads
 current-head checks six heads per GraphQL rollup query and rereads a head's
-status history over REST only when the rollup shows a new status. See the
+status history over REST only when the rollup shows a new status.
+`api_calls.phases` names where a pass spends its time (`observe`, `prelude`,
+`census_gates`, `pr_plans`, `base_triage`, `dwell`, `backstop`): wall time, REST and
+GraphQL reads and the three busiest sites per phase. Read it before proposing a
+cache: the per-pull-request `pr view` and merge-queue reads are live revalidations
+before an act, not repeats a cache could answer. See the
 [merge-steward reference](references/merge-steward.md#what-a-pass-costs-github-api_calls).
 
 When a pass exits 1 but a repository's `errors` is empty, read that
