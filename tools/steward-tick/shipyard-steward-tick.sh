@@ -213,7 +213,11 @@ steward_one() {
       "enqueued=\([.repos[]?.prs[]?|select((.mutation // "")|tostring|test("enqueued|merged_exact_head"))]|length) waiting_approval=\([.repos[]?.prs[]?|select(.mutation == "waiting_head_approval" or awaiting_review)]|length) errors=\($e) pr_refused=\($root|names(.error != null and (deferred|not) and (awaiting_review|not))) read_deferred=\($root|names(deferred))"' "$out" 2>/dev/null || echo "ERROR unreadable-output")
     # A pass whose only per-PR outcome is waiting for review or a transient
     # read remains a successful tick even when the steward returns rc=1.
-    if [ "$rc" = 1 ] && [[ "$counts" == *"errors=0 pr_refused=0"* ]]; then rc=0; fi
+    # Repository-level causes (`repos[].exit_reasons`: repo_errors, rate_limited,
+    # uncertain_mutations, cancellation_errors, unclassified) keep rc=1; only
+    # `pr_errors:` is covered by pr_refused/read_deferred above.
+    repo_exit_reasons=$(jq -r '[.repos[]?.exit_reasons[]? | tostring | select(startswith("pr_errors:") | not)] | length' "$out" 2>/dev/null || echo 1)
+    if [ "$rc" = 1 ] && [[ "$counts" == *"errors=0 pr_refused=0"* ]] && [ "$repo_exit_reasons" = 0 ]; then rc=0; fi
     # ok, FAIL:<id>,<id>, or off when the pass reported none (an older binary,
     # --no-invariants, or a repository it could not observe).
     invariants=$(jq -r '[.repos[]? | select(has("invariants"))] as $r | if ($r|length)==0 then "off" else ([$r[].invariants[] | select(.ok==false and (.skipped|not)) | .id + (if (.fix_hint_token // "") != "" then "(" + (.fix_hint_token | gsub("[ ;]+";"_")) + ")" else "" end)] | if length==0 then "ok" else "FAIL:"+join(",") end) end' "$out" 2>/dev/null || echo ERROR)
