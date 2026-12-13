@@ -27,6 +27,7 @@ const EXTRA_GENERATIONS_TO_KEEP: usize = 5;
 /// retaining the generation currently selected for `home`.
 pub fn prune_home_generations(home: &Path, dry_run: bool) -> io::Result<Vec<PathBuf>> {
     let root = home.join(".local/share/shipyard/auth-generations");
+    reject_symlinked_components(home, &root)?;
     let current = selected_generation(home).and_then(|path| {
         path.file_name()
             .and_then(|name| name.to_str())
@@ -35,9 +36,43 @@ pub fn prune_home_generations(home: &Path, dry_run: bool) -> io::Result<Vec<Path
     prune_generations(&root, current.as_deref(), dry_run)
 }
 
+/// Refuse a generation root reached through a symlink.
+///
+/// `read_dir` and `remove_dir_all` both follow a symlinked path component, so a
+/// link anywhere between `home` and `root` (or at `root` itself) would aim the
+/// deletions at directories outside the store. A missing component is fine:
+/// there is nothing to prune.
+fn reject_symlinked_components(base: &Path, root: &Path) -> io::Result<()> {
+    let relative = root.strip_prefix(base).unwrap_or(root);
+    let mut current = if root.starts_with(base) {
+        base.to_path_buf()
+    } else {
+        PathBuf::new()
+    };
+    for component in relative.components() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to prune: {} is a symlink, not a real directory",
+                        current.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Remove old immutable auth generations below `root`.
 ///
-/// Only direct, non-symlink directories named by a lowercase 64-hex
+/// `root` itself must not be a symlink; each deletion is re-anchored to the
+/// resolved root before it runs. Only direct, non-symlink directories named by a lowercase 64-hex
 /// generation ID are eligible. The selected generation, the newest other
 /// generation, five further newest generations, and IDs found in small
 /// pointer/state files are retained. Set `dry_run` to return the deletions
@@ -49,6 +84,12 @@ pub fn prune_generations(
 ) -> io::Result<Vec<PathBuf>> {
     let mut candidates = Vec::new();
     let mut referenced = BTreeSet::new();
+    reject_symlinked_components(root.parent().unwrap_or_else(|| Path::new("")), root)?;
+    let real_root = match root.canonicalize() {
+        Ok(real) => real,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -104,9 +145,20 @@ pub fn prune_generations(
     if !dry_run {
         for path in &deletions {
             let metadata = path.symlink_metadata()?;
-            if metadata.is_dir() && !metadata.file_type().is_symlink() {
-                std::fs::remove_dir_all(path)?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                continue;
             }
+            if path.canonicalize()?.parent() != Some(real_root.as_path()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to remove {}: it resolves outside {}",
+                        path.display(),
+                        real_root.display()
+                    ),
+                ));
+            }
+            std::fs::remove_dir_all(path)?;
         }
     }
     Ok(deletions)
@@ -385,5 +437,83 @@ mod tests {
         assert!(temp.path().join(&ids[0]).exists());
         assert!(temp.path().join("outside-link").is_symlink());
         assert!(temp.path().join("README").exists());
+    }
+    #[cfg(unix)]
+    fn outside_store_with_generations() -> (tempfile::TempDir, Vec<PathBuf>) {
+        let outside = tempfile::tempdir().expect("outside");
+        let ids = (0..9)
+            .map(|number| outside.path().join(format!("{:064x}", number + 0xabc0)))
+            .collect::<Vec<_>>();
+        for id in &ids {
+            std::fs::create_dir(id).expect("generation");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        (outside, ids)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_generation_root_is_refused_and_nothing_outside_is_deleted() {
+        let (outside, ids) = outside_store_with_generations();
+        let temp = tempfile::tempdir().expect("holder");
+        let root = temp.path().join("auth-generations");
+        std::os::unix::fs::symlink(outside.path(), &root).expect("symlinked root");
+
+        let error = prune_generations(&root, None, false).expect_err("symlinked root refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(ids.iter().all(|id| id.exists()), "outside store untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_ancestor_of_the_home_store_is_refused() {
+        for linked in [".local", ".local/share/shipyard"] {
+            let home = tempfile::tempdir().expect("home");
+            let (outside, ids) = outside_store_with_generations();
+            let link = home.path().join(linked);
+            std::fs::create_dir_all(link.parent().expect("parent")).expect("parents");
+            let target = outside.path().join("target");
+            std::fs::create_dir_all(target.join(if linked == ".local" {
+                "share/shipyard/auth-generations"
+            } else {
+                "auth-generations"
+            }))
+            .expect("target store");
+            let store = target.join(if linked == ".local" {
+                "share/shipyard/auth-generations"
+            } else {
+                "auth-generations"
+            });
+            for id in &ids {
+                std::fs::rename(id, store.join(id.file_name().expect("id"))).expect("move");
+            }
+            std::os::unix::fs::symlink(&target, &link).expect("symlinked ancestor");
+
+            let error =
+                prune_home_generations(home.path(), false).expect_err("symlinked ancestor refused");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{linked}");
+            assert_eq!(
+                std::fs::read_dir(&store).expect("store").count(),
+                9,
+                "{linked}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_store_or_ancestor_is_not_an_error() {
+        let home = tempfile::tempdir().expect("home");
+        assert!(
+            prune_home_generations(home.path(), false)
+                .expect("no store")
+                .is_empty()
+        );
+        std::fs::create_dir_all(home.path().join(".local/share")).expect("partial");
+        assert!(
+            prune_home_generations(home.path(), false)
+                .expect("partial")
+                .is_empty()
+        );
     }
 }

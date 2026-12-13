@@ -40,6 +40,21 @@ pub(super) fn update_command<W: Write>(
     json: bool,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
+    update_command_in_home(args, mode, cwd, runtime_paths, &home_dir(), json, stdout)
+}
+
+/// `update_command` with the home that owns the auth-generation store named
+/// explicitly, so a test can aim the prune at a temporary store.
+#[allow(clippy::too_many_lines)] // one linear install transaction; each step is a named helper
+fn update_command_in_home<W: Write>(
+    args: &UpdateArgs,
+    mode: RuntimeMode,
+    cwd: &Path,
+    runtime_paths: &RuntimePaths,
+    home: &Path,
+    json: bool,
+    stdout: &mut W,
+) -> Result<ExitCode, CliFailure> {
     let installed = installed_version();
     // Self-update is machine policy, so only the trusted machine-global layer
     // may select credentials or executable paths. A configured auth source is
@@ -129,7 +144,7 @@ pub(super) fn update_command<W: Write>(
     }
     // Prune on every non-check update run, including the already-up-to-date
     // no-op path, so stale generations are collected even with no new release.
-    prune_auth_generations_after_update(mode)?;
+    prune_auth_generations_after_update(mode, home)?;
     if !applied {
         return Ok(ExitCode::SUCCESS);
     }
@@ -156,12 +171,12 @@ pub(super) fn update_command<W: Write>(
     Ok(ExitCode::SUCCESS)
 }
 
-fn prune_auth_generations_after_update(mode: RuntimeMode) -> Result<(), CliFailure> {
+fn prune_auth_generations_after_update(mode: RuntimeMode, home: &Path) -> Result<(), CliFailure> {
     // The generation store is production state; isolated runs never touch it.
     if mode != RuntimeMode::Shipyard {
         return Ok(());
     }
-    crate::auth_generation::prune_home_generations(&home_dir(), false)
+    crate::auth_generation::prune_home_generations(home, false)
         .map(|_| ())
         .map_err(|error| CliFailure::new(1, format!("failed to prune auth generations: {error}")))
 }
@@ -1428,7 +1443,10 @@ mod tests {
                 installed_version()
             ),
         );
-        let root = home_dir().join(".local/share/shipyard/auth-generations");
+        let store_home = tempfile::tempdir().expect("store home");
+        let root = store_home
+            .path()
+            .join(".local/share/shipyard/auth-generations");
         let ids: Vec<PathBuf> = (0..9)
             .map(|i| root.join(format!("{:064x}", 0xfeed_0000_u64 + i)))
             .collect();
@@ -1450,8 +1468,16 @@ mod tests {
                 shell_bin: Some(PathBuf::from("/bin/sh")),
             };
             let mut out = Vec::new();
-            update_command(&args, mode, temp.path(), &runtime_paths, false, &mut out)
-                .expect("no-op update");
+            update_command_in_home(
+                &args,
+                mode,
+                temp.path(),
+                &runtime_paths,
+                store_home.path(),
+                false,
+                &mut out,
+            )
+            .expect("no-op update");
             assert!(String::from_utf8_lossy(&out).contains("no update applied"));
         };
         for id in &ids {
@@ -1470,9 +1496,6 @@ mod tests {
             ids.iter().any(|id| !id.exists()),
             "production no-op update must prune stale generations"
         );
-        for id in &ids {
-            let _ = std::fs::remove_dir_all(id);
-        }
     }
 
     #[test]
