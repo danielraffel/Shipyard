@@ -2529,6 +2529,23 @@ exit 0
         commit("here.txt", "here feature");
         let before = git_output(&work, &["rev-parse", "HEAD"]).expect("head");
 
+        // The implicit-stack preflight needs a GitHub-shaped origin and a
+        // scripted `gh` that reads an empty approval policy. Network
+        // protocols stay off, so the later best-effort base fetch fails fast
+        // instead of reaching the placeholder repository.
+        git(
+            &work,
+            &["remote", "set-url", "origin", "https://github.com/o/r.git"],
+        );
+        git(&work, &["config", "protocol.allow", "never"]);
+        let gh = root.path().join("gh");
+        crate::test_support::write_executable_script_with_mode(
+            &gh,
+            "#!/bin/sh\ncase \"$1 $2\" in\n    'api -H')\n        case \"$4\" in\n            'repos/o/r/contents/.shipyard/config.toml?ref=main') exit 0 ;;\n            *) exit 2 ;;\n        esac ;;\n    *) exit 2 ;;\nesac\n",
+            0o700,
+        );
+        TEST_HANDOFF_GH.with(|slot| *slot.borrow_mut() = Some(gh));
+
         let seen = root.path().join("head-seen-by-agent");
         let prompt = root.path().join("prompt.txt");
         fs::write(&prompt, "review prompt\n").expect("prompt");
@@ -2557,6 +2574,7 @@ exit 0
             false,
             &mut output,
         );
+        TEST_HANDOFF_GH.with(|slot| *slot.borrow_mut() = None);
         let folded = git_output(&work, &["rev-parse", "HEAD"]).expect("head");
         assert_ne!(folded, before, "folding must change the head");
         assert_eq!(
