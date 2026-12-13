@@ -5025,6 +5025,21 @@ reads a ctest block whose `Errors while running CTest` line lands before or
 between entries, so GPU-log ejections now get a signature
 where they used to be refused unread.
 
+**The failure breaker counts repeated ejections, in shadow only.** Every
+same-head ejection the steward reads is counted under its failure signature
+(the tests or printed environment signature of each failing required check),
+once per failure: the same merge group, or stacked groups whose member pull
+requests overlap within an hour, count once. A signature's breaker opens at 3
+ejections in 24 hours, 5 in 7 days, or 3 pull requests in 7 days, and lives in
+the flake class's `tripped` map under a `repo|ejection|digest` key. When the
+steward is about to re-enqueue a head whose breaker is open it reports
+`would_block` (`would_block_unread` when the ejection could not be counted) in
+the report's `flake_requeue.breaker` section and blocks nothing. An open
+breaker closes itself (`cleared`) once its rule stops holding. It follows
+`[auto_merge] flake_requeue`: `off` is the kill switch, counting nothing and
+leaving the section out of the report. An ejection with no readable evidence is
+reported `uncounted`, never dropped silently.
+
 **A queue-head job GitHub never gives a runner is reported, never cancelled.**
 On a merge-queue base the steward reports the queue head's merge-group job
 that sits `queued` with no runner for `[auto_merge] mq_stall_minutes` (20)
