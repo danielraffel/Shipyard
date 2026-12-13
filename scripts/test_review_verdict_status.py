@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from typing import Any
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -29,6 +30,7 @@ STAMP = "<!-- session: Daniels-Mac-Studio-m3/review-1 -->"
 SIGNED_APPROVE = f"Reviewed.\nreviewer: pulp-review\n{STAMP}\nverdict: APPROVE head:{{head}}"
 REPO = "danielraffel/Shipyard"
 HEAD = arm.HEAD_784
+HOLD_BODY = f"Findings.\nreviewer: pulp-review\n{STAMP}\nverdict: HOLD head:{HEAD}"
 
 
 class RepositorySideSwitches(unittest.TestCase):
@@ -389,7 +391,8 @@ class ReviewVerdictStatus(unittest.TestCase):
 
     def queue_event(self, number: int = 784, head: str = HEAD) -> dict[str, Any]:
         return {"merge_group": {"head_ref": f"refs/heads/gh-readonly-queue/main/pr-{number}-{head}",
-                                "head_sha": "c" * 40, "base_ref": "refs/heads/main"}}
+                                "head_sha": "c" * 40, "base_ref": "refs/heads/main",
+                                "pull_requests": [{"number": number}]}}
 
     def test_a_hold_after_admission_fails_the_queue_entry(self) -> None:
         trail = [self.comment(SIGNED_APPROVE.format(head=HEAD), "2026-10-12T15:00:00Z"),
@@ -664,7 +667,7 @@ class ReviewVerdictStatus(unittest.TestCase):
         root = STATUS.parent.parent / ".github" / "workflows"
         workflow = (root / "review-verdict.yml").read_text(encoding="utf-8")
         for needed in ("pull_request_target:",
-                       "issue_comment:", "workflow_run:",
+                       "issue_comment:", "workflow_run:", "merge_group:",
                        "actions: write", "scripts/review_verdict_status.py"):
             self.assertIn(needed, workflow)
         self.assertNotIn("continue-on-error", workflow)
@@ -672,14 +675,6 @@ class ReviewVerdictStatus(unittest.TestCase):
         trigger = (root / "review-verdict-trigger.yml").read_text(encoding="utf-8")
         self.assertIn("pull_request_review:", trigger)
 
-
-if __name__ == "__main__":
-    unittest.main()
-
-
-# A pull request's own workflow token can edit or delete any comment and keep
-# its author (merge-queue-rehearsal#47, runs 45528887180 and 45529945081).
-HOLD_BODY = f"Findings.\nreviewer: pulp-review\n{STAMP}\nverdict: HOLD head:{HEAD}"
 
 # A key the variant table removes rather than sets.
 MISSING = object()
@@ -1543,17 +1538,67 @@ class MalformedPayloadTable(unittest.TestCase):
                           [(("pull_request", "number"), "number")], ValueError)
         self.assert_table(lambda event: self.status.event_target("merge_group", event),
                           {"merge_group": {"head_ref":
-                                           f"refs/heads/gh-readonly-queue/main/pr-784-{HEAD}"}},
+                                           f"refs/heads/gh-readonly-queue/main/pr-784-{HEAD}",
+                                           "base_ref": "refs/heads/main"}},
                           [(("merge_group", "head_ref"), "text")], ValueError)
         for ref in ("refs/heads/main", f"refs/heads/gh-readonly-queue/main/pr-0-{HEAD}",
                     f"refs/heads/gh-readonly-queue/main/pr-784-{HEAD[:39]}"):
             with self.subTest(ref=ref), self.assertRaises(ValueError):
                 self.status.event_target("merge_group", {"merge_group": {"head_ref": ref}})
+        self.assertEqual(self.status.event_target(
+            "merge_group", {"merge_group": {"head_ref":
+                f"refs/heads/gh-readonly-queue/main/pr-784-{'a' * 64}",
+                "base_ref": "refs/heads/main"}}), (784, "a" * 64))
+        with self.assertRaises(ValueError):
+            self.status.event_target("merge_group", {"merge_group": {
+                "head_ref": f"refs/heads/gh-readonly-queue/release/pr-784-{HEAD}",
+                "base_ref": "refs/heads/main"}})
         for name in ("workflow_run", "check_run"):
             self.assert_table(lambda event, name=name: self.status.event_target(name, event),
                               {name: {"pull_requests": [{"number": 784}], "head_sha": HEAD}},
                               [((name, "head_sha"), "sha"),
                                ((name, "pull_requests", 0, "number"), "number")], ValueError)
+
+    def test_a_merge_group_judges_every_carried_pull_request(self) -> None:
+        status = self.status
+        class Guard:
+            def run_real_gh(self, arguments: list[str]) -> dict[str, str]:
+                return {}
+        calls: list[tuple[int, str]] = []
+        pulls = {10: status.PullRecord("open", "a" * 40, "main", "main", "author"),
+                 11: status.PullRecord("open", "b" * 40, "main", "main", "author")}
+        event = {"merge_group": {"head_ref": f"refs/heads/gh-readonly-queue/main/pr-10-{'a' * 40}",
+                                  "base_ref": "refs/heads/main",
+                                  "pull_requests": [{"number": 10}, {"number": 11}]}}
+        def decide(_guard: Any, _repo: str, number: int, head: str) -> Any:
+            calls.append((number, head))
+            return status.Decision(True, "ok", None, ())
+        with mock.patch.object(status, "load_guard", return_value=Guard()), \
+                mock.patch.object(status, "read_pull", side_effect=lambda _g, _r, n: pulls[n]), \
+                mock.patch.object(status, "decide", side_effect=decide), \
+                mock.patch.object(status, "held_in_history", return_value=None), \
+                mock.patch.object(status, "post_as_app", return_value=True):
+            self.assertEqual(status.run("merge_group", event, REPO, None), 0)
+        self.assertEqual(calls, [(10, "a" * 40), (11, "b" * 40)])
+
+    def test_transient_queue_reads_retry_three_times(self) -> None:
+        status = self.status
+        class Guard:
+            class GuardError(Exception):
+                pass
+            def __init__(self) -> None:
+                self.calls = 0
+            def run_real_gh(self, _arguments: list[str]) -> Any:
+                self.calls += 1
+                if self.calls < 3:
+                    raise self.GuardError("gh: HTTP 502 Bad Gateway")
+                return {"ok": True}
+        guard = Guard()
+        with mock.patch.object(status.time, "sleep") as sleep:
+            status.install_read_retries(guard)
+            self.assertEqual(guard.run_real_gh(["api", "repos/x"]), {"ok": True})
+        self.assertEqual(guard.calls, 3)
+        self.assertEqual(sleep.call_count, 2)
 
     def test_the_pull_request_record(self) -> None:
         good = {"state": "open", "head": {"sha": HEAD}, "user": {"login": "someone"},
@@ -1674,3 +1719,7 @@ class MalformedPayloadTable(unittest.TestCase):
             self.assertEqual(self.status.is_login(value), arm.guard.is_login(value), value)
         for value in (HEAD, *BAD_SHAS):
             self.assertEqual(self.status.is_sha40(value), arm.guard.is_api_sha(value), value)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -19,8 +19,8 @@ rebase carry on whatever any host's switch says. Base-config signer identity
 bindings are enforced by that same guard, including the stamped host and
 ``agent:`` value.
 
-It runs from a workflow triggered by ``pull_request_target``, ``issue_comment``
-and ``workflow_run`` (a review reaches it through a permission-less trigger
+It runs from a workflow triggered by ``pull_request_target``, ``issue_comment``,
+``workflow_run`` and ``merge_group`` (a review reaches it through a permission-less trigger
 workflow). It never checks out or runs the
 pull request's code, and it reads
 every comment and review from the API rather than trusting the event, so a
@@ -67,6 +67,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from types import ModuleType
 from typing import Any, NamedTuple
 
@@ -85,7 +86,9 @@ HEAD_CHECK_EVENTS = frozenset({"pull_request_target"})
 # can name, so the entry is judged by the pull request and head its ref names:
 # a HOLD posted after admission fails the entry instead of letting it merge.
 QUEUE_EVENTS = frozenset({"merge_group"})
-QUEUE_REF = re.compile(r"refs/heads/gh-readonly-queue/.+/pr-([1-9][0-9]*)-([0-9a-f]{40})")
+QUEUE_REF = re.compile(r"refs/heads/gh-readonly-queue/(.+)/pr-([1-9][0-9]*)-([0-9a-f]{40}|[0-9a-f]{64})")
+QUEUE_RETRIES = 3
+TRANSIENT_API_ERROR = re.compile(r"(?:HTTP (?:429|5[0-9][0-9])|rate limit|timed out|connection)", re.I)
 # The guard's refusal causes that mean "no counted verdict yet": the head has
 # no verdict, or only an earlier head's approval that does not carry. Every
 # other refusal (a HOLD, an unreadable review, a self-approval) is a failure.
@@ -323,9 +326,11 @@ def event_target(event_name: str, event: dict[str, Any]) -> tuple[int | None, st
         group = event.get("merge_group")
         ref = group.get("head_ref") if isinstance(group, dict) else None
         match = QUEUE_REF.fullmatch(ref) if isinstance(ref, str) else None
-        if match is None:
+        base_ref = group.get("base_ref") if isinstance(group, dict) else None
+        if (match is None or not isinstance(base_ref, str)
+                or base_ref != f"refs/heads/{match.group(1)}"):
             raise ValueError("the merge_group payload names no queued pull request and head")
-        return int(match.group(1)), match.group(2)
+        return int(match.group(2)), match.group(3)
     if event_name in ("check_run", "workflow_run"):
         run = event.get(event_name)
         if not isinstance(run, dict):
@@ -345,6 +350,43 @@ def event_target(event_name: str, event: dict[str, Any]) -> tuple[int | None, st
             raise ValueError(f"the {event_name} payload names no canonical head sha")
         return (pulls[0] if pulls else None), head
     raise ValueError(f"unsupported event {event_name!r}")
+
+
+def merge_group_numbers(event: dict[str, Any]) -> list[int]:
+    """Return every pull request carried by a merge-group payload."""
+    group = event.get("merge_group")
+    listed = group.get("pull_requests") if isinstance(group, dict) else None
+    if not isinstance(listed, list) or not listed:
+        raise ValueError("the merge_group payload carries no pull request list")
+    numbers: list[int] = []
+    for pull in listed:
+        number = pull.get("number") if isinstance(pull, dict) else None
+        if not is_number(number) or number in numbers:
+            raise ValueError("the merge_group payload lists a malformed pull request")
+        numbers.append(number)
+    return numbers
+
+
+def install_read_retries(guard: ModuleType) -> None:
+    """Retry transient API reads before failing the queue check."""
+    original = guard.run_real_gh
+
+    def read_with_retries(arguments: list[str]) -> Any:
+        is_post = "-X" in arguments and "POST" in arguments
+        attempts = QUEUE_RETRIES if not is_post else 1
+        for attempt in range(attempts):
+            try:
+                return original(arguments)
+            except Exception as error:
+                if (attempt + 1 == attempts
+                        or not TRANSIENT_API_ERROR.search(str(error))):
+                    raise
+                delay = 2 ** attempt
+                print(f"review-verdict: API read failed ({error}); retrying in {delay}s",
+                      file=sys.stderr, flush=True)
+                time.sleep(delay)
+
+    guard.run_real_gh = read_with_retries
 
 
 def describe(allowed: bool, message: str) -> str:
@@ -669,6 +711,7 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
     os.environ["SHIPYARD_GHAPP_GUARDS_DIR"] = tempfile.mkdtemp(prefix="review-verdict-guards-")
     os.environ.setdefault("GHAPP_REAL_GH", shutil.which("gh") or "gh")
     guard = load_guard()
+    install_read_retries(guard)
     if number is not None:
         try:
             pull = read_pull(guard, repo, number)
@@ -690,13 +733,27 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
     if not head:
         print(f"review-verdict: PR #{number} has no readable head", file=sys.stderr)
         return 1
-    numbers = open_pulls_on(guard, repo, head)
-    if number is not None and number not in numbers:
-        numbers.append(number)
+    if event_name in QUEUE_EVENTS:
+        numbers = merge_group_numbers(event)
+    else:
+        numbers = open_pulls_on(guard, repo, head)
+        if number is not None and number not in numbers:
+            numbers.append(number)
     if not numbers:
         print(f"review-verdict: no open pull request has head {head}; nothing to post")
         return 0
-    decisions = [(n, decide(guard, repo, n, head)) for n in sorted(numbers)]
+    targets = []
+    for n in sorted(numbers):
+        target_head = head
+        if event_name in QUEUE_EVENTS:
+            queued_pull = read_pull(guard, repo, n)
+            if queued_pull.state != "open":
+                print(f"review-verdict: queued PR #{n} is {queued_pull.state}", file=sys.stderr)
+                return 1
+            target_head = queued_pull.head
+        targets.append((n, target_head))
+    decisions = [(n, decide(guard, repo, n, target_head))
+                 for n, target_head in targets]
     refused = [(n, d) for n, d in decisions if not d.allowed]
     allowed = not refused
     # Waiting is not failing: pending only when every refusal is "no counted
