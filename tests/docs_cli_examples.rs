@@ -166,6 +166,47 @@ impl Tree {
     }
 }
 
+fn check_short_clusters(
+    path: &[String],
+    shorts: &[&str],
+    accepted_shorts: &BTreeSet<char>,
+    value_shorts: &BTreeSet<char>,
+) -> Option<String> {
+    for cluster in shorts {
+        for (index, letter) in cluster.chars().enumerate() {
+            if !letter.is_ascii_alphabetic() {
+                if index == 0 {
+                    return Some(format!(
+                        "`shipyard {}` has no option `-{cluster}`",
+                        path.join(" ")
+                    ));
+                }
+                // A suffix is an attached value only after an option that
+                // advertises one. Punctuation after a flag-only option is an
+                // unsupported option, not a value.
+                if value_shorts.contains(&cluster.chars().nth(index - 1).unwrap()) {
+                    break;
+                }
+                return Some(format!(
+                    "`shipyard {}` has an attached value on flag-only option `-{}`",
+                    path.join(" "),
+                    cluster
+                ));
+            }
+            if !accepted_shorts.contains(&letter) {
+                return Some(format!(
+                    "`shipyard {}` has no short flag `-{letter}`",
+                    path.join(" ")
+                ));
+            }
+            if value_shorts.contains(&letter) {
+                break;
+            }
+        }
+    }
+    None
+}
+
 /// Every `shipyard ...` invocation in a line, cut at shell operators and
 /// inline-code boundaries.
 fn invocations(line: &str) -> Vec<String> {
@@ -241,8 +282,7 @@ fn check(tree: &mut Tree, invocation: &str) -> Option<String> {
             // A bare `-` (stdin) and a complete negative number are values;
             // anything else is an option cluster and every character of it
             // is validated below.
-            let numeric =
-                !cluster.is_empty() && cluster.chars().all(|c| c.is_ascii_digit() || c == '.');
+            let numeric = !cluster.is_empty() && cluster.parse::<f64>().is_ok_and(f64::is_finite);
             if !cluster.is_empty() && !numeric {
                 shorts.push(cluster);
             }
@@ -293,29 +333,8 @@ fn check(tree: &mut Tree, invocation: &str) -> Option<String> {
             ));
         }
     }
-    for cluster in shorts {
-        for (index, letter) in cluster.chars().enumerate() {
-            if !letter.is_ascii_alphabetic() {
-                if index == 0 {
-                    return Some(format!(
-                        "`shipyard {}` has no option `-{cluster}`",
-                        path.join(" ")
-                    ));
-                }
-                // After a valid letter, a digit or punctuation starts an
-                // attached value.
-                break;
-            }
-            if !accepted_shorts.contains(&letter) {
-                return Some(format!(
-                    "`shipyard {}` has no short flag `-{letter}`",
-                    path.join(" ")
-                ));
-            }
-            if value_shorts.contains(&letter) {
-                break;
-            }
-        }
+    if let Some(problem) = check_short_clusters(&path, &shorts, &accepted_shorts, &value_shorts) {
+        return Some(problem);
     }
     None
 }
@@ -604,8 +623,9 @@ fn short_flags_are_checked_against_the_help_tree() {
     assert!(check(&mut tree, "shipyard ship -hz").is_some());
     assert!(check(&mut tree, "shipyard ship -zh").is_some());
     assert!(check(&mut tree, "shipyard ship -hh").is_none());
-    // A digit ends the cluster: the rest is an attached value.
-    assert!(check(&mut tree, "shipyard ship -h5").is_none());
+    // A suffix after a flag-only option is not an attached value.
+    assert!(check(&mut tree, "shipyard ship -h5").is_some());
+    assert!(check(&mut tree, "shipyard ship -h?").is_some());
     // An option that does not start with a letter is refused, not skipped.
     assert!(check(&mut tree, "shipyard ship -?").is_some());
     assert!(check(&mut tree, "shipyard ship -1z").is_some());
@@ -613,6 +633,10 @@ fn short_flags_are_checked_against_the_help_tree() {
     // A complete number and a bare dash are values.
     assert!(check(&mut tree, "shipyard ship -1.5").is_none());
     assert!(check(&mut tree, "shipyard ship -").is_none());
+    assert!(check(&mut tree, "shipyard ship -..").is_some());
+    assert!(check(&mut tree, "shipyard ship -1..2").is_some());
+    assert!(check(&mut tree, "shipyard ship -NaN").is_some());
+    assert!(check(&mut tree, "shipyard ship -inf").is_some());
 }
 
 #[test]
