@@ -4723,12 +4723,16 @@ class CarryMirrorGit(unittest.TestCase):
     def test_a_timeout_kills_the_whole_process_group(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             pidfile = pathlib.Path(scratch) / "child.pid"
-            # An alias that leaves a grandchild running, as a credential
-            # helper or ssh under a hung fetch would.
+            # An alias that leaves a shell and a grandchild running, as a
+            # credential helper or ssh under a hung fetch would. Killing git
+            # alone leaves them holding its pipes, so the call would wait out
+            # the grandchild's minute.
             alias = f"alias.hang=!sh -c 'sleep 60 & echo $! > {pidfile}; wait'"
+            started = time.monotonic()
             with self.assertRaises(guard._MirrorUnavailable) as raised:
                 guard._mirror_git(None, ["-c", alias, "hang"], timeout=2)
             self.assertIn("timed out", str(raised.exception))
+            self.assertLess(time.monotonic() - started, 20)
             child = int(pidfile.read_text())
             for _ in range(50):
                 try:
