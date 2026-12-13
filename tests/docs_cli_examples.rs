@@ -238,13 +238,12 @@ fn check(tree: &mut Tree, invocation: &str) -> Option<String> {
             }
             flags.push(tok);
         } else if let Some(cluster) = tok.strip_prefix('-') {
-            // Every letter is a cluster member until a value-taking option
-            // swallows the rest. A digit is a negative number, not an option.
-            if cluster
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic())
-            {
+            // A bare `-` (stdin) and a complete negative number are values;
+            // anything else is an option cluster and every character of it
+            // is validated below.
+            let numeric =
+                !cluster.is_empty() && cluster.chars().all(|c| c.is_ascii_digit() || c == '.');
+            if !cluster.is_empty() && !numeric {
                 shorts.push(cluster);
             }
         } else if is_placeholder(tok) {
@@ -295,9 +294,16 @@ fn check(tree: &mut Tree, invocation: &str) -> Option<String> {
         }
     }
     for cluster in shorts {
-        for letter in cluster.chars() {
+        for (index, letter) in cluster.chars().enumerate() {
             if !letter.is_ascii_alphabetic() {
-                // A digit or punctuation starts an attached value.
+                if index == 0 {
+                    return Some(format!(
+                        "`shipyard {}` has no option `-{cluster}`",
+                        path.join(" ")
+                    ));
+                }
+                // After a valid letter, a digit or punctuation starts an
+                // attached value.
                 break;
             }
             if !accepted_shorts.contains(&letter) {
@@ -600,6 +606,13 @@ fn short_flags_are_checked_against_the_help_tree() {
     assert!(check(&mut tree, "shipyard ship -hh").is_none());
     // A digit ends the cluster: the rest is an attached value.
     assert!(check(&mut tree, "shipyard ship -h5").is_none());
+    // An option that does not start with a letter is refused, not skipped.
+    assert!(check(&mut tree, "shipyard ship -?").is_some());
+    assert!(check(&mut tree, "shipyard ship -1z").is_some());
+    assert!(check(&mut tree, "shipyard ship -_").is_some());
+    // A complete number and a bare dash are values.
+    assert!(check(&mut tree, "shipyard ship -1.5").is_none());
+    assert!(check(&mut tree, "shipyard ship -").is_none());
 }
 
 #[test]
