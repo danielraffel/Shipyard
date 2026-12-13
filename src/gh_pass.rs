@@ -409,6 +409,7 @@ impl GhPass {
 
     /// Everything counted so far.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn report(&self) -> GhPassReport {
         let Ok(inner) = self.inner.lock() else {
             return GhPassReport::default();

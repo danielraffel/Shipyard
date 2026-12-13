@@ -123,6 +123,7 @@ fn mark_phase(actions: &GitHubActions, name: &'static str) {
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn apply_repo_plan(
     actions: &GitHubActions,
     args: &StewardCommandArgs,
