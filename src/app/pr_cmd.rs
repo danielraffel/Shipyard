@@ -471,6 +471,9 @@ pub(super) fn pr_command<W: Write>(
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
     }
 
+    crate::pr::check_pr_size(config, cwd, &args.base, args.stacked_on)
+        .map_err(|error| CliFailure::new(2, error.to_string()))?;
+
     let trailers = shortcut_trailers(&args);
     if !trailers.is_empty() {
         let added = append_trailers_to_tip(cwd, &trailers)
@@ -480,9 +483,6 @@ pub(super) fn pr_command<W: Write>(
                 .map_err(|error| CliFailure::new(1, error.to_string()))?;
         }
     }
-
-    crate::pr::check_pr_size(config, cwd, &args.base, args.stacked_on)
-        .map_err(|error| CliFailure::new(2, error.to_string()))?;
 
     let repo_root = git_output(cwd, &["rev-parse", "--show-toplevel"])
         .map(PathBuf::from)
@@ -1235,7 +1235,7 @@ fn no_patch_file(file: &Value) -> Result<Option<NoPatchFile<'_>>, ()> {
 // The fleet-handbook scripts/pass-runner/review-workspace.py sets these limits.
 // Additions and deletions exclude diff headers and context.
 const REVIEW_LINE_LIMIT: u64 = 4_000;
-const REVIEW_FILE_LIMIT: u64 = 150;
+const REVIEW_FILE_LIMIT: u64 = crate::pr::REVIEW_FILE_LIMIT as u64;
 
 #[derive(Default)]
 pub(super) struct PrCompareCheck {
