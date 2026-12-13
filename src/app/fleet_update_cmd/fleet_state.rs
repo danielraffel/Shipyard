@@ -147,6 +147,19 @@ pub(super) fn rollback_failed_prefix(host_class: &str) -> String {
     format!("rollback failed on {host_class}: ")
 }
 
+/// Whether a rollback alert for `tag` still describes a live ledger condition.
+pub(super) fn alert_condition_present(ledger: &RolloutLedger, tag: &str) -> bool {
+    ledger
+        .tags
+        .get(tag)
+        .and_then(|record| record.terminal.as_ref())
+        .is_some()
+        || ledger
+            .quarantined
+            .values()
+            .any(|quarantine| quarantine.tag == tag)
+}
+
 /// The directory keeps its original name so ledgers written by earlier
 /// releases, including any quarantine, stay readable.
 pub(super) fn ledger_path(state_dir: &Path) -> PathBuf {

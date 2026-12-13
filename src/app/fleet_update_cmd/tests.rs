@@ -2544,6 +2544,7 @@ fn fleet_update_apply_refuses_while_another_rollout_holds_the_lock() {
         lagging_only: true,
         skip_canary_smoke: false,
         clear_host: None,
+        close_stale: false,
     };
     let mut output = Vec::new();
     let error = fleet_update_command(
@@ -2563,6 +2564,59 @@ fn fleet_update_apply_refuses_while_another_rollout_holds_the_lock() {
     );
     assert!(output.is_empty(), "nothing was planned or touched");
     drop(held);
+}
+
+#[test]
+fn filed_alert_becomes_stale_after_ledger_condition_is_cleared() {
+    let tag = "v0.209.0";
+    let title = fleet_state::alert_title(tag);
+    let issues = vec![(17, title.clone())];
+    let mut ledger = fleet_state::RolloutLedger::default();
+    ledger.tags.insert(
+        tag.to_owned(),
+        fleet_state::TagRecord {
+            terminal: Some("rollback failed on m5: host unreachable".to_owned()),
+        },
+    );
+    assert!(
+        stale_alerts(issues.clone(), &ledger)
+            .expect("valid alert title")
+            .is_empty()
+    );
+    ledger.tags.remove(tag);
+    assert_eq!(
+        stale_alerts(issues, &ledger).expect("valid alert title"),
+        vec![(17, tag.to_owned())]
+    );
+}
+
+#[test]
+fn still_present_alert_stays_open_and_dedupe_title_is_unchanged() {
+    let tag = "v0.209.0";
+    let title = fleet_state::alert_title(tag);
+    let mut ledger = fleet_state::RolloutLedger::default();
+    ledger.quarantined.insert(
+        "m5".to_owned(),
+        fleet_state::Quarantine {
+            tag: tag.to_owned(),
+            reason: "host unreachable".to_owned(),
+            since: chrono::Utc::now(),
+        },
+    );
+    assert!(
+        stale_alerts(vec![(17, title.clone())], &ledger)
+            .expect("valid alert title")
+            .is_empty()
+    );
+    let found = serde_json::json!({
+        "incomplete_results": false,
+        "items": [{"number": 17, "title": title, "state": "open"}]
+    });
+    assert_eq!(
+        release_authority::existing_alert_issue(&found, &fleet_state::alert_title(tag)),
+        Ok(Some(17))
+    );
+    assert!(stale_alerts(vec![(18, "fleet-reconcile: malformed".to_owned())], &ledger).is_err());
 }
 
 #[test]

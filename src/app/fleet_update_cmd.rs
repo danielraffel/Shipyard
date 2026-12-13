@@ -131,6 +131,8 @@ pub(super) struct FleetUpdateArgs {
     pub(super) skip_canary_smoke: bool,
     /// Clear a quarantined host class instead of rolling anything out.
     pub(super) clear_host: Option<String>,
+    /// Reconcile open fleet-reconcile issues against the local ledger.
+    pub(super) close_stale: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -159,6 +161,9 @@ pub(super) fn fleet_update_command<W: Write>(
     json: bool,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
+    if args.close_stale {
+        return reconcile_stale_alerts(args, cwd, runtime_paths, json, stdout);
+    }
     if cfg!(not(unix)) {
         return Err(CliFailure::new(
             1,
@@ -222,6 +227,101 @@ fn clear_quarantined_host<W: Write>(
     };
     writeln!(stdout, "{message}").map_err(|error| CliFailure::new(1, error.to_string()))?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn reconcile_stale_alerts<W: Write>(
+    args: &FleetUpdateArgs,
+    cwd: &Path,
+    runtime_paths: &RuntimePaths,
+    json: bool,
+    stdout: &mut W,
+) -> Result<ExitCode, CliFailure> {
+    let config = LoadedConfig::load_machine_global_from_dir(runtime_paths.global_dir.clone())
+        .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    let _lock = if args.apply {
+        Some(
+            controller_lock::try_acquire(&runtime_paths.state_dir)
+                .map_err(|error| CliFailure::new(1, error.to_string()))?
+                .ok_or_else(|| {
+                    CliFailure::new(
+                        EXIT_CONTROLLER_BUSY,
+                        "another fleet rollout holds the controller lock; retry --close-stale later",
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+    let ledger = fleet_state::read_ledger(&runtime_paths.state_dir)
+        .map_err(|error| CliFailure::new(fleet_state::EXIT_FLEET_UNKNOWN, error))?;
+    let authority = GitHubReleaseAuthorityVerifier::new(&config, cwd);
+    let issues = authority
+        .open_alert_issues()
+        .map_err(|error| CliFailure::new(1, error))?;
+    let stale = stale_alerts(issues, &ledger).map_err(|error| CliFailure::new(1, error))?;
+    if args.apply {
+        for (number, tag) in &stale {
+            authority
+                .close_alert_issue(
+                    *number,
+                    &format!("Closed by fleet reconcile: ledger shows no active rollback or quarantine for {tag}."),
+                )
+                .map_err(|error| CliFailure::new(1, error))?;
+        }
+    }
+    if json {
+        let mut data = BTreeMap::new();
+        data.insert("apply".to_owned(), Value::Bool(args.apply));
+        data.insert(
+            "stale".to_owned(),
+            Value::Array(
+                stale
+                    .iter()
+                    .map(|(number, tag)| serde_json::json!({"number": number, "tag": tag}))
+                    .collect(),
+            ),
+        );
+        write_json_envelope(stdout, "runner.fleet-update-close-stale", data)
+            .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    } else if stale.is_empty() {
+        writeln!(stdout, "no stale fleet-reconcile issues found")
+            .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    } else {
+        for (number, tag) in stale {
+            writeln!(
+                stdout,
+                "{} fleet-reconcile issue #{} ({})",
+                if args.apply { "closed" } else { "would close" },
+                number,
+                tag
+            )
+            .map_err(|error| CliFailure::new(1, error.to_string()))?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn alert_tag(title: &str) -> Option<&str> {
+    let tag = title
+        .strip_prefix("fleet-reconcile: ")?
+        .strip_suffix(" could not reach the fleet")?;
+    (normalize_exact_tag(tag).is_ok() && fleet_state::alert_title(tag) == title).then_some(tag)
+}
+
+fn stale_alerts(
+    issues: Vec<(u64, String)>,
+    ledger: &fleet_state::RolloutLedger,
+) -> Result<Vec<(u64, String)>, String> {
+    let mut stale = Vec::new();
+    for (number, title) in issues {
+        let tag = alert_tag(&title).ok_or_else(|| {
+            format!("open fleet-reconcile issue {number} has an invalid alert title")
+        })?;
+        if !fleet_state::alert_condition_present(ledger, tag) {
+            stale.push((number, tag.to_owned()));
+        }
+    }
+    Ok(stale)
 }
 
 /// A host that `fleet-update --apply` (the release stage, an operator) could
@@ -502,6 +602,7 @@ mod non_unix_tests {
             lagging_only: false,
             skip_canary_smoke: false,
             clear_host: None,
+            close_stale: false,
         };
         let mut output = Vec::new();
         let error = fleet_update_command(
