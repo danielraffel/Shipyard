@@ -302,6 +302,16 @@ gates strict. Never put it in the machine-global config or an untracked
 `.shipyard.local` overlay: `shipyard pr` refuses it there (exit 2), and refuses
 it in any repository whose gate scripts exist.
 
+## `shipyard pr` refuses oversize pull requests
+
+After any `--fold` and before it adds trailers or pushes, `shipyard pr` counts changed lines against
+`origin/<base>` (lockfiles, vendored paths, fixtures, generated files and `[pr.size] exclude_globs`
+do not count). Over 400 counted lines it warns with the measured first-review HOLD rates. Over 1,000
+counted lines, or over the reviewer packet's 150 changed files, it exits 2 and opens nothing: the
+reviewer withholds a verdict it cannot post. Split into a stack with `--stacked-on <pr>`; each slice
+is judged alone. Only `[pr.size] exempt_repositories`, `warn_threshold` and `refuse_threshold` in
+config change this; no flag or environment variable bypasses it. `shipyard pr-size` runs the check alone.
+
 ## `shipyard pr` suggests folding same-session siblings
 
 Before the skill-sync and version gates, `shipyard pr` reads the current agent
