@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt::{self, Display, Formatter};
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 
@@ -41,10 +42,163 @@ pub struct PrError {
     message: String,
 }
 
-const SIZE_RULE: &str = "One concern per PR. Target 400 changed lines. Over 1,000 changed lines, the PR body must state why it cannot be split with a `Why not split:` line.";
+const SIZE_RULE: &str =
+    "One concern per PR. Over 400 counted lines, split the change into a stack.";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// Repository policy for counted pull-request lines.
+pub struct PrSizePolicy {
+    /// Count above which Shipyard suggests a stack.
+    pub warn_threshold: usize,
+    /// Count above which opening a pull request is refused.
+    pub refuse_threshold: usize,
+    /// Repository-relative globs omitted from the count.
+    pub exclude_globs: Vec<String>,
+    /// Canonical repositories allowed to exceed the refusal threshold.
+    pub exempt_repositories: Vec<String>,
+}
+
+impl Default for PrSizePolicy {
+    fn default() -> Self {
+        Self {
+            warn_threshold: 400,
+            refuse_threshold: 1_000,
+            exclude_globs: vec![
+                "**/Cargo.lock".into(),
+                "**/package-lock.json".into(),
+                "**/yarn.lock".into(),
+                "**/pnpm-lock.yaml".into(),
+                "**/*.lock".into(),
+                "**/*.min.*".into(),
+                "vendor/**".into(),
+                "vendored/**".into(),
+                "**/fixtures/**".into(),
+                "**/testdata/**".into(),
+            ],
+            exempt_repositories: Vec::new(),
+        }
+    }
+}
+
+impl PrSizePolicy {
+    /// Load the policy from `[pr.size]`, applying safe defaults.
+    pub fn from_config(config: &LoadedConfig) -> Result<Self, PrError> {
+        let mut policy = Self::default();
+        let Some(table) = config.get("pr.size").and_then(toml::Value::as_table) else {
+            return Ok(policy);
+        };
+        let read_positive = |name: &str, default: usize| -> Result<usize, PrError> {
+            match table.get(name) {
+                None => Ok(default),
+                Some(value) => value
+                    .as_integer()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| {
+                        PrError::new(format!("[pr.size] {name} must be a positive integer"))
+                    }),
+            }
+        };
+        policy.warn_threshold = read_positive(
+            "warn_threshold",
+            read_positive("warn_lines", policy.warn_threshold)?,
+        )?;
+        policy.refuse_threshold = read_positive(
+            "refuse_threshold",
+            read_positive("refuse_lines", policy.refuse_threshold)?,
+        )?;
+        if policy.refuse_threshold <= policy.warn_threshold {
+            return Err(PrError::new(
+                "[pr.size] refuse_threshold must exceed warn_threshold",
+            ));
+        }
+        if let Some(value) = table.get("exclude_globs") {
+            policy.exclude_globs = value
+                .as_array()
+                .ok_or_else(|| PrError::new("[pr.size] exclude_globs must be an array of strings"))?
+                .iter()
+                .map(|value| {
+                    value.as_str().map(str::to_owned).ok_or_else(|| {
+                        PrError::new("[pr.size] exclude_globs must contain only strings")
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+        if let Some(value) = table
+            .get("exempt_repositories")
+            .or_else(|| table.get("exempt_repos"))
+        {
+            policy.exempt_repositories = value
+                .as_array()
+                .ok_or_else(|| {
+                    PrError::new("[pr.size] exempt_repositories must be an array of strings")
+                })?
+                .iter()
+                .map(|value| {
+                    value.as_str().map(str::to_owned).ok_or_else(|| {
+                        PrError::new("[pr.size] exempt_repositories must contain only strings")
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+        Ok(policy)
+    }
+}
+
+/// Enforce and report the local pull-request size policy.
+pub fn check_pr_size(
+    config: &LoadedConfig,
+    cwd: &Path,
+    base: &str,
+    stack_base: Option<u64>,
+) -> Result<usize, PrError> {
+    let policy = PrSizePolicy::from_config(config)?;
+    let count = changed_line_count_with_policy(cwd, base, &policy)?;
+    let exempt = repo_slug(cwd)
+        .ok()
+        .is_some_and(|repo| policy.exempt_repositories.iter().any(|item| item == &repo));
+    if let Err(message) = size_decision(&policy, count, exempt) {
+        let stack_detail = stack_base
+            .map(|pr| {
+                format!(
+                    " Stack slice {pr} is also over the {limit} line limit.",
+                    limit = policy.refuse_threshold
+                )
+            })
+            .unwrap_or_default();
+        return Err(PrError::new(format!(
+            "{message}{stack_detail} No pull request was created."
+        )));
+    }
+    if count > policy.warn_threshold {
+        eprintln!(
+            "WARNING: PR has {count} counted changed lines. Historical first-review HOLD rates are 18% at 1-100, 39% at 101-400, 70% at 401-1,000, and 90% above 1,000. Split this change into a stack."
+        );
+    }
+    Ok(count)
+}
+
+fn size_decision(policy: &PrSizePolicy, count: usize, exempt: bool) -> Result<(), String> {
+    if count > policy.refuse_threshold && !exempt {
+        return Err(format!(
+            "PR has {count} counted changed lines, above the configured refusal threshold of {}. Split it into a stack before opening it.",
+            policy.refuse_threshold
+        ));
+    }
+    Ok(())
+}
 
 /// Count substantive changed lines for a branch against its base.
 pub fn changed_line_count(cwd: &Path, base: &str) -> Result<usize, PrError> {
+    changed_line_count_with_policy(cwd, base, &PrSizePolicy::default())
+}
+
+/// Count changed lines using a supplied policy.
+pub fn changed_line_count_with_policy(
+    cwd: &Path,
+    base: &str,
+    policy: &PrSizePolicy,
+) -> Result<usize, PrError> {
     let spec = format!("origin/{base}...HEAD");
     let output = crate::supervised::git_supervised()
         .args(["diff", "--numstat", "--no-renames", &spec])
@@ -65,7 +219,7 @@ pub fn changed_line_count(cwd: &Path, base: &str) -> Result<usize, PrError> {
         let Some((deleted, path)) = rest.split_once('\t') else {
             continue;
         };
-        if excluded_size_path(path) {
+        if excluded_size_path_with_policy(cwd, path, policy) {
             continue;
         }
         let added = added.parse::<usize>().unwrap_or(0);
@@ -75,10 +229,19 @@ pub fn changed_line_count(cwd: &Path, base: &str) -> Result<usize, PrError> {
     Ok(total)
 }
 
+#[cfg(test)]
 fn excluded_size_path(path: &str) -> bool {
+    excluded_size_path_with_policy(Path::new("."), path, &PrSizePolicy::default())
+}
+
+fn excluded_size_path_with_policy(cwd: &Path, path: &str, policy: &PrSizePolicy) -> bool {
     let normalized = path.replace('\\', "/");
     let lower = normalized.to_ascii_lowercase();
-    lower.contains("/fixtures/")
+    policy
+        .exclude_globs
+        .iter()
+        .any(|glob| crate::head_approval::glob_match(glob, &normalized))
+        || lower.contains("/fixtures/")
         || lower.starts_with("fixtures/")
         || lower.contains("/testdata/")
         || lower.starts_with("testdata/")
@@ -96,27 +259,33 @@ fn excluded_size_path(path: &str) -> bool {
         || lower.split('/').any(|part| {
             part == "generated" || part.ends_with(".generated") || part.contains(".generated.")
         })
+        || fs_has_generated_header(cwd, &normalized)
         || matches!(
             lower.rsplit('/').next().unwrap_or(""),
             "version" | "version.txt" | "version.json"
         )
 }
 
-fn size_guidance(body: &str, count: Option<usize>) -> String {
+fn fs_has_generated_header(cwd: &Path, path: &str) -> bool {
+    fs::read_to_string(cwd.join(path))
+        .ok()
+        .map(|contents| {
+            contents
+                .lines()
+                .take(5)
+                .any(|line| line.to_ascii_lowercase().contains("generated"))
+        })
+        .unwrap_or(false)
+}
+
+fn size_guidance(_body: &str, count: Option<usize>) -> String {
     let shown = count.map_or_else(
         || "unavailable (diff against base failed)".to_string(),
         |n| n.to_string(),
     );
-    let mut note = format!(
+    let note = format!(
         "\n\n## PR size\n\nChanged lines (excluding generated files, lockfiles, fixtures, and version files): **{shown}**.\n\n{SIZE_RULE}"
     );
-    if count.is_some_and(|n| n > 1_000)
-        && !body
-            .lines()
-            .any(|line| line.trim_start().starts_with("Why not split:"))
-    {
-        note.push_str("\n\nWARNING: this PR is over 1,000 changed lines and its body does not explain why it cannot be split.");
-    }
     note
 }
 
@@ -428,19 +597,12 @@ pub fn create_pr(
     title: &str,
     body: &str,
 ) -> Result<PrInfo, PrError> {
-    let count = changed_line_count(cwd, base).ok();
-    let justified = body
-        .lines()
-        .any(|line| line.trim_start().starts_with("Why not split:"));
+    let policy = PrSizePolicy::from_config(config)?;
+    let count = changed_line_count_with_policy(cwd, base, &policy).ok();
     let body = format!("{body}{}", size_guidance(body, count));
     match count {
         Some(count) => eprintln!("▸ PR size: {count} changed lines"),
         None => eprintln!("▸ PR size: unavailable (diff against origin/{base} failed)"),
-    }
-    if count.is_some_and(|n| n > 1_000) && !justified {
-        eprintln!(
-            "WARNING: PR is over 1,000 changed lines without a `Why not split:` line in the body"
-        );
     }
     let client = gh_client(config)?;
     let output = gh(&client, cwd, gh_command)?
@@ -951,12 +1113,12 @@ fn nested_string_field(value: &Value, path: &[&str]) -> Result<String, PrError> 
 #[cfg(test)]
 mod tests {
     use super::{
-        PrInfo, excluded_size_path, is_graphql_pr_create_integration_blocked,
+        PrInfo, PrSizePolicy, excluded_size_path, is_graphql_pr_create_integration_blocked,
         is_graphql_rate_limited, is_integration_blocked, parse_github_remote_slug,
         parse_pr_checkout_info, parse_pr_checkout_rest_info, parse_pr_info, parse_pr_list,
         parse_pr_rest_info, parse_pr_rest_list, push_branch_with_expected_head,
         scoped_push_environment, select_unique_head_match, selector_pr_number, shell_single_quote,
-        size_guidance, url_encode,
+        size_decision, size_guidance, url_encode,
     };
     use std::process::Command;
 
@@ -1343,16 +1505,30 @@ mod tests {
     }
 
     #[test]
-    fn size_guidance_warns_only_for_large_unjustified_prs() {
+    fn size_guidance_includes_count_and_rule() {
         let warning = size_guidance("Body", Some(1_001));
-        assert!(warning.contains("WARNING"));
+        assert!(warning.contains("**1001**"));
         assert!(
-            !size_guidance("Why not split: generated together", Some(1_001)).contains("WARNING")
+            size_guidance("Why not split: generated together", Some(1_001)).contains("**1001**")
         );
-        assert!(!size_guidance("Body", Some(1_000)).contains("WARNING"));
         let unknown = size_guidance("Body", None);
         assert!(unknown.contains("unavailable"));
         assert!(!unknown.contains("**0**"));
+    }
+
+    #[test]
+    fn size_thresholds_warn_and_refuse_at_configured_counts() {
+        let policy = PrSizePolicy::default();
+        assert!(size_decision(&policy, 300, false).is_ok());
+        assert!(size_decision(&policy, 700, false).is_ok());
+        assert!(size_decision(&policy, 1_500, false).is_err());
+        assert!(size_decision(&policy, 1_500, true).is_ok());
+        let configured = PrSizePolicy {
+            warn_threshold: 200,
+            refuse_threshold: 600,
+            ..policy
+        };
+        assert!(size_decision(&configured, 700, false).is_err());
     }
 
     #[test]

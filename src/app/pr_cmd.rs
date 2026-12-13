@@ -481,6 +481,9 @@ pub(super) fn pr_command<W: Write>(
         }
     }
 
+    crate::pr::check_pr_size(config, cwd, &args.base, args.stacked_on)
+        .map_err(|error| CliFailure::new(2, error.to_string()))?;
+
     let repo_root = git_output(cwd, &["rev-parse", "--show-toplevel"])
         .map(PathBuf::from)
         .map_err(|error| CliFailure::new(2, error))?;

@@ -1127,6 +1127,9 @@ fn handle_operational_variant<W: Write>(
         command @ Command::Pr { .. } => {
             handle_pr_variant(command, mode, cwd, runtime_paths, json, stdout)
         }
+        command @ Command::PrSize { .. } => {
+            handle_pr_size_variant(command, mode, cwd, json, stdout)
+        }
         command @ Command::Cloud { .. } => {
             handle_cloud_variant(command, mode, cwd, &runtime_paths.state_dir, json, stdout)
         }
@@ -1214,6 +1217,30 @@ fn handle_operational_variant<W: Write>(
         | Command::Wait { .. }
         | Command::Update(_) => unreachable!("command handled by top-level dispatch"),
     }
+}
+
+fn handle_pr_size_variant<W: Write>(
+    command: Command,
+    mode: RuntimeMode,
+    cwd: &Path,
+    json: bool,
+    stdout: &mut W,
+) -> Result<ExitCode, CliFailure> {
+    let Command::PrSize { base, stack_base } = command else {
+        unreachable!("pr-size variant required")
+    };
+    let config = LoadedConfig::load_from_cwd(mode, cwd)
+        .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    let count = crate::pr::check_pr_size(&config, cwd, &base, stack_base)
+        .map_err(|error| CliFailure::new(2, error.to_string()))?;
+    if json {
+        crate::output::write_pretty_json(stdout, &serde_json::json!({"changed_lines": count}))
+            .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    } else {
+        writeln!(stdout, "{count} counted changed lines")
+            .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn handle_rescue_variant<W: Write>(
