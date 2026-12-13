@@ -135,8 +135,8 @@ pub(super) struct State {
     /// Flake re-enqueues taken, keyed `repo#pr@head`: one per head, ever.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) requeued: BTreeMap<String, Receipt>,
-    /// Every open breaker: a flake signature's, keyed [`issue_key`], and a
-    /// repeated failure's ([`breaker`]), keyed [`breaker::key`].
+    /// Open breakers: flake ones keyed [`issue_key`], [`breaker`] ones keyed
+    /// [`breaker::key`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) tripped: BTreeMap<String, Trip>,
     /// The issue per signature or breaker, keyed as in `tripped`.
@@ -145,12 +145,11 @@ pub(super) struct State {
     /// Failures the breaker counts ([`breaker`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) alerts: Vec<breaker::Alert>,
-    /// Breakers cleared by closing their issue, keyed [`breaker::key`]:
-    /// only failures after the clear count again.
+    /// Breakers cleared by closing their issue, keyed [`breaker::key`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) acks: BTreeMap<String, breaker::Ack>,
-    /// This pass only: what the breaker would have blocked, and failures
-    /// it could not count. Never persisted.
+    /// This pass only: what the breaker counted, could not count, or would
+    /// block.
     #[serde(skip)]
     pub(super) breaker_pass: Vec<breaker::Block>,
     /// This pass's decisions, reported and dropped. Never persisted.
@@ -586,17 +585,13 @@ pub(super) fn receipt_key(repo: &str, pr: u64, head: &str) -> String {
 /// The key of one signature (issue and breaker): the repository and a
 /// digest of the signature, so the marker never carries a test name.
 pub(super) fn issue_key(repo: &str, signature: &str) -> String {
-    format!("{}|{}", repo.to_ascii_lowercase(), digest(signature))
-}
-
-/// The first 8 bytes of a signature's SHA-256, in hex.
-fn digest(signature: &str) -> String {
     let digest = Sha256::digest(signature.as_bytes());
-    digest.iter().take(8).fold(String::new(), |mut hex, byte| {
+    let hex = digest.iter().take(8).fold(String::new(), |mut hex, byte| {
         use std::fmt::Write as _;
         let _ = write!(hex, "{byte:02x}");
         hex
-    })
+    });
+    format!("{}|{hex}", repo.to_ascii_lowercase())
 }
 
 /// The other pull requests whose heads the same signature ejected, from a
@@ -1287,11 +1282,12 @@ pub(super) fn finish(
             .collect(),
         breaker: breaker::Status::default(),
     };
-    prune(state, now);
-    status.breaker = breaker::finish(run_gh, repo, state, apply, now);
     if policy.mode == FlakeMode::Off {
         return status;
     }
+    prune(state, now);
+    let file = policy.mode == FlakeMode::Apply && apply;
+    status.breaker = breaker::finish(run_gh, policy.mode.label(), repo, state, file, now);
     let window = Duration::hours(i64::from(policy.window_hours));
     let mut open_issues: OpenIssues = None;
     for class in classes(state, repo, window) {

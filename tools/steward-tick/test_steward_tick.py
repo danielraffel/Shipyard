@@ -468,33 +468,28 @@ class StewardTickArchiveTests(unittest.TestCase):
         self.assertIn(" recovery_store=1024/1024!FULL", self.summary_line())
 
     def steward_prints_pass(self, repos):
+        self.steward_prints([], rc=0)
         (self.home / "pass.json").write_text(json.dumps({"repos": repos}))
-        stub = self.home / ".local" / "bin" / "shipyard"
-        stub.write_text(
-            "#!/bin/bash\n"
-            "if [ \"$1\" = --version ]; then echo 'shipyard 1.0'; exit 0; fi\n"
-            f"cat '{self.home / 'pass.json'}'\n"
-        )
-        stub.chmod(0o755)
 
     def test_an_open_failure_breaker_is_named_in_the_summary_line(self):
         self.steward_prints_pass([
             {"repo": "acme/repo", "prs": [], "errors": [],
              "flake_requeue": {"breaker": {
-                 "mode": "shadow",
-                 "open": [{"key": "acme/repo|ejection|0011223344556677"}],
+                 "mode": "shadow", "counted": 2,
+                 "open": [{"key": "k", "issue_action": "unread"}],
                  "would_block": [{"pr": 1, "outcome": "would_block"},
                                  {"pr": 2, "outcome": "would_block_unread"},
                                  {"pr": 3, "outcome": "uncounted"}],
              }}},
         ])
         self.run_tick()
-        self.assertIn(" breaker=open:1,would_block:2,uncounted:1", self.summary_line())
-        # A quiet breaker prints no token.
-        self.steward_prints_pass([{"repo": "acme/repo", "prs": [], "errors": [],
-                                   "flake_requeue": {"breaker": {"mode": "shadow"}}}])
-        self.run_tick()
-        self.assertNotIn("breaker=", self.summary_line())
+        self.assertIn(" breaker=counted:2,open:1,unread:1,uncounted:1,would_block:1,would_block_unread:1",
+                      self.summary_line())
+        # A quiet breaker is armed; a pass without one prints no token.
+        for section, tokens in (({"breaker": {"counted": 0}}, ["breaker=armed"]), ({}, [])):
+            self.steward_prints_pass([{"repo": "acme/repo", "prs": [], "errors": [], "flake_requeue": section}])
+            self.run_tick()
+            self.assertEqual([t for t in self.summary_line().split() if t.startswith("breaker=")], tokens)
 
     def test_a_pass_without_recovery_publication_reports_the_store_off(self):
         self.steward_prints([], rc=0)

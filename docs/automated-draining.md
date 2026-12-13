@@ -824,18 +824,12 @@ dwell acts already apply (`[auto_merge.dwell] act = "apply"`).
 
 ### Failure breaker: the same failure, again and again
 
-Each same-head ejection is counted once under its failure signature (each
-failing required check with the tests, or the environment signature, its
-steps printed); one dated over 10 minutes ahead of the clock is refused. A
-signature's breaker opens at 3 ejections in 24 hours, 5 in 7 days, or 3 pull
-requests in 7 days, in the flake class's `tripped` map. On an applying pass
-it gets one issue; closing the issue clears it, and only later ejections
-count. It runs in shadow: a re-enqueue it would refuse is reported
-`would_block` (`would_block_unread` when uncounted). Nothing is blocked yet.
-
-The repository report carries `flake_requeue.breaker` (`open`, `cleared`,
-`would_block`), and the `summary.log` line `breaker=open:<n>,would_block:<n>,uncounted:<n>,cleared:<n>`
-(non-zero parts only).
+Each same-head ejection counts once per merge group under its failure
+signature. A signature's breaker opens at 3 in 24 hours, 5 in 7 days, or 3
+pull requests in 7 days. Under `flake_requeue = "shadow"` it reports each
+re-enqueue it would refuse (`would_block`); `apply` also files one issue per
+breaker, and closing it clears the breaker; `off` counts nothing. The tick
+logs `breaker=` with non-zero counts, or `armed`. Nothing is blocked yet.
 
 ## When the base itself is red: land the fix first
 

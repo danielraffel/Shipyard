@@ -789,9 +789,8 @@ fn the_sweep_holds_when_the_queue_report_has_no_removal() {
     assert!(!ledger.flake_requeue.requeued[&key()].swept);
 }
 
-/// The failure breaker through the real enqueue path: the ejection is
-/// counted under its signature, and an open breaker on that signature is
-/// reported `would_block` while the re-enqueue still goes ahead (shadow).
+/// Through the real enqueue path, the failure breaker counts the ejection and
+/// reports an open breaker `would_block`; the re-enqueue still goes ahead.
 #[cfg(unix)]
 #[test]
 fn the_failure_breaker_counts_the_ejection_and_only_shadows_an_open_breaker() {
@@ -814,10 +813,12 @@ fn the_failure_breaker_counts_the_ejection_and_only_shadows_an_open_breaker() {
     );
     let pass = pass(&temp, &mut ledger, &Serve::approved(), None, Some(&green));
     assert!(pass.enqueued(), "shadow must not block\n{}", pass.calls);
-    let alerts = &ledger.flake_requeue.alerts;
-    assert_eq!(alerts.len(), 1, "{alerts:?}");
-    assert_eq!((alerts[0].key.as_str(), alerts[0].pr), (open.as_str(), 42));
-    let blocks = &ledger.flake_requeue.breaker_pass;
-    assert_eq!(blocks.len(), 1, "{blocks:?}");
-    assert_eq!((blocks[0].pr, blocks[0].outcome), (42, "would_block"));
+    let alerts = &ledger.flake_requeue.alerts[..];
+    assert!(
+        matches!(alerts, [a] if a.key == open && a.pr == 42),
+        "{alerts:?}"
+    );
+    let blocks = &ledger.flake_requeue.breaker_pass[..];
+    let would_block = |b: &&breaker::Block| b.pr == 42 && b.outcome == "would_block";
+    assert_eq!(blocks.iter().filter(would_block).count(), 1, "{blocks:?}");
 }

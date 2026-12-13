@@ -1309,6 +1309,7 @@ fn same_head_enqueue_refusal(
             // The failure breaker counts every same-head ejection under its
             // failure signature. See `flake_requeue::breaker`.
             let counted = super::flake_requeue::breaker::record_ejection(
+                context.ejection_guards.flake_requeue.mode,
                 &mut ledger.flake_requeue,
                 &context.observation.repo,
                 pr.fact.number,
@@ -1348,13 +1349,15 @@ fn same_head_enqueue_refusal(
             }
             if retry.as_ref().is_some_and(|retry| retry.allowed) {
                 // Shadow: report a re-enqueue an open breaker would block.
-                super::flake_requeue::breaker::shadow_requeue(
-                    &mut ledger.flake_requeue,
-                    &context.observation.repo,
-                    pr.fact.number,
-                    &pr.fact.head_sha,
-                    &counted,
-                );
+                if let Some(counted) = &counted {
+                    super::flake_requeue::breaker::shadow_requeue(
+                        &mut ledger.flake_requeue,
+                        &context.observation.repo,
+                        pr.fact.number,
+                        &pr.fact.head_sha,
+                        counted,
+                    );
+                }
                 // A clamp written since the pass started stops the re-enqueue.
                 if context
                     .autonomy

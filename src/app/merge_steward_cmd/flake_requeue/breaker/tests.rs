@@ -13,9 +13,7 @@ fn k() -> String {
 }
 
 fn now() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
-        .expect("now")
-        .with_timezone(&Utc)
+    "2026-12-01T12:00:00Z".parse().expect("now")
 }
 
 fn ago(minutes: i64) -> String {
@@ -29,6 +27,7 @@ fn alert(pr: u64, head: &str, at: &str) -> Alert {
         pr,
         head: head.to_owned(),
         at: at.to_owned(),
+        group: String::new(),
     }
 }
 
@@ -105,17 +104,17 @@ fn a_repeat_read_counts_once_and_an_open_breaker_keeps_its_opened_time() {
 fn keys_cannot_collide_with_flake_keys_and_markers_need_the_breaker_shape() {
     let flake = super::super::issue_key(REPO, SIG);
     let breaker = k();
-    assert_eq!(flake.split('|').count(), 2);
-    assert_eq!(breaker.split('|').count(), 3);
     assert!(breaker.ends_with(flake.rsplit('|').next().expect("digest")));
-    let body = |key: &str| format!("text\n\n{ISSUE_MARKER}{key} -->");
-    assert_eq!(marker_on_last_line(&body(&breaker)), Some(breaker.as_str()));
-    assert_eq!(marker_on_last_line(&body(&flake)), None);
-    assert_eq!(marker_on_last_line(&body(&format!("{breaker}|x"))), None);
-    assert_eq!(
-        marker_on_last_line(&format!("{ISSUE_MARKER}{breaker} -->\nquoted later")),
-        None
-    );
+    let issue = |key: &str, body: String| crate::marked_issue::MarkedIssue {
+        number: 1,
+        key: key.to_owned(),
+        body,
+    };
+    let last = |key: &str| format!("text\n\n{ISSUE_MARKER}{key} -->");
+    assert!(marks(&issue(&breaker, last(&breaker)), &breaker));
+    assert!(!marks(&issue(&flake, last(&flake)), &breaker));
+    let quoted = format!("{ISSUE_MARKER}{breaker} -->\nquoted later");
+    assert!(!marks(&issue(&breaker, quoted), &breaker));
 }
 
 fn step(check: &str, tests: &[&str], reading: StepReading) -> StepEvidence {
@@ -160,28 +159,49 @@ fn the_signature_names_tests_or_the_printed_environment_signature() {
     assert_eq!(signature(&verdict(Vec::new())), None);
 }
 
+/// One ejection of `head` read at `at` (minutes ago) by the producer.
+fn eject(
+    state: &mut State,
+    mode: FlakeMode,
+    pr: u64,
+    head: &str,
+    at: Option<i64>,
+    v: &EnvironmentRequeue,
+) -> Option<Result<String, String>> {
+    let at = at.map(ago);
+    record_ejection(mode, state, REPO, pr, head, at.as_deref(), Some(v), now())
+}
+
 #[test]
 fn record_ejection_reports_what_it_cannot_count() {
+    use FlakeMode::{Off, Shadow};
     let mut state = State::default();
     let tests = verdict(vec![step("macos", &["MidiTest"], StepReading::NoSignature)]);
-    let counted = record_ejection(&mut state, REPO, 1, "AA", None, Some(&tests), now());
-    assert!(counted.is_err());
+    assert!(eject(&mut state, Shadow, 1, "AA", None, &tests).is_some_and(|c| c.is_err()));
     assert_eq!(state.breaker_pass[0].outcome, "uncounted");
-    let counted = record_ejection(
-        &mut state,
-        REPO,
-        1,
-        "AA",
-        Some(&ago(1)),
-        Some(&tests),
-        now(),
+    // Off counts and reports nothing.
+    assert!(eject(&mut state, Off, 9, "f", Some(1), &tests).is_none());
+    assert!(state.alerts.is_empty() && state.breaker_pass.len() == 1);
+    assert_eq!(
+        eject(&mut state, Shadow, 1, "AA", Some(1), &tests),
+        Some(Ok(k()))
     );
-    assert_eq!(counted, Ok(k()));
     assert_eq!(state.alerts[0].head, "aa");
-    // No signature: not counted, not reported here (the consumer reports it).
+    // No signature: not counted, and reported.
     let none = verdict(vec![step("macos", &[], StepReading::NoSignature)]);
-    assert!(record_ejection(&mut state, REPO, 2, "b", Some(&ago(1)), Some(&none), now()).is_err());
-    assert_eq!(state.breaker_pass.len(), 1);
+    assert!(eject(&mut state, Shadow, 2, "b", Some(1), &none).is_some_and(|c| c.is_err()));
+    assert_eq!(state.breaker_pass.len(), 3);
+    // One merge group ejecting three heads is one alert; the canary counts
+    // each ejection read.
+    for (pr, head) in [(3, "c"), (4, "d"), (5, "e")] {
+        eject(&mut state, Shadow, pr, head, Some(1), &tests).expect("on");
+    }
+    assert_eq!(state.alerts.len(), 1);
+    assert!(state.tripped.is_empty());
+    assert_eq!(
+        finish_with(&fake("", ""), &mut state, false, now()).counted,
+        4
+    );
 }
 
 #[test]
@@ -211,8 +231,15 @@ fn fake(issue: &str, open: &str) -> FakeGh {
     }
 }
 
-fn finish_with(gh: &FakeGh, state: &mut State, apply: bool) -> Status {
-    finish(&|argv: &[String]| gh.run(argv), REPO, state, apply, now())
+fn finish_with(gh: &FakeGh, state: &mut State, apply: bool, at: DateTime<Utc>) -> Status {
+    finish(
+        &|argv: &[String]| gh.run(argv),
+        "shadow",
+        REPO,
+        state,
+        apply,
+        at,
+    )
 }
 
 /// A fake `gh` for the breaker's issue.
@@ -251,29 +278,22 @@ fn an_open_breaker_files_one_issue_and_closing_it_clears_the_breaker() {
     let mut state = tripped();
     let gh = fake(r#"{"state":"open"}"#, "");
     // Not applying: reported, nothing filed.
-    let status = finish_with(&gh, &mut state, false);
+    let status = finish_with(&gh, &mut state, false, now());
     assert_eq!(status.open[0].issue_action, "would_file");
-    assert_eq!(status.open[0].rule, "3_in_24h");
+    assert!(status.open[0].rule.starts_with("3_in_24h@"));
     assert!(gh.calls.borrow().is_empty());
-    let status = finish_with(&gh, &mut state, true);
+    let status = finish_with(&gh, &mut state, true, now());
     assert_eq!(status.open[0].issue_action, "opened");
     let body = gh.calls.borrow().last().cloned().expect("filed");
     assert!(body.ends_with(&format!("{ISSUE_MARKER}{} -->", k())));
     // Filed once, and not read again within the hour.
     let calls = gh.calls.borrow().len();
-    let status = finish_with(&gh, &mut state, true);
+    let status = finish_with(&gh, &mut state, true, now());
     assert_eq!(status.open[0].issue_action, "open");
     assert_eq!(gh.calls.borrow().len(), calls);
     // An hour on, an issue that cannot be read keeps the breaker open.
     let hour = now() + Duration::minutes(CLOSE_READ_MINUTES);
-    let unread = fake("not json", "");
-    let status = finish(
-        &|argv: &[String]| unread.run(argv),
-        REPO,
-        &mut state,
-        true,
-        hour,
-    );
+    let status = finish_with(&fake("not json", ""), &mut state, true, hour);
     assert_eq!(status.open[0].issue_action, "unread");
     // Old trips with a rule survive the flake prune; only a close clears them.
     super::super::prune(&mut state, now() + Duration::days(40));
@@ -284,7 +304,7 @@ fn an_open_breaker_files_one_issue_and_closing_it_clears_the_breaker() {
         r#"{"state":"closed","closed_at":"2026-12-01T11:30:00Z","state_reason":"completed","closed_by":{"login":"owner"}}"#,
         "",
     );
-    let status = finish_with(&closed, &mut state, true);
+    let status = finish_with(&closed, &mut state, true, now());
     assert!(status.open.is_empty());
     assert_eq!(
         status.cleared,
@@ -307,13 +327,20 @@ fn an_open_breaker_files_one_issue_and_closing_it_clears_the_breaker() {
 fn an_issue_the_ledger_lost_is_found_by_its_marker_and_a_failed_write_waits() {
     let mut state = tripped();
     let marker = format!(r#"{{"number":5,"body":"x\n\n{ISSUE_MARKER}{} -->"}}"#, k());
-    let status = finish_with(&fake("", &marker), &mut state, true);
+    let status = finish_with(&fake("", &marker), &mut state, true, now());
     assert_eq!(status.open[0].issue_action, "found");
     assert_eq!(status.open[0].issue, Some(5));
     let mut state = tripped();
     let refuse = |_: &[String]| -> Result<String, String> { Err("refused".to_owned()) };
-    let status = finish(&refuse, REPO, &mut state, true, now());
+    let status = finish(&refuse, "apply", REPO, &mut state, true, now());
     assert_eq!(status.open[0].issue_action, "failed");
-    let status = finish(&refuse, REPO, &mut state, true, now() + Duration::hours(1));
+    let hour = now() + Duration::hours(1);
+    let status = finish(&refuse, "apply", REPO, &mut state, true, hour);
     assert_eq!(status.open[0].issue_action, "retry_later");
+    // A deleted issue is forgotten, so the next pass files it again.
+    let gone = |_: &[String]| -> Result<String, String> { Err("HTTP 404".to_owned()) };
+    state.issues.get_mut(&k()).expect("issue").number = 5;
+    let status = finish(&gone, "apply", REPO, &mut state, true, hour);
+    assert_eq!(status.open[0].issue_action, "gone");
+    assert!(!state.issues.contains_key(&k()));
 }
