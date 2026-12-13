@@ -5444,6 +5444,32 @@ fn a_protected_path_does_not_carry_by_merge_tree() {
     );
 }
 
+/// git's merge follows the base's rename, so the reviewed guard line lands in
+/// a workflow file: the head's listing names it, and it refuses.
+#[test]
+fn a_base_rename_into_a_protected_path_does_not_carry_by_merge_tree() {
+    let history = History::new(false);
+    history.serve_commits();
+    history.git(&["checkout", "-q", "main"]);
+    std::fs::create_dir_all(history.dir.path().join(".github/workflows")).expect("mkdir");
+    history.git(&["mv", "guard.c", ".github/workflows/guard.yml"]);
+    history.git(&["commit", "-qm", "base moves guard.c"]);
+    let head = history.merge(|_| {});
+    assert!(
+        history
+            .git(&["show", &format!("{head}:.github/workflows/guard.yml")])
+            .contains("authorized")
+    );
+    let mirrors = tempfile::tempdir().expect("tempdir");
+    let refused = history
+        .carry_with_mirror(mirrors.path(), None, &head, &default_exclusions())
+        .expect_err("refused");
+    assert!(
+        refused.contains("it changes .github/workflows/guard.yml"),
+        "{refused}"
+    );
+}
+
 #[test]
 fn a_binary_change_does_not_carry_by_merge_tree() {
     let history = History::new(true);

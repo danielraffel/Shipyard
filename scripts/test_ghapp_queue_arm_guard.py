@@ -3359,6 +3359,21 @@ class ReviewBeforeArm(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("it changes .github/workflows/ci.yml", result.stderr)
 
+    def test_a_base_rename_into_a_protected_path_does_not_carry_by_merge_tree(self) -> None:
+        # git's merge follows the base's rename, so the reviewed guard line
+        # lands in a workflow file: the head's listing names it, and it refuses.
+        history = CarryHistory(self.root / "repo")
+
+        def rename() -> None:
+            (history.path / ".github" / "workflows").mkdir(parents=True)
+            history.git("mv", "guard.c", ".github/workflows/guard.yml")
+        history.on_base(rename)
+        head = history.merge()
+        self.assertIn("authorized", history.git("show", f"{head}:.github/workflows/guard.yml"))
+        result = self.land_with_mirror(history, head)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("it changes .github/workflows/guard.yml", result.stderr)
+
     def test_a_binary_change_does_not_carry_by_merge_tree(self) -> None:
         history = CarryHistory(self.root / "repo", binary=True)
         history.base_edits_guard_far()

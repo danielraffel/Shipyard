@@ -177,18 +177,20 @@ fn git_with(
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let out = std::thread::spawn(move || {
-        let mut text = String::new();
+        // A path git prints need not be UTF-8.
+        let mut bytes = Vec::new();
         if let Some(pipe) = stdout.as_mut() {
-            let _ = pipe.read_to_string(&mut text);
+            let _ = pipe.read_to_end(&mut bytes);
         }
-        text
+        String::from_utf8_lossy(&bytes).into_owned()
     });
     let err = std::thread::spawn(move || {
-        let mut text = String::new();
+        // A path git prints need not be UTF-8.
+        let mut bytes = Vec::new();
         if let Some(pipe) = stderr.as_mut() {
-            let _ = pipe.read_to_string(&mut text);
+            let _ = pipe.read_to_end(&mut bytes);
         }
-        text
+        String::from_utf8_lossy(&bytes).into_owned()
     });
     let status = match wait_timeout::ChildExt::wait_timeout(&mut child, timeout) {
         Ok(Some(status)) => status,

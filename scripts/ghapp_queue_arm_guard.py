@@ -2721,8 +2721,10 @@ def _mirror_git(mirror: pathlib.Path | None, args: list[str], timeout: int,
     if local_only:
         env["GIT_NO_LAZY_FETCH"] = "1"
     where = ["-C", str(mirror)] if mirror is not None else []
+    # A path git prints need not be UTF-8; a decoding error must not escape.
     return subprocess.run(["git", *where, *_MERGE_TREE_PINS, *args], env=env, check=False,
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=timeout)
 
 
 def merge_tree_carry(repo: str, approved: str, merged: str, head: str) -> tuple[str, str]:
@@ -2800,7 +2802,7 @@ def merge_tree_carry(repo: str, approved: str, merged: str, head: str) -> tuple[
                 return "unavailable", f"cannot read {head[:12]}'s tree"
             merge = _mirror_git(mirror, ["merge-tree", "--write-tree", "--no-messages",
                                          approved, merged], CARRY_MERGE_TREE_TIMEOUT_SECONDS)
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         return "unavailable", f"the merge-tree proof cannot run: {error}"
     written = merge.stdout.split("\n", 1)[0].strip()
     if merge.returncode == 1:
