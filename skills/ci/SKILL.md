@@ -4979,3 +4979,14 @@ poster pinned to the running release's 40-hex Shipyard commit) and edits only
 the named `.shipyard/config.toml` keys, keeping every other key. Any failed
 GitHub read stops it with exit 9. Use `--gh-binary ghapp` for the reads, and
 `--reviewer-signer`/`--stamp-session` when the base lists none.
+
+## `review-verdict` also runs on `merge_group`
+
+The workflow has a `merge_group` trigger, so a HOLD posted after admission
+fails the queue entry. The poster judges every pull request the payload lists,
+each at its live head, and fails on a closed one. The queue ref
+(`gh-readonly-queue/<base>/pr-<n>-<head>`) must name the payload's `base_ref`,
+and transient API reads are retried up to three times. A merge-group event has
+no pull request number, so the concurrency group falls back to
+`github.event.merge_group.head_sha`. `shipyard governance onboard` renders the
+same trigger and group; keep the three (workflow, template, docs) in step.
