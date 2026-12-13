@@ -207,11 +207,13 @@ steward_one() {
     # go to read_deferred=, and only real refusals go to pr_refused=.
     counts=$(jq -r '
       def deferred: .error != null and (.error_kind == "read" or (.error_kind == null and ((.error|tostring)|test("HTTP 50[0-9]|timed out|unreadable|cannot read|read failed"))));
+      def awaiting_review: (.blocked_on == "no_verdict" or .blocked_on == "awaiting_review" or ((.blocked_on // "") | tostring | startswith("awaiting_review:")));
       def names(f): [. as $root | $root.repos[]?.prs[]? | select(f) | "#\(.number)"] | join(",") | if . == "" then "0" else . end;
-      . as $root | ([.repos[]?.errors[]?]|length) as $e | [.repos[]?.prs[]?|.mutation|tostring] |
-      "enqueued=\(map(select(test("enqueued|merged_exact_head")))|length) waiting_approval=\(map(select(.=="waiting_head_approval"))|length) errors=\($e) pr_refused=\($root|names(.error != null and (deferred|not))) read_deferred=\($root|names(deferred))"' "$out" 2>/dev/null || echo "ERROR unreadable-output")
-    # rc=1 from a pass whose only per-PR errors were transient reads is not a failed tick.
-    if [ "$rc" = 1 ] && [[ "$counts" == *"errors=0 pr_refused=0 read_deferred="* ]] && [[ "$counts" != *"read_deferred=0" ]]; then rc=0; fi
+      . as $root | ([.repos[]?.errors[]?]|length) as $e |
+      "enqueued=\([.repos[]?.prs[]?|select((.mutation // "")|tostring|test("enqueued|merged_exact_head"))]|length) waiting_approval=\([.repos[]?.prs[]?|select(.mutation == "waiting_head_approval" or awaiting_review)]|length) errors=\($e) pr_refused=\($root|names(.error != null and (deferred|not) and (awaiting_review|not))) read_deferred=\($root|names(deferred))"' "$out" 2>/dev/null || echo "ERROR unreadable-output")
+    # A pass whose only per-PR outcome is waiting for review or a transient
+    # read remains a successful tick even when the steward returns rc=1.
+    if [ "$rc" = 1 ] && [[ "$counts" == *"errors=0 pr_refused=0"* ]]; then rc=0; fi
     # ok, FAIL:<id>,<id>, or off when the pass reported none (an older binary,
     # --no-invariants, or a repository it could not observe).
     invariants=$(jq -r '[.repos[]? | select(has("invariants"))] as $r | if ($r|length)==0 then "off" else ([$r[].invariants[] | select(.ok==false and (.skipped|not)) | .id + (if (.fix_hint_token // "") != "" then "(" + (.fix_hint_token | gsub("[ ;]+";"_")) + ")" else "" end)] | if length==0 then "ok" else "FAIL:"+join(",") end) end' "$out" 2>/dev/null || echo ERROR)

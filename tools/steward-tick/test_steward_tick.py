@@ -299,6 +299,29 @@ class StewardTickArchiveTests(unittest.TestCase):
         self.run_tick()
         self.assertIn("pr_refused=#6 read_deferred=#5", self.summary_line())
 
+    def test_no_verdict_is_waiting_approval_and_does_not_fail_the_tick(self):
+        self.steward_prints([
+            {"number": 13, "mutation": "waiting_head_approval", "blocked_on": "no_verdict",
+             "error": "needs an exact-head approval", "error_kind": "policy"},
+            {"number": 14, "mutation": "none", "blocked_on": "awaiting_review:review-verdict",
+             "error": "needs an exact-head approval", "error_kind": "policy"},
+        ], rc=1)
+        self.run_tick()
+        line = self.summary_line()
+        self.assertIn("waiting_approval=2", line)
+        self.assertIn("pr_refused=0", line)
+        self.assertIn("rc=0", line)
+
+    def test_a_real_refusal_still_fails_the_tick(self):
+        self.steward_prints([
+            {"number": 15, "mutation": "none", "blocked_on": "held:review-verdict",
+             "error": "HOLD names this head", "error_kind": "policy"},
+        ], rc=1)
+        self.run_tick()
+        line = self.summary_line()
+        self.assertIn("pr_refused=#15", line)
+        self.assertIn("rc=1", line)
+
     def steward_prints_invariants(self, invariants):
         import json
         body = json.dumps({"repos": [{"repo": "acme/repo", "prs": [], "errors": [], "invariants": invariants}]})
