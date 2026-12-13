@@ -19,6 +19,8 @@ pub(super) const MODEL_PASS_MAX_LINES: usize = 400;
 const MAX_RECORDED_FINDINGS: usize = 20;
 const MAX_FINDING_CHARS: usize = 300;
 const MAX_AGENT_OUTPUT_BYTES: u64 = 1 << 20;
+/// Largest patch text sent to the model; binary payloads count 0 lines but not bytes.
+const MODEL_PASS_MAX_PATCH_BYTES: usize = 200_000;
 /// Strings that only appear when an agent's tool markup leaks into a file.
 const MARKUP_LEAKS: [&str; 4] = ["</invoke>", "</content>", "<parameter name=", "antml:"];
 
@@ -92,8 +94,17 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// The program name of the agent command, never its arguments or an
+/// environment assignment such as `TOKEN=value`.
 fn provider(agent: &str) -> String {
-    agent.split_whitespace().next().unwrap_or(agent).to_owned()
+    let program = agent
+        .split_whitespace()
+        .find(|word| !word.contains('='))
+        .unwrap_or("agent");
+    let name = program.rsplit('/').next().unwrap_or(program);
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect()
 }
 
 /// Added plus deleted lines from `git diff --numstat`; binary files count 0.
@@ -132,9 +143,11 @@ fn model_findings(text: &str) -> Vec<String> {
     text.lines()
         .filter(|line| {
             let l = line.trim_start();
+            let after_bullet = l.trim_start_matches(['-', '*', ' ']).to_ascii_lowercase();
             l.starts_with("verdict: HOLD")
-                || l.starts_with("HOLD")
-                || l.to_ascii_lowercase().contains("[blocking]")
+                || l.strip_prefix("HOLD")
+                    .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+                || after_bullet.starts_with("[blocking]")
         })
         .map(|line| line.trim().to_owned())
         .collect()
@@ -145,53 +158,84 @@ enum ModelOutcome {
     Skipped(String),
 }
 
-/// Runs the agent once. Every failure is a skip, never an error.
+/// Kill the agent's whole process group, so a helper that outlives `sh` cannot
+/// keep the output pipe open.
+#[cfg(unix)]
+fn kill_group(pid: u32) {
+    if let Ok(raw) = i32::try_from(pid) {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(raw),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_pid: u32) {}
+
+/// Runs the agent once. Every failure is a skip, never an error, and the whole
+/// call is bounded by `timeout`.
 fn model_pass(command: &str, input: String, cwd: &Path, timeout: Duration) -> ModelOutcome {
-    let mut child = match Command::new("sh")
+    let mut agent = Command::new("sh");
+    agent
         .args(["-c", command])
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut agent, 0);
+    let mut child = match agent.spawn() {
         Ok(child) => child,
         Err(e) => return ModelOutcome::Skipped(format!("could not start `{command}`: {e}")),
     };
+    let pid = child.id();
     // Feed stdin and drain stdout on their own threads so a large prompt or
-    // answer cannot fill a pipe and stall the agent.
+    // answer cannot fill a pipe and stall the agent. Neither thread is joined:
+    // a timeout kills the group, which closes both pipes.
     let stdin = child.stdin.take();
-    let writer = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         if let Some(mut stdin) = stdin {
             let _ = stdin.write_all(input.as_bytes());
         }
     });
     let stdout = child.stdout.take();
-    let reader = std::thread::spawn(move || {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut text = String::new();
         if let Some(stdout) = stdout {
-            let _ = stdout
-                .take(MAX_AGENT_OUTPUT_BYTES)
-                .read_to_string(&mut text);
+            let mut bytes = Vec::new();
+            let _ = stdout.take(MAX_AGENT_OUTPUT_BYTES).read_to_end(&mut bytes);
+            text = String::from_utf8_lossy(&bytes).into_owned();
         }
-        text
+        let _ = sender.send(text);
     });
     let started = Instant::now();
+    let timed_out = || ModelOutcome::Skipped(format!("timed out after {}s", timeout.as_secs()));
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {}
-            Err(e) => return ModelOutcome::Skipped(format!("agent wait failed: {e}")),
+            Err(e) => {
+                kill_group(pid);
+                return ModelOutcome::Skipped(format!("agent wait failed: {e}"));
+            }
         }
         if started.elapsed() >= timeout {
+            kill_group(pid);
             let _ = child.kill();
             let _ = child.wait();
-            return ModelOutcome::Skipped(format!("timed out after {}s", timeout.as_secs()));
+            return timed_out();
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let _ = writer.join();
-    let text = reader.join().unwrap_or_default();
+    // `sh` is gone, but a background helper may still hold stdout open.
+    let remaining = timeout.saturating_sub(started.elapsed());
+    let text = receiver.recv_timeout(remaining);
+    kill_group(pid);
+    let Ok(text) = text else {
+        return timed_out();
+    };
     let findings = model_findings(&text);
     if !status.success() && findings.is_empty() {
         return ModelOutcome::Skipped(format!("agent exited with {status}"));
@@ -212,8 +256,22 @@ pub(super) fn run<W: Write>(
     )?;
     let head = git(cwd, &["rev-parse", "HEAD"])?.trim().to_owned();
     let range = format!("origin/{base}...HEAD");
-    let lines = counted_lines(&git(cwd, &["diff", "--numstat", &range])?);
-    let patch = git(cwd, &["diff", "--binary", &range])?;
+    // A diff that cannot be read (no `origin/<base>`, no merge base) leaves
+    // nothing to review. That is a skipped pass, not a failed PR.
+    let diff = git(cwd, &["diff", "--numstat", &range]).and_then(|numstat| {
+        Ok((
+            counted_lines(&numstat),
+            git(cwd, &["diff", "--binary", &range])?,
+        ))
+    });
+    let (lines, patch, diff_error) = match diff {
+        Ok((lines, patch)) => (lines, patch, None),
+        Err(why) => (
+            0,
+            String::new(),
+            Some(format!("could not read {range}: {why}")),
+        ),
+    };
     let command = options
         .agent
         .clone()
@@ -225,11 +283,14 @@ pub(super) fn run<W: Write>(
         writeln!(out, "pre-review check: {finding}").ok();
     }
 
-    let (model, model_skipped) = if lines > MODEL_PASS_MAX_LINES {
+    let (model, model_skipped) = if let Some(why) = diff_error {
+        (Vec::new(), Some(why))
+    } else if lines > MODEL_PASS_MAX_LINES || patch.len() > MODEL_PASS_MAX_PATCH_BYTES {
         (
             Vec::new(),
             Some(format!(
-                "diff is {lines} counted lines, over the {MODEL_PASS_MAX_LINES}-line limit"
+                "diff is {lines} counted lines or {} bytes, over the {MODEL_PASS_MAX_LINES}-line or {MODEL_PASS_MAX_PATCH_BYTES}-byte limit",
+                patch.len()
             )),
         )
     } else {
@@ -264,7 +325,12 @@ fn one_line(finding: &str) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .take(MAX_FINDING_CHARS)
         .collect();
-    flat.replace('`', "'").replace('<', "&lt;")
+    flat.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('`', "'")
+        .replace('@', "&#64;")
+        .replace('#', "&#35;")
 }
 
 /// Footer for the PR body. Findings are recorded, never enforced.
@@ -382,6 +448,52 @@ mod tests {
     }
 
     #[test]
+    fn provider_is_the_program_name_only() {
+        assert_eq!(provider("TOKEN=secret /usr/local/bin/claude -p"), "claude");
+        assert_eq!(provider("sr codex exec"), "sr");
+    }
+
+    #[test]
+    fn finding_parser_ignores_prose_that_mentions_the_markers() {
+        assert!(model_findings("HOLDING pattern\nno [blocking] issues found").is_empty());
+        assert_eq!(
+            model_findings("HOLD: missing test\n- [blocking] x").len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_helper_holding_the_pipe_cannot_stall_the_pass() {
+        let repo = repo_with_change("one\n");
+        let prompt = prompt_file(repo.path());
+        let mut opts = options(
+            prompt,
+            "cat >/dev/null; (sleep 30 &) ; echo 'verdict: APPROVE'",
+        );
+        opts.timeout_secs = 2;
+        let started = Instant::now();
+        let result = run_in(repo.path(), &opts).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(result.model_skipped.unwrap().contains("timed out"));
+    }
+
+    #[test]
+    fn a_missing_base_ref_skips_the_pass() {
+        let repo = repo_with_change("one\n");
+        let prompt = prompt_file(repo.path());
+        let mut base_missing = Vec::new();
+        let result = run(
+            &options(prompt, "true"),
+            &config(),
+            repo.path(),
+            "nope",
+            &mut base_missing,
+        )
+        .unwrap();
+        assert!(result.model_skipped.unwrap().contains("could not read"));
+    }
+
+    #[test]
     fn model_findings_never_refuse_the_pr() {
         let repo = repo_with_change("one\n");
         let prompt = prompt_file(repo.path());
@@ -456,6 +568,17 @@ mod tests {
         };
         let text = footer(&result);
         assert!(text.starts_with("<!-- shipyard pre-review: head=abc lines=5"));
-        assert!(text.contains("&lt;script>") && !text.contains("`x`"));
+        assert!(text.contains("&lt;script&gt;") && !text.contains("`x`"));
+        let hostile = PreReviewResult {
+            model: vec!["@everyone see #12 --> <!-- x".into()],
+            ..result
+        };
+        let text = footer(&hostile);
+        assert!(!text.contains('@') && !text.contains("#12"));
+        assert_eq!(
+            text.matches("-->").count(),
+            1,
+            "only the footer's own comment closer"
+        );
     }
 }
