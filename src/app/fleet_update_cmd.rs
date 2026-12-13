@@ -435,10 +435,16 @@ pub(super) fn run_fleet_update<W: Write>(
     let quarantined = exclude_quarantined(&mut plans, &ledger);
     let pins =
         fleet_pin::parse_fleet_pins(&config.data).map_err(|error| CliFailure::new(2, error))?;
+    let configured_classes = classes
+        .iter()
+        .map(|class| class.class.clone())
+        .collect::<Vec<_>>();
+    fleet_pin::validate_fleet_pin_classes(&pins, &configured_classes)
+        .map_err(|error| CliFailure::new(2, error))?;
     let pinned = exclude_pinned(&mut plans, &pins, chrono::Utc::now());
 
     if !args.apply {
-        render_plan(stdout, json, &target, &plans, args.all_hosts)?;
+        command::render_plan_with_pinned(stdout, json, &target, &plans, args.all_hosts, &pinned)?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -462,7 +468,15 @@ pub(super) fn run_fleet_update<W: Write>(
         classes: &classes,
         skip_canary_smoke: args.skip_canary_smoke,
     };
-    let result = apply_plans(&plans, &skipped_current, &target, json, stdout, &mut ops);
+    let result = apply_plans_with_pins(
+        &plans,
+        &skipped_current,
+        &pinned,
+        &target,
+        json,
+        stdout,
+        &mut ops,
+    );
     if !pinned.is_empty() {
         let _ = writeln!(
             std::io::stderr(),
@@ -817,6 +831,18 @@ fn apply_plans<W: Write, O: HostOps>(
     stdout: &mut W,
     ops: &mut O,
 ) -> Result<ExitCode, RolloutFailure> {
+    apply_plans_with_pins(plans, skipped_current, &[], target, json, stdout, ops)
+}
+
+fn apply_plans_with_pins<W: Write, O: HostOps>(
+    plans: &[HostUpdatePlan],
+    skipped_current: &[String],
+    skipped_pinned: &[String],
+    target: &str,
+    json: bool,
+    stdout: &mut W,
+    ops: &mut O,
+) -> Result<ExitCode, RolloutFailure> {
     let mut installed_pair_sha256: Option<(String, Option<String>)> = None;
     let mut verified: Vec<verify::HostVerification> = Vec::new();
     let mut canary_pending = true;
@@ -847,6 +873,7 @@ fn apply_plans<W: Write, O: HostOps>(
                     deferred: failure.deferred,
                     not_attempted: &not_attempted,
                     skipped_current,
+                    skipped_pinned,
                 },
             )?;
             let lagging = std::iter::once(plan.class.clone())
@@ -892,6 +919,7 @@ fn apply_plans<W: Write, O: HostOps>(
             deferred: false,
             not_attempted: &[],
             skipped_current,
+            skipped_pinned,
         },
     )?;
     Ok(ExitCode::SUCCESS)
@@ -1321,6 +1349,7 @@ struct FleetSummary<'a> {
     deferred: bool,
     not_attempted: &'a [String],
     skipped_current: &'a [String],
+    skipped_pinned: &'a [String],
 }
 
 fn render_fleet_summary<W: Write>(
@@ -1343,7 +1372,9 @@ fn render_fleet_summary<W: Write>(
             "verdict".to_owned(),
             Value::from(
                 match (summary.failed, summary.rollback_failed, summary.deferred) {
-                    (None, _, _) => "verified",
+                    (None, _, true) => "deferred",
+                    (None, _, false) if !summary.skipped_pinned.is_empty() => "deferred",
+                    (None, _, false) => "verified",
                     (Some(_), _, true) => "deferred",
                     (Some(_), false, false) => "failed",
                     (Some(_), true, false) => "rollback_failed",
@@ -1369,6 +1400,10 @@ fn render_fleet_summary<W: Write>(
             "already_current_hosts".to_owned(),
             Value::from(summary.skipped_current.to_vec()),
         );
+        data.insert(
+            "skipped_pinned_hosts".to_owned(),
+            Value::from(summary.skipped_pinned.to_vec()),
+        );
         write_json_envelope(stdout, "runner.fleet-update", data)
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
     } else if let Some((host, reason)) = summary.failed
@@ -1392,12 +1427,22 @@ fn render_fleet_summary<W: Write>(
         )
         .map_err(io)?;
     } else {
-        writeln!(
-            stdout,
-            "fleet {target}: every host verified: [{}]; already current: [{}]",
-            verified_names.join(", "),
-            summary.skipped_current.join(", ")
-        )
+        if summary.skipped_pinned.is_empty() {
+            writeln!(
+                stdout,
+                "fleet {target}: every host verified: [{}]; already current: [{}]",
+                verified_names.join(", "),
+                summary.skipped_current.join(", ")
+            )
+        } else {
+            writeln!(
+                stdout,
+                "fleet {target}: DEFERRED; verified: [{}]; pinned: [{}]; already current: [{}]",
+                verified_names.join(", "),
+                summary.skipped_pinned.join(", "),
+                summary.skipped_current.join(", ")
+            )
+        }
         .map_err(io)?;
     }
     Ok(())

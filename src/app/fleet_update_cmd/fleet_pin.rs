@@ -13,7 +13,7 @@
 //! A pin always carries a reason and an expiry, so a forgotten pin turns into
 //! a failing `doctor --fleet` row instead of a silently stale host.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use toml::{Table, Value};
@@ -72,6 +72,21 @@ pub(super) fn parse_fleet_pins(data: &Table) -> Result<BTreeMap<String, FleetPin
         );
     }
     Ok(out)
+}
+
+/// Reject pins that cannot affect any configured host. A typo here would
+/// otherwise be accepted and silently ignored by both fleet-update and doctor.
+pub(super) fn validate_fleet_pin_classes(
+    pins: &BTreeMap<String, FleetPin>,
+    configured_classes: &[String],
+) -> Result<(), String> {
+    let configured = configured_classes.iter().collect::<BTreeSet<_>>();
+    if let Some(class) = pins.keys().find(|class| !configured.contains(class)) {
+        return Err(format!(
+            "fleet_pin.{class} references unknown host class; configure [host_class.{class}] first"
+        ));
+    }
+    Ok(())
 }
 
 /// Doctor row for a pinned host: ok while the pin is live and the host runs

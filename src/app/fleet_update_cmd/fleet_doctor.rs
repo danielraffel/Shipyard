@@ -137,6 +137,16 @@ pub(in crate::app) fn fleet_version_doctor_section(
             BTreeMap::new()
         }
     };
+    let configured_classes = classes
+        .iter()
+        .map(|class| class.class.clone())
+        .collect::<Vec<_>>();
+    if let Err(error) = super::fleet_pin::validate_fleet_pin_classes(&pins, &configured_classes) {
+        rows.insert(
+            "config:fleet_pin".to_owned(),
+            entry(false, None, None, Some(error)),
+        );
+    }
     for host in hosts {
         if host.declares_host_classes == Some(true) {
             rows.insert(

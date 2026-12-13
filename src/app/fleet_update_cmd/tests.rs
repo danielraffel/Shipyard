@@ -3467,6 +3467,15 @@ fn fleet_pins_require_tag_reason_and_expiry() {
 }
 
 #[test]
+fn fleet_pins_reject_unknown_host_classes() {
+    let pins = fleet_pin::parse_fleet_pins(&pin_config("\n[fleet_pin.typo]\ntag = \"v0.497.0\"\nreason = \"mistyped\"\nexpires = \"2026-12-20T00:00:00Z\"\n"))
+        .expect("valid pin fields");
+    let error = fleet_pin::validate_fleet_pin_classes(&pins, &["m3".to_owned()])
+        .expect_err("unknown class must fail closed");
+    assert!(error.contains("fleet_pin.typo"), "{error}");
+}
+
+#[test]
 fn a_live_pin_is_ok_only_while_the_host_runs_the_pinned_tag() {
     let pin = &fleet_pin::parse_fleet_pins(&pin_config("")).expect("pin")["m3"];
     let now = at("2026-12-14T00:00:00Z");
@@ -3511,4 +3520,34 @@ fn fleet_update_skips_only_hosts_under_a_live_pin() {
     let mut expired = vec![mk("m3"), mk("m1")];
     assert!(exclude_pinned(&mut expired, &pins, at("2026-12-21T00:00:00Z")).is_empty());
     assert_eq!(expired.len(), 2);
+}
+
+#[test]
+fn pinned_hosts_are_deferred_in_the_fleet_summary() {
+    let plans = ["m1"]
+        .iter()
+        .map(|name| host_update_plan(&named_host(name), "v0.137.0").expect("plan"))
+        .collect::<Vec<_>>();
+    let mut output = Vec::new();
+    let pinned = vec!["m3".to_owned()];
+    apply_plans_with_pins(
+        &plans,
+        &[],
+        &pinned,
+        "v0.137.0",
+        true,
+        &mut output,
+        &mut TestOps {
+            execute: |_: &HostUpdatePlan| Ok(evidence("0.137.0")),
+            verify: verified_ok,
+            rollback: rolled_back_ok,
+            installed: Some("0.136.0".to_owned()),
+            rollbacks: Vec::new(),
+        },
+    )
+    .expect("unpinned host still rolls out");
+    let summary = rollout_receipts(output).last().cloned().expect("summary");
+    assert_eq!(summary["verdict"], "deferred");
+    assert_eq!(summary["verified_hosts"], serde_json::json!(["m1"]));
+    assert_eq!(summary["skipped_pinned_hosts"], serde_json::json!(["m3"]));
 }
