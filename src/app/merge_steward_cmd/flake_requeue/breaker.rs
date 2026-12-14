@@ -31,6 +31,9 @@ pub(in crate::app::merge_steward_cmd) struct Alert {
     /// [`key`]: the repository and kind are in it.
     pub(in crate::app::merge_steward_cmd) key: String,
     pub(in crate::app::merge_steward_cmd) signature: String,
+    /// A step-only fallback is counted only against this pull request.
+    #[serde(default)]
+    pub(in crate::app::merge_steward_cmd) pr_scoped: bool,
     pub(in crate::app::merge_steward_cmd) pr: u64,
     /// Lowercase head.
     pub(in crate::app::merge_steward_cmd) head: String,
@@ -91,25 +94,38 @@ pub(in crate::app::merge_steward_cmd) fn key(repo: &str, kind: &str, signature: 
     format!("{repo}|{kind}|{digest}")
 }
 
+/// A step-only fallback key carries its pull request, so its trip, dedupe and
+/// would-block lookups are all per pull request.
+fn scoped_key(key: String, pr: Option<u64>) -> String {
+    pr.map_or(key.clone(), |pr| format!("{key}|pr={pr}"))
+}
+
 /// The failure signature of an ejection: each failing required check with
 /// the tests, or the environment or interruption signatures, its failing
-/// steps printed. `None` when there is no evidence or a step printed
-/// neither.
+/// steps printed. A step with no test or environment signature falls back to
+/// its check and step name, scoped to the pull request.
+#[cfg(test)]
 pub(super) fn signature(verdict: &EnvironmentRequeue) -> Option<String> {
+    signature_with_scope(verdict).map(|(signature, _)| signature)
+}
+
+fn signature_with_scope(verdict: &EnvironmentRequeue) -> Option<(String, bool)> {
     let mut by_check: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let mut fallback = false;
+    let mut known = false;
     for step in &verdict.evidence {
-        let part = match (&step.reading, &step.infra) {
-            _ if !step.failed_tests.is_empty() => step.failed_tests.clone(),
+        let (part, step_fallback) = match (&step.reading, &step.infra) {
+            _ if !step.failed_tests.is_empty() => (step.failed_tests.clone(), false),
             (StepReading::Environment(hit) | StepReading::Interruption(hit), _)
-            | (_, Some(hit)) => {
-                vec![format!("printed {}", hit.signature)]
-            }
-            _ => return None,
+            | (_, Some(hit)) => (vec![format!("printed {}", hit.signature)], false),
+            _ => (vec![format!("step {}", step.step)], true),
         };
+        fallback |= step_fallback;
+        known |= !step_fallback;
         by_check.entry(&step.check).or_default().extend(part);
     }
-    (!by_check.is_empty()).then(|| {
-        by_check
+    (!(by_check.is_empty() || fallback && known)).then(|| {
+        let signature = by_check
             .iter()
             .map(|(check, parts)| {
                 format!(
@@ -118,7 +134,8 @@ pub(super) fn signature(verdict: &EnvironmentRequeue) -> Option<String> {
                 )
             })
             .collect::<Vec<_>>()
-            .join(" + ")
+            .join(" + ");
+        (signature, fallback && !known)
     })
 }
 
@@ -140,12 +157,13 @@ pub(in crate::app::merge_steward_cmd) fn record_ejection(
         return None;
     }
     let counted = verdict
-        .and_then(signature)
+        .and_then(signature_with_scope)
         .ok_or_else(|| "the ejection's failure signature could not be read".to_owned())
-        .and_then(|signature| {
+        .and_then(|(signature, pr_scoped)| {
             let alert = Alert {
-                key: key(repo, EJECTION, &signature),
+                key: scoped_key(key(repo, EJECTION, &signature), pr_scoped.then_some(pr)),
                 signature,
+                pr_scoped,
                 pr,
                 head: head.to_ascii_lowercase(),
                 at: at.unwrap_or_default().to_owned(),
