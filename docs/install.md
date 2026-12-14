@@ -367,7 +367,7 @@ checked with `/usr/bin/codesign --verify --strict -R=...` before anything
 public moves. Privacy grants follow that identity, so another binary would
 raise prompts on an unattended host. The refusal exits 78, the receipt says
 `refused to activate: ...`, and the previous generation stays selected.
-`shipyard doctor` (`release-identity`) and `shipyard fleet status` (the
+`shipyard doctor` (`release-identity`) and `shipyard runner fleet-status` (the
 per-host `shipyard:` line) report the active binary against the same
 requirement.
 
