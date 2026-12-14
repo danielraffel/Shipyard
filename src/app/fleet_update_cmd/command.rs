@@ -744,6 +744,7 @@ pub(super) fn local_update_command(plan: &HostUpdatePlan) -> String {
     )
 }
 
+#[cfg(test)]
 pub(super) fn render_plan<W: Write>(
     stdout: &mut W,
     json: bool,
@@ -751,12 +752,27 @@ pub(super) fn render_plan<W: Write>(
     plans: &[HostUpdatePlan],
     all_hosts: bool,
 ) -> Result<(), CliFailure> {
+    render_plan_with_pinned(stdout, json, target, plans, all_hosts, &[])
+}
+
+pub(super) fn render_plan_with_pinned<W: Write>(
+    stdout: &mut W,
+    json: bool,
+    target: &str,
+    plans: &[HostUpdatePlan],
+    all_hosts: bool,
+    skipped_pinned: &[String],
+) -> Result<(), CliFailure> {
     if json {
         let mut data = BTreeMap::new();
         data.insert("event".to_owned(), Value::from("plan"));
         data.insert("target".to_owned(), Value::from(target));
         data.insert("apply".to_owned(), Value::Bool(false));
         data.insert("all_hosts".to_owned(), Value::Bool(all_hosts));
+        data.insert(
+            "skipped_pinned_hosts".to_owned(),
+            Value::from(skipped_pinned.to_vec()),
+        );
         data.insert(
             "selected_host_classes".to_owned(),
             serde_json::to_value(plans.iter().map(|plan| &plan.class).collect::<Vec<_>>())
@@ -801,6 +817,14 @@ pub(super) fn render_plan<W: Write>(
             let route = plan.ssh.as_deref().unwrap_or("local");
             writeln!(stdout, "  {} ({route}): {}", plan.class, plan.command)
                 .map_err(|error| CliFailure::new(1, error.to_string()))?;
+        }
+        if !skipped_pinned.is_empty() {
+            writeln!(
+                stdout,
+                "Pinned hosts skipped: {}.",
+                skipped_pinned.join(", ")
+            )
+            .map_err(|error| CliFailure::new(1, error.to_string()))?;
         }
         writeln!(stdout, "Re-run with --apply to execute.")
             .map_err(|error| CliFailure::new(1, error.to_string()))?;

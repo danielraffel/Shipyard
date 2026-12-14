@@ -3417,9 +3417,144 @@ fn a_host_without_a_ledger_cannot_declare_alerts_cleared() {
     assert!(fleet_state::read_existing_ledger(dir.path()).is_ok());
 }
 
+fn pin_config(extra: &str) -> toml::Table {
+    format!(
+        "[fleet_pin.m3]\ntag = \"v0.497.0\"\nreason = \"steward managed\"\nexpires = \"2026-12-20T00:00:00Z\"\n{extra}"
+    )
+    .parse()
+    .expect("toml")
+}
+
+fn pin_host(version: Option<&str>) -> fleet_state::HostVersion {
+    fleet_state::HostVersion {
+        host_class: "m3".to_owned(),
+        ssh: Some("m3".to_owned()),
+        version: version.map(str::to_owned),
+        error: version.is_none().then(|| "ssh unreachable".to_owned()),
+        lagging: None,
+        declares_host_classes: None,
+    }
+}
+
+fn at(text: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .expect("time")
+        .with_timezone(&chrono::Utc)
+}
+
+#[test]
+fn fleet_pins_require_tag_reason_and_expiry() {
+    let pins = fleet_pin::parse_fleet_pins(&pin_config("")).expect("valid pin");
+    assert_eq!(pins["m3"].tag, "v0.497.0");
+    assert!(
+        fleet_pin::parse_fleet_pins(&toml::Table::new())
+            .expect("none")
+            .is_empty()
+    );
+    for missing in ["reason", "expires", "tag"] {
+        let mut table = pin_config("");
+        table["fleet_pin"]["m3"]
+            .as_table_mut()
+            .expect("table")
+            .remove(missing);
+        assert!(fleet_pin::parse_fleet_pins(&table).is_err(), "{missing}");
+    }
+    let bad: toml::Table =
+        "[fleet_pin.m3]\ntag = \"latest\"\nreason = \"x\"\nexpires = \"2026-12-20T00:00:00Z\"\n"
+            .parse()
+            .expect("toml");
+    assert!(fleet_pin::parse_fleet_pins(&bad).is_err());
+}
+
+#[test]
+fn fleet_pins_reject_unknown_host_classes() {
+    let pins = fleet_pin::parse_fleet_pins(&pin_config("\n[fleet_pin.typo]\ntag = \"v0.497.0\"\nreason = \"mistyped\"\nexpires = \"2026-12-20T00:00:00Z\"\n"))
+        .expect("valid pin fields");
+    let error = fleet_pin::validate_fleet_pin_classes(&pins, &["m3".to_owned()])
+        .expect_err("unknown class must fail closed");
+    assert!(error.contains("fleet_pin.typo"), "{error}");
+}
+
+#[test]
+fn a_live_pin_is_ok_only_while_the_host_runs_the_pinned_tag() {
+    let pin = &fleet_pin::parse_fleet_pins(&pin_config("")).expect("pin")["m3"];
+    let now = at("2026-12-14T00:00:00Z");
+    let ok = fleet_pin::pinned_row(&pin_host(Some("0.497.0")), pin, None, now);
+    assert!(ok.ok && ok.error.is_none());
+    assert!(
+        ok.detail
+            .as_deref()
+            .is_some_and(|d| d.contains("steward managed"))
+    );
+    let drift = fleet_pin::pinned_row(&pin_host(Some("0.494.0")), pin, None, now);
+    assert!(!drift.ok);
+    let unknown = fleet_pin::pinned_row(&pin_host(None), pin, None, now);
+    assert!(!unknown.ok);
+}
+
+#[test]
+fn an_expired_pin_fails_even_when_the_host_runs_the_pinned_tag() {
+    let pin = &fleet_pin::parse_fleet_pins(&pin_config("")).expect("pin")["m3"];
+    let expired = fleet_pin::pinned_row(
+        &pin_host(Some("0.497.0")),
+        pin,
+        None,
+        at("2026-12-21T00:00:00Z"),
+    );
+    assert!(!expired.ok);
+    assert_eq!(expired.error.as_deref(), Some("pin expired"));
+}
+
+#[test]
+fn fleet_update_skips_only_hosts_under_a_live_pin() {
+    let pins = fleet_pin::parse_fleet_pins(&pin_config("")).expect("pin");
+    let mk = |class: &str| host_update_plan(&named_host(class), "v0.137.0").expect("plan");
+    let mut live = vec![mk("m3"), mk("m1")];
+    let skipped = exclude_pinned(&mut live, &pins, at("2026-12-14T00:00:00Z"));
+    assert_eq!(skipped, ["m3"]);
+    assert_eq!(
+        live.iter().map(|p| p.class.as_str()).collect::<Vec<_>>(),
+        ["m1"]
+    );
+    // Negative control: once the pin expires the host rolls again.
+    let mut expired = vec![mk("m3"), mk("m1")];
+    assert!(exclude_pinned(&mut expired, &pins, at("2026-12-21T00:00:00Z")).is_empty());
+    assert_eq!(expired.len(), 2);
+}
+
+#[test]
+fn pinned_hosts_are_deferred_in_the_fleet_summary() {
+    let plans = ["m1"]
+        .iter()
+        .map(|name| host_update_plan(&named_host(name), "v0.137.0").expect("plan"))
+        .collect::<Vec<_>>();
+    let mut output = Vec::new();
+    let pinned = vec!["m3".to_owned()];
+    apply_plans_with_pins(
+        &plans,
+        &[],
+        &pinned,
+        "v0.137.0",
+        true,
+        &mut output,
+        &mut TestOps {
+            execute: |_: &HostUpdatePlan| Ok(evidence("0.137.0")),
+            verify: verified_ok,
+            rollback: rolled_back_ok,
+            installed: Some("0.136.0".to_owned()),
+            rollbacks: Vec::new(),
+        },
+    )
+    .expect("unpinned host still rolls out");
+    let summary = rollout_receipts(output).last().cloned().expect("summary");
+    assert_eq!(summary["verdict"], "deferred");
+    assert_eq!(summary["verified_hosts"], serde_json::json!(["m1"]));
+    assert_eq!(summary["skipped_pinned_hosts"], serde_json::json!(["m3"]));
+}
+
 #[test]
 fn a_rollout_with_every_quarantine_guard_blocks_when_all_hosts_quarantined() {
-    let failure = refuse_fully_quarantined(&[], &[], &["m5studio".to_owned()])
+    let failure = refuse_fully_quarantined(&[], &[], &["m5studio".to_owned()], &[])
         .expect("nothing applied or confirmed must fail");
     assert_eq!(failure.code, fleet_state::EXIT_FLEET_BLOCKED);
     assert!(failure.message.contains("m5studio"), "{}", failure.message);
@@ -3431,10 +3566,24 @@ fn a_rollout_with_every_quarantine_guard_blocks_when_all_hosts_quarantined() {
 }
 
 #[test]
+fn a_rollout_with_every_pin_guard_blocks_when_all_hosts_pinned() {
+    let failure = refuse_fully_quarantined(&[], &[], &[], &["m3".to_owned()])
+        .expect("nothing applied or confirmed must fail");
+    assert_eq!(failure.code, fleet_state::EXIT_FLEET_BLOCKED);
+    assert!(failure.message.contains("m3"), "{}", failure.message);
+    assert!(failure.message.contains("pinned"), "{}", failure.message);
+}
+
+#[test]
 fn a_rollout_with_every_quarantine_guard_stays_quiet_when_work_remains() {
     let plans = [host_update_plan(&named_host("m1"), "v0.137.0").expect("plan")];
     // Negative controls: the guard must stay quiet for each healthy shape.
-    assert!(refuse_fully_quarantined(&plans, &[], &["m5studio".to_owned()]).is_none());
-    assert!(refuse_fully_quarantined(&[], &["m1".to_owned()], &["m5studio".to_owned()]).is_none());
-    assert!(refuse_fully_quarantined(&[], &[], &[]).is_none());
+    assert!(refuse_fully_quarantined(&plans, &[], &["m5studio".to_owned()], &[]).is_none());
+    assert!(
+        refuse_fully_quarantined(&[], &["m1".to_owned()], &["m5studio".to_owned()], &[]).is_none()
+    );
+    assert!(refuse_fully_quarantined(&[], &[], &[], &[]).is_none());
+    let mixed = refuse_fully_quarantined(&[], &[], &["m5studio".to_owned()], &["m3".to_owned()])
+        .expect("quarantine must remain fail-closed when pins are also present");
+    assert_eq!(mixed.code, fleet_state::EXIT_FLEET_BLOCKED);
 }
