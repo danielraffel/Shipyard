@@ -7256,3 +7256,7 @@ hosts file; a host that does not answer within 5 seconds is listed as
 `shipyard owner release` for a session that holds a PR and has been silent for
 45 minutes, then marks it `ORPHANED`, so a second pass releases nothing. `prune`
 removes only records that are stopped or orphaned, or that carry no status.
+
+# The failure breaker counts a signatureless step per pull request
+
+An ejection whose failing step names no test and prints no environment signature is counted under `check: step <name>` with the pull request in the breaker key, so a recurring compile or lint break on one pull request trips the count rules. Unrelated pull requests failing the same step never share a key, so the 3-PR rule cannot open on them. An ejection that mixes signed and signatureless steps stays uncounted.
