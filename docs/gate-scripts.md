@@ -60,8 +60,9 @@ pr_gates = false
 ```
 
 `shipyard init` writes this key when the repository has neither a skill-sync
-nor a version-bump script, in a default directory or through its environment
-variable, and leaves it out otherwise.
+nor a version-bump script: none in a default directory, none named by an
+environment variable, and none named by the config `init` is replacing. It
+leaves the key out otherwise.
 
 `shipyard pr` then skips both gates, says so, and goes straight to
 `shipyard ship`. Only an explicit boolean `false` does this; a missing key,

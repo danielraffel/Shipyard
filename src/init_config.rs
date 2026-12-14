@@ -60,13 +60,11 @@ pub fn run_init(path: &Path, mode: RuntimeMode) -> Result<InitResult, InitError>
     let identity = ProductIdentity::for_mode(mode);
     let info = detect_project(path);
     let project_name = project_name(path);
-    let config = build_config_data(
-        &info,
-        &project_name,
-        crate::gate_scripts::pr_gates_present(path),
-    );
     let project_dir = path.join(identity.tracked_project_dir_name);
     let config_path = project_dir.join("config.toml");
+    let pr_gates_present = crate::gate_scripts::pr_gates_present(path)
+        || existing_config_names_gate_scripts(&config_path);
+    let config = build_config_data(&info, &project_name, pr_gates_present);
 
     let writer_domain = crate::writer_domain_lease::acquire_for_protected_path(&config_path)
         .map_err(|source| InitError::Io {
@@ -90,6 +88,28 @@ pub fn run_init(path: &Path, mode: RuntimeMode) -> Result<InitResult, InitError>
         config_path,
         gitignore_path,
     })
+}
+
+/// Whether the config `init` is about to replace points `shipyard pr` at a
+/// skill-sync or version-bump script outside the default directories. Re-running
+/// `init` drops that key, so the repository still counts as gated; an
+/// unreadable file counts too, because the safe answer is to keep the gates.
+fn existing_config_names_gate_scripts(config_path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(config_path) else {
+        return config_path.exists();
+    };
+    let Ok(table) = text.parse::<Table>() else {
+        return true;
+    };
+    let validation = table.get("validation").and_then(TomlValue::as_table);
+    ["skill_sync_script", "version_bump_script"]
+        .iter()
+        .any(|key| {
+            validation
+                .and_then(|validation| validation.get(*key))
+                .and_then(TomlValue::as_str)
+                .is_some_and(|value| !value.is_empty())
+        })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -849,6 +869,39 @@ mod tests {
             .expect("toml");
         let validation = table.get("validation").and_then(toml::Value::as_table);
         assert!(validation.is_none_or(|validation| !validation.contains_key("pr_gates")));
+    }
+
+    #[test]
+    fn rerunning_init_keeps_gates_a_custom_script_path_declared() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(temp.path().join("tools/ci")).expect("ci dir");
+        std::fs::write(temp.path().join("tools/ci/skill_sync.py"), "").expect("script");
+        std::fs::create_dir_all(temp.path().join(".shipyard")).expect("config dir");
+        std::fs::write(
+            temp.path().join(".shipyard/config.toml"),
+            "[validation]\nskill_sync_script = \"tools/ci/skill_sync.py\"\n",
+        )
+        .expect("config");
+
+        let result = run_init(temp.path(), RuntimeMode::Isolated).expect("init");
+
+        let table = std::fs::read_to_string(&result.config_path)
+            .expect("config")
+            .parse::<toml::Table>()
+            .expect("toml");
+        let validation = table.get("validation").and_then(toml::Value::as_table);
+        assert!(validation.is_none_or(|validation| !validation.contains_key("pr_gates")));
+    }
+
+    #[test]
+    fn an_unparsable_existing_config_keeps_the_gates() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("config.toml");
+        std::fs::write(&path, "not [valid").expect("config");
+        assert!(super::existing_config_names_gate_scripts(&path));
+        assert!(!super::existing_config_names_gate_scripts(
+            &temp.path().join("absent.toml")
+        ));
     }
 
     #[test]
