@@ -158,7 +158,11 @@ pub(super) fn diagnose_command<W: Write>(
     let written = if args.json {
         writeln!(stdout, "{}", doc.to_compact())
     } else {
-        render_human(stdout, &doc)
+        render_human(
+            stdout,
+            &doc,
+            is_main_lane_for_mode(args.pr.is_some(), &target.jobs, &args.base),
+        )
     };
     written.map_err(|error| CliFailure::new(1, error.to_string()))?;
     Ok(std::process::ExitCode::SUCCESS)
@@ -570,6 +574,51 @@ fn read_logs(read: &Read<'_>, repo: &str, target: &Target) -> HashMap<i64, Strin
 /// that [`diagnose::fit`] drops no check the caller needs to judge.
 pub(super) const DECISION_MAX_BYTES: usize = 1 << 20;
 
+/// Rule-based disposition for a scheduled or main-lane failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LaneSeverity {
+    StopTheLine,
+    FixInParallel,
+}
+
+/// Whether the diagnosed jobs ran on the base branch itself. A PR run, a
+/// merge-queue run and a run with no recorded branch are never the main lane.
+pub(super) fn is_main_lane(jobs: &[Job], base: &str) -> bool {
+    !jobs.is_empty()
+        && jobs
+            .iter()
+            .all(|job| job.head_branch.as_deref() == Some(base))
+}
+
+/// Pull-request diagnoses are never the main lane, even when a source branch
+/// happens to have the same name as the configured base branch.
+pub(super) fn is_main_lane_for_mode(is_pr: bool, jobs: &[Job], base: &str) -> bool {
+    !is_pr && is_main_lane(jobs, base)
+}
+
+/// Required red checks on the main lane stop admission. Advisory checks and
+/// diagnosed infrastructure failures get a repair owner without blocking.
+pub(super) fn lane_severity(doc: &Diagnosis, main_lane: bool) -> Option<LaneSeverity> {
+    if doc.verdict != "red" && doc.advisory_failures.count == 0 && doc.unreadable_checks.is_empty()
+    {
+        return None;
+    }
+    // A required failure that `fit` dropped was never classified, so it counts
+    // as a code failure rather than letting the line stay open.
+    let code_failure = !doc.omitted_checks.is_empty()
+        || doc.checks.iter().any(|check| {
+            !matches!(
+                check.classification.class.as_str(),
+                "infra" | "interrupted" | "stale_base"
+            )
+        });
+    if main_lane && doc.verdict == "red" && code_failure {
+        Some(LaneSeverity::StopTheLine)
+    } else {
+        Some(LaneSeverity::FixInParallel)
+    }
+}
+
 /// The latest attempt of each run in `runs`, diagnosed against `required`
 /// exactly as `shipyard diagnose --run` does, with no history (history only
 /// ever yields `flake_candidate`) and the default fail-closed marker. Returns
@@ -773,7 +822,14 @@ fn post_check_run(
     Ok(())
 }
 
-fn render_human<W: Write>(stdout: &mut W, doc: &Diagnosis) -> std::io::Result<()> {
+fn render_human<W: Write>(stdout: &mut W, doc: &Diagnosis, main_lane: bool) -> std::io::Result<()> {
+    if let Some(severity) = lane_severity(doc, main_lane) {
+        let label = match severity {
+            LaneSeverity::StopTheLine => "STOP-THE-LINE owner=release P0",
+            LaneSeverity::FixInParallel => "FIX-IN-PARALLEL owner=steward backlog",
+        };
+        writeln!(stdout, "severity: {label}")?;
+    }
     writeln!(
         stdout,
         "diagnose: {}: {}",

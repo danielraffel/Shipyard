@@ -4953,3 +4953,7 @@ seconds, then fails closed. A merge-group event has no pull request number, so
 the concurrency group falls back to `github.event.merge_group.head_sha`.
 `shipyard governance onboard` renders the
 same trigger and group; keep the three (workflow, template, docs) in step.
+
+## PR size gate in CI and pre-push
+
+The `Test` job runs `shipyard pr-size --base main` on pull requests only, with `fetch-depth: 0` so the three-dot diff has a merge base. The pre-push hook runs the same check when `SHIPYARD_PREPUSH_BASE` is an `origin/<branch>` ref (the default), and only warns when `shipyard` is not on PATH. A stacked child is measured against main by default; set `SHIPYARD_PREPUSH_BASE` to the parent branch to measure its own slice.

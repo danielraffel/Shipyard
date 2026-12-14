@@ -52,6 +52,11 @@ fn names(targets: &[crate::executor::dispatch::ResolvedTarget]) -> Vec<&str> {
     targets.iter().map(|target| target.name.as_str()).collect()
 }
 
+#[test]
+fn pr_patch_check_tests_use_the_ci_stack_size() {
+    assert_eq!(std::env::var("RUST_MIN_STACK").as_deref(), Ok("8388608"));
+}
+
 fn select(toml: &str, requested: &[&str], skip: &[&str]) -> Result<Vec<String>, super::CliFailure> {
     let data = toml.parse::<Table>().expect("config TOML");
     let resolved = resolve_targets_from_table(&data, ValidationMode::Full).expect("resolve");

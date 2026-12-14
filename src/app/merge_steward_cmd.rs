@@ -114,6 +114,9 @@ struct RepoObservation {
     base_sha: Option<String>,
     capacity_preemption_policy: CapacityPreemptionPolicy,
     preemption_error: Option<String>,
+    /// The merge queue rule's `grouping_strategy` (`ALLGREEN`, `HEADGREEN`)
+    /// from the evaluated branch rules; `None` when it was not read.
+    merge_queue_grouping: Option<String>,
 }
 
 type MergeQueueSnapshot = (

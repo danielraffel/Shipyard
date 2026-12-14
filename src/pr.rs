@@ -759,6 +759,14 @@ pub fn create_pr(
         .map_err(|error| PrError::new(format!("gh pr create failed to start: {error}")))?;
     if !output.status.success() {
         let message = stderr_or_stdout(&output);
+        let message = if message.is_empty() {
+            format!(
+                "process exited with status {} and produced no diagnostic",
+                output.status
+            )
+        } else {
+            message
+        };
         if is_graphql_rate_limited(&message) {
             report_graphql_pr_create_fallback_with_client(&client, &message, cwd);
             return create_pr_rest(&client, cwd, gh_command, branch, base, title, &body);

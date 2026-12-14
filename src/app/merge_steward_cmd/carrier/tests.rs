@@ -208,6 +208,7 @@ fn ejected_observation() -> RepoObservation {
             "owner/repo",
         ),
         preemption_error: None,
+        merge_queue_grouping: None,
     }
 }
 

@@ -8,12 +8,15 @@
 //! verdict), and
 //! `queue-removal-guard` appends each overridden removal to
 //! `queue-removals.jsonl`. This module joins those ledgers, read from every
-//! fleet host, to the pull request's timeline.
+//! fleet host, to the pull request's timeline. A steward intent needs a
+//! matching confirmation from the shared ledger or a legacy steward receipt.
 //!
 //! The join key is repository + pull request + verb + head; time only breaks
 //! ties between entries that agree on the key. An event no ledger entry
 //! explains is reported `unattributed`, never guessed: a landing made with
 //! native `gh` rather than `ghapp` passes no guard and leaves no entry.
+
+use std::collections::HashSet;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
@@ -24,6 +27,8 @@ use serde_json::Value;
 const AFTER_SKEW_SECONDS: i64 = 120;
 /// A ledger entry this long before the event is not its cause.
 const BEFORE_WINDOW_SECONDS: i64 = 3600;
+
+pub(crate) const DEFECT_FIX_CONFIRMED: &str = "defect-fix-confirmed";
 
 /// One line from a host's ledger.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -54,6 +59,15 @@ pub struct LedgerEntry {
 /// Malformed lines are skipped and counted.
 #[must_use]
 pub fn parse_ledgers(host: &str, arms: &str, removals: &str) -> (Vec<LedgerEntry>, usize) {
+    parse_ledgers_with_receipts(host, arms, removals, "")
+}
+
+pub(crate) fn parse_ledgers_with_receipts(
+    host: &str,
+    arms: &str,
+    removals: &str,
+    steward: &str,
+) -> (Vec<LedgerEntry>, usize) {
     let mut entries = Vec::new();
     let mut skipped = 0;
     for line in arms.lines().filter(|line| !line.trim().is_empty()) {
@@ -65,18 +79,46 @@ pub fn parse_ledgers(host: &str, arms: &str, removals: &str) -> (Vec<LedgerEntry
             None => skipped += 1,
         }
     }
+    let steward: Value = serde_json::from_str(steward).unwrap_or(Value::Null);
+    let mut removal_rows = Vec::new();
     for line in removals.lines().filter(|line| !line.trim().is_empty()) {
         match serde_json::from_str::<Value>(line) {
-            Ok(value) => {
-                let found = removal_entries(host, &value);
-                if found.is_empty() {
-                    skipped += 1;
-                }
-                entries.extend(found);
-            }
+            Ok(value) => removal_rows.push(value),
             Err(_) => skipped += 1,
         }
     }
+    let mut resolutions = RemovalResolutions::default();
+    let mut attributed = HashSet::new();
+    let removal_start = entries.len();
+    // Confirmations and voids apply to earlier provisional rows with the same correlation.
+    for row in removal_rows.iter().rev() {
+        let found = removal_entries(host, row);
+        if found.is_empty() {
+            skipped += 1;
+        }
+        for entry in found.into_iter().rev() {
+            let intent = row.get("intent").filter(|intent| !intent.is_null());
+            match (row.get("reason").and_then(Value::as_str), intent) {
+                (Some(reason @ ("defect-fix-void" | DEFECT_FIX_CONFIRMED)), _) => {
+                    if let Some(key) = removal_correlation(row, &entry) {
+                        resolutions.record(reason, key);
+                    }
+                }
+                (Some("defect-fix"), Some(_)) => {
+                    if let Some(key) = removal_correlation(row, &entry)
+                        && !resolutions.is_voided(&key)
+                        && (resolutions.is_confirmed(&key) || confirmed_removal(&steward, &key))
+                        && attributed.insert(key)
+                    {
+                        entries.push(entry);
+                    }
+                }
+                (_, None) => entries.push(entry),
+                _ => {}
+            }
+        }
+    }
+    entries[removal_start..].reverse();
     (entries, skipped)
 }
 
@@ -112,6 +154,10 @@ fn removal_entries(host: &str, value: &Value) -> Vec<LedgerEntry> {
     let Some(at) = value.get("at").and_then(time) else {
         return Vec::new();
     };
+    let resolution_marker = matches!(
+        value.get("reason").and_then(Value::as_str),
+        Some("defect-fix-void" | DEFECT_FIX_CONFIRMED)
+    );
     value
         .get("targets")
         .and_then(Value::as_array)
@@ -125,12 +171,101 @@ fn removal_entries(host: &str, value: &Value) -> Vec<LedgerEntry> {
                 at,
                 repo: Some(text(target, "repo")?),
                 pr: Some(target.get("pr")?.as_u64()?),
-                head: text(target, "head").map(|head| head.to_ascii_lowercase()),
+                head: text(target, "head").map(|head| {
+                    if resolution_marker {
+                        head
+                    } else {
+                        head.to_ascii_lowercase()
+                    }
+                }),
                 verb: "remove".to_owned(),
                 verdict: "allowed".to_owned(),
             })
         })
         .collect()
+}
+
+pub(crate) type RemovalCorrelation<'a> = (&'a str, String, u64, String);
+
+#[derive(Default)]
+pub(crate) struct RemovalResolutions<'a> {
+    voided: HashSet<RemovalCorrelation<'a>>,
+    confirmed: HashSet<RemovalCorrelation<'a>>,
+}
+
+impl<'a> RemovalResolutions<'a> {
+    // Both readers scan newest first. A void takes precedence over confirmation.
+    pub(crate) fn record(&mut self, reason: &str, key: RemovalCorrelation<'a>) {
+        match reason {
+            "defect-fix-void" => {
+                self.voided.insert(key);
+            }
+            DEFECT_FIX_CONFIRMED if removal_receipt_key(key.0, &key.1, key.2).is_some() => {
+                self.confirmed.insert(key);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn is_voided(&self, key: &RemovalCorrelation<'_>) -> bool {
+        self.voided.contains(key)
+    }
+
+    pub(crate) fn is_confirmed(&self, key: &RemovalCorrelation<'_>) -> bool {
+        self.confirmed.contains(key)
+    }
+}
+
+pub(crate) fn exact_removal_correlation<'a>(
+    intent: &'a str,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Option<RemovalCorrelation<'a>> {
+    (pr > 0
+        && crate::object_id::is_full_object_id(head)
+        && !intent.is_empty()
+        && !intent.chars().any(char::is_whitespace))
+    .then(|| (intent, repo.to_ascii_lowercase(), pr, head.to_owned()))
+}
+
+fn removal_correlation<'a>(row: &'a Value, entry: &LedgerEntry) -> Option<RemovalCorrelation<'a>> {
+    exact_removal_correlation(
+        row.get("intent")?.as_str()?,
+        entry.repo.as_deref()?,
+        entry.pr?,
+        entry.head.as_deref()?,
+    )
+}
+
+pub(crate) fn removal_receipt_key<'a>(intent: &'a str, repo: &str, pr: u64) -> Option<&'a str> {
+    let (key, nonce) = intent.rsplit_once(':')?;
+    let prefix = format!("{}#{pr}@", repo.to_ascii_lowercase());
+    (!nonce.is_empty()
+        && !intent.chars().any(char::is_whitespace)
+        && key
+            .strip_prefix(&prefix)
+            .is_some_and(crate::object_id::is_full_object_id))
+    .then_some(key)
+}
+
+fn confirmed_removal(steward: &Value, (intent, repo, pr, head): &RemovalCorrelation<'_>) -> bool {
+    let Some(key) = removal_receipt_key(intent, repo, *pr) else {
+        return false;
+    };
+    let Some(receipt) = steward
+        .get("doomed_dequeues")
+        .and_then(|receipts| receipts.get(key))
+    else {
+        return false;
+    };
+    receipt.get("outcome").and_then(Value::as_str) == Some("dequeued")
+        && receipt.get("intent_id").and_then(Value::as_str) == Some(*intent)
+        && text(receipt, "entry_id").is_some_and(|id| !id.trim().is_empty())
+        && receipt
+            .get("head")
+            .and_then(Value::as_str)
+            .is_some_and(|oid| oid.eq_ignore_ascii_case(head))
 }
 
 /// A queue or merge event on the pull request's timeline.
