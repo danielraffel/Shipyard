@@ -54,6 +54,8 @@ and both full object IDs. Check the pushed head separately for formal
 reviews. The read-only command exits 1 while any finding remains open, or 2
 when the evidence is unreadable or the expected comment is unavailable.
 
+Human-readable `shipyard diagnose` output includes a lane severity line: `STOP-THE-LINE owner=release P0` is reserved for required code failures on jobs that all ran on the configured base branch, including omitted required checks; pull-request, merge-queue, empty-branch, advisory, infrastructure, interrupted, and stale-base cases use `FIX-IN-PARALLEL owner=steward backlog`.
+
 After merging the base into a PR branch, run `shipyard merge-check` (local,
 read-only) before pushing: `shipyard merge-check --base origin/main` with
 `HEAD` the merge commit. For each file the merge changed relative to the base

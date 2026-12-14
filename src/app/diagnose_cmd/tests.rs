@@ -180,6 +180,95 @@ fn malformed_negative_job_ids_are_not_wrapped_into_log_paths() {
     assert!(read_logs(&read, "o/r", &target).is_empty());
 }
 
+#[test]
+fn main_lane_code_red_stops_but_advisory_red_repairs_in_parallel() {
+    let required = vec!["required".to_owned()];
+    let code = job(1, "required", "failure", false);
+    let code_doc = diagnose_gathered(&[code], &HashMap::new(), HashMap::new(), &required);
+    assert_eq!(
+        lane_severity(&code_doc, true),
+        Some(LaneSeverity::StopTheLine)
+    );
+
+    let advisory = job(2, "advisory", "failure", false);
+    let advisory_doc = diagnose_gathered(&[advisory], &HashMap::new(), HashMap::new(), &required);
+    assert_eq!(
+        lane_severity(&advisory_doc, true),
+        Some(LaneSeverity::FixInParallel)
+    );
+}
+
+#[test]
+fn unreadable_required_checks_get_a_parallel_repair_disposition() {
+    let mut doc = diagnose_gathered(&[], &HashMap::new(), HashMap::new(), &[]);
+    doc.unreadable_checks.push(Unreadable {
+        context: "required".to_owned(),
+        reason: "job data unavailable".to_owned(),
+    });
+    assert_eq!(
+        lane_severity(&doc, false),
+        Some(LaneSeverity::FixInParallel)
+    );
+}
+
+#[test]
+fn a_pr_diagnosis_never_prints_stop_the_line() {
+    let required = vec!["required".to_owned()];
+    let code = job(1, "required", "failure", false);
+    let doc = diagnose_gathered(&[code], &HashMap::new(), HashMap::new(), &required);
+    let render = |main_lane| {
+        let mut out = Vec::new();
+        render_human(&mut out, &doc, main_lane).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    assert!(render(true).contains("severity: STOP-THE-LINE owner=release P0"));
+    let pr = render(false);
+    assert!(pr.contains("severity: FIX-IN-PARALLEL"), "{pr}");
+    assert!(!pr.contains("STOP-THE-LINE"), "{pr}");
+}
+
+#[test]
+fn only_jobs_on_the_base_branch_are_the_main_lane() {
+    let mut on_main = job(1, "required", "failure", false);
+    on_main.head_branch = Some("main".to_owned());
+    let mut on_pr = job(2, "required", "failure", false);
+    on_pr.head_branch = Some("feature/x".to_owned());
+    let mut queued = job(3, "required", "failure", false);
+    queued.head_branch = Some("gh-readonly-queue/main/pr-7-abc".to_owned());
+    assert!(is_main_lane(std::slice::from_ref(&on_main), "main"));
+    assert!(!is_main_lane(&[on_pr], "main"));
+    assert!(!is_main_lane(&[queued], "main"));
+    assert!(!is_main_lane(&[], "main"));
+}
+
+#[test]
+fn pull_request_mode_never_reports_the_main_lane() {
+    let mut on_main = job(1, "required", "failure", false);
+    on_main.head_branch = Some("main".to_owned());
+    assert!(is_main_lane_for_mode(
+        false,
+        std::slice::from_ref(&on_main),
+        "main"
+    ));
+    assert!(!is_main_lane_for_mode(
+        true,
+        std::slice::from_ref(&on_main),
+        "main"
+    ));
+}
+
+#[test]
+fn an_undiagnosed_required_failure_keeps_the_line_stopped() {
+    let required = vec!["required".to_owned()];
+    let code = job(1, "required", "failure", false);
+    let mut doc = diagnose_gathered(&[code], &HashMap::new(), HashMap::new(), &required);
+    doc.omitted_checks = std::mem::take(&mut doc.checks)
+        .into_iter()
+        .filter_map(|check| check.runner.name)
+        .collect();
+    assert_eq!(lane_severity(&doc, true), Some(LaneSeverity::StopTheLine));
+}
+
 fn entry(pr: u64, kind: FlagKind, route: DigestRoute, seen: DateTime<Utc>) -> LedgerEntry {
     LedgerEntry {
         pr,
