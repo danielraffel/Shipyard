@@ -872,6 +872,18 @@ pub(super) enum Command {
         #[arg(long, default_value = "off", value_name = "off|plan|post")]
         annotate: String,
     },
+    /// Ask the optional local model for advisory JSON.
+    Consult {
+        /// Named use whose mode controls whether a request is sent.
+        #[arg(long = "use", default_value = "pre_review")]
+        use_name: String,
+        /// Prompt sent as the user message.
+        #[arg(long)]
+        prompt: String,
+        /// Optional JSON schema description included in the request.
+        #[arg(long)]
+        schema: Option<String>,
+    },
     /// Read the repository's base-poison signal and, for a poisoned base with
     /// a named fix pull request, print the commands that jump it to the front
     /// of the merge queue.
