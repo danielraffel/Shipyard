@@ -22,6 +22,7 @@ fn alert(pr: u64, head: &str, at: &str) -> Alert {
     Alert {
         key: k(),
         signature: SIG.to_owned(),
+        pr_scoped: false,
         pr,
         head: head.to_owned(),
         at: at.to_owned(),
@@ -163,9 +164,56 @@ fn the_signature_names_tests_or_the_printed_environment_signature() {
     );
     assert_eq!(
         signature(&verdict(vec![step("macos", &[], StepReading::NoSignature)])),
-        None
+        Some("macos: step Test".to_owned())
     );
     assert_eq!(signature(&verdict(Vec::new())), None);
+}
+
+#[test]
+fn a_signatureless_step_fallback_is_scoped_to_one_pull_request() {
+    let fallback = EnvironmentRequeue {
+        merge_group_commit: None,
+        ..verdict(vec![step("macos", &[], StepReading::NoSignature)])
+    };
+    assert_eq!(signature(&fallback), Some("macos: step Test".to_owned()));
+
+    let mut state = State::default();
+    for head in ["a", "b", "c"] {
+        eject(&mut state, FlakeMode::Shadow, 7, head, Some(1), &fallback)
+            .expect("on")
+            .expect("counted");
+    }
+    assert_eq!(state.tripped.len(), 1);
+
+    let mut unrelated = State::default();
+    for (pr, head) in [(1, "a"), (2, "b"), (3, "c")] {
+        eject(
+            &mut unrelated,
+            FlakeMode::Shadow,
+            pr,
+            head,
+            Some(1),
+            &fallback,
+        )
+        .expect("on")
+        .expect("counted");
+    }
+    assert!(unrelated.tripped.is_empty());
+
+    // A tripped PR does not block another PR with the same fallback step, and
+    // finish keeps the trip open.
+    let mut shared = State::default();
+    eject(&mut shared, FlakeMode::Shadow, 1, "z", Some(1), &fallback)
+        .expect("on")
+        .expect("counted");
+    for head in ["a", "b", "c"] {
+        eject(&mut shared, FlakeMode::Shadow, 7, head, Some(1), &fallback)
+            .expect("on")
+            .expect("counted");
+    }
+    assert_eq!(shared.tripped.len(), 1);
+    assert!(shared.tripped.keys().all(|key| key.ends_with("|pr=7")));
+    assert_eq!(finish("shadow", REPO, &mut shared, now()).cleared.len(), 0);
 }
 
 /// One ejection of `head` read at `at` (minutes ago) by the producer.
@@ -207,9 +255,9 @@ fn record_ejection_reports_what_it_cannot_count() {
         Some(Ok(k()))
     );
     assert_eq!(state.alerts[0].head, "aa");
-    // No signature: not counted, and reported.
+    // No test or environment signature: count the PR-scoped fallback.
     let none = verdict(vec![step("macos", &[], StepReading::NoSignature)]);
-    assert!(eject(&mut state, Shadow, 2, "b", Some(1), &none).is_some_and(|c| c.is_err()));
+    assert!(eject(&mut state, Shadow, 2, "b", Some(1), &none).is_some_and(|c| c.is_ok()));
     assert_eq!(state.breaker_pass.len(), 3);
     // One merge group ejecting three heads is one alert; the canary counts
     // each ejection read.
@@ -218,9 +266,9 @@ fn record_ejection_reports_what_it_cannot_count() {
             .expect("on")
             .expect("counted");
     }
-    assert_eq!(state.alerts.len(), 1);
+    assert_eq!(state.alerts.len(), 2);
     assert!(state.tripped.is_empty());
-    assert_eq!(finish("shadow", REPO, &mut state, now()).counted, 4);
+    assert_eq!(finish("shadow", REPO, &mut state, now()).counted, 5);
 }
 
 /// Stacked groups P, P+Q and P+Q+R fail together: one failure. P's members

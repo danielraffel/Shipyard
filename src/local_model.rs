@@ -135,7 +135,12 @@ impl ConsultProvider for OpenAiProvider {
 /// prompts, which may carry diffs and logs, to a remote host.
 fn is_loopback(endpoint: &str) -> bool {
     let rest = endpoint.strip_prefix("http://").unwrap_or("");
-    let authority = rest.split('/').next().unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Userinfo (`localhost:1@evil.example`) makes the real host differ from
+    // the text before the first ':'.
+    if authority.contains('@') || authority.contains('\\') {
+        return false;
+    }
     let host = if let Some(v6) = authority.strip_prefix('[') {
         v6.split(']').next().unwrap_or("")
     } else {
@@ -154,7 +159,7 @@ pub fn use_mode<'a>(config: &'a toml::Table, use_name: &str) -> &'a str {
         .and_then(toml::Value::as_table)
         .and_then(|uses| uses.get(use_name))
         .and_then(toml::Value::as_str)
-        .filter(|mode| matches!(*mode, "shadow" | "on"))
+        .filter(|mode| *mode == "shadow")
         .unwrap_or("off")
 }
 
@@ -164,6 +169,35 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    /// Read one full HTTP request (headers plus Content-Length body), since a
+    /// client may send them in separate segments.
+    fn read_request(stream: &mut std::net::TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut chunk = [0; 1024];
+        loop {
+            let size = stream.read(&mut chunk).expect("read");
+            if size == 0 {
+                break;
+            }
+            data.extend_from_slice(&chunk[..size]);
+            let text = String::from_utf8_lossy(&data);
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length = text[..end]
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if data.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&data).into_owned()
+    }
 
     #[test]
     fn missing_use_is_disabled_without_network() {
@@ -185,15 +219,21 @@ mod tests {
         assert!(is_loopback("http://127.0.0.1:11234/v1"));
         assert!(is_loopback("http://[::1]:1/v1"));
         assert!(!is_loopback("https://127.0.0.1/v1"));
+        assert!(!is_loopback("http://localhost:1@evil.example/v1"));
+        assert!(!is_loopback("http://127.0.0.1:1@evil.example/v1"));
+        assert!(!is_loopback("http://[::1]@evil.example/v1"));
+        assert!(!is_loopback("http://localhost@evil.example"));
     }
 
     #[test]
     fn an_unknown_use_mode_is_off() {
-        let config = "[local_model.uses]\npre_review = \"of\"\nlog_summary = \"shadow\""
-            .parse()
-            .expect("config");
+        let config =
+            "[local_model.uses]\npre_review = \"of\"\nlog_summary = \"shadow\"\nother = \"on\""
+                .parse()
+                .expect("config");
         assert_eq!(use_mode(&config, "pre_review"), "off");
         assert_eq!(use_mode(&config, "log_summary"), "shadow");
+        assert_eq!(use_mode(&config, "other"), "off");
     }
 
     #[test]
@@ -204,9 +244,7 @@ mod tests {
             let mut bodies = Vec::new();
             for stream in listener.incoming().take(3) {
                 let mut stream = stream.expect("stream");
-                let mut request = [0; 4096];
-                let size = stream.read(&mut request).expect("read");
-                let text = String::from_utf8_lossy(&request[..size]).into_owned();
+                let text = read_request(&mut stream);
                 let body = if text.starts_with("GET /models") {
                     "{}"
                 } else {
