@@ -2678,6 +2678,256 @@ def carry_limits(approved: str, author: str | None, comments: list[dict[str, Any
     return None
 
 
+# The carry's git check (carry_merge_base_refusal). It reads commits from a
+# bare blob-less partial clone per repository under CARRY_MIRROR_DIR_ENV
+# (default ~/.cache/shipyard/carry-mirror), fetched from
+# CARRY_MIRROR_REMOTE_ENV (a URL or path, ``{repo}`` replaced; default
+# CARRY_MIRROR_REMOTE_DEFAULT). A check that cannot run refuses the carry, so
+# ``off`` in either place stops every merge-only carry on this host. Same as
+# src/head_approval/mirror.rs.
+CARRY_MIRROR_DIR_ENV = "SHIPYARD_CARRY_MIRROR_DIR"
+CARRY_MIRROR_REMOTE_ENV = "SHIPYARD_CARRY_MIRROR_REMOTE"
+CARRY_MIRROR_REMOTE_DEFAULT = "https://github.com/{repo}.git"
+CARRY_MIRROR_FETCH_TIMEOUT_SECONDS = 600
+CARRY_MIRROR_QUICK_TIMEOUT_SECONDS = 60
+CARRY_MIRROR_LOCK_WAIT_SECONDS = 60
+# The gh the mirror's credential helper runs when GHAPP_REAL_GH is unset and
+# this one is not installed: the first ``gh`` on PATH. Same as
+# src/head_approval/mirror.rs ``DEFAULT_GH``.
+CARRY_MIRROR_DEFAULT_GH = "/opt/homebrew/bin/gh"
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+_REPO_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*")
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
+# The credential helper is a shell command, so the gh it names is limited to
+# an absolute path of characters a shell never interprets.
+_SAFE_GH_PATH = re.compile(r"/[A-Za-z0-9_./+-]+")
+# Configuration pinned on every git command the check runs, so nothing but
+# the commits themselves decides what it reads.
+_MIRROR_PINS = (
+    "-c", f"attr.tree={EMPTY_TREE}",
+    "-c", "core.attributesFile=/dev/null",
+    "-c", "core.useReplaceRefs=false",
+)
+# The only local config keys a mirror may hold: what ``git init --bare`` and
+# this guard write. Anything else (an include, a filter, a hook path) was put
+# there by someone else, and the check does not run on it.
+_MIRROR_CONFIG_KEYS = frozenset({
+    "core.repositoryformatversion", "core.filemode", "core.bare", "core.ignorecase",
+    "core.precomposeunicode", "core.symlinks", "core.logallrefupdates", "gc.auto",
+    "remote.origin.url", "remote.origin.promisor", "remote.origin.partialclonefilter",
+    "remote.origin.fetch", "credential.helper", "extensions.partialclone",
+})
+# Files that would change what the mirror's history means: attributes,
+# grafts, a shallow boundary, or objects borrowed from another store.
+_MIRROR_STEERING_FILES = ("info/attributes", "info/grafts", "shallow",
+                          "objects/info/alternates", "objects/info/http-alternates")
+
+
+class _MirrorUnavailable(Exception):
+    """The mirror cannot answer; the carry refuses."""
+
+
+def _mirror_gh() -> str:
+    """The gh the mirror's credential helper runs: GHAPP_REAL_GH, else
+    CARRY_MIRROR_DEFAULT_GH when installed, else the first ``gh`` on PATH. It
+    must be an absolute path of shell-inert characters."""
+    import shutil
+    named = os.environ.get("GHAPP_REAL_GH")
+    if named:
+        found = named
+    elif os.access(CARRY_MIRROR_DEFAULT_GH, os.X_OK):
+        found = CARRY_MIRROR_DEFAULT_GH
+    else:
+        found = shutil.which("gh") or ""
+    if not _SAFE_GH_PATH.fullmatch(found):
+        raise _MirrorUnavailable(
+            f"the credential helper's gh {found!r} is not an absolute path of letters, "
+            "digits and ./_+-")
+    return found
+
+
+def _mirror_git(mirror: pathlib.Path | None, args: list[str], timeout: int,
+                local_only: bool = False) -> subprocess.CompletedProcess:
+    """``git`` with no system or global configuration, no replace refs and no
+    attributes: only the mirror's own config, which this guard writes,
+    applies. ``local_only`` refuses the partial clone's lazy fetch of a
+    missing object: a presence check must not fetch one commit without its
+    history. On a timeout the whole process group (git and the helpers it
+    started) is killed, and ``_MirrorUnavailable`` raised."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_ATTR_NOSYSTEM="1",
+               GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/usr/bin/false",
+               GIT_SSH_COMMAND="ssh -o BatchMode=yes", GIT_NO_REPLACE_OBJECTS="1")
+    if local_only:
+        env["GIT_NO_LAZY_FETCH"] = "1"
+    where = ["-C", str(mirror)] if mirror is not None else []
+    unix = os.name == "posix"
+    # A path git prints need not be UTF-8; a decoding error must not escape.
+    with subprocess.Popen(["git", *where, *_MIRROR_PINS, *args], env=env,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                          errors="replace", start_new_session=unix) as child:
+        try:
+            stdout, stderr = child.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if unix:
+                import signal
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                child.kill()
+            child.communicate()
+            raise _MirrorUnavailable(f"git {args[0]} timed out") from None
+    return subprocess.CompletedProcess(child.args, child.returncode, stdout, stderr)
+
+
+def _mirror_tampered(mirror: pathlib.Path) -> str | None:
+    """Why ``mirror`` may not be trusted, or None. The check trusts the
+    mirror's history, so a mirror another user can write, or one holding
+    state this guard never writes, is refused."""
+    for path in (mirror.parent, mirror):
+        info = path.stat()
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            return f"{path} is writable by another user"
+    for name in _MIRROR_STEERING_FILES:
+        path = mirror / name
+        if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_size)):
+            return f"the mirror holds {name}"
+    keys = _mirror_git(mirror, ["config", "--local", "--name-only", "--list"],
+                       CARRY_MIRROR_QUICK_TIMEOUT_SECONDS, local_only=True)
+    if keys.returncode != 0:
+        return "the mirror's config is unreadable"
+    foreign = sorted(set(keys.stdout.lower().split()) - _MIRROR_CONFIG_KEYS)
+    if foreign:
+        return f"the mirror's config holds {foreign[0]}, which the carry check never writes"
+    replaced = _mirror_git(mirror, ["for-each-ref", "--count=1", "refs/replace/"],
+                           CARRY_MIRROR_QUICK_TIMEOUT_SECONDS, local_only=True)
+    if replaced.returncode != 0 or replaced.stdout.strip():
+        return "the mirror holds replace refs"
+    return None
+
+
+def _first_parent_refusal(mirror: pathlib.Path, approved: str, merged: str) -> str | None:
+    """Why ``approved`` and ``merged`` do not meet only on ``merged``'s own
+    first-parent history, or None. A merge base ``b`` is on it exactly when
+    ``merged~n`` is ``b``, for the ``n`` first-parent commits of ``merged``
+    that ``b`` does not reach."""
+    quick = CARRY_MIRROR_QUICK_TIMEOUT_SECONDS
+    bases = _mirror_git(mirror, ["merge-base", "--all", approved, merged], quick,
+                        local_only=True)
+    found = bases.stdout.split()
+    if bases.returncode != 0 or not found or not all(_FULL_SHA.fullmatch(sha) for sha in found):
+        return f"{approved[:12]} and {merged[:12]} have no merge base"
+    for base in found:
+        count = _mirror_git(mirror, ["rev-list", "--first-parent", "--count", merged,
+                                     f"^{base}"], quick, local_only=True)
+        steps = count.stdout.strip()
+        if count.returncode != 0 or not (steps.isascii() and steps.isdigit()):
+            raise _MirrorUnavailable(f"cannot read {merged[:12]}'s history")
+        at = _mirror_git(mirror, ["rev-parse", "--verify", f"{merged}~{steps}"], quick,
+                         local_only=True)
+        if at.returncode != 0:
+            raise _MirrorUnavailable(f"cannot read {merged[:12]}'s history")
+        if at.stdout.strip() != base:
+            return (f"the merge base {base[:12]} of {approved[:12]} and {merged[:12]} is not "
+                    f"on {merged[:12]}'s first-parent history: the base absorbed a commit the "
+                    "approved head carried, so the comparison the approval was given against "
+                    "no longer shows what the head changes")
+    return None
+
+
+def carry_merge_base_refusal(repo: str, approved: str, merged: str) -> str | None:
+    """Why the merge-only carry from ``approved`` across a merge of ``merged``
+    is refused, or None.
+
+    Every merge base of ``approved`` and ``merged`` must lie on ``merged``'s
+    first-parent history. A merge base reached through a merge's second
+    parent is a commit the approved head carried that reached the base by
+    another route (a sibling or stacked pull request landing by a merge
+    commit). The comparison against the base then starts at that commit, and
+    anything the pull request did to it, such as reverting it, drops out of
+    every listing the carry reads: the head would land a change no reviewer
+    was shown. A check that cannot run (no git, a fetch that fails, a
+    timeout, a mirror it does not trust) refuses too. Same as
+    src/head_approval/mirror.rs ``merge_base_refusal``."""
+    template = os.environ.get(CARRY_MIRROR_REMOTE_ENV) or CARRY_MIRROR_REMOTE_DEFAULT
+    root_text = os.environ.get(CARRY_MIRROR_DIR_ENV) or ""
+    if template.strip().lower() == "off" or root_text.strip().lower() == "off":
+        return (f"its merge base cannot be checked ({CARRY_MIRROR_REMOTE_ENV} or "
+                f"{CARRY_MIRROR_DIR_ENV} is off)")
+    shas = [sha.lower() for sha in (approved, merged)]
+    if not _REPO_NAME.fullmatch(repo) or ".." in repo:
+        return f"its merge base cannot be checked ({repo!r} is not a repository name)"
+    if not all(_FULL_SHA.fullmatch(sha) for sha in shas):
+        return "its merge base cannot be checked (a commit is not a full SHA)"
+    approved, merged = shas
+    root = (pathlib.Path(root_text) if root_text
+            else pathlib.Path.home() / ".cache" / "shipyard" / "carry-mirror")
+    owner, name = repo.lower().split("/")
+    mirror = root / owner / f"{name}.git"
+    remote = template.replace("{repo}", repo)
+    try:
+        try:
+            import fcntl
+        except ImportError:
+            raise _MirrorUnavailable("this host cannot lock the mirror") from None
+        if not mirror.parent.is_dir():
+            mirror.parent.mkdir(parents=True)
+            mirror.parent.chmod(0o700)
+        with open(mirror.parent / f"{name}.lock", "w", encoding="utf-8") as lock:
+            waited = time.monotonic()
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() - waited > CARRY_MIRROR_LOCK_WAIT_SECONDS:
+                        raise _MirrorUnavailable("another check holds the mirror") from None
+                    time.sleep(0.25)
+            if not (mirror / "HEAD").is_file():
+                made = _mirror_git(None, ["init", "-q", "--bare", str(mirror)],
+                                   CARRY_MIRROR_QUICK_TIMEOUT_SECONDS)
+                if made.returncode != 0:
+                    raise _MirrorUnavailable(
+                        f"cannot create the mirror: {made.stderr.strip()[-200:]}")
+                mirror.chmod(0o700)
+            helper = f"!{_mirror_gh()} auth git-credential" if remote.startswith("https://") else ""
+            for key, value in (("gc.auto", "0"), ("remote.origin.url", remote),
+                               ("remote.origin.promisor", "true"),
+                               ("remote.origin.partialclonefilter", "blob:none"),
+                               ("credential.helper", helper)):
+                done = _mirror_git(mirror, ["config", key, value],
+                                   CARRY_MIRROR_QUICK_TIMEOUT_SECONDS)
+                if done.returncode != 0:
+                    raise _MirrorUnavailable(
+                        f"cannot configure the mirror: {done.stderr.strip()[-200:]}")
+            tampered = _mirror_tampered(mirror)
+            if tampered is not None:
+                raise _MirrorUnavailable(tampered)
+            have = all(_mirror_git(mirror, ["cat-file", "-e", f"{sha}^{{commit}}"],
+                                   CARRY_MIRROR_QUICK_TIMEOUT_SECONDS,
+                                   local_only=True).returncode == 0 for sha in shas)
+            if not have:
+                fetched = _mirror_git(
+                    mirror, ["fetch", "-q", "--filter=blob:none", "--no-tags",
+                             "--no-write-fetch-head", "origin", *shas],
+                    CARRY_MIRROR_FETCH_TIMEOUT_SECONDS)
+                if fetched.returncode != 0:
+                    raise _MirrorUnavailable(
+                        f"cannot fetch the commits: {fetched.stderr.strip()[-200:]}")
+                # A ref on a base commit is what the next fetch offers as
+                # common history, so it downloads only what is new.
+                _mirror_git(mirror, ["update-ref", "refs/carry/base", merged],
+                            CARRY_MIRROR_QUICK_TIMEOUT_SECONDS)
+            return _first_parent_refusal(mirror, approved, merged)
+    except _MirrorUnavailable as error:
+        return f"its merge base cannot be checked ({error})"
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return f"its merge base cannot be checked ({error})"
+
+
 def merge_only_carry(repo: str, base: str, approved: str, head: str,
                      excluded: list[str] | tuple[str, ...] = DEFAULT_CARRY_EXCLUDED_PATHS,
                      record: dict[str, Any] | None = None) -> str | None:
@@ -2689,7 +2939,10 @@ def merge_only_carry(repo: str, base: str, approved: str, head: str,
     changes has, at ``head``, the same blob and mode it had at ``approved``. A file the
     base also changed since ``approved``, or any binary change in the pull
     request, needs a new verdict: a merge could move or swap content a diff of
-    the changed lines cannot see.
+    the changed lines cannot see. Every merge base of ``approved`` and the
+    newest merged parent must also lie on that parent's first-parent history
+    (carry_merge_base_refusal), read from a local git mirror; a check that
+    cannot run refuses.
     """
     try:
         compare = run_real_gh(["api", f"repos/{repo}/compare/{approved}...{head}"])
@@ -2799,6 +3052,12 @@ def merge_only_carry(repo: str, base: str, approved: str, head: str,
             both = sorted(pr_paths & _base_touched(moved))
             if both:
                 return f"{both[0]} was changed by both the pull request and the base"
+        # Last, since it may fetch: every merge base must be on the base's own
+        # first-parent history (carry_merge_base_refusal).
+        if newest_merged is not None:
+            foreign = carry_merge_base_refusal(repo, approved, newest_merged)
+            if foreign is not None:
+                return foreign
         if record is not None:
             record.update(kind="merge", approved=approved, head=head, old_base=base_before,
                           new_base=base_after, merges=merges, files=len(before))
