@@ -2310,6 +2310,9 @@ eligible again. A daemon left over from an older build is replaced automatically
 a newer CLI submits a job and the queue holds no pending or running job; with jobs
 in flight (or a queue that cannot be read) the submission fails and says why, and
 `shipyard daemon refresh` stays the explicit override.
+eligible again. When every selected host is quarantined, `fleet-update --apply`
+exits 10 (blocked) instead of reporting an empty verified rollout, so an
+unattended caller sees the stall at once rather than release after release.
 Rollback follows only failures that may have changed the host:
 - a timeout of the update command;
 - evidence that could not be collected after the command exited 0 (the host runs an unverified build, which is never treated as current);
@@ -7077,3 +7080,13 @@ unowned red CI, HOLD loops, and merged stack bases. Actions default to `shadow`;
 an explicit `SHIPYARD_STALL_CLASSIFIER_<CLASS>=apply` records a repair dispatch
 locally. The classifier never runs PR code or performs admission, review, queue,
 merge or verdict writes. See `docs/stall-classifier.md`.
+
+# Unit tests never touch the machine's state or guards directory
+
+A unit test resolves the guards directory and the protected state directory
+under the test home (`SHIPYARD_TEST_HOME`, or the `HOME` of a probe it spawns),
+never the machine's real `~/.config/shipyard`. The writer-domain lease reads the
+state directory a test injects with `with_test_state_dir`, so a test that takes
+a lease does not wait on the real queue lock. A test that spawns a probe sets
+both `HOME` and `SHIPYARD_TEST_HOME`, because the guards directory follows the
+test home when one is set.
