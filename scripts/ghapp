@@ -2075,8 +2075,9 @@ ghapp_compute_identity() {
         ghapp_identity_provider="$(ghapp_trimmed_env SHIPYARD_PROVIDER)"
         ghapp_identity_provider="${ghapp_identity_provider:-unknown}"
     fi
-    host="$(ghapp_trimmed_env SHIPYARD_STAMP_HOSTNAME)"
-    host="${host:-$(/bin/hostname)}"
+    # Approval stamps always use the system hostname; caller environment cannot
+    # select a trusted host.
+    host="$(/bin/hostname)"
     # A value outside the stamper's character class would let an environment
     # variable spell a second marker. The stamper refuses it, and nothing the
     # wrapper checks may treat the resulting text as its own.

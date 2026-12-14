@@ -83,7 +83,6 @@ REFUSE = "SHIPYARD-STAMP-REFUSE"
 # ghapp passes a lower wait in SHIPYARD_STAMP_DEADLINE_SECONDS (tests).
 DEADLINE_SECONDS = 25
 DEADLINE_ENV = "SHIPYARD_STAMP_DEADLINE_SECONDS"
-HOSTNAME_ENV = "SHIPYARD_STAMP_HOSTNAME"
 
 
 def deadline_seconds() -> int:
@@ -96,9 +95,8 @@ def deadline_seconds() -> int:
 
 
 def hostname() -> str:
-    """Return the posting host, with a testable per-run override."""
-    configured = os.environ.get(HOSTNAME_ENV, "").strip()
-    return (configured or socket.gethostname()).split(".")[0]
+    """Return the posting host from the system lookup."""
+    return socket.gethostname().split(".")[0]
 # A dedicated id first: Claude Code sets CLAUDE_CODE_SESSION_ID itself inside its
 # tool subprocesses, so a scheduled reviewer run (fleet-pass) cannot override
 # it; it exports SHIPYARD_STAMP_SESSION_ID instead, the per-run id a base lists
