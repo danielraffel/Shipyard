@@ -124,7 +124,7 @@ def _notify_ownerless(item: dict[str, Any]) -> bool:
 
 
 def classify(rows: list[dict[str, Any]], now: dt.datetime, claims: set[tuple[int, str]] = set()) -> list[dict[str, Any]]:
-    """Return deterministic stall rows, including ownerless drafts."""
+    """Return deterministic stall rows, including stale drafts as `draft_stale`."""
     output: list[dict[str, Any]] = []
     for row in rows:
         if _excluded(row):
