@@ -1064,6 +1064,15 @@ none is complete (see docs/review-verdict-status.md). A new reader of comment re
 `updated_at` (`COMMENT_RECORD_JQ`). A legitimate reviewer posts a new verdict
 rather than editing an old one.
 
+The `review-verdict` workflow also runs on `merge_group`. A merge-group head
+is a temporary commit no reviewer saw, so the status is judged per member:
+`review_verdict_status.py` reads the queue's `mergeQueue.entries`, finds the
+entry whose `headCommit.oid` is the group head, and treats every entry at or
+below its position as a member, each needing an exact-head APPROVE. It
+cross-checks the `gh-readonly-queue/<base>/pr-<N>-<sha>` ref and retries for
+about 30 seconds before failing closed; a group it cannot resolve is never
+reported approved.
+
 ## An approval counts only for the base it was given against
 
 A reviewer judges a pull request's diff against its base. A child stacked on
