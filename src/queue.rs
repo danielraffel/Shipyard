@@ -274,6 +274,7 @@ impl Queue {
     /// Add a job, superseding pending jobs for the same workload, branch,
     /// target list, and mode.
     pub fn enqueue(&mut self, job: Job) -> QueueResult<Job> {
+        let _fence = DaemonReplacementFence::acquire(&self.state_dir)?;
         let request_store = QueueRequestStore::new(&self.state_dir).ok();
         let collect_observations = self.observations.enabled();
         let observations = self.with_jobs_locked(|jobs| {
@@ -1244,6 +1245,23 @@ fn is_terminal_job(status: JobStatus) -> bool {
 #[derive(Debug)]
 struct StateLock {
     file: File,
+}
+
+/// Held while a stale daemon is checked, stopped and replaced. `Queue::enqueue`
+/// takes the same fence, so a submission either lands before the idle check
+/// (and is counted) or waits until the replacement daemon is up. The daemon
+/// itself never takes it, so stopping the old daemon cannot deadlock on it.
+#[derive(Debug)]
+pub(crate) struct DaemonReplacementFence {
+    _state: StateLock,
+}
+
+impl DaemonReplacementFence {
+    pub(crate) fn acquire(state_dir: &Path) -> QueueResult<Self> {
+        Ok(Self {
+            _state: StateLock::acquire(state_dir.join("daemon-replace.lock"))?,
+        })
+    }
 }
 
 /// Short-lived, workload-scoped ownership admission fence.

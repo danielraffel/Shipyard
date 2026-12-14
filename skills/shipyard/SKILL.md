@@ -2315,7 +2315,12 @@ operator's `fleet-update --apply`, is terminal for that tag immediately and
 alerts at once. The host is **quarantined** in the controller's ledger. Every
 fleet-update skips it until `shipyard runner fleet-update --clear-host
 <class>` is run after the host is fixed; that also makes its tag
-eligible again. When every selected host is quarantined, `fleet-update --apply`
+eligible again. A host that must stay on a release is declared in the controller's
+machine-global config as `[fleet_pin.<class>]` with `tag`, `reason` and `expires`
+(all required). fleet-update skips a live-pinned host; `doctor --fleet` shows the
+pin and fails once it expires or the host runs another tag, so a pin can never
+make a host quietly stale.
+When every selected host is quarantined, `fleet-update --apply`
 exits 10 (blocked) instead of reporting an empty verified rollout, so an
 unattended caller sees the stall at once rather than release after release.
 Rollback follows only failures that may have changed the host:
