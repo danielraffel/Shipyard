@@ -1465,12 +1465,7 @@ failure the steward already published costs no GitHub read in later passes;
 the pass cache reuses only base-policy and content-addressed reads, never a
 review, comment, check, status, queue or pull-request read. The census reads
 current-head checks six heads per GraphQL rollup query and rereads a head's
-status history over REST only when the rollup shows a new status.
-`api_calls.phases` names where a pass spends its time (`observe`, `prelude`,
-`census_gates`, `pr_plans`, `base_triage`, `dwell`, `backstop`): wall time, REST and
-GraphQL reads and the three busiest sites per phase. Read it before proposing a
-cache: the per-pull-request `pr view` and merge-queue reads are live revalidations
-before an act, not repeats a cache could answer. See the
+status history over REST only when the rollup shows a new status. See the
 [merge-steward reference](references/merge-steward.md#what-a-pass-costs-github-api_calls).
 
 When a pass exits 1 but a repository's `errors` is empty, read that
@@ -2311,11 +2306,12 @@ operator's `fleet-update --apply`, is terminal for that tag immediately and
 alerts at once. The host is **quarantined** in the controller's ledger. Every
 fleet-update skips it until `shipyard runner fleet-update --clear-host
 <class>` is run after the host is fixed; that also makes its tag
-eligible again. A daemon left over from an older build is replaced automatically when
-a newer CLI submits a job and the queue holds no pending or running job; with jobs
-in flight (or a queue that cannot be read) the submission fails and says why, and
-`shipyard daemon refresh` stays the explicit override.
-eligible again. When every selected host is quarantined, `fleet-update --apply`
+eligible again. A host that must stay on a release is declared in the controller's
+machine-global config as `[fleet_pin.<class>]` with `tag`, `reason` and `expires`
+(all required). fleet-update skips a live-pinned host; `doctor --fleet` shows the
+pin and fails once it expires or the host runs another tag, so a pin can never
+make a host quietly stale.
+When every selected host is quarantined, `fleet-update --apply`
 exits 10 (blocked) instead of reporting an empty verified rollout, so an
 unattended caller sees the stall at once rather than release after release.
 Rollback follows only failures that may have changed the host:
