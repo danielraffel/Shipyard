@@ -229,6 +229,22 @@ fn only_jobs_on_the_base_branch_are_the_main_lane() {
 }
 
 #[test]
+fn pull_request_mode_never_reports_the_main_lane() {
+    let mut on_main = job(1, "required", "failure", false);
+    on_main.head_branch = Some("main".to_owned());
+    assert!(is_main_lane_for_mode(
+        false,
+        std::slice::from_ref(&on_main),
+        "main"
+    ));
+    assert!(!is_main_lane_for_mode(
+        true,
+        std::slice::from_ref(&on_main),
+        "main"
+    ));
+}
+
+#[test]
 fn an_undiagnosed_required_failure_keeps_the_line_stopped() {
     let required = vec!["required".to_owned()];
     let code = job(1, "required", "failure", false);

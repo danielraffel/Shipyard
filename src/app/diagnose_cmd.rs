@@ -158,7 +158,11 @@ pub(super) fn diagnose_command<W: Write>(
     let written = if args.json {
         writeln!(stdout, "{}", doc.to_compact())
     } else {
-        render_human(stdout, &doc, is_main_lane(&target.jobs, &args.base))
+        render_human(
+            stdout,
+            &doc,
+            is_main_lane_for_mode(args.pr.is_some(), &target.jobs, &args.base),
+        )
     };
     written.map_err(|error| CliFailure::new(1, error.to_string()))?;
     Ok(std::process::ExitCode::SUCCESS)
@@ -584,6 +588,12 @@ pub(super) fn is_main_lane(jobs: &[Job], base: &str) -> bool {
         && jobs
             .iter()
             .all(|job| job.head_branch.as_deref() == Some(base))
+}
+
+/// Pull-request diagnoses are never the main lane, even when a source branch
+/// happens to have the same name as the configured base branch.
+pub(super) fn is_main_lane_for_mode(is_pr: bool, jobs: &[Job], base: &str) -> bool {
+    !is_pr && is_main_lane(jobs, base)
 }
 
 /// Required red checks on the main lane stop admission. Advisory checks and
