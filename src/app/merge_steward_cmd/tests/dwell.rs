@@ -3863,6 +3863,34 @@ fn a_stuck_alert_is_within_the_per_pass_escalation_cap() {
     );
 }
 
+/// The feed is append-only and the ledger is saved after it: a crash between
+/// the two replays the same escalation on the next tick, which must not
+/// append a second line for the same level and dwell episode.
+#[test]
+fn a_replayed_escalation_after_a_lost_ledger_save_is_not_appended_twice() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, Some("SUCCESS"), Some("SUCCESS"), &[])],
+        vec![report(1, "merge_state:UNSTABLE", None)],
+    );
+    let mut ledger = established();
+    pass.run(&mut ledger, &FakeActs::default());
+    let saved = serde_json::to_value(&ledger).expect("ledger json");
+    pass.now = now() + chrono::Duration::minutes(61);
+    pass.run(&mut ledger, &FakeActs::default());
+    let mut replayed: StewardLedger = serde_json::from_value(saved).expect("ledger restore");
+    pass.run(&mut replayed, &FakeActs::default());
+    let feed = fs::read_to_string(
+        temp.path()
+            .join("state")
+            .join(dwell_pass::DIR)
+            .join(dwell_pass::FEED),
+    )
+    .expect("feed");
+    assert_eq!(feed.matches("\"approved_stuck\"").count(), 1, "{feed}");
+}
+
 /// A pass that does not apply reports the stuck row but as not emitted
 /// (`escalated_level` 0), writes no feed, and leaves the alert for the next
 /// apply pass.

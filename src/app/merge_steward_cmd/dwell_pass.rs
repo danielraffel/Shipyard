@@ -2046,7 +2046,9 @@ fn append_feed<'a>(
                     pr,
                     state.to_owned(),
                     head.to_ascii_lowercase(),
-                    entered.to_owned(),
+                    // The feed serializes `Z`; the live key uses `+00:00`.
+                    chrono::DateTime::parse_from_rfc3339(entered)
+                        .map_or_else(|_| entered.to_owned(), |at| at.to_rfc3339()),
                     level as u32,
                 ));
             }
