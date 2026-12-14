@@ -1223,6 +1223,10 @@ Every merge carry a landing accepts is logged to `carries.jsonl` with its
 verdict id and both merge bases. Read-only evaluations (`dry_run`: the
 `review-verdict` status) never append a row.
 
+The Rust twin, `head_approval::mirror::merge_base_refusal`, matches the guard:
+- it reads the base tip's first-parent history, with the same pins,
+  steering files and exact config keys.
+
 ## A required check bound to Actions is not bound to a workflow
 
 A ruleset can bind a required context to the GitHub Actions app (15368) but
