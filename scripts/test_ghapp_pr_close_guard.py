@@ -358,6 +358,20 @@ class PrCloseGuardTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("stdin", message)
 
+    def test_issue_body_patch_from_stdin_is_not_classified_as_a_close(self) -> None:
+        code, message, endpoints = self.run_guard(
+            [
+                "api",
+                "repos/o/r/issues/7",
+                "--method",
+                "PATCH",
+                "--input",
+                "-",
+            ]
+        )
+        self.assertEqual(code, 0, message)
+        self.assertEqual(endpoints, [])
+
     def test_raw_graphql_close_is_refused_without_bypass(self) -> None:
         code, message, _ = self.run_guard(
             [

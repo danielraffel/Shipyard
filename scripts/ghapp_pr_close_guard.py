@@ -316,11 +316,16 @@ def normalize_repo(value: str) -> str:
     return repo_identity(value)[0]
 
 
-def input_closes_pr(args: list[str]) -> bool:
+def input_closes_pr(args: list[str], *, endpoint_kind: str) -> bool:
     path = option_value(args, {"--input"})
     if path is None:
         return False
     if path == "-":
+        # An issue PATCH may update only its body. The request stream cannot be
+        # inspected without consuming it before gh receives the payload, so
+        # only a pull-request endpoint is ambiguous enough to refuse here.
+        if endpoint_kind == "issues":
+            return False
         raise GuardError("cannot inspect a PR PATCH body read from stdin")
     try:
         value = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
@@ -364,7 +369,9 @@ def close_request(args: list[str]) -> CloseRequest | None:
             closes = any(
                 value.lower() == "state=closed" for value in field_values(args)
             ) or any(value.lower() == "closed" for value in target.query.get("state", []))
-            closes = closes or typed_field_closes_pr(args) or input_closes_pr(args)
+            closes = closes or typed_field_closes_pr(args) or input_closes_pr(
+                args, endpoint_kind=match.group(2)
+            )
         else:
             closes = False
         if closes and match:
