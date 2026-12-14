@@ -3614,9 +3614,10 @@ fn rename_source_moved(
 /// mode it had at `from`. A file the base also changed since `from`, or any binary
 /// change in the pull request, needs a new verdict: a merge could move or
 /// swap content that a diff of the changed lines cannot see.
-/// Every merge base of `from` and the newest merged parent must also lie on
-/// that parent's first-parent history ([`mirror::merge_base_refusal`]), read
-/// from a local git mirror; a check that cannot run refuses.
+/// Every merged parent, and every merge base of `from` and the newest merged
+/// parent, must also lie on the base branch's first-parent history, read from
+/// the base branch's tip in a local git mirror
+/// ([`mirror::merge_base_refusal`]); a check that cannot run refuses.
 ///
 /// # Errors
 ///
@@ -3675,7 +3676,8 @@ pub fn merge_only_carry_record(
     if base.is_empty() {
         return Err("the pull request has no base branch".to_owned());
     }
-    let (merges, newest_merged) = first_parent_merges(run_gh, repo, &base, from, to)?;
+    let (merges, merged_parents) = first_parent_merges(run_gh, repo, &base, from, to)?;
+    let newest_merged = merged_parents.first().cloned();
     // Both listings are taken against the base commit the newest update merged,
     // not the live base branch. The carry is a fact about the two heads, and
     // must not change while they do not: once the base later absorbs a commit
@@ -3748,10 +3750,11 @@ pub fn merge_only_carry_record(
             ));
         }
     }
-    // Last, since it may fetch: every merge base must be on the base's own
-    // first-parent history ([`mirror::merge_base_refusal`]).
+    // Last, since it fetches: every merged parent and every merge base must be
+    // on the base branch's first-parent history, read from its tip
+    // ([`mirror::merge_base_refusal`]).
     if let Some(newest) = newest_merged.as_deref()
-        && let Some(why) = mirror::merge_base_refusal(repo, from, newest)
+        && let Some(why) = mirror::merge_base_refusal(repo, &base, from, &merged_parents, newest)
     {
         return Err(why);
     }
@@ -4051,14 +4054,15 @@ pub(crate) fn tree_modes(
 
 /// Every commit on the first-parent chain from `to` back to `from` is a
 /// two-parent merge whose merged parent is on `base`. The other commits in
-/// the range arrived through those merged parents.
+/// the range arrived through those merged parents. Returns the number of
+/// merges and their merged parents, newest first.
 fn first_parent_merges(
     run_gh: RunGh<'_>,
     repo: &str,
     base: &str,
     from: &str,
     to: &str,
-) -> Result<(usize, Option<String>), String> {
+) -> Result<(usize, Vec<String>), String> {
     let range = gh_json(
         run_gh,
         &[
@@ -4102,6 +4106,7 @@ fn first_parent_merges(
     let mut sha = to.to_ascii_lowercase();
     let mut walked = 0;
     let mut newest_merged: Option<String> = None;
+    let mut merged_parents = Vec::new();
     while sha != from.to_ascii_lowercase() {
         walked += 1;
         if walked > MAX_CARRY_MERGES {
@@ -4148,9 +4153,10 @@ fn first_parent_merges(
         } else {
             newest_merged = Some(merged.clone());
         }
+        merged_parents.push(merged.clone());
         sha.clone_from(first);
     }
-    Ok((walked, newest_merged))
+    Ok((walked, merged_parents))
 }
 
 #[cfg(test)]

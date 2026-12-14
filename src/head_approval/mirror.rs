@@ -1,13 +1,16 @@
-//! The merge-only carry's git check: every merge base of the approved head and
-//! the newest merged base commit must lie on that commit's own first-parent
-//! history.
+//! The merge-only carry's git check: every merged parent on the carried
+//! chain, and every merge base of the approved head and the newest merged
+//! parent, must lie on the base branch's first-parent history, read from the
+//! base branch's tip.
 //!
 //! A merge base reached through a merge's second parent is a commit the
 //! approved head carried that reached the base by another route (a sibling or
 //! stacked pull request landing by a merge commit). The comparison against
 //! the base then starts at that commit, so anything the pull request did to
 //! it, such as reverting it, drops out of every listing the carry reads, and
-//! the head would land a change no reviewer was shown.
+//! the head would land a change no reviewer was shown. The history is read
+//! from the base tip, never from a merged parent: the head's author picks the
+//! merged parents, and a sibling's tip carries its own first-parent history.
 //!
 //! The commits are read from a bare blob-less partial clone per repository
 //! under [`MIRROR_DIR_ENV`] (default `~/.cache/shipyard/carry-mirror`),
@@ -32,18 +35,28 @@ pub const MIRROR_REMOTE_DEFAULT: &str = "https://github.com/{repo}.git";
 pub const DEFAULT_GH: &str = "/opt/homebrew/bin/gh";
 const FETCH_TIMEOUT: Duration = Duration::from_mins(10);
 const QUICK_TIMEOUT: Duration = Duration::from_mins(1);
-const LOCK_WAIT: Duration = Duration::from_mins(1);
+/// Longer than a fetch another check may be running under the lock.
+const LOCK_WAIT: Duration = Duration::from_mins(11);
 
 /// Configuration pinned on every git command the check runs, so nothing but
-/// the commits themselves decides what it reads (the empty tree as the only
-/// attribute source).
-const PINS: [&str; 6] = [
+/// the commits themselves decides what it reads: the empty tree as the only
+/// attribute source, no replace refs, no commit-graph read or written, and no
+/// hooks.
+const PINS: [&str; 14] = [
     "-c",
     "attr.tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904",
     "-c",
     "core.attributesFile=/dev/null",
     "-c",
     "core.useReplaceRefs=false",
+    "-c",
+    "core.commitGraph=false",
+    "-c",
+    "fetch.writeCommitGraph=false",
+    "-c",
+    "gc.writeCommitGraph=false",
+    "-c",
+    "core.hooksPath=/dev/null",
 ];
 
 /// The only local config keys a mirror may hold: what `git init --bare` and
@@ -67,13 +80,18 @@ const MIRROR_CONFIG_KEYS: [&str; 14] = [
 ];
 
 /// Files that would change what the mirror's history means: attributes,
-/// grafts, a shallow boundary, or objects borrowed from another store.
-const MIRROR_STEERING_FILES: [&str; 5] = [
+/// grafts, a shallow boundary, objects borrowed from another store, a
+/// commit-graph standing in for the commits, or a `commondir` pointing the
+/// repository elsewhere. Any of them, in any form, refuses the check.
+const MIRROR_STEERING_FILES: [&str; 8] = [
     "info/attributes",
     "info/grafts",
     "shallow",
     "objects/info/alternates",
     "objects/info/http-alternates",
+    "objects/info/commit-graph",
+    "objects/info/commit-graphs",
+    "commondir",
 ];
 
 #[cfg(test)]
@@ -94,31 +112,51 @@ pub(crate) fn with_mirror<T>(dir: &Path, remote: &str, body: impl FnOnce() -> T)
 }
 
 #[cfg(test)]
-fn settings() -> Option<(PathBuf, String)> {
-    MIRROR_OVERRIDE.with(|cell| cell.borrow().clone())
+fn settings() -> Result<(PathBuf, String), String> {
+    MIRROR_OVERRIDE
+        .with(|cell| cell.borrow().clone())
+        .ok_or_else(switched_off)
 }
 
 #[cfg(not(test))]
-fn settings() -> Option<(PathBuf, String)> {
-    let remote = std::env::var(MIRROR_REMOTE_ENV)
-        .ok()
+fn settings() -> Result<(PathBuf, String), String> {
+    resolve(
+        std::env::var(MIRROR_REMOTE_ENV).ok(),
+        std::env::var(MIRROR_DIR_ENV).ok(),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn switched_off() -> String {
+    format!("{MIRROR_REMOTE_ENV} or {MIRROR_DIR_ENV} is off")
+}
+
+/// Where the mirrors live and what they fetch from, given [`MIRROR_REMOTE_ENV`],
+/// [`MIRROR_DIR_ENV`] and `HOME`; or why the check cannot run.
+fn resolve(
+    remote: Option<String>,
+    dir: Option<String>,
+    home: Option<std::ffi::OsString>,
+) -> Result<(PathBuf, String), String> {
+    let remote = remote
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| MIRROR_REMOTE_DEFAULT.to_owned());
-    let dir = std::env::var(MIRROR_DIR_ENV)
-        .ok()
-        .filter(|value| !value.is_empty());
+    let dir = dir.filter(|value| !value.is_empty());
     if remote.trim().eq_ignore_ascii_case("off")
         || dir
             .as_deref()
             .is_some_and(|dir| dir.trim().eq_ignore_ascii_case("off"))
     {
-        return None;
+        return Err(switched_off());
     }
     let dir = match dir {
         Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(std::env::var_os("HOME")?).join(".cache/shipyard/carry-mirror"),
+        None => PathBuf::from(home.filter(|home| !home.is_empty()).ok_or_else(|| {
+            format!("the mirror directory is unknown: neither {MIRROR_DIR_ENV} nor HOME is set")
+        })?)
+        .join(".cache/shipyard/carry-mirror"),
     };
-    Some((dir, remote))
+    Ok((dir, remote))
 }
 
 fn repo_name_ok(repo: &str) -> bool {
@@ -133,6 +171,22 @@ fn repo_name_ok(repo: &str) -> bool {
         && repo
             .split_once('/')
             .is_some_and(|(owner, name)| part_ok(owner) && part_ok(name))
+}
+
+/// Whether `base` may be named in the fetch refspec: letters, digits and
+/// `._/-`, starting with a letter or digit, with no `..` or `//`, and not
+/// ending in `/` or `.lock`.
+fn branch_name_ok(base: &str) -> bool {
+    base.bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && base
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b'-'))
+        && !base.contains("..")
+        && !base.contains("//")
+        && !base.ends_with('/')
+        && !base.ends_with(".lock")
 }
 
 fn full_sha(text: &str) -> bool {
@@ -249,23 +303,53 @@ fn tail(text: &str) -> String {
     text[start..].to_owned()
 }
 
-/// Why the merge-only carry from `approved` across a merge of `merged` is
-/// refused, or `None`: a merge base of the two off `merged`'s first-parent
-/// history, or a check that cannot run.
+/// What the check reads: the base branch, the approved head, every merged
+/// parent on the carried chain, and the newest of them.
+struct Subject<'a> {
+    base: &'a str,
+    approved: String,
+    merged: Vec<String>,
+    newest: String,
+}
+
+/// Why the merge-only carry from `approved` across merges of `merged` (the
+/// newest being `newest`) into a pull request on `base` is refused, or
+/// `None`. Every merged parent, and every merge base of `approved` and
+/// `newest`, must be on `base`'s first-parent history read from its tip; a
+/// check that cannot run refuses.
 #[must_use]
-pub fn merge_base_refusal(repo: &str, approved: &str, merged: &str) -> Option<String> {
+pub fn merge_base_refusal(
+    repo: &str,
+    base: &str,
+    approved: &str,
+    merged: &[String],
+    newest: &str,
+) -> Option<String> {
     let unchecked = |why: &str| Some(format!("its merge base cannot be checked ({why})"));
-    let Some((root, template)) = settings() else {
-        return unchecked(&format!("{MIRROR_REMOTE_ENV} or {MIRROR_DIR_ENV} is off"));
+    let (root, template) = match settings() {
+        Ok(settings) => settings,
+        Err(why) => return unchecked(&why),
     };
     if !repo_name_ok(repo) {
         return unchecked(&format!("{repo:?} is not a repository name"));
     }
-    let shas = [approved, merged].map(str::to_ascii_lowercase);
-    if !shas.iter().all(|sha| full_sha(sha)) {
+    if !branch_name_ok(base) {
+        return unchecked(&format!("{base:?} is not a branch name"));
+    }
+    let subject = Subject {
+        base,
+        approved: approved.to_ascii_lowercase(),
+        merged: merged.iter().map(|sha| sha.to_ascii_lowercase()).collect(),
+        newest: newest.to_ascii_lowercase(),
+    };
+    if !std::iter::once(&subject.approved)
+        .chain(&subject.merged)
+        .chain(std::iter::once(&subject.newest))
+        .all(|sha| full_sha(sha))
+    {
         return unchecked("a commit is not a full SHA");
     }
-    match check(&root, &template, repo, &shas) {
+    match check(&root, &template, repo, &subject) {
         Ok(refusal) => refusal,
         Err(why) => unchecked(&why),
     }
@@ -275,34 +359,40 @@ fn check(
     root: &Path,
     template: &str,
     repo: &str,
-    shas: &[String; 2],
+    subject: &Subject<'_>,
 ) -> Result<Option<String>, String> {
     let (mirror, lock) = open(root, template, repo)?;
-    fetch(&mirror, shas)?;
-    let refusal = off_first_parent(&mirror, &shas[0], &shas[1]);
+    let mut wanted: Vec<&str> = vec![&subject.approved, &subject.newest];
+    for sha in &subject.merged {
+        if !wanted.contains(&sha.as_str()) {
+            wanted.push(sha);
+        }
+    }
+    fetch(&mirror, subject.base, &wanted)?;
+    let refusal = off_first_parent(&mirror, subject);
     drop(lock);
     refusal
 }
 
 /// The repository's mirror, created and configured, and the lock that holds
-/// it for this check.
+/// it for this check. Nothing is written until the root, the owner directory
+/// and any existing mirror are known to be this user's alone.
 fn open(root: &Path, template: &str, repo: &str) -> Result<(PathBuf, std::fs::File), String> {
     let lower = repo.to_ascii_lowercase();
     let (owner, name) = lower.split_once('/').unwrap_or((&lower, ""));
     let parent = root.join(owner);
     let mirror = parent.join(format!("{name}.git"));
     let remote = template.replace("{repo}", repo);
-    if !parent.is_dir() {
-        std::fs::create_dir_all(&parent)
-            .map_err(|error| format!("cannot create the mirror: {error}"))?;
-        owner_only(&parent)?;
+    for dir in [root, parent.as_path()] {
+        if std::fs::symlink_metadata(dir).is_err() {
+            make_private_dir(dir)?;
+        }
+        private_dir(dir)?;
     }
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(parent.join(format!("{name}.lock")))
-        .map_err(|error| format!("cannot lock the mirror: {error}"))?;
+    if std::fs::symlink_metadata(&mirror).is_ok() {
+        private_dir(&mirror)?;
+    }
+    let lock = open_lock(&parent.join(format!("{name}.lock")))?;
     let waited = Instant::now();
     while fs2::FileExt::try_lock_exclusive(&lock).is_err() {
         if waited.elapsed() > LOCK_WAIT {
@@ -317,6 +407,7 @@ fn open(root: &Path, template: &str, repo: &str) -> Result<(PathBuf, std::fs::Fi
             return Err(format!("cannot create the mirror: {}", tail(&made.stderr)));
         }
         owner_only(&mirror)?;
+        private_dir(&mirror)?;
     }
     let helper = if remote.starts_with("https://") {
         format!("!{} auth git-credential", credential_gh()?)
@@ -344,6 +435,59 @@ fn open(root: &Path, template: &str, repo: &str) -> Result<(PathBuf, std::fs::Fi
     Ok((mirror, lock))
 }
 
+/// Create `dir`, and any missing directory above it, readable only by this
+/// user.
+fn make_private_dir(dir: &Path) -> Result<(), String> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .map_err(|error| format!("cannot create the mirror: {error}"))
+}
+
+/// Refuses unless `dir` is a directory, not a symlink, owned by this user
+/// and writable by no one else.
+fn private_dir(dir: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{} is a symlink", dir.display()));
+    }
+    if !meta.is_dir() {
+        return Err(format!("{} is not a directory", dir.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
+            return Err(format!("{} is writable by another user", dir.display()));
+        }
+    }
+    Ok(())
+}
+
+/// The lock file, opened without following a symlink, created readable only
+/// by this user, and never truncated.
+fn open_lock(path: &Path) -> Result<std::fs::File, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options
+            .mode(0o600)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+    }
+    options
+        .open(path)
+        .map_err(|error| format!("cannot lock the mirror: {error}"))
+}
+
 fn owner_only(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -360,17 +504,9 @@ fn owner_only(path: &Path) -> Result<(), String> {
 /// history, so a mirror another user can write, or one holding state this
 /// check never writes, is refused.
 fn tampered(mirror: &Path) -> Result<Option<String>, String> {
-    #[cfg(unix)]
     for path in [mirror.parent().unwrap_or(mirror), mirror] {
-        use std::os::unix::fs::MetadataExt as _;
-        let meta = std::fs::metadata(path)
-            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        let euid = nix::unistd::geteuid().as_raw();
-        if meta.uid() != euid || meta.mode() & 0o022 != 0 {
-            return Ok(Some(format!(
-                "{} is writable by another user",
-                path.display()
-            )));
+        if let Err(why) = private_dir(path) {
+            return Ok(Some(why));
         }
     }
     for name in MIRROR_STEERING_FILES {
@@ -382,23 +518,23 @@ fn tampered(mirror: &Path) -> Result<Option<String>, String> {
     }
     let keys = git(
         Some(mirror),
-        &["config", "--local", "--name-only", "--list"],
+        &["config", "--local", "--name-only", "--list", "-z"],
         QUICK_TIMEOUT,
         true,
     )?;
     if keys.code != Some(0) {
         return Ok(Some("the mirror's config is unreadable".to_owned()));
     }
-    let mut foreign: Vec<String> = keys
+    // Whole keys, split on NUL: a subsection may hold whitespace.
+    let mut foreign: Vec<&str> = keys
         .stdout
-        .split_whitespace()
-        .map(str::to_ascii_lowercase)
-        .filter(|key| !MIRROR_CONFIG_KEYS.contains(&key.as_str()))
+        .split('\0')
+        .filter(|key| !key.is_empty() && !MIRROR_CONFIG_KEYS.contains(key))
         .collect();
-    foreign.sort();
+    foreign.sort_unstable();
     if let Some(key) = foreign.first() {
         return Ok(Some(format!(
-            "the mirror's config holds {key}, which the carry check never writes"
+            "the mirror's config holds {key:?}, which the carry check never writes"
         )));
     }
     let replaced = git(
@@ -413,63 +549,69 @@ fn tampered(mirror: &Path) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-/// Fetch `shas` into `mirror` unless it holds them all.
-fn fetch(mirror: &Path, shas: &[String; 2]) -> Result<(), String> {
+/// Fetch the tip of `base` into `refs/carry/tip`, with any of `shas` the
+/// mirror does not hold. The tip is fetched every time: it is what the check
+/// reads first-parent history from.
+fn fetch(mirror: &Path, base: &str, shas: &[&str]) -> Result<(), String> {
+    let tip = format!("+refs/heads/{base}:refs/carry/tip");
+    let mut args = vec![
+        "fetch",
+        "-q",
+        "--filter=blob:none",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "origin",
+        tip.as_str(),
+    ];
     for sha in shas {
         let spec = format!("{sha}^{{commit}}");
-        if git(
+        let held = git(
             Some(mirror),
             &["cat-file", "-e", &spec],
             QUICK_TIMEOUT,
             true,
-        )?
-        .code
-            == Some(0)
-        {
-            continue;
-        }
-        let fetched = git(
-            Some(mirror),
-            &[
-                "fetch",
-                "-q",
-                "--filter=blob:none",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "origin",
-                &shas[0],
-                &shas[1],
-            ],
-            FETCH_TIMEOUT,
-            false,
         )?;
-        if fetched.code != Some(0) {
-            return Err(format!(
-                "cannot fetch the commits: {}",
-                tail(&fetched.stderr)
-            ));
+        if held.code != Some(0) {
+            args.push(sha);
         }
-        // A ref on a base commit is what the next fetch offers as common
-        // history, so it downloads only what is new.
-        let _ = git(
-            Some(mirror),
-            &["update-ref", "refs/carry/base", &shas[1]],
-            QUICK_TIMEOUT,
-            false,
-        );
-        break;
+    }
+    let fetched = git(Some(mirror), &args, FETCH_TIMEOUT, false)?;
+    if fetched.code != Some(0) {
+        return Err(format!(
+            "cannot fetch the commits: {}",
+            tail(&fetched.stderr)
+        ));
     }
     Ok(())
 }
 
-/// Why `approved` and `merged` do not meet only on `merged`'s own
-/// first-parent history, or `None`. A merge base `b` is on it exactly when
-/// `merged~n` is `b`, for the `n` first-parent commits of `merged` that `b`
-/// does not reach.
-fn off_first_parent(mirror: &Path, approved: &str, merged: &str) -> Result<Option<String>, String> {
+/// Why the subject is off its base's first-parent history, or `None`. The
+/// history is read from the fetched base tip `T`.
+fn off_first_parent(mirror: &Path, subject: &Subject<'_>) -> Result<Option<String>, String> {
+    let read = git(
+        Some(mirror),
+        &["rev-parse", "--verify", "refs/carry/tip^{commit}"],
+        QUICK_TIMEOUT,
+        true,
+    )?;
+    let tip = read.stdout.trim();
+    if read.code != Some(0) || !full_sha(tip) {
+        return Err(format!("cannot read the tip of {}", subject.base));
+    }
+    let base = subject.base;
+    for merged in &subject.merged {
+        if !on_first_parent(mirror, tip, merged)? {
+            return Ok(Some(format!(
+                "merged parent {} is not on {base}'s first-parent history: the merge brought \
+                 in a commit that did not reach {base} as one of its own updates",
+                &merged[..12]
+            )));
+        }
+    }
+    let (approved, newest) = (&subject.approved, &subject.newest);
     let bases = git(
         Some(mirror),
-        &["merge-base", "--all", approved, merged],
+        &["merge-base", "--all", approved, newest],
         QUICK_TIMEOUT,
         true,
     )?;
@@ -478,44 +620,47 @@ fn off_first_parent(mirror: &Path, approved: &str, merged: &str) -> Result<Optio
         return Ok(Some(format!(
             "{} and {} have no merge base",
             &approved[..12],
-            &merged[..12]
+            &newest[..12]
         )));
     }
-    for base in found {
-        let exclude = format!("^{base}");
-        let count = git(
-            Some(mirror),
-            &["rev-list", "--first-parent", "--count", merged, &exclude],
-            QUICK_TIMEOUT,
-            true,
-        )?;
-        let steps = count.stdout.trim();
-        if count.code != Some(0) || steps.is_empty() || !steps.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("cannot read {}'s history", &merged[..12]));
-        }
-        let spec = format!("{merged}~{steps}");
-        let at = git(
-            Some(mirror),
-            &["rev-parse", "--verify", &spec],
-            QUICK_TIMEOUT,
-            true,
-        )?;
-        if at.code != Some(0) {
-            return Err(format!("cannot read {}'s history", &merged[..12]));
-        }
-        if at.stdout.trim() != base {
+    for found in found {
+        if !on_first_parent(mirror, tip, found)? {
             return Ok(Some(format!(
-                "the merge base {} of {} and {} is not on {}'s first-parent history: the \
+                "the merge base {} of {} and {} is not on {base}'s first-parent history: the \
                  base absorbed a commit the approved head carried, so the comparison the \
                  approval was given against no longer shows what the head changes",
-                &base[..12],
+                &found[..12],
                 &approved[..12],
-                &merged[..12],
-                &merged[..12]
+                &newest[..12]
             )));
         }
     }
     Ok(None)
+}
+
+/// Whether `commit` is on `tip`'s first-parent history: `tip~n` is `commit`,
+/// for the `n` first-parent commits of `tip` that `commit` does not reach.
+fn on_first_parent(mirror: &Path, tip: &str, commit: &str) -> Result<bool, String> {
+    let exclude = format!("^{commit}");
+    let count = git(
+        Some(mirror),
+        &["rev-list", "--first-parent", "--count", tip, &exclude],
+        QUICK_TIMEOUT,
+        true,
+    )?;
+    let steps = count.stdout.trim();
+    if count.code != Some(0) || steps.is_empty() || !steps.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("cannot read {}'s history", &commit[..12]));
+    }
+    // Past the root there is no `tip~n`, and `commit` is not on the history.
+    let spec = format!("{tip}~{steps}");
+    let at = git(
+        Some(mirror),
+        &["rev-parse", "--verify", "--quiet", &spec],
+        QUICK_TIMEOUT,
+        true,
+    )?;
+    Ok(at.code == Some(0) && at.stdout.trim() == commit)
 }
 
 #[cfg(test)]
@@ -535,5 +680,61 @@ mod tests {
         ] {
             assert_eq!(shell_inert_path(path), ok, "{path}");
         }
+    }
+
+    #[test]
+    fn without_home_the_mirror_directory_is_unknown_not_off() {
+        let why = resolve(None, None, None).expect_err("refused");
+        assert!(
+            why.contains("the mirror directory is unknown") && why.contains(MIRROR_DIR_ENV),
+            "{why}"
+        );
+        assert!(!why.contains("is off"), "{why}");
+        assert_eq!(resolve(None, None, Some("".into())), Err(why));
+        // Controls: off still reads as off, and HOME or the setting names it.
+        assert_eq!(
+            resolve(Some("off".to_owned()), None, None),
+            Err(switched_off())
+        );
+        assert_eq!(
+            resolve(None, None, Some("/h".into())).map(|(dir, _)| dir),
+            Ok(PathBuf::from("/h/.cache/shipyard/carry-mirror"))
+        );
+        assert_eq!(
+            resolve(None, Some("/m".to_owned()), None).map(|(dir, _)| dir),
+            Ok(PathBuf::from("/m"))
+        );
+    }
+
+    #[test]
+    fn only_a_plain_branch_name_is_fetched() {
+        for (name, ok) in [
+            ("main", true),
+            ("release/1.2", true),
+            ("feature/x-y_z", true),
+            ("", false),
+            ("-main", false),
+            (".main", false),
+            ("/main", false),
+            ("+main", false),
+            ("a..b", false),
+            ("a//b", false),
+            ("main/", false),
+            ("main.lock", false),
+            ("ma in", false),
+            ("ma:in", false),
+            ("refs/heads/*", false),
+        ] {
+            assert_eq!(branch_name_ok(name), ok, "{name:?}");
+        }
+        let sha = "0".repeat(40);
+        let refused = with_mirror(Path::new("/nonexistent"), "/nonexistent", || {
+            merge_base_refusal("a/b", "-main", &sha, &[sha.clone()], &sha)
+        })
+        .expect("refused");
+        assert!(
+            refused.contains("cannot be checked") && refused.contains("is not a branch name"),
+            "{refused}"
+        );
     }
 }
