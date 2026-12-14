@@ -53,7 +53,11 @@ fn is_bracketed_payload(tail: &str) -> bool {
 /// A token that stands for a value rather than naming a command: shell
 /// variables, quoted text, placeholders, paths and ellipses.
 fn is_placeholder(token: &str) -> bool {
-    !token.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-')
+    token.starts_with(['$', '<', '[', '{', '(', '/', '~', '@', '%', '*'])
+        || token.starts_with("./")
+        || token.starts_with("../")
+        || token == "."
+        || token == ".."
 }
 
 /// Root options that take a value, so the value is not read as a subcommand.
@@ -424,10 +428,10 @@ fn check(tree: &mut Tree, invocation: &str) -> Option<String> {
             && (path.is_empty() || node.requires_subcommand || node.subcommands.contains(*tok))
             && !node.subcommands.is_empty()
         {
-            // Prose punctuation after a command word is not part of it, and
-            // `a/b` names alternatives, each of which must be a real command
-            // (the first is followed).
-            let word = tok.trim_end_matches([',', '.', ':', ';', '\'', '"', '!', '?']);
+            // The token is validated exactly as written. `a/b` names
+            // alternatives, each of which must be a real command (the first
+            // is followed).
+            let word = *tok;
             let alternatives: Vec<&str> = word.split('/').collect();
             for alternative in &alternatives {
                 if !node.subcommands.contains(*alternative)
@@ -457,7 +461,6 @@ fn check(tree: &mut Tree, invocation: &str) -> Option<String> {
     }
     for flag in flags {
         let name = flag.split('=').next().unwrap_or(flag);
-        let name = name.trim_end_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
         if !accepted.contains(name) {
             return Some(format!(
                 "`shipyard {}` has no flag `{name}`",
@@ -990,6 +993,36 @@ fn a_root_option_value_cannot_be_another_option() {
     };
     assert!(check(&mut tree, "shipyard --mode --unsupported").is_some());
     assert!(check(&mut tree, "shipyard --mode isolated runner capacity --json").is_none());
+}
+
+#[test]
+fn command_and_option_tokens_are_validated_exactly_as_written() {
+    let mut tree = Tree {
+        cache: BTreeMap::new(),
+    };
+    for bad in [
+        "shipyard ship?",
+        "shipyard ship.",
+        "shipyard ship,",
+        "shipyard ship --json?",
+        "shipyard ship --json.",
+        "shipyard !unknown",
+        "shipyard _unknown",
+        "shipyard #unknown",
+        "shipyard runner _unknown",
+    ] {
+        assert!(check(&mut tree, bad).is_some(), "{bad}");
+    }
+    for ok in [
+        "shipyard ship --json",
+        "shipyard ship <pr>",
+        "shipyard ship $PR",
+        "shipyard ship ./path",
+        "shipyard ship ~/x",
+        "shipyard ship [options]",
+    ] {
+        assert!(check(&mut tree, ok).is_none(), "{ok}");
+    }
 }
 
 fn scan_fixture(name: &str, body: &str) -> Vec<String> {
