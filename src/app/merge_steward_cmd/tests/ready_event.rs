@@ -890,23 +890,30 @@ fn a_dry_run_on_a_carried_approval_writes_no_carry_log() {
         recorded.borrow_mut().push((args.join(" "), answer.clone()));
         answer
     };
-    let gate = crate::head_approval::with_guards_dir(guards.path(), || {
-        crate::head_approval::with_host_review_default(true, || {
-            let policy =
-                crate::head_approval::read_policy_required(&record, &observation.repo, "main")
+    // The carry's git check reads the history's own repository.
+    let gate = history
+        .mirrored(|| {
+            crate::head_approval::with_guards_dir(guards.path(), || {
+                crate::head_approval::with_host_review_default(true, || {
+                    let policy = crate::head_approval::read_policy_required(
+                        &record,
+                        &observation.repo,
+                        "main",
+                    )
                     .expect("policy");
-            crate::app::merge_steward_cmd::pr_mutations::report_gate_with(
-                &record,
-                &observation,
-                &pr,
-                &policy,
-                &queue,
-                &StewardLedger::default(),
-            )
+                    crate::app::merge_steward_cmd::pr_mutations::report_gate_with(
+                        &record,
+                        &observation,
+                        &pr,
+                        &policy,
+                        &queue,
+                        &StewardLedger::default(),
+                    )
+                })
+            })
         })
-    })
-    .expect("gate")
-    .0;
+        .expect("gate")
+        .0;
     assert!(
         matches!(
             gate,
@@ -966,23 +973,25 @@ esac
     let observe = || Ok(observation.clone());
     let fleet = || Ok(vec!["danielraffel/tartci".to_owned()]);
     let rest = || Ok(5_000);
-    let outcome = crate::head_approval::with_guards_dir(guards.path(), || {
-        crate::head_approval::with_host_review_default(true, || {
-            admit_ready_event(
-                &actions,
-                &control,
-                &ledger_path,
-                &event,
-                false,
-                Duration::from_secs(60),
-                &ReadyReads {
-                    observe: &observe,
-                    fleet_repos: &fleet,
-                    rest_remaining: &rest,
-                    defect_fix_ledger: temp.path().join("queue-removals.jsonl"),
-                },
-                Utc::now(),
-            )
+    let outcome = history.mirrored(|| {
+        crate::head_approval::with_guards_dir(guards.path(), || {
+            crate::head_approval::with_host_review_default(true, || {
+                admit_ready_event(
+                    &actions,
+                    &control,
+                    &ledger_path,
+                    &event,
+                    false,
+                    Duration::from_secs(60),
+                    &ReadyReads {
+                        observe: &observe,
+                        fleet_repos: &fleet,
+                        rest_remaining: &rest,
+                        defect_fix_ledger: temp.path().join("queue-removals.jsonl"),
+                    },
+                    Utc::now(),
+                )
+            })
         })
     });
     assert_eq!(
