@@ -554,7 +554,6 @@ esac
         .expect("exclude");
         let command = {
             use crate::app::cli::Cli;
-            use clap::Parser;
             Cli::try_parse_from(
                 [
                     "shipyard",
@@ -594,7 +593,6 @@ esac
 #[cfg(unix)]
 fn fixture_pr_invocation(refusal_flags: &[&str]) -> ShipInvocation {
     use crate::app::cli::{Cli, Command};
-    use clap::Parser;
 
     let cli = Cli::try_parse_from(
         ["shipyard", "pr"]
@@ -1060,6 +1058,24 @@ exit 2
     let message = error.to_string();
     assert!(message.contains("still reads OPEN"), "{message}");
     assert!(message.contains("must be closed by hand"), "{message}");
+}
+
+/// A test worker has a 2 MiB stack and a debug-build clap parse needs more, so
+/// a test outside `cli` only parses when it reaches `Cli`'s own wrapper.
+#[test]
+fn a_cli_parse_from_another_module_runs_on_the_large_stack() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            use crate::app::cli::Cli;
+            #[allow(unused_imports)]
+            use clap::Parser;
+            Cli::try_parse_from(["shipyard", "pr", "--skip-target", "mac"])
+                .expect("the pr flags parse");
+        })
+        .expect("small test stack")
+        .join()
+        .expect("the parse must not overflow a small stack");
 }
 
 #[cfg(unix)]

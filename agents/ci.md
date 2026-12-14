@@ -42,7 +42,7 @@ If asked to merge to develop (not main):
 
 ## Adjust configuration
 
-There is no `shipyard config` subcommand yet.
+Use `shipyard config show --json` to print the effective merged configuration and `shipyard config profiles --json` to list profiles.
 
 When asked to change setup, inspect and edit:
 

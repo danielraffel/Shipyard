@@ -92,6 +92,11 @@ def deadline_seconds() -> int:
     except ValueError:
         return DEADLINE_SECONDS
     return max(1, min(DEADLINE_SECONDS, wait - 1))
+
+
+def hostname() -> str:
+    """Return the posting host from the system lookup."""
+    return socket.gethostname().split(".")[0]
 # A dedicated id first: Claude Code sets CLAUDE_CODE_SESSION_ID itself inside its
 # tool subprocesses, so a scheduled reviewer run (fleet-pass) cannot override
 # it; it exports SHIPYARD_STAMP_SESSION_ID instead, the per-run id a base lists
@@ -166,7 +171,7 @@ def stamp() -> str:
     session = _session_id()
     agent = os.environ.get(AGENT_ENV, "").strip()
     tail = f" agent: {_value('agent', agent)}" if agent else ""
-    host = _value("host", socket.gethostname().split(".")[0])
+    host = _value("host", hostname())
     return f"<!-- session: {host}/{_value('session', session)}{tail} -->"
 
 
@@ -184,7 +189,7 @@ def identity() -> str:
         provider = "codex"
     else:
         provider = os.environ.get("SHIPYARD_PROVIDER", "unknown").strip() or "unknown"
-    host = socket.gethostname().split(".")[0]
+    host = hostname()
     return IDENTITY_STAMP.format(agent=_value("agent", agent), session=_value("session", session),
                                  host=_value("host", host), provider=_value("provider", provider))
 
