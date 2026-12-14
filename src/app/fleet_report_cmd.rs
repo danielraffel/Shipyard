@@ -693,11 +693,10 @@ pub(super) fn run_with_options<W: Write>(
                     .ok_or_else(|| "owner release failed".to_owned())
             })
         });
-        if let Err(error) = result {
-            return Err(CliFailure::new(
-                1,
-                format!("releasing orphan sessions: {error}"),
-            ));
+        // A session that cannot be released is reported and retried on the next
+        // pass; it neither stops the others nor the report.
+        for failure in &result.failed {
+            eprintln!("fleet-report: orphan session not released: {failure}");
         }
     }
     let (mut snapshots, snapshot_source) = match dwell_cmd::snapshots_for_report(state_dir, None) {

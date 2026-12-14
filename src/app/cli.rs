@@ -662,7 +662,7 @@ pub(super) enum Command {
         /// Include local and cross-host session heartbeats.
         #[arg(long)]
         sessions: bool,
-        /// Release silent owners of non-terminal pull requests.
+        /// Release the owner record of each session silent for 45 minutes that names a pull request.
         #[arg(long)]
         release_orphans: bool,
     },

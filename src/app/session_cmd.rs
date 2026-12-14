@@ -192,18 +192,23 @@ pub(super) fn run<W: Write>(
     Ok(ExitCode::SUCCESS)
 }
 
-pub(super) fn release_orphans<F>(
-    state: &Path,
-    now: DateTime<Utc>,
-    mut release: F,
-) -> Result<usize, String>
+/// Sessions released by one orphan pass and the ones that could not be, as
+/// `id: reason`. A failed row stays `RELEASING` and is retried next pass; it
+/// never stops the rows after it.
+pub(super) struct OrphanPass {
+    pub(super) released: usize,
+    pub(super) failed: Vec<String>,
+}
+
+pub(super) fn release_orphans<F>(state: &Path, now: DateTime<Utc>, mut release: F) -> OrphanPass
 where
     F: FnMut(&SessionRecord) -> Result<(), String>,
 {
     let mut count = 0;
+    let mut failed = Vec::new();
     for candidate in read(state) {
         let id = candidate.id.clone();
-        with_lock(state, &id, || {
+        let outcome = with_lock(state, &id, || {
             let Some(mut row) = read(state).into_iter().find(|row| row.id == id) else {
                 return Ok(());
             };
@@ -220,9 +225,15 @@ where
             write_record(state, &row)?;
             count += 1;
             Ok(())
-        })?;
+        });
+        if let Err(error) = outcome {
+            failed.push(format!("{id}: {error}"));
+        }
     }
-    Ok(count)
+    OrphanPass {
+        released: count,
+        failed,
+    }
 }
 
 #[cfg(test)]
@@ -267,15 +278,17 @@ mod tests {
             release_orphans(temp.path(), Utc::now(), |_| {
                 calls += 1;
                 Ok(())
-            }),
-            Ok(1)
+            })
+            .released,
+            1
         );
         assert_eq!(
             release_orphans(temp.path(), Utc::now(), |_| {
                 calls += 1;
                 Ok(())
-            }),
-            Ok(0)
+            })
+            .released,
+            0
         );
         assert_eq!(calls, 1);
         let current = read(temp.path());
@@ -287,8 +300,8 @@ mod tests {
         };
         std::fs::write(path(temp.path(), "s1"), serde_json::to_vec(&live).unwrap()).unwrap();
         assert_eq!(
-            release_orphans(temp.path(), Utc::now(), |_| panic!("live session released")),
-            Ok(0)
+            release_orphans(temp.path(), Utc::now(), |_| panic!("live session released")).released,
+            0
         );
     }
 
@@ -298,12 +311,46 @@ mod tests {
         stale(temp.path());
         std::fs::write(dir(temp.path()).join(".s1.tmp"), b"not a finalized record").unwrap();
         assert_eq!(read(temp.path()).len(), 1);
+        let failed = release_orphans(temp.path(), Utc::now(), |_| Err("release failed".into()));
         assert_eq!(
-            release_orphans(temp.path(), Utc::now(), |_| Err("release failed".into())),
-            Err("release failed".into())
+            (failed.released, failed.failed),
+            (0, vec!["s1: release failed".to_owned()])
         );
         assert_eq!(read(temp.path())[0].status.as_deref(), Some("RELEASING"));
-        assert_eq!(release_orphans(temp.path(), Utc::now(), |_| Ok(())), Ok(1));
+        assert_eq!(
+            release_orphans(temp.path(), Utc::now(), |_| Ok(())).released,
+            1
+        );
         assert_eq!(read(temp.path())[0].status.as_deref(), Some("ORPHANED"));
+    }
+
+    #[test]
+    fn one_unreleasable_session_does_not_stop_the_rest_of_the_pass() {
+        let temp = tempfile::tempdir().unwrap();
+        stale(temp.path());
+        let first = read(temp.path())[0].clone();
+        let second = SessionRecord {
+            id: "s2".into(),
+            ..first
+        };
+        std::fs::write(
+            path(temp.path(), "s2"),
+            serde_json::to_vec(&second).unwrap(),
+        )
+        .unwrap();
+        // s1 sorts first and always fails; s2 must still be released.
+        let pass = release_orphans(temp.path(), Utc::now(), |row| {
+            if row.id == "s1" {
+                Err("no pull request".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(pass.released, 1);
+        assert_eq!(pass.failed, vec!["s1: no pull request".to_owned()]);
+        let rows = read(temp.path());
+        let status = |id: &str| rows.iter().find(|r| r.id == id).unwrap().status.clone();
+        assert_eq!(status("s1").as_deref(), Some("RELEASING"));
+        assert_eq!(status("s2").as_deref(), Some("ORPHANED"));
     }
 }
