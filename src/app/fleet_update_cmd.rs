@@ -542,6 +542,19 @@ fn refuse_fully_quarantined(
     quarantined: &[String],
     skipped_pinned: &[String],
 ) -> Option<CliFailure> {
+    if plans.is_empty()
+        && skipped_current.is_empty()
+        && quarantined.is_empty()
+        && !skipped_pinned.is_empty()
+    {
+        return Some(CliFailure::new(
+            fleet_state::EXIT_FLEET_BLOCKED,
+            format!(
+                "fleet update blocked: every selected host is pinned ({}); nothing was applied or verified. Remove or let the pin expire, then retry",
+                skipped_pinned.join(", ")
+            ),
+        ));
+    }
     if !plans.is_empty()
         || !skipped_current.is_empty()
         || !skipped_pinned.is_empty()
