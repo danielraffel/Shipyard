@@ -785,6 +785,7 @@ fn a_tripped_breaker_is_added_to_the_issue() {
             head: "b".repeat(40),
             at: "2026-11-13T22:50:00Z".to_owned(),
             unread: false,
+            rule: None,
         },
     );
     let gh = FakeGh::new("");
@@ -899,6 +900,60 @@ fn shadow_reports_the_root_cause_without_filing() {
         json["flake_root_cause"][0]["prs"],
         serde_json::json!([12201, 12202])
     );
+}
+
+/// The breaker reports in shadow and is absent when the flake class is off,
+/// so a disarmed breaker never reads as a quiet one.
+#[test]
+fn the_breaker_reports_in_shadow_and_is_absent_when_off() {
+    for mode in [FlakeMode::Shadow, FlakeMode::Off] {
+        let mut ledger = StewardLedger::default();
+        let state = &mut ledger.flake_requeue;
+        let key = breaker::key(REPO, breaker::EJECTION, "macos: T");
+        for (pr, head) in [(1, "a"), (2, "b"), (3, "c")] {
+            let alert = breaker::Alert {
+                key: key.clone(),
+                signature: "macos: T".to_owned(),
+                pr,
+                head: head.to_owned(),
+                at: now().to_rfc3339(),
+                group: head.to_owned(),
+                members: vec![pr],
+            };
+            breaker::record(state, alert, now()).expect("counted");
+        }
+        let block = breaker::Block {
+            repo: REPO.to_owned(),
+            pr: 1,
+            head: "a".to_owned(),
+            outcome: "would_block",
+            detail: String::new(),
+        };
+        state.breaker_pass.push(block);
+        let gh = FakeGh::new("");
+        let policy = FlakePolicy { mode, ..apply() };
+        let status = finish(
+            &|argv: &[String]| gh.run(argv),
+            &policy,
+            REPO,
+            "main",
+            &mut ledger,
+            true,
+            now(),
+        );
+        assert!(gh.calls.borrow().is_empty(), "{mode:?}");
+        let json = serde_json::to_value(&status).expect("json");
+        let breaker = json.get("breaker");
+        if mode == FlakeMode::Off {
+            assert_eq!(breaker, None);
+            continue;
+        }
+        let breaker = breaker.expect("breaker");
+        assert_eq!(breaker["mode"], "shadow");
+        assert_eq!(breaker["counted"], 0);
+        assert_eq!(breaker["open"][0]["prs"], serde_json::json!([1, 2, 3]));
+        assert_eq!(breaker["would_block"][0]["outcome"], "would_block");
+    }
 }
 
 #[test]

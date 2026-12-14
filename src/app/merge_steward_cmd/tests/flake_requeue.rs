@@ -788,3 +788,37 @@ fn the_sweep_holds_when_the_queue_report_has_no_removal() {
     assert_eq!(ledger.flake_requeue.unswept.len(), 1);
     assert!(!ledger.flake_requeue.requeued[&key()].swept);
 }
+
+/// Through the real enqueue path, the failure breaker counts the ejection and
+/// reports an open breaker `would_block`; the re-enqueue still goes ahead.
+#[cfg(unix)]
+#[test]
+fn the_failure_breaker_counts_the_ejection_and_only_shadows_an_open_breaker() {
+    use crate::app::merge_steward_cmd::flake_requeue::{Trip, breaker};
+    let temp = tempfile::tempdir().expect("temp");
+    let green = green_base(&["macos"]);
+    let mut ledger = seeded();
+    let signature = format!("macos: {MIDI}");
+    let open = breaker::key("owner/repo", breaker::EJECTION, &signature);
+    ledger.flake_requeue.tripped.insert(
+        open.clone(),
+        Trip {
+            signature,
+            pr: 43,
+            head: "d".repeat(40),
+            at: ts(0, 20, 30),
+            unread: false,
+            rule: Some("3_in_24h".to_owned()),
+        },
+    );
+    let pass = pass(&temp, &mut ledger, &Serve::approved(), None, Some(&green));
+    assert!(pass.enqueued(), "shadow must not block\n{}", pass.calls);
+    let alerts = &ledger.flake_requeue.alerts[..];
+    assert!(
+        matches!(alerts, [a] if a.key == open && a.pr == 42 && !a.members.is_empty()),
+        "{alerts:?}"
+    );
+    let blocks = &ledger.flake_requeue.breaker_pass[..];
+    let would_block = |b: &&breaker::Block| b.pr == 42 && b.outcome == "would_block";
+    assert_eq!(blocks.iter().filter(would_block).count(), 1, "{blocks:?}");
+}
