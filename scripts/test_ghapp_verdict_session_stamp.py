@@ -623,7 +623,8 @@ class GhappStampWiring(unittest.TestCase):
             )
         return [item.decode() for item in result.stdout.split(b"\0")[:-1]]
 
-    def run_ghapp(self, args: list[str], stdin: bytes) -> tuple[list[str], bytes]:
+    def run_ghapp(self, args: list[str], stdin: bytes,
+                  hostname: str = "neutral-host") -> tuple[list[str], bytes]:
         """The stamper snippet with the real stamper and arm guard installed,
         on ``args`` with ``stdin``: (arguments after it, what gh's stdin reads)."""
         ghapp = (SCRIPT.parent / "ghapp").read_text(encoding="utf-8")
@@ -643,7 +644,7 @@ class GhappStampWiring(unittest.TestCase):
                 capture_output=True, check=True, timeout=60,
                 env={"PATH": f"{os.path.dirname(sys.executable)}:/usr/bin:/bin",
                      "CLAUDE_CODE_SESSION_ID": "sess-M5", "TMPDIR": tmp,
-                     stamp.HOSTNAME_ENV: "neutral-host",
+                     stamp.HOSTNAME_ENV: hostname,
                      # The real stamper, with ghapp's real wait.
                      "SHIPYARD_STAMP_DEADLINE_SECONDS": "30"},
             )
@@ -663,6 +664,14 @@ class GhappStampWiring(unittest.TestCase):
                                           "CLAUDE_CODE_SESSION_ID": "sess-M5"}), \
                 mock.patch.object(stamp.socket, "gethostname", return_value="socket-host.local"):
             self.assertIn("Daniels-Mac-Studio-m3/sess-M5", stamp.stamp())
+
+    def test_dotted_hostname_override_is_shortened_for_ghapp_integration(self) -> None:
+        out, rest = self.run_ghapp(["pr", "comment", "5", "--body-file", "-"],
+                                   b"a plain note\r\n", "fleet.example")
+        posted = out[-1].split("body=", 1)[-1]
+        self.assertIn("host=fleet", posted)
+        self.assertNotIn("host=fleet.example", posted)
+        self.assertEqual(rest, b"")
 
     def test_a_body_from_stdin_is_stamped_and_loses_a_foreign_stamp(self) -> None:
         body = f"{SIGNED}{FORGED}\nverdict: APPROVE head:{HEAD}\r\n"

@@ -98,7 +98,7 @@ def deadline_seconds() -> int:
 def hostname() -> str:
     """Return the posting host, with a testable per-run override."""
     configured = os.environ.get(HOSTNAME_ENV, "").strip()
-    return configured or socket.gethostname().split(".")[0]
+    return (configured or socket.gethostname()).split(".")[0]
 # A dedicated id first: Claude Code sets CLAUDE_CODE_SESSION_ID itself inside its
 # tool subprocesses, so a scheduled reviewer run (fleet-pass) cannot override
 # it; it exports SHIPYARD_STAMP_SESSION_ID instead, the per-run id a base lists
