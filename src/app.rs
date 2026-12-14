@@ -57,6 +57,7 @@ mod inspect_cmd;
 mod landability_cmd;
 mod landing_cmd;
 mod local_linux_lease_cmd;
+mod local_model_cmd;
 mod merge_check_cmd;
 mod merge_queue_control_cmd;
 mod merge_steward_cmd;
@@ -581,6 +582,24 @@ where
                     max_bytes,
                     annotate,
                     json: cli.json,
+                },
+                cli.mode.into(),
+                &cwd,
+                &runtime_paths.state_dir,
+                stdout,
+            );
+        }
+        Command::Consult {
+            use_name,
+            prompt,
+            schema,
+        } => {
+            return local_model_cmd::consult_command(
+                &local_model_cmd::ConsultArgs {
+                    use_name: &use_name,
+                    prompt: &prompt,
+                    schema: schema.as_deref(),
+                    json_output: cli.json,
                 },
                 cli.mode.into(),
                 &cwd,
@@ -1273,6 +1292,7 @@ fn handle_operational_variant<W: Write>(
         | Command::Relay { .. }
         | Command::BaseHealth { .. }
         | Command::Diagnose { .. }
+        | Command::Consult { .. }
         | Command::ApplyDerived { .. }
         | Command::Hold { .. }
         | Command::Doctor { .. }

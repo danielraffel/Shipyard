@@ -914,6 +914,7 @@ fn the_breaker_reports_in_shadow_and_is_absent_when_off() {
             let alert = breaker::Alert {
                 key: key.clone(),
                 signature: "macos: T".to_owned(),
+                pr_scoped: false,
                 pr,
                 head: head.to_owned(),
                 at: now().to_rfc3339(),

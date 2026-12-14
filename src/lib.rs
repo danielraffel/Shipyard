@@ -160,6 +160,8 @@ pub mod lane_policy;
 /// Routes launchd jobs through `ShipyardLauncher.app` once a host activates it.
 #[cfg(unix)]
 pub mod launcher_app;
+/// Optional, advisory OpenAI-compatible local-model consultation.
+pub mod local_model;
 /// Bounded log rotation, terminal classification, and retention primitives.
 pub mod log_retention;
 /// Merge-queue enqueue / poll / eviction supervision engine.

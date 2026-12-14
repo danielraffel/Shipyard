@@ -845,6 +845,8 @@ the push fence instead of repeating a successful write. The pre-push hook is
 hard-fail by default; `SHIPYARD_ENFORCE_PREPUSH=0` is an explicit diagnostic
 escape only.
 
+The hook diffs the version and skill gates against the merge-base of `origin/main` and `HEAD` (`scripts/resolve_diff_base.py --event pre_push`), not two-dot `origin/main`; a branch cut before main gained a version-at-land bump would otherwise be blamed for that bump. `SHIPYARD_PREPUSH_BASE` overrides the base, and the PR size gate keeps measuring against `origin/main`.
+
 The Rust pre-push gate resolves `cargo`, `rustc`, and `rustup` together from
 `$HOME/.cargo/bin` first, then from the directory containing `cargo` on `PATH`.
 It prepends the resolved directory before checking that `rustc` is the rustup
@@ -7167,6 +7169,11 @@ New repositories may use SHA-256 object IDs (64 hex characters); existing ones s
 
 Changes to Shipyard steward behavior must carry this note or a reviewed skill-sync exception so the version-and-skill gate records the operational impact.
 
+The opt-in target tests in `src/app/ship_cmd/opt_in_target_tests.rs` assert the
+CI stack size supplied by `.cargo/config.toml`. Keep the assertion and the
+`RUST_MIN_STACK` value aligned when changing either file; `force = true` keeps
+an exported environment value from overriding the CI setting.
+
 Since 2026-11-13 a generic `src/` change needs a note in this skill only (not
 also in `ci`), while generic `docs/` and `planning/` changes need no skill
 note. Path matches are additive: the explicit `src/changelog.rs` and
@@ -7259,3 +7266,11 @@ hosts file; a host that does not answer within 5 seconds is listed as
 `shipyard owner release` for a session that holds a PR and has been silent for
 45 minutes, then marks it `ORPHANED`, so a second pass releases nothing. `prune`
 removes only records that are stopped or orphaned, or that carry no status.
+
+# Optional local model: `shipyard consult`
+
+`shipyard consult --use <name> --prompt ...` asks an OpenAI-compatible endpoint for advisory JSON. A use is on only when `[local_model.uses]` sets it to `shadow`; any other value, including a typo, is off. The endpoint must be a plain `http://` loopback address, so a repository config cannot send prompts off the machine. Every failure abstains with a logged reason, and the answer never gates, merges, retries or posts. Details: `docs/local-model.md`.
+
+# The failure breaker counts a signatureless step per pull request
+
+An ejection whose failing step names no test and prints no environment signature is counted under `check: step <name>` with the pull request in the breaker key, so a recurring compile or lint break on one pull request trips the count rules. Unrelated pull requests failing the same step never share a key, so the 3-PR rule cannot open on them. An ejection that mixes signed and signatureless steps stays uncounted.
