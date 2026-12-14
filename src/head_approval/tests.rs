@@ -2617,6 +2617,8 @@ const LARGE_TEXT: u64 = 100_000;
 
 pub(crate) struct History {
     dir: tempfile::TempDir,
+    /// Where the carry's git mirror lives; it fetches from `dir`.
+    mirrors: tempfile::TempDir,
     pub(crate) approved: String,
     blobs_unreadable: bool,
     /// The base requires `macos`, and it concluded `skipped` on every head.
@@ -2639,6 +2641,7 @@ impl History {
         let dir = tempfile::tempdir().expect("tempdir");
         let history = Self {
             dir,
+            mirrors: tempfile::tempdir().expect("tempdir"),
             approved: String::new(),
             blobs_unreadable: false,
             skipped_required: false,
@@ -2651,6 +2654,7 @@ impl History {
         // Windows runners set core.autocrlf: a checkout would turn the LF
         // lines these tests edit by text into CRLF.
         history.git(&["config", "core.autocrlf", "false"]);
+        history.serve_commits();
         let lines: String = (1..=60)
             .map(|n| ["line ", &n.to_string(), "\n"].concat())
             .collect();
@@ -2681,6 +2685,57 @@ impl History {
         history.write("other.txt", b"unrelated\n");
         history.git(&["add", "other.txt"]);
         history.git(&["commit", "-qm", "base1"]);
+        Self {
+            approved,
+            ..history
+        }
+    }
+
+    /// A sibling branch adds the guard line; the pull request is built on
+    /// the sibling (reverting it when `revert`) and adds feature.txt; the
+    /// sibling then lands on the base by a merge commit.
+    fn absorbed(revert: bool) -> Self {
+        let history = Self {
+            dir: tempfile::tempdir().expect("tempdir"),
+            mirrors: tempfile::tempdir().expect("tempdir"),
+            approved: String::new(),
+            blobs_unreadable: false,
+            skipped_required: false,
+            config: None,
+            verdict_note: "",
+        };
+        history.git(&["init", "-q", "-b", "main"]);
+        history.git(&["config", "user.email", "r@r"]);
+        history.git(&["config", "user.name", "r"]);
+        history.git(&["config", "core.autocrlf", "false"]);
+        history.serve_commits();
+        let lines: String = (1..=60)
+            .map(|n| ["line ", &n.to_string(), "\n"].concat())
+            .collect();
+        history.write("guard.c", lines.as_bytes());
+        history.git(&["add", "-A"]);
+        history.git(&["commit", "-qm", "base0"]);
+        history.git(&["checkout", "-qb", "sibling"]);
+        let guarded = lines.replacen("line 9\n", "line 9\n  if (!authorized) return;\n", 1);
+        history.write("guard.c", guarded.as_bytes());
+        history.git(&["commit", "-qam", "sibling: add guard"]);
+        history.git(&["checkout", "-qb", "pr"]);
+        if revert {
+            history.git(&["revert", "--no-edit", "HEAD"]);
+        }
+        history.write("feature.txt", b"harmless\n");
+        history.git(&["add", "feature.txt"]);
+        history.git(&["commit", "-qm", "feature"]);
+        let approved = history.git(&["rev-parse", "HEAD"]);
+        history.git(&["checkout", "-q", "main"]);
+        history.git(&[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "Merge the sibling",
+            "sibling",
+        ]);
         Self {
             approved,
             ..history
@@ -2745,16 +2800,30 @@ impl History {
     fn gate_with(&self, head: &str, rebase_carry: bool) -> HeadGate {
         let mut policy = by_default("danielraffel/tartci");
         policy.rebase_carry = rebase_carry;
-        super::evaluate_with_policy_for_author(
-            &|args: &[String]| self.gh(args),
-            "danielraffel/tartci",
-            7,
-            head,
-            &policy,
-            &empty_queue(head),
-            None,
-        )
+        self.mirrored(|| {
+            super::evaluate_with_policy_for_author(
+                &|args: &[String]| self.gh(args),
+                "danielraffel/tartci",
+                7,
+                head,
+                &policy,
+                &empty_queue(head),
+                None,
+            )
+        })
         .expect("readable")
+    }
+
+    /// Let the carry's git mirror fetch unadvertised commits from here.
+    fn serve_commits(&self) {
+        self.git(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        self.git(&["config", "uploadpack.allowFilter", "true"]);
+    }
+
+    /// Run `body` with the carry's git mirror fetching from this repository.
+    pub(crate) fn mirrored<T>(&self, body: impl FnOnce() -> T) -> T {
+        let remote = self.dir.path().to_string_lossy().into_owned();
+        super::mirror::with_mirror(self.mirrors.path(), &remote, body)
     }
 
     fn rebase_refusal(&self, head: &str) -> String {
@@ -3023,15 +3092,17 @@ impl History {
     }
 
     fn gate(&self, head: &str) -> HeadGate {
-        super::with_host_review_default(true, || {
-            super::evaluate(
-                &|args: &[String]| self.gh(args),
-                "danielraffel/tartci",
-                7,
-                head,
-                "main",
-                &empty_queue(head),
-            )
+        self.mirrored(|| {
+            super::with_host_review_default(true, || {
+                super::evaluate(
+                    &|args: &[String]| self.gh(args),
+                    "danielraffel/tartci",
+                    7,
+                    head,
+                    "main",
+                    &empty_queue(head),
+                )
+            })
         })
         .expect("readable")
     }
@@ -3055,25 +3126,29 @@ impl History {
     }
 
     fn carry_record(&self, head: &str, excluded: &[String]) -> Result<super::MergeCarry, String> {
-        super::merge_only_carry_record(
-            &|args: &[String]| self.gh(args),
-            "danielraffel/tartci",
-            7,
-            &self.approved,
-            head,
-            excluded,
-        )
+        self.mirrored(|| {
+            super::merge_only_carry_record(
+                &|args: &[String]| self.gh(args),
+                "danielraffel/tartci",
+                7,
+                &self.approved,
+                head,
+                excluded,
+            )
+        })
     }
 
     fn refusal(&self, head: &str) -> String {
         let pr = 7;
-        super::merge_only_carry(
-            &|args: &[String]| self.gh(args),
-            "danielraffel/tartci",
-            pr,
-            &self.approved,
-            head,
-        )
+        self.mirrored(|| {
+            super::merge_only_carry(
+                &|args: &[String]| self.gh(args),
+                "danielraffel/tartci",
+                pr,
+                &self.approved,
+                head,
+            )
+        })
         .expect_err("refused")
     }
 }
@@ -4467,6 +4542,143 @@ fn a_rebase_carry_refuses_a_pull_request_touching_an_excluded_path() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// The merge-only carry's merge base must be on the base's first-parent
+// history (mirror::merge_base_refusal).
+// ---------------------------------------------------------------------------
+
+/// The pull request is built on an unlanded sibling that adds the guard line,
+/// and reverts it: against the base at review time it shows only
+/// feature.txt. The sibling then lands by a merge commit, the merge base moves
+/// to the sibling, and every listing drops the revert, so merging the base
+/// would land the guard's removal unreviewed.
+#[test]
+fn a_revert_of_a_sibling_that_lands_by_a_merge_commit_does_not_carry() {
+    let history = History::absorbed(true);
+    let reviewed = history.git(&[
+        "diff",
+        "--name-only",
+        &format!("main~1...{}", history.approved),
+    ]);
+    assert_eq!(reviewed, "feature.txt");
+    let head = history.merge(|_| {});
+    assert!(
+        !history
+            .git(&["show", &format!("{head}:guard.c")])
+            .contains("authorized")
+    );
+    assert!(
+        history
+            .git(&["show", "main:guard.c"])
+            .contains("authorized")
+    );
+    assert!(matches!(history.gate(&head), HeadGate::NotApproved { .. }));
+    let refused = history.refusal(&head);
+    assert!(refused.contains("first-parent history"), "{refused}");
+}
+
+/// The honest stacked case pays for the rule: its merge base is the landed
+/// parent's own commit, off the base's first-parent history.
+#[test]
+fn a_stacked_pull_request_whose_parent_lands_by_a_merge_commit_does_not_carry() {
+    let history = History::absorbed(false);
+    let head = history.merge(|_| {});
+    let refused = history.refusal(&head);
+    assert!(refused.contains("first-parent history"), "{refused}");
+}
+
+#[test]
+fn a_carry_whose_merge_base_cannot_be_checked_is_refused() {
+    let history = History::new(false);
+    let head = history.merge(|_| {});
+    let excluded = super::ApprovalPolicy::default().carry_excluded_paths();
+    // Control: the same merge carries.
+    assert_eq!(
+        history.carry_record(&head, &excluded).map(|c| c.merges),
+        Ok(1)
+    );
+    let read = |remote: Option<&str>| {
+        let run = || {
+            super::merge_only_carry_record(
+                &|args: &[String]| history.gh(args),
+                "danielraffel/tartci",
+                7,
+                &history.approved,
+                &head,
+                &excluded,
+            )
+        };
+        match remote {
+            Some(remote) => {
+                let mirrors = tempfile::tempdir().expect("tempdir");
+                super::mirror::with_mirror(mirrors.path(), remote, run)
+            }
+            None => run(),
+        }
+    };
+    for (remote, expected) in [
+        (Some("/nonexistent/remote"), "cannot fetch the commits"),
+        (None, "is off"),
+    ] {
+        let refused = read(remote).expect_err("refused");
+        assert!(
+            refused.contains("its merge base cannot be checked") && refused.contains(expected),
+            "{refused}"
+        );
+    }
+}
+
+/// One way to tamper with a carry mirror, and the refusal it draws.
+type Tamper<'a> = (&'a str, Box<dyn Fn() + 'a>);
+
+/// The check trusts the mirror's history, so state it never writes (grafts,
+/// replace refs, a foreign config key) stops it.
+#[test]
+fn a_tampered_mirror_is_refused() {
+    let history = History::new(false);
+    let head = history.merge(|_| {});
+    let excluded = super::ApprovalPolicy::default().carry_excluded_paths();
+    let mirror = history.mirrors.path().join("danielraffel/tartci.git");
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&mirror)
+            .args(args)
+            .output()
+            .expect("git runs")
+            .status;
+        assert!(status.success(), "git {args:?}");
+    };
+    let approved = history.approved.clone();
+    let tampers: [Tamper<'_>; 3] = [
+        (
+            "the mirror holds info/grafts",
+            Box::new(|| {
+                std::fs::create_dir_all(mirror.join("info")).expect("info");
+                std::fs::write(mirror.join("info/grafts"), format!("{approved}\n")).expect("graft");
+            }),
+        ),
+        (
+            "the mirror holds replace refs",
+            Box::new(|| git(&["update-ref", &format!("refs/replace/{approved}"), &head])),
+        ),
+        (
+            "which the carry check never writes",
+            Box::new(|| git(&["config", "core.hooksPath", "/tmp"])),
+        ),
+    ];
+    for (expected, tamper) in tampers {
+        let _ = std::fs::remove_dir_all(history.mirrors.path().join("danielraffel"));
+        assert_eq!(
+            history.carry_record(&head, &excluded).map(|c| c.merges),
+            Ok(1)
+        );
+        tamper();
+        let refused = history.carry_record(&head, &excluded).expect_err("refused");
+        assert!(refused.contains(expected), "{expected}: {refused}");
+    }
+}
+
 /// Only a landing logs a carry: a dry evaluation (a read-only caller) judges
 /// the same merge-only and rebase carries and leaves `carries.jsonl`
 /// byte-identical; the same evaluation as a landing appends each.
@@ -4484,18 +4696,21 @@ fn a_dry_evaluation_judges_carries_without_logging_them() {
         let mut policy = by_default("danielraffel/tartci");
         policy.rebase_carry = true;
         policy.dry_run = dry_run;
-        super::with_guards_dir(guards.path(), || {
-            super::evaluate_with_policy_for_author(
-                &|args: &[String]| history.gh(args),
-                "danielraffel/tartci",
-                7,
-                head,
-                &policy,
-                &empty_queue(head),
-                None,
-            )
-        })
-        .expect("readable")
+        history
+            .mirrored(|| {
+                super::with_guards_dir(guards.path(), || {
+                    super::evaluate_with_policy_for_author(
+                        &|args: &[String]| history.gh(args),
+                        "danielraffel/tartci",
+                        7,
+                        head,
+                        &policy,
+                        &empty_queue(head),
+                        None,
+                    )
+                })
+            })
+            .expect("readable")
     };
     for (history, head) in [(&merged, &merge_head), (&rebased, &rebase_head)] {
         assert!(matches!(

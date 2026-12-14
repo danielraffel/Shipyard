@@ -5261,6 +5261,12 @@ PR's files with every file keeping its approved blob and mode, and the
 absence of a skipped, neutral or receipt-reused required check all agree;
 each carry is a line in `carries.jsonl` (Shipyard's own carries say
 `"by": "shipyard"`).
+Shipyard's own merge-only carry (`head_approval`, with the mirror in
+`src/head_approval/mirror.rs`) also refuses unless every merge base of the
+approved head and the newest merged parent lies on that parent's
+first-parent history, read with git from the blob-less carry mirror. A check
+that cannot run (fetch error, timeout, an untrusted mirror, or `off` in
+`SHIPYARD_CARRY_MIRROR_DIR` / `SHIPYARD_CARRY_MIRROR_REMOTE`) refuses the carry.
 `queue-arm-guard` refuses an unreviewed arm or direct merge through
 `ghapp` the same way, requires the request to bind the approved head
 (`--match-head-commit`, `expectedHeadOid`, REST `sha=`), and counts an
