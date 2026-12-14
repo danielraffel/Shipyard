@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -689,6 +690,58 @@ class GhappWrapperTests(unittest.TestCase):
                 self.assertFalse(
                     Path(state["config"]).exists(), "credential directory must be removed"
                 )
+
+    def test_interrupting_the_wrapper_stops_native_gh_and_removes_the_token(self) -> None:
+        # Native gh is a child of the wrapper so the credential directory can be
+        # removed; Ctrl-C must still stop it and must not leave the token behind.
+        started = self.root / "gh-started"
+        self.gh.write_text(
+            f"#!{sys.executable}\n"
+            "import os, time\n"
+            f"open({str(started)!r}, 'w').write(os.environ['GH_CONFIG_DIR'])\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        self.gh.chmod(0o755)
+        process = subprocess.Popen(
+            [str(self.wrapper), "pr", "view", "7", "--repo", "danielraffel/Shipyard"],
+            cwd=self.root, env=self.environment, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+        )
+        try:
+            deadline = time.monotonic() + 20
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(started.exists(), "native gh never started")
+            config = Path(started.read_text(encoding="utf-8"))
+            self.assertTrue(config.is_dir())
+            process.send_signal(signal.SIGINT)
+            process.communicate(timeout=15)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+        self.assertFalse(config.exists(), "credential directory must be removed")
+
+    def test_native_gh_reads_the_private_credential_file(self) -> None:
+        # The fixtures above read hosts.yml themselves; this one asks the real
+        # gh, so the file format the wrapper writes is proven to be one gh
+        # accepts. `auth token` prints the stored token without any network.
+        real_gh = next(
+            (c for c in ("/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh")
+             if os.access(c, os.X_OK)),
+            None,
+        )
+        if real_gh is None:
+            self.skipTest("no native gh installed")
+        self.gh.write_text(
+            f"#!/bin/sh\nexec {real_gh} auth token\n", encoding="utf-8"
+        )
+        self.gh.chmod(0o755)
+        result = self.run_wrapper("pr", "view", "7", "--repo", "danielraffel/Shipyard", timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "ghs_private_fixture")
 
     def test_refused_request_leaves_no_credential_file_behind(self) -> None:
         # A guard refusal exits after the token is written for gh; the private

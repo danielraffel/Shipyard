@@ -3290,10 +3290,12 @@ fi
 if [[ "${1:-}" != "api" || "$ghapp_stderr_open" == 0 ]]; then
     if [[ "$ghapp_sanitize" != 1 ]]; then
         # gh runs as a child rather than replacing this shell, so the private
-        # credential directory is removed when it finishes. INT/TERM/HUP are
-        # forwarded to it.
+        # credential directory is removed when it finishes. A background child
+        # of a non-interactive shell starts with SIGINT ignored, and Go keeps
+        # that, so INT is forwarded to it as TERM; TERM and HUP pass as is.
         ghapp_native_child=""
-        for ghapp_native_signal in INT TERM HUP; do
+        trap 'if [[ -n "$ghapp_native_child" ]]; then kill -TERM "$ghapp_native_child" 2>/dev/null || true; fi' INT
+        for ghapp_native_signal in TERM HUP; do
             trap 'if [[ -n "$ghapp_native_child" ]]; then kill -'"$ghapp_native_signal"' "$ghapp_native_child" 2>/dev/null || true; fi' "$ghapp_native_signal"
         done
         set +e

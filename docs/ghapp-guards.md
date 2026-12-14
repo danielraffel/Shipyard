@@ -1069,7 +1069,9 @@ shell:
   used. The token is deliberately not in `GH_TOKEN`: an environment variable
   can be read by any process of the same user for as long as the command runs.
   The directory is removed when the wrapper exits; an attributor that needs the
-  raw value runs `"$GHAPP_REAL_GH" auth token`.
+  raw value runs `"$GHAPP_REAL_GH" auth token`. That directory holds only
+  the token, so the caller's own gh `config.yml` (pager, editor, aliases) does
+  not apply to a `ghapp` call.
 
 A non-zero exit, or a verdict that is not JSON, refuses with the last few lines
 of the attributor's stderr (control characters removed) in the message, so a
