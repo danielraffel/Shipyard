@@ -607,11 +607,17 @@ head no verdict names. The approval carries to it only when all of these hold:
   queued merge commit by a fast-forward, so a head built on a queued
   sibling's commit that reverts it passes every first-parent check once the
   queue lands; only the review base shows the sibling was not in the review.
-  On such a base an approval without the line, or an APPROVED review object,
-  does not carry. A line inside a fenced code block or an HTML comment
-  counts for nothing. A base without a merge queue lands every change by a
-  merge commit and needs no review base; a merge-queue setting that cannot
-  be read refuses.
+  It must also be an ancestor of the approved head, as every such merge base
+  is. On such a base an approval without the line, or an APPROVED review
+  object, does not carry. The line counts only in the verdict's trailer: the
+  lines directly above its last `reviewer:` line, where only the
+  `review-base:` line, `accept-review-item:` lines and one-line
+  `<!-- ... -->` stamps may sit, and exactly one `review-base:` line must.
+  A line anywhere else, or written any other way, counts for nothing. A base
+  without a merge queue lands every change by a merge commit and needs no
+  review base, but a recorded one is still checked, so turning the queue off
+  after a queued commit landed does not drop it; a merge-queue setting that
+  cannot be read refuses.
 
 The same checks gate a carry across a rebase: the merge bases of the approved
 head and the new merge base must meet them.

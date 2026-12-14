@@ -2431,37 +2431,45 @@ def _comment_effective_time(comment: dict[str, Any]) -> str | None:
 
 # The base commit the reviewer's comparison was taken against, recorded with
 # the verdict: a ``review-base: <40 lowercase hex>`` line in the deciding
-# approval comment. A merge-only carry needs it (carry_merge_base_refusal).
-_REVIEW_BASE_LINE = re.compile(r"^[ \t]*review-base:[ \t]*([0-9a-f]{40})[ \t]*$", re.MULTILINE)
+# approval comment's machine-written trailer. A merge-only carry needs it on a
+# merge-queue base and checks it wherever it is recorded
+# (carry_merge_base_refusal).
+_REVIEW_BASE_TRAILER_LINE = re.compile(r"review-base: ([0-9a-f]{40})")
+_STAMP_LINE = re.compile(r"<!--[^\n]*-->")
 
 
 def review_base(head: str, author: str | None, comments: list[dict[str, Any]],
                 reviews: list[dict[str, Any]], policy: dict[str, Any]) -> str | None:
     """The review base the deciding approval of ``head`` recorded, or None:
-    a review object, a comment without the line, or one naming two different
-    commits records none."""
+    a review object, or a comment whose trailer holds no single review-base
+    line, records none."""
     comment = _deciding_approval_comment(head.lower(), author, comments, reviews, policy)
     if comment is None or not isinstance(comment.get("body"), str):
         return None
-    found = set(_REVIEW_BASE_LINE.findall(_outside_code_and_comments(comment["body"])))
-    return found.pop() if len(found) == 1 else None
+    return trailer_review_base(comment["body"])
 
 
-def _outside_code_and_comments(body: str) -> str:
-    """``body`` without HTML comments (an unterminated one runs to the end)
-    or fenced code blocks (a line opening with three backticks or ``~~~``
-    toggles a fence; an unterminated one runs to the end): text quoted there, such as
-    a pasted diff or log, records nothing."""
-    body = re.sub(r"<!--.*?(?:-->|\Z)", "", body, flags=re.DOTALL)
-    kept: list[str] = []
-    fenced = False
-    for line in body.splitlines():
-        if line.lstrip().startswith(("```", "~~~")):
-            fenced = not fenced
-            continue
-        if not fenced:
-            kept.append(line)
-    return "\n".join(kept)
+def trailer_review_base(body: str) -> str | None:
+    """The review base in ``body``'s trailer, or None. The trailer is the run
+    of lines directly above the body's last ``reviewer:`` line that are each
+    exactly ``review-base: <sha>``, ``accept-review-item: <id>`` or a
+    one-line ``<!-- ... -->`` stamp; it must hold exactly one review-base
+    line. A line anywhere else counts for nothing, whatever Markdown or HTML
+    surrounds it, so no fence, quote, indentation or ``<pre>`` can make text
+    the reviewer quoted read as a review base. Lines split on newlines only,
+    so a Unicode line separator never starts one."""
+    lines = [line[:-1] if line.endswith("\r") else line for line in body.split("\n")]
+    signer = [i for i, line in enumerate(lines) if _SIGNER_LINE.fullmatch(line)]
+    if not signer:
+        return None
+    found: list[str] = []
+    for line in reversed(lines[:signer[-1]]):
+        match = _REVIEW_BASE_TRAILER_LINE.fullmatch(line)
+        if match is not None:
+            found.append(match.group(1))
+        elif not (_ACCEPT_TRAILER_LINE.fullmatch(line) or _STAMP_LINE.fullmatch(line)):
+            break
+    return found[0] if len(found) == 1 else None
 
 
 def deciding_approval(
@@ -2963,6 +2971,11 @@ def _first_parent_refusal(mirror: pathlib.Path, base: str, approved: str,
     if not _on_first_parent(mirror, tip, reviewed_base):
         return (f"the review base {reviewed_base[:12]} the approval recorded is not on "
                 f"{base}'s first-parent history")
+    if not _is_ancestor(mirror, reviewed_base, approved):
+        return (f"the review base {reviewed_base[:12]} the approval recorded is not an "
+                f"ancestor of the approved head {approved[:12]}: the merge base of a "
+                "comparison against the head always is, so the line does not name the "
+                "comparison the reviewer read")
     for found_base in found:
         if not _is_ancestor(mirror, found_base, reviewed_base):
             return (f"the merge base {found_base[:12]} of {approved[:12]} and {newest[:12]} is "
@@ -3064,9 +3077,9 @@ def carry_merge_base_refusal(repo: str, base: str, approved: str, merged: list[s
             queued = base_has_merge_queue(*repo.split("/", 1), base)
         except GuardError as error:
             raise _MirrorUnavailable(str(error)) from None
-        if not queued:
-            reviewed_base = None
-        elif reviewed_base is None:
+        # A recorded review base is checked wherever it is present, so a
+        # queue disabled after a queued commit landed cannot drop it.
+        if queued and reviewed_base is None:
             return (f"the approval records no review base (a `review-base: <sha>` line in its "
                     f"verdict comment), and {base} has a merge queue, so the carry cannot tell "
                     "what the review was shown")

@@ -3306,6 +3306,8 @@ class ReviewBeforeArm(unittest.TestCase):
         """An approval of the history's approved head, recording the base its
         review was shown (``review_base``, else the history's own)."""
         return (f"review-base: {review_base or history.review_base}\n"
+                "reviewer: infra-review2\n"
+                "session: infra-review2 (team-lead team, agent infra-review2, host m3)\n"
                 f"verdict: APPROVE head:{history.approved}")
 
     def mirror_env(self, history: "CarryHistory") -> dict[str, str]:
@@ -3404,6 +3406,45 @@ class ReviewBeforeArm(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(f"the review base {aside[:12]} the approval recorded is not on main's "
                       "first-parent history", result.stderr)
+
+    def test_a_review_base_that_is_not_an_ancestor_of_the_approved_head_does_not_carry(
+            self) -> None:
+        # A line naming the base tip after the queue landed (Q and a later
+        # commit) puts Q below it, but no comparison of the head has that
+        # merge base: the head does not contain the later commit.
+        history = AbsorbedHistory(self.root / "repo", revert=False, base_edits_guard=False,
+                                  queued=True)
+        tip = history.git("rev-parse", "main")
+        head = history.merge()
+        approve = self.approve_with(history, "")
+        approve[0]["body"] = self.approval_body(history, review_base=tip)
+        result = self.land(history, head, approve, queue=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"the review base {tip[:12]} the approval recorded is not an ancestor "
+                      f"of the approved head {history.approved[:12]}", result.stderr)
+        self.assertEqual(self.logged_carries(), [])
+        # Control: the merge base the reviewer's comparison had, Q, carries.
+        approve[0]["body"] = self.approval_body(
+            history, review_base=history.git("rev-parse", "queue"))
+        carried = self.land(history, head, approve, queue=True)
+        self.assertEqual(carried.returncode, 0, carried.stderr)
+
+    def test_a_recorded_review_base_holds_when_the_queue_reads_as_off(self) -> None:
+        # The sibling landed through the queue, then the queue was turned off
+        # (or reads as off): the recorded review base still refuses the revert.
+        history = AbsorbedHistory(self.root / "repo", revert=False, base_edits_guard=False,
+                                  queued=True)
+        queued = history.git("rev-parse", "queue")
+        head = history.merge()
+        result = self.land(history, head, queue=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"is newer than the review base {history.review_base[:12]}", result.stderr)
+        self.assertEqual(self.logged_carries(), [])
+        # Control: reviewed against Q, it carries with the queue off.
+        approve = self.approve_with(history, "")
+        approve[0]["body"] = self.approval_body(history, review_base=queued)
+        carried = self.land(history, head, approve, queue=False)
+        self.assertEqual(carried.returncode, 0, carried.stderr)
 
     def test_an_approval_without_a_review_base_does_not_carry(self) -> None:
         history = CarryHistory(self.root / "repo")
@@ -5085,17 +5126,62 @@ class CarryMirrorGit(unittest.TestCase):
             refusal = guard.carry_merge_base_refusal("a/b", "main", sha, [sha], sha, sha) or ""
             self.assertIn("is off", refusal)
 
-    def test_a_review_base_in_code_or_a_comment_records_nothing(self) -> None:
-        a, b = "a" * 40, "b" * 40
-        self.assertEqual(guard._REVIEW_BASE_LINE.findall(guard._outside_code_and_comments(
-            f"review-base: {a}\nverdict: APPROVE head:{b}")), [a])  # control
-        for body in (f"```\nreview-base: {a}\n```\nverdict: APPROVE head:{b}",
-                     f"~~~text\nreview-base: {a}\nverdict: APPROVE head:{b}",
-                     f"<!--\nreview-base: {a}\n-->\nverdict: APPROVE head:{b}",
-                     f"<!-- review-base: {a}\nverdict: APPROVE head:{b}"):
+    def test_only_the_trailer_records_a_review_base(self) -> None:
+        a, b, c = "a" * 40, "b" * 40, "c" * 40
+        close = ("reviewer: infra-review2\nsession: infra-review2 (team-lead team, agent "
+                 f"infra-review2, host m3)\n<!-- session: m3/x agent: infra-review2 -->\n"
+                 f"verdict: APPROVE head:{b}\n")
+        # Controls: the line right above the closing lines, past the trailer's
+        # stamps and accepted items, counts.
+        for body in (f"Looks right.\n\nreview-base: {a}\n{close}",
+                     f"x\nreview-base: {a}\n<!-- review-model-v1: provider=claude -->\n{close}",
+                     f"x\nreview-base: {a}\naccept-review-item: 7\n{close}",
+                     f"x\naccept-review-item: 7\nreview-base: {a}\n{close}"):
             with self.subTest(body=body):
-                self.assertEqual(guard._REVIEW_BASE_LINE.findall(
-                    guard._outside_code_and_comments(body)), [])
+                self.assertEqual(guard.trailer_review_base(body), a)
+        # The reviewer's quoted text never counts, however it is wrapped.
+        for body in (f"see:\n\n    review-base: {a}\n{close}",
+                     f"```\nlog\n~~~\nreview-base: {a}\n```\n{close}",
+                     f"````\n```\nreview-base: {a}\n````\n{close}",
+                     f"<pre>\nreview-base: {a}\n</pre>\n{close}",
+                     f"<details>\n\nreview-base: {a}\n</details>\n{close}",
+                     f"> quoted\u2028review-base: {a}\n{close}",
+                     f"review-base: {a}\n\nThe review.\n{close}",
+                     f"<!--\nreview-base: {a}\n-->\n{close}",
+                     f" review-base: {a}\n{close}",
+                     f"review-base: {a} \n{close}",
+                     f"review-base: {a.upper()}\n{close}",
+                     f"review-base:{a}\n{close}",
+                     f"review-base: {a}\nverdict: APPROVE head:{b}\n"):
+            with self.subTest(body=body):
+                self.assertIsNone(guard.trailer_review_base(body))
+        # Two lines in the trailer, even naming one commit twice, name none; a
+        # line elsewhere does not compete with the trailer's.
+        self.assertIsNone(guard.trailer_review_base(
+            f"x\nreview-base: {a}\nreview-base: {c}\n{close}"))
+        self.assertIsNone(guard.trailer_review_base(
+            f"x\nreview-base: {a}\nreview-base: {a}\n{close}"))
+        self.assertEqual(guard.trailer_review_base(
+            f"review-base: {c}\n\nx\nreview-base: {a}\n{close}"), a)
+        # Only the last reviewer line anchors the trailer.
+        self.assertIsNone(guard.trailer_review_base(
+            f"review-base: {a}\nreviewer: quoted\nmore text\n{close}"))
+
+    def test_the_merge_queue_is_read_for_the_pull_requests_own_base(self) -> None:
+        sha = "0" * 40
+        asked: list[dict[str, str]] = []
+
+        def graphql(_query: str, variables: dict[str, str]) -> Any:
+            asked.append(variables)
+            return {"data": {"repository": {"mergeQueue": None}}}
+
+        with tempfile.TemporaryDirectory() as scratch, mock.patch.dict(os.environ, {
+                "HOME": scratch, "SHIPYARD_CARRY_MIRROR_DIR": scratch,
+                "SHIPYARD_CARRY_MIRROR_REMOTE": "/nonexistent"}, clear=True), \
+                mock.patch.object(guard, "run_real_gh", return_value={"object": {"sha": sha}}), \
+                mock.patch.object(guard, "graphql", side_effect=graphql):
+            guard.carry_merge_base_refusal("a/b", "release/1.2", sha, [sha], sha, sha)
+        self.assertEqual(asked, [{"owner": "a", "name": "b", "base": "release/1.2"}])
 
     def test_a_carry_whose_merge_queue_cannot_be_read_is_refused(self) -> None:
         sha = "0" * 40
