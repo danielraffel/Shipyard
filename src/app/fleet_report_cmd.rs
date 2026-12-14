@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::time::Duration;
@@ -10,6 +10,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use wait_timeout::ChildExt;
 
+use super::session_cmd;
 use super::{CliFailure, dwell_cmd};
 use crate::cloud::GitHubActions;
 use crate::identity::RuntimeMode;
@@ -93,6 +94,88 @@ fn hosts(path: Option<&Path>) -> Value {
         Ok(_) => unavailable("expected a JSON array of {host, status} objects"),
         Err(error) => unavailable(error),
     }
+}
+
+fn ssh_session_args(host: &str) -> Vec<String> {
+    [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "--",
+        host,
+        "shipyard",
+        "session",
+        "list",
+        "--json",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+fn remote_sessions(hosts_file: Option<&Path>) -> Vec<Value> {
+    let Some(path) = hosts_file else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(rows) = serde_json::from_str::<Vec<Value>>(&text) else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for row in rows {
+        let Some(host) = row.get("host").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(capture) = tempfile::tempfile() else {
+            result.push(json!({"host": host, "status": "UNREACHABLE"}));
+            continue;
+        };
+        let Ok(stdout) = capture.try_clone() else {
+            result.push(json!({"host": host, "status": "UNREACHABLE"}));
+            continue;
+        };
+        let Ok(mut child) = Command::new("ssh")
+            .args(ssh_session_args(host))
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            result.push(json!({"host": host, "status": "UNREACHABLE"}));
+            continue;
+        };
+        let Ok(Some(status)) = child.wait_timeout(Duration::from_secs(5)) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            result.push(json!({"host": host, "status": "UNREACHABLE"}));
+            continue;
+        };
+        let mut capture = capture;
+        if capture.seek(SeekFrom::Start(0)).is_err() {
+            result.push(json!({"host": host, "status": "UNREACHABLE"}));
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if capture
+            .take(4 * 1024 * 1024)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            result.push(json!({"host": host, "status": "UNREACHABLE"}));
+            continue;
+        }
+        if !status.success() {
+            result.push(json!({"host": host, "status": "UNREACHABLE"}));
+            continue;
+        }
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Array(items)) => result.extend(items),
+            _ => result.push(json!({"host": host, "status": "UNREACHABLE"})),
+        }
+    }
+    result
 }
 
 fn owner_action(row: &Value) -> bool {
@@ -467,7 +550,33 @@ fn markdown(data: &Value) -> String {
     } else {
         let _ = writeln!(out, "{}", source_line(&data["hosts"]));
     }
+    if let Some(sessions) = data.get("sessions").and_then(Value::as_array) {
+        sessions_markdown(&mut out, sessions);
+    }
     out
+}
+
+fn sessions_markdown(out: &mut String, sessions: &[Value]) {
+    out.push_str("\n## Sessions\n\n| Host | Agent | Lead | PR or task | Stage | Waiting on | Last active |\n| --- | --- | --- | --- | --- | --- | --- |\n");
+    for row in sessions {
+        let target = row
+            .get("pr")
+            .and_then(Value::as_u64)
+            .map(|pr| format!("PR {pr}"))
+            .or_else(|| row.get("task").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_else(|| "—".to_owned());
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} | {} | {} | {} |",
+            cell(row.get("host")),
+            cell(row.get("agent")),
+            cell(row.get("lead")),
+            cell(Some(&Value::String(target))),
+            cell(row.get("stage")),
+            cell(row.get("waiting_on")),
+            cell(row.get("last_active"))
+        );
+    }
 }
 
 fn parse_issue_target(target: &str) -> Result<(&str, u64), String> {
@@ -531,6 +640,8 @@ pub(super) fn run<W: Write>(
         RuntimeMode::Shipyard,
         None,
         false,
+        false,
+        false,
     )
 }
 
@@ -544,7 +655,57 @@ pub(super) fn run_with_options<W: Write>(
     mode: RuntimeMode,
     publish: Option<&str>,
     dry_run: bool,
+    include_sessions: bool,
+    release_orphans: bool,
 ) -> Result<ExitCode, CliFailure> {
+    // A dry run reads and renders; releasing rewrites pull request bodies.
+    if release_orphans && !dry_run {
+        let cwd = cwd.unwrap_or_else(|| Path::new("."));
+        let state_arg = state_dir.display().to_string();
+        let result = session_cmd::release_orphans(state_dir, chrono::Utc::now(), |row| {
+            let (Some(repo), Some(pr)) = (row.repo.as_deref(), row.pr) else {
+                return Err("orphan session has no repository or pull request".to_owned());
+            };
+            std::process::Command::new(
+                std::env::current_exe().unwrap_or_else(|_| "shipyard".into()),
+            )
+            .args([
+                "--state-dir",
+                &state_arg,
+                "owner",
+                "release",
+                "--repo",
+                repo,
+                "--pr",
+                &pr.to_string(),
+                "--session-id",
+                &row.id,
+                "--orphan-cleanup",
+            ])
+            .current_dir(cwd)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|error| error.to_string())
+            .and_then(|status| {
+                status
+                    .success()
+                    .then_some(())
+                    .ok_or_else(|| "owner release failed".to_owned())
+            })
+        });
+        // A session that cannot be released is reported and retried on the next
+        // pass; it neither stops the others nor the report.
+        if result.released > 0 {
+            eprintln!(
+                "fleet-report: released {} orphan session(s)",
+                result.released
+            );
+        }
+        for failure in &result.failed {
+            eprintln!("fleet-report: orphan session not released: {failure}");
+        }
+    }
     let (mut snapshots, snapshot_source) = match dwell_cmd::snapshots_for_report(state_dir, None) {
         Ok(snapshots) => (snapshots, json!("available")),
         Err(error) => (Vec::new(), unavailable(error)),
@@ -553,7 +714,21 @@ pub(super) fn run_with_options<W: Write>(
     for snapshot in &mut snapshots {
         dwell_cmd::expire_hold_advice(snapshot, now);
     }
-    let data = report_with_snapshot_source(snapshots, hosts_file, &snapshot_source);
+    let mut data = report_with_snapshot_source(snapshots, hosts_file, &snapshot_source);
+    if include_sessions {
+        let mut rows = session_cmd::read(state_dir)
+            .into_iter()
+            .map(|row| serde_json::to_value(row).unwrap())
+            .collect::<Vec<_>>();
+        rows.extend(remote_sessions(hosts_file));
+        rows.sort_by_key(|row| {
+            row.get("last_active")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        });
+        data["sessions"] = Value::Array(rows);
+    }
     let markdown_body = markdown(&data);
     if let Some(target) = publish {
         let cwd = cwd.ok_or_else(|| CliFailure::new(2, "publishing requires a checkout"))?;
@@ -849,5 +1024,29 @@ mod tests {
             .read_to_end(&mut stdout)
             .unwrap();
         assert_eq!(pool_result(status, &stdout)["ready"], 1);
+    }
+
+    #[test]
+    fn ssh_host_is_after_option_terminator() {
+        let args = ssh_session_args("-oProxyCommand=touch /tmp/pwned");
+        assert_eq!(args[4], "--");
+        assert_eq!(args[5], "-oProxyCommand=touch /tmp/pwned");
+    }
+
+    #[test]
+    fn session_task_is_markdown_escaped() {
+        let mut out = String::new();
+        sessions_markdown(
+            &mut out,
+            &[json!({
+                "host": "m3",
+                "agent": "codex",
+                "lead": "repair",
+                "task": "review | retry\nnow",
+                "stage": "test",
+                "last_active": "now"
+            })],
+        );
+        assert!(out.contains("review \\| retry now"), "{out}");
     }
 }

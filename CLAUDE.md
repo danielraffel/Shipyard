@@ -65,7 +65,7 @@ Never invoke `gh pr create` + release separately. Never run the version-bump or 
 exists under `<state_dir>/ship/<pr>.json`. If a session dies mid-wait, the
 next `shipyard ship` invocation continues from the same dispatched run
 IDs. SHA or merge-policy drift refuses the resume — re-run with
-`--no-resume` to discard. See `docs/ship-resume.md`.
+`shipyard ship-state discard <pr>` to archive the state. See `docs/ship-resume.md`.
 
 ### Unattended merge + live watch (v0.8.0+)
 
@@ -129,13 +129,9 @@ default; add `--apply` to execute.
 
 ### Cross-PR evidence reuse
 
-Opt-in per target via `reuse_if_paths_unchanged = ["src/backend/**"]`
-in `[targets.<name>]`. When HEAD's diff since an ancestor SHA doesn't
-touch any matching path, Shipyard borrows that ancestor's passing
-evidence and skips dispatch. Safety: refuses across non-fast-forward
-lineage, validation-contract drift, or stage-list drift. Surfaces as
-`status: "reused"` in `shipyard watch --json` (and `✓ reused (from
-a1b2c3)` in human mode). See `skills/ci/SKILL.md` for details.
+Skipping a target a change cannot reach is changed-surface selection, declared
+in the protected base commit (`docs/changed-surface-selection.md`). The
+`shipyard reuse switch` command reports whether live reuse is on.
 
 ### Trailer shortcuts
 

@@ -3,10 +3,10 @@ name: config
 description: Inspect Shipyard configuration files and effective cloud defaults
 ---
 
-Shipyard does not have a `shipyard config` subcommand yet.
+Use these entry points:
 
-Use these entry points instead:
-
+- Effective merged configuration: `shipyard config show --json`
+- Defined and active profiles: `shipyard config profiles --json`
 - Project config: `.shipyard/config.toml`
 - Machine-local overrides: `.shipyard.local/config.toml`
 - Environment and tool health: `shipyard doctor --json`

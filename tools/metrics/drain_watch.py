@@ -22,6 +22,10 @@ Kinds:
   stuck_approved a PR approved at its exact head with every required check green that the
                  steward has not merged or queued for 60 min or more, whatever holds it
                  (the steward's `approved_stuck` dwell row, which names its blocked_on)
+  pr_dirty       a PR the steward's loop reads `dirty` for 60 min or more (DRAIN_WATCH_DIRTY_MIN)
+  pr_red         a PR the loop reads `required_red` for 45 min or more (DRAIN_WATCH_RED_MIN)
+  review_wait    a green head the loop reads `awaiting_review` for 120 min or more
+                 (DRAIN_WATCH_REVIEW_WAIT_MIN); each skipped while a live repair claim holds the PR
   base_held      the steward's base-poison hold (`held_base_poisoned:<context>`) has kept
                  PRs out of the merge queue for 30 min or more (DRAIN_WATCH_BASE_HELD_MIN)
   stuck_claim    a repair claim 30 min or more old whose PR head has not moved
@@ -111,6 +115,16 @@ QUEUED_BOUND = dt.timedelta(minutes=int(os.environ.get("DRAIN_WATCH_QUEUED_BOUND
 # How long the base-poison hold may keep PRs out of the queue before it is a
 # finding. Minutes, from DRAIN_WATCH_BASE_HELD_MIN.
 BASE_HELD = dt.timedelta(minutes=int(os.environ.get("DRAIN_WATCH_BASE_HELD_MIN", "30") or 30))
+# Dwell bounds for the PR rows the steward's loop reads as dirty, red or awaiting
+# review. Minutes, one table: each from its own DRAIN_WATCH_*_MIN variable.
+DWELL_BOUNDS = {
+    "pr_dirty": ("dirty", dt.timedelta(minutes=int(os.environ.get("DRAIN_WATCH_DIRTY_MIN", "60") or 60)),
+                 "DIRTY (merge main; never rebase)"),
+    "pr_red": ("required_red", dt.timedelta(minutes=int(os.environ.get("DRAIN_WATCH_RED_MIN", "45") or 45)),
+               "a required check red"),
+    "review_wait": ("awaiting_review", dt.timedelta(
+        minutes=int(os.environ.get("DRAIN_WATCH_REVIEW_WAIT_MIN", "120") or 120)), "green and awaiting a review verdict"),
+}
 HELD_PART = re.compile(r"(?:^|,)held_base_poisoned:")
 APP_BOUND = re.compile(r"\s*\(app_id=\d+\)\s*$")
 
@@ -290,6 +304,7 @@ def recent_ticks(log_dir, now, span, known_repos=()):
                                      "actor": na.get("actor"), "stop": bool(na.get("stop")),
                                      "since": parse_iso(p.get("since")), "deferred": read_deferred(p),
                                      "loop": (p.get("loop") or {}).get("state") if isinstance(p.get("loop"), dict) else None,
+                                     "loop_since": parse_iso((p.get("loop") or {}).get("since")) if isinstance(p.get("loop"), dict) else None,
                                      "required": [c for c in required if isinstance(c, str)],
                                      "stuck": stuck.get(p["number"]), "stale_hold": stale}
             rows["_base_stalled"] = base_stalled
@@ -585,6 +600,53 @@ def latest_attempts(runner_dir):
     return res
 
 
+def live_claims(runner_dir, now):
+    """{(repo-stem, pr)} with a repair claim whose pid file is younger than STUCK_CLAIM.
+    An older one is `stuck_claim`'s to report, not a reason to stay quiet here."""
+    live = set()
+    for d in glob.glob(os.path.join(runner_dir, "repair-claims", "*")):
+        stem, _, pr = os.path.basename(d).rpartition("_")
+        try:
+            claimed = dt.datetime.fromtimestamp(os.path.getmtime(os.path.join(d, "pid")), UTC)
+        except OSError:
+            continue
+        if pr.isdigit() and now - claimed < STUCK_CLAIM:
+            live.add((stem, int(pr)))
+    return live
+
+
+def check_dwell(per_repo, runner_dir, now, sup=None):
+    """PR rows the steward's own loop (the tick's `loop.state`) has read as dirty, required-red
+    or awaiting review past the bound in DWELL_BOUNDS, with no live repair claim. Aged from the
+    loop's own `since` (when it entered that state), never the row's `since`, which for a dirty
+    row is the head's push time. Reads the tick only, so it adds no GitHub call. One finding per repository and kind."""
+    out = []
+    claims = live_claims(runner_dir, now)
+    for repo, ticks in sorted(per_repo.items()):
+        t_last, rows = latest_valid(ticks)
+        if rows is None or now - t_last > TICK_FRESH:
+            continue
+        for kind, (state, bound, what) in DWELL_BOUNDS.items():
+            late = []
+            for pr, o in sorted((k, v) for k, v in rows.items() if isinstance(k, int)):
+                if o["loop"] != state or o["deferred"] or not o["loop_since"] or t_last - o["loop_since"] < bound:
+                    continue
+                if (repo.replace("/", "_"), pr) in claims:
+                    continue
+                why = no_page_reason(o, t_last)
+                if why:
+                    count_suppressed(sup, (repo, pr, why))
+                else:
+                    late.append(pr)
+            if late:
+                out.append(dict(kind=kind, repo=repo, lane="-", key=f"{kind}:{repo}",
+                                detail=f"{len(late)} PR(s) {what} for {int(bound.total_seconds() // 60)}m or more: "
+                                       + ",".join(f"#{n}" for n in late[:5]),
+                                evidence=[f"{repo}#{n} head {rows[n]['head']} {state} since {rows[n]['loop_since'].isoformat()}"
+                                          for n in late[:5]]))
+    return out
+
+
 def check_stuck_claims(per_repo, runner_dir, now, sup=None):
     out = []
     names = {r.replace("/", "_"): r for r in per_repo}
@@ -810,6 +872,7 @@ def collect(a, now, state):
     f += check_stale_hold(per_repo, now, sup)
     f += check_merge_group_stalled(per_repo, now, sup)
     f += check_stuck_approved(per_repo, now)
+    f += check_dwell(per_repo, a.runner_dir, now, sup)
     f += check_base_stalled(per_repo, now)
     f += check_base_held(per_repo, now)
     state["_stuck_open"] = stuck_open(per_repo, now)

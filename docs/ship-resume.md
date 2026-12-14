@@ -52,9 +52,9 @@ Default behavior: if a state file exists for the current PR,
 `shipyard ship` auto-resumes.
 
 ```sh
-shipyard ship              # auto-resumes when state exists, otherwise fresh
-shipyard ship --resume     # explicit; same as default when a state exists
-shipyard ship --no-resume  # archive the stale state and start fresh
+shipyard ship                        # auto-resumes when state exists, otherwise fresh
+shipyard ship --adopt-head           # adopt the live head after an amend or force-push
+shipyard ship-state discard <pr>     # archive the stale state; the next ship starts fresh
 ```
 
 On resume, Shipyard refuses to proceed when it detects drift:
@@ -67,9 +67,10 @@ On resume, Shipyard refuses to proceed when it detects drift:
   the state was written. The previous run's evidence may no longer
   satisfy the new policy.
 
-Both cases print a one-line error explaining which check failed and
-tell you to re-run with `--no-resume` to archive the stale state and
-start fresh.
+Both cases print a one-line error naming the stored and current values.
+Run `shipyard ship-state discard <pr>` to archive the stale state. When
+only the head moved on purpose, `shipyard ship --adopt-head` adopts it; the
+head-drift message suggests that flag, and it does not get past policy drift.
 
 ## Inspecting ship state
 

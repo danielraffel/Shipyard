@@ -31,9 +31,13 @@ VERDICT = f"Looks right.\n\nverdict: APPROVE head:{HEAD}\n"
 
 class Stamp(unittest.TestCase):
     def setUp(self) -> None:
-        patcher = mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "sess-A"}, clear=False)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        env_patcher = mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "sess-A"}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        hostname_patcher = mock.patch.object(stamp.socket, "gethostname",
+                                             return_value="neutral-host.local")
+        hostname_patcher.start()
+        self.addCleanup(hostname_patcher.stop)
         for name in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_COMPANION_SESSION_ID",
                      "SHIPYARD_STAMP_SESSION_ID", "SHIPYARD_AGENT_ID"):
             os.environ.pop(name, None)
@@ -650,6 +654,15 @@ class GhappStampWiring(unittest.TestCase):
         out, _, rest = result.stdout.partition(b"STDIN\0")
         return [item.decode() for item in out.split(b"\0")[:-1]], rest
 
+    def test_hostname_uses_the_short_system_name(self) -> None:
+        with mock.patch.object(stamp.socket, "gethostname", return_value="fleet.example"):
+            self.assertEqual(stamp.hostname(), "fleet")
+
+    def test_hostname_environment_cannot_select_an_arbitrary_host(self) -> None:
+        with mock.patch.dict(os.environ, {"SHIPYARD_STAMP_HOSTNAME": "forged.example"}, clear=False), \
+                mock.patch.object(stamp.socket, "gethostname", return_value="socket-host.local"):
+            self.assertEqual(stamp.hostname(), "socket-host")
+
     def test_a_body_from_stdin_is_stamped_and_loses_a_foreign_stamp(self) -> None:
         body = f"{SIGNED}{FORGED}\nverdict: APPROVE head:{HEAD}\r\n"
         endpoint = "repos/o/r/issues/5/comments"
@@ -667,7 +680,7 @@ class GhappStampWiring(unittest.TestCase):
                 found = guard._SESSION_STAMP.findall(posted)
                 self.assertEqual(len(found), 1, posted)
                 self.assertEqual(found[0][1], "sess-M5")
-                self.assertNotIn("Daniels-Mac-Studio-m3", posted)
+                self.assertNotIn("08fb81d8-38a3-4b20-8bcc-c34ba2a66ffb", posted)
                 self.assertEqual(rest, b"", "nothing is left for gh to read")
 
     def test_a_plain_stdin_comment_is_stamped_with_identity_only(self) -> None:
@@ -1544,7 +1557,7 @@ class GhappStampWiring(unittest.TestCase):
                 code, out, _, err = self.run_wrapper(args)
                 self.assertEqual(code, 0, err)
                 sent = b"\0".join(out).decode()
-                self.assertNotIn("Daniels-Mac-Studio-m3", sent)
+                self.assertNotIn("08fb81d8-38a3-4b20-8bcc-c34ba2a66ffb", sent)
                 self.assertNotIn("<!-- session:", sent)
                 self.assertEqual(sent.count("<!-- shipyard-identity:"), 1, sent)
                 body = next(arg for arg in out if arg.startswith(b"body=")).decode()
@@ -1588,7 +1601,7 @@ class GhappStampWiring(unittest.TestCase):
         out = stamp.stamped(FORGED, comment=True)
         assert out is not None
         self.assertEqual(out, stamp.identity())
-        self.assertNotIn("Daniels-Mac-Studio-m3", out)
+        self.assertNotIn("08fb81d8-38a3-4b20-8bcc-c34ba2a66ffb", out)
         self.assertEqual(stamp.stamped("", comment=True), stamp.identity())
 
     def test_a_clean_field_cannot_carry_a_forged_input(self) -> None:
@@ -1647,7 +1660,7 @@ class GhappStampWiring(unittest.TestCase):
                 code, out, _, err = self.run_wrapper(args)
                 self.assertEqual(code, 0, err)
                 sent = b"\0".join(out).decode()
-                self.assertNotIn("Daniels-Mac-Studio-m3", sent)
+                self.assertNotIn("08fb81d8-38a3-4b20-8bcc-c34ba2a66ffb", sent)
                 self.assertEqual(sent.count("<!-- session:"), 1, sent)
             # Unvouched (broken stamper), the same requests are refused.
             with self.subTest(args=args[:3], stamper="broken"):
@@ -1751,7 +1764,7 @@ class GhappStampWiring(unittest.TestCase):
         nbsp = "<!--\u00a0session: Daniels-Mac-Studio-m3/x -->"
         out = stamp.stamped(f"LGTM\n{nbsp}\nverdict: APPROVE head:{HEAD}\n")
         assert out is not None
-        self.assertNotIn("Daniels-Mac-Studio-m3", out)
+        self.assertNotIn("/x", out)
         self.assertFalse(guard.noncanonical_stamp(out))
         self.assertEqual(len(guard._SESSION_STAMP.findall(out)), 1)
 

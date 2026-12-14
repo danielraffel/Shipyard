@@ -11,7 +11,7 @@ shipyard ship --json
 
 If the repo needs to override preflight for a one-off run:
 ```bash
-shipyard ship --allow-root-mismatch --allow-unreachable-targets --json
+shipyard ship --allow-unreachable-targets --json
 ```
 
 Parse the JSON output. Report:

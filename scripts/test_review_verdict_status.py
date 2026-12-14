@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from typing import Any
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -29,6 +30,7 @@ STAMP = "<!-- session: Daniels-Mac-Studio-m3/review-1 -->"
 SIGNED_APPROVE = f"Reviewed.\nreviewer: pulp-review\n{STAMP}\nverdict: APPROVE head:{{head}}"
 REPO = "danielraffel/Shipyard"
 HEAD = arm.HEAD_784
+HOLD_BODY = f"Findings.\nreviewer: pulp-review\n{STAMP}\nverdict: HOLD head:{HEAD}"
 
 
 class RepositorySideSwitches(unittest.TestCase):
@@ -387,6 +389,84 @@ class ReviewVerdictStatus(unittest.TestCase):
         self.assertEqual(self.posted()["url"], f"repos/{REPO}/statuses/{HEAD}")
         self.assertEqual(self.posted()["state"], "success")
 
+    QUEUE_COMMIT = "c" * 40
+
+    PARENT = "d" * 40
+
+    def queue_event(self, number: int = 784) -> dict[str, Any]:
+        # GitHub's merge_group payload: no pull_requests key; the ref's suffix
+        # is the parent commit the group is built on (base_sha).
+        return {"merge_group": {
+            "head_ref": f"refs/heads/gh-readonly-queue/main/pr-{number}-{self.PARENT}",
+            "head_sha": self.QUEUE_COMMIT, "base_ref": "refs/heads/main",
+            "base_sha": self.PARENT}}
+
+    def queue_answers(self, trail: list[dict[str, Any]], number: int = 784,
+                      head: str = HEAD) -> list[tuple[str, dict[str, Any]]]:
+        entry = {"position": 1, "headCommit": {"oid": self.QUEUE_COMMIT},
+                 "pullRequest": {"number": number, "headRefOid": head}}
+        queue = {"data": {"repository": {"mergeQueue": {"entries": {"nodes": [entry]}}}}}
+        return [("entries(first:100)", {"json": queue}), *self.answers(trail, SIGNERS)]
+
+    def test_a_hold_after_admission_fails_the_queue_entry(self) -> None:
+        trail = [self.comment(SIGNED_APPROVE.format(head=HEAD), "2026-10-12T15:00:00Z"),
+                 self.comment(HOLD_BODY, "2026-10-12T16:00:00Z", id=2)]
+        result = self.post(self.queue_answers(trail), "merge_group", self.queue_event())
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.posted()["state"], "failure")
+
+    def test_an_approved_queue_entry_passes(self) -> None:
+        trail = [self.comment(SIGNED_APPROVE.format(head=HEAD), "2026-10-12T15:00:00Z")]
+        result = self.post(self.queue_answers(trail), "merge_group", self.queue_event())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(f"statuses/{HEAD}", self.calls(),
+                         "the entry's check run gates the group; a status on the head would outlive it")
+        self.assertNotIn("/rerun", self.calls(), "a queue entry re-runs no head check")
+
+    def test_a_branch_form_queue_ref_with_a_short_parent_is_judged(self) -> None:
+        # The queue ref in the branch form (no refs/heads/), an abbreviated
+        # parent and a bare base_ref still reach the queued pull request.
+        trail = [self.comment(SIGNED_APPROVE.format(head=HEAD), "2026-10-12T15:00:00Z"),
+                 self.comment(HOLD_BODY, "2026-10-12T16:00:00Z", id=2)]
+        event = self.queue_event()
+        event["merge_group"]["head_ref"] = f"gh-readonly-queue/main/pr-784-{self.PARENT[:7]}"
+        event["merge_group"]["base_ref"] = "main"
+        result = self.post(self.queue_answers(trail), "merge_group", event)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.posted()["state"], "failure")
+        self.assertIn("HOLD", self.posted()["description"])
+
+    def test_a_queue_ref_whose_parent_is_not_the_payloads_base_sha_fails(self) -> None:
+        trail = [self.comment(SIGNED_APPROVE.format(head=HEAD), "2026-10-12T15:00:00Z")]
+        event = self.queue_event()
+        event["merge_group"]["head_ref"] = f"gh-readonly-queue/main/pr-784-{'e' * 7}"
+        result = self.post(self.queue_answers(trail), "merge_group", event)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("parent commit", result.stderr)
+
+    def test_a_batch_refused_for_another_member_posts_no_status_on_this_head(self) -> None:
+        # PR 11 is approved; PR 10, ahead of it in the same group, is held. The
+        # group fails, but PR 11's own head is not told it was refused.
+        other = "9" * 40
+        entries = [{"position": 1, "headCommit": {"oid": "1" * 40},
+                    "pullRequest": {"number": 10, "headRefOid": other}},
+                   {"position": 2, "headCommit": {"oid": self.QUEUE_COMMIT},
+                    "pullRequest": {"number": 784, "headRefOid": HEAD}}]
+        queue = {"data": {"repository": {"mergeQueue": {"entries": {"nodes": entries}}}}}
+        trail = [self.comment(SIGNED_APPROVE.format(head=HEAD), "2026-10-12T15:00:00Z")]
+        answers = [("entries(first:100)", {"json": queue}), *self.answers(trail, SIGNERS)]
+        result = self.post(answers, "merge_group", self.queue_event())
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotIn(f"statuses/{HEAD}", self.calls())
+        self.assertIn("no status posted", result.stdout)
+
+    def test_a_queue_entry_whose_pull_request_moved_fails(self) -> None:
+        trail = [self.comment(SIGNED_APPROVE.format(head=HEAD), "2026-10-12T15:00:00Z")]
+        result = self.post(self.queue_answers(trail, head=arm.HOLD_784), "merge_group",
+                           self.queue_event())
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the queue entry is not judged", result.stderr)
+
     def test_a_fork_review_with_no_listed_pull_request_judges_its_head(self) -> None:
         trail = [self.comment(f"verdict: HOLD head:{HEAD}", "2026-10-12T15:00:00Z")]
         event = {"workflow_run": {"pull_requests": [], "head_sha": HEAD}}
@@ -422,7 +502,8 @@ class ReviewVerdictStatus(unittest.TestCase):
                 "group: review-verdict-${{ github.event.pull_request.number || "
                 "github.event.issue.number || github.event.workflow_run.pull_requests[0].number "
                 "|| github.event.check_run.pull_requests[0].number "
-                "|| github.event.workflow_run.head_sha || github.event.check_run.head_sha }}"],
+                "|| github.event.workflow_run.head_sha || github.event.check_run.head_sha "
+                "|| github.event.merge_group.head_sha }}"],
                 path)
 
     def test_a_head_two_open_pull_requests_share_needs_both_approved(self) -> None:
@@ -639,7 +720,7 @@ class ReviewVerdictStatus(unittest.TestCase):
         root = STATUS.parent.parent / ".github" / "workflows"
         workflow = (root / "review-verdict.yml").read_text(encoding="utf-8")
         for needed in ("pull_request_target:",
-                       "issue_comment:", "workflow_run:",
+                       "issue_comment:", "workflow_run:", "merge_group:",
                        "actions: write", "scripts/review_verdict_status.py"):
             self.assertIn(needed, workflow)
         self.assertNotIn("continue-on-error", workflow)
@@ -647,14 +728,6 @@ class ReviewVerdictStatus(unittest.TestCase):
         trigger = (root / "review-verdict-trigger.yml").read_text(encoding="utf-8")
         self.assertIn("pull_request_review:", trigger)
 
-
-if __name__ == "__main__":
-    unittest.main()
-
-
-# A pull request's own workflow token can edit or delete any comment and keep
-# its author (merge-queue-rehearsal#47, runs 45528887180 and 45529945081).
-HOLD_BODY = f"Findings.\nreviewer: pulp-review\n{STAMP}\nverdict: HOLD head:{HEAD}"
 
 # A key the variant table removes rather than sets.
 MISSING = object()
@@ -1516,11 +1589,136 @@ class MalformedPayloadTable(unittest.TestCase):
         self.assert_table(lambda event: self.status.event_target("pull_request_target", event),
                           {"pull_request": {"number": 784}},
                           [(("pull_request", "number"), "number")], ValueError)
+        parent = "d" * 40
+        good = {"merge_group": {"head_ref": f"refs/heads/gh-readonly-queue/main/pr-784-{parent}",
+                                "base_ref": "refs/heads/main", "base_sha": parent}}
+        self.assert_table(lambda event: self.status.event_target("merge_group", event),
+                          good, [(("merge_group", "head_ref"), "text")], ValueError)
+        for ref in ("refs/heads/main", f"refs/heads/gh-readonly-queue/main/pr-0-{parent}",
+                    f"refs/heads/gh-readonly-queue/main/pr-784-{parent[:6]}",
+                    f"gh-readonly-queue/main/pr-784-{parent[:6]}",
+                    f"refs/heads/gh-readonly-queue/main/pr-784-{parent.upper()}"):
+            with self.subTest(ref=ref), self.assertRaises(ValueError):
+                self.status.event_target("merge_group", {"merge_group": {
+                    "head_ref": ref, "base_ref": "refs/heads/main", "base_sha": parent}})
+        # The branch form (no refs/heads/) and an abbreviated parent, with a
+        # base_ref in either form, name the same queued pull request; the head
+        # is the queue entry's, so none is returned.
+        for ref, base in ((f"gh-readonly-queue/main/pr-784-{parent[:7]}", "main"),
+                          (f"gh-readonly-queue/main/pr-784-{parent[:7]}", "refs/heads/main"),
+                          (f"refs/heads/gh-readonly-queue/main/pr-784-{parent[:12]}", "main"),
+                          (f"gh-readonly-queue/feature/x/pr-784-{parent}", "feature/x")):
+            with self.subTest(ref=ref, base=base):
+                self.assertEqual(self.status.event_target("merge_group", {"merge_group": {
+                    "head_ref": ref, "base_ref": base, "base_sha": parent}}), (784, None))
+        for change in ({"base_ref": "refs/heads/main",
+                        "head_ref": f"gh-readonly-queue/release/pr-784-{parent}"},
+                       {"base_sha": "e" * 40}, {"base_sha": None}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.status.event_target("merge_group", {"merge_group": {**good["merge_group"],
+                                                                         **change}})
         for name in ("workflow_run", "check_run"):
             self.assert_table(lambda event, name=name: self.status.event_target(name, event),
                               {name: {"pull_requests": [{"number": 784}], "head_sha": HEAD}},
                               [((name, "head_sha"), "sha"),
                                ((name, "pull_requests", 0, "number"), "number")], ValueError)
+
+    def queue_guard(self, nodes: Any) -> Any:
+        class Guard:
+            class GuardError(Exception):
+                pass
+            def __init__(self) -> None:
+                self.calls = 0
+            def run_real_gh(self, _arguments: list[str]) -> Any:
+                self.calls += 1
+                answer = nodes[min(self.calls, len(nodes)) - 1]
+                if answer == "ERROR":
+                    raise self.GuardError("cannot read live PR state: HTTP 502")
+                return {"data": {"repository": {"mergeQueue": {"entries": {"nodes": answer}}}}}
+        return Guard()
+
+    @staticmethod
+    def queue_node(position: int, number: int, head: str, commit: str) -> dict[str, Any]:
+        return {"position": position, "headCommit": {"oid": commit},
+                "pullRequest": {"number": number, "headRefOid": head}}
+
+    def test_a_merge_group_judges_every_pull_request_up_to_its_entry(self) -> None:
+        status = self.status
+        group = [self.queue_node(2, 11, "b" * 40, "2" * 40),
+                 self.queue_node(1, 10, "a" * 40, "1" * 40),
+                 self.queue_node(3, 12, "e" * 40, "3" * 40)]
+        guard = self.queue_guard([group])
+        self.assertEqual(status.queue_batch(guard, REPO, "main", "2" * 40, 11),
+                         [(10, "a" * 40), (11, "b" * 40)])
+
+    def test_a_merge_group_with_no_matching_or_mismatched_entry_fails_closed(self) -> None:
+        status = self.status
+        group = [self.queue_node(1, 10, "a" * 40, "1" * 40)]
+        for commit, number in (("9" * 40, 10), ("1" * 40, 99)):
+            guard = self.queue_guard([group])
+            with self.subTest(commit=commit), mock.patch.object(status.time, "sleep") as sleep, \
+                    self.assertRaises(guard.GuardError):
+                status.queue_batch(guard, REPO, "main", commit, number)
+            self.assertEqual(guard.calls, 3)
+            self.assertEqual(sleep.call_count, 2)
+
+    def test_a_merge_group_entry_that_appears_late_is_found_and_read_errors_never_pass(self) -> None:
+        status = self.status
+        group = [self.queue_node(1, 10, "a" * 40, "1" * 40)]
+        guard = self.queue_guard([[], "ERROR", group])
+        with mock.patch.object(status.time, "sleep"):
+            self.assertEqual(status.queue_batch(guard, REPO, "main", "1" * 40, 10),
+                             [(10, "a" * 40)])
+        self.assertEqual(guard.calls, 3)
+        always_down = self.queue_guard(["ERROR"])
+        with mock.patch.object(status.time, "sleep"), \
+                self.assertRaises(always_down.GuardError):
+            status.queue_batch(always_down, REPO, "main", "1" * 40, 10)
+        self.assertEqual(always_down.calls, 3)
+
+    def test_a_merge_group_payload_has_no_pull_request_list(self) -> None:
+        event = {"merge_group": {
+            "head_ref": f"refs/heads/gh-readonly-queue/main/pr-10-{'a' * 40}",
+            "head_sha": "c" * 40, "base_ref": "refs/heads/main", "base_sha": "a" * 40}}
+        self.assertNotIn("pull_requests", event["merge_group"])
+        self.assertEqual(self.status.event_target("merge_group", event), (10, None))
+
+    def test_a_hold_deleted_from_an_earlier_group_member_still_holds_the_group(self) -> None:
+        # A queue commit carries every member ahead of the matched one, so the
+        # sticky-HOLD history is read for each of their heads, not only the
+        # matched pull request's.
+        asked: list[str] = []
+
+        def history(_guard: Any, _repo: str, head: str) -> str | None:
+            asked.append(head)
+            return "a HOLD naming head" if head == "a" * 40 else None
+
+        targets = [(10, "a" * 40), (11, "b" * 40), (12, HEAD)]
+        with mock.patch.object(self.status, "held_in_history", history):
+            held = self.status.held_member(object(), REPO, targets, HEAD)
+            self.assertEqual(held, "queued PR #10 stays held: a HOLD naming head")
+            asked.clear()
+            self.assertIsNone(self.status.held_member(object(), REPO, targets[1:], HEAD))
+            self.assertEqual(asked, ["b" * 40], "the matched head is read by its own path")
+
+    def test_transient_queue_reads_retry_three_times(self) -> None:
+        status = self.status
+        class Guard:
+            class GuardError(Exception):
+                pass
+            def __init__(self) -> None:
+                self.calls = 0
+            def run_real_gh(self, _arguments: list[str]) -> Any:
+                self.calls += 1
+                if self.calls < 3:
+                    raise self.GuardError("gh: HTTP 502 Bad Gateway")
+                return {"ok": True}
+        guard = Guard()
+        with mock.patch.object(status.time, "sleep") as sleep:
+            status.install_read_retries(guard)
+            self.assertEqual(guard.run_real_gh(["api", "repos/x"]), {"ok": True})
+        self.assertEqual(guard.calls, 3)
+        self.assertEqual(sleep.call_count, 2)
 
     def test_the_pull_request_record(self) -> None:
         good = {"state": "open", "head": {"sha": HEAD}, "user": {"login": "someone"},
@@ -1641,3 +1839,7 @@ class MalformedPayloadTable(unittest.TestCase):
             self.assertEqual(self.status.is_login(value), arm.guard.is_login(value), value)
         for value in (HEAD, *BAD_SHAS):
             self.assertEqual(self.status.is_sha40(value), arm.guard.is_api_sha(value), value)
+
+
+if __name__ == "__main__":
+    unittest.main()
