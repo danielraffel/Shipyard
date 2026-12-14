@@ -10,7 +10,7 @@ model = "Qwen4-35B-A3B"
 timeout_ms = 5000
 
 [local_model.uses]
-pre_review = "shadow"
+pre_review = "off"
 log_summary = "off"
 alert_dedupe = "off"
 severity_tiebreak = "off"
@@ -22,6 +22,8 @@ lanes, relay alert deduplication, red-lane severity tie-breaks, and backlog
 overlap tags. `shipyard consult --use pre_review --prompt '...'` performs one
 read-only consultation. Health checks, requests, answers, latency, and
 abstentions are appended as JSONL under the Shipyard state directory.
+
+Replaying 60 pull request heads that drew a reviewer HOLD, and 30 clean heads, through a local Qwen4-35B-A3B model reproduced none of the reviewer's findings (0/60 head recall, against 38% for the default agent), so `pre_review` stays `off`; no use is switched on until its own replay clears a preregistered bar.
 
 The provider never gates, merges, retries, or posts. A disabled use, endpoint
 failure, timeout, invalid response, or missing schema-constrained answer yields
