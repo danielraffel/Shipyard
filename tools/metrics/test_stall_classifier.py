@@ -32,7 +32,7 @@ class ClassifierTests(unittest.TestCase):
             row(13463, "held", level=2),
             row(1558, "stack_base_merged"),
         ]
-        self.assertEqual(self.kinds(rows), [kind for kind in sc.CLASSES if kind != "ownerless"])
+        self.assertEqual(self.kinds(rows), [kind for kind in sc.CLASSES if kind not in ("ownerless", "draft_stale")])
 
     def test_negative_controls_do_not_fire(self):
         rows = [
@@ -148,7 +148,38 @@ class ClassifierTests(unittest.TestCase):
         young = row(15, "draft", hours=71, draft=True)
         old = row(16, "draft", hours=73, draft=True)
         self.assertEqual(self.kinds([young]), [])
-        self.assertEqual(self.kinds([old]), ["ownerless"])
+        self.assertEqual(self.kinds([old]), ["draft_stale"])
+
+    def test_a_stale_draft_is_not_ownerless_and_never_pages(self):
+        draft = row(18, "draft", hours=100, draft=True)
+        self.assertNotIn("ownerless", self.kinds([draft]))
+        found = sc.classify([draft], NOW)
+        self.assertEqual((found[0]["class"], found[0]["action"], found[0]["state"]), ("draft_stale", "report", "draft"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tick = root / "tick.json"
+            tick.write_text(json.dumps({"repos": [{"repo": "o/r", "prs": [draft]}]}))
+            sent = []
+            original = sc._notify_ownerless
+            sc._notify_ownerless = lambda item: sent.append(item) or True
+            try:
+                sc.run(tick, root / "summary.log", root / "state", NOW)
+            finally:
+                sc._notify_ownerless = original
+            self.assertEqual(sent, [])
+            line = (root / "summary.log").read_text()
+            self.assertIn("stalls=draft_stale:1", line)
+            self.assertNotIn("oldest=ownerless", line)
+
+    def test_a_stale_non_draft_stays_ownerless_next_to_a_draft(self):
+        control = self.stale_owner_row(19)
+        self.assertEqual(sorted(self.kinds([control, row(20, "draft", hours=100, draft=True)])), ["draft_stale", "ownerless"])
+
+    def test_a_plain_parked_label_is_excluded_like_parked_slash(self):
+        for name in ("parked", "Parked", "PARKED/linux"):
+            with self.subTest(label=name):
+                self.assertEqual(self.kinds([row(21, "draft", hours=100, draft=True, labels=[{"name": name}])]), [])
+        self.assertEqual(self.kinds([row(22, "draft", hours=100, draft=True, labels=[{"name": "parked-ish"}])]), ["draft_stale"])
 
     def test_ownerless_excluded_labels_are_skipped(self):
         item = row(17, "held", hours=100, labels=[{"name": "PARKED/windows"}])

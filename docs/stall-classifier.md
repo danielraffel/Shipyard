@@ -9,10 +9,11 @@ census to `summary.log`.
 
 The classes are `quarantine_probe_false_positive`, `quarantine_long`,
 `repair_abandoned`, `hold_unnoticed`, `red_ci_unowned`, `hold_loop`,
-`stack_base_merged` and `ownerless`. An ownerless row has no live repair claim
-and no usable recent owner activity. Open drafts use a 72-hour age threshold;
-other rows use six hours and require two hours without a push, verdict or claim
-transition. `superseded`, `owner-decision`, `PARKED/*` and `shipyard:hold`
+`stack_base_merged`, `ownerless` and `draft_stale`. An ownerless row is a non-draft
+with no live repair claim and no usable recent owner activity. A draft that meets
+the same test after 72 hours is `draft_stale`: counted in the census, never paged.
+Other rows use six hours and require two hours without a push, verdict or claim
+transition. `superseded`, `owner-decision`, `parked`, `PARKED/*` and `shipyard:hold`
 labels are excluded. Every action is shadow by default. Set the corresponding
 `SHIPYARD_STALL_CLASSIFIER_<CLASS>=apply` key only when the local repair lane is
 ready; apply mode records a structured dispatch in the classifier state ledger.

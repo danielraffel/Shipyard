@@ -20,7 +20,7 @@ from typing import Any
 UTC = dt.timezone.utc
 CLASSES = (
     "quarantine_probe_false_positive", "quarantine_long", "repair_abandoned",
-    "hold_unnoticed", "red_ci_unowned", "hold_loop", "stack_base_merged", "ownerless",
+    "hold_unnoticed", "red_ci_unowned", "hold_loop", "stack_base_merged", "ownerless", "draft_stale",
 )
 THRESHOLD = dt.timedelta(minutes=60)
 QUARANTINE_LONG = dt.timedelta(hours=6)
@@ -89,7 +89,7 @@ def _last_activity(row: dict[str, Any]) -> tuple[dt.datetime | None, bool]:
 def _excluded(row: dict[str, Any]) -> bool:
     labels = row.get("labels") or []
     names = [label.get("name", "") if isinstance(label, dict) else str(label) for label in labels]
-    return any(name.lower() in {"superseded", "owner-decision", "shipyard:hold"}
+    return any(name.lower() in {"superseded", "owner-decision", "shipyard:hold", "parked"}
                or name.lower().startswith("parked/") for name in names)
 
 
@@ -155,7 +155,11 @@ def classify(rows: list[dict[str, Any]], now: dt.datetime, claims: set[tuple[int
         lower = detail.lower()
         approve = "approve" in lower or "safe" in lower
         blocking = ("no blocking" not in lower) and any(word in lower for word in ("blocking", "hold", "fail", "must-fix", "must fix", "changes requested"))
-        if ownerless:
+        if ownerless and draft:
+            # A stale draft is a backlog to sweep, not a PR waiting on an owner: it is counted
+            # separately and never pages, so `ownerless` keeps meaning a non-draft with no live claim.
+            kind, action = "draft_stale", "report"
+        elif ownerless:
             kind, action = "ownerless", "page lead"
         elif quarantine and approve and not blocking and age >= 0:
             kind = "quarantine_probe_false_positive"
@@ -178,8 +182,8 @@ def classify(rows: list[dict[str, Any]], now: dt.datetime, claims: set[tuple[int
             "class": kind, "pr": int(row.get("number", 0)), "head": row.get("head_sha"),
             "owner": _owner(row), "since": since.isoformat().replace("+00:00", "Z") if since else None,
             "age_minutes": age, "action": action,
-            "state": _ownerless_state(row) if kind == "ownerless" else None,
-            "owner_age_minutes": owner_age if kind == "ownerless" else None,
+            "state": _ownerless_state(row) if kind in ("ownerless", "draft_stale") else None,
+            "owner_age_minutes": owner_age if kind in ("ownerless", "draft_stale") else None,
             "mode": os.environ.get("SHIPYARD_STALL_CLASSIFIER_" + kind.upper(), "shadow").lower(),
         })
     return output
