@@ -23,7 +23,9 @@ mod verify;
 use command::exact_asset_curl_shim;
 #[cfg(all(test, target_os = "macos"))]
 use command::remote_pair_probe;
-use command::{local_update_command, remote_update_command, render_host_result, render_plan};
+#[cfg(test)]
+use command::render_plan;
+use command::{local_update_command, remote_update_command, render_host_result};
 pub(super) use fleet_doctor::fleet_version_doctor_section;
 
 #[cfg(all(test, unix))]
@@ -855,6 +857,7 @@ struct HostFailure {
 /// the version it ran before. Every outcome ends in a `fleet_summary` receipt
 /// naming verified hosts, the failed host, hosts never attempted (and so still
 /// lagging), and hosts skipped because they were already current.
+#[cfg(test)]
 fn apply_plans<W: Write, O: HostOps>(
     plans: &[HostUpdatePlan],
     skipped_current: &[String],
@@ -1404,10 +1407,9 @@ fn render_fleet_summary<W: Write>(
             "verdict".to_owned(),
             Value::from(
                 match (summary.failed, summary.rollback_failed, summary.deferred) {
-                    (None, _, true) => "deferred",
+                    (None | Some(_), _, true) => "deferred",
                     (None, _, false) if !summary.skipped_pinned.is_empty() => "deferred",
                     (None, _, false) => "verified",
-                    (Some(_), _, true) => "deferred",
                     (Some(_), false, false) => "failed",
                     (Some(_), true, false) => "rollback_failed",
                 },

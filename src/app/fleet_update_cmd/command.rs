@@ -744,6 +744,7 @@ pub(super) fn local_update_command(plan: &HostUpdatePlan) -> String {
     )
 }
 
+#[cfg(test)]
 pub(super) fn render_plan<W: Write>(
     stdout: &mut W,
     json: bool,
