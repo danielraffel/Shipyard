@@ -74,13 +74,17 @@ advisory_fail=0
 # the base is an `origin/<branch>` ref; any other base value is a local diff.
 case "$BASE" in
     origin/*)
-        if ! command -v shipyard >/dev/null 2>&1; then
-            echo "[pre-push] refusing push: shipyard pr-size is unavailable." >&2
-            exit 1
-        fi
-        if ! shipyard pr-size --base "${BASE#origin/}"; then
-            echo "[pre-push] PR size gate failed: push refused." >&2
-            exit 1
+        # CI enforces the same limit on the PR, so a checkout without
+        # shipyard warns instead of blocking, like the claim fence above.
+        # A stacked child is measured against main here; set
+        # SHIPYARD_PREPUSH_BASE to the parent branch to measure its slice.
+        if command -v shipyard >/dev/null 2>&1; then
+            if ! shipyard pr-size --base "${BASE#origin/}"; then
+                echo "[pre-push] PR size gate failed: push refused." >&2
+                exit 1
+            fi
+        else
+            echo "[pre-push] shipyard is not on PATH; the PR size gate was not run" >&2
         fi
         ;;
 esac

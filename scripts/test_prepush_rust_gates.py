@@ -190,11 +190,11 @@ class PrePushRustGateTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("PR size gate failed: push refused", proc.stderr)
 
-    def test_a_missing_shipyard_refuses_the_size_gate(self) -> None:
+    def test_a_missing_shipyard_warns_instead_of_blocking_the_size_gate(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             proc = run_hook(provision(Path(td)), base="origin/main")
-        self.assertNotEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("shipyard pr-size is unavailable", proc.stderr)
+        self.assertIn("the PR size gate was not run", proc.stderr)
+        self.assertNotIn("PR size gate failed", proc.stderr)
 
     def test_a_local_base_does_not_run_the_size_gate(self) -> None:
         with tempfile.TemporaryDirectory() as td:
