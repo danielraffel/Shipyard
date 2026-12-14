@@ -12,8 +12,6 @@ use super::{State, Trip, clean, issue_key, time};
 use crate::environment_requeue::{EnvironmentRequeue, StepReading};
 use crate::merge_steward::flake_requeue::FlakeMode;
 
-/// How far ahead of the steward's clock a removal time may be.
-pub(super) const SKEW_MINUTES: i64 = 10;
 /// A breaker opens at `SHORT_COUNT` ejections within `SHORT_WINDOW_HOURS`,
 /// `LONG_COUNT` within `LONG_WINDOW_DAYS`, or `DISTINCT_PRS` pull requests
 /// within `LONG_WINDOW_DAYS`.
@@ -225,7 +223,9 @@ pub(super) fn record(
     alert: Alert,
     now: DateTime<Utc>,
 ) -> Result<String, String> {
-    let ahead = time(&alert.at).map(|at| at > now + Duration::minutes(SKEW_MINUTES));
+    // No allowance for clock skew: an ejection dated after the steward's
+    // clock is refused (reported `would_block_unread`), never counted early.
+    let ahead = time(&alert.at).map(|at| at > now);
     if ahead != Some(false) {
         return Err(format!(
             "removal time `{}` unread or ahead",
@@ -250,14 +250,14 @@ pub(super) fn record(
 }
 
 /// The rule an alert key's counted alerts meet, if any. Counted: at or
-/// before `now` (plus [`SKEW_MINUTES`]).
+/// before `now`.
 pub(super) fn rule(state: &State, key: &str, now: DateTime<Utc>) -> Option<String> {
     let counted = state
         .alerts
         .iter()
         .filter(|alert| alert.key == key)
         .filter_map(|alert| Some((time(&alert.at)?, alert.pr)))
-        .filter(|(at, _)| *at <= now + Duration::minutes(SKEW_MINUTES))
+        .filter(|(at, _)| *at <= now)
         .collect::<Vec<_>>();
     let within = |window: Duration| {
         counted
@@ -310,10 +310,9 @@ pub(in crate::app::merge_steward_cmd) fn shadow_requeue(
 /// Drop alerts past the long window or dated in the future.
 pub(super) fn prune(state: &mut State, now: DateTime<Utc>) {
     let floor = now - Duration::days(LONG_WINDOW_DAYS);
-    let ceiling = now + Duration::minutes(SKEW_MINUTES);
     state
         .alerts
-        .retain(|alert| time(&alert.at).is_some_and(|at| at >= floor && at <= ceiling));
+        .retain(|alert| time(&alert.at).is_some_and(|at| at >= floor && at <= now));
 }
 
 /// The end of a pass for `repo`: close each breaker whose rule no longer

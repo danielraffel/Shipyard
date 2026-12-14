@@ -73,9 +73,8 @@ fn a_future_dated_ejection_is_refused_and_cannot_pin_it_open() {
     let ahead = (now() + Duration::hours(1)).to_rfc3339();
     assert!(record(&mut state, alert(1, "a", &ahead), now()).is_err());
     assert!(state.alerts.is_empty());
-    // Within the skew it counts, and prune keeps it.
-    let near = (now() + Duration::minutes(SKEW_MINUTES - 1)).to_rfc3339();
-    record(&mut state, alert(1, "b", &near), now()).expect("counted");
+    // At `now` it counts, and prune keeps it.
+    record(&mut state, alert(1, "b", &ago(0)), now()).expect("counted");
     prune(&mut state, now());
     assert_eq!(state.alerts.len(), 1);
     // A stored future alert (from an older binary) is pruned and not counted.
@@ -84,6 +83,25 @@ fn a_future_dated_ejection_is_refused_and_cannot_pin_it_open() {
     assert_eq!(rule(&state, &k(), now()), None);
     prune(&mut state, now());
     assert_eq!(state.alerts.len(), 1);
+}
+
+#[test]
+fn an_ejection_dated_even_a_minute_ahead_cannot_open_a_breaker() {
+    // Two real ejections, then a third dated one minute after `now`: it is
+    // refused, and the breaker stays shut until a real third ejection.
+    let mut state = State::default();
+    for (pr, head) in [(1, "a"), (2, "b")] {
+        record(&mut state, alert(pr, head, &ago(30)), now()).expect("counted");
+    }
+    let soon = (now() + Duration::minutes(1)).to_rfc3339();
+    assert!(record(&mut state, alert(3, "c", &soon), now()).is_err());
+    assert!(state.tripped.is_empty());
+    // A stored one, if any, is not counted either.
+    state.alerts.push(alert(3, "c", &soon));
+    assert_eq!(rule(&state, &k(), now()), None);
+    state.alerts.pop();
+    record(&mut state, alert(3, "c", &ago(0)), now()).expect("counted");
+    assert!(state.tripped.contains_key(&k()));
 }
 
 #[test]
