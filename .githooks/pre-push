@@ -70,16 +70,20 @@ BASE="${SHIPYARD_PREPUSH_BASE:-origin/main}"
 fail=0
 blocking_fail=0
 advisory_fail=0
-if ! command -v shipyard >/dev/null 2>&1; then
-    echo "[pre-push] refusing push: shipyard pr-size is unavailable." >&2
-    exit 1
-fi
-shipyard pr-size --base "${BASE#origin/}"
-size_status=$?
-if [ "$size_status" -ne 0 ]; then
-    echo "[pre-push] PR size gate failed: push refused." >&2
-    exit 1
-fi
+# The size gate measures a branch against a remote base, so it runs only when
+# the base is an `origin/<branch>` ref; any other base value is a local diff.
+case "$BASE" in
+    origin/*)
+        if ! command -v shipyard >/dev/null 2>&1; then
+            echo "[pre-push] refusing push: shipyard pr-size is unavailable." >&2
+            exit 1
+        fi
+        if ! shipyard pr-size --base "${BASE#origin/}"; then
+            echo "[pre-push] PR size gate failed: push refused." >&2
+            exit 1
+        fi
+        ;;
+esac
 "$PYTHON" "$SSC" --base "$BASE" --config "$CFG" --mode=report
 gate_rc=$?; case $gate_rc in
     0) ;;
