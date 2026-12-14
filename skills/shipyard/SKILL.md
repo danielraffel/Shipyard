@@ -825,6 +825,11 @@ the push fence instead of repeating a successful write. The pre-push hook is
 hard-fail by default; `SHIPYARD_ENFORCE_PREPUSH=0` is an explicit diagnostic
 escape only.
 
+The Rust pre-push gate resolves `cargo`, `rustc`, and `rustup` together from
+`$HOME/.cargo/bin` first, then from the directory containing `cargo` on `PATH`.
+It prepends the resolved directory before checking that `rustc` is the rustup
+proxy, and fails closed with a toolchain-location error when none is available.
+
 
 ## A repository without the gates opts out of them explicitly
 
