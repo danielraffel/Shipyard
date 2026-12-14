@@ -107,6 +107,14 @@ non-main reviewer path exists (fleet-handbook PR 140, parked).
 `shipyard pr --base release/...` prints this before opening and proceeds
 without `--stacked-on`.
 
+`shipyard pr` pushes the branch before it asks `gh pr create` for the PR, so a
+failed creation leaves the branch on the remote and no PR. When `gh pr create`
+exits non-zero and prints nothing, the error reads `gh pr create failed: process
+exited with status N and produced no diagnostic` instead of an empty message
+after the colon. A GraphQL rate-limit failure that does print text still takes
+the REST fallback. After such an error, check for the pushed branch and open the
+PR from it; do not push again.
+
 Before opening, `shipyard pr` warns about any changed text file GitHub gives
 no per-file patch for. The fleet reviewer reconciles each file's patch, so an
 omission usually blocks its verdict. Generate large files at build time or
