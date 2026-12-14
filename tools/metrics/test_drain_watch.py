@@ -1259,8 +1259,7 @@ class PageFilterTests(Base):
         for m in range(150, -1, -15):
             self.tick_ctx(NOW - dt.timedelta(minutes=m), [(1, "a", "required_failed:macos", "author", old)],
                           required=["macos (app_id=15368)"], loop="required_red")
-        # Red for 3 hours is also a pr_red dwell finding.
-        self.assertEqual(sorted(x["kind"] for x in self.run_once()[2]), ["drain_stall", "pr_red"])
+        self.assertEqual([x["kind"] for x in self.run_once()[2]], ["drain_stall"])
 
     def test_merge_group_stalled_is_never_suppressed(self):
         self.tick_ctx(NOW, [(406, "h", "merge_group_stalled:other", "steward", NOW - dt.timedelta(minutes=65))],
@@ -1290,8 +1289,8 @@ class DwellTests(Base):
     """pr_dirty, pr_red and review_wait read the steward's loop.state and nothing else."""
 
     def loop_tick(self, rows):
-        prs = [{"number": n, "head_sha": f"{n:040x}", "blocked_on": token, "loop": {"state": state},
-                "since": (NOW - dt.timedelta(minutes=age)).isoformat().replace("+00:00", "Z"),
+        prs = [{"number": n, "head_sha": f"{n:040x}", "blocked_on": token, "loop": {"state": state, "since": (NOW - dt.timedelta(minutes=age)).isoformat()},
+                "since": (NOW - dt.timedelta(hours=9)).isoformat().replace("+00:00", "Z"),
                 "next_action": {"actor": "repair", "action": "x", "stop": False}}
                for n, state, token, age in rows]
         (self.log / f"acme_repo-{stamp(NOW)}.json").write_text(
@@ -1305,6 +1304,11 @@ class DwellTests(Base):
                         (3, "required_red", "required_failed:macos", 46), (4, "required_red", "required_failed:macos", 44),
                         (5, "awaiting_review", "no_verdict", 121), (6, "awaiting_review", "no_verdict", 119)])
         self.assertEqual(self.kinds(), [("pr_dirty", "#1"), ("pr_red", "#3"), ("review_wait", "#5")])
+
+    def test_age_is_the_time_in_the_state_not_the_head_push_time(self):
+        # The row's `since` (9 hours, the head push) is old; the loop entered `dirty` 2 minutes ago.
+        self.loop_tick([(1, "dirty", "merge_state", 2)])
+        self.assertEqual(self.kinds(), [])
 
     def test_only_the_loop_state_counts_not_the_token(self):
         # A held or queued PR that is old is not one of these kinds, whatever its token says.

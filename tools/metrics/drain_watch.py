@@ -304,6 +304,7 @@ def recent_ticks(log_dir, now, span, known_repos=()):
                                      "actor": na.get("actor"), "stop": bool(na.get("stop")),
                                      "since": parse_iso(p.get("since")), "deferred": read_deferred(p),
                                      "loop": (p.get("loop") or {}).get("state") if isinstance(p.get("loop"), dict) else None,
+                                     "loop_since": parse_iso((p.get("loop") or {}).get("since")) if isinstance(p.get("loop"), dict) else None,
                                      "required": [c for c in required if isinstance(c, str)],
                                      "stuck": stuck.get(p["number"]), "stale_hold": stale}
             rows["_base_stalled"] = base_stalled
@@ -616,8 +617,9 @@ def live_claims(runner_dir, now):
 
 def check_dwell(per_repo, runner_dir, now, sup=None):
     """PR rows the steward's own loop (the tick's `loop.state`) has read as dirty, required-red
-    or awaiting review past the bound in DWELL_BOUNDS, with no live repair claim. Reads the
-    tick only, so it adds no GitHub call. One finding per repository and kind."""
+    or awaiting review past the bound in DWELL_BOUNDS, with no live repair claim. Aged from the
+    loop's own `since` (when it entered that state), never the row's `since`, which for a dirty
+    row is the head's push time. Reads the tick only, so it adds no GitHub call. One finding per repository and kind."""
     out = []
     claims = live_claims(runner_dir, now)
     for repo, ticks in sorted(per_repo.items()):
@@ -627,7 +629,7 @@ def check_dwell(per_repo, runner_dir, now, sup=None):
         for kind, (state, bound, what) in DWELL_BOUNDS.items():
             late = []
             for pr, o in sorted((k, v) for k, v in rows.items() if isinstance(k, int)):
-                if o["loop"] != state or o["deferred"] or not o["since"] or t_last - o["since"] < bound:
+                if o["loop"] != state or o["deferred"] or not o["loop_since"] or t_last - o["loop_since"] < bound:
                     continue
                 if (repo.replace("/", "_"), pr) in claims:
                     continue
@@ -640,7 +642,7 @@ def check_dwell(per_repo, runner_dir, now, sup=None):
                 out.append(dict(kind=kind, repo=repo, lane="-", key=f"{kind}:{repo}",
                                 detail=f"{len(late)} PR(s) {what} for {int(bound.total_seconds() // 60)}m or more: "
                                        + ",".join(f"#{n}" for n in late[:5]),
-                                evidence=[f"{repo}#{n} head {rows[n]['head']} {state} since {rows[n]['since'].isoformat()}"
+                                evidence=[f"{repo}#{n} head {rows[n]['head']} {state} since {rows[n]['loop_since'].isoformat()}"
                                           for n in late[:5]]))
     return out
 
