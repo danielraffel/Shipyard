@@ -272,6 +272,13 @@ pub(super) fn owner_command<W: Write>(
             let repo = resolve_repo(repo, &config, cwd)?;
             let actions = gh_for(cwd, &config, &repo);
             let gh = run_gh(&actions);
+            if orphan_cleanup
+                && owner_registry::load(&runtime_paths.state_dir, &repo, pr)
+                    .is_some_and(|record| orphan_release_is_terminal(&record, None))
+            {
+                writeln!(stdout, "owner already released for {repo}#{pr}").map_err(io_failure)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let body = owner_registry::read_pr_body(&gh, &repo, pr)
                 .map_err(|error| CliFailure::new(1, error))?;
             let current = newest_local_or_marker(
