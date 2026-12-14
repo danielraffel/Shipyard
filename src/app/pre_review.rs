@@ -20,9 +20,6 @@ use std::time::{Duration, Instant};
 
 use crate::config::LoadedConfig;
 
-/// Reference chunk size for model review. Large diffs are sent in full so the
-/// model can review every changed file and hunk group.
-pub(super) const MODEL_PASS_MAX_LINES: usize = 400;
 const MAX_RECORDED_FINDINGS: usize = 20;
 const MAX_FINDING_CHARS: usize = 300;
 const MAX_AGENT_OUTPUT_BYTES: u64 = 1 << 20;
@@ -199,7 +196,7 @@ Do not post, edit, push, arm, enqueue, merge, or change review-verdict.";
 /// the PR metadata and comments, which do not exist before a PR does.
 pub(super) fn build_packet(brief: &str, range: &str, patch: &str) -> String {
     format!(
-        "{brief}\n\n=== PULL REQUEST DIFF (three-dot, {range}) ===\n{patch}\n=== END DIFF ===\n\n{PACKET_INSTRUCTIONS}\nReview chunks may be approximately {MODEL_PASS_MAX_LINES} changed lines, but do not omit any file or hunk.\n"
+        "{brief}\n\n=== PULL REQUEST DIFF (three-dot, {range}) ===\n{patch}\n=== END DIFF ===\n\n{PACKET_INSTRUCTIONS}\n"
     )
 }
 
@@ -858,7 +855,7 @@ mod tests {
 
     #[test]
     fn large_diff_still_reaches_the_model_and_keeps_deterministic_checks() {
-        let mut body = "x\n".repeat(MODEL_PASS_MAX_LINES + 1);
+        let mut body = "x\n".repeat(401);
         body.push_str("</invoke>\n");
         let repo = repo_with_change(&body);
         let prompt = prompt_file(repo.path());
