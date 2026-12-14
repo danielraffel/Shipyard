@@ -273,6 +273,12 @@ as `hold-condition:` lines so it can be released this way. Gotcha:
 `docs/advance.md` lands; the refusal changes nothing. Defect dequeues keep
 their own path. Full reference: `docs/advance.md`.
 
+Closing a superseded PR needs no owner override when a merged PR names it:
+`pr-close-guard` accepts a diverged PR if a merged PR on the same base has a
+`Supersedes #N` or `Replaces #N` line in its body, its merge commit is on the
+live base, and its tree holds every path the PR head changes. Put that line in
+the successor's body before closing; a label or title alone proves nothing.
+
 An issue endpoint also aliases pull requests. A PATCH to
 `repos/<owner>/<repo>/issues/<number>` with `--input -` is therefore checked
 against the pull request endpoint first: plain issues are allowed, while a
