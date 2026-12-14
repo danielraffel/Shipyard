@@ -1659,7 +1659,7 @@ writer custody before mutation.
 | Gate-minutes per merged PR, batch fullness, receipt reuse (live, read-only) | `shipyard metrics gate-cost --repo <owner/repo> --workflow <file> --gate-job <job> --since 48h --json` |
 | Ask for agent-readable runner health findings (required gates vs advisory, job denominators, store freshness) | `shipyard metrics watch --project <owner/repo or name> --since 14d [--required <check>] [--fail-on-stale] --json` |
 | Ask where a job class runs fastest and healthiest | `shipyard metrics advise --project <name> --json` |
-| Compare local vs GitHub runner timing | `shipyard metrics compare --project <name> --before 7d --after 7d --split-days-ago 7 --json` |
+| Compare runner timing before and after a change | `shipyard metrics compare --project <name> --before 7d --after 7d --split-days-ago 7 --json` |
 | Bump job priority | `shipyard bump <job_id> high` |
 | Cancel a job | `shipyard cancel <job_id>` |
 | List cloud workflows | `shipyard cloud workflows --json` |

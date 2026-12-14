@@ -67,9 +67,10 @@ On resume, Shipyard refuses to proceed when it detects drift:
   the state was written. The previous run's evidence may no longer
   satisfy the new policy.
 
-Both cases print a one-line error explaining which check failed and
-tell you to run `shipyard ship-state discard <pr>` to archive the stale
-state, or `shipyard ship --adopt-head` when the head moved on purpose.
+Both cases print a one-line error naming the stored and current values.
+Run `shipyard ship-state discard <pr>` to archive the stale state. When
+only the head moved on purpose, `shipyard ship --adopt-head` adopts it; the
+head-drift message suggests that flag, and it does not get past policy drift.
 
 ## Inspecting ship state
 
