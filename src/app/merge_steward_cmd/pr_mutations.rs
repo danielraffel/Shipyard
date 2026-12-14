@@ -1326,6 +1326,20 @@ fn same_head_enqueue_refusal(
                     }
                 }
             }
+            // The failure breaker counts every same-head ejection under its
+            // failure signature, after the flake class read its merge group. See
+            // `flake_requeue::breaker`.
+            let counted = super::flake_requeue::breaker::record_ejection(
+                context.ejection_guards.flake_requeue.mode,
+                &mut ledger.flake_requeue,
+                &context.observation.repo,
+                pr.fact.number,
+                &pr.fact.head_sha,
+                at.as_deref(),
+                verdict.as_ref(),
+                &|group: &str| group_members(context, pr.fact.number, group),
+                chrono::Utc::now(),
+            );
             if let Some(ejection) = context
                 .approval_blockers
                 .borrow_mut()
@@ -1336,6 +1350,16 @@ fn same_head_enqueue_refusal(
                 ejection.retry.clone_from(&retry);
             }
             if retry.as_ref().is_some_and(|retry| retry.allowed) {
+                // Shadow: report a re-enqueue an open breaker would block.
+                if let Some(counted) = &counted {
+                    super::flake_requeue::breaker::shadow_requeue(
+                        &mut ledger.flake_requeue,
+                        &context.observation.repo,
+                        pr.fact.number,
+                        &pr.fact.head_sha,
+                        counted,
+                    );
+                }
                 // A clamp written since the pass started stops the re-enqueue.
                 if context
                     .autonomy
@@ -1360,6 +1384,56 @@ fn same_head_enqueue_refusal(
             .refusal(pr.fact.number, &pr.fact.head_sha)
             .unwrap_or_else(|| "merge-queue state refused enqueue".to_owned())),
     })
+}
+
+/// The pull requests in the ejecting merge group's queue-merge chain: the
+/// commits the group holds beyond the base branch, by their messages.
+fn group_members(
+    context: &MutationApplyContext<'_>,
+    pr: u64,
+    group: &str,
+) -> Result<Vec<u64>, String> {
+    let raw = context
+        .actions
+        .run_gh(&[
+            "api".to_owned(),
+            format!(
+                "repos/{}/compare/{}...{group}?per_page=100",
+                context.observation.repo, context.observation.base
+            ),
+        ])
+        .map_err(|error| error.to_string())?;
+    let value = serde_json::from_str::<Value>(&raw)
+        .map_err(|error| format!("the merge group's commits were not JSON: {error}"))?;
+    let commits = value
+        .get("commits")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "the merge group's commits were not listed".to_owned())?;
+    let total = value.get("total_commits").and_then(Value::as_u64);
+    if total != Some(commits.len() as u64) {
+        return Err("the merge group's commit list was truncated".to_owned());
+    }
+    // Walk the queue-merge chain along first parents only: a merge
+    // commit's second parent carries the pull request's own commits.
+    let by_sha = commits
+        .iter()
+        .filter_map(|commit| Some((commit.get("sha")?.as_str()?, commit)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut messages = Vec::new();
+    let mut at = commits
+        .last()
+        .and_then(|commit| commit.get("sha")?.as_str());
+    while let Some(commit) = at.and_then(|sha| by_sha.get(sha)) {
+        messages.push(
+            commit
+                .pointer("/commit/message")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+        at = commit.pointer("/parents/0/sha").and_then(Value::as_str);
+    }
+    super::flake_requeue::members_from_messages(messages, pr)
+        .ok_or_else(|| "the merge group's chain does not name this pull request".to_owned())
 }
 
 /// The flake class's reading of one refused same-head ejection
@@ -1398,51 +1472,7 @@ fn flake_requeue_verdict(
             &value, check, app_id,
         ))
     };
-    // The pull requests in the ejecting merge group's queue-merge chain: the
-    // commits the group holds beyond the base branch, by their messages.
-    let members = |group: &str| -> Result<Vec<u64>, String> {
-        let raw = context
-            .actions
-            .run_gh(&[
-                "api".to_owned(),
-                format!(
-                    "repos/{}/compare/{}...{group}?per_page=100",
-                    context.observation.repo, context.observation.base
-                ),
-            ])
-            .map_err(|error| error.to_string())?;
-        let value = serde_json::from_str::<Value>(&raw)
-            .map_err(|error| format!("the merge group's commits were not JSON: {error}"))?;
-        let commits = value
-            .get("commits")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "the merge group's commits were not listed".to_owned())?;
-        let total = value.get("total_commits").and_then(Value::as_u64);
-        if total != Some(commits.len() as u64) {
-            return Err("the merge group's commit list was truncated".to_owned());
-        }
-        // Walk the queue-merge chain along first parents only: a merge
-        // commit's second parent carries the pull request's own commits.
-        let by_sha = commits
-            .iter()
-            .filter_map(|commit| Some((commit.get("sha")?.as_str()?, commit)))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let mut messages = Vec::new();
-        let mut at = commits
-            .last()
-            .and_then(|commit| commit.get("sha")?.as_str());
-        while let Some(commit) = at.and_then(|sha| by_sha.get(sha)) {
-            messages.push(
-                commit
-                    .pointer("/commit/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            );
-            at = commit.pointer("/parents/0/sha").and_then(Value::as_str);
-        }
-        super::flake_requeue::members_from_messages(messages, pr.fact.number)
-            .ok_or_else(|| "the merge group's chain does not name this pull request".to_owned())
-    };
+    let members = |group: &str| group_members(context, pr.fact.number, group);
     super::flake_requeue::consider(
         &super::flake_requeue::Ejection {
             members: &members,
