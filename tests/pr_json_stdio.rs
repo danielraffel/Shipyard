@@ -303,8 +303,14 @@ fn pr_json_reports_a_pr_create_failure_after_the_branch_was_pushed() {
         created,
         pushed,
     } = run_pr(PrScenario::PrCreateFailure);
-    assert!(pushed, "expected the fixture branch to reach the local remote");
-    assert!(created, "the fixture should record the attempted PR creation");
+    assert!(
+        pushed,
+        "expected the fixture branch to reach the local remote"
+    );
+    assert!(
+        created,
+        "the fixture should record the attempted PR creation"
+    );
     let stderr = String::from_utf8(output.stderr).expect("UTF-8 stderr");
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(

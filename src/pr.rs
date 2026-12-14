@@ -760,7 +760,10 @@ pub fn create_pr(
     if !output.status.success() {
         let message = stderr_or_stdout(&output);
         let message = if message.is_empty() {
-            format!("process exited with status {} and produced no diagnostic", output.status)
+            format!(
+                "process exited with status {} and produced no diagnostic",
+                output.status
+            )
         } else {
             message
         };
