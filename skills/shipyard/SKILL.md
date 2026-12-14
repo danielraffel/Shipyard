@@ -2405,6 +2405,13 @@ a missing manifest, is refused. The installer also writes the `sy` alias as a
 relative link, because the update stages into a temporary directory that is
 renamed into place.
 
+`ghapp` never puts the App token in an environment variable: any process of
+the same user can read another's environment while it runs. Native gh and the
+guards it spawns get `GH_CONFIG_DIR`, a private per-call directory (0700) whose
+`hosts.yml` (0600) holds the token and which is removed when the wrapper exits.
+A script that needs the raw value asks `"$GHAPP_REAL_GH" auth token`; do not
+add an exported `GH_TOKEN` back to the wrapper.
+
 Machine-global `token_command[0]` must name the stable public `ghapp`
 trampoline, not a path inside `auth-generations`. To repair a v0.137-era direct
 generation binding, run `shipyard auth helper-argv --wrapper <public-ghapp>

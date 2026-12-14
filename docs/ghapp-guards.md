@@ -1056,10 +1056,14 @@ shell:
   itself, usually installed under `~/.local/bin`, is **not** on it, and neither
   is a shell function or alias. An attributor that shells out to a bare `ghapp`
   fails with "not found" here even though the same command works interactively.
-- `GHAPP_REAL_GH` names the real `gh` binary, `GH_TOKEN` holds the App token
-  the wrapper minted for the command being guarded, and `GH_REPO` is bound to
-  the pull request's repository. `"$GHAPP_REAL_GH" api ...` makes a read under
-  the same identity the guard used.
+- `GHAPP_REAL_GH` names the real `gh` binary, `GH_CONFIG_DIR` points at a
+  private directory holding the App token the wrapper minted for the command
+  being guarded, and `GH_REPO` is bound to the pull request's repository.
+  `"$GHAPP_REAL_GH" api ...` makes a read under the same identity the guard
+  used. The token is deliberately not in `GH_TOKEN`: an environment variable
+  can be read by any process of the same user for as long as the command runs.
+  The directory is removed when the wrapper exits; an attributor that needs the
+  raw value runs `"$GHAPP_REAL_GH" auth token`.
 
 A non-zero exit, or a verdict that is not JSON, refuses with the last few lines
 of the attributor's stderr (control characters removed) in the message, so a

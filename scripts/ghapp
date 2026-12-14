@@ -2944,7 +2944,40 @@ if [[ "$ghapp_stamp_check" == 1 ]]; then
         ghapp_stamp_reason ghapp_answered ghapp_stamp_deadline
 fi
 
-export GH_TOKEN="$token"
+# The App token never goes into an environment variable: any process of the
+# same user can read another process's environment (KERN_PROCARGS2 on macOS,
+# /proc/<pid>/environ on Linux) for as long as it runs. Native gh gets it
+# through a hosts.yml (mode 0600) in a private per-call config directory
+# (mode 0700), which is removed when this wrapper exits, and which gh reads
+# ahead of the login keychain. HOME is left alone so git and ssh still work.
+ghapp_gh_config_dir="$(/usr/bin/mktemp -d /tmp/shipyard-ghapp-gh.XXXXXX)"
+/bin/chmod 700 "$ghapp_gh_config_dir"
+ghapp_gh_config_cleanup() {
+    if [[ -n "${ghapp_gh_config_dir:-}" && \
+          "$ghapp_gh_config_dir" == /tmp/shipyard-ghapp-gh.* && \
+          -d "$ghapp_gh_config_dir" && ! -L "$ghapp_gh_config_dir" ]]; then
+        /bin/rm -rf -- "$ghapp_gh_config_dir"
+    fi
+}
+# This replaces any EXIT trap set earlier, so it also runs the release-upload
+# stage cleanup when that path armed one.
+ghapp_exit_cleanup() {
+    ghapp_gh_config_cleanup
+    if declare -F cleanup_release_upload_stage >/dev/null; then
+        cleanup_release_upload_stage
+    fi
+}
+trap ghapp_exit_cleanup EXIT
+(
+    umask 077
+    # printf is a shell builtin, so the token never appears in an argv.
+    printf 'github.com:\n    oauth_token: %s\n    git_protocol: ssh\n' "$token" \
+        >"$ghapp_gh_config_dir/hosts.yml"
+) || {
+    echo "ghapp: cannot write the private gh credential file" >&2
+    exit 1
+}
+export GH_CONFIG_DIR="$ghapp_gh_config_dir"
 unset token
 
 # Output that can carry terminal escape sequences is printed with them
@@ -3216,7 +3249,7 @@ unset ghapp_create_head ghapp_create_base ghapp_create_dry
 if [[ "$ghapp_register_owner" == 1 && ( "${1:-}" != "api" || "$ghapp_stderr_open" == 0 ) ]]; then
     ghapp_create_out="$(/usr/bin/mktemp /tmp/shipyard-ghapp-create.XXXXXX)"
     ghapp_create_child=""
-    trap '/bin/rm -f -- "$ghapp_create_out"' EXIT
+    trap '/bin/rm -f -- "$ghapp_create_out"; ghapp_gh_config_cleanup' EXIT
     # gh runs as a child here rather than replacing this shell, so a caller's
     # timeout (INT/TERM/HUP) must still reach it: a cancelled create must not
     # go on to open the pull request.
@@ -3256,10 +3289,29 @@ fi
 
 if [[ "${1:-}" != "api" || "$ghapp_stderr_open" == 0 ]]; then
     if [[ "$ghapp_sanitize" != 1 ]]; then
-        exec "$gh_binary" "$@"
+        # gh runs as a child rather than replacing this shell, so the private
+        # credential directory is removed when it finishes. INT/TERM/HUP are
+        # forwarded to it.
+        ghapp_native_child=""
+        for ghapp_native_signal in INT TERM HUP; do
+            trap 'if [[ -n "$ghapp_native_child" ]]; then kill -'"$ghapp_native_signal"' "$ghapp_native_child" 2>/dev/null || true; fi' "$ghapp_native_signal"
+        done
+        set +e
+        "$gh_binary" "$@" 0<&0 &
+        ghapp_native_child=$!
+        while :; do
+            wait "$ghapp_native_child"
+            ghapp_status=$?
+            if kill -0 "$ghapp_native_child" 2>/dev/null; then
+                continue
+            fi
+            break
+        done
+        set -e
+        exit "$ghapp_status"
     fi
     ghapp_stdout_capture="$(/usr/bin/mktemp /tmp/shipyard-ghapp-stdout.XXXXXX)"
-    trap '/bin/rm -f -- "$ghapp_stdout_capture"' EXIT
+    trap '/bin/rm -f -- "$ghapp_stdout_capture"; ghapp_gh_config_cleanup' EXIT
     set +e
     "$gh_binary" "$@" >"$ghapp_stdout_capture"
     ghapp_status=$?
@@ -3289,6 +3341,7 @@ api_stdout_capture="$(/usr/bin/mktemp /tmp/shipyard-ghapp-stdout.XXXXXX)"
 api_child=""
 api_cleanup() {
     /bin/rm -f -- "$api_stderr_capture" "$api_stdout_capture"
+    ghapp_gh_config_cleanup
 }
 api_forward() {
     if [[ -n "$api_child" ]]; then

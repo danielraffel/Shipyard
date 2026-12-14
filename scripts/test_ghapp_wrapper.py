@@ -149,7 +149,7 @@ class GhappWrapperTests(unittest.TestCase):
         )
         self.gh.write_text(
             "#!/bin/sh\n"
-            "[ \"${GH_TOKEN:-${GH_ENTERPRISE_TOKEN:-}}\" = ghs_private_fixture ] || exit 92\n"
+            "[ \"$(/usr/bin/sed -n 's/^ *oauth_token: //p' \"${GH_CONFIG_DIR:-/nonexistent}/hosts.yml\" 2>/dev/null)\" = ghs_private_fixture ] || exit 92\n"
             "printf '%s\\n' \"$*\" > \"$GH_LOG\"\n"
             "printf '%s|%s|%s|%s\\n' \"${GH_HOST:-}\" \"${GH_TOKEN:-}\" \"${GH_ENTERPRISE_TOKEN:-}\" \"${GH_REPO:-}\" > \"$GH_ENV_LOG\"\n"
             "printf 'ok\\n'\n",
@@ -633,6 +633,79 @@ class GhappWrapperTests(unittest.TestCase):
         self.assertNotIn("--cache-dir", helper_args)
         self.assertIn("--repo danielraffel/Shipyard", helper_args)
 
+    def test_app_token_is_never_in_a_process_environment(self) -> None:
+        # While native gh runs, another process of the same user can read its
+        # environment. The fixture is a non-system interpreter (macOS hides the
+        # environment of system binaries, which would blind this test) and has
+        # its own environment read from outside by ps, as such a process would.
+        # The token must not be in it; it reaches gh through a private config
+        # directory that is gone afterwards. The canary proves the instrument
+        # can see an environment variable at all.
+        dump = self.root / "gh-observed.json"
+        self.gh.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, subprocess, sys\n"
+            "config = os.environ.get('GH_CONFIG_DIR', '')\n"
+            "hosts = os.path.join(config, 'hosts.yml')\n"
+            "def mode(path):\n"
+            "    return oct(os.stat(path).st_mode & 0o777) if os.path.exists(path) else None\n"
+            "def observed(pid):\n"
+            "    proc = f'/proc/{pid}/environ'\n"
+            "    if os.path.exists(proc):\n"
+            "        return open(proc, 'rb').read().replace(b'\\0', b'\\n').decode()\n"
+            "    return subprocess.run(['/bin/ps', '-Eww', '-o', 'command=', '-p', str(pid)],\n"
+            "                          capture_output=True, text=True).stdout\n"
+            "state = {\n"
+            "    'config': config, 'dir_mode': mode(config), 'file_mode': mode(hosts),\n"
+            "    'file': open(hosts).read() if os.path.exists(hosts) else '',\n"
+            "    'environ': observed(os.getpid()),\n"
+            "}\n"
+            "json.dump(state, open(os.environ['GH_DUMP'], 'w'))\n"
+            "print('ok')\n",
+            encoding="utf-8",
+        )
+        self.gh.chmod(0o755)
+        self.environment["GH_DUMP"] = str(dump)
+        self.environment["GH_REPO"] = "owner/repo"
+        self.environment["APP_TOKEN_TEST_CANARY"] = "canary_value_7f3a"
+        endpoint = "repos/o/r/issues/5/comments"
+        cases = [
+            ["api", endpoint],
+            ["api", "graphql", "-f", "query=query{viewer{login}}"],
+            ["pr", "view", "7", "--repo", "danielraffel/Shipyard"],
+            ["run", "view", "5", "--log-failed", "--repo", "owner/repo"],
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                dump.unlink(missing_ok=True)
+                result = self.run_wrapper(*args, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                state = json.loads(dump.read_text(encoding="utf-8"))
+                self.assertIn("canary_value_7f3a", state["environ"])
+                self.assertNotIn("ghs_private_fixture", state["environ"])
+                self.assertIn("ghs_private_fixture", state["file"])
+                self.assertEqual(state["dir_mode"], "0o700")
+                self.assertEqual(state["file_mode"], "0o600")
+                self.assertFalse(
+                    Path(state["config"]).exists(), "credential directory must be removed"
+                )
+
+    def test_refused_request_leaves_no_credential_file_behind(self) -> None:
+        # A guard refusal exits after the token is written for gh; the private
+        # directory must go with the wrapper, not wait for a gh run.
+        (self.root / "guards" / "pr-close-guard").write_text(
+            "#!/bin/sh\nexit 1\n", encoding="utf-8"
+        )
+        result = self.run_wrapper("pr", "view", "7", "--repo", "danielraffel/Shipyard")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.helper_log.exists(), "the token was minted")
+        self.assertFalse(self.gh_log.exists(), "gh must not run")
+        leftovers = [
+            hosts for hosts in Path("/tmp").glob("shipyard-ghapp-gh.*/hosts.yml")
+            if "ghs_private_fixture" in hosts.read_text(encoding="utf-8")
+        ]
+        self.assertEqual(leftovers, [])
+
     def test_api_help_runs_without_inputs_or_app_token(self) -> None:
         self.gh.write_text(
             f"#!{sys.executable}\n"
@@ -646,7 +719,9 @@ class GhappWrapperTests(unittest.TestCase):
             "for arg in sys.argv[2:]:\n"
             "    if arg in ('--paginate=invalid', '--help=TrUe', '--help='):\n"
             "        sys.exit('invalid boolean: ' + arg)\n"
-            "print('API help' if not tokens else 'authenticated API')\n",
+            "cfg = os.path.join(os.environ.get('GH_CONFIG_DIR', ''), 'hosts.yml')\n"
+            "has_token = os.path.isfile(cfg) and 'ghs_private_fixture' in open(cfg).read()\n"
+            "print('authenticated API' if has_token or tokens else 'API help')\n",
             encoding="utf-8",
         )
         self.environment.update(dict.fromkeys(
@@ -684,7 +759,7 @@ class GhappWrapperTests(unittest.TestCase):
                 self.assertEqual(self.helper_log.exists(), authenticated)
                 if authenticated:
                     self.assertTrue(self.guard_log.exists())
-                    self.assertEqual(tokens, {"GH_TOKEN": "ghs_private_fixture"})
+                    self.assertEqual(tokens, {})
                     self.assertEqual(result.stdout, "authenticated API\n")
                 else:
                     self.assertFalse(self.guard_log.exists())
@@ -818,7 +893,7 @@ class GhappWrapperTests(unittest.TestCase):
         help_text = "--allow-escape-sequences" if knows_flag else "--jq"
         self.gh.write_text(
             "#!/bin/sh\n"
-            "[ \"${GH_TOKEN:-}\" = ghs_private_fixture ] || exit 92\n"
+            "[ \"$(/usr/bin/sed -n 's/^ *oauth_token: //p' \"${GH_CONFIG_DIR:-/nonexistent}/hosts.yml\" 2>/dev/null)\" = ghs_private_fixture ] || exit 92\n"
             # Like native gh, the help keeps writing after the matching line,
             # far past a pipe buffer: a reader that stops at the first match
             # makes this writer die of SIGPIPE.
@@ -2892,7 +2967,7 @@ class GhappWrapperTests(unittest.TestCase):
         guard = guards / "merge-guard"
         guard.write_text(
             "#!/bin/sh\n"
-            "[ \"${GH_TOKEN:-}\" = ghs_private_fixture ] || exit 0\n"
+            "[ \"$(/usr/bin/sed -n 's/^ *oauth_token: //p' \"${GH_CONFIG_DIR:-/nonexistent}/hosts.yml\" 2>/dev/null)\" = ghs_private_fixture ] || exit 0\n"
             "[ \"${MERGE_GUARD_GH:-}\" = \"$GH_EXPECTED\" ] || exit 0\n"
             "exit 73\n",
             encoding="utf-8",
@@ -2921,7 +2996,7 @@ class GhappWrapperTests(unittest.TestCase):
         guard = guards / "pr-close-guard"
         guard.write_text(
             "#!/bin/sh\n"
-            "[ \"${GH_TOKEN:-}\" = ghs_private_fixture ] || exit 0\n"
+            "[ \"$(/usr/bin/sed -n 's/^ *oauth_token: //p' \"${GH_CONFIG_DIR:-/nonexistent}/hosts.yml\" 2>/dev/null)\" = ghs_private_fixture ] || exit 0\n"
             "[ \"${GHAPP_REAL_GH:-}\" = \"$GH_EXPECTED\" ] || exit 0\n"
             "exit 74\n",
             encoding="utf-8",
@@ -2954,7 +3029,7 @@ class GhappWrapperTests(unittest.TestCase):
         guard = guards / "queue-removal-guard"
         guard.write_text(
             "#!/bin/sh\n"
-            "[ \"${GH_TOKEN:-}\" = ghs_private_fixture ] || exit 0\n"
+            "[ \"$(/usr/bin/sed -n 's/^ *oauth_token: //p' \"${GH_CONFIG_DIR:-/nonexistent}/hosts.yml\" 2>/dev/null)\" = ghs_private_fixture ] || exit 0\n"
             "[ \"${GHAPP_REAL_GH:-}\" = \"$GH_EXPECTED\" ] || exit 0\n"
             "exit 75\n",
             encoding="utf-8",
@@ -2974,7 +3049,7 @@ class GhappWrapperTests(unittest.TestCase):
         guard = guards / "queue-arm-guard"
         guard.write_text(
             "#!/bin/sh\n"
-            "[ \"${GH_TOKEN:-}\" = ghs_private_fixture ] || exit 0\n"
+            "[ \"$(/usr/bin/sed -n 's/^ *oauth_token: //p' \"${GH_CONFIG_DIR:-/nonexistent}/hosts.yml\" 2>/dev/null)\" = ghs_private_fixture ] || exit 0\n"
             "[ \"${GHAPP_REAL_GH:-}\" = \"$GH_EXPECTED\" ] || exit 0\n"
             "exit 76\n",
             encoding="utf-8",
@@ -3200,7 +3275,7 @@ class GhappWrapperTests(unittest.TestCase):
         guard = guards / "branch-refresh-guard"
         guard.write_text(
             "#!/bin/sh\n"
-            "[ \"${GH_TOKEN:-}\" = ghs_private_fixture ] || exit 0\n"
+            "[ \"$(/usr/bin/sed -n 's/^ *oauth_token: //p' \"${GH_CONFIG_DIR:-/nonexistent}/hosts.yml\" 2>/dev/null)\" = ghs_private_fixture ] || exit 0\n"
             "[ \"${GHAPP_REAL_GH:-}\" = \"$GH_EXPECTED\" ] || exit 0\n"
             "exit 77\n",
             encoding="utf-8",
@@ -3682,7 +3757,7 @@ class GhappWrapperTests(unittest.TestCase):
     def fail_gh_with(self, stderr: str, code: int) -> None:
         self.gh.write_text(
             "#!/bin/sh\n"
-            "[ \"${GH_TOKEN:-}\" = ghs_private_fixture ] || exit 92\n"
+            "[ \"$(/usr/bin/sed -n 's/^ *oauth_token: //p' \"${GH_CONFIG_DIR:-/nonexistent}/hosts.yml\" 2>/dev/null)\" = ghs_private_fixture ] || exit 92\n"
             "printf '%s\\n' \"$*\" > \"$GH_LOG\"\n"
             "printf 'partial-stdout\\n'\n"
             f"printf '%s\\n' '{stderr}' >&2\n"
@@ -3912,7 +3987,7 @@ class GhappWrapperTests(unittest.TestCase):
         body = self.root / "stdin-seen"
         self.gh.write_text(
             "#!/bin/sh\n"
-            "[ \"${GH_TOKEN:-}\" = ghs_private_fixture ] || exit 92\n"
+            "[ \"$(/usr/bin/sed -n 's/^ *oauth_token: //p' \"${GH_CONFIG_DIR:-/nonexistent}/hosts.yml\" 2>/dev/null)\" = ghs_private_fixture ] || exit 92\n"
             "printf '%s\\n' \"$*\" > \"$GH_LOG\"\n"
             f"cat > '{body}'\n",
             encoding="utf-8",
@@ -3938,7 +4013,7 @@ class GhappWrapperTests(unittest.TestCase):
         capture_log = self.root / "gh-stderr-path"
         self.gh.write_text(
             "#!/bin/bash\n"
-            "[ \"${GH_TOKEN:-}\" = ghs_private_fixture ] || exit 92\n"
+            "[ \"$(/usr/bin/sed -n 's/^ *oauth_token: //p' \"${GH_CONFIG_DIR:-/nonexistent}/hosts.yml\" 2>/dev/null)\" = ghs_private_fixture ] || exit 92\n"
             # Linux exposes the stderr target under /proc; macOS needs lsof.
             f"if [ -e /proc/$$/fd/2 ]; then readlink /proc/$$/fd/2; "
             f"else /usr/sbin/lsof -a -p $$ -d 2 -Fn | sed -n 's/^n//p'; fi > '{capture_log}'\n"
@@ -3975,7 +4050,7 @@ class GhappWrapperTests(unittest.TestCase):
         body = '{"message":"Not Found","status":"404"}'
         self.gh.write_text(
             "#!/bin/sh\n"
-            "[ \"${GH_TOKEN:-}\" = ghs_private_fixture ] || exit 92\n"
+            "[ \"$(/usr/bin/sed -n 's/^ *oauth_token: //p' \"${GH_CONFIG_DIR:-/nonexistent}/hosts.yml\" 2>/dev/null)\" = ghs_private_fixture ] || exit 92\n"
             f"printf '%s\\n' '{body}'\n"
             "printf 'gh: Not Found (HTTP 404)\\n' >&2\n"
             "exit 1\n",
@@ -3994,7 +4069,7 @@ class GhappWrapperTests(unittest.TestCase):
         body = '{"number":7}'
         self.gh.write_text(
             "#!/bin/sh\n"
-            "[ \"${GH_TOKEN:-}\" = ghs_private_fixture ] || exit 92\n"
+            "[ \"$(/usr/bin/sed -n 's/^ *oauth_token: //p' \"${GH_CONFIG_DIR:-/nonexistent}/hosts.yml\" 2>/dev/null)\" = ghs_private_fixture ] || exit 92\n"
             f"printf '%s\\n' '{body}'\n"
             "exit 0\n",
             encoding="utf-8",
