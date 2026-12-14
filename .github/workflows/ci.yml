@@ -85,6 +85,9 @@ jobs:
       matrix: ${{ fromJSON(needs.resolve-runners.outputs.matrix_json) }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          # The size gate diffs against the merge base with main.
+          fetch-depth: 0
 
       - name: Read Rust toolchain
         id: rust-toolchain
@@ -115,6 +118,13 @@ jobs:
           # Its macOS save hook invokes interactive `sudo purge`, which can
           # strand a self-hosted runner indefinitely.
           save-if: ${{ github.ref == 'refs/heads/main' && runner.os != 'macOS' }}
+
+      - name: Enforce pull request size
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          cargo run --quiet --locked --bin shipyard -- pr-size --base main
 
       - name: Check formatting
         run: cargo fmt --all --check

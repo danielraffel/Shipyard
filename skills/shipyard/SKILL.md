@@ -54,6 +54,8 @@ and both full object IDs. Check the pushed head separately for formal
 reviews. The read-only command exits 1 while any finding remains open, or 2
 when the evidence is unreadable or the expected comment is unavailable.
 
+Human-readable `shipyard diagnose` output includes a lane severity line: `STOP-THE-LINE owner=release P0` is reserved for required code failures on jobs that all ran on the configured base branch, including omitted required checks; pull-request, merge-queue, empty-branch, advisory, infrastructure, interrupted, and stale-base cases use `FIX-IN-PARALLEL owner=steward backlog`.
+
 After merging the base into a PR branch, run `shipyard merge-check` (local,
 read-only) before pushing: `shipyard merge-check --base origin/main` with
 `HEAD` the merge commit. For each file the merge changed relative to the base
@@ -7164,6 +7166,14 @@ state directory a test injects with `with_test_state_dir`, so a test that takes
 a lease does not wait on the real queue lock. A test that spawns a probe sets
 both `HOME` and `SHIPYARD_TEST_HOME`, because the guards directory follows the
 test home when one is set.
+
+## `cargo run` in CI needs `--bin shipyard`
+
+The package builds two binaries (`shipyard` and `shipyard-workstream-provider`) and sets no
+`default-run`, so a bare `cargo run -- <args>` exits 101 with "could not determine which binary
+to run". The pull-request size step in `.github/workflows/ci.yml` therefore runs
+`cargo run --quiet --locked --bin shipyard -- pr-size --base main`; any new CI step that runs the
+CLI through cargo must name the binary the same way.
 
 # Fleet sessions: `shipyard session` and `fleet-report --sessions`
 
