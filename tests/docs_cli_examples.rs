@@ -414,8 +414,7 @@ fn check(tree: &mut Tree, invocation: &str) -> Option<String> {
             // A bare `-` (stdin) and a complete negative number are values;
             // anything else is an option cluster and every character of it
             // is validated below.
-            let numeric =
-                !cluster.is_empty() && cluster.parse::<f64>().is_ok_and(|value| value.is_finite());
+            let numeric = !cluster.is_empty() && cluster.parse::<f64>().is_ok_and(f64::is_finite);
             if !cluster.is_empty() && !numeric {
                 shorts.push(cluster);
             }
@@ -639,16 +638,12 @@ fn inline_spans(text: &str) -> (Vec<String>, bool) {
                 j += 1;
             }
         }
-        match close {
-            Some(close) => {
-                spans.push(chars[i..close].iter().collect());
-                i = close + width;
-            }
-            None => {
-                unclosed = true;
-                break;
-            }
-        }
+        let Some(close) = close else {
+            unclosed = true;
+            break;
+        };
+        spans.push(chars[i..close].iter().collect());
+        i = close + width;
     }
     (spans, unclosed)
 }
