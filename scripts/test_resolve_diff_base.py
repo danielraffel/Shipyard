@@ -108,6 +108,17 @@ class DispatchedRunBaseTests(unittest.TestCase):
             resolve_diff_base.resolve("workflow_dispatch", "", "no-such-branch",
                                       cwd=str(self.work))
 
+    def test_pre_push_hook_uses_the_merge_base_for_default_gate_diff(self) -> None:
+        hook = (SCRIPTS.parent / ".githooks" / "pre-push").read_text(encoding="utf-8")
+        self.assertIn('RDB="$ROOT/scripts/resolve_diff_base.py"', hook)
+        self.assertIn('BASE="$($PYTHON "$RDB" --event pre_push 2>/dev/null)"', hook)
+        self.assertIn('SIZE_BASE="${SHIPYARD_PREPUSH_BASE:-origin/main}"', hook)
+
+        base = resolve_diff_base.resolve("pre_push", "", "main", cwd=str(self.work))
+        self.assertEqual(base, self.cut)
+        result = self.version_check(base)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
