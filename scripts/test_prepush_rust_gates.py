@@ -44,6 +44,7 @@ def provision(
     toolchains: str = PINNED_LIST,
     fmt_status: int = 0,
     clippy_status: int = 0,
+    size_status: int = 0,
     rustc_is_proxy: bool = True,
     rustc_proxy_kind: str = "symlink",
 ) -> dict[str, str]:
@@ -86,6 +87,16 @@ def provision(
         encoding="utf-8",
     )
     cargo.chmod(0o755)
+    shipyard = cargo_bin / "shipyard"
+    shipyard.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = pr-size ]; then\n"
+        f"  exit {size_status}\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    shipyard.chmod(0o755)
     # Keep the fixture hermetic: a host rustup/rustc elsewhere on PATH would
     # mask the missing or non-executable proxy we are trying to exercise.
     system_path = os.pathsep.join((str(Path(sys.executable).parent), "/usr/bin", "/bin"))
@@ -168,6 +179,12 @@ class PrePushRustGateTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("cargo fmt --check failed", proc.stderr)
         self.assertNotIn("is not installed", proc.stderr)
+
+    def test_an_oversize_pr_refuses_before_other_push_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proc = run_hook(provision(Path(td), size_status=1))
+        self.assertNotEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("PR size gate failed: push refused", proc.stderr)
 
     def test_real_clippy_failure_refuses(self) -> None:
         with tempfile.TemporaryDirectory() as td, PlantedSourceChange():

@@ -116,6 +116,12 @@ jobs:
           # strand a self-hosted runner indefinitely.
           save-if: ${{ github.ref == 'refs/heads/main' && runner.os != 'macOS' }}
 
+      - name: Enforce pull request size
+        shell: bash
+        run: |
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          cargo run --quiet --locked -- pr-size --base main
+
       - name: Check formatting
         run: cargo fmt --all --check
 
