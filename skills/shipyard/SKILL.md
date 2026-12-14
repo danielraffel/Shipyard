@@ -6057,7 +6057,10 @@ about 1.5 MiB of stack in one frame and calls `RunnerCommand`'s, which takes
 about 1 MiB more, so a parse needs more than a 2 MiB test worker. The test-only
 inherent `Cli::parse_from` and `Cli::try_parse_from` parse on an 8 MiB thread;
 calling `<Cli as Parser>::parse_from` directly in a test bypasses that and
-overflows when `RUST_MIN_STACK` is unset. To find a frame like this, read the
+overflows when `RUST_MIN_STACK` is unset. Both wrappers must stay `pub(super)`: a
+private one is skipped, without an error, by a caller in another module that
+also imports `clap::Parser`, which then runs clap's own method on the test
+worker. To find a frame like this, read the
 prologues: `xcrun objdump -d` the test binary and look for
 `sub x9, sp, #N, lsl #12` (a stack-probe loop) at the top of a function.
 

@@ -47,7 +47,11 @@ impl Cli {
     /// takes about 1.5 MiB of stack in one frame and calls `RunnerCommand`'s,
     /// which takes about 1 MiB more, so a parse needs more than the 2 MiB a
     /// test worker gets.
-    fn try_parse_from<I, T>(arguments: I) -> Result<Self, clap::Error>
+    ///
+    /// Visible to the rest of `app`: a test that calls `Cli::try_parse_from`
+    /// from another module would otherwise resolve to clap's own method, which
+    /// parses on the calling thread and overflows a default test worker.
+    pub(super) fn try_parse_from<I, T>(arguments: I) -> Result<Self, clap::Error>
     where
         I: IntoIterator<Item = T>,
         T: Into<OsString>,
