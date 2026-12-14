@@ -273,6 +273,12 @@ as `hold-condition:` lines so it can be released this way. Gotcha:
 `docs/advance.md` lands; the refusal changes nothing. Defect dequeues keep
 their own path. Full reference: `docs/advance.md`.
 
+An issue endpoint also aliases pull requests. A PATCH to
+`repos/<owner>/<repo>/issues/<number>` with `--input -` is therefore checked
+against the pull request endpoint first: plain issues are allowed, while a
+pull request alias remains guarded. A PATCH to `pulls/<number>` with stdin is
+still refused because its body cannot be inspected before `gh` receives it.
+
 ## Structured holds lift themselves: `shipyard hold`
 
 Do not place a `shipyard:hold` by hand when you know what ends it. `shipyard
