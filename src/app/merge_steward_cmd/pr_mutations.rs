@@ -59,7 +59,7 @@ pub(super) fn mutate_pr_with_recovery(
     // changes. Checked on the census head before any read, and again on the
     // live head below. See `defect_fix_removals`.
     if matches!(decision, StewardDecision::ArmMergeQueue)
-        && let Some(token) = defect_fix_block(context, pr)
+        && let Some(token) = defect_fix_block(context, pr, ledger)
     {
         return (Some(token), None);
     }
@@ -110,7 +110,7 @@ pub(super) fn mutate_pr_with_recovery(
     }
     let pr = &live_pr;
     if matches!(decision, StewardDecision::ArmMergeQueue)
-        && let Some(refused) = defect_fix_refusal_live(context, pr)
+        && let Some(refused) = defect_fix_refusal_live(context, pr, ledger)
     {
         return refused;
     }
@@ -155,8 +155,9 @@ pub(super) fn mutate_pr_with_recovery(
 pub(super) fn defect_fix_refusal_live(
     context: &MutationApplyContext<'_>,
     pr: &ObservedPr,
+    ledger: &StewardLedger,
 ) -> Option<(Option<String>, Option<String>)> {
-    if let Some(token) = defect_fix_block(context, pr) {
+    if let Some(token) = defect_fix_block(context, pr, ledger) {
         return Some((Some(token), None));
     }
     let reading = context
@@ -182,12 +183,21 @@ pub(super) fn defect_fix_refusal_live(
     }
 }
 
-/// The `defect_fix_removed:<reason>` token when this pass's removal ledger
-/// holds a `defect-fix` removal of `pr`'s exact head.
-fn defect_fix_block(context: &MutationApplyContext<'_>, pr: &ObservedPr) -> Option<String> {
+/// The admission refusal for a removal or unresolved intent at the PR's exact head.
+fn defect_fix_block(
+    context: &MutationApplyContext<'_>,
+    pr: &ObservedPr,
+    ledger: &StewardLedger,
+) -> Option<String> {
     let reading = context.defect_fix?;
-    let removal = reading.blocking(&context.observation.repo, pr.fact.number, &pr.fact.head_sha)?;
-    Some(super::defect_fix_removals::refusal(removal).0)
+    reading
+        .refusal(
+            &context.observation.repo,
+            pr.fact.number,
+            &pr.fact.head_sha,
+            ledger,
+        )
+        .map(|(token, _)| token)
 }
 
 /// Read the exact-head approval gate for `pr`'s census head: reviewer policy,
@@ -1482,7 +1492,7 @@ fn flake_requeue_verdict(
             head: &pr.fact.head_sha,
             at,
             verdict,
-            defect_fix_removed: defect_fix_block(context, pr).is_some(),
+            defect_fix_removed: defect_fix_block(context, pr, ledger).is_some(),
             poison: context.base_poison,
             tip: &tip,
         },

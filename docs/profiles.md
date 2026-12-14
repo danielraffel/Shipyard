@@ -283,9 +283,10 @@ opt-out label (for Pulp, `shipyard:no-auto-merge`) only to the routing PRs while
 their external runner-group or reporter proofs are incomplete. The label stops
 future steward admission, and the steward's next pass dequeues a PR already in
 the queue and disables native auto-merge that is already armed (up to about 12
-minutes later). Before adding it to an admitted PR that must not land in that
-window, push a new commit to it or close it, and confirm the PR is no longer
-queued. Never use
+minutes later). A queued PR cannot be pushed to (GitHub refuses with `GH006`) or
+closed (the `ghapp` `pr-close-guard` refuses), so when an admitted PR must not
+land in that window, ask its reviewer for a HOLD at that exact head (the
+verdict hook dequeues it) and confirm the PR is no longer queued. Never use
 `shipyard merge-queue hold` for this purpose: a repository-wide hold suppresses
 eligible unrelated PRs and turns a local routing issue into queue-wide
 serialization. Once the proof is complete, remove the label and let the normal

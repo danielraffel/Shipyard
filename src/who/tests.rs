@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use super::{attribute, parse_ledgers, timeline_events};
+use super::{attribute, parse_ledgers, parse_ledgers_with_receipts, timeline_events};
 
 const REPO: &str = "Generous-Corp/pulp";
 const H1: &str = "1111111111111111111111111111111111111111";
@@ -333,4 +333,119 @@ fn a_line_without_host_takes_the_host_it_was_read_from_and_bad_lines_are_counted
     assert_eq!(skipped, 1);
     assert_eq!(entries[0].host, "m5studio");
     assert_eq!(entries[0].session, "unattributed");
+}
+
+#[test]
+fn steward_attribution_requires_the_exact_confirmed_receipt_and_no_correlated_void() {
+    let removed = json!({"data": {"repository": {"pullRequest": {
+        "headRefOid": H2, "timelineItems": {"nodes": [{
+            "__typename": "RemovedFromMergeQueueEvent", "createdAt": "2026-10-14T03:13:00Z",
+            "reason": "MANUAL", "actor": {"login":"shipyard-local"}, "beforeCommit": {"oid": H2}
+        }]}
+    }}}});
+    let events = timeline_events(&removed).unwrap();
+    let key = format!("{}#7@{H1}", REPO.to_ascii_lowercase());
+    let intent = format!("{key}:123");
+    let removal = |reason: &str, intent: &str, head: &str| {
+        json!({
+            "at": "2026-10-14T03:12:00Z", "host": "steward", "session": "drain",
+            "reason": reason, "intent": intent,
+            "targets": [{"repo": REPO, "pr": 7, "head": head}]
+        })
+        .to_string()
+    };
+    let provisional = removal("defect-fix", &intent, H2);
+    let void = removal("defect-fix-void", &intent, H2);
+    let confirmed = |outcome: &str, id: &str, head: &str| {
+        json!({"doomed_dequeues": {
+            &key: {"outcome": outcome, "intent_id": id, "entry_id": "entry-7", "head": head}
+        }})
+        .to_string()
+    };
+    let receipt = confirmed("dequeued", &intent, H2);
+    for (records, ledger, who) in [
+        (provisional.clone(), String::new(), "unattributed"),
+        (
+            provisional.clone(),
+            confirmed("intent", &intent, H2),
+            "unattributed",
+        ),
+        (
+            provisional.clone(),
+            confirmed("void_pending", &intent, H2),
+            "unattributed",
+        ),
+        (
+            provisional.clone(),
+            confirmed("dequeued", "other-intent", H2),
+            "unattributed",
+        ),
+        (
+            provisional.clone(),
+            confirmed("dequeued", &intent, H1),
+            "unattributed",
+        ),
+        (void.clone(), receipt.clone(), "unattributed"),
+        (
+            format!("{provisional}\n{void}"),
+            receipt.clone(),
+            "unattributed",
+        ),
+        (provisional.clone(), receipt.clone(), "steward/drain"),
+        (
+            format!(
+                "{provisional}\n{}",
+                removal("defect-fix-void", "other-intent", H2)
+            ),
+            receipt.clone(),
+            "steward/drain",
+        ),
+        (
+            format!("{provisional}\n{}", removal("defect-fix-void", &intent, H1)),
+            receipt,
+            "steward/drain",
+        ),
+    ] {
+        let (entries, skipped) = parse_ledgers_with_receipts("studio", "", &records, &ledger);
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            attribute(REPO, 7, &events, &entries)[0].who(),
+            who,
+            "{records} {ledger}"
+        );
+    }
+}
+
+#[test]
+fn shared_removal_confirmation_requires_an_earlier_exact_provisional_without_a_void() {
+    let key = format!("{}#7@{H1}", REPO.to_ascii_lowercase());
+    let intent = format!("{key}:123");
+    let removal = |reason: &str, intent: &str, head: &str, pr: u64| {
+        json!({
+            "at": "2026-10-14T03:12:00Z", "host": "steward", "session": "drain",
+            "reason": reason, "intent": intent,
+            "targets": [{"repo": REPO, "pr": pr, "head": head}]
+        })
+        .to_string()
+    };
+    let provisional = removal("defect-fix", &intent, H2, 7);
+    let void = removal("defect-fix-void", &intent, H2, 7);
+    let marker = removal("defect-fix-confirmed", &intent, H2, 7);
+    let wrong_head = removal("defect-fix-confirmed", &intent, H1, 7);
+    let wrong_pr = removal("defect-fix-confirmed", &intent, H2, 8);
+    let wrong_intent = removal("defect-fix-confirmed", &format!("{key}:456"), H2, 7);
+    for (records, count) in [
+        (marker.clone(), 0),
+        (format!("{marker}\n{provisional}"), 0),
+        (format!("{provisional}\n{wrong_head}"), 0),
+        (format!("{provisional}\n{wrong_pr}"), 0),
+        (format!("{provisional}\n{wrong_intent}"), 0),
+        (format!("{provisional}\n{marker}\n{marker}"), 1),
+        (format!("{provisional}\n{marker}\n{void}"), 0),
+        (format!("{provisional}\n{void}\n{marker}"), 0),
+    ] {
+        let (entries, skipped) = parse_ledgers("studio", "", &records);
+        assert_eq!(skipped, 0);
+        assert_eq!(entries.len(), count, "{records}");
+    }
 }
