@@ -4783,15 +4783,15 @@ fn a_criss_cross_with_one_merge_base_off_the_first_parent_history_does_not_carry
     history.git(&["merge", "-q", "--no-edit", "-m", "Merge base1", &base1]);
     history.git(&["merge", "-q", "--no-edit", "-m", "Merge side", &side]);
     history.approved = history.git(&["rev-parse", "HEAD"]);
-    let mut bases: Vec<String> = history
+    let mut merge_bases: Vec<String> = history
         .git(&["merge-base", "--all", &history.approved, "main"])
         .lines()
         .map(str::to_owned)
         .collect();
-    bases.sort();
-    let mut expected_bases = vec![base1.clone(), side.clone()];
-    expected_bases.sort();
-    assert_eq!(bases, expected_bases, "the scenario needs both merge bases");
+    merge_bases.sort();
+    let mut wanted = vec![base1.clone(), side.clone()];
+    wanted.sort();
+    assert_eq!(merge_bases, wanted, "the scenario needs both merge bases");
     assert_eq!(
         history.git(&["merge-base", &history.approved, "main"]),
         base1,
@@ -4864,9 +4864,13 @@ fn a_mirror_steered_by_a_commit_graph_commondir_hook_or_odd_key_is_refused() {
         let refused = history.carry_record(&head, &excluded).expect_err("refused");
         assert!(refused.contains(expected), "{expected}: {refused}");
     }
-    // A hook the mirror holds never runs: the fetch updates refs/carry/tip,
-    // which would run reference-transaction.
+    // A hook the mirror holds never runs. The base moves on first, so the
+    // fetch must update refs/carry/tip, which would run reference-transaction.
     fresh();
+    history.git(&["checkout", "-q", "main"]);
+    history.write("other.txt", b"unrelated again\n");
+    history.git(&["commit", "-qam", "base again"]);
+    history.git(&["checkout", "-q", "head"]);
     let marker = history.mirrors.path().join("hook-ran");
     let hook = mirror.join("hooks/reference-transaction");
     std::fs::create_dir_all(mirror.join("hooks")).expect("hooks");

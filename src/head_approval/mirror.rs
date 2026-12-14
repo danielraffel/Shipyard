@@ -175,7 +175,7 @@ fn repo_name_ok(repo: &str) -> bool {
 
 /// Whether `base` may be named in the fetch refspec: letters, digits and
 /// `._/-`, starting with a letter or digit, with no `..` or `//`, and not
-/// ending in `/` or `.lock`.
+/// ending in `/` or `.lock` (in any case).
 fn branch_name_ok(base: &str) -> bool {
     base.bytes()
         .next()
@@ -186,7 +186,9 @@ fn branch_name_ok(base: &str) -> bool {
         && !base.contains("..")
         && !base.contains("//")
         && !base.ends_with('/')
-        && !base.ends_with(".lock")
+        && !base
+            .rsplit_once('.')
+            .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("lock"))
 }
 
 fn full_sha(text: &str) -> bool {
@@ -729,7 +731,7 @@ mod tests {
         }
         let sha = "0".repeat(40);
         let refused = with_mirror(Path::new("/nonexistent"), "/nonexistent", || {
-            merge_base_refusal("a/b", "-main", &sha, &[sha.clone()], &sha)
+            merge_base_refusal("a/b", "-main", &sha, std::slice::from_ref(&sha), &sha)
         })
         .expect("refused");
         assert!(
