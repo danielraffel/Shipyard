@@ -397,3 +397,153 @@ fn a_hold_with_a_non_canonical_author_refuses_the_verdict() {
         );
     }
 }
+
+/// [`gh_into`] for a pull request into `main` opened by `author`.
+fn gh_by(
+    author: &'static str,
+    config: Option<&'static str>,
+    reviews: Vec<Value>,
+) -> impl Fn(&[String]) -> Result<String, String> {
+    let inner = gh_into("main", HEAD, config, reviews, vec![]);
+    move |args: &[String]| {
+        let joined = args.join(" ");
+        if joined.contains("pulls/7 --jq {head") {
+            return Ok(
+                json!({"head": HEAD, "base": "main", "default_branch": "main",
+                       "author": author})
+                .to_string(),
+            );
+        }
+        if joined.contains("pulls/7 --jq .user.login") {
+            return Ok(format!("{author}\n"));
+        }
+        inner(args)
+    }
+}
+
+/// The commit status each answer posts: only an APPROVE of the exact head is
+/// `success`; a head that only awaits its reviewer is `pending`; a HOLD is
+/// `failure`.
+#[test]
+fn the_status_is_success_only_for_an_approval_of_the_exact_head() {
+    use super::StatusState;
+    let status = |comments: Vec<Value>| judged(Some(SIGNED), comments).status;
+    assert_eq!(
+        status(vec![app_approval(HEAD, Some("pulp-review"))]),
+        StatusState::Success,
+        "an APPROVE naming the head"
+    );
+    assert_eq!(status(vec![]), StatusState::Pending, "no verdict at all");
+    assert_eq!(
+        status(vec![app_approval(NEWER, Some("pulp-review"))]),
+        StatusState::Pending,
+        "an APPROVE naming another head"
+    );
+    assert_eq!(
+        status(vec![app_approval(HEAD, Some("codex-g2h"))]),
+        StatusState::Pending,
+        "an APPROVE from a signer the base does not list"
+    );
+    let hold = |head: &str| {
+        let mut hold = app_comment(&format!(
+            "Hold.\nreviewer: pulp-review\n{STAMP}\nverdict: HOLD head:{head}"
+        ));
+        hold["id"] = json!(4);
+        hold["at"] = json!("2026-10-14T16:30:00Z");
+        hold
+    };
+    assert_eq!(status(vec![hold(HEAD)]), StatusState::Failure, "a HOLD");
+    assert_eq!(
+        status(vec![hold(HEAD), app_approval(HEAD, Some("pulp-review"))]),
+        StatusState::Failure,
+        "a HOLD, then an APPROVE of the same head"
+    );
+    let verdict = review_verdict(
+        &gh(
+            NEWER,
+            Some(SIGNED),
+            vec![],
+            vec![app_approval(HEAD, Some("pulp-review"))],
+        ),
+        "danielraffel/tartci",
+        7,
+        None,
+        false,
+    )
+    .expect("readable");
+    assert_eq!(
+        verdict.status,
+        StatusState::Pending,
+        "the approved head was pushed over: {verdict:?}"
+    );
+    assert_eq!(
+        serde_json::to_value(&verdict).expect("json")["status"],
+        "pending"
+    );
+}
+
+/// A human the base lists approves, but not their own pull request.
+#[test]
+fn an_approval_by_the_pull_requests_author_does_not_count() {
+    use super::StatusState;
+    const HUMANS: &str = "[auto_merge]\nreviewer_signers = [\"pulp-review\"]\n\
+                          human_reviewers = [\"danielraffel\"]\n";
+    let by_app = gh_by(
+        "shipyard-local[bot]",
+        Some(HUMANS),
+        vec![owner_review(HEAD)],
+    );
+    let control = review_verdict(&by_app, "danielraffel/tartci", 7, None, true).expect("judged");
+    assert_eq!(control.status, StatusState::Success, "control: {control:?}");
+    let own = gh_by("danielraffel", Some(HUMANS), vec![owner_review(HEAD)]);
+    let verdict = review_verdict(&own, "danielraffel/tartci", 7, None, true).expect("judged");
+    assert!(!verdict.allowed(), "{verdict:?}");
+    assert_eq!(verdict.status, StatusState::Pending, "{verdict:?}");
+}
+
+/// A pull request into another branch is a failure, not a wait.
+#[test]
+fn a_pull_request_into_another_branch_is_a_failure() {
+    let stacked = gh_into(
+        "b0",
+        HEAD,
+        Some(SIGNED),
+        vec![],
+        vec![app_approval(HEAD, Some("pulp-review"))],
+    );
+    let verdict = review_verdict(&stacked, "danielraffel/tartci", 7, None, false).expect("judged");
+    assert_eq!(verdict.status, super::StatusState::Failure);
+}
+
+/// No host file reaches the repository-side rule: a host whose guards
+/// directory lists `session:` lines the approval lacks, or that refuses
+/// comment approvals outright, gets the hosted job's answer.
+#[test]
+fn the_repository_side_rule_reads_no_host_guards() {
+    let comments = vec![app_approval(HEAD, Some("pulp-review"))];
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path()
+            .join(crate::head_approval::guard::HOST_REQUIRE_FILE),
+        "",
+    )
+    .expect("write");
+    let verdict = crate::head_approval::with_guards_dir(dir.path(), || {
+        crate::head_approval::with_host_sessions(Some(&["host m3 reviewer-only"]), || {
+            judged(Some(SIGNED), comments.clone())
+        })
+    });
+    assert!(verdict.allowed(), "{verdict:?}");
+    // Control: the same host state refuses the head on the host-side gate.
+    let host_side = crate::head_approval::with_guards_dir(dir.path(), || {
+        let inside = crate::head_approval::without_host_guards(
+            crate::head_approval::guard::host_requires_guard,
+        );
+        (inside, crate::head_approval::guard::host_requires_guard())
+    });
+    assert_eq!(
+        host_side,
+        (false, true),
+        "control: the host file is visible outside the rule, and the scope restores"
+    );
+}

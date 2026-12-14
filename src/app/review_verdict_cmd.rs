@@ -138,6 +138,11 @@ mod tests {
             live_head: None,
             base: "main".to_owned(),
             verdict: if allowed { "allowed" } else { "refused" },
+            status: if allowed {
+                crate::review_verdict::StatusState::Success
+            } else {
+                crate::review_verdict::StatusState::Pending
+            },
             required: true,
             reason: "why".to_owned(),
             approval: None,

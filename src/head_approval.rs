@@ -667,9 +667,37 @@ pub fn writer_identity() -> serde_json::Map<String, Value> {
 }
 
 /// The guards directory: `$SHIPYARD_GHAPP_GUARDS_DIR`, else
-/// `~/.config/shipyard/guards`.
+/// `~/.config/shipyard/guards`. None inside [`without_host_guards`].
 pub(crate) fn guards_dir() -> Option<std::path::PathBuf> {
+    if host_guards_suppressed() {
+        return None;
+    }
     guards_dir_override().or_else(guards_dir_from_env)
+}
+
+thread_local! {
+    static WITHOUT_HOST_GUARDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread runs inside [`without_host_guards`].
+pub(crate) fn host_guards_suppressed() -> bool {
+    WITHOUT_HOST_GUARDS.with(std::cell::Cell::get)
+}
+
+/// Run `body` on this thread as if the host had no guards directory: no
+/// `require-guard-admission`, opt-out, signers, sessions or `session_hosts`
+/// file reaches it. The repository-side rule ([`crate::review_verdict`])
+/// runs this way, as the hosted `review-verdict` job does with an empty
+/// guards directory, so its answer does not depend on which host computes it.
+pub fn without_host_guards<T>(body: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WITHOUT_HOST_GUARDS.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(WITHOUT_HOST_GUARDS.with(|cell| cell.replace(true)));
+    body()
 }
 
 /// [`with_guards_dir`]'s directory on this thread. Tests read no host state.
@@ -954,6 +982,9 @@ fn host_session_hosts() -> SessionHosts {
 
 #[cfg(test)]
 fn host_session_hosts() -> SessionHosts {
+    if host_guards_suppressed() {
+        return SessionHosts::new();
+    }
     HOST_SESSION_HOSTS.with(|cell| cell.borrow().clone())
 }
 
@@ -1010,6 +1041,9 @@ fn host_sessions() -> Option<Vec<String>> {
 
 #[cfg(test)]
 fn host_sessions() -> Option<Vec<String>> {
+    if host_guards_suppressed() {
+        return None;
+    }
     HOST_SESSIONS.with(|cell| cell.borrow().clone())
 }
 
