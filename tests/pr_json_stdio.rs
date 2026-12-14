@@ -114,6 +114,9 @@ case "$1 $2" in
         echo '[]' ;;
     'pr create')
         touch "$HOME/created"
+        if test "${SHIPYARD_FIXTURE_FAIL_CREATE:-}" = 1; then
+            exit 17
+        fi
         echo 'https://github.com/o/r/pull/88' ;;
     'pr view')
         head=$(git rev-parse HEAD) || exit 3
@@ -130,6 +133,7 @@ enum PrScenario {
     Default,
     RefuseNoPatch,
     PostPushLookupFailure,
+    PrCreateFailure,
 }
 
 struct PrRun {
@@ -212,6 +216,9 @@ command = ["/bin/sh", "-c", "true"]
         PrScenario::PostPushLookupFailure => {
             command.env("SHIPYARD_FIXTURE_FAIL_LOOKUP", "1");
         }
+        PrScenario::PrCreateFailure => {
+            command.env("SHIPYARD_FIXTURE_FAIL_CREATE", "1");
+        }
     }
     let output = command.output().expect("shipyard pr");
     let pushed = fixture_command("git", root)
@@ -285,6 +292,24 @@ fn pr_json_reports_lookup_error_after_the_branch_was_pushed() {
     );
     assert!(
         stderr.contains("fixture post-push lookup error"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn pr_json_reports_a_pr_create_failure_after_the_branch_was_pushed() {
+    let PrRun {
+        output,
+        created,
+        pushed,
+    } = run_pr(PrScenario::PrCreateFailure);
+    assert!(pushed, "expected the fixture branch to reach the local remote");
+    assert!(created, "the fixture should record the attempted PR creation");
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8 stderr");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("gh pr create failed: process exited with status")
+            && stderr.contains("no diagnostic"),
         "{stderr}"
     );
 }
