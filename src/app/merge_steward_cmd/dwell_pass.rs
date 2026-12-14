@@ -2019,7 +2019,14 @@ fn append_feed<'a>(
     // Keep the identity narrow: a new level, head, or dwell episode is a new
     // notification, while formatting changes are not.
     let key = |row: &OverdueRecord| {
-        (row.repo.to_ascii_lowercase(), row.pr, row.state, row.head.to_ascii_lowercase(), row.entered_at, row.level)
+        (
+            row.repo.to_ascii_lowercase(),
+            row.pr,
+            row.state.key().to_owned(),
+            row.head.to_ascii_lowercase(),
+            row.entered_at.to_rfc3339(),
+            row.level,
+        )
     };
     let mut seen = BTreeSet::new();
     if let Ok(existing) = std::fs::read_to_string(state_dir.join(DIR).join(FEED)) {
@@ -2034,11 +2041,21 @@ fn append_feed<'a>(
                     value.get("level").and_then(Value::as_u64),
                 )
             {
-                seen.insert((repo.to_ascii_lowercase(), pr, state.to_owned(), head.to_ascii_lowercase(), entered.to_owned(), level as u32));
+                seen.insert((
+                    repo.to_ascii_lowercase(),
+                    pr,
+                    state.to_owned(),
+                    head.to_ascii_lowercase(),
+                    entered.to_owned(),
+                    level as u32,
+                ));
             }
         }
     }
-    let lines: Vec<String> = rows.into_iter().filter_map(|(row, line)| seen.insert(key(row)).then_some(line)).collect();
+    let lines: Vec<String> = rows
+        .into_iter()
+        .filter_map(|(row, line)| seen.insert(key(row)).then_some(line))
+        .collect();
     if lines.is_empty() {
         return Ok(());
     }
