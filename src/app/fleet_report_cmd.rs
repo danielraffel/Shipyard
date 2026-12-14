@@ -696,6 +696,12 @@ pub(super) fn run_with_options<W: Write>(
         });
         // A session that cannot be released is reported and retried on the next
         // pass; it neither stops the others nor the report.
+        if result.released > 0 {
+            eprintln!(
+                "fleet-report: released {} orphan session(s)",
+                result.released
+            );
+        }
         for failure in &result.failed {
             eprintln!("fleet-report: orphan session not released: {failure}");
         }

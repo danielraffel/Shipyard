@@ -1350,8 +1350,8 @@ pub(super) enum SessionCommand {
     Beat {
         /// Session id. For `fleet-report --release-orphans` to release this
         /// session's owner record it must equal the client session id the owner
-        /// was registered under (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID or
-        /// SHIPYARD_STAMP_SESSION_ID); any other id is treated as handed off.
+        /// was registered under (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` or
+        /// `SHIPYARD_STAMP_SESSION_ID`); any other id is treated as handed off.
         #[arg(long)]
         id: String,
         #[arg(long)]
