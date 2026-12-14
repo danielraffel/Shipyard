@@ -844,7 +844,10 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
             items=all(d.cause == "review_items_pending" for _, d in refused),
             unaccepted=unaccepted_items(refused))
     else:
-        hard = next(d for _, d in refused if not d.awaiting)
+        # In a merge group the head's own refusal describes the head; another
+        # member's refusal does not belong on it.
+        hard = next((d for n, d in refused if not d.awaiting and n == number),
+                    next(d for _, d in refused if not d.awaiting))
         state, text = "failure", describe(False, hard.message + shared)
     own_held = False
     if state != "failure":
@@ -887,16 +890,17 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
     # A refusal the App could not post would leave the App's last status (an
     # earlier `success`) standing on a refused head: retry once, then fail
     # the job after the Actions post. A `success` fails open.
-    if (event_name in QUEUE_EVENTS and state != "success" and not own_held
-            and number not in [n for n, d in decisions if not d.allowed]):
-        # The batch is refused for another member: that is not a verdict on
-        # this pull request's head, and a status there would hold it red after
-        # the group is dissolved. The job's own check run fails the group.
+    if (event_name in QUEUE_EVENTS and not own_held
+            and (state == "success" or number not in [n for n, d in decisions if not d.allowed])):
+        # A queue entry is gated by this job's own check run. A status posted
+        # on the pull request's head would outlive the group: a stale success
+        # could overwrite a HOLD's failure, and a refusal for another member
+        # would hold this head red after the group is dissolved.
         for n, d in decisions:
             verdict = "allowed" if d.allowed else "awaiting" if d.awaiting else "refused"
             print(f"review-verdict: PR #{n}: {verdict}: {d.message}")
         print(f"review-verdict: {state} for the merge group; no status posted on {head}")
-        return 1
+        return 0 if allowed else 1
     app_posted = post_as_app(arguments) or (state != "success" and post_as_app(arguments))
     guard.run_real_gh(arguments)
     for n, d in decisions:

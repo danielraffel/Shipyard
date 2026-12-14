@@ -419,7 +419,8 @@ class ReviewVerdictStatus(unittest.TestCase):
         trail = [self.comment(SIGNED_APPROVE.format(head=HEAD), "2026-10-12T15:00:00Z")]
         result = self.post(self.queue_answers(trail), "merge_group", self.queue_event())
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.posted()["state"], "success")
+        self.assertNotIn(f"statuses/{HEAD}", self.calls(),
+                         "the entry's check run gates the group; a status on the head would outlive it")
         self.assertNotIn("/rerun", self.calls(), "a queue entry re-runs no head check")
 
     def test_a_branch_form_queue_ref_with_a_short_parent_is_judged(self) -> None:
