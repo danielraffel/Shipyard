@@ -2429,6 +2429,24 @@ def _comment_effective_time(comment: dict[str, Any]) -> str | None:
     return updated_raw if updated > created else created_raw
 
 
+# The base commit the reviewer's comparison was taken against, recorded with
+# the verdict: a ``review-base: <40 lowercase hex>`` line in the deciding
+# approval comment. A merge-only carry needs it (carry_merge_base_refusal).
+_REVIEW_BASE_LINE = re.compile(r"^[ \t]*review-base:[ \t]*([0-9a-f]{40})[ \t]*$", re.MULTILINE)
+
+
+def review_base(head: str, author: str | None, comments: list[dict[str, Any]],
+                reviews: list[dict[str, Any]], policy: dict[str, Any]) -> str | None:
+    """The review base the deciding approval of ``head`` recorded, or None:
+    a review object, a comment without the line, or one naming two different
+    commits records none."""
+    comment = _deciding_approval_comment(head.lower(), author, comments, reviews, policy)
+    if comment is None or not isinstance(comment.get("body"), str):
+        return None
+    found = set(_REVIEW_BASE_LINE.findall(comment["body"]))
+    return found.pop() if len(found) == 1 else None
+
+
 def deciding_approval(
     head: str,
     author: str | None,
@@ -2765,6 +2783,26 @@ def _mirror_gh() -> str:
     return found
 
 
+def _mirror_app_token(gh: str) -> None:
+    """Refuse unless ``gh`` would fetch with a GitHub App installation token
+    (``ghs_``): under ghapp its config holds the App's token, and anywhere
+    else it could fall back to a personal login. The token is never printed."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    try:
+        done = subprocess.run([gh, "auth", "token", "--hostname", "github.com"], env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=CARRY_MIRROR_QUICK_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise _MirrorUnavailable(f"cannot read gh's token: {type(error).__name__}") from None
+    token = done.stdout.strip()
+    if done.returncode != 0 or not token:
+        raise _MirrorUnavailable("gh holds no token for github.com")
+    if not token.startswith("ghs_"):
+        raise _MirrorUnavailable(
+            "gh would fetch as a personal account, not the GitHub App: the mirror fetches "
+            "only with an App installation token (run it under ghapp)")
+
+
 def _mirror_git(mirror: pathlib.Path | None, args: list[str], timeout: int,
                 local_only: bool = False) -> subprocess.CompletedProcess:
     """``git`` with no system or global configuration, no replace refs and no
@@ -2872,7 +2910,8 @@ def _on_first_parent(mirror: pathlib.Path, tip: str, commit: str) -> bool:
 
 
 def _first_parent_refusal(mirror: pathlib.Path, base: str, approved: str,
-                          merged: list[str], newest: str) -> str | None:
+                          merged: list[str], newest: str, reviewed_base: str | None,
+                          api_tip: str) -> str | None:
     """Why the carry is off ``base``'s first-parent history, or None. The
     history is read from the fetched base tip, never from a merged parent:
     the head's author picks the merged parents, and a sibling's own tip
@@ -2883,6 +2922,9 @@ def _first_parent_refusal(mirror: pathlib.Path, base: str, approved: str,
     tip = read.stdout.strip()
     if read.returncode != 0 or not _FULL_SHA.fullmatch(tip):
         raise _MirrorUnavailable(f"cannot read the tip of {base}")
+    if tip != api_tip:
+        raise _MirrorUnavailable(
+            f"the fetched tip of {base}, {tip[:12]}, is not the {api_tip[:12]} GitHub reports")
     for parent in merged:
         if not _on_first_parent(mirror, tip, parent):
             return (f"merged parent {parent[:12]} is not on {base}'s first-parent history: the "
@@ -2899,17 +2941,43 @@ def _first_parent_refusal(mirror: pathlib.Path, base: str, approved: str,
                     f"not on {base}'s first-parent history: the base absorbed a commit the "
                     "approved head carried, so the comparison the approval was given against "
                     "no longer shows what the head changes")
+    if reviewed_base is None:
+        return None
+    if not _on_first_parent(mirror, tip, reviewed_base):
+        return (f"the review base {reviewed_base[:12]} the approval recorded is not on "
+                f"{base}'s first-parent history")
+    for found_base in found:
+        if not _is_ancestor(mirror, found_base, reviewed_base):
+            return (f"the merge base {found_base[:12]} of {approved[:12]} and {newest[:12]} is "
+                    f"newer than the review base {reviewed_base[:12]} the approval recorded: "
+                    f"{base} took in a commit the approved head carried after the review (a "
+                    "merge-queue commit it was built on), so the comparison the reviewer read "
+                    "no longer shows what the head changes")
     return None
 
 
+def _is_ancestor(mirror: pathlib.Path, commit: str, descendant: str) -> bool:
+    done = _mirror_git(mirror, ["merge-base", "--is-ancestor", commit, descendant],
+                       CARRY_MIRROR_QUICK_TIMEOUT_SECONDS, local_only=True)
+    if done.returncode not in (0, 1):
+        raise _MirrorUnavailable(f"cannot read {commit[:12]}'s history")
+    return done.returncode == 0
+
+
 def _open_lock(path: pathlib.Path) -> int:
-    """The lock file, opened without following a symlink, created readable
-    only by this user, and never truncated."""
-    return os.open(path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    """The lock file, opened without following a symlink or blocking (a FIFO
+    planted at the path would otherwise hang the open), created readable only
+    by this user, never truncated, and refused unless it is a regular file."""
+    lock = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK
+                   | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    if not stat.S_ISREG(os.fstat(lock).st_mode):
+        os.close(lock)
+        raise OSError(f"{path} is not a regular file")
+    return lock
 
 
 def carry_merge_base_refusal(repo: str, base: str, approved: str, merged: list[str],
-                             newest: str) -> str | None:
+                             newest: str, reviewed_base: str | None = None) -> str | None:
     """Why the merge-only carry from ``approved`` across merges of ``merged``
     (newest first, ``newest`` among them) is refused, or None.
 
@@ -2922,9 +2990,14 @@ def carry_merge_base_refusal(repo: str, base: str, approved: str, merged: list[s
     it, such as reverting it, drops out of every listing the carry reads: the
     head would land a change no reviewer was shown. A merged parent off that
     history (a sibling's own commit) would move the merge base the same way.
-    A check that cannot run (no git, a fetch that fails, a timeout, a mirror
-    it does not trust) refuses too. Same as src/head_approval/mirror.rs
-    ``merge_base_refusal``."""
+    Where ``base`` has a merge queue, no merge base of ``approved`` and
+    ``newest`` may be newer than ``reviewed_base``, the base commit the review's comparison was taken
+    against (``review_base``), which must itself be on that history: a
+    merge-queue commit the approved head was built on lands by a fast-forward,
+    so it reaches the first-parent history, but only after the review. The
+    tip fetched must be the one the API reports. A check that cannot run (no git,
+    a fetch that fails, a timeout, a mirror it does not trust, no App token)
+    refuses too. Same as src/head_approval/mirror.rs ``merge_base_refusal``."""
     template = os.environ.get(CARRY_MIRROR_REMOTE_ENV) or CARRY_MIRROR_REMOTE_DEFAULT
     root_text = os.environ.get(CARRY_MIRROR_DIR_ENV) or ""
     if template.strip().lower() == "off" or root_text.strip().lower() == "off":
@@ -2939,8 +3012,10 @@ def carry_merge_base_refusal(repo: str, base: str, approved: str, merged: list[s
     if not _branch_name_ok(base):
         return f"its merge base cannot be checked ({json.dumps(base)} is not a branch name)"
     approved, newest = approved.lower(), newest.lower()
+    reviewed_base = reviewed_base.lower() if reviewed_base is not None else None
     merged = [sha.lower() for sha in merged]
-    if not all(_FULL_SHA.fullmatch(sha) for sha in (approved, newest, *merged)):
+    if not all(_FULL_SHA.fullmatch(sha)
+               for sha in (approved, newest, *merged, *([reviewed_base] if reviewed_base else []))):
         return "its merge base cannot be checked (a commit is not a full SHA)"
     root = (pathlib.Path(root_text) if root_text
             else pathlib.Path(home) / ".cache" / "shipyard" / "carry-mirror")
@@ -2952,6 +3027,32 @@ def carry_merge_base_refusal(repo: str, base: str, approved: str, merged: list[s
             import fcntl
         except ImportError:
             raise _MirrorUnavailable("this host cannot lock the mirror") from None
+        helper = ""
+        if remote.startswith("https://"):
+            gh = _mirror_gh()
+            _mirror_app_token(gh)
+            helper = f"!{gh} auth git-credential"
+        try:
+            ref = run_real_gh(["api", f"repos/{repo}/git/ref/heads/{base}"])
+        except GuardError as error:
+            raise _MirrorUnavailable(f"cannot read the tip of {base}: {error}") from None
+        api_tip = (str(((ref or {}).get("object") or {}).get("sha") or "").lower()
+                   if isinstance(ref, dict) else "")
+        if not _FULL_SHA.fullmatch(api_tip):
+            raise _MirrorUnavailable(f"cannot read the tip of {base}")
+        # The review base is needed only where a merge queue can land a commit
+        # the approved head was built on by a fast-forward; a base that lands
+        # every change by a merge commit cannot.
+        try:
+            queued = base_has_merge_queue(*repo.split("/", 1), base)
+        except GuardError as error:
+            raise _MirrorUnavailable(str(error)) from None
+        if not queued:
+            reviewed_base = None
+        elif reviewed_base is None:
+            return (f"the approval records no review base (a `review-base: <sha>` line in its "
+                    f"verdict comment), and {base} has a merge queue, so the carry cannot tell "
+                    "what the review was shown")
         # Nothing is written until the root, the owner directory and any
         # existing mirror are known to be this user's alone.
         for directory in (root, mirror.parent):
@@ -2992,7 +3093,6 @@ def carry_merge_base_refusal(repo: str, base: str, approved: str, merged: list[s
                 why = _private_dir(mirror)
                 if why is not None:
                     raise _MirrorUnavailable(why)
-            helper = f"!{_mirror_gh()} auth git-credential" if remote.startswith("https://") else ""
             for key, value in (("gc.auto", "0"), ("remote.origin.url", remote),
                                ("remote.origin.promisor", "true"),
                                ("remote.origin.partialclonefilter", "blob:none"),
@@ -3008,7 +3108,8 @@ def carry_merge_base_refusal(repo: str, base: str, approved: str, merged: list[s
             # The base tip is fetched every time: it is what the check reads
             # first-parent history from.
             wanted = [f"+refs/heads/{base}:refs/carry/tip"]
-            for sha in dict.fromkeys((approved, newest, *merged)):
+            for sha in dict.fromkeys((approved, newest, *merged,
+                                      *([reviewed_base] if reviewed_base else []))):
                 held = _mirror_git(mirror, ["cat-file", "-e", f"{sha}^{{commit}}"],
                                    CARRY_MIRROR_QUICK_TIMEOUT_SECONDS, local_only=True)
                 if held.returncode != 0:
@@ -3020,7 +3121,8 @@ def carry_merge_base_refusal(repo: str, base: str, approved: str, merged: list[s
             if fetched.returncode != 0:
                 raise _MirrorUnavailable(
                     f"cannot fetch the commits: {fetched.stderr.strip()[-200:]}")
-            return _first_parent_refusal(mirror, base, approved, merged, newest)
+            return _first_parent_refusal(mirror, base, approved, merged, newest,
+                                         reviewed_base, api_tip)
         finally:
             os.close(lock)
     except _MirrorUnavailable as error:
@@ -3031,7 +3133,8 @@ def carry_merge_base_refusal(repo: str, base: str, approved: str, merged: list[s
 
 def merge_only_carry(repo: str, base: str, approved: str, head: str,
                      excluded: list[str] | tuple[str, ...] = DEFAULT_CARRY_EXCLUDED_PATHS,
-                     record: dict[str, Any] | None = None) -> str | None:
+                     record: dict[str, Any] | None = None,
+                     reviewed_base: str | None = None) -> str | None:
     """``None`` when the approval of ``approved`` carries to ``head``; else why not.
 
     It carries only when every commit on the first-parent chain from ``head``
@@ -3042,8 +3145,10 @@ def merge_only_carry(repo: str, base: str, approved: str, head: str,
     request, needs a new verdict: a merge could move or swap content a diff of
     the changed lines cannot see. Every merge base of ``approved`` and the
     newest merged parent, and every merged parent, must also lie on the base
-    branch's first-parent history read from its tip (carry_merge_base_refusal),
-    from a local git mirror; a check that cannot run refuses.
+    branch's first-parent history read from its tip, and no merge base may be
+    newer than ``reviewed_base``, the base the approval's review was shown
+    (carry_merge_base_refusal), from a local git mirror; a check that cannot
+    run, or an approval that recorded no review base, refuses.
     """
     try:
         compare = run_real_gh(["api", f"repos/{repo}/compare/{approved}...{head}"])
@@ -3160,7 +3265,7 @@ def merge_only_carry(repo: str, base: str, approved: str, head: str,
         # tip (carry_merge_base_refusal).
         if newest_merged is not None:
             foreign = carry_merge_base_refusal(repo, base, approved, merged_parents,
-                                               newest_merged)
+                                               newest_merged, reviewed_base)
             if foreign is not None:
                 return foreign
         if record is not None:
@@ -3298,7 +3403,9 @@ def member_review(repo: str, number: int, head: str, policy: dict[str, Any],
         refusal = (carry_limits(approved, author, comments, reviews, policy)
                    or merge_only_carry(repo, base, approved, head,
                                        policy.get("carry_excluded",
-                                                  list(DEFAULT_CARRY_EXCLUDED_PATHS))))
+                                                  list(DEFAULT_CARRY_EXCLUDED_PATHS)),
+                                       reviewed_base=review_base(approved, author, comments,
+                                                                 reviews, policy)))
         if refusal is not None:
             return f"member #{number}: {why} The approval of {approved[:12]} does not carry: {refusal}"
     own = self_approval(approved, author, comments, reviews, policy)
@@ -4860,7 +4967,9 @@ def _review_gate(classification: dict[str, Any], repo: str | None, dry_run: bool
                     limited = (f"head {approved[:12]} was held (this host's hold record at "
                                f"{carried_hold}), and a held head's approval never carries")
         merge_record: dict[str, Any] = {}
-        refusal = limited or merge_only_carry(repo, base, approved, head, excluded, merge_record)
+        refusal = limited or merge_only_carry(
+            repo, base, approved, head, excluded, merge_record,
+            reviewed_base=review_base(approved, author, comments, reviews, policy))
         own = self_approval(approved, author, comments, reviews, policy)
         if own is not None:
             return False, f"{label} ({repo}): {own}", review_fix(
