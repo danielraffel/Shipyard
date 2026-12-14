@@ -321,11 +321,12 @@ def input_closes_pr(args: list[str], *, endpoint_kind: str) -> bool:
     if path is None:
         return False
     if path == "-":
-        # An issue PATCH may update only its body. The request stream cannot be
-        # inspected without consuming it before gh receives the payload, so
-        # only a pull-request endpoint is ambiguous enough to refuse here.
+        # The request stream cannot be inspected without consuming it before
+        # gh receives the payload. An issues endpoint also serves pull
+        # requests, so treat it as a possible close: the caller then proves
+        # the number is a plain issue (allowed) or applies the PR close policy.
         if endpoint_kind == "issues":
-            return False
+            return True
         raise GuardError("cannot inspect a PR PATCH body read from stdin")
     try:
         value = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))

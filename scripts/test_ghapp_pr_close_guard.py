@@ -358,19 +358,37 @@ class PrCloseGuardTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("stdin", message)
 
-    def test_issue_body_patch_from_stdin_is_not_classified_as_a_close(self) -> None:
-        code, message, endpoints = self.run_guard(
-            [
-                "api",
-                "repos/o/r/issues/7",
-                "--method",
-                "PATCH",
-                "--input",
-                "-",
-            ]
-        )
-        self.assertEqual(code, 0, message)
-        self.assertEqual(endpoints, [])
+    def test_issue_body_patch_from_stdin_is_allowed_for_a_plain_issue(self) -> None:
+        def issue_only(endpoint: str) -> dict[str, object]:
+            if endpoint == "repos/o/r/pulls/7":
+                raise guard.NotFound(f"missing {endpoint}")
+            if endpoint == "repos/o/r/issues/7":
+                return {"number": 7}
+            self.fail(f"unexpected endpoint: {endpoint}")
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = guard.main(
+                ["api", "repos/o/r/issues/7", "--method", "PATCH", "--input", "-"],
+                api_json=issue_only,
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+
+    def test_issue_endpoint_patch_from_stdin_is_guarded_when_number_is_a_pr(self) -> None:
+        def pr_alias(endpoint: str) -> dict[str, object]:
+            if endpoint == "repos/o/r/pulls/7":
+                raise guard.NotFound(f"missing {endpoint}")
+            if endpoint == "repos/o/r/issues/7":
+                return {"number": 7, "pull_request": {"url": "https://api.github.test/pulls/7"}}
+            self.fail(f"unexpected endpoint: {endpoint}")
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = guard.main(
+                ["api", "repos/o/r/issues/7", "--method", "PATCH", "--input", "-"],
+                api_json=pr_alias,
+            )
+        self.assertEqual(code, 1)
 
     def test_raw_graphql_close_is_refused_without_bypass(self) -> None:
         code, message, _ = self.run_guard(
