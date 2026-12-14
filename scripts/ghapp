@@ -2953,7 +2953,7 @@ fi
 # keychain. A process of the same user can still read that file while the call
 # runs; the directory is not a defence against one. HOME is left alone so git
 # and ssh still work.
-if [[ ! "$token" =~ ^[A-Za-z0-9_]+$ ]]; then
+if [[ ! "$token" =~ ^[A-Za-z0-9_.-]+$ ]]; then
     echo "ghapp: token helper returned a token of an unexpected shape" >&2
     exit 1
 fi

@@ -60,7 +60,7 @@ impl ReaderFixture {
         Self::write_binary_source(&binary_source, &private_key);
         Self::write_executable(
             &fake_gh,
-            b"#!/bin/bash\nset -euo pipefail\n/usr/bin/printf '%s\\n' \"$GH_TOKEN\"\n",
+            b"#!/bin/bash\nset -euo pipefail\n/usr/bin/sed -n 's/^ *oauth_token: //p' \"$GH_CONFIG_DIR/hosts.yml\"\n",
         );
         std::fs::write(&private_key, b"offline-test-key\n").expect("private key");
         std::fs::set_permissions(&private_key, std::fs::Permissions::from_mode(0o600))
