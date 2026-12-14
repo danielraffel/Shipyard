@@ -570,6 +570,32 @@ fn read_logs(read: &Read<'_>, repo: &str, target: &Target) -> HashMap<i64, Strin
 /// that [`diagnose::fit`] drops no check the caller needs to judge.
 pub(super) const DECISION_MAX_BYTES: usize = 1 << 20;
 
+/// Rule-based disposition for a scheduled or main-lane failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LaneSeverity {
+    StopTheLine,
+    FixInParallel,
+}
+
+/// Required red checks on the main lane stop admission. Advisory checks and
+/// diagnosed infrastructure failures get a repair owner without blocking.
+pub(super) fn lane_severity(doc: &Diagnosis, main_lane: bool) -> Option<LaneSeverity> {
+    if doc.verdict != "red" && doc.advisory_failures.count == 0 {
+        return None;
+    }
+    let code_failure = doc.checks.iter().any(|check| {
+        !matches!(
+            check.classification.class.as_str(),
+            "infra" | "interrupted" | "flake_candidate" | "stale_base"
+        )
+    });
+    if main_lane && doc.verdict == "red" && code_failure {
+        Some(LaneSeverity::StopTheLine)
+    } else {
+        Some(LaneSeverity::FixInParallel)
+    }
+}
+
 /// The latest attempt of each run in `runs`, diagnosed against `required`
 /// exactly as `shipyard diagnose --run` does, with no history (history only
 /// ever yields `flake_candidate`) and the default fail-closed marker. Returns
@@ -774,6 +800,13 @@ fn post_check_run(
 }
 
 fn render_human<W: Write>(stdout: &mut W, doc: &Diagnosis) -> std::io::Result<()> {
+    if let Some(severity) = lane_severity(doc, true) {
+        let label = match severity {
+            LaneSeverity::StopTheLine => "STOP-THE-LINE owner=release P0",
+            LaneSeverity::FixInParallel => "FIX-IN-PARALLEL owner=steward backlog",
+        };
+        writeln!(stdout, "severity: {label}")?;
+    }
     writeln!(
         stdout,
         "diagnose: {}: {}",

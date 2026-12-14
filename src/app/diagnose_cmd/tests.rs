@@ -180,6 +180,24 @@ fn malformed_negative_job_ids_are_not_wrapped_into_log_paths() {
     assert!(read_logs(&read, "o/r", &target).is_empty());
 }
 
+#[test]
+fn main_lane_code_red_stops_but_advisory_red_repairs_in_parallel() {
+    let required = vec!["required".to_owned()];
+    let code = job(1, "required", "failure", false);
+    let code_doc = diagnose_gathered(&[code], &HashMap::new(), HashMap::new(), &required);
+    assert_eq!(
+        lane_severity(&code_doc, true),
+        Some(LaneSeverity::StopTheLine)
+    );
+
+    let advisory = job(2, "advisory", "failure", false);
+    let advisory_doc = diagnose_gathered(&[advisory], &HashMap::new(), HashMap::new(), &required);
+    assert_eq!(
+        lane_severity(&advisory_doc, true),
+        Some(LaneSeverity::FixInParallel)
+    );
+}
+
 fn entry(pr: u64, kind: FlagKind, route: DigestRoute, seen: DateTime<Utc>) -> LedgerEntry {
     LedgerEntry {
         pr,
