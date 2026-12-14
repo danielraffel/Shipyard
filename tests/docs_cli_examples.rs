@@ -214,7 +214,7 @@ fn invocations(line: &str) -> Vec<String> {
     let mut rest = line;
     while let Some(i) = find_word(rest, "shipyard") {
         let tail = &rest[i + "shipyard".len()..];
-        if !tail.starts_with(char::is_whitespace) {
+        if !tail.chars().next().is_some_and(char::is_whitespace) {
             rest = tail;
             continue;
         }
@@ -282,7 +282,8 @@ fn check(tree: &mut Tree, invocation: &str) -> Option<String> {
             // A bare `-` (stdin) and a complete negative number are values;
             // anything else is an option cluster and every character of it
             // is validated below.
-            let numeric = !cluster.is_empty() && cluster.parse::<f64>().is_ok_and(f64::is_finite);
+            let numeric =
+                !cluster.is_empty() && cluster.parse::<f64>().is_ok_and(|value| value.is_finite());
             if !cluster.is_empty() && !numeric {
                 shorts.push(cluster);
             }
@@ -446,7 +447,7 @@ fn shipped_docs_only_use_supported_shipyard_commands() {
 /// Claims the CLI contradicts or no longer honors. Matched case-insensitively
 /// against shipped docs outside `EXCLUDED_FILES`.
 const RETIRED_CLAIMS: &[&str] = &[
-    "reuse_if_paths_unchanged",
+    concat!("reuse_if_", "paths_unchanged"),
     "no `shipyard config` subcommand",
     "not have a `shipyard config` subcommand",
     "no `shipyard config` or `shipyard targets`",
@@ -540,6 +541,7 @@ fn an_allowlisted_prefix_does_not_exempt_a_longer_command() {
         "shipyard train --stale-flag",
         "shipyard rollup now",
         "shipyard internals",
+        "shipyard steward, close-superseded later",
         "shipyard milestone-x [a]",
         "shipyard milestone nope",
     ] {
