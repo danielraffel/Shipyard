@@ -379,6 +379,32 @@ class PrCloseGuardTests(unittest.TestCase):
                 case(responses)
                 self.assertEqual(self.close7(responses)[0], 1)
 
+    def test_same_path_with_different_content_is_refused_and_named(self) -> None:
+        responses = self.successor_responses()
+        responses[f"repos/o/r/git/trees/{self.MERGE}"] = self.tree("e" * 40)
+        code, message = self.close7(responses)
+        self.assertEqual(code, 1)
+        self.assertIn("does not hold the PR head's content at f.rs", message)
+
+    def test_deleted_path_must_be_absent_from_the_successor(self) -> None:
+        def deleting(successor_tree: dict[str, object]) -> dict[str, dict[str, object]]:
+            responses = self.successor_responses()
+            files = [{"status": "removed", "filename": "f.rs", "sha": self.BLOB}]
+            responses[f"repos/o/r/compare/{self.BASE}...{self.HEAD}"]["files"] = files
+            responses[f"repos/o/r/compare/{self.MERGE}...{self.HEAD}"]["files"] = files
+            empty = {"truncated": False, "tree": []}
+            # The live base still has the file, so the plain containment proof fails.
+            responses[f"repos/o/r/git/trees/{self.BASE}"] = self.tree(self.BLOB)
+            responses[f"repos/o/r/git/trees/{self.HEAD}"] = empty
+            responses[f"repos/o/r/git/trees/{self.MERGE}"] = successor_tree
+            return responses
+
+        code, message = self.close7(deleting({"truncated": False, "tree": []}))
+        self.assertEqual(code, 0, message)
+        code, message = self.close7(deleting(self.tree(self.BLOB)))
+        self.assertEqual(code, 1)
+        self.assertIn("at f.rs", message)
+
     def test_successor_proof_fails_closed_when_the_head_moves(self) -> None:
         responses = self.successor_responses()
         seen = 0
