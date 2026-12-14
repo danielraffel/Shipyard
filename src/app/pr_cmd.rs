@@ -780,7 +780,12 @@ fn resolve_pr_gates(repo_root: &Path, config: &LoadedConfig) -> Result<PrGates, 
     Ok(PrGates {
         skill_sync: resolve(SKILL_SYNC, repo_root, config).map_err(missing)?,
         version_bump: resolve(VERSION_BUMP, repo_root, config).map_err(missing)?,
-        versioning_config: resolve(VERSIONING_CONFIG, repo_root, config).map_err(missing)?,
+        // `versioning.json` is required by both gates, but it is not itself a
+        // gate. Do not suggest `pr_gates = false` when only this configuration
+        // file is missing: that opt-out is rejected whenever either gate
+        // resolves.
+        versioning_config: resolve(VERSIONING_CONFIG, repo_root, config)
+            .map_err(|error| CliFailure::new(2, error.to_string()))?,
     })
 }
 
@@ -2456,6 +2461,31 @@ mod tests {
         assert_eq!(gates.skill_sync, scripts.join("skill_sync_check.py"));
         assert_eq!(gates.version_bump, scripts.join("version_bump_check.py"));
         assert_eq!(gates.versioning_config, scripts.join("versioning.json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_versioning_config_does_not_suggest_disabling_gates() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let scripts = temp.path().join("tools/scripts");
+        fs::create_dir_all(&scripts).expect("scripts dir");
+        fs::write(scripts.join("skill_sync_check.py"), "# skill\n").expect("skill script");
+        fs::write(scripts.join("version_bump_check.py"), "# bump\n").expect("bump script");
+
+        let error = match resolve_pr_gates(temp.path(), &empty_config()) {
+            Ok(_) => panic!("missing versioning config must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            error.message.contains("versioning.json"),
+            "{}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("pr_gates = false"),
+            "{}",
+            error.message
+        );
     }
 
     #[cfg(unix)]

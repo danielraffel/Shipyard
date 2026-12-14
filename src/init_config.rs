@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use toml::{Table, Value as TomlValue};
 
+use crate::config::{LoadedConfig, LocalOverlaySource};
 use crate::identity::{ProductIdentity, RuntimeMode};
 
 /// Result of initializing a project-layer Shipyard config.
@@ -63,7 +64,8 @@ pub fn run_init(path: &Path, mode: RuntimeMode) -> Result<InitResult, InitError>
     let project_dir = path.join(identity.tracked_project_dir_name);
     let config_path = project_dir.join("config.toml");
     let pr_gates_present = crate::gate_scripts::pr_gates_present(path)
-        || existing_config_names_gate_scripts(&config_path);
+        || existing_config_names_gate_scripts(&config_path)
+        || repository_overlay_names_gate_scripts(path, mode);
     let config = build_config_data(&info, &project_name, pr_gates_present);
 
     let writer_domain = crate::writer_domain_lease::acquire_for_protected_path(&config_path)
@@ -110,6 +112,52 @@ fn existing_config_names_gate_scripts(config_path: &Path) -> bool {
                 .and_then(TomlValue::as_str)
                 .is_some_and(|value| !value.is_empty())
         })
+}
+
+/// Whether a committed local overlay names a skill-sync or version-bump gate.
+///
+/// `shipyard pr` merges the tracked project config and a committed local
+/// overlay before resolving gate paths. `init` must preserve that declaration
+/// too, even when the configured path is missing: replacing it with
+/// `pr_gates = false` would silently disable the repository's gates. An
+/// unreadable or unparsable repository layer is conservatively treated as a
+/// declaration so initialization never turns gates off on uncertain input.
+fn repository_overlay_names_gate_scripts(path: &Path, mode: RuntimeMode) -> bool {
+    let identity = ProductIdentity::for_mode(mode);
+    let local_dir = path.join(identity.local_overlay_dir_name);
+    let local_config = local_dir.join("config.toml");
+    if !local_config.exists() {
+        return false;
+    }
+
+    let project_dir = path.join(identity.tracked_project_dir_name);
+    let empty_global = path.join(".shipyard-init-global");
+    let config = LoadedConfig::load(
+        Some(empty_global),
+        project_dir.exists().then_some(project_dir),
+        Some(local_dir),
+        LocalOverlaySource::Direct,
+    );
+    let Ok(config) = config else {
+        return true;
+    };
+
+    let has_gate_override = |table: &Table| {
+        [
+            "validation.skill_sync_script",
+            "validation.version_bump_script",
+        ]
+        .iter()
+        .any(|key| {
+            crate::config::table_get(table, key)
+                .and_then(TomlValue::as_str)
+                .is_some_and(|value| !value.is_empty())
+        })
+    };
+    config
+        .repository_controlled_layers(has_gate_override)
+        .map(|layers| !layers.is_empty())
+        .unwrap_or(true)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -746,6 +794,8 @@ const fn spec(
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use serde_json::Value;
 
     use super::{build_config_data, detect_project, run_init};
@@ -885,6 +935,38 @@ mod tests {
 
         let result = run_init(temp.path(), RuntimeMode::Isolated).expect("init");
 
+        let table = std::fs::read_to_string(&result.config_path)
+            .expect("config")
+            .parse::<toml::Table>()
+            .expect("toml");
+        let validation = table.get("validation").and_then(toml::Value::as_table);
+        assert!(validation.is_none_or(|validation| !validation.contains_key("pr_gates")));
+    }
+
+    #[test]
+    fn run_init_keeps_gates_from_a_committed_local_overlay() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(temp.path())
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::create_dir_all(temp.path().join(".shipyard-dev.local")).expect("local overlay");
+        std::fs::write(
+            temp.path().join(".shipyard-dev.local/config.toml"),
+            "[validation]\nversion_bump_script = \"tools/ci/version_bump.py\"\n",
+        )
+        .expect("overlay config");
+        git(&["add", ".shipyard-dev.local/config.toml"]);
+        git(&["commit", "-q", "-m", "overlay"]);
+
+        let result = run_init(temp.path(), RuntimeMode::Isolated).expect("init");
         let table = std::fs::read_to_string(&result.config_path)
             .expect("config")
             .parse::<toml::Table>()
