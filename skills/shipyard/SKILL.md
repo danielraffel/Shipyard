@@ -7059,6 +7059,11 @@ New repositories may use SHA-256 object IDs (64 hex characters); existing ones s
 
 Changes to Shipyard steward behavior must carry this note or a reviewed skill-sync exception so the version-and-skill gate records the operational impact.
 
+The opt-in target tests in `src/app/ship_cmd/opt_in_target_tests.rs` assert the
+CI stack size supplied by `.cargo/config.toml`. Keep the assertion and the
+`RUST_MIN_STACK` value aligned when changing either file; `force = true` keeps
+an exported environment value from overriding the CI setting.
+
 Since 2026-11-13 a generic `src/` change needs a note in this skill only (not
 also in `ci`), while generic `docs/` and `planning/` changes need no skill
 note. Path matches are additive: the explicit `src/changelog.rs` and
