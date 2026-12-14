@@ -7256,3 +7256,7 @@ hosts file; a host that does not answer within 5 seconds is listed as
 `shipyard owner release` for a session that holds a PR and has been silent for
 45 minutes, then marks it `ORPHANED`, so a second pass releases nothing. `prune`
 removes only records that are stopped or orphaned, or that carry no status.
+
+# Optional local model: `shipyard consult`
+
+`shipyard consult --use <name> --prompt ...` asks an OpenAI-compatible endpoint for advisory JSON. A use is on only when `[local_model.uses]` sets it to `shadow`; any other value, including a typo, is off. The endpoint must be a plain `http://` loopback address, so a repository config cannot send prompts off the machine. Every failure abstains with a logged reason, and the answer never gates, merges, retries or posts. Details: `docs/local-model.md`.
