@@ -74,6 +74,11 @@ fn newest_local_or_marker(
     }
 }
 
+fn orphan_release_is_terminal(current: &OwnerRecord, expected_session: Option<&str>) -> bool {
+    current.released
+        || expected_session.is_some_and(|expected| current.session.as_deref() != Some(expected))
+}
+
 /// A `gh` runner scoped to `repo`, through the configured GitHub client.
 fn gh_for(cwd: &Path, config: &LoadedConfig, repo: &str) -> GitHubActions {
     GitHubActions::from_loaded_config(cwd, config).with_repo_override(repo)
@@ -262,6 +267,7 @@ pub(super) fn owner_command<W: Write>(
             pr,
             repo,
             session_id,
+            orphan_cleanup,
         } => {
             let repo = resolve_repo(repo, &config, cwd)?;
             let actions = gh_for(cwd, &config, &repo);
@@ -273,17 +279,25 @@ pub(super) fn owner_command<W: Write>(
                 owner_registry::parse_marker(&repo, pr, &body.body),
             )
             .unwrap_or_else(|| identity.record(&repo, pr, Source::Manual, now));
+            if current.released {
+                writeln!(stdout, "owner already released for {repo}#{pr}").map_err(io_failure)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             if let Some(expected) = session_id.as_deref()
                 && current.session.as_deref() != Some(expected)
             {
+                if orphan_cleanup && orphan_release_is_terminal(&current, Some(expected)) {
+                    writeln!(
+                        stdout,
+                        "owner session changed for {repo}#{pr}; release already handed off"
+                    )
+                    .map_err(io_failure)?;
+                    return Ok(ExitCode::SUCCESS);
+                }
                 return Err(CliFailure::new(
                     1,
                     format!("owner session changed for {repo}#{pr}; refusing release"),
                 ));
-            }
-            if current.released {
-                writeln!(stdout, "owner already released for {repo}#{pr}").map_err(io_failure)?;
-                return Ok(ExitCode::SUCCESS);
             }
             let released = OwnerRecord {
                 released: true,
@@ -750,6 +764,16 @@ mod tests {
         let selected = newest_local_or_marker(Some(local), Some(marker)).expect("record");
         assert_eq!(selected.session.as_deref(), Some("live"));
         assert_eq!(selected.surface.as_deref(), Some("new-surface"));
+    }
+
+    #[test]
+    fn orphan_release_treats_handoff_and_prior_release_as_terminal() {
+        let mut handed_off = record(Some("live"), Some("surface"));
+        assert!(orphan_release_is_terminal(&handed_off, Some("stale")));
+        handed_off.released = true;
+        assert!(orphan_release_is_terminal(&handed_off, Some("stale")));
+        let active = record(Some("live"), Some("surface"));
+        assert!(!orphan_release_is_terminal(&active, Some("live")));
     }
 
     #[test]

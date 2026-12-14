@@ -3906,6 +3906,10 @@ pub(super) enum OwnerCommand {
         /// Require the current owner record to belong to this session.
         #[arg(long = "session-id")]
         session_id: Option<String>,
+        /// Treat a superseded or already-released owner as a terminal no-op.
+        /// Used by fleet orphan cleanup after it has persisted RELEASING.
+        #[arg(long, hide = true)]
+        orphan_cleanup: bool,
     },
 }
 

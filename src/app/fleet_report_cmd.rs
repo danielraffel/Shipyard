@@ -679,6 +679,7 @@ pub(super) fn run_with_options<W: Write>(
                 &pr.to_string(),
                 "--session-id",
                 &row.id,
+                "--orphan-cleanup",
             ])
             .current_dir(cwd)
             .stdout(Stdio::null())
