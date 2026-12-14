@@ -12,8 +12,8 @@ authority for pull requests, checks and merge order, and your build system
 stays the authority for how code is built.
 
 Our own fleet runs on it. On 2026-12-13 it merged 130 pull requests across
-five repositories; Shipyard's steward admitted 123 of them and none was merged
-by hand.
+five repositories. Shipyard's steward admitted 123 of them; the other 7 were
+automated version-number commits.
 
 ## What it runs on
 
@@ -110,10 +110,11 @@ claude plugin install shipyard
 
 With a few Apple Silicon Macs, Shipyard and tartci give you required checks in
 a clean VM per job, build caches kept on the host, and no per-minute bill.
-Measured on our fleet on 2026-12-14: tartci clones a macOS VM in under a
-second, and boot, setup and runner registration add 2.7 minutes per job. Pulp's
-required gate, a full C++ build and test in that VM, took a median of 22
-minutes over 10 merge-queue runs, with a 98% ccache hit rate on one host.
+Measured on our fleet on 2026-12-14: on one host, tartci clones a macOS VM in
+under a second and has a runner registered with GitHub about 80 seconds later
+(medians). Pulp's required gate, a full C++ build and test in such a VM, took a
+median of 22 minutes over 10 merge-queue runs, and the gate host we checked had
+a 98% ccache hit rate.
 
 The cost is that you own the hardware and its upkeep: OS and Xcode updates,
 VM images, disk space and the occasional stuck runner. If you have no spare
