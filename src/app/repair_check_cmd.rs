@@ -72,11 +72,7 @@ fn repair_check_with<W: Write>(
             "PR response does not name the requested PR",
         ));
     }
-    let current_head = pull
-        .pointer("/head/sha")
-        .and_then(Value::as_str)
-        .filter(|head| crate::object_id::is_full_object_id(head))
-        .ok_or_else(|| CliFailure::new(2, "PR head must be a full Git object ID"))?;
+    let current_head = pull_head(&pull, args.pr)?;
     let comments = read_comments(read, repo, args.pr)?;
     let hold = latest_hold(&comments);
     let latest = latest_verdict(&comments);
@@ -123,6 +119,16 @@ fn repair_check_with<W: Write>(
     }
     let compare = read(format!("repos/{repo}/compare/{hold_head}...{current_head}"))?;
     verify_compare_heads(&compare, hold_head, current_head)?;
+    // The PR can advance while GitHub serves the compare response. Re-read the
+    // live head so coverage is never reported for a stale request.
+    let refreshed_pull = read(format!("repos/{repo}/pulls/{}", args.pr))?;
+    let refreshed_head = pull_head(&refreshed_pull, args.pr)?;
+    if refreshed_head != current_head {
+        return Err(CliFailure::new(
+            2,
+            "compare evidence incomplete: PR head moved while the compare was in flight",
+        ));
+    }
     let changed = compare_files(&compare)?;
     let answers = parse_answers(&args.answers)?;
     let results = check_hold(hold_body, &changed, &answers)?;
@@ -132,6 +138,19 @@ fn repair_check_with<W: Write>(
         current_head,
     };
     render(&results, &checked, json_output, args.comment_body, stdout)
+}
+
+fn pull_head(pull: &Value, pr: u64) -> Result<&str, CliFailure> {
+    if pull.get("number").and_then(Value::as_u64) != Some(pr) {
+        return Err(CliFailure::new(
+            2,
+            "PR response does not name the requested PR",
+        ));
+    }
+    pull.pointer("/head/sha")
+        .and_then(Value::as_str)
+        .filter(|head| crate::object_id::is_full_object_id(head))
+        .ok_or_else(|| CliFailure::new(2, "PR head must be a full Git object ID"))
 }
 
 /// Parse a HOLD body and evaluate it; a HOLD with no parseable findings is an
@@ -325,7 +344,7 @@ fn compare_files(value: &Value) -> Result<Vec<ChangedFile>, CliFailure> {
     if files.len() >= 300 {
         return Err(CliFailure::new(
             2,
-            "compare response may be truncated at 300 files",
+            "compare evidence incomplete: response may be truncated at 300 files",
         ));
     }
     files
@@ -346,7 +365,7 @@ fn compare_files(value: &Value) -> Result<Vec<ChangedFile>, CliFailure> {
                     return Err(CliFailure::new(
                         2,
                         format!(
-                            "compare file {name} has no patch; its changed lines are unreadable"
+                            "compare evidence incomplete: compare file {name} has no patch; its changed lines are unreadable"
                         ),
                     ));
                 }
@@ -354,7 +373,7 @@ fn compare_files(value: &Value) -> Result<Vec<ChangedFile>, CliFailure> {
             let hunks = repair_check::parse_hunks(patch).ok_or_else(|| {
                 CliFailure::new(
                     2,
-                    format!("compare file {name} has an incomplete or malformed patch"),
+                    format!("compare evidence incomplete: compare file {name} has an incomplete or malformed patch"),
                 )
             })?;
             // A response cut between hunks (or an empty patch) still parses, so
@@ -370,7 +389,7 @@ fn compare_files(value: &Value) -> Result<Vec<ChangedFile>, CliFailure> {
                     if file.get(key).and_then(Value::as_u64) != Some(counted(prefix)) {
                         return Err(CliFailure::new(
                             2,
-                            format!("compare file {name} patch does not match its reported {key}"),
+                            format!("compare evidence incomplete: compare file {name} patch does not match its reported {key}"),
                         ));
                     }
                 }
@@ -1003,6 +1022,57 @@ mod tests {
                 assert_eq!(result.unwrap(), ExitCode::SUCCESS);
             }
         }
+    }
+
+    #[test]
+    fn repair_check_refuses_a_pr_head_that_moves_during_compare() {
+        use serde_json::json;
+        use std::cell::Cell;
+
+        let old = "a".repeat(40);
+        let head = "b".repeat(40);
+        let moved = "c".repeat(40);
+        let reads = Cell::new(0);
+        let compare = compare_fixture(&old, &head);
+        let read = |path: String| match path.as_str() {
+            "repos/owner/repo/pulls/7" => {
+                let call = reads.get();
+                reads.set(call + 1);
+                let sha = if call == 0 { &head } else { &moved };
+                Ok(json!({"number": 7, "head": {"sha": sha}}))
+            }
+            "repos/owner/repo/issues/7/comments?per_page=100&page=1" => Ok(json!([{
+                "id": 42, "node_id": "IC_42", "user": {"login": repair_check::VERDICT_BOT},
+                "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                "body": format!("FINDINGS:\n- f1 | a.rs:3 | fix the check\nverdict: HOLD head:{old}"),
+            }])),
+            path if path == format!("repos/owner/repo/compare/{old}...{head}") => {
+                Ok(compare.clone())
+            }
+            _ => panic!("unexpected read: {path}"),
+        };
+        let args = RepairCheckArgs {
+            pr: 7,
+            repo: None,
+            expect_hold_comment: Some(42),
+            answers: Vec::new(),
+            comment_body: false,
+        };
+        let error = repair_check_with(
+            &read,
+            UNCHANGED_VERDICT,
+            "owner/repo",
+            &args,
+            true,
+            &mut Vec::new(),
+        )
+        .expect_err("a moved head must make compare evidence incomplete");
+        assert_eq!(error.code, 2);
+        assert!(
+            error.message().contains("head moved"),
+            "{}",
+            error.message()
+        );
     }
 
     #[test]
