@@ -96,8 +96,8 @@ pub(in crate::app::merge_steward_cmd) fn key(repo: &str, kind: &str, signature: 
 
 /// A step-only fallback key carries its pull request, so its trip, dedupe and
 /// would-block lookups are all per pull request.
-fn scoped_key(key: String, pr: Option<u64>) -> String {
-    pr.map_or(key.clone(), |pr| format!("{key}|pr={pr}"))
+fn scoped_key(key: &str, pr: Option<u64>) -> String {
+    pr.map_or(key.to_owned(), |pr| format!("{key}|pr={pr}"))
 }
 
 /// The failure signature of an ejection: each failing required check with
@@ -161,7 +161,7 @@ pub(in crate::app::merge_steward_cmd) fn record_ejection(
         .ok_or_else(|| "the ejection's failure signature could not be read".to_owned())
         .and_then(|(signature, pr_scoped)| {
             let alert = Alert {
-                key: scoped_key(key(repo, EJECTION, &signature), pr_scoped.then_some(pr)),
+                key: scoped_key(&key(repo, EJECTION, &signature), pr_scoped.then_some(pr)),
                 signature,
                 pr_scoped,
                 pr,
