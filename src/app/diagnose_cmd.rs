@@ -158,9 +158,7 @@ pub(super) fn diagnose_command<W: Write>(
     let written = if args.json {
         writeln!(stdout, "{}", doc.to_compact())
     } else {
-        // Only a `--run` diagnosis judges the base branch's own lane; a PR's
-        // red check never stops the line.
-        render_human(stdout, &doc, args.run.is_some())
+        render_human(stdout, &doc, is_main_lane(&target.jobs, &args.base))
     };
     written.map_err(|error| CliFailure::new(1, error.to_string()))?;
     Ok(std::process::ExitCode::SUCCESS)
@@ -579,6 +577,15 @@ pub(super) enum LaneSeverity {
     FixInParallel,
 }
 
+/// Whether the diagnosed jobs ran on the base branch itself. A PR run, a
+/// merge-queue run and a run with no recorded branch are never the main lane.
+pub(super) fn is_main_lane(jobs: &[Job], base: &str) -> bool {
+    !jobs.is_empty()
+        && jobs
+            .iter()
+            .all(|job| job.head_branch.as_deref() == Some(base))
+}
+
 /// Required red checks on the main lane stop admission. Advisory checks and
 /// diagnosed infrastructure failures get a repair owner without blocking.
 pub(super) fn lane_severity(doc: &Diagnosis, main_lane: bool) -> Option<LaneSeverity> {
@@ -591,7 +598,7 @@ pub(super) fn lane_severity(doc: &Diagnosis, main_lane: bool) -> Option<LaneSeve
         || doc.checks.iter().any(|check| {
             !matches!(
                 check.classification.class.as_str(),
-                "infra" | "interrupted" | "flake_candidate" | "stale_base"
+                "infra" | "interrupted" | "stale_base"
             )
         });
     if main_lane && doc.verdict == "red" && code_failure {

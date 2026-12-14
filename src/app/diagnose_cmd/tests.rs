@@ -215,6 +215,20 @@ fn a_pr_diagnosis_never_prints_stop_the_line() {
 }
 
 #[test]
+fn only_jobs_on_the_base_branch_are_the_main_lane() {
+    let mut on_main = job(1, "required", "failure", false);
+    on_main.head_branch = Some("main".to_owned());
+    let mut on_pr = job(2, "required", "failure", false);
+    on_pr.head_branch = Some("feature/x".to_owned());
+    let mut queued = job(3, "required", "failure", false);
+    queued.head_branch = Some("gh-readonly-queue/main/pr-7-abc".to_owned());
+    assert!(is_main_lane(std::slice::from_ref(&on_main), "main"));
+    assert!(!is_main_lane(&[on_pr], "main"));
+    assert!(!is_main_lane(&[queued], "main"));
+    assert!(!is_main_lane(&[], "main"));
+}
+
+#[test]
 fn an_undiagnosed_required_failure_keeps_the_line_stopped() {
     let required = vec!["required".to_owned()];
     let code = job(1, "required", "failure", false);
