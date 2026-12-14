@@ -35,6 +35,10 @@ log are printed skips. `--pre-review-enforce` exists and stays off. The log is
 keyed by `head`, the same key as the reviewer's `verdict:` line. Details:
 `skills/ci/SKILL.md`.
 
+Pre-review changes in `src/app/pre_review.rs` are sent in file-boundary chunks
+near 400 patch lines. Binary payloads are omitted, files over 200 KiB are
+reported as skipped, and all passes share the configured timeout.
+
 ## Review pickup is computed, not chosen by the model
 
 Repair lanes can run `shipyard repair-check --pr N --repo OWNER/REPO` before
