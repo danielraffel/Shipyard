@@ -658,7 +658,8 @@ pub(super) fn run_with_options<W: Write>(
     include_sessions: bool,
     release_orphans: bool,
 ) -> Result<ExitCode, CliFailure> {
-    if release_orphans {
+    // A dry run reads and renders; releasing rewrites pull request bodies.
+    if release_orphans && !dry_run {
         let cwd = cwd.unwrap_or_else(|| Path::new("."));
         let state_arg = state_dir.display().to_string();
         let result = session_cmd::release_orphans(state_dir, chrono::Utc::now(), |row| {

@@ -662,7 +662,7 @@ pub(super) enum Command {
         /// Include local and cross-host session heartbeats.
         #[arg(long)]
         sessions: bool,
-        /// Release the owner record of each session silent for 45 minutes that names a pull request.
+        /// Release the owner record of each session silent for 45 minutes that names a pull request (not with --dry-run).
         #[arg(long)]
         release_orphans: bool,
     },
@@ -1348,6 +1348,10 @@ pub(super) enum Command {
 #[allow(clippy::large_enum_variant)] // Clap argument structs are built once per invocation.
 pub(super) enum SessionCommand {
     Beat {
+        /// Session id. For `fleet-report --release-orphans` to release this
+        /// session's owner record it must equal the client session id the owner
+        /// was registered under (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID or
+        /// SHIPYARD_STAMP_SESSION_ID); any other id is treated as handed off.
         #[arg(long)]
         id: String,
         #[arg(long)]
