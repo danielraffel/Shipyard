@@ -263,6 +263,149 @@ class PrCloseGuardTests(unittest.TestCase):
         self.assertIsNotNone(guard.tree_entry_for_path("o/r", commit, "b", query, cache))
         self.assertEqual(calls, [f"repos/o/r/git/trees/{commit}"])
 
+    HEAD = "h" * 40
+    BASE = "b" * 40
+    MERGE = "m" * 40
+    BLOB = "c" * 40
+    SEARCH = (
+        "search/issues?q=repo%3Ao%2Fr%20is%3Apr%20is%3Amerged%20%237%20in%3Abody&per_page=10"
+    )
+
+    def tree(self, path_sha: str) -> dict[str, object]:
+        return {
+            "truncated": False,
+            "tree": [{"path": "f.rs", "mode": "100644", "type": "blob", "sha": path_sha}],
+        }
+
+    def successor_responses(self) -> dict[str, dict[str, object]]:
+        """A diverged PR #7 whose content a merged PR #9 already holds."""
+
+        return {
+            "repos/o/r/pulls/7": {"head": {"sha": self.HEAD}, "base": {"ref": "main"}},
+            "repos/o/r/commits/main": {"sha": self.BASE},
+            f"repos/o/r/compare/{self.BASE}...{self.HEAD}": {
+                "status": "diverged",
+                "ahead_by": 1,
+                "behind_by": 2,
+                "files": [{"status": "modified", "filename": "f.rs", "sha": self.BLOB}],
+            },
+            f"repos/o/r/git/trees/{self.BASE}": self.tree("0" * 40),
+            f"repos/o/r/git/trees/{self.HEAD}": self.tree(self.BLOB),
+            self.SEARCH: {"items": [{"number": 7}, {"number": 9}]},
+            "repos/o/r/pulls/9": {
+                "merged": True,
+                "merged_at": "2026-12-01T00:00:00Z",
+                "base": {"ref": "main"},
+                "body": "Supersedes #7.\n",
+                "merge_commit_sha": self.MERGE,
+            },
+            f"repos/o/r/compare/{self.MERGE}...{self.BASE}": {
+                "status": "ahead",
+                "ahead_by": 2,
+                "behind_by": 0,
+            },
+            f"repos/o/r/compare/{self.MERGE}...{self.HEAD}": {
+                "status": "diverged",
+                "ahead_by": 1,
+                "behind_by": 1,
+                "files": [{"status": "modified", "filename": "f.rs", "sha": self.BLOB}],
+            },
+            f"repos/o/r/git/trees/{self.MERGE}": self.tree(self.BLOB),
+        }
+
+    def close7(self, responses: dict[str, dict[str, object]]) -> tuple[int, str]:
+        code, message, _ = self.run_guard(["pr", "close", "7", "-R", "o/r"], responses)
+        return code, message
+
+    def test_merged_successor_that_names_the_pr_and_holds_its_content_allows_close(self) -> None:
+        code, message = self.close7(self.successor_responses())
+        self.assertEqual(code, 0)
+        self.assertIn("merged successor #9", message)
+
+    def test_successor_proof_without_a_successor_is_refused(self) -> None:
+        responses = self.successor_responses()
+        responses[self.SEARCH] = {"items": []}
+        code, message = self.close7(responses)
+        self.assertEqual(code, 1)
+        self.assertIn("unique commit(s)", message)
+
+    def test_successor_refusal_cases(self) -> None:
+        def unmerged(r):
+            r["repos/o/r/pulls/9"]["merged"] = False
+
+        def no_merged_at(r):
+            r["repos/o/r/pulls/9"]["merged_at"] = None
+
+        def other_base(r):
+            r["repos/o/r/pulls/9"]["base"] = {"ref": "release"}
+
+        def other_number(r):
+            r["repos/o/r/pulls/9"]["body"] = "Supersedes #70 and #17"
+
+        def no_keyword(r):
+            r["repos/o/r/pulls/9"]["body"] = "Related to #7"
+
+        def other_repo(r):
+            r["repos/o/r/pulls/9"]["body"] = "Supersedes x/y#7"
+
+        def unreachable(r):
+            r[f"repos/o/r/compare/{self.MERGE}...{self.BASE}"] = {
+                "status": "diverged",
+                "ahead_by": 1,
+                "behind_by": 1,
+            }
+
+        def missing_content(r):
+            r[f"repos/o/r/git/trees/{self.MERGE}"] = self.tree("f" * 40)
+
+        def truncated(r):
+            r[f"repos/o/r/compare/{self.MERGE}...{self.HEAD}"]["files"] = [
+                {"status": "modified", "filename": "f.rs", "sha": self.BLOB}
+            ] * 300
+
+        def api_failure(r):
+            del r["repos/o/r/pulls/9"]
+
+        def search_failure(r):
+            del r[self.SEARCH]
+
+        cases = (
+            unmerged, no_merged_at, other_base, other_number, no_keyword, other_repo,
+            unreachable, missing_content, truncated, api_failure, search_failure,
+        )
+        for case in cases:
+            with self.subTest(case=case.__name__):
+                responses = self.successor_responses()
+                case(responses)
+                self.assertEqual(self.close7(responses)[0], 1)
+
+    def test_successor_proof_fails_closed_when_the_head_moves(self) -> None:
+        responses = self.successor_responses()
+        seen = 0
+
+        def moving(endpoint: str) -> dict[str, object]:
+            nonlocal seen
+            if endpoint == "repos/o/r/pulls/7":
+                seen += 1
+                if seen > 1:
+                    return {"head": {"sha": "n" * 40}, "base": {"ref": "main"}}
+            return responses[endpoint]
+
+        with self.assertRaisesRegex(guard.GuardError, "moved during successor proof"):
+            guard.successor_evidence(guard.CloseRequest(repo="o/r", pr=7), moving)
+
+    def test_successor_may_not_be_the_pr_itself(self) -> None:
+        responses = self.successor_responses()
+        responses[self.SEARCH] = {"items": [{"number": 7}]}
+        self.assertEqual(self.close7(responses)[0], 1)
+
+    def test_body_names_pr_matches_only_the_exact_number(self) -> None:
+        self.assertTrue(guard.body_names_pr("Replaces https://github.com/o/r/pull/7", "o/r", 7))
+        self.assertTrue(guard.body_names_pr("supersedes #3, #7", "o/r", 7))
+        self.assertFalse(guard.body_names_pr("Supersedes https://github.com/x/r/pull/7", "o/r", 7))
+        self.assertFalse(guard.body_names_pr("Supersedes #77", "o/r", 7))
+        self.assertFalse(guard.body_names_pr(None, "o/r", 7))
+
     def test_raw_rest_close_is_recognized(self) -> None:
         self.assertEqual(
             guard.close_request(

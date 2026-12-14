@@ -613,6 +613,111 @@ def containment_evidence(request: CloseRequest, query: ApiJson) -> tuple[bool, s
     return content_contained, detail
 
 
+MAX_SUCCESSOR_CANDIDATES = 10
+SUPERSEDE_WORDS = re.compile(r"\b(?:supersedes|replaces)\b", re.IGNORECASE)
+
+
+def body_names_pr(body: Any, repo: str, pr: int) -> bool:
+    """True when one line pairs a Supersedes/Replaces keyword with this exact PR."""
+
+    if not isinstance(body, str):
+        return False
+    reference = re.compile(
+        rf"(?<![\w/])#{pr}(?!\d)|github\.com/{re.escape(repo)}/pull/{pr}(?!\d)",
+        re.IGNORECASE,
+    )
+    return any(
+        SUPERSEDE_WORDS.search(line) and reference.search(line)
+        for line in body.splitlines()
+    )
+
+
+def pr_snapshot(request: CloseRequest, query: ApiJson) -> tuple[str, str, str]:
+    pull = query(f"repos/{request.repo}/pulls/{request.pr}")
+    head = pull.get("head")
+    base = pull.get("base")
+    if not isinstance(head, dict) or not isinstance(base, dict):
+        raise GuardError("pull-request response missing head/base")
+    base_ref = required_string(base.get("ref"), "base.ref")
+    base_commit = query(f"repos/{request.repo}/commits/{quote(base_ref, safe='')}")
+    return (
+        required_string(head.get("sha"), "head.sha"),
+        base_ref,
+        required_string(base_commit.get("sha"), "base commit sha"),
+    )
+
+
+def successor_candidates(request: CloseRequest, query: ApiJson) -> list[int]:
+    terms = quote(f"repo:{request.repo} is:pr is:merged #{request.pr} in:body", safe="")
+    found = query(f"search/issues?q={terms}&per_page={MAX_SUCCESSOR_CANDIDATES}")
+    items = found.get("items")
+    if not isinstance(items, list):
+        raise GuardError("successor search response is missing items")
+    numbers = []
+    for item in items:
+        number = item.get("number") if isinstance(item, dict) else None
+        if isinstance(number, int) and not isinstance(number, bool) and number != request.pr:
+            numbers.append(number)
+    return numbers[:MAX_SUCCESSOR_CANDIDATES]
+
+
+def successor_contains_pr(
+    request: CloseRequest,
+    successor: int,
+    head_sha: str,
+    base_ref: str,
+    base_sha: str,
+    query: ApiJson,
+) -> str | None:
+    """Return proof text when a merged PR that names this one holds all its content."""
+
+    pull = query(f"repos/{request.repo}/pulls/{successor}")
+    if pull.get("merged") is not True or not isinstance(pull.get("merged_at"), str):
+        return None
+    base = pull.get("base")
+    if not isinstance(base, dict) or base.get("ref") != base_ref:
+        return None
+    if not body_names_pr(pull.get("body"), request.repo, request.pr):
+        return None
+    merge_sha = required_string(pull.get("merge_commit_sha"), "merge_commit_sha")
+    # The successor's merge commit must be reachable from the live base, or its
+    # tree says nothing about what the base now holds.
+    reach = query(f"repos/{request.repo}/compare/{merge_sha}...{base_sha}")
+    status = required_string(reach.get("status"), "status").lower()
+    behind_by = required_count(reach.get("behind_by"), "behind_by")
+    ahead_by = required_count(reach.get("ahead_by"), "ahead_by")
+    if status not in {"ahead", "identical"} or behind_by != 0 or (
+        (status == "identical") != (ahead_by == 0)
+    ):
+        return None
+    comparison = query(f"repos/{request.repo}/compare/{merge_sha}...{head_sha}")
+    if not head_is_contained(comparison) and not changed_content_is_contained(
+        request.repo, merge_sha, head_sha, comparison, query
+    ):
+        return None
+    return f"merged successor #{successor} ({merge_sha}) names #{request.pr} and contains head {head_sha}"
+
+
+def successor_evidence(request: CloseRequest, query: ApiJson) -> str | None:
+    """Prove a merged successor integrates the PR; None when no candidate does."""
+
+    first = pr_snapshot(request, query)
+    head_sha, base_ref, base_sha = first
+    proof = None
+    for successor in successor_candidates(request, query):
+        try:
+            proof = successor_contains_pr(
+                request, successor, head_sha, base_ref, base_sha, query
+            )
+        except GuardError:
+            continue
+        if proof:
+            break
+    if proof and pr_snapshot(request, query) != first:
+        raise GuardError("PR head or base moved during successor proof; retry")
+    return proof
+
+
 def main(args: list[str], *, api_json: ApiJson = api_json) -> int:
     try:
         request = close_request(args)
@@ -646,6 +751,14 @@ def main(args: list[str], *, api_json: ApiJson = api_json) -> int:
         )
         return 1
     if contained:
+        return 0
+    try:
+        proof = successor_evidence(request, query)
+    except GuardError as error:
+        detail = f"{detail}; successor proof unavailable: {error}"
+        proof = None
+    if proof:
+        print(f"pr-close-guard: allowing PR #{request.pr}: {proof}", file=sys.stderr)
         return 0
     comparison = detail.split(" ")
     ahead = next(part.split("=", 1)[1] for part in comparison if part.startswith("ahead_by="))
