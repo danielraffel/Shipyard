@@ -730,7 +730,8 @@ mod tests {
             assert_eq!(branch_name_ok(name), ok, "{name:?}");
         }
         let sha = "0".repeat(40);
-        let refused = with_mirror(Path::new("/nonexistent"), "/nonexistent", || {
+        let mirrors = tempfile::tempdir().expect("tempdir");
+        let refused = with_mirror(mirrors.path(), "/nonexistent", || {
             merge_base_refusal("a/b", "-main", &sha, std::slice::from_ref(&sha), &sha)
         })
         .expect("refused");
