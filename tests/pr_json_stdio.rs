@@ -99,6 +99,13 @@ exit 2
         &gh,
         r#"#!/bin/sh
 case "$1 $2" in
+    'api -H')
+        # The implicit-stack preflight reads the base's approval policy: an
+        # empty config is a repository that does not require approval.
+        case "$4" in
+            'repos/o/r/contents/.shipyard/config.toml?ref=main') exit 0 ;;
+            *) exit 2 ;;
+        esac ;;
     'api repos/o/r/compare/'*) cat "$HOME/compare.json" ;;
     'pr list')
         if test "${SHIPYARD_FIXTURE_FAIL_LOOKUP:-}" = 1; then

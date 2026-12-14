@@ -7085,3 +7085,13 @@ name otherwise. The wrapper and the stamper use the same value, so a test that
 sets it sees one consistent host in the stamp and the identity line. It exists so
 the stamp tests pass on any machine instead of only on the fleet host they were
 written on; production never sets it.
+
+# Unit tests never touch the machine's state or guards directory
+
+A unit test resolves the guards directory and the protected state directory
+under the test home (`SHIPYARD_TEST_HOME`, or the `HOME` of a probe it spawns),
+never the machine's real `~/.config/shipyard`. The writer-domain lease reads the
+state directory a test injects with `with_test_state_dir`, so a test that takes
+a lease does not wait on the real queue lock. A test that spawns a probe sets
+both `HOME` and `SHIPYARD_TEST_HOME`, because the guards directory follows the
+test home when one is set.
