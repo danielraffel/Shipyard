@@ -3014,6 +3014,12 @@ trap ghapp_exit_cleanup EXIT
     # printf is a shell builtin, so the token never appears in an argv.
     printf 'github.com:\n    oauth_token: %s\n    git_protocol: ssh\n' "$token" \
         >"$ghapp_gh_config_dir/hosts.yml"
+    # Mark the config as already in gh's multi-account format. Without it,
+    # older gh (2.94 and earlier releases) migrates on load: it calls /user with
+    # the token to learn a user name, which an App installation token cannot
+    # answer, so every call fails ("cowardly refusing to continue with multi
+    # account migration").
+    printf 'version: "1"\n' >"$ghapp_gh_config_dir/config.yml"
 ) || {
     echo "ghapp: cannot write the private gh credential file" >&2
     exit 1

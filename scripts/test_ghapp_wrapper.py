@@ -645,6 +645,7 @@ class GhappWrapperTests(unittest.TestCase):
             "import json, os, subprocess, sys\n"
             "config = os.environ.get('GH_CONFIG_DIR', '')\n"
             "hosts = os.path.join(config, 'hosts.yml')\n"
+            "settings = os.path.join(config, 'config.yml')\n"
             "def mode(path):\n"
             "    return oct(os.stat(path).st_mode & 0o777) if os.path.exists(path) else None\n"
             "def observed(pid):\n"
@@ -656,6 +657,8 @@ class GhappWrapperTests(unittest.TestCase):
             "state = {\n"
             "    'config': config, 'dir_mode': mode(config), 'file_mode': mode(hosts),\n"
             "    'file': open(hosts).read() if os.path.exists(hosts) else '',\n"
+            "    'settings_mode': mode(settings),\n"
+            "    'settings': open(settings).read() if os.path.exists(settings) else '',\n"
             "    'environ': observed(os.getpid()),\n"
             "}\n"
             "json.dump(state, open(os.environ['GH_DUMP'], 'w'))\n"
@@ -770,6 +773,22 @@ class GhappWrapperTests(unittest.TestCase):
                         # for the credential are pinned for it: the process
                         # ended and the directory is gone (checked above).
                         self.assertIsNotNone(process.returncode)
+
+    def test_private_config_is_marked_migrated_so_gh_never_calls_user(self) -> None:
+        # Older gh (2.94) migrates an unversioned config on load by calling
+        # /user with the stored token. An App installation token cannot answer
+        # /user, so every call failed on hosts with that gh. The private
+        # directory must declare the migrated format, and that file carries no
+        # token.
+        dump = self.root / "gh-observed.json"
+        self.install_env_probe_gh(dump)
+        result = self.run_wrapper("pr", "view", "7", "--repo", "danielraffel/Shipyard", timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads(dump.read_text(encoding="utf-8"))
+        self.assertRegex(state["settings"], r'(?m)^version: "1"$')
+        self.assertNotIn("ghs_private_fixture", state["settings"])
+        self.assertEqual(state["settings_mode"], "0o600")
+        self.assertFalse(Path(state["config"]).exists(), "credential directory must be removed")
 
     def test_native_gh_reads_the_private_credential_file(self) -> None:
         # The fixtures above read hosts.yml themselves; this one asks the real
