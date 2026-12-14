@@ -780,7 +780,8 @@ fn a_completed_run_in_the_census_does_not_suppress_the_reading() {
         }
         if line.contains("/check-runs") {
             return Ok(serde_json::json!({"total_count": 1, "check_runs": [
-                {"id": 1, "name": "release-policy", "app": {"id": ACTIONS}, "check_suite": {"id": GROUP_SUITE}},
+                {"id": 1, "name": "release-policy", "app": {"id": ACTIONS}, "check_suite": {"id": GROUP_SUITE},
+                 "status": "completed", "conclusion": "success", "completed_at": "2026-11-13T13:51:39Z"},
             ]})
             .to_string());
         }
