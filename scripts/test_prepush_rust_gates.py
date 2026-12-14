@@ -108,6 +108,23 @@ class PlantedSourceChange:
 
 
 class PrePushRustGateTests(unittest.TestCase):
+    def test_home_cargo_bin_is_found_with_a_minimal_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td, PlantedSourceChange():
+            env = provision(Path(td))
+            env["PATH"] = "/usr/bin:/bin"
+            env["PYTHON"] = sys.executable
+            proc = run_hook(env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("gates clean", proc.stderr)
+
+    def test_missing_toolchain_prints_a_clear_message(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = {"HOME": td, "PATH": "/usr/bin:/bin", "PYTHON": sys.executable}
+            proc = run_hook(env)
+        self.assertNotEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("could not locate a Rust toolchain", proc.stderr)
+        self.assertNotIn("must be the rustup proxy", proc.stderr)
+
     def test_a_provisioned_host_with_clean_gates_passes(self) -> None:
         # Positive control: the real `rustup toolchain list` shape names the
         # pinned channel with its host triple, and that counts as installed.

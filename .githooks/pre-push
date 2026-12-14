@@ -97,23 +97,43 @@ if [ -n "$changed_files" ]; then
     # Fast source guard: only changed Rust files are inspected.
     "$PYTHON" "$ROOT/scripts/check_test_include_str.py" --base "$BASE" $changed_files || blocking_fail=1
 fi
+try_rust_toolchain_dir() {
+    local candidate="$1" cargo_path="$1/cargo" rustup_path="$1/rustup" rustc_path="$1/rustc"
+    if [ -e "$cargo_path" ] && [ -e "$rustup_path" ] && [ -e "$rustc_path" ]; then
+        case ":$PATH:" in
+            *:"$candidate":*) ;;
+            *) PATH="$candidate:$PATH"; export PATH ;;
+        esac
+        RUST_BIN_DIR="$candidate"
+        return 0
+    fi
+    return 1
+}
+resolve_rust_toolchain() {
+    local cargo_path
+    try_rust_toolchain_dir "$HOME/.cargo/bin" && return 0
+    cargo_path="$(command -v cargo 2>/dev/null || true)"
+    if [ -n "$cargo_path" ]; then
+        try_rust_toolchain_dir "$(dirname "$cargo_path")" && return 0
+    fi
+    echo "[pre-push] could not locate a Rust toolchain; expected cargo, rustc, and rustup in $HOME/.cargo/bin or PATH." >&2
+    return 1
+}
 assert_rustup_proxy() {
     local rustc_path proxy
     rustc_path="$(command -v rustc 2>/dev/null || true)"
-    case "$rustc_path" in
-        "$HOME/.cargo/bin/rustc")
-            # rustup installs its proxies as hardlinks or copies on some
-            # platforms: the same file, or the same bytes, as rustup itself.
-            # Require the target to be executable as well. A dangling or
-            # non-executable symlink must not make the later Cargo branch run
-            # against an unrelated compiler found elsewhere on PATH.
-            proxy="$(command -v rustup 2>/dev/null || true)"
-            if [ -n "$proxy" ] && [ -x "$proxy" ] && \
-               { [ "$rustc_path" -ef "$proxy" ] || cmp -s "$rustc_path" "$proxy"; }; then
-                return 0
-            fi
-            ;;
-    esac
+    if [ "$rustc_path" = "$RUST_BIN_DIR/rustc" ]; then
+        # rustup installs its proxies as hardlinks or copies on some
+        # platforms: the same file, or the same bytes, as rustup itself.
+        # Require the target to be executable as well. A dangling or
+        # non-executable symlink must not make the later Cargo branch run
+        # against an unrelated compiler found elsewhere on PATH.
+        proxy="$RUST_BIN_DIR/rustup"
+        if [ -x "$proxy" ] && \
+           { [ "$rustc_path" -ef "$proxy" ] || cmp -s "$rustc_path" "$proxy"; }; then
+            return 0
+        fi
+    fi
     echo "[pre-push] PATH rustc must be the rustup proxy; got ${rustc_path:-missing}." >&2
     return 1
 }
@@ -134,7 +154,9 @@ check_pinned_toolchain() {
 }
 channel="$(sed -n 's/^channel = "\([^\"]*\)"/\1/p' rust-toolchain.toml 2>/dev/null)"
 rustup_proxy_ok=1
-assert_rustup_proxy || { blocking_fail=1; rustup_proxy_ok=0; }
+RUST_BIN_DIR=""
+resolve_rust_toolchain || { blocking_fail=1; rustup_proxy_ok=0; }
+[ "$rustup_proxy_ok" = "0" ] || assert_rustup_proxy || { blocking_fail=1; rustup_proxy_ok=0; }
 pin_installed=1
 check_pinned_toolchain "$channel" || { blocking_fail=1; pin_installed=0; }
 if [ "$pin_installed" = "0" ]; then
