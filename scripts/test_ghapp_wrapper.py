@@ -707,13 +707,28 @@ class GhappWrapperTests(unittest.TestCase):
         # Native gh is a child of the wrapper so the credential directory can be
         # removed; every signal that ends the wrapper must stop gh, remove the
         # token, and reach the caller as the same signal death.
+        signal_cases = (
+            ("pr-view", ["pr", "view", "7", "--repo", "danielraffel/Shipyard"]),
+            ("api", ["api", "repos/o/r/issues/5/comments"]),
+            ("release-upload", None),
+            (
+                "sanitized-run",
+                ["run", "view", "5", "--log-failed", "--repo", "owner/repo"],
+            ),
+        )
         for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
-            for args in (
-                ["pr", "view", "7", "--repo", "danielraffel/Shipyard"],
-                ["api", "repos/o/r/issues/5/comments"],
-            ):
-                with self.subTest(signal=sig.name, args=args[0]):
-                    started = self.root / f"gh-started-{sig.name}-{args[0]}"
+            for case_name, case_args in signal_cases:
+                with self.subTest(signal=sig.name, args=case_name):
+                    if case_args is None:
+                        asset = self.root / "signal-upload.pkg"
+                        asset.write_bytes(b"pkg fixture")
+                        args = [
+                            "release", "upload", "v0.1.0", str(asset),
+                            "--repo", "owner/repo",
+                        ]
+                    else:
+                        args = case_args
+                    started = self.root / f"gh-started-{sig.name}-{case_name}"
                     self.gh.write_text(
                         f"#!{sys.executable}\n"
                         "import os, time\n"

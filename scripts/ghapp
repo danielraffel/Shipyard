@@ -3108,8 +3108,24 @@ if [[ "${1:-}" == "release" && "${2:-}" == "upload" && \
         # explicit-repository, regular-file staging checks above.
         release_upload_args+=(--clobber)
     fi
-    "$gh_binary" "${release_upload_args[@]}"
-    exit 0
+    # Keep release upload under the same child/signal path as every other
+    # native-gh operation. A foreground invocation would let the wrapper die
+    # on cancellation while gh continued after GH_CONFIG_DIR cleanup.
+    ghapp_trap_signals
+    set +e
+    "$gh_binary" "${release_upload_args[@]}" &
+    ghapp_child=$!
+    while :; do
+        wait "$ghapp_child"
+        ghapp_status=$?
+        if kill -0 "$ghapp_child" 2>/dev/null; then
+            continue
+        fi
+        break
+    done
+    set -e
+    ghapp_child=""
+    ghapp_finish "$ghapp_status"
 fi
 
 ghapp_neutralize_file() {
@@ -3349,14 +3365,28 @@ if [[ "${1:-}" != "api" || "$ghapp_stderr_open" == 0 ]]; then
         ghapp_finish "$ghapp_status"
     fi
     ghapp_stdout_capture="$(/usr/bin/mktemp /tmp/shipyard-ghapp-stdout.XXXXXX)"
-    trap '/bin/rm -f -- "$ghapp_stdout_capture"; ghapp_gh_config_cleanup' EXIT
+    ghapp_sanitize_cleanup() {
+        /bin/rm -f -- "$ghapp_stdout_capture"
+        ghapp_gh_config_cleanup
+    }
+    trap ghapp_sanitize_cleanup EXIT
+    ghapp_trap_signals
     set +e
-    "$gh_binary" "$@" >"$ghapp_stdout_capture"
-    ghapp_status=$?
+    "$gh_binary" "$@" >"$ghapp_stdout_capture" &
+    ghapp_child=$!
+    while :; do
+        wait "$ghapp_child"
+        ghapp_status=$?
+        if kill -0 "$ghapp_child" 2>/dev/null; then
+            continue
+        fi
+        break
+    done
     set -e
+    ghapp_child=""
     trap '' PIPE
     ghapp_neutralize_file "$ghapp_stdout_capture" || true
-    exit "$ghapp_status"
+    ghapp_finish "$ghapp_status" ghapp_sanitize_cleanup
 fi
 
 # For `api`, keep native gh's stdin and exit code untouched but capture its
