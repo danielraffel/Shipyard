@@ -302,6 +302,11 @@ gates strict. Never put it in the machine-global config or an untracked
 `.shipyard.local` overlay: `shipyard pr` refuses it there (exit 2), and refuses
 it in any repository whose gate scripts exist.
 
+`shipyard init` writes the key when neither a skill-sync nor a version-bump
+script resolves (default directories or the `SHIPYARD_*_SCRIPT` environment
+overrides), and leaves it out beside one. Commit the generated config before
+`shipyard pr`; the missing-script error also names the opt-out.
+
 ## `shipyard pr` refuses oversize pull requests
 
 After any `--fold` and before it adds trailers or pushes, `shipyard pr` counts changed lines against

@@ -875,6 +875,13 @@ or Pulp's untracked overlay turn off Pulp's gates with nothing changing in
 Pulp, so a `pr_gates` set there is refused with exit 2, as is an opt-out in a
 repository whose gate scripts resolve.
 
+`shipyard init` declares the opt-out for a new repository: it writes
+`pr_gates = false` when `gate_scripts::pr_gates_present` finds no skill-sync or
+version-bump script in `tools/scripts/` or `scripts/` and no environment
+override for either, and omits the key otherwise. Without that, the documented
+`init`, `run`, `pr` path stopped at exit 2 in every repository that is not laid
+out like ours.
+
 ## Job-log reads
 
 Read an Actions job log with `ReadCache::job_log` (or a

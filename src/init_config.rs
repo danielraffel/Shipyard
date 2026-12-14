@@ -60,7 +60,11 @@ pub fn run_init(path: &Path, mode: RuntimeMode) -> Result<InitResult, InitError>
     let identity = ProductIdentity::for_mode(mode);
     let info = detect_project(path);
     let project_name = project_name(path);
-    let config = build_config_data(&info, &project_name);
+    let config = build_config_data(
+        &info,
+        &project_name,
+        crate::gate_scripts::pr_gates_present(path),
+    );
     let project_dir = path.join(identity.tracked_project_dir_name);
     let config_path = project_dir.join("config.toml");
 
@@ -161,13 +165,21 @@ fn detect_project(path: &Path) -> ProjectInfo {
     }
 }
 
-fn build_config_data(info: &ProjectInfo, project_name: &str) -> Table {
+/// `pr_gates_present` says whether the repository has its own skill-sync or
+/// version-bump gate. Without one, the config declares `pr_gates = false` so
+/// `shipyard pr` works in the repository `init` just configured; with one, the
+/// key is left out because an opt-out beside gate scripts is refused.
+fn build_config_data(info: &ProjectInfo, project_name: &str, pr_gates_present: bool) -> Table {
     let mut data = Table::new();
     data.insert(
         "project".to_owned(),
         TomlValue::Table(project_table(info, project_name)),
     );
-    if let Some(validation) = validation_table(info) {
+    let mut validation = validation_table(info).unwrap_or_default();
+    if !pr_gates_present {
+        validation.insert("pr_gates".to_owned(), TomlValue::Boolean(false));
+    }
+    if !validation.is_empty() {
         data.insert("validation".to_owned(), TomlValue::Table(validation));
     }
     let targets = targets_table(&info.platforms);
@@ -732,7 +744,7 @@ mod tests {
         assert_eq!(info.ecosystems[0].name, "rust");
         assert_eq!(info.platforms, ["macos", "linux", "windows"]);
 
-        let config = build_config_data(&info, "demo");
+        let config = build_config_data(&info, "demo", false);
         let json = serde_json::to_value(&config).expect("json");
         assert_eq!(json["project"]["name"], "demo");
         assert_eq!(json["project"]["type"], "rust");
@@ -775,7 +787,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
 
         let info = detect_project(temp.path());
-        let config = build_config_data(&info, "unknown");
+        let config = build_config_data(&info, "unknown", false);
         let json = serde_json::to_value(&config).expect("json");
 
         assert_eq!(
@@ -806,8 +818,37 @@ mod tests {
         let parsed: Value =
             serde_json::to_value(config_text.parse::<toml::Table>().expect("toml")).expect("json");
         assert_eq!(parsed["targets"]["ubuntu"]["backend"], "cloud");
+        assert_eq!(parsed["validation"]["pr_gates"], false);
         let gitignore = std::fs::read_to_string(&result.gitignore_path).expect("gitignore");
         assert!(gitignore.contains(".shipyard-dev.local/"));
+    }
+
+    #[test]
+    fn config_declares_no_pr_gates_only_when_the_repo_has_none() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let info = detect_project(temp.path());
+
+        let without = serde_json::to_value(build_config_data(&info, "demo", false)).expect("json");
+        assert_eq!(without["validation"]["pr_gates"], false);
+
+        let with = serde_json::to_value(build_config_data(&info, "demo", true)).expect("json");
+        assert!(with["validation"].get("pr_gates").is_none());
+    }
+
+    #[test]
+    fn run_init_leaves_pr_gates_on_beside_gate_scripts() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(temp.path().join("tools/scripts")).expect("scripts dir");
+        std::fs::write(temp.path().join("tools/scripts/skill_sync_check.py"), "").expect("script");
+
+        let result = run_init(temp.path(), RuntimeMode::Isolated).expect("init");
+
+        let table = std::fs::read_to_string(&result.config_path)
+            .expect("config")
+            .parse::<toml::Table>()
+            .expect("toml");
+        let validation = table.get("validation").and_then(toml::Value::as_table);
+        assert!(validation.is_none_or(|validation| !validation.contains_key("pr_gates")));
     }
 
     #[test]

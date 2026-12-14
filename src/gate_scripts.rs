@@ -44,6 +44,28 @@ pub const VERSIONING_CONFIG: GateScript = GateScript {
 
 const DEFAULT_DIRS: [&str; 2] = ["tools/scripts", "scripts"];
 
+/// Whether `repo_root` has a skill-sync or version-bump gate, through an
+/// environment override or a file in a default script directory. These are the
+/// two scripts whose presence makes a `pr_gates = false` opt-out invalid. An
+/// override that names a missing file still counts: it says the repository
+/// means to have gates.
+#[must_use]
+pub fn pr_gates_present(repo_root: &Path) -> bool {
+    pr_gates_present_with_env(repo_root, |key| env::var(key).ok())
+}
+
+fn pr_gates_present_with_env<F>(repo_root: &Path, mut env_value: F) -> bool
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    [SKILL_SYNC, VERSION_BUMP].iter().any(|script| {
+        env_value(script.env_var).is_some_and(|value| !value.is_empty())
+            || DEFAULT_DIRS
+                .iter()
+                .any(|directory| repo_root.join(directory).join(script.filename).exists())
+    })
+}
+
 /// Error raised when a gate script cannot be resolved.
 #[derive(Debug)]
 pub struct GateScriptNotFound {
@@ -199,6 +221,31 @@ mod tests {
         fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         fs::write(path, "# placeholder\n").expect("write");
         path.to_path_buf()
+    }
+
+    #[test]
+    fn pr_gates_present_only_for_skill_sync_or_version_bump() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let no_env = |_: &str| None;
+        assert!(!pr_gates_present_with_env(root.path(), no_env));
+
+        // versioning.json alone is configuration, not a gate.
+        touch(&root.path().join("tools/scripts/versioning.json"));
+        assert!(!pr_gates_present_with_env(root.path(), no_env));
+
+        touch(&root.path().join("scripts/version_bump_check.py"));
+        assert!(pr_gates_present_with_env(root.path(), no_env));
+    }
+
+    #[test]
+    fn pr_gates_present_counts_an_env_override_even_to_a_missing_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        assert!(pr_gates_present_with_env(root.path(), |key| {
+            (key == SKILL_SYNC.env_var).then(|| "missing.py".to_owned())
+        }));
+        assert!(!pr_gates_present_with_env(root.path(), |key| {
+            (key == SKILL_SYNC.env_var).then(String::new)
+        }));
     }
 
     #[test]

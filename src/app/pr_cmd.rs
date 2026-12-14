@@ -767,13 +767,20 @@ fn pr_gates_opt_out(config: &LoadedConfig, repo_root: &Path) -> Result<bool, Cli
 }
 
 fn resolve_pr_gates(repo_root: &Path, config: &LoadedConfig) -> Result<PrGates, CliFailure> {
+    let missing = |error: crate::gate_scripts::GateScriptNotFound| {
+        CliFailure::new(
+            2,
+            format!(
+                "{error}\n\n  A repository with no skill-sync or version-bump gates declares that \
+                 instead, in its tracked .shipyard/config.toml:\n    [validation]\n    \
+                 pr_gates = false\n  See docs/gate-scripts.md."
+            ),
+        )
+    };
     Ok(PrGates {
-        skill_sync: resolve(SKILL_SYNC, repo_root, config)
-            .map_err(|error| CliFailure::new(2, error.to_string()))?,
-        version_bump: resolve(VERSION_BUMP, repo_root, config)
-            .map_err(|error| CliFailure::new(2, error.to_string()))?,
-        versioning_config: resolve(VERSIONING_CONFIG, repo_root, config)
-            .map_err(|error| CliFailure::new(2, error.to_string()))?,
+        skill_sync: resolve(SKILL_SYNC, repo_root, config).map_err(missing)?,
+        version_bump: resolve(VERSION_BUMP, repo_root, config).map_err(missing)?,
+        versioning_config: resolve(VERSIONING_CONFIG, repo_root, config).map_err(missing)?,
     })
 }
 
@@ -1963,6 +1970,11 @@ mod tests {
         assert!(
             error.message.contains("skill_sync_check.py"),
             "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("pr_gates = false"),
+            "the error must name the opt-out: {}",
             error.message
         );
     }

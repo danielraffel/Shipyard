@@ -59,6 +59,10 @@ tartci) declares that in `.shipyard/config.toml`:
 pr_gates = false
 ```
 
+`shipyard init` writes this key when the repository has neither a skill-sync
+nor a version-bump script, in a default directory or through its environment
+variable, and leaves it out otherwise.
+
 `shipyard pr` then skips both gates, says so, and goes straight to
 `shipyard ship`. Only an explicit boolean `false` does this; a missing key,
 `true`, or a string keeps the gates, and a missing script still fails as
