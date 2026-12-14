@@ -188,7 +188,7 @@ Judge the change by the brief above. For each defect the reviewer would HOLD on,
 acceptable in a follow-up. Apply the numbered BLOCKING BAR from fleet-pass.sh. A finding is blocking \
 only when it identifies a concrete defect with a reproducible impact and a fix. Classify the defect \
 and list its affected instances before calling it blocking. Review every changed file and hunk group, \
-including files beyond the 400-line chunk reference. End with exactly one line, `verdict: HOLD` or `verdict: APPROVE`. \
+however large the diff. End with exactly one line, `verdict: HOLD` or `verdict: APPROVE`. \
 Do not post, edit, push, arm, enqueue, merge, or change review-verdict.";
 
 /// The review packet: the standing reviewer's brief, then the three-dot diff
@@ -370,12 +370,8 @@ pub(super) fn run<W: Write>(
     let range = format!("origin/{base}...HEAD");
     // A diff that cannot be read (no `origin/<base>`, no merge base) leaves
     // nothing to review. That is a skipped pass, not a failed PR.
-    let diff = git(cwd, &["diff", "--numstat", &range]).and_then(|numstat| {
-        Ok((
-            counted_lines(&numstat),
-            git(cwd, &["diff", "--binary", &range])?,
-        ))
-    });
+    let diff = git(cwd, &["diff", "--numstat", &range])
+        .and_then(|numstat| Ok((counted_lines(&numstat), git(cwd, &["diff", &range])?)));
     let (lines, patch, diff_error) = match diff {
         Ok((lines, patch)) => (lines, patch, None),
         Err(why) => (
@@ -717,7 +713,7 @@ mod tests {
         std::fs::write(&prompt, "THE BRIEF\n").unwrap();
         run_in(p, &options(prompt, &agent)).unwrap();
         let sent = std::fs::read_to_string(&capture).unwrap();
-        let expected_patch = git(p, &["diff", "--binary", "origin/main...HEAD"]).unwrap();
+        let expected_patch = git(p, &["diff", "origin/main...HEAD"]).unwrap();
         assert_eq!(
             sent,
             build_packet("THE BRIEF\n", "origin/main...HEAD", &expected_patch)
