@@ -845,6 +845,8 @@ the push fence instead of repeating a successful write. The pre-push hook is
 hard-fail by default; `SHIPYARD_ENFORCE_PREPUSH=0` is an explicit diagnostic
 escape only.
 
+The hook diffs the version and skill gates against the merge-base of `origin/main` and `HEAD` (`scripts/resolve_diff_base.py --event pre_push`), not two-dot `origin/main`; a branch cut before main gained a version-at-land bump would otherwise be blamed for that bump. `SHIPYARD_PREPUSH_BASE` overrides the base, and the PR size gate keeps measuring against `origin/main`.
+
 The Rust pre-push gate resolves `cargo`, `rustc`, and `rustup` together from
 `$HOME/.cargo/bin` first, then from the directory containing `cargo` on `PATH`.
 It prepends the resolved directory before checking that `rustc` is the rustup

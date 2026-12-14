@@ -4021,6 +4021,7 @@ The orchestration, in order:
 
 1. `skill_sync_check.py --mode=report` — hard-fails if a mapped path was touched without a `SKILL.md` update or a `Skill-Update:` trailer on the tip commit.
 2. `version_bump_check.py --mode=report` rejects version-file edits (dependency and feature edits in `Cargo.toml` and `Cargo.lock` pass), and version-at-land assigns both surfaces after merge.
+   The pre-push hook resolves its diff base with `scripts/resolve_diff_base.py` (the merge-base of `origin/main` and `HEAD`), not two-dot `origin/main`, so commits main gained after the branch was cut are never read as the branch's own edits; `SHIPYARD_PREPUSH_BASE` still overrides it.
 3. Push the branch, check GitHub compare for missing patches, then create the PR.
 4. If `[pr.provenance]` is configured, run its exact argv with the submitting session's environment. A required hook must succeed before any durable handoff or validation dispatch.
 5. With `[merge_steward].auto_handoff = true` on the protected base branch or explicit `--workstream-id`, write the exact-head server receipt and managed label immediately after provenance, before validation begins. The PR branch cannot enable the project default. The fallback workstream is `OWNER/REPO#PR` and the fallback context is the PR URL; `--no-steward-handoff` is an explicit override.
