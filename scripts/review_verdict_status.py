@@ -19,8 +19,8 @@ rebase carry on whatever any host's switch says. Base-config signer identity
 bindings are enforced by that same guard, including the stamped host and
 ``agent:`` value.
 
-It runs from a workflow triggered by ``pull_request_target``, ``issue_comment``
-and ``workflow_run`` (a review reaches it through a permission-less trigger
+It runs from a workflow triggered by ``pull_request_target``, ``issue_comment``,
+``workflow_run`` and ``merge_group`` (a review reaches it through a permission-less trigger
 workflow). It never checks out or runs the
 pull request's code, and it reads
 every comment and review from the API rather than trusting the event, so a
@@ -67,6 +67,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from types import ModuleType
 from typing import Any, NamedTuple
 
@@ -81,6 +82,18 @@ WORKFLOW_NAME = "Review verdict"
 # gates nothing; those runs refresh the head's check instead (see
 # ``refresh_head_check``).
 HEAD_CHECK_EVENTS = frozenset({"pull_request_target"})
+# A merge-queue entry's check run sits on the queue's commit, which no review
+# can name, so the entry is judged by the pull request and head its ref names:
+# a HOLD posted after admission fails the entry instead of letting it merge.
+QUEUE_EVENTS = frozenset({"merge_group"})
+# The ref is ``gh-readonly-queue/<base>/pr-<number>-<parent>``, with or without
+# the ``refs/heads/`` prefix. The suffix is the commit the group is built on
+# (the payload's ``base_sha``), whole or abbreviated (7 to 64 hex digits), not
+# the pull request's head; the head comes from the queue entry.
+QUEUE_REF = re.compile(
+    r"(?:refs/heads/)?gh-readonly-queue/(.+)/pr-([1-9][0-9]*)-([0-9a-f]{7,64})")
+QUEUE_RETRIES = 3
+TRANSIENT_API_ERROR = re.compile(r"(?:HTTP (?:429|5[0-9][0-9])|rate limit|timed out|connection)", re.I)
 # The guard's refusal causes that mean "no counted verdict yet": the head has
 # no verdict, or only an earlier head's approval that does not carry. Every
 # other refusal (a HOLD, an unreadable review, a self-approval) is a failure.
@@ -314,6 +327,18 @@ def event_target(event_name: str, event: dict[str, Any]) -> tuple[int | None, st
         return number, None
     if event_name == "issue_comment":
         return comment_event(event).number, None
+    if event_name in QUEUE_EVENTS:
+        group = event.get("merge_group")
+        ref = group.get("head_ref") if isinstance(group, dict) else None
+        match = QUEUE_REF.fullmatch(ref) if isinstance(ref, str) else None
+        base_ref = group.get("base_ref") if isinstance(group, dict) else None
+        base_sha = group.get("base_sha") if isinstance(group, dict) else None
+        if (match is None or not isinstance(base_ref, str)
+                or base_ref.removeprefix("refs/heads/") != match.group(1)):
+            raise ValueError("the merge_group payload names no queued pull request")
+        if not isinstance(base_sha, str) or not base_sha.startswith(match.group(3)):
+            raise ValueError("the merge_group ref's parent commit is not the payload's base_sha")
+        return int(match.group(2)), None
     if event_name in ("check_run", "workflow_run"):
         run = event.get(event_name)
         if not isinstance(run, dict):
@@ -333,6 +358,92 @@ def event_target(event_name: str, event: dict[str, Any]) -> tuple[int | None, st
             raise ValueError(f"the {event_name} payload names no canonical head sha")
         return (pulls[0] if pulls else None), head
     raise ValueError(f"unsupported event {event_name!r}")
+
+
+QUEUE_BATCH_QUERY = (
+    "query($owner:String!,$name:String!,$base:String!){repository(owner:$owner,name:$name)"
+    "{mergeQueue(branch:$base){entries(first:100){nodes{position headCommit{oid} "
+    "pullRequest{number headRefOid}}}}}}")
+# Pauses between the tries that look for a merge-queue entry (three tries).
+QUEUE_DISCOVERY_DELAYS = (10, 20)
+
+
+def queue_entries(response: Any) -> list[tuple[int, str, int, str]]:
+    """``(position, queue commit, pull request, head)`` for each entry in a
+    ``mergeQueue`` answer; anything unreadable raises ``ValueError``."""
+    try:
+        nodes = response["data"]["repository"]["mergeQueue"]["entries"]["nodes"]
+    except (KeyError, TypeError) as error:
+        raise ValueError("the merge queue is unreadable") from error
+    if not isinstance(nodes, list):
+        raise ValueError("the merge queue entries are unreadable")
+    entries = []
+    for node in nodes:
+        try:
+            position, commit = node["position"], node["headCommit"]["oid"]
+            number, head = node["pullRequest"]["number"], node["pullRequest"]["headRefOid"]
+        except (KeyError, TypeError) as error:
+            raise ValueError("a merge queue entry is unreadable") from error
+        if (not is_number(position) or not is_sha40(commit)
+                or not is_number(number) or not is_sha40(head)):
+            raise ValueError("a merge queue entry is malformed")
+        entries.append((position, commit, number, head))
+    return entries
+
+
+def queue_batch(guard: ModuleType, repo: str, base: str, queue_head: str,
+                number: int) -> list[tuple[int, str]]:
+    """Every pull request a merge group carries, as ``(number, head)``.
+
+    A ``merge_group`` payload lists no pull requests, so the batch is read from
+    the queue: the entry whose commit is the group's head, and every entry
+    ahead of it (a queue commit includes them). The ref's pull request must be
+    that entry's. No match, a mismatch or an unreadable queue is retried with
+    a pause, then fails closed with ``GuardError``."""
+    owner, name = repo.split("/", 1)
+    problem = "no merge queue entry has the group's commit"
+    for attempt in range(len(QUEUE_DISCOVERY_DELAYS) + 1):
+        try:
+            response = guard.run_real_gh(
+                ["api", "graphql", "-f", f"query={QUEUE_BATCH_QUERY}", "-f", f"owner={owner}",
+                 "-f", f"name={name}", "-f", f"base={base}"])
+            entries = queue_entries(response)
+            matched = [e for e in entries if e[1] == queue_head]
+            if not matched:
+                problem = "no merge queue entry has the group's commit"
+            elif matched[0][2] != number:
+                problem = (f"the group's ref names PR #{number} but its queue entry is "
+                           f"PR #{matched[0][2]}")
+            else:
+                return [(n, h) for position, _, n, h in sorted(entries)
+                        if position <= matched[0][0]]
+        except (guard.GuardError, ValueError) as error:
+            problem = str(error)
+        if attempt < len(QUEUE_DISCOVERY_DELAYS):
+            time.sleep(QUEUE_DISCOVERY_DELAYS[attempt])
+    raise guard.GuardError(f"cannot discover the merge group's pull requests: {problem}")
+
+
+def install_read_retries(guard: ModuleType) -> None:
+    """Retry transient API reads before failing the queue check."""
+    original = guard.run_real_gh
+
+    def read_with_retries(arguments: list[str]) -> Any:
+        is_post = "-X" in arguments and "POST" in arguments
+        attempts = QUEUE_RETRIES if not is_post else 1
+        for attempt in range(attempts):
+            try:
+                return original(arguments)
+            except Exception as error:
+                if (attempt + 1 == attempts
+                        or not TRANSIENT_API_ERROR.search(str(error))):
+                    raise
+                delay = 2 ** attempt
+                print(f"review-verdict: API read failed ({error}); retrying in {delay}s",
+                      file=sys.stderr, flush=True)
+                time.sleep(delay)
+
+    guard.run_real_gh = read_with_retries
 
 
 def describe(allowed: bool, message: str) -> str:
@@ -517,6 +628,18 @@ def status_creators() -> set[str]:
     return {ACTIONS_BOT, app_bot} if app_bot else {ACTIONS_BOT}
 
 
+def held_member(guard: ModuleType, repo: str, targets: list[tuple[int, str]],
+                head: str) -> str | None:
+    """The first merge-group member other than the one at ``head`` whose head
+    this job once failed for a HOLD (see ``held_in_history``), if any."""
+    for member, member_head in targets:
+        if member_head != head:
+            held = held_in_history(guard, repo, member_head)
+            if held is not None:
+                return f"queued PR #{member} stays held: {held}"
+    return None
+
+
 def held_in_history(guard: ModuleType, repo: str, head: str) -> str | None:
     """A failure this job once posted on ``head`` for a HOLD, if any.
 
@@ -657,6 +780,7 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
     os.environ["SHIPYARD_GHAPP_GUARDS_DIR"] = tempfile.mkdtemp(prefix="review-verdict-guards-")
     os.environ.setdefault("GHAPP_REAL_GH", shutil.which("gh") or "gh")
     guard = load_guard()
+    install_read_retries(guard)
     if number is not None:
         try:
             pull = read_pull(guard, repo, number)
@@ -665,6 +789,10 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
             # posts nothing and exits 0.
             print(f"review-verdict: {error}", file=sys.stderr)
             return 1
+        if event_name in QUEUE_EVENTS and pull.state != "open":
+            print(f"review-verdict: queued PR #{number} is {pull.state}; the queue entry is "
+                  "not judged", file=sys.stderr)
+            return 1
         if pull.state != "open":
             print(f"review-verdict: PR #{number} is {pull.state}; nothing to post")
             return 0
@@ -672,13 +800,32 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
     if not head:
         print(f"review-verdict: PR #{number} has no readable head", file=sys.stderr)
         return 1
-    numbers = open_pulls_on(guard, repo, head)
-    if number is not None and number not in numbers:
-        numbers.append(number)
-    if not numbers:
-        print(f"review-verdict: no open pull request has head {head}; nothing to post")
-        return 0
-    decisions = [(n, decide(guard, repo, n, head)) for n in sorted(numbers)]
+    if event_name in QUEUE_EVENTS:
+        group = event["merge_group"]
+        try:
+            if not is_sha40(group.get("head_sha")):
+                raise guard.GuardError("the merge_group payload carries no readable head_sha")
+            targets = queue_batch(guard, repo, group["base_ref"].removeprefix("refs/heads/"),
+                                  group["head_sha"], number)
+            # The entry must be judged at the head the pull request has now: a
+            # head pushed after queueing is not the head that was approved.
+            if (number, head) not in targets:
+                raise guard.GuardError(
+                    f"queued PR #{number} was queued at a head other than {head}; "
+                    "the queue entry is not judged")
+        except guard.GuardError as error:
+            print(f"review-verdict: {error}", file=sys.stderr)
+            return 1
+    else:
+        numbers = open_pulls_on(guard, repo, head)
+        if number is not None and number not in numbers:
+            numbers.append(number)
+        if not numbers:
+            print(f"review-verdict: no open pull request has head {head}; nothing to post")
+            return 0
+        targets = [(n, head) for n in sorted(numbers)]
+    decisions = [(n, decide(guard, repo, n, target_head))
+                 for n, target_head in targets]
     refused = [(n, d) for n, d in decisions if not d.allowed]
     allowed = not refused
     # Waiting is not failing: pending only when every refusal is "no counted
@@ -697,8 +844,12 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
             items=all(d.cause == "review_items_pending" for _, d in refused),
             unaccepted=unaccepted_items(refused))
     else:
-        hard = next(d for _, d in refused if not d.awaiting)
+        # In a merge group the head's own refusal describes the head; another
+        # member's refusal does not belong on it.
+        hard = next((d for n, d in refused if not d.awaiting and n == number),
+                    next(d for _, d in refused if not d.awaiting))
         state, text = "failure", describe(False, hard.message + shared)
+    own_held = False
     if state != "failure":
         # A HOLD deleted or edited away still holds: from this event's own
         # payload, else from a failure this job posted on the head before.
@@ -719,6 +870,11 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
             if source_held is not None:
                 held = (f"{HOLD_PREFIX}{head[:12]}'s approval is carried from held head "
                         f"{source[:12]} ({source_held})")
+        own_held = held is not None
+        # A queue commit carries every member ahead of the matched one, so a
+        # HOLD deleted from any of them still holds the whole group.
+        if held is None and event_name in QUEUE_EVENTS:
+            held = held_member(guard, repo, targets, head)
         if held is not None:
             state, allowed, awaiting = "failure", False, False
             text = held if len(held) <= DESCRIPTION_LIMIT else held[: DESCRIPTION_LIMIT - 1] + "…"
@@ -734,6 +890,17 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
     # A refusal the App could not post would leave the App's last status (an
     # earlier `success`) standing on a refused head: retry once, then fail
     # the job after the Actions post. A `success` fails open.
+    if (event_name in QUEUE_EVENTS and not own_held
+            and (state == "success" or number not in [n for n, d in decisions if not d.allowed])):
+        # A queue entry is gated by this job's own check run. A status posted
+        # on the pull request's head would outlive the group: a stale success
+        # could overwrite a HOLD's failure, and a refusal for another member
+        # would hold this head red after the group is dissolved.
+        for n, d in decisions:
+            verdict = "allowed" if d.allowed else "awaiting" if d.awaiting else "refused"
+            print(f"review-verdict: PR #{n}: {verdict}: {d.message}")
+        print(f"review-verdict: {state} for the merge group; no status posted on {head}")
+        return 0 if allowed else 1
     app_posted = post_as_app(arguments) or (state != "success" and post_as_app(arguments))
     guard.run_real_gh(arguments)
     for n, d in decisions:
@@ -748,7 +915,7 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
     if not app_posted and state != "success":
         print(f"::error title=review-verdict App leg::the verdict App could not post {state} on "
               f"{head}; its last status may still read success, so this job fails")
-    if event_name in HEAD_CHECK_EVENTS:
+    if event_name in HEAD_CHECK_EVENTS or event_name in QUEUE_EVENTS:
         # A refusal already fails this run; a success fails open.
         return 0 if allowed else 1
     refresh_head_check(guard, repo, head)
