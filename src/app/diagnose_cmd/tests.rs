@@ -198,6 +198,34 @@ fn main_lane_code_red_stops_but_advisory_red_repairs_in_parallel() {
     );
 }
 
+#[test]
+fn a_pr_diagnosis_never_prints_stop_the_line() {
+    let required = vec!["required".to_owned()];
+    let code = job(1, "required", "failure", false);
+    let doc = diagnose_gathered(&[code], &HashMap::new(), HashMap::new(), &required);
+    let render = |main_lane| {
+        let mut out = Vec::new();
+        render_human(&mut out, &doc, main_lane).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    assert!(render(true).contains("severity: STOP-THE-LINE owner=release P0"));
+    let pr = render(false);
+    assert!(pr.contains("severity: FIX-IN-PARALLEL"), "{pr}");
+    assert!(!pr.contains("STOP-THE-LINE"), "{pr}");
+}
+
+#[test]
+fn an_undiagnosed_required_failure_keeps_the_line_stopped() {
+    let required = vec!["required".to_owned()];
+    let code = job(1, "required", "failure", false);
+    let mut doc = diagnose_gathered(&[code], &HashMap::new(), HashMap::new(), &required);
+    doc.omitted_checks = std::mem::take(&mut doc.checks)
+        .into_iter()
+        .filter_map(|check| check.runner.name)
+        .collect();
+    assert_eq!(lane_severity(&doc, true), Some(LaneSeverity::StopTheLine));
+}
+
 fn entry(pr: u64, kind: FlagKind, route: DigestRoute, seen: DateTime<Utc>) -> LedgerEntry {
     LedgerEntry {
         pr,

@@ -158,7 +158,9 @@ pub(super) fn diagnose_command<W: Write>(
     let written = if args.json {
         writeln!(stdout, "{}", doc.to_compact())
     } else {
-        render_human(stdout, &doc)
+        // Only a `--run` diagnosis judges the base branch's own lane; a PR's
+        // red check never stops the line.
+        render_human(stdout, &doc, args.run.is_some())
     };
     written.map_err(|error| CliFailure::new(1, error.to_string()))?;
     Ok(std::process::ExitCode::SUCCESS)
@@ -583,12 +585,15 @@ pub(super) fn lane_severity(doc: &Diagnosis, main_lane: bool) -> Option<LaneSeve
     if doc.verdict != "red" && doc.advisory_failures.count == 0 {
         return None;
     }
-    let code_failure = doc.checks.iter().any(|check| {
-        !matches!(
-            check.classification.class.as_str(),
-            "infra" | "interrupted" | "flake_candidate" | "stale_base"
-        )
-    });
+    // A required failure that `fit` dropped was never classified, so it counts
+    // as a code failure rather than letting the line stay open.
+    let code_failure = !doc.omitted_checks.is_empty()
+        || doc.checks.iter().any(|check| {
+            !matches!(
+                check.classification.class.as_str(),
+                "infra" | "interrupted" | "flake_candidate" | "stale_base"
+            )
+        });
     if main_lane && doc.verdict == "red" && code_failure {
         Some(LaneSeverity::StopTheLine)
     } else {
@@ -799,8 +804,8 @@ fn post_check_run(
     Ok(())
 }
 
-fn render_human<W: Write>(stdout: &mut W, doc: &Diagnosis) -> std::io::Result<()> {
-    if let Some(severity) = lane_severity(doc, true) {
+fn render_human<W: Write>(stdout: &mut W, doc: &Diagnosis, main_lane: bool) -> std::io::Result<()> {
+    if let Some(severity) = lane_severity(doc, main_lane) {
         let label = match severity {
             LaneSeverity::StopTheLine => "STOP-THE-LINE owner=release P0",
             LaneSeverity::FixInParallel => "FIX-IN-PARALLEL owner=steward backlog",
