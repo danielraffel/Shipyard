@@ -190,6 +190,17 @@ class PrePushRustGateTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("PR size gate failed: push refused", proc.stderr)
 
+    def test_ci_size_step_names_the_binary_it_runs(self) -> None:
+        # The package ships two binaries and no default-run, so a bare `cargo run` exits 101
+        # with "could not determine which binary to run" and the required Test job fails.
+        lines = [
+            line.strip()
+            for line in (ROOT / ".github/workflows/ci.yml").read_text().splitlines()
+            if "cargo run" in line and "pr-size" in line
+        ]
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("--bin shipyard", lines[0])
+
     def test_a_missing_shipyard_warns_instead_of_blocking_the_size_gate(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             proc = run_hook(provision(Path(td)), base="origin/main")

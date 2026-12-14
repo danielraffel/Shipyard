@@ -124,7 +124,7 @@ jobs:
         shell: bash
         run: |
           git fetch --no-tags origin main:refs/remotes/origin/main
-          cargo run --quiet --locked -- pr-size --base main
+          cargo run --quiet --locked --bin shipyard -- pr-size --base main
 
       - name: Check formatting
         run: cargo fmt --all --check
