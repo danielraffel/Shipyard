@@ -207,6 +207,123 @@ fn check_short_clusters(
     None
 }
 
+/// Split an invocation into shell words: quotes group and are removed, and a
+/// backslash escapes the next character outside single quotes. An unclosed
+/// quote is an error, so a line this cannot read is reported rather than
+/// guessed at.
+fn shell_words(text: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            '\'' => {
+                started = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(inner) => current.push(inner),
+                        None => return Err("unclosed single quote".into()),
+                    }
+                }
+            }
+            '"' => {
+                started = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(inner @ ('"' | '\\' | '$' | '`')) => current.push(inner),
+                            Some(inner) => {
+                                current.push('\\');
+                                current.push(inner);
+                            }
+                            None => return Err("unclosed double quote".into()),
+                        },
+                        Some(inner) => current.push(inner),
+                        None => return Err("unclosed double quote".into()),
+                    }
+                }
+            }
+            '\\' => {
+                started = true;
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            other => {
+                started = true;
+                current.push(other);
+            }
+        }
+    }
+    if started {
+        words.push(current);
+    }
+    Ok(words)
+}
+
+/// Where an invocation ends: at the first shell operator or inline-code
+/// boundary that is not inside quotes. `outer_quote` is the quote character
+/// of a phrase that began before the invocation, so its closing quote ends the
+/// command.
+fn invocation_end(tail: &str, outer_quote: Option<char>) -> usize {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut word_start = true;
+    for (i, c) in tail.char_indices() {
+        if escaped {
+            escaped = false;
+            word_start = false;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    escaped = true;
+                }
+            }
+            None => match c {
+                '\\' => escaped = true,
+                c if Some(c) == outer_quote => return i,
+                '"' | '\'' => quote = Some(c),
+                '`' | '|' | ';' | '&' | ')' | '>' => return i,
+                '#' if word_start => return i,
+                _ => {}
+            },
+        }
+        word_start = quote.is_none() && c.is_whitespace();
+    }
+    tail.len()
+}
+
+/// The quote character still open at the end of `prefix`, if any.
+fn open_quote(prefix: &str) -> Option<char> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in prefix.chars() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && (c == '"' || c == '\'') {
+            quote = Some(c);
+        }
+    }
+    quote
+}
+
 /// Every `shipyard ...` invocation in a line, cut at shell operators and
 /// inline-code boundaries.
 fn invocations(line: &str) -> Vec<String> {
@@ -218,17 +335,11 @@ fn invocations(line: &str) -> Vec<String> {
             rest = tail;
             continue;
         }
-        let mut end = tail
-            .find(['`', '|', ';', '&', ')', '>', '#'])
-            .unwrap_or(tail.len());
         // Inside a double-quoted phrase (`"shipyard diagnose" check`), the
         // closing quote ends the command.
         let offset = line.len() - rest.len() + i;
-        if line[..offset].matches('"').count() % 2 == 1
-            && let Some(quote) = tail.find('"')
-        {
-            end = end.min(quote);
-        }
+        let outer_quote = open_quote(&line[..offset]);
+        let end = invocation_end(tail, outer_quote);
         out.push(format!("shipyard{}", &tail[..end]));
         rest = &tail[end..];
     }
@@ -254,9 +365,27 @@ fn check(tree: &mut Tree, invocation: &str) -> Option<String> {
     if is_allowed_invocation(invocation) {
         return None;
     }
-    let invocation = invocation.split("...").next().unwrap_or(invocation);
-    let invocation = invocation.split('\u{2026}').next().unwrap_or(invocation);
-    let tokens: Vec<&str> = invocation.split_whitespace().skip(1).collect();
+    let words = match shell_words(invocation) {
+        Ok(words) => words,
+        Err(error) => {
+            return Some(format!(
+                "cannot read the invocation ({error}), so it was not checked"
+            ));
+        }
+    };
+    // An ellipsis stands for omitted text: nothing after it is checked, and
+    // only the part of its own word before it is kept.
+    let mut tokens: Vec<&str> = Vec::new();
+    for word in words.iter().skip(1) {
+        match word.find("...").or_else(|| word.find('\u{2026}')) {
+            Some(0) => break,
+            Some(at) => {
+                tokens.push(&word[..at]);
+                break;
+            }
+            None => tokens.push(word),
+        }
+    }
     let mut path: Vec<String> = Vec::new();
     let mut node = tree.node(&path);
     let mut flags: Vec<&str> = Vec::new();
@@ -266,6 +395,9 @@ fn check(tree: &mut Tree, invocation: &str) -> Option<String> {
     for tok in &tokens {
         if skip_value {
             skip_value = false;
+            if tok.len() > 1 && tok.starts_with('-') {
+                return Some(format!("option before `{tok}` is missing its value"));
+            }
             continue;
         }
         if *tok == "--" {
@@ -402,17 +534,45 @@ fn scan(root: &Path, files: &[PathBuf]) -> Vec<String> {
             }
         };
         let mut fence = false;
+        // A fenced shell command continued with a trailing backslash is one
+        // command: its lines are joined before they are read.
+        let mut pending: Option<(usize, String)> = None;
+        let mut paragraph: Option<(usize, String)> = None;
+        let mut candidates: Vec<(usize, String)> = Vec::new();
         for (n, line) in text.lines().enumerate() {
             if line.trim_start().starts_with("```") {
+                flush_paragraph(&rel, &mut paragraph, &mut candidates, &mut problems);
                 fence = !fence;
+                if let Some(joined) = pending.take() {
+                    candidates.push(joined);
+                }
                 continue;
             }
-            // Inline code or a fenced shell line; prose mentions are skipped.
-            let candidate = if fence {
-                line.trim_start().trim_start_matches("$ ").to_owned()
+            if fence {
+                let body = line.trim_start().trim_start_matches("$ ");
+                let (start, mut joined) = pending.take().unwrap_or((n, String::new()));
+                joined.push_str(body.trim_end().strip_suffix('\\').unwrap_or(body));
+                if body.trim_end().ends_with('\\') {
+                    joined.push(' ');
+                    pending = Some((start, joined));
+                } else {
+                    candidates.push((start, joined));
+                }
+            } else if line.trim().is_empty() {
+                flush_paragraph(&rel, &mut paragraph, &mut candidates, &mut problems);
             } else {
-                inline_code(line)
-            };
+                // Inline code spans may wrap across lines, so prose is read
+                // a paragraph at a time.
+                let (_, text) = paragraph.get_or_insert((n, String::new()));
+                text.push_str(line);
+                text.push(' ');
+            }
+        }
+        flush_paragraph(&rel, &mut paragraph, &mut candidates, &mut problems);
+        if let Some(joined) = pending.take() {
+            candidates.push(joined);
+        }
+        for (n, candidate) in candidates {
             for inv in invocations(&candidate) {
                 if let Some(msg) = check(&mut tree, &inv) {
                     problems.push(format!("{rel}:{}: {msg}  [{}]", n + 1, inv.trim()));
@@ -423,14 +583,79 @@ fn scan(root: &Path, files: &[PathBuf]) -> Vec<String> {
     problems
 }
 
-fn inline_code(line: &str) -> String {
+/// Turn a finished prose paragraph into a scan candidate. An unmatched
+/// backtick that sits in a paragraph naming `shipyard` is a problem, not a
+/// line to skip.
+fn flush_paragraph(
+    rel: &str,
+    paragraph: &mut Option<(usize, String)>,
+    candidates: &mut Vec<(usize, String)>,
+    problems: &mut Vec<String>,
+) {
+    let Some((start, text)) = paragraph.take() else {
+        return;
+    };
+    let (code, unclosed) = inline_code(&text);
+    if unclosed && find_word(&text, "shipyard").is_some() {
+        problems.push(format!(
+            "{rel}:{}: unclosed inline code span, so it was not checked",
+            start + 1
+        ));
+    }
+    candidates.push((start, code));
+}
+
+/// Inline code spans of a prose paragraph: a run of N backticks opens a span
+/// that the next run of exactly N backticks closes. The flag is true when a
+/// run never found its closer.
+fn inline_spans(text: &str) -> (Vec<String>, bool) {
+    let chars: Vec<char> = text.chars().collect();
     let mut spans = Vec::new();
-    for (i, part) in line.split('`').enumerate() {
-        if i % 2 == 1 {
-            spans.push(part.to_owned());
+    let mut unclosed = false;
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '`' {
+            i += 1;
+            continue;
+        }
+        let open = i;
+        while i < chars.len() && chars[i] == '`' {
+            i += 1;
+        }
+        let width = i - open;
+        let mut j = i;
+        let mut close = None;
+        while j < chars.len() {
+            if chars[j] == '`' {
+                let run = j;
+                while j < chars.len() && chars[j] == '`' {
+                    j += 1;
+                }
+                if j - run == width {
+                    close = Some(run);
+                    break;
+                }
+            } else {
+                j += 1;
+            }
+        }
+        match close {
+            Some(close) => {
+                spans.push(chars[i..close].iter().collect());
+                i = close + width;
+            }
+            None => {
+                unclosed = true;
+                break;
+            }
         }
     }
-    spans.join(" ` ")
+    (spans, unclosed)
+}
+
+fn inline_code(text: &str) -> (String, bool) {
+    let (spans, unclosed) = inline_spans(text);
+    (spans.join(" ` "), unclosed)
 }
 
 #[test]
@@ -674,14 +899,11 @@ fn an_unknown_subcommand_is_refused_whatever_characters_it_has() {
         assert!(check(&mut tree, bad).is_some(), "{bad}");
     }
     // Placeholders and variables stand for values and are not commands.
-    for ok in [
-        "shipyard <command>",
-        "shipyard $CMD",
-        "shipyard \"x\"",
-        "shipyard [options]",
-    ] {
+    for ok in ["shipyard <command>", "shipyard $CMD", "shipyard [options]"] {
         assert!(check(&mut tree, ok).is_none(), "{ok}");
     }
+    // A quoted word in command position is still a command word.
+    assert!(check(&mut tree, "shipyard \"x\"").is_some());
 }
 
 #[test]
@@ -711,4 +933,136 @@ fn the_checker_is_not_disabled_on_any_platform() {
         !source.contains(crate_level),
         "a crate-level platform gate disables the docs check elsewhere"
     );
+}
+
+#[test]
+fn quoted_options_and_subcommands_are_checked_after_unquoting() {
+    let mut tree = Tree {
+        cache: BTreeMap::new(),
+    };
+    for bad in [
+        "shipyard ship '--unsupported'",
+        "shipyard ship \"--unsupported\"",
+        "shipyard 'unknown-command'",
+        "shipyard \"unknown-command\" --json",
+        "shipyard ship --un\"sup\"ported",
+        "shipyard ship \"unclosed",
+        "shipyard ship 'unclosed",
+    ] {
+        assert!(check(&mut tree, bad).is_some(), "{bad}");
+    }
+    for ok in [
+        "shipyard ship '--json'",
+        "shipyard ship --pr \"$PR\"",
+        "shipyard 'ship' --json",
+        "shipyard run command --target t -- bash -lc 'x --y'",
+    ] {
+        assert!(check(&mut tree, ok).is_none(), "{ok}");
+    }
+}
+
+#[test]
+fn shell_delimiters_inside_quotes_do_not_end_an_invocation() {
+    let found = invocations("shipyard ship --message \"#\" --unsupported");
+    assert_eq!(found, ["shipyard ship --message \"#\" --unsupported"]);
+    let mut tree = Tree {
+        cache: BTreeMap::new(),
+    };
+    assert!(check(&mut tree, &found[0]).is_some());
+    for line in [
+        "shipyard ship --message 'a|b;c' --unsupported",
+        "shipyard ship --message \"a && b\" --unsupported",
+    ] {
+        let found = invocations(line);
+        assert_eq!(found.len(), 1, "{line}");
+        assert!(found[0].ends_with("--unsupported"), "{line}: {found:?}");
+    }
+    // Unquoted operators and comments still end the command.
+    assert_eq!(
+        invocations("shipyard ship --json | jq ."),
+        ["shipyard ship --json "]
+    );
+    assert_eq!(
+        invocations("shipyard ship --json # --unsupported"),
+        ["shipyard ship --json "]
+    );
+}
+
+#[test]
+fn a_root_option_value_cannot_be_another_option() {
+    let mut tree = Tree {
+        cache: BTreeMap::new(),
+    };
+    assert!(check(&mut tree, "shipyard --mode --unsupported").is_some());
+    assert!(check(&mut tree, "shipyard --mode isolated runner capacity --json").is_none());
+}
+
+fn scan_fixture(name: &str, body: &str) -> Vec<String> {
+    let dir = std::env::temp_dir().join(format!("shipyard-docs-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("commands")).unwrap();
+    let doc = dir.join("commands/x.md");
+    std::fs::write(&doc, body).unwrap();
+    let problems = scan(&dir, &[doc]);
+    std::fs::remove_dir_all(&dir).ok();
+    problems
+}
+
+#[test]
+fn a_backslash_continued_command_is_read_as_one_command() {
+    let bad = scan_fixture(
+        "cont-bad",
+        "```bash\nshipyard ship \\\n  --unsupported\n```\n",
+    );
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    let bad = scan_fixture(
+        "cont-chain",
+        "```bash\n$ shipyard run \\\n  --json \\\n  --nosuch\n```\n",
+    );
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    let good = scan_fixture("cont-good", "```bash\nshipyard ship \\\n  --json\n```\n");
+    assert!(good.is_empty(), "{good:?}");
+    // A continuation left open at the closing fence is still scanned.
+    let open = scan_fixture("cont-open", "```bash\nshipyard ship --nosuch \\\n```\n");
+    assert_eq!(open.len(), 1, "{open:?}");
+}
+
+#[test]
+fn an_unclosed_inline_code_span_is_reported() {
+    let problems = scan_fixture("unclosed", "Run `shipyard nosuch --x for the thing.\n");
+    assert!(
+        problems.iter().any(|p| p.contains("unclosed inline code")),
+        "{problems:?}"
+    );
+    let fine = scan_fixture("closed", "Run `shipyard ship --json` and `shipyard run`.\n");
+    assert!(fine.is_empty(), "{fine:?}");
+}
+
+#[test]
+fn an_inline_code_span_wrapped_across_lines_is_scanned() {
+    let bad = scan_fixture("wrap-bad", "Run `shipyard nosuch\n--json` now.\n");
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    let good = scan_fixture("wrap-good", "Run `shipyard ship\n--json` now.\n");
+    assert!(good.is_empty(), "{good:?}");
+}
+
+#[test]
+fn a_command_quoted_inside_another_command_ends_at_its_closing_quote() {
+    let found = invocations("git config --add helper '!shipyard auth git-credential'");
+    assert_eq!(found, ["shipyard auth git-credential"]);
+    let mut tree = Tree {
+        cache: BTreeMap::new(),
+    };
+    assert!(check(&mut tree, &found[0]).is_none());
+}
+
+#[test]
+fn a_multi_backtick_span_is_one_span() {
+    let fine = scan_fixture(
+        "multi",
+        "- fence marker (```` ``` ````) and `shipyard ship --json`.\n",
+    );
+    assert!(fine.is_empty(), "{fine:?}");
+    let (spans, unclosed) = inline_spans("a ``x ` y`` b `z`");
+    assert_eq!(spans, ["x ` y", "z"]);
+    assert!(!unclosed);
 }
