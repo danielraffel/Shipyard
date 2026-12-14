@@ -2311,7 +2311,7 @@ machine-global config as `[fleet_pin.<class>]` with `tag`, `reason` and `expires
 (all required). fleet-update skips a live-pinned host; `doctor --fleet` shows the
 pin and fails once it expires or the host runs another tag, so a pin can never
 make a host quietly stale.
-eligible again. When every selected host is quarantined, `fleet-update --apply`
+When every selected host is quarantined, `fleet-update --apply`
 exits 10 (blocked) instead of reporting an empty verified rollout, so an
 unattended caller sees the stall at once rather than release after release.
 Rollback follows only failures that may have changed the host:

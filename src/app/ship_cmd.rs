@@ -279,6 +279,8 @@ pub(super) fn ship_command<W: Write>(
         &expected_remote_head,
         prospective_push.as_mut(),
         || {
+            // The head the carried-commit guard approved, when it ran.
+            let mut guarded_head: Option<String> = None;
             if let ShipInvocation::PrCommand {
                 refuse_no_patch,
                 refuse_oversize,
@@ -371,15 +373,68 @@ pub(super) fn ship_command<W: Write>(
                         "the pushed head changed after preflight; rerun from the pushed checkout before opening a PR",
                     ));
                 }
+                super::pr_cmd::refuse_implicit_stack(
+                    &actions,
+                    &repo,
+                    &args.base,
+                    &crate::landability::gate::resolve_base(config),
+                    args.stacked_on,
+                    &branch,
+                    &pushed_head,
+                )?;
+                guarded_head = Some(pushed_head);
             }
-            create_current_branch_pr(
+            // Creation names the branch, not a SHA, so the approved head is
+            // pinned on both sides of it: re-read the remote immediately
+            // before, and check the created PR's own head immediately after.
+            if let Some(approved) = guarded_head.as_deref() {
+                let current = origin_branch_sha(cwd, &branch).map_err(|error| {
+                    CliFailure::new(
+                        1,
+                        format!("could not re-confirm origin/{branch} before creating the PR: {error}. No pull request was created."),
+                    )
+                })?;
+                if current != approved {
+                    return Err(CliFailure::new(
+                        2,
+                        format!(
+                            "origin/{branch} moved from {approved} to {current} after the carried-commit check. No pull request was created; rerun `shipyard pr`."
+                        ),
+                    ));
+                }
+            }
+            let created = create_current_branch_pr(
                 config,
                 cwd,
                 args.gh_command.as_deref(),
                 &branch,
                 &args.base,
                 &lane_policy,
-            )
+            )?;
+            if let Some(approved) = guarded_head.as_deref() {
+                let live = crate::pr::get_pr_checkout_status(
+                    config,
+                    cwd,
+                    args.gh_command.as_deref(),
+                    &created.number.to_string(),
+                )
+                .map(|info| info.head_sha)
+                .map_err(|error| error.to_string());
+                if live.as_deref() != Ok(approved) {
+                    let reason = match &live {
+                        Ok(head) => format!("its head is {head}, not the checked {approved}"),
+                        Err(error) => format!("its head could not be read: {error}"),
+                    };
+                    return Err(unchecked_created_pr_failure(
+                        config,
+                        cwd,
+                        args.gh_command.as_deref(),
+                        &created,
+                        &reason,
+                    ));
+                }
+            }
+            Ok(created)
         },
     )?;
     let patch_fields = patch_check.as_ref().map_or(&[][..], |fields| &fields[..]);
@@ -915,6 +970,33 @@ pub(super) fn ship_command<W: Write>(
         )?;
     }
     Ok(render_state.exit_code())
+}
+
+fn unchecked_created_pr_failure(
+    config: &LoadedConfig,
+    cwd: &Path,
+    gh_command: Option<&Path>,
+    created: &PrInfo,
+    reason: &str,
+) -> CliFailure {
+    let fence = crate::pr::quarantine_unchecked_pr(
+        config,
+        cwd,
+        gh_command,
+        created,
+        "Closed by shipyard pr: the branch moved after the carried-commit check, so this head was never checked.",
+    );
+    CliFailure::new(
+        2,
+        format!(
+            "pull request {} was created but {reason}; {}. Rerun `shipyard pr`.",
+            created.number,
+            match fence {
+                Ok(()) => "it has been closed".to_owned(),
+                Err(error) => error.to_string(),
+            }
+        ),
+    )
 }
 
 fn record_deferred_ship<W: Write>(

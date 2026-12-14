@@ -309,6 +309,64 @@ fn verify_stacked_parent(
     check_stacked_parent(&raw, &repo, parent, base).map_err(refuse)
 }
 
+/// Refuse an implicit stack before a pull request is created. A branch that
+/// carries another open pull request's unapproved commits, opened against the
+/// configured base without `--stacked-on`, would be reviewed and merged as if
+/// it stood alone. The guard reads the pushed head through GitHub, so it runs
+/// once the head is final and on origin (see `ship_cmd`), and it fails closed:
+/// an unreadable policy, compare or listing refuses. An explicit
+/// `--stacked-on` or a base other than the configured one is the supported
+/// retarget flow and skips it.
+pub(super) fn refuse_implicit_stack(
+    actions: &crate::cloud::GitHubActions,
+    repo: &str,
+    base: &str,
+    configured_base: &str,
+    stacked_on: Option<u64>,
+    head_ref: &str,
+    head_sha: &str,
+) -> Result<(), CliFailure> {
+    if base != configured_base || stacked_on.is_some() {
+        return Ok(());
+    }
+    if repo.is_empty() {
+        return Err(CliFailure::new(
+            2,
+            "cannot check carried commits: no GitHub origin remote",
+        ));
+    }
+    let mut cache = super::merge_steward_cmd::PassCache::default();
+    let Some(refusal) = super::merge_steward_cmd::preflight_refusal(
+        actions, repo, base, head_ref, head_sha, &mut cache,
+    ) else {
+        return Ok(());
+    };
+    Err(CliFailure::new(
+        2,
+        format!(
+            "{}; {}. No pull request was created.",
+            refusal.token,
+            implicit_stack_next_action(&refusal)
+        ),
+    ))
+}
+
+fn implicit_stack_next_action(refusal: &super::merge_steward_cmd::Refusal) -> String {
+    if let Some(number) = refusal.token.strip_prefix("carries_unapproved_commits:#") {
+        let count = refusal
+            .detail
+            .strip_prefix("carries ")
+            .and_then(|detail| detail.split_once(" commit(s) of #"))
+            .and_then(|(count, _)| count.parse::<usize>().ok())
+            .map_or_else(|| "some".to_owned(), |count| count.to_string());
+        format!(
+            "next_action: this branch carries {count} commits of #{number}; target #{number}'s branch, wait for #{number} to land, or drop those commits"
+        )
+    } else {
+        format!("next_action: {}", refusal.detail)
+    }
+}
+
 /// Required contexts from config alone, for the open-time verdict.
 fn shipyard_and_config_contexts(
     config: &LoadedConfig,
@@ -2322,6 +2380,20 @@ mod tests {
             check_stacked_parent(&fork, "Generous-Corp/pulp", 41, "feature/parent")
                 .expect_err("fork parent")
                 .contains("same-repository")
+        );
+    }
+
+    #[test]
+    fn implicit_stack_refusal_names_count_parent_and_next_action() {
+        let refusal = crate::app::merge_steward_cmd::Refusal {
+            token: "carries_unapproved_commits:#13573".to_owned(),
+            detail:
+                "carries 3 commit(s) of #13573 not on main (abc); #13573's head is not approved"
+                    .to_owned(),
+        };
+        assert_eq!(
+            implicit_stack_next_action(&refusal),
+            "next_action: this branch carries 3 commits of #13573; target #13573's branch, wait for #13573 to land, or drop those commits"
         );
     }
 
