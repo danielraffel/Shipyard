@@ -165,6 +165,8 @@ definitive lead route failure lets an author notice use the relay fallback
 chain. The steward appends one row per new escalation and updates its route
 in place if an owner takes it.
 
+The overdue feed (`dwell/overdue.jsonl`) is append-only, so a crash between the feed write and the ledger save replays the same escalation on the next pass. `append_feed` reads the feed first and skips a row whose repo, PR, state, head, `entered_at` and level already appear (`entered_at` is compared as RFC 3339 so the `Z` and `+00:00` spellings match); a new level, head or dwell episode is a new line.
+
 The off switch is a host clamp, on the steward host: `shipyard autonomy off --repo OWNER/REPO --reason "..."` (or `--all`, which also writes the fleet clamp `_all` so repositories added later start clamped) writes `<state>/autonomy/<owner>__<repo>.clamp.json` and a row in `switch.jsonl`, with no GitHub read. From each repository's next steward pass, every group C act is forced to shadow, report, dry-run or off, explicit base keys included (`flake_requeue = "apply"` reads as shadow, `environment_requeue` as off, `--infra-rerun` as shadow); groups A, B and D are untouched, so the sweep, the disarm, holds, landing and signals keep running. The steward re-reads the clamp before each dwell act and each removal, cancel and re-enqueue write (including the `--arm-unqueued` re-arm of an ejected head); infra and transient re-runs keep the pass-start read, and reads that settle an unknown outcome always run. `off` and `resume` run only on the host `[merge_queue] mutation_machine` names and exit 1 elsewhere. Deleting the file does not lift it (the steward binds it at the highest base epoch it has read, never on a pass that read no epoch, and reports `autonomy_clamp_missing`); `shipyard autonomy resume --repo OWNER/REPO --reason "..."` (`--all --yes`; alias `clear`) lifts every manual clamp in that scope, and a higher base `[autonomy] epoch` lifts any. `off` and `resume` hold an exclusive `switch.lock` in that directory, so they never interleave: an `off` sent during a `resume` waits for it and stays in force. A malformed clamp means off. For a repository whose base mode is not off, an open issue labelled `autonomy:off` clamps the pass too. Never use `fleet-repos.txt`, `merge-queue hold` or booting out the tick as an off switch: they stop the sweep and the reviewer. Release workflows and tartci host agents are outside the clamp.
 
 ## Overdue pull requests and what lands next: `shipyard overdue`, `shipyard next`
@@ -272,6 +274,12 @@ as `hold-condition:` lines so it can be released this way. Gotcha:
 `pr-close-guard` refuses every retrigger until the guard change proposed in
 `docs/advance.md` lands; the refusal changes nothing. Defect dequeues keep
 their own path. Full reference: `docs/advance.md`.
+
+An issue endpoint also aliases pull requests. A PATCH to
+`repos/<owner>/<repo>/issues/<number>` with `--input -` is therefore checked
+against the pull request endpoint first: plain issues are allowed, while a
+pull request alias remains guarded. A PATCH to `pulls/<number>` with stdin is
+still refused because its body cannot be inspected before `gh` receives it.
 
 ## Structured holds lift themselves: `shipyard hold`
 
@@ -6057,7 +6065,10 @@ about 1.5 MiB of stack in one frame and calls `RunnerCommand`'s, which takes
 about 1 MiB more, so a parse needs more than a 2 MiB test worker. The test-only
 inherent `Cli::parse_from` and `Cli::try_parse_from` parse on an 8 MiB thread;
 calling `<Cli as Parser>::parse_from` directly in a test bypasses that and
-overflows when `RUST_MIN_STACK` is unset. To find a frame like this, read the
+overflows when `RUST_MIN_STACK` is unset. Both wrappers must stay `pub(super)`: a
+private one is skipped, without an error, by a caller in another module that
+also imports `clap::Parser`, which then runs clap's own method on the test
+worker. To find a frame like this, read the
 prologues: `xcrun objdump -d` the test binary and look for
 `sub x9, sp, #N, lsl #12` (a stack-probe loop) at the top of a function.
 
@@ -7122,3 +7133,15 @@ state directory a test injects with `with_test_state_dir`, so a test that takes
 a lease does not wait on the real queue lock. A test that spawns a probe sets
 both `HOME` and `SHIPYARD_TEST_HOME`, because the guards directory follows the
 test home when one is set.
+
+# Fleet sessions: `shipyard session` and `fleet-report --sessions`
+
+`shipyard session beat|list|prune` keeps one heartbeat file per agent session
+under `sessions/` in the state directory; `beat` takes an id of letters, digits,
+`.`, `_` and `-` because the id becomes the file name. `fleet-report --sessions`
+adds a Sessions table, merging local records with those read over `ssh` from the
+hosts file; a host that does not answer within 5 seconds is listed as
+`UNREACHABLE`, never omitted. `fleet-report --release-orphans` runs
+`shipyard owner release` for a session that holds a PR and has been silent for
+45 minutes, then marks it `ORPHANED`, so a second pass releases nothing. `prune`
+removes only records that are stopped or orphaned, or that carry no status.

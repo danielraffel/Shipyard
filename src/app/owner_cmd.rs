@@ -59,6 +59,61 @@ fn this_session(config: &RelayConfig) -> SessionIdentity {
     SessionIdentity::from_env(local_host(config), &|name| std::env::var(name).ok())
 }
 
+/// Choose the newest owner record from the local store and pull-request body.
+///
+/// The body marker may name a newer session than a stale local cache.  Release
+/// must validate the session against that newest record before writing a
+/// released owner marker.
+fn newest_local_or_marker(
+    local: Option<OwnerRecord>,
+    marker: Option<OwnerRecord>,
+) -> Option<OwnerRecord> {
+    match marker {
+        Some(marker) => Some(owner_registry::newest(local, marker)),
+        None => local,
+    }
+}
+
+fn orphan_release_is_terminal(current: &OwnerRecord, expected_session: Option<&str>) -> bool {
+    current.released
+        || expected_session.is_some_and(|expected| current.session.as_deref() != Some(expected))
+}
+
+/// What `owner release` does once the newest owner record is known.
+#[derive(Debug, PartialEq)]
+enum ReleasePlan {
+    AlreadyReleased,
+    HandedOff,
+    Refuse,
+    Release(OwnerRecord),
+}
+
+/// Decide a release from the newest of the local and pull-request records, so a
+/// stale local record never settles it: a locally released or handed-off record
+/// older than a live marker must not end orphan cleanup while that owner lives.
+fn plan_release(
+    local: Option<OwnerRecord>,
+    marker: Option<OwnerRecord>,
+    fallback: impl FnOnce() -> OwnerRecord,
+    session_id: Option<&str>,
+    orphan_cleanup: bool,
+) -> ReleasePlan {
+    let current = newest_local_or_marker(local, marker).unwrap_or_else(fallback);
+    if current.released {
+        return ReleasePlan::AlreadyReleased;
+    }
+    if let Some(expected) = session_id
+        && current.session.as_deref() != Some(expected)
+    {
+        return if orphan_cleanup && orphan_release_is_terminal(&current, Some(expected)) {
+            ReleasePlan::HandedOff
+        } else {
+            ReleasePlan::Refuse
+        };
+    }
+    ReleasePlan::Release(current)
+}
+
 /// A `gh` runner scoped to `repo`, through the configured GitHub client.
 fn gh_for(cwd: &Path, config: &LoadedConfig, repo: &str) -> GitHubActions {
     GitHubActions::from_loaded_config(cwd, config).with_repo_override(repo)
@@ -145,10 +200,10 @@ pub(super) fn register_after_push(
     match owner_registry::read_pr_body(&gh, repo, number) {
         Ok(pr) => {
             let record = identity.record(repo, number, Source::Ship, Utc::now());
-            let current = owner_registry::load(&runtime_paths.state_dir, repo, number)
-                .into_iter()
-                .chain(owner_registry::parse_marker(repo, number, &pr.body))
-                .max_by_key(|r| r.registered_at);
+            let current = newest_local_or_marker(
+                owner_registry::load(&runtime_paths.state_dir, repo, number),
+                owner_registry::parse_marker(repo, number, &pr.body),
+            );
             if !owner_registry::push_takes_over(current.as_ref(), &record) {
                 return format!(
                     "▸ Owner of {repo}#{number} kept: this session has no cmux surface and the \
@@ -243,15 +298,55 @@ pub(super) fn owner_command<W: Write>(
                 )));
             }
         }
-        OwnerCommand::Release { pr, repo } => {
+        OwnerCommand::Release {
+            pr,
+            repo,
+            session_id,
+            orphan_cleanup,
+        } => {
             let repo = resolve_repo(repo, &config, cwd)?;
             let actions = gh_for(cwd, &config, &repo);
             let gh = run_gh(&actions);
-            let body = owner_registry::read_pr_body(&gh, &repo, pr)
-                .map_err(|error| CliFailure::new(1, error))?;
-            let current = owner_registry::load(&runtime_paths.state_dir, &repo, pr)
-                .or_else(|| owner_registry::parse_marker(&repo, pr, &body.body))
-                .unwrap_or_else(|| identity.record(&repo, pr, Source::Manual, now));
+            let local = owner_registry::load(&runtime_paths.state_dir, &repo, pr);
+            let body = match owner_registry::read_pr_body(&gh, &repo, pr) {
+                Ok(body) => body,
+                // The pull request cannot be read (closed or deleted), so no
+                // newer marker can be seen: a locally released owner is done.
+                Err(_) if orphan_cleanup && local.as_ref().is_some_and(|r| r.released) => {
+                    writeln!(stdout, "owner already released for {repo}#{pr}")
+                        .map_err(io_failure)?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Err(error) => return Err(CliFailure::new(1, error)),
+            };
+            let current = match plan_release(
+                local,
+                owner_registry::parse_marker(&repo, pr, &body.body),
+                || identity.record(&repo, pr, Source::Manual, now),
+                session_id.as_deref(),
+                orphan_cleanup,
+            ) {
+                ReleasePlan::AlreadyReleased => {
+                    writeln!(stdout, "owner already released for {repo}#{pr}")
+                        .map_err(io_failure)?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                ReleasePlan::HandedOff => {
+                    writeln!(
+                        stdout,
+                        "owner session changed for {repo}#{pr}; release already handed off"
+                    )
+                    .map_err(io_failure)?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                ReleasePlan::Refuse => {
+                    return Err(CliFailure::new(
+                        1,
+                        format!("owner session changed for {repo}#{pr}; refusing release"),
+                    ));
+                }
+                ReleasePlan::Release(current) => current,
+            };
             let released = OwnerRecord {
                 released: true,
                 registered_at: now,
@@ -706,6 +801,77 @@ mod tests {
             !same_session(&record(None, None), &anonymous),
             "two unknown sessions are not the same session"
         );
+    }
+
+    #[test]
+    fn release_uses_newer_pull_request_marker_over_stale_local_record() {
+        let local = record(Some("stale"), Some("old-surface"));
+        let mut marker = record(Some("live"), Some("new-surface"));
+        marker.registered_at += chrono::Duration::minutes(1);
+
+        let selected = newest_local_or_marker(Some(local), Some(marker)).expect("record");
+        assert_eq!(selected.session.as_deref(), Some("live"));
+        assert_eq!(selected.surface.as_deref(), Some("new-surface"));
+    }
+
+    #[test]
+    fn orphan_release_treats_handoff_and_prior_release_as_terminal() {
+        let mut handed_off = record(Some("live"), Some("surface"));
+        assert!(orphan_release_is_terminal(&handed_off, Some("stale")));
+        handed_off.released = true;
+        assert!(orphan_release_is_terminal(&handed_off, Some("stale")));
+        let active = record(Some("live"), Some("surface"));
+        assert!(!orphan_release_is_terminal(&active, Some("live")));
+    }
+
+    #[test]
+    fn a_stale_released_local_record_never_ends_cleanup_of_a_newer_live_owner() {
+        let mut local = record(Some("stale"), Some("old-surface"));
+        local.released = true;
+        let mut marker = record(Some("live"), Some("new-surface"));
+        marker.registered_at += chrono::Duration::minutes(1);
+        let plan = plan_release(
+            Some(local.clone()),
+            Some(marker.clone()),
+            || unreachable!("a record exists"),
+            Some("live"),
+            true,
+        );
+        assert_eq!(plan, ReleasePlan::Release(marker.clone()));
+        // A released local record newer than the marker is still terminal.
+        let mut newer = local;
+        newer.registered_at += chrono::Duration::minutes(2);
+        let plan = plan_release(
+            Some(newer),
+            Some(marker),
+            || unreachable!(),
+            Some("live"),
+            true,
+        );
+        assert_eq!(plan, ReleasePlan::AlreadyReleased);
+    }
+
+    #[test]
+    fn release_plans_for_handoff_refusal_and_a_missing_record() {
+        let live = record(Some("live"), Some("s"));
+        let handoff = plan_release(
+            Some(live.clone()),
+            None,
+            || unreachable!(),
+            Some("stale"),
+            true,
+        );
+        assert_eq!(handoff, ReleasePlan::HandedOff);
+        let refused = plan_release(
+            Some(live.clone()),
+            None,
+            || unreachable!(),
+            Some("stale"),
+            false,
+        );
+        assert_eq!(refused, ReleasePlan::Refuse);
+        let fresh = plan_release(None, None, || live.clone(), None, false);
+        assert_eq!(fresh, ReleasePlan::Release(live));
     }
 
     #[test]
