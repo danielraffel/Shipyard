@@ -66,6 +66,12 @@ its binary and needs only step 1.
 `pr-close-guard` is a mandatory member of the authenticated `ghapp` generation
 and is managed by `shipyard runner fleet-update`, not by this page.
 
+`pr-close-guard` refuses to close a PR whose head the live base does not hold.
+A diverged PR may still close when a merged PR on the same base names it on a
+`Supersedes` or `Replaces` line of its body, its merge commit is reachable from
+the live base, and its tree holds every path the PR head changes; any gap in
+that proof, or an unreadable response, refuses.
+
 ## Install the plain `gh` wrapper
 
 To make direct `gh` calls use the same queue-removal policy, run
