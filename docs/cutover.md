@@ -31,7 +31,7 @@ shipyard --version
 sy --version
 shipyard --json doctor
 shipyard --json doctor --release-chain
-shipyard wait release vX.Y.Z --repo danielraffel/Shipyard --timeout 60 --json
+shipyard wait release vX.Y.Z --timeout 60 --json
 codesign --verify --deep --strict "$(command -v shipyard)"
 ```
 

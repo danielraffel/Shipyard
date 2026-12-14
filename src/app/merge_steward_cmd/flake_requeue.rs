@@ -135,12 +135,20 @@ pub(super) struct State {
     /// Flake re-enqueues taken, keyed `repo#pr@head`: one per head, ever.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) requeued: BTreeMap<String, Receipt>,
-    /// Signatures whose breaker tripped, keyed [`issue_key`].
+    /// Open breakers: flake ones keyed [`issue_key`], [`breaker`] ones keyed
+    /// [`breaker::key`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) tripped: BTreeMap<String, Trip>,
     /// The root-cause issue per signature, keyed [`issue_key`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) issues: BTreeMap<String, IssueRecord>,
+    /// Failures the breaker counts ([`breaker`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) alerts: Vec<breaker::Alert>,
+    /// This pass only: what the breaker counted, could not count, or would
+    /// block.
+    #[serde(skip)]
+    pub(super) breaker_pass: Vec<breaker::Block>,
     /// This pass's decisions, reported and dropped. Never persisted.
     #[serde(skip)]
     pub(super) pass: Vec<Decision>,
@@ -158,6 +166,7 @@ impl State {
             && self.requeued.is_empty()
             && self.tripped.is_empty()
             && self.issues.is_empty()
+            && self.alerts.is_empty()
     }
 }
 
@@ -241,6 +250,9 @@ pub(super) struct Trip {
     /// The second ejection's signature could not be read: tripped closed.
     #[serde(default)]
     pub(super) unread: bool,
+    /// The [`breaker`] rule that opened it; `None` for a flake re-ejection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) rule: Option<String>,
 }
 
 impl Trip {
@@ -334,6 +346,9 @@ pub(crate) struct RepoStatus {
     /// Signatures the breaker sweep could not check this pass, and why.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) breaker_unread: Vec<String>,
+    /// Repeated failures ([`breaker`]); absent when the flake class is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) breaker: Option<breaker::Status>,
 }
 
 /// The signature of a classifier verdict, when it has one: every failing
@@ -839,6 +854,7 @@ fn trip_on_second_ejection(state: &mut State, this: &Sighting, key: &str) {
             head: this.head.clone(),
             at: this.at.clone(),
             unread: false,
+            rule: None,
         });
 }
 
@@ -995,6 +1011,7 @@ pub(super) fn sweep(
                 head: head.clone(),
                 at: removal.at.clone().unwrap_or_default(),
                 unread,
+                rule: None,
             });
         }
     }
@@ -1186,9 +1203,18 @@ fn prune(state: &mut State, now: DateTime<Utc>) {
     state
         .requeued
         .retain(|_, receipt| time(&receipt.at).is_some_and(|at| at >= floor));
+    breaker::prune(state, now);
+    // A failure breaker whose rule still holds keeps its opened time; one
+    // that lapsed in a repository that no longer runs ages out like a flake.
+    let holding = state
+        .tripped
+        .iter()
+        .filter(|(key, trip)| trip.rule.is_some() && breaker::rule(state, key, now).is_some())
+        .map(|(key, _)| key.clone())
+        .collect::<BTreeSet<_>>();
     state
         .tripped
-        .retain(|_, trip| time(&trip.at).is_some_and(|at| at >= floor));
+        .retain(|key, trip| holding.contains(key) || time(&trip.at).is_some_and(|at| at >= floor));
     state
         .issues
         .retain(|_, issue| time(&issue.at).is_some_and(|at| at >= floor));
@@ -1258,11 +1284,13 @@ pub(super) fn finish(
             .filter(|(key, _)| key.starts_with(&format!("{}|", repo.to_ascii_lowercase())))
             .map(|(_, why)| why.clone())
             .collect(),
+        breaker: None,
     };
     if policy.mode == FlakeMode::Off {
         return status;
     }
     prune(state, now);
+    status.breaker = Some(breaker::finish(policy.mode.label(), repo, state, now));
     let window = Duration::hours(i64::from(policy.window_hours));
     let mut open_issues: OpenIssues = None;
     for class in classes(state, repo, window) {
@@ -1634,6 +1662,8 @@ pub(super) fn green_base(checks: &[&str]) -> RepoPoison {
         red_everywhere: BTreeMap::new(),
     }
 }
+
+pub(super) mod breaker;
 
 #[cfg(test)]
 mod tests;

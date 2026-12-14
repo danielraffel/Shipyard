@@ -272,6 +272,27 @@ sharing the head is judged, and the head's own run is found on any page. A
 listing that is unreadable, malformed, or shorter than its `total_count`
 fails the job instead of standing in for the whole one.
 
+### Merge-queue entries
+
+A merge-queue entry's check run sits on the queue's commit, which no review
+names, and a `merge_group` payload lists no pull requests. The poster reads the
+merge queue for the base branch (GraphQL `mergeQueue.entries`), finds the entry
+whose commit is the group's `head_sha`, and judges every entry at or ahead of
+it, each at its own head, because a queue commit includes everything ahead of
+it. The queue ref (`gh-readonly-queue/<base>/pr-<number>-<parent>`, with or
+without `refs/heads/`) must name the matched entry's pull request and the
+payload's base branch, and its suffix, the commit the group is built on, must
+start the payload's `base_sha`; the entry's head is read from the queue, not the
+ref. A queue entry posts no status on the pull request's head: the job's own
+check run gates the group, and a status there would outlive it. A HOLD posted after
+admission fails the entry rather than letting it merge. No matching entry, a
+mismatch or an unreadable queue is retried three times over about 30 seconds,
+then fails the job; a read error is never a pass. A closed pull request, a head
+other than the queued one, or a ref it cannot read also fails the job. It
+re-runs no head check. A repository whose merge-queue `review-verdict` job only
+echoes success does not get this: point that job at this script with
+`statuses: write`.
+
 ## Trust
 
 - `pull_request_target` and `issue_comment` use the default branch's definition;
@@ -589,7 +610,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: review-verdict-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.event.check_run.pull_requests[0].number || github.event.workflow_run.head_sha || github.event.check_run.head_sha }}
+  group: review-verdict-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.event.check_run.pull_requests[0].number || github.event.workflow_run.head_sha || github.event.check_run.head_sha || github.event.merge_group.head_sha }}
   cancel-in-progress: false
 
 jobs:
