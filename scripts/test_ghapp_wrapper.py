@@ -161,6 +161,8 @@ class GhappWrapperTests(unittest.TestCase):
             "import json, os, sys\n"
             "with open(os.environ['RESOLVER_LOG'], 'a', encoding='utf-8') as log:\n"
             "    log.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "with open(os.environ['RESOLVER_LOG'] + '.env', 'a', encoding='utf-8') as log:\n"
+            "    log.write(json.dumps(dict(os.environ)) + '\\n')\n"
             "wrapper = sys.argv[sys.argv.index('--wrapper') + 1]\n"
             "repo = sys.argv[sys.argv.index('--repo') + 1]\n"
             "payload = {\n"
@@ -634,15 +636,10 @@ class GhappWrapperTests(unittest.TestCase):
         self.assertNotIn("--cache-dir", helper_args)
         self.assertIn("--repo danielraffel/Shipyard", helper_args)
 
-    def test_app_token_is_never_in_a_process_environment(self) -> None:
-        # While native gh runs, another process of the same user can read its
-        # environment. The fixture is a non-system interpreter (macOS hides the
-        # environment of system binaries, which would blind this test) and has
-        # its own environment read from outside by ps, as such a process would.
-        # The token must not be in it; it reaches gh through a private config
-        # directory that is gone afterwards. The canary proves the instrument
-        # can see an environment variable at all.
-        dump = self.root / "gh-observed.json"
+    def install_env_probe_gh(self, dump: Path) -> None:
+        """Install a native-gh stand-in that reports what a same-user process
+        could see of it: its environment (read from outside with ps) and the
+        credential directory it was handed."""
         self.gh.write_text(
             f"#!{sys.executable}\n"
             "import json, os, subprocess, sys\n"
@@ -662,13 +659,34 @@ class GhappWrapperTests(unittest.TestCase):
             "    'environ': observed(os.getpid()),\n"
             "}\n"
             "json.dump(state, open(os.environ['GH_DUMP'], 'w'))\n"
-            "print('ok')\n",
+            "print(os.environ.get('GH_PROBE_OUT', 'ok'))\n",
             encoding="utf-8",
         )
         self.gh.chmod(0o755)
         self.environment["GH_DUMP"] = str(dump)
         self.environment["GH_REPO"] = "owner/repo"
         self.environment["APP_TOKEN_TEST_CANARY"] = "canary_value_7f3a"
+
+    def assert_credentials_hidden_from_environment(self, state: dict) -> None:
+        self.assertIn("canary_value_7f3a", state["environ"])
+        self.assertNotIn("ghs_private_fixture", state["environ"])
+        self.assertIn("ghs_private_fixture", state["file"])
+        self.assertEqual(state["dir_mode"], "0o700")
+        self.assertEqual(state["file_mode"], "0o600")
+        self.assertFalse(
+            Path(state["config"]).exists(), "credential directory must be removed"
+        )
+
+    def test_app_token_is_never_in_a_process_environment(self) -> None:
+        # While native gh runs, another process of the same user can read its
+        # environment. The fixture is a non-system interpreter (macOS hides the
+        # environment of system binaries, which would blind this test) and has
+        # its own environment read from outside by ps, as such a process would.
+        # The token must not be in it; it reaches gh through a private config
+        # directory that is gone afterwards. The canary proves the instrument
+        # can see an environment variable at all.
+        dump = self.root / "gh-observed.json"
+        self.install_env_probe_gh(dump)
         endpoint = "repos/o/r/issues/5/comments"
         cases = [
             ["api", endpoint],
@@ -681,48 +699,54 @@ class GhappWrapperTests(unittest.TestCase):
                 dump.unlink(missing_ok=True)
                 result = self.run_wrapper(*args, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                state = json.loads(dump.read_text(encoding="utf-8"))
-                self.assertIn("canary_value_7f3a", state["environ"])
-                self.assertNotIn("ghs_private_fixture", state["environ"])
-                self.assertIn("ghs_private_fixture", state["file"])
-                self.assertEqual(state["dir_mode"], "0o700")
-                self.assertEqual(state["file_mode"], "0o600")
-                self.assertFalse(
-                    Path(state["config"]).exists(), "credential directory must be removed"
+                self.assert_credentials_hidden_from_environment(
+                    json.loads(dump.read_text(encoding="utf-8"))
                 )
 
-    def test_interrupting_the_wrapper_stops_native_gh_and_removes_the_token(self) -> None:
+    def test_a_signal_stops_native_gh_removes_the_token_and_is_re_raised(self) -> None:
         # Native gh is a child of the wrapper so the credential directory can be
-        # removed; Ctrl-C must still stop it and must not leave the token behind.
-        started = self.root / "gh-started"
-        self.gh.write_text(
-            f"#!{sys.executable}\n"
-            "import os, time\n"
-            f"open({str(started)!r}, 'w').write(os.environ['GH_CONFIG_DIR'])\n"
-            "time.sleep(60)\n",
-            encoding="utf-8",
-        )
-        self.gh.chmod(0o755)
-        process = subprocess.Popen(
-            [str(self.wrapper), "pr", "view", "7", "--repo", "danielraffel/Shipyard"],
-            cwd=self.root, env=self.environment, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
-        )
-        try:
-            deadline = time.monotonic() + 20
-            while not started.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            self.assertTrue(started.exists(), "native gh never started")
-            config = Path(started.read_text(encoding="utf-8"))
-            self.assertTrue(config.is_dir())
-            process.send_signal(signal.SIGINT)
-            process.communicate(timeout=15)
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.communicate()
-        self.assertFalse(config.exists(), "credential directory must be removed")
+        # removed; every signal that ends the wrapper must stop gh, remove the
+        # token, and reach the caller as the same signal death.
+        for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
+            for args in (
+                ["pr", "view", "7", "--repo", "danielraffel/Shipyard"],
+                ["api", "repos/o/r/issues/5/comments"],
+            ):
+                with self.subTest(signal=sig.name, args=args[0]):
+                    started = self.root / f"gh-started-{sig.name}-{args[0]}"
+                    self.gh.write_text(
+                        f"#!{sys.executable}\n"
+                        "import os, time\n"
+                        f"open({str(started)!r}, 'w').write(os.environ['GH_CONFIG_DIR'])\n"
+                        "time.sleep(60)\n",
+                        encoding="utf-8",
+                    )
+                    self.gh.chmod(0o755)
+                    self.environment["GH_REPO"] = "owner/repo"
+                    process = subprocess.Popen(
+                        [str(self.wrapper), *args],
+                        cwd=self.root, env=self.environment, text=True,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        preexec_fn=lambda: [
+                            signal.signal(n, signal.SIG_DFL)
+                            for n in (signal.SIGINT, signal.SIGQUIT)
+                        ],
+                    )
+                    try:
+                        deadline = time.monotonic() + 20
+                        while not started.exists() and time.monotonic() < deadline:
+                            time.sleep(0.05)
+                        self.assertTrue(started.exists(), "native gh never started")
+                        config = Path(started.read_text(encoding="utf-8"))
+                        self.assertTrue(config.is_dir())
+                        process.send_signal(sig)
+                        process.communicate(timeout=15)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.communicate()
+                    self.assertFalse(config.exists(), "credential directory must be removed")
+                    self.assertEqual(process.returncode, -sig.value)
 
     def test_native_gh_reads_the_private_credential_file(self) -> None:
         # The fixtures above read hosts.yml themselves; this one asks the real
@@ -743,18 +767,86 @@ class GhappWrapperTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "ghs_private_fixture")
 
-    def test_refused_request_leaves_no_credential_file_behind(self) -> None:
+    def test_guard_sees_no_token_in_its_environment_and_refusal_cleans_up(self) -> None:
         # A guard refusal exits after the token is written for gh; the private
-        # directory must go with the wrapper, not wait for a gh run.
+        # directory must go with the wrapper. The guard records its own
+        # GH_CONFIG_DIR, so the check is on that exact path and not on a glob
+        # another concurrent ghapp call could disturb.
+        seen = self.root / "guard-env.json"
         (self.root / "guards" / "pr-close-guard").write_text(
-            "#!/bin/sh\nexit 1\n", encoding="utf-8"
+            f"#!{sys.executable}\n"
+            "import json, os\n"
+            f"open({str(seen)!r}, 'w').write(json.dumps(dict(os.environ)))\n"
+            "raise SystemExit(1)\n",
+            encoding="utf-8",
         )
-        before = set(Path("/tmp").glob("shipyard-ghapp-gh.*"))
         result = self.run_wrapper("pr", "view", "7", "--repo", "danielraffel/Shipyard")
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(self.helper_log.exists(), "the token was minted")
         self.assertFalse(self.gh_log.exists(), "gh must not run")
-        self.assertEqual(set(Path("/tmp").glob("shipyard-ghapp-gh.*")) - before, set())
+        environment = json.loads(seen.read_text(encoding="utf-8"))
+        self.assertNotIn("ghs_private_fixture", json.dumps(environment))
+        self.assertNotIn("GH_TOKEN", environment)
+        self.assertIn("GH_CONFIG_DIR", environment)
+        self.assertFalse(
+            Path(environment["GH_CONFIG_DIR"]).exists(), "credential directory must be removed"
+        )
+
+    def test_pr_create_and_release_upload_keep_the_token_out_of_every_environment(self) -> None:
+        dump = self.root / "gh-observed.json"
+        self.install_env_probe_gh(dump)
+        self.environment["GH_PROBE_OUT"] = "https://github.com/owner/repo/pull/77"
+        result = self.run_wrapper(
+            "pr", "create", "--title", "x", "--body", "y", "--repo", "owner/repo"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_credentials_hidden_from_environment(
+            json.loads(dump.read_text(encoding="utf-8"))
+        )
+        self.assertTrue(self.owner_register_calls(), "owner register must have run")
+        resolver_env = Path(str(self.resolver_log) + ".env")
+        self.assertNotIn("ghs_private_fixture", resolver_env.read_text(encoding="utf-8"))
+
+        dump.unlink()
+        package = self.root / "asset.pkg"
+        package.write_bytes(b"pkg")
+        self.environment.pop("GH_REPO")
+        result = self.run_wrapper(
+            "release", "upload", "v0.1.0", str(package), "--repo", "Generous-Corp/forge-sequencer"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_credentials_hidden_from_environment(
+            json.loads(dump.read_text(encoding="utf-8"))
+        )
+
+    def test_stale_credential_directories_are_swept_at_startup(self) -> None:
+        tmp = self.root / "tmp"
+        tmp.mkdir()
+        self.environment["TMPDIR"] = str(tmp)
+        stale = tmp / "shipyard-ghapp-gh.STALE1"
+        fresh = tmp / "shipyard-ghapp-gh.FRESH1"
+        for directory in (stale, fresh):
+            directory.mkdir(mode=0o700)
+            (directory / "hosts.yml").write_text("x", encoding="utf-8")
+        old = time.time() - 3 * 3600
+        os.utime(stale, (old, old))
+        result = self.run_wrapper("pr", "view", "7", "--repo", "danielraffel/Shipyard")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(stale.exists(), "an hour-old directory must be swept")
+        self.assertTrue(fresh.exists(), "a recent directory may belong to a live call")
+        self.assertEqual(
+            [p for p in tmp.glob("shipyard-ghapp-gh.*") if p != fresh], []
+        )
+
+    def test_a_token_of_an_unexpected_shape_is_refused_before_it_is_written(self) -> None:
+        text = self.helper.read_text(encoding="utf-8")
+        self.helper.write_text(
+            text.replace("ghs_private_fixture", "ghs_bad-token:x"), encoding="utf-8"
+        )
+        result = self.run_wrapper("pr", "view", "7", "--repo", "danielraffel/Shipyard")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unexpected shape", result.stderr)
+        self.assertFalse(self.gh_log.exists())
 
     def test_api_help_runs_without_inputs_or_app_token(self) -> None:
         self.gh.write_text(
@@ -3588,6 +3680,7 @@ class GhappWrapperTests(unittest.TestCase):
         process.communicate(timeout=20)
         time.sleep(0.5)
         self.assertFalse(finished.exists(), "gh outlived the cancelled wrapper")
+        self.assertEqual(process.returncode, -signal.SIGTERM.value)
 
     def test_pr_create_still_passes_its_stdin_to_gh(self) -> None:
         self.gh.write_text(
