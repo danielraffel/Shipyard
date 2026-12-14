@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -26,6 +27,9 @@ SPEC = importlib.util.spec_from_file_location("ghapp_queue_arm_guard", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 guard = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(guard)
+# The carry's git check never reaches the network in a test: a case that wants
+# it names a local remote (ReviewBeforeArm.land).
+guard.CARRY_MIRROR_REMOTE_DEFAULT = "off"
 
 
 class ApiFieldAgreement(unittest.TestCase):
@@ -2872,7 +2876,9 @@ class ReviewBeforeArm(unittest.TestCase):
                   repo: str, host: str | None = "1", **env: str) -> subprocess.CompletedProcess:
         fake = self.install(answers)
         environment = {"PATH": "/usr/bin:/bin", "GHAPP_REAL_GH": str(fake), "GH_REPO": repo,
-                       "SHIPYARD_GHAPP_GUARDS_DIR": str(self.guards), "HOME": str(self.root)}
+                       "SHIPYARD_GHAPP_GUARDS_DIR": str(self.guards), "HOME": str(self.root),
+                       # The carry's git check never reaches the network.
+                       "SHIPYARD_CARRY_MIRROR_REMOTE": "off"}
         if host is not None:
             environment["SHIPYARD_REVIEW_BEFORE_ARM"] = host
         environment.update(env)
@@ -3283,11 +3289,94 @@ class ReviewBeforeArm(unittest.TestCase):
         return [(needle, {"json": pull}) if needle == "/pulls/" else (needle, answer)
                 for needle, answer in answers]
 
+    def mirror_env(self, history: "CarryHistory") -> dict[str, str]:
+        """The carry's git mirror, fetching from the history's repository."""
+        return {"SHIPYARD_CARRY_MIRROR_REMOTE": str(history.path),
+                "SHIPYARD_CARRY_MIRROR_DIR": str(self.root / "mirrors")}
+
     def land(self, history: "CarryHistory", head: str, comments: list | None = None,
-             config: str | None = None) -> subprocess.CompletedProcess:
+             config: str | None = None, **env: str) -> subprocess.CompletedProcess:
+        """Land ``head`` with the carry's git mirror fetching from the
+        history's own repository (``env`` overrides)."""
+        mirror = self.mirror_env(history)
+        mirror.update(env)
         return self.run_guard(["pr", "merge", "784", "--merge", "--match-head-commit", head],
                               self.carry_answers(history, head, comments, config),
-                              "danielraffel/Shipyard")
+                              "danielraffel/Shipyard", **mirror)
+
+    # The carry's merge base must be on the base's first-parent history.
+
+    def test_a_revert_of_a_sibling_that_lands_by_a_merge_commit_does_not_carry(self) -> None:
+        # The pull request is built on an unlanded sibling that adds the guard
+        # line, and reverts it: against the base at review time it shows only
+        # feature.txt. The sibling then lands by a merge commit, the merge
+        # base moves to the sibling, and every listing drops the revert, so
+        # merging the base would land the guard's removal unreviewed.
+        history = AbsorbedHistory(self.root / "repo", revert=True, base_edits_guard=False)
+        self.assertEqual(history.review_files, ["feature.txt"])
+        head = history.merge()
+        self.assertNotIn("authorized", history.git("show", f"{head}:guard.c"))
+        self.assertIn("authorized", history.git("show", "main:guard.c"))
+        result = self.land(history, head)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("is not on", result.stderr)
+        self.assertIn("first-parent history", result.stderr)
+        self.assertEqual(self.logged_carries(), [])
+
+    def test_a_stacked_pull_request_whose_parent_lands_by_a_merge_commit_does_not_carry(
+            self) -> None:
+        # The honest stacked case pays for the rule: its merge base is the
+        # landed parent's own commit, off the base's first-parent history.
+        history = AbsorbedHistory(self.root / "repo", revert=False, base_edits_guard=False)
+        result = self.land(history, history.merge())
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("first-parent history", result.stderr)
+
+    def test_a_carry_whose_merge_base_cannot_be_checked_is_refused(self) -> None:
+        history = CarryHistory(self.root / "repo")
+        head = history.merge()
+        carried = self.land(history, head)  # control: the same merge carries
+        self.assertEqual(carried.returncode, 0, carried.stderr)
+        (self.guards / "carries.jsonl").unlink()
+        shutil.rmtree(self.root / "mirrors")
+        for env, expected in (
+                ({"SHIPYARD_CARRY_MIRROR_REMOTE": str(self.root / "nowhere")},
+                 "cannot fetch the commits"),
+                ({"SHIPYARD_CARRY_MIRROR_REMOTE": "off"}, "is off")):
+            with self.subTest(env=env):
+                result = self.land(history, head, **env)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("its merge base cannot be checked", result.stderr)
+                self.assertIn(expected, result.stderr)
+                self.assertEqual(self.logged_carries(), [])
+
+    def test_a_tampered_mirror_is_refused(self) -> None:
+        # The check trusts the mirror's history, so state the guard never
+        # writes (grafts, replace refs, a foreign config key) stops it.
+        history = CarryHistory(self.root / "repo")
+        head = history.merge()
+        mirror = self.root / "mirrors" / "danielraffel" / "shipyard.git"
+
+        def git(*args: str) -> None:
+            subprocess.run(["git", "-C", str(mirror), *args], check=True, capture_output=True)
+        tampers = {
+            "the mirror holds info/grafts": lambda: (
+                (mirror / "info").mkdir(exist_ok=True),
+                (mirror / "info" / "grafts").write_text(f"{history.approved}\n")),
+            "the mirror holds replace refs": lambda: git(
+                "update-ref", f"refs/replace/{history.approved}", head),
+            "which the carry check never writes": lambda: git("config", "core.hooksPath", "/tmp"),
+        }
+        for expected, tamper in tampers.items():
+            with self.subTest(tamper=expected):
+                shutil.rmtree(self.root / "mirrors", ignore_errors=True)
+                (self.guards / "carries.jsonl").unlink(missing_ok=True)
+                carried = self.land(history, head)
+                self.assertEqual(carried.returncode, 0, carried.stderr)
+                tamper()
+                refused = self.land(history, head)
+                self.assertEqual(refused.returncode, 1, refused.stderr)
+                self.assertIn(expected, refused.stderr)
 
     def approve_with(self, history: "CarryHistory", body: str, minutes_ago: int = 2
                      ) -> list[dict[str, Any]]:
@@ -3327,7 +3416,8 @@ class ReviewBeforeArm(unittest.TestCase):
         target = {"repo": "danielraffel/Shipyard", "pr": 784, "head": head, "bound_head": head}
         env = {"PATH": "/usr/bin:/bin", "GHAPP_REAL_GH": str(fake),
                "GH_REPO": "danielraffel/Shipyard", "SHIPYARD_GHAPP_GUARDS_DIR": str(self.guards),
-               "HOME": str(self.root), "SHIPYARD_REVIEW_BEFORE_ARM": "1"}
+               "HOME": str(self.root), "SHIPYARD_REVIEW_BEFORE_ARM": "1",
+               **self.mirror_env(history)}
         with mock.patch.dict(os.environ, env, clear=True), \
                 contextlib.redirect_stderr(io.StringIO()):
             allowed, message, _ = guard.review_gate(dict(target), "danielraffel/Shipyard",
@@ -3547,7 +3637,7 @@ class ReviewBeforeArm(unittest.TestCase):
         answers = self.carry_answers(history, head)
         answers.insert(0, ("raw.githubusercontent.com", {"error": "HTTP 404"}))
         result = self.run_guard(["pr", "merge", "784", "--merge", "--match-head-commit", head],
-                                answers, "danielraffel/Shipyard")
+                                answers, "danielraffel/Shipyard", **self.mirror_env(history))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("/git/blobs/", self.calls())
 
@@ -4395,6 +4485,7 @@ class CarryHistory:
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.email", "r@r")
         self.git("config", "user.name", "r")
+        self.serve_commits()
         self.write("guard.c", "".join(f"line {n}\n" for n in range(1, 61)).encode())
         if binary:
             self.write("x.bin", b"\x00\x01base-binary")
@@ -4427,6 +4518,16 @@ class CarryHistory:
 
     def write(self, name: str, data: bytes) -> None:
         (self.path / name).write_bytes(data)
+
+    def replace(self, name: str, old: str, new: str) -> None:
+        text = (self.path / name).read_text()
+        assert old in text, (name, old)
+        (self.path / name).write_text(text.replace(old, new, 1))
+
+    def serve_commits(self) -> None:
+        """Let the carry's mirror fetch unadvertised commits from here."""
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true")
+        self.git("config", "uploadpack.allowFilter", "true")
 
     def append(self, name: str, text: str, at_start: bool = False) -> None:
         old = (self.path / name).read_text() if (self.path / name).exists() else ""
@@ -4566,6 +4667,84 @@ class BaseTouched(unittest.TestCase):
             guard._base_touched({"files": [{"filename": f"f{n}"} for n in range(300)]})
 
 
+class AbsorbedHistory(CarryHistory):
+    """A sibling branch adds the guard line; the pull request is built on the
+    sibling (reverting it when ``revert``) and adds feature.txt; the sibling
+    then lands on the base by a merge commit (and the base edits guard.c
+    elsewhere when ``base_edits_guard``)."""
+
+    def __init__(self, path: pathlib.Path, revert: bool, base_edits_guard: bool) -> None:
+        self.path = path
+        path.mkdir(parents=True)
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "r@r")
+        self.git("config", "user.name", "r")
+        self.serve_commits()
+        self.write("guard.c", "".join(f"line {n}\n" for n in range(1, 61)).encode())
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base0")
+        self.git("checkout", "-qb", "sibling")
+        self.replace("guard.c", "line 9\n", "line 9\n  if (!authorized) return;\n")
+        self.git("commit", "-qam", "sibling: add guard")
+        self.git("checkout", "-qb", "pr")
+        if revert:
+            self.git("revert", "--no-edit", "HEAD")
+        self.write("feature.txt", b"harmless\n")
+        self.git("add", "feature.txt")
+        self.git("commit", "-qm", "feature")
+        self.approved = self.git("rev-parse", "HEAD")
+        self.review_files = self.git("diff", "--name-only", "main...pr").split()
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "Merge the sibling", "sibling")
+        if base_edits_guard:
+            self.replace("guard.c", "line 50\n", "line 50 from the base\n")
+            self.git("commit", "-qam", "base edit")
+
+
+@unittest.skipUnless(os.name == "posix", "process groups are POSIX")
+class CarryMirrorGit(unittest.TestCase):
+    """The carry mirror's git runs bounded."""
+
+    def test_the_credential_helper_names_only_a_shell_inert_gh(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            for gh, refused in (("/bin/gh;touch pwned", True), ("gh", True),
+                                ("/opt/x/gh $(id)", True), ("/opt/homebrew/bin/gh", False)):
+                env = {"GHAPP_REAL_GH": gh, "HOME": scratch, "PATH": "/usr/bin:/bin",
+                       "SHIPYARD_CARRY_MIRROR_DIR": scratch,
+                       "SHIPYARD_CARRY_MIRROR_REMOTE": "https://example.invalid/{repo}.git"}
+                with self.subTest(gh=gh), mock.patch.dict(os.environ, env, clear=True):
+                    if refused:
+                        refusal = guard.carry_merge_base_refusal("o/r", "a" * 40, "b" * 40)
+                        self.assertIn("is not an absolute path of letters", refusal or "")
+                    else:
+                        self.assertEqual(guard._mirror_gh(), gh)
+            self.assertFalse(any(pathlib.Path(scratch).rglob("pwned")))
+
+    def test_a_timeout_kills_the_whole_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            pidfile = pathlib.Path(scratch) / "child.pid"
+            # An alias that leaves a shell and a grandchild running, as a
+            # credential helper or ssh under a hung fetch would. Killing git
+            # alone leaves them holding its pipes, so the call would wait out
+            # the grandchild's minute.
+            alias = f"alias.hang=!sh -c 'sleep 60 & echo $! > {pidfile}; wait'"
+            started = time.monotonic()
+            with self.assertRaises(guard._MirrorUnavailable) as raised:
+                guard._mirror_git(None, ["-c", alias, "hang"], timeout=2)
+            self.assertIn("timed out", str(raised.exception))
+            self.assertLess(time.monotonic() - started, 20)
+            child = int(pidfile.read_text())
+            for _ in range(50):
+                try:
+                    os.kill(child, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.1)
+            else:
+                os.kill(child, 9)
+                self.fail(f"grandchild {child} outlived the timeout")
+
+
 class MergeCarryRenames(unittest.TestCase):
     """The merge-only carry counts rename sources (in-process, over crafted
     comparison answers, since the git-backed fake lists no renames)."""
@@ -4594,7 +4773,8 @@ class MergeCarryRenames(unittest.TestCase):
             raise AssertionError(f"unexpected read {arguments}")
 
         with mock.patch.object(guard, "run_real_gh", side_effect=fake), \
-                mock.patch.object(guard, "tree_modes", return_value={"b.py": 0o100644}):
+                mock.patch.object(guard, "tree_modes", return_value={"b.py": 0o100644}), \
+                mock.patch.object(guard, "carry_merge_base_refusal", return_value=None):
             return guard.merge_only_carry("o/r", "main", self.APPROVED, self.HEAD)
 
     @staticmethod

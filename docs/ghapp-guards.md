@@ -589,6 +589,31 @@ head no verdict names. The approval carries to it only when all of these hold:
   there) and the Rust twin read the whole blob and require its exact size.
   A blob that cannot be read refuses as unknown, never as binary.
 
+* every merge base of the approved head and the newest merged parent lies on
+  that parent's first-parent history. A merge base reached through a merge's
+  second parent is a commit the approved head carried that reached the base
+  another way: a sibling or stacked PR landing by a merge commit. The
+  comparison then starts at that commit, so anything the PR did to it, such
+  as reverting it, drops out of every listing above, and the head would land
+  a change no reviewer was shown. An honest stacked PR whose parent lands by
+  a merge commit therefore needs a new verdict too.
+
+The merge-base condition is read with git, since the compare API names only
+one merge base. The guard keeps a bare blob-less partial clone per repository
+under `SHIPYARD_CARRY_MIRROR_DIR` (default `~/.cache/shipyard/carry-mirror`),
+fetched from `SHIPYARD_CARRY_MIRROR_REMOTE` (a URL or path, `{repo}` replaced;
+default `https://github.com/{repo}.git`, authenticated through
+`<gh> auth git-credential`, where `<gh>` is `GHAPP_REAL_GH`, else
+`/opt/homebrew/bin/gh` when installed, else the first `gh` on `PATH`, and
+must be an absolute path of letters, digits and `./_+-`). Each check takes a
+lock on the mirror, fetches only the two commits it is missing, and runs git
+with no system or global config, no replace refs and no attributes, killing
+the whole process group at its timeout. It refuses a mirror another user can
+write, one holding `info/grafts`, `info/attributes`, `shallow` or alternates,
+replace refs, or any config key it does not write itself. A check that cannot
+run (a fetch that fails, a timeout, an untrusted mirror, `off` in either
+variable) refuses the carry; a refused carry only asks for a new verdict.
+
 Anything else, or anything the guard cannot read (including a comparison at
 GitHub's 300-file cap), needs a new verdict. A HOLD naming the new head is
 never overridden by a carry.
