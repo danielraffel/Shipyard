@@ -749,15 +749,12 @@ class GhappWrapperTests(unittest.TestCase):
         (self.root / "guards" / "pr-close-guard").write_text(
             "#!/bin/sh\nexit 1\n", encoding="utf-8"
         )
+        before = set(Path("/tmp").glob("shipyard-ghapp-gh.*"))
         result = self.run_wrapper("pr", "view", "7", "--repo", "danielraffel/Shipyard")
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(self.helper_log.exists(), "the token was minted")
         self.assertFalse(self.gh_log.exists(), "gh must not run")
-        leftovers = [
-            hosts for hosts in Path("/tmp").glob("shipyard-ghapp-gh.*/hosts.yml")
-            if "ghs_private_fixture" in hosts.read_text(encoding="utf-8")
-        ]
-        self.assertEqual(leftovers, [])
+        self.assertEqual(set(Path("/tmp").glob("shipyard-ghapp-gh.*")) - before, set())
 
     def test_api_help_runs_without_inputs_or_app_token(self) -> None:
         self.gh.write_text(
