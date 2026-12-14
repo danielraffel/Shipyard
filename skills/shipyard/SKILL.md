@@ -7159,6 +7159,14 @@ a lease does not wait on the real queue lock. A test that spawns a probe sets
 both `HOME` and `SHIPYARD_TEST_HOME`, because the guards directory follows the
 test home when one is set.
 
+## `cargo run` in CI needs `--bin shipyard`
+
+The package builds two binaries (`shipyard` and `shipyard-workstream-provider`) and sets no
+`default-run`, so a bare `cargo run -- <args>` exits 101 with "could not determine which binary
+to run". The pull-request size step in `.github/workflows/ci.yml` therefore runs
+`cargo run --quiet --locked --bin shipyard -- pr-size --base main`; any new CI step that runs the
+CLI through cargo must name the binary the same way.
+
 # Fleet sessions: `shipyard session` and `fleet-report --sessions`
 
 `shipyard session beat|list|prune` keeps one heartbeat file per agent session

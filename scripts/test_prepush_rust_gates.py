@@ -18,11 +18,12 @@ def run_hook(
     timeout: float | None = None,
     *,
     enforce: str | None = "0",
+    base: str = "HEAD",
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.pop("RUSTUP_AUTO_INSTALL", None)
     env.update(extra_env)
-    env["SHIPYARD_PREPUSH_BASE"] = "HEAD"
+    env["SHIPYARD_PREPUSH_BASE"] = base
     if enforce is not None:
         env["SHIPYARD_ENFORCE_PREPUSH"] = enforce
     else:
@@ -44,6 +45,7 @@ def provision(
     toolchains: str = PINNED_LIST,
     fmt_status: int = 0,
     clippy_status: int = 0,
+    size_status: int | None = None,
     rustc_is_proxy: bool = True,
     rustc_proxy_kind: str = "symlink",
 ) -> dict[str, str]:
@@ -86,6 +88,19 @@ def provision(
         encoding="utf-8",
     )
     cargo.chmod(0o755)
+    # A shipyard on PATH changes the claim-fence behavior under test elsewhere,
+    # so the stub exists only for the size-gate case.
+    if size_status is not None:
+        shipyard = cargo_bin / "shipyard"
+        shipyard.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = pr-size ]; then\n"
+            f"  exit {size_status}\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        shipyard.chmod(0o755)
     # Keep the fixture hermetic: a host rustup/rustc elsewhere on PATH would
     # mask the missing or non-executable proxy we are trying to exercise.
     system_path = os.pathsep.join((str(Path(sys.executable).parent), "/usr/bin", "/bin"))
@@ -185,6 +200,34 @@ class PrePushRustGateTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("cargo fmt --check failed", proc.stderr)
         self.assertNotIn("is not installed", proc.stderr)
+
+    def test_an_oversize_pr_refuses_before_other_push_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proc = run_hook(provision(Path(td), size_status=1), base="origin/main")
+        self.assertNotEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("PR size gate failed: push refused", proc.stderr)
+
+    def test_ci_size_step_names_the_binary_it_runs(self) -> None:
+        # The package ships two binaries and no default-run, so a bare `cargo run` exits 101
+        # with "could not determine which binary to run" and the required Test job fails.
+        lines = [
+            line.strip()
+            for line in (ROOT / ".github/workflows/ci.yml").read_text().splitlines()
+            if "cargo run" in line and "pr-size" in line
+        ]
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("--bin shipyard", lines[0])
+
+    def test_a_missing_shipyard_warns_instead_of_blocking_the_size_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proc = run_hook(provision(Path(td)), base="origin/main")
+        self.assertIn("the PR size gate was not run", proc.stderr)
+        self.assertNotIn("PR size gate failed", proc.stderr)
+
+    def test_a_local_base_does_not_run_the_size_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proc = run_hook(provision(Path(td), size_status=1))
+        self.assertNotIn("PR size gate failed", proc.stderr)
 
     def test_real_clippy_failure_refuses(self) -> None:
         with tempfile.TemporaryDirectory() as td, PlantedSourceChange():
