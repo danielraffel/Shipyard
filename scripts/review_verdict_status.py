@@ -86,7 +86,12 @@ HEAD_CHECK_EVENTS = frozenset({"pull_request_target"})
 # can name, so the entry is judged by the pull request and head its ref names:
 # a HOLD posted after admission fails the entry instead of letting it merge.
 QUEUE_EVENTS = frozenset({"merge_group"})
-QUEUE_REF = re.compile(r"refs/heads/gh-readonly-queue/(.+)/pr-([1-9][0-9]*)-([0-9a-f]{40}|[0-9a-f]{64})")
+# The ref is ``gh-readonly-queue/<base>/pr-<number>-<sha>``, with or without the
+# ``refs/heads/`` prefix; the suffix is the pull request's head, whole or
+# abbreviated (7 to 64 hex digits). event_target returns it as written and the
+# caller checks it against the head it fetched.
+QUEUE_REF = re.compile(
+    r"(?:refs/heads/)?gh-readonly-queue/(.+)/pr-([1-9][0-9]*)-([0-9a-f]{7,64})")
 QUEUE_RETRIES = 3
 TRANSIENT_API_ERROR = re.compile(r"(?:HTTP (?:429|5[0-9][0-9])|rate limit|timed out|connection)", re.I)
 # The guard's refusal causes that mean "no counted verdict yet": the head has
@@ -328,7 +333,7 @@ def event_target(event_name: str, event: dict[str, Any]) -> tuple[int | None, st
         match = QUEUE_REF.fullmatch(ref) if isinstance(ref, str) else None
         base_ref = group.get("base_ref") if isinstance(group, dict) else None
         if (match is None or not isinstance(base_ref, str)
-                or base_ref != f"refs/heads/{match.group(1)}"):
+                or base_ref.removeprefix("refs/heads/") != match.group(1)):
             raise ValueError("the merge_group payload names no queued pull request and head")
         return int(match.group(2)), match.group(3)
     if event_name in ("check_run", "workflow_run"):
@@ -769,7 +774,8 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
             # posts nothing and exits 0.
             print(f"review-verdict: {error}", file=sys.stderr)
             return 1
-        if event_name in QUEUE_EVENTS and (pull.state != "open" or pull.head != head):
+        if event_name in QUEUE_EVENTS and (pull.state != "open"
+                                           or not pull.head.startswith(head)):
             # The queue entry must be judged at the head it carries; a closed
             # pull request or a moved head is not that head's approval.
             print(f"review-verdict: queued PR #{number} at {head} is {pull.state} with head "

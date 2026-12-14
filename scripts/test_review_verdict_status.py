@@ -418,6 +418,27 @@ class ReviewVerdictStatus(unittest.TestCase):
         self.assertEqual(self.posted()["state"], "success")
         self.assertNotIn("/rerun", self.calls(), "a queue entry re-runs no head check")
 
+    def test_a_branch_form_queue_ref_with_a_short_head_is_judged(self) -> None:
+        # The queue ref in the branch form (no refs/heads/), an abbreviated head
+        # and a bare base_ref still reach the queued pull request.
+        trail = [self.comment(SIGNED_APPROVE.format(head=HEAD), "2026-10-12T15:00:00Z"),
+                 self.comment(HOLD_BODY, "2026-10-12T16:00:00Z", id=2)]
+        event = self.queue_event()
+        event["merge_group"]["head_ref"] = f"gh-readonly-queue/main/pr-784-{HEAD[:7]}"
+        event["merge_group"]["base_ref"] = "main"
+        result = self.post(self.queue_answers(trail), "merge_group", event)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.posted()["state"], "failure")
+        self.assertIn("HOLD", self.posted()["description"])
+
+    def test_a_short_queue_head_that_is_not_the_pull_requests_head_fails(self) -> None:
+        trail = [self.comment(SIGNED_APPROVE.format(head=HEAD), "2026-10-12T15:00:00Z")]
+        event = self.queue_event()
+        event["merge_group"]["head_ref"] = f"gh-readonly-queue/main/pr-784-{arm.HOLD_784[:7]}"
+        result = self.post(self.queue_answers(trail), "merge_group", event)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the queue entry is not judged", result.stderr)
+
     def test_a_queue_entry_whose_pull_request_moved_fails(self) -> None:
         trail = [self.comment(SIGNED_APPROVE.format(head=HEAD), "2026-10-12T15:00:00Z")]
         result = self.post(self.queue_answers(trail, head=arm.HOLD_784), "merge_group",
@@ -1553,13 +1574,29 @@ class MalformedPayloadTable(unittest.TestCase):
                                            "base_ref": "refs/heads/main"}},
                           [(("merge_group", "head_ref"), "text")], ValueError)
         for ref in ("refs/heads/main", f"refs/heads/gh-readonly-queue/main/pr-0-{HEAD}",
-                    f"refs/heads/gh-readonly-queue/main/pr-784-{HEAD[:39]}"):
+                    f"refs/heads/gh-readonly-queue/main/pr-784-{HEAD[:6]}",
+                    f"gh-readonly-queue/main/pr-784-{HEAD[:6]}",
+                    f"refs/heads/gh-readonly-queue/main/pr-784-{HEAD.upper()}"):
             with self.subTest(ref=ref), self.assertRaises(ValueError):
                 self.status.event_target("merge_group", {"merge_group": {"head_ref": ref}})
         self.assertEqual(self.status.event_target(
             "merge_group", {"merge_group": {"head_ref":
                 f"refs/heads/gh-readonly-queue/main/pr-784-{'a' * 64}",
                 "base_ref": "refs/heads/main"}}), (784, "a" * 64))
+        # The branch form (no refs/heads/) and an abbreviated head suffix, with a
+        # base_ref in either form, name the same queued pull request.
+        for ref, base in ((f"gh-readonly-queue/main/pr-784-{HEAD[:7]}", "main"),
+                          (f"gh-readonly-queue/main/pr-784-{HEAD[:7]}", "refs/heads/main"),
+                          (f"refs/heads/gh-readonly-queue/main/pr-784-{HEAD[:12]}", "main"),
+                          (f"gh-readonly-queue/feature/x/pr-784-{HEAD}", "feature/x")):
+            with self.subTest(ref=ref, base=base):
+                self.assertEqual(self.status.event_target(
+                    "merge_group", {"merge_group": {"head_ref": ref, "base_ref": base}}),
+                    (784, ref.rsplit("-", 1)[1]))
+        with self.assertRaises(ValueError):
+            self.status.event_target("merge_group", {"merge_group": {
+                "head_ref": f"gh-readonly-queue/release/pr-784-{HEAD}",
+                "base_ref": "main"}})
         with self.assertRaises(ValueError):
             self.status.event_target("merge_group", {"merge_group": {
                 "head_ref": f"refs/heads/gh-readonly-queue/release/pr-784-{HEAD}",
