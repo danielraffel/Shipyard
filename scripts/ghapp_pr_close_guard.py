@@ -514,22 +514,24 @@ def tree_entry_for_path(
     return None
 
 
-def changed_content_is_contained(
+def first_uncontained_path(
     repo: str,
     base_sha: str,
     head_sha: str,
     comparison: dict[str, Any],
     query: ApiJson,
-) -> bool:
-    """Prove every PR-side changed path already has its exact base-side content."""
+) -> str | None:
+    """Name the first changed path whose base-side blob differs from the PR head's.
+
+    None means every changed path has its exact content on the base side."""
 
     files = comparison.get("files")
     if not isinstance(files, list):
-        return False
+        return "<unlisted files>"
     # GitHub caps compare-file output at 300 entries. Exactly 300 is therefore
     # ambiguous and cannot prove the complete patch is contained.
     if len(files) >= 300:
-        return False
+        return "<300 or more changed files>"
     tree_cache: TreeCache = {}
     for item in files:
         if not isinstance(item, dict):
@@ -540,20 +542,30 @@ def changed_content_is_contained(
         head_entry = tree_entry_for_path(repo, head_sha, filename, query, tree_cache)
         if status == "removed":
             if base_entry is not None or head_entry is not None:
-                return False
+                return filename
             continue
         if status == "renamed":
             previous = required_string(item.get("previous_filename"), "files.previous_filename")
             if previous != filename and tree_entry_for_path(
                 repo, base_sha, previous, query, tree_cache
             ) is not None:
-                return False
+                return previous
         elif status not in {"added", "modified", "changed", "copied", "unchanged"}:
             raise GuardError(f"unsupported comparison file status: {status}")
         expected_sha = required_string(item.get("sha"), f"files.sha for {filename}")
         if head_entry is None or head_entry[2] != expected_sha or base_entry != head_entry:
-            return False
-    return True
+            return filename
+    return None
+
+
+def changed_content_is_contained(
+    repo: str,
+    base_sha: str,
+    head_sha: str,
+    comparison: dict[str, Any],
+    query: ApiJson,
+) -> bool:
+    return first_uncontained_path(repo, base_sha, head_sha, comparison, query) is None
 
 
 def containment_evidence(request: CloseRequest, query: ApiJson) -> tuple[bool, str]:
@@ -613,6 +625,118 @@ def containment_evidence(request: CloseRequest, query: ApiJson) -> tuple[bool, s
     return content_contained, detail
 
 
+MAX_SUCCESSOR_CANDIDATES = 10
+SUPERSEDE_WORDS = re.compile(r"\b(?:supersedes|replaces)\b", re.IGNORECASE)
+
+
+def body_names_pr(body: Any, repo: str, pr: int) -> bool:
+    """True when one line pairs a Supersedes/Replaces keyword with this exact PR."""
+
+    if not isinstance(body, str):
+        return False
+    reference = re.compile(
+        rf"(?<![\w/])#{pr}(?!\d)|github\.com/{re.escape(repo)}/pull/{pr}(?!\d)",
+        re.IGNORECASE,
+    )
+    return any(
+        SUPERSEDE_WORDS.search(line) and reference.search(line)
+        for line in body.splitlines()
+    )
+
+
+def pr_snapshot(request: CloseRequest, query: ApiJson) -> tuple[str, str, str]:
+    pull = query(f"repos/{request.repo}/pulls/{request.pr}")
+    head = pull.get("head")
+    base = pull.get("base")
+    if not isinstance(head, dict) or not isinstance(base, dict):
+        raise GuardError("pull-request response missing head/base")
+    base_ref = required_string(base.get("ref"), "base.ref")
+    base_commit = query(f"repos/{request.repo}/commits/{quote(base_ref, safe='')}")
+    return (
+        required_string(head.get("sha"), "head.sha"),
+        base_ref,
+        required_string(base_commit.get("sha"), "base commit sha"),
+    )
+
+
+def successor_candidates(request: CloseRequest, query: ApiJson) -> list[int]:
+    terms = quote(f"repo:{request.repo} is:pr is:merged #{request.pr} in:body", safe="")
+    found = query(f"search/issues?q={terms}&per_page={MAX_SUCCESSOR_CANDIDATES}")
+    items = found.get("items")
+    if not isinstance(items, list):
+        raise GuardError("successor search response is missing items")
+    numbers = []
+    for item in items:
+        number = item.get("number") if isinstance(item, dict) else None
+        if isinstance(number, int) and not isinstance(number, bool) and number != request.pr:
+            numbers.append(number)
+    return numbers[:MAX_SUCCESSOR_CANDIDATES]
+
+
+def successor_contains_pr(
+    request: CloseRequest,
+    successor: int,
+    head_sha: str,
+    base_ref: str,
+    base_sha: str,
+    query: ApiJson,
+) -> tuple[str | None, str]:
+    """Return (proof, reason): proof text when a merged PR that names this one holds
+    the PR head's exact content at every changed path, else why it does not."""
+
+    pull = query(f"repos/{request.repo}/pulls/{successor}")
+    not_a_successor = f"#{successor} is not a merged successor on this base that names #{request.pr}"
+    if pull.get("merged") is not True or not isinstance(pull.get("merged_at"), str):
+        return None, not_a_successor
+    base = pull.get("base")
+    if not isinstance(base, dict) or base.get("ref") != base_ref:
+        return None, not_a_successor
+    if not body_names_pr(pull.get("body"), request.repo, request.pr):
+        return None, not_a_successor
+    merge_sha = required_string(pull.get("merge_commit_sha"), "merge_commit_sha")
+    # The successor's merge commit must be reachable from the live base, or its
+    # tree says nothing about what the base now holds.
+    reach = query(f"repos/{request.repo}/compare/{merge_sha}...{base_sha}")
+    status = required_string(reach.get("status"), "status").lower()
+    behind_by = required_count(reach.get("behind_by"), "behind_by")
+    ahead_by = required_count(reach.get("ahead_by"), "ahead_by")
+    if status not in {"ahead", "identical"} or behind_by != 0 or (
+        (status == "identical") != (ahead_by == 0)
+    ):
+        return None, f"#{successor} merge commit {merge_sha} is not on the live base"
+    comparison = query(f"repos/{request.repo}/compare/{merge_sha}...{head_sha}")
+    if not head_is_contained(comparison):
+        path = first_uncontained_path(
+            request.repo, merge_sha, head_sha, comparison, query
+        )
+        if path is not None:
+            return None, f"#{successor} does not hold the PR head's content at {path}"
+    return f"merged successor #{successor} ({merge_sha}) names #{request.pr} and contains head {head_sha}", ""
+
+
+def successor_evidence(request: CloseRequest, query: ApiJson) -> tuple[str | None, str]:
+    """Prove a merged successor integrates the PR; (None, reasons) when none does."""
+
+    first = pr_snapshot(request, query)
+    head_sha, base_ref, base_sha = first
+    proof = None
+    reasons: list[str] = []
+    for successor in successor_candidates(request, query):
+        try:
+            proof, reason = successor_contains_pr(
+                request, successor, head_sha, base_ref, base_sha, query
+            )
+        except GuardError as error:
+            reasons.append(f"#{successor}: {error}")
+            continue
+        if proof:
+            break
+        reasons.append(reason)
+    if proof and pr_snapshot(request, query) != first:
+        raise GuardError("PR head or base moved during successor proof; retry")
+    return proof, "; ".join(reasons) or "no merged PR names it"
+
+
 def main(args: list[str], *, api_json: ApiJson = api_json) -> int:
     try:
         request = close_request(args)
@@ -646,6 +770,15 @@ def main(args: list[str], *, api_json: ApiJson = api_json) -> int:
         )
         return 1
     if contained:
+        return 0
+    try:
+        proof, why = successor_evidence(request, query)
+        detail = f"{detail}; no successor proof ({why})"
+    except GuardError as error:
+        detail = f"{detail}; successor proof unavailable: {error}"
+        proof = None
+    if proof:
+        print(f"pr-close-guard: allowing PR #{request.pr}: {proof}", file=sys.stderr)
         return 0
     comparison = detail.split(" ")
     ahead = next(part.split("=", 1)[1] for part in comparison if part.startswith("ahead_by="))

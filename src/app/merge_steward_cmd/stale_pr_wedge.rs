@@ -775,6 +775,7 @@ mod tests {
             base_sha: None,
             capacity_preemption_policy: super::super::CapacityPreemptionPolicy::pulp(),
             preemption_error: None,
+            merge_queue_grouping: None,
         };
         assert_eq!(
             repo_status(
@@ -876,6 +877,7 @@ esac
             base_sha: None,
             capacity_preemption_policy: CapacityPreemptionPolicy::pulp(),
             preemption_error: None,
+            merge_queue_grouping: None,
         };
         old.jobs = vec![candidate().local_required_job];
         let candidate = plan_stale_pr_run_wedges(
@@ -1023,6 +1025,7 @@ esac
             base_sha: None,
             capacity_preemption_policy: CapacityPreemptionPolicy::pulp(),
             preemption_error: None,
+            merge_queue_grouping: None,
         };
 
         let candidates = observe_candidates(&actions, &observation).expect("observe");
