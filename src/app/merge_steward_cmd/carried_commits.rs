@@ -220,9 +220,49 @@ pub(super) enum Judgement {
 
 /// Why P is refused: the `blocked_on` token and its detail.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct Refusal {
+pub(in crate::app) struct Refusal {
     pub token: String,
     pub detail: String,
+}
+
+/// Apply the admission guard to a branch before its pull request exists.
+///
+/// The candidate is intentionally absent from the open-PR census. That keeps
+/// the same commit, stack, landed-content, and approval rules as admission
+/// while checking a local branch at `shipyard pr` time.
+pub(in crate::app) fn preflight_refusal(
+    actions: &super::GitHubActions,
+    repo: &str,
+    base: &str,
+    head_ref: &str,
+    head_sha: &str,
+    cache: &mut PassCache,
+) -> Option<Refusal> {
+    let run_gh = |argv: &[String]| actions.run_gh(argv).map_err(|error| error.to_string());
+    let policy = match crate::head_approval::read_policy_required(&run_gh, repo, base) {
+        Ok(policy) => policy,
+        Err(error) => {
+            return Some(unreadable(format!(
+                "head approval policy unreadable: {error}"
+            )));
+        }
+    };
+    let candidate = crate::merge_steward::StewardPullRequest {
+        number: 0,
+        changed_files: None,
+        commit_count: None,
+        head_sha: head_sha.to_owned(),
+        head_branch: head_ref.to_owned(),
+        author: None,
+        draft: false,
+        merge_state: "UNKNOWN".to_owned(),
+        auto_merge_active: false,
+        queue_position: None,
+        labels: Vec::new(),
+        checks: Vec::new(),
+        created_at: None,
+    };
+    refusal_for(actions, repo, base, &policy, &candidate, None, cache)
 }
 
 /// Which other open pull requests P carries commits of. Pure.
@@ -707,7 +747,7 @@ fn name_shas(shas: &[String]) -> String {
 
 /// Reads this pass already made, per repository.
 #[derive(Debug, Default)]
-pub(super) struct PassCache {
+pub(in crate::app) struct PassCache {
     open: Option<Result<Vec<OpenPr>, String>>,
     /// Each open pull request's own roots, by number and listed head, for
     /// every over-cap candidate and admission path in the pass.
