@@ -439,13 +439,32 @@ pub(super) fn run<W: Write>(
     } else if let Err(why) = &prompt {
         (Vec::new(), Some(why.clone()))
     } else {
-        let timeout = Duration::from_secs(options.timeout_secs.max(1));
+        // `--pre-review-timeout` bounds the whole pre-review, so the passes
+        // share one deadline and a pass that cannot start is skipped.
+        let deadline = Instant::now() + Duration::from_secs(options.timeout_secs.max(1));
         let (chunks, oversized) = chunk_patch(&patch);
+        let total = chunks.len();
         let mut findings = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
-        for chunk in &chunks {
-            let input = build_packet(prompt.as_deref().unwrap_or_default(), &range, chunk);
-            match model_pass(&command, input, cwd, timeout) {
+        if total == 0 && oversized.is_empty() {
+            skipped.push("the diff is empty, so there was nothing to review".to_owned());
+        }
+        for (index, chunk) in chunks.iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                skipped.push(format!(
+                    "pass {} of {total} not run: the pre-review timeout was used up",
+                    index + 1
+                ));
+                continue;
+            }
+            let part = if total > 1 {
+                format!("{range}, part {} of {total}", index + 1)
+            } else {
+                range.clone()
+            };
+            let input = build_packet(prompt.as_deref().unwrap_or_default(), &part, chunk);
+            match model_pass(&command, input, cwd, remaining) {
                 ModelOutcome::Findings(found) => findings.extend(found),
                 ModelOutcome::Skipped(why) => skipped.push(why),
             }
