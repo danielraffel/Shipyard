@@ -659,6 +659,17 @@ pub(super) enum Command {
         /// Render and read the report without publishing it.
         #[arg(long)]
         dry_run: bool,
+        /// Include local and cross-host session heartbeats.
+        #[arg(long)]
+        sessions: bool,
+        /// Release the owner record of each session silent for 45 minutes that names a pull request (not with --dry-run).
+        #[arg(long)]
+        release_orphans: bool,
+    },
+    /// Record and inspect durable agent session heartbeats.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
     },
     /// Which host and agent session armed, enqueued, merged or removed a
     /// pull request. Read-only.
@@ -1330,6 +1341,49 @@ pub(super) enum Command {
         /// Runner subcommand.
         #[command(subcommand)]
         command: RunnerCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)] // Clap argument structs are built once per invocation.
+pub(super) enum SessionCommand {
+    Beat {
+        /// Session id. For `fleet-report --release-orphans` to release this
+        /// session's owner record it must equal the client session id the owner
+        /// was registered under (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` or
+        /// `SHIPYARD_STAMP_SESSION_ID`); any other id is treated as handed off.
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        client: String,
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        lead: String,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        pr: Option<u64>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        stage: String,
+        #[arg(long)]
+        waiting_on: Option<String>,
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        surface: Option<String>,
+    },
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Prune {
+        #[arg(long, default_value_t = 72)]
+        older_than_hours: u64,
     },
 }
 
@@ -3853,6 +3907,13 @@ pub(super) enum OwnerCommand {
         /// Exact OWNER/REPO. Defaults to the `origin` remote.
         #[arg(long, value_name = "OWNER/REPO")]
         repo: Option<String>,
+        /// Require the current owner record to belong to this session.
+        #[arg(long = "session-id")]
+        session_id: Option<String>,
+        /// Treat a superseded or already-released owner as a terminal no-op.
+        /// Used by fleet orphan cleanup after it has persisted RELEASING.
+        #[arg(long, hide = true)]
+        orphan_cleanup: bool,
     },
 }
 

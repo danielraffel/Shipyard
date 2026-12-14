@@ -95,6 +95,7 @@ mod runner_cmd;
 mod runner_kill_cmd;
 mod runner_provision_cmd;
 mod sandbox_audit_cmd;
+mod session_cmd;
 mod ship_cmd;
 mod ship_state_cmd;
 mod targets_cmd;
@@ -752,6 +753,8 @@ where
             hosts_file,
             publish_issue,
             dry_run,
+            sessions,
+            release_orphans,
         } => {
             return fleet_report_cmd::run_with_options(
                 &runtime_paths.state_dir,
@@ -762,7 +765,12 @@ where
                 cli.mode.into(),
                 publish_issue.as_deref(),
                 dry_run,
+                sessions,
+                release_orphans,
             );
+        }
+        Command::Session { command } => {
+            return session_cmd::run(&runtime_paths.state_dir, command, stdout);
         }
         Command::Who { pr, repo, contact } => {
             if let Some(contact) = contact {
@@ -1260,6 +1268,7 @@ fn handle_operational_variant<W: Write>(
         | Command::Overdue { .. }
         | Command::Next { .. }
         | Command::FleetReport { .. }
+        | Command::Session { .. }
         | Command::Owner { .. }
         | Command::Relay { .. }
         | Command::BaseHealth { .. }

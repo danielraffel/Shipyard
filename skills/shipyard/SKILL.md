@@ -7122,3 +7122,15 @@ state directory a test injects with `with_test_state_dir`, so a test that takes
 a lease does not wait on the real queue lock. A test that spawns a probe sets
 both `HOME` and `SHIPYARD_TEST_HOME`, because the guards directory follows the
 test home when one is set.
+
+# Fleet sessions: `shipyard session` and `fleet-report --sessions`
+
+`shipyard session beat|list|prune` keeps one heartbeat file per agent session
+under `sessions/` in the state directory; `beat` takes an id of letters, digits,
+`.`, `_` and `-` because the id becomes the file name. `fleet-report --sessions`
+adds a Sessions table, merging local records with those read over `ssh` from the
+hosts file; a host that does not answer within 5 seconds is listed as
+`UNREACHABLE`, never omitted. `fleet-report --release-orphans` runs
+`shipyard owner release` for a session that holds a PR and has been silent for
+45 minutes, then marks it `ORPHANED`, so a second pass releases nothing. `prune`
+removes only records that are stopped or orphaned, or that carry no status.
