@@ -69,7 +69,7 @@ and is managed by `shipyard runner fleet-update`, not by this page.
 `pr-close-guard` refuses to close a PR whose head the live base does not hold.
 A diverged PR may still close when a merged PR on the same base names it on a
 `Supersedes` or `Replaces` line of its body, its merge commit is reachable from
-the live base, and its tree holds every path the PR head changes; any gap in
+the live base, and at every path the PR head changes its tree has the same blob as the PR head (absent where the head deleted it), and a refusal names the first path that differs; any gap in
 that proof, or an unreadable response, refuses.
 
 ## Install the plain `gh` wrapper
