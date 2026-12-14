@@ -24,6 +24,21 @@ for another repository are excluded as `archive_other_repo`, not malformed;
 `archive_rows` still counts all successfully decoded cause records. Attachment
 uses the exact-identity index, without changing duplicate or attempt policy.
 
+## Pre-review predictions are logged, and enforcement is reserved
+
+`shipyard pr --pre-review` and `shipyard pre-review` build the standing
+reviewer's packet (its brief plus the three-dot diff), run it through a
+provider other than the reviewer's (default `claude -p` while the reviewer runs on Codex), and append one
+line per run to `<state_dir>/pre-review/predictions.jsonl`. Report mode is the
+default and never refuses: a missing prompt, a crashed agent and an unwritable
+log are printed skips. `--pre-review-enforce` exists and stays off. The log is
+keyed by `head`, the same key as the reviewer's `verdict:` line. Details:
+`skills/ci/SKILL.md`.
+
+Pre-review changes in `src/app/pre_review.rs` are sent in file-boundary chunks
+near 400 patch lines. Binary payloads are omitted, files over 200 KiB are
+reported as skipped, and all passes share the configured timeout.
+
 ## Review pickup is computed, not chosen by the model
 
 Repair lanes can run `shipyard repair-check --pr N --repo OWNER/REPO` before
@@ -154,6 +169,8 @@ definitive lead route failure lets an author notice use the relay fallback
 chain. The steward appends one row per new escalation and updates its route
 in place if an owner takes it.
 
+The overdue feed (`dwell/overdue.jsonl`) is append-only, so a crash between the feed write and the ledger save replays the same escalation on the next pass. `append_feed` reads the feed first and skips a row whose repo, PR, state, head, `entered_at` and level already appear (`entered_at` is compared as RFC 3339 so the `Z` and `+00:00` spellings match); a new level, head or dwell episode is a new line.
+
 The off switch is a host clamp, on the steward host: `shipyard autonomy off --repo OWNER/REPO --reason "..."` (or `--all`, which also writes the fleet clamp `_all` so repositories added later start clamped) writes `<state>/autonomy/<owner>__<repo>.clamp.json` and a row in `switch.jsonl`, with no GitHub read. From each repository's next steward pass, every group C act is forced to shadow, report, dry-run or off, explicit base keys included (`flake_requeue = "apply"` reads as shadow, `environment_requeue` as off, `--infra-rerun` as shadow); groups A, B and D are untouched, so the sweep, the disarm, holds, landing and signals keep running. The steward re-reads the clamp before each dwell act and each removal, cancel and re-enqueue write (including the `--arm-unqueued` re-arm of an ejected head); infra and transient re-runs keep the pass-start read, and reads that settle an unknown outcome always run. `off` and `resume` run only on the host `[merge_queue] mutation_machine` names and exit 1 elsewhere. Deleting the file does not lift it (the steward binds it at the highest base epoch it has read, never on a pass that read no epoch, and reports `autonomy_clamp_missing`); `shipyard autonomy resume --repo OWNER/REPO --reason "..."` (`--all --yes`; alias `clear`) lifts every manual clamp in that scope, and a higher base `[autonomy] epoch` lifts any. `off` and `resume` hold an exclusive `switch.lock` in that directory, so they never interleave: an `off` sent during a `resume` waits for it and stays in force. A malformed clamp means off. For a repository whose base mode is not off, an open issue labelled `autonomy:off` clamps the pass too. Never use `fleet-repos.txt`, `merge-queue hold` or booting out the tick as an off switch: they stop the sweep and the reviewer. Release workflows and tartci host agents are outside the clamp.
 
 ## Overdue pull requests and what lands next: `shipyard overdue`, `shipyard next`
@@ -261,6 +278,12 @@ as `hold-condition:` lines so it can be released this way. Gotcha:
 `pr-close-guard` refuses every retrigger until the guard change proposed in
 `docs/advance.md` lands; the refusal changes nothing. Defect dequeues keep
 their own path. Full reference: `docs/advance.md`.
+
+An issue endpoint also aliases pull requests. A PATCH to
+`repos/<owner>/<repo>/issues/<number>` with `--input -` is therefore checked
+against the pull request endpoint first: plain issues are allowed, while a
+pull request alias remains guarded. A PATCH to `pulls/<number>` with stdin is
+still refused because its body cannot be inspected before `gh` receives it.
 
 ## Structured holds lift themselves: `shipyard hold`
 
@@ -1052,6 +1075,15 @@ history, the steward's `held_heads` ledger and the host's `holds.jsonl`;
 none is complete (see docs/review-verdict-status.md). A new reader of comment records must carry
 `updated_at` (`COMMENT_RECORD_JQ`). A legitimate reviewer posts a new verdict
 rather than editing an old one.
+
+The `review-verdict` workflow also runs on `merge_group`. A merge-group head
+is a temporary commit no reviewer saw, so the status is judged per member:
+`review_verdict_status.py` reads the queue's `mergeQueue.entries`, finds the
+entry whose `headCommit.oid` is the group head, and treats every entry at or
+below its position as a member, each needing an exact-head APPROVE. It
+cross-checks the `gh-readonly-queue/<base>/pr-<N>-<parent>` ref (the parent commit, matched against the payload `base_sha`) and retries for
+about 30 seconds before failing closed; a group it cannot resolve is never
+reported approved.
 
 ## An approval counts only for the base it was given against
 
@@ -2150,6 +2182,11 @@ the generation named by `~/.local/bin/ghapp.shipyard-generation`, and only
 version; `shipyard update` (outside a fleet rollout) and `shipyard doctor`
 (`ghapp-generation`, advisory) warn when it differs from the CLI and print the
 exact `shipyard runner fleet-update --to vX --all-hosts --apply` to run.
+Old generations accumulate (about 42 MB each), so `shipyard auth generations
+prune [--dry-run]` deletes them; it also runs after a generation switch and from
+`shipyard update` and the fleet update transaction. It keeps the current and
+rollback generations, any still referenced, and the five newest others, and
+touches only 64-hex directories directly inside the generation root.
 Also configure explicit `shipyard_mode`, `shipyard_global_dir`, and `shipyard_state_dir`
 on every remote `[host_class.<name>]`. Review `shipyard runner fleet-update
 --to vX.Y.Z --host-class <class>` and then use the same command with `--apply`;
@@ -2192,7 +2229,7 @@ generation stays selected. There is no override. The install runs with
 `SHIPYARD_NO_ADHOC_FALLBACK=1`, so install.sh never strips the release
 signature to get a binary to launch. `shipyard doctor` reports the active
 `~/.local/bin/shipyard` against the same requirement (`release-identity`,
-advisory). `shipyard fleet status` prints one `shipyard:` line per host: the
+advisory). `shipyard runner fleet-status` prints one `shipyard:` line per host: the
 version, whether it is the Developer ID release, and that host's TartCI
 tool-freshness verdict (`current`/`behind` and the latest release). The line
 is informational and never makes a host unroutable.
@@ -2290,7 +2327,15 @@ operator's `fleet-update --apply`, is terminal for that tag immediately and
 alerts at once. The host is **quarantined** in the controller's ledger. Every
 fleet-update skips it until `shipyard runner fleet-update --clear-host
 <class>` is run after the host is fixed; that also makes its tag
-eligible again. Rollback follows only failures that may have changed the host:
+eligible again. A host that must stay on a release is declared in the controller's
+machine-global config as `[fleet_pin.<class>]` with `tag`, `reason` and `expires`
+(all required). fleet-update skips a live-pinned host; `doctor --fleet` shows the
+pin and fails once it expires or the host runs another tag, so a pin can never
+make a host quietly stale.
+When every selected host is quarantined, `fleet-update --apply`
+exits 10 (blocked) instead of reporting an empty verified rollout, so an
+unattended caller sees the stall at once rather than release after release.
+Rollback follows only failures that may have changed the host:
 - a timeout of the update command;
 - evidence that could not be collected after the command exited 0 (the host runs an unverified build, which is never treated as current);
 - rejected evidence, pair-hash drift, or a failed verification.
@@ -2561,7 +2606,7 @@ shipyard metrics gate-cost --scorecard --repo Generous-Corp/pulp --workflow buil
 shipyard metrics gate-cost --scorecard --flakes --repo Generous-Corp/pulp --workflow build.yml --gate-job macos --since 14d --no-cache --json
 shipyard metrics watch --project pulp --since 14d --json   # required gates first; --required <check> overrides config
 shipyard metrics advise --project pulp --json
-shipyard metrics compare --project pulp --baseline github-hosted --candidate macstudio --json
+shipyard metrics compare --project pulp --split-days-ago 14 --json
 ```
 
 `gate-cost --scorecard --flakes` (use `--since 14d`) adds same-SHA flakes to
@@ -5008,6 +5053,21 @@ reads a ctest block whose `Errors while running CTest` line lands before or
 between entries, so GPU-log ejections now get a signature
 where they used to be refused unread.
 
+**The failure breaker counts repeated ejections, in shadow only.** Every
+same-head ejection the steward reads is counted under its failure signature
+(the tests or printed environment signature of each failing required check),
+once per failure: the same merge group, or stacked groups whose member pull
+requests overlap within an hour, count once. A signature's breaker opens at 3
+ejections in 24 hours, 5 in 7 days, or 3 pull requests in 7 days, and lives in
+the flake class's `tripped` map under a `repo|ejection|digest` key. When the
+steward is about to re-enqueue a head whose breaker is open it reports
+`would_block` (`would_block_unread` when the ejection could not be counted) in
+the report's `flake_requeue.breaker` section and blocks nothing. An open
+breaker closes itself (`cleared`) once its rule stops holding. It follows
+`[auto_merge] flake_requeue`: `off` is the kill switch, counting nothing and
+leaving the section out of the report. An ejection with no readable evidence is
+reported `uncounted`, never dropped silently.
+
 **A queue-head job GitHub never gives a runner is reported, never cancelled.**
 On a merge-queue base the steward reports the queue head's merge-group job
 that sits `queued` with no runner for `[auto_merge] mq_stall_minutes` (20)
@@ -6011,7 +6071,10 @@ about 1.5 MiB of stack in one frame and calls `RunnerCommand`'s, which takes
 about 1 MiB more, so a parse needs more than a 2 MiB test worker. The test-only
 inherent `Cli::parse_from` and `Cli::try_parse_from` parse on an 8 MiB thread;
 calling `<Cli as Parser>::parse_from` directly in a test bypasses that and
-overflows when `RUST_MIN_STACK` is unset. To find a frame like this, read the
+overflows when `RUST_MIN_STACK` is unset. Both wrappers must stay `pub(super)`: a
+private one is skipped, without an error, by a caller in another module that
+also imports `clap::Parser`, which then runs clap's own method on the test
+worker. To find a frame like this, read the
 prologues: `xcrun objdump -d` the test binary and look for
 `sub x9, sp, #N, lsl #12` (a stack-probe loop) at the top of a function.
 
@@ -6988,7 +7051,7 @@ Shipyard telemetry.
 
 ## Pull request size norm
 
-`shipyard pr` reports substantive changed lines against the base, excluding generated files, lockfiles, fixtures, and version files. Keep one concern per pull request and target 400 changed lines. Pull requests over 1,000 changed lines should include a `Why not split:` explanation in the body. The warning is advisory and never blocks opening the pull request.
+`shipyard pr` counts substantive changed lines against the base, excluding generated files, lockfiles, vendored paths, fixtures, and version files, plus any `[pr.size] exclude_globs` in `.shipyard/config.toml` (configured globs add to the built-in exclusions and never replace them). Over 400 counted lines it warns with the measured first-review HOLD rates and suggests a stack. Over 1,000 counted lines, or over the reviewer packet's 150 changed files, it refuses to open the pull request (exit 2) unless the repository is listed in `[pr.size] exempt_repositories`; a stack slice opened with `--stacked-on` names its parent's head branch as `--base`, so only the slice's own lines count against the same limit. Thresholds come from `[pr.size] warn_threshold` and `refuse_threshold` only; no flag or environment variable bypasses the refusal. The policy comes from the machine-global config and `.shipyard/config.toml` at `origin/<base>`; the branch's own copy and the local overlay are ignored (a differing `[pr.size]` prints a warning). `shipyard pr-size [--base <b>] [--stack-base <pr>]` runs the same check alone. A refusal after `--fold` puts the branch back at its pre-fold commit, and a diff that cannot be counted refuses rather than opening the pull request. The count and the active thresholds are printed in the pull request body.
 
 The pre-push hook selects the repository-pinned Rust channel on the current
 host. Any fleet host with that channel plus rustfmt and clippy may run local
@@ -7130,3 +7193,32 @@ unowned red CI, HOLD loops, and merged stack bases. Actions default to `shadow`;
 an explicit `SHIPYARD_STALL_CLASSIFIER_<CLASS>=apply` records a repair dispatch
 locally. The classifier never runs PR code or performs admission, review, queue,
 merge or verdict writes. See `docs/stall-classifier.md`.
+
+# The verdict session stamp uses the system host name
+
+`ghapp` and `ghapp_verdict_session_stamp.py` always read the posting host from
+the system host name and shorten it at the first dot. No environment variable
+can select the host used for approval validation; tests mock the hostname
+lookup in process when they need a portable value.
+
+# Unit tests never touch the machine's state or guards directory
+
+A unit test resolves the guards directory and the protected state directory
+under the test home (`SHIPYARD_TEST_HOME`, or the `HOME` of a probe it spawns),
+never the machine's real `~/.config/shipyard`. The writer-domain lease reads the
+state directory a test injects with `with_test_state_dir`, so a test that takes
+a lease does not wait on the real queue lock. A test that spawns a probe sets
+both `HOME` and `SHIPYARD_TEST_HOME`, because the guards directory follows the
+test home when one is set.
+
+# Fleet sessions: `shipyard session` and `fleet-report --sessions`
+
+`shipyard session beat|list|prune` keeps one heartbeat file per agent session
+under `sessions/` in the state directory; `beat` takes an id of letters, digits,
+`.`, `_` and `-` because the id becomes the file name. `fleet-report --sessions`
+adds a Sessions table, merging local records with those read over `ssh` from the
+hosts file; a host that does not answer within 5 seconds is listed as
+`UNREACHABLE`, never omitted. `fleet-report --release-orphans` runs
+`shipyard owner release` for a session that holds a PR and has been silent for
+45 minutes, then marks it `ORPHANED`, so a second pass releases nothing. `prune`
+removes only records that are stopped or orphaned, or that carry no status.

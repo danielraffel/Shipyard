@@ -47,7 +47,11 @@ impl Cli {
     /// takes about 1.5 MiB of stack in one frame and calls `RunnerCommand`'s,
     /// which takes about 1 MiB more, so a parse needs more than the 2 MiB a
     /// test worker gets.
-    fn try_parse_from<I, T>(arguments: I) -> Result<Self, clap::Error>
+    ///
+    /// Visible to the rest of `app`: a test that calls `Cli::try_parse_from`
+    /// from another module would otherwise resolve to clap's own method, which
+    /// parses on the calling thread and overflows a default test worker.
+    pub(super) fn try_parse_from<I, T>(arguments: I) -> Result<Self, clap::Error>
     where
         I: IntoIterator<Item = T>,
         T: Into<OsString>,
@@ -659,6 +663,17 @@ pub(super) enum Command {
         /// Render and read the report without publishing it.
         #[arg(long)]
         dry_run: bool,
+        /// Include local and cross-host session heartbeats.
+        #[arg(long)]
+        sessions: bool,
+        /// Release the owner record of each session silent for 45 minutes that names a pull request (not with --dry-run).
+        #[arg(long)]
+        release_orphans: bool,
+    },
+    /// Record and inspect durable agent session heartbeats.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
     },
     /// Which host and agent session armed, enqueued, merged or removed a
     /// pull request. Read-only.
@@ -1092,7 +1107,7 @@ pub(super) enum Command {
         /// only; the steward's carried-commit guard still judges it like any
         /// other open pull request), and its body says its required checks
         /// run only after it is retargeted onto the base.
-        #[arg(long = "stacked-on", value_name = "PR")]
+        #[arg(long = "stacked-on", visible_alias = "stack-base", value_name = "PR")]
         stacked_on: Option<u64>,
         /// Refuse to open a PR when GitHub withholds a per-file patch needed for review.
         #[arg(long = "refuse-no-patch")]
@@ -1182,6 +1197,14 @@ pub(super) enum Command {
             requires = "pre_review"
         )]
         pre_review_timeout: u64,
+        /// Refuse to open the pull request when the pre-review predicts
+        /// blocking findings. Off by default: pre-review only reports.
+        #[arg(long = "pre-review-enforce", requires = "pre_review")]
+        pre_review_enforce: bool,
+        /// Append the prediction record to this JSONL file instead of the
+        /// default under the state directory.
+        #[arg(long = "pre-review-log", requires = "pre_review", value_name = "FILE")]
+        pre_review_log: Option<PathBuf>,
     },
     /// Run the advisory pre-review against the local diff without opening a PR.
     #[command(name = "pre-review")]
@@ -1194,6 +1217,27 @@ pub(super) enum Command {
         agent: Option<String>,
         #[arg(long, default_value_t = 900)]
         timeout: u64,
+        /// Exit 1 when blocking findings are predicted. Off by default.
+        #[arg(long)]
+        enforce: bool,
+        /// Prediction JSONL file; defaults to the state directory.
+        #[arg(long, value_name = "FILE")]
+        log: Option<PathBuf>,
+        /// The pull request this head belongs to, recorded with the prediction.
+        #[arg(long)]
+        pr: Option<u64>,
+    },
+    /// Count the current branch's changed lines against the base branch.
+    #[command(name = "pr-size")]
+    PrSize {
+        /// Base branch to compare with origin. For a stack slice this is the
+        /// parent pull request's head branch.
+        #[arg(long, default_value = "main")]
+        base: String,
+        /// Declare the branch as a slice of an existing pull request; requires
+        /// `--base` to name that pull request's head branch.
+        #[arg(long = "stack-base", value_name = "PR", requires = "base")]
+        stack_base: Option<u64>,
     },
     /// Cloud runner operations.
     Cloud {
@@ -1301,6 +1345,49 @@ pub(super) enum Command {
         /// Runner subcommand.
         #[command(subcommand)]
         command: RunnerCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)] // Clap argument structs are built once per invocation.
+pub(super) enum SessionCommand {
+    Beat {
+        /// Session id. For `fleet-report --release-orphans` to release this
+        /// session's owner record it must equal the client session id the owner
+        /// was registered under (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` or
+        /// `SHIPYARD_STAMP_SESSION_ID`); any other id is treated as handed off.
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        client: String,
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        lead: String,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        pr: Option<u64>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        stage: String,
+        #[arg(long)]
+        waiting_on: Option<String>,
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        surface: Option<String>,
+    },
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Prune {
+        #[arg(long, default_value_t = 72)]
+        older_than_hours: u64,
     },
 }
 
@@ -3824,6 +3911,13 @@ pub(super) enum OwnerCommand {
         /// Exact OWNER/REPO. Defaults to the `origin` remote.
         #[arg(long, value_name = "OWNER/REPO")]
         repo: Option<String>,
+        /// Require the current owner record to belong to this session.
+        #[arg(long = "session-id")]
+        session_id: Option<String>,
+        /// Treat a superseded or already-released owner as a terminal no-op.
+        /// Used by fleet orphan cleanup after it has persisted RELEASING.
+        #[arg(long, hide = true)]
+        orphan_cleanup: bool,
     },
 }
 
@@ -3987,6 +4081,11 @@ pub(super) enum ConfigCommand {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum AuthCommand {
+    /// Inspect and prune immutable GitHub App auth generations.
+    Generations {
+        #[command(subcommand)]
+        command: AuthGenerationsCommand,
+    },
     /// Resolve the release-matched ghapp helper credentials from machine policy.
     #[command(name = "helper-argv", hide = true)]
     HelperArgv {
@@ -4024,6 +4123,16 @@ pub(super) enum AuthCommand {
         /// Destination config layer.
         #[arg(long, value_enum, default_value_t = AuthConfigScope::Local)]
         scope: AuthConfigScope,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(super) enum AuthGenerationsCommand {
+    /// Remove generations outside the rollback and recent-retention set.
+    Prune {
+        /// List deletions without removing anything.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 

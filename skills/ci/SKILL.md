@@ -302,6 +302,19 @@ gates strict. Never put it in the machine-global config or an untracked
 `.shipyard.local` overlay: `shipyard pr` refuses it there (exit 2), and refuses
 it in any repository whose gate scripts exist.
 
+## `shipyard pr` refuses oversize pull requests
+
+After any `--fold` and before it adds trailers or pushes, `shipyard pr` counts changed lines against
+`origin/<base>` (lockfiles, vendored paths, fixtures, generated files and `[pr.size] exclude_globs`
+do not count; configured globs add to the built-in exclusions and never replace them). A refusal after
+a `--fold` puts the branch back at its pre-fold commit. Over 400 counted lines it warns with the measured first-review HOLD rates. Over 1,000
+counted lines, or over the reviewer packet's 150 changed files, it exits 2 and opens nothing: the
+reviewer withholds a verdict it cannot post. Split into a stack with `--stacked-on <pr>`; each slice
+is judged alone. Only `[pr.size] exempt_repositories`, `warn_threshold` and `refuse_threshold` in
+config change this; no flag or environment variable bypasses it. The policy is read from the machine-global
+config and `.shipyard/config.toml` as committed at `origin/<base>`, never from the branch's own copy or the
+local overlay, so a PR cannot loosen the limit it is measured by. `shipyard pr-size` runs the check alone.
+
 ## `shipyard pr` suggests folding same-session siblings
 
 Before the skill-sync and version gates, `shipyard pr` reads the current agent
@@ -342,16 +355,36 @@ text again is a no-op.
 
 ## `shipyard pr --pre-review` is advisory, never a gate
 
-`shipyard pr --pre-review` (and `shipyard pre-review`) runs deterministic
-checks on the local `origin/<base>...HEAD` diff (today: leaked agent tool
-markup on added lines), then at most one model pass with the standing-review
-prompt, and only when the diff is 400 counted lines (added plus deleted) or
-fewer. Findings are printed and recorded in the PR body footer; they never
-refuse the PR, and a timed-out or crashed agent is a printed skip. The one
-hard failure is a missing prompt source (`--pre-review-prompt`, or
-`pre_review.prompt_path` in machine-global config, else the installed
-pass-runner or a fleet-handbook checkout). `pre_review.agent` is read from
-machine-global config only. It is not a verdict and never posts one.
+`shipyard pr --pre-review` (and `shipyard pre-review`) predicts what the
+standing reviewer would HOLD on, before the push. It runs deterministic checks
+on the local `origin/<base>...HEAD` diff (today: leaked agent tool markup on
+added lines), then at most one model pass, only when the diff is 400 counted
+lines (added plus deleted) or fewer.
+
+- **Same packet as the reviewer.** The model reads the standing reviewer's
+  brief (the newest `*standing-reviewer-brief.md` in the pass-runner directory,
+  else `fleet-pass.sh`), then the three-dot diff, then the HOLD format
+  (`- [blocking] file:line ...` and a closing `verdict:` line). Override the
+  source with `--pre-review-prompt` or `pre_review.prompt_path`.
+- **Different provider.** With no agent configured, the default is the
+  provider other than the standing reviewer's: `claude -p` while the reviewer
+  runs on Codex (the assumed value), `sr codex exec -` if
+  `pre_review.reviewer_provider` says `claude`. An explicit `--pre-review-agent`
+  or `pre_review.agent` (machine-global config only) wins, with a printed note
+  when it matches the reviewer's provider.
+- **Report mode is the default.** Findings are printed and recorded in the PR
+  body footer; they never refuse the PR. A timed-out or crashed agent, a missing
+  prompt source and an unwritable prediction log are each a printed skip.
+- **Prediction log.** Every run appends one JSON line (`head`, `pr` when known,
+  `predicted_hold`, `blocking`, `model_skipped`, provider, base) to
+  `<state_dir>/pre-review/predictions.jsonl`, or to `--pre-review-log` /
+  `pre_review.log_path`. Join on `head` against the reviewer's
+  `verdict: ... head:<sha>` to measure predicted versus actual HOLDs.
+- **Reserved refusal.** `--pre-review-enforce` (`--enforce` on the standalone
+  command) refuses when blocking findings are predicted, and fails closed on a
+  missing prompt. It is off by default and not for agent use yet.
+
+It never posts to GitHub, is not a verdict, and never touches `review-verdict`.
 
 ## Defer all validation when opening a PR
 
@@ -1464,8 +1497,9 @@ PRs are gone.
 | Full ship (PR + validate + merge) | `shipyard ship --json` (Unix/macOS: queues to the single-worker daemon and returns after durable acceptance; Windows remains foreground) |
 | Debug validation in this terminal | `shipyard run --foreground` / `shipyard ship --foreground` |
 | Ship to develop instead of main | `shipyard ship --base develop --json` |
-| Resume an interrupted ship | `shipyard ship --resume --json` (auto when state exists) |
-| Force-restart a stale ship | `shipyard ship --no-resume --json` |
+| Resume an interrupted ship | `shipyard ship --json` (resumes automatically when state exists) |
+| Adopt an amended or force-pushed head | `shipyard ship --adopt-head --json` |
+| Force-restart a stale ship | `shipyard ship-state discard <pr> --json`, then `shipyard ship --json` |
 | List in-flight ship states | `shipyard ship-state list --json` |
 | Inspect one PR's ship state | `shipyard ship-state show <pr> --json` |
 | Live-tail the active ship | `shipyard watch` (or `shipyard watch --pr <n>`) |
@@ -1625,14 +1659,14 @@ writer custody before mutation.
 | Gate-minutes per merged PR, batch fullness, receipt reuse (live, read-only) | `shipyard metrics gate-cost --repo <owner/repo> --workflow <file> --gate-job <job> --since 48h --json` |
 | Ask for agent-readable runner health findings (required gates vs advisory, job denominators, store freshness) | `shipyard metrics watch --project <owner/repo or name> --since 14d [--required <check>] [--fail-on-stale] --json` |
 | Ask where a job class runs fastest and healthiest | `shipyard metrics advise --project <name> --json` |
-| Compare local vs GitHub runner timing | `shipyard metrics compare --project <name> --baseline github-hosted --candidate macstudio --json` |
+| Compare runner timing before and after a change | `shipyard metrics compare --project <name> --before 7d --after 7d --split-days-ago 7 --json` |
 | Bump job priority | `shipyard bump <job_id> high` |
 | Cancel a job | `shipyard cancel <job_id>` |
 | List cloud workflows | `shipyard cloud workflows --json` |
 | Show cloud defaults | `shipyard cloud defaults --json` |
 | Dispatch a cloud workflow | `shipyard cloud run build --json` |
 | Dispatch only if remote matches HEAD | `shipyard cloud run build --require-sha HEAD --json` |
-| Opt a target into cross-PR reuse | set `reuse_if_paths_unchanged = ["src/backend/**"]` under `[targets.<name>]` |
+| Check whether changed-surface reuse is live | `shipyard reuse switch --json` |
 | Opt a target into warm-pool reuse | set `warm_keepalive_seconds = 600` under `[targets.<name>]` (see "Warm-pool reuse" below) |
 | Inspect warm-pool entries | `shipyard targets warm status --json` (host-pool entries include the selected `member_id` when known) |
 | Drain the warm-pool (force cold-start everywhere) | `shipyard targets warm drain --yes` |
@@ -3206,8 +3240,9 @@ If a ship was interrupted (laptop closed, session ended, OS restart), just
 run `shipyard ship --json` again. Shipyard writes per-PR state to disk on
 every dispatch and evidence event; the second invocation auto-resumes from
 the same run IDs without re-dispatching. On SHA or merge-policy drift the
-resume is refused with a clear message — re-run with `--no-resume` to
-archive the stale state and start fresh. Full details in
+resume is refused with a clear message; run `shipyard ship-state discard <pr>`
+to archive the stale state, or `shipyard ship --adopt-head` when the head moved
+on purpose. Full details in
 [`docs/ship-resume.md`](../../docs/ship-resume.md).
 
 ### Being right does not discharge the duty
@@ -3361,9 +3396,10 @@ fallback = [
 ]
 ```
 
-There is no `shipyard config` or `shipyard targets` subcommand yet. Inspect
-target definitions in `.shipyard/config.toml` and `.shipyard.local/config.toml`,
-and use `shipyard status --json` for live target state.
+Inspect the effective configuration with `shipyard config show --json`, list
+targets with `shipyard targets list --json`, and use `shipyard status --json`
+for live target state. Target definitions live in `.shipyard/config.toml` and
+`.shipyard.local/config.toml`.
 
 Tracked config (`.shipyard/config.toml`, or a `.shipyard.local/config.toml`
 the branch committed) may declare targets, but its `ssh_options` are an
@@ -3608,59 +3644,17 @@ usually what keeps a repository at zero reduced selections.
 
 ## Cross-PR evidence reuse
 
-When PR B rebases onto PR A's merged SHA and B's diff doesn't touch any
-path that a target actually exercises, Shipyard can reuse A's passing
-evidence instead of re-running the target. Off by default; opt-in per
-target via `reuse_if_paths_unchanged`.
+Skipping a target because a change cannot reach it is done by changed-surface
+selection, declared under `[targets.<name>.changed_surface_selection]` in the
+protected base commit. See
+[`docs/changed-surface-selection.md`](../../docs/changed-surface-selection.md)
+for the schema and fail-closed rules. The older per-target
+path-glob reuse key from the Python CLI is not read by the current CLI; do not
+add it.
 
-```toml
-[targets.ubuntu-cpu]
-backend = "ssh"
-host = "ubuntu"
-platform = "linux-x64"
-# Only dispatch this target if HEAD changed one of these paths. If
-# none match, borrow the most-recent passing evidence from an ancestor
-# SHA and skip dispatch.
-reuse_if_paths_unchanged = ["src/backend/**", "Cargo.lock"]
-```
-
-### When reuse fires
-
-Pre-dispatch, for each target with `reuse_if_paths_unchanged` set:
-
-1. Walk HEAD's first-parent ancestors and query the evidence store for
-   the most recent PASS on this target whose SHA is in that list.
-2. If found, compute `git diff --name-only <ancestor>..HEAD`.
-3. If no changed file matches any glob, write a synthetic PASS evidence
-   record with `reused_from: <ancestor_sha>` and skip dispatch.
-4. Otherwise dispatch normally.
-
-### Safety rules (always enforced)
-
-| Refusal | Why |
-|---|---|
-| Non-fast-forward lineage | `git merge-base --is-ancestor` must succeed; rebases across unrelated history never reuse |
-| Validation contract changed | The `[validation.contract]` subtable's digest is stored with each record; any change forces a re-run |
-| Stage list changed | Adding / removing a stage between the ancestor and HEAD forces a re-run |
-| No passing ancestor | If the most recent ancestor failed, or there's no record, reuse is declined |
-| Chain reuse | A reused record is never itself a reuse source — we only borrow from real dispatches |
-
-### How it surfaces
-
-- `shipyard watch --json` emits `{"status": "reused", "reused_from": "<sha>"}` for reused targets (instead of the bare `"pass"`).
-- `shipyard watch` human mode prints `evidence: <target>=✓ reused (from a1b2c3)`.
-- Evidence records in the store carry `reused_from`; `shipyard evidence --json` shows it verbatim.
-- The ship-state merge gate still counts reused targets as `pass`, so PR drain isn't blocked on a borrowed lane.
-
-### When to enable
-
-Reuse pays off on projects where the target's exercised surface is a
-small subset of the repo — think a backend-only test lane on a mixed
-frontend/backend monorepo, or a Cargo `cargo test -p backend` lane
-whose output only changes when the crate or its dependencies move.
-Don't enable it on a lane that runs the full suite — the globs would
-have to cover the whole tree, at which point you're back to
-re-running everything anyway.
+Live reuse is gated by a switch that reads `shadow` unless it is exactly
+`live`. Inspect it with `shipyard reuse switch --json`, and turn it off with
+`shipyard reuse trip` (dry run unless `--apply`).
 
 ## Warm-pool runner reuse
 
@@ -4946,3 +4940,16 @@ poster pinned to the running release's 40-hex Shipyard commit) and edits only
 the named `.shipyard/config.toml` keys, keeping every other key. Any failed
 GitHub read stops it with exit 9. Use `--gh-binary ghapp` for the reads, and
 `--reviewer-signer`/`--stamp-session` when the base lists none.
+
+## `review-verdict` also runs on `merge_group`
+
+The workflow has a `merge_group` trigger, so a HOLD posted after admission
+fails the queue entry. GitHub's `merge_group` payload lists no pull requests, so
+the poster reads the base's merge queue, finds the entry whose commit is the
+group's `head_sha`, and judges every entry at or ahead of it at its own head.
+The queue ref must name that entry's pull request and the payload's base. No
+match, a mismatch or an unreadable queue is retried three times over about 30
+seconds, then fails closed. A merge-group event has no pull request number, so
+the concurrency group falls back to `github.event.merge_group.head_sha`.
+`shipyard governance onboard` renders the
+same trigger and group; keep the three (workflow, template, docs) in step.

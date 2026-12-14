@@ -19,7 +19,7 @@ use crate::output::{SCHEMA_VERSION, write_json_envelope, write_pretty_json};
 
 use super::{
     CliFailure,
-    cli::{AuthCommand, AuthConfigScope},
+    cli::{AuthCommand, AuthConfigScope, AuthGenerationsCommand},
 };
 
 pub(super) fn auth_command<W: Write>(
@@ -31,6 +31,43 @@ pub(super) fn auth_command<W: Write>(
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
     match command {
+        AuthCommand::Generations { command } => match command {
+            AuthGenerationsCommand::Prune { dry_run } => {
+                ensure_production_mode_for_prune(mode)?;
+                let deleted = crate::auth_generation::prune_home_generations(
+                    &crate::paths::home_dir(),
+                    dry_run,
+                )
+                .map_err(|error| {
+                    CliFailure::new(1, format!("failed to prune auth generations: {error}"))
+                })?;
+                if json_mode {
+                    let mut data = BTreeMap::new();
+                    data.insert("dry_run".to_owned(), json!(dry_run));
+                    data.insert(
+                        if dry_run { "would_delete" } else { "deleted" }.to_owned(),
+                        json!(
+                            deleted
+                                .iter()
+                                .map(|path| path.to_string_lossy())
+                                .collect::<Vec<_>>()
+                        ),
+                    );
+                    return write_json_envelope(stdout, "auth.generations.prune", data)
+                        .map(|()| ExitCode::SUCCESS)
+                        .map_err(|error| CliFailure::new(1, error.to_string()));
+                }
+                for path in deleted {
+                    writeln!(
+                        stdout,
+                        "{}{}",
+                        if dry_run { "would delete " } else { "deleted " },
+                        path.display()
+                    )
+                    .map_err(|error| CliFailure::new(1, error.to_string()))?;
+                }
+            }
+        },
         AuthCommand::HelperArgv { wrapper, repo } => {
             auth_helper_argv(global_dir, &wrapper, &repo, stdout)?;
         }
@@ -60,6 +97,22 @@ pub(super) fn auth_command<W: Write>(
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Auth generations live in the production home store; refuse to prune them
+/// from any other runtime mode (e.g. `--mode isolated`).
+fn ensure_production_mode_for_prune(mode: RuntimeMode) -> Result<(), CliFailure> {
+    if mode == RuntimeMode::Shipyard {
+        Ok(())
+    } else {
+        Err(CliFailure::new(
+            2,
+            format!(
+                "auth generations prune operates on the production store; refusing in {} mode",
+                mode.as_str()
+            ),
+        ))
+    }
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
@@ -885,6 +938,50 @@ fn io_err(error: std::io::Error) -> CliFailure {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prune_refuses_isolated_mode_and_allows_production() {
+        let error = super::ensure_production_mode_for_prune(RuntimeMode::Isolated)
+            .expect_err("isolated mode must not touch the production store");
+        assert!(format!("{error:?}").contains("isolated"));
+        assert!(super::ensure_production_mode_for_prune(RuntimeMode::Shipyard).is_ok());
+    }
+
+    #[test]
+    fn prune_json_mode_emits_a_structured_envelope() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut json_out = Vec::new();
+        let code = super::auth_command(
+            AuthCommand::Generations {
+                command: AuthGenerationsCommand::Prune { dry_run: true },
+            },
+            RuntimeMode::Shipyard,
+            temp.path(),
+            temp.path(),
+            true,
+            &mut json_out,
+        )
+        .expect("json prune");
+        assert_eq!(code, ExitCode::SUCCESS);
+        let value: serde_json::Value = serde_json::from_slice(&json_out).expect("pure JSON");
+        assert_eq!(value["command"], "auth.generations.prune");
+        assert_eq!(value["dry_run"], true);
+        assert!(value["would_delete"].is_array());
+
+        let mut text_out = Vec::new();
+        super::auth_command(
+            AuthCommand::Generations {
+                command: AuthGenerationsCommand::Prune { dry_run: true },
+            },
+            RuntimeMode::Shipyard,
+            temp.path(),
+            temp.path(),
+            false,
+            &mut text_out,
+        )
+        .expect("text prune");
+        assert!(serde_json::from_slice::<serde_json::Value>(&text_out).is_err());
+    }
+
     use std::fs;
     use std::path::{Path, PathBuf};
 

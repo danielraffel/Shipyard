@@ -116,6 +116,14 @@ pub(super) fn native_arm_solo_hold(
 
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
+/// Attribute the pass's following GitHub reads to a named phase of the pass.
+fn mark_phase(actions: &GitHubActions, name: &'static str) {
+    if let Some(pass) = actions.gh_pass() {
+        pass.set_phase(name);
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn apply_repo_plan(
     actions: &GitHubActions,
     args: &StewardCommandArgs,
@@ -126,6 +134,7 @@ pub(super) fn apply_repo_plan(
     mutation_control: Option<&MutationControl>,
     global_dir: Option<&Path>,
 ) -> (RepoReport, bool, usize) {
+    mark_phase(actions, "prelude");
     // Settle earlier uncertain admissions first, so a pull request whose
     // enqueue GitHub plainly took or refused is not held behind it.
     let (uncertain_mutations, uncertain_reconcile_error) = match mutation_control {
@@ -215,6 +224,7 @@ pub(super) fn apply_repo_plan(
     } else {
         None
     };
+    mark_phase(actions, "census_gates");
     let policy = pass_policy(actions, args, observation);
     // A bot the base adopts is read in full now that its list is known; see
     // `with_adoptable_bot_checks`.
@@ -350,6 +360,7 @@ pub(super) fn apply_repo_plan(
             },
         ));
     }
+    mark_phase(actions, "pr_plans");
     let (mut reports, pr_mutation_failed, listing) = apply_pr_plans_with_poison(
         actions,
         args,
@@ -393,6 +404,7 @@ pub(super) fn apply_repo_plan(
         .take()
         .map(|error| format!("superseded check stopped: {error}"));
     let structured_hold_rate_limit = ledger.structured_hold_rate_limit.take();
+    mark_phase(actions, "base_triage");
     let base_poison_report = base_poison.as_ref().map(|poison| {
         // The fast-track mutates (it cancels other runs and starts a review),
         // so it runs only under `merge_group_hold = "on"`; dry-run reports.
@@ -656,6 +668,7 @@ pub(super) fn apply_repo_plan(
         completed_merge_group_runs: Some(&completed_merge_group_runs),
         autonomy: &args.autonomy,
     };
+    mark_phase(actions, "dwell");
     let mut dwell_report = super::dwell_pass::run(
         &dwell_input,
         &reports,
@@ -693,6 +706,7 @@ pub(super) fn apply_repo_plan(
     }
     // The backstop acts only on pull requests the steward declines to own, so
     // it can never contend with the enqueue path above. See `native_arm`.
+    mark_phase(actions, "backstop");
     let (native_arm_status, native_arm_failed) =
         if let Some(held) = native_arm_solo_hold(&solo_gate, args.arm_unqueued) {
             (held, false)

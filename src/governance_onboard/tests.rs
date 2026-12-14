@@ -195,6 +195,22 @@ fn the_rendered_workflow_runs_the_pinned_shipyard_commit() {
 }
 
 #[test]
+fn the_rendered_workflow_runs_on_merge_group_like_shipyards_own() {
+    let own = include_str!("../../.github/workflows/review-verdict.yml");
+    let pin = ShipyardPin {
+        version: VERSION.to_owned(),
+        commit: PIN.to_owned(),
+    };
+    let rendered = render_review_verdict(&pin);
+    for text in [own, rendered.as_str()] {
+        assert!(
+            text.lines().any(|line| line == "  merge_group:"),
+            "workflow lacks a merge_group trigger"
+        );
+    }
+}
+
+#[test]
 fn the_rendered_concurrency_group_matches_shipyards_own_workflow() {
     let own = include_str!("../../.github/workflows/review-verdict.yml");
     // The template's group puts a no-op group for skipped comment runs in front

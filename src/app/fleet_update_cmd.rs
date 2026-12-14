@@ -23,7 +23,9 @@ mod verify;
 use command::exact_asset_curl_shim;
 #[cfg(all(test, target_os = "macos"))]
 use command::remote_pair_probe;
-use command::{local_update_command, remote_update_command, render_host_result, render_plan};
+#[cfg(test)]
+use command::render_plan;
+use command::{local_update_command, remote_update_command, render_host_result};
 pub(super) use fleet_doctor::fleet_version_doctor_section;
 
 #[cfg(all(test, unix))]
@@ -39,6 +41,8 @@ use evidence::{
 use release_authority::{
     GitHubReleaseAuthorityVerifier, ReleaseAuthority, ReleaseAuthorityVerifier,
 };
+
+mod fleet_pin;
 
 #[cfg(test)]
 mod tests;
@@ -431,9 +435,18 @@ pub(super) fn run_fleet_update<W: Write>(
     let ledger = fleet_state::read_ledger(&runtime_paths.state_dir)
         .map_err(|error| CliFailure::new(fleet_state::EXIT_FLEET_UNKNOWN, error))?;
     let quarantined = exclude_quarantined(&mut plans, &ledger);
+    let pins =
+        fleet_pin::parse_fleet_pins(&config.data).map_err(|error| CliFailure::new(2, error))?;
+    let configured_classes = classes
+        .iter()
+        .map(|class| class.class.clone())
+        .collect::<Vec<_>>();
+    fleet_pin::validate_fleet_pin_classes(&pins, &configured_classes)
+        .map_err(|error| CliFailure::new(2, error))?;
+    let pinned = exclude_pinned(&mut plans, &pins, chrono::Utc::now());
 
     if !args.apply {
-        render_plan(stdout, json, &target, &plans, args.all_hosts)?;
+        command::render_plan_with_pinned(stdout, json, &target, &plans, args.all_hosts, &pinned)?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -451,13 +464,33 @@ pub(super) fn run_fleet_update<W: Write>(
         skipped_current = current;
     }
 
+    if let Some(failure) = refuse_fully_quarantined(&plans, &skipped_current, &quarantined, &pinned)
+    {
+        return Err(failure.into());
+    }
+
     let mut ops = LiveOps {
         config: &config,
         cwd,
         classes: &classes,
         skip_canary_smoke: args.skip_canary_smoke,
     };
-    let result = apply_plans(&plans, &skipped_current, &target, json, stdout, &mut ops);
+    let result = apply_plans_with_pins(
+        &plans,
+        &skipped_current,
+        &pinned,
+        &target,
+        json,
+        stdout,
+        &mut ops,
+    );
+    if !pinned.is_empty() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "fleet-update: skipped pinned host(s) {}; see `shipyard doctor --fleet` for each pin's reason and expiry",
+            pinned.join(", ")
+        );
+    }
     if !quarantined.is_empty() {
         let _ = writeln!(
             std::io::stderr(),
@@ -480,6 +513,58 @@ fn exclude_quarantined(
         .collect::<Vec<_>>();
     plans.retain(|plan| !ledger.quarantined.contains_key(&plan.class));
     quarantined
+}
+
+/// Drop host classes under a live pin from `plans`, returning their names.
+/// An expired pin no longer excludes its host.
+fn exclude_pinned(
+    plans: &mut Vec<HostUpdatePlan>,
+    pins: &std::collections::BTreeMap<String, fleet_pin::FleetPin>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<String> {
+    let pinned = plans
+        .iter()
+        .filter(|plan| pins.get(&plan.class).is_some_and(|pin| pin.active(now)))
+        .map(|plan| plan.class.clone())
+        .collect::<Vec<_>>();
+    plans.retain(|plan| !pinned.contains(&plan.class));
+    pinned
+}
+
+/// A rollout whose every selected host is quarantined has nothing to apply
+/// and nothing it could confirm. Reporting that as a verified, exit-0 rollout
+/// let a single failed canary rollback hide every later release from the
+/// caller for as long as the quarantine stood, so it is a failure instead.
+/// Hosts skipped because they are already current still count as confirmed.
+fn refuse_fully_quarantined(
+    plans: &[HostUpdatePlan],
+    skipped_current: &[String],
+    quarantined: &[String],
+    skipped_pinned: &[String],
+) -> Option<CliFailure> {
+    if plans.is_empty()
+        && skipped_current.is_empty()
+        && quarantined.is_empty()
+        && !skipped_pinned.is_empty()
+    {
+        return Some(CliFailure::new(
+            fleet_state::EXIT_FLEET_BLOCKED,
+            format!(
+                "fleet update blocked: every selected host is pinned ({}); nothing was applied or verified. Remove or let the pin expire, then retry",
+                skipped_pinned.join(", ")
+            ),
+        ));
+    }
+    if !plans.is_empty() || !skipped_current.is_empty() || quarantined.is_empty() {
+        return None;
+    }
+    Some(CliFailure::new(
+        fleet_state::EXIT_FLEET_BLOCKED,
+        format!(
+            "fleet update blocked: every selected host is quarantined ({}); nothing was applied or verified. Fix the host, then `shipyard runner fleet-update --clear-host <class>`",
+            quarantined.join(", ")
+        ),
+    ))
 }
 
 /// Keep only the hosts behind `target`. A host at or ahead of it is skipped
@@ -781,9 +866,22 @@ struct HostFailure {
 /// the version it ran before. Every outcome ends in a `fleet_summary` receipt
 /// naming verified hosts, the failed host, hosts never attempted (and so still
 /// lagging), and hosts skipped because they were already current.
+#[cfg(test)]
 fn apply_plans<W: Write, O: HostOps>(
     plans: &[HostUpdatePlan],
     skipped_current: &[String],
+    target: &str,
+    json: bool,
+    stdout: &mut W,
+    ops: &mut O,
+) -> Result<ExitCode, RolloutFailure> {
+    apply_plans_with_pins(plans, skipped_current, &[], target, json, stdout, ops)
+}
+
+fn apply_plans_with_pins<W: Write, O: HostOps>(
+    plans: &[HostUpdatePlan],
+    skipped_current: &[String],
+    skipped_pinned: &[String],
     target: &str,
     json: bool,
     stdout: &mut W,
@@ -819,6 +917,7 @@ fn apply_plans<W: Write, O: HostOps>(
                     deferred: failure.deferred,
                     not_attempted: &not_attempted,
                     skipped_current,
+                    skipped_pinned,
                 },
             )?;
             let lagging = std::iter::once(plan.class.clone())
@@ -864,6 +963,7 @@ fn apply_plans<W: Write, O: HostOps>(
             deferred: false,
             not_attempted: &[],
             skipped_current,
+            skipped_pinned,
         },
     )?;
     Ok(ExitCode::SUCCESS)
@@ -1293,6 +1393,7 @@ struct FleetSummary<'a> {
     deferred: bool,
     not_attempted: &'a [String],
     skipped_current: &'a [String],
+    skipped_pinned: &'a [String],
 }
 
 fn render_fleet_summary<W: Write>(
@@ -1315,8 +1416,9 @@ fn render_fleet_summary<W: Write>(
             "verdict".to_owned(),
             Value::from(
                 match (summary.failed, summary.rollback_failed, summary.deferred) {
-                    (None, _, _) => "verified",
-                    (Some(_), _, true) => "deferred",
+                    (None | Some(_), _, true) => "deferred",
+                    (None, _, false) if !summary.skipped_pinned.is_empty() => "deferred",
+                    (None, _, false) => "verified",
                     (Some(_), false, false) => "failed",
                     (Some(_), true, false) => "rollback_failed",
                 },
@@ -1341,6 +1443,10 @@ fn render_fleet_summary<W: Write>(
             "already_current_hosts".to_owned(),
             Value::from(summary.skipped_current.to_vec()),
         );
+        data.insert(
+            "skipped_pinned_hosts".to_owned(),
+            Value::from(summary.skipped_pinned.to_vec()),
+        );
         write_json_envelope(stdout, "runner.fleet-update", data)
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
     } else if let Some((host, reason)) = summary.failed
@@ -1364,12 +1470,22 @@ fn render_fleet_summary<W: Write>(
         )
         .map_err(io)?;
     } else {
-        writeln!(
-            stdout,
-            "fleet {target}: every host verified: [{}]; already current: [{}]",
-            verified_names.join(", "),
-            summary.skipped_current.join(", ")
-        )
+        if summary.skipped_pinned.is_empty() {
+            writeln!(
+                stdout,
+                "fleet {target}: every host verified: [{}]; already current: [{}]",
+                verified_names.join(", "),
+                summary.skipped_current.join(", ")
+            )
+        } else {
+            writeln!(
+                stdout,
+                "fleet {target}: DEFERRED; verified: [{}]; pinned: [{}]; already current: [{}]",
+                verified_names.join(", "),
+                summary.skipped_pinned.join(", "),
+                summary.skipped_current.join(", ")
+            )
+        }
         .map_err(io)?;
     }
     Ok(())

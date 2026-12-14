@@ -1513,6 +1513,8 @@ trap 'auth_post_commit_after_failure 130' INT
 trap 'auth_post_commit_after_failure 143' TERM
 /usr/bin/printf '%s' "$auth_refresh_prefix"
 "$auth_binary" --mode "$auth_mode" --global-dir "$auth_global_dir" --state-dir "$auth_state_dir" --json daemon refresh 9>&- | /usr/bin/tr -d '\n'
+# Generations are always published under the production home store, whatever runtime mode the fleet transaction names.
+"$auth_binary" --mode shipyard --global-dir "$auth_global_dir" auth generations prune >/dev/null || true
 /usr/bin/printf '\n'
 trap - ERR INT TERM
 auth_release_lock

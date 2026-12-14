@@ -1582,3 +1582,117 @@ fn a_clamp_written_mid_pass_stops_the_backstop_re_arm() {
     let calls = std::fs::read_to_string(temp.path().join("calls.log")).expect("log");
     assert!(!calls.contains("enablePullRequestAutoMerge"), "{calls}");
 }
+
+/// The implicit-stack guard `shipyard pr` runs once its head is pushed. The
+/// head carries a commit of #11361, whose head is held or approved.
+#[cfg(unix)]
+mod implicit_stack_guard {
+    use super::*;
+    use crate::app::pr_cmd::refuse_implicit_stack;
+
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HELD_HEAD: &str = "883bb3f600000000000000000000000000000000";
+
+    fn held() -> String {
+        format!(
+            r#"{{"id":777,"login":"someone","type":"User","at":"2026-10-04T02:00:00Z","body":"verdict: HOLD head:{HELD_HEAD}"}}"#
+        )
+    }
+
+    fn approved() -> String {
+        format!(
+            r#"{{"login":"someone","type":"User","at":"2026-10-04T02:00:00Z","state":"APPROVED","commit_id":"{HELD_HEAD}"}}"#
+        )
+    }
+
+    fn guard(
+        actions: &GitHubActions,
+        base: &str,
+        stacked_on: Option<u64>,
+    ) -> Result<(), crate::app::CliFailure> {
+        refuse_implicit_stack(
+            actions,
+            "owner/repo",
+            base,
+            "main",
+            stacked_on,
+            "feature",
+            HEAD,
+        )
+    }
+
+    #[test]
+    fn a_branch_carrying_a_held_commit_is_refused_and_an_approved_one_is_not() {
+        for (reviews, comments, refused) in [
+            (String::new(), held(), true),
+            (approved(), String::new(), false),
+        ] {
+            let temp = tempfile::tempdir().expect("temp");
+            let log = temp.path().join("calls.log");
+            let actions = fake_gh(
+                &temp,
+                &carrying_a_commit_of_11361(&log.display().to_string(), &reviews, &comments),
+            );
+            let result = guard(&actions, "main", None);
+            if refused {
+                let error = result.expect_err("a held carried commit refuses");
+                assert_eq!(error.code, 2);
+                assert!(
+                    error.message.contains("carries_unapproved_commits:#11361"),
+                    "{}",
+                    error.message
+                );
+                assert!(error.message.contains("next_action"), "{}", error.message);
+                assert!(
+                    error.message.contains("No pull request was created"),
+                    "{}",
+                    error.message
+                );
+            } else {
+                result.expect("an approved carried commit admits");
+            }
+        }
+    }
+
+    #[test]
+    fn an_explicit_stack_or_another_base_skips_the_guard_without_reading_github() {
+        let temp = tempfile::tempdir().expect("temp");
+        let log = temp.path().join("calls.log");
+        let actions = fake_gh(
+            &temp,
+            &carrying_a_commit_of_11361(&log.display().to_string(), "", &held()),
+        );
+        guard(&actions, "main", Some(11361)).expect("--stacked-on skips");
+        guard(&actions, "release/1.0", None).expect("a non-configured base skips");
+        assert!(!log.exists(), "no GitHub read for a skipped guard");
+    }
+
+    #[test]
+    fn an_unreadable_compare_or_policy_refuses_instead_of_admitting() {
+        let temp = tempfile::tempdir().expect("temp");
+        let actions = fake_gh(&temp, "exit 1");
+        let error = guard(&actions, "main", None).expect_err("unreadable refuses");
+        assert_eq!(error.code, 2);
+        assert!(error.message.contains("unreadable"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_repository_that_does_not_require_approval_admits_and_no_origin_refuses() {
+        let temp = tempfile::tempdir().expect("temp");
+        let log = temp.path().join("calls.log");
+        let script = format!(
+            "printf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n  *contents/.shipyard/config.toml*) printf '' ;;\n  *) printf '%s' '{{}}' ;;\nesac",
+            log.display()
+        );
+        let actions = fake_gh(&temp, &script);
+        guard(&actions, "main", None).expect("approval not required admits");
+        assert!(log.exists(), "the policy was read");
+        let error = refuse_implicit_stack(&actions, "", "main", "main", None, "feature", HEAD)
+            .expect_err("no GitHub origin refuses");
+        assert!(
+            error.message.contains("no GitHub origin"),
+            "{}",
+            error.message
+        );
+    }
+}

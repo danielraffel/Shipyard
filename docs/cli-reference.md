@@ -13,6 +13,7 @@ shipyard auth doctor           # show Shipyard's configured GitHub auth source
 shipyard doctor --rate-limit --repo OWNER/REPO  # resolve auth for an exact repo
 shipyard auth doctor --repo OWNER/REPO          # same override, auth-only
 shipyard auth export --output shipyard-auth.toml        # export non-secret auth config
+shipyard auth generations prune --dry-run              # list old ghapp generations
 shipyard auth import shipyard-auth.toml --scope local   # import auth config locally
 shipyard targets               # show targets + reachability
 shipyard targets add <name>    # interactively add a new target
@@ -23,7 +24,7 @@ shipyard run                       # full validation, all targets
 shipyard run --smoke               # fast smoke check
 shipyard run --targets mac         # single target
 shipyard run --resume-from test    # skip setup/configure/build (where supported)
-shipyard run --continue            # don't stop at first failure
+shipyard run --fail-fast           # stop at the first failing target
 shipyard run command --target linux-vm --artifact 'build/linux-x64/lib/libv8.so' -- bash -lc './build-v8.py --target linux-x64'
 shipyard --json changed-surface-plan --repo OWNER/REPO --pr 123 --target mac  # shadow-only exact-head test plan
 shipyard --json changed-surface-trial-status --repo OWNER/REPO --pr 123 --target mac --head HEAD_SHA  # read-only shadow result verdict
@@ -186,7 +187,8 @@ shipyard runner fleet-update --to vX.Y.Z --all-hosts --apply  # roll out + verif
 shipyard runner fleet-update --to vX.Y.Z --all-hosts --apply --skip-canary-smoke  # emergency rollback while GitHub itself cannot be observed
 shipyard runner fleet-update --close-stale [--apply]  # dry-run list, then close, fleet-reconcile issues whose rollback condition cleared
 shipyard runner fleet-update --clear-host <class>  # release a host quarantined after a failed rollback, once it is fixed
-shipyard doctor --fleet                        # each host's version vs the latest release
+# --apply exits 10 (blocked) when every selected host is quarantined, so a caller never reads an empty rollout as verified
+shipyard doctor --fleet                        # each host's version vs the latest release; a host under `[fleet_pin.<class>]` (tag, reason, expires) shows its pin and fails once the pin expires or the host drifts off it; fleet-update skips a live-pinned host
 
 # Monitor
 shipyard status                # dashboard: queue + targets + evidence
