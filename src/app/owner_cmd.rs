@@ -59,6 +59,21 @@ fn this_session(config: &RelayConfig) -> SessionIdentity {
     SessionIdentity::from_env(local_host(config), &|name| std::env::var(name).ok())
 }
 
+/// Choose the newest owner record from the local store and pull-request body.
+///
+/// The body marker may name a newer session than a stale local cache.  Release
+/// must validate the session against that newest record before writing a
+/// released owner marker.
+fn newest_local_or_marker(
+    local: Option<OwnerRecord>,
+    marker: Option<OwnerRecord>,
+) -> Option<OwnerRecord> {
+    match marker {
+        Some(marker) => Some(owner_registry::newest(local, marker)),
+        None => local,
+    }
+}
+
 /// A `gh` runner scoped to `repo`, through the configured GitHub client.
 fn gh_for(cwd: &Path, config: &LoadedConfig, repo: &str) -> GitHubActions {
     GitHubActions::from_loaded_config(cwd, config).with_repo_override(repo)
@@ -145,10 +160,10 @@ pub(super) fn register_after_push(
     match owner_registry::read_pr_body(&gh, repo, number) {
         Ok(pr) => {
             let record = identity.record(repo, number, Source::Ship, Utc::now());
-            let current = owner_registry::load(&runtime_paths.state_dir, repo, number)
-                .into_iter()
-                .chain(owner_registry::parse_marker(repo, number, &pr.body))
-                .max_by_key(|r| r.registered_at);
+            let current = newest_local_or_marker(
+                owner_registry::load(&runtime_paths.state_dir, repo, number),
+                owner_registry::parse_marker(repo, number, &pr.body),
+            );
             if !owner_registry::push_takes_over(current.as_ref(), &record) {
                 return format!(
                     "▸ Owner of {repo}#{number} kept: this session has no cmux surface and the \
@@ -253,9 +268,11 @@ pub(super) fn owner_command<W: Write>(
             let gh = run_gh(&actions);
             let body = owner_registry::read_pr_body(&gh, &repo, pr)
                 .map_err(|error| CliFailure::new(1, error))?;
-            let current = owner_registry::load(&runtime_paths.state_dir, &repo, pr)
-                .or_else(|| owner_registry::parse_marker(&repo, pr, &body.body))
-                .unwrap_or_else(|| identity.record(&repo, pr, Source::Manual, now));
+            let current = newest_local_or_marker(
+                owner_registry::load(&runtime_paths.state_dir, &repo, pr),
+                owner_registry::parse_marker(&repo, pr, &body.body),
+            )
+            .unwrap_or_else(|| identity.record(&repo, pr, Source::Manual, now));
             if let Some(expected) = session_id.as_deref()
                 && current.session.as_deref() != Some(expected)
             {
@@ -722,6 +739,17 @@ mod tests {
             !same_session(&record(None, None), &anonymous),
             "two unknown sessions are not the same session"
         );
+    }
+
+    #[test]
+    fn release_uses_newer_pull_request_marker_over_stale_local_record() {
+        let local = record(Some("stale"), Some("old-surface"));
+        let mut marker = record(Some("live"), Some("new-surface"));
+        marker.registered_at += chrono::Duration::minutes(1);
+
+        let selected = newest_local_or_marker(Some(local), Some(marker)).expect("record");
+        assert_eq!(selected.session.as_deref(), Some("live"));
+        assert_eq!(selected.surface.as_deref(), Some("new-surface"));
     }
 
     #[test]
