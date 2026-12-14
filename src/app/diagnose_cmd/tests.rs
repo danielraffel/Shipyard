@@ -199,6 +199,19 @@ fn main_lane_code_red_stops_but_advisory_red_repairs_in_parallel() {
 }
 
 #[test]
+fn unreadable_required_checks_get_a_parallel_repair_disposition() {
+    let mut doc = diagnose_gathered(&[], &HashMap::new(), HashMap::new(), &[]);
+    doc.unreadable_checks.push(Unreadable {
+        context: "required".to_owned(),
+        reason: "job data unavailable".to_owned(),
+    });
+    assert_eq!(
+        lane_severity(&doc, false),
+        Some(LaneSeverity::FixInParallel)
+    );
+}
+
+#[test]
 fn a_pr_diagnosis_never_prints_stop_the_line() {
     let required = vec!["required".to_owned()];
     let code = job(1, "required", "failure", false);

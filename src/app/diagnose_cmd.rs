@@ -599,7 +599,8 @@ pub(super) fn is_main_lane_for_mode(is_pr: bool, jobs: &[Job], base: &str) -> bo
 /// Required red checks on the main lane stop admission. Advisory checks and
 /// diagnosed infrastructure failures get a repair owner without blocking.
 pub(super) fn lane_severity(doc: &Diagnosis, main_lane: bool) -> Option<LaneSeverity> {
-    if doc.verdict != "red" && doc.advisory_failures.count == 0 {
+    if doc.verdict != "red" && doc.advisory_failures.count == 0 && doc.unreadable_checks.is_empty()
+    {
         return None;
     }
     // A required failure that `fit` dropped was never classified, so it counts
