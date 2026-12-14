@@ -47,12 +47,14 @@ export RUSTUP_AUTO_INSTALL=0
 PYTHON="${PYTHON:-python3}"
 VBC="$ROOT/scripts/version_bump_check.py"
 SSC="$ROOT/scripts/skill_sync_check.py"
+RDB="$ROOT/scripts/resolve_diff_base.py"
 CFG="$ROOT/scripts/versioning.json"
 DSC="$ROOT/scripts/doc_sync_check.py"
 DSM="$ROOT/scripts/doc_sync_map.json"
 missing_gate_inputs=""
 [ -f "$VBC" ] || missing_gate_inputs="$missing_gate_inputs $VBC"
 [ -f "$SSC" ] || missing_gate_inputs="$missing_gate_inputs $SSC"
+[ -f "$RDB" ] || missing_gate_inputs="$missing_gate_inputs $RDB"
 [ -f "$CFG" ] || missing_gate_inputs="$missing_gate_inputs $CFG"
 if [ -n "$missing_gate_inputs" ]; then
     echo "[pre-push] refusing push — version/skill gates could not run: pre-versioning checkout." >&2
@@ -66,20 +68,30 @@ gate_could_not_run() {
     echo "[pre-push]   The gate performed no check, so it cannot report a pass." >&2
     echo "[pre-push]   Its output above names the config it looked for." >&2
 }
-BASE="${SHIPYARD_PREPUSH_BASE:-origin/main}"
+SIZE_BASE="${SHIPYARD_PREPUSH_BASE:-origin/main}"
+if [ -n "${SHIPYARD_PREPUSH_BASE:-}" ]; then
+    BASE="$SHIPYARD_PREPUSH_BASE"
+else
+    BASE="$($PYTHON "$RDB" --event pre_push 2>/dev/null)"
+    base_status=$?
+    if [ "$base_status" -ne 0 ] || [ -z "$BASE" ]; then
+        echo "[pre-push] refusing push — could not resolve the versioning diff base." >&2
+        exit 1
+    fi
+fi
 fail=0
 blocking_fail=0
 advisory_fail=0
 # The size gate measures a branch against a remote base, so it runs only when
 # the base is an `origin/<branch>` ref; any other base value is a local diff.
-case "$BASE" in
+case "$SIZE_BASE" in
     origin/*)
         # CI enforces the same limit on the PR, so a checkout without
         # shipyard warns instead of blocking, like the claim fence above.
         # A stacked child is measured against main here; set
         # SHIPYARD_PREPUSH_BASE to the parent branch to measure its slice.
         if command -v shipyard >/dev/null 2>&1; then
-            if ! shipyard pr-size --base "${BASE#origin/}"; then
+            if ! shipyard pr-size --base "${SIZE_BASE#origin/}"; then
                 echo "[pre-push] PR size gate failed: push refused." >&2
                 exit 1
             fi
