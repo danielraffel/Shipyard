@@ -278,6 +278,17 @@ eligibility or routing.
                        next attempt]
 ```
 
+## A pull request whose head was never checked is fenced, not left open
+
+`shipyard pr` checks a branch for carried commits, pushes it, creates the pull
+request, and checks the created head again. If the branch moved in between, the
+created head was never checked. Shipyard then tries to close the pull request
+up to three times. If every close fails it rereads the pull request, and a
+pull request that is no longer open counts as closed. A pull request that is
+still open is converted to a draft, and the command fails naming the pull
+request URL, so a person can close it by hand. A pull request in that state is
+never left open and ready for review.
+
 ## Preflight refusals happen before any state is written
 
 `ship --pr` runs `run_ship_preflight` before durable ship state mutates, so a

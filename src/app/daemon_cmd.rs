@@ -37,13 +37,13 @@ pub(super) fn ensure_execution_daemon(
             .and_then(Value::as_str)
             .unwrap_or("unknown");
         if running_version != env!("CARGO_PKG_VERSION") {
-            return Err(CliFailure::new(
-                3,
-                format!(
-                    "running daemon version {running_version} cannot own jobs submitted by Shipyard {}; run `shipyard daemon refresh` first",
-                    env!("CARGO_PKG_VERSION")
-                ),
-            ));
+            return replace_stale_daemon(
+                mode,
+                runtime_paths,
+                running_version,
+                repos,
+                spawn_detached,
+            );
         }
         let configured = status
             .get("configured_repos")
@@ -87,6 +87,118 @@ pub(super) fn ensure_execution_daemon(
     }
     let repos = resolve_watch_list(mode, &runtime_paths.state_dir, normalize_repos(repos));
     spawn_execution_daemon(mode, runtime_paths, repos)
+}
+
+/// What to do when the running daemon is a different build than this CLI.
+#[derive(Debug, Eq, PartialEq)]
+enum StaleDaemonAction {
+    /// Nothing is queued or running: replace the daemon now.
+    Refresh,
+    /// This many jobs belong to the old daemon; replacing it would orphan them.
+    Wait(usize),
+    /// The queue could not be read, so idleness is unproven.
+    Unknown(String),
+}
+
+fn stale_daemon_action(in_flight: Result<usize, String>) -> StaleDaemonAction {
+    match in_flight {
+        Ok(0) => StaleDaemonAction::Refresh,
+        Ok(count) => StaleDaemonAction::Wait(count),
+        Err(error) => StaleDaemonAction::Unknown(error),
+    }
+}
+
+/// Pending plus running jobs, read strictly: a malformed queue is an error,
+/// never "empty".
+fn in_flight_job_count(state_dir: &Path) -> Result<usize, String> {
+    let mut queue = crate::queue::Queue::new(state_dir).map_err(|error| error.to_string())?;
+    let jobs = queue.get_all_strict().map_err(|error| error.to_string())?;
+    Ok(jobs
+        .iter()
+        .filter(|job| {
+            matches!(
+                job.status,
+                crate::job::JobStatus::Pending | crate::job::JobStatus::Running
+            )
+        })
+        .count())
+}
+
+/// A daemon left over from an older build cannot own jobs a newer CLI
+/// submits. Replace it when nothing is in flight; otherwise say why the
+/// submission waits, so the version mismatch never silently leaves work
+/// unqueued.
+fn replace_stale_daemon<F>(
+    mode: RuntimeMode,
+    runtime_paths: &RuntimePaths,
+    running_version: &str,
+    repos: Vec<String>,
+    spawn: F,
+) -> Result<u32, CliFailure>
+where
+    F: FnOnce(&SpawnRequest) -> Result<u32, DaemonSpawnFailedError>,
+{
+    let current = env!("CARGO_PKG_VERSION");
+    // Hold the enqueue fence across the idle check, the stop and the spawn:
+    // a concurrent submission either lands before the check and is counted,
+    // or waits until the new daemon is up.
+    let _fence = crate::queue::DaemonReplacementFence::acquire(&runtime_paths.state_dir)
+        .map_err(|error| CliFailure::new(3, error.to_string()))?;
+    let status = read_daemon_status(&runtime_paths.state_dir);
+    let configured = configured_repos_from_status(status.as_ref());
+    let requested = resolve_watch_list(mode, &runtime_paths.state_dir, normalize_repos(repos));
+    let current_version = status
+        .as_ref()
+        .and_then(|status| status.get("shipyard_version"))
+        .and_then(Value::as_str)
+        == Some(current);
+    // Another submitter may have replaced the daemon while this one waited.
+    // If it already watches the requested repositories, there is nothing left
+    // to reconcile; otherwise carry both sets into the replacement below.
+    if current_version
+        && configured_repositories_with_missing(configured.clone(), &requested).is_none()
+    {
+        return Ok(0);
+    }
+    if !current_version {
+        match stale_daemon_action(in_flight_job_count(&runtime_paths.state_dir)) {
+            StaleDaemonAction::Refresh => {}
+            StaleDaemonAction::Wait(count) => {
+                return Err(CliFailure::new(
+                    3,
+                    format!(
+                        "running daemon version {running_version} cannot own jobs submitted by Shipyard {current}, and it still has {count} job(s) in flight; retry once they finish (or run `shipyard daemon refresh` to replace it anyway)"
+                    ),
+                ));
+            }
+            StaleDaemonAction::Unknown(error) => {
+                return Err(CliFailure::new(
+                    3,
+                    format!(
+                        "running daemon version {running_version} cannot own jobs submitted by Shipyard {current}, and the job queue could not be read to prove it idle ({error}); run `shipyard daemon refresh` once you have checked"
+                    ),
+                ));
+            }
+        }
+    }
+    let mut replacement_repos = configured;
+    replacement_repos.extend(requested);
+    let replacement_repos = normalize_repos(replacement_repos);
+    let outcome = execute_daemon_refresh(
+        mode,
+        Some(runtime_paths.global_dir.clone()),
+        Some(runtime_paths.state_dir.clone()),
+        runtime_paths,
+        &replacement_repos,
+        None,
+        |repos| resolve_watch_list(mode, &runtime_paths.state_dir, repos),
+        spawn,
+    )
+    .map_err(|error| CliFailure::new(3, error.error))?;
+    let _ = crate::writer_domain_lease::write_stderr(format_args!(
+        "shipyard daemon: replaced idle daemon {running_version} with {current}"
+    ));
+    Ok(outcome.new_pid)
 }
 
 /// Resolve the slugs the daemon is asked to watch ([`repo_slug::watch_list`]):
@@ -1969,5 +2081,230 @@ mod tests {
         assert_eq!(error.repos, vec!["owner/repo"]);
         assert_eq!(error.error, "boom");
         assert!(!stop_running(temp.path()));
+    }
+}
+
+#[cfg(test)]
+mod stale_daemon_tests {
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    #[cfg(unix)]
+    use std::time::Instant;
+
+    use super::{
+        StaleDaemonAction, in_flight_job_count, replace_stale_daemon, stale_daemon_action,
+    };
+    #[cfg(unix)]
+    use crate::app::daemon_cmd::{DaemonRunConfig, read_daemon_status, run_blocking};
+    use crate::identity::RuntimeMode;
+    use crate::job::{Job, Priority, ValidationMode};
+    use crate::paths::RuntimePaths;
+    use crate::queue::Queue;
+
+    #[cfg(unix)]
+    fn spawn_test_daemon(
+        state_dir: &std::path::Path,
+        repos: Vec<String>,
+    ) -> std::thread::JoinHandle<()> {
+        let state_dir = state_dir.to_path_buf();
+        std::thread::spawn(move || {
+            run_blocking(DaemonRunConfig {
+                mode: RuntimeMode::Isolated,
+                global_dir: state_dir.clone(),
+                state_dir,
+                repos,
+            })
+            .expect("daemon runtime");
+        })
+    }
+
+    #[cfg(unix)]
+    fn wait_for_daemon(state_dir: &std::path::Path) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while read_daemon_status(state_dir).is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            read_daemon_status(state_dir).is_some(),
+            "daemon did not come up"
+        );
+    }
+
+    fn job(sha: &str) -> Job {
+        // One branch per job: the queue supersedes older jobs on a branch.
+        Job::create(
+            sha,
+            format!("feat/{sha}"),
+            vec!["mac".to_owned()],
+            ValidationMode::Full,
+            Priority::Normal,
+        )
+    }
+
+    fn paths(state_dir: &std::path::Path) -> RuntimePaths {
+        RuntimePaths::current_with_overrides(
+            RuntimeMode::Isolated,
+            None,
+            Some(state_dir.to_path_buf()),
+        )
+    }
+
+    #[test]
+    fn stale_daemon_action_depends_on_proven_idleness() {
+        assert_eq!(stale_daemon_action(Ok(0)), StaleDaemonAction::Refresh);
+        assert_eq!(stale_daemon_action(Ok(2)), StaleDaemonAction::Wait(2));
+        assert_eq!(
+            stale_daemon_action(Err("bad".to_owned())),
+            StaleDaemonAction::Unknown("bad".to_owned())
+        );
+    }
+
+    #[test]
+    fn in_flight_count_sees_pending_and_running_but_not_finished_jobs() {
+        let dir = tempfile::tempdir().expect("dir");
+        assert_eq!(in_flight_job_count(dir.path()), Ok(0));
+        let mut queue = Queue::new(dir.path()).expect("queue");
+        let running = job("running");
+        queue.enqueue(running.clone()).expect("enqueue");
+        queue
+            .update(&running.start().expect("start"))
+            .expect("update");
+        queue.enqueue(job("pending")).expect("enqueue");
+        let done = job("done");
+        queue.enqueue(done.clone()).expect("enqueue");
+        queue
+            .update(&done.start().expect("start").complete().expect("complete"))
+            .expect("update");
+        assert_eq!(in_flight_job_count(dir.path()), Ok(2));
+    }
+
+    #[test]
+    fn an_idle_stale_daemon_is_replaced_and_a_busy_one_is_not() {
+        let spawned = Cell::new(0);
+        let spawn = |_: &crate::daemon_runtime::SpawnRequest| {
+            spawned.set(spawned.get() + 1);
+            Ok(4242)
+        };
+        let idle = tempfile::tempdir().expect("dir");
+        let pid = replace_stale_daemon(
+            RuntimeMode::Isolated,
+            &paths(idle.path()),
+            "0.1.0",
+            Vec::new(),
+            spawn,
+        )
+        .expect("idle replaced");
+        assert_eq!((pid, spawned.get()), (4242, 1));
+
+        let busy = tempfile::tempdir().expect("dir");
+        Queue::new(busy.path())
+            .expect("queue")
+            .enqueue(job("pending"))
+            .expect("enqueue");
+        let error = replace_stale_daemon(
+            RuntimeMode::Isolated,
+            &paths(busy.path()),
+            "0.1.0",
+            Vec::new(),
+            spawn,
+        )
+        .expect_err("busy refuses");
+        assert!(
+            error.message.contains("1 job(s) in flight"),
+            "{}",
+            error.message
+        );
+        assert_eq!(spawned.get(), 1, "a busy daemon must never be replaced");
+    }
+
+    #[test]
+    fn an_unreadable_queue_is_never_treated_as_idle() {
+        let dir = tempfile::tempdir().expect("dir");
+        let queue = Queue::new(dir.path()).expect("queue");
+        std::fs::write(queue.queue_file(), "{ not json").expect("corrupt");
+        let spawned = Cell::new(false);
+        let error = replace_stale_daemon(
+            RuntimeMode::Isolated,
+            &paths(dir.path()),
+            "0.1.0",
+            Vec::new(),
+            |_: &crate::daemon_runtime::SpawnRequest| {
+                spawned.set(true);
+                Ok(1)
+            },
+        )
+        .expect_err("unreadable queue refuses");
+        assert!(!spawned.get());
+        assert!(
+            error.message.contains("could not be read"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn a_submission_during_replacement_waits_for_the_new_daemon() {
+        let dir = tempfile::tempdir().expect("dir");
+        let state_dir = dir.path().to_path_buf();
+        let spawn_returned = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicBool::new(false));
+        let submitter = Cell::new(None);
+        let spawn = |_: &crate::daemon_runtime::SpawnRequest| {
+            let (dir, returned, seen) = (
+                state_dir.clone(),
+                Arc::clone(&spawn_returned),
+                Arc::clone(&observed),
+            );
+            submitter.set(Some(std::thread::spawn(move || {
+                Queue::new(&dir)
+                    .expect("queue")
+                    .enqueue(job("raced"))
+                    .expect("enqueue");
+                // The enqueue only completes once the replacement is done.
+                seen.store(returned.load(Ordering::SeqCst), Ordering::SeqCst);
+            })));
+            std::thread::sleep(Duration::from_millis(300));
+            spawn_returned.store(true, Ordering::SeqCst);
+            Ok(7)
+        };
+        replace_stale_daemon(
+            RuntimeMode::Isolated,
+            &paths(dir.path()),
+            "0.1.0",
+            Vec::new(),
+            spawn,
+        )
+        .expect("replaced");
+        submitter.take().expect("thread").join().expect("join");
+        assert!(
+            observed.load(Ordering::SeqCst),
+            "the racing submission must wait for the replacement daemon"
+        );
+        assert_eq!(in_flight_job_count(dir.path()), Ok(1), "the job is queued");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn current_daemon_fast_path_reconciles_requested_repositories() {
+        let _process_fixture = crate::test_support::lock_process_tree_for_test();
+        let temp = tempfile::tempdir().expect("dir");
+        let worker = spawn_test_daemon(temp.path(), vec!["owner/old".to_owned()]);
+        wait_for_daemon(temp.path());
+
+        let outcome = replace_stale_daemon(
+            RuntimeMode::Isolated,
+            &paths(temp.path()),
+            "0.1.0",
+            vec!["owner/new".to_owned()],
+            |request: &crate::daemon_runtime::SpawnRequest| {
+                assert_eq!(request.repos, vec!["owner/new", "owner/old"]);
+                Ok(4242)
+            },
+        )
+        .expect("requested repository is reconciled");
+        assert_eq!(outcome, 4242);
+        worker.join().expect("daemon stopped");
     }
 }
