@@ -1259,7 +1259,8 @@ class PageFilterTests(Base):
         for m in range(150, -1, -15):
             self.tick_ctx(NOW - dt.timedelta(minutes=m), [(1, "a", "required_failed:macos", "author", old)],
                           required=["macos (app_id=15368)"], loop="required_red")
-        self.assertEqual([x["kind"] for x in self.run_once()[2]], ["drain_stall"])
+        # Red for 3 hours is also a pr_red dwell finding.
+        self.assertEqual(sorted(x["kind"] for x in self.run_once()[2]), ["drain_stall", "pr_red"])
 
     def test_merge_group_stalled_is_never_suppressed(self):
         self.tick_ctx(NOW, [(406, "h", "merge_group_stalled:other", "steward", NOW - dt.timedelta(minutes=65))],
@@ -1283,6 +1284,56 @@ class PageFilterTests(Base):
             {"token": "required_failed:macos", "loop": None, "since": None, "required": ["macos (app_id=15368)"]}, NOW))
         self.assertEqual(dw.no_page_reason(
             {"token": "required_failed:judge", "loop": None, "since": None, "required": ["macos (app_id=15368)"]}, NOW), "non_required")
+
+
+class DwellTests(Base):
+    """pr_dirty, pr_red and review_wait read the steward's loop.state and nothing else."""
+
+    def loop_tick(self, rows):
+        prs = [{"number": n, "head_sha": f"{n:040x}", "blocked_on": token, "loop": {"state": state},
+                "since": (NOW - dt.timedelta(minutes=age)).isoformat().replace("+00:00", "Z"),
+                "next_action": {"actor": "repair", "action": "x", "stop": False}}
+               for n, state, token, age in rows]
+        (self.log / f"acme_repo-{stamp(NOW)}.json").write_text(
+            json.dumps({"repos": [{"repo": REPO, "prs": prs, "errors": []}]}))
+
+    def kinds(self):
+        return sorted((x["kind"], x["detail"].split(": ")[1]) for x in self.run_once()[2])
+
+    def test_each_kind_fires_past_its_bound_and_stays_quiet_before_it(self):
+        self.loop_tick([(1, "dirty", "merge_state", 61), (2, "dirty", "merge_state", 59),
+                        (3, "required_red", "required_failed:macos", 46), (4, "required_red", "required_failed:macos", 44),
+                        (5, "awaiting_review", "no_verdict", 121), (6, "awaiting_review", "no_verdict", 119)])
+        self.assertEqual(self.kinds(), [("pr_dirty", "#1"), ("pr_red", "#3"), ("review_wait", "#5")])
+
+    def test_only_the_loop_state_counts_not_the_token(self):
+        # A held or queued PR that is old is not one of these kinds, whatever its token says.
+        self.loop_tick([(1, "hold", "merge_state", 300), (2, "queued", "no_verdict", 300),
+                        (3, "check_running", "required_failed:macos", 300)])
+        self.assertEqual([k for k, _ in self.kinds() if k in DWELL_KINDS], [])
+
+    def test_a_live_repair_claim_silences_it_and_a_stale_one_does_not(self):
+        self.loop_tick([(1, "dirty", "merge_state", 200), (2, "dirty", "merge_state", 200)])
+        live = self.runner / "repair-claims" / "acme_repo_1"
+        live.mkdir()
+        (live / "pid").write_text("1")
+        os.utime(live / "pid", (NOW.timestamp() - 600, NOW.timestamp() - 600))
+        old = self.runner / "repair-claims" / "acme_repo_2"
+        old.mkdir()
+        (old / "pid").write_text("1")
+        os.utime(old / "pid", (NOW.timestamp() - 3600, NOW.timestamp() - 3600))
+        self.assertEqual(self.kinds(), [("pr_dirty", "#2")])
+
+    def test_a_stale_tick_gives_no_verdict(self):
+        self.loop_tick([(1, "dirty", "merge_state", 200)])
+        later = NOW + dt.timedelta(minutes=45)
+        self.assertEqual([x["kind"] for x in dw.run(self.args, later)[2] if x["kind"] in DWELL_KINDS], [])
+
+    def test_bounds_come_from_one_table(self):
+        self.assertEqual(set(dw.DWELL_BOUNDS), DWELL_KINDS)
+
+
+DWELL_KINDS = {"pr_dirty", "pr_red", "review_wait"}
 
 
 class PageReportTests(Base):
