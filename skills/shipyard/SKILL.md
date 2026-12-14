@@ -7082,6 +7082,13 @@ an explicit `SHIPYARD_STALL_CLASSIFIER_<CLASS>=apply` records a repair dispatch
 locally. The classifier never runs PR code or performs admission, review, queue,
 merge or verdict writes. See `docs/stall-classifier.md`.
 
+# The verdict session stamp uses the system host name
+
+`ghapp` and `ghapp_verdict_session_stamp.py` always read the posting host from
+the system host name and shorten it at the first dot. No environment variable
+can select the host used for approval validation; tests mock the hostname
+lookup in process when they need a portable value.
+
 # Unit tests never touch the machine's state or guards directory
 
 A unit test resolves the guards directory and the protected state directory
