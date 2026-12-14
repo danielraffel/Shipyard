@@ -628,6 +628,18 @@ def status_creators() -> set[str]:
     return {ACTIONS_BOT, app_bot} if app_bot else {ACTIONS_BOT}
 
 
+def held_member(guard: ModuleType, repo: str, targets: list[tuple[int, str]],
+                head: str) -> str | None:
+    """The first merge-group member other than the one at ``head`` whose head
+    this job once failed for a HOLD (see ``held_in_history``), if any."""
+    for member, member_head in targets:
+        if member_head != head:
+            held = held_in_history(guard, repo, member_head)
+            if held is not None:
+                return f"queued PR #{member} stays held: {held}"
+    return None
+
+
 def held_in_history(guard: ModuleType, repo: str, head: str) -> str | None:
     """A failure this job once posted on ``head`` for a HOLD, if any.
 
@@ -834,6 +846,7 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
     else:
         hard = next(d for _, d in refused if not d.awaiting)
         state, text = "failure", describe(False, hard.message + shared)
+    own_held = False
     if state != "failure":
         # A HOLD deleted or edited away still holds: from this event's own
         # payload, else from a failure this job posted on the head before.
@@ -854,6 +867,11 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
             if source_held is not None:
                 held = (f"{HOLD_PREFIX}{head[:12]}'s approval is carried from held head "
                         f"{source[:12]} ({source_held})")
+        own_held = held is not None
+        # A queue commit carries every member ahead of the matched one, so a
+        # HOLD deleted from any of them still holds the whole group.
+        if held is None and event_name in QUEUE_EVENTS:
+            held = held_member(guard, repo, targets, head)
         if held is not None:
             state, allowed, awaiting = "failure", False, False
             text = held if len(held) <= DESCRIPTION_LIMIT else held[: DESCRIPTION_LIMIT - 1] + "…"
@@ -869,7 +887,7 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
     # A refusal the App could not post would leave the App's last status (an
     # earlier `success`) standing on a refused head: retry once, then fail
     # the job after the Actions post. A `success` fails open.
-    if (event_name in QUEUE_EVENTS and state != "success"
+    if (event_name in QUEUE_EVENTS and state != "success" and not own_held
             and number not in [n for n, d in decisions if not d.allowed]):
         # The batch is refused for another member: that is not a verdict on
         # this pull request's head, and a status there would hold it red after

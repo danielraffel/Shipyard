@@ -1682,6 +1682,24 @@ class MalformedPayloadTable(unittest.TestCase):
         self.assertNotIn("pull_requests", event["merge_group"])
         self.assertEqual(self.status.event_target("merge_group", event), (10, None))
 
+    def test_a_hold_deleted_from_an_earlier_group_member_still_holds_the_group(self) -> None:
+        # A queue commit carries every member ahead of the matched one, so the
+        # sticky-HOLD history is read for each of their heads, not only the
+        # matched pull request's.
+        asked: list[str] = []
+
+        def history(_guard: Any, _repo: str, head: str) -> str | None:
+            asked.append(head)
+            return "a HOLD naming head" if head == "a" * 40 else None
+
+        targets = [(10, "a" * 40), (11, "b" * 40), (12, HEAD)]
+        with mock.patch.object(self.status, "held_in_history", history):
+            held = self.status.held_member(object(), REPO, targets, HEAD)
+            self.assertEqual(held, "queued PR #10 stays held: a HOLD naming head")
+            asked.clear()
+            self.assertIsNone(self.status.held_member(object(), REPO, targets[1:], HEAD))
+            self.assertEqual(asked, ["b" * 40], "the matched head is read by its own path")
+
     def test_transient_queue_reads_retry_three_times(self) -> None:
         status = self.status
         class Guard:
