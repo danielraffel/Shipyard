@@ -1837,6 +1837,73 @@ class GhappWrapperTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(self.gh_log.exists())
 
+    def test_the_review_verdict_contexts_are_never_written(self) -> None:
+        self.use_real_stamper()
+        self.environment["GH_REPO"] = "owner/repo"
+        sha = "a" * 40
+        status = f"repos/owner/repo/statuses/{sha}"
+        input_file = self.root / "status.json"
+        input_file.write_text(json.dumps({"state": "success", "context": "review-verdict-local"}))
+        context_file = self.root / "context.txt"
+        context_file.write_text("review-verdict-local")
+        refused_here = [
+            ("api", "-X", "POST", status, "-f", "state=success", "-f", "context=review-verdict-local"),
+            ("api", "-X", "POST", status, "-f", "state=success", "-f", "context=review-verdict"),
+            ("api", status, "-f", "state=success", "-f", "context= Review-Verdict-Local "),
+            ("api", "-X", "POST", status, "--raw-field", "context=review-verdict-local"),
+            ("api", "-X", "POST", status, "--field", "context=review-verdict-local"),
+            ("api", "-X", "POST", status, "-F", "context=review-verdict-local"),
+            ("api", "-X", "POST", status, "-f", "context[]=review-verdict-local"),
+            ("api", "-X", "POST", "/" + status, "-f", "context=review-verdict-local"),
+            ("api", "-X", "POST", "repos/owner/repo/check-runs",
+             "-f", "name=review-verdict-local", "-f", f"head_sha={sha}"),
+            ("api", "-X", "PATCH", "repos/owner/repo/check-runs/9", "-f", "name=review-verdict"),
+            ("api", "-X", "POST", status, "--input", str(input_file)),
+            ("api", "-X", "POST", status, "-F", f"context=@{context_file}"),
+        ]
+        # Refused before this rule by the request parser or the stamper's
+        # allowlist; listed so a change there cannot open them silently.
+        refused_earlier = [
+            ("api", "--method=POST", status, "--raw-field=context=review-verdict-local"),
+            ("api", "-XPOST", status, "-fcontext=review-verdict-local"),
+            ("api", "-X", "POST", status.replace("statuses", "STATUSES"),
+             "-f", "context=review-verdict-local"),
+            ("api", "-X", "POST", status.replace("statuses", "st%61tuses"),
+             "-f", "context=review-verdict-local"),
+            ("api", "-X", "POST", f"repos/owner/repo/pulls/../statuses/{sha}",
+             "-f", "context=review-verdict-local"),
+            ("api", "-X", "POST", status + "?context=review-verdict-local", "-f", "state=success"),
+            ("api", "graphql", "-f",
+             'query=mutation{createCheckRun(input:{repositoryId:"R",headSha:"a",'
+             'name:"review-verdict-local"}){clientMutationId}}'),
+            ("api", "graphql", "-f",
+             'query=mutation($n:String!){updateCheckRun(input:{repositoryId:"R",'
+             'checkRunId:"C",name:$n}){clientMutationId}}', "-f", "n=review-verdict"),
+        ]
+        for args in refused_here + refused_earlier:
+            with self.subTest(args=args):
+                self.gh_log.unlink(missing_ok=True)
+                result = self.run_wrapper(*args)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(self.gh_log.exists(), "gh must not run")
+                if args in refused_here:
+                    self.assertIn("only the merge steward posts the review verdict",
+                                  result.stderr)
+        allowed = [
+            ("api", "-X", "POST", status, "-f", "state=success", "-f", "context=ci/build",
+             "-f", "description=waits for review-verdict-local"),
+            ("api", "-X", "POST", status, "-f", "state=success",
+             "-f", "context=review-verdict-locals"),
+            ("api", f"repos/owner/repo/commits/{sha}/statuses"),
+            ("api", f"repos/owner/repo/commits/{sha}/check-runs"),
+        ]
+        for args in allowed:
+            with self.subTest(args=args):
+                self.gh_log.unlink(missing_ok=True)
+                result = self.run_wrapper(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(self.gh_log.exists(), "gh must run")
+
     def test_partial_response_and_unknown_route_stop_api_writes(self) -> None:
         stamper = self.root / "guards/verdict-session-stamp"
         source = stamper.read_text()

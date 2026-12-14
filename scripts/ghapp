@@ -2214,6 +2214,7 @@ ghapp_parse_api_request() {
     ghapp_file_count=0
     ghapp_api_has_input=0
     ghapp_api_has_field=0
+    ghapp_api_fields=()
     for argument in "${@:2}"; do
         index=$((index + 1))
         if [[ -n "$next" ]]; then
@@ -2256,6 +2257,7 @@ ghapp_parse_api_request() {
             -f|--raw-field|-F|--field)
                 has_fields=1
                 ghapp_api_has_field=1
+                ghapp_api_fields+=("$value")
                 if [[ "$flag" == -F || "$flag" == --field ]]; then
                     case "${value#*=}" in
                         *'{owner}'*|*'{repo}'*|*'{branch}'*) ghapp_api_mutable=1 ;;
@@ -3066,6 +3068,55 @@ if [[ "$ghapp_sanitize" == 1 && ( "${1:-}" == "api" || "${1:-} ${2:-}" == "pr di
         fi
     fi
 fi
+
+# A required status check is met by a commit status, or a check run, of its
+# name from the App the rule binds. Every agent's ghapp posts as that App, so
+# ghapp refuses to write the review verdict's contexts at all: the steward
+# posts `review-verdict-local` through its own native gh, and the hosted
+# `review-verdict` comes from GitHub Actions. This stops such a post through
+# the wrapper's API surface. It does not stop a deliberate actor: `ghapp token`
+# still hands out the same App's installation token, and a process with it can
+# call GitHub directly; only a verdict App no agent holds closes that. The
+# request parser above already refuses the other ways to hide the field or
+# the route (a query string, an encoded or relative path, a short flag with
+# its value attached), and the stamper refuses the GraphQL check-run
+# mutations, since they are not on its allowlist.
+ghapp_verdict_contexts=" review-verdict review-verdict-local "
+ghapp_verdict_status_refusal() {
+    local route field key value
+    [[ "${1:-}" == api ]] || return 0
+    ghapp_parse_api_request "$@"
+    [[ "$ghapp_api_write" == 1 ]] || return 0
+    route="$(/usr/bin/printf '%s' "$ghapp_route" | /usr/bin/tr '[:upper:]' '[:lower:]')"
+    [[ "$route" =~ (^|/)(statuses|check-runs)(/|$) ]] || return 0
+    if [[ "$ghapp_api_mutable" == 1 || "$ghapp_api_uncertain" == 1 ]]; then
+        echo "a status or check-run write must carry its fields inline (-f key=value)"
+        return 1
+    fi
+    for field in ${ghapp_api_fields[@]+"${ghapp_api_fields[@]}"}; do
+        key="${field%%=*}"
+        [[ "$key" != "$field" ]] || continue
+        key="${key%%\[*}"
+        key="$(/usr/bin/printf '%s' "$key" | /usr/bin/tr '[:upper:]' '[:lower:]')"
+        [[ "$key" == context || "$key" == name ]] || continue
+        value="${field#*=}"
+        value="${value#"${value%%[![:space:]]*}"}"
+        value="${value%"${value##*[![:space:]]}"}"
+        value="$(/usr/bin/printf '%s' "$value" | /usr/bin/tr '[:upper:]' '[:lower:]')"
+        if [[ "$ghapp_verdict_contexts" == *" $value "* ]]; then
+            echo "the \`$value\` $key"
+            return 1
+        fi
+    done
+    return 0
+}
+if ! ghapp_verdict_reason="$(ghapp_verdict_status_refusal "$@")"; then
+    echo "ghapp: refused: $ghapp_verdict_reason; only the merge steward posts the" \
+        "review verdict, through its own native gh, never through ghapp" \
+        "(docs/review-verdict-status.md)." >&2
+    exit 1
+fi
+unset ghapp_verdict_reason
 
 # Authorize the final request with the token native gh will use.
 if [[ "${1:-}" == "pr" && "${2:-}" == "merge" && -x "$guards/merge-guard" ]]; then

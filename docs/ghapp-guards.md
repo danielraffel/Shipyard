@@ -851,6 +851,28 @@ makes with its own token.
 Off, it reads nothing. Roll it out one host at a time; roll back by removing
 the file.
 
+### The review verdict's contexts are never written through `ghapp`
+
+A required status check is met by a commit status, or a check run, of its name
+from the App the rule binds. Every agent's `ghapp` posts as the fleet App, so
+once a ruleset binds `review-verdict` or `review-verdict-local` to that App,
+one `ghapp api` call could satisfy it. `ghapp` therefore refuses, with no
+override, any non-GET request to a `statuses` or `check-runs` route whose
+`context` or `name` field is either context (compared without case or
+surrounding spaces), and any such request whose fields are not inline (an
+`--input` body or an `@file` value). The request parser already refuses a
+query string, an encoded or relative path and attached short flags, and the
+stamper refuses the GraphQL check-run mutations, since they are not on its
+allowlist.
+
+The merge steward posts `review-verdict-local` through its own native gh
+(`github.auth.privileged_gh_binary`), never through `ghapp`, and the hosted
+`review-verdict` comes from GitHub Actions; neither is affected. The rule
+stops an accidental or casual post through the wrapper's API surface. It does
+not stop a deliberate actor: `ghapp token --repo OWNER/REPO` still prints the
+same App's installation token, and a process holding it can post the status
+directly. Only a verdict App that no agent holds closes that.
+
 ### A held head is not approvable
 
 A HOLD makes its head un-approvable: the review gate ignores every APPROVE

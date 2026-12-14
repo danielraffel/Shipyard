@@ -315,6 +315,13 @@ be forgeable. Stage 2 therefore posts from a dedicated GitHub App and requires
 that App as the status's expected source in branch protection, so a
 `github-actions` status of the same name does not satisfy it.
 
+Every agent's `ghapp` posts as the fleet App, so `ghapp` refuses any write of
+the `review-verdict` or `review-verdict-local` context, as a commit status or
+a check run of that name ([`ghapp-guards.md`](ghapp-guards.md)). That stops
+an accidental or casual post; `ghapp token` still hands the same App's token
+to any agent, so a status from that App proves only that a holder of the App
+posted it.
+
 Pins: the job runs on `ubuntu-24.04`, uses `actions/checkout` and
 `actions/setup-python` by commit SHA, and runs the rule on Python 3.12.12 (the
 guard needs `tomllib`, 3.11 or later; an older interpreter would fail every
