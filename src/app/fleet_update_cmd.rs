@@ -555,11 +555,7 @@ fn refuse_fully_quarantined(
             ),
         ));
     }
-    if !plans.is_empty()
-        || !skipped_current.is_empty()
-        || !skipped_pinned.is_empty()
-        || quarantined.is_empty()
-    {
+    if !plans.is_empty() || !skipped_current.is_empty() || quarantined.is_empty() {
         return None;
     }
     Some(CliFailure::new(

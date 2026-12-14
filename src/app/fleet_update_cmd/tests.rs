@@ -3583,7 +3583,7 @@ fn a_rollout_with_every_quarantine_guard_stays_quiet_when_work_remains() {
         refuse_fully_quarantined(&[], &["m1".to_owned()], &["m5studio".to_owned()], &[]).is_none()
     );
     assert!(refuse_fully_quarantined(&[], &[], &[], &[]).is_none());
-    assert!(
-        refuse_fully_quarantined(&[], &[], &["m5studio".to_owned()], &["m3".to_owned()]).is_none()
-    );
+    let mixed = refuse_fully_quarantined(&[], &[], &["m5studio".to_owned()], &["m3".to_owned()])
+        .expect("quarantine must remain fail-closed when pins are also present");
+    assert_eq!(mixed.code, fleet_state::EXIT_FLEET_BLOCKED);
 }
