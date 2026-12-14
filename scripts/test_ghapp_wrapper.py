@@ -4183,7 +4183,7 @@ class GhappWrapperTests(unittest.TestCase):
         process.terminate()
         process.communicate(timeout=10)
 
-        self.assertEqual(process.returncode, 143)
+        self.assertEqual(process.returncode, -signal.SIGTERM.value)
         self.assertEqual(marker.read_text().strip(), "term")
         self.assertFalse(capture.exists(), "capture file must not outlive ghapp")
 
