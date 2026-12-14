@@ -1069,7 +1069,7 @@ is a temporary commit no reviewer saw, so the status is judged per member:
 `review_verdict_status.py` reads the queue's `mergeQueue.entries`, finds the
 entry whose `headCommit.oid` is the group head, and treats every entry at or
 below its position as a member, each needing an exact-head APPROVE. It
-cross-checks the `gh-readonly-queue/<base>/pr-<N>-<sha>` ref and retries for
+cross-checks the `gh-readonly-queue/<base>/pr-<N>-<parent>` ref (the parent commit, matched against the payload `base_sha`) and retries for
 about 30 seconds before failing closed; a group it cannot resolve is never
 reported approved.
 

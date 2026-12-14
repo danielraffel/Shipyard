@@ -279,8 +279,12 @@ names, and a `merge_group` payload lists no pull requests. The poster reads the
 merge queue for the base branch (GraphQL `mergeQueue.entries`), finds the entry
 whose commit is the group's `head_sha`, and judges every entry at or ahead of
 it, each at its own head, because a queue commit includes everything ahead of
-it. The queue ref (`gh-readonly-queue/<base>/pr-<number>-<head>`) must name the
-matched entry's pull request and the payload's base branch. A HOLD posted after
+it. The queue ref (`gh-readonly-queue/<base>/pr-<number>-<parent>`, with or
+without `refs/heads/`) must name the matched entry's pull request and the
+payload's base branch, and its suffix, the commit the group is built on, must
+start the payload's `base_sha`; the entry's head is read from the queue, not the
+ref. A batch refused for another member posts no status on this pull request's
+head: the job's own check run fails the group. A HOLD posted after
 admission fails the entry rather than letting it merge. No matching entry, a
 mismatch or an unreadable queue is retried three times over about 30 seconds,
 then fails the job; a read error is never a pass. A closed pull request, a head
