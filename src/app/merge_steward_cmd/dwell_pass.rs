@@ -138,6 +138,7 @@ pub(crate) struct OverdueRecord {
     pub blocked_on: String,
     /// The head.
     pub head: String,
+    #[serde(default)]
     pub base_ref: Option<String>,
     /// Waiting PR head for a base incident; `head` remains the base key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2010,8 +2011,52 @@ fn append_feed<'a>(
     rows: impl Iterator<Item = &'a OverdueRecord>,
 ) -> Result<(), String> {
     use std::io::Write as _;
+    let rows: Vec<(&OverdueRecord, String)> = rows
+        .filter_map(|row| serde_json::to_string(row).ok().map(|line| (row, line)))
+        .collect();
+    // The feed is append-only, so a crash after the write and before the
+    // ledger save must not append the same escalation on the next tick.
+    // Keep the identity narrow: a new level, head, or dwell episode is a new
+    // notification, while formatting changes are not.
+    let key = |row: &OverdueRecord| {
+        (
+            row.repo.to_ascii_lowercase(),
+            row.pr,
+            row.state.key().to_owned(),
+            row.head.to_ascii_lowercase(),
+            row.entered_at.to_rfc3339(),
+            row.level,
+        )
+    };
+    let mut seen = BTreeSet::new();
+    if let Ok(existing) = std::fs::read_to_string(state_dir.join(DIR).join(FEED)) {
+        for line in existing.lines() {
+            if let Ok(value) = serde_json::from_str::<Value>(line)
+                && let (Some(repo), Some(pr), Some(state), Some(head), Some(entered), Some(level)) = (
+                    value.get("repo").and_then(Value::as_str),
+                    value.get("pr").and_then(Value::as_u64),
+                    value.get("state").and_then(Value::as_str),
+                    value.get("head").and_then(Value::as_str),
+                    value.get("entered_at").and_then(Value::as_str),
+                    value.get("level").and_then(Value::as_u64),
+                )
+            {
+                seen.insert((
+                    repo.to_ascii_lowercase(),
+                    pr,
+                    state.to_owned(),
+                    head.to_ascii_lowercase(),
+                    // The feed serializes `Z`; the live key uses `+00:00`.
+                    chrono::DateTime::parse_from_rfc3339(entered)
+                        .map_or_else(|_| entered.to_owned(), |at| at.to_rfc3339()),
+                    u32::try_from(level).unwrap_or(u32::MAX),
+                ));
+            }
+        }
+    }
     let lines: Vec<String> = rows
-        .filter_map(|row| serde_json::to_string(row).ok())
+        .into_iter()
+        .filter_map(|(row, line)| seen.insert(key(row)).then_some(line))
         .collect();
     if lines.is_empty() {
         return Ok(());
