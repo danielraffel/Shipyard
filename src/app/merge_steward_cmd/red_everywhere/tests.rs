@@ -84,6 +84,7 @@ fn observation(prs: Vec<ObservedPr>) -> RepoObservation {
         base_sha: None,
         capacity_preemption_policy: CapacityPreemptionPolicy::for_repository("generous-corp/pulp"),
         preemption_error: None,
+        merge_queue_grouping: None,
     }
 }
 

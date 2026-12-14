@@ -813,6 +813,7 @@ fn watchdog_observation() -> crate::app::merge_steward_cmd::RepoObservation {
         base_sha: None,
         capacity_preemption_policy: crate::merge_steward::CapacityPreemptionPolicy::disabled(),
         preemption_error: None,
+        merge_queue_grouping: None,
     }
 }
 
