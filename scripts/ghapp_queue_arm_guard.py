@@ -2443,8 +2443,25 @@ def review_base(head: str, author: str | None, comments: list[dict[str, Any]],
     comment = _deciding_approval_comment(head.lower(), author, comments, reviews, policy)
     if comment is None or not isinstance(comment.get("body"), str):
         return None
-    found = set(_REVIEW_BASE_LINE.findall(comment["body"]))
+    found = set(_REVIEW_BASE_LINE.findall(_outside_code_and_comments(comment["body"])))
     return found.pop() if len(found) == 1 else None
+
+
+def _outside_code_and_comments(body: str) -> str:
+    """``body`` without HTML comments (an unterminated one runs to the end)
+    or fenced code blocks (a line opening with three backticks or ``~~~``
+    toggles a fence; an unterminated one runs to the end): text quoted there, such as
+    a pasted diff or log, records nothing."""
+    body = re.sub(r"<!--.*?(?:-->|\Z)", "", body, flags=re.DOTALL)
+    kept: list[str] = []
+    fenced = False
+    for line in body.splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+            continue
+        if not fenced:
+            kept.append(line)
+    return "\n".join(kept)
 
 
 def deciding_approval(
@@ -4285,8 +4302,8 @@ def _reapplies_exactly(repo: str, approved: str, head: str,
 
 
 def rebase_carry(repo: str, base: str, approved: str, head: str,
-                 excluded: list[str] | tuple[str, ...] = DEFAULT_CARRY_EXCLUDED_PATHS
-                 ) -> tuple[str | None, dict[str, Any]]:
+                 excluded: list[str] | tuple[str, ...] = DEFAULT_CARRY_EXCLUDED_PATHS,
+                 reviewed_base: str | None = None) -> tuple[str | None, dict[str, Any]]:
     """``(None, record)`` when the approval of ``approved`` carries across a
     rebase to ``head``; else ``(why not, record)``.
 
@@ -4302,6 +4319,12 @@ def rebase_carry(repo: str, base: str, approved: str, head: str,
        mode, so no conflict was resolved by hand;
     4. no required check on the new head concluded ``skipped`` or ``neutral``
        or reused a receipt: the carry covers the review, never the checks.
+
+    First, every merge base of ``approved`` and the new merge base must be on
+    the base branch's first-parent history and, on a merge-queue base, no
+    newer than ``reviewed_base`` (carry_merge_base_refusal): a head built on a
+    sibling's commit, or on a queued merge commit, that reverts it would
+    otherwise carry once that commit lands.
 
     Conditions 1 and 3 must agree: a patch-id that changed refuses even when
     condition 3 holds.
@@ -4321,6 +4344,9 @@ def rebase_carry(repo: str, base: str, approved: str, head: str,
         moved = run_real_gh(["api", f"repos/{repo}/compare/{old_base}...{new_base}"])
         if not isinstance(moved, dict) or moved.get("status") not in ("ahead", "identical"):
             return f"the new merge base {new_base[:12]} does not descend from {old_base[:12]}", record
+        foreign = carry_merge_base_refusal(repo, base, approved, [], new_base, reviewed_base)
+        if foreign is not None:
+            return foreign, record
         before = _pr_files(before_compare, f"compare/{base}...{approved[:12]}")
         after = _pr_files(after_compare, f"compare/{base}...{head[:12]}")
         before_sources = _rename_sources(before_compare)
@@ -4991,7 +5017,9 @@ def _review_gate(classification: dict[str, Any], repo: str | None, dry_run: bool
                 "changes keeps its approved blob and mode"
             ), None
         if limited is None and cause == "unreviewed" and rebase_carry_enabled():
-            rebase_refusal, record = rebase_carry(repo, base, approved, head, excluded)
+            rebase_refusal, record = rebase_carry(
+                repo, base, approved, head, excluded,
+                review_base(approved, author, comments, reviews, policy))
             if rebase_refusal is None:
                 record["pr"] = number
                 if not dry_run:

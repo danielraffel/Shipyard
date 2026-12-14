@@ -3700,7 +3700,7 @@ class ReviewBeforeArm(unittest.TestCase):
         env = {"PATH": "/usr/bin:/bin", "GHAPP_REAL_GH": str(fake),
                "GH_REPO": "danielraffel/Shipyard", "SHIPYARD_GHAPP_GUARDS_DIR": str(self.guards),
                "HOME": str(self.root), "SHIPYARD_REVIEW_BEFORE_ARM": "1",
-               "SHIPYARD_REBASE_CARRY": "1"}
+               "SHIPYARD_REBASE_CARRY": "1", **self.mirror_env(history)}
         with mock.patch.dict(os.environ, env, clear=True), \
                 contextlib.redirect_stderr(io.StringIO()):
             allowed, message, _ = guard.review_gate(dict(target), "danielraffel/Shipyard",
@@ -3968,8 +3968,9 @@ class ReviewBeforeArm(unittest.TestCase):
     # and only when all four conditions hold.
 
     def rebase_answers(self, history: "CarryHistory", head: str, conclusion: str = "success",
-                       receipt: str | None = None) -> list[tuple[str, dict[str, Any]]]:
-        answers = self.carry_answers(history, head)
+                       receipt: str | None = None, comments: list | None = None,
+                       queue: bool = False) -> list[tuple[str, dict[str, Any]]]:
+        answers = self.carry_answers(history, head, comments, queue=queue)
         answers.insert(0, ("rules/branches/", {"json": [
             {"type": "required_status_checks",
              "parameters": {"required_status_checks": [{"context": "macos"}]}}]}))
@@ -3987,12 +3988,49 @@ class ReviewBeforeArm(unittest.TestCase):
         return answers
 
     def land_rebased(self, history: "CarryHistory", head: str, switch: str | None = "1",
-                     conclusion: str = "success", receipt: str | None = None
+                     conclusion: str = "success", receipt: str | None = None,
+                     comments: list | None = None, queue: bool = False
                      ) -> subprocess.CompletedProcess:
-        env = {} if switch is None else {"SHIPYARD_REBASE_CARRY": switch}
+        env = self.mirror_env(history)
+        if switch is not None:
+            env["SHIPYARD_REBASE_CARRY"] = switch
         return self.run_guard(["pr", "merge", "784", "--merge", "--match-head-commit", head],
-                              self.rebase_answers(history, head, conclusion, receipt),
+                              self.rebase_answers(history, head, conclusion, receipt, comments,
+                                                  queue),
                               "danielraffel/Shipyard", **env)
+
+    def test_a_rebase_onto_a_queued_siblings_landing_does_not_carry(self) -> None:
+        # The queued-sibling attack through the rebase carry: the head is the
+        # approved change rebased onto the base after the queue landed Q.
+        history = AbsorbedHistory(self.root / "repo", revert=False, base_edits_guard=False,
+                                  queued=True)
+        queued = history.git("rev-parse", "queue")
+        head = history.rebase()
+        self.assertNotIn("authorized", history.git("show", f"{head}:guard.c"))
+        result = self.land_rebased(history, head, queue=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"is newer than the review base {history.review_base[:12]}", result.stderr)
+        self.assertEqual(self.carries(), [])
+        # Control: reviewed against Q, after it landed, the rebase carries.
+        approve = self.approve_with(history, "")
+        approve[0]["body"] = self.approval_body(history, review_base=queued)
+        carried = self.land_rebased(history, head, comments=approve, queue=True)
+        self.assertEqual(carried.returncode, 0, carried.stderr)
+
+    def test_a_rebase_onto_a_landed_siblings_merge_does_not_carry(self) -> None:
+        # The approved head is built on a sibling and reverts it; the sibling
+        # lands by a merge commit and the head is rebased onto the base. Its
+        # old merge base is the sibling's own commit, off the first-parent
+        # history, on any base.
+        history = AbsorbedHistory(self.root / "repo", revert=True, base_edits_guard=False)
+        sibling = history.git("rev-parse", "sibling")
+        self.assertEqual(history.git("merge-base", history.approved, "main"), sibling)
+        head = history.rebase()
+        self.assertNotIn("authorized", history.git("show", f"{head}:guard.c"))
+        result = self.land_rebased(history, head)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"the merge base {sibling[:12]} of {history.approved[:12]}", result.stderr)
+        self.assertIn("is not on main's first-parent history", result.stderr)
 
     def carries(self) -> list[dict[str, Any]]:
         log = self.guards / "carries.jsonl"
@@ -4890,7 +4928,8 @@ class RebaseCarryRenames(unittest.TestCase):
                 mock.patch.object(guard, "run_real_gh_text", return_value="diff"), \
                 mock.patch.object(guard, "patch_id", return_value="5" * 40), \
                 mock.patch.object(guard, "tree_modes", return_value={"b.py": 0o100644}), \
-                mock.patch.object(guard, "required_not_run_in_full", return_value=None):
+                mock.patch.object(guard, "required_not_run_in_full", return_value=None), \
+                mock.patch.object(guard, "carry_merge_base_refusal", return_value=None):
             refusal, _ = guard.rebase_carry("o/r", "main", self.APPROVED, self.HEAD)
         return refusal
 
@@ -5045,6 +5084,18 @@ class CarryMirrorGit(unittest.TestCase):
         with mock.patch.dict(os.environ, {"SHIPYARD_CARRY_MIRROR_REMOTE": "off"}, clear=True):
             refusal = guard.carry_merge_base_refusal("a/b", "main", sha, [sha], sha, sha) or ""
             self.assertIn("is off", refusal)
+
+    def test_a_review_base_in_code_or_a_comment_records_nothing(self) -> None:
+        a, b = "a" * 40, "b" * 40
+        self.assertEqual(guard._REVIEW_BASE_LINE.findall(guard._outside_code_and_comments(
+            f"review-base: {a}\nverdict: APPROVE head:{b}")), [a])  # control
+        for body in (f"```\nreview-base: {a}\n```\nverdict: APPROVE head:{b}",
+                     f"~~~text\nreview-base: {a}\nverdict: APPROVE head:{b}",
+                     f"<!--\nreview-base: {a}\n-->\nverdict: APPROVE head:{b}",
+                     f"<!-- review-base: {a}\nverdict: APPROVE head:{b}"):
+            with self.subTest(body=body):
+                self.assertEqual(guard._REVIEW_BASE_LINE.findall(
+                    guard._outside_code_and_comments(body)), [])
 
     def test_a_carry_whose_merge_queue_cannot_be_read_is_refused(self) -> None:
         sha = "0" * 40
