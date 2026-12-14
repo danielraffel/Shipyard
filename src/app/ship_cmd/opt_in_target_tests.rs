@@ -549,7 +549,6 @@ esac
         .expect("exclude");
         let command = {
             use crate::app::cli::Cli;
-            use clap::Parser;
             Cli::try_parse_from(
                 [
                     "shipyard",
@@ -589,7 +588,6 @@ esac
 #[cfg(unix)]
 fn fixture_pr_invocation(refusal_flags: &[&str]) -> ShipInvocation {
     use crate::app::cli::{Cli, Command};
-    use clap::Parser;
 
     let cli = Cli::try_parse_from(
         ["shipyard", "pr"]
