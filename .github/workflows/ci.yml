@@ -126,6 +126,11 @@ jobs:
           git fetch --no-tags origin main:refs/remotes/origin/main
           cargo run --quiet --locked --bin shipyard -- pr-size --base main
 
+      - name: Verify generated changelog
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: scripts/verify-generated-changelog.sh
+
       - name: Check formatting
         run: cargo fmt --all --check
 
