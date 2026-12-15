@@ -1302,6 +1302,10 @@ the run's own commit, a step with no known limit and no green history is never
 cancelled, and a later pass re-runs a heal cancel whose re-run never happened
 only when heal's intent and accepted marker commit comments name that exact
 run id, attempt and nonce.
+When the current version's run is only waiting for the `release` concurrency group,
+heal also judges the in-progress release run of another tag that holds the group, by
+the same stall rule. With the variable set it cancels that run and does not re-run it
+(a newer release supersedes it); without it the heal run fails naming the blocker.
 The signing step refuses binaries whose SHA-256 differs from the build step's.
 The macOS release build runs in its own step, "Build release binaries under a
 hard time limit" (`scripts/release_build_guard.py`): cargo stops after
