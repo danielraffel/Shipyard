@@ -1202,15 +1202,28 @@ parent on the chain must be an ancestor of (or equal to) that newest one, or
 the carry refuses: a newest merge of an older base commit would pin both
 listings to that old commit and hide a head that dropped newer base content.
 
-Every merge base of the approved head and that newest merged parent must also
-lie on the parent's first-parent history, read with git from a blob-less
-mirror (`SHIPYARD_CARRY_MIRROR_DIR`, `SHIPYARD_CARRY_MIRROR_REMOTE`). A merge
-base reached through a merge's second parent (a sibling or stacked PR landing
-by a merge commit) moves the comparison past anything the PR did to that
-commit, so a PR that reverted an unlanded sibling would land the revert
-unreviewed. A check that cannot run refuses the carry; tests point the
-mirror at their own repository (`land` in the Python suite,
-`History::mirrored` in Rust).
+Every merged parent, and every merge base of the approved head and that newest
+merged parent, must also lie on the base branch's first-parent history, read
+from its tip with git from a blob-less mirror (`SHIPYARD_CARRY_MIRROR_DIR`,
+`SHIPYARD_CARRY_MIRROR_REMOTE`). Read it from the tip, never from a merged
+parent: the head's author picks the merged parents, and a sibling's own tip
+carries its own first-parent history. A merge base reached through a merge's
+second parent (a sibling or stacked PR landing by a merge commit) moves the
+comparison past anything the PR did to that commit, so a PR that reverted an
+unlanded sibling would land the revert unreviewed.
+
+A merge queue defeats the first-parent rule on its own: it lands a queued
+merge commit by a fast-forward, so a head built on a queued sibling's commit
+that reverts it passes once the queue lands. On a base with a merge queue the
+deciding approval must therefore carry `review-base: <sha>` (the
+`merge_base_commit` of the comparison the reviewer read), and no merge base
+may be newer than it; without the line the carry refuses there. Reviewers on
+Pulp and Vellum must emit it or every carry there needs a new verdict. The
+rebase carry runs the same check, since a refused merge carry falls through
+to it. The fetched tip must be the one the API reports, and an https fetch
+needs a GitHub App token (`ghs_`): run it under `ghapp`. A check that cannot
+run refuses the carry; tests point the mirror at their own repository (`land`
+in the Python suite, `History::mirrored` in Rust).
 
 Three guardrails bound every carry, in the guard and in `head_approval`:
 - **Excluded paths:** a PR touching `[auto_merge] carry_excluded_paths` never
