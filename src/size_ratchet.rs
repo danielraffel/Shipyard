@@ -50,17 +50,32 @@ pub fn run(
     out: &mut impl std::io::Write,
 ) -> Result<u8, String> {
     let (fork, head) = revisions(cwd, base)?;
-    let text = git(
-        cwd,
-        &["ls-tree", "--full-tree", "--name-only", &fork, CONFIG_PATH],
-    )?;
-    let text = if text.trim().is_empty() {
-        None
-    } else {
-        let bytes = git_raw(cwd, &["show", &format!("{fork}:{CONFIG_PATH}")])?;
-        Some(String::from_utf8(bytes).map_err(|_| format!("{CONFIG_PATH} is not valid UTF-8"))?)
-    };
+    let text = policy_text(cwd, &fork)?;
     run_with_config(cwd, &fork, &head, text.as_deref(), json, out)
+}
+
+/// The tracked policy at `fork`, read as the committed bytes: the blob id comes
+/// from the tree, and `cat-file` applies no attributes, textconv or filter, so a
+/// checkout cannot change what the TOML parser sees.
+fn policy_text(cwd: &Path, fork: &str) -> Result<Option<String>, String> {
+    let listing = git(cwd, &["ls-tree", "--full-tree", fork, "--", CONFIG_PATH])?;
+    let Some(line) = listing.lines().next() else {
+        return Ok(None);
+    };
+    let sha = match line
+        .split_once('\t')
+        .map(|(meta, _)| meta.split(' ').collect::<Vec<_>>())
+    {
+        Some(meta) if meta.len() == 3 && meta[1] == "blob" => meta[2],
+        _ => {
+            return Err(format!(
+                "{CONFIG_PATH} is not a regular file at the merge base"
+            ));
+        }
+    };
+    String::from_utf8(blob(cwd, sha)?)
+        .map(Some)
+        .map_err(|_| format!("{CONFIG_PATH} is not valid UTF-8"))
 }
 
 const NOT_OPTED_IN: &str = "no [size_ratchet] table at the merge base; nothing checked";
@@ -523,6 +538,38 @@ mod tests {
             "{output}"
         );
         assert_eq!(check(dir.path(), "[size_ratchet]\nlimit = 1000\n").0, 0);
+    }
+
+    /// 2252-r7-f1: the policy is read as committed, whatever the attributes and
+    /// textconv settings say, and a committed policy is applied end to end.
+    #[test]
+    fn the_tracked_policy_is_read_as_committed_bytes() {
+        let dir = scenario(
+            &[
+                (
+                    ".shipyard/config.toml",
+                    b"[size_ratchet]\nlimit = 100\n".to_vec(),
+                ),
+                (
+                    ".gitattributes",
+                    b".shipyard/config.toml diff=conv\n".to_vec(),
+                ),
+                ("a.txt", text(50)),
+            ],
+            &[("a.txt", text(150))],
+        );
+        git(
+            dir.path(),
+            &["config", "diff.conv.textconv", "echo [nothing]; true"],
+        );
+        let mut out = Vec::new();
+        let code = run(dir.path(), "base", false, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.contains("a.txt base=50 head=150 rule=crossed limit"),
+            "{out}"
+        );
     }
 
     /// 2252-r3-f5: a misspelt setting is refused.
