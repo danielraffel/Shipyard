@@ -3073,22 +3073,39 @@ fi
 # name from the App the rule binds. Every agent's ghapp posts as that App, so
 # ghapp refuses to write the review verdict's contexts at all: the steward
 # posts `review-verdict-local` through its own native gh, and the hosted
-# `review-verdict` comes from GitHub Actions. This stops such a post through
-# the wrapper's API surface. It does not stop a deliberate actor: `ghapp token`
-# still hands out the same App's installation token, and a process with it can
-# call GitHub directly; only a verdict App no agent holds closes that. The
-# request parser above already refuses the other ways to hide the field or
-# the route (a query string, an encoded or relative path, a short flag with
-# its value attached), and the stamper refuses the GraphQL check-run
-# mutations, since they are not on its allowlist.
-ghapp_verdict_contexts=" review-verdict review-verdict-local "
+# `review-verdict` comes from GitHub Actions.
+#
+# This stops an accidental or casual post through this wrapper. It does not
+# stop a deliberate actor, who can still:
+# - take the App's installation-wide token from `ghapp token`, or read the
+#   App key and token cache the agent's own user can read, and call GitHub
+#   directly;
+# - run an older wrapper that lacks this check (an earlier generation under
+#   ~/.local/share/shipyard/auth-generations, or an older scripts/ghapp).
+# Only a verdict App no agent holds closes that.
+#
+# What reaches this check, and what stops the rest:
+# - The request parser reads a short flag with its value attached (`-XPOST`,
+#   `-fcontext=...`), and this check sees its field.
+# - A route with an encoded or relative path or a query string makes the
+#   wrapper require the stamper's answer, and the stamper refuses it; the
+#   GraphQL check-run mutations are not on the stamper's allowlist.
+# - A status or check-run write whose fields come from a file or stdin
+#   (`--input`, `-F key=@file`) is refused here whatever its context, since
+#   the body is not read: such a write must carry its fields inline.
+# - A check-run PATCH without a `name` is allowed. That is safe while the
+#   review verdict is a commit status (which cannot be edited) or a check run
+#   of another App; it would need closing if this App ever posted the verdict
+#   as a check run.
+# The matching uses `nocasematch` in the check's own subshell, never an
+# external program whose failure would leave nothing to match.
 ghapp_verdict_status_refusal() {
-    local route field key value
+    local field key value
     [[ "${1:-}" == api ]] || return 0
     ghapp_parse_api_request "$@"
     [[ "$ghapp_api_write" == 1 ]] || return 0
-    route="$(/usr/bin/printf '%s' "$ghapp_route" | /usr/bin/tr '[:upper:]' '[:lower:]')"
-    [[ "$route" =~ (^|/)(statuses|check-runs)(/|$) ]] || return 0
+    shopt -s nocasematch
+    [[ "$ghapp_route" =~ (^|/)(statuses|check-runs)(/|$) ]] || return 0
     if [[ "$ghapp_api_mutable" == 1 || "$ghapp_api_uncertain" == 1 ]]; then
         echo "a status or check-run write must carry its fields inline (-f key=value)"
         return 1
@@ -3097,16 +3114,19 @@ ghapp_verdict_status_refusal() {
         key="${field%%=*}"
         [[ "$key" != "$field" ]] || continue
         key="${key%%\[*}"
-        key="$(/usr/bin/printf '%s' "$key" | /usr/bin/tr '[:upper:]' '[:lower:]')"
-        [[ "$key" == context || "$key" == name ]] || continue
+        case "$key" in
+            context|name) ;;
+            *) continue ;;
+        esac
         value="${field#*=}"
         value="${value#"${value%%[![:space:]]*}"}"
         value="${value%"${value##*[![:space:]]}"}"
-        value="$(/usr/bin/printf '%s' "$value" | /usr/bin/tr '[:upper:]' '[:lower:]')"
-        if [[ "$ghapp_verdict_contexts" == *" $value "* ]]; then
-            echo "the \`$value\` $key"
-            return 1
-        fi
+        case "$value" in
+            review-verdict|review-verdict-local)
+                echo "the \`$value\` $key"
+                return 1
+                ;;
+        esac
     done
     return 0
 }
