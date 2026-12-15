@@ -349,20 +349,58 @@ class StewardTickArchiveTests(unittest.TestCase):
         self.run_tick(SHIPYARD_STEWARD_COLD="off")
         self.assertEqual(self.visited(), ["acme/pulp", "acme/a", "acme/b", "acme/c"])
 
-    def parallel_stub(self, offers_flag):
-        """A steward stub that logs start/end and its --scoped-lock argument."""
+    # The installed binary's long help, as clap prints it: the option at a
+    # six-space indent on its own line, the description wrapped below it.
+    SCOPED_HELP = (
+        "Options:\n"
+        "      --apply\n"
+        "          Apply mutations\n"
+        "\n"
+        "      --scoped-lock\n"
+        "          Hold this repository's lock and a shared ledger hold\n"
+    )
+
+    def owner_fleet(self, slugs):
+        """A fleet of owner/name repos (names distinct: the clone is $clones/<name>)."""
+        base = self.home / ".local" / "share" / "shipyard-steward"
+        for slug in slugs:
+            name = slug.split("/", 1)[1]
+            (base / name).mkdir(exist_ok=True)
+            (base / name / ".git").mkdir(exist_ok=True)
+        (base / "fleet-repos.txt").write_text("".join(f"{s}\n" for s in slugs))
+
+    def parallel_stub(self, help_text=None, help_rc=0, hang_help=False, barrier=1, spend=0):
+        """A steward stub that logs start/end and its --scoped-lock argument.
+
+        Each pass waits (at most 10s) until `barrier` passes have started, so an
+        overlap is established by synchronization rather than by a sleep. With
+        `spend`, the pass then takes that many requests off the REST counter the
+        ghapp stub reports, as a real pass spends its budget while it runs.
+        """
         self.events = self.home / "events"
         self.events.write_text("")
-        help_text = "--scoped-lock" if offers_flag else "--apply"
+        self.rest = self.home / "rest"
+        if not self.rest.exists():
+            self.rest.write_text("1000\n")
+        ghapp = self.home / ".local" / "bin" / "ghapp"
+        ghapp.write_text(f"#!/bin/bash\nif [ \"$1\" = api ]; then cat '{self.rest}'; fi\n")
+        ghapp.chmod(0o755)
+        help_file = self.home / "help.txt"
+        help_file.write_text(self.SCOPED_HELP if help_text is None else help_text)
+        hang = "exec sleep 15\n" if hang_help else ""
         stub = self.home / ".local" / "bin" / "shipyard"
         stub.write_text(
             "#!/bin/bash\n"
             "if [ \"$1\" = --version ]; then echo 'shipyard 1.0'; exit 0; fi\n"
-            f"if [ \"$*\" = 'runner steward --help' ]; then echo '{help_text}'; exit 0; fi\n"
+            f"if [ \"$*\" = 'runner steward --help' ]; then {hang}cat '{help_file}'; exit {help_rc}; fi\n"
             "if [ \"$1 $2\" = 'runner steward' ]; then\n"
             "  scoped=no; for a in \"$@\"; do [ \"$a\" = --scoped-lock ] && scoped=yes; done\n"
             f"  echo \"start $4 scoped=$scoped\" >> '{self.events}'\n"
-            "  sleep 1\n"
+            "  for _ in $(seq 1 100); do\n"
+            f"    [ \"$(grep -c '^start' '{self.events}')\" -ge {barrier} ] && break\n"
+            "    sleep 0.1\n"
+            "  done\n"
+            f"  if [ {spend} -gt 0 ]; then r=$(cat '{self.rest}'); echo $((r - {spend})) > '{self.rest}'; fi\n"
             f"  echo \"end $4\" >> '{self.events}'\n"
             "fi\n"
             "printf '%s\\n' '{\"repos\":[]}'\n"
@@ -376,38 +414,119 @@ class StewardTickArchiveTests(unittest.TestCase):
             peak = max(peak, running)
         return peak
 
+    def summary(self):
+        return (self.log_dir / "summary.log").read_text()
+
     def test_the_tick_is_sequential_unless_parallel_is_on(self):
-        self.cadence_fleet(["a", "b", "c"], [], cold_listed=False)
-        self.parallel_stub(offers_flag=True)
+        self.owner_fleet(["acme/a", "zeta/b", "omni/c"])
+        self.parallel_stub()
         self.assertEqual(self.run_tick().returncode, 0)
         self.assertEqual(self.max_concurrent(), 1)
         self.assertNotIn("scoped=yes", self.events.read_text())
 
     def test_parallel_runs_two_scoped_passes_at_once(self):
-        self.cadence_fleet(["a", "b", "c", "d"], [], cold_listed=False)
-        self.parallel_stub(offers_flag=True)
+        self.owner_fleet(["acme/a", "zeta/b", "omni/c", "kilo/d"])
+        self.parallel_stub(barrier=2)
         result = self.run_tick(SHIPYARD_STEWARD_PARALLEL="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.max_concurrent(), 2)
         events = self.events.read_text()
         self.assertEqual(events.count("scoped=yes"), 4)
-        self.assertEqual(events.count("end acme/"), 4)
-        self.assertIn("parallel=on jobs=2", (self.log_dir / "summary.log").read_text())
+        self.assertEqual(events.count("end "), 4)
+        self.assertIn("parallel=on jobs=2", self.summary())
 
     def test_parallel_jobs_are_capped_at_three(self):
-        self.cadence_fleet(["a", "b", "c", "d", "e"], [], cold_listed=False)
-        self.parallel_stub(offers_flag=True)
+        self.owner_fleet(["acme/a", "zeta/b", "omni/c", "kilo/d", "lima/e"])
+        self.parallel_stub(barrier=3)
         self.run_tick(SHIPYARD_STEWARD_PARALLEL="1", SHIPYARD_STEWARD_PARALLEL_JOBS="9")
         self.assertEqual(self.max_concurrent(), 3)
 
-    def test_parallel_stays_sequential_on_a_binary_without_scoped_lock(self):
-        self.cadence_fleet(["a", "b", "c"], [], cold_listed=False)
-        self.parallel_stub(offers_flag=False)
+    def test_an_out_of_range_job_count_is_capped_before_it_is_logged(self):
+        self.owner_fleet(["acme/a", "zeta/b"])
+        self.parallel_stub()
+        self.run_tick(SHIPYARD_STEWARD_PARALLEL="1",
+                      SHIPYARD_STEWARD_PARALLEL_JOBS="99999999999999999999999")
+        self.assertIn("parallel=on jobs=3", self.summary())
+
+    # 2267-r1-f1: one installation's REST budget is read before a pass and
+    # spent during it. Two passes on one owner must not both read 301.
+    def test_passes_on_one_installation_never_overlap(self):
+        self.owner_fleet(["acme/a", "acme/b"])
+        self.rest = self.home / "rest"
+        self.rest.write_text("301\n")
+        self.parallel_stub(barrier=2, spend=2)
+        result = self.run_tick(SHIPYARD_STEWARD_PARALLEL="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.max_concurrent(), 1)
+        self.assertEqual(self.events.read_text().count("start "), 1)
+        self.assertIn("acme/b skipped=rest_exhausted remaining=299", self.summary())
+
+    def test_a_blocked_owner_does_not_stall_other_installations(self):
+        self.owner_fleet(["acme/a", "acme/b", "zeta/c"])
+        self.parallel_stub(barrier=2)
         self.run_tick(SHIPYARD_STEWARD_PARALLEL="1")
+        lines = self.events.read_text().splitlines()
+        self.assertEqual(self.max_concurrent(), 2)
+        # zeta/c starts beside acme/a; acme/b waits for acme/a to finish.
+        self.assertLess(lines.index("start zeta/c scoped=yes"), lines.index("end acme/a"))
+        self.assertLess(lines.index("end acme/a"), lines.index("start acme/b scoped=yes"))
+
+    def test_a_worker_that_dies_is_logged(self):
+        self.owner_fleet(["acme/a", "zeta/b"])
+        self.parallel_stub()
+        jq = self.home / ".local" / "bin" / "jq"
+        # The summary step crashes the worker for acme/a only.
+        jq.write_text(f"#!/bin/bash\ncase \"$*\" in *acme_a*) kill -9 $PPID ;; esac\nexec /usr/bin/jq \"$@\"\n")
+        jq.chmod(0o755)
+        self.run_tick(SHIPYARD_STEWARD_PARALLEL="1")
+        self.assertRegex(self.summary(), r"acme/a worker exited rc=\d+")
+
+    # 2267-r1-f2: scoped-lock capability detection.
+    def assert_sequential(self, reason):
         self.assertEqual(self.max_concurrent(), 1)
         self.assertNotIn("scoped=yes", self.events.read_text())
-        self.assertIn("parallel=off reason=binary_lacks_scoped_lock",
-                      (self.log_dir / "summary.log").read_text())
+        self.assertIn(f"parallel=off reason={reason}", self.summary())
+
+    def test_parallel_stays_sequential_on_a_binary_without_scoped_lock(self):
+        self.owner_fleet(["acme/a", "zeta/b", "omni/c"])
+        self.parallel_stub(help_text="Options:\n      --apply\n          Apply mutations\n")
+        self.run_tick(SHIPYARD_STEWARD_PARALLEL="1")
+        self.assert_sequential("binary_lacks_scoped_lock")
+
+    def test_a_longer_option_name_is_not_scoped_lock(self):
+        self.owner_fleet(["acme/a", "zeta/b"])
+        self.parallel_stub(help_text="Options:\n      --scoped-lock-v2\n          A different flag\n")
+        self.run_tick(SHIPYARD_STEWARD_PARALLEL="1")
+        self.assert_sequential("binary_lacks_scoped_lock")
+
+    def test_a_description_that_mentions_the_flag_is_not_an_offer(self):
+        self.owner_fleet(["acme/a", "zeta/b"])
+        self.parallel_stub(help_text=(
+            "Options:\n      --apply\n"
+            "          Apply mutations. A later release adds --scoped-lock\n"
+            "          --scoped-lock\n"
+            "  -s --scoped-lock is not offered here\n"
+        ))
+        self.run_tick(SHIPYARD_STEWARD_PARALLEL="1")
+        self.assert_sequential("binary_lacks_scoped_lock")
+
+    def test_a_failing_help_probe_keeps_the_tick_sequential(self):
+        self.owner_fleet(["acme/a", "zeta/b"])
+        self.parallel_stub(help_rc=1)
+        self.run_tick(SHIPYARD_STEWARD_PARALLEL="1")
+        self.assert_sequential("probe_failed")
+
+    def test_a_hung_help_probe_is_bounded(self):
+        self.owner_fleet(["acme/a", "zeta/b"])
+        self.parallel_stub(hang_help=True)
+        # A timeout that enforces its duration (the suite's stub ignores it).
+        timeout = self.home / ".local" / "bin" / "timeout"
+        timeout.write_text("#!/bin/bash\nexec /usr/bin/perl -e 'alarm shift; exec @ARGV' \"$@\"\n")
+        timeout.chmod(0o755)
+        t0 = time.monotonic()
+        self.run_tick(SHIPYARD_STEWARD_PARALLEL="1", SHIPYARD_STEWARD_PROBE_TIMEOUT_S="2")
+        self.assertLess(time.monotonic() - t0, 12)
+        self.assert_sequential("probe_failed")
 
     def test_a_read_error_is_read_deferred_not_a_refusal(self):
         self.steward_prints([self.POLICY, self.READ], rc=1)
