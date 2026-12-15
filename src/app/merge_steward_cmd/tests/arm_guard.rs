@@ -56,6 +56,7 @@ struct Outcome {
     error: Option<String>,
     calls: String,
     ledger: Vec<Value>,
+    handoffs: usize,
 }
 
 fn enqueue(comments: &str) -> Outcome {
@@ -87,6 +88,7 @@ fn enqueue_with_base_proof(comments: &str, base_proof: &str) -> Outcome {
         mutation,
         error,
         calls: fs::read_to_string(temp.path().join("calls")).unwrap_or_default(),
+        handoffs: ledger.terminal_handoffs.len(),
         ledger: fs::read_to_string(&arms)
             .unwrap_or_default()
             .lines()
@@ -164,6 +166,10 @@ fn steward_defers_when_githubs_clean_merge_against_the_base_is_stale() {
         "{}",
         outcome.calls
     );
+    assert_eq!(
+        outcome.handoffs, 0,
+        "a deferred admission must not leave a terminal continuation pending"
+    );
 }
 
 #[test]
@@ -175,5 +181,9 @@ fn steward_defers_when_live_base_mergeability_reports_a_conflict() {
         !outcome.calls.contains("enqueuePullRequest"),
         "{}",
         outcome.calls
+    );
+    assert_eq!(
+        outcome.handoffs, 0,
+        "a deferred admission must not leave a terminal continuation pending"
     );
 }
