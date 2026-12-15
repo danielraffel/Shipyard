@@ -5257,6 +5257,28 @@ class CarryMirrorGit(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertIsNone(guard.trailer_review_base(body))
 
+    def test_a_verdict_in_the_layout_the_reviewer_posts_records_its_review_base(self) -> None:
+        # The comment as the standing reviewer's brief has it posted: the
+        # review model stamp above the signature, the review base below
+        # `reviewer:`, the identity and session stamps ghapp adds, and the
+        # verdict line last.
+        a, b = "a" * 40, "b" * 40
+        posted = ("Walked every changed file. No blocking defects found.\n\n"
+                  "<!-- hold-findings-v1: W10= -->\n\n"
+                  "<!-- review-model-v1: provider=codex model=default effort=high -->\n"
+                  "reviewer: infra-review2\n"
+                  "session: infra-review2 (team-lead team, agent infra-review2, host m3)\n"
+                  f"review-base: {a}\n"
+                  "<!-- shipyard-identity: agent=infra-review2 session=s host=h provider=codex -->\n"
+                  "<!-- session: h/s agent: infra-review2 -->\n"
+                  f"verdict: APPROVE head:{b}\n")
+        self.assertEqual(guard.trailer_review_base(posted), a)
+        # Control: the same comment with the line above the closing lines, as
+        # the brief once placed it, records no base, so a carry refuses.
+        above = posted.replace(f"review-base: {a}\n", "").replace(
+            "<!-- review-model-v1", f"review-base: {a}\n<!-- review-model-v1")
+        self.assertIsNone(guard.trailer_review_base(above))
+
     def test_the_carry_check_never_reads_the_merge_queue(self) -> None:
         # The review base is required on every base, so no merge-queue answer,
         # unreadable or not, changes the outcome.
