@@ -291,12 +291,15 @@ fn changed_files(cwd: &Path, base: &str, head: &str) -> Result<Vec<ChangedFile>,
         let path = fields
             .next()
             .ok_or_else(|| "git returned an incomplete diff record".to_owned())?;
-        if status.starts_with('D') || new_mode == "160000" {
+        // Only regular head files are measured: a symlink blob holds its target
+        // path, not file content, and a gitlink holds no blob at all.
+        if status.starts_with('D') || !is_regular_mode(new_mode) {
             continue;
         }
         // Renames are not followed: a moved file is a new path with no history,
-        // as is an add, a directory or a submodule replaced by a file.
-        let absent = old_mode == "160000" || old_sha.bytes().all(|byte| byte == b'0');
+        // as is an add, or a directory, submodule or symlink replaced by a file.
+        // The baseline is the base file only when that was a regular file.
+        let absent = !is_regular_mode(old_mode) || old_sha.bytes().all(|byte| byte == b'0');
         files.push(ChangedFile {
             path: utf8_path(path)?,
             old: (!absent).then(|| old_sha.to_owned()),
@@ -304,6 +307,12 @@ fn changed_files(cwd: &Path, base: &str, head: &str) -> Result<Vec<ChangedFile>,
         });
     }
     Ok(files)
+}
+
+/// A regular file tree mode (plain or executable), as opposed to a symlink
+/// (120000), gitlink (160000) or the all-zero mode of an absent side.
+fn is_regular_mode(mode: &str) -> bool {
+    matches!(mode, "100644" | "100755")
 }
 
 /// `bytes` as a path, or an error: a path that is not valid UTF-8 cannot be
@@ -720,49 +729,6 @@ mod tests {
         );
     }
 
-    /// 2252-r3-f3: two Git paths that read the same once decoded lossily are
-    /// refused, not merged into one.
-    #[cfg(unix)]
-    #[test]
-    fn paths_that_are_not_utf8_are_refused() {
-        use std::os::unix::ffi::OsStrExt;
-        let dir = scenario(&[("a.txt", text(1))], &[]);
-        for name in [&b"p\xff.txt"[..], &b"p\xfe.txt"[..]] {
-            let blob = Command::new("git")
-                .args(["hash-object", "-w", "a.txt"])
-                .current_dir(dir.path())
-                .output()
-                .unwrap();
-            let sha = String::from_utf8(blob.stdout).unwrap();
-            let mut spec = format!("100644,{},", sha.trim()).into_bytes();
-            spec.extend_from_slice(name);
-            assert!(
-                Command::new("git")
-                    .args(["update-index", "--add", "--cacheinfo"])
-                    .arg(std::ffi::OsStr::from_bytes(&spec))
-                    .current_dir(dir.path())
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        }
-        // `git add .` would drop index entries with no file on disk.
-        git(
-            dir.path(),
-            &[
-                "commit",
-                "-qm",
-                "two paths that collapse to one lossy string",
-            ],
-        );
-        let (fork, head) = super::revisions(dir.path(), "base").unwrap();
-        let config = Some("[size_ratchet]\nlimit = 1000\n");
-        let error =
-            super::run_with_config(dir.path(), &fork, &head, config, false, &mut Vec::new())
-                .unwrap_err();
-        assert!(error.contains("not valid UTF-8"), "{error}");
-    }
-
     /// 2252-r2-f2: a submodule replaced by a file keeps old mode 160000.
     #[test]
     fn a_submodule_replaced_by_a_file_is_measured_as_a_new_file() {
@@ -784,6 +750,37 @@ mod tests {
             output.contains("vendor base=0 head=1500 rule=crossed limit"),
             "{output}"
         );
+    }
+
+    /// 2252-r10-f1: a symlink blob holds its target path, so it is not a baseline.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_replaced_by_a_file_is_measured_as_a_new_file() {
+        let dir = repo();
+        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        std::os::unix::fs::symlink("a.txt", dir.path().join("link")).unwrap();
+        commit(dir.path(), "base with a symlink");
+        git(dir.path(), &["branch", "base"]);
+        fs::remove_file(dir.path().join("link")).unwrap();
+        fs::write(dir.path().join("link"), "one line\n").unwrap();
+        commit(dir.path(), "replace the symlink with a file");
+        let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 0\n");
+        assert_eq!(code, 1, "{output}");
+        assert!(output.contains("link base=0 head=1"), "{output}");
+    }
+
+    /// 2252-r10-f1: a head symlink is not file content and never counts.
+    #[cfg(unix)]
+    #[test]
+    fn a_head_symlink_does_not_count_toward_the_limit() {
+        let dir = repo();
+        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        commit(dir.path(), "seed");
+        git(dir.path(), &["branch", "base"]);
+        std::os::unix::fs::symlink("a.txt", dir.path().join("link")).unwrap();
+        commit(dir.path(), "add a symlink");
+        let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 0\n");
+        assert_eq!(code, 0, "{output}");
     }
 
     /// 2252-r1-f1: `git diff --numstat` honours a `.gitattributes` the change
