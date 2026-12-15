@@ -108,13 +108,17 @@ reason = "tracked decomposition plan"
 
 The settings are read from the merge base, so a pull request cannot raise its
 own limit, and a repository with no `[size_ratchet]` table there has not opted
-in: the gate passes and says nothing was checked. The default limit is 1000
+in: the gate passes and says nothing was checked (with `--json`, one document with
+`"opted_in": false`, no findings and the reason). The default limit is 1000
 lines and the default growth allowance is zero.
 Crossing the limit or growing an already-over-limit file fails. A shrink passes
 and prints a hint to lower its ceiling. An exception is a reviewed path and
 reason in repository configuration. A port hook receives the path as its first
-argument and exempts a file only when it exits zero. The command prints one
-finding per line with a ready-to-copy `[[size_ratchet.exceptions]]` entry.
+argument and exempts a file only when it exits zero. An exception's `max_loc`
+binds even when it is below the limit. Binary is decided from the file's
+content (a NUL byte in its first 8000 bytes), never from `.gitattributes`. Each
+finding is followed by a labelled hint with a copyable
+`[[size_ratchet.exceptions]]` block (write the real reason before using it).
 
 Add the command to a repository's `[validation]` command when opting in. Keep
 the table out of repositories that are still in the canary phase.

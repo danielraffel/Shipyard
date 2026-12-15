@@ -74,6 +74,8 @@ pub fn run(
     run_with_config(cwd, &fork, text.as_deref(), json, out)
 }
 
+const NOT_OPTED_IN: &str = "no [size_ratchet] table at the merge base; nothing checked";
+
 fn merge_base(cwd: &Path, base: &str) -> Result<String, String> {
     git(cwd, &["merge-base", base, "HEAD"])
         .map(|fork| fork.trim().to_owned())
@@ -88,11 +90,22 @@ fn run_with_config(
     out: &mut impl std::io::Write,
 ) -> Result<u8, String> {
     let Some(config) = read_config(config_text)? else {
-        writeln!(
-            out,
-            "size-ratchet: no [size_ratchet] table at the merge base; nothing checked"
-        )
-        .map_err(|e| e.to_string())?;
+        if json {
+            writeln!(
+                out,
+                "{}",
+                serde_json::json!({
+                    "checked": 0,
+                    "findings": [],
+                    "hints": [],
+                    "opted_in": false,
+                    "reason": NOT_OPTED_IN,
+                })
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            writeln!(out, "size-ratchet: {NOT_OPTED_IN}").map_err(|e| e.to_string())?;
+        }
         return Ok(0);
     };
     let fork = fork.to_owned();
@@ -107,34 +120,34 @@ fn run_with_config(
     let mut hints = Vec::new();
 
     for changed in files {
-        if !matches_patterns(&changed.path, &include, &exclude)
-            || is_binary(cwd, &fork, &changed.path)?
-        {
+        if !matches_patterns(&changed.path, &include, &exclude) {
+            continue;
+        }
+        let head = blob_at(cwd, "HEAD", &changed.path)?;
+        let base = blob_at(
+            cwd,
+            &fork,
+            changed.source.as_deref().unwrap_or(&changed.path),
+        )?;
+        if has_nul(&head) || has_nul(&base) {
             continue;
         }
         let file = Measured {
-            base_lines: count_at(
-                cwd,
-                &fork,
-                changed.source.as_deref().unwrap_or(&changed.path),
-            )?,
-            head_lines: count_at(cwd, "HEAD", &changed.path)?,
+            base_lines: line_count(&base),
+            head_lines: line_count(&head),
             path: changed.path,
         };
         checked += 1;
         let exception = exceptions.iter().find(|item| item.path == file.path);
-        if exception.is_some_and(|item| file.head_lines <= item.max_loc) {
-            continue;
-        }
-        let rule = if exception.is_some() && file.head_lines > limit {
-            // The reviewed ceiling is absolute: the growth allowance does not raise it.
-            Some("over exception ceiling")
-        } else if file.base_lines <= limit && file.head_lines > limit {
-            Some("crossed limit")
-        } else if file.base_lines > limit && file.head_lines > file.base_lines + growth {
-            Some("grew over limit")
-        } else {
-            None
+        let rule = match exception {
+            // The reviewed ceiling is absolute, below the limit as well as
+            // above it: neither the limit nor the growth allowance raises it.
+            Some(item) if file.head_lines > item.max_loc => Some("over exception ceiling"),
+            None if file.base_lines <= limit && file.head_lines > limit => Some("crossed limit"),
+            None if file.base_lines > limit && file.head_lines > file.base_lines + growth => {
+                Some("grew over limit")
+            }
+            Some(_) | None => None,
         };
         match rule {
             // The port hook only runs for a file that would otherwise fail.
@@ -177,7 +190,12 @@ fn run_with_config(
             .map_err(|e| e.to_string())?;
             writeln!(
                 out,
-                "allow: [[size_ratchet.exceptions]] path = {} max_loc = {} reason = \"reviewed reason\"",
+                "hint: to record a reviewed ceiling, add this to {CONFIG_PATH} on the base branch \
+                 (replace an existing entry for the path; write the real reason):\n\
+                 [[size_ratchet.exceptions]]\n\
+                 path = {}\n\
+                 max_loc = {}\n\
+                 reason = \"reviewed reason\"",
                 toml_string(&file.path),
                 file.head_lines
             )
@@ -267,51 +285,52 @@ fn changed_files(cwd: &Path, base: &str) -> Result<Vec<ChangedFile>, String> {
     Ok(files)
 }
 
-fn is_binary(cwd: &Path, base: &str, path: &str) -> Result<bool, String> {
-    let numstat = git(
-        cwd,
-        &[
-            "diff",
-            "--numstat",
-            base,
-            "HEAD",
-            "--",
-            &format!(":(top,literal){path}"),
-        ],
-    )?;
-    Ok(numstat
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .starts_with("-\t-"))
-}
-
-fn count_at(cwd: &Path, rev: &str, path: &str) -> Result<usize, String> {
-    // A path absent at `rev` counts as zero lines; any other git failure is an error.
-    if git(
-        cwd,
-        &[
-            "ls-tree",
-            "--name-only",
-            rev,
-            "--",
-            &format!(":(top,literal){path}"),
-        ],
-    )?
-    .trim()
-    .is_empty()
-    {
-        return Ok(0);
+/// The blob at `rev:path` as stored, or empty when the path is absent at `rev`.
+///
+/// Read with `cat-file`, which applies no `.gitattributes` (no `binary`,
+/// `-diff`, text conversion or filter), so a change cannot reclassify its own
+/// files. Any git failure other than an absent path is an error.
+fn blob_at(cwd: &Path, rev: &str, path: &str) -> Result<Vec<u8>, String> {
+    let spec = format!("{rev}:{path}");
+    let exists = Command::new("git")
+        .args(["cat-file", "-e", &spec])
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !exists.status.success() {
+        let tree = git(
+            cwd,
+            &[
+                "ls-tree",
+                "--name-only",
+                rev,
+                "--",
+                &format!(":(top,literal){path}"),
+            ],
+        )?;
+        if tree.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(String::from_utf8_lossy(&exists.stderr).trim().to_owned());
     }
     let output = Command::new("git")
-        .args(["show", &format!("{rev}:{path}")])
+        .args(["cat-file", "blob", &spec])
         .current_dir(cwd)
         .output()
         .map_err(|e| e.to_string())?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
     }
-    Ok(String::from_utf8_lossy(&output.stdout).lines().count())
+    Ok(output.stdout)
+}
+
+/// Git's own binary test: a NUL byte in the first 8000 bytes of the content.
+fn has_nul(bytes: &[u8]) -> bool {
+    bytes.iter().take(8000).any(|byte| *byte == 0)
+}
+
+fn line_count(bytes: &[u8]) -> usize {
+    String::from_utf8_lossy(bytes).lines().count()
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
@@ -611,11 +630,23 @@ mod tests {
         commit(dir.path(), "odd name");
         let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
         assert_eq!(code, 1);
-        let line = output.lines().find(|l| l.starts_with("allow:")).unwrap();
-        let entry = line.split("]] ").nth(1).unwrap();
-        let (path, _) = entry.split_once(" max_loc").unwrap();
-        let parsed: toml::Table = path.parse().expect("the printed path is valid TOML");
-        assert_eq!(parsed["path"].as_str(), Some("q\"x.txt"));
+        let start = output
+            .lines()
+            .position(|l| l == "[[size_ratchet.exceptions]]")
+            .expect("the hint prints the exception table header on its own line");
+        let block: Vec<&str> = output.lines().skip(start).take(4).collect();
+        let parsed: toml::Table = block
+            .join("\n")
+            .parse()
+            .expect("the printed block is valid, copyable TOML");
+        let entry = &parsed["size_ratchet"]["exceptions"][0];
+        assert_eq!(entry["path"].as_str(), Some("q\"x.txt"));
+        assert_eq!(entry["max_loc"].as_integer(), Some(1001));
+        assert!(entry["reason"].as_str().is_some());
+        assert!(
+            output.contains("hint: to record a reviewed ceiling"),
+            "{output}"
+        );
     }
 
     #[test]
@@ -630,6 +661,82 @@ mod tests {
         let (code, output) = check(dir.path(), config);
         assert_eq!(code, 1, "{output}");
         assert!(output.contains("rule=over exception ceiling"), "{output}");
+    }
+
+    /// 2252-r1-f1: `git diff --numstat` honours a `.gitattributes` the change
+    /// itself adds, so marking a text file binary skipped it.
+    #[test]
+    fn a_planted_gitattributes_cannot_make_a_text_file_binary() {
+        let dir = repo();
+        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        commit(dir.path(), "base");
+        git(dir.path(), &["branch", "base"]);
+        fs::write(dir.path().join(".gitattributes"), "*.txt binary -diff\n").unwrap();
+        fs::write(dir.path().join("a.txt"), big(1500)).unwrap();
+        commit(dir.path(), "mark the file binary and cross the limit");
+        let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
+        assert_eq!(code, 1, "{output}");
+        assert!(
+            output.contains("a.txt base=1 head=1500 rule=crossed limit"),
+            "{output}"
+        );
+    }
+
+    /// A file whose content really is binary is still skipped.
+    #[test]
+    fn content_with_a_nul_byte_is_binary_whatever_the_attributes_say() {
+        let dir = repo();
+        fs::write(dir.path().join("b.dat"), [0u8, 1, 2]).unwrap();
+        commit(dir.path(), "base");
+        git(dir.path(), &["branch", "base"]);
+        fs::write(dir.path().join(".gitattributes"), "*.dat text\n").unwrap();
+        let mut bytes = vec![0u8];
+        bytes.extend(big(1500).into_bytes());
+        fs::write(dir.path().join("b.dat"), bytes).unwrap();
+        commit(dir.path(), "binary content forced to text");
+        let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
+        assert_eq!(code, 0, "{output}");
+    }
+
+    /// 2252-r1-f2: a ceiling below the global limit binds too.
+    #[test]
+    fn an_exception_ceiling_below_the_limit_is_enforced() {
+        let dir = repo();
+        fs::write(dir.path().join("m.txt"), big(100)).unwrap();
+        commit(dir.path(), "base");
+        git(dir.path(), &["branch", "base"]);
+        fs::write(dir.path().join("m.txt"), big(300)).unwrap();
+        commit(
+            dir.path(),
+            "grow past the reviewed ceiling, under the limit",
+        );
+        let config = "[size_ratchet]\nlimit = 1000\nexceptions = [{ path = \"m.txt\", max_loc = 200, reason = \"reviewed\" }]\n";
+        let (code, output) = check(dir.path(), config);
+        assert_eq!(code, 1, "{output}");
+        assert!(output.contains("rule=over exception ceiling"), "{output}");
+        let within = "[size_ratchet]\nlimit = 1000\nexceptions = [{ path = \"m.txt\", max_loc = 300, reason = \"reviewed\" }]\n";
+        assert_eq!(check(dir.path(), within).0, 0);
+    }
+
+    /// 2252-r1-f3: `--json` always prints one JSON document.
+    #[test]
+    fn json_without_the_table_prints_the_structured_opt_out() {
+        let dir = repo();
+        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        commit(dir.path(), "base");
+        git(dir.path(), &["branch", "base"]);
+        fs::write(dir.path().join("a.txt"), big(1500)).unwrap();
+        commit(dir.path(), "large");
+        let fork = super::merge_base(dir.path(), "base").unwrap();
+        let mut bytes = Vec::new();
+        let code = super::run_with_config(dir.path(), &fork, None, true, &mut bytes).unwrap();
+        assert_eq!(code, 0);
+        let value: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("the opt-out is one JSON document");
+        assert_eq!(value["opted_in"], false);
+        assert_eq!(value["checked"], 0);
+        assert!(value["findings"].as_array().unwrap().is_empty());
+        assert!(value["reason"].as_str().unwrap().contains("[size_ratchet]"));
     }
 
     #[test]

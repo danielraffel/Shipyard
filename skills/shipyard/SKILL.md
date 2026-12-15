@@ -12,8 +12,11 @@ stage when a project wants a hard line-count boundary. Configure it in the
 tracked `.shipyard/config.toml` under `[size_ratchet]` with `limit`, `growth`,
 `include`, `exclude`, reviewed `[[size_ratchet.exceptions]]` entries, and an
 optional `port_hook`. The gate compares physical lines in changed text files,
-ignores binary and deleted files, and fails on a new crossing or growth above
-the allowance. It prints the exact exception line for every finding. A port
+ignores binary (judged from content, never `.gitattributes`) and deleted files,
+and fails on a new crossing or growth above the allowance; an exception's
+`max_loc` is enforced even below the limit. It prints a hint with a copyable
+exception block for every finding; `--json` always prints one document,
+including `"opted_in": false` when the table is absent. A port
 hook gets the path as its first argument and only exit status zero exempts it.
 
 The read-only `shipyard flow owners --alerts PATH --owners PATH` report folds
