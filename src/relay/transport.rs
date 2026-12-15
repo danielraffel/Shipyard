@@ -135,20 +135,16 @@ impl CmuxRunner for ProcessRunner {
             }
         };
         match result {
-            Ok(output) => {
-                let ok = output.status.success();
-                // A successful resolver's stdout is the target; its stderr is noise.
-                let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-                if !ok {
-                    text.push_str(&String::from_utf8_lossy(&output.stderr));
-                }
-                CmuxResult {
-                    ok,
-                    deadline_before_launch: false,
-                    failed_before_launch: false,
-                    output: text,
-                }
-            }
+            Ok(output) => CmuxResult {
+                ok: output.status.success(),
+                deadline_before_launch: false,
+                failed_before_launch: false,
+                output: format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+            },
             Err(error) => CmuxResult {
                 ok: false,
                 deadline_before_launch: matches!(
@@ -204,16 +200,20 @@ impl CmuxRunner for ProcessRunner {
             deadline,
             format!("role resolver on {}", route.name),
         ) {
-            Ok(output) => CmuxResult {
-                ok: output.status.success(),
-                deadline_before_launch: false,
-                failed_before_launch: false,
-                output: format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-            },
+            Ok(output) => {
+                let ok = output.status.success();
+                // A successful resolver's stdout is the target; its stderr is noise.
+                let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+                if !ok {
+                    text.push_str(&String::from_utf8_lossy(&output.stderr));
+                }
+                CmuxResult {
+                    ok,
+                    deadline_before_launch: false,
+                    failed_before_launch: false,
+                    output: text,
+                }
+            }
             Err(error) => CmuxResult {
                 ok: false,
                 deadline_before_launch: matches!(
