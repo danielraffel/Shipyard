@@ -226,24 +226,29 @@ fn matches_patterns(path: &str, include: &[Pattern], exclude: &[Pattern]) -> boo
         && !exclude.iter().any(|pattern| pattern.matches(path))
 }
 
+/// The one raw-diff invocation. `--ignore-submodules=none` overrides any
+/// `diff.ignoreSubmodules` or `submodule.<name>.ignore` setting at the
+/// enumeration boundary, so a gitlink replaced by a file is always listed.
+const DIFF_FLAGS: &[&str] = &[
+    "diff",
+    "--raw",
+    "--no-abbrev",
+    "--ignore-submodules=none",
+    "-z",
+    "-M",
+    "--no-relative",
+];
+
 /// The non-deleted, non-submodule paths changed since `base`, with their blob ids.
 fn changed_files(cwd: &Path, base: &str, head: &str) -> Result<Vec<ChangedFile>, String> {
     // `--no-relative` makes the listing repository-wide whatever `diff.relative`
     // says, and paths stay the root-relative names every blob read uses.
-    let output = git_raw(
-        cwd,
-        &[
-            "diff",
-            "--raw",
-            "--no-abbrev",
-            "-z",
-            "-M",
-            "--no-relative",
-            base,
-            head,
-            "--",
-        ],
-    )?;
+    let args = DIFF_FLAGS
+        .iter()
+        .copied()
+        .chain([base, head, "--"])
+        .collect::<Vec<_>>();
+    let output = git_raw(cwd, &args)?;
     let mut fields = output
         .split(|byte| *byte == 0)
         .filter(|field| !field.is_empty());
@@ -491,6 +496,33 @@ mod tests {
         let (code, output) = check(dir.path(), config);
         assert_eq!(code, 0, "{output}");
         assert!(output.contains("checked 1 changed text files"), "{output}");
+    }
+
+    /// 2252-r2-f2: the enumeration overrides every submodule ignore setting. The
+    /// behaviour cannot be told apart on every Git version, so the invocation
+    /// itself is pinned.
+    #[test]
+    fn the_enumeration_overrides_submodule_ignore_settings() {
+        assert!(super::DIFF_FLAGS.contains(&"--ignore-submodules=none"));
+    }
+
+    /// A custom include and a nondefault limit committed at the base decide the result.
+    #[test]
+    fn a_custom_include_and_a_nondefault_limit_control_the_result() {
+        let dir = scenario(
+            &[("src/a.txt", text(50)), ("other/b.txt", text(50))],
+            &[("src/a.txt", text(150)), ("other/b.txt", text(150))],
+        );
+        let (code, output) = check(
+            dir.path(),
+            "[size_ratchet]\nlimit = 100\ninclude = [\"src/**\"]\n",
+        );
+        assert_eq!(code, 1, "{output}");
+        assert!(
+            output.contains("src/a.txt") && !output.contains("other/b.txt"),
+            "{output}"
+        );
+        assert_eq!(check(dir.path(), "[size_ratchet]\nlimit = 1000\n").0, 0);
     }
 
     /// 2252-r3-f5: a misspelt setting is refused.
