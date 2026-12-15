@@ -287,3 +287,64 @@ fn only_a_real_generated_marker_excludes_a_file() {
     assert!(!has_generated_marker("let s = \"@generated\";\n"));
     assert!(!has_generated_marker("x\ny\nz\n// @generated\n"));
 }
+
+/// The block of this repository's own `.shipyard/config.toml` that declares its
+/// release changelog generated.
+fn shipped_changelog_declaration() -> String {
+    let config = include_str!("../../../.shipyard/config.toml");
+    let start = config
+        .find("[[review.generated_paths]]")
+        .expect("the repository declares CHANGELOG.md generated");
+    let end = config[start..]
+        .find("\n[")
+        .map_or(config.len(), |offset| start + offset + 1);
+    let end = config[start..]
+        .match_indices("\n[")
+        .map(|(offset, _)| start + offset + 1)
+        .find(|&position| !config[position..].starts_with("[[review.generated_paths]]"))
+        .unwrap_or(end);
+    config[start..end].to_owned()
+}
+
+/// A repository whose base holds the changelog and every proof input the
+/// shipped declaration names, with the changelog then regenerated (1,307 lines
+/// added, as the release bot's v0.513.0 pull request did).
+fn regenerated_changelog(declarations: &str) -> Repo {
+    let repo = Repo::new(declarations, false);
+    repo.git(&["checkout", "-q", "main"]);
+    for path in [
+        "CHANGELOG.md",
+        "scripts/verify-generated-changelog.sh",
+        "src/app/changelog_cmd.rs",
+        "src/changelog.rs",
+    ] {
+        repo.write(path, "old\n");
+    }
+    repo.commit();
+    repo.git(&["push", "-q", "origin", "main"]);
+    repo.git(&["fetch", "-q", "origin", "main"]);
+    repo.git(&["checkout", "-q", "-B", "change", "main"]);
+    repo.write("CHANGELOG.md", &"## entry\n".repeat(1_307));
+    repo.commit();
+    repo
+}
+
+#[test]
+fn the_shipped_config_lets_a_regenerated_changelog_through_the_size_guard() {
+    let repo = regenerated_changelog(&shipped_changelog_declaration());
+    let count = repo.measure();
+    assert!(count.lines < 20, "{}", count.lines);
+    assert!(
+        check_pr_size(&repo.config, repo.dir.path(), "main", None).is_ok(),
+        "{}",
+        count.lines
+    );
+}
+
+#[test]
+fn without_the_declaration_the_same_regenerated_changelog_is_refused() {
+    let repo = regenerated_changelog("");
+    let count = repo.measure();
+    assert!(count.lines > 1_300, "{}", count.lines);
+    assert!(check_pr_size(&repo.config, repo.dir.path(), "main", None).is_err());
+}
