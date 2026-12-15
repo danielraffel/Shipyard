@@ -362,6 +362,15 @@ pub fn is_review_refusal(message: &str) -> bool {
     is_refusal(message) && message.contains("refusing to arm or merge")
 }
 
+/// Whether `message` is the guard refusing because no reviewer verdict counts
+/// for the head: either none names it, or the only approval, of an earlier
+/// head, does not carry to it. A head that needs a review, never a HOLD (a
+/// HOLD message says the head is un-approvable instead).
+#[must_use]
+pub fn is_missing_verdict_refusal(message: &str) -> bool {
+    is_review_refusal(message) && message.contains("no reviewer verdict names head")
+}
+
 /// Who is landing: the Shipyard subcommand running, e.g. `shipyard merge-steward run`.
 #[must_use]
 pub fn process_caller() -> String {

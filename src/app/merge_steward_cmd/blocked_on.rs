@@ -552,6 +552,27 @@ fn unstable_red_for_repair(
     Some(dated(token, since, "check_completed", Some(detail)))
 }
 
+/// The arm guard's refusal of a head the approval gate admitted, when it is
+/// for want of a counting verdict on that head: the row reads `no_verdict`
+/// (the reviewer's move) and carries the guard's own reason. Green checks,
+/// the approval check included, never stand in for a verdict the guard
+/// cannot find (a carried approval the guard refuses leaves the check green
+/// on a head nobody reviewed).
+fn guard_missing_verdict(
+    facts: &RowFacts<'_>,
+    green_since: Option<String>,
+) -> Option<(Stall, SinceHint)> {
+    let error = facts
+        .error
+        .filter(|error| crate::queue_arm_gate::is_missing_verdict_refusal(error))?;
+    let reason = error.lines().next().unwrap_or(error);
+    Some(green(
+        "no_verdict".to_owned(),
+        green_since,
+        Some(reason.to_owned()),
+    ))
+}
+
 /// A head every required check passed: what the admission attempt found.
 fn arm_candidate(facts: &RowFacts<'_>, policy: &StewardPolicy) -> (Stall, SinceHint) {
     let green_since = || latest_check_time(facts.pr, policy, &required_labels(policy));
@@ -581,7 +602,10 @@ fn arm_candidate(facts: &RowFacts<'_>, policy: &StewardPolicy) -> (Stall, SinceH
     {
         return match facts.approval {
             GateRead::Refused(blocker) => approval_blocked(blocker, green_since()),
-            GateRead::Admits => green("ready".to_owned(), green_since(), None),
+            // The gate admits the head, but the arm guard, which decides at
+            // admission, refused it for want of a verdict: it is not ready.
+            GateRead::Admits => guard_missing_verdict(facts, green_since())
+                .unwrap_or_else(|| green("ready".to_owned(), green_since(), None)),
             // The gate was never read for this head (or the read failed):
             // whether it is approved is unknown, never assumed.
             GateRead::Unread => green(

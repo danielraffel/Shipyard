@@ -118,6 +118,30 @@ fn steward_refuses_to_enqueue_an_unverdicted_head() {
     );
 }
 
+/// The row for a head the approval gate admitted but this real guard refused
+/// reads as waiting for a review at that head, never as ready.
+#[test]
+fn a_guard_refusal_for_want_of_a_verdict_is_a_review_wait_not_ready() {
+    use crate::app::merge_steward_cmd::blocked_on::{GateRead, RowFacts, classify};
+    let outcome = enqueue("");
+    let pr = ready_pr();
+    let policy = queue_policy();
+    let decision = classify_pr(&pr.fact, &policy, &BTreeMap::new());
+    let (blocked, _) = classify(
+        &RowFacts {
+            pr: &pr.fact,
+            decision: &decision,
+            mutation: outcome.mutation.as_deref(),
+            error: outcome.error.as_deref(),
+            approval: GateRead::Admits,
+            enqueued_at: None,
+            ejection: None,
+        },
+        &policy,
+    );
+    assert_eq!(blocked.blocked_on, "no_verdict", "{blocked:?}");
+}
+
 #[test]
 fn steward_refuses_an_approval_from_an_unlisted_signer() {
     let outcome = enqueue(&approval("impostor"));
