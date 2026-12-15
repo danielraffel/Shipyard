@@ -261,6 +261,7 @@ pub(in crate::app) fn preflight_refusal(
         labels: Vec::new(),
         checks: Vec::new(),
         created_at: None,
+        cross_repository: None,
     };
     refusal_for(actions, repo, base, &policy, &candidate, None, cache)
 }

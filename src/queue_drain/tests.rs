@@ -55,6 +55,7 @@ fn pr(number: u64, head: &str, merge_state: &str, checks: Vec<StewardCheck>) -> 
             labels: Vec::new(),
             checks,
             created_at: None,
+            cross_repository: None,
         },
         title: format!("PR {number}"),
         body: String::new(),

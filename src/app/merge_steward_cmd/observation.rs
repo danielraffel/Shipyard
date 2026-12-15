@@ -133,7 +133,7 @@ pub(super) fn observe_repo_with_status_history(
 /// Fields `pr_next_action_snapshot` reads for one pull request: the census
 /// fields plus the state, diff size and merge time only a single-PR read
 /// needs.
-pub(super) const PR_VIEW_FIELDS: &str = "id,number,state,isDraft,baseRefName,headRefOid,headRefName,mergeStateStatus,autoMergeRequest,labels,author,changedFiles,mergedAt,createdAt";
+pub(super) const PR_VIEW_FIELDS: &str = "id,number,state,isDraft,baseRefName,headRefOid,headRefName,mergeStateStatus,autoMergeRequest,labels,author,changedFiles,mergedAt,createdAt,isCrossRepository";
 
 /// One open pull request in the shape [`observe_repo`] gives a repository:
 /// the same policy and queue reads, one census row (`row`, a `gh pr view`
@@ -761,7 +761,7 @@ fn merge_queue_next_cursor(queue: &Value) -> Result<Option<&str>, String> {
 ///   page of pull requests requests over 500,000 possible nodes and GitHub
 ///   refuses the query outright. The only consumer is the owner fallback for an
 ///   owner wake, which [`hydrate_owner`] reads per pull request on demand.
-pub(super) const OPEN_PR_LIST_FIELDS: &str = "id,number,isDraft,baseRefName,headRefOid,headRefName,mergeStateStatus,autoMergeRequest,labels,author,changedFiles,createdAt";
+pub(super) const OPEN_PR_LIST_FIELDS: &str = "id,number,isDraft,baseRefName,headRefOid,headRefName,mergeStateStatus,autoMergeRequest,labels,author,changedFiles,createdAt,isCrossRepository";
 
 /// Fields read per pull request to resolve the owner a wake is addressed to.
 pub(super) const OWNER_VIEW_FIELDS: &str = "body,commits";
@@ -982,23 +982,32 @@ fn hydrate_rest_merge_states(
         let Some(number) = row.get("number").and_then(Value::as_u64) else {
             return Ok(());
         };
-        let Ok(live) = gh_json(
-            actions,
-            &["api".to_owned(), format!("repos/{repo}/pulls/{number}")],
-            "open PR merge state",
-        ) else {
-            return Ok(());
-        };
-        let same_head = live.pointer("/head/sha") == row.get("headRefOid");
-        if let Some(state) = live
-            .get("mergeable_state")
-            .and_then(Value::as_str)
-            .filter(|_| same_head)
+        if let Some(head) = row.get("headRefOid").and_then(Value::as_str)
+            && let Ok(Some(state)) = rest_merge_state(actions, repo, number, head)
         {
-            row["mergeStateStatus"] = Value::String(state.to_ascii_uppercase());
+            row["mergeStateStatus"] = Value::String(state);
         }
         Ok(())
     });
+}
+
+pub(super) fn rest_merge_state(
+    actions: &GitHubActions,
+    repo: &str,
+    number: u64,
+    head: &str,
+) -> Result<Option<String>, String> {
+    let live = gh_json(
+        actions,
+        &["api".to_owned(), format!("repos/{repo}/pulls/{number}")],
+        "open PR merge state",
+    )?;
+    let same_head = live.pointer("/head/sha").and_then(Value::as_str) == Some(head);
+    Ok(live
+        .get("mergeable_state")
+        .and_then(Value::as_str)
+        .filter(|_| same_head)
+        .map(str::to_ascii_uppercase))
 }
 
 fn rest_pull_request_row(value: &Value) -> Value {
@@ -1049,6 +1058,20 @@ fn rest_pull_request_row(value: &Value) -> Value {
     row.insert(
         "createdAt".to_owned(),
         value.get("created_at").cloned().unwrap_or(Value::Null),
+    );
+    let head_repo = value
+        .pointer("/head/repo/full_name")
+        .and_then(Value::as_str);
+    let base_repo = value
+        .pointer("/base/repo/full_name")
+        .and_then(Value::as_str);
+    row.insert(
+        "isCrossRepository".to_owned(),
+        head_repo
+            .zip(base_repo)
+            .map_or(Value::Null, |(head, base)| {
+                Value::Bool(!head.eq_ignore_ascii_case(base))
+            }),
     );
     // Force the normal REST check/status hydration path below. The marker is
     // represented by the same 100-entry sentinel used for a truncated GraphQL
@@ -1118,6 +1141,7 @@ pub(super) fn parse_pr(row: &Value, positions: &BTreeMap<u64, u64>) -> Result<Ob
             .get("createdAt")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        cross_repository: row.get("isCrossRepository").and_then(Value::as_bool),
     };
     // A rollup that is present but at the page cap may be incomplete. A rollup
     // that is absent entirely was never observed, which is not the same as a

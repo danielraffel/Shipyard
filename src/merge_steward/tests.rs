@@ -29,6 +29,7 @@ fn green_pr() -> StewardPullRequest {
             description: None,
         }],
         created_at: None,
+        cross_repository: None,
     }
 }
 

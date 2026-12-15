@@ -1562,6 +1562,11 @@ current-head checks six heads per GraphQL rollup query and rereads a head's
 status history over REST only when the rollup shows a new status. See the
 [merge-steward reference](references/merge-steward.md#what-a-pass-costs-github-api_calls).
 
+Each steward JSON PR row includes its draft flag, merge state, labels, creation
+time, and last push time when repository activity proves it. Use
+`claims_read` to distinguish unread comments from a successful read with
+an empty `live_claims` list.
+
 When a pass exits 1 but a repository's `errors` is empty, read that
 repository's `exit_reasons`: one entry per cause (`repo_errors:N`,
 `pr_errors:#A,#B` for pull-request refusals such as an unapproved carried

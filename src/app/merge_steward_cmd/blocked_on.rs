@@ -52,6 +52,8 @@ const OLDEST_LISTED: usize = 3;
 /// Why one pull request is not merging, and since when.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub(super) struct Stall {
+    #[serde(flatten)]
+    pub(super) ownerless: super::ownerless_facts::Row,
     /// One stable machine token (see the module documentation).
     pub blocked_on: String,
     /// UTC time the state began, best effort; `null` when nothing dates it.
@@ -1123,6 +1125,7 @@ fn approval_blocked(blocker: &ApprovalBlocker, green_since: Option<String>) -> (
             red_everywhere: None,
             loop_state: None,
             structured_hold: None,
+            ..Stall::default()
         },
         hint,
     )
@@ -1402,6 +1405,7 @@ fn dated(
             red_everywhere: None,
             loop_state: None,
             structured_hold: None,
+            ..Stall::default()
         },
         hint,
     )
