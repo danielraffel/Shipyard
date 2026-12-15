@@ -2485,6 +2485,13 @@ wrapper exits. A process of the same user can still read that file while the
 call runs. A script that needs the raw value asks `"$GHAPP_REAL_GH" auth
 token`; do not add an exported `GH_TOKEN` back to the wrapper.
 
+The carry check hands the guard `GHAPP_REAL_GH` as an absolute path: a bare `gh`
+is resolved against the guard's trusted `PATH` first, and the variable is unset
+when nothing executable is found. `shipyard runner steward-invariants` reports
+a `carry_env` row that runs the bundled guard's `--self-test carry-env`
+preflight, so a steward whose gh cannot reach the credential mirror shows up as
+a failed invariant instead of a silent refusal on every pass.
+
 Machine-global `token_command[0]` must name the stable public `ghapp`
 trampoline, not a path inside `auth-generations`. To repair a v0.137-era direct
 generation binding, run `shipyard auth helper-argv --wrapper <public-ghapp>
