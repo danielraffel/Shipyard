@@ -51,6 +51,39 @@ pub(super) fn persist_pending_mutation_correlation(
     })
 }
 
+/// Ledger paths this process saves by merge (`--scoped-lock`). Every other
+/// save writes the ledger as held, byte for byte as it always did.
+static SCOPED_SAVES: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Keeps `path` in merge-save mode until dropped.
+pub(super) struct ScopedSaves(std::path::PathBuf);
+
+/// Save and load `path` by merge, for a scoped pass.
+pub(super) fn enable_scoped_saves(path: &Path) -> ScopedSaves {
+    SCOPED_SAVES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(path.to_path_buf());
+    ScopedSaves(path.to_path_buf())
+}
+
+impl Drop for ScopedSaves {
+    fn drop(&mut self) {
+        SCOPED_SAVES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+fn is_scoped(path: &Path) -> bool {
+    SCOPED_SAVES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(path)
+}
+
 pub(super) fn load_ledger(path: &Path) -> Result<StewardLedger, CliFailure> {
     Ok(load_existing_ledger(path)?.unwrap_or_default())
 }
@@ -63,13 +96,15 @@ pub(super) fn load_existing_ledger(path: &Path) -> Result<Option<StewardLedger>,
             };
             let value: serde_json::Value = serde_json::from_str(&raw).map_err(invalid)?;
             let ledger: StewardLedger = serde_json::from_value(value).map_err(invalid)?;
-            // Remember what was loaded, as the ledger serializes it, so a
-            // save can tell this process's changes from another's.
-            let held = serde_json::to_value(&ledger).map_err(invalid)?;
-            *ledger
-                .baseline
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(held);
+            if is_scoped(path) {
+                // Remember what was loaded, as the ledger serializes it, so a
+                // save can tell this process's changes from another's.
+                let held = serde_json::to_value(&ledger).map_err(invalid)?;
+                *ledger
+                    .baseline
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(held);
+            }
             Ok(Some(ledger))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -169,12 +204,25 @@ fn publishable(path: &Path, ledger: &StewardLedger, ours: &serde_json::Value) ->
         return ours.clone();
     };
     let mut merged = super::ledger_merge::merge(&base, ours, &disk);
+    // Entries from both passes are in write order; put them in time order
+    // (`at` is RFC 3339 from one clock format) so the cap drops the oldest.
     if let Some(audit) = merged
         .get_mut("audit")
         .and_then(serde_json::Value::as_array_mut)
-        && audit.len() > AUDIT_CAP
     {
-        audit.drain(..audit.len() - AUDIT_CAP);
+        audit.sort_by(|a, b| {
+            let at = |entry: &serde_json::Value| {
+                entry
+                    .get("at")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            at(a).cmp(&at(b))
+        });
+        if audit.len() > AUDIT_CAP {
+            audit.drain(..audit.len() - AUDIT_CAP);
+        }
     }
     merged
 }
@@ -201,9 +249,21 @@ fn write_ledger(
     let encode = |error: serde_json::Error| {
         CliFailure::new(1, format!("could not encode steward ledger: {error}"))
     };
-    let ours = serde_json::to_value(ledger).map_err(encode)?;
-    let _write_lock = acquire_write_lock(path, lock_wait)?;
-    let payload = serde_json::to_vec_pretty(&publishable(path, ledger, &ours)).map_err(encode)?;
+    // Outside a scoped pass: the ledger as held, under no extra lock.
+    let scoped = is_scoped(path);
+    let (payload, ours, _write_lock) = if scoped {
+        let ours = serde_json::to_value(ledger).map_err(encode)?;
+        let lock = acquire_write_lock(path, lock_wait)?;
+        let payload =
+            serde_json::to_vec_pretty(&publishable(path, ledger, &ours)).map_err(encode)?;
+        (payload, Some(ours), Some(lock))
+    } else {
+        (
+            serde_json::to_vec_pretty(ledger).map_err(encode)?,
+            None,
+            None,
+        )
+    };
     let temp = path.with_extension("json.tmp");
     let mut file = OpenOptions::new()
         .create(true)
@@ -241,10 +301,12 @@ fn write_ledger(
     sync_parent_directory(path)?;
     #[cfg(windows)]
     sync_parent_directory(path);
-    *ledger
-        .baseline
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ours);
+    if let Some(ours) = ours {
+        *ledger
+            .baseline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ours);
+    }
     Ok(())
 }
 

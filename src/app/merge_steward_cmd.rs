@@ -1558,14 +1558,30 @@ pub(super) fn steward_command<W: Write>(
         None
     };
     let scoped_repo = match repos.as_slice() {
-        [repo] if args.scoped_lock && args.apply => Some(repo.as_str()),
+        [repo] if args.scoped_lock && args.apply => Some(repo.clone()),
         _ => None,
     };
+    // A scoped pass saves by merge from here on, and its loads remember what
+    // they read (see `ledger_merge`). Nothing else does.
+    let _scoped_saves = scoped_repo
+        .as_ref()
+        .map(|_| ledger::enable_scoped_saves(&ledger_path));
     let mut ledger = load_ledger(&ledger_path)?;
+    // Preemption budget: one per pass, none when any repository has a pending
+    // cancellation on disk. Scoped passes each take their own one, so with N
+    // passes at once up to N preemptions can start; each only cancels runs of
+    // its own repository, and the pending record it writes then shuts the
+    // budget for every pass that starts later.
     let recovery_owned_preemption_budget = !ledger.pending_cancellations.is_empty();
     let (mut recovery_errors, mut recovery_cancellations) =
         if let Some(control) = mutation_control.as_ref() {
-            resume_pending_cancellations(actions, &ledger_path, &mut ledger, control, scoped_repo)
+            resume_pending_cancellations(
+                actions,
+                &ledger_path,
+                &mut ledger,
+                control,
+                scoped_repo.as_deref(),
+            )
         } else {
             (BTreeMap::new(), BTreeMap::new())
         };
@@ -1578,6 +1594,21 @@ pub(super) fn steward_command<W: Write>(
         let scope_key = actions.rate_limit_scope_key(&repo);
         let cooldown_key = pass_budget::rate_limit_cooldown_key(&scope_key, &repo);
         let now_epoch = Utc::now().timestamp();
+        // The cooldown is for the credential, not the repository: a scoped
+        // pass has no other repository in its own run, so it reads the ones
+        // other passes recorded for this credential from disk first.
+        if scoped_repo.is_some()
+            && let Ok(Some(disk)) = ledger::load_existing_ledger(&ledger_path)
+            && let Some(other) = pass_budget::active_scope_cooldown(
+                &disk.rate_limit_cooldowns,
+                &scope_key,
+                now_epoch,
+            )
+        {
+            ledger
+                .rate_limit_cooldowns
+                .insert(cooldown_key.clone(), other.clone());
+        }
         if let Some(cooldown) = pass_budget::active_rate_limit_cooldown(
             &ledger.rate_limit_cooldowns,
             &cooldown_key,

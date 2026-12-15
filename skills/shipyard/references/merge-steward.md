@@ -657,3 +657,18 @@ shared maps (`rate_limit_cooldowns`, `pending_cancellations`) keep every
 pass's entries. If both changed one leaf the saving pass wins. A scoped pass
 resumes only its own repository's pending cancellations. A ledger a process
 did not load is written whole, as before.
+
+Details a reader of a scoped pass should know:
+
+- Only a `--scoped-lock` pass saves by merge. Every other save writes the
+  struct exactly as before and takes no write lock. A merged file has its keys
+  sorted.
+- An entry another pass removed stays removed even if this pass changed it.
+- The merged `audit` list is sorted by `at` and capped at 1,000, keeping the
+  newest.
+- A scoped pass reads the credential's rate-limit cooldowns from disk when it
+  starts, so a cooldown another pass recorded defers it. It does not re-read
+  during the pass.
+- The preemption budget is one per pass, so up to one per scoped pass at a
+  time; each only cancels its own repository's runs, and any pending
+  cancellation on disk closes the budget for passes that start later.

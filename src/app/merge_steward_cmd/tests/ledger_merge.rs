@@ -1,7 +1,9 @@
 //! Passes for different repositories sharing one `merge-steward.json`.
 
 use super::*;
-use crate::app::merge_steward_cmd::ledger::{load_ledger, record_audit, save_ledger};
+use crate::app::merge_steward_cmd::ledger::{
+    enable_scoped_saves, load_ledger, record_audit, save_ledger,
+};
 
 fn ledger_in(temp: &tempfile::TempDir) -> PathBuf {
     temp.path().join("merge-steward.json")
@@ -13,6 +15,7 @@ fn ledger_in(temp: &tempfile::TempDir) -> PathBuf {
 fn interleaved_saves_from_two_passes_lose_nothing() {
     let temp = tempfile::tempdir().expect("temp");
     let path = ledger_in(&temp);
+    let _scoped = enable_scoped_saves(&path);
     save_ledger(&path, &StewardLedger::default()).expect("seed");
     let mut a = load_ledger(&path).expect("a");
     let mut b = load_ledger(&path).expect("b");
@@ -49,6 +52,7 @@ fn interleaved_saves_from_two_passes_lose_nothing() {
 fn concurrent_saves_from_two_threads_keep_every_entry() {
     let temp = tempfile::tempdir().expect("temp");
     let path = ledger_in(&temp);
+    let _scoped = enable_scoped_saves(&path);
     save_ledger(&path, &StewardLedger::default()).expect("seed");
     let handles: Vec<_> = ["a/x", "b/y"]
         .into_iter()
@@ -88,6 +92,7 @@ fn concurrent_saves_from_two_threads_keep_every_entry() {
 fn a_crash_mid_write_leaves_the_ledger_parseable() {
     let temp = tempfile::tempdir().expect("temp");
     let path = ledger_in(&temp);
+    let _scoped = enable_scoped_saves(&path);
     let mut ledger = StewardLedger::default();
     ledger.wake_records.insert("k".to_owned(), "v".to_owned());
     save_ledger(&path, &ledger).expect("seed");
@@ -164,4 +169,182 @@ fn scoped_pass_locks_share_the_ledger_but_not_a_repository() {
             .is_none()
     );
     drop(whole);
+}
+
+/// Outside a scoped pass a save writes the ledger exactly as it always did:
+/// the struct's own bytes, in its own field order, with no extra lock file.
+#[test]
+fn an_unscoped_save_is_byte_identical_to_the_struct_serialization() {
+    let temp = tempfile::tempdir().expect("temp");
+    let path = ledger_in(&temp);
+    let mut ledger = StewardLedger::default();
+    ledger.wake_records.insert("k".to_owned(), "v".to_owned());
+    ledger.transient_attempts.insert("a/x#1:aa:1".to_owned(), 1);
+    record_audit(&mut ledger, "a/x", "pr:1", "acted");
+    save_ledger(&path, &ledger).expect("save");
+    assert_eq!(
+        fs::read(&path).expect("read"),
+        serde_json::to_vec_pretty(&ledger).expect("bytes")
+    );
+    let loaded = load_ledger(&path).expect("load");
+    save_ledger(&path, &loaded).expect("save again");
+    assert_eq!(
+        fs::read(&path).expect("read"),
+        serde_json::to_vec_pretty(&ledger).expect("bytes")
+    );
+    assert!(!path.with_extension("json.write.lock").exists());
+}
+
+/// An entry another pass removed is not brought back by a pass that changed
+/// it, but a map the file omits for being empty still takes the pass's entries.
+#[test]
+fn a_removed_entry_stays_removed_and_an_omitted_empty_map_is_not_a_removal() {
+    let temp = tempfile::tempdir().expect("temp");
+    let path = ledger_in(&temp);
+    let _scoped = enable_scoped_saves(&path);
+    let mut seed = StewardLedger::default();
+    seed.transient_attempts.insert("shared".to_owned(), 1);
+    save_ledger(&path, &seed).expect("seed");
+    let mut a = load_ledger(&path).expect("a");
+    let mut b = load_ledger(&path).expect("b");
+    b.transient_attempts.clear();
+    save_ledger(&path, &b).expect("b removes it");
+    a.transient_attempts.insert("shared".to_owned(), 2);
+    a.wake_records.insert("mine".to_owned(), "v".to_owned());
+    save_ledger(&path, &a).expect("a changes what b removed");
+    let merged = load_ledger(&path).expect("merged");
+    assert!(
+        merged.transient_attempts.is_empty(),
+        "the removed entry came back"
+    );
+    assert_eq!(
+        merged.wake_records.get("mine").map(String::as_str),
+        Some("v")
+    );
+}
+
+/// Two passes' audit entries end up in time order, and the cap keeps the
+/// newest rather than whoever wrote last.
+#[test]
+fn merged_audit_is_in_time_order_and_the_cap_keeps_the_newest() {
+    let temp = tempfile::tempdir().expect("temp");
+    let path = ledger_in(&temp);
+    let _scoped = enable_scoped_saves(&path);
+    save_ledger(&path, &StewardLedger::default()).expect("seed");
+    let entry = |n: u32, repo: &str| LedgerAudit {
+        at: format!("2026-12-15T10:{:02}:{:02}+00:00", n / 60, n % 60),
+        repo: repo.to_owned(),
+        subject: format!("s{n}"),
+        action: "acted".to_owned(),
+    };
+    let mut a = load_ledger(&path).expect("a");
+    let mut b = load_ledger(&path).expect("b");
+    // a holds the even seconds, b the odd ones: 1,200 entries in all.
+    a.audit = (0..1_200).step_by(2).map(|n| entry(n, "a/x")).collect();
+    b.audit = (1..1_200).step_by(2).map(|n| entry(n, "b/y")).collect();
+    save_ledger(&path, &b).expect("b");
+    save_ledger(&path, &a).expect("a");
+    let merged = load_ledger(&path).expect("merged");
+    assert_eq!(merged.audit.len(), 1_000);
+    let times: Vec<&str> = merged.audit.iter().map(|e| e.at.as_str()).collect();
+    assert!(times.windows(2).all(|w| w[0] <= w[1]), "not in time order");
+    assert_eq!(merged.audit[0].subject, "s200");
+    assert_eq!(merged.audit[999].subject, "s1199");
+}
+
+/// A cooldown any pass recorded for the credential is found by another.
+#[test]
+fn a_cooldown_recorded_for_the_credential_applies_to_every_repository() {
+    use crate::app::merge_steward_cmd::pass_budget::{
+        RateLimitCooldown, active_scope_cooldown, rate_limit_cooldown_key,
+    };
+    let cooldown = |repo: &str, scope: &str, until: i64| RateLimitCooldown {
+        repo: repo.to_owned(),
+        scope_key: scope.to_owned(),
+        until_epoch: until,
+        observed_at_epoch: 0,
+        detail: String::new(),
+    };
+    let mut map = std::collections::BTreeMap::new();
+    map.insert(
+        rate_limit_cooldown_key("scopeA", "o/a"),
+        cooldown("o/a", "scopeA", 500),
+    );
+    map.insert(
+        rate_limit_cooldown_key("scopeB", "o/c"),
+        cooldown("o/c", "scopeB", 900),
+    );
+    assert_eq!(
+        active_scope_cooldown(&map, "scopeA", 100).map(|c| c.until_epoch),
+        Some(500)
+    );
+    assert!(
+        active_scope_cooldown(&map, "scopeA", 500).is_none(),
+        "expired"
+    );
+    assert!(
+        active_scope_cooldown(&map, "scopeZ", 100).is_none(),
+        "other credential"
+    );
+}
+
+/// Two separate processes, each a scoped pass for its own repository, save
+/// fifty times into one ledger: nothing is lost.
+#[test]
+fn two_processes_saving_into_one_ledger_lose_nothing() {
+    const CHILD: &str = "SHIPYARD_TEST_LEDGER_CHILD";
+    const PATH: &str = "SHIPYARD_TEST_LEDGER_PATH";
+    if let Ok(repo) = std::env::var(CHILD) {
+        let path = PathBuf::from(std::env::var(PATH).expect("path"));
+        let _scoped = enable_scoped_saves(&path);
+        let mut ledger = load_ledger(&path).expect("load");
+        for n in 0..50_u32 {
+            ledger
+                .transient_attempts
+                .insert(format!("{repo}#{n}:head:1"), n);
+            record_audit(&mut ledger, &repo, &format!("pr:{n}"), "acted");
+            save_ledger(&path, &ledger).expect("save");
+        }
+        return;
+    }
+    let temp = tempfile::tempdir().expect("temp");
+    let path = ledger_in(&temp);
+    save_ledger(&path, &StewardLedger::default()).expect("seed");
+    let exe = std::env::current_exe().expect("exe");
+    let started: Vec<_> = ["a/x", "b/y"]
+        .into_iter()
+        .map(|repo| {
+            std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "app::merge_steward_cmd::tests::ledger_merge::two_processes_saving_into_one_ledger_lose_nothing",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, repo)
+                .env(PATH, &path)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn")
+        })
+        .collect();
+    for child in started {
+        let out = child.wait_with_output().expect("wait");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    let merged = load_ledger(&path).expect("merged");
+    for repo in ["a/x", "b/y"] {
+        for n in 0..50_u32 {
+            assert_eq!(
+                merged.transient_attempts.get(&format!("{repo}#{n}:head:1")),
+                Some(&n),
+                "{repo} #{n} was lost"
+            );
+        }
+    }
+    assert_eq!(merged.audit.len(), 100);
 }

@@ -45,6 +45,22 @@ pub(super) fn rate_limit_cooldown_key(scope_key: &str, repo: &str) -> String {
     format!("{scope_key}:{}", repo.to_ascii_lowercase())
 }
 
+/// An active cooldown any repository recorded for the credential scope
+/// `scope_key`: the token is spent for all of them.
+pub(super) fn active_scope_cooldown<'a>(
+    cooldowns: &'a BTreeMap<String, RateLimitCooldown>,
+    scope_key: &str,
+    now_epoch: i64,
+) -> Option<&'a RateLimitCooldown> {
+    let prefix = format!("{scope_key}:");
+    cooldowns
+        .iter()
+        .filter(|(key, _)| key.starts_with(&prefix))
+        .map(|(_, cooldown)| cooldown)
+        .filter(|cooldown| cooldown.until_epoch > now_epoch)
+        .max_by_key(|cooldown| cooldown.until_epoch)
+}
+
 /// Return an active cooldown, if any.  Expired entries are left for the
 /// caller to remove and persist so expiry itself is durable.
 pub(super) fn active_rate_limit_cooldown<'a>(

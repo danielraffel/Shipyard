@@ -16,7 +16,8 @@
 //! - anything else the pass changed is taken from the pass.
 //!
 //! What the pass did not change is taken from disk, so another pass's work is
-//! never reverted. When the pass and another writer changed the same leaf, the
+//! never reverted. An entry another pass removed stays removed, even if this
+//! pass changed it. When the pass and another writer changed the same leaf, the
 //! pass wins: each repository owns its own keys, and only the shared fields can
 //! meet, and they merge by key.
 
@@ -53,6 +54,16 @@ fn merge_objects(
             (Some(was), _) if was == mine => {}
             (Some(was), Some(there)) => {
                 merged.insert(key.clone(), merge(was, mine, there));
+            }
+            (Some(was), None) => {
+                // Another pass removed it. A removal wins over this pass's
+                // change to the same entry (a key that is gone is not brought
+                // back), except that a whole map missing from disk is just
+                // an empty map: the file omits empty ones.
+                if matches!(was, Value::Object(_) | Value::Array(_)) {
+                    let gone = empty_like(was);
+                    merged.insert(key.clone(), merge(was, mine, &gone));
+                }
             }
             (None, Some(there)) => {
                 // Both sides added the key: merge it as if it began empty.
@@ -141,6 +152,22 @@ mod tests {
         let ours = json!({"q": [1, 3, 4]});
         let disk = json!({"q": [1, 2, 3, 9]});
         assert_eq!(merge(&base, &ours, &disk), json!({"q": [1, 3, 9, 4]}));
+    }
+
+    #[test]
+    fn an_entry_another_pass_removed_is_not_brought_back_by_a_change() {
+        let base = json!({"m": {"k": 1, "j": 1}});
+        let ours = json!({"m": {"k": 2, "j": 1}});
+        let disk = json!({"m": {"j": 1}});
+        assert_eq!(merge(&base, &ours, &disk), json!({"m": {"j": 1}}));
+    }
+
+    #[test]
+    fn a_map_missing_from_disk_is_an_empty_map_not_a_removal() {
+        let base = json!({"m": {"k": 1}});
+        let ours = json!({"m": {"k": 1, "new": 2}});
+        let disk = json!({});
+        assert_eq!(merge(&base, &ours, &disk), json!({"m": {"new": 2}}));
     }
 
     #[test]
