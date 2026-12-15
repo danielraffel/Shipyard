@@ -1704,6 +1704,7 @@ pub(super) fn annotate_cached(
             &mut blocked,
         );
         settle_fresh_head(&mut blocked, &pr.fact, Utc::now());
+        super::billing_blocked::refine_row(actions, observation, pr, policy, &mut blocked);
         blocked.next_action = Some(super::next_action::for_row(
             &super::next_action::RowContext {
                 repo: &observation.repo,
