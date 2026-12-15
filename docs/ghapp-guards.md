@@ -589,30 +589,56 @@ head no verdict names. The approval carries to it only when all of these hold:
   there) and the Rust twin read the whole blob and require its exact size.
   A blob that cannot be read refuses as unknown, never as binary.
 
-* every merge base of the approved head and the newest merged parent lies on
-  that parent's first-parent history. A merge base reached through a merge's
-  second parent is a commit the approved head carried that reached the base
-  another way: a sibling or stacked PR landing by a merge commit. The
-  comparison then starts at that commit, so anything the PR did to it, such
-  as reverting it, drops out of every listing above, and the head would land
-  a change no reviewer was shown. An honest stacked PR whose parent lands by
-  a merge commit therefore needs a new verdict too.
+* every merged parent, and every merge base of the approved head and the
+  newest merged parent, lies on the base branch's first-parent history, read
+  from its tip. A merge base reached through a merge's second parent is a
+  commit the approved head carried that reached the base another way: a
+  sibling or stacked PR landing by a merge commit. The comparison then starts
+  at that commit, so anything the PR did to it, such as reverting it, drops
+  out of every listing above, and the head would land a change no reviewer
+  was shown. An honest stacked PR whose parent lands by a merge commit
+  therefore needs a new verdict too.
 
-The merge-base condition is read with git, since the compare API names only
-one merge base. The guard keeps a bare blob-less partial clone per repository
-under `SHIPYARD_CARRY_MIRROR_DIR` (default `~/.cache/shipyard/carry-mirror`),
-fetched from `SHIPYARD_CARRY_MIRROR_REMOTE` (a URL or path, `{repo}` replaced;
-default `https://github.com/{repo}.git`, authenticated through
+* on a base with a merge queue, the deciding approval records the base its
+  review was shown, as a `review-base: <sha>` line in the verdict comment:
+  the `merge_base_commit` of the comparison the reviewer read. It must lie on
+  the base's first-parent history, and no merge base of the approved head and
+  the newest merged parent may be newer than it. A merge queue lands a
+  queued merge commit by a fast-forward, so a head built on a queued
+  sibling's commit that reverts it passes every first-parent check once the
+  queue lands; only the review base shows the sibling was not in the review.
+  On such a base an approval without the line, or an APPROVED review object,
+  does not carry. A line inside a fenced code block or an HTML comment
+  counts for nothing. A base without a merge queue lands every change by a
+  merge commit and needs no review base; a merge-queue setting that cannot
+  be read refuses.
+
+The same checks gate a carry across a rebase: the merge bases of the approved
+head and the new merge base must meet them.
+
+The first-parent and review-base conditions are read with git, since the
+compare API names only one merge base. The guard keeps a bare blob-less
+partial clone per repository under `SHIPYARD_CARRY_MIRROR_DIR` (default
+`~/.cache/shipyard/carry-mirror`), fetched from
+`SHIPYARD_CARRY_MIRROR_REMOTE` (a URL or path, `{repo}` replaced; default
+`https://github.com/{repo}.git`, authenticated through
 `<gh> auth git-credential`, where `<gh>` is `GHAPP_REAL_GH`, else
 `/opt/homebrew/bin/gh` when installed, else the first `gh` on `PATH`, and
-must be an absolute path of letters, digits and `./_+-`). Each check takes a
-lock on the mirror, fetches only the two commits it is missing, and runs git
-with no system or global config, no replace refs and no attributes, killing
-the whole process group at its timeout. It refuses a mirror another user can
-write, one holding `info/grafts`, `info/attributes`, `shallow` or alternates,
-replace refs, or any config key it does not write itself. A check that cannot
-run (a fetch that fails, a timeout, an untrusted mirror, `off` in either
-variable) refuses the carry; a refused carry only asks for a new verdict.
+must be an absolute path of letters, digits and `./_+-`). An https fetch
+runs only when that gh holds a GitHub App installation token (`ghs_`), as it
+does under `ghapp`; a personal token refuses. Each check fetches the base
+branch's tip and any commit it is missing, and the fetched tip must be the
+one the API reports. It takes a lock on the mirror (opened without following
+a symlink or blocking, and only as a regular file) and runs git with no
+system or global config, no replace refs, no attributes, no commit-graph and
+no hooks, killing the whole process group at its timeout. It refuses a
+mirror, mirror root or owner directory another user can write, checked
+before anything is written; one holding `info/grafts`, `info/attributes`,
+`shallow`, alternates, a commit-graph or `commondir`; replace refs; or any
+config key it does not write itself. A check that cannot run (a fetch that
+fails, a timeout, an untrusted mirror, no App token, `off` in either
+variable, an unknown mirror directory) refuses the carry; a refused carry
+only asks for a new verdict.
 
 Anything else, or anything the guard cannot read (including a comparison at
 GitHub's 300-file cap), needs a new verdict. A HOLD naming the new head is
