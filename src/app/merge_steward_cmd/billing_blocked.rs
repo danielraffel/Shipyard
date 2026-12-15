@@ -16,7 +16,9 @@ use serde_json::Value;
 use super::blocked_on::Stall;
 use super::ci_health::annotation_is_billing_blocked;
 use super::{GitHubActions, ObservedPr, RepoObservation, StewardPolicy};
-use crate::merge_steward::{StewardCheck, StewardCheckSource, StewardPullRequest};
+use crate::merge_steward::{
+    RequiredCheck, StewardCheck, StewardCheckSource, StewardPullRequest, selected_required_check,
+};
 
 /// The `blocked_on` kind this module produces.
 pub(super) const TOKEN: &str = "ci_billing_blocked";
@@ -31,41 +33,41 @@ fn replaceable(blocked_on: &str) -> bool {
         || blocked_on.starts_with("awaiting_review:")
 }
 
-/// The newest failed check run of each required (or approval) context, with an
-/// id to read annotations from.
+/// The current observation of each required context (the same selection
+/// admission uses: newest, and from the rule's app when it is bound) when it is
+/// a completed failed check run with an id to read annotations from. The
+/// approval context counts even when no rule names it, unbound. A same-named
+/// check from another app, an older failed run beside a newer one, and a
+/// pending commit status that is the newest observation all select nothing.
 fn failed_required_runs<'a>(
     pr: &'a StewardPullRequest,
     policy: &StewardPolicy,
 ) -> Vec<&'a StewardCheck> {
     let approval = policy.approval_context.trim();
-    let mut newest: Vec<&StewardCheck> = Vec::new();
-    for check in &pr.checks {
-        let required = policy
-            .required_checks
+    let mut rules: Vec<RequiredCheck> = policy.required_checks.clone();
+    if !approval.is_empty()
+        && !rules
             .iter()
-            .any(|required| required.context.eq_ignore_ascii_case(&check.name))
-            || (!approval.is_empty() && check.name.eq_ignore_ascii_case(approval));
-        if !required
-            || check.source != StewardCheckSource::CheckRun
-            || !check.status.eq_ignore_ascii_case("COMPLETED")
-            || !check
-                .conclusion
-                .as_deref()
-                .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("FAILURE"))
-            || check.check_id.is_none()
-        {
-            continue;
-        }
-        match newest
-            .iter_mut()
-            .find(|seen| seen.name.eq_ignore_ascii_case(&check.name))
-        {
-            Some(seen) if seen.check_id < check.check_id => *seen = check,
-            Some(_) => {}
-            None => newest.push(check),
-        }
+            .any(|rule| rule.context.eq_ignore_ascii_case(approval))
+    {
+        rules.push(RequiredCheck {
+            context: approval.to_owned(),
+            app_id: None,
+        });
     }
-    newest
+    rules
+        .iter()
+        .filter_map(|rule| selected_required_check(&pr.checks, rule))
+        .filter(|check| {
+            check.source == StewardCheckSource::CheckRun
+                && check.status.eq_ignore_ascii_case("COMPLETED")
+                && check
+                    .conclusion
+                    .as_deref()
+                    .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("FAILURE"))
+                && check.check_id.is_some()
+        })
+        .collect()
 }
 
 /// Replace a waiting or failed required-check token with the billing blocker

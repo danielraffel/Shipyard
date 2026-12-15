@@ -71,6 +71,12 @@ fn stall(token: &str) -> Stall {
 /// The fleet-handbook shape: ci green, the verdict job refused to start, and
 /// a pending verdict status beside it.
 fn refused_head() -> StewardPullRequest {
+    // The verdict status was posted at 14:52:31; the job's check run failed
+    // at 14:52:35 and is the newest observation of the context.
+    let at = |mut check: StewardCheck, time: &str| {
+        check.observed_at = Some(time.to_owned());
+        check
+    };
     pr(vec![
         check(
             "ci-required",
@@ -79,19 +85,25 @@ fn refused_head() -> StewardPullRequest {
             Some("SUCCESS"),
             1,
         ),
-        check(
-            "review-verdict",
-            StewardCheckSource::CheckRun,
-            "COMPLETED",
-            Some("FAILURE"),
-            151_739_724_442,
+        at(
+            check(
+                "review-verdict",
+                StewardCheckSource::CheckRun,
+                "COMPLETED",
+                Some("FAILURE"),
+                151_739_724_442,
+            ),
+            "2026-12-14T14:52:35Z",
         ),
-        check(
-            "review-verdict",
-            StewardCheckSource::StatusContext,
-            "PENDING",
-            None,
-            9,
+        at(
+            check(
+                "review-verdict",
+                StewardCheckSource::StatusContext,
+                "PENDING",
+                None,
+                9,
+            ),
+            "2026-12-14T14:52:31Z",
         ),
     ])
 }
@@ -165,4 +177,121 @@ fn a_head_with_no_failed_required_run_costs_no_read() {
         panic!("no read expected")
     });
     assert_eq!(blocked.blocked_on, "required_pending");
+}
+
+/// A check from `app_id` (a rule bound to GitHub Actions, 15368, must ignore others).
+fn from_app(mut check: StewardCheck, app_id: u64) -> StewardCheck {
+    check.app_id = Some(app_id);
+    check
+}
+
+fn bound_policy() -> StewardPolicy {
+    let mut policy = policy();
+    for rule in &mut policy.required_checks {
+        rule.app_id = Some(15_368);
+    }
+    policy
+}
+
+fn reads_for(head: &StewardPullRequest, policy: &StewardPolicy) -> (String, Vec<u64>) {
+    let mut blocked = stall("required_pending");
+    let reads = std::cell::RefCell::new(Vec::new());
+    refine(head, policy, &mut blocked, &|id| {
+        reads.borrow_mut().push(id);
+        Some(json!([{ "message": ANNOTATION }]))
+    });
+    (blocked.blocked_on, reads.into_inner())
+}
+
+#[test]
+fn a_same_named_failed_check_from_another_app_is_ignored() {
+    let head = pr(vec![
+        from_app(
+            check(
+                "review-verdict",
+                StewardCheckSource::CheckRun,
+                "COMPLETED",
+                Some("FAILURE"),
+                50,
+            ),
+            999,
+        ),
+        from_app(
+            check(
+                "review-verdict",
+                StewardCheckSource::StatusContext,
+                "PENDING",
+                None,
+                9,
+            ),
+            15_368,
+        ),
+    ]);
+    let (token, reads) = reads_for(&head, &bound_policy());
+    assert_eq!(token, "required_pending");
+    assert!(reads.is_empty(), "{reads:?}");
+}
+
+#[test]
+fn a_bound_rule_still_reads_its_own_apps_failed_run() {
+    let head = pr(vec![from_app(
+        check(
+            "review-verdict",
+            StewardCheckSource::CheckRun,
+            "COMPLETED",
+            Some("FAILURE"),
+            50,
+        ),
+        15_368,
+    )]);
+    let (token, reads) = reads_for(&head, &bound_policy());
+    assert_eq!(token, "ci_billing_blocked:review-verdict");
+    assert_eq!(reads, vec![50]);
+}
+
+#[test]
+fn a_newer_successful_run_hides_an_older_billing_failure() {
+    let head = pr(vec![
+        check(
+            "review-verdict",
+            StewardCheckSource::CheckRun,
+            "COMPLETED",
+            Some("FAILURE"),
+            50,
+        ),
+        check(
+            "review-verdict",
+            StewardCheckSource::CheckRun,
+            "COMPLETED",
+            Some("SUCCESS"),
+            60,
+        ),
+    ]);
+    let (token, reads) = reads_for(&head, &policy());
+    assert_eq!(token, "required_pending");
+    assert!(reads.is_empty(), "{reads:?}");
+}
+
+#[test]
+fn a_failed_run_that_is_not_the_selected_observation_costs_no_read() {
+    // The newest observation is an in-progress rerun; the older failure is stale.
+    let head = pr(vec![
+        check(
+            "review-verdict",
+            StewardCheckSource::CheckRun,
+            "COMPLETED",
+            Some("FAILURE"),
+            50,
+        ),
+        check(
+            "review-verdict",
+            StewardCheckSource::CheckRun,
+            "IN_PROGRESS",
+            None,
+            60,
+        ),
+    ]);
+    let (token, reads) = reads_for(&head, &policy());
+    assert_eq!(token, "required_pending");
+    assert!(reads.is_empty(), "{reads:?}");
 }
