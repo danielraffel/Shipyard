@@ -20,20 +20,6 @@ pub struct Config {
     pub include: Option<Vec<String>>,
     /// Excluded path globs.
     pub exclude: Option<Vec<String>>,
-    /// Reviewed path-specific ceilings.
-    pub exceptions: Option<Vec<Exception>>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-/// A reviewed path-specific ceiling.
-pub struct Exception {
-    /// Repository-relative path.
-    pub path: String,
-    /// Maximum physical line count.
-    pub max_loc: usize,
-    /// Review reason recorded with the exception.
-    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,10 +72,29 @@ fn revisions(cwd: &Path, base: &str) -> Result<(String, String), String> {
     let head = git(cwd, &["rev-parse", "--verify", "HEAD^{commit}"])?
         .trim()
         .to_owned();
-    let fork = git(cwd, &["merge-base", base, &head])
-        .map(|fork| fork.trim().to_owned())
-        .map_err(|error| format!("cannot find the merge base of {base} and HEAD: {error}"))?;
-    Ok((fork, head))
+    // `base` is caller text: resolve it to one commit with option parsing off,
+    // so a value shaped like an option cannot select another operation.
+    let base = git(
+        cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{base}^{{commit}}"),
+        ],
+    )
+    .map_err(|error| format!("cannot resolve base {base}: {error}"))?;
+    let fork = git(cwd, &["merge-base", base.trim(), &head]).map_err(|error| {
+        format!(
+            "cannot find the merge base of {} and HEAD: {error}",
+            base.trim()
+        )
+    })?;
+    let fork = fork.trim();
+    if fork.len() < 40 || !fork.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!("merge-base returned an unexpected value {fork:?}"));
+    }
+    Ok((fork.to_owned(), head))
 }
 
 fn run_with_config(
@@ -108,7 +113,6 @@ fn run_with_config(
                 serde_json::json!({
                     "checked": 0,
                     "findings": [],
-                    "hints": [],
                     "opted_in": false,
                     "reason": NOT_OPTED_IN,
                 })
@@ -125,10 +129,8 @@ fn run_with_config(
     let exclude = compile_patterns(config.exclude.as_deref().unwrap_or(&[]))?;
     let limit = config.limit.unwrap_or(DEFAULT_LIMIT);
     let growth = config.growth.unwrap_or(0);
-    let exceptions = config.exceptions.unwrap_or_default();
     let mut checked = 0usize;
-    let mut findings: Vec<(Measured, &str, Option<String>)> = Vec::new();
-    let mut hints = Vec::new();
+    let mut findings: Vec<(Measured, &str)> = Vec::new();
     for changed in files {
         if !matches_patterns(&changed.path, &include, &exclude) {
             continue;
@@ -150,77 +152,42 @@ fn run_with_config(
             path: changed.path,
         };
         checked += 1;
-        let exception = exceptions.iter().find(|item| item.path == file.path);
-        let rule = match exception {
-            // The reviewed ceiling is absolute, below the limit as well as
-            // above it: neither the limit nor the growth allowance raises it.
-            Some(item) if file.head_lines > item.max_loc => Some("over exception ceiling"),
-            None if file.base_lines <= limit && file.head_lines > limit => Some("crossed limit"),
-            None if file.base_lines > limit
-                && file.head_lines > file.base_lines.saturating_add(growth) =>
-            {
-                Some("grew over limit")
-            }
-            Some(_) | None => None,
+        let rule = if file.base_lines <= limit && file.head_lines > limit {
+            Some("crossed limit")
+        } else if file.base_lines > limit
+            && file.head_lines > file.base_lines.saturating_add(growth)
+        {
+            Some("grew over limit")
+        } else {
+            None
         };
-        match rule {
-            Some(rule) => {
-                let reason = exception.map(|item| item.reason.clone());
-                findings.push((file, rule, reason));
-            }
-            None if file.base_lines > limit && file.head_lines < file.base_lines => {
-                hints.push(format!(
-                    "hint: {} shrank from {} to {} lines; lower its exception ceiling if it has one",
-                    file.path, file.base_lines, file.head_lines
-                ));
-            }
-            None => {}
+        if let Some(rule) = rule {
+            findings.push((file, rule));
         }
     }
 
     if json {
-        let rows: Vec<_> = findings.iter().map(|(file, rule, _)| {
+        let rows: Vec<_> = findings.iter().map(|(file, rule)| {
             serde_json::json!({"path": file.path, "base_lines": file.base_lines, "head_lines": file.head_lines, "rule": rule})
         }).collect();
         writeln!(
             out,
             "{}",
-            serde_json::json!({"checked": checked, "findings": rows, "hints": hints})
+            serde_json::json!({"checked": checked, "findings": rows})
         )
         .map_err(|e| e.to_string())?;
     } else {
-        for (file, rule, reason) in &findings {
+        for (file, rule) in &findings {
             writeln!(
                 out,
                 "{} base={} head={} rule={}",
                 file.path, file.base_lines, file.head_lines, rule
             )
             .map_err(|e| e.to_string())?;
-            writeln!(
-                out,
-                "hint: to record a reviewed ceiling, add this to {CONFIG_PATH} on the base branch \
-                 (replace an existing entry for the path; write the real reason):\n\
-                 [[size_ratchet.exceptions]]\n\
-                 path = {}\n\
-                 max_loc = {}\n\
-                 reason = {}",
-                toml_string(&file.path),
-                file.head_lines,
-                toml_string(reason.as_deref().unwrap_or("reviewed reason"))
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        for hint in &hints {
-            writeln!(out, "{hint}").map_err(|e| e.to_string())?;
         }
         writeln!(out, "checked {checked} changed text files").map_err(|e| e.to_string())?;
     }
     Ok(u8::from(!findings.is_empty()))
-}
-
-/// `value` as a TOML basic string, so a pasted exception stays valid for any path.
-fn toml_string(value: &str) -> String {
-    toml::Value::String(value.to_owned()).to_string()
 }
 
 const CONFIG_PATH: &str = ".shipyard/config.toml";
@@ -242,15 +209,6 @@ fn read_config(text: Option<&str>) -> Result<Option<Config>, String> {
                 .map_err(|e| format!("invalid [size_ratchet] in {CONFIG_PATH}: {e}"))
         })
         .transpose()?;
-    let mut seen = std::collections::HashSet::new();
-    for item in config.iter().flat_map(|c| c.exceptions.iter().flatten()) {
-        if !seen.insert(&item.path) {
-            return Err(format!(
-                "duplicate size_ratchet exception for {}",
-                item.path
-            ));
-        }
-    }
     Ok(config)
 }
 
@@ -363,8 +321,10 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn git_raw(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    // Replacement refs would substitute other objects under the same ids.
     let output = Command::new("git")
         .args(args)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .current_dir(cwd)
         .output()
         .map_err(|e| e.to_string())?;
@@ -431,9 +391,7 @@ mod tests {
         assert!(output.contains("rule=grew over limit"));
         fs::write(dir.path().join("file.txt"), big(1001)).unwrap();
         commit(dir.path(), "shrink");
-        let (code, output) = check(dir.path(), limit);
-        assert_eq!(code, 0);
-        assert!(output.contains("lower its exception ceiling"));
+        assert_eq!(check(dir.path(), limit).0, 0);
         let mut bytes = Vec::new();
         let code =
             super::run_with_config(dir.path(), "HEAD", "HEAD", Some(limit), false, &mut bytes);
@@ -446,16 +404,17 @@ mod tests {
     }
 
     #[test]
-    fn excludes_and_exceptions_pass_only_what_they_name() {
+    fn excludes_pass_only_what_they_name() {
         let dir = scenario(
             &[("fixture.txt", text(1)), ("ported.txt", text(1))],
             &[("fixture.txt", text(1001)), ("ported.txt", text(1001))],
         );
-        let config = "[size_ratchet]\nlimit = 1000\nexclude = [\"fixture.txt\"]\nexceptions = [{ path = \"ported.txt\", max_loc = 1001, reason = \"mirror\" }]\n";
-        assert_eq!(check(dir.path(), config).0, 0);
-        let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
-        assert_eq!(code, 1);
-        assert!(output.contains("ported.txt"));
+        let both = "[size_ratchet]\nlimit = 1000\nexclude = [\"*.txt\"]\n";
+        assert_eq!(check(dir.path(), both).0, 0);
+        let one = "[size_ratchet]\nlimit = 1000\nexclude = [\"fixture.txt\"]\n";
+        let (code, output) = check(dir.path(), one);
+        assert_eq!(code, 1, "{output}");
+        assert!(output.contains("ported.txt") && !output.contains("fixture.txt base"));
     }
 
     #[test]
@@ -511,15 +470,15 @@ mod tests {
     }
 
     #[test]
-    fn json_output_stays_one_document_and_carries_hints() {
-        let dir = scenario(&[("file.txt", text(1100))], &[("file.txt", text(1050))]);
+    fn json_output_is_one_document_with_its_findings() {
+        let dir = scenario(&[("file.txt", text(1))], &[("file.txt", text(1050))]);
         let (fork, head) = super::revisions(dir.path(), "base").unwrap();
         let mut bytes = Vec::new();
         let config = Some("[size_ratchet]\nlimit = 1000\n");
         super::run_with_config(dir.path(), &fork, &head, config, true, &mut bytes).unwrap();
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).expect("the output is a single JSON document");
-        assert!(value["hints"][0].as_str().unwrap().contains("file.txt"));
+        assert_eq!(value["findings"][0]["path"], "file.txt");
     }
 
     #[test]
@@ -534,52 +493,35 @@ mod tests {
         assert!(output.contains("checked 1 changed text files"), "{output}");
     }
 
+    /// 2252-r3-f5: a misspelt setting is refused.
     #[test]
-    fn the_printed_exception_is_valid_toml_for_any_path() {
-        let dir = repo();
-        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
-        commit(dir.path(), "base");
-        git(dir.path(), &["branch", "base"]);
-        fs::write(dir.path().join("q\"x.txt"), big(1001)).unwrap();
-        commit(dir.path(), "odd name");
-        let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
-        assert_eq!(code, 1);
-        let start = output
-            .lines()
-            .position(|l| l == "[[size_ratchet.exceptions]]")
-            .expect("the hint prints the exception table header on its own line");
-        let block: Vec<&str> = output.lines().skip(start).take(4).collect();
-        let parsed: toml::Table = block
-            .join("\n")
-            .parse()
-            .expect("the printed block is valid, copyable TOML");
-        let entry = &parsed["size_ratchet"]["exceptions"][0];
-        assert_eq!(entry["path"].as_str(), Some("q\"x.txt"));
-        assert_eq!(entry["max_loc"].as_integer(), Some(1001));
-        assert!(entry["reason"].as_str().is_some());
-        assert!(
-            output.contains("hint: to record a reviewed ceiling"),
-            "{output}"
-        );
-    }
-
-    #[test]
-    fn the_growth_allowance_never_raises_a_reviewed_ceiling() {
-        let dir = scenario(&[("big.txt", text(1100))], &[("big.txt", text(1150))]);
-        let config = "[size_ratchet]\nlimit = 1000\ngrowth = 100\nexceptions = [{ path = \"big.txt\", max_loc = 1100, reason = \"mirror\" }]\n";
-        let (code, output) = check(dir.path(), config);
-        assert_eq!(code, 1, "{output}");
-        assert!(output.contains("rule=over exception ceiling"), "{output}");
-    }
-
-    /// 2252-r3-f5: a misspelt setting or a repeated exception path is refused.
-    #[test]
-    fn unknown_settings_and_duplicate_exceptions_are_refused() {
+    fn unknown_settings_are_refused() {
         let error = super::read_config(Some("[size_ratchet]\nlimt = 5\n")).unwrap_err();
         assert!(error.contains("unknown field"), "{error}");
-        let twice = "[size_ratchet]\nexceptions = [{ path = \"a\", max_loc = 1, reason = \"r\" }, { path = \"a\", max_loc = 9, reason = \"r\" }]\n";
-        let error = super::read_config(Some(twice)).unwrap_err();
-        assert!(error.contains("duplicate"), "{error}");
+        let error = super::read_config(Some("[size_ratchet]\nexceptions = []\n")).unwrap_err();
+        assert!(error.contains("unknown field"), "{error}");
+    }
+
+    /// 2252-r5-f1 and r5-f2: an option-shaped base is refused, and replacement
+    /// refs cannot substitute the blobs the gate reads.
+    #[test]
+    fn the_base_is_verified_and_replacement_objects_are_ignored() {
+        let dir = scenario(&[("a.txt", text(1))], &[("a.txt", text(1500))]);
+        assert!(super::revisions(dir.path(), "--all").is_err());
+        fs::write(dir.path().join("small.txt"), "x\n").unwrap();
+        let hash = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let small = hash(&["hash-object", "-w", "small.txt"]);
+        let big = hash(&["rev-parse", "HEAD:a.txt"]);
+        git(dir.path(), &["replace", &big, &small]);
+        let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
+        assert_eq!(code, 1, "{output}");
     }
 
     /// 2252-r3-f6 and r4-f1: a file replacing a directory is a new file, and a
@@ -735,22 +677,12 @@ mod tests {
         let _ = fs::remove_dir_all(dir.path().join(".git/modules/vendor"));
         fs::write(dir.path().join("vendor"), big(1500)).unwrap();
         commit(dir.path(), "replace the submodule with a large file");
+        // 2252-r2-f2: submodule ignore settings must not hide the replacement.
+        git(dir.path(), &["config", "diff.ignoreSubmodules", "all"]);
         let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
         assert_eq!(code, 1, "{output}");
         assert!(
             output.contains("vendor base=0 head=1500 rule=crossed limit"),
-            "{output}"
-        );
-    }
-
-    #[test]
-    fn the_remediation_keeps_the_configured_reason() {
-        let dir = scenario(&[("big.txt", text(1100))], &[("big.txt", text(1150))]);
-        let config = "[size_ratchet]\nlimit = 1000\nexceptions = [{ path = \"big.txt\", max_loc = 1100, reason = \"tracked decomposition plan\" }]\n";
-        let (code, output) = check(dir.path(), config);
-        assert_eq!(code, 1, "{output}");
-        assert!(
-            output.contains("reason = \"tracked decomposition plan\""),
             "{output}"
         );
     }
@@ -789,21 +721,6 @@ mod tests {
         assert_eq!(check(dir.path(), "[size_ratchet]\nlimit = 1000\n").0, 0);
     }
 
-    /// 2252-r1-f2: a ceiling below the global limit binds too.
-    #[test]
-    fn an_exception_ceiling_below_the_limit_is_enforced() {
-        let dir = scenario(&[("m.txt", text(100))], &[("m.txt", text(300))]);
-        let at = |max: usize| {
-            format!(
-                "[size_ratchet]\nlimit = 1000\nexceptions = [{{ path = \"m.txt\", max_loc = {max}, reason = \"reviewed\" }}]\n"
-            )
-        };
-        let (code, output) = check(dir.path(), &at(200));
-        assert_eq!(code, 1, "{output}");
-        assert!(output.contains("rule=over exception ceiling"), "{output}");
-        assert_eq!(check(dir.path(), &at(300)).0, 0);
-    }
-
     /// 2252-r1-f3: `--json` always prints one JSON document.
     #[test]
     fn json_without_the_table_prints_the_structured_opt_out() {
@@ -829,7 +746,7 @@ mod tests {
         let mut out = Vec::new();
         let error = run(dir.path(), "no-such-base", false, &mut out).unwrap_err();
         assert!(
-            error.contains("cannot find the merge base of no-such-base"),
+            error.contains("cannot resolve base no-such-base"),
             "{error}"
         );
     }

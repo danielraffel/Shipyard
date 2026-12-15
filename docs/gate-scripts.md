@@ -98,11 +98,6 @@ limit = 1000
 growth = 0
 include = ["**/*"]
 exclude = ["**/fixtures/**", "**/generated/**", "**/*lock*"]
-
-[[size_ratchet.exceptions]]
-path = "path/to/reviewed-hotspot.cpp"
-max_loc = 1200
-reason = "tracked decomposition plan"
 ```
 
 The settings are read from the merge base, so a pull request cannot raise its
@@ -111,17 +106,14 @@ in: the gate passes and says nothing was checked (with `--json`, one document wi
 `"opted_in": false`, no findings and the reason). The default limit is 1000
 lines and the default growth allowance is zero.
 Crossing the limit fails, and so does growing an already-over-limit file by more
-than the growth allowance. A shrink passes (unless the file stays above its
-exception ceiling) and prints a hint to lower its ceiling. An exception is a reviewed path and
-reason in repository configuration. An exception's `max_loc` binds even when it
-is below the limit. Binary is decided from the file's content (a NUL byte in
-its first 8000 bytes), never from `.gitattributes`; a binary replaced by text
-is measured as a new file. The comparison names one resolved head and is
-repository-wide whatever `diff.relative` says, and a path that is not valid
-UTF-8 is refused. A `port_hook` key is refused: a verifier hook runs code the
-change can influence. Each
-finding is followed by a labelled hint with a copyable
-`[[size_ratchet.exceptions]]` block (write the real reason before using it).
+than the growth allowance; a shrink passes. Unknown keys in the table (including
+the removed `exceptions` and `port_hook`) are refused, so a misspelt limit cannot
+fall back to the default. Binary is decided from the file's content (a NUL byte
+in its first 8000 bytes), never from `.gitattributes`; a binary replaced by text
+is measured as a new file. The comparison names one resolved head and a verified
+base commit, ignores replacement refs and submodule ignore settings, is
+repository-wide whatever `diff.relative` says, and refuses a path that is not
+valid UTF-8.
 
 Add the command to a repository's `[validation]` command when opting in. Keep
 the table out of repositories that are still in the canary phase.
