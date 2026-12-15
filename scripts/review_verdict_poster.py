@@ -440,12 +440,14 @@ def run_repo(status: ModuleType, guard: ModuleType, config: Config, write_token:
                 and now - last.get("judged_at", 0) < config.rejudge_seconds):
             continue
         try:
-            targets = [(n, head) for n in sorted(set(status.open_pulls_on(guard, repo, head))
-                                                  | {number})]
-            removed = recorded_holds(status, guard, repo, number, head, repo_state)
-            verdict = status.judge(guard, repo, number, head, targets, "host_poll", {},
-                                   removed=removed)
+            # judge() binds the targets, pins the repository policy and reads
+            # the event evidence itself; the feed's HOLDs only add to it.
+            holds = recorded_holds(status, guard, repo, number, head, repo_state)
+            verdict = status.judge(guard, repo, number, head, "host_poll", {},
+                                   supplemental_holds=holds)
             outcome, text, judged = verdict.state, verdict.text, True
+        except status.NothingToJudge:
+            continue
         except Exception as error:  # noqa: BLE001 - judged as refused, never skipped
             # Fail closed: an earlier App success must not stand on a head
             # that cannot be judged. The head is judged again next pass.
@@ -472,12 +474,10 @@ def run_repo(status: ModuleType, guard: ModuleType, config: Config, write_token:
 
 
 def prepare_environment(config: Config, status: ModuleType) -> None:
-    """The same repository-side switches the workflow pins (``run``), and
-    nothing from this host's guard files."""
+    """The workflow's pinned repository policy (``judge`` pins it again on
+    every call), this host's ``gh``, and no ambient token."""
+    status.pin_repository_policy()
     os.environ.update({
-        "SHIPYARD_REVIEW_BEFORE_ARM": "1", "SHIPYARD_REBASE_CARRY": "1",
-        "SHIPYARD_SIGNERS_FROM_BASE": "1",
-        "SHIPYARD_GHAPP_GUARDS_DIR": tempfile.mkdtemp(prefix="review-verdict-guards-"),
         "GHAPP_REAL_GH": str(config.gh), "GH_PROMPT_DISABLED": "1",
         "GH_NO_UPDATE_NOTIFIER": "1",
         # The App's own HOLD failures hold a head, as github-actions' do.

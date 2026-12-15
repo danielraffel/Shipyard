@@ -267,9 +267,9 @@ class Passes(unittest.TestCase):
         self.verdicts: list[tuple[str, str] | Exception] = []
         self.removed: list[list[str] | None] = []
 
-        def judge(_guard: Any, _repo: str, _n: int, _head: str, _targets: Any, _event: str,
-                  _payload: Any, removed: list[str] | None = None) -> Any:
-            self.removed.append(removed)
+        def judge(_guard: Any, _repo: str, _n: int, _head: str, _event: str,
+                  _payload: Any, supplemental_holds: Any = ()) -> Any:
+            self.removed.append(list(supplemental_holds))
             verdict = self.verdicts.pop(0)
             if isinstance(verdict, Exception):
                 raise verdict
@@ -282,7 +282,8 @@ class Passes(unittest.TestCase):
             return [f"HOLD {head[:12]}"] if f"head:{head}" in payload["comment"]["body"] else []
 
         self.status = types.SimpleNamespace(
-            judge=judge, open_pulls_on=lambda *_: [7], removed_holds=removed_holds,
+            judge=judge, NothingToJudge=type("NothingToJudge", (Exception,), {}),
+            removed_holds=removed_holds,
             is_number=lambda v: isinstance(v, int) and v > 0,
             is_sha40=lambda v: isinstance(v, str) and len(v) == 40,
             describe=lambda allowed, message: message)
@@ -335,6 +336,19 @@ class Passes(unittest.TestCase):
         self.assertFalse(self.run_pass(1010))
         self.assertEqual(self.github.statuses[0]["state"], "failure")
         self.assertIn("cannot be judged", self.github.statuses[0]["description"])
+
+    def test_a_head_no_open_pull_request_has_is_skipped_not_posted(self) -> None:
+        self.verdicts = [self.status.NothingToJudge("no open pull request")]
+        self.assertTrue(self.run_pass(1000))
+        self.assertEqual(self.github.posts, [])
+
+    def test_the_call_matches_the_shared_judge_contract(self) -> None:
+        import inspect
+        status = poster.load_module("review_verdict_status_contract", poster.STATUS_SCRIPT)
+        inspect.signature(status.judge).bind(
+            self.github, REPO, 7, HEAD, "host_poll", {}, supplemental_holds=["x"])
+        self.assertTrue(issubclass(status.NothingToJudge, Exception))
+        self.assertTrue(callable(status.pin_repository_policy))
 
     def test_a_pass_never_reruns_a_workflow(self) -> None:
         self.verdicts = [("success", "approved")]
