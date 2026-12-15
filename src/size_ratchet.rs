@@ -66,7 +66,7 @@ fn policy_text(cwd: &Path, fork: &str) -> Result<Option<String>, String> {
         .split_once('\t')
         .map(|(meta, _)| meta.split(' ').collect::<Vec<_>>())
     {
-        Some(meta) if meta.len() == 3 && meta[1] == "blob" => meta[2],
+        Some(meta) if matches!(meta[..], ["100644" | "100755", "blob", _]) => meta[2],
         _ => {
             return Err(format!(
                 "{CONFIG_PATH} is not a regular file at the merge base"
@@ -570,6 +570,19 @@ mod tests {
             out.contains("a.txt base=50 head=150 rule=crossed limit"),
             "{out}"
         );
+    }
+
+    /// 2252-r8-f1: a symbolic link at the policy path is not configuration.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_at_the_policy_path_is_refused() {
+        let dir = scenario(&[("a.txt", text(1))], &[]);
+        fs::create_dir_all(dir.path().join(".shipyard")).unwrap();
+        std::os::unix::fs::symlink("#x", dir.path().join(".shipyard/config.toml")).unwrap();
+        commit(dir.path(), "policy as a link");
+        git(dir.path(), &["branch", "-f", "base"]);
+        let error = run(dir.path(), "base", false, &mut Vec::new()).unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
     }
 
     /// 2252-r3-f5: a misspelt setting is refused.
