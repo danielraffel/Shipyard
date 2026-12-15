@@ -9,7 +9,9 @@ use crate::queue_arm_gate::tests_support::with_real_guard;
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-fn steward_gh(temp: &tempfile::TempDir, comments: &str) -> GitHubActions {
+const BASE_PROOF: &str = r#"{"data":{"repository":{"mergeQueue":{"entries":{"pageInfo":{"hasNextPage":false},"nodes":[]}},"ref":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"pullRequest":{"number":42,"state":"OPEN","isDraft":false,"baseRefName":"main","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","mergeable":"MERGEABLE","mergeStateStatus":"BEHIND","potentialMergeCommit":{"parents":{"nodes":[{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},{"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}}}}}}"#;
+
+fn steward_gh(temp: &tempfile::TempDir, comments: &str, base_proof: &str) -> GitHubActions {
     let log = temp.path().join("calls");
     fake_gh(
         temp,
@@ -18,6 +20,7 @@ fn steward_gh(temp: &tempfile::TempDir, comments: &str) -> GitHubActions {
 # CONFIG_ERROR: this fixture serves its own policy file
 printf '%s\n' "$*" >> '{log}'
 case "$*" in
+  *"potentialMergeCommit"*) printf '%s' '{base_proof}' ;;
   *"contents/.shipyard/config.toml"*) printf '%s\n' '[auto_merge]' 'reviewer_signers = ["pulp-review"]' ;;
   *"--slurp"*"pulls/42/reviews"*) printf '%s' '[[]]' ;;
   *"--slurp"*"issues/42/comments"*) printf '%s' '[[{comments}]]' ;;
@@ -56,8 +59,12 @@ struct Outcome {
 }
 
 fn enqueue(comments: &str) -> Outcome {
+    enqueue_with_base_proof(comments, BASE_PROOF)
+}
+
+fn enqueue_with_base_proof(comments: &str, base_proof: &str) -> Outcome {
     let temp = tempfile::tempdir().expect("temp");
-    let actions = steward_gh(&temp, comments);
+    let actions = steward_gh(&temp, comments, base_proof);
     let pr = ready_pr();
     let mut observation = observation_for(pr.clone(), true);
     observation.repo = "Generous-Corp/pulp".to_owned();
@@ -138,4 +145,35 @@ fn steward_enqueues_a_signed_exact_head_approval() {
     assert_eq!(entry["verdict"], "allowed", "{entry}");
     assert_eq!(entry["verdict_comment_id"], 6_390_564_321_u64, "{entry}");
     assert_eq!(entry["signer"], "pulp-review", "{entry}");
+}
+
+#[test]
+fn steward_defers_when_githubs_clean_merge_against_the_base_is_stale() {
+    let stale = BASE_PROOF.replacen(
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "cccccccccccccccccccccccccccccccccccccccc",
+        1,
+    );
+    let outcome = enqueue_with_base_proof(&approval("pulp-review"), &stale);
+    assert_eq!(
+        outcome.mutation.as_deref(),
+        Some("waiting_base_mergeability")
+    );
+    assert!(
+        !outcome.calls.contains("enqueuePullRequest"),
+        "{}",
+        outcome.calls
+    );
+}
+
+#[test]
+fn steward_defers_when_live_base_mergeability_reports_a_conflict() {
+    let conflict = BASE_PROOF.replace("MERGEABLE", "CONFLICTING");
+    let outcome = enqueue_with_base_proof(&approval("pulp-review"), &conflict);
+    assert_eq!(outcome.mutation.as_deref(), Some("deferred_base_conflict"));
+    assert!(
+        !outcome.calls.contains("enqueuePullRequest"),
+        "{}",
+        outcome.calls
+    );
 }

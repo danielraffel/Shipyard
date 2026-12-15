@@ -15,7 +15,7 @@ const VELLUM_RULES: &str = r#"[[{"type":"pull_request","parameters":{"required_a
 /// read as `reviews` (`login<TAB>state<TAB>commit` lines) and whose enqueue
 /// is answered by `enqueue` (a shell snippet). Every call is logged.
 fn vellum_gh(temp: &tempfile::TempDir, log: &Path, reviews: &str, enqueue: &str) -> GitHubActions {
-    fake_gh(
+    fake_gh_at_head(
         temp,
         &format!(
             r#"
@@ -40,6 +40,7 @@ esac
 "#,
             log = log.display(),
         ),
+        HEAD,
     )
 }
 
@@ -311,7 +312,7 @@ fn an_unreadable_code_owner_check_falls_through_to_github() {
     // cannot read CODEOWNERS it asks GitHub, as before.
     let temp = tempfile::tempdir().expect("temp");
     let log = temp.path().join("calls");
-    let actions = fake_gh(
+    let actions = fake_gh_at_head(
         &temp,
         &format!(
             r#"
@@ -332,6 +333,7 @@ esac
 "#,
             log = log.display(),
         ),
+        HEAD,
     );
     let mut ledger = StewardLedger::default();
     let pass = run_pass(&temp, &actions, &log, &mut ledger);

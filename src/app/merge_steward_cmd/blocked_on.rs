@@ -605,10 +605,16 @@ fn arm_candidate(facts: &RowFacts<'_>, policy: &StewardPolicy) -> (Stall, SinceH
             facts.error.map(str::to_owned),
         );
     }
-    if let Some(part) = parts
-        .iter()
-        .find(|part| **part == "waiting_full_test_tier" || **part == "waiting_enqueue_requirements")
-    {
+    if let Some(part) = parts.iter().find(|part| {
+        part.starts_with("deferred_queued_conflict:")
+            || matches!(
+                **part,
+                "waiting_full_test_tier"
+                    | "waiting_enqueue_requirements"
+                    | "waiting_base_mergeability"
+                    | "deferred_base_conflict"
+            )
+    }) {
         return green(
             (*part).to_owned(),
             green_since(),

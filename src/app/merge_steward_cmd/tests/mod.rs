@@ -6,7 +6,32 @@ mod ready_event;
 mod review_774;
 
 #[cfg(unix)]
+pub(super) fn base_mergeability_shim(body: &str, head: &str) -> String {
+    if body.contains("potentialMergeCommit") {
+        return String::new();
+    }
+    format!(
+        r#"case "$*" in *StewardBaseMergeability*)
+  for arg do
+    case "$arg" in
+      number=*) pr_number=${{arg#number=}} ;;
+      base=refs/heads/*) base_ref=${{arg#base=refs/heads/}} ;;
+    esac
+  done
+  printf '%s' '{{"data":{{"repository":{{"mergeQueue":{{"entries":{{"pageInfo":{{"hasNextPage":false}},"nodes":[]}}}},"ref":{{"target":{{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}},"pullRequest":{{"number":'"$pr_number"',"state":"OPEN","isDraft":false,"baseRefName":"'"$base_ref"'","headRefOid":"{head}","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","potentialMergeCommit":{{"parents":{{"nodes":[{{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},{{"oid":"{head}"}}]}}}}}}}}}}}}'
+  exit 0 ;;
+esac
+"#
+    )
+}
+
+#[cfg(unix)]
 fn fake_gh(temp: &tempfile::TempDir, body: &str) -> GitHubActions {
+    fake_gh_at_head(temp, body, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+}
+
+#[cfg(unix)]
+fn fake_gh_at_head(temp: &tempfile::TempDir, body: &str, head: &str) -> GitHubActions {
     let path = temp.path().join("gh");
     let policy_shim = if body.contains("# CONFIG_ERROR") {
         String::new()
@@ -29,9 +54,12 @@ fn fake_gh(temp: &tempfile::TempDir, body: &str) -> GitHubActions {
     } else {
         "case \"$*\" in *rules/branches/*per_page=100*) printf '%s' '[[]]'; exit 0;; esac\n"
     };
+    let base_shim = base_mergeability_shim(body, head);
     crate::test_support::write_executable_script(
         &path,
-        &format!("#!/bin/sh\nset -eu\n{policy_shim}{carried_shim}{code_owner_shim}{body}\n"),
+        &format!(
+            "#!/bin/sh\nset -eu\n{policy_shim}{carried_shim}{code_owner_shim}{base_shim}{body}\n"
+        ),
     );
     let config = crate::config::LoadedConfig {
         data: toml::Table::new(),
