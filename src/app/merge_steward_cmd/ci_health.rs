@@ -11,7 +11,13 @@ use super::GitHubActions;
 const BILLING_MARKERS: [&str; 2] = ["recent account payments have failed", "spending limit"];
 const QUEUED_LIMIT: Duration = Duration::hours(6);
 const MAX_QUEUED_RUNS: u32 = 5;
-const MAX_BILLING_RUNS: u32 = 5;
+/// Completed runs the billing probe lists. Skipped runs (a workflow whose
+/// `if:` filtered the event out, such as `issue_comment` chatter) are common
+/// and say nothing about billing, so the window is wider than the number of
+/// runs actually inspected ([`MAX_BILLING_INSPECTED`]).
+const MAX_BILLING_RUNS: u32 = 30;
+/// Runs whose jobs the billing probe reads, after skipped ones are dropped.
+const MAX_BILLING_INSPECTED: usize = 5;
 /// The probe reads at most once per repository per this many minutes.
 pub(super) const PROBE_INTERVAL_MINUTES: i64 = 30;
 
@@ -263,7 +269,19 @@ fn probe_billing(
 
     match actions.list_runs_with_status(repo, "completed", Some(default_branch), MAX_BILLING_RUNS) {
         Ok(runs) => {
+            let mut inspected = 0_usize;
             for run in runs {
+                // A skipped run never started a job: it neither shows billing
+                // trouble nor proves it cleared, and it must not use up the
+                // inspection window (the review-verdict workflow of a repo
+                // with chatty comments fills five slots with skips).
+                if run.conclusion.as_deref() == Some("skipped") {
+                    continue;
+                }
+                if inspected >= MAX_BILLING_INSPECTED {
+                    break;
+                }
+                inspected += 1;
                 // GitHub returns completed runs newest first. A successful
                 // execution clears an older billing failure for the same
                 // workflow, while failures in another workflow remain
@@ -671,7 +689,7 @@ mod tests {
         }))
         .unwrap();
         let script = format!(
-            "#!/bin/sh\nset -eu\ncase \"$*\" in\n  *\"actions/runs?status=completed&per_page=5&branch=main\") printf '%s' '{{\"workflow_runs\":[]}}';;\n  *\"repos/acme/repo/actions/runners?per_page=100\") printf '%s' '{{\"runners\":[]}}';;\n  *\"orgs/acme/actions/runners?per_page=100&page=2\") printf '%s' '{page_two}';;\n  *\"orgs/acme/actions/runners?per_page=100\") printf '%s' '{page_one}';;\n  *\"actions/runs?status=queued&per_page=5\") printf '%s' '{{\"workflow_runs\":[{{\"id\":42,\"name\":\"CI\",\"head_branch\":\"main\",\"event\":\"push\",\"created_at\":\"2026-11-18T00:00:00Z\"}}]}}';;\n  *\"actions/runs?status=in_progress&per_page=5\") printf '%s' '{{\"workflow_runs\":[]}}';;\n  *\"actions/runs/42/jobs?per_page=100\") printf '%s' '{{\"jobs\":[{{\"status\":\"queued\",\"name\":\"build\",\"created_at\":\"2026-11-18T00:00:00Z\",\"labels\":[\"self-hosted\",\"org-only\"]}}]}}';;\n  *) echo \"unexpected args: $*\" >&2; exit 1;;\nesac\n"
+            "#!/bin/sh\nset -eu\ncase \"$*\" in\n  *\"actions/runs?status=completed&per_page=30&branch=main\") printf '%s' '{{\"workflow_runs\":[]}}';;\n  *\"repos/acme/repo/actions/runners?per_page=100\") printf '%s' '{{\"runners\":[]}}';;\n  *\"orgs/acme/actions/runners?per_page=100&page=2\") printf '%s' '{page_two}';;\n  *\"orgs/acme/actions/runners?per_page=100\") printf '%s' '{page_one}';;\n  *\"actions/runs?status=queued&per_page=5\") printf '%s' '{{\"workflow_runs\":[{{\"id\":42,\"name\":\"CI\",\"head_branch\":\"main\",\"event\":\"push\",\"created_at\":\"2026-11-18T00:00:00Z\"}}]}}';;\n  *\"actions/runs?status=in_progress&per_page=5\") printf '%s' '{{\"workflow_runs\":[]}}';;\n  *\"actions/runs/42/jobs?per_page=100\") printf '%s' '{{\"jobs\":[{{\"status\":\"queued\",\"name\":\"build\",\"created_at\":\"2026-11-18T00:00:00Z\",\"labels\":[\"self-hosted\",\"org-only\"]}}]}}';;\n  *) echo \"unexpected args: $*\" >&2; exit 1;;\nesac\n"
         );
         crate::test_support::write_executable_script(&gh, &script);
         let actions = GitHubActions::hermetic_for_tests(temp.path(), &gh);
@@ -745,7 +763,7 @@ mod tests {
         let script = r#"#!/bin/sh
 set -eu
 case "$*" in
-  *"actions/runs?status=completed&per_page=5&branch=main") printf '%s' '{"workflow_runs":[]}';;
+  *"actions/runs?status=completed&per_page=30&branch=main") printf '%s' '{"workflow_runs":[]}';;
   *"orgs/acme/actions/runners?per_page=100") echo 'gh: Not Found (HTTP 404)' >&2; exit 1;;
   *"repos/acme/repo/actions/runners?per_page=100") printf '%s' '{"runners":[{"status":"online","labels":[{"name":"linux"}]}]}';;
   *"repos/acme/repo" ) printf '%s' '{"owner":{"type":"User"}}';;
@@ -774,7 +792,7 @@ esac
         let script = r#"#!/bin/sh
 set -eu
 case "$*" in
-  *"actions/runs?status=completed&per_page=5&branch=main") printf '%s' '{"workflow_runs":[{"id":8,"name":"Hosted","head_branch":"main","event":"push","created_at":"2026-11-18T11:00:00Z"},{"id":7,"name":"Self-hosted","head_branch":"main","event":"push","created_at":"2026-11-18T00:00:00Z"}]}';;
+  *"actions/runs?status=completed&per_page=30&branch=main") printf '%s' '{"workflow_runs":[{"id":8,"name":"Hosted","head_branch":"main","event":"push","created_at":"2026-11-18T11:00:00Z"},{"id":7,"name":"Self-hosted","head_branch":"main","event":"push","created_at":"2026-11-18T00:00:00Z"}]}';;
   *"actions/runs/8/jobs?per_page=100") printf '%s' '{"jobs":[]}';;
   *"actions/runs/7/jobs?per_page=100") printf '%s' '{"jobs":[{"id":1,"check_run_url":"https://api.github.com/repos/acme/repo/check-runs/101","conclusion":"failure"},{"id":2,"check_run_url":"https://api.github.com/repos/acme/repo/check-runs/202","conclusion":"failure"}]}';;
   *"check-runs/101/annotations?per_page=30") printf '%s' '[]';;
@@ -800,13 +818,53 @@ esac
 
     #[cfg(unix)]
     #[test]
+    fn skipped_runs_do_not_hide_a_billing_failure_behind_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let gh = temp.path().join("gh");
+        let skipped = (0..7)
+            .map(|id| {
+                format!(
+                    r#"{{"id":{},"name":"Review verdict","path":".github/workflows/review-verdict.yml","conclusion":"skipped","created_at":"2026-11-18T11:00:00Z"}}"#,
+                    100 + id
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let script = r#"#!/bin/sh
+set -eu
+case "$*" in
+  *"actions/runs?status=completed&per_page=30&branch=main") printf '%s' '{"workflow_runs":[SKIPPED,{"id":7,"name":"Review verdict","path":".github/workflows/review-verdict.yml","conclusion":"failure","created_at":"2026-11-18T00:00:00Z"}]}';;
+  *"actions/runs/7/jobs?per_page=100") printf '%s' '{"jobs":[{"check_run_url":"https://api.github.com/repos/acme/repo/check-runs/101","conclusion":"failure"}]}';;
+  *"check-runs/101/annotations?per_page=30") printf '%s' '[{"message":"The job was not started because recent account payments have failed or your spending limit needs to be increased."}]';;
+  *"orgs/acme/actions/runners?per_page=100") echo 'gh: Not Found (HTTP 404)' >&2; exit 1;;
+  *"repos/acme/repo/actions/runners?per_page=100") printf '%s' '{"runners":[{"status":"online","labels":[{"name":"linux"}]}]}';;
+  *"repos/acme/repo") printf '%s' '{"owner":{"type":"User"}}';;
+  *"actions/runs?status=queued&per_page=5") printf '%s' '{"workflow_runs":[]}';;
+  *"actions/runs?status=in_progress&per_page=5") printf '%s' '{"workflow_runs":[]}';;
+  *) echo "unexpected args: $*" >&2; exit 1;;
+esac
+"#
+        .replace("SKIPPED", &skipped);
+        crate::test_support::write_executable_script(&gh, &script);
+        let actions = GitHubActions::hermetic_for_tests(temp.path(), &gh);
+        let now = DateTime::parse_from_rfc3339("2026-11-18T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let (rows, errors) = probe(&actions, "acme/repo", "main", now);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].condition, "ci_billing_blocked");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn billing_failure_is_cleared_by_a_newer_successful_run() {
         let temp = tempfile::tempdir().unwrap();
         let gh = temp.path().join("gh");
         let script = r#"#!/bin/sh
 set -eu
 case "$*" in
-  *"actions/runs?status=completed&per_page=5&branch=main") printf '%s' '{"workflow_runs":[{"id":8,"name":"CI","path":".github/workflows/ci.yml","conclusion":"success","created_at":"2026-11-18T11:00:00Z"},{"id":7,"name":"CI","path":".github/workflows/ci.yml","conclusion":"failure","created_at":"2026-11-18T00:00:00Z"}]}';;
+  *"actions/runs?status=completed&per_page=30&branch=main") printf '%s' '{"workflow_runs":[{"id":8,"name":"CI","path":".github/workflows/ci.yml","conclusion":"success","created_at":"2026-11-18T11:00:00Z"},{"id":7,"name":"CI","path":".github/workflows/ci.yml","conclusion":"failure","created_at":"2026-11-18T00:00:00Z"}]}';;
   *"actions/runs/7/jobs?per_page=100") printf '%s' '{"jobs":[{"check_run_url":"https://api.github.com/repos/acme/repo/check-runs/101","conclusion":"failure"}]}';;
   *"check-runs/101/annotations?per_page=30") printf '%s' '[{"message":"spending limit reached"}]';;
   *"orgs/acme/actions/runners?per_page=100") echo 'gh: Not Found (HTTP 404)' >&2; exit 1;;

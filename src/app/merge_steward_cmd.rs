@@ -2386,6 +2386,7 @@ pub(super) fn named_fixes(
     (base_poison::choose_fix(fixes, health), error)
 }
 pub(super) mod autonomy_pass;
+mod billing_blocked;
 mod blocked_on;
 mod cancellation;
 mod cancellation_recovery;
