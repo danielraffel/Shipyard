@@ -32,7 +32,7 @@ class ClassifierTests(unittest.TestCase):
             row(13463, "held", level=2),
             row(1558, "stack_base_merged"),
         ]
-        self.assertEqual(self.kinds(rows), [kind for kind in sc.CLASSES if kind not in ("ownerless", "draft_stale")])
+        self.assertEqual(self.kinds(rows), [kind for kind in sc.CLASSES if kind not in ("ownerless", "awaiting_land", "draft_stale")])
 
     def test_negative_controls_do_not_fire(self):
         rows = [
@@ -174,6 +174,52 @@ class ClassifierTests(unittest.TestCase):
     def test_a_stale_non_draft_stays_ownerless_next_to_a_draft(self):
         control = self.stale_owner_row(19)
         self.assertEqual(sorted(self.kinds([control, row(20, "draft", hours=100, draft=True)])), ["draft_stale", "ownerless"])
+
+    def waiting_row(self, number, actor, **extra):
+        item = self.stale_owner_row(number)
+        item.update({"blocked_on": "queued", "next_action": {"actor": actor, "action": "wait"}})
+        item.update(extra)
+        return item
+
+    def test_a_pr_waiting_on_the_system_is_awaiting_land_not_ownerless(self):
+        for actor in ("ci", "steward", "nobody"):
+            with self.subTest(actor=actor):
+                found = sc.classify([self.waiting_row(30, actor)], NOW)
+                self.assertEqual([(i["class"], i["action"], i["state"]) for i in found],
+                                 [("awaiting_land", "report", "awaiting review")])
+                self.assertIsNotNone(found[0]["owner_age_minutes"])
+
+    def test_negative_controls_keep_an_actionable_pr_ownerless(self):
+        # Same stale row, but a person or agent must act, or a review is still pending.
+        for actor in ("author", "repair", "reviewer", ""):
+            with self.subTest(actor=actor):
+                self.assertEqual(self.kinds([self.waiting_row(31, actor)]), ["ownerless"])
+        pending = self.waiting_row(32, "ci", blocked_detail="review-verdict")
+        self.assertEqual(self.kinds([pending]), ["ownerless"])
+        ctx = self.waiting_row(33, "ci", decision={"contexts": ["review-verdict (app_id=1)"]})
+        self.assertEqual(self.kinds([ctx]), ["ownerless"])
+
+    def test_awaiting_land_never_pages_and_is_counted_separately(self):
+        waiting, stuck = self.waiting_row(34, "ci"), self.stale_owner_row(35)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tick = root / "tick.json"
+            tick.write_text(json.dumps({"repos": [{"repo": "o/r", "prs": [waiting, stuck]}]}))
+            sent = []
+            original = sc._notify_ownerless
+            sc._notify_ownerless = lambda item: sent.append(item) or True
+            try:
+                sc.run(tick, root / "summary.log", root / "state", NOW)
+            finally:
+                sc._notify_ownerless = original
+            self.assertEqual([item["pr"] for item in sent], [35])
+            line = (root / "summary.log").read_text()
+            self.assertIn("ownerless:1", line)
+            self.assertIn("awaiting_land:1", line)
+
+    def test_a_live_claim_still_beats_awaiting_land(self):
+        item = self.waiting_row(36, "ci", repair_claim=True)
+        self.assertEqual(self.kinds([item]), [])
 
     def test_a_plain_parked_label_is_excluded_like_parked_slash(self):
         for name in ("parked", "Parked", "PARKED/linux"):
