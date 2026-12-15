@@ -113,7 +113,7 @@ in its first 8000 bytes), never from `.gitattributes`; a binary replaced by text
 is measured as a new file. The comparison names one resolved head and a verified
 base commit, ignores replacement refs and submodule ignore settings, is
 repository-wide whatever `diff.relative` says, and refuses a path that is not
-valid UTF-8.
+valid UTF-8. Renames are not followed: a moved file is measured as a new file.
 
 Add the command to a repository's `[validation]` command when opting in. Keep
 the table out of repositories that are still in the canary phase.

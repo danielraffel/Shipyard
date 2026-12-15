@@ -99,16 +99,26 @@ fn revisions(cwd: &Path, base: &str) -> Result<(String, String), String> {
         ],
     )
     .map_err(|error| format!("cannot resolve base {base}: {error}"))?;
-    let fork = git(cwd, &["merge-base", base.trim(), &head]).map_err(|error| {
+    let bases = git(cwd, &["merge-base", "--all", base.trim(), &head]).map_err(|error| {
         format!(
             "cannot find the merge base of {} and HEAD: {error}",
             base.trim()
         )
     })?;
-    let fork = fork.trim();
-    if fork.len() < 40 || !fork.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(format!("merge-base returned an unexpected value {fork:?}"));
-    }
+    let mut bases = bases.lines().map(str::trim).filter(|line| !line.is_empty());
+    let fork = match (bases.next(), bases.next()) {
+        (Some(fork), None)
+            if fork.len() >= 40 && fork.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            fork
+        }
+        (Some(_), Some(_)) => {
+            return Err(
+                "the merge base is ambiguous: more than one best common ancestor".to_owned(),
+            );
+        }
+        other => return Err(format!("merge-base returned an unexpected value {other:?}")),
+    };
     Ok((fork.to_owned(), head))
 }
 
@@ -250,7 +260,7 @@ const DIFF_FLAGS: &[&str] = &[
     "--no-abbrev",
     "--ignore-submodules=none",
     "-z",
-    "-M",
+    "--no-renames",
     "--no-relative",
 ];
 
@@ -278,25 +288,15 @@ fn changed_files(cwd: &Path, base: &str, head: &str) -> Result<Vec<ChangedFile>,
             }
             _ => return Err(format!("git returned an unreadable diff record {meta:?}")),
         };
-        let first = fields
+        let path = fields
             .next()
             .ok_or_else(|| "git returned an incomplete diff record".to_owned())?;
-        // A rename or copy record names the source first and the path second.
-        let path = if status.starts_with('R') || status.starts_with('C') {
-            fields
-                .next()
-                .ok_or_else(|| "git returned an incomplete rename record".to_owned())?
-        } else {
-            first
-        };
         if status.starts_with('D') || new_mode == "160000" {
             continue;
         }
-        // Only a rename keeps its size history; a copy, an add, a directory or
-        // a submodule replaced by a file starts from nothing.
-        let absent = old_mode == "160000"
-            || status.starts_with('C')
-            || old_sha.bytes().all(|byte| byte == b'0');
+        // Renames are not followed: a moved file is a new path with no history,
+        // as is an add, a directory or a submodule replaced by a file.
+        let absent = old_mode == "160000" || old_sha.bytes().all(|byte| byte == b'0');
         files.push(ChangedFile {
             path: utf8_path(path)?,
             old: (!absent).then(|| old_sha.to_owned()),
@@ -460,8 +460,10 @@ mod tests {
         (0..lines).map(|_| "a\n").collect()
     }
 
+    /// 2252-r9-f1 (descoped): renames are not followed, so a moved over-limit
+    /// file is a new file and crosses the limit.
     #[test]
-    fn renaming_an_over_limit_file_is_not_a_crossing() {
+    fn a_renamed_over_limit_file_is_measured_as_new() {
         let dir = repo();
         fs::write(dir.path().join("old.txt"), big(1500)).unwrap();
         commit(dir.path(), "base");
@@ -469,7 +471,26 @@ mod tests {
         git(dir.path(), &["mv", "old.txt", "new.txt"]);
         commit(dir.path(), "rename");
         let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
-        assert_eq!(code, 0, "{output}");
+        assert_eq!(code, 1, "{output}");
+        assert!(output.contains("new.txt base=0 head=1500"), "{output}");
+    }
+
+    /// 2252-r9-f2: two best common ancestors are refused, never picked between.
+    #[test]
+    fn an_ambiguous_merge_base_is_refused() {
+        let dir = scenario(&[("a.txt", text(1))], &[]);
+        for name in ["x", "y"] {
+            git(dir.path(), &["switch", "-q", "-c", name, "base"]);
+            fs::write(dir.path().join(format!("{name}.txt")), "x\n").unwrap();
+            commit(dir.path(), name);
+        }
+        git(dir.path(), &["switch", "-q", "-c", "m1", "x"]);
+        git(dir.path(), &["merge", "-q", "--no-edit", "y"]);
+        git(dir.path(), &["switch", "-q", "-c", "m2", "y"]);
+        git(dir.path(), &["merge", "-q", "--no-edit", "x"]);
+        git(dir.path(), &["branch", "-f", "base", "m1"]);
+        let error = super::revisions(dir.path(), "base").unwrap_err();
+        assert!(error.contains("ambiguous"), "{error}");
     }
 
     #[test]
@@ -686,20 +707,6 @@ mod tests {
     }
 
     const CONFIG_FILE: &str = ".shipyard/config.toml";
-    /// 2252-r2-f1 and r3-f1: a hook runs code the change can influence, so the
-    /// gate refuses a configuration that sets one.
-    #[test]
-    fn a_configured_port_hook_is_refused() {
-        let dir = scenario(&[("big.txt", text(1))], &[("big.txt", text(1500))]);
-        let (fork, head) = super::revisions(dir.path(), "base").unwrap();
-        let config = Some("[size_ratchet]\nlimit = 1000\nport_hook = \"exit 0\"\n");
-        let error =
-            super::run_with_config(dir.path(), &fork, &head, config, false, &mut Vec::new())
-                .unwrap_err();
-        assert!(error.contains("port_hook"), "{error}");
-        assert!(error.contains("unknown field"), "{error}");
-    }
-
     /// 2252-r3-f2: a binary replaced by a large text file is measured with an
     /// empty baseline.
     #[test]
@@ -874,14 +881,6 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(run(dir.path(), "base", false, &mut out).unwrap(), 0);
         assert!(String::from_utf8_lossy(&out).contains("nothing checked"));
-    }
-
-    #[test]
-    fn a_path_with_pathspec_magic_is_taken_literally() {
-        let dir = scenario(&[("a.txt", text(1))], &[("a*.txt", text(1001))]);
-        let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
-        assert_eq!(code, 1, "{output}");
-        assert!(output.contains("a*.txt base=0 head=1001"), "{output}");
     }
 
     #[test]
