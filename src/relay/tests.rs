@@ -696,7 +696,11 @@ fn a_spent_deadline_does_not_launch_role_resolution_or_send() {
         "hello",
         &mut routes,
         transport::SendGuard {
-            deadline: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)),
+            deadline: Some(
+                std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .expect("an instant in the past"),
+            ),
             before_send: &mut || Ok(()),
         },
     )

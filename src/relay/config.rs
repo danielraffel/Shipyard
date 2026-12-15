@@ -279,10 +279,12 @@ pub(crate) fn parse(data: &Table) -> Result<RelayConfig, String> {
             .ok_or_else(|| "relay.comment_fallback must be a boolean".to_owned())?;
     }
     config.role_resolver = string(table, "role_resolver", "relay")?;
-    if let Some(command) = &config.role_resolver {
-        if !crate::owner_registry::safe_value(command) {
-            return Err("relay.role_resolver has unsafe characters".to_owned());
-        }
+    if config
+        .role_resolver
+        .as_deref()
+        .is_some_and(|command| !crate::owner_registry::safe_value(command))
+    {
+        return Err("relay.role_resolver has unsafe characters".to_owned());
     }
     config.steward_tick_dir = string(table, "steward_tick_dir", "relay")?.map(PathBuf::from);
     if let Some(value) = string(table, "admit_ready", "relay")? {

@@ -372,6 +372,71 @@ pub(crate) struct SendGuard<'a> {
     pub(crate) before_send: &'a mut dyn FnMut() -> Result<(), String>,
 }
 
+/// The delivery target the configured resolver names for `role`, resolved fresh on every send.
+fn resolve_role(
+    runner: &dyn CmuxRunner,
+    config: &RelayConfig,
+    local_host: &str,
+    address: &Address,
+    role: &str,
+    deadline: Option<Instant>,
+) -> Result<String, String> {
+    if role.is_empty()
+        || !role
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte))
+    {
+        return Err(format!(
+            "{}/{}: unsafe role name",
+            address.host, address.surface
+        ));
+    }
+    let Some(command) = config.role_resolver.as_deref() else {
+        return Err(format!(
+            "{}/{}: no role_resolver configured",
+            address.host, address.surface
+        ));
+    };
+    let route = config.route(&address.host, local_host);
+    let result = runner.run_role_resolver(&route, command, role, deadline);
+    if result.deadline_before_launch {
+        return Err(DEADLINE_SPENT.to_owned());
+    }
+    if !result.ok {
+        let tail: String = result
+            .output
+            .trim()
+            .chars()
+            .rev()
+            .take(200)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        return Err(format!(
+            "{}/{}: {}",
+            address.host,
+            address.surface,
+            if tail.is_empty() {
+                "role resolver failed"
+            } else {
+                &tail
+            }
+        ));
+    }
+    let target = result.output.trim();
+    if !crate::owner_registry::safe_value(target)
+        || target.starts_with('-')
+        || target.starts_with("role:")
+    {
+        return Err(format!(
+            "{}/{}: role resolver returned unsafe target",
+            address.host, address.surface
+        ));
+    }
+    Ok(target.to_owned())
+}
+
 pub(crate) fn send_before(
     runner: &dyn CmuxRunner,
     config: &RelayConfig,
@@ -408,60 +473,7 @@ pub(crate) fn send_before(
     }
     let mut resolved = address.clone();
     if let Some(role) = address.surface.strip_prefix("role:") {
-        if role.is_empty()
-            || !role.bytes().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte)
-            })
-        {
-            return Err(format!(
-                "{}/{}: unsafe role name",
-                address.host, address.surface
-            ));
-        }
-        let Some(command) = config.role_resolver.as_deref() else {
-            return Err(format!(
-                "{}/{}: no role_resolver configured",
-                address.host, address.surface
-            ));
-        };
-        let route = config.route(&address.host, local_host);
-        let result = runner.run_role_resolver(&route, command, role, deadline);
-        if result.deadline_before_launch {
-            return Err(DEADLINE_SPENT.to_owned());
-        }
-        if !result.ok {
-            let tail: String = result
-                .output
-                .trim()
-                .chars()
-                .rev()
-                .take(200)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            return Err(format!(
-                "{}/{}: {}",
-                address.host,
-                address.surface,
-                if tail.is_empty() {
-                    "role resolver failed"
-                } else {
-                    &tail
-                }
-            ));
-        }
-        let target = result.output.trim();
-        if !crate::owner_registry::safe_value(target)
-            || target.starts_with('-')
-            || target.starts_with("role:")
-        {
-            return Err(format!(
-                "{}/{}: role resolver returned unsafe target",
-                address.host, address.surface
-            ));
-        }
-        resolved.surface = target.to_owned();
+        resolved.surface = resolve_role(runner, config, local_host, address, role, deadline)?;
     }
     let socket = resolve_before(runner, config, local_host, &resolved, routes, deadline);
     if deadline_spent() {
