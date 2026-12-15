@@ -11,9 +11,10 @@ green, approved head to GitHub's merge queue on a timer. GitHub stays the
 authority for pull requests, checks and merge order, and your build system
 stays the authority for how code is built.
 
-Our own fleet runs on it. On 2026-12-13 it merged 130 pull requests across
-five repositories. Shipyard's steward admitted 123 of them; the other 7 were
-automated version-number commits.
+Our own fleet runs on it. As an illustrative snapshot from 2026-12-13, it
+merged 130 pull requests across five repositories; the steward admitted 123 of
+them and the other 7 were automated version-number commits. Treat those figures
+as an example measurement, not a promise about another fleet.
 
 ## What it runs on
 
@@ -30,6 +31,10 @@ automated version-number commits.
 
 ## What it does
 
+The examples below describe capabilities a project can configure. They are
+illustrative: defaults, GitHub rules and optional fleet services determine what
+is active in a particular installation.
+
 - **Validates one commit everywhere.** `shipyard run` sends HEAD to every
   configured target (local, SSH, Actions dispatch, or a host pool with fallback)
   and records pass or fail per target against the SHA.
@@ -39,29 +44,32 @@ automated version-number commits.
 - **Waits without polling.** `shipyard wait pr <n> --state green|merged|actionable`
   blocks once and exits when the condition holds; `actionable` returns only when
   someone has to act.
-- **Admits work to GitHub on a timer.** `shipyard runner steward --apply`
-  enqueues approved, green, exact heads into the merge queue. On a repository
-  with no queue that requires a `review-verdict` check, it merges the exact
-  head instead. It re-reads the pull request immediately before acting and
-  does nothing when a fact is unreadable.
-- **Ties review to the exact head.** With review turned on, a
-  `verdict: APPROVE head:<sha>` comment counts only for that SHA. A HOLD locks
-  its head until a new push. `shipyard review-verdict --pr <n>` prints the
-  decision.
-- **Carries an approval across clean base merges.** An approval survives up to
-  three merge-only updates from the base within 48 hours, never when the update
-  changes workflows, CI configuration or signing files. `shipyard merge-check` proves a base merge
-  dropped no base content.
-- **Refuses smuggled commits.** The steward will not admit a head that carries
-  another open pull request's unapproved commits.
-- **Detects stalls and retries infrastructure failures.** It flags stuck merge
-  groups and repeat ejections. A check that failed on a lost runner or a GitHub
-  5xx is re-run at most twice per head, with a backoff, before it is reported
-  as an outage.
-- **Explains red checks.** `shipyard diagnose` and `shipyard cause` reduce a
-  failed job to its failing step and a few evidence lines.
-- **Reports how a repository lands.** `shipyard landing` reads the merge queue,
-  branch protection and where each required check runs, from the API.
+- **Can hand work to GitHub on a timer.** In one possible fleet configuration,
+  `shipyard runner steward --apply` is the command used to hand approved,
+  green, exact heads to a merge queue (or to merge an exact head where the
+  repository has no queue). It re-reads the pull request immediately before
+  acting; see the repository's admission settings before relying on it.
+- **Makes exact-head review visible.** When review is enabled, an example
+  workflow records `verdict: APPROVE head:<sha>` for the SHA under review and
+  uses `shipyard review-verdict --pr <n>` to print the decision. A new push
+  starts a new review decision.
+- **Supports clean base updates.** An example workflow can use
+  `shipyard merge-check` after a merge-only base update to check that no base
+  content was dropped; its review and freshness rules are configuration and
+  policy choices described in [the landing model](docs/landing-model.md).
+- **Treats commits from another open pull request as a review concern.** A
+  configured example steward workflow can check that relationship before
+  admission; inspect the resulting evidence rather than assuming every
+  repository uses the same policy.
+- **Provides stall and retry diagnostics.** A configured example workflow can
+  record stuck merge groups and repeated ejections, and its retry policy can
+  retry infrastructure failures before reporting an outage.
+- **Explains red checks.** In an example setup, `shipyard diagnose` and
+  `shipyard cause` reduce a failed job to its failing step and a few evidence
+  lines.
+- **Reports a repository's landing setup.** In an example setup,
+  `shipyard landing` reads merge-queue, branch-protection and required-check
+  information from the API.
 
 ## Quick start
 
@@ -77,8 +85,9 @@ cd your-repo
 shipyard init
 ```
 
-`init` detects the build system and writes `.shipyard/config.toml` with build
-and test commands and one target per inferred platform. Before committing it:
+In one possible setup, `init` proposes a `.shipyard/config.toml` based on the
+detected build system, with build and test commands and inferred targets. Review
+the proposal before committing it:
 
 - Keep the `local` target. Delete each `cloud` target unless the repository has
   a GitHub Actions workflow for it ([targets](docs/targets.md)).
@@ -95,9 +104,11 @@ shipyard pr --no-arm               # push, open the PR, validate it
 shipyard wait pr <number> --state green
 ```
 
-`--no-arm` leaves the merge to you. Without it, Shipyard arms GitHub's
-auto-merge when the repository's review rule allows. To have pull requests merged on a timer, with or without a review
-step, read [Draining pull requests automatically](docs/automated-draining.md).
+`--no-arm` leaves the merge to you. In one possible setup, omitting it asks
+GitHub to arm auto-merge when the repository's rules allow; inspect the settings
+and use the explicit flag when you want no arm. To have pull requests handled
+on a timer, with or without a review step, read [Draining pull requests
+automatically](docs/automated-draining.md).
 
 For Claude Code:
 
@@ -108,13 +119,11 @@ claude plugin install shipyard
 
 ## When to run it yourself
 
-With a few Apple Silicon Macs, Shipyard and tartci give you required checks in
-a clean VM per job, build caches kept on the host, and no per-minute bill.
-Measured on our fleet on 2026-12-14: on one host, tartci clones a macOS VM in
-under a second and has a runner registered with GitHub about 80 seconds later
-(medians). Pulp's required gate, a full C++ build and test in such a VM, took a
-median of 22 minutes over 10 merge-queue runs, and the gate host we checked had
-a 98% ccache hit rate.
+With a few Apple Silicon Macs, Shipyard and tartci can provide required checks
+in a clean VM per job and keep build caches on the host. Measure clone time,
+runner registration, gate duration and cache hit rate from your own fleet logs
+before making capacity or cost decisions; this guide does not prescribe target
+figures.
 
 The cost is that you own the hardware and its upkeep: OS and Xcode updates,
 VM images, disk space and the occasional stuck runner. If you have no spare

@@ -18,17 +18,22 @@ The repositories it serves are listed one per line in
 
 ## How a pull request lands
 
-1. An agent opens the pull request with `shipyard pr --base main --no-arm` and
-   stops. Agents never arm, enqueue or merge.
+The steps below are one hypothetical configuration. They document a possible
+operator workflow, not defaults or guarantees; verify the repository's current
+rules and settings before relying on any step.
+
+1. In this example, an agent opens the pull request with `shipyard pr --base
+   main --no-arm` and stops; the operator workflow keeps arming, enqueueing and
+   merging in the steward lane.
 2. CI runs on tartci VMs and GitHub-hosted runners.
-3. Once required checks are green at the head, a reviewer session posts
-   `verdict: APPROVE head:<sha>` or a HOLD naming what to fix.
-4. On a HOLD, a repair agent fixes it with a test, merges the base branch (never
-   a rebase), pushes once and comments `repaired: ... at <sha>`.
+3. In this example, once required checks are green at the head, a reviewer
+   session posts `verdict: APPROVE head:<sha>` or a HOLD naming what to fix.
+4. For a HOLD, the repair workflow fixes it with a test, merges the base branch
+   (never a rebase), pushes once and comments `repaired: ... at <sha>`.
 5. A launchd timer runs `shipyard runner steward --apply` every 5 minutes on
-   the steward host. Repositories with a merge queue get approved heads
-   enqueued; the others get the exact approved head merged, with rulesets that
-   require CI and the `review-verdict` check bound to GitHub Actions.
+   the steward host. In this example, repositories with a merge queue receive
+   approved heads there; the others use the exact approved head with rulesets
+   that require CI and the `review-verdict` check bound to GitHub Actions.
 
 Two labels take a pull request out of this flow: `owner-decision` (needs a
 person) and `PARKED/<platform>` (a Linux- or Windows-only failure parked with
@@ -40,16 +45,17 @@ same loop for any repository.
 
 ## Review
 
-Review is required on our repositories even when their config does not say so:
-`REVIEW_REQUIRED_REPOS` in `src/head_approval.rs` lists them. Your repository is
-not on that list. It requires review only when its base branch sets
-`[auto_merge] arm_requires_head_approval = true`, and it names the accounts
-whose verdicts count with `reviewer_logins` or `human_reviewers`.
+In this example, some repositories require review even when their config does
+not say so: `REVIEW_REQUIRED_REPOS` in `src/head_approval.rs` lists them. A
+repository outside that list uses review when its base branch sets
+`[auto_merge] arm_requires_head_approval = true`, with the counted accounts
+named by `reviewer_logins` or `human_reviewers`.
 
-Our reviewers post through a GitHub App, `shipyard-local`. That login is the
-counted reviewer identity when a repository lists none of its own. A verdict
-stamped with the agent id of the process that wants to land the change does
-not count.
+In this example, reviewers post through a GitHub App, `shipyard-local`. That
+login is the counted reviewer identity when a repository lists none of its own;
+the repository's configured reviewer identities decide whether a verdict
+counts. A verdict stamped with the agent id of the process that wants to land
+the change is treated as separate from the reviewer session.
 
 ## GitHub access
 
@@ -57,14 +63,14 @@ Agents reach GitHub through two shell wrappers rather than a personal `gh`
 login:
 
 - `ghapp` authenticates as our GitHub App, so agent traffic has its own rate
-  limit and identity. It also carries guards that refuse an arm, enqueue or
-  queue removal the review rule does not allow; see
-  [ghapp guards](ghapp-guards.md). `shipyard guards` installs and audits them.
+  limit and identity. In this example, its guards are used to reject an arm,
+  enqueue or queue removal that the review rule does not allow; see [ghapp
+  guards](ghapp-guards.md). `shipyard guards` installs and audits them.
 - `ghread` is a read-only App with its own budget, used for bulk reads.
 
-Shipyard's own App settings are `[github.auth] token_command` and
-`[github.admission_auth]`; see [GitHub App quota](github-app-quota.md). Without
-them Shipyard uses the ambient `gh` login.
+Shipyard's own App settings in this example are `[github.auth] token_command`
+and `[github.admission_auth]`; see [GitHub App quota](github-app-quota.md).
+Installations without them can use the ambient `gh` login.
 
 ## Agents
 
