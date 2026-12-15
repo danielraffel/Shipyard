@@ -587,6 +587,63 @@ fn a_role_resolver_failure_is_returned_without_sending() {
 }
 
 #[test]
+fn a_role_target_that_reads_as_an_option_or_another_role_is_refused() {
+    for target in ["--socket\n", "-h\n", "role:lead\n"] {
+        let cmux = FakeCmux::with(&[("m5", "", "surface-new")]);
+        cmux.role_result.borrow_mut().replace(CmuxResult {
+            ok: true,
+            deadline_before_launch: false,
+            failed_before_launch: false,
+            output: target.to_owned(),
+        });
+        let mut routes = transport::Routes::new();
+        let error = transport::send(
+            &cmux,
+            &role_config(Some("fleet-role-resolve")),
+            "m3",
+            &address("m5", "role:lead"),
+            "hello",
+            &mut routes,
+        )
+        .expect_err("unsafe target");
+        assert!(error.contains("unsafe target"), "{target}: {error}");
+        assert!(cmux.sends().is_empty());
+    }
+}
+
+/// The production runner keeps a successful resolver's stderr out of the target.
+#[cfg(unix)]
+#[test]
+fn the_process_runner_resolver_target_is_stdout_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().expect("temp");
+    let script = temp.path().join("resolve");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho 'warning: noisy' >&2\necho \"surface-for-$1\"\nexit 0\n",
+    )
+    .expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let runner = transport::ProcessRunner {
+        timeout: std::time::Duration::from_secs(20),
+    };
+    let route = HostRoute {
+        name: "m3".to_owned(),
+        ssh: None,
+        cmux: "cmux".to_owned(),
+    };
+    let result = transport::CmuxRunner::run_role_resolver(
+        &runner,
+        &route,
+        &script.display().to_string(),
+        "lead",
+        None,
+    );
+    assert!(result.ok);
+    assert_eq!(result.output.trim(), "surface-for-lead");
+}
+
+#[test]
 fn a_role_without_a_resolver_is_refused() {
     let cmux = FakeCmux::default();
     let mut routes = transport::Routes::new();

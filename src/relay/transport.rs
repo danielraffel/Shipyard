@@ -135,16 +135,20 @@ impl CmuxRunner for ProcessRunner {
             }
         };
         match result {
-            Ok(output) => CmuxResult {
-                ok: output.status.success(),
-                deadline_before_launch: false,
-                failed_before_launch: false,
-                output: format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-            },
+            Ok(output) => {
+                let ok = output.status.success();
+                // A successful resolver's stdout is the target; its stderr is noise.
+                let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+                if !ok {
+                    text.push_str(&String::from_utf8_lossy(&output.stderr));
+                }
+                CmuxResult {
+                    ok,
+                    deadline_before_launch: false,
+                    failed_before_launch: false,
+                    output: text,
+                }
+            }
             Err(error) => CmuxResult {
                 ok: false,
                 deadline_before_launch: matches!(
@@ -448,7 +452,10 @@ pub(crate) fn send_before(
             ));
         }
         let target = result.output.trim();
-        if !crate::owner_registry::safe_value(target) {
+        if !crate::owner_registry::safe_value(target)
+            || target.starts_with('-')
+            || target.starts_with("role:")
+        {
             return Err(format!(
                 "{}/{}: role resolver returned unsafe target",
                 address.host, address.surface
