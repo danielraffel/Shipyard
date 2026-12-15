@@ -289,6 +289,12 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: Option<QueueCommand>,
     },
+    /// Check that open flow alerts have a current owner.
+    Flow {
+        /// Flow report to run.
+        #[command(subcommand)]
+        command: FlowCommand,
+    },
     /// Hold local queue admission while an exact child mutates runner state.
     #[command(name = "queue-hold")]
     QueueHold {
@@ -1357,6 +1363,25 @@ pub(super) enum Command {
         /// Runner subcommand.
         #[command(subcommand)]
         command: RunnerCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(super) enum FlowCommand {
+    /// Report ownerless, reopened, and regressed alerts.
+    Owners {
+        /// Append-only alert JSONL log.
+        #[arg(long)]
+        alerts: PathBuf,
+        /// Alert owner TSV ledger.
+        #[arg(long)]
+        owners: PathBuf,
+        /// Evaluation time. Defaults to the current UTC time.
+        #[arg(long)]
+        now: Option<String>,
+        /// Maximum age of an unowned open alert in minutes.
+        #[arg(long, default_value_t = 60)]
+        max_unowned_min: i64,
     },
 }
 

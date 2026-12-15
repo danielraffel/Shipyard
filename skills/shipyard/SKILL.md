@@ -5,6 +5,11 @@ description: Shipyard operations guardrails. Use when working in /Users/danielra
 
 # Shipyard
 
+The read-only `shipyard flow owners --alerts PATH --owners PATH` report folds
+the alert log by id and checks the `state_since` owner-ledger contract. It
+returns exit 1 for ownerless, reopened, or regressed alerts and exit 2 for
+unreadable or instrument-blind input. Use `--json` for scoreboard consumers.
+
 `SHIPYARD_OBSERVATIONS=off` (trimmed, case-insensitive) stops automatic queue
 shadow/timing, command metric copies, route-shadow receipts, daemon GitHub
 imports, and scheduled baseline collection in processes receiving it. Existing
