@@ -111,7 +111,7 @@ Crossing the limit or growing an already-over-limit file fails. A shrink passes
 and prints a hint to lower its ceiling. An exception is a reviewed path and
 reason in repository configuration. A port hook receives the path as its first
 argument and exempts a file only when it exits zero. The command prints one
-finding per line with a ready-to-copy exception line.
+finding per line with a ready-to-copy `[[size_ratchet.exceptions]]` entry.
 
 Add the command to a repository's `[validation]` command when opting in. Keep
 the table out of repositories that are still in the canary phase.
