@@ -29,6 +29,10 @@ pub struct Verdict {
     pub base: String,
     /// `allowed` or `refused`.
     pub verdict: &'static str,
+    /// The commit status this answer posts: `success` when allowed,
+    /// `pending` when refused only because no counted verdict names the head
+    /// yet ([`StatusState`]), else `failure`.
+    pub status: StatusState,
     /// Whether the repository requires an approval of the exact head.
     pub required: bool,
     /// One line saying why.
@@ -46,6 +50,52 @@ pub struct Verdict {
     pub fix: Option<String>,
 }
 
+/// The `review-verdict` commit status a [`Verdict`] maps to.
+///
+/// GitHub treats `pending` and `failure` alike for a required status: only
+/// `success` lets a head merge. `pending` says nothing is wrong, only that
+/// the reviewer has not judged this head (no counted verdict names it, an
+/// earlier head's approval does not carry, or a base change voided the
+/// approval). A HOLD, a self-approval, an ejection cap, a refused admission,
+/// an untrusted signal or a base other than the default is `failure`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StatusState {
+    /// The head may land.
+    Success,
+    /// The head awaits a reviewer's verdict.
+    Pending,
+    /// The head is refused for any other reason.
+    Failure,
+}
+
+impl StatusState {
+    /// The state GitHub's statuses API takes.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Pending => "pending",
+            Self::Failure => "failure",
+        }
+    }
+}
+
+/// The status a gate maps to; `events` are its audit events (a HOLD on the
+/// head is the `head_held:` event).
+fn status_for(gate: &HeadGate, events: &[String]) -> StatusState {
+    if gate.allows() {
+        return StatusState::Success;
+    }
+    let held = events.iter().any(|event| event.starts_with("head_held:"));
+    match gate {
+        HeadGate::NotApproved { .. } | HeadGate::BaseChanged { .. } if !held => {
+            StatusState::Pending
+        }
+        _ => StatusState::Failure,
+    }
+}
+
 impl Verdict {
     /// Whether the head may land.
     #[must_use]
@@ -60,6 +110,18 @@ impl Verdict {
 ///
 /// When a needed fact cannot be read. A caller must treat that as refused.
 pub fn review_verdict(
+    run_gh: RunGh<'_>,
+    repo: &str,
+    pr: u64,
+    head: Option<&str>,
+    rebase_carry: bool,
+) -> Result<Verdict, String> {
+    // No host file reaches the repository-side rule, so every host that
+    // computes it (a runner, the steward, a laptop) gets the same answer.
+    head_approval::without_host_guards(|| judge(run_gh, repo, pr, head, rebase_carry))
+}
+
+fn judge(
     run_gh: RunGh<'_>,
     repo: &str,
     pr: u64,
@@ -107,6 +169,7 @@ pub fn review_verdict(
             live_head: (!live.eq_ignore_ascii_case(&head)).then(|| live.clone()),
             head,
             verdict: "refused",
+            status: StatusState::Failure,
             required: policy.required,
             reason: format!(
                 "its base {base} is not the default branch {default_branch}; only a pull \
@@ -151,6 +214,7 @@ fn verdict_for(
     events: Vec<String>,
 ) -> Verdict {
     let allowed = gate.allows();
+    let status = status_for(&gate, &events);
     let excluded_approvals = events
         .iter()
         .filter_map(|event| event.strip_prefix("excluded_human_approval:"))
@@ -188,6 +252,7 @@ fn verdict_for(
         live_head: (!live.eq_ignore_ascii_case(head)).then(|| live.to_owned()),
         base,
         verdict: if allowed { "allowed" } else { "refused" },
+        status,
         required: policy.required,
         reason: gate.explain(),
         approval: match gate {

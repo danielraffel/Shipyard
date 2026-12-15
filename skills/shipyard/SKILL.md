@@ -1137,6 +1137,20 @@ incomplete timeline (errors, a further page, a count that does not match its
 nodes, or a latest change whose new base is not the current base) is an
 error, never "no change". The timeline is read only when some APPROVE exists.
 
+## `shipyard review-verdict --json` carries the status state
+
+The decision `shipyard review-verdict` prints is the repository-side rule, so
+a hosted job, a runner or the steward can each compute it. Its `--json`
+output carries `status`, the hosted job's mapping: `success` when the head is
+allowed; `pending` when the only refusal is that no counted verdict names this
+head yet (not approved, or approved against a base that changed) and no HOLD
+named it; `failure` for anything else, a pull request into a branch other than
+the default included. The rule reads no host guards file
+(`require-guard-admission`, reviewer sessions or session hosts) wherever it
+runs (`head_approval::without_host_guards`, thread-local and restored on
+drop), so its answer matches the hosted job, which runs with an empty guards
+directory.
+
 ## merge-guard is versioned and tested here
 
 `merge-guard` (refuses `pr merge` on a private repo that cannot enforce
