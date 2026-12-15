@@ -106,6 +106,7 @@ fn release_bot_command_with<W: Write>(
                 mode,
                 tag.as_deref(),
                 json_mode,
+                gh_command,
             ),
         },
     }
@@ -527,6 +528,7 @@ fn hook_run<W: Write>(
     mode: RuntimeMode,
     tag: Option<&str>,
     json_mode: bool,
+    gh_command: &ReleaseBotGh<'_>,
 ) -> Result<ExitCode, CliFailure> {
     let hook_config = load_hook_config(config);
     if !hook_config.enabled {
@@ -548,13 +550,14 @@ fn hook_run<W: Write>(
             "--tag is required (or set GITHUB_REF=refs/tags/<tag>).",
         ));
     };
-    let result = run_hook(
+    let result = run_hook_with_api(
         &hook_config,
         &resolved_tag,
         cwd,
         state_root,
         mode,
         &config.global_dir,
+        &|cwd, args| gh_api_json_with_route(gh_command, cwd, args),
     );
     render_hook_run(stdout, &resolved_tag, &result, json_mode)?;
     Ok(if result.error.is_some() {
@@ -1259,6 +1262,26 @@ fn run_hook(
     mode: RuntimeMode,
     global_dir: &Path,
 ) -> HookResult {
+    run_hook_with_api(
+        config,
+        tag,
+        cwd,
+        state_root,
+        mode,
+        global_dir,
+        &|cwd, args| gh_api_json(cwd, args),
+    )
+}
+
+fn run_hook_with_api(
+    config: &HookConfig,
+    tag: &str,
+    cwd: &Path,
+    state_root: &Path,
+    mode: RuntimeMode,
+    global_dir: &Path,
+    api: &GhApi<'_>,
+) -> HookResult {
     let mut result = HookResult::default();
     if !config.enabled {
         result.skipped_reason = Some(String::from("hook disabled in config"));
@@ -1316,6 +1339,7 @@ fn run_hook(
         tag,
         &diffed,
         &mut result,
+        api,
     ) {
         result.error = Some(error);
     }
@@ -1332,6 +1356,7 @@ fn commit_and_push_docs(
     tag: &str,
     diffed: &[String],
     result: &mut HookResult,
+    api: &GhApi<'_>,
 ) -> Result<(), String> {
     validate_hook_push_mode(&config.push_mode)?;
     if config.push_mode == "handoff" {
@@ -1370,7 +1395,7 @@ fn commit_and_push_docs(
         "handoff" => {
             let repo = detect_repo_from_remote(cwd, None)
                 .ok_or_else(|| "can't detect owner/repo from git remote".to_owned())?;
-            push_via_handoff(cwd, config, tag, result, &gh_api_json, &repo)
+            push_via_handoff(cwd, config, tag, result, api, &repo)
         }
         "direct" => push_direct(cwd, config, result),
         other => Err(format!(
@@ -1555,6 +1580,34 @@ fn gh_api_json(cwd: &Path, args: &[&str]) -> Result<Value, String> {
     let mut full = vec!["api"];
     full.extend_from_slice(args);
     let output = ambient_gh()
+        .args(&full)
+        .current_dir(cwd)
+        .output()
+        .map_err(|error| format!("failed to run gh {}: {error}", full.join(" ")))?;
+    if !output.status.success() {
+        return Err(format!(
+            "gh {} failed: {}",
+            full.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    if output.stdout.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("gh {} returned malformed JSON: {error}", full.join(" ")))
+}
+
+fn gh_api_json_with_route(
+    route: &ReleaseBotGh<'_>,
+    cwd: &Path,
+    args: &[&str],
+) -> Result<Value, String> {
+    let repo = detect_repo_from_remote(cwd, None)
+        .ok_or_else(|| "can't detect owner/repo from git remote".to_owned())?;
+    let mut full = vec!["api"];
+    full.extend_from_slice(args);
+    let output = gh(route, &repo)?
         .args(&full)
         .current_dir(cwd)
         .output()
@@ -2488,6 +2541,7 @@ fn run_gh_json(cwd: &Path, args: &[&str]) -> Result<Value, String> {
 pub(super) struct ReleaseBotGh<'a> {
     client: Option<GhClient>,
     binary: Option<&'a Path>,
+    test_token: Option<String>,
 }
 
 impl ReleaseBotGh<'_> {
@@ -2497,6 +2551,7 @@ impl ReleaseBotGh<'_> {
         Ok(Self {
             client: Some(client),
             binary: None,
+            test_token: None,
         })
     }
 }
@@ -2508,41 +2563,48 @@ impl<'a> ReleaseBotGh<'a> {
         Self {
             client: None,
             binary: None,
+            test_token: None,
         }
     }
 
     fn fake(binary: &'a Path) -> Self {
         Self {
-            client: None,
+            client: Some(GhClient::ambient()),
             binary: Some(binary),
+            test_token: Some(String::from("test-release-app-token")),
         }
     }
 }
 
 /// `gh` for a call against `repo_slug`, carrying that repository's token.
 fn gh(route: &ReleaseBotGh<'_>, repo_slug: &str) -> Result<Command, String> {
-    let Some(client) = &route.client else {
-        return Ok(GhClient::ambient()
+    let mut command = if let Some(client) = &route.client {
+        client
+            .clone()
+            .with_repo_override(repo_slug)
+            .and_then(|client| {
+                client.prepare_command(
+                    Path::new("."),
+                    route.binary,
+                    GhSupervision::Unsupervised,
+                    GhAuthPolicy::Default,
+                )
+            })
+            .map_err(|error| format!("GitHub auth for {repo_slug}: {error}"))?
+    } else {
+        GhClient::ambient()
             .prepare_command(
                 Path::new("."),
                 route.binary,
                 GhSupervision::Unsupervised,
                 GhAuthPolicy::AmbientOnly,
             )
-            .expect("ambient gh command preparation should not fail"));
+            .expect("ambient gh command preparation should not fail")
     };
-    client
-        .clone()
-        .with_repo_override(repo_slug)
-        .and_then(|client| {
-            client.prepare_command(
-                Path::new("."),
-                route.binary,
-                GhSupervision::Unsupervised,
-                GhAuthPolicy::Default,
-            )
-        })
-        .map_err(|error| format!("GitHub auth for {repo_slug}: {error}"))
+    if let Some(token) = &route.test_token {
+        command.env("GH_TOKEN", token);
+    }
+    Ok(command)
 }
 
 // The post-tag hook's PR route runs in the release workflow, where `gh`
@@ -4198,6 +4260,7 @@ app_client_id = "Iv1.abc"
             RuntimeMode::Shipyard,
             None,
             true,
+            &ReleaseBotGh::fake_none(),
         )
         .expect("hook run");
 
@@ -4228,6 +4291,7 @@ enabled = true
             RuntimeMode::Shipyard,
             None,
             true,
+            &ReleaseBotGh::fake_none(),
         )
         .expect_err("tag error");
 
@@ -4260,6 +4324,7 @@ enabled = true
         let route = ReleaseBotGh {
             client: Some(GhClient::from_loaded_config(&config).expect("client")),
             binary: Some(&gh_binary),
+            test_token: None,
         };
 
         list_secrets("owner/repo", &route);
@@ -4269,6 +4334,54 @@ enabled = true
             fs::read_to_string(log).expect("log"),
             "ghs_for_owner_repo api repos/owner/repo/actions/secrets --paginate\n\
              ghs_for_owner_other api repos/owner/other/actions/secrets --paginate\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_tag_docs_sync_api_keeps_token_for_open_and_missing_pr_paths() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        fs::create_dir(&repo).expect("repo");
+        git(&repo, &["init"]);
+        git(
+            &repo,
+            &["remote", "add", "origin", "git@github.com:owner/repo.git"],
+        );
+        let log = temp.path().join("gh.log");
+        let gh_binary = temp.path().join("gh");
+        write_executable(
+            &gh_binary,
+            &format!(
+                "#!/bin/sh\nprintf '%s|%s\\n' \"${{GH_TOKEN:-missing}}\" \"$*\" >> '{}'\nif [ \"$(wc -l < '{}')\" -eq 1 ]; then printf '[{{\"number\":2171}}]'; else printf '[]'; fi\n",
+                log.display(),
+                log.display()
+            ),
+        );
+        let route = ReleaseBotGh::fake(&gh_binary);
+
+        for expected in [Some(2171), None] {
+            let value = gh_api_json_with_route(
+                &route,
+                &repo,
+                &["repos/owner/repo/pulls?state=open&head=owner:release/changelog-sync"],
+            )
+            .expect("fake gh response");
+            assert_eq!(
+                value
+                    .as_array()
+                    .and_then(|items| items.first())
+                    .and_then(|item| item["number"].as_u64()),
+                expected
+            );
+        }
+
+        let calls = fs::read_to_string(log).expect("gh log");
+        assert_eq!(calls.lines().count(), 2);
+        assert!(
+            calls
+                .lines()
+                .all(|line| line.starts_with("test-release-app-token|"))
         );
     }
 
