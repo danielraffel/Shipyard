@@ -3167,3 +3167,48 @@ fn a_later_status_from_another_creator_does_not_supersede_the_apps_pending_row()
     );
     assert_eq!(waiting_token(&pr, &policy), "required_pending");
 }
+
+/// A head's committer date is fixed by its hash, so a pass reads it once and
+/// later passes are served from the disk cache; a disabled cache reads every
+/// time.
+#[cfg(unix)]
+#[test]
+fn a_head_commit_date_is_read_once_across_passes() {
+    use crate::app::merge_steward_cmd::blocked_on::head_commit_time;
+    use crate::gate_cost::ReadCache;
+    let temp = tempfile::tempdir().expect("temp");
+    let calls = temp.path().join("calls");
+    let actions = fake_gh(
+        &temp,
+        &format!(
+            r#"
+case "$*" in
+  *"commits/"*) echo read >> '{}'; printf '%s' '{{"commit":{{"committer":{{"date":"2026-10-31T01:00:00Z"}}}}}}' ;;
+  *) echo "unreadable" >&2; exit 2 ;;
+esac
+"#,
+            calls.display()
+        ),
+    );
+    let head = "b".repeat(40);
+    let reads = || std::fs::read_to_string(&calls).map_or(0, |text| text.lines().count());
+    let dir = temp.path().join("read-cache");
+    let now = std::time::SystemTime::now();
+    for _ in 0..3 {
+        // A new cache handle each time stands for a new pass.
+        let cache = ReadCache::open(&dir, now);
+        assert_eq!(
+            head_commit_time(&actions, &cache, "o/r", &head).as_deref(),
+            Some("2026-10-31T01:00:00Z")
+        );
+    }
+    assert_eq!(reads(), 1);
+    let off = ReadCache::disabled();
+    head_commit_time(&actions, &off, "o/r", &head);
+    head_commit_time(&actions, &off, "o/r", &head);
+    assert_eq!(reads(), 3);
+    // A different head is a different answer.
+    let other = "c".repeat(40);
+    head_commit_time(&actions, &ReadCache::open(&dir, now), "o/r", &other);
+    assert_eq!(reads(), 4);
+}
