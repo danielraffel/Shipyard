@@ -66,6 +66,22 @@ class VerifyGeneratedChangelogTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("differs from what the generator writes", result.stderr)
 
+    def test_a_git_diff_failure_fails_instead_of_reading_as_unchanged(self):
+        self.fake_cargo('{"drift": false}')
+        real_git = subprocess.run(
+            ["which", "git"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        wrapper = self.bin / "git"
+        # Everything works except `git diff`, which fails as a corrupt repo would.
+        wrapper.write_text(
+            f'#!/bin/sh\nif [ "$1" = diff ]; then echo "fatal: bad revision" >&2; exit 128; fi\n'
+            f'exec {real_git} "$@"\n'
+        )
+        wrapper.chmod(wrapper.stat().st_mode | stat.S_IEXEC)
+        result = self.run_step()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("nothing to verify", result.stdout)
+
     def test_a_report_without_a_drift_verdict_fails(self):
         self.change_changelog()
         self.fake_cargo('{"in_sync": true}')

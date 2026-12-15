@@ -8,10 +8,21 @@
 set -euo pipefail
 
 git fetch --no-tags origin main:refs/remotes/origin/main
-if ! git diff --name-only origin/main...HEAD | grep -qx 'CHANGELOG.md'; then
-    echo "CHANGELOG.md is unchanged; nothing to verify."
-    exit 0
-fi
+# --quiet exits 0 for no change and 1 for a change; any other status is a git
+# failure, which must stop the step rather than read as "unchanged".
+status=0
+git diff --quiet origin/main...HEAD -- CHANGELOG.md || status=$?
+case "$status" in
+    0)
+        echo "CHANGELOG.md is unchanged; nothing to verify."
+        exit 0
+        ;;
+    1) ;;
+    *)
+        echo "git diff failed (status $status); cannot tell whether CHANGELOG.md changed." >&2
+        exit "$status"
+        ;;
+esac
 git fetch --tags --force origin
 report="$(cargo run --quiet --locked --bin shipyard -- changelog check --json)"
 echo "$report"
