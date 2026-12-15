@@ -2431,18 +2431,19 @@ def _comment_effective_time(comment: dict[str, Any]) -> str | None:
 
 # The base commit the reviewer's comparison was taken against, recorded with
 # the verdict: a ``review-base: <40 lowercase hex>`` line in the deciding
-# approval comment's machine-written trailer. A merge-only carry needs it on a
-# merge-queue base and checks it wherever it is recorded
-# (carry_merge_base_refusal).
+# approval comment's signature block, below its last ``reviewer:`` line. A
+# merge-only carry needs it on every base (carry_merge_base_refusal).
 _REVIEW_BASE_TRAILER_LINE = re.compile(r"review-base: ([0-9a-f]{40})")
-_STAMP_LINE = re.compile(r"<!--[^\n]*-->")
+# The other lines a signature block holds below ``reviewer:``.
+_SIGNATURE_BLOCK_LINE = re.compile(
+    r"(?:session: [^\n]*|verdict: [^\n]*|accept-review-item: \S+|<!--[^\n]*-->|)")
 
 
 def review_base(head: str, author: str | None, comments: list[dict[str, Any]],
                 reviews: list[dict[str, Any]], policy: dict[str, Any]) -> str | None:
     """The review base the deciding approval of ``head`` recorded, or None:
-    a review object, or a comment whose trailer holds no single review-base
-    line, records none."""
+    a review object, or a comment whose trailer (``trailer_review_base``)
+    holds none, records none."""
     comment = _deciding_approval_comment(head.lower(), author, comments, reviews, policy)
     if comment is None or not isinstance(comment.get("body"), str):
         return None
@@ -2450,25 +2451,26 @@ def review_base(head: str, author: str | None, comments: list[dict[str, Any]],
 
 
 def trailer_review_base(body: str) -> str | None:
-    """The review base in ``body``'s trailer, or None. The trailer is the run
-    of lines directly above the body's last ``reviewer:`` line that are each
-    exactly ``review-base: <sha>``, ``accept-review-item: <id>`` or a
-    one-line ``<!-- ... -->`` stamp; it must hold exactly one review-base
-    line. A line anywhere else counts for nothing, whatever Markdown or HTML
-    surrounds it, so no fence, quote, indentation or ``<pre>`` can make text
-    the reviewer quoted read as a review base. Lines split on newlines only,
-    so a Unicode line separator never starts one."""
+    """The review base in ``body``'s signature block, or None. The block is
+    every line below the body's last ``reviewer:`` line; each must be exactly
+    ``review-base: <sha>``, a ``session:``, ``verdict:`` or
+    ``accept-review-item:`` line, a one-line ``<!-- ... -->`` stamp or empty,
+    and exactly one must be a review-base line. Text the reviewer quotes sits
+    above its own signature, so no quoted line, stamp or ``reviewer:`` line,
+    however it is wrapped, reads as a review base or cancels one: a quoted
+    ``reviewer:`` line is never the last one. Lines split on newlines only, so
+    a Unicode line separator never starts one."""
     lines = [line[:-1] if line.endswith("\r") else line for line in body.split("\n")]
     signer = [i for i, line in enumerate(lines) if _SIGNER_LINE.fullmatch(line)]
     if not signer:
         return None
     found: list[str] = []
-    for line in reversed(lines[:signer[-1]]):
+    for line in lines[signer[-1] + 1:]:
         match = _REVIEW_BASE_TRAILER_LINE.fullmatch(line)
         if match is not None:
             found.append(match.group(1))
-        elif not (_ACCEPT_TRAILER_LINE.fullmatch(line) or _STAMP_LINE.fullmatch(line)):
-            break
+        elif not _SIGNATURE_BLOCK_LINE.fullmatch(line):
+            return None
     return found[0] if len(found) == 1 else None
 
 
@@ -2967,7 +2969,8 @@ def _first_parent_refusal(mirror: pathlib.Path, base: str, approved: str,
                     "approved head carried, so the comparison the approval was given against "
                     "no longer shows what the head changes")
     if reviewed_base is None:
-        return None
+        return ("the approval records no review base (a `review-base: <sha>` line in its "
+                "verdict trailer), so the carry cannot tell what the review was shown")
     if not _on_first_parent(mirror, tip, reviewed_base):
         return (f"the review base {reviewed_base[:12]} the approval recorded is not on "
                 f"{base}'s first-parent history")
@@ -3020,11 +3023,13 @@ def carry_merge_base_refusal(repo: str, base: str, approved: str, merged: list[s
     it, such as reverting it, drops out of every listing the carry reads: the
     head would land a change no reviewer was shown. A merged parent off that
     history (a sibling's own commit) would move the merge base the same way.
-    Where ``base`` has a merge queue, no merge base of ``approved`` and
-    ``newest`` may be newer than ``reviewed_base``, the base commit the review's comparison was taken
-    against (``review_base``), which must itself be on that history: a
-    merge-queue commit the approved head was built on lands by a fast-forward,
-    so it reaches the first-parent history, but only after the review. The
+    No merge base of ``approved`` and ``newest`` may be newer than
+    ``reviewed_base``, the base commit the review's comparison was taken
+    against (``review_base``), which must itself be on that history and an
+    ancestor of ``approved``; an approval that recorded none refuses on every
+    base. A merge-queue commit the approved head was built on lands by a
+    fast-forward, so it reaches the first-parent history, but only after the
+    review, and a queue turned off later leaves no sign it ever did. The
     tip fetched must be the one the API reports. A check that cannot run (no git,
     a fetch that fails, a timeout, a mirror it does not trust, no App token)
     refuses too. Same as src/head_approval/mirror.rs ``merge_base_refusal``."""
@@ -3070,19 +3075,12 @@ def carry_merge_base_refusal(repo: str, base: str, approved: str, merged: list[s
                    if isinstance(ref, dict) else "")
         if not _FULL_SHA.fullmatch(api_tip):
             raise _MirrorUnavailable(f"cannot read the tip of {base}")
-        # The review base is needed only where a merge queue can land a commit
-        # the approved head was built on by a fast-forward; a base that lands
-        # every change by a merge commit cannot.
-        try:
-            queued = base_has_merge_queue(*repo.split("/", 1), base)
-        except GuardError as error:
-            raise _MirrorUnavailable(str(error)) from None
-        # A recorded review base is checked wherever it is present, so a
-        # queue disabled after a queued commit landed cannot drop it.
-        if queued and reviewed_base is None:
-            return (f"the approval records no review base (a `review-base: <sha>` line in its "
-                    f"verdict comment), and {base} has a merge queue, so the carry cannot tell "
-                    "what the review was shown")
+        # Every base needs the review base: a merge queue lands a commit the
+        # approved head was built on by a fast-forward, and a queue turned off
+        # (or reading as off) after such a commit landed leaves no trace of it.
+        if reviewed_base is None:
+            return ("the approval records no review base (a `review-base: <sha>` line in its "
+                    "verdict trailer), so the carry cannot tell what the review was shown")
         # Nothing is written until the root, the owner directory and any
         # existing mirror are known to be this user's alone.
         for directory in (root, mirror.parent):
@@ -4334,8 +4332,8 @@ def rebase_carry(repo: str, base: str, approved: str, head: str,
        or reused a receipt: the carry covers the review, never the checks.
 
     First, every merge base of ``approved`` and the new merge base must be on
-    the base branch's first-parent history and, on a merge-queue base, no
-    newer than ``reviewed_base`` (carry_merge_base_refusal): a head built on a
+    the base branch's first-parent history and no newer than
+    ``reviewed_base``, which is required (carry_merge_base_refusal): a head built on a
     sibling's commit, or on a queued merge commit, that reverts it would
     otherwise carry once that commit lands.
 

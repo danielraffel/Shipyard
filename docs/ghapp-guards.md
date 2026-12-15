@@ -599,25 +599,25 @@ head no verdict names. The approval carries to it only when all of these hold:
   was shown. An honest stacked PR whose parent lands by a merge commit
   therefore needs a new verdict too.
 
-* on a base with a merge queue, the deciding approval records the base its
-  review was shown, as a `review-base: <sha>` line in the verdict comment:
-  the `merge_base_commit` of the comparison the reviewer read. It must lie on
-  the base's first-parent history, and no merge base of the approved head and
-  the newest merged parent may be newer than it. A merge queue lands a
-  queued merge commit by a fast-forward, so a head built on a queued
-  sibling's commit that reverts it passes every first-parent check once the
-  queue lands; only the review base shows the sibling was not in the review.
-  It must also be an ancestor of the approved head, as every such merge base
-  is. On such a base an approval without the line, or an APPROVED review
-  object, does not carry. The line counts only in the verdict's trailer: the
-  lines directly above its last `reviewer:` line, where only the
-  `review-base:` line, `accept-review-item:` lines and one-line
-  `<!-- ... -->` stamps may sit, and exactly one `review-base:` line must.
-  A line anywhere else, or written any other way, counts for nothing. A base
-  without a merge queue lands every change by a merge commit and needs no
-  review base, but a recorded one is still checked, so turning the queue off
-  after a queued commit landed does not drop it; a merge-queue setting that
-  cannot be read refuses.
+* the deciding approval records the base its review was shown, as a
+  `review-base: <sha>` line in the verdict comment: the `merge_base_commit`
+  of the comparison the reviewer read. It must lie on the base's
+  first-parent history, be an ancestor of the approved head, as every such
+  merge base is, and no merge base of the approved head and the newest
+  merged parent may be newer than it. A merge queue lands a queued merge
+  commit by a fast-forward, so a head built on a queued sibling's commit
+  that reverts it passes every first-parent check once the queue lands; only
+  the review base shows the sibling was not in the review. The line is
+  required on every base, since a queue turned off after a queued commit
+  landed leaves no sign it ever did: an approval without it, or an APPROVED
+  review object, does not carry. The line counts only in the verdict's
+  signature block, the lines below its last `reviewer:` line, where only
+  `session:`, `verdict:` and `accept-review-item:` lines, one-line
+  `<!-- ... -->` stamps and empty lines may sit beside it, and exactly one
+  `review-base:` line must. Text the reviewer quotes sits above its own
+  signature, so a line anywhere else, stamped or not, or written any other
+  way, counts for nothing. Reviewers must therefore write the line below
+  `reviewer:`, for example right after `session:`.
 
 The same checks gate a carry across a rebase: the merge bases of the approved
 head and the new merge base must meet them.

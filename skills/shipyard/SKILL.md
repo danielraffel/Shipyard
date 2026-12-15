@@ -1207,15 +1207,16 @@ unlanded sibling would land the revert unreviewed.
 
 A merge queue defeats the first-parent rule on its own: it lands a queued
 merge commit by a fast-forward, so a head built on a queued sibling's commit
-that reverts it passes once the queue lands. On a base with a merge queue the
-deciding approval must therefore carry `review-base: <sha>` (the
-`merge_base_commit` of the comparison the reviewer read), and no merge base
-may be newer than it; without the line the carry refuses there. The line
-counts only in the verdict trailer, directly above the last `reviewer:` line
-(past `accept-review-item:` lines and one-line stamps), and must be an
-ancestor of the approved head. A recorded line is checked even where the base
-reads as having no queue. Reviewers on
-Pulp and Vellum must emit it or every carry there needs a new verdict. The
+that reverts it passes once the queue lands. The deciding approval must
+therefore carry `review-base: <sha>` (the `merge_base_commit` of the
+comparison the reviewer read), and no merge base may be newer than it;
+without the line the carry refuses on every base, since a queue turned off
+later leaves no sign. The line counts only in the verdict's signature block,
+below the last `reviewer:` line (beside `session:`, `verdict:`,
+`accept-review-item:` and one-line stamp lines only), exactly once, and must
+be an ancestor of the approved head; quoted text above the signature counts
+for nothing. Reviewers on Pulp and Vellum must write it below `reviewer:`, or
+every carry there needs a new verdict. The
 rebase carry runs the same check, since a refused merge carry falls through
 to it. The fetched tip must be the one the API reports, and an https fetch
 needs a GitHub App token (`ghs_`): run it under `ghapp`. A check that cannot

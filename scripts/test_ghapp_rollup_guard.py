@@ -276,7 +276,7 @@ class RollupAcceptance(unittest.TestCase):
         comment = {"id": 5, "user": {"login": "shipyard-review[bot]", "type": "Bot"},
                    "author_association": "NONE", "created_at": "2026-10-04T00:00:00Z",
                    "updated_at": "2026-10-04T00:00:00Z", "node_id": "IC_5",
-                   "body": (f"review-base: {base}\nreviewer: shipyard-review\n"
+                   "body": (f"reviewer: shipyard-review\nreview-base: {base}\n"
                             f"verdict: APPROVE head:{earlier}")}
         policy = guard.review_policy('[auto_merge]\narm_requires_head_approval = true\n'
                                      'reviewer_identities = ["shipyard-review[bot]"]\n',
@@ -292,7 +292,7 @@ class RollupAcceptance(unittest.TestCase):
             self.assertIsNone(guard.member_review(REPO, 11, heads[0], policy, False))
             self.assertEqual(carry.call_args.kwargs["reviewed_base"], base)
             # Control: a line outside the trailer hands it none.
-            comment["body"] = (f"review-base: {base}\n\nnotes\nreviewer: shipyard-review\n"
+            comment["body"] = (f"review-base: {base}\nreviewer: shipyard-review\n"
                                f"verdict: APPROVE head:{earlier}")
             self.assertIsNone(guard.member_review(REPO, 11, heads[0], policy, False))
             self.assertIsNone(carry.call_args.kwargs["reviewed_base"])
