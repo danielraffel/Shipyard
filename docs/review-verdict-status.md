@@ -167,11 +167,13 @@ require `review-verdict` at all.
 - **A missing steward ledger file loads as empty,** so every held head it
   recorded is forgotten (a file that does not parse is an error). Entries
   also expire after 30 days.
-- **After the App bind, keep the Actions-bound rule alongside the App
-  rule.** A job that fails because the App could not post a refusal does not
-  remove the App's earlier `success`; until the App leg has a record of
-  posting refusals, the Actions-bound rule is what keeps such a head
-  unsatisfied.
+- **While the workflow's App leg posts, keep the Actions-bound rule
+  alongside the App rule.** A job that fails because the App could not post
+  a refusal does not remove the App's earlier `success`; until the App leg
+  has a record of posting refusals, the Actions-bound rule is what keeps such
+  a head unsatisfied. With the host poster (below) there is no Actions job
+  left: the rebind *replaces* the Actions-bound rule, since a rule nothing
+  posts for can never be met.
 
 ## The verdict App's stale status
 
@@ -227,9 +229,10 @@ and never changes the exit code. A refusal is retried and then fails the job
 outage from turning every pull request red; after the bind, a missing App
 status already leaves the rule unmet. The token is never printed.
 
-Not yet wired (future rollout): `.github/workflows/review-verdict.yml` today
-sets only `GH_TOKEN`, so the job posts as GitHub Actions alone and the App
-leg is inactive. The planned workflow adds a token mint step with
+Not wired in any workflow: `.github/workflows/review-verdict.yml` sets
+only `GH_TOKEN`, so the job posts as GitHub Actions alone and the App leg is
+inactive. A repository that wants the App to post without Actions uses the
+host poster instead (next section). The planned workflow adds a token mint step with
 `continue-on-error: true` and gives the poster step `REVIEW_VERDICT_APP_ID`,
 `REVIEW_VERDICT_APP_BOT_LOGIN` and `REVIEW_VERDICT_APP_TOKEN`; until then the
 script's App leg runs only where those variables are set by hand.
@@ -252,6 +255,61 @@ which observation the steward selects: each pull request row in `shipyard
 runner steward --repo <repo> --json` carries `required_checks`, one entry per
 rule with `required_app_id`, `selected_source` (`check_run` or `status`),
 `selected_app_id` and `selected_state`.
+
+## The host poster
+
+`scripts/review_verdict_poster.py --config <toml>` posts `review-verdict` from
+a host as the dedicated verdict App, with no workflow. Each pass judges every
+open pull request with `judge` under `run`'s pinned switches, then:
+
+- posts only where the verdict differs from the App's own newest status or
+  check run on the head; a `review-verdict` from any other creator or App,
+  a forged `success` included, is never taken as the App's;
+- judges a head again when its head or `updated_at` changes, when the event
+  feed shows a new HOLD comment on it, or after `rejudge_seconds` (900);
+- posts `failure` ("cannot be judged") for a head it cannot judge, retries a
+  refusal it cannot post once, and exits 1 so the next pass retries;
+- never re-runs a workflow. Its tokens are repository-scoped and narrowed:
+  one to the App's reads, one to `statuses`/`checks: write`.
+
+It judges pull request heads only, never a `merge_group` commit, so a
+repository whose merge queue requires `review-verdict` keeps the workflow.
+
+`publish` is `status`, `check_run` (default) or `both`. An awaiting head's
+check run is `in_progress`, never `neutral` or `skipped`, which satisfy a
+required check. GitHub's ruleset docs say required checks "can be checks or
+statuses" and that an app can be the expected source, but not that the
+binding covers commit statuses; selecting the App also needs `statuses:
+write` and a recent check run. A repository binding the App runs `both`.
+
+**A deleted HOLD.** In place of the comment event payload, the poster reads
+`repos/{repo}/events`: an `IssueCommentEvent` keeps a deleted comment's body.
+Events mentioning a HOLD are kept 30 days and judged by `removed_holds`. The
+feed omits `author_association`, so it is read as `NONE`: the fleet App's
+HOLD counts, a human reviewer's is not recovered. An unreadable kept event
+holds the head its `verdict: HOLD head:<sha>` line names. GitHub documents
+feed latency of 30 seconds to 6 hours, so a HOLD deleted before the feed or
+a pass sees it is missed; the steward ledger and host hold record remain.
+
+**Refusals at start** (exit 2, nothing posted): `app_id` is GitHub Actions
+(15368) or `shipyard-local` (3878000); the key is not a 0600 file owned by
+the running user in a directory with no group or other access; `GET /app`
+names another App or bot, or the App holds anything beyond metadata,
+contents, pull requests, issues and actions read and checks and statuses
+write; or any file under `scripts/`, Python, its standard library, `gh`,
+`git`, `openssl` or the config, or a directory above one, is owned by another
+user or is group- or world-writable.
+
+The config is one `[review_verdict_poster]` table: `app_id`, `bot_login`,
+`private_key`, `repos`, `publish`, `state_dir`, `gh` (absolute paths), and
+optional `rejudge_seconds`. `--check` verifies the setup and exits;
+`--dry-run` judges without posting. A pass costs two reads per repository
+plus about ten per head it judges, on the App installation's own budget.
+
+The steward recognizes the App's statuses only through
+`[merge_steward.review_verdict_app]` (above); check runs carry their App id.
+Set it before the ruleset is rebound and confirm `required_checks[]
+.selected_app_id` in `shipyard runner steward --json`.
 
 ## The job is the check
 

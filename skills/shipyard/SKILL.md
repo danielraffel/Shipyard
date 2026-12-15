@@ -1135,6 +1135,16 @@ including the HOLD records (event payload, status history, a held head an
 approval carries from). `run` calls it; a new poster of the status calls it
 too rather than repeating any of it.
 
+## The host poster posts `review-verdict` without Actions
+
+`scripts/review_verdict_poster.py --config <toml>` judges open pull requests
+with `review_verdict_status.judge` and posts the status and/or a check run as
+a dedicated verdict App, only on change, `failure` when it cannot judge, and
+never re-runs a workflow. It refuses the Actions or `shipyard-local` App id,
+a key not 0600 in a 0700 directory, an App with writes beyond statuses and
+checks, and code another user could change. See docs/review-verdict-status.md,
+"The host poster"; tests in `scripts/test_review_verdict_poster.py`.
+
 ## An approval counts only for the base it was given against
 
 A reviewer judges a pull request's diff against its base. A child stacked on
