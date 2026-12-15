@@ -62,7 +62,10 @@ pub fn run(
     out: &mut impl std::io::Write,
 ) -> Result<u8, String> {
     let fork = merge_base(cwd, base)?;
-    let text = git(cwd, &["ls-tree", "--name-only", &fork, CONFIG_PATH])?;
+    let text = git(
+        cwd,
+        &["ls-tree", "--full-tree", "--name-only", &fork, CONFIG_PATH],
+    )?;
     let text = if text.trim().is_empty() {
         None
     } else {
@@ -146,7 +149,7 @@ fn run_with_config(
             }
             None if file.base_lines > limit && file.head_lines < file.base_lines => {
                 hints.push(format!(
-                    "hint: {} shrank from {} to {} lines; lower its recorded ceiling",
+                    "hint: {} shrank from {} to {} lines; lower its exception ceiling if it has one",
                     file.path, file.base_lines, file.head_lines
                 ));
             }
@@ -273,7 +276,7 @@ fn is_binary(cwd: &Path, base: &str, path: &str) -> Result<bool, String> {
             base,
             "HEAD",
             "--",
-            &format!(":(literal){path}"),
+            &format!(":(top,literal){path}"),
         ],
     )?;
     Ok(numstat
@@ -292,7 +295,7 @@ fn count_at(cwd: &Path, rev: &str, path: &str) -> Result<usize, String> {
             "--name-only",
             rev,
             "--",
-            &format!(":(literal){path}"),
+            &format!(":(top,literal){path}"),
         ],
     )?
     .trim()
@@ -421,7 +424,7 @@ mod tests {
         commit(dir.path(), "shrink");
         let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
         assert_eq!(code, 0);
-        assert!(output.contains("lower its recorded ceiling"));
+        assert!(output.contains("lower its exception ceiling"));
         let mut bytes = Vec::new();
         let code = super::run_with_config(
             dir.path(),
@@ -687,5 +690,20 @@ mod tests {
         let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
         assert_eq!(code, 1, "{output}");
         assert!(output.contains("a*.txt base=0 head=1001"), "{output}");
+    }
+
+    #[test]
+    fn running_from_a_subdirectory_checks_the_same_files() {
+        let dir = repo();
+        write_config(dir.path(), "[size_ratchet]\nlimit = 1000\n");
+        fs::create_dir_all(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("sub/a.txt"), "a\n").unwrap();
+        commit(dir.path(), "base");
+        git(dir.path(), &["branch", "base"]);
+        fs::write(dir.path().join("sub/a.txt"), big(1500)).unwrap();
+        commit(dir.path(), "cross");
+        let mut out = Vec::new();
+        let code = run(&dir.path().join("sub"), "base", false, &mut out).unwrap();
+        assert_eq!(code, 1, "{}", String::from_utf8_lossy(&out));
     }
 }
