@@ -1856,7 +1856,10 @@ fn rank_inputs(
                 number: report.number,
                 token: token.to_owned(),
                 others: others_state(&pr.fact, input.policy),
-                approved: token == "ready" || approval_green(&pr.fact, input.policy),
+                // A green approval check is not an approval the guard accepts:
+                // a head waiting on a verdict is never approved-green.
+                approved: token == "ready"
+                    || (token != "no_verdict" && approval_green(&pr.fact, input.policy)),
                 blocked_hard: pr.fact.merge_state.eq_ignore_ascii_case("DIRTY")
                     || off_admission_path(token),
                 excluded: excluded(token, &pr.fact),

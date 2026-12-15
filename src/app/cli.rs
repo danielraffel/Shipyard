@@ -373,6 +373,12 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: Box<ReuseCommand>,
     },
+    /// Explain a shadow test action key.
+    #[command(name = "test")]
+    Test {
+        #[command(subcommand)]
+        command: TestCommand,
+    },
     /// Plan a fail-closed exact-head changed-surface test selection in shadow mode.
     #[command(name = "changed-surface-plan")]
     ChangedSurfacePlan {
@@ -2409,6 +2415,27 @@ pub(crate) enum ReuseCommand {
     /// List the reuse records a keyed plan against the base would bind on
     /// this host: the daily measure of hosts holding a bindable record.
     Records(ReuseRecordsArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum TestCommand {
+    /// Print the action key for one unit from the base test configuration.
+    Explain(TestExplainArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct TestExplainArgs {
+    /// Unit identifier from `.shipyard/test.toml`.
+    pub(crate) unit: String,
+    /// Neutral JSON manifest of observed test commands.
+    #[arg(long)]
+    pub(crate) units: PathBuf,
+    /// Directory holding declared build artifacts.
+    #[arg(long, default_value = "build")]
+    pub(crate) build_root: PathBuf,
+    /// JSON output from a previous explanation.
+    #[arg(long)]
+    pub(crate) against: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

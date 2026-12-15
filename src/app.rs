@@ -102,6 +102,7 @@ mod session_cmd;
 mod ship_cmd;
 mod ship_state_cmd;
 mod targets_cmd;
+mod test_cmd;
 mod update_cmd;
 mod verdicts_cmd;
 mod wait_cmd;
@@ -1055,6 +1056,9 @@ where
                 stdout,
             );
         }
+        Command::Test { command } => {
+            return test_cmd::test_command(command, &cwd, cli.json, stdout);
+        }
         Command::ChangedSurfacePlan {
             target,
             pr,
@@ -1291,6 +1295,7 @@ fn handle_operational_variant<W: Write>(
         | Command::QueueDigest { .. }
         | Command::PrWatch { .. }
         | Command::Reuse { .. }
+        | Command::Test { .. }
         | Command::Cause { .. }
         | Command::ChangedSurfacePlan { .. }
         | Command::ChangedSurfaceTrialStatus { .. }

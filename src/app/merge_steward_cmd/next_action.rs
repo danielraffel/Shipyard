@@ -799,6 +799,7 @@ fn reviewers_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
         detail_suffix,
         base,
         required,
+        head,
         ..
     } = facts;
     let detail = detail.unwrap_or("see the reviewer's comment");
@@ -806,9 +807,11 @@ fn reviewers_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
         "no_verdict" => NextAction::new(
             Actor::Reviewer,
             format!(
-                "Awaiting the standing reviewer; nothing for the author to do. Green on every \
-                 required check ({required}); no reviewer verdict names this head. Do not push, \
-                 do not merge {base}; the reviewer posts APPROVE or HOLD."
+                "Needs review at head {short}: awaiting the standing reviewer; nothing for the \
+                 author to do. Green on every required check ({required}); no reviewer verdict \
+                 names this head{detail_suffix}. Do not push, do not merge {base}; the reviewer \
+                 posts APPROVE or HOLD.",
+                short = &head[..head.len().min(12)],
             ),
         ),
         "awaiting_review" => NextAction::new(
@@ -1264,8 +1267,12 @@ mod tests {
         assert!(!next.actionable());
         assert!(
             next.action
-                .contains("Awaiting the standing reviewer; nothing for the author to do"),
+                .contains("awaiting the standing reviewer; nothing for the author to do"),
             "{next:?}"
+        );
+        assert!(
+            next.action.starts_with("Needs review at head "),
+            "the row names the head that needs the review: {next:?}"
         );
         assert!(next.action.contains("do not merge main"), "{next:?}");
         assert!(next.action.contains("macos,review-verdict"), "{next:?}");

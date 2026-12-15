@@ -63,6 +63,7 @@ pub mod cloud_records;
 pub mod code_owners;
 /// Layered configuration loading and worktree fallback behavior.
 pub mod config;
+mod content_digest;
 /// Unix socket IPC primitives for daemon subscribers and status reads.
 pub mod daemon_ipc;
 /// Stable macOS privacy identity (launchd launcher) for the detached daemon.
@@ -323,6 +324,7 @@ pub mod structured_hold;
 /// pipeline; diagnostic subcommands deliberately skip this.
 pub mod supervised;
 mod terminal_delivery_authority;
+mod test_cache;
 /// Which failed workflow runs are interruptions that one rerun may repair.
 pub mod transient_interruption;
 /// Working-tree drift detection shared by future `shipyard run` wiring.
