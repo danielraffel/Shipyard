@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prove that a pull request's CHANGELOG.md is what the generator writes.
 #
-# `.shipyard/config.toml` declares CHANGELOG.md a generated path, which lets the
+# Declaring CHANGELOG.md a generated path in `[review] generated_paths` lets the
 # size guard count its lines separately. That is sound only if the committed
 # file is regenerable from the tags, so this step fails on any drift. Pull
 # requests that do not change CHANGELOG.md have nothing to prove and pass.
