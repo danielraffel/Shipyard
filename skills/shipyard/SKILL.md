@@ -90,8 +90,9 @@ the guard records diagnostics (process tree, `lsof`, `sample`, last output,
 keychain state) and then kills cargo; once the guard exits, the next workflow
 step uploads them as a `release-build-diagnostics-*` artifact. With
 `RELEASE_HEAL_CANCEL_STALLED=true`, `release-heal.yml` also cancels and re-runs
-a run whose current step is far past its usual time. Read that artifact first
-when a release build hangs.
+a run whose current step is far past its usual time, and cancels (without a re-run) a
+stalled older tag's run that keeps a newer release pending behind the `release` group.
+Read that artifact first when a release build hangs.
 
 ## A blocked release messages the lead
 
