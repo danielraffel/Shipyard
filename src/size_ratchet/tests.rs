@@ -505,11 +505,6 @@ fn an_unrelated_base_names_the_merge_base_failure() {
     );
 }
 
-fn write_config(dir: &Path, text: &str) {
-    fs::create_dir_all(dir.join(".shipyard")).unwrap();
-    fs::write(dir.join(".shipyard/config.toml"), text).unwrap();
-}
-
 #[test]
 fn a_change_cannot_raise_its_own_limit() {
     let dir = scenario(
