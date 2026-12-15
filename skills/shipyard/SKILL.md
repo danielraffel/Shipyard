@@ -1588,6 +1588,11 @@ after another. `SHIPYARD_STEWARD_PARALLEL=1` (default off) runs up to
 offers that flag; otherwise it logs `parallel=off reason=binary_lacks_scoped_lock`
 and stays sequential.
 
+A row dated from its head push (a draft, a head with no check yet) reads the
+head's committer date once: the answer is fixed by the sha, so the pass caches
+it under `steward-read-cache/` beside the ledger. See the
+[merge-steward reference](references/merge-steward.md#what-a-pass-costs-github-api_calls).
+
 When a pass exits 1 but a repository's `errors` is empty, read that
 repository's `exit_reasons`: one entry per cause (`repo_errors:N`,
 `pr_errors:#A,#B` for pull-request refusals such as an unapproved carried

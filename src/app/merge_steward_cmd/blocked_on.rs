@@ -1578,6 +1578,7 @@ pub(super) fn summarize(reports: &[PrReport], now: DateTime<Utc>) -> BlockedSumm
 /// gate itself for heads the pass would admit; an apply pass reuses the
 /// verdicts its admission attempts read. A failed dating read leaves `since`
 /// null and never fails the pass.
+#[cfg(test)]
 pub(super) fn annotate(
     actions: &GitHubActions,
     observation: &RepoObservation,
@@ -1586,6 +1587,34 @@ pub(super) fn annotate(
     blockers: &ApprovalBlockers,
     read_gate: bool,
     reports: &mut [PrReport],
+) {
+    annotate_cached(
+        actions,
+        observation,
+        policy,
+        ledger,
+        blockers,
+        read_gate,
+        reports,
+        &crate::gate_cost::ReadCache::disabled(),
+    );
+}
+
+/// [`annotate`] with a disk cache for the head-commit dating read. A commit's
+/// committer date is fixed by its hash, so one read per head serves every
+/// later pass; without it each pass re-read the date of every head whose row
+/// is dated from its push (every draft, every waiting row), about a second
+/// each, and that was the largest read cost of a pass.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(super) fn annotate_cached(
+    actions: &GitHubActions,
+    observation: &RepoObservation,
+    policy: &StewardPolicy,
+    ledger: &StewardLedger,
+    blockers: &ApprovalBlockers,
+    read_gate: bool,
+    reports: &mut [PrReport],
+    commit_dates: &crate::gate_cost::ReadCache,
 ) {
     let mut dry_run_blockers = ApprovalBlockers::new();
     for report in reports.iter_mut() {
@@ -1666,7 +1695,14 @@ pub(super) fn annotate(
         {
             blocked.blocked_on.clone_from(waiting);
         }
-        fill_since(actions, &observation.repo, pr, &hint, &mut blocked);
+        fill_since(
+            actions,
+            commit_dates,
+            &observation.repo,
+            pr,
+            &hint,
+            &mut blocked,
+        );
         settle_fresh_head(&mut blocked, &pr.fact, Utc::now());
         blocked.next_action = Some(super::next_action::for_row(
             &super::next_action::RowContext {
@@ -1748,6 +1784,7 @@ fn counted_hold_time(
 
 fn fill_since(
     actions: &GitHubActions,
+    commit_dates: &crate::gate_cost::ReadCache,
     repo: &str,
     pr: &ObservedPr,
     hint: &SinceHint,
@@ -1777,14 +1814,14 @@ fn fill_since(
             // known, so the dwell clock starts at the steward's first sighting
             // instead.
             let opened = pr.fact.created_at.clone();
-            let pushed = head_commit_time(actions, repo, &pr.fact.head_sha);
+            let pushed = head_commit_time(actions, commit_dates, repo, &pr.fact.head_sha);
             match never_ran_since(pushed.as_deref(), opened.as_deref()) {
                 Some((since, source)) => (Some(since), source),
                 None => (None, "head_commit"),
             }
         }
         SinceHint::HeadPushed => (
-            head_commit_time(actions, repo, &pr.fact.head_sha),
+            head_commit_time(actions, commit_dates, repo, &pr.fact.head_sha),
             "head_commit",
         ),
         SinceHint::Labeled(label) => (
@@ -1862,11 +1899,24 @@ pub(super) fn settle_fresh_head(blocked: &mut Stall, pr: &StewardPullRequest, no
     }
 }
 
-fn head_commit_time(actions: &GitHubActions, repo: &str, head: &str) -> Option<String> {
+pub(super) fn head_commit_time(
+    actions: &GitHubActions,
+    commit_dates: &crate::gate_cost::ReadCache,
+    repo: &str,
+    head: &str,
+) -> Option<String> {
     if !crate::merge_steward::is_full_sha(head) {
         return None;
     }
-    gh_json(
+    // Keyed by the full hash, which fixes the committer date: never stale.
+    let key = format!("head-commit-date:{repo}:{}", head.to_ascii_lowercase());
+    if let Some(date) = commit_dates
+        .get(&key)
+        .and_then(|v| v.as_str().map(str::to_owned))
+    {
+        return Some(date);
+    }
+    let date = gh_json(
         actions,
         &["api".to_owned(), format!("repos/{repo}/commits/{head}")],
         "head commit time",
@@ -1874,7 +1924,9 @@ fn head_commit_time(actions: &GitHubActions, repo: &str, head: &str) -> Option<S
     .ok()?
     .pointer("/commit/committer/date")
     .and_then(serde_json::Value::as_str)
-    .map(str::to_owned)
+    .map(str::to_owned)?;
+    commit_dates.put(&key, &serde_json::Value::String(date.clone()));
+    Some(date)
 }
 
 fn label_time(actions: &GitHubActions, repo: &str, number: u64, label: &str) -> Option<String> {
