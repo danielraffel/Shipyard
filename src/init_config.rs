@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use toml::{Table, Value as TomlValue};
 
+use crate::config::{LoadedConfig, LocalOverlaySource};
 use crate::identity::{ProductIdentity, RuntimeMode};
 
 /// Result of initializing a project-layer Shipyard config.
@@ -60,9 +61,12 @@ pub fn run_init(path: &Path, mode: RuntimeMode) -> Result<InitResult, InitError>
     let identity = ProductIdentity::for_mode(mode);
     let info = detect_project(path);
     let project_name = project_name(path);
-    let config = build_config_data(&info, &project_name);
     let project_dir = path.join(identity.tracked_project_dir_name);
     let config_path = project_dir.join("config.toml");
+    let pr_gates_present = crate::gate_scripts::pr_gates_present(path)
+        || existing_config_names_gate_scripts(&config_path)
+        || repository_overlay_names_gate_scripts(path, mode);
+    let config = build_config_data(&info, &project_name, pr_gates_present);
 
     let writer_domain = crate::writer_domain_lease::acquire_for_protected_path(&config_path)
         .map_err(|source| InitError::Io {
@@ -85,6 +89,70 @@ pub fn run_init(path: &Path, mode: RuntimeMode) -> Result<InitResult, InitError>
         project_dir,
         config_path,
         gitignore_path,
+    })
+}
+
+/// Whether the config `init` is about to replace points `shipyard pr` at a
+/// skill-sync or version-bump script outside the default directories. Re-running
+/// `init` drops that key, so the repository still counts as gated; an
+/// unreadable file counts too, because the safe answer is to keep the gates.
+fn existing_config_names_gate_scripts(config_path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(config_path) else {
+        return config_path.exists();
+    };
+    let Ok(table) = text.parse::<Table>() else {
+        return true;
+    };
+    let validation = table.get("validation").and_then(TomlValue::as_table);
+    ["skill_sync_script", "version_bump_script"]
+        .iter()
+        .any(|key| {
+            validation
+                .and_then(|validation| validation.get(*key))
+                .and_then(TomlValue::as_str)
+                .is_some_and(|value| !value.is_empty())
+        })
+}
+
+/// Whether the local overlay names a skill-sync or version-bump gate.
+///
+/// `shipyard pr` merges the tracked project config and a committed local
+/// overlay before resolving gate paths, and also uses an untracked local
+/// overlay for machine-local runs. `init` must preserve either declaration,
+/// even when the configured path is missing: replacing it with `pr_gates = false`
+/// would make the next `pr` invocation reject its own gate configuration. An
+/// unreadable or unparsable layer is conservatively treated as a declaration so
+/// initialization never turns gates off on uncertain input.
+fn repository_overlay_names_gate_scripts(path: &Path, mode: RuntimeMode) -> bool {
+    let identity = ProductIdentity::for_mode(mode);
+    let local_dir = path.join(identity.local_overlay_dir_name);
+    let local_config = local_dir.join("config.toml");
+    if !local_config.exists() {
+        return false;
+    }
+
+    let project_dir = path.join(identity.tracked_project_dir_name);
+    let empty_global = path.join(".shipyard-init-global");
+    let config = LoadedConfig::load(
+        Some(empty_global),
+        project_dir.exists().then_some(project_dir),
+        Some(local_dir),
+        LocalOverlaySource::Direct,
+    );
+    let Ok(config) = config else {
+        return true;
+    };
+
+    [
+        "validation.skill_sync_script",
+        "validation.version_bump_script",
+    ]
+    .iter()
+    .any(|key| {
+        config
+            .get(key)
+            .and_then(TomlValue::as_str)
+            .is_some_and(|value| !value.is_empty())
     })
 }
 
@@ -161,13 +229,21 @@ fn detect_project(path: &Path) -> ProjectInfo {
     }
 }
 
-fn build_config_data(info: &ProjectInfo, project_name: &str) -> Table {
+/// `pr_gates_present` says whether the repository has its own skill-sync or
+/// version-bump gate. Without one, the config declares `pr_gates = false` so
+/// `shipyard pr` works in the repository `init` just configured; with one, the
+/// key is left out because an opt-out beside gate scripts is refused.
+fn build_config_data(info: &ProjectInfo, project_name: &str, pr_gates_present: bool) -> Table {
     let mut data = Table::new();
     data.insert(
         "project".to_owned(),
         TomlValue::Table(project_table(info, project_name)),
     );
-    if let Some(validation) = validation_table(info) {
+    let mut validation = validation_table(info).unwrap_or_default();
+    if !pr_gates_present {
+        validation.insert("pr_gates".to_owned(), TomlValue::Boolean(false));
+    }
+    if !validation.is_empty() {
         data.insert("validation".to_owned(), TomlValue::Table(validation));
     }
     let targets = targets_table(&info.platforms);
@@ -714,6 +790,8 @@ const fn spec(
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use serde_json::Value;
 
     use super::{build_config_data, detect_project, run_init};
@@ -732,7 +810,7 @@ mod tests {
         assert_eq!(info.ecosystems[0].name, "rust");
         assert_eq!(info.platforms, ["macos", "linux", "windows"]);
 
-        let config = build_config_data(&info, "demo");
+        let config = build_config_data(&info, "demo", false);
         let json = serde_json::to_value(&config).expect("json");
         assert_eq!(json["project"]["name"], "demo");
         assert_eq!(json["project"]["type"], "rust");
@@ -775,7 +853,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
 
         let info = detect_project(temp.path());
-        let config = build_config_data(&info, "unknown");
+        let config = build_config_data(&info, "unknown", false);
         let json = serde_json::to_value(&config).expect("json");
 
         assert_eq!(
@@ -806,8 +884,122 @@ mod tests {
         let parsed: Value =
             serde_json::to_value(config_text.parse::<toml::Table>().expect("toml")).expect("json");
         assert_eq!(parsed["targets"]["ubuntu"]["backend"], "cloud");
+        assert_eq!(parsed["validation"]["pr_gates"], false);
         let gitignore = std::fs::read_to_string(&result.gitignore_path).expect("gitignore");
         assert!(gitignore.contains(".shipyard-dev.local/"));
+    }
+
+    #[test]
+    fn config_declares_no_pr_gates_only_when_the_repo_has_none() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let info = detect_project(temp.path());
+
+        let without = serde_json::to_value(build_config_data(&info, "demo", false)).expect("json");
+        assert_eq!(without["validation"]["pr_gates"], false);
+
+        let with = serde_json::to_value(build_config_data(&info, "demo", true)).expect("json");
+        assert!(with["validation"].get("pr_gates").is_none());
+    }
+
+    #[test]
+    fn run_init_leaves_pr_gates_on_beside_gate_scripts() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(temp.path().join("tools/scripts")).expect("scripts dir");
+        std::fs::write(temp.path().join("tools/scripts/skill_sync_check.py"), "").expect("script");
+
+        let result = run_init(temp.path(), RuntimeMode::Isolated).expect("init");
+
+        let table = std::fs::read_to_string(&result.config_path)
+            .expect("config")
+            .parse::<toml::Table>()
+            .expect("toml");
+        let validation = table.get("validation").and_then(toml::Value::as_table);
+        assert!(validation.is_none_or(|validation| !validation.contains_key("pr_gates")));
+    }
+
+    #[test]
+    fn rerunning_init_keeps_gates_a_custom_script_path_declared() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(temp.path().join("tools/ci")).expect("ci dir");
+        std::fs::write(temp.path().join("tools/ci/skill_sync.py"), "").expect("script");
+        std::fs::create_dir_all(temp.path().join(".shipyard")).expect("config dir");
+        std::fs::write(
+            temp.path().join(".shipyard/config.toml"),
+            "[validation]\nskill_sync_script = \"tools/ci/skill_sync.py\"\n",
+        )
+        .expect("config");
+
+        let result = run_init(temp.path(), RuntimeMode::Isolated).expect("init");
+
+        let table = std::fs::read_to_string(&result.config_path)
+            .expect("config")
+            .parse::<toml::Table>()
+            .expect("toml");
+        let validation = table.get("validation").and_then(toml::Value::as_table);
+        assert!(validation.is_none_or(|validation| !validation.contains_key("pr_gates")));
+    }
+
+    #[test]
+    fn run_init_keeps_gates_from_an_untracked_local_overlay() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let overlay = temp.path().join(".shipyard-dev.local");
+        std::fs::create_dir_all(&overlay).expect("local overlay");
+        std::fs::write(
+            overlay.join("config.toml"),
+            "[validation]\nversion_bump_script = \"tools/ci/version_bump.py\"\n",
+        )
+        .expect("overlay config");
+
+        let result = run_init(temp.path(), RuntimeMode::Isolated).expect("init");
+        let table = std::fs::read_to_string(&result.config_path)
+            .expect("config")
+            .parse::<toml::Table>()
+            .expect("toml");
+        let validation = table.get("validation").and_then(toml::Value::as_table);
+        assert!(validation.is_none_or(|validation| !validation.contains_key("pr_gates")));
+    }
+
+    #[test]
+    fn run_init_keeps_gates_from_a_committed_local_overlay() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(temp.path())
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::create_dir_all(temp.path().join(".shipyard-dev.local")).expect("local overlay");
+        std::fs::write(
+            temp.path().join(".shipyard-dev.local/config.toml"),
+            "[validation]\nversion_bump_script = \"tools/ci/version_bump.py\"\n",
+        )
+        .expect("overlay config");
+        git(&["add", ".shipyard-dev.local/config.toml"]);
+        git(&["commit", "-q", "-m", "overlay"]);
+
+        let result = run_init(temp.path(), RuntimeMode::Isolated).expect("init");
+        let table = std::fs::read_to_string(&result.config_path)
+            .expect("config")
+            .parse::<toml::Table>()
+            .expect("toml");
+        let validation = table.get("validation").and_then(toml::Value::as_table);
+        assert!(validation.is_none_or(|validation| !validation.contains_key("pr_gates")));
+    }
+
+    #[test]
+    fn an_unparsable_existing_config_keeps_the_gates() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("config.toml");
+        std::fs::write(&path, "not [valid").expect("config");
+        assert!(super::existing_config_names_gate_scripts(&path));
+        assert!(!super::existing_config_names_gate_scripts(
+            &temp.path().join("absent.toml")
+        ));
     }
 
     #[test]
