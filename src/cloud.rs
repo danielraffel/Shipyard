@@ -1346,15 +1346,22 @@ impl GitHubActions {
         args: &[String],
         spawn: impl FnOnce() -> Result<String, GitHubError>,
     ) -> Result<String, GitHubError> {
-        let Some(pass) = self.pass.as_deref().filter(|_| !self.bypass_pass_cache) else {
+        let Some(pass) = self.pass.as_deref() else {
             return spawn();
         };
-        if let Some(hit) = pass.cached(args) {
+        if !self.bypass_pass_cache
+            && let Some(hit) = pass.cached(args)
+        {
             return Ok(hit);
         }
-        let stdout = spawn()?;
-        pass.remember(args, &stdout);
-        Ok(stdout)
+        let output = spawn();
+        pass.observe_comment_read(args, &output);
+        if !self.bypass_pass_cache
+            && let Ok(stdout) = &output
+        {
+            pass.remember(args, stdout);
+        }
+        output
     }
 
     fn record_pass_call(&self, args: &[String], started: Instant) {

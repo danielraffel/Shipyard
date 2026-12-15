@@ -1946,6 +1946,7 @@ fn steward_repo_observed(
             {
                 dwell.errors.push(error);
             }
+            ownerless_facts::annotate(actions, &observation, args.pass_deadline, &mut report.prs);
             let unhealthy = failed || !report.errors.is_empty();
             (report, unhealthy)
         }
@@ -2414,6 +2415,7 @@ mod native_arm;
 pub(super) mod next_action;
 mod observation;
 mod orphan_groups;
+mod ownerless_facts;
 mod pass_budget;
 mod poison_pause;
 mod pr_mutations;

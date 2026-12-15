@@ -38,6 +38,7 @@ pub(crate) enum PrField {
     ChangedFiles,
     MergedAt,
     CreatedAt,
+    IsCrossRepository,
     StatusCheckRollup,
 }
 
@@ -58,6 +59,7 @@ impl PrField {
             "changedFiles" => Self::ChangedFiles,
             "mergedAt" => Self::MergedAt,
             "createdAt" => Self::CreatedAt,
+            "isCrossRepository" => Self::IsCrossRepository,
             "statusCheckRollup" => Self::StatusCheckRollup,
             _ => return None,
         })
@@ -79,6 +81,7 @@ impl PrField {
             Self::ChangedFiles => "changedFiles",
             Self::MergedAt => "mergedAt",
             Self::CreatedAt => "createdAt",
+            Self::IsCrossRepository => "isCrossRepository",
             Self::StatusCheckRollup => "statusCheckRollup",
         }
     }

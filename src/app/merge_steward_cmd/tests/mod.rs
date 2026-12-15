@@ -261,6 +261,8 @@ mod mutation_outcome;
 mod mutations;
 mod next_action;
 mod observation;
+#[cfg(unix)]
+mod ownerless_facts;
 mod poison_pause;
 #[cfg(unix)]
 mod recovery;

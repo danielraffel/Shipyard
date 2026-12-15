@@ -796,6 +796,7 @@ fn watchdog_observation() -> crate::app::merge_steward_cmd::RepoObservation {
                 })
                 .collect(),
             created_at: None,
+            cross_repository: None,
         },
         owner: None,
         check_rollup_maybe_truncated: false,

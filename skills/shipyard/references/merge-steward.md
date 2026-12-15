@@ -237,6 +237,14 @@ cache_hits=` line. Read it before guessing why a pass is slow or which budget
 it burns; a pass that times out reports nothing, so take the numbers from a dry
 run (`runner steward --repo <r> --base main --json`, no `--apply`).
 
+The ownerless facts use one repository activity page. `last_push_at` is null
+when the current branch and head have no matching event on that page or the
+head is on a fork. Each eligible PR whose comments the pass did not read
+needs one paginated comments collection, at up to 100 comments per request.
+Only DIRTY drafts get this extra comment read. Drafts with an unknown merge
+state can add one PR detail read to resolve it. The report reuses the latest
+available gate or quarantine comment read. Gate checks still read live.
+
 Two things keep a pass's cost tracking the pull requests that can move rather
 than every open one:
 

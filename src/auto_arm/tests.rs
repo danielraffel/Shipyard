@@ -22,6 +22,7 @@ fn open_pr() -> StewardPullRequest {
         labels: Vec::new(),
         checks: Vec::new(),
         created_at: None,
+        cross_repository: None,
     }
 }
 

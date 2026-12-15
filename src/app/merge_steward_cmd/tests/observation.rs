@@ -176,6 +176,7 @@ fn invalid_pr_head_skips_app_identity_hydration_without_blocking_repo() {
             labels: Vec::new(),
             checks: Vec::new(),
             created_at: None,
+            cross_repository: None,
         },
         check_rollup_maybe_truncated: false,
     }];
@@ -1349,6 +1350,7 @@ fn open_pr_list_fields_carry_no_nested_or_heavy_connections() {
             "author",
             "changedFiles",
             "createdAt",
+            "isCrossRepository",
         ]
     );
 }
