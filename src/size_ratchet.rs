@@ -39,9 +39,15 @@ pub struct Exception {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChangedFile {
     path: String,
+    /// The path a rename came from, so its base size is the old file's size.
+    source: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Measured {
+    path: String,
     base_lines: usize,
     head_lines: usize,
-    binary: bool,
 }
 
 /// Run the size-ratchet gate.
@@ -64,10 +70,21 @@ pub fn run(
     let mut findings = Vec::new();
     let mut hints = Vec::new();
 
-    for file in files {
-        if file.binary || !matches_patterns(&file.path, &include, &exclude) {
+    for changed in files {
+        if !matches_patterns(&changed.path, &include, &exclude)
+            || is_binary(cwd, &fork, &changed.path)?
+        {
             continue;
         }
+        let file = Measured {
+            base_lines: count_at(
+                cwd,
+                &fork,
+                changed.source.as_deref().unwrap_or(&changed.path),
+            )?,
+            head_lines: count_at(cwd, "HEAD", &changed.path)?,
+            path: changed.path,
+        };
         checked += 1;
         let exception = exceptions.iter().find(|item| item.path == file.path);
         if exception.is_some_and(|item| file.head_lines <= item.max_loc) {
@@ -119,7 +136,13 @@ pub fn run(
                 file.path, file.base_lines, file.head_lines, rule
             )
             .map_err(|e| e.to_string())?;
-            writeln!(out, "allow: exceptions = [{{ path = \"{}\", max_loc = {}, reason = \"reviewed reason\" }}]", file.path, file.head_lines).map_err(|e| e.to_string())?;
+            writeln!(
+                out,
+                "allow: [[size_ratchet.exceptions]] path = {} max_loc = {} reason = \"reviewed reason\"",
+                toml_string(&file.path),
+                file.head_lines
+            )
+            .map_err(|e| e.to_string())?;
         }
         for hint in &hints {
             writeln!(out, "{hint}").map_err(|e| e.to_string())?;
@@ -127,6 +150,11 @@ pub fn run(
         writeln!(out, "checked {checked} changed text files").map_err(|e| e.to_string())?;
     }
     Ok(u8::from(!findings.is_empty()))
+}
+
+/// `value` as a TOML basic string, so a pasted exception stays valid for any path.
+fn toml_string(value: &str) -> String {
+    toml::Value::String(value.to_owned()).to_string()
 }
 
 fn read_config(cwd: &Path) -> Result<Config, String> {
@@ -160,58 +188,49 @@ fn matches_patterns(path: &str, include: &[Pattern], exclude: &[Pattern]) -> boo
         && !exclude.iter().any(|pattern| pattern.matches(path))
 }
 
+/// The non-deleted, non-submodule paths changed since `base`, renames mapped to their source.
 fn changed_files(cwd: &Path, base: &str) -> Result<Vec<ChangedFile>, String> {
-    let output = git(
-        cwd,
-        &["diff", "--name-status", "-z", "-M", base, "HEAD", "--"],
-    )?;
-    let fields = output
-        .split('\0')
-        .filter(|field| !field.is_empty())
-        .collect::<Vec<_>>();
+    let output = git(cwd, &["diff", "--raw", "-z", "-M", base, "HEAD", "--"])?;
+    let mut fields = output.split('\0').filter(|field| !field.is_empty());
     let mut files = Vec::new();
-    let mut index = 0;
-    while index < fields.len() {
-        let status = fields[index];
-        index += 1;
-        let mut source = None;
-        let path = if status.starts_with('R') || status.starts_with('C') {
-            let from = fields
-                .get(index)
-                .ok_or_else(|| "git returned an incomplete rename record".to_owned())?;
-            index += 1;
-            let value = fields
-                .get(index)
-                .ok_or_else(|| "git returned an incomplete rename record".to_owned())?;
-            index += 1;
-            // A rename keeps its size history; a copy is a new file.
-            if status.starts_with('R') {
-                source = Some(*from);
-            }
-            *value
-        } else {
-            let value = fields
-                .get(index)
-                .ok_or_else(|| "git returned an incomplete status record".to_owned())?;
-            index += 1;
-            *value
+    while let Some(meta) = fields.next() {
+        // ":<old mode> <new mode> <old sha> <new sha> <status>"
+        let parts = meta.trim_start_matches(':').split(' ').collect::<Vec<_>>();
+        let (new_mode, status) = match parts.as_slice() {
+            [_, new_mode, _, _, status] => (*new_mode, *status),
+            _ => return Err(format!("git returned an unreadable diff record {meta:?}")),
         };
-        if status.starts_with('D') {
+        let renamed = status.starts_with('R') || status.starts_with('C');
+        let first = fields
+            .next()
+            .ok_or_else(|| "git returned an incomplete diff record".to_owned())?;
+        let (source, path) = if renamed {
+            let to = fields
+                .next()
+                .ok_or_else(|| "git returned an incomplete rename record".to_owned())?;
+            // A rename keeps its size history; a copy is a new file.
+            (status.starts_with('R').then(|| first.to_owned()), to)
+        } else {
+            (None, first)
+        };
+        if status.starts_with('D') || new_mode == "160000" {
             continue;
         }
-        let numstat = git(cwd, &["diff", "--numstat", base, "HEAD", "--", path])?;
-        let first = numstat.lines().next().unwrap_or_default();
-        let binary = first.starts_with("-\t-");
-        let base_lines = count_at(cwd, base, source.unwrap_or(path))?;
-        let head_lines = count_at(cwd, "HEAD", path)?;
         files.push(ChangedFile {
             path: path.to_owned(),
-            base_lines,
-            head_lines,
-            binary,
+            source,
         });
     }
     Ok(files)
+}
+
+fn is_binary(cwd: &Path, base: &str, path: &str) -> Result<bool, String> {
+    let numstat = git(cwd, &["diff", "--numstat", base, "HEAD", "--", path])?;
+    Ok(numstat
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .starts_with("-\t-"))
 }
 
 fn count_at(cwd: &Path, rev: &str, path: &str) -> Result<usize, String> {
@@ -480,5 +499,54 @@ mod tests {
         let calls = fs::read_to_string(&log).unwrap();
         assert!(calls.contains("large.txt"));
         assert!(!calls.contains("small.txt"));
+    }
+
+    #[test]
+    fn submodule_pointer_and_excluded_paths_never_error() {
+        let dir = repo();
+        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        commit(dir.path(), "base");
+        git(dir.path(), &["branch", "base"]);
+        let sub = tempfile::tempdir().unwrap();
+        git(sub.path(), &["init", "-q"]);
+        git(sub.path(), &["config", "user.email", "t@example.com"]);
+        git(sub.path(), &["config", "user.name", "T"]);
+        fs::write(sub.path().join("s.txt"), "s\n").unwrap();
+        commit(sub.path(), "sub");
+        let url = sub.path().to_str().unwrap();
+        git(
+            dir.path(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                url,
+                "vendor",
+            ],
+        );
+        fs::write(dir.path().join("gen.txt"), big(1500)).unwrap();
+        commit(dir.path(), "submodule and generated");
+        let (code, output) = check(
+            dir.path(),
+            "[size_ratchet]\nlimit = 1000\nexclude = [\"gen.txt\"]\n",
+        );
+        assert_eq!(code, 0, "{output}");
+        assert!(output.contains("checked 1 changed text files"), "{output}");
+    }
+
+    #[test]
+    fn the_printed_exception_is_valid_toml_for_any_path() {
+        let dir = repo();
+        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        commit(dir.path(), "base");
+        git(dir.path(), &["branch", "base"]);
+        fs::write(dir.path().join("q\"x.txt"), big(1001)).unwrap();
+        commit(dir.path(), "odd name");
+        let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
+        assert_eq!(code, 1);
+        let line = output.lines().find(|l| l.starts_with("allow:")).unwrap();
+        assert!(line.contains(r#"path = "q\"x.txt""#), "{line}");
     }
 }
