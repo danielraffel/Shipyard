@@ -434,6 +434,7 @@ class StewardTickArchiveTests(unittest.TestCase):
         self.assertEqual(events.count("scoped=yes"), 4)
         self.assertEqual(events.count("end "), 4)
         self.assertIn("parallel=on jobs=2", self.summary())
+        self.assertNotIn("worker exited", self.summary())
 
     def test_parallel_jobs_are_capped_at_three(self):
         self.owner_fleet(["acme/a", "zeta/b", "omni/c", "kilo/d", "lima/e"])
@@ -470,6 +471,7 @@ class StewardTickArchiveTests(unittest.TestCase):
         # zeta/c starts beside acme/a; acme/b waits for acme/a to finish.
         self.assertLess(lines.index("start zeta/c scoped=yes"), lines.index("end acme/a"))
         self.assertLess(lines.index("end acme/a"), lines.index("start acme/b scoped=yes"))
+        self.assertNotIn("worker exited", self.summary())
 
     def test_a_worker_that_dies_is_logged(self):
         self.owner_fleet(["acme/a", "zeta/b"])
@@ -482,7 +484,7 @@ class StewardTickArchiveTests(unittest.TestCase):
             "case \"$*\" in *acme_a*)\n"
             "  chain=(); p=$PPID\n"
             "  while [ \"$p\" -gt 1 ]; do\n"
-            f"    ps -o command= -p \"$p\" | grep -q '{SCRIPT.name}' && chain+=(\"$p\")\n"
+            f"    ps -ww -o command= -p \"$p\" | grep -q '{SCRIPT.name}' && chain+=(\"$p\")\n"
             "    p=$(ps -o ppid= -p \"$p\" | tr -d ' ')\n"
             "  done\n"
             "  n=${#chain[@]}; [ \"$n\" -ge 2 ] && kill -9 \"${chain[$((n - 2))]}\" ;;\n"
@@ -491,7 +493,7 @@ class StewardTickArchiveTests(unittest.TestCase):
         )
         jq.chmod(0o755)
         self.run_tick(SHIPYARD_STEWARD_PARALLEL="1")
-        self.assertRegex(self.summary(), r"acme/a worker exited rc=\d+")
+        self.assertRegex(self.summary(), r"acme/a worker exited rc=137")
 
     # 2267-r1-f2: scoped-lock capability detection.
     def assert_sequential(self, reason):
