@@ -171,6 +171,13 @@ Set it to `0` to disable direct paging. See the
 [overdue pull request behavior](#overdue-pull-requests-and-what-lands-next-shipyard-overdue-shipyard-next)
 for delivery and retry details.
 
+Before arming or enqueuing, the steward reads the live merge queue and
+replays its heads in queue order with `git merge-tree`. The result is checked
+against a fresh queue read before admission. A conflict reports the blocking
+PR and paths, and the next steward pass reevaluates the candidate. The replay
+uses a temporary bare repository. An empty queue uses GitHub's proposed merge
+commit when its parents match the current base and candidate head.
+
 The steward checks the native-arm backstop before probing lead routes. It
 handles at most five pending pages per repository per pass, giving pages
 that have yet to be probed priority over retries. Probes and sends share
