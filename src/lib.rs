@@ -356,6 +356,8 @@ pub mod who;
 pub(crate) mod worker_process_custody;
 /// Fail-closed policy for automated workflow-run cancellation.
 pub mod workflow_cancellation;
+/// Classify and retire agent worktrees whose work has landed.
+pub mod worktree_reap;
 /// Host-global production-writer coordination for sandbox E2E isolation.
 mod writer_domain_lease;
 
