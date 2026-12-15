@@ -315,14 +315,21 @@ pub(crate) fn probe_platform(
     code_dir: &Path,
     build_dir: &Path,
 ) -> Result<String, String> {
+    let bytes = platform_probe_output(&reuse.platform_probe, code_dir, build_dir)?;
+    read_probe(reuse, &bytes)
+}
+
+pub(in crate::app) fn platform_probe_output(
+    probe: &[String],
+    code_dir: &Path,
+    build_dir: &Path,
+) -> Result<Vec<u8>, String> {
     let build_dir = build_dir.to_string_lossy();
-    let command = reuse
-        .platform_probe
+    let command = probe
         .iter()
         .map(|arg| arg.replace("{build_dir}", &build_dir))
         .collect::<Vec<_>>();
-    let bytes = run_base_command(&command, code_dir, "the platform probe")?;
-    read_probe(reuse, &bytes)
+    run_base_command(&command, code_dir, "the platform probe")
 }
 
 /// The lane's platform from probe output, through the record's pointer.

@@ -947,7 +947,7 @@ fn parse_tree_records<'a>(raw: &'a [u8], context: &str) -> Result<Vec<TreeRecord
         .collect()
 }
 
-fn base_path_mode(cwd: &Path, sha: &str, path: &str) -> Result<Option<String>, String> {
+pub(super) fn base_path_mode(cwd: &Path, sha: &str, path: &str) -> Result<Option<String>, String> {
     let entry = base_git_bytes(
         cwd,
         &[

@@ -259,10 +259,8 @@ fn capped_payload<'a>(
 fn binding_file(
     binding: &super::executable_reuse::ExecutableReuseBinding,
 ) -> Result<(Vec<u8>, String), ExecutionPlanError> {
-    let bytes = serde_json::to_vec(binding)
-        .map_err(|failure| error(format!("serialize executable-reuse binding: {failure}")))?;
-    let digest = sha256_hex(&bytes);
-    Ok((bytes, digest))
+    crate::content_digest::json(binding)
+        .map_err(|failure| error(format!("serialize executable-reuse binding: {failure}")))
 }
 
 /// An ordinary bounded selection.
