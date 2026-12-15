@@ -197,6 +197,7 @@ fn ejected_observation() -> RepoObservation {
                 labels: Vec::new(),
                 checks,
                 created_at: None,
+                cross_repository: None,
             },
             check_rollup_maybe_truncated: false,
         }],

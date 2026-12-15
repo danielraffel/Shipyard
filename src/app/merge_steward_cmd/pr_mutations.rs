@@ -914,6 +914,28 @@ fn enqueue_unstacked_pull_request(
             }
         }
     }
+    let base_check = super::base_mergeability::read(
+        context.actions,
+        &context.observation.repo,
+        &context.observation.base,
+        &pr,
+    );
+    match base_check {
+        Ok(check) => {
+            if let Some(outcome) = check.deferral() {
+                let finished = match check.detail() {
+                    Some(detail) => guard.finish_with_reason(&outcome, &detail),
+                    None => guard.finish(&outcome),
+                };
+                return (Some(outcome), finished.err());
+            }
+        }
+        Err(error) => {
+            let outcome = "waiting_base_mergeability";
+            let audit_error = guard.finish(outcome).err();
+            return (Some(outcome.to_owned()), audit_error.or(Some(error)));
+        }
+    }
     if let Some(recovery) = recovery {
         let key = receipt_key(recovery);
         ledger.queue_recovery_receipts.insert(

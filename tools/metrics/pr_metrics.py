@@ -29,6 +29,8 @@ import sys
 import base64
 import importlib.util
 
+from queue_conflict_replay import attributed_removals
+
 UTC = dt.timezone.utc
 WINDOW = dt.timedelta(days=7)
 # Timeline events that are an actor's own action on the PR (noise like
@@ -52,7 +54,7 @@ APP_LOGINS = {"shipyard-local[bot]", "shipyard-local"}
 _GUARD = []
 SIGNALS = ("app_opener", "provenance", "trailer", "session_stamp")
 BAD_CONCLUSIONS = {"failure", "timed_out"}
-FACTS_VERSION = 17  # 14: merge-queue ejection causes read from GraphQL; push_times are observed head updates; main-red facts
+FACTS_VERSION = 18  # Preserve removal timestamps for attribution and UTC daily counts.
 COMPUTE_VERSION = 8  # compute caches: entries written before this could be marked complete from a partial timeline or commit read or rerun history
 CHECKS_VERSION = 3  # derived check caches: v2 entries (incomplete pagination read as clean, latest run by start) are read again
 ESCAPE_WINDOW = dt.timedelta(days=14)
@@ -345,6 +347,10 @@ def finalize(rd, f, pr):
     """Facts that depend on inputs that change independently of the cached reduction, recomputed on every run:
     the opener and body (from the PR list), the stamp (body, commits and timeline kept apart), and the steward
     evidence (judged against the base's current policy)."""
+    if "merge_conflict" in f.get("ejections", ()):
+        replay = rd.load("merge-conflict-replay", str(f["number"]))
+        f["ejection_events"] = attributed_removals(f["ejection_events"], replay)
+        f["ejections"] = [reason for _, reason in f["ejection_events"]]
     body = pr.get("body") or ""
     f["opener"] = (pr.get("user") or {}).get("login")
     f["provenance"] = bool(PROVENANCE_RE.search(body))
@@ -483,7 +489,7 @@ def pr_facts(rd, pr, owner):
         "opener": (pr.get("user") or {}).get("login"), "provenance": bool(PROVENANCE_RE.search(pr.get("body") or "")),
         "agent_trailer": trailer, "stamp_commit": stamp_commit, "ambiguous_commits": sorted(set(ambiguous)),
         "repair_cycles": len(repairs), "holds": len(holds), "re_holds": re_holds, "size": size,
-        "pushes": split, "enqueues": enqueues, "enqueue_times": enqueue_times, "dequeue_times": dequeue_times,
+        "pushes": split, "enqueues": enqueues, "enqueue_times": enqueue_times, "dequeue_times": dequeue_times, "ejection_events": pairs,
         "ejection_causes_known": causes_known, "hold_times": sorted(holds), "hold_untimed_push": hold_untimed_push, "untimed_commit_dates": untimed_commit_dates, "untimed_repair_dates": sorted({d for sha, d in untimed_commits if d and sha not in force_pushed_shas}), "push_times": sorted(set(observed_push_times)), "ejections": ejections,
         "labels": sorted(l["name"] for l in pr.get("labels") or []),
         "heads": sorted(heads), "timeline_complete": tl_full, "commits_complete": c_full,
@@ -1348,6 +1354,27 @@ def attribution_summary(rows):
     }
 
 
+def daily_merge_conflicts(rows):
+    daily = {}
+    for row in rows:
+        for when, reason in row.get("ejection_events", ()):
+            if reason != "merge_conflict" and not reason.startswith("merge_conflict:"):
+                continue
+            removed = iso(when)
+            if removed is None:
+                continue
+            counts = daily.setdefault(removed.astimezone(UTC).date().isoformat(), collections.Counter())
+            counts["total"] += 1
+            if reason.startswith("merge_conflict:ahead="):
+                counts["ahead"] += 1
+            elif reason == "merge_conflict:base":
+                counts["base"] += 1
+            else:
+                counts["untriaged"] += 1
+    return {day: {key: counts[key] for key in ("total", "ahead", "base", "untriaged")}
+            for day, counts in sorted(daily.items())}
+
+
 def summarize(rows):
     """The scorecard over a list of eligible ready PRs (one row each)."""
     n = len(rows)
@@ -1400,6 +1427,7 @@ def summarize(rows):
         "merge_queue": {
             "attempts_per_ready_pr": None if not n else round(sum(r["enqueues"] for r in rows) / n, 2),
             "ejections_by_cause": dict(ej.most_common()),
+            "merge_conflict_ejections_by_day": daily_merge_conflicts(rows),
             "ejections_per_merge": None if not merged else round(sum(merged_ej.values()) / len(merged), 3),
             "top_ejection_cause": next((c for c, _ in ej.most_common() if c != "unknown"), None),
             "ejections_cause_unknown": ej.get("unknown", 0),
@@ -1556,7 +1584,7 @@ def collect_repo(repo, cache_dir, cap, owner, lo, hi, now, ticks, tick_ctx, fetc
             "attribution": row_attribution(f) if f["first_ready"] else None, "north_gh": north_star(f, False) if f["first_ready"] else None,
             "handoff_min": round((iso(merged) - iso(f["first_ready"])).total_seconds() / 60.0, 1) if merged and f["first_ready"] else None,
             "holds": f["holds"], "re_holds": f["re_holds"], "size": f["size"], "pushes": f["pushes"],
-            "enqueues": f["enqueues"], "ejections": f["ejections"], "dirty": f["number"] in dirty,
+            "enqueues": f["enqueues"], "ejections": f["ejections"], "ejection_events": f["ejection_events"], "dirty": f["number"] in dirty,
             "enqueue_to_merge_min": enqueue_to_merge(f), "hold_rounds": hold_rounds(f),
             "owner_actions": sum(1 for ev, ts in effective_owner_events(f)[0]
                                  if not (ev == "merged" and f.get("merge_unverified")) and f["first_ready"] and iso(f["first_ready"]) <= iso(ts) <= iso(f["first_ready"]) + HORIZON),

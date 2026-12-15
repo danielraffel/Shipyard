@@ -2254,7 +2254,7 @@ fn a_quarantined_head_waiting_on_a_reviewer_names_the_diagnosis() {
         r#"
 case "$*" in
   *"BASE_REF_CHANGED_EVENT"*) printf '%s' '{"data":{"repository":{"pullRequest":{"baseRefName":"main","timelineItems":{"filteredCount":0,"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}'; exit 0 ;;
-  *"issues/1434/comments"*) printf '%s\n' '{"created_at":"2026-11-17T03:06:22Z","body":"Review quarantine diagnosis: this head bundles unrelated removals. Please split.\nmore"}' ;;
+  *"issues/1434/comments"*) printf '%s\n' '{"at":"2026-11-17T03:06:22Z","body":"Review quarantine diagnosis: this head bundles unrelated removals. Please split.\nmore"}' ;;
   *) echo "unexpected: $*" >&2; exit 2 ;;
 esac
 "#,

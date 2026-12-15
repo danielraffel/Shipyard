@@ -16,6 +16,11 @@ ignores binary and deleted files, and fails on a new crossing or growth above
 the allowance. It prints the exact exception line for every finding. A port
 hook gets the path as its first argument and only exit status zero exempts it.
 
+The read-only `shipyard flow owners --alerts PATH --owners PATH` report folds
+the alert log by id and checks the `state_since` owner-ledger contract. It
+returns exit 1 for ownerless, reopened, or regressed alerts and exit 2 for
+unreadable or instrument-blind input. Use `--json` for scoreboard consumers.
+
 `SHIPYARD_OBSERVATIONS=off` (trimmed, case-insensitive) stops automatic queue
 shadow/timing, command metric copies, route-shadow receipts, daemon GitHub
 imports, and scheduled baseline collection in processes receiving it. Existing
@@ -177,6 +182,13 @@ Set it to `0` to disable direct paging. See the
 [overdue pull request behavior](#overdue-pull-requests-and-what-lands-next-shipyard-overdue-shipyard-next)
 for delivery and retry details.
 
+Before arming or enqueuing, the steward reads the live merge queue and
+replays its heads in queue order with `git merge-tree`. The result is checked
+against a fresh queue read before admission. A conflict reports the blocking
+PR and paths, and the next steward pass reevaluates the candidate. The replay
+uses a temporary bare repository. An empty queue uses GitHub's proposed merge
+commit when its parents match the current base and candidate head.
+
 The steward checks the native-arm backstop before probing lead routes. It
 handles at most five pending pages per repository per pass, giving pages
 that have yet to be probed priority over retries. Probes and sends share
@@ -189,6 +201,8 @@ steward row and sends dwell notices separately from ordinary events. A
 definitive lead route failure lets an author notice use the relay fallback
 chain. The steward appends one row per new escalation and updates its route
 in place if an owner takes it.
+
+A relay address of the form `<host>/role:<name>` (name `[a-z0-9_-]+`) is resolved at send time when `relay.role_resolver` names an external command that maps a role to a current delivery target. Shipyard runs `<command> <name>` through the host's route, takes trimmed stdout (stderr is ignored on success, and a target starting with `-` or `role:` is refused), and hands it to the normal delivery path. It never caches the target across passes. A non-zero exit, an unset resolver or an unsafe target is a `page_undelivered` with the reason; there is no fallback to an older address.
 
 The overdue feed (`dwell/overdue.jsonl`) is append-only, so a crash between the feed write and the ledger save replays the same escalation on the next pass. `append_feed` reads the feed first and skips a row whose repo, PR, state, head, `entered_at` and level already appear (`entered_at` is compared as RFC 3339 so the `Z` and `+00:00` spellings match); a new level, head or dwell episode is a new line.
 
@@ -1148,6 +1162,20 @@ incomplete timeline (errors, a further page, a count that does not match its
 nodes, or a latest change whose new base is not the current base) is an
 error, never "no change". The timeline is read only when some APPROVE exists.
 
+## `shipyard review-verdict --json` carries the status state
+
+The decision `shipyard review-verdict` prints is the repository-side rule, so
+a hosted job, a runner or the steward can each compute it. Its `--json`
+output carries `status`, the hosted job's mapping: `success` when the head is
+allowed; `pending` when the only refusal is that no counted verdict names this
+head yet (not approved, or approved against a base that changed) and no HOLD
+named it; `failure` for anything else, a pull request into a branch other than
+the default included. The rule reads no host guards file
+(`require-guard-admission`, reviewer sessions or session hosts) wherever it
+runs (`head_approval::without_host_guards`, thread-local and restored on
+drop), so its answer matches the hosted job, which runs with an empty guards
+directory.
+
 ## merge-guard is versioned and tested here
 
 `merge-guard` (refuses `pr merge` on a private repo that cannot enforce
@@ -1558,6 +1586,11 @@ review, comment, check, status, queue or pull-request read. The census reads
 current-head checks six heads per GraphQL rollup query and rereads a head's
 status history over REST only when the rollup shows a new status. See the
 [merge-steward reference](references/merge-steward.md#what-a-pass-costs-github-api_calls).
+
+Each steward JSON PR row includes its draft flag, merge state, labels, creation
+time, and last push time when repository activity proves it. Use
+`claims_read` to distinguish unread comments from a successful read with
+an empty `live_claims` list.
 
 When a pass exits 1 but a repository's `errors` is empty, read that
 repository's `exit_reasons`: one entry per cause (`repo_errors:N`,
@@ -2469,6 +2502,13 @@ it. Native gh and the guards get `GH_CONFIG_DIR`, a private per-call directory
 wrapper exits. A process of the same user can still read that file while the
 call runs. A script that needs the raw value asks `"$GHAPP_REAL_GH" auth
 token`; do not add an exported `GH_TOKEN` back to the wrapper.
+
+The carry check hands the guard `GHAPP_REAL_GH` as an absolute path: a bare `gh`
+is resolved against the guard's trusted `PATH` first, and the variable is unset
+when nothing executable is found. `shipyard runner steward-invariants` reports
+a `carry_env` row that runs the bundled guard's `--self-test carry-env`
+preflight, so a steward whose gh cannot reach the credential mirror shows up as
+a failed invariant instead of a silent refusal on every pass.
 
 Machine-global `token_command[0]` must name the stable public `ghapp`
 trampoline, not a path inside `auth-generations`. To repair a v0.137-era direct
@@ -7138,7 +7178,7 @@ Shipyard telemetry.
 
 ## Pull request size norm
 
-`shipyard pr` counts substantive changed lines against the base, excluding generated files, lockfiles, vendored paths, fixtures, and version files, plus any `[pr.size] exclude_globs` in `.shipyard/config.toml` (configured globs add to the built-in exclusions and never replace them). Over 400 counted lines it warns with the measured first-review HOLD rates and suggests a stack. Over 1,000 counted lines, or over the reviewer packet's 150 changed files, it refuses to open the pull request (exit 2) unless the repository is listed in `[pr.size] exempt_repositories`; a stack slice opened with `--stacked-on` names its parent's head branch as `--base`, so only the slice's own lines count against the same limit. Thresholds come from `[pr.size] warn_threshold` and `refuse_threshold` only; no flag or environment variable bypasses the refusal. The policy comes from the machine-global config and `.shipyard/config.toml` at `origin/<base>`; the branch's own copy and the local overlay are ignored (a differing `[pr.size]` prints a warning). `shipyard pr-size [--base <b>] [--stack-base <pr>]` runs the same check alone. A refusal after `--fold` puts the branch back at its pre-fold commit, and a diff that cannot be counted refuses rather than opening the pull request. The count and the active thresholds are printed in the pull request body.
+`shipyard pr` counts substantive changed lines against the base, excluding generated files, lockfiles, vendored paths, fixtures, and version files, plus any `[pr.size] exclude_globs` in `.shipyard/config.toml` (configured globs add to the built-in exclusions and never replace them). Over 400 counted lines it warns with the measured first-review HOLD rates and suggests a stack. Over 1,000 counted lines, or over the reviewer packet's 150 changed files, it refuses to open the pull request (exit 2) unless the repository is listed in `[pr.size] exempt_repositories`; a stack slice opened with `--stacked-on` names its parent's head branch as `--base`, so only the slice's own lines count against the same limit. Thresholds come from `[pr.size] warn_threshold` and `refuse_threshold` only; no flag or environment variable bypasses the refusal. The policy comes from the machine-global config and `.shipyard/config.toml` at `origin/<base>`; the branch's own copy and the local overlay are ignored (a differing `[pr.size]` prints a warning). `shipyard pr-size [--base <b>] [--stack-base <pr>]` runs the same check alone. A refusal after `--fold` puts the branch back at its pre-fold commit, and a diff that cannot be counted refuses rather than opening the pull request. The count and the active thresholds are printed in the pull request body. The guard also reports the lines it excludes under base-declared `[review] generated_paths`. See the [PR size policy](../../docs/governance.md#pull-request-size) for declaration and proof rules.
 
 The pre-push hook selects the repository-pinned Rust channel on the current
 host. Any fleet host with that channel plus rustfmt and clippy may run local
@@ -7330,3 +7370,15 @@ removes only records that are stopped or orphaned, or that carry no status.
 # The failure breaker counts a signatureless step per pull request
 
 An ejection whose failing step names no test and prints no environment signature is counted under `check: step <name>` with the pull request in the breaker key, so a recurring compile or lint break on one pull request trips the count rules. Unrelated pull requests failing the same step never share a key, so the 3-PR rule cannot open on them. An ejection that mixes signed and signatureless steps stays uncounted.
+
+# Post-tag docs sync scopes its GitHub token to API calls
+
+The post-tag release-bot hook routes its handoff pull-request lookup through the configured GitHub client. The client sets `GH_TOKEN` only on the `gh api` child process, so the docs command and Git commands do not inherit the release App token.
+
+# Baseline provider retries are bounded
+
+The baseline collector retries recognized GitHub and TartCI transport failures
+with a finite exponential backoff. Authentication helper timeouts count as
+transport failures only when the helper reports a timeout. Empty merge-receipt
+stores produce an `empty` health record and a zero exit, so a fresh producer
+does not create a recurring launchd failure.

@@ -130,28 +130,16 @@ fn read_diagnosis(
     number: u64,
     not_before: Option<&str>,
 ) -> Option<(String, String)> {
-    let lines = actions
-        .run_gh(&[
-            "api".to_owned(),
-            "--paginate".to_owned(),
-            format!("repos/{repo}/issues/{number}/comments?per_page=100"),
-            "--jq".to_owned(),
-            format!(
-                r#".[] | select((.body // "") | ascii_downcase | ltrimstr(" ") | startswith("{MARKER}")) | {{created_at, body}} | tojson"#
-            ),
-        ])
-        .ok()?;
-    diagnosis_from_lines(&lines, not_before)
+    let records = super::ownerless_facts::read_comments(actions, repo, number).ok()?;
+    diagnosis_from_records(&records, not_before)
 }
 
-/// The newest `{created_at, body}` JSON line that is no older than
-/// `not_before`, as the diagnosis's first line and its time.
-fn diagnosis_from_lines(lines: &str, not_before: Option<&str>) -> Option<(String, String)> {
-    lines
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+/// The newest diagnosis at or after the quarantine, when its time is known.
+fn diagnosis_from_records(records: &[Value], not_before: Option<&str>) -> Option<(String, String)> {
+    records
+        .iter()
         .filter_map(|value| {
-            let at = value.get("created_at")?.as_str()?.to_owned();
+            let at = value.get("at")?.as_str()?.to_owned();
             let body = value.get("body")?.as_str()?;
             Some((at, first_line(body)?))
         })
@@ -196,17 +184,17 @@ mod tests {
     #[test]
     fn the_newest_diagnosis_since_the_quarantine_wins() {
         let lines = [
-            r#"{"created_at":"2026-11-17T03:05:55Z","body":"Review quarantine diagnosis: old"}"#,
-            r#"{"created_at":"2026-11-17T03:06:22Z","body":"Review quarantine diagnosis: new"}"#,
+            r#"{"at":"2026-11-17T03:05:55Z","body":"Review quarantine diagnosis: old"}"#,
+            r#"{"at":"2026-11-17T03:06:22Z","body":"Review quarantine diagnosis: new"}"#,
         ]
-        .join("\n");
+        .map(|line| serde_json::from_str(line).expect("comment"));
         assert_eq!(
-            diagnosis_from_lines(&lines, None),
+            diagnosis_from_records(&lines, None),
             Some(("new".to_owned(), "2026-11-17T03:06:22Z".to_owned()))
         );
         // A comment older than the quarantine belongs to an earlier head.
         assert_eq!(
-            diagnosis_from_lines(&lines, Some("2026-11-17T04:00:00Z")),
+            diagnosis_from_records(&lines, Some("2026-11-17T04:00:00Z")),
             None
         );
     }

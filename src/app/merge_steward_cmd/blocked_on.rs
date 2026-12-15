@@ -52,6 +52,8 @@ const OLDEST_LISTED: usize = 3;
 /// Why one pull request is not merging, and since when.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub(super) struct Stall {
+    #[serde(flatten)]
+    pub(super) ownerless: super::ownerless_facts::Row,
     /// One stable machine token (see the module documentation).
     pub blocked_on: String,
     /// UTC time the state began, best effort; `null` when nothing dates it.
@@ -605,10 +607,16 @@ fn arm_candidate(facts: &RowFacts<'_>, policy: &StewardPolicy) -> (Stall, SinceH
             facts.error.map(str::to_owned),
         );
     }
-    if let Some(part) = parts
-        .iter()
-        .find(|part| **part == "waiting_full_test_tier" || **part == "waiting_enqueue_requirements")
-    {
+    if let Some(part) = parts.iter().find(|part| {
+        part.starts_with("deferred_queued_conflict:")
+            || matches!(
+                **part,
+                "waiting_full_test_tier"
+                    | "waiting_enqueue_requirements"
+                    | "waiting_base_mergeability"
+                    | "deferred_base_conflict"
+            )
+    }) {
         return green(
             (*part).to_owned(),
             green_since(),
@@ -1123,6 +1131,7 @@ fn approval_blocked(blocker: &ApprovalBlocker, green_since: Option<String>) -> (
             red_everywhere: None,
             loop_state: None,
             structured_hold: None,
+            ..Stall::default()
         },
         hint,
     )
@@ -1402,6 +1411,7 @@ fn dated(
             red_everywhere: None,
             loop_state: None,
             structured_hold: None,
+            ..Stall::default()
         },
         hint,
     )

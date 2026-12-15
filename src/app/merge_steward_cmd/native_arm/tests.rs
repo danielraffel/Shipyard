@@ -34,9 +34,15 @@ fn fake_gh(temp: &tempfile::TempDir, body: &str) -> GitHubActions {
     } else {
         "case \"$*\" in *\"/compare/\"*\"total_commits\"*) printf '%s' '{\"total\":0,\"shas\":[]}'; exit 0;; esac\n"
     };
+    let head = if body.contains("pulls/8678") {
+        "f0fb2fb38ef5c900efad7ea0630906f081db53a9"
+    } else {
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    };
+    let base_shim = super::super::tests::base_mergeability_shim(body, head);
     crate::test_support::write_executable_script(
         &path,
-        &format!("#!/bin/sh\nset -eu\n{carried_shim}{body}\n"),
+        &format!("#!/bin/sh\nset -eu\n{carried_shim}{base_shim}{body}\n"),
     );
     let config = crate::config::LoadedConfig {
         data: toml::Table::new(),
@@ -236,6 +242,42 @@ fn an_unmanaged_green_unarmed_pr_is_armed_with_merge() {
 
 /// A green candidate whose tiered `macos` check ran only its deferred tier is
 /// skipped with the fix, and nothing is armed.
+#[cfg(unix)]
+#[test]
+fn the_backstop_defers_when_the_live_head_conflicts_with_base() {
+    let temp = tempfile::tempdir().expect("temp");
+    let log = temp.path().join("calls.log");
+    let script = never_armed_then_arms(&log.display().to_string()).replacen(
+        "case \"$*\" in",
+        r#"case "$*" in
+        *potentialMergeCommit*) printf '%s' '{"data":{"repository":{"mergeQueue":{"entries":{"pageInfo":{"hasNextPage":false},"nodes":[]}},"ref":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"pullRequest":{"number":42,"state":"OPEN","isDraft":false,"baseRefName":"main","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","mergeable":"CONFLICTING","mergeStateStatus":"DIRTY","potentialMergeCommit":null}}}}' ;;"#,
+        1,
+    );
+    let actions = fake_gh(&temp, &script);
+    let observation = observation(pr_row(&serde_json::json!({})), true);
+    let (status, unhealthy) = apply_native_arm_backstop(
+        &actions,
+        &observation,
+        &report(StewardDecision::Unmanaged),
+        "shipyard:no-auto-merge",
+        true,
+        no_authority_needed,
+    );
+    assert!(!unhealthy, "{status:?}");
+    assert_eq!(status.results[0].outcome, "skipped");
+    assert_eq!(
+        status.results[0].skip,
+        Some(crate::auto_arm::ArmSkip::NotArmReady {
+            merge_state: "CONFLICTING".to_owned(),
+        })
+    );
+    assert!(
+        !std::fs::read_to_string(log)
+            .unwrap()
+            .contains("enablePullRequestAutoMerge")
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn the_backstop_never_arms_a_deferred_head() {

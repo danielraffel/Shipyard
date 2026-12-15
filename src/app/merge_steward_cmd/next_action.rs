@@ -1148,6 +1148,7 @@ mod tests {
             labels: Vec::new(),
             checks: Vec::new(),
             created_at: None,
+            cross_repository: None,
         }
     }
 

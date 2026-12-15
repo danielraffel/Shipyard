@@ -1346,15 +1346,22 @@ impl GitHubActions {
         args: &[String],
         spawn: impl FnOnce() -> Result<String, GitHubError>,
     ) -> Result<String, GitHubError> {
-        let Some(pass) = self.pass.as_deref().filter(|_| !self.bypass_pass_cache) else {
+        let Some(pass) = self.pass.as_deref() else {
             return spawn();
         };
-        if let Some(hit) = pass.cached(args) {
+        if !self.bypass_pass_cache
+            && let Some(hit) = pass.cached(args)
+        {
             return Ok(hit);
         }
-        let stdout = spawn()?;
-        pass.remember(args, &stdout);
-        Ok(stdout)
+        let output = spawn();
+        pass.observe_comment_read(args, &output);
+        if !self.bypass_pass_cache
+            && let Ok(stdout) = &output
+        {
+            pass.remember(args, stdout);
+        }
+        output
     }
 
     fn record_pass_call(&self, args: &[String], started: Instant) {
@@ -1923,6 +1930,11 @@ impl GitHubActions {
                 GhAuthPolicy::Default,
             )
             .map_err(|error| GitHubError::new(format!("failed to prepare gh command: {error}")))
+    }
+
+    pub(crate) fn prepare_queue_guard_command(&self) -> Result<std::process::Command, String> {
+        self.prepare_gh_command(&[])
+            .map_err(|error| format!("failed to prepare gh command: {error}"))
     }
 
     fn prepare_gh_command_with_timeout(
