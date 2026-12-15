@@ -46,6 +46,7 @@ mod execution_worker_cmd;
 mod fleet_report_cmd;
 mod fleet_status_cmd;
 mod fleet_update_cmd;
+mod gate_cmd;
 mod git_credential_cmd;
 mod governance_audit_cmd;
 mod governance_cmd;
@@ -133,6 +134,7 @@ use self::daemon_cmd::daemon_command;
 use self::dependency_cmd::dependency_command;
 use self::doctor_cmd::doctor;
 use self::execution_worker_cmd::execution_worker_command;
+use self::gate_cmd::gate_command;
 use self::governance_cmd::governance_command;
 use self::init_cmd::init_command;
 use self::merge_queue_control_cmd::merge_queue_control_command;
@@ -442,6 +444,9 @@ where
                     stdout,
                 ),
             };
+        }
+        Command::Gate { command } => {
+            return gate_command(command, &cwd, cli.json, stdout);
         }
         Command::Auth { command } => {
             return auth_command(
@@ -1247,6 +1252,7 @@ fn handle_operational_variant<W: Write>(
         | Command::Config { .. }
         | Command::Ci { .. }
         | Command::Metrics { .. }
+        | Command::Gate { .. }
         | Command::Auth { .. }
         | Command::Init { .. }
         | Command::Changelog { .. }

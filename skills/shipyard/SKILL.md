@@ -5,6 +5,17 @@ description: Shipyard operations guardrails. Use when working in /Users/danielra
 
 # Shipyard
 
+## File-size ratchet
+
+Use `shipyard gate size-ratchet --base origin/main` as a repository validation
+stage when a project wants a hard line-count boundary. Configure it in the
+tracked `.shipyard/config.toml` under `[size_ratchet]` with `limit`, `growth`,
+`include`, `exclude`, reviewed `[[size_ratchet.exceptions]]` entries, and an
+optional `port_hook`. The gate compares physical lines in changed text files,
+ignores binary and deleted files, and fails on a new crossing or growth above
+the allowance. It prints the exact exception line for every finding. A port
+hook gets the path as its first argument and only exit status zero exempts it.
+
 `SHIPYARD_OBSERVATIONS=off` (trimmed, case-insensitive) stops automatic queue
 shadow/timing, command metric copies, route-shadow receipts, daemon GitHub
 imports, and scheduled baseline collection in processes receiving it. Existing

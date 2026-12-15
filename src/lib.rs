@@ -309,6 +309,8 @@ pub mod ship_resume;
 pub mod ship_retry;
 /// Durable in-flight ship-state model and store.
 pub mod ship_state;
+/// Changed-file line-count ratchet gate.
+pub mod size_ratchet;
 /// GitHub stacked pull request discovery and initial fail-closed policy.
 pub mod stacked_pr;
 /// Pulp-specific stale PR workflow concurrency-wedge classification.

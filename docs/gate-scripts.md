@@ -84,3 +84,34 @@ contradict each other.
 Env wins. This mirrors every other Shipyard config lever so a
 one-shot CI override (`SHIPYARD_SKILL_SYNC_SCRIPT=... shipyard pr`)
 works without editing committed config.
+
+## Size ratchet gate
+
+Repositories can make file growth a required validation stage with
+`shipyard gate size-ratchet --base origin/main`. The gate reads the tracked
+`[size_ratchet]` table from `.shipyard/config.toml`, compares physical lines in
+each changed text file, and ignores binary and deleted files.
+
+```toml
+[size_ratchet]
+limit = 1000
+growth = 0
+include = ["**/*"]
+exclude = ["**/fixtures/**", "**/generated/**", "**/*lock*"]
+port_hook = "python3 tools/verify_extraction.py"
+
+[[size_ratchet.exceptions]]
+path = "path/to/reviewed-hotspot.cpp"
+max_loc = 1200
+reason = "tracked decomposition plan"
+```
+
+The default limit is 1000 lines and the default growth allowance is zero.
+Crossing the limit or growing an already-over-limit file fails. A shrink passes
+and prints a hint to lower its ceiling. An exception is a reviewed path and
+reason in repository configuration. A port hook receives the path as its first
+argument and exempts a file only when it exits zero. The command prints one
+finding per line with a ready-to-copy exception line.
+
+Add the command to a repository's `[validation]` command when opting in. Keep
+the table out of repositories that are still in the canary phase.
