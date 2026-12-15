@@ -497,15 +497,12 @@ fn run_guard(
     })
 }
 
-/// The review-only guard run's environment and working directory: the
-/// landing's own (`gh`'s token and directory), less any queue authority it
-/// carries, which is not this run's (the landing's marker and its nonce
-/// included), plus the review-only switch and a nonce of its own.
-fn review_only_environment(
-    gh: &Command,
-    command: &mut Command,
-    ledger: &Path,
-) -> Result<(), String> {
+/// The guard run's environment and working directory: the landing's own
+/// (`gh`'s token and directory), less any queue authority it carries, which is
+/// not this run's (the landing's marker and its nonce included), with the real
+/// `gh` the guard mirrors credentials from. It names no review-only switch and
+/// issues no nonce.
+fn guard_environment(gh: &Command, command: &mut Command) {
     for (key, value) in gh.get_envs() {
         match value {
             Some(value) => command.env(key, value),
@@ -516,13 +513,23 @@ fn review_only_environment(
         command.current_dir(dir);
     }
     strip_queue_authority(command);
-    let nonce_directory = nonce_dir(Some(ledger));
-    let nonce = issue_nonce(&nonce_directory, &[NONCE_REVIEW_ONLY])?;
     if let Some(path) = resolve_guard_gh(gh.get_program()) {
         command.env("GHAPP_REAL_GH", path);
     } else {
         command.env_remove("GHAPP_REAL_GH");
     }
+}
+
+/// The review-only guard run's environment: [`guard_environment`] plus the
+/// review-only switch and a nonce of its own.
+fn review_only_environment(
+    gh: &Command,
+    command: &mut Command,
+    ledger: &Path,
+) -> Result<(), String> {
+    guard_environment(gh, command);
+    let nonce_directory = nonce_dir(Some(ledger));
+    let nonce = issue_nonce(&nonce_directory, &[NONCE_REVIEW_ONLY])?;
     command
         .env(REVIEW_ONLY_ENV, "1")
         .env(NONCE_ENV, nonce)
@@ -532,7 +539,9 @@ fn review_only_environment(
 
 /// Run the bundled guard's credential mirror preflight without judging a
 /// request or contacting GitHub's write APIs.
-pub(crate) fn carry_environment_check(gh: &Command, ledger: &Path) -> Result<(), String> {
+/// It issues no nonce: the self-test never consumes one, so a record would
+/// outlive the call and stay valid for anyone who could read its environment.
+pub(crate) fn carry_environment_check(gh: &Command) -> Result<(), String> {
     let bundle = tempfile::Builder::new()
         .prefix("shipyard-carry-env-")
         .tempdir()
@@ -545,7 +554,7 @@ pub(crate) fn carry_environment_check(gh: &Command, ledger: &Path) -> Result<(),
             .map_err(|error| format!("cannot write {}: {error}", guard.name))?;
     }
     let mut command = Command::new("python3");
-    review_only_environment(gh, &mut command, ledger)?;
+    guard_environment(gh, &mut command);
     let output = command
         .arg(bundle.path().join("queue-arm-guard"))
         .args(["--self-test", "carry-env"])

@@ -290,11 +290,7 @@ pub(crate) fn command<W: Write>(
 ) -> Result<ExitCode, CliFailure> {
     let mut results = check(args).map_err(|error| CliFailure::new(2, error))?;
     let carry = match gh {
-        Ok(command) => crate::queue_arm_gate::carry_environment_check(
-            &command,
-            &std::env::temp_dir().join(crate::queue_arm_gate::ARMS_LEDGER),
-        )
-        .map_or_else(
+        Ok(command) => crate::queue_arm_gate::carry_environment_check(&command).map_or_else(
             |error| Invariant::fails("carry_env", error, "fix the steward's gh guard environment"),
             |()| Invariant::holds("carry_env", "the bundled guard mirror preflight passed"),
         ),
