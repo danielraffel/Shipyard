@@ -237,6 +237,14 @@ cache_hits=` line. Read it before guessing why a pass is slow or which budget
 it burns; a pass that times out reports nothing, so take the numbers from a dry
 run (`runner steward --repo <r> --base main --json`, no `--apply`).
 
+A row dated from its head push (a draft, or a head with no check yet) reads
+the head's committer date (`repos/<r>/commits/<sha>`, call site `api
+repos/*/*/commits/{sha}`). That date is fixed by the sha, so the pass keeps it
+on disk under `steward-read-cache/` beside the ledger and each head is read
+once. A read shown at that site on a later pass is a different read, such as
+the carried-commit landed check for a pull request that carries another's
+commits.
+
 The ownerless facts use one repository activity page. `last_push_at` is null
 when the current branch and head have no matching event on that page or the
 head is on a fork. Each eligible PR whose comments the pass did not read

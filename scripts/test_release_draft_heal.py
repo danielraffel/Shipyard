@@ -522,6 +522,76 @@ def heal_main(fake: FakeGitHub, *, dry_run: bool = False, enabled: bool = True,
     return rc, out.getvalue()
 
 
+class FakeBlockedGitHub(FakeGitHub):
+    """The current tag's run (id 9) waits behind an older tag's run (id 7) that holds the group."""
+
+    def __init__(self, *, current_status: str = "pending", **kw) -> None:
+        super().__init__(**kw)
+        self.current_status = current_status
+
+    def __call__(self, *args: str) -> str:
+        if "-X" not in args:
+            url = args[1]
+            if "runs?branch=" in url:
+                return json.dumps({"workflow_runs": [{
+                    "id": 9, "head_sha": "newsha", "head_branch": "v1.2.3", "run_attempt": 1,
+                    "status": self.current_status, "conclusion": None, "updated_at": self.stamp(200)}]})
+            if "runs?status=in_progress" in url:
+                return json.dumps({"workflow_runs": [
+                    {"id": 9, "head_sha": "newsha", "head_branch": "v1.2.3", "status": "in_progress"},
+                    {"id": 7, "head_sha": "tagsha", "head_branch": "v1.2.2", **self.state}]})
+            if "/releases" in url:
+                return json.dumps([])
+        return super().__call__(*args)
+
+
+class BlockedBehindOlderRunTests(unittest.TestCase):
+    def _run(self, **kw):
+        enabled = kw.pop("enabled", True)
+        dry_run = kw.pop("dry_run", False)
+        fake = FakeBlockedGitHub(**kw)
+        rc, out = heal_main(fake, enabled=enabled, dry_run=dry_run)
+        return rc, out, fake
+
+    def test_a_stalled_older_run_holding_the_group_is_cancelled_not_rerun(self) -> None:
+        rc, out, fake = self._run(step_minutes_ago=180)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("cancel-blocker", out)
+        self.assertEqual([p.rsplit("/", 1)[-1] for p in fake.posts], ["comments", "cancel", "comments"])
+        self.assertTrue(all("/runs/9" not in p for p in fake.posts), fake.posts)
+        self.assertFalse(fake.rerun_requested)
+        self.assertIn("a newer release is waiting", out)
+
+    def test_without_the_opt_in_it_is_loud_and_cancels_nothing(self) -> None:
+        rc, out, fake = self._run(step_minutes_ago=180, enabled=False)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("is blocked by a stalled run", out)
+        self.assertIn(heal.CANCEL_STALLED_ENV, out)
+        self.assertEqual(fake.posts, [])
+
+    def test_dry_run_reports_and_does_nothing(self) -> None:
+        rc, out, fake = self._run(step_minutes_ago=180, dry_run=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("cancel-blocker", out)
+        self.assertEqual(fake.posts, [])
+
+    def test_an_older_run_still_making_progress_is_left_alone(self) -> None:
+        rc, out, fake = self._run(step_minutes_ago=5)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("noop", out)
+        self.assertEqual(fake.posts, [])
+
+    def test_a_current_run_that_is_not_waiting_never_looks_for_a_blocker(self) -> None:
+        rc, out, fake = self._run(step_minutes_ago=180, current_status="in_progress")
+        self.assertNotIn("cancel-blocker", out)
+        self.assertFalse(any("runs?status=in_progress" in u for u in fake.reads), fake.reads)
+
+    def test_unreadable_workflow_limits_judge_nothing(self) -> None:
+        rc, out, fake = self._run(step_minutes_ago=180, workflow_unreadable=True)
+        self.assertNotIn("cancel-blocker", out)
+        self.assertEqual(fake.posts, [])
+
+
 class StallMainTests(unittest.TestCase):
     """main() end to end against a fake GitHub that models cancel and re-run."""
 
