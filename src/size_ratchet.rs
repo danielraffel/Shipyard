@@ -9,6 +9,7 @@ use serde::Deserialize;
 const DEFAULT_LIMIT: usize = 1_000;
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 /// Repository file-size ratchet settings.
 pub struct Config {
     /// Maximum ordinary-file line count.
@@ -21,12 +22,10 @@ pub struct Config {
     pub exclude: Option<Vec<String>>,
     /// Reviewed path-specific ceilings.
     pub exceptions: Option<Vec<Exception>>,
-    /// Retired: a verifier hook runs code the change can influence, so the
-    /// gate refuses a configuration that sets it.
-    pub port_hook: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 /// A reviewed path-specific ceiling.
 pub struct Exception {
     /// Repository-relative path.
@@ -40,11 +39,10 @@ pub struct Exception {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChangedFile {
     path: String,
-    /// The path a rename came from, so its base size is the old file's size.
-    source: Option<String>,
-    /// The base side was a submodule pointer (mode 160000), which has no lines:
-    /// a submodule replaced by a file is a new file, not a read of a commit.
-    base_gitlink: bool,
+    /// The base blob, or none for a new path (including a file that replaces a
+    /// directory or a submodule), so the baseline is the diff's own record.
+    old: Option<String>,
+    new: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,7 +71,8 @@ pub fn run(
     let text = if text.trim().is_empty() {
         None
     } else {
-        Some(git(cwd, &["show", &format!("{fork}:{CONFIG_PATH}")])?)
+        let bytes = git_raw(cwd, &["show", &format!("{fork}:{CONFIG_PATH}")])?;
+        Some(String::from_utf8(bytes).map_err(|_| format!("{CONFIG_PATH} is not valid UTF-8"))?)
     };
     run_with_config(cwd, &fork, &head, text.as_deref(), json, out)
 }
@@ -120,12 +119,6 @@ fn run_with_config(
         }
         return Ok(0);
     };
-    if config.port_hook.is_some() {
-        return Err(format!(
-            "[size_ratchet] port_hook in {CONFIG_PATH} is no longer supported: a verifier hook runs code \
-             the change can influence; remove it"
-        ));
-    }
     let fork = fork.to_owned();
     let files = changed_files(cwd, &fork, head)?;
     let include = compile_patterns(config.include.as_deref().unwrap_or(&["**/*".to_owned()]))?;
@@ -140,16 +133,11 @@ fn run_with_config(
         if !matches_patterns(&changed.path, &include, &exclude) {
             continue;
         }
-        let new = blob_at(cwd, head, &changed.path)?;
-        let old = if changed.base_gitlink {
-            Vec::new()
-        } else {
-            blob_at(
-                cwd,
-                &fork,
-                changed.source.as_deref().unwrap_or(&changed.path),
-            )?
-        };
+        let new = blob(cwd, &changed.new)?;
+        let old = changed
+            .old
+            .as_deref()
+            .map_or(Ok(Vec::new()), |sha| blob(cwd, sha))?;
         // A binary head is skipped; a binary base under a text head is a new
         // file with no lines, so replacing a binary with a large text file counts.
         if has_nul(&new) {
@@ -245,7 +233,7 @@ fn read_config(text: Option<&str>) -> Result<Option<Config>, String> {
     let table = text
         .parse::<toml::Table>()
         .map_err(|e| format!("invalid {CONFIG_PATH}: {e}"))?;
-    table
+    let config: Option<Config> = table
         .get("size_ratchet")
         .cloned()
         .map(|value| {
@@ -253,7 +241,17 @@ fn read_config(text: Option<&str>) -> Result<Option<Config>, String> {
                 .try_into()
                 .map_err(|e| format!("invalid [size_ratchet] in {CONFIG_PATH}: {e}"))
         })
-        .transpose()
+        .transpose()?;
+    let mut seen = std::collections::HashSet::new();
+    for item in config.iter().flat_map(|c| c.exceptions.iter().flatten()) {
+        if !seen.insert(&item.path) {
+            return Err(format!(
+                "duplicate size_ratchet exception for {}",
+                item.path
+            ));
+        }
+    }
+    Ok(config)
 }
 
 fn compile_patterns(values: &[String]) -> Result<Vec<Pattern>, String> {
@@ -270,7 +268,7 @@ fn matches_patterns(path: &str, include: &[Pattern], exclude: &[Pattern]) -> boo
         && !exclude.iter().any(|pattern| pattern.matches(path))
 }
 
-/// The non-deleted, non-submodule paths changed since `base`, renames mapped to their source.
+/// The non-deleted, non-submodule paths changed since `base`, with their blob ids.
 fn changed_files(cwd: &Path, base: &str, head: &str) -> Result<Vec<ChangedFile>, String> {
     // `--no-relative` makes the listing repository-wide whatever `diff.relative`
     // says, and paths stay the root-relative names every blob read uses.
@@ -279,6 +277,7 @@ fn changed_files(cwd: &Path, base: &str, head: &str) -> Result<Vec<ChangedFile>,
         &[
             "diff",
             "--raw",
+            "--no-abbrev",
             "-z",
             "-M",
             "--no-relative",
@@ -295,36 +294,35 @@ fn changed_files(cwd: &Path, base: &str, head: &str) -> Result<Vec<ChangedFile>,
         // ":<old mode> <new mode> <old sha> <new sha> <status>"
         let meta = String::from_utf8_lossy(meta);
         let parts = meta.trim_start_matches(':').split(' ').collect::<Vec<_>>();
-        let (old_mode, new_mode, status) = match parts.as_slice() {
-            [old_mode, new_mode, _, _, status] => (*old_mode, *new_mode, *status),
+        let (old_mode, new_mode, old_sha, new_sha, status) = match parts.as_slice() {
+            [old_mode, new_mode, old_sha, new_sha, status] => {
+                (*old_mode, *new_mode, *old_sha, *new_sha, *status)
+            }
             _ => return Err(format!("git returned an unreadable diff record {meta:?}")),
         };
-        let renamed = status.starts_with('R') || status.starts_with('C');
         let first = fields
             .next()
             .ok_or_else(|| "git returned an incomplete diff record".to_owned())?;
-        let (source, path) = if renamed {
-            let to = fields
+        // A rename or copy record names the source first and the path second.
+        let path = if status.starts_with('R') || status.starts_with('C') {
+            fields
                 .next()
-                .ok_or_else(|| "git returned an incomplete rename record".to_owned())?;
-            // A rename keeps its size history; a copy is a new file.
-            (
-                status
-                    .starts_with('R')
-                    .then(|| utf8_path(first))
-                    .transpose()?,
-                to,
-            )
+                .ok_or_else(|| "git returned an incomplete rename record".to_owned())?
         } else {
-            (None, first)
+            first
         };
         if status.starts_with('D') || new_mode == "160000" {
             continue;
         }
+        // Only a rename keeps its size history; a copy, an add, a directory or
+        // a submodule replaced by a file starts from nothing.
+        let absent = old_mode == "160000"
+            || status.starts_with('C')
+            || old_sha.bytes().all(|byte| byte == b'0');
         files.push(ChangedFile {
             path: utf8_path(path)?,
-            source,
-            base_gitlink: old_mode == "160000",
+            old: (!absent).then(|| old_sha.to_owned()),
+            new: new_sha.to_owned(),
         });
     }
     Ok(files)
@@ -342,43 +340,13 @@ fn utf8_path(bytes: &[u8]) -> Result<String, String> {
     })
 }
 
-/// The blob at `rev:path` as stored, or empty when the path is absent at `rev`.
+/// The blob with object id `sha` as stored.
 ///
 /// Read with `cat-file`, which applies no `.gitattributes` (no `binary`,
 /// `-diff`, text conversion or filter), so a change cannot reclassify its own
-/// files. Any git failure other than an absent path is an error.
-fn blob_at(cwd: &Path, rev: &str, path: &str) -> Result<Vec<u8>, String> {
-    let spec = format!("{rev}:{path}");
-    let exists = Command::new("git")
-        .args(["cat-file", "-e", &spec])
-        .current_dir(cwd)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !exists.status.success() {
-        let tree = git(
-            cwd,
-            &[
-                "ls-tree",
-                "--name-only",
-                rev,
-                "--",
-                &format!(":(top,literal){path}"),
-            ],
-        )?;
-        if tree.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        return Err(String::from_utf8_lossy(&exists.stderr).trim().to_owned());
-    }
-    let output = Command::new("git")
-        .args(["cat-file", "blob", &spec])
-        .current_dir(cwd)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
-    }
-    Ok(output.stdout)
+/// files. A failed read is an error, never an empty file.
+fn blob(cwd: &Path, sha: &str) -> Result<Vec<u8>, String> {
+    git_raw(cwd, &["cat-file", "blob", sha])
 }
 
 /// Git's own binary test: a NUL byte in the first 8000 bytes of the content.
@@ -604,6 +572,42 @@ mod tests {
         assert!(output.contains("rule=over exception ceiling"), "{output}");
     }
 
+    /// 2252-r3-f5: a misspelt setting or a repeated exception path is refused.
+    #[test]
+    fn unknown_settings_and_duplicate_exceptions_are_refused() {
+        let error = super::read_config(Some("[size_ratchet]\nlimt = 5\n")).unwrap_err();
+        assert!(error.contains("unknown field"), "{error}");
+        let twice = "[size_ratchet]\nexceptions = [{ path = \"a\", max_loc = 1, reason = \"r\" }, { path = \"a\", max_loc = 9, reason = \"r\" }]\n";
+        let error = super::read_config(Some(twice)).unwrap_err();
+        assert!(error.contains("duplicate"), "{error}");
+    }
+
+    /// 2252-r3-f6 and r4-f1: a file replacing a directory is a new file, and a
+    /// blob that cannot be read is an error, never an empty file.
+    #[test]
+    fn a_file_replacing_a_directory_is_new_and_an_unreadable_blob_errors() {
+        for (lines, code) in [(10, 0), (1500, 1)] {
+            let dir = scenario(&[("dir/x.txt", text(3))], &[]);
+            fs::remove_dir_all(dir.path().join("dir")).unwrap();
+            fs::write(dir.path().join("dir"), big(lines)).unwrap();
+            commit(dir.path(), "replace the directory with a file");
+            assert_eq!(check(dir.path(), "[size_ratchet]\nlimit = 1000\n").0, code);
+        }
+        let dir = scenario(&[("a.txt", text(1))], &[]);
+        assert!(super::blob(dir.path(), &"1".repeat(40)).is_err());
+    }
+
+    /// 2252-r3-f9: an over-limit file without an exception may grow by exactly
+    /// the allowance and no more.
+    #[test]
+    fn the_growth_allowance_applies_to_an_ordinary_over_limit_file() {
+        let config = "[size_ratchet]\nlimit = 1000\ngrowth = 50\n";
+        for (head, code) in [(1150, 0), (1151, 1)] {
+            let dir = scenario(&[("big.txt", text(1100))], &[("big.txt", text(head))]);
+            assert_eq!(check(dir.path(), config).0, code, "head {head}");
+        }
+    }
+
     /// A repository whose `base` branch holds `before`, and whose head holds
     /// `after` on top of it.
     fn scenario(before: &[(&str, Vec<u8>)], after: &[(&str, Vec<u8>)]) -> TempDir {
@@ -659,7 +663,7 @@ mod tests {
             super::run_with_config(dir.path(), &fork, &head, config, false, &mut Vec::new())
                 .unwrap_err();
         assert!(error.contains("port_hook"), "{error}");
-        assert!(error.contains("no longer supported"), "{error}");
+        assert!(error.contains("unknown field"), "{error}");
     }
 
     /// 2252-r3-f2: a binary replaced by a large text file is measured with an

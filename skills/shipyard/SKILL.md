@@ -14,8 +14,9 @@ tracked `.shipyard/config.toml` under `[size_ratchet]` with `limit`, `growth`,
 ignores binary (judged from content, never `.gitattributes`) and deleted files,
 and fails on a new crossing or growth above the allowance; an exception's
 `max_loc` is enforced even below the limit. It prints a hint with a copyable
-exception block for every finding; `--json` always prints one document,
-including `"opted_in": false` when the table is absent. A `port_hook` key is
+exception block for every finding; `--json` prints one document for a
+completed evaluation, including `"opted_in": false` when the table is absent
+(a configuration or revision error exits 2 on stderr with no document). A `port_hook` key is
 refused (a hook would run code the change can influence), and a path that is
 not valid UTF-8 is refused.
 

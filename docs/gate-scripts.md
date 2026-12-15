@@ -110,8 +110,9 @@ own limit, and a repository with no `[size_ratchet]` table there has not opted
 in: the gate passes and says nothing was checked (with `--json`, one document with
 `"opted_in": false`, no findings and the reason). The default limit is 1000
 lines and the default growth allowance is zero.
-Crossing the limit or growing an already-over-limit file fails. A shrink passes
-and prints a hint to lower its ceiling. An exception is a reviewed path and
+Crossing the limit fails, and so does growing an already-over-limit file by more
+than the growth allowance. A shrink passes (unless the file stays above its
+exception ceiling) and prints a hint to lower its ceiling. An exception is a reviewed path and
 reason in repository configuration. An exception's `max_loc` binds even when it
 is below the limit. Binary is decided from the file's content (a NUL byte in
 its first 8000 bytes), never from `.gitattributes`; a binary replaced by text
