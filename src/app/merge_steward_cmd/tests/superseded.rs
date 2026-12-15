@@ -765,6 +765,7 @@ fn pass_args(apply: bool) -> StewardCommandArgs {
         invariants: None,
         apply,
         ledger: None,
+        scoped_lock: false,
     }
 }
 

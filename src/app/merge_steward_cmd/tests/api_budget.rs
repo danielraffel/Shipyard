@@ -123,6 +123,7 @@ fn apply_args() -> StewardCommandArgs {
         pass_budget: None,
         pass_deadline: None,
         invariants: None,
+        scoped_lock: false,
     }
 }
 

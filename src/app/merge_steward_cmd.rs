@@ -75,6 +75,11 @@ pub(super) struct StewardCommandArgs {
     pub(super) pass_deadline: Option<Instant>,
     pub(super) apply: bool,
     pub(super) ledger: Option<PathBuf>,
+    /// `--scoped-lock`: an apply pass for a single repository holds a lock for
+    /// that repository plus a shared hold on the ledger lock, instead of the
+    /// ledger lock exclusively, so passes for different repositories run side
+    /// by side. See [`ScopedPassLock`].
+    pub(super) scoped_lock: bool,
     /// Tick-start invariants ([`invariants`]); `None` is `--no-invariants`.
     /// [`steward_command`] fills in the checkout and the follow-up switch.
     pub(super) invariants: Option<invariants::Settings>,
@@ -450,6 +455,11 @@ struct StewardLedger {
     held_heads: held_ledger::HeldHeads,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     held_posted_at: held_ledger::HeldHeads,
+    /// The ledger as this process last loaded or saved it, so a save writes
+    /// only this process's changes on top of what is on disk now. See
+    /// `ledger_merge`. Never persisted.
+    #[serde(skip)]
+    baseline: std::sync::Mutex<Option<Value>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1522,7 +1532,12 @@ pub(super) fn steward_command<W: Write>(
     // guard acquisition, so two steward processes cannot race the shared
     // ledger's temporary file or replace one another's correlation.
     let _ledger_lock = if args.apply {
-        Some(acquire_ledger_lock(&ledger_path)?)
+        Some(match repos.as_slice() {
+            [repo] if args.scoped_lock => {
+                PassLock::Scoped(ScopedPassLock::acquire(&ledger_path, repo)?)
+            }
+            _ => PassLock::Whole(acquire_ledger_lock(&ledger_path)?),
+        })
     } else {
         None
     };
@@ -1542,11 +1557,15 @@ pub(super) fn steward_command<W: Write>(
     } else {
         None
     };
+    let scoped_repo = match repos.as_slice() {
+        [repo] if args.scoped_lock && args.apply => Some(repo.as_str()),
+        _ => None,
+    };
     let mut ledger = load_ledger(&ledger_path)?;
     let recovery_owned_preemption_budget = !ledger.pending_cancellations.is_empty();
     let (mut recovery_errors, mut recovery_cancellations) =
         if let Some(control) = mutation_control.as_ref() {
-            resume_pending_cancellations(actions, &ledger_path, &mut ledger, control)
+            resume_pending_cancellations(actions, &ledger_path, &mut ledger, control, scoped_repo)
         } else {
             (BTreeMap::new(), BTreeMap::new())
         };
@@ -2330,6 +2349,118 @@ fn try_acquire_ledger_lock(
     }
 }
 
+/// The lock an apply pass holds for its whole run.
+#[allow(dead_code)]
+enum PassLock {
+    /// The ledger lock exclusively: nothing else steward-side runs.
+    Whole(crate::file_lock::LockedFile),
+    /// One repository's pass; see [`ScopedPassLock`].
+    Scoped(ScopedPassLock),
+}
+
+/// A single-repository pass's lock: a shared hold on the ledger lock (so every
+/// whole-ledger holder, such as a pass over several repositories, an admission
+/// cleanup or a queue drain, still excludes it) and an exclusive hold on this
+/// repository's own lock (so two passes for one repository never overlap).
+/// Passes for different repositories share the ledger lock and so run side by
+/// side; their saves merge under the ledger write lock (`ledger_merge`).
+#[allow(dead_code)]
+struct ScopedPassLock {
+    ledger: crate::file_lock::LockedFile,
+    repo: crate::file_lock::LockedFile,
+}
+
+impl ScopedPassLock {
+    fn acquire(ledger_path: &Path, repo: &str) -> Result<Self, CliFailure> {
+        let slug = repo
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        let ledger_lock = ledger_path.with_extension("json.lock");
+        let repo_lock = ledger_path.with_extension(format!("json.{slug}.lock"));
+        let deadline = Instant::now() + LEDGER_LOCK_WAIT;
+        loop {
+            if let Some(ledger) = try_lock_file(&ledger_lock, true)? {
+                if let Some(repo) = try_lock_file(&repo_lock, false)? {
+                    return Ok(Self { ledger, repo });
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(CliFailure::new(
+                    1,
+                    format!(
+                        "could not lock steward state {}: another steward apply pass is already running",
+                        repo_lock.display()
+                    ),
+                ));
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+/// One non-blocking `flock` on `lock_path`, shared or exclusive. `None` when
+/// it is held.
+fn try_lock_file(
+    lock_path: &Path,
+    shared: bool,
+) -> Result<Option<crate::file_lock::LockedFile>, CliFailure> {
+    let writer_domain = crate::writer_domain_lease::acquire_for_protected_creation(lock_path)
+        .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    if let Some(parent) = lock_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|error| {
+            CliFailure::new(
+                1,
+                format!(
+                    "could not create steward state {}: {error}",
+                    parent.display()
+                ),
+            )
+        })?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(|error| {
+            CliFailure::new(
+                1,
+                format!(
+                    "could not open steward lock {}: {error}",
+                    lock_path.display()
+                ),
+            )
+        })?;
+    drop(writer_domain);
+    let locked = if shared {
+        fs2::FileExt::try_lock_shared(&file)
+    } else {
+        fs2::FileExt::try_lock_exclusive(&file)
+    };
+    match locked {
+        Ok(()) => Ok(Some(crate::file_lock::LockedFile::new(file))),
+        Err(error) if lock_is_contended(&error) => Ok(None),
+        Err(error) => Err(CliFailure::new(
+            1,
+            format!(
+                "could not lock steward state {}: {error}",
+                lock_path.display()
+            ),
+        )),
+    }
+}
+
 /// How long an apply pass waits for the steward lock before it gives up. A
 /// ready-on-event admission (`ready_event`) or an `admission-clean` gate
 /// holds it for seconds; a tick waits that out instead of skipping its pass.
@@ -2409,6 +2540,7 @@ mod held_withdrawal;
 pub(super) mod infra_rerun;
 pub(super) mod invariants;
 mod ledger;
+mod ledger_merge;
 mod merge_group_stall;
 mod mq_stall;
 mod mutation_outcome;
@@ -2676,6 +2808,7 @@ fn single_repo_args(repo: &str, base: &str, apply: bool) -> StewardCommandArgs {
         invariants: None,
         apply,
         ledger: None,
+        scoped_lock: false,
     }
 }
 

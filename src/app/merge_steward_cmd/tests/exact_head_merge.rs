@@ -604,6 +604,7 @@ fn an_armed_request_on_an_unapproved_waiting_head_is_disarmed() {
         invariants: None,
         apply: true,
         ledger: None,
+        scoped_lock: false,
     };
     let mut ledger = StewardLedger::default();
     let control = mutation_control(&temp, "studio", "studio");
@@ -677,6 +678,7 @@ fn armed_pass(labels: &[&str], opt_out: &str) -> (PrReport, String) {
         invariants: None,
         apply: true,
         ledger: None,
+        scoped_lock: false,
     };
     let mut ledger = StewardLedger::default();
     let control = mutation_control(&temp, "studio", "studio");
@@ -941,6 +943,7 @@ fn run_recovery_clear_pass_under(
         invariants: None,
         apply: true,
         ledger: None,
+        scoped_lock: false,
     };
     let mut ledger = StewardLedger::default();
     let control = mutation_control(&temp, "studio", "studio");
@@ -2120,6 +2123,7 @@ esac
             invariants: None,
             apply: true,
             ledger: None,
+            scoped_lock: false,
         }
     }
 

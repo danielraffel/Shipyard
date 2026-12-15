@@ -604,6 +604,7 @@ fn dry_run_pass(
         invariants: None,
         apply: false,
         ledger: None,
+        scoped_lock: false,
     };
     let mut ledger = StewardLedger::default();
     let (report, _, _) = apply_repo_plan(

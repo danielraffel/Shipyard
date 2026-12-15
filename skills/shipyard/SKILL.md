@@ -1581,6 +1581,16 @@ time, and last push time when repository activity proves it. Use
 `claims_read` to distinguish unread comments from a successful read with
 an empty `live_claims` list.
 
+`runner steward --apply --repo <r> --scoped-lock` holds a lock for that one
+repository plus a shared hold on the ledger lock, so passes for different
+repositories run at the same time (a pass over several repositories, an
+admission cleanup or a queue drain still takes the ledger lock whole and
+excludes them). Each save then reloads `merge-steward.json`, applies only that
+pass's own changes and renames it into place under a short write lock
+(`merge-steward.json.write.lock`), so no pass loses another's entries; the
+file's path and schema do not change. Without the flag nothing differs. See
+the [merge-steward reference](references/merge-steward.md#parallel-passes).
+
 When a pass exits 1 but a repository's `errors` is empty, read that
 repository's `exit_reasons`: one entry per cause (`repo_errors:N`,
 `pr_errors:#A,#B` for pull-request refusals such as an unapproved carried

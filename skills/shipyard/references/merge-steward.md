@@ -638,3 +638,22 @@ merge-group run. That fast-follow may ship only with the identical durable
 witness and failure proof plus a final exact nonterminal-run and absent-queue
 revalidation through the existing write-ahead cancellation guard. Queue
 removal alone is not cancellation authority.
+
+## Parallel passes
+
+`--scoped-lock` (single `--repo`, `--apply`) lets passes for different
+repositories overlap. Locks, all beside `merge-steward.json`:
+
+| File | Held by |
+|---|---|
+| `merge-steward.json.lock` | whole-ledger holders exclusively (multi-repo pass, admission cleanup, queue drain); scoped passes shared |
+| `merge-steward.json.<repo>.lock` | one scoped pass for that repository, exclusively |
+| `merge-steward.json.write.lock` | every save, for the reload, merge and rename only |
+
+A save is a three-way merge (`ledger_merge.rs`): what the pass loaded, what it
+holds now, and what is on disk now. The pass's added, changed and removed keys
+are applied to the disk copy; maps merge key by key and arrays as sets, so the
+shared maps (`rate_limit_cooldowns`, `pending_cancellations`) keep every
+pass's entries. If both changed one leaf the saving pass wins. A scoped pass
+resumes only its own repository's pending cancellations. A ledger a process
+did not load is written whole, as before.

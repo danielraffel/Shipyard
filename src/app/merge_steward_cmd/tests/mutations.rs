@@ -118,6 +118,7 @@ esac
         invariants: None,
         apply: true,
         ledger: None,
+        scoped_lock: false,
     };
     let mut ledger = StewardLedger::default();
 
@@ -2075,7 +2076,7 @@ esac
     save_ledger(&ledger_path, &ledger).expect("seed ledger");
 
     let (errors, cancellations) =
-        resume_pending_cancellations(&actions, &ledger_path, &mut ledger, &control);
+        resume_pending_cancellations(&actions, &ledger_path, &mut ledger, &control, None);
 
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(cancellations["owner/repo"][0].run_id, 100);
@@ -2109,7 +2110,7 @@ fn pending_cancellation_survives_transient_read_failure_then_recovers() {
     let failing = fake_gh(&temp, r#"echo "temporary read failure" >&2; exit 1"#);
 
     let (errors, cancellations) =
-        resume_pending_cancellations(&failing, &ledger_path, &mut ledger, &control);
+        resume_pending_cancellations(&failing, &ledger_path, &mut ledger, &control, None);
 
     assert_eq!(errors.len(), 1);
     assert!(cancellations.is_empty());
@@ -2148,7 +2149,7 @@ esac
     );
 
     let (errors, cancellations) =
-        resume_pending_cancellations(&recovered, &ledger_path, &mut ledger, &control);
+        resume_pending_cancellations(&recovered, &ledger_path, &mut ledger, &control, None);
 
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(cancellations["owner/repo"][0].run_id, 100);
@@ -2250,6 +2251,7 @@ esac
         invariants: None,
         apply: true,
         ledger: None,
+        scoped_lock: false,
     };
     let mut ledger = StewardLedger::default();
     let control = mutation_control(&temp, "studio", "studio");
@@ -2398,6 +2400,7 @@ fn steward_dry_run_needs_no_mutation_authority_and_makes_no_remote_write() {
         invariants: None,
         apply: false,
         ledger: None,
+        scoped_lock: false,
     };
     let mut ledger = StewardLedger::default();
 
@@ -2463,6 +2466,7 @@ echo "unexpected: $*" >&2; exit 90
         invariants: None,
         apply: true,
         ledger: None,
+        scoped_lock: false,
     };
     let mut ledger = StewardLedger::default();
 
@@ -2563,6 +2567,7 @@ echo "gh: API rate limit exceeded for installation ID 147677577. (HTTP 403)" >&2
         invariants: None,
         apply: true,
         ledger: None,
+        scoped_lock: false,
     };
     let mut ledger = StewardLedger::default();
 
@@ -2669,6 +2674,7 @@ esac
             invariants: None,
             apply: true,
             ledger: None,
+            scoped_lock: false,
         }
     }
 
@@ -3032,6 +3038,7 @@ fi
         invariants: None,
         apply: true,
         ledger: None,
+        scoped_lock: false,
     };
     let control = mutation_control(&temp, "studio", "studio");
     let mut policy = queue_policy();
@@ -3100,6 +3107,7 @@ fn routing_readiness_hold_does_not_suppress_an_unrelated_pr_in_repo_plan() {
         invariants: None,
         apply: false,
         ledger: None,
+        scoped_lock: false,
     };
 
     let (reports, failed) = apply_pr_plans(
@@ -3151,6 +3159,7 @@ fn disabled_preemption_ignores_preemption_only_observation_errors() {
         invariants: None,
         apply: false,
         ledger: None,
+        scoped_lock: false,
     };
     let mut ledger = StewardLedger::default();
 

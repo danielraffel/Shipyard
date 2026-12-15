@@ -2373,6 +2373,7 @@ fn tick_args(arm_unqueued: bool) -> StewardCommandArgs {
         invariants: None,
         apply: true,
         ledger: None,
+        scoped_lock: false,
     }
 }
 

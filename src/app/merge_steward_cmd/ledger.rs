@@ -57,9 +57,21 @@ pub(super) fn load_ledger(path: &Path) -> Result<StewardLedger, CliFailure> {
 
 pub(super) fn load_existing_ledger(path: &Path) -> Result<Option<StewardLedger>, CliFailure> {
     match fs::read_to_string(path) {
-        Ok(raw) => serde_json::from_str(&raw)
-            .map(Some)
-            .map_err(|error| CliFailure::new(1, format!("invalid steward ledger: {error}"))),
+        Ok(raw) => {
+            let invalid = |error: serde_json::Error| {
+                CliFailure::new(1, format!("invalid steward ledger: {error}"))
+            };
+            let value: serde_json::Value = serde_json::from_str(&raw).map_err(invalid)?;
+            let ledger: StewardLedger = serde_json::from_value(value).map_err(invalid)?;
+            // Remember what was loaded, as the ledger serializes it, so a
+            // save can tell this process's changes from another's.
+            let held = serde_json::to_value(&ledger).map_err(invalid)?;
+            *ledger
+                .baseline
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(held);
+            Ok(Some(ledger))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(CliFailure::new(
             1,
@@ -71,7 +83,7 @@ pub(super) fn load_existing_ledger(path: &Path) -> Result<Option<StewardLedger>,
 pub(super) fn save_ledger(path: &Path, ledger: &StewardLedger) -> Result<(), CliFailure> {
     let _writer_domain = crate::writer_domain_lease::acquire_for_protected_path(path)
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
-    write_ledger(path, ledger)
+    write_ledger(path, ledger, WRITE_LOCK_WAIT)
 }
 
 /// Save advisory intent without waiting for the production writer domain.
@@ -81,10 +93,97 @@ pub(super) fn try_save_ledger(path: &Path, ledger: &StewardLedger) -> Result<(),
         std::time::Duration::ZERO,
     )
     .map_err(|error| CliFailure::new(1, error.to_string()))?;
-    write_ledger(path, ledger)
+    write_ledger(path, ledger, std::time::Duration::ZERO)
 }
 
-fn write_ledger(path: &Path, ledger: &StewardLedger) -> Result<(), CliFailure> {
+/// How long a save waits for another process's save to finish. A save is a
+/// read, a merge and a rename, so this is long enough for any real writer.
+const WRITE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+const AUDIT_CAP: usize = 1_000;
+
+/// The lock that serializes saves (never a pass): held across the reload,
+/// merge and rename, so two passes' writes apply one after the other.
+fn acquire_write_lock(
+    path: &Path,
+    wait: std::time::Duration,
+) -> Result<crate::file_lock::LockedFile, CliFailure> {
+    use fs2::FileExt as _;
+    let lock_path = path.with_extension("json.write.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| {
+            CliFailure::new(
+                1,
+                format!(
+                    "could not open ledger write lock {}: {error}",
+                    lock_path.display()
+                ),
+            )
+        })?;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(crate::file_lock::LockedFile::new(file)),
+            Err(error) if crate::merge_queue_control::lock_is_contended(&error) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(CliFailure::new(
+                        1,
+                        format!(
+                            "could not lock steward ledger writes {}: another save is in progress",
+                            lock_path.display()
+                        ),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => {
+                return Err(CliFailure::new(
+                    1,
+                    format!("could not lock {}: {error}", lock_path.display()),
+                ));
+            }
+        }
+    }
+}
+
+/// What to write: the ledger as this process holds it, laid over what is on
+/// disk now when the process loaded the ledger (so another pass's entries
+/// survive), or the ledger as held when it did not load one.
+fn publishable(path: &Path, ledger: &StewardLedger, ours: &serde_json::Value) -> serde_json::Value {
+    let base = ledger
+        .baseline
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let Some(base) = base else {
+        return ours.clone();
+    };
+    let Some(disk) = fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    else {
+        return ours.clone();
+    };
+    let mut merged = super::ledger_merge::merge(&base, ours, &disk);
+    if let Some(audit) = merged
+        .get_mut("audit")
+        .and_then(serde_json::Value::as_array_mut)
+        && audit.len() > AUDIT_CAP
+    {
+        audit.drain(..audit.len() - AUDIT_CAP);
+    }
+    merged
+}
+
+fn write_ledger(
+    path: &Path,
+    ledger: &StewardLedger,
+    lock_wait: std::time::Duration,
+) -> Result<(), CliFailure> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -99,8 +198,12 @@ fn write_ledger(path: &Path, ledger: &StewardLedger) -> Result<(), CliFailure> {
             )
         })?;
     }
-    let payload = serde_json::to_vec_pretty(ledger)
-        .map_err(|error| CliFailure::new(1, format!("could not encode steward ledger: {error}")))?;
+    let encode = |error: serde_json::Error| {
+        CliFailure::new(1, format!("could not encode steward ledger: {error}"))
+    };
+    let ours = serde_json::to_value(ledger).map_err(encode)?;
+    let _write_lock = acquire_write_lock(path, lock_wait)?;
+    let payload = serde_json::to_vec_pretty(&publishable(path, ledger, &ours)).map_err(encode)?;
     let temp = path.with_extension("json.tmp");
     let mut file = OpenOptions::new()
         .create(true)
@@ -138,6 +241,10 @@ fn write_ledger(path: &Path, ledger: &StewardLedger) -> Result<(), CliFailure> {
     sync_parent_directory(path)?;
     #[cfg(windows)]
     sync_parent_directory(path);
+    *ledger
+        .baseline
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ours);
     Ok(())
 }
 

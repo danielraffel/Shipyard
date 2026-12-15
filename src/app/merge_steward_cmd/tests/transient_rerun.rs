@@ -171,6 +171,7 @@ esac
             invariants: None,
             apply: true,
             ledger: None,
+            scoped_lock: false,
         }
     }
 

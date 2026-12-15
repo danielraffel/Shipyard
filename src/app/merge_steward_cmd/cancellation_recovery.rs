@@ -17,13 +17,18 @@ pub(super) fn resume_pending_cancellations(
     ledger_path: &Path,
     ledger: &mut StewardLedger,
     mutation_control: &MutationControl,
+    only_repo: Option<&str>,
 ) -> (
     BTreeMap<String, Vec<String>>,
     BTreeMap<String, Vec<CancellationReport>>,
 ) {
+    // A pass scoped to one repository (`--scoped-lock`) resumes only that
+    // repository's records: another repository's pass is resuming its own, and
+    // two passes must not both act on one cancellation.
     let pending = ledger
         .pending_cancellations
         .iter()
+        .filter(|(_, value)| only_repo.is_none_or(|repo| value.repo.eq_ignore_ascii_case(repo)))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<Vec<_>>();
     let mut errors = BTreeMap::<String, Vec<String>>::new();

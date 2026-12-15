@@ -415,6 +415,7 @@ fn run_poisoned(
         invariants: None,
         apply: fixture.apply,
         ledger: None,
+        scoped_lock: false,
     };
     // `managed_label: None` is the legacy classify-all policy: every PR owned.
     let policy = if fixture.owned {

@@ -3628,6 +3628,13 @@ pub(super) enum RunnerCommand {
         /// external timeout so the pass still prints its report. 0 disables.
         #[arg(long = "pass-budget-secs", default_value_t = 240)]
         pass_budget_secs: u64,
+        /// Hold a lock for this one repository plus a shared hold on the
+        /// ledger lock, instead of the ledger lock exclusively, so passes for
+        /// different repositories can run at the same time. Saves merge into
+        /// the one ledger under a short write lock. Ignored unless exactly
+        /// one `--repo` is given with `--apply`.
+        #[arg(long = "scoped-lock")]
+        scoped_lock: bool,
         /// Re-run a required check that `shipyard diagnose` classifies as
         /// infra (lost runner, checkout, `Install … dependencies`, package
         /// mirror, GitHub 5xx) on any open pull request: once per head and
