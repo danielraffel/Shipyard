@@ -1841,5 +1841,129 @@ class MalformedPayloadTable(unittest.TestCase):
             self.assertEqual(self.status.is_sha40(value), arm.guard.is_api_sha(value), value)
 
 
+class SharedJudgement(unittest.TestCase):
+    """``judge`` is the one entry point the workflow and any host poster share,
+    so it binds its own targets, pins the repository policy and reads the
+    event's HOLD evidence itself; no caller can loosen any of them."""
+
+    OTHER = "c" * 40
+
+    def setUp(self) -> None:
+        import importlib.util
+        import os
+        spec = importlib.util.spec_from_file_location("review_verdict_status_shared", STATUS)
+        assert spec is not None and spec.loader is not None
+        self.status = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.status)
+
+        class GuardError(Exception):
+            pass
+
+        self.guard = mock.Mock(GuardError=GuardError)
+        self.pulls: dict[int, Any] = {7: self.status.PullRecord("open", HEAD, "main", "main", "a")}
+        self.open: list[int] = [7]
+        self.refused: dict[int, str] = {}
+        self.payload_holds: list[str] = []
+        self.seen_env: list[dict[str, str | None]] = []
+        names = (*self.status.REPOSITORY_POLICY, self.status.GUARDS_DIR_ENV)
+
+        def decide(_guard: Any, _repo: str, number: int, _head: str) -> Any:
+            self.seen_env.append({name: os.environ.get(name) for name in names})
+            if number in self.refused:
+                return self.status.Decision(False, f"PR #{number}: {self.refused[number]}",
+                                            "held", ())
+            return self.status.Decision(True, f"PR #{number}: approved", None, ())
+
+        for name, value in {
+                "decide": decide,
+                "read_pull": lambda _g, _r, n: self.pulls[n],
+                "open_pulls_on": lambda *_: list(self.open),
+                "removed_holds": lambda *_: list(self.payload_holds),
+                "held_in_history": lambda *_: None}.items():
+            patcher = mock.patch.object(self.status, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        env = mock.patch.dict(os.environ, {})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def judge(self, number: int | None = 7, head: str = HEAD, event_name: str = "pull_request_target",
+              event: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        return self.status.judge(self.guard, REPO, number, head, event_name, event or {}, **kwargs)
+
+    # f1: unbound review targets
+    def test_no_open_pull_request_on_the_head_is_never_success(self) -> None:
+        self.open = []
+        with self.assertRaises(self.status.NothingToJudge):
+            self.judge(number=None)
+
+    def test_every_open_pull_request_on_the_head_is_judged(self) -> None:
+        self.open = [7, 9]
+        self.refused = {9: "a HOLD names the head"}
+        verdict = self.judge(number=7)
+        self.assertEqual([n for n, _ in verdict.decisions], [7, 9])
+        self.assertEqual(verdict.state, "failure")
+
+    def test_a_pull_request_not_at_the_head_is_refused(self) -> None:
+        self.pulls[7] = self.status.PullRecord("open", self.OTHER, "main", "main", "a")
+        with self.assertRaisesRegex(self.status.TargetsUnresolved, "not open at"):
+            self.judge(number=7)
+        self.pulls[7] = self.status.PullRecord("closed", HEAD, "main", "main", "a")
+        with self.assertRaisesRegex(self.status.TargetsUnresolved, "not open at"):
+            self.judge(number=7)
+
+    def test_a_merge_group_must_hold_the_entry_at_its_head(self) -> None:
+        group = {"merge_group": {"head_sha": "d" * 40, "base_ref": "refs/heads/main"}}
+        with mock.patch.object(self.status, "queue_batch", lambda *_: [(7, self.OTHER)]), \
+                self.assertRaisesRegex(self.status.TargetsUnresolved, "queued at a head other"):
+            self.judge(number=7, event_name="merge_group", event=group)
+        with mock.patch.object(self.status, "queue_batch", lambda *_: [(5, self.OTHER), (7, HEAD)]):
+            self.refused = {5: "a HOLD names its head"}
+            verdict = self.judge(number=7, event_name="merge_group", event=group)
+        self.assertEqual([n for n, _ in verdict.decisions], [5, 7])
+        self.assertEqual(verdict.state, "failure")
+
+    # f2: inherited approval policy
+    def test_host_policy_never_reaches_the_decision(self) -> None:
+        import os
+        host_guards = tempfile.mkdtemp(prefix="host-guards-")
+        self.addCleanup(shutil.rmtree, host_guards)
+        pathlib.Path(host_guards, "review-before-arm").write_text("off\n")
+        os.environ.update({"SHIPYARD_REVIEW_BEFORE_ARM": "0", "SHIPYARD_REBASE_CARRY": "0",
+                           self.status.GUARDS_DIR_ENV: host_guards})
+        os.environ.pop("SHIPYARD_SIGNERS_FROM_BASE", None)
+        self.judge()
+        seen = self.seen_env[-1]
+        for name, value in self.status.REPOSITORY_POLICY.items():
+            self.assertEqual(seen[name], value, name)
+        guards = seen[self.status.GUARDS_DIR_ENV]
+        self.assertNotEqual(guards, host_guards)
+        self.assertEqual(list(pathlib.Path(guards).iterdir()), [])
+
+    def test_a_planted_file_in_the_pinned_guards_dir_is_not_read(self) -> None:
+        self.judge()
+        first = pathlib.Path(self.seen_env[-1][self.status.GUARDS_DIR_ENV])
+        (first / "review-before-arm").write_text("off\n")
+        self.judge()
+        second = pathlib.Path(self.seen_env[-1][self.status.GUARDS_DIR_ENV])
+        self.assertNotEqual(first, second)
+        self.assertEqual(list(second.iterdir()), [])
+
+    # f3: suppressed HOLD evidence
+    def test_a_payload_hold_holds_whatever_supplemental_list_is_given(self) -> None:
+        self.payload_holds = ["the deleted HOLD"]
+        for supplemental in ((), ["another record"]):
+            with self.subTest(supplemental=supplemental):
+                verdict = self.judge(event_name="issue_comment", supplemental_holds=supplemental)
+                self.assertEqual(verdict.state, "failure")
+                self.assertIn("the deleted HOLD", verdict.text)
+                self.assertTrue(verdict.own_held)
+
+    def test_a_supplemental_hold_adds_to_an_empty_payload(self) -> None:
+        verdict = self.judge(event_name="host_poll", supplemental_holds=["a feed HOLD"])
+        self.assertEqual(verdict.state, "failure")
+        self.assertIn("a feed HOLD", verdict.text)
+
+
 if __name__ == "__main__":
     unittest.main()

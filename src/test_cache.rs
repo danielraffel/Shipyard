@@ -8,6 +8,7 @@ use crate::changed_surface::executable_reuse::{isolated_python, plain_relative_p
 use crate::dependency::sha256_hex;
 
 pub(crate) mod inputs;
+pub(crate) mod store;
 
 pub(crate) const CONFIG_PATH: &str = ".shipyard/test.toml";
 const CONFIG_SCHEMA: &str = "shipyard-test-config/v1";

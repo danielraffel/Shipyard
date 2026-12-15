@@ -40,3 +40,27 @@ does not prove hermeticity. This command leaves execution, environment and
 verdicts untouched. The store contract maps action digests to results and
 content digests to bytes. The key is REAPI-shaped. Wire compatibility
 requires real `ActionResult` protobufs.
+
+## Result store and `record`
+
+`shipyard test record UNIT --units units.json --store DIR --result pass|fail
+--context merge-group|branch|pull-request [--attempts N] [--fork] [--duration S]`
+files what one run produced, under the unit's action-key digest. It uses the
+same protected-base policy and key as `explain`, so a unit that must run (a
+changed policy, `cacheable = false`) files nothing and the output says why.
+`record` never skips or changes a test.
+
+Each record (`shipyard-test-result/v1`) holds the key, unit, outcome,
+attempts, the producing commit (`HEAD`), the context, `fork`, `tree_clean`,
+the time and the duration. The store keeps one file per record at
+`DIR/keys/<digest>/<time>-<record digest>.json`, written to a temporary name
+and renamed into place. A file that does not parse, is too large, names
+another key or carries unknown fields is skipped and counted.
+
+- More than one attempt stores `flaky = true`. The flag is derived from
+  `attempts`, and a record whose flag disagrees is refused.
+- `tree_clean` is false when `git status` shows any modified, staged or
+  untracked file. Keys hash working-tree bytes, so an unclean tree could key
+  bytes that are in no commit.
+- The store files and lists records. It decides nothing about reuse: a later
+  stage judges a record from its fields, and never from where it was found.

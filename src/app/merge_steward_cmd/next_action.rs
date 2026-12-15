@@ -692,6 +692,15 @@ fn code_owners_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
                 arg.replace('+', ", ")
             ),
         ),
+        "ci_billing_blocked" => NextAction::stop(
+            Actor::Owner,
+            format!(
+                "GitHub did not start required job(s) {arg}{detail_suffix}. Nothing the branch \
+                 can fix: the repository owner clears the Actions billing or spending limit, \
+                 then the failed run is re-run. Stop and report; do not push, do not wait on \
+                 the reviewer."
+            ),
+        ),
         "code_owner_review" => NextAction::stop(
             Actor::Owner,
             format!(

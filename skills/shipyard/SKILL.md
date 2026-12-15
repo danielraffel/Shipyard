@@ -90,8 +90,9 @@ the guard records diagnostics (process tree, `lsof`, `sample`, last output,
 keychain state) and then kills cargo; once the guard exits, the next workflow
 step uploads them as a `release-build-diagnostics-*` artifact. With
 `RELEASE_HEAL_CANCEL_STALLED=true`, `release-heal.yml` also cancels and re-runs
-a run whose current step is far past its usual time. Read that artifact first
-when a release build hangs.
+a run whose current step is far past its usual time, and cancels (without a re-run) a
+stalled older tag's run that keeps a newer release pending behind the `release` group.
+Read that artifact first when a release build hangs.
 
 ## A blocked release messages the lead
 
@@ -1129,11 +1130,17 @@ cross-checks the `gh-readonly-queue/<base>/pr-<N>-<parent>` ref (the parent comm
 about 30 seconds before failing closed; a group it cannot resolve is never
 reported approved.
 
-`review_verdict_status.judge` is the one decision behind the status: the
-state and description for a head across every open pull request on it,
-including the HOLD records (event payload, status history, a held head an
-approval carries from). `run` calls it; a new poster of the status calls it
-too rather than repeating any of it.
+`review_verdict_status.judge` is the one decision behind the status, and it
+owns every input that could loosen it. It pins the repository policy
+(`pin_repository_policy`: review on, rebase carry on, signers from the base
+config, an empty guards directory of its own), so no caller judges under a
+host's switches. It binds its own targets (`review_targets`): every open pull
+request whose head is the head, the given pull request only if it is open at
+that head, or the verified merge-group entries holding it at that head; no
+target is `NothingToJudge`, never `success`. It always reads the event's own
+HOLD evidence; a caller's `supplemental_holds` only add to it. `run` calls
+it; a new poster of the status calls it too rather than repeating any of it.
+Tests: `SharedJudgement`.
 
 ## The host poster posts `review-verdict` without Actions
 
@@ -1596,6 +1603,11 @@ Each steward JSON PR row includes its draft flag, merge state, labels, creation
 time, and last push time when repository activity proves it. Use
 `claims_read` to distinguish unread comments from a successful read with
 an empty `live_claims` list.
+
+A row dated from its head push (a draft, a head with no check yet) reads the
+head's committer date once: the answer is fixed by the sha, so the pass caches
+it under `steward-read-cache/` beside the ledger. See the
+[merge-steward reference](references/merge-steward.md#what-a-pass-costs-github-api_calls).
 
 When a pass exits 1 but a repository's `errors` is empty, read that
 repository's `exit_reasons`: one entry per cause (`repo_errors:N`,
@@ -4467,6 +4479,12 @@ and push; dispatching the workflow is not offered.
   and `next_action` (`actor: ci`, `stop: false`) begins "Not blocked": take
   other work, do not push, do not stop. Dwell limits treat it like
   `required_pending`.
+- **A job GitHub refused to start for billing is the owner's blocker.** When a
+  failed required check run carries "The job was not started because recent
+  account payments have failed or your spending limit needs to be increased",
+  `blocked_on` is `ci_billing_blocked:<contexts>` (`actor: owner`, stop), not
+  `required_pending`. Do not push, re-run or wait on the reviewer: the owner
+  clears the Actions billing limit, then the failed run is re-run.
 - **Labels.** `owner-decision`, `superseded` and `PARKED/<platform>` PRs are not
   exempt: they should never be queued, so on positive evidence they are
   dequeued like any other. Those three labels and the deliberate holds in
@@ -7390,3 +7408,7 @@ with a finite exponential backoff. Authentication helper timeouts count as
 transport failures only when the helper reports a timeout. Empty merge-receipt
 stores produce an `empty` health record and a zero exit, so a fresh producer
 does not create a recurring launchd failure.
+
+# Test-cache result store and `test record`
+
+`shipyard test record <unit> --result pass|fail --attempts N --context branch|merge-group|pull-request` files one `shipyard-test-result/v1` record under `keys/<digest>/` in the store, keyed by the same digest `test explain` prints. The record carries a derived `flaky` flag (more than one attempt), the commit, `tree_clean` and `fork`, because a later judge decides reuse from those fields and never from the file's age or name. A unit that must run has no key and records nothing. The store is append-only; `--prune-days` removes only old records. Nothing reads the store to skip work yet. Details: `docs/test-cache.md`.

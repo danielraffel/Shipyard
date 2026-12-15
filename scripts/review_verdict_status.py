@@ -769,20 +769,102 @@ class Judgement(NamedTuple):
     allowed: bool
     awaiting: bool
     decisions: list[tuple[int, Decision]]
-    # The head itself (or the head its approval carries from) is held.
+    # A HOLD found outside the live comments (the event payload, a
+    # supplemental record, the status history, or the head an approval
+    # carries from) holds the head. A live counted HOLD is a refusal in
+    # ``decisions`` instead and leaves this False.
     own_held: bool
 
 
-def judge(guard: ModuleType, repo: str, number: int | None, head: str,
-          targets: list[tuple[int, str]], event_name: str, event: dict[str, Any],
-          removed: list[str] | None = None) -> Judgement:
-    """The status ``head`` gets for every pull request in ``targets``.
+class NothingToJudge(Exception):
+    """No open pull request has the head: there is no status to post."""
 
-    ``removed`` is the counted HOLDs naming ``head`` that some record other
-    than the head's comments still carries (``removed_holds``); ``None``
-    reads them from this event's own payload. ``run`` decides here, and so
-    does any caller that posts this status without a workflow event, so the
-    two cannot drift."""
+
+class TargetsUnresolved(Exception):
+    """The pull requests to judge the head for could not be bound to it."""
+
+
+# The guard's switches for the repository-side rule: review on, the rebase
+# carry on, and signers only from the base config (a runner has no host
+# signers file, and a required repository that lists none admits no App
+# APPROVE). Every judgement pins them, whoever calls it.
+REPOSITORY_POLICY = {"SHIPYARD_REVIEW_BEFORE_ARM": "1", "SHIPYARD_REBASE_CARRY": "1",
+                     "SHIPYARD_SIGNERS_FROM_BASE": "1"}
+GUARDS_DIR_ENV = "SHIPYARD_GHAPP_GUARDS_DIR"
+_pinned_guards_dir: pathlib.Path | None = None
+
+
+def pin_repository_policy() -> None:
+    """Pin ``REPOSITORY_POLICY`` and point the guard at an empty guards
+    directory of this process's own, so no host's opt-outs, signers, hold
+    records or switches reach the decision. A pinned directory that gained
+    a file, or is gone, is replaced by a new empty one."""
+    global _pinned_guards_dir
+    os.environ.update(REPOSITORY_POLICY)
+    directory = _pinned_guards_dir
+    try:
+        usable = directory is not None and not any(directory.iterdir())
+    except OSError:
+        usable = False
+    if not usable:
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="review-verdict-guards-"))
+        _pinned_guards_dir = directory
+    os.environ[GUARDS_DIR_ENV] = str(directory)
+
+
+def review_targets(guard: ModuleType, repo: str, number: int | None, head: str,
+                   event_name: str, event: dict[str, Any]) -> list[tuple[int, str]]:
+    """Every ``(pull request, head)`` the status on ``head`` is judged for.
+
+    A merge group: the verified queue entries at or ahead of ``number``'s,
+    which must include ``number`` at ``head``. Otherwise every open pull
+    request whose head is ``head``, read in full, plus ``number``, which must
+    be open with ``head`` as its head now. Raises ``NothingToJudge`` when no
+    open pull request has the head, and ``TargetsUnresolved`` when the set
+    cannot be bound to ``head``."""
+    try:
+        if event_name in QUEUE_EVENTS:
+            group = event["merge_group"]
+            if not is_sha40(group.get("head_sha")):
+                raise guard.GuardError("the merge_group payload carries no readable head_sha")
+            targets = queue_batch(guard, repo, group["base_ref"].removeprefix("refs/heads/"),
+                                  group["head_sha"], number)
+            # The entry must be judged at the head the pull request has now:
+            # a head pushed after queueing is not the head that was approved.
+            if (number, head) not in targets:
+                raise guard.GuardError(
+                    f"queued PR #{number} was queued at a head other than {head}; "
+                    "the queue entry is not judged")
+            return targets
+        numbers = open_pulls_on(guard, repo, head)
+        if number is not None:
+            pull = read_pull(guard, repo, number)
+            if pull.state != "open" or pull.head != head.lower():
+                raise guard.GuardError(
+                    f"PR #{number} is {pull.state} at head {pull.head}, not open at {head}; "
+                    "it is not judged for this head")
+            if number not in numbers:
+                numbers.append(number)
+    except guard.GuardError as error:
+        raise TargetsUnresolved(str(error)) from error
+    if not numbers:
+        raise NothingToJudge(f"no open pull request has head {head}; nothing to post")
+    return [(n, head) for n in sorted(numbers)]
+
+
+def judge(guard: ModuleType, repo: str, number: int | None, head: str,
+          event_name: str, event: dict[str, Any],
+          supplemental_holds: tuple[str, ...] | list[str] = ()) -> Judgement:
+    """The status ``head`` gets, for every pull request ``review_targets``
+    binds to it, under the pinned repository policy.
+
+    The event's own HOLD evidence (``removed_holds``) is always read;
+    ``supplemental_holds`` are counted HOLDs naming ``head`` from records
+    beyond this event and only add to it. ``run`` decides here, and so does
+    any caller that posts this status without a workflow event, so the two
+    cannot drift."""
+    pin_repository_policy()
+    targets = review_targets(guard, repo, number, head, event_name, event)
     decisions = [(n, decide(guard, repo, n, target_head))
                  for n, target_head in targets]
     refused = [(n, d) for n, d in decisions if not d.allowed]
@@ -815,9 +897,9 @@ def judge(guard: ModuleType, repo: str, number: int | None, head: str,
         # A numberless event (a fork's ``workflow_run``, a ``check_run``)
         # still reads the head's status history; only the payload check
         # needs a pull request number.
-        if removed is None:
-            removed = (removed_holds(guard, repo, number, head, event_name, event)
-                       if number is not None else [])
+        removed = (removed_holds(guard, repo, number, head, event_name, event)
+                   if number is not None else [])
+        removed = [*removed, *(hold for hold in supplemental_holds if hold not in removed)]
         held = (f"{HOLD_PREFIX}{head[:12]} was removed after it was posted "
                 f"({removed[0]}); it still holds") if removed else held_in_history(
                     guard, repo, head)
@@ -850,15 +932,9 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
     if number is None and head is None:
         print("review-verdict: not a pull request; nothing to post")
         return 0
-    # The guard's own switches, pinned: review is on and the rebase carry is
-    # on (this status is the repository-side rule), and no host's guards
-    # directory is read.
-    os.environ["SHIPYARD_REVIEW_BEFORE_ARM"] = "1"
-    os.environ["SHIPYARD_REBASE_CARRY"] = "1"
-    # Signers only from the base config: a runner has no host signers file,
-    # and a required repository that lists none admits no App APPROVE.
-    os.environ["SHIPYARD_SIGNERS_FROM_BASE"] = "1"
-    os.environ["SHIPYARD_GHAPP_GUARDS_DIR"] = tempfile.mkdtemp(prefix="review-verdict-guards-")
+    # The guard's own switches, pinned before the guard loads; judge() pins
+    # them again, so no caller can judge under a host's policy.
+    pin_repository_policy()
     os.environ.setdefault("GHAPP_REAL_GH", shutil.which("gh") or "gh")
     guard = load_guard()
     install_read_retries(guard)
@@ -881,31 +957,14 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
     if not head:
         print(f"review-verdict: PR #{number} has no readable head", file=sys.stderr)
         return 1
-    if event_name in QUEUE_EVENTS:
-        group = event["merge_group"]
-        try:
-            if not is_sha40(group.get("head_sha")):
-                raise guard.GuardError("the merge_group payload carries no readable head_sha")
-            targets = queue_batch(guard, repo, group["base_ref"].removeprefix("refs/heads/"),
-                                  group["head_sha"], number)
-            # The entry must be judged at the head the pull request has now: a
-            # head pushed after queueing is not the head that was approved.
-            if (number, head) not in targets:
-                raise guard.GuardError(
-                    f"queued PR #{number} was queued at a head other than {head}; "
-                    "the queue entry is not judged")
-        except guard.GuardError as error:
-            print(f"review-verdict: {error}", file=sys.stderr)
-            return 1
-    else:
-        numbers = open_pulls_on(guard, repo, head)
-        if number is not None and number not in numbers:
-            numbers.append(number)
-        if not numbers:
-            print(f"review-verdict: no open pull request has head {head}; nothing to post")
-            return 0
-        targets = [(n, head) for n in sorted(numbers)]
-    verdict = judge(guard, repo, number, head, targets, event_name, event)
+    try:
+        verdict = judge(guard, repo, number, head, event_name, event)
+    except NothingToJudge as nothing:
+        print(f"review-verdict: {nothing}")
+        return 0
+    except TargetsUnresolved as error:
+        print(f"review-verdict: {error}", file=sys.stderr)
+        return 1
     state, text, allowed, awaiting = (verdict.state, verdict.text, verdict.allowed,
                                       verdict.awaiting)
     decisions, own_held = verdict.decisions, verdict.own_held
