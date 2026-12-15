@@ -46,7 +46,8 @@ TRANSIENT_PROVIDER_ERROR_MARKERS = (
     "connection timed out",
     "connection closed",
     "operation timed out",
-    "timed out",
+    "metrics github observation timed out",
+    "command timed out after",
     "i/o timeout",
     "dial tcp",
     "deadline exceeded",
@@ -102,9 +103,9 @@ def transient_provider_failure(result: subprocess.CompletedProcess[str]) -> bool
     # containing fields such as timeout_seconds or deadline. Only fall back
     # to stdout when the provider emitted no stderr diagnostic.
     text = ((result.stderr or "").strip() or (result.stdout or "").strip()).casefold()
-    return any(marker in text for marker in TRANSIENT_PROVIDER_ERROR_MARKERS) or bool(
-        re.search(r"(?:^|:\s*)timeout[.!]?\s*$", text)
-    )
+    return any(marker in text for marker in TRANSIENT_PROVIDER_ERROR_MARKERS) or (
+        "token helper" in text and "timed out" in text
+    ) or bool(re.search(r"(?:^|:\s*)timeout[.!]?\s*$", text))
 
 
 def run_provider_with_retry(command: Sequence[str], *, stdin: str | None = None,

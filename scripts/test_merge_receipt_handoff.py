@@ -306,7 +306,7 @@ class MergeReceiptHandoffTests(unittest.TestCase):
             self.assertEqual(handoff.read_text(), "previous\n")
             self.assertEqual(json.loads(health.read_text())["status"], "error")
 
-    def test_preflight_failure_marks_health_when_source_has_no_target_receipt(self) -> None:
+    def test_empty_source_reports_without_failing_the_supervisor(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
             shipyard = self.fake_shipyard(root, root / "handoff.jsonl")
@@ -315,10 +315,10 @@ class MergeReceiptHandoffTests(unittest.TestCase):
             self.producer_db(root)
             result = self.invoke("export", "--shipyard", str(shipyard), "--state-dir", str(root / "state"),
                                  "--repo", "other/repo", "--file", str(handoff), "--health-file", str(health))
-            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.returncode, 0)
             value = json.loads(health.read_text())
-            self.assertEqual(value["status"], "error")
-            self.assertIn("no imported_at", value["error"])
+            self.assertEqual(value["status"], "empty")
+            self.assertIn("no merge receipt", value["error"])
             self.assertFalse(handoff.exists())
 
     def test_malformed_staged_export_preserves_previous_payload_and_health(self) -> None:
