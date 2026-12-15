@@ -2404,6 +2404,54 @@ pub(crate) enum ReuseCommand {
 pub(crate) enum TestCommand {
     /// Print the action key for one unit from the base test configuration.
     Explain(TestExplainArgs),
+    /// File what one keyed run produced in a result store (shadow: nothing is skipped).
+    Record(TestRecordArgs),
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub(crate) enum RecordedResult {
+    Pass,
+    Fail,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub(crate) enum RecordedContext {
+    MergeGroup,
+    Branch,
+    PullRequest,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct TestRecordArgs {
+    /// Unit identifier from `.shipyard/test.toml`.
+    pub(crate) unit: String,
+    /// Neutral JSON manifest of observed test commands.
+    #[arg(long)]
+    pub(crate) units: PathBuf,
+    /// Directory holding declared build artifacts.
+    #[arg(long, default_value = "build")]
+    pub(crate) build_root: PathBuf,
+    /// Result store directory.
+    #[arg(long)]
+    pub(crate) store: PathBuf,
+    /// What the unit produced.
+    #[arg(long, value_enum)]
+    pub(crate) result: RecordedResult,
+    /// Attempts the unit needed (more than one marks the result flaky).
+    #[arg(long, default_value_t = 1)]
+    pub(crate) attempts: u32,
+    /// Where the run happened.
+    #[arg(long, value_enum)]
+    pub(crate) context: RecordedContext,
+    /// The run came from a fork.
+    #[arg(long)]
+    pub(crate) fork: bool,
+    /// Wall-clock seconds the unit took.
+    #[arg(long)]
+    pub(crate) duration: Option<f64>,
+    /// After filing, remove records older than this many days.
+    #[arg(long)]
+    pub(crate) prune_days: Option<u32>,
 }
 
 #[derive(Debug, Args)]
