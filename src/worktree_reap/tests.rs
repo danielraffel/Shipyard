@@ -229,9 +229,9 @@ fn parsers() {
     assert_eq!(slug_of("git@github.com:a/b.git").as_deref(), Some("a/b"));
     assert_eq!(slug_of("https://github.com/a/b").as_deref(), Some("a/b"));
     assert_eq!(slug_of("/tmp/local/repo"), None);
-    let (dirty, builds) = parse_status(" M a.rs\0?? build-x/\0?? notes.md\0R  new\0old\0");
+    let (dirty, builds) = parse_status(" M a.rs\0?? build/\0?? notes.md\0R  new\0old\0");
     assert_eq!(dirty, vec!["a.rs", "notes.md", "new"]);
-    assert_eq!(builds, vec!["build-x"]);
+    assert_eq!(builds, vec!["build"]);
 }
 
 #[test]
@@ -253,4 +253,73 @@ fn unpushed_commit_without_a_pr_is_orphaned() {
     let e = Fixture::classify(&p, &Fixture::opts(), &FakeOracle::default());
     assert_eq!(e.class, Class::Orphaned);
     assert_eq!(e.unpushed, Some(1));
+}
+
+#[test]
+fn work_pushed_after_a_pr_merged_is_not_safe() {
+    let f = Fixture::new();
+    let p = f.worktree("after");
+    let pr_head = Fixture::commit(&p, "b.txt");
+    sh(&p, &["push", "-q", "origin", "after"]);
+    Fixture::commit(&p, "c.txt");
+    sh(&p, &["push", "-q", "origin", "after"]);
+    sh(&f.primary, &["fetch", "-q", "origin"]);
+    let oracle = FakeOracle {
+        states: HashMap::from([("after".to_owned(), PrState::Merged(Some(pr_head)))]),
+        ..FakeOracle::default()
+    };
+    let e = Fixture::classify(&p, &Fixture::opts(), &oracle);
+    assert_eq!(e.unpushed, Some(0));
+    assert_eq!(e.class, Class::Active, "{}", e.reason);
+}
+
+#[test]
+fn merged_or_closed_pr_with_an_unknown_head_is_not_safe() {
+    let f = Fixture::new();
+    let p = f.worktree("nohead");
+    Fixture::commit(&p, "b.txt");
+    sh(&p, &["push", "-q", "origin", "nohead"]);
+    sh(&f.primary, &["fetch", "-q", "origin"]);
+    for state in [PrState::Merged(None), PrState::Closed(None)] {
+        let oracle = FakeOracle {
+            states: HashMap::from([("nohead".to_owned(), state)]),
+            ..FakeOracle::default()
+        };
+        assert_eq!(
+            Fixture::classify(&p, &Fixture::opts(), &oracle).class,
+            Class::Active
+        );
+    }
+}
+
+#[test]
+fn a_pushed_branch_exactly_at_the_merged_pr_head_is_safe() {
+    let f = Fixture::new();
+    let p = f.worktree("exact");
+    let pr_head = Fixture::commit(&p, "b.txt");
+    sh(&p, &["push", "-q", "origin", "exact"]);
+    sh(&f.primary, &["fetch", "-q", "origin"]);
+    let oracle = FakeOracle {
+        states: HashMap::from([("exact".to_owned(), PrState::Merged(Some(pr_head)))]),
+        ..FakeOracle::default()
+    };
+    assert_eq!(
+        Fixture::classify(&p, &Fixture::opts(), &oracle).class,
+        Class::Safe
+    );
+}
+
+#[test]
+fn untracked_directories_that_only_start_with_build_are_work() {
+    let f = Fixture::new();
+    for name in ["builder", "build-notes", "cmake-build-mine", "build2"] {
+        let p = f.worktree(name);
+        fs::create_dir(p.join(name)).expect("dir");
+        fs::write(p.join(name).join("keep.txt"), "mine").expect("write");
+        let e = Fixture::classify(&p, &Fixture::opts(), &FakeOracle::default());
+        assert_eq!(e.class, Class::Orphaned, "{name}: {}", e.reason);
+    }
+    let (dirty, builds) = parse_status("?? builder/\0?? build/\0?? build-notes/x\0");
+    assert_eq!(dirty, vec!["builder/", "build-notes/x"]);
+    assert_eq!(builds, vec!["build"]);
 }

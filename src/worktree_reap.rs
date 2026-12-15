@@ -320,8 +320,9 @@ fn is_build_dir(top: &str) -> bool {
         || top == "node_modules"
         || top == "DerivedData"
         || top == ".cache"
-        || top.starts_with("build")
-        || top.starts_with("cmake-build")
+        || top == "build"
+        || top == "cmake-build-debug"
+        || top == "cmake-build-release"
 }
 
 /// Split `status --porcelain=v1 -z` output into dirty paths and untracked
@@ -629,21 +630,21 @@ fn classify_work(entry: &mut Entry, prs: &dyn PrOracle) {
     if !dirty.is_empty() {
         return orphan(entry, dirty.len());
     }
-    if unpushed > 0 {
-        let pr_head = match &state {
-            PrState::Merged(Some(s)) | PrState::Closed(Some(s)) => Some(s.clone()),
-            _ => None,
-        };
-        let head = entry.head.clone().unwrap_or_default();
-        let covered = pr_head.is_some_and(|s| {
-            head == s || git_ok(&path, &["merge-base", "--is-ancestor", &head, &s])
-        });
-        if !covered {
-            if checkable && state == PrState::Unknown {
-                return entry.done(Class::Active, "PR state unreadable");
-            }
-            return orphan(entry, 0);
+    // A merged or closed PR vouches only for the commits it holds. Work pushed
+    // after the PR ended (so `unpushed` is zero) is not covered by it.
+    let pr_head = match &state {
+        PrState::Merged(Some(s)) | PrState::Closed(Some(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let head = entry.head.clone().unwrap_or_default();
+    let covered = pr_head
+        .as_deref()
+        .is_some_and(|s| head == s || git_ok(&path, &["merge-base", "--is-ancestor", &head, s]));
+    if unpushed > 0 && !covered {
+        if checkable && state == PrState::Unknown {
+            return entry.done(Class::Active, "PR state unreadable");
         }
+        return orphan(entry, 0);
     }
     if in_default {
         let r = dref
@@ -652,6 +653,10 @@ fn classify_work(entry: &mut Entry, prs: &dyn PrOracle) {
         return entry.done(Class::Safe, format!("HEAD in {r}"));
     }
     match state {
+        PrState::Merged(_) | PrState::Closed(_) if !covered => entry.done(
+            Class::Active,
+            "PR head unknown or HEAD is not on the merged or closed PR",
+        ),
         PrState::Merged(_) => entry.done(Class::Safe, "PR merged"),
         PrState::Closed(_) => entry.done(Class::Safe, "PR closed"),
         PrState::Unknown => entry.done(Class::Active, "PR state unreadable"),
