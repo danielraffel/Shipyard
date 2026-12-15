@@ -59,7 +59,10 @@ pub fn run(
 ) -> Result<u8, String> {
     let config = read_config(cwd)?;
     // Count both sides at the fork point so the changed-file list and the base counts agree.
-    let fork = git(cwd, &["merge-base", base, "HEAD"])?.trim().to_owned();
+    let fork = git(cwd, &["merge-base", base, "HEAD"])
+        .map_err(|error| format!("cannot find the merge base of {base} and HEAD: {error}"))?
+        .trim()
+        .to_owned();
     let files = changed_files(cwd, &fork)?;
     let include = compile_patterns(config.include.as_deref().unwrap_or(&["**/*".to_owned()]))?;
     let exclude = compile_patterns(config.exclude.as_deref().unwrap_or(&[]))?;
@@ -90,7 +93,10 @@ pub fn run(
         if exception.is_some_and(|item| file.head_lines <= item.max_loc) {
             continue;
         }
-        let rule = if file.base_lines <= limit && file.head_lines > limit {
+        let rule = if exception.is_some() && file.head_lines > limit {
+            // The reviewed ceiling is absolute: the growth allowance does not raise it.
+            Some("over exception ceiling")
+        } else if file.base_lines <= limit && file.head_lines > limit {
             Some("crossed limit")
         } else if file.base_lines > limit && file.head_lines > file.base_lines + growth {
             Some("grew over limit")
@@ -551,5 +557,34 @@ mod tests {
         let (path, _) = entry.split_once(" max_loc").unwrap();
         let parsed: toml::Table = path.parse().expect("the printed path is valid TOML");
         assert_eq!(parsed["path"].as_str(), Some("q\"x.txt"));
+    }
+
+    #[test]
+    fn the_growth_allowance_never_raises_a_reviewed_ceiling() {
+        let dir = repo();
+        fs::write(dir.path().join("big.txt"), big(1100)).unwrap();
+        commit(dir.path(), "base");
+        git(dir.path(), &["branch", "base"]);
+        fs::write(dir.path().join("big.txt"), big(1150)).unwrap();
+        commit(dir.path(), "grow");
+        let config = "[size_ratchet]\nlimit = 1000\ngrowth = 100\nexceptions = [{ path = \"big.txt\", max_loc = 1100, reason = \"mirror\" }]\n";
+        let (code, output) = check(dir.path(), config);
+        assert_eq!(code, 1, "{output}");
+        assert!(output.contains("rule=over exception ceiling"), "{output}");
+    }
+
+    #[test]
+    fn an_unrelated_base_names_the_merge_base_failure() {
+        let dir = repo();
+        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        commit(dir.path(), "base");
+        fs::create_dir_all(dir.path().join(".shipyard")).unwrap();
+        fs::write(dir.path().join(".shipyard/config.toml"), "[size_ratchet]\n").unwrap();
+        let mut out = Vec::new();
+        let error = run(dir.path(), "no-such-base", false, &mut out).unwrap_err();
+        assert!(
+            error.contains("cannot find the merge base of no-such-base"),
+            "{error}"
+        );
     }
 }
