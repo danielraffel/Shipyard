@@ -41,6 +41,9 @@ struct ChangedFile {
     path: String,
     /// The path a rename came from, so its base size is the old file's size.
     source: Option<String>,
+    /// The base side was a submodule pointer (mode 160000), which has no lines:
+    /// a submodule replaced by a file is a new file, not a read of a commit.
+    base_gitlink: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,19 +119,29 @@ fn run_with_config(
     let growth = config.growth.unwrap_or(0);
     let exceptions = config.exceptions.unwrap_or_default();
     let mut checked = 0usize;
-    let mut findings = Vec::new();
+    let mut findings: Vec<(Measured, &str, Option<String>)> = Vec::new();
     let mut hints = Vec::new();
+    // Paths this change touches, for the port-hook check below.
+    let touched = if config.port_hook.is_some() {
+        touched_paths(cwd, &fork)?
+    } else {
+        Vec::new()
+    };
 
     for changed in files {
         if !matches_patterns(&changed.path, &include, &exclude) {
             continue;
         }
         let head = blob_at(cwd, "HEAD", &changed.path)?;
-        let base = blob_at(
-            cwd,
-            &fork,
-            changed.source.as_deref().unwrap_or(&changed.path),
-        )?;
+        let base = if changed.base_gitlink {
+            Vec::new()
+        } else {
+            blob_at(
+                cwd,
+                &fork,
+                changed.source.as_deref().unwrap_or(&changed.path),
+            )?
+        };
         if has_nul(&head) || has_nul(&base) {
             continue;
         }
@@ -144,7 +157,9 @@ fn run_with_config(
             // above it: neither the limit nor the growth allowance raises it.
             Some(item) if file.head_lines > item.max_loc => Some("over exception ceiling"),
             None if file.base_lines <= limit && file.head_lines > limit => Some("crossed limit"),
-            None if file.base_lines > limit && file.head_lines > file.base_lines + growth => {
+            None if file.base_lines > limit
+                && file.head_lines > file.base_lines.saturating_add(growth) =>
+            {
                 Some("grew over limit")
             }
             Some(_) | None => None,
@@ -152,12 +167,15 @@ fn run_with_config(
         match rule {
             // The port hook only runs for a file that would otherwise fail.
             Some(rule) => {
-                let ported = config
-                    .port_hook
-                    .as_deref()
-                    .is_some_and(|hook| hook_passes(cwd, hook, &file.path));
+                // The hook is configured at the merge base but would run from
+                // this change's tree: a change that edits what the hook runs
+                // could make it pass, so such a change is never exempted.
+                let ported = config.port_hook.as_deref().is_some_and(|hook| {
+                    !hook_edited(hook, &touched) && hook_passes(cwd, hook, &file.path)
+                });
                 if !ported {
-                    findings.push((file, rule));
+                    let reason = exception.map(|item| item.reason.clone());
+                    findings.push((file, rule, reason));
                 }
             }
             None if file.base_lines > limit && file.head_lines < file.base_lines => {
@@ -171,7 +189,7 @@ fn run_with_config(
     }
 
     if json {
-        let rows: Vec<_> = findings.iter().map(|(file, rule)| {
+        let rows: Vec<_> = findings.iter().map(|(file, rule, _)| {
             serde_json::json!({"path": file.path, "base_lines": file.base_lines, "head_lines": file.head_lines, "rule": rule})
         }).collect();
         writeln!(
@@ -181,7 +199,7 @@ fn run_with_config(
         )
         .map_err(|e| e.to_string())?;
     } else {
-        for (file, rule) in &findings {
+        for (file, rule, reason) in &findings {
             writeln!(
                 out,
                 "{} base={} head={} rule={}",
@@ -195,9 +213,10 @@ fn run_with_config(
                  [[size_ratchet.exceptions]]\n\
                  path = {}\n\
                  max_loc = {}\n\
-                 reason = \"reviewed reason\"",
+                 reason = {}",
                 toml_string(&file.path),
-                file.head_lines
+                file.head_lines,
+                toml_string(reason.as_deref().unwrap_or("reviewed reason"))
             )
             .map_err(|e| e.to_string())?;
         }
@@ -257,8 +276,8 @@ fn changed_files(cwd: &Path, base: &str) -> Result<Vec<ChangedFile>, String> {
     while let Some(meta) = fields.next() {
         // ":<old mode> <new mode> <old sha> <new sha> <status>"
         let parts = meta.trim_start_matches(':').split(' ').collect::<Vec<_>>();
-        let (new_mode, status) = match parts.as_slice() {
-            [_, new_mode, _, _, status] => (*new_mode, *status),
+        let (old_mode, new_mode, status) = match parts.as_slice() {
+            [old_mode, new_mode, _, _, status] => (*old_mode, *new_mode, *status),
             _ => return Err(format!("git returned an unreadable diff record {meta:?}")),
         };
         let renamed = status.starts_with('R') || status.starts_with('C');
@@ -280,6 +299,7 @@ fn changed_files(cwd: &Path, base: &str) -> Result<Vec<ChangedFile>, String> {
         files.push(ChangedFile {
             path: path.to_owned(),
             source,
+            base_gitlink: old_mode == "160000",
         });
     }
     Ok(files)
@@ -345,6 +365,46 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Every path the change touches (added, modified, deleted, and both sides of
+/// a rename), repository-relative.
+fn touched_paths(cwd: &Path, base: &str) -> Result<Vec<String>, String> {
+    let output = git(
+        cwd,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            base,
+            "HEAD",
+            "--",
+        ],
+    )?;
+    Ok(output
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Whether the change edits a file or directory the hook command names.
+///
+/// The command is read from the merge base but runs against this change's
+/// tree, so a change that rewrites the script it names (or anything under a
+/// directory it names) controls the answer. Words that are not paths never
+/// match a touched path.
+fn hook_edited(hook: &str, touched: &[String]) -> bool {
+    hook.split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')'))
+        .map(|word| word.trim_matches(['\'', '"']).trim_start_matches("./"))
+        .filter(|word| !word.is_empty() && !matches!(*word, "." | ".."))
+        .any(|word| {
+            let dir = format!("{}/", word.trim_end_matches('/'));
+            touched
+                .iter()
+                .any(|path| path == word || path.starts_with(&dir))
+        })
+}
+
 fn hook_passes(cwd: &Path, hook: &str, path: &str) -> bool {
     #[cfg(windows)]
     let mut command = Command::new("cmd");
@@ -401,16 +461,7 @@ mod tests {
 
     #[test]
     fn crossing_limit_fails() {
-        let dir = repo();
-        fs::write(dir.path().join("file.txt"), "a\n").unwrap();
-        commit(dir.path(), "base");
-        git(dir.path(), &["branch", "base"]);
-        fs::write(
-            dir.path().join("file.txt"),
-            (0..1001).map(|_| "a\n").collect::<String>(),
-        )
-        .unwrap();
-        commit(dir.path(), "cross");
+        let dir = scenario(&[("file.txt", text(1))], &[("file.txt", text(1001))]);
         let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
         assert_eq!(code, 1);
         assert!(output.contains("rule=crossed limit"));
@@ -418,72 +469,38 @@ mod tests {
 
     #[test]
     fn growth_shrink_and_empty_diff_are_reported() {
-        let dir = repo();
-        fs::write(
-            dir.path().join("file.txt"),
-            (0..1002).map(|_| "a\n").collect::<String>(),
-        )
-        .unwrap();
-        commit(dir.path(), "base");
-        git(dir.path(), &["branch", "base"]);
-        fs::write(
-            dir.path().join("file.txt"),
-            (0..1003).map(|_| "a\n").collect::<String>(),
-        )
-        .unwrap();
-        commit(dir.path(), "grow");
-        let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
+        let dir = scenario(&[("file.txt", text(1002))], &[("file.txt", text(1003))]);
+        let limit = "[size_ratchet]\nlimit = 1000\n";
+        let (code, output) = check(dir.path(), limit);
         assert_eq!(code, 1);
         assert!(output.contains("rule=grew over limit"));
-        fs::write(
-            dir.path().join("file.txt"),
-            (0..1001).map(|_| "a\n").collect::<String>(),
-        )
-        .unwrap();
+        fs::write(dir.path().join("file.txt"), big(1001)).unwrap();
         commit(dir.path(), "shrink");
-        let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
+        let (code, output) = check(dir.path(), limit);
         assert_eq!(code, 0);
         assert!(output.contains("lower its exception ceiling"));
         let mut bytes = Vec::new();
-        let code = super::run_with_config(
-            dir.path(),
-            "HEAD",
-            Some("[size_ratchet]\nlimit = 1000\n"),
-            false,
-            &mut bytes,
-        )
-        .unwrap();
-        let output = String::from_utf8(bytes).unwrap();
-        assert_eq!(code, 0);
-        assert!(output.contains("checked 0 changed text files"));
+        let code = super::run_with_config(dir.path(), "HEAD", Some(limit), false, &mut bytes);
+        assert_eq!(code.unwrap(), 0);
+        assert!(
+            String::from_utf8(bytes)
+                .unwrap()
+                .contains("checked 0 changed text files")
+        );
     }
 
     #[test]
     fn excludes_exceptions_and_port_hook_pass_only() {
-        let dir = repo();
-        fs::write(dir.path().join("fixture.txt"), "a\n").unwrap();
-        fs::write(dir.path().join("ported.txt"), "a\n").unwrap();
-        commit(dir.path(), "base");
-        git(dir.path(), &["branch", "base"]);
-        fs::write(
-            dir.path().join("fixture.txt"),
-            (0..1001).map(|_| "a\n").collect::<String>(),
-        )
-        .unwrap();
-        fs::write(
-            dir.path().join("ported.txt"),
-            (0..1001).map(|_| "a\n").collect::<String>(),
-        )
-        .unwrap();
-        commit(dir.path(), "large");
+        let dir = scenario(
+            &[("fixture.txt", text(1)), ("ported.txt", text(1))],
+            &[("fixture.txt", text(1001)), ("ported.txt", text(1001))],
+        );
         let config = "[size_ratchet]\nlimit = 1000\nexclude = [\"fixture.txt\"]\nexceptions = [{ path = \"ported.txt\", max_loc = 1001, reason = \"mirror\" }]\n";
-        let (code, _) = check(dir.path(), config);
-        assert_eq!(code, 0);
-        let config = "[size_ratchet]\nlimit = 1000\nport_hook = \"exit 0\"\n";
-        let (code, _) = check(dir.path(), config);
-        assert_eq!(code, 0);
-        let config = "[size_ratchet]\nlimit = 1000\nport_hook = \"exit 1\"\n";
-        let (code, output) = check(dir.path(), config);
+        assert_eq!(check(dir.path(), config).0, 0);
+        let hook =
+            |command: &str| format!("[size_ratchet]\nlimit = 1000\nport_hook = \"{command}\"\n");
+        assert_eq!(check(dir.path(), &hook("exit 0")).0, 0);
+        let (code, output) = check(dir.path(), &hook("exit 1"));
         assert_eq!(code, 1);
         assert!(output.contains("ported.txt"));
     }
@@ -542,22 +559,11 @@ mod tests {
 
     #[test]
     fn json_output_stays_one_document_and_carries_hints() {
-        let dir = repo();
-        fs::write(dir.path().join("file.txt"), big(1100)).unwrap();
-        commit(dir.path(), "base");
-        git(dir.path(), &["branch", "base"]);
-        fs::write(dir.path().join("file.txt"), big(1050)).unwrap();
-        commit(dir.path(), "shrink");
-        let mut bytes = Vec::new();
+        let dir = scenario(&[("file.txt", text(1100))], &[("file.txt", text(1050))]);
         let fork = super::merge_base(dir.path(), "base").unwrap();
-        super::run_with_config(
-            dir.path(),
-            &fork,
-            Some("[size_ratchet]\nlimit = 1000\n"),
-            true,
-            &mut bytes,
-        )
-        .unwrap();
+        let mut bytes = Vec::new();
+        let config = Some("[size_ratchet]\nlimit = 1000\n");
+        super::run_with_config(dir.path(), &fork, config, true, &mut bytes).unwrap();
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).expect("the output is a single JSON document");
         assert!(value["hints"][0].as_str().unwrap().contains("file.txt"));
@@ -565,21 +571,16 @@ mod tests {
 
     #[test]
     fn port_hook_runs_only_for_files_that_would_fail() {
-        let dir = repo();
-        fs::write(dir.path().join("small.txt"), "a\n").unwrap();
-        fs::write(dir.path().join("large.txt"), "a\n").unwrap();
-        commit(dir.path(), "base");
-        git(dir.path(), &["branch", "base"]);
-        fs::write(dir.path().join("small.txt"), "b\n").unwrap();
-        fs::write(dir.path().join("large.txt"), big(1001)).unwrap();
-        commit(dir.path(), "change");
+        let dir = scenario(
+            &[("small.txt", text(1)), ("large.txt", text(1))],
+            &[("small.txt", b"b\n".to_vec()), ("large.txt", text(1001))],
+        );
         let log = dir.path().join("hook.log");
         let config = format!(
             "[size_ratchet]\nlimit = 1000\nport_hook = \"echo $0 $1 >> {} ; exit 0\"\n",
             log.display()
         );
-        let (code, _) = check(dir.path(), &config);
-        assert_eq!(code, 0);
+        assert_eq!(check(dir.path(), &config).0, 0);
         let calls = fs::read_to_string(&log).unwrap();
         assert!(calls.contains("large.txt"));
         assert!(!calls.contains("small.txt"));
@@ -587,35 +588,12 @@ mod tests {
 
     #[test]
     fn submodule_pointer_and_excluded_paths_never_error() {
-        let dir = repo();
-        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
-        commit(dir.path(), "base");
-        git(dir.path(), &["branch", "base"]);
-        let sub = tempfile::tempdir().unwrap();
-        git(sub.path(), &["init", "-q"]);
-        git(sub.path(), &["config", "user.email", "t@example.com"]);
-        git(sub.path(), &["config", "user.name", "T"]);
-        fs::write(sub.path().join("s.txt"), "s\n").unwrap();
-        commit(sub.path(), "sub");
-        let url = sub.path().to_str().unwrap();
-        git(
-            dir.path(),
-            &[
-                "-c",
-                "protocol.file.allow=always",
-                "submodule",
-                "add",
-                "-q",
-                url,
-                "vendor",
-            ],
-        );
+        let dir = scenario(&[("a.txt", text(1))], &[]);
+        add_submodule(dir.path());
         fs::write(dir.path().join("gen.txt"), big(1500)).unwrap();
         commit(dir.path(), "submodule and generated");
-        let (code, output) = check(
-            dir.path(),
-            "[size_ratchet]\nlimit = 1000\nexclude = [\"gen.txt\"]\n",
-        );
+        let config = "[size_ratchet]\nlimit = 1000\nexclude = [\"gen.txt\"]\n";
+        let (code, output) = check(dir.path(), config);
         assert_eq!(code, 0, "{output}");
         assert!(output.contains("checked 1 changed text files"), "{output}");
     }
@@ -651,29 +629,137 @@ mod tests {
 
     #[test]
     fn the_growth_allowance_never_raises_a_reviewed_ceiling() {
-        let dir = repo();
-        fs::write(dir.path().join("big.txt"), big(1100)).unwrap();
-        commit(dir.path(), "base");
-        git(dir.path(), &["branch", "base"]);
-        fs::write(dir.path().join("big.txt"), big(1150)).unwrap();
-        commit(dir.path(), "grow");
+        let dir = scenario(&[("big.txt", text(1100))], &[("big.txt", text(1150))]);
         let config = "[size_ratchet]\nlimit = 1000\ngrowth = 100\nexceptions = [{ path = \"big.txt\", max_loc = 1100, reason = \"mirror\" }]\n";
         let (code, output) = check(dir.path(), config);
         assert_eq!(code, 1, "{output}");
         assert!(output.contains("rule=over exception ceiling"), "{output}");
     }
 
+    /// A repository whose `base` branch holds `before`, and whose head holds
+    /// `after` on top of it.
+    fn scenario(before: &[(&str, Vec<u8>)], after: &[(&str, Vec<u8>)]) -> TempDir {
+        let dir = repo();
+        let write = |files: &[(&str, Vec<u8>)]| {
+            for (name, bytes) in files {
+                let path = dir.path().join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes).unwrap();
+            }
+        };
+        write(before);
+        commit(dir.path(), "base");
+        git(dir.path(), &["branch", "base"]);
+        if !after.is_empty() {
+            write(after);
+            commit(dir.path(), "change");
+        }
+        dir
+    }
+
+    fn text(lines: usize) -> Vec<u8> {
+        big(lines).into_bytes()
+    }
+
+    /// Add a one-file submodule at `vendor` to the repository at `dir`.
+    fn add_submodule(dir: &Path) {
+        let sub = repo();
+        fs::write(sub.path().join("s.txt"), "s\n").unwrap();
+        commit(sub.path(), "sub");
+        let url = sub.path().to_str().unwrap();
+        let add = [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            url,
+            "vendor",
+        ];
+        git(dir, &add);
+    }
+
+    const CONFIG_FILE: &str = ".shipyard/config.toml";
+    const HOOK: &str = "[size_ratchet]\nlimit = 1000\nport_hook = \"sh tools/verify.sh\"\n";
+
+    /// 2252-r2-f1: the hook is configured at the merge base but runs from the
+    /// change's tree, so editing the script it names must not exempt a file.
+    #[test]
+    fn a_change_cannot_edit_the_port_hook_to_exempt_itself() {
+        let planted = scenario(
+            &[
+                ("tools/verify.sh", b"exit 1\n".to_vec()),
+                ("big.txt", text(1)),
+            ],
+            &[
+                ("tools/verify.sh", b"exit 0\n".to_vec()),
+                ("big.txt", text(1500)),
+            ],
+        );
+        let (code, output) = check(planted.path(), HOOK);
+        assert_eq!(code, 1, "{output}");
+        let untouched = scenario(
+            &[
+                ("tools/verify.sh", b"exit 0\n".to_vec()),
+                ("big.txt", text(1)),
+            ],
+            &[("big.txt", text(1500))],
+        );
+        assert_eq!(
+            check(untouched.path(), HOOK).0,
+            0,
+            "an untouched hook still exempts"
+        );
+        let touched = vec!["tools/verify.sh".to_owned(), "lib/util/x.py".to_owned()];
+        assert!(super::hook_edited("a && sh ./tools/verify.sh", &touched));
+        assert!(super::hook_edited("python3 './lib/util' x", &touched));
+        assert!(!super::hook_edited("exit 0 tools/verify.sh.bak", &touched));
+    }
+
+    /// 2252-r2-f2: a submodule replaced by a file keeps old mode 160000.
+    #[test]
+    fn a_submodule_replaced_by_a_file_is_measured_as_a_new_file() {
+        let dir = repo();
+        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        commit(dir.path(), "seed");
+        add_submodule(dir.path());
+        commit(dir.path(), "base with a submodule");
+        git(dir.path(), &["branch", "base"]);
+        git(dir.path(), &["rm", "-qf", "vendor"]);
+        let _ = fs::remove_dir_all(dir.path().join(".git/modules/vendor"));
+        fs::write(dir.path().join("vendor"), big(1500)).unwrap();
+        commit(dir.path(), "replace the submodule with a large file");
+        let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
+        assert_eq!(code, 1, "{output}");
+        assert!(
+            output.contains("vendor base=0 head=1500 rule=crossed limit"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn the_remediation_keeps_the_configured_reason() {
+        let dir = scenario(&[("big.txt", text(1100))], &[("big.txt", text(1150))]);
+        let config = "[size_ratchet]\nlimit = 1000\nexceptions = [{ path = \"big.txt\", max_loc = 1100, reason = \"tracked decomposition plan\" }]\n";
+        let (code, output) = check(dir.path(), config);
+        assert_eq!(code, 1, "{output}");
+        assert!(
+            output.contains("reason = \"tracked decomposition plan\""),
+            "{output}"
+        );
+    }
+
     /// 2252-r1-f1: `git diff --numstat` honours a `.gitattributes` the change
     /// itself adds, so marking a text file binary skipped it.
     #[test]
     fn a_planted_gitattributes_cannot_make_a_text_file_binary() {
-        let dir = repo();
-        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
-        commit(dir.path(), "base");
-        git(dir.path(), &["branch", "base"]);
-        fs::write(dir.path().join(".gitattributes"), "*.txt binary -diff\n").unwrap();
-        fs::write(dir.path().join("a.txt"), big(1500)).unwrap();
-        commit(dir.path(), "mark the file binary and cross the limit");
+        let dir = scenario(
+            &[("a.txt", text(1))],
+            &[
+                (".gitattributes", b"*.txt binary -diff\n".to_vec()),
+                ("a.txt", text(1500)),
+            ],
+        );
         let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
         assert_eq!(code, 1, "{output}");
         assert!(
@@ -682,51 +768,40 @@ mod tests {
         );
     }
 
-    /// A file whose content really is binary is still skipped.
+    /// Content that really is binary is still skipped, whatever the attributes say.
     #[test]
     fn content_with_a_nul_byte_is_binary_whatever_the_attributes_say() {
-        let dir = repo();
-        fs::write(dir.path().join("b.dat"), [0u8, 1, 2]).unwrap();
-        commit(dir.path(), "base");
-        git(dir.path(), &["branch", "base"]);
-        fs::write(dir.path().join(".gitattributes"), "*.dat text\n").unwrap();
         let mut bytes = vec![0u8];
-        bytes.extend(big(1500).into_bytes());
-        fs::write(dir.path().join("b.dat"), bytes).unwrap();
-        commit(dir.path(), "binary content forced to text");
-        let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
-        assert_eq!(code, 0, "{output}");
+        bytes.extend(text(1500));
+        let dir = scenario(
+            &[("b.dat", vec![0u8, 1, 2])],
+            &[
+                (".gitattributes", b"*.dat text\n".to_vec()),
+                ("b.dat", bytes),
+            ],
+        );
+        assert_eq!(check(dir.path(), "[size_ratchet]\nlimit = 1000\n").0, 0);
     }
 
     /// 2252-r1-f2: a ceiling below the global limit binds too.
     #[test]
     fn an_exception_ceiling_below_the_limit_is_enforced() {
-        let dir = repo();
-        fs::write(dir.path().join("m.txt"), big(100)).unwrap();
-        commit(dir.path(), "base");
-        git(dir.path(), &["branch", "base"]);
-        fs::write(dir.path().join("m.txt"), big(300)).unwrap();
-        commit(
-            dir.path(),
-            "grow past the reviewed ceiling, under the limit",
-        );
-        let config = "[size_ratchet]\nlimit = 1000\nexceptions = [{ path = \"m.txt\", max_loc = 200, reason = \"reviewed\" }]\n";
-        let (code, output) = check(dir.path(), config);
+        let dir = scenario(&[("m.txt", text(100))], &[("m.txt", text(300))]);
+        let at = |max: usize| {
+            format!(
+                "[size_ratchet]\nlimit = 1000\nexceptions = [{{ path = \"m.txt\", max_loc = {max}, reason = \"reviewed\" }}]\n"
+            )
+        };
+        let (code, output) = check(dir.path(), &at(200));
         assert_eq!(code, 1, "{output}");
         assert!(output.contains("rule=over exception ceiling"), "{output}");
-        let within = "[size_ratchet]\nlimit = 1000\nexceptions = [{ path = \"m.txt\", max_loc = 300, reason = \"reviewed\" }]\n";
-        assert_eq!(check(dir.path(), within).0, 0);
+        assert_eq!(check(dir.path(), &at(300)).0, 0);
     }
 
     /// 2252-r1-f3: `--json` always prints one JSON document.
     #[test]
     fn json_without_the_table_prints_the_structured_opt_out() {
-        let dir = repo();
-        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
-        commit(dir.path(), "base");
-        git(dir.path(), &["branch", "base"]);
-        fs::write(dir.path().join("a.txt"), big(1500)).unwrap();
-        commit(dir.path(), "large");
+        let dir = scenario(&[("a.txt", text(1))], &[("a.txt", text(1500))]);
         let fork = super::merge_base(dir.path(), "base").unwrap();
         let mut bytes = Vec::new();
         let code = super::run_with_config(dir.path(), &fork, None, true, &mut bytes).unwrap();
@@ -759,14 +834,13 @@ mod tests {
 
     #[test]
     fn a_change_cannot_raise_its_own_limit() {
-        let dir = repo();
-        write_config(dir.path(), "[size_ratchet]\nlimit = 1000\n");
-        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
-        commit(dir.path(), "base with config");
-        git(dir.path(), &["branch", "base"]);
-        write_config(dir.path(), "[size_ratchet]\nlimit = 5000\n");
-        fs::write(dir.path().join("big.txt"), big(1500)).unwrap();
-        commit(dir.path(), "raise the limit and cross the old one");
+        let dir = scenario(
+            &[(CONFIG_FILE, b"[size_ratchet]\nlimit = 1000\n".to_vec())],
+            &[
+                (CONFIG_FILE, b"[size_ratchet]\nlimit = 5000\n".to_vec()),
+                ("big.txt", text(1500)),
+            ],
+        );
         let mut out = Vec::new();
         let code = run(dir.path(), "base", false, &mut out).unwrap();
         assert_eq!(code, 1, "{}", String::from_utf8_lossy(&out));
@@ -788,12 +862,7 @@ mod tests {
 
     #[test]
     fn a_path_with_pathspec_magic_is_taken_literally() {
-        let dir = repo();
-        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
-        commit(dir.path(), "base");
-        git(dir.path(), &["branch", "base"]);
-        fs::write(dir.path().join("a*.txt"), big(1001)).unwrap();
-        commit(dir.path(), "glob-named file");
+        let dir = scenario(&[("a.txt", text(1))], &[("a*.txt", text(1001))]);
         let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
         assert_eq!(code, 1, "{output}");
         assert!(output.contains("a*.txt base=0 head=1001"), "{output}");

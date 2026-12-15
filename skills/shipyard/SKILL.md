@@ -17,7 +17,8 @@ and fails on a new crossing or growth above the allowance; an exception's
 `max_loc` is enforced even below the limit. It prints a hint with a copyable
 exception block for every finding; `--json` always prints one document,
 including `"opted_in": false` when the table is absent. A port
-hook gets the path as its first argument and only exit status zero exempts it.
+hook gets the path as its first argument and only exit status zero exempts it,
+never when the change edits a file or directory the hook command names.
 
 The read-only `shipyard flow owners --alerts PATH --owners PATH` report folds
 the alert log by id and checks the `state_since` owner-ledger contract. It

@@ -114,7 +114,9 @@ lines and the default growth allowance is zero.
 Crossing the limit or growing an already-over-limit file fails. A shrink passes
 and prints a hint to lower its ceiling. An exception is a reviewed path and
 reason in repository configuration. A port hook receives the path as its first
-argument and exempts a file only when it exits zero. An exception's `max_loc`
+argument and exempts a file only when it exits zero, and never when the change
+edits a file or directory the hook command names (the hook is configured at the
+merge base but runs from the change's tree). An exception's `max_loc`
 binds even when it is below the limit. Binary is decided from the file's
 content (a NUL byte in its first 8000 bytes), never from `.gitattributes`. Each
 finding is followed by a labelled hint with a copyable
