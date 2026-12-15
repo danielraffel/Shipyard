@@ -2386,10 +2386,10 @@ impl ScopedPassLock {
         let repo_lock = ledger_path.with_extension(format!("json.{slug}.lock"));
         let deadline = Instant::now() + LEDGER_LOCK_WAIT;
         loop {
-            if let Some(ledger) = try_lock_file(&ledger_lock, true)? {
-                if let Some(repo) = try_lock_file(&repo_lock, false)? {
-                    return Ok(Self { ledger, repo });
-                }
+            if let Some(ledger) = try_lock_file(&ledger_lock, true)?
+                && let Some(repo) = try_lock_file(&repo_lock, false)?
+            {
+                return Ok(Self { ledger, repo });
             }
             if Instant::now() >= deadline {
                 return Err(CliFailure::new(
