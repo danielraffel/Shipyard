@@ -7,12 +7,15 @@ use serde_json::{Value, json};
 
 use super::CliFailure;
 use super::changed_surface_cmd::base_path_mode;
-use super::cli::{RecordedContext, RecordedResult, TestCommand, TestExplainArgs, TestRecordArgs};
+use super::cli::{
+    RecordedContext, RecordedResult, TestCommand, TestExplainArgs, TestPlanArgs, TestRecordArgs,
+};
 use super::reuse_rederive::git_bytes;
 use super::ship_cmd::executable_reuse_plan::platform_probe_output;
 use crate::test_cache::store::{Context, LocalStore, Observation, Outcome, Record, ResultStore};
+use crate::test_cache::trust::{self, Landed, Verdict};
 use crate::test_cache::{
-    ActionKey, CONFIG_PATH, Manifest, PlatformKey, TestConfig, inputs, key_for_unit,
+    ActionKey, CONFIG_PATH, Manifest, Mode, PlatformKey, TestConfig, inputs, key_for_unit,
 };
 
 pub(super) fn test_command(
@@ -24,6 +27,7 @@ pub(super) fn test_command(
     let report = match command {
         TestCommand::Explain(args) => observe(&args, cwd),
         TestCommand::Record(args) => record(&args, cwd),
+        TestCommand::Plan(args) => plan(&args, cwd),
     }
     .map_err(|error| CliFailure::new(2, error))?;
     let output = if json {
@@ -119,6 +123,93 @@ fn record(args: &TestRecordArgs, cwd: &Path) -> Result<Value, String> {
             "unreadable": history.unreadable,
         },
     }))
+}
+
+/// Ancestry of a record's commit against the protected branch, asked of git.
+struct ProtectedBranch<'a> {
+    root: &'a Path,
+}
+
+impl Landed for ProtectedBranch<'_> {
+    fn landed(&self, commit: &str) -> bool {
+        git_bytes(
+            self.root,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                commit,
+                "refs/remotes/origin/main",
+            ],
+        )
+        .is_ok()
+    }
+}
+
+/// What each unit's stored results would let a run skip. Shadow: every unit's
+/// `decision` is `run`; `would_skip` says what a graduated class would do. A
+/// class marked `enforce` is reported as requested and withheld.
+fn plan(args: &TestPlanArgs, cwd: &Path) -> Result<Value, String> {
+    let root = git_text(cwd, &["rev-parse", "--show-toplevel"])?;
+    let root = Path::new(root.trim_end_matches('\n'))
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let config = TestConfig::parse(&git_bytes(
+        &root,
+        &["show", &format!("refs/remotes/origin/main:{CONFIG_PATH}")],
+    )?)?;
+    let store = LocalStore::new(cwd.join(&args.store));
+    let landed = ProtectedBranch { root: &root };
+    let now = chrono::Utc::now();
+    let max_age = std::time::Duration::from_hours(args.max_age_hours);
+    let mut units = Vec::new();
+    for unit in &config.units {
+        if !args.only.is_empty() && !args.only.contains(&unit.id) {
+            continue;
+        }
+        let class = unit.class.clone().unwrap_or_else(|| "default".into());
+        let mode = config.classes.get(&class).map_or(Mode::Shadow, |c| c.mode);
+        let (would_skip, reason, key, from) = if unit.never_skip {
+            (false, "never-skip".to_owned(), None, None)
+        } else {
+            match resolve(&unit.id, &args.units, &args.build_root, cwd) {
+                Err(error) => (false, format!("unkeyable: {error}"), None, None),
+                Ok(Resolved::Run(report)) => (
+                    false,
+                    report["reason"].as_str().unwrap_or("run").to_owned(),
+                    None,
+                    None,
+                ),
+                Ok(Resolved::Key(action)) => {
+                    let digest = action.digest();
+                    let listing = store.records(&digest)?;
+                    match trust::judge(&listing.records, now, max_age, &landed) {
+                        Verdict::Reuse(record) => (
+                            true,
+                            "reusable".to_owned(),
+                            Some(digest),
+                            Some(
+                                json!({"commit": record.commit, "recorded_at": record.recorded_at}),
+                            ),
+                        ),
+                        Verdict::Run(reason) => {
+                            (false, reason.as_str().to_owned(), Some(digest), None)
+                        }
+                    }
+                }
+            }
+        };
+        units.push(json!({
+            "unit": unit.id, "class": class, "mode": mode,
+            "decision": "run", "would_skip": would_skip, "reason": reason,
+            "enforcement": if mode == Mode::Enforce { "withheld" } else { "shadow" },
+            "key": key, "reuses": from,
+        }));
+    }
+    let would_skip = units.iter().filter(|u| u["would_skip"] == true).count();
+    Ok(
+        json!({"schema": "shipyard-test-plan/v1", "shadow": true, "max_age_hours": args.max_age_hours,
+        "units": units.len(), "would_skip": would_skip, "plan": units}),
+    )
 }
 
 fn resolve(unit_id: &str, units: &Path, build_root: &Path, cwd: &Path) -> Result<Resolved, String> {
@@ -254,14 +345,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn record_files_the_explained_key_with_clean_tree_and_flaky_state() {
+    /// A repository whose protected branch is `HEAD`, with one cacheable and one manual unit.
+    fn repo(classes: &str, fixture_extra: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let git = |args: &[&str]| git_bytes(&root, args).unwrap();
         git(&["init", "-q"]);
         fs::create_dir(root.join(".shipyard")).unwrap();
-        let policy = "schema = 'shipyard-test-config/v1'\nderivation_paths = ['probe.py']\nplatform_probe = ['python3', '-I', 'probe.py']\n[[units]]\nid = 'fixture'\nrunner = 'command'\ncacheable = true\ninputs = ['data']\n[[units]]\nid = 'manual'\nrunner = 'command'\ncacheable = false\ncacheable_reason = 'interactive'\n";
+        let policy = format!(
+            "schema = 'shipyard-test-config/v1'\nderivation_paths = ['probe.py']\nplatform_probe = ['python3', '-I', 'probe.py']\n[[units]]\nid = 'fixture'\nrunner = 'command'\ncacheable = true\ninputs = ['data']\n{fixture_extra}[[units]]\nid = 'manual'\nrunner = 'command'\ncacheable = false\ncacheable_reason = 'interactive'\n{classes}"
+        );
         fs::write(root.join(CONFIG_PATH), policy).unwrap();
         fs::write(
             root.join("probe.py"),
@@ -284,6 +377,12 @@ mod tests {
         git(&["config", "user.email", "fixture@example.test"]);
         git(&["-c", "commit.gpgsign=false", "commit", "-qm", "fixture"]);
         git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        (dir, root)
+    }
+
+    #[test]
+    fn record_files_the_explained_key_with_clean_tree_and_flaky_state() {
+        let (_dir, root) = repo("", "");
         let args = |unit: &str, attempts: u32| TestRecordArgs {
             unit: unit.into(),
             units: "units.json".into(),
@@ -328,5 +427,95 @@ mod tests {
         let listing = LocalStore::new(root.join("store")).records(key).unwrap();
         assert_eq!(listing.records.len(), 2);
         assert_eq!(listing.records.iter().filter(|r| r.flaky).count(), 1);
+    }
+
+    fn plan_args() -> TestPlanArgs {
+        TestPlanArgs {
+            units: "units.json".into(),
+            build_root: "build".into(),
+            store: "store".into(),
+            only: vec![],
+            max_age_hours: 24,
+        }
+    }
+
+    fn record_pass(root: &Path) {
+        let args = TestRecordArgs {
+            unit: "fixture".into(),
+            units: "units.json".into(),
+            build_root: "build".into(),
+            store: "store".into(),
+            result: RecordedResult::Pass,
+            attempts: 1,
+            context: RecordedContext::MergeGroup,
+            fork: false,
+            duration: None,
+            prune_days: None,
+        };
+        record(&args, root).unwrap();
+    }
+
+    fn entry<'a>(plan: &'a Value, unit: &str) -> &'a Value {
+        plan["plan"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["unit"] == unit)
+            .unwrap()
+    }
+
+    #[test]
+    fn plan_reports_would_skip_for_a_landed_pass_and_never_skips() {
+        let (_dir, root) = repo("", "");
+        let cold = plan(&plan_args(), &root).unwrap();
+        assert_eq!(entry(&cold, "fixture")["reason"], "no-record");
+        assert_eq!(cold["would_skip"], 0);
+        record_pass(&root);
+        let warm = plan(&plan_args(), &root).unwrap();
+        let fixture = entry(&warm, "fixture");
+        assert_eq!(fixture["would_skip"], true);
+        assert_eq!(fixture["decision"], "run");
+        assert_eq!(fixture["enforcement"], "shadow");
+        assert_eq!(warm["shadow"], true);
+        assert_eq!(entry(&warm, "manual")["would_skip"], false);
+    }
+
+    #[test]
+    fn plan_withholds_enforcement_and_honours_never_skip() {
+        let (_dir, root) = repo("[classes.fast]\nmode = 'enforce'\n", "class = 'fast'\n");
+        record_pass(&root);
+        let enforced = plan(&plan_args(), &root).unwrap();
+        let fixture = entry(&enforced, "fixture");
+        assert_eq!(fixture["mode"], "enforce");
+        assert_eq!(fixture["enforcement"], "withheld");
+        assert_eq!(fixture["decision"], "run");
+        let (_dir2, root2) = repo("", "never_skip = true\n");
+        record_pass(&root2);
+        let never = plan(&plan_args(), &root2).unwrap();
+        assert_eq!(entry(&never, "fixture")["would_skip"], false);
+        assert_eq!(entry(&never, "fixture")["reason"], "never-skip");
+    }
+
+    #[test]
+    fn plan_refuses_a_result_whose_commit_never_landed() {
+        let (_dir, root) = repo("", "");
+        git_bytes(
+            &root,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "unlanded",
+            ],
+        )
+        .unwrap();
+        record_pass(&root);
+        git_bytes(&root, &["update-ref", "refs/remotes/origin/main", "HEAD~1"]).unwrap();
+        let orphan = plan(&plan_args(), &root).unwrap();
+        assert_eq!(entry(&orphan, "fixture")["would_skip"], false);
+        assert_eq!(entry(&orphan, "fixture")["reason"], "not-landed");
     }
 }
