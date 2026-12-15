@@ -547,6 +547,9 @@ mod tests {
         let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
         assert_eq!(code, 1);
         let line = output.lines().find(|l| l.starts_with("allow:")).unwrap();
-        assert!(line.contains(r#"path = "q\"x.txt""#), "{line}");
+        let entry = line.split("]] ").nth(1).unwrap();
+        let (path, _) = entry.split_once(" max_loc").unwrap();
+        let parsed: toml::Table = path.parse().expect("the printed path is valid TOML");
+        assert_eq!(parsed["path"].as_str(), Some("q\"x.txt"));
     }
 }
