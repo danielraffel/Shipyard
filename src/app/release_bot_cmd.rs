@@ -520,6 +520,7 @@ fn ensure_runner_label(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hook_run<W: Write>(
     stdout: &mut W,
     config: &LoadedConfig,
@@ -1254,6 +1255,7 @@ fn load_hook_config(config: &LoadedConfig) -> HookConfig {
     cfg
 }
 
+#[cfg(test)]
 fn run_hook(
     config: &HookConfig,
     tag: &str,
@@ -1576,6 +1578,7 @@ const HANDOFF_DESCRIPTION: &str = "Managed handoff changelog-sync";
 
 /// `gh api <args>` through the ambient client, parsed as JSON (null when the
 /// response is empty).
+#[cfg(test)]
 fn gh_api_json(cwd: &Path, args: &[&str]) -> Result<Value, String> {
     let mut full = vec!["api"];
     full.extend_from_slice(args);
