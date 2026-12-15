@@ -62,13 +62,13 @@ pub(super) struct Fixture {
 impl Fixture {
     pub(super) fn new() -> Self {
         let tmp = TempDir::new().expect("tempdir");
-        let base = fs::canonicalize(tmp.path()).expect("canonical");
-        let root = base.join("agent-worktrees");
+        let top = fs::canonicalize(tmp.path()).expect("canonical");
+        let root = top.join("agent-worktrees");
         fs::create_dir(&root).expect("root");
-        let bare = base.join("origin.git");
-        sh(&base, &["init", "-q", "--bare", "-b", "main", s(&bare)]);
-        let primary = base.join("primary");
-        sh(&base, &["clone", "-q", s(&bare), s(&primary)]);
+        let bare = top.join("origin.git");
+        sh(&top, &["init", "-q", "--bare", "-b", "main", s(&bare)]);
+        let primary = top.join("primary");
+        sh(&top, &["clone", "-q", s(&bare), s(&primary)]);
         let url = format!("git@github.com:{SLUG}.git");
         sh(
             &primary,
