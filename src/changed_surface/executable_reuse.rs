@@ -198,7 +198,7 @@ impl ExecutableReusePolicy {
 /// `python3.N`, by name or path) in isolated mode (`-I`), so the base key
 /// code runs without the user's site packages, `PYTHON*` variables or the
 /// script directory on its import path.
-fn isolated_python(command: &[String]) -> bool {
+pub(crate) fn isolated_python(command: &[String]) -> bool {
     let [program, flag, ..] = command else {
         return false;
     };
@@ -211,7 +211,7 @@ fn isolated_python(command: &[String]) -> bool {
 
 /// A repository-relative path with no glob, no backslash and no `.`/`..` or
 /// empty component, so the path Shipyard copies is the path it forces on.
-fn plain_relative_path(path: &str) -> bool {
+pub(crate) fn plain_relative_path(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
         && !path.contains('\\')
