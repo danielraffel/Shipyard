@@ -7363,3 +7363,11 @@ An ejection whose failing step names no test and prints no environment signature
 # Post-tag docs sync scopes its GitHub token to API calls
 
 The post-tag release-bot hook routes its handoff pull-request lookup through the configured GitHub client. The client sets `GH_TOKEN` only on the `gh api` child process, so the docs command and Git commands do not inherit the release App token.
+
+# Baseline provider retries are bounded
+
+The baseline collector retries recognized GitHub and TartCI transport failures
+with a finite exponential backoff. Authentication helper timeouts count as
+transport failures only when the helper reports a timeout. Empty merge-receipt
+stores produce an `empty` health record and a zero exit, so a fresh producer
+does not create a recurring launchd failure.

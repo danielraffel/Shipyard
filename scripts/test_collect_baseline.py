@@ -50,6 +50,16 @@ class BaselineScorecardTests(unittest.TestCase):
                     subprocess.CompletedProcess(["provider"], 1, "", message)
                 ))
 
+    def test_github_observation_and_token_helper_timeouts_are_retryable(self):
+        for message in (
+            "metrics GitHub observation timed out",
+            "GitHub auth resolution failed: token helper timed out after 30000ms",
+        ):
+            with self.subTest(message=message):
+                self.assertTrue(MOD.transient_provider_failure(
+                    subprocess.CompletedProcess(["provider"], 1, "", message)
+                ))
+
     def test_provider_import_retries_command_timeout(self):
         calls = []
 
@@ -1265,7 +1275,7 @@ class CollectorInvocationTests(unittest.TestCase):
                 MOD.validate_merge_receipt_scope(path, "owner/repo")
 
 class BaselineProviderRetryIntegrationTests(unittest.TestCase):
-    GITHUB_TIMEOUT = "metrics GitHub observation timed out"
+    GITHUB_TIMEOUT = "GitHub auth resolution failed: token helper timed out after 30000ms"
     TARTCI_TIMEOUT = "ssh: connect to host example port 22: Operation timed out"
 
     def args(self, root, retries=2):

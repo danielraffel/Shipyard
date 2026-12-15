@@ -305,7 +305,7 @@ def producer_identity(shipyard: pathlib.Path) -> dict[str, str]:
     return {"identity": "shipyard", "version": version[0], "executable_sha256": digest}
 
 
-def source_imported_at(state_dir: pathlib.Path, repo: str, base_branch: str) -> str:
+def source_imported_at(state_dir: pathlib.Path, repo: str, base_branch: str) -> str | None:
     """Read the producer DB's newest receipt import time without mutating it."""
     database = state_dir / "metrics" / "metrics.db"
     try:
@@ -322,7 +322,7 @@ def source_imported_at(state_dir: pathlib.Path, repo: str, base_branch: str) -> 
     except (OSError, sqlite3.Error) as exc:
         raise RuntimeError(f"producer merge receipt source is unreadable: {exc}") from exc
     if not isinstance(value, str) or not value.strip():
-        raise RuntimeError("producer merge receipt source has no imported_at for repository/base branch")
+        return None
     try:
         return timestamp(parse_timestamp(value, field="source_imported_at"))
     except ValueError as exc:
@@ -536,6 +536,15 @@ def export(args: argparse.Namespace) -> int:
     completed: subprocess.CompletedProcess[str] | None = None
     try:
         source_before = source_imported_at(state_dir, args.repo, args.base_branch)
+        if source_before is None:
+            health = health_payload(
+                repo=args.repo, file=file, base_branch=args.base_branch, checked_at=now(),
+                status="empty", source_host="local",
+                error="producer has no merge receipt for repository/base branch",
+            )
+            write_health(health_file, health)
+            print(json.dumps(health, sort_keys=True))
+            return 0
         completed = subprocess.run(command, text=True, capture_output=True,
                                    timeout=args.timeout_seconds, check=False)
         if completed.returncode != 0:
@@ -546,6 +555,8 @@ def export(args: argparse.Namespace) -> int:
         receipts, payload = read_handoff(staged_path, args.repo, base_branch=args.base_branch,
                                          now_value=exported)
         imported_at = source_imported_at(state_dir, args.repo, args.base_branch)
+        if imported_at is None:
+            raise RuntimeError("producer merge receipt source became empty during export")
         if imported_at != source_before:
             raise RuntimeError("producer merge receipt source changed during export")
         producer = producer_identity(shipyard)
