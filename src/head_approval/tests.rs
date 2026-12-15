@@ -2695,6 +2695,12 @@ impl History {
     /// the sibling (reverting it when `revert`) and adds feature.txt; the
     /// sibling then lands on the base by a merge commit.
     fn absorbed(revert: bool) -> Self {
+        Self::absorbed_with(revert, false)
+    }
+
+    /// [`Self::absorbed`], with the sibling also changing other.txt after the
+    /// pull request branched from it, when `sibling_moves_on`.
+    fn absorbed_with(revert: bool, sibling_moves_on: bool) -> Self {
         let history = Self {
             dir: tempfile::tempdir().expect("tempdir"),
             mirrors: tempfile::tempdir().expect("tempdir"),
@@ -2727,6 +2733,12 @@ impl History {
         history.git(&["add", "feature.txt"]);
         history.git(&["commit", "-qm", "feature"]);
         let approved = history.git(&["rev-parse", "HEAD"]);
+        if sibling_moves_on {
+            history.git(&["checkout", "-q", "sibling"]);
+            history.write("other.txt", b"sibling moves on\n");
+            history.git(&["add", "other.txt"]);
+            history.git(&["commit", "-qm", "sibling: other"]);
+        }
         history.git(&["checkout", "-q", "main"]);
         history.git(&[
             "merge",
@@ -4677,6 +4689,251 @@ fn a_tampered_mirror_is_refused() {
         let refused = history.carry_record(&head, &excluded).expect_err("refused");
         assert!(refused.contains(expected), "{expected}: {refused}");
     }
+}
+
+/// A merge whose merged parent is the landed sibling's own tip, not an update
+/// of the base: on the sibling's own first-parent history every merge base
+/// sits, so the history must be read from the base tip.
+#[test]
+fn a_merge_of_a_landed_siblings_tip_does_not_carry() {
+    let history = History::absorbed(true);
+    let sibling = history.git(&["rev-parse", "sibling"]);
+    let tree = history.git(&["rev-parse", &format!("{}^{{tree}}", history.approved)]);
+    let head = history.git(&[
+        "commit-tree",
+        &tree,
+        "-p",
+        &history.approved,
+        "-p",
+        &sibling,
+        "-m",
+        "Merge branch 'main' into pr",
+    ]);
+    assert!(
+        !history
+            .git(&["show", &format!("{head}:guard.c")])
+            .contains("authorized")
+    );
+    let excluded = super::ApprovalPolicy::default().carry_excluded_paths();
+    let refused = history.carry_record(&head, &excluded).expect_err("refused");
+    let expected = format!(
+        "merged parent {} is not on main's first-parent history",
+        &sibling[..12]
+    );
+    assert!(refused.contains(&expected), "{refused}");
+}
+
+/// The sibling adds the guard (S1) and then changes other.txt (S2); the pull
+/// request is built on S1, reverts it and adds feature.txt. After the sibling
+/// lands by a merge commit, the head merges S2: the merge base S1 is on S2's
+/// own first-parent history, but neither is on the base's.
+#[test]
+fn a_merge_of_a_landed_siblings_later_commit_does_not_carry() {
+    let history = History::absorbed_with(true, true);
+    let s2 = history.git(&["rev-parse", "sibling"]);
+    let s1 = history.git(&["rev-parse", "sibling~1"]);
+    assert_eq!(history.git(&["merge-base", &history.approved, &s2]), s1);
+    history.git(&["checkout", "-q", "-B", "head", &history.approved]);
+    history.git(&[
+        "merge",
+        "-q",
+        "--no-edit",
+        "-m",
+        "Merge branch 'main' into pr",
+        &s2,
+    ]);
+    let head = history.git(&["rev-parse", "HEAD"]);
+    assert!(
+        !history
+            .git(&["show", &format!("{head}:guard.c")])
+            .contains("authorized")
+    );
+    let refused = history.refusal(&head);
+    let expected = format!(
+        "merged parent {} is not on main's first-parent history",
+        &s2[..12]
+    );
+    assert!(refused.contains(&expected), "{refused}");
+}
+
+/// A criss-cross: the approved head and the base tip share two merge bases,
+/// base1 on the base's first-parent history and a side commit off it. A check
+/// of one merge base alone (base1, the newer) would carry.
+#[test]
+fn a_criss_cross_with_one_merge_base_off_the_first_parent_history_does_not_carry() {
+    let mut history = History::new(false);
+    let base0 = history.git(&["rev-parse", "main~1"]);
+    let base1 = history.git(&["rev-parse", "main"]);
+    // The side commit is older than base1, so a lone `git merge-base` names
+    // base1, the merge base that is on the first-parent history. It changes
+    // no file, so the files the pull request changes stay the same.
+    history.git(&["checkout", "-q", "-b", "side", &base0]);
+    let committed = std::process::Command::new("git")
+        .args(["commit", "-q", "--allow-empty", "-m", "side"])
+        .env("GIT_AUTHOR_DATE", "2001-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z")
+        .current_dir(history.dir.path())
+        .status()
+        .expect("git runs");
+    assert!(committed.success());
+    let side = history.git(&["rev-parse", "HEAD"]);
+    history.git(&["checkout", "-q", "main"]);
+    history.git(&["merge", "-q", "--no-ff", "-m", "Merge side", "side"]);
+    history.git(&["checkout", "-q", "-B", "pr", &history.approved]);
+    history.git(&["merge", "-q", "--no-edit", "-m", "Merge base1", &base1]);
+    history.git(&["merge", "-q", "--no-edit", "-m", "Merge side", &side]);
+    history.approved = history.git(&["rev-parse", "HEAD"]);
+    let mut merge_bases: Vec<String> = history
+        .git(&["merge-base", "--all", &history.approved, "main"])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    merge_bases.sort();
+    let mut wanted = vec![base1.clone(), side.clone()];
+    wanted.sort();
+    assert_eq!(merge_bases, wanted, "the scenario needs both merge bases");
+    assert_eq!(
+        history.git(&["merge-base", &history.approved, "main"]),
+        base1,
+        "a lone merge base must be the one on the first-parent history"
+    );
+    let head = history.merge(|_| {});
+    let excluded = super::ApprovalPolicy::default().carry_excluded_paths();
+    let refused = history.carry_record(&head, &excluded).expect_err("refused");
+    let expected = format!(
+        "the merge base {} of {}",
+        &side[..12],
+        &history.approved[..12]
+    );
+    assert!(
+        refused.contains(&expected) && refused.contains("is not on main's first-parent history"),
+        "{refused}"
+    );
+}
+
+/// A commit-graph, a `commondir` or a whitespace-split config key steers what
+/// the mirror's history means, so each refuses; a planted hook never runs.
+#[cfg(unix)]
+#[test]
+fn a_mirror_steered_by_a_commit_graph_commondir_hook_or_odd_key_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let history = History::new(false);
+    let head = history.merge(|_| {});
+    let excluded = super::ApprovalPolicy::default().carry_excluded_paths();
+    let mirror = history.mirrors.path().join("danielraffel/tartci.git");
+    let fresh = || {
+        let _ = std::fs::remove_dir_all(history.mirrors.path().join("danielraffel"));
+        assert_eq!(
+            history.carry_record(&head, &excluded).map(|c| c.merges),
+            Ok(1)
+        );
+    };
+    let tampers: [Tamper<'_>; 4] = [
+        (
+            "the mirror holds objects/info/commit-graph",
+            Box::new(|| {
+                std::fs::write(mirror.join("objects/info/commit-graph"), b"CGPH").expect("graph");
+            }),
+        ),
+        (
+            "the mirror holds objects/info/commit-graphs",
+            Box::new(|| {
+                std::fs::create_dir_all(mirror.join("objects/info/commit-graphs")).expect("graphs");
+            }),
+        ),
+        (
+            "the mirror holds commondir",
+            Box::new(|| std::fs::write(mirror.join("commondir"), b".\n").expect("dir")),
+        ),
+        (
+            "\"core.bare gc.auto\", which the carry check never writes",
+            Box::new(|| {
+                let status = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&mirror)
+                    .args(["config", "core.bare gc.auto", "0"])
+                    .status()
+                    .expect("git runs");
+                assert!(status.success());
+            }),
+        ),
+    ];
+    for (expected, tamper) in tampers {
+        fresh();
+        tamper();
+        let refused = history.carry_record(&head, &excluded).expect_err("refused");
+        assert!(refused.contains(expected), "{expected}: {refused}");
+    }
+    // A hook the mirror holds never runs. The base moves on first, so the
+    // fetch must update refs/carry/tip, which would run reference-transaction.
+    fresh();
+    history.git(&["checkout", "-q", "main"]);
+    history.write("other.txt", b"unrelated again\n");
+    history.git(&["commit", "-qam", "base again"]);
+    history.git(&["checkout", "-q", "head"]);
+    let marker = history.mirrors.path().join("hook-ran");
+    let hook = mirror.join("hooks/reference-transaction");
+    std::fs::create_dir_all(mirror.join("hooks")).expect("hooks");
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).expect("hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert_eq!(
+        history.carry_record(&head, &excluded).map(|c| c.merges),
+        Ok(1)
+    );
+    assert!(!marker.exists(), "the mirror's hook ran");
+}
+
+/// The lock is opened without following a symlink: a planted one refuses the
+/// check and its target is never created.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_mirror_lock_is_refused_and_its_target_left_alone() {
+    let history = History::new(false);
+    let head = history.merge(|_| {});
+    let excluded = super::ApprovalPolicy::default().carry_excluded_paths();
+    let owner = history.mirrors.path().join("danielraffel");
+    std::fs::create_dir(&owner).expect("owner");
+    let target = history.mirrors.path().join("elsewhere");
+    std::os::unix::fs::symlink(&target, owner.join("tartci.lock")).expect("symlink");
+    let refused = history.carry_record(&head, &excluded).expect_err("refused");
+    assert!(
+        refused.contains("its merge base cannot be checked")
+            && refused.contains("cannot lock the mirror"),
+        "{refused}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&target).is_err(),
+        "the target was created"
+    );
+}
+
+/// A mirror root another user can write refuses before anything is written
+/// under it.
+#[cfg(unix)]
+#[test]
+fn a_group_writable_mirror_root_is_refused_before_any_write() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let history = History::new(false);
+    let head = history.merge(|_| {});
+    let excluded = super::ApprovalPolicy::default().carry_excluded_paths();
+    let root = history.mirrors.path();
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o770)).expect("chmod");
+    let refused = history.carry_record(&head, &excluded).expect_err("refused");
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    assert!(
+        refused.contains("its merge base cannot be checked")
+            && refused.contains("is writable by another user"),
+        "{refused}"
+    );
+    assert!(
+        std::fs::read_dir(root).expect("root").next().is_none(),
+        "something was written under the root"
+    );
+    // Control: the same root, owner-only, carries.
+    assert_eq!(
+        history.carry_record(&head, &excluded).map(|c| c.merges),
+        Ok(1)
+    );
 }
 
 /// Only a landing logs a carry: a dry evaluation (a read-only caller) judges

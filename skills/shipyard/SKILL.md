@@ -1243,6 +1243,12 @@ Every merge carry a landing accepts is logged to `carries.jsonl` with its
 verdict id and both merge bases. Read-only evaluations (`dry_run`: the
 `review-verdict` status) never append a row.
 
+The Rust twin, `head_approval::mirror::merge_base_refusal`, matches the guard's
+base-tip anchor and mirror hardening: it reads the base tip's first-parent
+history, with the same pins, steering files and exact config keys. It does not
+yet read or require a review base, so on a merge-queue base a Rust carry rests
+on the first-parent checks alone until that lands.
+
 ## A required check bound to Actions is not bound to a workflow
 
 A ruleset can bind a required context to the GitHub Actions app (15368) but
@@ -5282,11 +5288,14 @@ absence of a skipped, neutral or receipt-reused required check all agree;
 each carry is a line in `carries.jsonl` (Shipyard's own carries say
 `"by": "shipyard"`).
 Shipyard's own merge-only carry (`head_approval`, with the mirror in
-`src/head_approval/mirror.rs`) also refuses unless every merge base of the
-approved head and the newest merged parent lies on that parent's
-first-parent history, read with git from the blob-less carry mirror. A check
-that cannot run (fetch error, timeout, an untrusted mirror, or `off` in
-`SHIPYARD_CARRY_MIRROR_DIR` / `SHIPYARD_CARRY_MIRROR_REMOTE`) refuses the carry.
+`src/head_approval/mirror.rs`) also refuses unless every merged parent on the
+chain, and every merge base of the approved head and the newest merged parent,
+lies on the base branch's first-parent history. That history is read from the
+base branch's tip, fetched into the blob-less carry mirror on every check,
+never from a merged parent the head's author chose. A check that cannot run
+(fetch error, timeout, an untrusted mirror, an unknown mirror directory, or
+`off` in `SHIPYARD_CARRY_MIRROR_DIR` / `SHIPYARD_CARRY_MIRROR_REMOTE`) refuses
+the carry.
 `queue-arm-guard` refuses an unreviewed arm or direct merge through
 `ghapp` the same way, requires the request to bind the approved head
 (`--match-head-commit`, `expectedHeadOid`, REST `sha=`), and counts an
