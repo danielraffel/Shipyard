@@ -1137,6 +1137,20 @@ incomplete timeline (errors, a further page, a count that does not match its
 nodes, or a latest change whose new base is not the current base) is an
 error, never "no change". The timeline is read only when some APPROVE exists.
 
+## `shipyard review-verdict --json` carries the status state
+
+The decision `shipyard review-verdict` prints is the repository-side rule, so
+a hosted job, a runner or the steward can each compute it. Its `--json`
+output carries `status`, the hosted job's mapping: `success` when the head is
+allowed; `pending` when the only refusal is that no counted verdict names this
+head yet (not approved, or approved against a base that changed) and no HOLD
+named it; `failure` for anything else, a pull request into a branch other than
+the default included. The rule reads no host guards file
+(`require-guard-admission`, reviewer sessions or session hosts) wherever it
+runs (`head_approval::without_host_guards`, thread-local and restored on
+drop), so its answer matches the hosted job, which runs with an empty guards
+directory.
+
 ## merge-guard is versioned and tested here
 
 `merge-guard` (refuses `pr merge` on a private repo that cannot enforce
@@ -7134,7 +7148,7 @@ Shipyard telemetry.
 
 ## Pull request size norm
 
-`shipyard pr` counts substantive changed lines against the base, excluding generated files, lockfiles, vendored paths, fixtures, and version files, plus any `[pr.size] exclude_globs` in `.shipyard/config.toml` (configured globs add to the built-in exclusions and never replace them). Over 400 counted lines it warns with the measured first-review HOLD rates and suggests a stack. Over 1,000 counted lines, or over the reviewer packet's 150 changed files, it refuses to open the pull request (exit 2) unless the repository is listed in `[pr.size] exempt_repositories`; a stack slice opened with `--stacked-on` names its parent's head branch as `--base`, so only the slice's own lines count against the same limit. Thresholds come from `[pr.size] warn_threshold` and `refuse_threshold` only; no flag or environment variable bypasses the refusal. The policy comes from the machine-global config and `.shipyard/config.toml` at `origin/<base>`; the branch's own copy and the local overlay are ignored (a differing `[pr.size]` prints a warning). `shipyard pr-size [--base <b>] [--stack-base <pr>]` runs the same check alone. A refusal after `--fold` puts the branch back at its pre-fold commit, and a diff that cannot be counted refuses rather than opening the pull request. The count and the active thresholds are printed in the pull request body.
+`shipyard pr` counts substantive changed lines against the base, excluding generated files, lockfiles, vendored paths, fixtures, and version files, plus any `[pr.size] exclude_globs` in `.shipyard/config.toml` (configured globs add to the built-in exclusions and never replace them). Over 400 counted lines it warns with the measured first-review HOLD rates and suggests a stack. Over 1,000 counted lines, or over the reviewer packet's 150 changed files, it refuses to open the pull request (exit 2) unless the repository is listed in `[pr.size] exempt_repositories`; a stack slice opened with `--stacked-on` names its parent's head branch as `--base`, so only the slice's own lines count against the same limit. Thresholds come from `[pr.size] warn_threshold` and `refuse_threshold` only; no flag or environment variable bypasses the refusal. The policy comes from the machine-global config and `.shipyard/config.toml` at `origin/<base>`; the branch's own copy and the local overlay are ignored (a differing `[pr.size]` prints a warning). `shipyard pr-size [--base <b>] [--stack-base <pr>]` runs the same check alone. A refusal after `--fold` puts the branch back at its pre-fold commit, and a diff that cannot be counted refuses rather than opening the pull request. The count and the active thresholds are printed in the pull request body. The guard also reports the lines it excludes under base-declared `[review] generated_paths`. See the [PR size policy](../../docs/governance.md#pull-request-size) for declaration and proof rules.
 
 The pre-push hook selects the repository-pinned Rust channel on the current
 host. Any fleet host with that channel plus rustfmt and clippy may run local
@@ -7326,3 +7340,7 @@ removes only records that are stopped or orphaned, or that carry no status.
 # The failure breaker counts a signatureless step per pull request
 
 An ejection whose failing step names no test and prints no environment signature is counted under `check: step <name>` with the pull request in the breaker key, so a recurring compile or lint break on one pull request trips the count rules. Unrelated pull requests failing the same step never share a key, so the 3-PR rule cannot open on them. An ejection that mixes signed and signatureless steps stays uncounted.
+
+# Post-tag docs sync scopes its GitHub token to API calls
+
+The post-tag release-bot hook routes its handoff pull-request lookup through the configured GitHub client. The client sets `GH_TOKEN` only on the `gh api` child process, so the docs command and Git commands do not inherit the release App token.

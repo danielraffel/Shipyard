@@ -157,6 +157,9 @@ fn host_guards_dir() -> Option<std::path::PathBuf> {
 /// Tests read no host state: only [`super::with_guards_dir`]'s directory.
 #[cfg(test)]
 fn host_guards_dir() -> Option<std::path::PathBuf> {
+    if super::host_guards_suppressed() {
+        return None;
+    }
     super::guards_dir_override()
 }
 
