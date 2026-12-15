@@ -10,7 +10,9 @@ use super::{
     ship_cmd::{ShipCommandArgs, ShipInvocation, ship_command},
 };
 use crate::config::LoadedConfig;
-use crate::gate_scripts::{SKILL_SYNC, VERSION_BUMP, VERSIONING_CONFIG, resolve};
+use crate::gate_scripts::{
+    GateScript, GateScriptNotFound, SKILL_SYNC, VERSION_BUMP, VERSIONING_CONFIG, resolve,
+};
 use crate::gh::{GhAuthPolicy, GhClient, GhSupervision};
 use crate::paths::RuntimePaths;
 use crate::pr_fold;
@@ -767,19 +769,28 @@ fn pr_gates_opt_out(config: &LoadedConfig, repo_root: &Path) -> Result<bool, Cli
 }
 
 fn resolve_pr_gates(repo_root: &Path, config: &LoadedConfig) -> Result<PrGates, CliFailure> {
-    let missing = |error: crate::gate_scripts::GateScriptNotFound| {
-        CliFailure::new(
-            2,
+    let missing = |script: GateScript, error: GateScriptNotFound| {
+        let other = if script == SKILL_SYNC {
+            VERSION_BUMP
+        } else {
+            SKILL_SYNC
+        };
+        let message = if resolve(other, repo_root, config).is_ok() {
+            error.to_string()
+        } else {
             format!(
                 "{error}\n\n  A repository with no skill-sync or version-bump gates declares that \
                  instead, in its tracked .shipyard/config.toml:\n    [validation]\n    \
                  pr_gates = false\n  See docs/gate-scripts.md."
-            ),
-        )
+            )
+        };
+        CliFailure::new(2, message)
     };
     Ok(PrGates {
-        skill_sync: resolve(SKILL_SYNC, repo_root, config).map_err(missing)?,
-        version_bump: resolve(VERSION_BUMP, repo_root, config).map_err(missing)?,
+        skill_sync: resolve(SKILL_SYNC, repo_root, config)
+            .map_err(|error| missing(SKILL_SYNC, error))?,
+        version_bump: resolve(VERSION_BUMP, repo_root, config)
+            .map_err(|error| missing(VERSION_BUMP, error))?,
         // `versioning.json` is required by both gates, but it is not itself a
         // gate. Do not suggest `pr_gates = false` when only this configuration
         // file is missing: that opt-out is rejected whenever either gate
@@ -1985,6 +1996,30 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_gate_does_not_suggest_opt_out_when_the_other_gate_exists() {
+        for (present, missing) in [
+            ("version_bump_check.py", "skill_sync_check.py"),
+            ("skill_sync_check.py", "version_bump_check.py"),
+        ] {
+            let root = tempfile::tempdir().expect("tempdir");
+            let scripts = root.path().join("tools/scripts");
+            fs::create_dir_all(&scripts).expect("scripts dir");
+            fs::write(scripts.join(present), "# gate\n").expect("gate script");
+
+            let Err(error) = resolve_pr_gates(root.path(), &config_from_toml("", root.path()))
+            else {
+                panic!("one missing gate must fail");
+            };
+            assert!(error.message.contains(missing), "{}", error.message);
+            assert!(
+                !error.message.contains("pr_gates = false"),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
     fn steward_handoff_is_project_default_or_cli_opt_in_with_opt_out() {
         let armed = || PrCommandArgs {
             arm_auto_merge: crate::app::cli::ArmRequest::Default,
@@ -2472,9 +2507,8 @@ mod tests {
         fs::write(scripts.join("skill_sync_check.py"), "# skill\n").expect("skill script");
         fs::write(scripts.join("version_bump_check.py"), "# bump\n").expect("bump script");
 
-        let error = match resolve_pr_gates(temp.path(), &empty_config()) {
-            Ok(_) => panic!("missing versioning config must fail"),
-            Err(error) => error,
+        let Err(error) = resolve_pr_gates(temp.path(), &empty_config()) else {
+            panic!("missing versioning config must fail");
         };
         assert!(
             error.message.contains("versioning.json"),

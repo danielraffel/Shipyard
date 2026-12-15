@@ -114,14 +114,15 @@ fn existing_config_names_gate_scripts(config_path: &Path) -> bool {
         })
 }
 
-/// Whether a committed local overlay names a skill-sync or version-bump gate.
+/// Whether the local overlay names a skill-sync or version-bump gate.
 ///
 /// `shipyard pr` merges the tracked project config and a committed local
-/// overlay before resolving gate paths. `init` must preserve that declaration
-/// too, even when the configured path is missing: replacing it with
-/// `pr_gates = false` would silently disable the repository's gates. An
-/// unreadable or unparsable repository layer is conservatively treated as a
-/// declaration so initialization never turns gates off on uncertain input.
+/// overlay before resolving gate paths, and also uses an untracked local
+/// overlay for machine-local runs. `init` must preserve either declaration,
+/// even when the configured path is missing: replacing it with `pr_gates = false`
+/// would make the next `pr` invocation reject its own gate configuration. An
+/// unreadable or unparsable layer is conservatively treated as a declaration so
+/// initialization never turns gates off on uncertain input.
 fn repository_overlay_names_gate_scripts(path: &Path, mode: RuntimeMode) -> bool {
     let identity = ProductIdentity::for_mode(mode);
     let local_dir = path.join(identity.local_overlay_dir_name);
@@ -142,22 +143,17 @@ fn repository_overlay_names_gate_scripts(path: &Path, mode: RuntimeMode) -> bool
         return true;
     };
 
-    let has_gate_override = |table: &Table| {
-        [
-            "validation.skill_sync_script",
-            "validation.version_bump_script",
-        ]
-        .iter()
-        .any(|key| {
-            crate::config::table_get(table, key)
-                .and_then(TomlValue::as_str)
-                .is_some_and(|value| !value.is_empty())
-        })
-    };
-    config
-        .repository_controlled_layers(has_gate_override)
-        .map(|layers| !layers.is_empty())
-        .unwrap_or(true)
+    [
+        "validation.skill_sync_script",
+        "validation.version_bump_script",
+    ]
+    .iter()
+    .any(|key| {
+        config
+            .get(key)
+            .and_then(TomlValue::as_str)
+            .is_some_and(|value| !value.is_empty())
+    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -935,6 +931,26 @@ mod tests {
 
         let result = run_init(temp.path(), RuntimeMode::Isolated).expect("init");
 
+        let table = std::fs::read_to_string(&result.config_path)
+            .expect("config")
+            .parse::<toml::Table>()
+            .expect("toml");
+        let validation = table.get("validation").and_then(toml::Value::as_table);
+        assert!(validation.is_none_or(|validation| !validation.contains_key("pr_gates")));
+    }
+
+    #[test]
+    fn run_init_keeps_gates_from_an_untracked_local_overlay() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let overlay = temp.path().join(".shipyard-dev.local");
+        std::fs::create_dir_all(&overlay).expect("local overlay");
+        std::fs::write(
+            overlay.join("config.toml"),
+            "[validation]\nversion_bump_script = \"tools/ci/version_bump.py\"\n",
+        )
+        .expect("overlay config");
+
+        let result = run_init(temp.path(), RuntimeMode::Isolated).expect("init");
         let table = std::fs::read_to_string(&result.config_path)
             .expect("config")
             .parse::<toml::Table>()
