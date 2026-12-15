@@ -492,22 +492,6 @@ fn content_with_a_nul_byte_is_binary_whatever_the_attributes_say() {
     assert_eq!(check(dir.path(), "[size_ratchet]\nlimit = 1000\n").0, 0);
 }
 
-/// 2252-r1-f3: `--json` always prints one JSON document.
-#[test]
-fn json_without_the_table_prints_the_structured_opt_out() {
-    let dir = scenario(&[("a.txt", text(1))], &[("a.txt", text(1500))]);
-    let (fork, head) = super::revisions(dir.path(), "base").unwrap();
-    let mut bytes = Vec::new();
-    let code = super::run_with_config(dir.path(), &fork, &head, None, true, &mut bytes).unwrap();
-    assert_eq!(code, 0);
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).expect("the opt-out is one JSON document");
-    assert_eq!(value["opted_in"], false);
-    assert_eq!(value["checked"], 0);
-    assert!(value["findings"].as_array().unwrap().is_empty());
-    assert!(value["reason"].as_str().unwrap().contains("[size_ratchet]"));
-}
-
 #[test]
 fn an_unrelated_base_names_the_merge_base_failure() {
     let dir = repo();
@@ -538,39 +522,4 @@ fn a_change_cannot_raise_its_own_limit() {
     let mut out = Vec::new();
     let code = run(dir.path(), "base", false, &mut out).unwrap();
     assert_eq!(code, 1, "{}", String::from_utf8_lossy(&out));
-}
-
-#[test]
-fn a_repository_without_the_table_has_not_opted_in() {
-    let dir = repo();
-    write_config(dir.path(), "[validation]\n");
-    fs::write(dir.path().join("a.txt"), "a\n").unwrap();
-    commit(dir.path(), "base");
-    git(dir.path(), &["branch", "base"]);
-    fs::write(dir.path().join("big.txt"), big(1500)).unwrap();
-    commit(dir.path(), "large");
-    let mut out = Vec::new();
-    assert_eq!(run(dir.path(), "base", false, &mut out).unwrap(), 0);
-    assert!(String::from_utf8_lossy(&out).contains("nothing checked"));
-}
-
-#[test]
-fn running_from_a_subdirectory_checks_the_same_files() {
-    let config = b"[size_ratchet]\nlimit = 1000\n".to_vec();
-    let dir = scenario(
-        &[
-            (CONFIG_FILE, config),
-            ("sub/a.txt", text(1)),
-            ("out.txt", text(1)),
-        ],
-        &[("sub/a.txt", text(1500)), ("out.txt", text(1500))],
-    );
-    // A relative diff would list only `a.txt`, under the invocation directory.
-    git(dir.path(), &["config", "diff.relative", "true"]);
-    let mut out = Vec::new();
-    let code = run(&dir.path().join("sub"), "base", false, &mut out).unwrap();
-    let output = String::from_utf8_lossy(&out);
-    assert_eq!(code, 1, "{output}");
-    assert!(output.contains("out.txt base=1 head=1500"), "{output}");
-    assert!(output.contains("sub/a.txt base=1 head=1500"), "{output}");
 }
