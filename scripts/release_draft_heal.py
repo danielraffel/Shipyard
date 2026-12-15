@@ -64,7 +64,7 @@ CANCEL_STALLED_ENV = "RELEASE_HEAL_CANCEL_STALLED"
 
 @dataclass(frozen=True)
 class Decision:
-    action: str  # "noop" | "rerun" | "cancel-rerun" | "resume-rerun" | "fail"
+    action: str  # "noop" | "rerun" | "cancel-rerun" | "cancel-blocker" | "resume-rerun" | "fail"
     reason: str
     run_id: int | None = None
 
@@ -696,8 +696,9 @@ def has_cancel_marker(repo: str, run: dict) -> bool | None:
     return None
 
 
-def cancel_and_rerun(repo: str, tag: str, run: dict, stall: Stall, *, sleep=None) -> int:
-    """Cancel a stalled run, wait for it to settle, then re-run it.
+def cancel_and_rerun(repo: str, tag: str, run: dict, stall: Stall, *, sleep=None, rerun: bool = True) -> int:
+    """Cancel a stalled run, wait for it to settle, then re-run it (unless ``rerun`` is False,
+    for an older version's run that a newer tag has superseded).
 
     A normal cancel, never force-cancel: force-cancel skips the job's
     ``if: always()`` keychain restore. The intent marker is written first (no
@@ -750,7 +751,43 @@ def cancel_and_rerun(repo: str, tag: str, run: dict, stall: Stall, *, sleep=None
         print(f"run {run_id} finished {latest.get('conclusion')} before the cancel took effect; "
               "the next heal pass judges it")
         return 0
+    if not rerun:
+        print(f"run {run_id} ({tag}) was cancelled as stalled and is not re-run: a newer release is waiting")
+        return 0
     return rerun_and_confirm(repo, tag, run_id, attempt, stall, what="cancelled stalled", sleep=sleep)
+
+
+# Run states of a release run that is waiting its turn in the `release` concurrency group.
+WAITING_STATES = frozenset({"pending", "queued", "waiting", "requested"})
+
+
+def find_blocking_stall(repo: str, waiting: dict, *, now: datetime) -> tuple[dict, Stall] | None:
+    """The stalled in-progress release run of another tag that holds the `release` group.
+
+    release.yml runs one release at a time (one concurrency group, no cancel-in-progress), so
+    a wedged older run keeps the current version's run pending for good and the heal pass
+    that only judges the current tag sees "pending" and does nothing. Only a run that is
+    past its own stall threshold counts, judged exactly as the current tag's run is.
+    """
+    runs = json.loads(_gh(
+        "api", f"repos/{repo}/actions/workflows/release.yml/runs?status=in_progress&per_page=10"
+    )).get("workflow_runs", [])
+    history = None
+    for other in runs:
+        if other.get("id") == waiting.get("id") or other.get("head_branch") == waiting.get("head_branch"):
+            continue
+        if other.get("status") != "in_progress":
+            continue
+        timeouts = workflow_timeouts_at(repo, other.get("head_sha"))
+        if timeouts is None:
+            continue  # unreadable limits: judge nothing, the next pass retries
+        jobs = json.loads(_gh("api", f"repos/{repo}/actions/runs/{other['id']}/jobs?per_page=100")).get("jobs", [])
+        if history is None:
+            history = _green_step_history(repo)
+        stall = find_stall(jobs, now=now, history=history, timeouts=timeouts)
+        if stall:
+            return other, stall
+    return None
 
 
 def workflow_timeouts_at(repo: str, ref: str | None) -> dict[str, int] | None:
@@ -835,7 +872,29 @@ def _main() -> int:
                           "it was not cancelled by heal, so it is left for a human")
                     resume = None
             decision = resume or decision
+    blocker: dict | None = None
+    blocker_stall: Stall | None = None
+    if signing and unpublished and run is not None and decision.action == "noop" \
+            and run.get("status") in WAITING_STATES:
+        found = find_blocking_stall(repo, run, now=datetime.now(timezone.utc))
+        if found:
+            blocker, blocker_stall = found
+            decision = Decision(
+                "cancel-blocker",
+                f"release run {run['id']} is {run.get('status')} behind run {blocker['id']} "
+                f"({blocker.get('head_branch')}), which holds the release group: job "
+                f"{blocker_stall.job_name!r} step {blocker_stall.step_name!r} has run "
+                f"{int(blocker_stall.elapsed_secs // 60)} min "
+                f"(threshold {int(blocker_stall.threshold_secs // 60)} min)", blocker["id"])
     print(f"{tag}: {decision.action}: {decision.reason}")
+    if decision.action == "cancel-blocker" and not args.dry_run:
+        assert blocker is not None and blocker_stall is not None
+        if not cancel_enabled:
+            print(f"::error title=Release {tag} is blocked by a stalled run::{decision.reason}. "
+                  f"Not cancelling: repository variable {CANCEL_STALLED_ENV} is not 'true'")
+            return 1
+        return cancel_and_rerun(repo, str(blocker.get("head_branch") or tag), blocker, blocker_stall,
+                                rerun=False)
     if decision.action == "resume-rerun" and not args.dry_run:
         assert stall is not None and run is not None
         return rerun_and_confirm(repo, tag, run["id"], int(run.get("run_attempt") or 1), stall,
