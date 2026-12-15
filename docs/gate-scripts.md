@@ -98,7 +98,6 @@ limit = 1000
 growth = 0
 include = ["**/*"]
 exclude = ["**/fixtures/**", "**/generated/**", "**/*lock*"]
-port_hook = "python3 tools/verify_extraction.py"
 
 [[size_ratchet.exceptions]]
 path = "path/to/reviewed-hotspot.cpp"
@@ -113,12 +112,13 @@ in: the gate passes and says nothing was checked (with `--json`, one document wi
 lines and the default growth allowance is zero.
 Crossing the limit or growing an already-over-limit file fails. A shrink passes
 and prints a hint to lower its ceiling. An exception is a reviewed path and
-reason in repository configuration. A port hook receives the path as its first
-argument and exempts a file only when it exits zero, and never when the change
-edits a file or directory the hook command names (the hook is configured at the
-merge base but runs from the change's tree). An exception's `max_loc`
-binds even when it is below the limit. Binary is decided from the file's
-content (a NUL byte in its first 8000 bytes), never from `.gitattributes`. Each
+reason in repository configuration. An exception's `max_loc` binds even when it
+is below the limit. Binary is decided from the file's content (a NUL byte in
+its first 8000 bytes), never from `.gitattributes`; a binary replaced by text
+is measured as a new file. The comparison names one resolved head and is
+repository-wide whatever `diff.relative` says, and a path that is not valid
+UTF-8 is refused. A `port_hook` key is refused: a verifier hook runs code the
+change can influence. Each
 finding is followed by a labelled hint with a copyable
 `[[size_ratchet.exceptions]]` block (write the real reason before using it).
 

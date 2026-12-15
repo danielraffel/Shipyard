@@ -10,15 +10,14 @@ description: Shipyard operations guardrails. Use when working in /Users/danielra
 Use `shipyard gate size-ratchet --base origin/main` as a repository validation
 stage when a project wants a hard line-count boundary. Configure it in the
 tracked `.shipyard/config.toml` under `[size_ratchet]` with `limit`, `growth`,
-`include`, `exclude`, reviewed `[[size_ratchet.exceptions]]` entries, and an
-optional `port_hook`. The gate compares physical lines in changed text files,
+`include`, `exclude`, and reviewed `[[size_ratchet.exceptions]]` entries. The gate compares physical lines in changed text files,
 ignores binary (judged from content, never `.gitattributes`) and deleted files,
 and fails on a new crossing or growth above the allowance; an exception's
 `max_loc` is enforced even below the limit. It prints a hint with a copyable
 exception block for every finding; `--json` always prints one document,
-including `"opted_in": false` when the table is absent. A port
-hook gets the path as its first argument and only exit status zero exempts it,
-never when the change edits a file or directory the hook command names.
+including `"opted_in": false` when the table is absent. A `port_hook` key is
+refused (a hook would run code the change can influence), and a path that is
+not valid UTF-8 is refused.
 
 The read-only `shipyard flow owners --alerts PATH --owners PATH` report folds
 the alert log by id and checks the `state_since` owner-ledger contract. It

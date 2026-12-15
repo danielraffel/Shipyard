@@ -21,7 +21,8 @@ pub struct Config {
     pub exclude: Option<Vec<String>>,
     /// Reviewed path-specific ceilings.
     pub exceptions: Option<Vec<Exception>>,
-    /// Optional verified-port command.
+    /// Retired: a verifier hook runs code the change can influence, so the
+    /// gate refuses a configuration that sets it.
     pub port_hook: Option<String>,
 }
 
@@ -64,7 +65,7 @@ pub fn run(
     json: bool,
     out: &mut impl std::io::Write,
 ) -> Result<u8, String> {
-    let fork = merge_base(cwd, base)?;
+    let (fork, head) = revisions(cwd, base)?;
     let text = git(
         cwd,
         &["ls-tree", "--full-tree", "--name-only", &fork, CONFIG_PATH],
@@ -74,20 +75,28 @@ pub fn run(
     } else {
         Some(git(cwd, &["show", &format!("{fork}:{CONFIG_PATH}")])?)
     };
-    run_with_config(cwd, &fork, text.as_deref(), json, out)
+    run_with_config(cwd, &fork, &head, text.as_deref(), json, out)
 }
 
 const NOT_OPTED_IN: &str = "no [size_ratchet] table at the merge base; nothing checked";
 
-fn merge_base(cwd: &Path, base: &str) -> Result<String, String> {
-    git(cwd, &["merge-base", base, "HEAD"])
+/// The merge base of `base` and the head, and the head itself, both resolved
+/// once: every later read names these commits, never `HEAD`, so a checkout
+/// that changes during the run cannot mix revisions.
+fn revisions(cwd: &Path, base: &str) -> Result<(String, String), String> {
+    let head = git(cwd, &["rev-parse", "--verify", "HEAD^{commit}"])?
+        .trim()
+        .to_owned();
+    let fork = git(cwd, &["merge-base", base, &head])
         .map(|fork| fork.trim().to_owned())
-        .map_err(|error| format!("cannot find the merge base of {base} and HEAD: {error}"))
+        .map_err(|error| format!("cannot find the merge base of {base} and HEAD: {error}"))?;
+    Ok((fork, head))
 }
 
 fn run_with_config(
     cwd: &Path,
     fork: &str,
+    head: &str,
     config_text: Option<&str>,
     json: bool,
     out: &mut impl std::io::Write,
@@ -111,8 +120,14 @@ fn run_with_config(
         }
         return Ok(0);
     };
+    if config.port_hook.is_some() {
+        return Err(format!(
+            "[size_ratchet] port_hook in {CONFIG_PATH} is no longer supported: a verifier hook runs code \
+             the change can influence; remove it"
+        ));
+    }
     let fork = fork.to_owned();
-    let files = changed_files(cwd, &fork)?;
+    let files = changed_files(cwd, &fork, head)?;
     let include = compile_patterns(config.include.as_deref().unwrap_or(&["**/*".to_owned()]))?;
     let exclude = compile_patterns(config.exclude.as_deref().unwrap_or(&[]))?;
     let limit = config.limit.unwrap_or(DEFAULT_LIMIT);
@@ -121,19 +136,12 @@ fn run_with_config(
     let mut checked = 0usize;
     let mut findings: Vec<(Measured, &str, Option<String>)> = Vec::new();
     let mut hints = Vec::new();
-    // Paths this change touches, for the port-hook check below.
-    let touched = if config.port_hook.is_some() {
-        touched_paths(cwd, &fork)?
-    } else {
-        Vec::new()
-    };
-
     for changed in files {
         if !matches_patterns(&changed.path, &include, &exclude) {
             continue;
         }
-        let head = blob_at(cwd, "HEAD", &changed.path)?;
-        let base = if changed.base_gitlink {
+        let new = blob_at(cwd, head, &changed.path)?;
+        let old = if changed.base_gitlink {
             Vec::new()
         } else {
             blob_at(
@@ -142,12 +150,15 @@ fn run_with_config(
                 changed.source.as_deref().unwrap_or(&changed.path),
             )?
         };
-        if has_nul(&head) || has_nul(&base) {
+        // A binary head is skipped; a binary base under a text head is a new
+        // file with no lines, so replacing a binary with a large text file counts.
+        if has_nul(&new) {
             continue;
         }
+        let old = if has_nul(&old) { Vec::new() } else { old };
         let file = Measured {
-            base_lines: line_count(&base),
-            head_lines: line_count(&head),
+            base_lines: line_count(&old),
+            head_lines: line_count(&new),
             path: changed.path,
         };
         checked += 1;
@@ -165,18 +176,9 @@ fn run_with_config(
             Some(_) | None => None,
         };
         match rule {
-            // The port hook only runs for a file that would otherwise fail.
             Some(rule) => {
-                // The hook is configured at the merge base but would run from
-                // this change's tree: a change that edits what the hook runs
-                // could make it pass, so such a change is never exempted.
-                let ported = config.port_hook.as_deref().is_some_and(|hook| {
-                    !hook_edited(hook, &touched) && hook_passes(cwd, hook, &file.path)
-                });
-                if !ported {
-                    let reason = exception.map(|item| item.reason.clone());
-                    findings.push((file, rule, reason));
-                }
+                let reason = exception.map(|item| item.reason.clone());
+                findings.push((file, rule, reason));
             }
             None if file.base_lines > limit && file.head_lines < file.base_lines => {
                 hints.push(format!(
@@ -269,12 +271,29 @@ fn matches_patterns(path: &str, include: &[Pattern], exclude: &[Pattern]) -> boo
 }
 
 /// The non-deleted, non-submodule paths changed since `base`, renames mapped to their source.
-fn changed_files(cwd: &Path, base: &str) -> Result<Vec<ChangedFile>, String> {
-    let output = git(cwd, &["diff", "--raw", "-z", "-M", base, "HEAD", "--"])?;
-    let mut fields = output.split('\0').filter(|field| !field.is_empty());
+fn changed_files(cwd: &Path, base: &str, head: &str) -> Result<Vec<ChangedFile>, String> {
+    // `--no-relative` makes the listing repository-wide whatever `diff.relative`
+    // says, and paths stay the root-relative names every blob read uses.
+    let output = git_raw(
+        cwd,
+        &[
+            "diff",
+            "--raw",
+            "-z",
+            "-M",
+            "--no-relative",
+            base,
+            head,
+            "--",
+        ],
+    )?;
+    let mut fields = output
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty());
     let mut files = Vec::new();
     while let Some(meta) = fields.next() {
         // ":<old mode> <new mode> <old sha> <new sha> <status>"
+        let meta = String::from_utf8_lossy(meta);
         let parts = meta.trim_start_matches(':').split(' ').collect::<Vec<_>>();
         let (old_mode, new_mode, status) = match parts.as_slice() {
             [old_mode, new_mode, _, _, status] => (*old_mode, *new_mode, *status),
@@ -289,7 +308,13 @@ fn changed_files(cwd: &Path, base: &str) -> Result<Vec<ChangedFile>, String> {
                 .next()
                 .ok_or_else(|| "git returned an incomplete rename record".to_owned())?;
             // A rename keeps its size history; a copy is a new file.
-            (status.starts_with('R').then(|| first.to_owned()), to)
+            (
+                status
+                    .starts_with('R')
+                    .then(|| utf8_path(first))
+                    .transpose()?,
+                to,
+            )
         } else {
             (None, first)
         };
@@ -297,12 +322,24 @@ fn changed_files(cwd: &Path, base: &str) -> Result<Vec<ChangedFile>, String> {
             continue;
         }
         files.push(ChangedFile {
-            path: path.to_owned(),
+            path: utf8_path(path)?,
             source,
             base_gitlink: old_mode == "160000",
         });
     }
     Ok(files)
+}
+
+/// `bytes` as a path, or an error: a path that is not valid UTF-8 cannot be
+/// matched, excluded or read back by name without collapsing distinct Git paths
+/// into one lossy string, so the gate refuses it before any decision.
+fn utf8_path(bytes: &[u8]) -> Result<String, String> {
+    String::from_utf8(bytes.to_vec()).map_err(|_| {
+        format!(
+            "refusing a path that is not valid UTF-8: {:?}",
+            String::from_utf8_lossy(bytes)
+        )
+    })
 }
 
 /// The blob at `rev:path` as stored, or empty when the path is absent at `rev`.
@@ -354,6 +391,10 @@ fn line_count(bytes: &[u8]) -> usize {
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    git_raw(cwd, args).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn git_raw(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = Command::new("git")
         .args(args)
         .current_dir(cwd)
@@ -362,62 +403,7 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// Every path the change touches (added, modified, deleted, and both sides of
-/// a rename), repository-relative.
-fn touched_paths(cwd: &Path, base: &str) -> Result<Vec<String>, String> {
-    let output = git(
-        cwd,
-        &[
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            base,
-            "HEAD",
-            "--",
-        ],
-    )?;
-    Ok(output
-        .split('\0')
-        .filter(|path| !path.is_empty())
-        .map(str::to_owned)
-        .collect())
-}
-
-/// Whether the change edits a file or directory the hook command names.
-///
-/// The command is read from the merge base but runs against this change's
-/// tree, so a change that rewrites the script it names (or anything under a
-/// directory it names) controls the answer. Words that are not paths never
-/// match a touched path.
-fn hook_edited(hook: &str, touched: &[String]) -> bool {
-    hook.split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')'))
-        .map(|word| word.trim_matches(['\'', '"']).trim_start_matches("./"))
-        .filter(|word| !word.is_empty() && !matches!(*word, "." | ".."))
-        .any(|word| {
-            let dir = format!("{}/", word.trim_end_matches('/'));
-            touched
-                .iter()
-                .any(|path| path == word || path.starts_with(&dir))
-        })
-}
-
-fn hook_passes(cwd: &Path, hook: &str, path: &str) -> bool {
-    #[cfg(windows)]
-    let mut command = Command::new("cmd");
-    #[cfg(not(windows))]
-    let mut command = Command::new("sh");
-    #[cfg(windows)]
-    command.args(["/C", hook, path]);
-    #[cfg(not(windows))]
-    command.args(["-c", hook, "size-ratchet-port-hook", path]);
-    command
-        .current_dir(cwd)
-        .status()
-        .is_ok_and(|status| status.success())
+    Ok(output.stdout)
 }
 
 #[cfg(test)]
@@ -454,8 +440,9 @@ mod tests {
 
     fn check(dir: &Path, config: &str) -> (u8, String) {
         let mut output = Vec::new();
-        let fork = super::merge_base(dir, "base").unwrap();
-        let code = super::run_with_config(dir, &fork, Some(config), false, &mut output).unwrap();
+        let (fork, head) = super::revisions(dir, "base").unwrap();
+        let code =
+            super::run_with_config(dir, &fork, &head, Some(config), false, &mut output).unwrap();
         (code, String::from_utf8(output).unwrap())
     }
 
@@ -480,7 +467,8 @@ mod tests {
         assert_eq!(code, 0);
         assert!(output.contains("lower its exception ceiling"));
         let mut bytes = Vec::new();
-        let code = super::run_with_config(dir.path(), "HEAD", Some(limit), false, &mut bytes);
+        let code =
+            super::run_with_config(dir.path(), "HEAD", "HEAD", Some(limit), false, &mut bytes);
         assert_eq!(code.unwrap(), 0);
         assert!(
             String::from_utf8(bytes)
@@ -490,17 +478,14 @@ mod tests {
     }
 
     #[test]
-    fn excludes_exceptions_and_port_hook_pass_only() {
+    fn excludes_and_exceptions_pass_only_what_they_name() {
         let dir = scenario(
             &[("fixture.txt", text(1)), ("ported.txt", text(1))],
             &[("fixture.txt", text(1001)), ("ported.txt", text(1001))],
         );
         let config = "[size_ratchet]\nlimit = 1000\nexclude = [\"fixture.txt\"]\nexceptions = [{ path = \"ported.txt\", max_loc = 1001, reason = \"mirror\" }]\n";
         assert_eq!(check(dir.path(), config).0, 0);
-        let hook =
-            |command: &str| format!("[size_ratchet]\nlimit = 1000\nport_hook = \"{command}\"\n");
-        assert_eq!(check(dir.path(), &hook("exit 0")).0, 0);
-        let (code, output) = check(dir.path(), &hook("exit 1"));
+        let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
         assert_eq!(code, 1);
         assert!(output.contains("ported.txt"));
     }
@@ -560,30 +545,13 @@ mod tests {
     #[test]
     fn json_output_stays_one_document_and_carries_hints() {
         let dir = scenario(&[("file.txt", text(1100))], &[("file.txt", text(1050))]);
-        let fork = super::merge_base(dir.path(), "base").unwrap();
+        let (fork, head) = super::revisions(dir.path(), "base").unwrap();
         let mut bytes = Vec::new();
         let config = Some("[size_ratchet]\nlimit = 1000\n");
-        super::run_with_config(dir.path(), &fork, config, true, &mut bytes).unwrap();
+        super::run_with_config(dir.path(), &fork, &head, config, true, &mut bytes).unwrap();
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).expect("the output is a single JSON document");
         assert!(value["hints"][0].as_str().unwrap().contains("file.txt"));
-    }
-
-    #[test]
-    fn port_hook_runs_only_for_files_that_would_fail() {
-        let dir = scenario(
-            &[("small.txt", text(1)), ("large.txt", text(1))],
-            &[("small.txt", b"b\n".to_vec()), ("large.txt", text(1001))],
-        );
-        let log = dir.path().join("hook.log");
-        let config = format!(
-            "[size_ratchet]\nlimit = 1000\nport_hook = \"echo $0 $1 >> {} ; exit 0\"\n",
-            log.display()
-        );
-        assert_eq!(check(dir.path(), &config).0, 0);
-        let calls = fs::read_to_string(&log).unwrap();
-        assert!(calls.contains("large.txt"));
-        assert!(!calls.contains("small.txt"));
     }
 
     #[test]
@@ -680,40 +648,74 @@ mod tests {
     }
 
     const CONFIG_FILE: &str = ".shipyard/config.toml";
-    const HOOK: &str = "[size_ratchet]\nlimit = 1000\nport_hook = \"sh tools/verify.sh\"\n";
-
-    /// 2252-r2-f1: the hook is configured at the merge base but runs from the
-    /// change's tree, so editing the script it names must not exempt a file.
+    /// 2252-r2-f1 and r3-f1: a hook runs code the change can influence, so the
+    /// gate refuses a configuration that sets one.
     #[test]
-    fn a_change_cannot_edit_the_port_hook_to_exempt_itself() {
-        let planted = scenario(
-            &[
-                ("tools/verify.sh", b"exit 1\n".to_vec()),
-                ("big.txt", text(1)),
-            ],
-            &[
-                ("tools/verify.sh", b"exit 0\n".to_vec()),
-                ("big.txt", text(1500)),
-            ],
-        );
-        let (code, output) = check(planted.path(), HOOK);
+    fn a_configured_port_hook_is_refused() {
+        let dir = scenario(&[("big.txt", text(1))], &[("big.txt", text(1500))]);
+        let (fork, head) = super::revisions(dir.path(), "base").unwrap();
+        let config = Some("[size_ratchet]\nlimit = 1000\nport_hook = \"exit 0\"\n");
+        let error =
+            super::run_with_config(dir.path(), &fork, &head, config, false, &mut Vec::new())
+                .unwrap_err();
+        assert!(error.contains("port_hook"), "{error}");
+        assert!(error.contains("no longer supported"), "{error}");
+    }
+
+    /// 2252-r3-f2: a binary replaced by a large text file is measured with an
+    /// empty baseline.
+    #[test]
+    fn a_binary_replaced_by_oversized_text_is_measured_as_new() {
+        let dir = scenario(&[("b.dat", vec![0u8, 1, 2])], &[("b.dat", text(1500))]);
+        let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
         assert_eq!(code, 1, "{output}");
-        let untouched = scenario(
+        assert!(
+            output.contains("b.dat base=0 head=1500 rule=crossed limit"),
+            "{output}"
+        );
+    }
+
+    /// 2252-r3-f3: two Git paths that read the same once decoded lossily are
+    /// refused, not merged into one.
+    #[cfg(unix)]
+    #[test]
+    fn paths_that_are_not_utf8_are_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = scenario(&[("a.txt", text(1))], &[]);
+        for name in [&b"p\xff.txt"[..], &b"p\xfe.txt"[..]] {
+            let blob = Command::new("git")
+                .args(["hash-object", "-w", "a.txt"])
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            let sha = String::from_utf8(blob.stdout).unwrap();
+            let mut spec = format!("100644,{},", sha.trim()).into_bytes();
+            spec.extend_from_slice(name);
+            assert!(
+                Command::new("git")
+                    .args(["update-index", "--add", "--cacheinfo"])
+                    .arg(std::ffi::OsStr::from_bytes(&spec))
+                    .current_dir(dir.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        // `git add .` would drop index entries with no file on disk.
+        git(
+            dir.path(),
             &[
-                ("tools/verify.sh", b"exit 0\n".to_vec()),
-                ("big.txt", text(1)),
+                "commit",
+                "-qm",
+                "two paths that collapse to one lossy string",
             ],
-            &[("big.txt", text(1500))],
         );
-        assert_eq!(
-            check(untouched.path(), HOOK).0,
-            0,
-            "an untouched hook still exempts"
-        );
-        let touched = vec!["tools/verify.sh".to_owned(), "lib/util/x.py".to_owned()];
-        assert!(super::hook_edited("a && sh ./tools/verify.sh", &touched));
-        assert!(super::hook_edited("python3 './lib/util' x", &touched));
-        assert!(!super::hook_edited("exit 0 tools/verify.sh.bak", &touched));
+        let (fork, head) = super::revisions(dir.path(), "base").unwrap();
+        let config = Some("[size_ratchet]\nlimit = 1000\n");
+        let error =
+            super::run_with_config(dir.path(), &fork, &head, config, false, &mut Vec::new())
+                .unwrap_err();
+        assert!(error.contains("not valid UTF-8"), "{error}");
     }
 
     /// 2252-r2-f2: a submodule replaced by a file keeps old mode 160000.
@@ -802,9 +804,10 @@ mod tests {
     #[test]
     fn json_without_the_table_prints_the_structured_opt_out() {
         let dir = scenario(&[("a.txt", text(1))], &[("a.txt", text(1500))]);
-        let fork = super::merge_base(dir.path(), "base").unwrap();
+        let (fork, head) = super::revisions(dir.path(), "base").unwrap();
         let mut bytes = Vec::new();
-        let code = super::run_with_config(dir.path(), &fork, None, true, &mut bytes).unwrap();
+        let code =
+            super::run_with_config(dir.path(), &fork, &head, None, true, &mut bytes).unwrap();
         assert_eq!(code, 0);
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).expect("the opt-out is one JSON document");
@@ -870,16 +873,22 @@ mod tests {
 
     #[test]
     fn running_from_a_subdirectory_checks_the_same_files() {
-        let dir = repo();
-        write_config(dir.path(), "[size_ratchet]\nlimit = 1000\n");
-        fs::create_dir_all(dir.path().join("sub")).unwrap();
-        fs::write(dir.path().join("sub/a.txt"), "a\n").unwrap();
-        commit(dir.path(), "base");
-        git(dir.path(), &["branch", "base"]);
-        fs::write(dir.path().join("sub/a.txt"), big(1500)).unwrap();
-        commit(dir.path(), "cross");
+        let config = b"[size_ratchet]\nlimit = 1000\n".to_vec();
+        let dir = scenario(
+            &[
+                (CONFIG_FILE, config),
+                ("sub/a.txt", text(1)),
+                ("out.txt", text(1)),
+            ],
+            &[("sub/a.txt", text(1500)), ("out.txt", text(1500))],
+        );
+        // A relative diff would list only `a.txt`, under the invocation directory.
+        git(dir.path(), &["config", "diff.relative", "true"]);
         let mut out = Vec::new();
         let code = run(&dir.path().join("sub"), "base", false, &mut out).unwrap();
-        assert_eq!(code, 1, "{}", String::from_utf8_lossy(&out));
+        let output = String::from_utf8_lossy(&out);
+        assert_eq!(code, 1, "{output}");
+        assert!(output.contains("out.txt base=1 head=1500"), "{output}");
+        assert!(output.contains("sub/a.txt base=1 head=1500"), "{output}");
     }
 }
