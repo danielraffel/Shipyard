@@ -284,11 +284,20 @@ pub(crate) fn summary_token(results: &[RepoInvariant]) -> String {
 /// When the fleet list cannot be read or the report cannot be written.
 pub(crate) fn command<W: Write>(
     args: &CloneArgs,
-    gh: Result<Command, String>,
+    gh: impl FnOnce(&str) -> Result<Command, String>,
     json: bool,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
     let mut results = check(args).map_err(|error| CliFailure::new(2, error))?;
+    // The preflight needs a token, and a token comes from a repository: the
+    // first fleet row, never this process's working directory.
+    let first = std::fs::read_to_string(&args.fleet_repos)
+        .ok()
+        .and_then(|text| fleet_repos(&text).into_iter().next());
+    let gh = first.map_or_else(
+        || Err("the fleet list names no repository to resolve the guard token for".to_owned()),
+        |repo| gh(&repo),
+    );
     let carry = match gh {
         Ok(command) => crate::queue_arm_gate::carry_environment_check(&command).map_or_else(
             |error| Invariant::fails("carry_env", error, "fix the steward's gh guard environment"),

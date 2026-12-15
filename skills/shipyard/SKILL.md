@@ -2498,6 +2498,9 @@ when nothing executable is found. `shipyard runner steward-invariants` reports
 a `carry_env` row that runs the bundled guard's `--self-test carry-env`
 preflight, so a steward whose gh cannot reach the credential mirror shows up as
 a failed invariant instead of a silent refusal on every pass.
+The probe resolves its `token_command` placeholder from the first repository in
+the fleet list, never from the working directory: the tick runs from a directory
+with no GitHub remote, where the placeholder has nothing to resolve from.
 
 Machine-global `token_command[0]` must name the stable public `ghapp`
 trampoline, not a path inside `auth-generations`. To repair a v0.137-era direct
