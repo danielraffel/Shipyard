@@ -1236,9 +1236,11 @@ Every merge carry a landing accepts is logged to `carries.jsonl` with its
 verdict id and both merge bases. Read-only evaluations (`dry_run`: the
 `review-verdict` status) never append a row.
 
-The Rust twin, `head_approval::mirror::merge_base_refusal`, matches the guard:
-- it reads the base tip's first-parent history, with the same pins,
-  steering files and exact config keys.
+The Rust twin, `head_approval::mirror::merge_base_refusal`, matches the guard's
+base-tip anchor and mirror hardening: it reads the base tip's first-parent
+history, with the same pins, steering files and exact config keys. It does not
+yet read or require a review base, so on a merge-queue base a Rust carry rests
+on the first-parent checks alone until that lands.
 
 ## A required check bound to Actions is not bound to a workflow
 
