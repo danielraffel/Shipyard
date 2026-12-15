@@ -761,6 +761,87 @@ def refresh_head_check(guard: ModuleType, repo: str, head: str) -> None:
     print(f"review-verdict: re-ran run {newest['id']} so the check on {head} follows the verdict")
 
 
+class Judgement(NamedTuple):
+    """The status one head gets: what to post and why."""
+
+    state: str
+    text: str
+    allowed: bool
+    awaiting: bool
+    decisions: list[tuple[int, Decision]]
+    # The head itself (or the head its approval carries from) is held.
+    own_held: bool
+
+
+def judge(guard: ModuleType, repo: str, number: int | None, head: str,
+          targets: list[tuple[int, str]], event_name: str, event: dict[str, Any],
+          removed: list[str] | None = None) -> Judgement:
+    """The status ``head`` gets for every pull request in ``targets``.
+
+    ``removed`` is the counted HOLDs naming ``head`` that some record other
+    than the head's comments still carries (``removed_holds``); ``None``
+    reads them from this event's own payload. ``run`` decides here, and so
+    does any caller that posts this status without a workflow event, so the
+    two cannot drift."""
+    decisions = [(n, decide(guard, repo, n, target_head))
+                 for n, target_head in targets]
+    refused = [(n, d) for n, d in decisions if not d.allowed]
+    allowed = not refused
+    # Waiting is not failing: pending only when every refusal is "no counted
+    # verdict yet". A counted HOLD, an unreadable review or any other refusal
+    # on any pull request sharing the head is a failure.
+    awaiting = bool(refused) and all(d.awaiting for _, d in refused)
+    shared = (f" (judged for PRs {', '.join(f'#{n}' for n, _ in decisions)} on this head)"
+              if len(decisions) > 1 else "")
+    if allowed:
+        state, text = "success", describe(True, decisions[0][1].message + shared)
+    elif awaiting:
+        state = "pending"
+        text = awaiting_description(
+            head, [code for _, d in refused for code in d.excluded],
+            admission=all(d.cause == "admission_missing" for _, d in refused),
+            items=all(d.cause == "review_items_pending" for _, d in refused),
+            unaccepted=unaccepted_items(refused))
+    else:
+        # In a merge group the head's own refusal describes the head; another
+        # member's refusal does not belong on it.
+        hard = next((d for n, d in refused if not d.awaiting and n == number),
+                    next(d for _, d in refused if not d.awaiting))
+        state, text = "failure", describe(False, hard.message + shared)
+    own_held = False
+    if state != "failure":
+        # A HOLD deleted or edited away still holds: from this event's own
+        # payload, else from a failure this job posted on the head before.
+        # A numberless event (a fork's ``workflow_run``, a ``check_run``)
+        # still reads the head's status history; only the payload check
+        # needs a pull request number.
+        if removed is None:
+            removed = (removed_holds(guard, repo, number, head, event_name, event)
+                       if number is not None else [])
+        held = (f"{HOLD_PREFIX}{head[:12]} was removed after it was posted "
+                f"({removed[0]}); it still holds") if removed else held_in_history(
+                    guard, repo, head)
+        # A held head's approval never carries: with the HOLD comment deleted,
+        # a merge of the base would otherwise carry it to this head.
+        for source in sorted({d.carried_from for _, d in decisions if d.carried_from}):
+            if held is not None:
+                break
+            source_held = held_in_history(guard, repo, source)
+            if source_held is not None:
+                held = (f"{HOLD_PREFIX}{head[:12]}'s approval is carried from held head "
+                        f"{source[:12]} ({source_held})")
+        own_held = held is not None
+        # A queue commit carries every member ahead of the matched one, so a
+        # HOLD deleted from any of them still holds the whole group.
+        if held is None and event_name in QUEUE_EVENTS:
+            held = held_member(guard, repo, targets, head)
+        if held is not None:
+            state, allowed, awaiting = "failure", False, False
+            text = held if len(held) <= DESCRIPTION_LIMIT else held[: DESCRIPTION_LIMIT - 1] + "…"
+            print(f"review-verdict: head {head} stays held: {held}")
+    return Judgement(state, text, allowed, awaiting, decisions, own_held)
+
+
 def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) -> int:
     """Post the status; exit 0 only when ``head`` is allowed (or nothing to
     judge). On the event whose check run sits on the head, a refusal is exit 1,
@@ -824,61 +905,10 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
             print(f"review-verdict: no open pull request has head {head}; nothing to post")
             return 0
         targets = [(n, head) for n in sorted(numbers)]
-    decisions = [(n, decide(guard, repo, n, target_head))
-                 for n, target_head in targets]
-    refused = [(n, d) for n, d in decisions if not d.allowed]
-    allowed = not refused
-    # Waiting is not failing: pending only when every refusal is "no counted
-    # verdict yet". A counted HOLD, an unreadable review or any other refusal
-    # on any pull request sharing the head is a failure.
-    awaiting = bool(refused) and all(d.awaiting for _, d in refused)
-    shared = (f" (judged for PRs {', '.join(f'#{n}' for n, _ in decisions)} on this head)"
-              if len(decisions) > 1 else "")
-    if allowed:
-        state, text = "success", describe(True, decisions[0][1].message + shared)
-    elif awaiting:
-        state = "pending"
-        text = awaiting_description(
-            head, [code for _, d in refused for code in d.excluded],
-            admission=all(d.cause == "admission_missing" for _, d in refused),
-            items=all(d.cause == "review_items_pending" for _, d in refused),
-            unaccepted=unaccepted_items(refused))
-    else:
-        # In a merge group the head's own refusal describes the head; another
-        # member's refusal does not belong on it.
-        hard = next((d for n, d in refused if not d.awaiting and n == number),
-                    next(d for _, d in refused if not d.awaiting))
-        state, text = "failure", describe(False, hard.message + shared)
-    own_held = False
-    if state != "failure":
-        # A HOLD deleted or edited away still holds: from this event's own
-        # payload, else from a failure this job posted on the head before.
-        # A numberless event (a fork's ``workflow_run``, a ``check_run``)
-        # still reads the head's status history; only the payload check
-        # needs a pull request number.
-        removed = (removed_holds(guard, repo, number, head, event_name, event)
-                   if number is not None else [])
-        held = (f"{HOLD_PREFIX}{head[:12]} was removed after it was posted "
-                f"({removed[0]}); it still holds") if removed else held_in_history(
-                    guard, repo, head)
-        # A held head's approval never carries: with the HOLD comment deleted,
-        # a merge of the base would otherwise carry it to this head.
-        for source in sorted({d.carried_from for _, d in decisions if d.carried_from}):
-            if held is not None:
-                break
-            source_held = held_in_history(guard, repo, source)
-            if source_held is not None:
-                held = (f"{HOLD_PREFIX}{head[:12]}'s approval is carried from held head "
-                        f"{source[:12]} ({source_held})")
-        own_held = held is not None
-        # A queue commit carries every member ahead of the matched one, so a
-        # HOLD deleted from any of them still holds the whole group.
-        if held is None and event_name in QUEUE_EVENTS:
-            held = held_member(guard, repo, targets, head)
-        if held is not None:
-            state, allowed, awaiting = "failure", False, False
-            text = held if len(held) <= DESCRIPTION_LIMIT else held[: DESCRIPTION_LIMIT - 1] + "…"
-            print(f"review-verdict: head {head} stays held: {held}")
+    verdict = judge(guard, repo, number, head, targets, event_name, event)
+    state, text, allowed, awaiting = (verdict.state, verdict.text, verdict.allowed,
+                                      verdict.awaiting)
+    decisions, own_held = verdict.decisions, verdict.own_held
     arguments = [
         "api", "-X", "POST", f"repos/{repo}/statuses/{head}",
         "-f", f"state={state}",
