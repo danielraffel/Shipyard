@@ -362,6 +362,119 @@ mod tests {
         assert_eq!(report["regressed"][0]["id"], "regressed");
     }
 
+    fn raised(id: &str, last_seen: &str) -> String {
+        format!(
+            "{{\"id\":\"{id}\",\"event\":\"raised\",\"signature\":\"x\",\"at\":\"2026-12-15T00:00:00Z\",\"first_seen\":\"2026-12-15T00:00:00Z\",\"last_seen\":\"{last_seen}\"}}\n"
+        )
+    }
+
+    fn ended(event: &str) -> String {
+        format!(
+            "{{\"id\":\"{event}\",\"event\":\"{event}\",\"signature\":\"x\",\"at\":\"2026-12-15T00:00:00Z\",\"first_seen\":\"2026-12-15T00:00:00Z\",\"last_seen\":\"2026-12-15T02:00:00Z\"}}\n"
+        )
+    }
+
+    fn ids(report: &Value, key: &str) -> Vec<String> {
+        report[key]
+            .as_array()
+            .expect("finding list")
+            .iter()
+            .map(|finding| finding["id"].as_str().expect("id").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_closed_row_seen_after_its_state_since_is_reopened() {
+        let alerts =
+            raised("again", "2026-12-15T01:00:00Z") + &raised("quiet", "2026-12-15T00:30:00Z");
+        let owners = format!(
+            "{HEADER}again\tC\towner\tclosed\t2026-12-15T00:45:00Z\te\nquiet\tC\towner\tclosed\t2026-12-15T00:45:00Z\te\n"
+        );
+        let (code, report) = run(&alerts, &owners, "2026-12-15T01:30:00Z");
+        assert_eq!(code, ExitCode::from(1));
+        assert_eq!(ids(&report, "reopened"), ["again"]);
+        assert_eq!(report["reopened"][0]["state"], "reopened");
+    }
+
+    #[test]
+    fn a_row_without_a_real_owner_or_needing_triage_is_ownerless() {
+        let alerts = ["blank", "unassigned", "none", "triage", "owned", "shut"]
+            .iter()
+            .map(|id| raised(id, "2026-12-15T00:00:00Z"))
+            .collect::<String>();
+        let owners = format!(
+            "{HEADER}blank\tC\t\topen\t2026-12-15T00:00:00Z\te\n\
+             unassigned\tC\tUnassigned\topen\t2026-12-15T00:00:00Z\te\n\
+             none\tC\tNONE\topen\t2026-12-15T00:00:00Z\te\n\
+             triage\tC\tsomeone\tneeds-triage\t2026-12-15T00:00:00Z\te\n\
+             owned\tC\tsomeone\topen\t2026-12-15T00:00:00Z\te\n\
+             shut\tC\t\tclosed\t2026-12-15T00:00:00Z\te\n"
+        );
+        let (code, report) = run(&alerts, &owners, "2026-12-15T03:00:00Z");
+        assert_eq!(code, ExitCode::from(1));
+        assert_eq!(
+            ids(&report, "ownerless"),
+            ["blank", "none", "triage", "unassigned"]
+        );
+        assert!(ids(&report, "reopened").is_empty());
+    }
+
+    #[test]
+    fn a_cleared_or_retracted_alert_with_a_ledger_row_is_skipped() {
+        let alerts = ended("cleared") + &ended("retracted");
+        let owners = format!(
+            "{HEADER}cleared\tC\t\tclosed\t2026-12-15T00:30:00Z\te\nretracted\tC\t\topen\t2026-12-15T00:30:00Z\te\n"
+        );
+        let (code, report) = run(&alerts, &owners, "2026-12-15T03:00:00Z");
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(ids(&report, "ownerless").is_empty());
+        assert!(ids(&report, "reopened").is_empty());
+    }
+
+    fn owner_ledger_error(owners: &str) -> String {
+        let temp = tempdir().expect("temporary fixture");
+        let alerts_path = temp.path().join("alerts.jsonl");
+        let owners_path = temp.path().join("owners.tsv");
+        std::fs::write(&alerts_path, raised("a", "2026-12-15T00:00:00Z")).expect("alerts fixture");
+        std::fs::write(&owners_path, owners).expect("owners fixture");
+        let mut output = Vec::new();
+        owners_command(
+            &alerts_path,
+            &owners_path,
+            Some("2026-12-15T01:00:00Z"),
+            60,
+            true,
+            &mut output,
+        )
+        .expect_err("a bad owner ledger must fail")
+        .message()
+        .to_owned()
+    }
+
+    #[test]
+    fn a_ledger_without_state_since_is_refused() {
+        let error =
+            owner_ledger_error("alert-id\tclass\towner\tstate\tevidence\na\tC\to\topen\te\n");
+        assert_eq!(error, "owner ledger missing state_since column");
+    }
+
+    #[test]
+    fn a_bad_state_since_timestamp_is_refused() {
+        let error = owner_ledger_error(&format!("{HEADER}a\tC\to\topen\tyesterday\te\n"));
+        assert!(
+            error.starts_with("invalid state_since timestamp"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_duplicate_ledger_id_is_refused() {
+        let error = owner_ledger_error(&format!(
+            "{HEADER}a\tC\to\topen\t2026-12-15T00:00:00Z\te\na\tC\to\topen\t2026-12-15T00:00:00Z\te\n"
+        ));
+        assert_eq!(error, "owner ledger line 3 duplicates alert-id a");
+    }
+
     #[test]
     fn malformed_input_is_reported() {
         let (code, report) = run(
