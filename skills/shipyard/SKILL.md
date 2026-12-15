@@ -7374,3 +7374,8 @@ with a finite exponential backoff. Authentication helper timeouts count as
 transport failures only when the helper reports a timeout. Empty merge-receipt
 stores produce an `empty` health record and a zero exit, so a fresh producer
 does not create a recurring launchd failure.
+
+# Test-cache trust judge and `test plan`
+
+`shipyard test plan` judges each unit's recorded results with `test_cache::trust::judge`: only a single-attempt pass from a clean tree, outside forks and pull-request runs, whose commit is an ancestor of `origin/main` and is under 24 hours old, counts. Flaky or conflicting history under one key refuses reuse. The command is shadow only (`decision` is always `run`); a class set to `enforce` is reported as `withheld`. Details: `docs/test-cache.md`.
+

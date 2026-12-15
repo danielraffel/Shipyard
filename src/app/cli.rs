@@ -2406,6 +2406,27 @@ pub(crate) enum TestCommand {
     Explain(TestExplainArgs),
     /// File what one keyed run produced in a result store (shadow: nothing is skipped).
     Record(TestRecordArgs),
+    /// Report what each unit's stored results would let a run skip (shadow: nothing is skipped).
+    Plan(TestPlanArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct TestPlanArgs {
+    /// Neutral JSON manifest of observed test commands.
+    #[arg(long)]
+    pub(crate) units: PathBuf,
+    /// Directory holding declared build artifacts.
+    #[arg(long, default_value = "build")]
+    pub(crate) build_root: PathBuf,
+    /// Result store directory.
+    #[arg(long)]
+    pub(crate) store: PathBuf,
+    /// Plan only these units (default: every declared unit).
+    #[arg(long = "unit")]
+    pub(crate) only: Vec<String>,
+    /// Oldest result a plan may count, in hours.
+    #[arg(long, default_value_t = 24)]
+    pub(crate) max_age_hours: u64,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
