@@ -36,7 +36,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Any, Iterator
@@ -102,6 +101,7 @@ def absolute(table: dict[str, Any], key: str) -> pathlib.Path:
 
 def load_config(path: pathlib.Path) -> Config:
     """``[review_verdict_poster]`` from ``path``; refuses anything unexpected."""
+    import tomllib  # 3.11+, as the rule itself needs
     try:
         table = tomllib.loads(path.read_text(encoding="utf-8")).get(TABLE)
     except (OSError, tomllib.TOMLDecodeError) as error:
