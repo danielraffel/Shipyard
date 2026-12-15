@@ -71,6 +71,61 @@ fn a_green_head_nobody_reviewed_is_no_verdict_since_its_checks_went_green() {
     assert_eq!(hint, SinceHint::Known);
 }
 
+/// What the arm guard prints for a head whose only approval, of an earlier
+/// head, does not carry (the pulp#13731 shape).
+const GUARD_NO_VERDICT: &str = "queue-arm-guard: refusing to arm or merge an unreviewed head: \
+    PR #13731 (Generous-Corp/pulp): no reviewer verdict names head aaaaaaaaaaaa; it needs a \
+    comment whose last line is `verdict: APPROVE head:aaaaaaaaaaaa`. The approval of \
+    bbbbbbbbbbbb does not carry: the approval records no review base.\nqueue-arm-guard: fix: {}";
+
+fn row_with_error(pr: &ObservedPr, error: &str, approval: GateRead<'_>) -> (Stall, SinceHint) {
+    let policy = queue_policy();
+    let decision = classify_pr(&pr.fact, &policy, &BTreeMap::new());
+    classify(
+        &RowFacts {
+            pr: &pr.fact,
+            decision: &decision,
+            mutation: Some("waiting_head_approval"),
+            error: Some(error),
+            approval,
+            enqueued_at: None,
+            ejection: None,
+        },
+        &policy,
+    )
+}
+
+/// pulp#13731: the `review-verdict` check was green on a carried approval the
+/// guard refuses, the gate read admitted the head, and the row read `ready`
+/// ("nothing to do") while the guard refused every pass.
+#[test]
+fn a_head_the_gate_admits_but_the_guard_finds_no_verdict_for_needs_review() {
+    let pr = pr_with(13731, &[], "CLEAN", &green_rollup());
+    let (blocked, _) = row_with_error(&pr, GUARD_NO_VERDICT, GateRead::Admits);
+    assert_eq!(blocked.blocked_on, "no_verdict");
+    assert_eq!(
+        crate::merge_steward::dwell::state_for_token(&blocked.blocked_on, "review-verdict"),
+        Some(crate::merge_steward::dwell::DwellState::NeedsReview)
+    );
+    assert!(
+        blocked
+            .blocked_detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("no reviewer verdict names head aaaaaaaaaaaa")),
+        "{blocked:?}"
+    );
+}
+
+/// A guard refusal that is not about a missing verdict leaves the admitted
+/// head's reading alone.
+#[test]
+fn an_admitted_head_with_another_guard_refusal_is_not_read_as_unreviewed() {
+    let pr = pr_with(13732, &[], "CLEAN", &green_rollup());
+    let other = "queue-arm-guard: refusing the queue mutation: cannot read the queue";
+    let (blocked, _) = row_with_error(&pr, other, GateRead::Admits);
+    assert_eq!(blocked.blocked_on, "ready");
+}
+
 #[test]
 fn a_held_head_names_holder_and_comment() {
     let pr = pr_with(2, &[], "CLEAN", &green_rollup());

@@ -616,6 +616,29 @@ fn ranking_puts_stack_bases_then_approved_green_pending_and_review_and_names_one
     );
 }
 
+/// pulp#13731: every check green, including `review-verdict`, yet the guard
+/// found no verdict naming the head. It ranks as needing review, and the fleet
+/// row is not approved-green.
+#[test]
+fn a_green_approval_check_does_not_rank_a_head_waiting_on_a_verdict_approved_green() {
+    let temp = tempfile::tempdir().unwrap();
+    let prs = vec![pr(13731, Some("SUCCESS"), Some("SUCCESS"), &[])];
+    let reports = vec![report(13731, "no_verdict", Some(3))];
+    let pass = pass(&temp, prs, reports);
+    let mut ledger = established();
+    let report = pass.run(&mut ledger, &FakeActs::default());
+    let tiers: Vec<Tier> = report.next_to_admit.iter().map(|row| row.tier).collect();
+    assert_eq!(tiers, vec![Tier::GreenNeedsReview]);
+    assert!(
+        report
+            .fleet_rows
+            .iter()
+            .all(|row| row["approved_green"] == json!(false)),
+        "{:?}",
+        report.fleet_rows
+    );
+}
+
 #[test]
 fn the_next_pass_evaluates_overstayed_then_ranked_candidates_first() {
     let prs: Vec<ObservedPr> = (1..=4)
