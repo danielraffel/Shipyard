@@ -349,6 +349,66 @@ class StewardTickArchiveTests(unittest.TestCase):
         self.run_tick(SHIPYARD_STEWARD_COLD="off")
         self.assertEqual(self.visited(), ["acme/pulp", "acme/a", "acme/b", "acme/c"])
 
+    def parallel_stub(self, offers_flag):
+        """A steward stub that logs start/end and its --scoped-lock argument."""
+        self.events = self.home / "events"
+        self.events.write_text("")
+        help_text = "--scoped-lock" if offers_flag else "--apply"
+        stub = self.home / ".local" / "bin" / "shipyard"
+        stub.write_text(
+            "#!/bin/bash\n"
+            "if [ \"$1\" = --version ]; then echo 'shipyard 1.0'; exit 0; fi\n"
+            f"if [ \"$*\" = 'runner steward --help' ]; then echo '{help_text}'; exit 0; fi\n"
+            "if [ \"$1 $2\" = 'runner steward' ]; then\n"
+            "  scoped=no; for a in \"$@\"; do [ \"$a\" = --scoped-lock ] && scoped=yes; done\n"
+            f"  echo \"start $4 scoped=$scoped\" >> '{self.events}'\n"
+            "  sleep 1\n"
+            f"  echo \"end $4\" >> '{self.events}'\n"
+            "fi\n"
+            "printf '%s\\n' '{\"repos\":[]}'\n"
+        )
+        stub.chmod(0o755)
+
+    def max_concurrent(self):
+        running = peak = 0
+        for line in self.events.read_text().splitlines():
+            running += 1 if line.startswith("start") else -1
+            peak = max(peak, running)
+        return peak
+
+    def test_the_tick_is_sequential_unless_parallel_is_on(self):
+        self.cadence_fleet(["a", "b", "c"], [], cold_listed=False)
+        self.parallel_stub(offers_flag=True)
+        self.assertEqual(self.run_tick().returncode, 0)
+        self.assertEqual(self.max_concurrent(), 1)
+        self.assertNotIn("scoped=yes", self.events.read_text())
+
+    def test_parallel_runs_two_scoped_passes_at_once(self):
+        self.cadence_fleet(["a", "b", "c", "d"], [], cold_listed=False)
+        self.parallel_stub(offers_flag=True)
+        result = self.run_tick(SHIPYARD_STEWARD_PARALLEL="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.max_concurrent(), 2)
+        events = self.events.read_text()
+        self.assertEqual(events.count("scoped=yes"), 4)
+        self.assertEqual(events.count("end acme/"), 4)
+        self.assertIn("parallel=on jobs=2", (self.log_dir / "summary.log").read_text())
+
+    def test_parallel_jobs_are_capped_at_three(self):
+        self.cadence_fleet(["a", "b", "c", "d", "e"], [], cold_listed=False)
+        self.parallel_stub(offers_flag=True)
+        self.run_tick(SHIPYARD_STEWARD_PARALLEL="1", SHIPYARD_STEWARD_PARALLEL_JOBS="9")
+        self.assertEqual(self.max_concurrent(), 3)
+
+    def test_parallel_stays_sequential_on_a_binary_without_scoped_lock(self):
+        self.cadence_fleet(["a", "b", "c"], [], cold_listed=False)
+        self.parallel_stub(offers_flag=False)
+        self.run_tick(SHIPYARD_STEWARD_PARALLEL="1")
+        self.assertEqual(self.max_concurrent(), 1)
+        self.assertNotIn("scoped=yes", self.events.read_text())
+        self.assertIn("parallel=off reason=binary_lacks_scoped_lock",
+                      (self.log_dir / "summary.log").read_text())
+
     def test_a_read_error_is_read_deferred_not_a_refusal(self):
         self.steward_prints([self.POLICY, self.READ], rc=1)
         self.run_tick()

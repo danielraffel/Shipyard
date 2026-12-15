@@ -193,7 +193,7 @@ steward_one() {
     return 0
   fi
   local t0=$SECONDS
-  (cd "$dir" && timeout 840 "$steward_bin" runner steward --repo "$repo" --base main --arm-unqueued --apply --json --pass-budget-secs 600 ${invariant_args[@]+"${invariant_args[@]}"}) >"$out" 2>"$out.err"
+  (cd "$dir" && timeout 840 "$steward_bin" runner steward --repo "$repo" --base main --arm-unqueued --apply --json --pass-budget-secs 600 ${scoped_args[@]+"${scoped_args[@]}"} ${invariant_args[@]+"${invariant_args[@]}"}) >"$out" 2>"$out.err"
   rc=$?
   local took=$((SECONDS - t0))
   # Three outcomes: a completed pass (rc 0, or rc 1 when it only refused some
@@ -309,16 +309,50 @@ if [ "$cold_total" -gt 0 ]; then
   echo "$stamp cadence hot=${#hot_repos[@]} cold_visited=${#cold_visit[@]} cold_deferred=$((cold_total - ${#cold_visit[@]}))" >> "$log_dir/summary.log"
 fi
 
-for repo in ${hot_repos[@]+"${hot_repos[@]}"} ${cold_visit[@]+"${cold_visit[@]}"}; do
-  [ -d "$clones/${repo#*/}/.git" ] || { echo "$stamp $repo missing config clone at $clones/${repo#*/}" >> "$log_dir/summary.log"; continue; }
-  # Sequential: every repo's pass takes the same steward state lock.
+# Parallel passes (default off): SHIPYARD_STEWARD_PARALLEL=1 runs up to
+# SHIPYARD_STEWARD_PARALLEL_JOBS (default 2, at most 3) single-repository
+# passes at once, each with --scoped-lock, which the installed binary must
+# offer: a binary without it keeps the sequential tick, since the tick can be
+# deployed before the binary. Passes of different repositories then merge
+# their saves into the one ledger (Shipyard docs: "Parallel passes").
+scoped_args=()
+parallel_jobs=1
+if [ "${SHIPYARD_STEWARD_PARALLEL:-0}" = 1 ]; then
+  if "$steward_bin" runner steward --help 2>/dev/null | grep -q -- '--scoped-lock'; then
+    scoped_args=(--scoped-lock)
+    parallel_jobs="${SHIPYARD_STEWARD_PARALLEL_JOBS:-2}"
+    case "$parallel_jobs" in ''|*[!0-9]*) parallel_jobs=2 ;; esac
+    [ "$parallel_jobs" -lt 1 ] && parallel_jobs=1
+    [ "$parallel_jobs" -gt 3 ] && parallel_jobs=3
+    echo "$stamp parallel=on jobs=$parallel_jobs" >> "$log_dir/summary.log"
+  else
+    echo "$stamp parallel=off reason=binary_lacks_scoped_lock" >> "$log_dir/summary.log"
+  fi
+fi
+
+visit_repo() {
+  local repo=$1
   steward_one "$repo"
   if [ -n "${cold_visit[*]-}" ] && printf '%s\n' "${cold_visit[@]}" | grep -qxF -- "$repo"; then
     mkdir -p "$cold_state" 2>/dev/null \
       && date +%s > "$cold_state/.${repo//\//_}.tmp" 2>/dev/null \
       && mv -f "$cold_state/.${repo//\//_}.tmp" "$cold_state/${repo//\//_}" 2>/dev/null || true
   fi
+}
+
+for repo in ${hot_repos[@]+"${hot_repos[@]}"} ${cold_visit[@]+"${cold_visit[@]}"}; do
+  [ -d "$clones/${repo#*/}/.git" ] || { echo "$stamp $repo missing config clone at $clones/${repo#*/}" >> "$log_dir/summary.log"; continue; }
+  if [ "$parallel_jobs" -gt 1 ]; then
+    # Each repository's pass holds its own lock, so up to $parallel_jobs run
+    # together. bash 3.2 has no `wait -n`: poll the running count.
+    while [ "$(jobs -r | wc -l | tr -d ' ')" -ge "$parallel_jobs" ]; do sleep 1; done
+    visit_repo "$repo" &
+  else
+    # Sequential: every repo's pass takes the same steward state lock.
+    visit_repo "$repo"
+  fi
 done
+wait
 
 # Optional fleet report publication. It is bounded and never fails the tick.
 if [ -n "${SHIPYARD_FLEET_REPORT_ISSUE:-}" ]; then

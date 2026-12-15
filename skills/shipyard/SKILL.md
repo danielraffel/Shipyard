@@ -1581,6 +1581,13 @@ time, and last push time when repository activity proves it. Use
 `claims_read` to distinguish unread comments from a successful read with
 an empty `live_claims` list.
 
+The m3 tick (`tools/steward-tick/shipyard-steward-tick.sh`) runs repositories one
+after another. `SHIPYARD_STEWARD_PARALLEL=1` (default off) runs up to
+`SHIPYARD_STEWARD_PARALLEL_JOBS` (default 2, cap 3) at once, each pass with
+`--scoped-lock`, and only when the installed binary's `runner steward --help`
+offers that flag; otherwise it logs `parallel=off reason=binary_lacks_scoped_lock`
+and stays sequential.
+
 When a pass exits 1 but a repository's `errors` is empty, read that
 repository's `exit_reasons`: one entry per cause (`repo_errors:N`,
 `pr_errors:#A,#B` for pull-request refusals such as an unapproved carried
