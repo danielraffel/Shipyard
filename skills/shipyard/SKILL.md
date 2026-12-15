@@ -7386,3 +7386,7 @@ with a finite exponential backoff. Authentication helper timeouts count as
 transport failures only when the helper reports a timeout. Empty merge-receipt
 stores produce an `empty` health record and a zero exit, so a fresh producer
 does not create a recurring launchd failure.
+
+# Test-cache result store and `test record`
+
+`shipyard test record <unit> --result pass|fail --attempts N --context branch|merge-group|pull-request` files one `shipyard-test-result/v1` record under `keys/<digest>/` in the store, keyed by the same digest `test explain` prints. The record carries a derived `flaky` flag (more than one attempt), the commit, `tree_clean` and `fork`, because a later judge decides reuse from those fields and never from the file's age or name. A unit that must run has no key and records nothing. The store is append-only; `--prune-days` removes only old records. Nothing reads the store to skip work yet. Details: `docs/test-cache.md`.
