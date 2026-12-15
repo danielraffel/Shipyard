@@ -6399,6 +6399,14 @@ def shipyard_nonce(purpose: str) -> bool:
 
 
 def main(args: list[str]) -> int:
+    if args == ["--self-test", "carry-env"]:
+        try:
+            gh = _mirror_gh()
+            _mirror_app_token(gh)
+        except _MirrorUnavailable as error:
+            print(f"queue-arm-guard: carry-env self-test failed: {error}", file=sys.stderr)
+            return 1
+        return 0
     if os.environ.get(REVIEW_ONLY_ENV) == "1":
         if shipyard_nonce("review-only"):
             return review_only(args)

@@ -161,6 +161,23 @@ fn the_review_only_run_drops_the_landings_authority() {
             .join(super::nonce_record_name(&nonce, super::NONCE_REVIEW_ONLY))
             .is_file()
     );
+    if let Some(program) = env_of(&guard, "GHAPP_REAL_GH") {
+        assert!(std::path::Path::new(&program).is_absolute(), "{program}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_bundled_guard_accepts_the_resolved_carry_environment() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("temp");
+    let gh = temp.path().join("gh");
+    std::fs::write(&gh, "#!/bin/sh\nprintf 'ghs_test\\n'\n").expect("gh");
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    let command = std::process::Command::new(&gh);
+    let ledger = temp.path().join(super::ARMS_LEDGER);
+    super::carry_environment_check(&command, &ledger).expect("carry environment");
 }
 
 /// The value `command` sets for `key`; `None` when unset or removed.

@@ -284,10 +284,26 @@ pub(crate) fn summary_token(results: &[RepoInvariant]) -> String {
 /// When the fleet list cannot be read or the report cannot be written.
 pub(crate) fn command<W: Write>(
     args: &CloneArgs,
+    gh: Result<Command, String>,
     json: bool,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
-    let results = check(args).map_err(|error| CliFailure::new(2, error))?;
+    let mut results = check(args).map_err(|error| CliFailure::new(2, error))?;
+    let carry = match gh {
+        Ok(command) => crate::queue_arm_gate::carry_environment_check(
+            &command,
+            &std::env::temp_dir().join(crate::queue_arm_gate::ARMS_LEDGER),
+        )
+        .map_or_else(
+            |error| Invariant::fails("carry_env", error, "fix the steward's gh guard environment"),
+            |()| Invariant::holds("carry_env", "the bundled guard mirror preflight passed"),
+        ),
+        Err(error) => Invariant::fails("carry_env", error, "fix the steward's gh command"),
+    };
+    results.push(RepoInvariant {
+        repo: "steward".to_owned(),
+        invariant: carry,
+    });
     let summary = summary_token(&results);
     if json {
         let mut data = std::collections::BTreeMap::new();

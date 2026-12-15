@@ -42,12 +42,15 @@
 //! command or hook it spawns can carry them, and Shipyard sets them only on
 //! the children it builds for a queue mutation.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Duration;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use crate::ghapp_guards::MANAGED_GUARDS;
 
@@ -515,12 +518,73 @@ fn review_only_environment(
     strip_queue_authority(command);
     let nonce_directory = nonce_dir(Some(ledger));
     let nonce = issue_nonce(&nonce_directory, &[NONCE_REVIEW_ONLY])?;
+    if let Some(path) = resolve_guard_gh(gh.get_program()) {
+        command.env("GHAPP_REAL_GH", path);
+    } else {
+        command.env_remove("GHAPP_REAL_GH");
+    }
     command
-        .env("GHAPP_REAL_GH", gh.get_program())
         .env(REVIEW_ONLY_ENV, "1")
         .env(NONCE_ENV, nonce)
         .env(NONCE_DIR_ENV, &nonce_directory);
     Ok(())
+}
+
+/// Run the bundled guard's credential mirror preflight without judging a
+/// request or contacting GitHub's write APIs.
+pub(crate) fn carry_environment_check(gh: &Command, ledger: &Path) -> Result<(), String> {
+    let bundle = tempfile::Builder::new()
+        .prefix("shipyard-carry-env-")
+        .tempdir()
+        .map_err(|error| format!("cannot create guard bundle: {error}"))?;
+    for guard in MANAGED_GUARDS
+        .iter()
+        .filter(|guard| matches!(guard.name, "queue-removal-guard" | "queue-arm-guard"))
+    {
+        fs::write(bundle.path().join(guard.name), guard.contents)
+            .map_err(|error| format!("cannot write {}: {error}", guard.name))?;
+    }
+    let mut command = Command::new("python3");
+    review_only_environment(gh, &mut command, ledger)?;
+    let output = command
+        .arg(bundle.path().join("queue-arm-guard"))
+        .args(["--self-test", "carry-env"])
+        .env("PATH", trusted_path())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .map_err(|error| format!("cannot run bundled guard: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    Err(if detail.is_empty() {
+        format!("bundled guard exited with {}", output.status)
+    } else {
+        detail
+    })
+}
+
+fn resolve_guard_gh(program: &OsStr) -> Option<PathBuf> {
+    let path = Path::new(program);
+    if path.is_absolute() {
+        return executable_path(path);
+    }
+    TRUSTED_PATH
+        .split(':')
+        .map(|directory| Path::new(directory).join(path))
+        .find_map(|candidate| executable_path(&candidate))
+}
+
+fn executable_path(path: &Path) -> Option<PathBuf> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    if metadata.permissions().mode() & 0o111 == 0 {
+        return None;
+    }
+    Some(path.to_path_buf())
 }
 
 fn trusted_path() -> OsString {

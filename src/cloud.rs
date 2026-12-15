@@ -1925,6 +1925,11 @@ impl GitHubActions {
             .map_err(|error| GitHubError::new(format!("failed to prepare gh command: {error}")))
     }
 
+    pub(crate) fn prepare_queue_guard_command(&self) -> Result<std::process::Command, String> {
+        self.prepare_gh_command(&[])
+            .map_err(|error| format!("failed to prepare gh command: {error}"))
+    }
+
     fn prepare_gh_command_with_timeout(
         &self,
         args: &[String],
