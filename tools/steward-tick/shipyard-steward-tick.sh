@@ -2,7 +2,8 @@
 # Single admission writer: run Shipyard's steward locally for each repo.
 # Shipyard re-checks exact-head approval before every enqueue/arm and fails
 # closed; gh must resolve to the ghapp wrapper so arms are guarded and ledgered.
-# Repos run one after another: they share one steward state lock.
+# Repos run one after another, sharing one steward state lock, unless
+# SHIPYARD_STEWARD_PARALLEL=1 opts in to scoped-lock passes (see below).
 set -uo pipefail
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 case "$(command -v gh)" in "$HOME/.local/bin/gh") ;; *) echo "refusing: gh is not the ghapp wrapper" >&2; exit 2;; esac
@@ -268,9 +269,9 @@ steward_one() {
   fi
 }
 
-# Cadence tiers. Every pass takes the one steward state lock, so repos are
-# visited one after another and a tick lasts as long as all its passes
-# together. Repos that land work are visited on every tick; the repos listed
+# Cadence tiers. By default every pass takes the one steward state lock, so
+# repos are visited one after another and a tick lasts as long as all its
+# passes together (the parallel opt-in below changes only the dispatch). Repos that land work are visited on every tick; the repos listed
 # in fleet-repos-cold.txt (one per line, same form as fleet-repos.txt, which
 # stays the list of what is admitted and reviewed) are visited only when
 # SHIPYARD_STEWARD_COLD_INTERVAL_S (default 1200) have passed since their last
@@ -311,19 +312,33 @@ fi
 
 # Parallel passes (default off): SHIPYARD_STEWARD_PARALLEL=1 runs up to
 # SHIPYARD_STEWARD_PARALLEL_JOBS (default 2, at most 3) single-repository
-# passes at once, each with --scoped-lock, which the installed binary must
-# offer: a binary without it keeps the sequential tick, since the tick can be
-# deployed before the binary. Passes of different repositories then merge
-# their saves into the one ledger (Shipyard docs: "Parallel passes").
+# passes at once. Every pass of an opted-in tick gets --scoped-lock, even when
+# only one runs at a time, and passes of different repositories merge their
+# saves into the one ledger (Shipyard docs: "Parallel passes").
+# The installed binary must declare --scoped-lock: the tick can be deployed
+# before the binary. The probe is bounded (SHIPYARD_STEWARD_PROBE_TIMEOUT_S,
+# default 20) and must exit 0 with --scoped-lock as an option declaration in
+# clap's option column, not a longer option or a description mentioning it.
+# Anything else keeps the sequential tick and logs why.
 scoped_args=()
 parallel_jobs=1
 if [ "${SHIPYARD_STEWARD_PARALLEL:-0}" = 1 ]; then
-  if "$steward_bin" runner steward --help 2>/dev/null | grep -q -- '--scoped-lock'; then
+  probe_timeout="${SHIPYARD_STEWARD_PROBE_TIMEOUT_S:-20}"
+  case "$probe_timeout" in ''|*[!0-9]*|0) probe_timeout=20 ;; esac
+  steward_help=$(timeout "$probe_timeout" "$steward_bin" runner steward --help 2>/dev/null)
+  probe_rc=$?
+  if [ "$probe_rc" -ne 0 ]; then
+    echo "$stamp parallel=off reason=probe_failed rc=$probe_rc" >> "$log_dir/summary.log"
+  elif grep -Eq '^ {2,6}(-[[:alnum:]], )?--scoped-lock[[:space:]]*$' <<<"$steward_help"; then
     scoped_args=(--scoped-lock)
+    # Normalize before any numeric test: digits only, no leading zeros, and
+    # anything longer than one digit is above the cap.
     parallel_jobs="${SHIPYARD_STEWARD_PARALLEL_JOBS:-2}"
     case "$parallel_jobs" in ''|*[!0-9]*) parallel_jobs=2 ;; esac
-    [ "$parallel_jobs" -lt 1 ] && parallel_jobs=1
-    [ "$parallel_jobs" -gt 3 ] && parallel_jobs=3
+    parallel_jobs="${parallel_jobs#"${parallel_jobs%%[!0]*}"}"
+    if [ -z "$parallel_jobs" ]; then parallel_jobs=1
+    elif [ "${#parallel_jobs}" -gt 1 ] || [ "$parallel_jobs" -gt 3 ]; then parallel_jobs=3
+    fi
     echo "$stamp parallel=on jobs=$parallel_jobs" >> "$log_dir/summary.log"
   else
     echo "$stamp parallel=off reason=binary_lacks_scoped_lock" >> "$log_dir/summary.log"
@@ -340,18 +355,63 @@ visit_repo() {
   fi
 }
 
+# A pass reads its installation's REST budget before it starts and spends it
+# while it runs, so two passes on one installation could both see a budget only
+# one may spend. A GitHub App installation is per account: passes of one owner
+# never overlap, and each still reads the budget after the previous pass of
+# that owner has finished, as in the sequential tick. A pending repo whose
+# owner is busy waits without holding up repos of other owners.
+pending=()
 for repo in ${hot_repos[@]+"${hot_repos[@]}"} ${cold_visit[@]+"${cold_visit[@]}"}; do
   [ -d "$clones/${repo#*/}/.git" ] || { echo "$stamp $repo missing config clone at $clones/${repo#*/}" >> "$log_dir/summary.log"; continue; }
   if [ "$parallel_jobs" -gt 1 ]; then
-    # Each repository's pass holds its own lock, so up to $parallel_jobs run
-    # together. bash 3.2 has no `wait -n`: poll the running count.
-    while [ "$(jobs -r | wc -l | tr -d ' ')" -ge "$parallel_jobs" ]; do sleep 1; done
-    visit_repo "$repo" &
+    pending+=("$repo")
   else
     # Sequential: every repo's pass takes the same steward state lock.
     visit_repo "$repo"
   fi
 done
+if [ "${#pending[@]}" -gt 0 ]; then
+  # bash 3.2: no associative arrays and no `wait -n`. Parallel indexed arrays
+  # hold the running workers; each is reaped with its own `wait` so a worker
+  # that dies before writing its summary line is still logged.
+  run_pids=() run_repos=()
+  reap_workers() {
+    local i rc keep_pids=() keep_repos=()
+    for i in ${run_pids[@]+"${!run_pids[@]}"}; do
+      if kill -0 "${run_pids[$i]}" 2>/dev/null; then
+        keep_pids+=("${run_pids[$i]}"); keep_repos+=("${run_repos[$i]}")
+      else
+        wait "${run_pids[$i]}"; rc=$?
+        [ "$rc" -eq 0 ] || echo "$stamp ${run_repos[$i]} worker exited rc=$rc" >> "$log_dir/summary.log"
+      fi
+    done
+    run_pids=(${keep_pids[@]+"${keep_pids[@]}"})
+    run_repos=(${keep_repos[@]+"${keep_repos[@]}"})
+  }
+  owner_busy() {
+    local r
+    for r in ${run_repos[@]+"${run_repos[@]}"}; do
+      [ "${r%%/*}" = "${1%%/*}" ] && return 0
+    done
+    return 1
+  }
+  while [ "${#pending[@]}" -gt 0 ] || [ "${#run_pids[@]}" -gt 0 ]; do
+    reap_workers
+    rest_pending=()
+    for repo in ${pending[@]+"${pending[@]}"}; do
+      if [ "${#run_pids[@]}" -lt "$parallel_jobs" ] && ! owner_busy "$repo"; then
+        visit_repo "$repo" &
+        run_pids+=("$!"); run_repos+=("$repo")
+      else
+        rest_pending+=("$repo")
+      fi
+    done
+    pending=(${rest_pending[@]+"${rest_pending[@]}"})
+    [ "${#pending[@]}" -gt 0 ] || [ "${#run_pids[@]}" -gt 0 ] || break
+    sleep 1
+  done
+fi
 wait
 
 # Optional fleet report publication. It is bounded and never fails the tick.

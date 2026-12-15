@@ -387,7 +387,7 @@ class StewardTickArchiveTests(unittest.TestCase):
         ghapp.chmod(0o755)
         help_file = self.home / "help.txt"
         help_file.write_text(self.SCOPED_HELP if help_text is None else help_text)
-        hang = "exec sleep 15\n" if hang_help else ""
+        hang = "exec sleep 60\n" if hang_help else ""
         stub = self.home / ".local" / "bin" / "shipyard"
         stub.write_text(
             "#!/bin/bash\n"
@@ -475,8 +475,20 @@ class StewardTickArchiveTests(unittest.TestCase):
         self.owner_fleet(["acme/a", "zeta/b"])
         self.parallel_stub()
         jq = self.home / ".local" / "bin" / "jq"
-        # The summary step crashes the worker for acme/a only.
-        jq.write_text(f"#!/bin/bash\ncase \"$*\" in *acme_a*) kill -9 $PPID ;; esac\nexec /usr/bin/jq \"$@\"\n")
+        # The summary step kills acme/a's worker: the second-outermost tick
+        # process above it (the outermost is the tick itself).
+        jq.write_text(
+            "#!/bin/bash\n"
+            "case \"$*\" in *acme_a*)\n"
+            "  chain=(); p=$PPID\n"
+            "  while [ \"$p\" -gt 1 ]; do\n"
+            f"    ps -o command= -p \"$p\" | grep -q '{SCRIPT.name}' && chain+=(\"$p\")\n"
+            "    p=$(ps -o ppid= -p \"$p\" | tr -d ' ')\n"
+            "  done\n"
+            "  n=${#chain[@]}; [ \"$n\" -ge 2 ] && kill -9 \"${chain[$((n - 2))]}\" ;;\n"
+            "esac\n"
+            "exec /usr/bin/jq \"$@\"\n"
+        )
         jq.chmod(0o755)
         self.run_tick(SHIPYARD_STEWARD_PARALLEL="1")
         self.assertRegex(self.summary(), r"acme/a worker exited rc=\d+")
@@ -525,7 +537,7 @@ class StewardTickArchiveTests(unittest.TestCase):
         timeout.chmod(0o755)
         t0 = time.monotonic()
         self.run_tick(SHIPYARD_STEWARD_PARALLEL="1", SHIPYARD_STEWARD_PROBE_TIMEOUT_S="2")
-        self.assertLess(time.monotonic() - t0, 12)
+        self.assertLess(time.monotonic() - t0, 40)
         self.assert_sequential("probe_failed")
 
     def test_a_read_error_is_read_deferred_not_a_refusal(self):
