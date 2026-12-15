@@ -51,18 +51,48 @@ struct Measured {
 }
 
 /// Run the size-ratchet gate.
+///
+/// The settings come from the merge base, never from the pull request under
+/// test, so a change cannot raise its own limit. A repository with no
+/// `[size_ratchet]` table at the merge base has not opted in and passes.
 pub fn run(
     cwd: &Path,
     base: &str,
     json: bool,
     out: &mut impl std::io::Write,
 ) -> Result<u8, String> {
-    let config = read_config(cwd)?;
-    // Count both sides at the fork point so the changed-file list and the base counts agree.
-    let fork = git(cwd, &["merge-base", base, "HEAD"])
-        .map_err(|error| format!("cannot find the merge base of {base} and HEAD: {error}"))?
-        .trim()
-        .to_owned();
+    let fork = merge_base(cwd, base)?;
+    let text = git(cwd, &["ls-tree", "--name-only", &fork, CONFIG_PATH])?;
+    let text = if text.trim().is_empty() {
+        None
+    } else {
+        Some(git(cwd, &["show", &format!("{fork}:{CONFIG_PATH}")])?)
+    };
+    run_with_config(cwd, &fork, text.as_deref(), json, out)
+}
+
+fn merge_base(cwd: &Path, base: &str) -> Result<String, String> {
+    git(cwd, &["merge-base", base, "HEAD"])
+        .map(|fork| fork.trim().to_owned())
+        .map_err(|error| format!("cannot find the merge base of {base} and HEAD: {error}"))
+}
+
+fn run_with_config(
+    cwd: &Path,
+    fork: &str,
+    config_text: Option<&str>,
+    json: bool,
+    out: &mut impl std::io::Write,
+) -> Result<u8, String> {
+    let Some(config) = read_config(config_text)? else {
+        writeln!(
+            out,
+            "size-ratchet: no [size_ratchet] table at the merge base; nothing checked"
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(0);
+    };
+    let fork = fork.to_owned();
     let files = changed_files(cwd, &fork)?;
     let include = compile_patterns(config.include.as_deref().unwrap_or(&["**/*".to_owned()]))?;
     let exclude = compile_patterns(config.exclude.as_deref().unwrap_or(&[]))?;
@@ -163,21 +193,25 @@ fn toml_string(value: &str) -> String {
     toml::Value::String(value.to_owned()).to_string()
 }
 
-fn read_config(cwd: &Path) -> Result<Config, String> {
-    let path = cwd.join(".shipyard/config.toml");
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+const CONFIG_PATH: &str = ".shipyard/config.toml";
+
+/// The `[size_ratchet]` settings in `text`; `None` when the repository has not opted in.
+fn read_config(text: Option<&str>) -> Result<Option<Config>, String> {
+    let Some(text) = text else {
+        return Ok(None);
+    };
     let table = text
         .parse::<toml::Table>()
-        .map_err(|e| format!("invalid {}: {e}", path.display()))?;
+        .map_err(|e| format!("invalid {CONFIG_PATH}: {e}"))?;
     table
         .get("size_ratchet")
         .cloned()
-        .map_or(Ok(Config::default()), |value| {
+        .map(|value| {
             value
                 .try_into()
-                .map_err(|e| format!("invalid [size_ratchet] in {}: {e}", path.display()))
+                .map_err(|e| format!("invalid [size_ratchet] in {CONFIG_PATH}: {e}"))
         })
+        .transpose()
 }
 
 fn compile_patterns(values: &[String]) -> Result<Vec<Pattern>, String> {
@@ -231,7 +265,17 @@ fn changed_files(cwd: &Path, base: &str) -> Result<Vec<ChangedFile>, String> {
 }
 
 fn is_binary(cwd: &Path, base: &str, path: &str) -> Result<bool, String> {
-    let numstat = git(cwd, &["diff", "--numstat", base, "HEAD", "--", path])?;
+    let numstat = git(
+        cwd,
+        &[
+            "diff",
+            "--numstat",
+            base,
+            "HEAD",
+            "--",
+            &format!(":(literal){path}"),
+        ],
+    )?;
     Ok(numstat
         .lines()
         .next()
@@ -241,9 +285,18 @@ fn is_binary(cwd: &Path, base: &str, path: &str) -> Result<bool, String> {
 
 fn count_at(cwd: &Path, rev: &str, path: &str) -> Result<usize, String> {
     // A path absent at `rev` counts as zero lines; any other git failure is an error.
-    if git(cwd, &["ls-tree", "--name-only", rev, "--", path])?
-        .trim()
-        .is_empty()
+    if git(
+        cwd,
+        &[
+            "ls-tree",
+            "--name-only",
+            rev,
+            "--",
+            &format!(":(literal){path}"),
+        ],
+    )?
+    .trim()
+    .is_empty()
     {
         return Ok(0);
     }
@@ -318,10 +371,9 @@ mod tests {
     }
 
     fn check(dir: &Path, config: &str) -> (u8, String) {
-        fs::create_dir_all(dir.join(".shipyard")).unwrap();
-        fs::write(dir.join(".shipyard/config.toml"), config).unwrap();
         let mut output = Vec::new();
-        let code = run(dir, "base", false, &mut output).unwrap();
+        let fork = super::merge_base(dir, "base").unwrap();
+        let code = super::run_with_config(dir, &fork, Some(config), false, &mut output).unwrap();
         (code, String::from_utf8(output).unwrap())
     }
 
@@ -370,13 +422,15 @@ mod tests {
         let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
         assert_eq!(code, 0);
         assert!(output.contains("lower its recorded ceiling"));
-        fs::write(
-            dir.path().join(".shipyard/config.toml"),
-            "[size_ratchet]\nlimit = 1000\n",
+        let mut bytes = Vec::new();
+        let code = super::run_with_config(
+            dir.path(),
+            "HEAD",
+            Some("[size_ratchet]\nlimit = 1000\n"),
+            false,
+            &mut bytes,
         )
         .unwrap();
-        let mut bytes = Vec::new();
-        let code = run(dir.path(), "HEAD", false, &mut bytes).unwrap();
         let output = String::from_utf8(bytes).unwrap();
         assert_eq!(code, 0);
         assert!(output.contains("checked 0 changed text files"));
@@ -472,14 +526,16 @@ mod tests {
         git(dir.path(), &["branch", "base"]);
         fs::write(dir.path().join("file.txt"), big(1050)).unwrap();
         commit(dir.path(), "shrink");
-        fs::create_dir_all(dir.path().join(".shipyard")).unwrap();
-        fs::write(
-            dir.path().join(".shipyard/config.toml"),
-            "[size_ratchet]\nlimit = 1000\n",
+        let mut bytes = Vec::new();
+        let fork = super::merge_base(dir.path(), "base").unwrap();
+        super::run_with_config(
+            dir.path(),
+            &fork,
+            Some("[size_ratchet]\nlimit = 1000\n"),
+            true,
+            &mut bytes,
         )
         .unwrap();
-        let mut bytes = Vec::new();
-        run(dir.path(), "base", true, &mut bytes).unwrap();
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).expect("the output is a single JSON document");
         assert!(value["hints"][0].as_str().unwrap().contains("file.txt"));
@@ -578,13 +634,58 @@ mod tests {
         let dir = repo();
         fs::write(dir.path().join("a.txt"), "a\n").unwrap();
         commit(dir.path(), "base");
-        fs::create_dir_all(dir.path().join(".shipyard")).unwrap();
-        fs::write(dir.path().join(".shipyard/config.toml"), "[size_ratchet]\n").unwrap();
         let mut out = Vec::new();
         let error = run(dir.path(), "no-such-base", false, &mut out).unwrap_err();
         assert!(
             error.contains("cannot find the merge base of no-such-base"),
             "{error}"
         );
+    }
+
+    fn write_config(dir: &Path, text: &str) {
+        fs::create_dir_all(dir.join(".shipyard")).unwrap();
+        fs::write(dir.join(".shipyard/config.toml"), text).unwrap();
+    }
+
+    #[test]
+    fn a_change_cannot_raise_its_own_limit() {
+        let dir = repo();
+        write_config(dir.path(), "[size_ratchet]\nlimit = 1000\n");
+        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        commit(dir.path(), "base with config");
+        git(dir.path(), &["branch", "base"]);
+        write_config(dir.path(), "[size_ratchet]\nlimit = 5000\n");
+        fs::write(dir.path().join("big.txt"), big(1500)).unwrap();
+        commit(dir.path(), "raise the limit and cross the old one");
+        let mut out = Vec::new();
+        let code = run(dir.path(), "base", false, &mut out).unwrap();
+        assert_eq!(code, 1, "{}", String::from_utf8_lossy(&out));
+    }
+
+    #[test]
+    fn a_repository_without_the_table_has_not_opted_in() {
+        let dir = repo();
+        write_config(dir.path(), "[validation]\n");
+        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        commit(dir.path(), "base");
+        git(dir.path(), &["branch", "base"]);
+        fs::write(dir.path().join("big.txt"), big(1500)).unwrap();
+        commit(dir.path(), "large");
+        let mut out = Vec::new();
+        assert_eq!(run(dir.path(), "base", false, &mut out).unwrap(), 0);
+        assert!(String::from_utf8_lossy(&out).contains("nothing checked"));
+    }
+
+    #[test]
+    fn a_path_with_pathspec_magic_is_taken_literally() {
+        let dir = repo();
+        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        commit(dir.path(), "base");
+        git(dir.path(), &["branch", "base"]);
+        fs::write(dir.path().join("a*.txt"), big(1001)).unwrap();
+        commit(dir.path(), "glob-named file");
+        let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
+        assert_eq!(code, 1, "{output}");
+        assert!(output.contains("a*.txt base=0 head=1001"), "{output}");
     }
 }

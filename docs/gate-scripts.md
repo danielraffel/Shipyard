@@ -106,7 +106,10 @@ max_loc = 1200
 reason = "tracked decomposition plan"
 ```
 
-The default limit is 1000 lines and the default growth allowance is zero.
+The settings are read from the merge base, so a pull request cannot raise its
+own limit, and a repository with no `[size_ratchet]` table there has not opted
+in: the gate passes and says nothing was checked. The default limit is 1000
+lines and the default growth allowance is zero.
 Crossing the limit or growing an already-over-limit file fails. A shrink passes
 and prints a hint to lower its ceiling. An exception is a reviewed path and
 reason in repository configuration. A port hook receives the path as its first
