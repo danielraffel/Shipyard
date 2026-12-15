@@ -12,6 +12,12 @@ use crate::config::{LoadedConfig, ProjectLayerSource};
 use crate::gh::{GhAuthPolicy, GhClient, GhSupervision};
 use crate::identity::RuntimeMode;
 
+mod generated_paths;
+mod size;
+
+use generated_paths::Declarations;
+pub use size::{changed_line_count, changed_line_count_with_policy};
+
 /// GitHub pull request metadata needed by ship orchestration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PrInfo {
@@ -104,27 +110,7 @@ impl PrSizePolicy {
     /// in the same change it is measured on. A base without the file, or one that
     /// cannot be read, gets the machine-global layer and defaults.
     pub fn from_base_ref(config: &LoadedConfig, cwd: &Path, base: &str) -> Result<Self, PrError> {
-        let mut trusted = config.clone();
-        trusted.local_dir = None;
-        // Both runtime modes track the project file in the same directory.
-        let (layered, source) = trusted.with_project_layer_at_ref(
-            RuntimeMode::Shipyard,
-            cwd,
-            &format!("origin/{base}"),
-        );
-        let layered = match source {
-            ProjectLayerSource::GitRef(_) => layered,
-            ProjectLayerSource::WorkingTreeFallback { .. } => {
-                LoadedConfig::load_machine_global_from_dir(config.global_dir.clone())
-                    .map_err(|error| PrError::new(error.to_string()))?
-            }
-        };
-        if config.get("pr.size") != layered.get("pr.size") {
-            eprintln!(
-                "warning: [pr.size] in this checkout differs from origin/{base}; the size policy is read from origin/{base} and the machine-global config only"
-            );
-        }
-        Self::from_config(&layered)
+        load_base_policy(config, cwd, base).map(|(policy, _)| policy)
     }
 
     /// Load the policy from `[pr.size]` of an already-resolved configuration,
@@ -197,6 +183,34 @@ impl PrSizePolicy {
     }
 }
 
+fn load_base_policy(
+    config: &LoadedConfig,
+    cwd: &Path,
+    base: &str,
+) -> Result<(PrSizePolicy, Declarations), PrError> {
+    let mut trusted = config.clone();
+    trusted.local_dir = None;
+    // Both runtime modes track the project file in the same directory.
+    let (layered, source, project) =
+        trusted.with_project_table_at_ref(RuntimeMode::Shipyard, cwd, &format!("origin/{base}"));
+    let layered = match source {
+        ProjectLayerSource::GitRef(_) => layered,
+        ProjectLayerSource::WorkingTreeFallback { .. } => {
+            LoadedConfig::load_machine_global_from_dir(config.global_dir.clone())
+                .map_err(|error| PrError::new(error.to_string()))?
+        }
+    };
+    if config.get("pr.size") != layered.get("pr.size") {
+        eprintln!(
+            "warning: [pr.size] in this checkout differs from origin/{base}; the size policy is read from origin/{base} and the machine-global config only"
+        );
+    }
+    Ok((
+        PrSizePolicy::from_config(&layered)?,
+        Declarations::from_project(project.as_ref()),
+    ))
+}
+
 /// Enforce and report the local pull-request size policy.
 pub fn check_pr_size(
     config: &LoadedConfig,
@@ -205,8 +219,10 @@ pub fn check_pr_size(
     stack_base: Option<u64>,
 ) -> Result<usize, PrError> {
     refresh_base(cwd, base);
-    let policy = PrSizePolicy::from_base_ref(config, cwd, base)?;
-    let count = changed_line_count_with_policy(cwd, base, &policy)?;
+    let (policy, generated) = load_base_policy(config, cwd, base)?;
+    let measurement = size::measure(cwd, base, &policy, &generated)?;
+    measurement.report();
+    let count = measurement.lines;
     let exempt = repo_slug(cwd).is_ok_and(|repo| {
         policy
             .exempt_repositories
@@ -287,44 +303,6 @@ fn size_decision(policy: &PrSizePolicy, count: usize, exempt: bool) -> Result<()
         ));
     }
     Ok(())
-}
-
-/// Count substantive changed lines for a branch against its base.
-pub fn changed_line_count(cwd: &Path, base: &str) -> Result<usize, PrError> {
-    changed_line_count_with_policy(cwd, base, &PrSizePolicy::default())
-}
-
-/// Count changed lines using a supplied policy.
-pub fn changed_line_count_with_policy(
-    cwd: &Path,
-    base: &str,
-    policy: &PrSizePolicy,
-) -> Result<usize, PrError> {
-    let spec = format!("origin/{base}...HEAD");
-    let output = crate::supervised::git_supervised()
-        .args(["diff", "--numstat", "--no-renames", &spec])
-        .current_dir(cwd)
-        .output()
-        .map_err(|error| PrError::new(format!("git diff --numstat failed: {error}")))?;
-    if !output.status.success() {
-        return Err(PrError::new(format!(
-            "git diff --numstat failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    let mut total = 0usize;
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let malformed = || PrError::new(format!("unreadable `git diff --numstat` line: {line:?}"));
-        let (added, rest) = line.split_once('\t').ok_or_else(malformed)?;
-        let (deleted, path) = rest.split_once('\t').ok_or_else(malformed)?;
-        if excluded_size_path_with_policy(cwd, &format!("origin/{base}"), path, policy) {
-            continue;
-        }
-        let added = numstat_count(added, path)?;
-        let deleted = numstat_count(deleted, path)?;
-        total = total.saturating_add(added).saturating_add(deleted);
-    }
-    Ok(total)
 }
 
 /// A numstat count; binary files report `-` and count as zero lines. Any other
@@ -422,18 +400,6 @@ fn is_generated_file(cwd: &Path, base_ref: &str, path: &str) -> bool {
         return false;
     }
     git_show_blob(cwd, base_ref, path).is_none_or(|old| has_generated_marker(&old))
-}
-
-fn size_guidance(_body: &str, count: Option<usize>, policy: &PrSizePolicy) -> String {
-    let shown = count.map_or_else(
-        || "unavailable (diff against base failed)".to_string(),
-        |n| n.to_string(),
-    );
-    let note = format!(
-        "\n\n## PR size\n\nChanged lines (excluding generated files, lockfiles, vendored paths, fixtures, version files, and the base configuration's `exclude_globs`): **{shown}**.\n\n{}",
-        size_rule(policy)
-    );
-    note
 }
 
 impl PrError {
@@ -744,12 +710,13 @@ pub fn create_pr(
     title: &str,
     body: &str,
 ) -> Result<PrInfo, PrError> {
-    let policy = PrSizePolicy::from_base_ref(config, cwd, base)?;
+    let (policy, generated) = load_base_policy(config, cwd, base)?;
     // An unreadable diff refuses: a pull request is never opened without its
     // size having been measured against the trusted policy.
-    let count = changed_line_count_with_policy(cwd, base, &policy)?;
-    let body = format!("{body}{}", size_guidance(body, Some(count), &policy));
-    eprintln!("▸ PR size: {count} changed lines");
+    let count = size::measure(cwd, base, &policy, &generated)?;
+    let body = format!("{body}{}", size::size_guidance(&count, &policy));
+    count.report();
+    eprintln!("▸ PR size: {} changed lines", count.lines);
     let client = gh_client(config)?;
     let output = gh(&client, cwd, gh_command)?
         .args([
@@ -1382,7 +1349,7 @@ mod tests {
         parse_pr_checkout_info, parse_pr_checkout_rest_info, parse_pr_info, parse_pr_list,
         parse_pr_rest_info, parse_pr_rest_list, push_branch_with_expected_head,
         scoped_push_environment, select_unique_head_match, selector_pr_number, shell_single_quote,
-        size_decision, size_guidance, url_encode,
+        size_decision, url_encode,
     };
     use std::process::Command;
 
@@ -1769,23 +1736,6 @@ mod tests {
     }
 
     #[test]
-    fn size_guidance_includes_count_and_rule() {
-        let warning = size_guidance("Body", Some(1_001), &PrSizePolicy::default());
-        assert!(warning.contains("**1001**"));
-        assert!(
-            size_guidance(
-                "Why not split: generated together",
-                Some(1_001),
-                &PrSizePolicy::default()
-            )
-            .contains("**1001**")
-        );
-        let unknown = size_guidance("Body", None, &PrSizePolicy::default());
-        assert!(unknown.contains("unavailable"));
-        assert!(!unknown.contains("**0**"));
-    }
-
-    #[test]
     fn size_thresholds_warn_and_refuse_at_configured_counts() {
         let policy = PrSizePolicy::default();
         assert!(size_decision(&policy, 300, false).is_ok());
@@ -2020,19 +1970,6 @@ mod tests {
     }
 
     #[test]
-    fn guidance_renders_the_configured_thresholds() {
-        let policy = PrSizePolicy {
-            warn_threshold: 50,
-            refuse_threshold: 200,
-            ..PrSizePolicy::default()
-        };
-        let text = size_guidance("Body", Some(75), &policy);
-        assert!(text.contains("Over 50 counted lines"), "{text}");
-        assert!(text.contains("over 200 it is refused"), "{text}");
-        assert!(!text.contains("400"), "{text}");
-    }
-
-    #[test]
     fn create_pr_refuses_when_the_diff_cannot_be_counted() {
         let (dir, config) = size_repo(&[("src/a.rs", 10)], "");
         git_in(
@@ -2137,19 +2074,6 @@ mod tests {
         assert!(error.to_string().contains("packet limit of 150"), "{error}");
         let (dir, config) = size_repo(&files[..super::REVIEW_FILE_LIMIT], "");
         assert!(super::check_pr_size(&config, dir.path(), "main", None).is_ok());
-    }
-
-    #[test]
-    fn only_a_real_generated_marker_excludes_a_file() {
-        assert!(super::has_generated_marker("// @generated by tool\nx\n"));
-        assert!(super::has_generated_marker(
-            "// Code generated by x. DO NOT EDIT.\n"
-        ));
-        assert!(!super::has_generated_marker(
-            "// generated input is validated here\nx\n"
-        ));
-        assert!(!super::has_generated_marker("let s = \"@generated\";\n"));
-        assert!(!super::has_generated_marker("x\ny\nz\n// @generated\n"));
     }
 
     #[test]

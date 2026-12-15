@@ -172,6 +172,16 @@ impl LoadedConfig {
         cwd: &Path,
         git_ref: &str,
     ) -> (Self, ProjectLayerSource) {
+        let (layered, source, _) = self.with_project_table_at_ref(mode, cwd, git_ref);
+        (layered, source)
+    }
+
+    pub(crate) fn with_project_table_at_ref(
+        &self,
+        mode: RuntimeMode,
+        cwd: &Path,
+        git_ref: &str,
+    ) -> (Self, ProjectLayerSource, Option<Table>) {
         let identity = ProductIdentity::for_mode(mode);
         let spec = format!(
             "{git_ref}:{}/config.toml",
@@ -184,6 +194,7 @@ impl LoadedConfig {
                     git_ref: git_ref.to_owned(),
                     reason,
                 },
+                None,
             )
         };
         let output = match git_command()
@@ -226,6 +237,7 @@ impl LoadedConfig {
                 ..self.clone()
             },
             ProjectLayerSource::GitRef(git_ref.to_owned()),
+            Some(project),
         )
     }
 
