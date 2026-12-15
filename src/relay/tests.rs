@@ -389,6 +389,7 @@ struct FakeCmux {
     refuse_send: bool,
     reject_surface: Option<String>,
     calls: RefCell<Vec<Call>>,
+    role_result: RefCell<Option<CmuxResult>>,
 }
 
 /// One recorded cmux call: host, argv, stdin.
@@ -459,6 +460,26 @@ impl CmuxRunner for FakeCmux {
             },
         }
     }
+
+    fn run_role_resolver(
+        &self,
+        route: &HostRoute,
+        command: &str,
+        role: &str,
+        deadline: Option<std::time::Instant>,
+    ) -> CmuxResult {
+        self.calls.borrow_mut().push((
+            route.name.clone(),
+            vec![command.to_owned(), role.to_owned()],
+            None,
+        ));
+        self.role_result.borrow().clone().unwrap_or(CmuxResult {
+            ok: false,
+            deadline_before_launch: deadline.is_some_and(|end| std::time::Instant::now() >= end),
+            failed_before_launch: false,
+            output: "role resolver failed".to_owned(),
+        })
+    }
 }
 
 fn relay_config() -> RelayConfig {
@@ -486,6 +507,206 @@ fn address(host: &str, surface: &str) -> Address {
         surface: surface.to_owned(),
         socket: None,
     }
+}
+
+fn role_config(resolver: Option<&str>) -> RelayConfig {
+    let mut config = relay_config();
+    config.role_resolver = resolver.map(str::to_owned);
+    config
+}
+
+#[test]
+fn a_role_address_resolves_at_send_time_without_caching_the_target() {
+    let cmux = FakeCmux::with(&[("m5", "", "surface-new"), ("m5", "", "surface-next")]);
+    cmux.role_result.borrow_mut().replace(CmuxResult {
+        ok: true,
+        deadline_before_launch: false,
+        failed_before_launch: false,
+        output: "surface-new\n".to_owned(),
+    });
+    let config = role_config(Some("fleet-role-resolve"));
+    let mut routes = transport::Routes::new();
+    transport::send(
+        &cmux,
+        &config,
+        "m3",
+        &address("m5", "role:lead"),
+        "hello",
+        &mut routes,
+    )
+    .expect("delivered");
+    cmux.role_result.borrow_mut().replace(CmuxResult {
+        ok: true,
+        deadline_before_launch: false,
+        failed_before_launch: false,
+        output: "surface-next\n".to_owned(),
+    });
+    transport::send(
+        &cmux,
+        &config,
+        "m3",
+        &address("m5", "role:lead"),
+        "again",
+        &mut routes,
+    )
+    .expect("delivered after handoff");
+    let sends = cmux.sends();
+    assert_eq!(sends.len(), 2);
+    assert!(sends[0].1.contains(&"surface-new".to_owned()));
+    assert!(sends[1].1.contains(&"surface-next".to_owned()));
+    assert!(
+        cmux.calls
+            .borrow()
+            .iter()
+            .any(|(_, args, _)| args == &["fleet-role-resolve", "lead"])
+    );
+}
+
+#[test]
+fn a_role_resolver_failure_is_returned_without_sending() {
+    let cmux = FakeCmux::with(&[("m5", "", "surface-new")]);
+    cmux.role_result.borrow_mut().replace(CmuxResult {
+        ok: false,
+        deadline_before_launch: false,
+        failed_before_launch: false,
+        output: "stale role\n".to_owned(),
+    });
+    let config = role_config(Some("fleet-role-resolve"));
+    let mut routes = transport::Routes::new();
+    let error = transport::send(
+        &cmux,
+        &config,
+        "m3",
+        &address("m5", "role:lead"),
+        "hello",
+        &mut routes,
+    )
+    .expect_err("resolver failure");
+    assert!(error.contains("stale role"));
+    assert!(cmux.sends().is_empty());
+}
+
+#[test]
+fn a_role_target_that_reads_as_an_option_or_another_role_is_refused() {
+    for target in ["--socket\n", "-h\n", "role:lead\n"] {
+        let cmux = FakeCmux::with(&[("m5", "", "surface-new")]);
+        cmux.role_result.borrow_mut().replace(CmuxResult {
+            ok: true,
+            deadline_before_launch: false,
+            failed_before_launch: false,
+            output: target.to_owned(),
+        });
+        let mut routes = transport::Routes::new();
+        let error = transport::send(
+            &cmux,
+            &role_config(Some("fleet-role-resolve")),
+            "m3",
+            &address("m5", "role:lead"),
+            "hello",
+            &mut routes,
+        )
+        .expect_err("unsafe target");
+        assert!(error.contains("unsafe target"), "{target}: {error}");
+        assert!(cmux.sends().is_empty());
+    }
+}
+
+/// The production runner keeps a successful resolver's stderr out of the target.
+#[cfg(unix)]
+#[test]
+fn the_process_runner_resolver_target_is_stdout_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().expect("temp");
+    let script = temp.path().join("resolve");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho 'warning: noisy' >&2\necho \"surface-for-$1\"\nexit 0\n",
+    )
+    .expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let runner = transport::ProcessRunner {
+        timeout: std::time::Duration::from_secs(20),
+    };
+    let route = HostRoute {
+        name: "m3".to_owned(),
+        ssh: None,
+        cmux: "cmux".to_owned(),
+    };
+    let result = transport::CmuxRunner::run_role_resolver(
+        &runner,
+        &route,
+        &script.display().to_string(),
+        "lead",
+        None,
+    );
+    assert!(result.ok);
+    assert_eq!(result.output.trim(), "surface-for-lead");
+}
+
+#[test]
+fn a_role_without_a_resolver_is_refused() {
+    let cmux = FakeCmux::default();
+    let mut routes = transport::Routes::new();
+    let error = transport::send(
+        &cmux,
+        &role_config(None),
+        "m3",
+        &address("m5", "role:lead"),
+        "hello",
+        &mut routes,
+    )
+    .expect_err("missing resolver");
+    assert!(error.contains("no role_resolver configured"));
+    assert!(cmux.calls.borrow().is_empty());
+}
+
+#[test]
+fn unsafe_role_names_are_refused() {
+    let cmux = FakeCmux::default();
+    let mut routes = transport::Routes::new();
+    let error = transport::send(
+        &cmux,
+        &role_config(Some("resolver")),
+        "m3",
+        &address("m5", "role:Lead"),
+        "hello",
+        &mut routes,
+    )
+    .expect_err("unsafe role");
+    assert!(error.contains("unsafe role name"));
+    assert!(cmux.calls.borrow().is_empty());
+}
+
+#[test]
+fn a_spent_deadline_does_not_launch_role_resolution_or_send() {
+    let cmux = FakeCmux::with(&[("m5", "", "surface-new")]);
+    cmux.role_result.borrow_mut().replace(CmuxResult {
+        ok: false,
+        deadline_before_launch: true,
+        failed_before_launch: false,
+        output: String::new(),
+    });
+    let config = role_config(Some("resolver"));
+    let mut routes = transport::Routes::new();
+    let error = transport::send_before(
+        &cmux,
+        &config,
+        "m3",
+        &address("m5", "role:lead"),
+        "hello",
+        &mut routes,
+        transport::SendGuard {
+            deadline: Some(
+                std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .expect("an instant in the past"),
+            ),
+            before_send: &mut || Ok(()),
+        },
+    )
+    .expect_err("deadline");
+    assert_eq!(error, transport::DEADLINE_SPENT);
+    assert!(cmux.calls.borrow().is_empty());
 }
 
 #[test]
@@ -2184,6 +2405,7 @@ fn the_relay_table_parses_and_rejects_what_it_cannot_honour() {
         repos = ["Generous-Corp/pulp"]
         events = ["merged", "closed"]
         sockets = ["/tmp/cmux-nightly.sock"]
+        role_resolver = "fleet-role-resolve"
         admit_ready = "apply"
         [relay.hosts.m5]
         ssh = "m5"
@@ -2196,6 +2418,7 @@ fn the_relay_table_parses_and_rejects_what_it_cannot_honour() {
     let parsed = config::parse(&table).expect("parses");
     assert_eq!(parsed.mode, Mode::Send);
     assert_eq!(parsed.admit_ready, config::AdmitReady::Apply);
+    assert_eq!(parsed.role_resolver.as_deref(), Some("fleet-role-resolve"));
     assert_eq!(
         config::parse(&toml::Table::new()).unwrap().admit_ready,
         config::AdmitReady::Off,
@@ -2227,6 +2450,7 @@ fn the_relay_table_parses_and_rejects_what_it_cannot_honour() {
         "[relay.repo.\"o/r\"]\nlead = \"no-slash\"",
         "[relay]\nenabled = \"yes\"",
         "[relay]\nadmit_ready = \"always\"",
+        "[relay]\nrole_resolver = \"resolver;bad\"",
     ] {
         let table: toml::Table = toml::from_str(bad).unwrap();
         assert!(config::parse(&table).is_err(), "{bad}");

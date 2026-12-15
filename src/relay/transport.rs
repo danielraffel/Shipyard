@@ -38,6 +38,21 @@ pub(crate) trait CmuxRunner {
         stdin: Option<&str>,
         deadline: Option<Instant>,
     ) -> CmuxResult;
+
+    fn run_role_resolver(
+        &self,
+        _route: &HostRoute,
+        _command: &str,
+        _role: &str,
+        _deadline: Option<Instant>,
+    ) -> CmuxResult {
+        CmuxResult {
+            ok: false,
+            deadline_before_launch: false,
+            failed_before_launch: true,
+            output: "role resolver is unavailable".to_owned(),
+        }
+    }
 }
 
 /// Quote `text` for a POSIX shell.
@@ -151,6 +166,66 @@ impl CmuxRunner for ProcessRunner {
                             | "spawn",
                         ..
                     }
+                ),
+                output: error.to_string(),
+            },
+        }
+    }
+
+    fn run_role_resolver(
+        &self,
+        route: &HostRoute,
+        command_name: &str,
+        role: &str,
+        deadline: Option<Instant>,
+    ) -> CmuxResult {
+        let command_argv = match &route.ssh {
+            None => vec![command_name.to_owned(), role.to_owned()],
+            Some(destination) => vec![
+                ssh_binary().to_string_lossy().into_owned(),
+                "-o".to_owned(),
+                "BatchMode=yes".to_owned(),
+                "-o".to_owned(),
+                "ConnectTimeout=8".to_owned(),
+                destination.clone(),
+                format!("{} {}", sh_quote(command_name), sh_quote(role)),
+            ],
+        };
+        let mut command = Command::new(&command_argv[0]);
+        command.args(&command_argv[1..]).stdin(Stdio::null());
+        let timeout = Instant::now() + self.timeout;
+        let deadline = deadline.map_or(timeout, |end| end.min(timeout));
+        match crate::process::run_output_until(
+            &mut command,
+            deadline,
+            format!("role resolver on {}", route.name),
+        ) {
+            Ok(output) => {
+                let ok = output.status.success();
+                // A successful resolver's stdout is the target; its stderr is noise.
+                let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+                if !ok {
+                    text.push_str(&String::from_utf8_lossy(&output.stderr));
+                }
+                CmuxResult {
+                    ok,
+                    deadline_before_launch: false,
+                    failed_before_launch: false,
+                    output: text,
+                }
+            }
+            Err(error) => CmuxResult {
+                ok: false,
+                deadline_before_launch: matches!(
+                    error,
+                    crate::process::BoundedOutputError::TimedOut {
+                        launched: false,
+                        ..
+                    }
+                ),
+                failed_before_launch: matches!(
+                    error,
+                    crate::process::BoundedOutputError::Unreadable { .. }
                 ),
                 output: error.to_string(),
             },
@@ -297,6 +372,71 @@ pub(crate) struct SendGuard<'a> {
     pub(crate) before_send: &'a mut dyn FnMut() -> Result<(), String>,
 }
 
+/// The delivery target the configured resolver names for `role`, resolved fresh on every send.
+fn resolve_role(
+    runner: &dyn CmuxRunner,
+    config: &RelayConfig,
+    local_host: &str,
+    address: &Address,
+    role: &str,
+    deadline: Option<Instant>,
+) -> Result<String, String> {
+    if role.is_empty()
+        || !role
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte))
+    {
+        return Err(format!(
+            "{}/{}: unsafe role name",
+            address.host, address.surface
+        ));
+    }
+    let Some(command) = config.role_resolver.as_deref() else {
+        return Err(format!(
+            "{}/{}: no role_resolver configured",
+            address.host, address.surface
+        ));
+    };
+    let route = config.route(&address.host, local_host);
+    let result = runner.run_role_resolver(&route, command, role, deadline);
+    if result.deadline_before_launch {
+        return Err(DEADLINE_SPENT.to_owned());
+    }
+    if !result.ok {
+        let tail: String = result
+            .output
+            .trim()
+            .chars()
+            .rev()
+            .take(200)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        return Err(format!(
+            "{}/{}: {}",
+            address.host,
+            address.surface,
+            if tail.is_empty() {
+                "role resolver failed"
+            } else {
+                &tail
+            }
+        ));
+    }
+    let target = result.output.trim();
+    if !crate::owner_registry::safe_value(target)
+        || target.starts_with('-')
+        || target.starts_with("role:")
+    {
+        return Err(format!(
+            "{}/{}: role resolver returned unsafe target",
+            address.host, address.surface
+        ));
+    }
+    Ok(target.to_owned())
+}
+
 pub(crate) fn send_before(
     runner: &dyn CmuxRunner,
     config: &RelayConfig,
@@ -331,18 +471,22 @@ pub(crate) fn send_before(
             address.host, address.surface, address.host
         ));
     }
-    let socket = resolve_before(runner, config, local_host, address, routes, deadline);
+    let mut resolved = address.clone();
+    if let Some(role) = address.surface.strip_prefix("role:") {
+        resolved.surface = resolve_role(runner, config, local_host, address, role, deadline)?;
+    }
+    let socket = resolve_before(runner, config, local_host, &resolved, routes, deadline);
     if deadline_spent() {
         return Err(DEADLINE_SPENT.to_owned());
     }
     let Some(socket) = socket else {
         return Err(format!(
             "{}/{}: no cmux socket on {} knows this surface (session closed or moved)",
-            address.host, address.surface, address.host
+            resolved.host, resolved.surface, resolved.host
         ));
     };
-    let route = config.route(&address.host, local_host);
-    let args = message_args(&socket, &address.surface);
+    let route = config.route(&resolved.host, local_host);
+    let args = message_args(&socket, &resolved.surface);
     before_send()?;
     if deadline_spent() {
         return Err(DEADLINE_SPENT.to_owned());
@@ -357,13 +501,13 @@ pub(crate) fn send_before(
     if result.ok {
         Ok(format!(
             "cmux {} {} via {}{}",
-            address.host,
-            address.surface,
+            resolved.host,
+            resolved.surface,
             socket_label(&socket),
             if route.ssh.is_some() { " over ssh" } else { "" }
         ))
     } else {
-        routes.remove(&route_key(address));
+        routes.remove(&route_key(&resolved));
         let tail: String = result
             .output
             .trim()
