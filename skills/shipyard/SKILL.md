@@ -4451,6 +4451,12 @@ and push; dispatching the workflow is not offered.
   and `next_action` (`actor: ci`, `stop: false`) begins "Not blocked": take
   other work, do not push, do not stop. Dwell limits treat it like
   `required_pending`.
+- **A job GitHub refused to start for billing is the owner's blocker.** When a
+  failed required check run carries "The job was not started because recent
+  account payments have failed or your spending limit needs to be increased",
+  `blocked_on` is `ci_billing_blocked:<contexts>` (`actor: owner`, stop), not
+  `required_pending`. Do not push, re-run or wait on the reviewer: the owner
+  clears the Actions billing limit, then the failed run is re-run.
 - **Labels.** `owner-decision`, `superseded` and `PARKED/<platform>` PRs are not
   exempt: they should never be queued, so on positive evidence they are
   dequeued like any other. Those three labels and the deliberate holds in
