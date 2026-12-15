@@ -2408,6 +2408,8 @@ pub(crate) enum TestCommand {
     Record(TestRecordArgs),
     /// Report what each unit's stored results would let a run skip (shadow: nothing is skipped).
     Plan(TestPlanArgs),
+    /// Replay a result store and report how many failures the trust judge would have hidden.
+    Backtest(TestBacktestArgs),
 }
 
 #[derive(Debug, Args)]
@@ -2425,6 +2427,16 @@ pub(crate) struct TestPlanArgs {
     #[arg(long = "unit")]
     pub(crate) only: Vec<String>,
     /// Oldest result a plan may count, in hours.
+    #[arg(long, default_value_t = 24)]
+    pub(crate) max_age_hours: u64,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct TestBacktestArgs {
+    /// Result store directory.
+    #[arg(long)]
+    pub(crate) store: PathBuf,
+    /// Oldest result the judge may count, in hours.
     #[arg(long, default_value_t = 24)]
     pub(crate) max_age_hours: u64,
 }

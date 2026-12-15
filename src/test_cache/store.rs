@@ -174,6 +174,20 @@ impl LocalStore {
         Self { root: root.into() }
     }
 
+    /// Every key with a directory in the store, in sorted order.
+    pub(crate) fn keys(&self) -> Vec<String> {
+        let Ok(dirs) = fs::read_dir(self.root.join("keys")) else {
+            return Vec::new();
+        };
+        let mut keys: Vec<String> = dirs
+            .flatten()
+            .filter_map(|dir| dir.file_name().to_str().map(str::to_owned))
+            .filter(|name| is_hex(name, 64))
+            .collect();
+        keys.sort();
+        keys
+    }
+
     fn key_dir(&self, key: &str) -> Result<PathBuf, String> {
         if !is_hex(key, 64) {
             return Err("key is not a SHA-256 digest".into());

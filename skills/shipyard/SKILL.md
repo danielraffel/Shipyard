@@ -7379,3 +7379,7 @@ does not create a recurring launchd failure.
 
 `shipyard test plan` judges each unit's recorded results with `test_cache::trust::judge`: only a single-attempt pass from a clean tree, outside forks and pull-request runs, whose commit is an ancestor of `origin/main` and is under 24 hours old, counts. Flaky or conflicting history under one key refuses reuse. The command is shadow only (`decision` is always `run`); a class set to `enforce` is reported as `withheld`. Details: `docs/test-cache.md`.
 
+# Test-cache `test backtest`
+
+`shipyard test backtest` replays a result store through the trust judge, judging each record against only earlier ones, and counts failed runs the judge would have hidden (`would_skip_failed`). Zero hidden in n failed keyed runs gives a 3/n upper bound on the miss rate; 30 failed keyed runs with none hidden is the failure-population condition for graduating a class, not the whole rule. Details: `docs/test-cache.md`.
+

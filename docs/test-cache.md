@@ -76,3 +76,7 @@ another key or carries unknown fields is skipped and counted.
 
 Otherwise the entry carries the first refusal reason (`no-record`, `divergent-outcomes`, `flaky`, `failed`, `dirty-tree`, `fork`, `pull-request`, `not-landed`, `expired`, `future-dated`). A unit may declare a `class` (declared under `[classes.<name>]` with `mode = 'shadow'` or `'enforce'`) and `never_skip = true`. An enforce class is reported as `enforcement: "withheld"` because this command never enforces.
 
+## `test backtest`
+
+`shipyard test backtest --store <dir>` replays every record in the store. Each record is judged against only the records filed strictly before it, as of its own time, with the same judge and age limit as `test plan`. A failed run that the judge would have answered with a reusable result is a would-skip failure: a failure a graduated class would have hidden. The report gives `failed_keyed`, `would_skip_failed`, `recall`, and, only when no failure was hidden, `miss_rate_upper_95` as 3/n over the failed keyed runs. `failure_population.met` is true at 30 or more failed keyed runs with none hidden. That is one condition for turning a class on; the control sample, the positive control and the nightly are separate.
+

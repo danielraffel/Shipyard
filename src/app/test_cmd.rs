@@ -8,10 +8,12 @@ use serde_json::{Value, json};
 use super::CliFailure;
 use super::changed_surface_cmd::base_path_mode;
 use super::cli::{
-    RecordedContext, RecordedResult, TestCommand, TestExplainArgs, TestPlanArgs, TestRecordArgs,
+    RecordedContext, RecordedResult, TestBacktestArgs, TestCommand, TestExplainArgs, TestPlanArgs,
+    TestRecordArgs,
 };
 use super::reuse_rederive::git_bytes;
 use super::ship_cmd::executable_reuse_plan::platform_probe_output;
+use crate::test_cache::backtest::{GRADUATION_FAILURES, Tally, replay};
 use crate::test_cache::store::{Context, LocalStore, Observation, Outcome, Record, ResultStore};
 use crate::test_cache::trust::{self, Landed, Verdict};
 use crate::test_cache::{
@@ -28,6 +30,7 @@ pub(super) fn test_command(
         TestCommand::Explain(args) => observe(&args, cwd),
         TestCommand::Record(args) => record(&args, cwd),
         TestCommand::Plan(args) => plan(&args, cwd),
+        TestCommand::Backtest(args) => backtest(&args, cwd),
     }
     .map_err(|error| CliFailure::new(2, error))?;
     let output = if json {
@@ -122,6 +125,37 @@ fn record(args: &TestRecordArgs, cwd: &Path) -> Result<Value, String> {
             "flaky": history.records.iter().filter(|r| r.flaky).count(),
             "unreadable": history.unreadable,
         },
+    }))
+}
+
+/// What the trust judge would have done to every run already in the store.
+fn backtest(args: &TestBacktestArgs, cwd: &Path) -> Result<Value, String> {
+    let store = LocalStore::new(cwd.join(&args.store));
+    let landed = ProtectedBranch { root: cwd };
+    let max_age = std::time::Duration::from_hours(args.max_age_hours);
+    let (mut tally, mut keys, mut unreadable) = (Tally::default(), 0, 0);
+    for key in store.keys() {
+        let listing = store.records(&key)?;
+        unreadable += listing.unreadable;
+        keys += 1;
+        tally.merge(replay(&listing.records, max_age, &landed));
+    }
+    let missed: Vec<Value> = tally
+        .missed
+        .iter()
+        .take(20)
+        .map(|m| json!({"key": m.key, "unit": m.unit, "commit": m.commit}))
+        .collect();
+    Ok(json!({
+        "schema": "shipyard-test-backtest/v1", "shadow": true,
+        "max_age_hours": args.max_age_hours, "keys": keys, "unreadable": unreadable,
+        "records": tally.records, "would_skip": tally.would_skip,
+        "failed_keyed": tally.failed_keyed, "would_skip_failed": tally.would_skip_failed,
+        "recall": tally.recall(), "miss_rate_upper_95": tally.miss_rate_upper_95(),
+        "failure_population": {
+            "required": GRADUATION_FAILURES, "met": tally.failure_population_met(),
+        },
+        "missed": missed,
     }))
 }
 
@@ -517,5 +551,33 @@ mod tests {
         let orphan = plan(&plan_args(), &root).unwrap();
         assert_eq!(entry(&orphan, "fixture")["would_skip"], false);
         assert_eq!(entry(&orphan, "fixture")["reason"], "not-landed");
+    }
+
+    #[test]
+    fn backtest_replays_the_store_and_reports_the_failure_population() {
+        let (_dir, root) = repo("", "");
+        record_pass(&root);
+        let fail = TestRecordArgs {
+            unit: "fixture".into(),
+            units: "units.json".into(),
+            build_root: "build".into(),
+            store: "store".into(),
+            result: RecordedResult::Fail,
+            attempts: 1,
+            context: RecordedContext::MergeGroup,
+            fork: false,
+            duration: None,
+            prune_days: None,
+        };
+        record(&fail, &root).unwrap();
+        let args = TestBacktestArgs {
+            store: "store".into(),
+            max_age_hours: 24,
+        };
+        let report = backtest(&args, &root).unwrap();
+        assert_eq!(report["keys"], 1);
+        assert_eq!(report["records"], 2);
+        assert_eq!(report["failed_keyed"], 1);
+        assert_eq!(report["failure_population"]["met"], false);
     }
 }
