@@ -46,6 +46,7 @@ mod execution_worker_cmd;
 mod fleet_report_cmd;
 mod fleet_status_cmd;
 mod fleet_update_cmd;
+mod flow_owners_cmd;
 mod git_credential_cmd;
 mod governance_audit_cmd;
 mod governance_cmd;
@@ -123,8 +124,8 @@ use self::cleanup_cmd::{
     validation_tmp_cleanup,
 };
 use self::cli::{
-    Cli, Command, EvidenceCommand, MergeMethod, MergeResult, RunSubcommand, ShipStateCommand,
-    TargetsCommand, WatchSubcommand,
+    Cli, Command, EvidenceCommand, FlowCommand, MergeMethod, MergeResult, RunSubcommand,
+    ShipStateCommand, TargetsCommand, WatchSubcommand,
 };
 use self::cloud_cmd::cloud_command;
 use self::command_evidence_cmd::{run_command_evidence, show_command_evidence};
@@ -476,6 +477,22 @@ where
                 cli.mode.into(),
                 &cwd,
                 &runtime_paths,
+                cli.json,
+                stdout,
+            );
+        }
+        Command::Flow { command } => {
+            let FlowCommand::Owners {
+                alerts,
+                owners,
+                now,
+                max_unowned_min,
+            } = command;
+            return flow_owners_cmd::owners_command(
+                &alerts,
+                &owners,
+                now.as_deref(),
+                max_unowned_min,
                 cli.json,
                 stdout,
             );
@@ -1262,6 +1279,7 @@ fn handle_operational_variant<W: Write>(
         | Command::QueueQuarantine { .. }
         | Command::Bump { .. }
         | Command::Queue { .. }
+        | Command::Flow { .. }
         | Command::QueueHold { .. }
         | Command::QueueObserve { .. }
         | Command::QueueDigest { .. }
