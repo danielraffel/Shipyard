@@ -282,6 +282,8 @@ pub struct StewardPullRequest {
     pub checks: Vec<StewardCheck>,
     /// When the pull request was opened (`createdAt`), when observed.
     pub created_at: Option<String>,
+    /// Whether the head branch is in a fork, when observed.
+    pub cross_repository: Option<bool>,
 }
 
 /// Repository merge-governance facts.

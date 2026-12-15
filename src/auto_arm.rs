@@ -109,6 +109,11 @@ pub enum ArmSkip {
         /// The observed `mergeStateStatus`.
         merge_state: String,
     },
+    /// A queued entry prevents the candidate from merging into the queue tip.
+    QueuedConflict {
+        /// Queue entry and conflicting paths.
+        detail: String,
+    },
     /// The pull request carries the configured opt-out label.
     OptedOut {
         /// The label that opted it out.
@@ -185,7 +190,9 @@ impl ArmSkip {
             Self::NativeAutoMergeDisabled => {
                 "the repository does not allow native auto-merge".to_owned()
             }
-            Self::HeadNotApproved { detail } | Self::DeferredTier { detail } => detail.clone(),
+            Self::HeadNotApproved { detail }
+            | Self::DeferredTier { detail }
+            | Self::QueuedConflict { detail } => detail.clone(),
             Self::CarriedCommits { blocked_on, detail } => format!("{blocked_on}: {detail}"),
             Self::Unknown { detail } => format!(
                 "its merge-queue state could not be determined ({detail}); refusing to arm blind"

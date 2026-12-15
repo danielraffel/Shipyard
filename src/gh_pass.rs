@@ -85,6 +85,7 @@ struct Inner {
     transports: BTreeMap<&'static str, TransportStats>,
     cost: CostStats,
     cache: HashMap<Vec<String>, String>,
+    comment_reads: HashMap<String, Result<String, String>>,
     cache_hits: BTreeMap<(ApiKind, String), u64>,
     fallbacks: BTreeMap<String, (u64, String)>,
     /// The phase reads are being attributed to, and when it began.
@@ -300,6 +301,35 @@ impl GhPass {
         if let Ok(mut inner) = self.inner.lock() {
             inner.cache.insert(args.to_vec(), stdout.to_owned());
         }
+    }
+
+    /// Keep comment reads for the report. Approval checks still read live.
+    pub(crate) fn observe_comment_read<E: std::fmt::Display>(
+        &self,
+        args: &[String],
+        output: &Result<String, E>,
+    ) {
+        let [api, paginate, path, jq, projection] = args else {
+            return;
+        };
+        let path = path.split('?').next().unwrap_or(path);
+        if api == "api"
+            && paginate == "--paginate"
+            && jq == "--jq"
+            && projection == crate::head_approval::COMMENT_RECORD_JQ
+            && path.contains("/issues/")
+            && path.ends_with("/comments")
+            && let Ok(mut inner) = self.inner.lock()
+        {
+            inner.comment_reads.insert(
+                path.to_owned(),
+                output.as_ref().cloned().map_err(ToString::to_string),
+            );
+        }
+    }
+
+    pub(crate) fn observed_comments(&self, path: &str) -> Option<Result<String, String>> {
+        self.inner.lock().ok()?.comment_reads.get(path).cloned()
     }
 
     /// Attribute the reads that follow to the named phase of the pass, and

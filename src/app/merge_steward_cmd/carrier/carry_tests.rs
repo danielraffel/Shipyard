@@ -270,6 +270,7 @@ fn observation(merge_state: &str, head: &str) -> RepoObservation {
                     description: None,
                 }],
                 created_at: None,
+                cross_repository: None,
             },
             check_rollup_maybe_truncated: false,
         }],

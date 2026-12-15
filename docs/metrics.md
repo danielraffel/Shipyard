@@ -117,6 +117,20 @@ ejection. A PR whose cause could not be read, or whose GraphQL removal names no 
 prints ejections, ejections per merged PR, the top cause and the unknown-cause count. GraphQL goes through `ghapp`
 (the read-only reader has no GraphQL route) and counts against the read cap like any read.
 
+`merge_queue.merge_conflict_ejections_by_day` counts observed removals by
+UTC removal date. The `ahead`, `base`, and `untriaged` counts add up to the
+total for the selected PR cohort.
+
+Use `python3 tools/metrics/queue_conflict_replay.py /path/to/clone` with a JSON
+array of proven admission snapshots on stdin. Each snapshot has `removed_at`,
+`base`, `head`, and an ordered `ahead` array of `[PR number, head SHA]` pairs.
+Place the resulting array in the metrics cache at
+`OWNER__REPO/merge-conflict-replay/PR.json`. The report joins the receipt to
+GitHub's `merge_conflict` removal for that PR and timestamp. The cause becomes
+`merge_conflict:ahead=#N` or `merge_conflict:base`. A removal without usable
+replay evidence keeps `merge_conflict`.
+
+
 ## HOLDs and repair rounds
 
 A repair round is a push strictly after a HOLD and strictly before the next HOLD or the merge. The report prints, over the HOLDs of

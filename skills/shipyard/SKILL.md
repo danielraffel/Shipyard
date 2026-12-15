@@ -171,6 +171,13 @@ Set it to `0` to disable direct paging. See the
 [overdue pull request behavior](#overdue-pull-requests-and-what-lands-next-shipyard-overdue-shipyard-next)
 for delivery and retry details.
 
+Before arming or enqueuing, the steward reads the live merge queue and
+replays its heads in queue order with `git merge-tree`. The result is checked
+against a fresh queue read before admission. A conflict reports the blocking
+PR and paths, and the next steward pass reevaluates the candidate. The replay
+uses a temporary bare repository. An empty queue uses GitHub's proposed merge
+commit when its parents match the current base and candidate head.
+
 The steward checks the native-arm backstop before probing lead routes. It
 handles at most five pending pages per repository per pass, giving pages
 that have yet to be probed priority over retries. Probes and sends share
@@ -183,6 +190,8 @@ steward row and sends dwell notices separately from ordinary events. A
 definitive lead route failure lets an author notice use the relay fallback
 chain. The steward appends one row per new escalation and updates its route
 in place if an owner takes it.
+
+A relay address of the form `<host>/role:<name>` (name `[a-z0-9_-]+`) is resolved at send time when `relay.role_resolver` names an external command that maps a role to a current delivery target. Shipyard runs `<command> <name>` through the host's route, takes trimmed stdout (stderr is ignored on success, and a target starting with `-` or `role:` is refused), and hands it to the normal delivery path. It never caches the target across passes. A non-zero exit, an unset resolver or an unsafe target is a `page_undelivered` with the reason; there is no fallback to an older address.
 
 The overdue feed (`dwell/overdue.jsonl`) is append-only, so a crash between the feed write and the ledger save replays the same escalation on the next pass. `append_feed` reads the feed first and skips a row whose repo, PR, state, head, `entered_at` and level already appear (`entered_at` is compared as RFC 3339 so the `Z` and `+00:00` spellings match); a new level, head or dwell episode is a new line.
 
@@ -1567,6 +1576,11 @@ current-head checks six heads per GraphQL rollup query and rereads a head's
 status history over REST only when the rollup shows a new status. See the
 [merge-steward reference](references/merge-steward.md#what-a-pass-costs-github-api_calls).
 
+Each steward JSON PR row includes its draft flag, merge state, labels, creation
+time, and last push time when repository activity proves it. Use
+`claims_read` to distinguish unread comments from a successful read with
+an empty `live_claims` list.
+
 When a pass exits 1 but a repository's `errors` is empty, read that
 repository's `exit_reasons`: one entry per cause (`repo_errors:N`,
 `pr_errors:#A,#B` for pull-request refusals such as an unapproved carried
@@ -2477,6 +2491,13 @@ it. Native gh and the guards get `GH_CONFIG_DIR`, a private per-call directory
 wrapper exits. A process of the same user can still read that file while the
 call runs. A script that needs the raw value asks `"$GHAPP_REAL_GH" auth
 token`; do not add an exported `GH_TOKEN` back to the wrapper.
+
+The carry check hands the guard `GHAPP_REAL_GH` as an absolute path: a bare `gh`
+is resolved against the guard's trusted `PATH` first, and the variable is unset
+when nothing executable is found. `shipyard runner steward-invariants` reports
+a `carry_env` row that runs the bundled guard's `--self-test carry-env`
+preflight, so a steward whose gh cannot reach the credential mirror shows up as
+a failed invariant instead of a silent refusal on every pass.
 
 Machine-global `token_command[0]` must name the stable public `ghapp`
 trampoline, not a path inside `auth-generations`. To repair a v0.137-era direct
@@ -7342,3 +7363,11 @@ An ejection whose failing step names no test and prints no environment signature
 # Post-tag docs sync scopes its GitHub token to API calls
 
 The post-tag release-bot hook routes its handoff pull-request lookup through the configured GitHub client. The client sets `GH_TOKEN` only on the `gh api` child process, so the docs command and Git commands do not inherit the release App token.
+
+# Baseline provider retries are bounded
+
+The baseline collector retries recognized GitHub and TartCI transport failures
+with a finite exponential backoff. Authentication helper timeouts count as
+transport failures only when the helper reports a timeout. Empty merge-receipt
+stores produce an `empty` health record and a zero exit, so a fresh producer
+does not create a recurring launchd failure.

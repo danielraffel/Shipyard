@@ -2607,6 +2607,7 @@ impl DwellActs for GitHubDwellActs<'_> {
                 labels: Vec::new(),
                 checks: Vec::new(),
                 created_at: None,
+                cross_repository: None,
             },
             owner: None,
             check_rollup_maybe_truncated: false,

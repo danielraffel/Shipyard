@@ -161,6 +161,59 @@ fn the_review_only_run_drops_the_landings_authority() {
             .join(super::nonce_record_name(&nonce, super::NONCE_REVIEW_ONLY))
             .is_file()
     );
+    if let Some(program) = env_of(&guard, "GHAPP_REAL_GH") {
+        assert!(std::path::Path::new(&program).is_absolute(), "{program}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_bundled_guard_accepts_the_resolved_carry_environment() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("temp");
+    let gh = temp.path().join("gh");
+    std::fs::write(&gh, "#!/bin/sh\nprintf 'ghs_test\\n'\n").expect("gh");
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    let command = std::process::Command::new(&gh);
+    super::carry_environment_check(&command).expect("carry environment");
+}
+
+/// The carry preflight's self-test never consumes a nonce, so the preflight
+/// must leave no record behind in the directory it used to issue one in, and
+/// must hand the guard neither a review-only switch nor a nonce.
+#[cfg(unix)]
+#[test]
+fn the_carry_preflight_leaves_no_valid_nonce_behind() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("temp");
+    let gh = temp.path().join("gh");
+    std::fs::write(&gh, "#!/bin/sh\nprintf 'ghs_test\\n'\n").expect("gh");
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    let command = std::process::Command::new(&gh);
+    // The directory the check issued its review-only nonce in before it stopped doing so.
+    let directory = super::nonce_dir(Some(&std::env::temp_dir().join(super::ARMS_LEDGER)));
+    let records = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&directory)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    };
+    let before = records();
+    super::carry_environment_check(&command).expect("carry environment");
+    assert_eq!(records(), before, "the preflight left a nonce record");
+
+    let mut guard = std::process::Command::new("python3");
+    super::guard_environment(&command, &mut guard);
+    assert_eq!(env_of(&guard, super::REVIEW_ONLY_ENV), None);
+    assert_eq!(env_of(&guard, super::NONCE_ENV), None);
+    assert_eq!(env_of(&guard, super::NONCE_DIR_ENV), None);
 }
 
 /// The value `command` sets for `key`; `None` when unset or removed.

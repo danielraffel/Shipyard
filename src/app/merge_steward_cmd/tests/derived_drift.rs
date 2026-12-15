@@ -77,6 +77,7 @@ fn pr(checks: Vec<StewardCheck>) -> StewardPullRequest {
         labels: Vec::new(),
         checks,
         created_at: None,
+        cross_repository: None,
     }
 }
 

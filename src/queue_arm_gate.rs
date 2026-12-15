@@ -42,12 +42,15 @@
 //! command or hook it spawns can carry them, and Shipyard sets them only on
 //! the children it builds for a queue mutation.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Duration;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use crate::ghapp_guards::MANAGED_GUARDS;
 
@@ -494,15 +497,12 @@ fn run_guard(
     })
 }
 
-/// The review-only guard run's environment and working directory: the
-/// landing's own (`gh`'s token and directory), less any queue authority it
-/// carries, which is not this run's (the landing's marker and its nonce
-/// included), plus the review-only switch and a nonce of its own.
-fn review_only_environment(
-    gh: &Command,
-    command: &mut Command,
-    ledger: &Path,
-) -> Result<(), String> {
+/// The guard run's environment and working directory: the landing's own
+/// (`gh`'s token and directory), less any queue authority it carries, which is
+/// not this run's (the landing's marker and its nonce included), with the real
+/// `gh` the guard mirrors credentials from. It names no review-only switch and
+/// issues no nonce.
+fn guard_environment(gh: &Command, command: &mut Command) {
     for (key, value) in gh.get_envs() {
         match value {
             Some(value) => command.env(key, value),
@@ -513,14 +513,87 @@ fn review_only_environment(
         command.current_dir(dir);
     }
     strip_queue_authority(command);
+    if let Some(path) = resolve_guard_gh(gh.get_program()) {
+        command.env("GHAPP_REAL_GH", path);
+    } else {
+        command.env_remove("GHAPP_REAL_GH");
+    }
+}
+
+/// The review-only guard run's environment: [`guard_environment`] plus the
+/// review-only switch and a nonce of its own.
+fn review_only_environment(
+    gh: &Command,
+    command: &mut Command,
+    ledger: &Path,
+) -> Result<(), String> {
+    guard_environment(gh, command);
     let nonce_directory = nonce_dir(Some(ledger));
     let nonce = issue_nonce(&nonce_directory, &[NONCE_REVIEW_ONLY])?;
     command
-        .env("GHAPP_REAL_GH", gh.get_program())
         .env(REVIEW_ONLY_ENV, "1")
         .env(NONCE_ENV, nonce)
         .env(NONCE_DIR_ENV, &nonce_directory);
     Ok(())
+}
+
+/// Run the bundled guard's credential mirror preflight without judging a
+/// request or contacting GitHub's write APIs.
+/// It issues no nonce: the self-test never consumes one, so a record would
+/// outlive the call and stay valid for anyone who could read its environment.
+pub(crate) fn carry_environment_check(gh: &Command) -> Result<(), String> {
+    let bundle = tempfile::Builder::new()
+        .prefix("shipyard-carry-env-")
+        .tempdir()
+        .map_err(|error| format!("cannot create guard bundle: {error}"))?;
+    for guard in MANAGED_GUARDS
+        .iter()
+        .filter(|guard| matches!(guard.name, "queue-removal-guard" | "queue-arm-guard"))
+    {
+        fs::write(bundle.path().join(guard.name), guard.contents)
+            .map_err(|error| format!("cannot write {}: {error}", guard.name))?;
+    }
+    let mut command = Command::new("python3");
+    guard_environment(gh, &mut command);
+    let output = command
+        .arg(bundle.path().join("queue-arm-guard"))
+        .args(["--self-test", "carry-env"])
+        .env("PATH", trusted_path())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .map_err(|error| format!("cannot run bundled guard: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    Err(if detail.is_empty() {
+        format!("bundled guard exited with {}", output.status)
+    } else {
+        detail
+    })
+}
+
+fn resolve_guard_gh(program: &OsStr) -> Option<PathBuf> {
+    let path = Path::new(program);
+    if path.is_absolute() {
+        return executable_path(path);
+    }
+    TRUSTED_PATH
+        .split(':')
+        .map(|directory| Path::new(directory).join(path))
+        .find_map(|candidate| executable_path(&candidate))
+}
+
+fn executable_path(path: &Path) -> Option<PathBuf> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    if metadata.permissions().mode() & 0o111 == 0 {
+        return None;
+    }
+    Some(path.to_path_buf())
 }
 
 fn trusted_path() -> OsString {

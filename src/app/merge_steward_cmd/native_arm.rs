@@ -530,6 +530,35 @@ fn consider_candidate(
         }
         skip @ ArmVerdict::Skip(_) => skip,
     };
+    let verdict = if verdict == ArmVerdict::Arm {
+        use super::base_mergeability::BaseMergeability;
+        match super::base_mergeability::read(actions, repo, base, pr) {
+            Ok(BaseMergeability::Clean) => ArmVerdict::Arm,
+            Ok(check) => ArmVerdict::Skip(match check.detail() {
+                Some(detail) => ArmSkip::QueuedConflict { detail },
+                None => ArmSkip::NotArmReady {
+                    merge_state: match check {
+                        BaseMergeability::Conflict => "CONFLICTING",
+                        _ => "UNKNOWN",
+                    }
+                    .to_owned(),
+                },
+            }),
+            Err(detail) => {
+                return NativeArmResult {
+                    number,
+                    head_sha,
+                    outcome: "skipped".to_owned(),
+                    skip: Some(ArmSkip::Unknown {
+                        detail: detail.clone(),
+                    }),
+                    error: Some(detail),
+                };
+            }
+        }
+    } else {
+        verdict
+    };
     match verdict {
         ArmVerdict::Skip(skip) => NativeArmResult {
             number,

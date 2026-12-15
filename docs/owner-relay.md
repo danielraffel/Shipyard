@@ -159,6 +159,14 @@ belongs to one of them. The relay proves which with
 own the surface (`identify` cannot prove it: it reports the focused surface),
 then tries the remembered socket first next time.
 
+An address whose target starts with `role:` is resolved at send time when
+`relay.role_resolver` is configured. The setting names an external command
+that maps a role to a current delivery target. Shipyard passes the role as its
+only argument through the configured local or SSH route, validates trimmed
+stdout with the same transport-safe value rules, and then uses the normal
+delivery path. A failed resolver or an unset setting records the error and
+does not send to the role address.
+
 ### Never a verdict
 
 A message, or a fallback comment, that contains `verdict: APPROVE|HOLD`,
@@ -204,6 +212,7 @@ events = ["merged", "closed", "ejected", "verdict", "required_check",
           "dirty_after_base_move", "claim_taken", "stacked_base_merged", "overdue"]
 sockets = ["/tmp/cmux-nightly.sock", ""]   # "" is cmux's default socket
 comment_fallback = true
+role_resolver = "/path/to/role-resolver" # external role-to-target command
 steward_tick_dir = "/Users/me/Library/Logs/shipyard-steward-tick"
 steward_tick_max_age_secs = 600
 
