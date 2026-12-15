@@ -1508,7 +1508,17 @@ pub(super) fn apply_pr_plans_with_poison(
             report.required_checks = crate::merge_steward::required_selections(&pr.fact, policy);
         }
     }
-    super::blocked_on::annotate(
+    // Head commit dates never change, so they are cached beside the ledger.
+    let commit_dates =
+        ledger_path
+            .parent()
+            .map_or_else(crate::gate_cost::ReadCache::disabled, |state_dir| {
+                crate::gate_cost::ReadCache::open(
+                    &state_dir.join("steward-read-cache"),
+                    std::time::SystemTime::now(),
+                )
+            });
+    super::blocked_on::annotate_cached(
         actions,
         observation,
         policy,
@@ -1516,6 +1526,7 @@ pub(super) fn apply_pr_plans_with_poison(
         &approval_blockers,
         true,
         &mut reports,
+        &commit_dates,
     );
     unhealthy |= super::structured_holds::attach(&structured_holds, &mut reports);
     // A red row whose checks ran on a long-stale merge ref, on an approved
