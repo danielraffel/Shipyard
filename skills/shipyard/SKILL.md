@@ -1142,6 +1142,20 @@ incomplete timeline (errors, a further page, a count that does not match its
 nodes, or a latest change whose new base is not the current base) is an
 error, never "no change". The timeline is read only when some APPROVE exists.
 
+## `shipyard review-verdict --json` carries the status state
+
+The decision `shipyard review-verdict` prints is the repository-side rule, so
+a hosted job, a runner or the steward can each compute it. Its `--json`
+output carries `status`, the hosted job's mapping: `success` when the head is
+allowed; `pending` when the only refusal is that no counted verdict names this
+head yet (not approved, or approved against a base that changed) and no HOLD
+named it; `failure` for anything else, a pull request into a branch other than
+the default included. The rule reads no host guards file
+(`require-guard-admission`, reviewer sessions or session hosts) wherever it
+runs (`head_approval::without_host_guards`, thread-local and restored on
+drop), so its answer matches the hosted job, which runs with an empty guards
+directory.
+
 ## merge-guard is versioned and tested here
 
 `merge-guard` (refuses `pr merge` on a private repo that cannot enforce
@@ -7324,3 +7338,7 @@ removes only records that are stopped or orphaned, or that carry no status.
 # The failure breaker counts a signatureless step per pull request
 
 An ejection whose failing step names no test and prints no environment signature is counted under `check: step <name>` with the pull request in the breaker key, so a recurring compile or lint break on one pull request trips the count rules. Unrelated pull requests failing the same step never share a key, so the 3-PR rule cannot open on them. An ejection that mixes signed and signatureless steps stays uncounted.
+
+# Post-tag docs sync scopes its GitHub token to API calls
+
+The post-tag release-bot hook routes its handoff pull-request lookup through the configured GitHub client. The client sets `GH_TOKEN` only on the `gh api` child process, so the docs command and Git commands do not inherit the release App token.
