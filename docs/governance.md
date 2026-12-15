@@ -319,3 +319,43 @@ the switch as list membership. It is distinct from
 uses only trusted default-branch event paths; existing heads are evaluated by
 their `pull_request_target` event or by the trusted comment and review
 re-evaluation paths.
+
+## Pull request size
+
+`shipyard pr-size --base main` measures the committed branch without opening a
+pull request. `shipyard pr` uses the same count before pushing. It warns above
+400 counted lines and refuses above 1,000 by default. Set `warn_threshold` and
+`refuse_threshold` in `[pr.size]` to change those limits. The table also supports
+`exclude_globs`, which adds to the built-in exclusions, and
+`exempt_repositories`, which names repositories that may exceed the limits.
+The size policy layers the tracked `.shipyard/config.toml` at `origin/<base>`
+over the machine-global config.
+
+Declare generated files in the tracked config on the remote default branch.
+Each entry names one exact repository-relative path and the check, step, and
+exact inputs that verify its contents. Shipyard also accepts an inline array of
+entries named `generated_paths` under `[review]`.
+
+```toml
+[[review.generated_paths]]
+path = "snapshots/report.json"
+proof_check = "verify-snapshots"
+proof_step = "Compare snapshots with the exporter"
+proof_inputs = ["tools/verify-snapshots.py", ".github/workflows/snapshots.yml"]
+```
+
+The local base must match the remote default branch tip. Modified
+non-executable regular files at declared paths can qualify for the line
+exemption. The file limit still includes them. Shipyard reports malformed
+entries and counts all affected lines. It requires ASCII paths for the
+exemption so it can compare paths without ambiguity.
+
+A change to any proof input, Shipyard's tracked config, or files under
+`.github/workflows/` or `.github/actions/` voids the entire exemption. An
+addition also voids it when the new file's directory is the same as, above,
+or below a declared path's or proof input's directory.
+
+The terminal and the PR body's **PR size** section report the excluded lines,
+path count, and proof check names. The guard can run before the head is pushed.
+At review time, the fleet reviewer verifies that the named check is required
+and that both the check and step passed at the exact PR head.

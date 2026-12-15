@@ -315,10 +315,15 @@ do not count; configured globs add to the built-in exclusions and never replace 
 a `--fold` puts the branch back at its pre-fold commit. Over 400 counted lines it warns with the measured first-review HOLD rates. Over 1,000
 counted lines, or over the reviewer packet's 150 changed files, it exits 2 and opens nothing: the
 reviewer withholds a verdict it cannot post. Split into a stack with `--stacked-on <pr>`; each slice
-is judged alone. Only `[pr.size] exempt_repositories`, `warn_threshold` and `refuse_threshold` in
-config change this; no flag or environment variable bypasses it. The policy is read from the machine-global
+is judged alone. Configure `[pr.size] exempt_repositories`, `warn_threshold` and `refuse_threshold` in
+config to adjust the limits; no flag or environment variable bypasses it. The policy is read from the machine-global
 config and `.shipyard/config.toml` as committed at `origin/<base>`, never from the branch's own copy or the
 local overlay, so a PR cannot loosen the limit it is measured by. `shipyard pr-size` runs the check alone.
+
+Modified files can also qualify for a base-declared `[review] generated_paths`
+exemption. The guard reports those lines and proof check names separately.
+See the [PR size policy](../../docs/governance.md#pull-request-size) for
+eligibility and the reviewer's exact-head proof checks.
 
 ## `shipyard pr` suggests folding same-session siblings
 
