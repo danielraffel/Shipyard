@@ -12,6 +12,7 @@
 //!           "dirty_after_base_move", "claim_taken", "stacked_base_merged", "overdue"]
 //! sockets = ["/tmp/cmux-nightly.sock", ""]   # "" is cmux's default socket
 //! comment_fallback = true
+//! role_resolver = "/path/to/role-resolver"
 //! steward_tick_dir = "/Users/me/Library/Logs/shipyard-steward-tick"
 //! steward_tick_max_age_secs = 600
 //! admit_ready = "off"       # "report" or "apply": run the steward's admission
@@ -122,6 +123,8 @@ pub(crate) struct RelayConfig {
     pub(crate) events: BTreeSet<String>,
     pub(crate) sockets: Vec<String>,
     pub(crate) comment_fallback: bool,
+    /// External command that maps a role to a current delivery target.
+    pub(crate) role_resolver: Option<String>,
     pub(crate) steward_tick_dir: Option<PathBuf>,
     pub(crate) steward_tick_max_age_secs: u64,
     pub(crate) admit_ready: AdmitReady,
@@ -170,6 +173,7 @@ impl Default for RelayConfig {
             events: DEFAULT_EVENTS.iter().map(|e| (*e).to_owned()).collect(),
             sockets: vec!["/tmp/cmux-nightly.sock".to_owned(), String::new()],
             comment_fallback: true,
+            role_resolver: None,
             steward_tick_dir: None,
             steward_tick_max_age_secs: 600,
             admit_ready: AdmitReady::Off,
@@ -273,6 +277,12 @@ pub(crate) fn parse(data: &Table) -> Result<RelayConfig, String> {
         config.comment_fallback = value
             .as_bool()
             .ok_or_else(|| "relay.comment_fallback must be a boolean".to_owned())?;
+    }
+    config.role_resolver = string(table, "role_resolver", "relay")?;
+    if let Some(command) = &config.role_resolver {
+        if !crate::owner_registry::safe_value(command) {
+            return Err("relay.role_resolver has unsafe characters".to_owned());
+        }
     }
     config.steward_tick_dir = string(table, "steward_tick_dir", "relay")?.map(PathBuf::from);
     if let Some(value) = string(table, "admit_ready", "relay")? {
