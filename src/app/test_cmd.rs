@@ -131,7 +131,7 @@ fn record(args: &TestRecordArgs, cwd: &Path) -> Result<Value, String> {
 /// What the trust judge would have done to every run already in the store.
 fn backtest(args: &TestBacktestArgs, cwd: &Path) -> Result<Value, String> {
     let store = LocalStore::new(cwd.join(&args.store));
-    let landed = ProtectedBranch { root: cwd };
+    let landed = ProtectedBranch::open(cwd)?;
     let max_age = std::time::Duration::from_hours(args.max_age_hours);
     let (mut tally, mut keys, mut unreadable) = (Tally::default(), 0, 0);
     for key in store.keys() {
@@ -164,6 +164,28 @@ struct ProtectedBranch<'a> {
     root: &'a Path,
 }
 
+impl<'a> ProtectedBranch<'a> {
+    /// The protected ref must exist: without it nothing could be called
+    /// landed, and a report would read as "no reusable history" rather than
+    /// "ancestry unknown".
+    fn open(root: &'a Path) -> Result<Self, String> {
+        git_bytes(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/remotes/origin/main^{commit}",
+            ],
+        )
+        .map_err(|_| {
+            "refs/remotes/origin/main is missing, so ancestry cannot be judged; fetch it first"
+                .to_string()
+        })?;
+        Ok(Self { root })
+    }
+}
+
 impl Landed for ProtectedBranch<'_> {
     fn landed(&self, commit: &str) -> bool {
         git_bytes(
@@ -192,7 +214,7 @@ fn plan(args: &TestPlanArgs, cwd: &Path) -> Result<Value, String> {
         &["show", &format!("refs/remotes/origin/main:{CONFIG_PATH}")],
     )?)?;
     let store = LocalStore::new(cwd.join(&args.store));
-    let landed = ProtectedBranch { root: &root };
+    let landed = ProtectedBranch::open(&root)?;
     let now = chrono::Utc::now();
     let max_age = std::time::Duration::from_hours(args.max_age_hours);
     let mut units = Vec::new();
@@ -579,5 +601,18 @@ mod tests {
         assert_eq!(report["records"], 2);
         assert_eq!(report["failed_keyed"], 1);
         assert_eq!(report["failure_population"]["met"], false);
+    }
+
+    #[test]
+    fn backtest_errors_when_the_protected_ref_is_missing() {
+        let (_dir, root) = repo("", "");
+        record_pass(&root);
+        git_bytes(&root, &["update-ref", "-d", "refs/remotes/origin/main"]).unwrap();
+        let args = TestBacktestArgs {
+            store: "store".into(),
+            max_age_hours: 24,
+        };
+        let error = backtest(&args, &root).unwrap_err();
+        assert!(error.contains("ancestry cannot be judged"), "{error}");
     }
 }
