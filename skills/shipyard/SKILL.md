@@ -1144,6 +1144,16 @@ cross-checks the `gh-readonly-queue/<base>/pr-<N>-<parent>` ref (the parent comm
 about 30 seconds before failing closed; a group it cannot resolve is never
 reported approved.
 
+## The verdict App poster's setup refuses before anything posts
+
+`scripts/review_verdict_poster_setup.py --config <toml> --check` checks a host
+poster's setup and posts nothing: it refuses the Actions (15368) or
+`shipyard-local` (3878000) App id, a key not 0600 in a 0700 directory owned
+by the user, code or tools another user could change, and a `GET /app` naming
+another App or bot or holding writes beyond statuses and checks. Exit 2 when
+refused. See docs/review-verdict-status.md, "The verdict App poster's setup";
+tests in `scripts/test_review_verdict_poster_setup.py`.
+
 ## An approval counts only for the base it was given against
 
 A reviewer judges a pull request's diff against its base. A child stacked on

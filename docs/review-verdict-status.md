@@ -253,6 +253,31 @@ runner steward --repo <repo> --json` carries `required_checks`, one entry per
 rule with `required_app_id`, `selected_source` (`check_run` or `status`),
 `selected_app_id` and `selected_state`.
 
+## The verdict App poster's setup
+
+A repository that cannot run the workflow can post `review-verdict` from a
+host as a dedicated verdict App. Before that poster may post anything,
+`scripts/review_verdict_poster_setup.py --config <toml> --check` refuses the
+setup (exit 2, nothing posted) when:
+
+- `app_id` is GitHub Actions (15368) or `shipyard-local` (3878000), whose
+  tokens every workflow or every pull-request-opening agent holds;
+- the key is not a 0600 regular file owned by the running user in a
+  directory with no group or other access (the token helper's own check);
+- any file under `scripts/`, Python, its standard library, `gh`, `git`,
+  `openssl` or the config, or any directory above one, is owned by someone
+  other than root or the running user, or is group- or world-writable;
+- `GET /app` with the key's JWT names another App or another bot login, or
+  the App holds any permission beyond metadata, contents, pull requests,
+  issues and actions read, and checks and statuses write; or `publish` needs
+  a write the App lacks.
+
+The config is one `[review_verdict_poster]` table: `app_id`, `bot_login`
+(`<slug>[bot]`), `private_key`, `repos` (distinct `OWNER/REPO`), `publish`
+(`check_run`, `status` or `both`), `state_dir`, `gh` (absolute paths), and
+optional `rejudge_seconds` (60..86400) and `api_url` (https). An unknown key is
+refused. `--check` posts nothing and mints no installation token.
+
 ## The job is the check
 
 The job is also the `review-verdict` check run, and it exits non-zero unless
