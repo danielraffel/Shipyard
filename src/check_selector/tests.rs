@@ -54,7 +54,7 @@ fn runs_path(page: u32) -> String {
 }
 
 fn checks_path(page: u32) -> String {
-    format!("repos/o/r/commits/{SHA}/check-runs?per_page=100&page={page}")
+    format!("repos/o/r/commits/{SHA}/check-runs?per_page=100&page={page}&filter=all")
 }
 
 fn group_runs(suites: &[u64]) -> Value {
@@ -234,7 +234,7 @@ fn an_unreadable_or_incomplete_read_is_an_error() {
                 )
             })
             .collect::<Vec<_>>();
-        capped = capped.with(checks_path(number), page(&rows, 1_000));
+        capped = capped.with(checks_path(number), page(&rows, 2_000));
     }
     let error = select_checks(
         &|args| capped.call(args),
@@ -342,4 +342,88 @@ fn an_event_run_without_a_check_suite_is_an_error() {
     )
     .expect_err("no suite");
     assert!(error.contains("check_suite_id"), "{error}");
+}
+
+fn named_checks_path(name: &str, page: u32) -> String {
+    format!(
+        "repos/o/r/commits/{SHA}/check-runs?check_name={}&per_page=100&page={page}&filter=all",
+        crate::pr::url_encode(name)
+    )
+}
+
+/// Both check-run reads ask for every run (`filter=all`), not GitHub's
+/// default latest-per-name: a later push run of the same name would
+/// otherwise hide the group's own run before attribution sees it.
+#[test]
+fn check_run_reads_ask_for_every_run_not_only_the_latest() {
+    let canned = Canned::new()
+        .with(
+            checks_path(1),
+            page(&[actions_run("verify", "success", 1, GROUP_SUITE)], 1),
+        )
+        .with(
+            named_checks_path("verify", 1),
+            page(
+                &[
+                    actions_run("verify", "failure", 9, PUSH_SUITE),
+                    actions_run("verify", "success", 1, GROUP_SUITE),
+                ],
+                2,
+            ),
+        );
+    commit_check_runs(&|args| canned.call(args), "o/r", SHA).expect("whole listing");
+    let named = commit_check_runs_named(&|args| canned.call(args), "o/r", SHA, "verify")
+        .expect("named listing");
+    assert_eq!(
+        named.len(),
+        2,
+        "both the push run and the group's run are read"
+    );
+    let calls = canned.calls.borrow();
+    assert!(
+        calls.iter().all(|path| path.ends_with("&filter=all")),
+        "{calls:?}"
+    );
+}
+
+/// A listing that cannot be shown consistent is an error, never a smaller
+/// answer: a row without a numeric id, more rows than `total_count`, or a
+/// by-name row of another name or none.
+#[test]
+fn an_inconsistent_check_run_listing_is_an_error() {
+    let read = |rows: Vec<Value>, total: usize| {
+        let canned = Canned::new().with(named_checks_path("verify", 1), page(&rows, total));
+        commit_check_runs_named(&|args| canned.call(args), "o/r", SHA, "verify")
+    };
+    let good = actions_run("verify", "success", 1, GROUP_SUITE);
+    let cases = [
+        (
+            vec![json!({"name": "verify", "app": {"id": ACTIONS_APP_ID}})],
+            1,
+            "numeric id",
+        ),
+        (vec![json!({"id": "7", "name": "verify"})], 1, "numeric id"),
+        (
+            vec![
+                good.clone(),
+                actions_run("verify", "success", 2, GROUP_SUITE),
+            ],
+            1,
+            "total_count",
+        ),
+        (
+            vec![
+                good.clone(),
+                actions_run("other", "success", 2, GROUP_SUITE),
+            ],
+            2,
+            "named \"other\"",
+        ),
+        (vec![good.clone(), json!({"id": 3})], 2, "named nothing"),
+    ];
+    for (index, (rows, total, needle)) in cases.into_iter().enumerate() {
+        let error = read(rows, total).expect_err(&format!("case {index}"));
+        assert!(error.contains(needle), "case {index}: {error}");
+    }
+    assert_eq!(read(vec![good], 1).expect("consistent").len(), 1);
 }

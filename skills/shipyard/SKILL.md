@@ -1394,9 +1394,10 @@ nothing.
 `src/check_selector.rs` (`select_checks(gh, repo, sha, CheckEvent)`) is the
 shared reader for "which check run decides this context on this commit, for
 this event". It lists `actions/runs?head_sha=<sha>&event=<event>` (re-checking
-head and event) and the commit's check runs (up to 5 pages each, numeric
-`total_count` required on every page; a changed count or repeated id between
-pages, or an event run without `check_suite_id`, is an error), counts a GitHub
+head and event; up to 5 pages) and the commit's check runs (`filter=all`, up
+to 10 pages; numeric `total_count` required on every page; a changed count or
+repeated id between pages, a check run without a numeric id, more rows than
+the count, or an event run without `check_suite_id`, is an error), counts a GitHub
 Actions check run only inside the event's check suites, keeps runs with no
 suite or app apart as `unattributed` and other events' as `foreign`, and `newest(context, app)` returns the largest check-run id
 (`cmp_id_then_time`). Any unreadable or incomplete page is an `Err`. Callers
@@ -6748,8 +6749,11 @@ the back` or `... is NOT queued`.
 than from main or its tip: `actions/runs?event=merge_group` (one page,
 distinct `gh-readonly-queue/<base>/` heads, at most six), each head's
 `actions/runs?head_sha=<head>&event=merge_group` check suites and all of its
-check runs (paged to `total_count`, at most five pages, else `Unknown`; a
-merged head's own group runs are the oldest rows) (stopping once every
+check runs, read per required context by name
+(`check_selector::commit_check_runs_named`, `filter=all`, paged to
+`total_count`, at most ten pages, else `Unknown`; a row of another name or
+more rows than the count is `Unknown`; a merged head's own group runs are the
+oldest rows) (stopping once every
 required context passed in its newest verdict),
 `compare/<base>...<head>` merge-commit subjects for the pull-request sets of
 groups in a failing streak only, and the poisoned check's first failure
@@ -6784,7 +6788,8 @@ whose rule binds an app the status came from (`waiting_review_status`); a
 failing review check run, an unknown description, or an unbound rule still
 groups. `unread_gate_from_status` likewise reads the approval status only
 under a bound rule, else the row stays `required_failed`. Merge-group poison judges every required context
-(it reads check runs only). `blocked_on` reads a `RequiredFailed` whose
+(it reads check runs only, one `check_name` listing per required context, so
+unrelated runs arriving on a busy tip do not shift the reading). `blocked_on` reads a `RequiredFailed` whose
 contexts are all review statuses as the approval gate's own token when it
 refuses (a HOLD stays `held`), else `awaiting_review:<contexts>` (actor
 reviewer, dwell `needs_review`, loop `awaiting_review`) when every
@@ -6851,7 +6856,7 @@ request does not hold the repository for the retention. The tick's own lock now 
 whose `merge_group_heads` sha has no active run of any event in the census,
 reads `check_selector::select_checks(.., MergeGroup)`
 (`actions/runs?head_sha=&event=merge_group`, then `commits/<sha>/check-runs`
-up to 5 pages) and `commits/<sha>/statuses`. Runs are the group's own
+with `filter=all`, up to 10 pages) and `commits/<sha>/statuses`. Runs are the group's own
 `merge_group` runs; presence counts owned and foreign check runs (GitHub's
 rule is commit, context and app). A failed or incomplete read, a full
 statuses page, or an unattributed check run (no suite id or app) named for a
