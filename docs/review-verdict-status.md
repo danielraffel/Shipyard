@@ -265,12 +265,18 @@ setup (exit 2, nothing posted) when:
 - the key is not a 0600 regular file owned by the running user in a
   directory with no group or other access (the token helper's own check);
 - any file under `scripts/`, Python, its standard library, `gh`, `git`,
-  `openssl` or the config, or any directory above one, is owned by someone
-  other than root or the running user, or is group- or world-writable;
-- `GET /app` with the key's JWT names another App or another bot login, or
-  the App holds any permission beyond metadata, contents, pull requests,
-  issues and actions read, and checks and statuses write; or `publish` needs
-  a write the App lacks.
+  `openssl` or the config, or any component of its path as written, is owned
+  by someone other than root or the running user, or is group- or
+  world-writable. A symlink on the way is followed and its target checked the
+  same way; a symlink to a directory inside `scripts/` is refused, and so is a
+  path with `..`. The scripts tree, Python and the config are checked before
+  any other module (the token helper included) is loaded;
+- `state_dir` and everything in it, or the directory it will be created in,
+  fails the same check: the poster's state decides what it skips;
+- `GET /app` with the key's JWT names another App or another bot login, the
+  App lacks read access to metadata, contents, pull requests, issues, actions,
+  checks or statuses, or holds any permission beyond those reads and checks
+  and statuses write; or `publish` needs a write the App lacks.
 
 The config is one `[review_verdict_poster]` table: `app_id`, `bot_login`
 (`<slug>[bot]`), `private_key`, `repos` (distinct `OWNER/REPO`), `publish`

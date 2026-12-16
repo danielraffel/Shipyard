@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import os
 import pathlib
+import shutil
 import sys
 import tempfile
 import unittest
@@ -24,7 +25,19 @@ APP_ID = 4242
 BOT = "fleet-review-verdict[bot]"
 APP = {"id": APP_ID, "slug": "fleet-review-verdict",
        "permissions": {"metadata": "read", "contents": "read", "pull_requests": "read",
-                       "issues": "read", "checks": "write", "statuses": "write"}}
+                       "issues": "read", "actions": "read", "checks": "write",
+                       "statuses": "write"}}
+
+
+def private_root(test: unittest.TestCase) -> pathlib.Path:
+    """A scratch directory whose every ancestor passes ``check_trusted``:
+    the home directory, never a world-writable ``/tmp`` (a Linux runner's
+    default), which the check rightly refuses."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix=".verdict-setup-test-", dir=pathlib.Path.home()))
+    test.addCleanup(shutil.rmtree, root, ignore_errors=True)
+    test.addCleanup(lambda: [p.chmod(0o700) for p in root.rglob("*") if p.is_dir()
+                             and not p.is_symlink()])
+    return root
 
 
 def config(publish: str = "both", **overrides: Any) -> setup.Config:
@@ -68,8 +81,7 @@ class ConfigRefusals(unittest.TestCase):
 
 class KeyAndCodeOwnership(unittest.TestCase):
     def setUp(self) -> None:
-        self.root = pathlib.Path(tempfile.mkdtemp())
-        self.addCleanup(lambda: [p.chmod(0o700) for p in self.root.rglob("*") if p.is_dir()])
+        self.root = private_root(self)
         self.keydir = self.root / "keys"
         self.keydir.mkdir(mode=0o700)
         self.key = self.keydir / "verdict.pem"
@@ -108,6 +120,56 @@ class KeyAndCodeOwnership(unittest.TestCase):
         with self.assertRaisesRegex(setup.PosterError, "loaded_later.py"):
             setup.check_tree(self.keydir)
 
+    def open_dir(self) -> pathlib.Path:
+        directory = self.root / "open"
+        directory.mkdir()
+        directory.chmod(0o777)
+        return directory
+
+    def test_a_symlink_in_a_directory_another_user_can_write_is_refused(self) -> None:
+        # The link's target passes, but whoever can write the link's
+        # directory can point it elsewhere after the check (2290-r1-f2).
+        self.key.chmod(0o600)
+        setup.check_trusted(self.key)
+        link = self.open_dir() / "config.toml"
+        link.symlink_to(self.key)
+        with self.assertRaisesRegex(setup.PosterError, "open is writable by group or others"):
+            setup.check_trusted(link)
+        trusted_link = self.keydir / "link.toml"
+        trusted_link.symlink_to(self.key)
+        setup.check_trusted(trusted_link)
+
+    def test_a_symlink_to_a_file_another_user_can_change_is_refused(self) -> None:
+        target = self.open_dir() / "gh"
+        target.write_text("")
+        link = self.keydir / "gh"
+        link.symlink_to(target)
+        with self.assertRaisesRegex(setup.PosterError, "writable by group or others"):
+            setup.check_trusted(link)
+        with self.assertRaisesRegex(setup.PosterError, "without '..'"):
+            setup.check_trusted(self.keydir / ".." / "keys" / "verdict.pem")
+
+    def test_a_directory_symlink_in_the_code_tree_is_refused(self) -> None:
+        # Its contents would escape the tree scan (2290-r1-f3).
+        outside = self.root / "outside"
+        outside.mkdir(mode=0o700)
+        (self.keydir / "lib").symlink_to(outside)
+        with self.assertRaisesRegex(setup.PosterError, "symlink to a directory"):
+            setup.check_tree(self.keydir)
+
+    def test_a_state_directory_another_user_can_change_is_refused(self) -> None:
+        # The poster's state decides what it skips (2290-r1-f4).
+        state = self.root / "state"
+        setup.check_state_dir(state)
+        state.mkdir(mode=0o700)
+        (state / "state.json").write_text("{}")
+        setup.check_state_dir(state)
+        (state / "state.json").chmod(0o666)
+        with self.assertRaisesRegex(setup.PosterError, "state.json"):
+            setup.check_state_dir(state)
+        with self.assertRaisesRegex(setup.PosterError, "writable by group or others"):
+            setup.check_state_dir(self.open_dir() / "state")
+
 
 class AppBinding(unittest.TestCase):
     """Only the configured App, holding nothing it does not need, may post."""
@@ -132,6 +194,17 @@ class AppBinding(unittest.TestCase):
                                                                    "more than it needs"):
                 setup.check_app(app, config())
 
+    def test_every_permission_the_rule_reads_is_required(self) -> None:
+        # The poster reads pull requests, comments, check runs, statuses and
+        # the base's config: an App missing any read is refused (2290-r1-f5).
+        for name in ("metadata", "contents", "pull_requests", "issues", "actions",
+                     "checks", "statuses"):
+            permissions = {k: v for k, v in self.APP["permissions"].items() if k != name}
+            with self.subTest(missing=name), self.assertRaisesRegex(setup.PosterError,
+                                                                    f"cannot read .*{name}"):
+                setup.check_app(dict(self.APP, permissions=permissions), config())
+        setup.check_app(self.APP, config())
+
     def test_publishing_needs_the_matching_write(self) -> None:
         app = dict(self.APP, permissions={**self.APP["permissions"], "checks": "read"})
         with self.assertRaisesRegex(setup.PosterError, "checks: write"):
@@ -140,21 +213,26 @@ class AppBinding(unittest.TestCase):
 
 
 class SetupChecks(unittest.TestCase):
-    """``check_setup`` covers every file the poster runs or trusts."""
+    """``check_code`` and ``check_setup`` cover every file the poster runs
+    or trusts, its state and its key."""
 
-    def test_every_trusted_path_and_the_key_are_checked(self) -> None:
+    def test_every_trusted_path_the_state_and_the_key_are_checked(self) -> None:
         checked: list[pathlib.Path] = []
         minter = mock.Mock(resolve_openssl=lambda: pathlib.Path("/usr/bin/openssl"))
         conf = pathlib.Path("/c/poster.toml")
         with mock.patch.object(setup, "check_tree") as tree, \
                 mock.patch.object(setup, "check_trusted", side_effect=checked.append), \
                 mock.patch.object(setup, "which", return_value=pathlib.Path("/usr/bin/git")), \
+                mock.patch.object(setup, "check_state_dir") as state, \
                 mock.patch.object(setup, "check_key") as key:
-            setup.check_setup(config(), conf, minter)
-        tree.assert_called_once_with(setup.SCRIPTS)
-        self.assertEqual(checked, [pathlib.Path(sys.executable), pathlib.Path(os.__file__),
+            setup.check_code(conf)
+            tree.assert_called_once_with(setup.SCRIPTS)
+            setup.check_setup(config(), minter)
+        self.assertEqual(checked, [pathlib.Path(os.path.abspath(sys.executable)),
+                                   pathlib.Path(os.path.abspath(os.__file__)), conf,
                                    pathlib.Path("/usr/bin/gh"), pathlib.Path("/usr/bin/git"),
-                                   pathlib.Path("/usr/bin/openssl"), conf])
+                                   pathlib.Path("/usr/bin/openssl")])
+        state.assert_called_once_with(pathlib.Path("/s"))
         key.assert_called_once_with(minter, pathlib.Path("/k/key.pem"))
 
 
@@ -175,7 +253,8 @@ class CheckEntryPoint(unittest.TestCase):
         minter = mock.Mock(HelperError=MINTER.HelperError, build_jwt=lambda *_: "jwt",
                            api_get=mock.Mock(return_value=app))
         with mock.patch.object(setup, "load_module", return_value=minter), \
-                mock.patch.object(setup, "check_setup"), redirect_stdout(out), redirect_stderr(err):
+                mock.patch.object(setup, "check_code"), mock.patch.object(setup, "check_setup"), \
+                redirect_stdout(out), redirect_stderr(err):
             code = setup.main(["--config", self.path, "--check"])
         minter.api_get.assert_called_once_with("https://api.github.com", "/app", "jwt")
         return code, out.getvalue(), err.getvalue()
@@ -194,6 +273,7 @@ class CheckEntryPoint(unittest.TestCase):
     def test_a_refused_setup_exits_2_before_any_token(self) -> None:
         minter = mock.Mock(HelperError=MINTER.HelperError)
         with mock.patch.object(setup, "load_module", return_value=minter), \
+                mock.patch.object(setup, "check_code"), \
                 mock.patch.object(setup, "check_setup",
                                   side_effect=setup.PosterError("the key is refused")), \
                 redirect_stderr(io.StringIO()) as err:
@@ -201,6 +281,18 @@ class CheckEntryPoint(unittest.TestCase):
         self.assertIn("the key is refused", err.getvalue())
         minter.build_jwt.assert_not_called()
         minter.api_get.assert_not_called()
+
+    def test_no_other_module_loads_before_the_code_is_checked(self) -> None:
+        # The token helper is repository code: it runs only after the tree
+        # holding it passed (2290-r1-f1).
+        load = mock.Mock()
+        with mock.patch.object(setup, "load_module", load), \
+                mock.patch.object(setup, "check_code",
+                                  side_effect=setup.PosterError("scripts is writable")), \
+                redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(setup.main(["--config", self.path, "--check"]), 2)
+        self.assertIn("scripts is writable", err.getvalue())
+        load.assert_not_called()
 
 
 if __name__ == "__main__":

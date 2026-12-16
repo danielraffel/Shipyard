@@ -129,37 +129,65 @@ def load_config(path: pathlib.Path) -> Config:
                   api_url.rstrip("/"))
 
 
-def check_trusted(path: pathlib.Path, uid: int | None = None) -> None:
-    """Refuse ``path`` unless it and every directory above it are owned by
-    root or this user and writable by no one else.
+def check_trusted(path: pathlib.Path, uid: int | None = None, _links: int = 0) -> None:
+    """Refuse ``path`` unless every component of it, as written, is owned by
+    root or this user and writable by no one else, and every symlink on the
+    way leads to a path that passes the same check.
 
     Anyone who can write a file this process executes, or a directory above
-    it, can run code as this user and read the key."""
+    it, can run code as this user and read the key. Checking only the
+    resolved path would miss a writable directory holding a symlink to it,
+    where the link can be swapped after the check."""
     uid = os.geteuid() if uid is None else uid
-    resolved = path.resolve(strict=True)
-    for part in (resolved, *resolved.parents):
-        info = part.lstat()
+    if _links > 40:
+        raise PosterError(f"{path} has too many symlinks")
+    if not path.is_absolute() or ".." in path.parts:
+        raise PosterError(f"{path} must be an absolute path without '..'")
+    for part in (path, *path.parents):
+        try:
+            info = part.lstat()
+            target = pathlib.Path(os.readlink(part)) if stat.S_ISLNK(info.st_mode) else None
+        except OSError as error:
+            raise PosterError(f"{part} cannot be checked: {error}") from error
         if info.st_uid not in (0, uid):
             raise PosterError(f"{part} is owned by uid {info.st_uid}, not root or this user; "
                               f"another user could change {path}")
-        if stat.S_IMODE(info.st_mode) & 0o022:
+        if target is not None:
+            # A link's own mode means nothing; where it leads must pass.
+            check_trusted(target if target.is_absolute() else part.parent / target,
+                          uid, _links + 1)
+        elif stat.S_IMODE(info.st_mode) & 0o022:
             raise PosterError(f"{part} is writable by group or others; "
                               f"another user could change {path}")
 
 
 def check_tree(root: pathlib.Path, uid: int | None = None) -> None:
     """``check_trusted`` for ``root`` and every entry below it: the rule
-    loads sibling files by path, so a hand list would miss the next one."""
+    loads sibling files by path, so a hand list would miss the next one. A
+    symlink to a directory is refused: its contents would escape the scan."""
     uid = os.geteuid() if uid is None else uid
     check_trusted(root, uid)
     for entry in root.rglob("*"):
         if entry.is_symlink():
+            if entry.is_dir():
+                raise PosterError(f"{entry} is a symlink to a directory; its contents "
+                                  f"would not be checked")
             check_trusted(entry, uid)
             continue
         info = entry.lstat()
         if info.st_uid not in (0, uid) or stat.S_IMODE(info.st_mode) & 0o022:
             raise PosterError(f"{entry} is writable by, or owned by, another user; "
                               f"another user could change the code in {root}")
+
+
+def check_state_dir(state_dir: pathlib.Path, uid: int | None = None) -> None:
+    """The poster's state (what it posted, the kept HOLD events) decides
+    what it skips: the directory and everything in it, or the directory it
+    will be created in, must be this user's alone."""
+    if os.path.lexists(state_dir):
+        check_tree(state_dir, uid)
+    else:
+        check_trusted(state_dir.parent, uid)
 
 
 def check_key(minter: ModuleType, key: pathlib.Path) -> None:
@@ -182,6 +210,11 @@ def check_app(app: Any, config: Config) -> dict[str, str]:
     permissions = app.get("permissions")
     if not isinstance(permissions, dict):
         raise PosterError("the App's permissions are unreadable")
+    lacking = [name for name in ("metadata", *READ_PERMISSIONS)
+               if permissions.get(name) not in ("read", "write")]
+    if lacking:
+        raise PosterError(f"the verdict App cannot read what the rule reads "
+                          f"({', '.join(lacking)}); grant read access")
     extra = sorted(f"{name}: {level}" for name, level in permissions.items()
                    if level not in ALLOWED_PERMISSIONS.get(name, set()))
     if extra:
@@ -202,14 +235,21 @@ def which(name: str) -> pathlib.Path:
     return pathlib.Path(found)
 
 
-def check_setup(config: Config, config_path: pathlib.Path, minter: ModuleType) -> None:
+def check_code(config_path: pathlib.Path) -> None:
+    """Everything this process would run or read its settings from, checked
+    before it loads any module but this one: the scripts tree, Python, its
+    standard library and the config."""
     check_tree(SCRIPTS)
-    for path in (pathlib.Path(sys.executable), pathlib.Path(os.__file__), config.gh,
-                 which("git"), minter.resolve_openssl(), config_path):
-        check_trusted(path)
+    for path in (pathlib.Path(sys.executable), pathlib.Path(os.__file__), config_path):
+        check_trusted(pathlib.Path(os.path.abspath(path)))
+
+
+def check_setup(config: Config, minter: ModuleType) -> None:
+    """The tools the poster runs, its state and its key."""
+    for path in (config.gh, which("git"), minter.resolve_openssl()):
+        check_trusted(pathlib.Path(os.path.abspath(path)))
+    check_state_dir(config.state_dir)
     check_key(minter, config.private_key)
-
-
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -218,10 +258,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true", required=True,
                         help="check the setup and exit; nothing is posted")
     args = parser.parse_args(argv)
-    minter = load_module("shipyard_github_app_token", MINTER_SCRIPT)
     try:
+        # Nothing but this file runs before the code it loads is checked.
+        check_code(args.config)
         config = load_config(args.config)
-        check_setup(config, args.config, minter)
+        minter = load_module("shipyard_github_app_token", MINTER_SCRIPT)
+    except PosterError as error:
+        print(f"review-verdict-poster: refused: {error}", file=sys.stderr)
+        return 2
+    try:
+        check_setup(config, minter)
         jwt = minter.build_jwt(str(config.app_id), config.private_key)
         check_app(minter.api_get(config.api_url, "/app", jwt), config)
     except (PosterError, minter.HelperError) as error:

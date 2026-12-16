@@ -1149,8 +1149,10 @@ reported approved.
 `scripts/review_verdict_poster_setup.py --config <toml> --check` checks a host
 poster's setup and posts nothing: it refuses the Actions (15368) or
 `shipyard-local` (3878000) App id, a key not 0600 in a 0700 directory owned
-by the user, code or tools another user could change, and a `GET /app` naming
-another App or bot or holding writes beyond statuses and checks. Exit 2 when
+by the user, code, tools or state another user could change (symlinks
+followed, directory symlinks in `scripts/` refused, code checked before any
+other module loads), and a `GET /app` naming another App or bot, lacking a read
+the rule needs, or holding writes beyond statuses and checks. Exit 2 when
 refused. See docs/review-verdict-status.md, "The verdict App poster's setup";
 tests in `scripts/test_review_verdict_poster_setup.py`.
 
