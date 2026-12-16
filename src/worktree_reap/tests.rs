@@ -218,3 +218,16 @@ fn a_clone_is_judged_whole() {
         assert_eq!(run(&g, &o, None).0, Class::Active);
     }
 }
+
+#[test]
+fn a_non_finite_or_negative_age_is_unreadable() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+        let mut f = landed();
+        f.age_days = Some(bad);
+        assert_eq!(
+            run(&f, &Oracle::default(), None),
+            (Class::Active, "age unreadable".to_owned()),
+            "{bad}"
+        );
+    }
+}

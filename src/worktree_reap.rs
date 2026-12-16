@@ -208,6 +208,7 @@ fn judge(
     }
     match f.age_days {
         None => return keep("age unreadable"),
+        Some(a) if !a.is_finite() || a < 0.0 => return keep("age unreadable"),
         Some(a) if a < LANDED_IDLE_DAYS => {
             return keep(&format!("changed less than {LANDED_IDLE_DAYS} days ago"));
         }
