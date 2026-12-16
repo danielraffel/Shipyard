@@ -27,6 +27,10 @@ use serde_json::{Map, Value};
 /// The ledger to publish: `disk` with this pass's changes (`base` to `ours`)
 /// applied.
 pub(super) fn merge(base: &Value, ours: &Value, disk: &Value) -> Value {
+    merge_value(base, ours, disk, true)
+}
+
+fn merge_value(base: &Value, ours: &Value, disk: &Value, omitted_collections: bool) -> Value {
     if ours == base {
         return disk.clone();
     }
@@ -35,7 +39,7 @@ pub(super) fn merge(base: &Value, ours: &Value, disk: &Value) -> Value {
     }
     match (base, ours, disk) {
         (Value::Object(base), Value::Object(ours), Value::Object(disk)) => {
-            Value::Object(merge_objects(base, ours, disk))
+            Value::Object(merge_objects(base, ours, disk, omitted_collections))
         }
         (Value::Array(base), Value::Array(ours), Value::Array(disk)) => {
             Value::Array(merge_arrays(base, ours, disk))
@@ -48,27 +52,32 @@ fn merge_objects(
     base: &Map<String, Value>,
     ours: &Map<String, Value>,
     disk: &Map<String, Value>,
+    omitted_collections: bool,
 ) -> Map<String, Value> {
     let mut merged = disk.clone();
     for (key, mine) in ours {
         match (base.get(key), disk.get(key)) {
             (Some(was), _) if was == mine => {}
             (Some(was), Some(there)) => {
-                merged.insert(key.clone(), merge(was, mine, there));
+                merged.insert(key.clone(), merge_value(was, mine, there, false));
             }
             (Some(was), None) => {
-                // Another pass removed it. A removal wins over this pass's
-                // change to the same entry (a key that is gone is not brought
-                // back), except that a whole map missing from disk is just
-                // an empty map: the file omits empty ones.
-                if matches!(was, Value::Object(_) | Value::Array(_)) {
+                // A top-level collection missing from disk is an omitted
+                // empty field, not a deletion of the whole field.
+                if omitted_collections && is_collection(was) {
                     let gone = empty_like(was);
-                    merged.insert(key.clone(), merge(was, mine, &gone));
+                    merged.insert(key.clone(), merge_value(was, mine, &gone, false));
                 }
             }
             (None, Some(there)) => {
-                // Both sides added the key: merge it as if it began empty.
-                merged.insert(key.clone(), merge(&empty_like(mine), mine, there));
+                // Both sides added the key. Collections merge member by
+                // member; a scalar is owned by the saving writer.
+                let value = if is_collection(mine) {
+                    merge_value(&empty_like(mine), mine, there, false)
+                } else {
+                    mine.clone()
+                };
+                merged.insert(key.clone(), value);
             }
             _ => {
                 merged.insert(key.clone(), mine.clone());
@@ -77,10 +86,23 @@ fn merge_objects(
     }
     for key in base.keys() {
         if !ours.contains_key(key) {
-            merged.remove(key);
+            if omitted_collections && is_collection(&base[key]) {
+                let empty = empty_like(&base[key]);
+                if let Some(there) = disk.get(key) {
+                    merged.insert(key.clone(), merge_value(&base[key], &empty, there, false));
+                } else {
+                    merged.insert(key.clone(), empty);
+                }
+            } else {
+                merged.remove(key);
+            }
         }
     }
     merged
+}
+
+fn is_collection(value: &Value) -> bool {
+    matches!(value, Value::Object(_) | Value::Array(_))
 }
 
 fn empty_like(value: &Value) -> Value {
@@ -205,6 +227,33 @@ mod tests {
         let ours = json!({"m": {"k": 1, "new": 2}});
         let disk = json!({});
         assert_eq!(merge(&base, &ours, &disk), json!({"m": {"new": 2}}));
+    }
+
+    #[test]
+    fn an_omitted_empty_map_keeps_another_passes_new_entry() {
+        let base = json!({"held_posted_at": {"a": 1}});
+        let ours = json!({});
+        let disk = json!({"held_posted_at": {"a": 1, "b": 2}});
+        assert_eq!(
+            merge(&base, &ours, &disk),
+            json!({"held_posted_at": {"b": 2}})
+        );
+    }
+
+    #[test]
+    fn deleting_an_object_record_does_not_recreate_an_empty_record() {
+        let base = json!({"m": {"k": {"count": 1}}});
+        let ours = json!({"m": {"k": {"count": 2}}});
+        let disk = json!({"m": {}});
+        assert_eq!(merge(&base, &ours, &disk), json!({"m": {}}));
+    }
+
+    #[test]
+    fn a_scalar_added_by_both_passes_is_owned_by_the_saving_pass() {
+        let base = json!({});
+        let ours = json!({"new": 2});
+        let disk = json!({"new": 3});
+        assert_eq!(merge(&base, &ours, &disk), json!({"new": 2}));
     }
 
     #[test]
