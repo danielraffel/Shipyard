@@ -1635,6 +1635,15 @@ class MalformedPayloadTable(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.status.event_target("merge_group", {"merge_group": {**good["merge_group"],
                                                                          **change}})
+        # A base_sha that is not a full lowercase commit sha binds nothing, even
+        # when it starts with the ref's parent: the prefix test alone would let
+        # a malformed parent through to the queue read.
+        short = f"refs/heads/gh-readonly-queue/main/pr-784-{parent[:7]}"
+        for base_sha in (parent[:7], parent + "0", parent.upper(), parent[:39] + "g",
+                         parent + "\n", 0):
+            with self.subTest(base_sha=base_sha), self.assertRaisesRegex(ValueError, "base_sha"):
+                self.status.event_target("merge_group", {"merge_group": {
+                    "head_ref": short, "base_ref": "refs/heads/main", "base_sha": base_sha}})
         for name in ("workflow_run", "check_run"):
             self.assert_table(lambda event, name=name: self.status.event_target(name, event),
                               {name: {"pull_requests": [{"number": 784}], "head_sha": HEAD}},
@@ -1946,6 +1955,12 @@ class HostCallerParity(unittest.TestCase):
         event["merge_group"]["base_sha"] = "e" * 40
         got = self.evaluated(answers, merge_group=event["merge_group"])
         self.assertEqual(got["state"], "TargetsUnresolved", "a parent the payload does not carry")
+        event = self.queue_event()
+        event["merge_group"]["head_ref"] = event["merge_group"]["head_ref"][:-33]
+        event["merge_group"]["base_sha"] = self.PARENT[:7]
+        got = self.evaluated(answers, merge_group=event["merge_group"])
+        self.assertEqual(got["state"], "TargetsUnresolved", "an abbreviated base_sha")
+        self.assertIn("base_sha", got["text"])
 
     def test_inherited_approval_policy(self) -> None:
         # The host lists codex-g2h as a signer, turns review and the carry

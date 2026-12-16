@@ -325,7 +325,8 @@ def load_guard() -> ModuleType:
 def queue_entry(group: Any) -> tuple[int, str]:
     """``(pull request, base branch)`` a ``merge_group`` payload binds: its
     queue ref names the pull request and the base, and the ref's parent
-    commit starts the payload's ``base_sha``. Raises ``ValueError``."""
+    commit starts the payload's ``base_sha``, a full commit sha. Raises
+    ``ValueError``."""
     ref = group.get("head_ref") if isinstance(group, dict) else None
     match = QUEUE_REF.fullmatch(ref) if isinstance(ref, str) else None
     base_ref = group.get("base_ref") if isinstance(group, dict) else None
@@ -333,7 +334,9 @@ def queue_entry(group: Any) -> tuple[int, str]:
     if (match is None or not isinstance(base_ref, str)
             or base_ref.removeprefix("refs/heads/") != match.group(1)):
         raise ValueError("the merge_group payload names no queued pull request")
-    if not isinstance(base_sha, str) or not base_sha.startswith(match.group(3)):
+    # A full lowercase commit sha first: a prefix test alone admits a
+    # malformed base_sha that merely starts with the ref's parent.
+    if not is_sha40(base_sha) or not base_sha.startswith(match.group(3)):
         raise ValueError("the merge_group ref's parent commit is not the payload's base_sha")
     return int(match.group(2)), match.group(1)
 
