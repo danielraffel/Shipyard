@@ -57,8 +57,9 @@ pub const CHECK_RUN_PAGE: u32 = 100;
 /// Pages of one commit's check runs read before the read is called
 /// incomplete. A merged head carries its push and default-branch runs too
 /// (175 rows on a Vellum tip, 144 on a Pulp one), and its group's own runs
-/// are the oldest, so the first page alone can miss them.
-pub const MAX_CHECK_RUN_PAGES: u32 = 5;
+/// are the oldest, so the first page alone can miss them. A Pulp tip carried
+/// 452 on 2026-12-16, so the cap leaves room for twice that.
+pub const MAX_CHECK_RUN_PAGES: u32 = 10;
 /// GitHub Actions' integration id: its check runs belong to a workflow run,
 /// which has an event.
 pub const ACTIONS_APP_ID: u64 = crate::reviewer_receipt::SHARED_ACTIONS_APP_ID;
@@ -342,6 +343,42 @@ pub fn commit_check_runs(gh: &GhReader<'_>, repo: &str, sha: &str) -> Result<Vec
     )
 }
 
+/// The check runs on `sha` named `name`, newest first as GitHub lists them.
+///
+/// A listing filtered by name moves only when a run of that name is created
+/// or removed, so runs of other names added during the read (a busy base tip
+/// gains them all the time) cannot shift it.
+///
+/// # Errors
+///
+/// As [`commit_check_runs`].
+pub fn commit_check_runs_named(
+    gh: &GhReader<'_>,
+    repo: &str,
+    sha: &str,
+    name: &str,
+) -> Result<Vec<Value>, String> {
+    let encoded = crate::pr::url_encode(name);
+    let path_of = |page: u32| {
+        format!(
+            "repos/{repo}/commits/{sha}/check-runs?check_name={encoded}&per_page={CHECK_RUN_PAGE}&page={page}"
+        )
+    };
+    let rows = read_all(
+        gh,
+        &path_of,
+        "check_runs",
+        MAX_CHECK_RUN_PAGES,
+        CHECK_RUN_PAGE,
+        &format!("check runs named {name} of {sha}"),
+    )?;
+    // GitHub's filter is re-checked: a row of another name never speaks here.
+    Ok(rows
+        .into_iter()
+        .filter(|row| row.get("name").and_then(Value::as_str) == Some(name))
+        .collect())
+}
+
 /// Place one check run relative to an event's `suites`. A GitHub Actions run
 /// must sit in one of them. Another integration's check run has no workflow
 /// event to tell one event's run from another's, so it counts as owned.
@@ -423,6 +460,48 @@ pub fn select_checks(
             Attribution::Owned => owned.push(run),
             Attribution::Unattributed => unattributed.push(run),
             Attribution::Foreign => foreign.push(run),
+        }
+    }
+    Ok(SelectedChecks {
+        event,
+        event_runs,
+        owned,
+        unattributed,
+        foreign,
+    })
+}
+
+/// [`select_checks`] over only the check runs named in `names`: one filtered
+/// listing per distinct name instead of the commit's whole listing. A reader
+/// that judges only those contexts uses it, so unrelated check runs added
+/// while it reads neither shift the reading nor count against the page cap.
+/// A listing of one of `names` that moves under the read still fails closed.
+///
+/// # Errors
+///
+/// Any unreadable or incomplete read of the workflow runs or a named listing.
+pub fn select_checks_named(
+    gh: &GhReader<'_>,
+    repo: &str,
+    sha: &str,
+    event: CheckEvent,
+    names: &[&str],
+) -> Result<SelectedChecks, String> {
+    let event_runs = event_runs(gh, repo, sha, event)?;
+    let mut owned = Vec::new();
+    let mut unattributed = Vec::new();
+    let mut foreign = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for name in names {
+        if !seen.insert(name) {
+            continue;
+        }
+        for run in commit_check_runs_named(gh, repo, sha, name)? {
+            match attribute(&run, &event_runs.suites) {
+                Attribution::Owned => owned.push(run),
+                Attribution::Unattributed => unattributed.push(run),
+                Attribution::Foreign => foreign.push(run),
+            }
         }
     }
     Ok(SelectedChecks {

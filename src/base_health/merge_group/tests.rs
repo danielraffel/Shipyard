@@ -472,10 +472,10 @@ fn read_stops_after_the_newest_group_passes_everything() {
         matches!(health, MergeGroupHealth::Clear { .. }),
         "{health:?}"
     );
-    // The run listing, then the newest head's merge-group runs and its check
-    // runs; no older head is read.
+    // The run listing, then the newest head's merge-group runs and one check
+    // run listing per required context; no older head is read.
     let calls = canned.calls.borrow();
-    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls.len(), 4, "{calls:?}");
 }
 
 #[test]
@@ -775,15 +775,18 @@ fn a_group_check_run_beyond_the_first_page_still_decides() {
             format!("repos/o/r/commits/{sha}/check-runs"),
             page_of(&push_rows, 102),
         );
+        // Each required context is read by name; this one's listing is the
+        // 100 push runs and, on page 2, the group's own pass.
+        canned
+            .responses
+            .insert(named_path(sha, CONTEXT, 1), page_of(&push_rows, 101));
         canned.responses.insert(
-            format!("repos/o/r/commits/{sha}/check-runs?per_page=100&page=2"),
-            page_of(
-                &[
-                    (CONTEXT, "success", base + 2, GROUP_SUITE),
-                    (GATE, "success", base + 1, GROUP_SUITE),
-                ],
-                102,
-            ),
+            named_path(sha, CONTEXT, 2),
+            page_of(&[(CONTEXT, "success", base + 2, GROUP_SUITE)], 101),
+        );
+        canned.responses.insert(
+            named_path(sha, GATE, 1),
+            page_of(&[(GATE, "success", base + 1, GROUP_SUITE)], 1),
         );
     }
     let health = read_canned(&canned);
@@ -807,6 +810,84 @@ fn a_check_run_listing_beyond_the_page_cap_is_unknown() {
         format!("repos/o/r/commits/{NEWER}/check-runs"),
         page_of(&push_rows, 1_000),
     );
+    let health = read_canned(&canned);
+    assert!(
+        matches!(health, MergeGroupHealth::Unknown { .. }),
+        "{health:?}"
+    );
+}
+
+fn named_path(sha: &str, name: &str, page: u32) -> String {
+    format!(
+        "repos/o/r/commits/{sha}/check-runs?check_name={}&per_page=100&page={page}",
+        crate::pr::url_encode(name)
+    )
+}
+
+/// Pulp 0385a4d7 (2026-12-16): the tip's whole listing grew from 451 to 452
+/// rows between pages, as unrelated runs kept arriving. Only the required
+/// contexts decide the group, and their own listings were stable, so the
+/// health is read, not unknown.
+#[test]
+fn unrelated_check_runs_added_during_the_read_do_not_make_health_unknown() {
+    let mut canned = two_merged_heads((&[GROUP_SUITE], &[]), (&[GROUP_SUITE], &[]));
+    for (sha, base) in [(NEWER, 1_000), (OLDER, 2_000)] {
+        let other = (0..100)
+            .map(|offset| {
+                (
+                    "macOS test tier record",
+                    "success",
+                    base + 300 - offset,
+                    PUSH_SUITE,
+                )
+            })
+            .collect::<Vec<_>>();
+        // The whole listing shifts: a read of it is refused.
+        canned.responses.insert(
+            format!("repos/o/r/commits/{sha}/check-runs"),
+            page_of(&other, 451),
+        );
+        canned.responses.insert(
+            format!("repos/o/r/commits/{sha}/check-runs?per_page=100&page=2"),
+            page_of(&other, 452),
+        );
+        canned.responses.insert(
+            named_path(sha, CONTEXT, 1),
+            page_of(&[(CONTEXT, "success", base + 2, GROUP_SUITE)], 1),
+        );
+        canned.responses.insert(
+            named_path(sha, GATE, 1),
+            page_of(&[(GATE, "success", base + 1, GROUP_SUITE)], 1),
+        );
+    }
+    let health = read_canned(&canned);
+    assert!(
+        matches!(health, MergeGroupHealth::Clear { .. }),
+        "unrelated runs made the base unread: {health:?}"
+    );
+}
+
+/// A required context's own listing that moves under the read is still a
+/// shifted reading: the health stays unknown (fail closed).
+#[test]
+fn a_required_context_listing_that_shifts_is_still_unknown() {
+    let mut canned = two_merged_heads((&[GROUP_SUITE], &[]), (&[GROUP_SUITE], &[]));
+    for (sha, base) in [(NEWER, 1_000), (OLDER, 2_000)] {
+        let rows = (0..100)
+            .map(|offset| (CONTEXT, "failure", base + 200 - offset, PUSH_SUITE))
+            .collect::<Vec<_>>();
+        canned
+            .responses
+            .insert(named_path(sha, CONTEXT, 1), page_of(&rows, 101));
+        canned.responses.insert(
+            named_path(sha, CONTEXT, 2),
+            page_of(&[(CONTEXT, "success", base + 2, GROUP_SUITE)], 102),
+        );
+        canned.responses.insert(
+            named_path(sha, GATE, 1),
+            page_of(&[(GATE, "success", base + 1, GROUP_SUITE)], 1),
+        );
+    }
     let health = read_canned(&canned);
     assert!(
         matches!(health, MergeGroupHealth::Unknown { .. }),

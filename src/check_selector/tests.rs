@@ -234,7 +234,7 @@ fn an_unreadable_or_incomplete_read_is_an_error() {
                 )
             })
             .collect::<Vec<_>>();
-        capped = capped.with(checks_path(number), page(&rows, 1_000));
+        capped = capped.with(checks_path(number), page(&rows, 2_000));
     }
     let error = select_checks(
         &|args| capped.call(args),
