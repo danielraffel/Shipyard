@@ -1,6 +1,6 @@
 """The host-side ``review-verdict`` poster: who may post, and when it posts.
 
-The decision itself is ``review_verdict_status.judge``, covered by
+The decision itself is ``review_verdict_status.evaluate``, covered by
 ``test_review_verdict_status.py``; these cases cover the setup refusals, the
 App binding, idempotent posting and the fail-closed paths around it.
 """
@@ -18,6 +18,8 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import review_verdict_poster as poster  # noqa: E402
+
+STATUS = poster.load_module("review_verdict_status_contract", poster.STATUS_SCRIPT)
 
 MINTER = poster.load_module("shipyard_github_app_token_test", poster.MINTER_SCRIPT)
 REPO = "octo/handbook"
@@ -265,25 +267,19 @@ class Passes(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.verdicts: list[tuple[str, str] | Exception] = []
-        self.removed: list[list[str] | None] = []
+        self.requests: list[Any] = []
+        self.app_bot: str | None = BOT
 
-        def judge(_guard: Any, _repo: str, _n: int, _head: str, _event: str,
-                  _payload: Any, supplemental_holds: Any = ()) -> Any:
-            self.removed.append(list(supplemental_holds))
+        def evaluate(request: Any) -> Any:
+            self.requests.append(request)
             verdict = self.verdicts.pop(0)
             if isinstance(verdict, Exception):
                 raise verdict
-            return types.SimpleNamespace(state=verdict[0], text=verdict[1])
-
-        def removed_holds(_guard: Any, _repo: str, _n: int, head: str, _event: str,
-                          payload: dict[str, Any]) -> list[str]:
-            if "unreadable" in payload:
-                raise FakeGitHub.GuardError("the comment event payload is malformed")
-            return [f"HOLD {head[:12]}"] if f"head:{head}" in payload["comment"]["body"] else []
+            return types.SimpleNamespace(state=verdict[0], text=verdict[1], app_bot=self.app_bot)
 
         self.status = types.SimpleNamespace(
-            judge=judge, NothingToJudge=type("NothingToJudge", (Exception,), {}),
-            removed_holds=removed_holds,
+            evaluate=evaluate, Request=STATUS.Request,
+            NothingToJudge=type("NothingToJudge", (Exception,), {}),
             is_number=lambda v: isinstance(v, int) and v > 0,
             is_sha40=lambda v: isinstance(v, str) and len(v) == 40,
             describe=lambda allowed, message: message)
@@ -297,40 +293,41 @@ class Passes(unittest.TestCase):
         self.verdicts = [("pending", "awaiting"), ("pending", "awaiting")]
         self.assertTrue(self.run_pass(1000))
         self.assertTrue(self.run_pass(1100))
-        self.assertEqual(len(self.removed), 1)
+        self.assertEqual(len(self.requests), 1)
         self.assertTrue(self.run_pass(1000 + 900))
-        self.assertEqual((len(self.removed), len(self.github.posts)), (2, 2))
+        self.assertEqual((len(self.requests), len(self.github.posts)), (2, 2))
 
-    def test_a_hold_in_the_event_feed_is_judged_even_after_the_comment_is_gone(self) -> None:
+    def test_the_request_carries_only_facts(self) -> None:
+        self.verdicts = [("pending", "awaiting")]
+        self.run_pass(1000)
+        request = self.requests[0]
+        self.assertEqual((request.repo, request.head, tuple(request.pulls), request.merge_group,
+                          tuple(request.comment_events)), (REPO, HEAD, (7,), None, ()))
+
+    def test_a_hold_in_the_event_feed_reaches_evaluate_as_this_repositorys_event(self) -> None:
         self.verdicts = [("pending", "awaiting"), ("failure", "held")]
         self.run_pass(1000)
         self.github.events = [{"id": "9", "type": "IssueCommentEvent", "payload": {
             "action": "created", "issue": {"number": 7},
             "comment": {"body": f"reviewer: r\nverdict: HOLD head:{HEAD}"}}}]
         self.run_pass(1010)
-        self.assertEqual(self.removed, [[], [f"HOLD {HEAD[:12]}"]])
+        self.assertEqual(self.requests[0].comment_events, ())
+        (event,) = self.requests[1].comment_events
+        self.assertEqual(event["repository"], {"full_name": REPO})
+        self.assertIn(f"HOLD head:{HEAD}", event["comment"]["body"])
+        self.assertEqual(self.github.statuses[0]["state"], "failure")
 
-    def test_an_unreadable_feed_event_naming_the_head_holds_it(self) -> None:
-        def kept(body: str) -> dict[str, Any]:
-            return {"at": 1000, "number": 7, "payload": {"unreadable": True,
-                                                         "comment": {"body": body}}}
-        self.state[REPO] = {"hold_events": {
-            "8": kept(f"repaired: the HOLD findings at {HEAD}"),
-            "9": kept(f"Findings.\nverdict: HOLD head:{HEAD}")}}
-        self.verdicts = [("failure", "held")]
-        self.run_pass(1000)
-        self.assertEqual(len(self.removed[0]), 1)
-        self.assertIn("unreadable feed event", self.removed[0][0])
-
-    def test_a_comment_merely_naming_the_head_near_a_hold_does_not_hold_it(self) -> None:
-        self.state[REPO] = {"hold_events": {"8": {"at": 1000, "number": 7, "payload": {
-            "unreadable": True, "comment": {"body": f"repaired: HOLD at {HEAD}"}}}}}
+    def test_another_pull_requests_kept_event_is_not_passed(self) -> None:
+        self.state[REPO] = {"hold_events": {"8": {"at": 1000, "number": 8, "payload": {
+            "comment": {"body": f"verdict: HOLD head:{HEAD}"}}}}}
         self.verdicts = [("success", "approved")]
         self.run_pass(1000)
-        self.assertEqual(self.removed, [[]])
+        self.assertEqual(self.requests[0].comment_events, ())
 
     def test_a_head_that_cannot_be_judged_is_posted_as_failure(self) -> None:
-        self.verdicts = [("success", "approved"), RuntimeError("HTTP 502")]
+        # An unreadable kept event, an unreadable read: evaluate refuses,
+        # and the head's earlier success does not stand.
+        self.verdicts = [("success", "approved"), FakeGitHub.GuardError("payload is malformed")]
         self.assertTrue(self.run_pass(1000))
         self.github.pulls[0]["updated_at"] = "2026-12-15T00:05:00Z"
         self.assertFalse(self.run_pass(1010))
@@ -342,13 +339,23 @@ class Passes(unittest.TestCase):
         self.assertTrue(self.run_pass(1000))
         self.assertEqual(self.github.posts, [])
 
-    def test_the_call_matches_the_shared_judge_contract(self) -> None:
+    def test_a_repository_naming_another_verdict_app_gets_nothing_posted(self) -> None:
+        self.app_bot = "someone-else[bot]"
+        self.verdicts = [("success", "approved")]
+        self.assertFalse(self.run_pass(1000))
+        self.assertEqual(self.github.posts, [])
+        # Unset (a repository bootstrapping the App): it posts.
+        self.app_bot, self.verdicts = None, [("success", "approved")]
+        self.assertTrue(self.run_pass(1000))
+        self.assertEqual(self.github.statuses[0]["state"], "success")
+
+    def test_the_call_matches_the_shared_evaluate_contract(self) -> None:
         import inspect
-        status = poster.load_module("review_verdict_status_contract", poster.STATUS_SCRIPT)
-        inspect.signature(status.judge).bind(
-            self.github, REPO, 7, HEAD, "host_poll", {}, supplemental_holds=["x"])
-        self.assertTrue(issubclass(status.NothingToJudge, Exception))
-        self.assertTrue(callable(status.pin_repository_policy))
+        inspect.signature(STATUS.evaluate).bind(STATUS.Request(REPO, HEAD))
+        STATUS.Request(REPO, HEAD, pulls=(7,), comment_events=({},))
+        self.assertIn("app_bot", STATUS.Judgement._fields)
+        self.assertTrue(issubclass(STATUS.NothingToJudge, Exception))
+        self.assertTrue(callable(STATUS.pin_repository_policy))
 
     def test_a_pass_never_reruns_a_workflow(self) -> None:
         self.verdicts = [("success", "approved")]

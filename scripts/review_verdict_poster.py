@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Post ``review-verdict`` from a host, as a dedicated GitHub App, with no Actions.
 
-The decision is ``review_verdict_status.judge``, the one the workflow posts.
+The decision is ``review_verdict_status.evaluate``, the one the workflow posts.
 Each pass reads the open pull requests of every configured repository, judges
 a head again when its pull request changed, a HOLD for it shows up in the
 event feed, or ``rejudge_seconds`` passed, and posts only where the verdict
@@ -394,29 +394,15 @@ def hold_events(guard: ModuleType, repo: str, state: dict[str, Any], now: float)
     return fresh
 
 
-def recorded_holds(status: ModuleType, guard: ModuleType, repo: str, number: int, head: str,
-                   state: dict[str, Any]) -> list[str]:
-    """Counted HOLDs naming ``head`` that the kept feed events carry.
-
-    A kept event that cannot be read holds ``head`` when it carries a
-    ``verdict: HOLD head:<head>`` line: it may be a trusted HOLD, and only a
-    new push clears a held head."""
-    marker = re.compile(rf"(?im)^\s*verdict:\s*HOLD\s+head:\s*{re.escape(head.lower())}\b")
-    holds: list[str] = []
-    for record in state.get("hold_events", {}).values():
-        if record.get("number") != number:
-            continue
-        try:
-            found = status.removed_holds(guard, repo, number, head, "issue_comment",
-                                         record["payload"])
-        except guard.GuardError as error:
-            comment = record["payload"].get("comment")
-            body = comment.get("body") if isinstance(comment, dict) else None
-            if not isinstance(body, str) or not marker.search(body):
-                continue
-            found = [f"an unreadable feed event naming the head ({error})"]
-        holds.extend(what for what in found if what not in holds)
-    return holds
+def kept_comment_events(repo: str, number: int, state: dict[str, Any]) -> tuple[dict[str, Any], ...]:
+    """The kept feed events of ``number`` as comment event payloads of
+    ``repo``, the feed they were read from. ``evaluate`` judges each one
+    exactly as the workflow judges its own event: only a counted HOLD naming
+    the head holds it, and a payload it cannot read is refused, so the head
+    gets ``failure`` until the event ages out."""
+    return tuple(dict(record["payload"], repository={"full_name": repo})
+                 for _, record in sorted(state.get("hold_events", {}).items())
+                 if record.get("number") == number)
 
 
 def run_repo(status: ModuleType, guard: ModuleType, config: Config, write_token: str | None,
@@ -440,13 +426,24 @@ def run_repo(status: ModuleType, guard: ModuleType, config: Config, write_token:
                 and now - last.get("judged_at", 0) < config.rejudge_seconds):
             continue
         try:
-            # judge() binds the targets, pins the repository policy and reads
-            # the event evidence itself; the feed's HOLDs only add to it.
-            holds = recorded_holds(status, guard, repo, number, head, repo_state)
-            verdict = status.judge(guard, repo, number, head, "host_poll", {},
-                                   supplemental_holds=holds)
+            # evaluate binds the targets, pins the repository policy, names
+            # the verdict App and judges the kept events; the poster passes
+            # only facts.
+            verdict = status.evaluate(status.Request(
+                repo, head, pulls=(number,),
+                comment_events=kept_comment_events(repo, number, repo_state)))
+            if verdict.app_bot is not None and verdict.app_bot != config.bot_login.lower():
+                # The repository names another verdict App: this one's
+                # posts would not be the ones the ruleset binds.
+                raise PosterError(f"the default branch names {verdict.app_bot} as its verdict "
+                                  f"App, not {config.bot_login}; nothing is posted")
             outcome, text, judged = verdict.state, verdict.text, True
         except status.NothingToJudge:
+            continue
+        except PosterError as error:
+            print(f"review-verdict-poster: {repo}#{number} {head[:12]}: refused: {error}",
+                  file=sys.stderr)
+            ok = False
             continue
         except Exception as error:  # noqa: BLE001 - judged as refused, never skipped
             # Fail closed: an earlier App success must not stand on a head
@@ -474,14 +471,12 @@ def run_repo(status: ModuleType, guard: ModuleType, config: Config, write_token:
 
 
 def prepare_environment(config: Config, status: ModuleType) -> None:
-    """The workflow's pinned repository policy (``judge`` pins it again on
-    every call), this host's ``gh``, and no ambient token."""
+    """The workflow's pinned repository policy (``evaluate`` pins it again
+    on every call), this host's ``gh``, and no ambient token."""
     status.pin_repository_policy()
     os.environ.update({
         "GHAPP_REAL_GH": str(config.gh), "GH_PROMPT_DISABLED": "1",
         "GH_NO_UPDATE_NOTIFIER": "1",
-        # The App's own HOLD failures hold a head, as github-actions' do.
-        status.APP_BOT_ENV: config.bot_login,
     })
     for name in ("GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", status.APP_ID_ENV, status.APP_TOKEN_ENV):
         os.environ.pop(name, None)

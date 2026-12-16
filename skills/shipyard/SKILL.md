@@ -1130,26 +1130,34 @@ cross-checks the `gh-readonly-queue/<base>/pr-<N>-<parent>` ref (the parent comm
 about 30 seconds before failing closed; a group it cannot resolve is never
 reported approved.
 
-`review_verdict_status.judge` is the one decision behind the status, and it
-owns every input that could loosen it. It pins the repository policy
-(`pin_repository_policy`: review on, rebase carry on, signers from the base
-config, an empty guards directory of its own), so no caller judges under a
-host's switches. It binds its own targets (`review_targets`): every open pull
-request whose head is the head, the given pull request only if it is open at
-that head, or the verified merge-group entries holding it at that head; no
-target is `NothingToJudge`, never `success`. It always reads the event's own
-HOLD evidence; a caller's `supplemental_holds` only add to it. `run` calls
-it; a new poster of the status calls it too rather than repeating any of it.
-Tests: `SharedJudgement`.
+`review_verdict_status.evaluate(Request)` is the one decision behind the
+status, and it owns every input that could loosen it. A `Request` carries
+only facts: the repository, the head, optional pull request numbers, a
+`merge_group` payload and comment event payloads. `evaluate` pins the
+repository policy (`pin_repository_policy`: review on, rebase carry on,
+signers from the base config, an empty guards directory of its own), so no
+caller judges under a host's switches. It binds its own targets
+(`review_targets`): every open pull request whose head is the head, a given
+pull request only if it is open at that head, or the verified merge-group
+entries holding it at that head; no target is `NothingToJudge`, an unbound
+one `TargetsUnresolved`, never `success`. The verdict App whose HOLD history
+counts comes from the default branch's `[auto_merge] review_verdict_app`
+only. It gathers every HOLD record (each comment payload of this repository
+naming this head, the status history, the carry source, the queue members
+ahead) before any refusal picks the description, so a held head always gets
+the `a HOLD naming head` marker. `run` calls it; a new poster of the status
+calls it too rather than repeating any of it. Tests: `HostCallerParity`,
+which drives it under hostile host settings and compares it with `run`.
 
 ## The host poster posts `review-verdict` without Actions
 
 `scripts/review_verdict_poster.py --config <toml>` judges open pull requests
-with `review_verdict_status.judge` and posts the status and/or a check run as
+with `review_verdict_status.evaluate(Request)` and posts the status and/or a check run as
 a dedicated verdict App, only on change, `failure` when it cannot judge, and
 never re-runs a workflow. It refuses the Actions or `shipyard-local` App id,
 a key not 0600 in a 0700 directory, an App with writes beyond statuses and
-checks, and code another user could change. See docs/review-verdict-status.md,
+checks, code another user could change, and a repository whose config names
+another verdict App. See docs/review-verdict-status.md,
 "The host poster"; tests in `scripts/test_review_verdict_poster.py`.
 
 ## An approval counts only for the base it was given against
@@ -7412,3 +7420,7 @@ does not create a recurring launchd failure.
 # Test-cache result store and `test record`
 
 `shipyard test record <unit> --result pass|fail --attempts N --context branch|merge-group|pull-request` files one `shipyard-test-result/v1` record under `keys/<digest>/` in the store, keyed by the same digest `test explain` prints. The record carries a derived `flaky` flag (more than one attempt), the commit, `tree_clean` and `fork`, because a later judge decides reuse from those fields and never from the file's age or name. A unit that must run has no key and records nothing. The store is append-only; `--prune-days` removes only old records. Nothing reads the store to skip work yet. Details: `docs/test-cache.md`.
+
+# Test-cache trust judge and `test plan`
+
+`shipyard test plan` judges each unit's recorded results with `test_cache::trust::judge`: only a single-attempt pass from a clean tree, outside forks and pull-request runs, whose commit is an ancestor of `origin/main` and is under 24 hours old, counts. Flaky or conflicting history under one key refuses reuse. The command is shadow only (`decision` is always `run`); a class set to `enforce` is reported as `withheld`. Details: `docs/test-cache.md`.
