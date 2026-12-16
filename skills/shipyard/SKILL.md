@@ -17,7 +17,8 @@ the allowance. `--json` prints one document for a completed evaluation,
 including `"opted_in": false` when the table is absent (a configuration or
 revision error exits 2 on stderr with no document). The base is verified as one
 commit, replacement refs and submodule ignore settings are ignored, and a path
-that is not valid UTF-8 is refused.
+that is not valid UTF-8 is refused. Only regular files are measured: a symlink
+or submodule is never counted, and one replaced by a file has an empty baseline.
 
 The read-only `shipyard flow owners --alerts PATH --owners PATH` report folds
 the alert log by id and checks the `state_since` owner-ledger contract. It
