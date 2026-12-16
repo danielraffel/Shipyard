@@ -486,6 +486,19 @@ class VendoredCrateTests(unittest.TestCase):
             guard.vendor_archive(cwd=self.root, archive=self.root / "a.tar.gz",
                                  diagnostics_dir=self.root, runner=mock.Mock())
 
+    def test_seed_refuses_other_lock_sources_on_both_paths(self) -> None:
+        archive, digest = self._vendor()
+        (self.root / "Cargo.lock").write_text(
+            'source = "git+https://example.com/x#abc"\n', encoding="utf-8")
+        for path, sha in ((self.root / "absent.tar.gz", ""), (archive, digest)):
+            with self.subTest(path=path.name):
+                fetch = mock.Mock(return_value=1)
+                with self.assertRaises(guard.BuildFailed) as caught:
+                    self._seed(path, sha, fetch)
+                self.assertIn("non-crates.io", str(caught.exception))
+                fetch.assert_not_called()
+                self.assertFalse((self.cargo_home / "config.toml").exists())
+
     def test_repository_lockfile_uses_crates_io_only(self) -> None:
         lock = (Path(__file__).resolve().parents[1] / "Cargo.lock").read_text(encoding="utf-8")
         self.assertEqual(guard.lock_sources(lock), {guard.CRATES_IO_SOURCE})

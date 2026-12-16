@@ -503,6 +503,7 @@ jobs:
       # fall back, with a warning, to `cargo fetch --locked` with a 5-minute
       # cap per attempt, 4 attempts and backoff (v0.461.0, v0.467.0 and
       # v0.517.0 stalled or failed on crates.io from a self-hosted runner).
+      # Either way a Cargo.lock naming any source but crates.io is refused.
       # The build step below then runs offline, so its time limit measures
       # compilation only.
       - name: Download vendored crate sources from this run

@@ -489,6 +489,18 @@ def lock_sources(lock_text: str) -> set[str]:
     }
 
 
+def require_crates_io_only(cwd: Path) -> None:
+    """Refuse a Cargo.lock naming any source but crates.io.
+
+    Both the producer and the signing job's seed (vendored or fallback fetch)
+    enforce it, so a lockfile that makes vendoring fail cannot reach the
+    signed build through the network instead.
+    """
+    other = lock_sources((cwd / "Cargo.lock").read_text(encoding="utf-8")) - {CRATES_IO_SOURCE}
+    if other:
+        raise BuildFailed(f"Cargo.lock has non-crates.io sources, refusing to build a release: {sorted(other)}")
+
+
 def vendor_archive(*, cwd: Path, archive: Path, diagnostics_dir: Path,
                    runner: Callable[..., None] = run_bounded,
                    sleep: Callable[[float], None] = time.sleep) -> str:
@@ -501,9 +513,7 @@ def vendor_archive(*, cwd: Path, archive: Path, diagnostics_dir: Path,
     import tarfile
     import tempfile
 
-    other = lock_sources((cwd / "Cargo.lock").read_text(encoding="utf-8")) - {CRATES_IO_SOURCE}
-    if other:
-        raise BuildFailed(f"Cargo.lock has non-crates.io sources, cannot vendor: {sorted(other)}")
+    require_crates_io_only(cwd)
     with tempfile.TemporaryDirectory(dir=archive.parent) as staging:
         vendor = Path(staging) / VENDOR_DIR_NAME
         fetch_with_retries(cwd=cwd, diagnostics_dir=diagnostics_dir, runner=runner, sleep=sleep,
@@ -543,6 +553,7 @@ def seed_crates(*, cwd: Path, archive: Path, sha256: str, dest: Path, cargo_home
 
     if not cargo_home:
         raise BuildFailed("CARGO_HOME is not set; refusing to write a shared cargo config")
+    require_crates_io_only(cwd)
     sha256 = sha256.strip().lower()
     if not archive.is_file() or not sha256:
         why = "no vendored crate archive from this run" if not archive.is_file() else "no recorded digest"
