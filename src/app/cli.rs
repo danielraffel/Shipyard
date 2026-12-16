@@ -1139,6 +1139,15 @@ pub(super) enum Command {
         /// run only after it is retargeted onto the base.
         #[arg(long = "stacked-on", visible_alias = "stack-base", value_name = "PR")]
         stacked_on: Option<u64>,
+        /// This branch deliberately carries commits of another open, approved
+        /// pull request while targeting the configured base. On a base that
+        /// requires head approval, such a branch refuses without it (or
+        /// `--stacked-on <n>`, offered when the steward could prove that
+        /// parent): opened unstacked, its pull request would hold the other
+        /// one at admission until it is approved itself. Unapproved carried
+        /// commits refuse either way.
+        #[arg(long = "not-stacked", conflicts_with = "stacked_on")]
+        not_stacked: bool,
         /// Refuse to open a PR when GitHub withholds a per-file patch needed for review.
         #[arg(long = "refuse-no-patch")]
         refuse_no_patch: bool,

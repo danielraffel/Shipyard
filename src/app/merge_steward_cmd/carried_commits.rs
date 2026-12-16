@@ -82,7 +82,7 @@
 //! the roots reaches none of P's commits, which clears Q whatever its size
 //! (see `candidate_roots_unreached`). Only when neither settles it does P
 //! fail closed (`carried_commits_over_cap:#Q`). A candidate P over the cap itself is
-//! checked the other way ([`over_cap_refusal`]): each other open Q's own
+//! checked the other way ([`over_cap_judged`]): each other open Q's own
 //! commits not on the base are read with their parents, and P's head is probed
 //! for reaching the roots of that set, so a large P (a mirror-history import)
 //! carrying no unapproved Q's commits is admitted, while one that does, or an
@@ -225,47 +225,6 @@ pub(in crate::app) struct Refusal {
     pub detail: String,
 }
 
-/// Apply the admission guard to a branch before its pull request exists.
-///
-/// The candidate is intentionally absent from the open-PR census. That keeps
-/// the same commit, stack, landed-content, and approval rules as admission
-/// while checking a local branch at `shipyard pr` time.
-pub(in crate::app) fn preflight_refusal(
-    actions: &super::GitHubActions,
-    repo: &str,
-    base: &str,
-    head_ref: &str,
-    head_sha: &str,
-    cache: &mut PassCache,
-) -> Option<Refusal> {
-    let run_gh = |argv: &[String]| actions.run_gh(argv).map_err(|error| error.to_string());
-    let policy = match crate::head_approval::read_policy_required(&run_gh, repo, base) {
-        Ok(policy) => policy,
-        Err(error) => {
-            return Some(unreadable(format!(
-                "head approval policy unreadable: {error}"
-            )));
-        }
-    };
-    let candidate = crate::merge_steward::StewardPullRequest {
-        number: 0,
-        changed_files: None,
-        commit_count: None,
-        head_sha: head_sha.to_owned(),
-        head_branch: head_ref.to_owned(),
-        author: None,
-        draft: false,
-        merge_state: "UNKNOWN".to_owned(),
-        auto_merge_active: false,
-        queue_position: None,
-        labels: Vec::new(),
-        checks: Vec::new(),
-        created_at: None,
-        cross_repository: None,
-    };
-    refusal_for(actions, repo, base, &policy, &candidate, None, cache)
-}
-
 /// Which other open pull requests P carries commits of. Pure.
 #[must_use]
 pub(super) fn carried(candidate: &Candidate<'_>, others: &[OpenPr]) -> Vec<Carried> {
@@ -359,14 +318,9 @@ fn proven_stacked(
             let Some(parent) = parent_row(child) else {
                 break;
             };
-            let linked = parent.head_sha == child.head_sha
-                || *ancestry
-                    .entry((parent.head_sha.clone(), child.head_sha.clone()))
-                    .or_insert_with(|| {
-                        is_ancestor(run_gh, repo, &parent.head_sha, &child.head_sha)
-                            .unwrap_or(false)
-                    });
-            if !child.provable || !parent.provable || parent.draft != Some(false) || !linked {
+            if !child.provable
+                || link_refusal(run_gh, repo, parent, &child.head_sha, ancestry).is_some()
+            {
                 holds = false;
                 break;
             }
@@ -841,6 +795,22 @@ pub(super) fn refusal_for(
     ledger: Option<&super::StewardLedger>,
     cache: &mut PassCache,
 ) -> Option<Refusal> {
+    let judged = judged_for(actions, repo, base, policy, pr, ledger, cache)?;
+    settle(base, &pr.head_branch, judged)
+}
+
+/// Every overlap [`refusal_for`] judges, approved ones included, or the
+/// refusal that stopped the reads; `None` when `policy` does not require
+/// approval, so nothing is read.
+fn judged_for(
+    actions: &super::GitHubActions,
+    repo: &str,
+    base: &str,
+    policy: &crate::head_approval::ApprovalPolicy,
+    pr: &crate::merge_steward::StewardPullRequest,
+    ledger: Option<&super::StewardLedger>,
+    cache: &mut PassCache,
+) -> Option<Result<Judged, Refusal>> {
     if !policy.required {
         return None;
     }
@@ -888,7 +858,7 @@ pub(super) fn refusal_for(
             Err(error) => Judgement::Unreadable(error),
         }
     };
-    refusal_with(
+    Some(judged_with(
         &run_gh,
         repo,
         base,
@@ -897,7 +867,19 @@ pub(super) fn refusal_for(
         &pr.head_sha,
         cache,
         &mut judge,
-    )
+    ))
+}
+
+/// Each overlap P carries and its carrier's judgement, approved included.
+type Judged = Vec<(Carried, Judgement)>;
+
+/// The admission decision over a judged list ([`decide`]), or the refusal
+/// that stopped the reads.
+fn settle(base: &str, head_ref: &str, judged: Result<Judged, Refusal>) -> Option<Refusal> {
+    match judged {
+        Ok(judged) => decide(base, &judged).map(|refusal| with_retarget(refusal, head_ref)),
+        Err(refusal) => Some(refusal),
+    }
 }
 
 /// The judgement of Q's head from the approval gate and its blocker. A HOLD
@@ -925,6 +907,7 @@ fn judgement_of(
 
 /// [`admission_refusal`] over any `gh` runner and approval judge, after the
 /// policy says approval is required.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn refusal_with(
     run_gh: RunGh<'_>,
@@ -936,22 +919,39 @@ pub(super) fn refusal_with(
     cache: &mut PassCache,
     judge: &mut dyn FnMut(&OpenPr) -> Judgement,
 ) -> Option<Refusal> {
+    let judged = judged_with(run_gh, repo, base, number, head_ref, head_sha, cache, judge);
+    settle(base, head_ref, judged)
+}
+
+/// [`refusal_with`]'s reads: every overlap P carries, judged, approved
+/// included ([`decide`] passes those), from one compare of P's head.
+#[allow(clippy::too_many_arguments)]
+fn judged_with(
+    run_gh: RunGh<'_>,
+    repo: &str,
+    base: &str,
+    number: u64,
+    head_ref: &str,
+    head_sha: &str,
+    cache: &mut PassCache,
+    judge: &mut dyn FnMut(&OpenPr) -> Judgement,
+) -> Result<Judged, Refusal> {
     let own = match compare_commits(run_gh, repo, base, head_sha) {
         Ok(CommitList::Complete(commits)) => commits,
         Ok(CommitList::OverCap { .. }) => {
-            return over_cap_refusal(run_gh, repo, base, number, head_ref, head_sha, cache, judge);
+            return over_cap_judged(run_gh, repo, base, number, head_ref, head_sha, cache, judge);
         }
-        Err(error) => return Some(unreadable(error)),
+        Err(error) => return Err(unreadable(error)),
     };
     if own.is_empty() {
-        return None;
+        return Ok(Vec::new());
     }
     let open = cache
         .open
         .get_or_insert_with(|| open_pull_requests(run_gh, repo));
     let others = match open {
         Ok(others) => others,
-        Err(error) => return Some(unreadable(error.clone())),
+        Err(error) => return Err(unreadable(error.clone())),
     };
     // Walk only the stacks of pull requests that share commits with P.
     let sharing: BTreeSet<u64> = carried(
@@ -1006,7 +1006,7 @@ pub(super) fn refusal_with(
             judged.push(settled);
         }
     }
-    decide(base, &judged).map(|refusal| with_retarget(refusal, head_ref))
+    Ok(judged)
 }
 
 /// Q's approval is judged only at the head the listing saw, so the live
@@ -1081,7 +1081,7 @@ fn compare_commits(
     Ok(bounded(total, shas))
 }
 
-/// [`refusal_with`] for a candidate P whose own commits are over the cap and
+/// [`judged_with`] for a candidate P whose own commits are over the cap and
 /// so cannot be listed: the check runs the other way. For each other open
 /// pull request Q, Q's own commits not on the base (`base...Q.head`, and for a
 /// Q on another base branch also its own diff `Q.base...Q.head`) are read with
@@ -1095,7 +1095,7 @@ fn compare_commits(
 /// unapproved Q whose set or roots are over the cap, and any failed read, fail
 /// closed.
 #[allow(clippy::too_many_arguments)]
-fn over_cap_refusal(
+fn over_cap_judged(
     run_gh: RunGh<'_>,
     repo: &str,
     base: &str,
@@ -1104,13 +1104,13 @@ fn over_cap_refusal(
     head_sha: &str,
     cache: &mut PassCache,
     judge: &mut dyn FnMut(&OpenPr) -> Judgement,
-) -> Option<Refusal> {
+) -> Result<Judged, Refusal> {
     let open = cache
         .open
         .get_or_insert_with(|| open_pull_requests(run_gh, repo));
     let others = match open {
         Ok(others) => others,
-        Err(error) => return Some(unreadable(error.clone())),
+        Err(error) => return Err(unreadable(error.clone())),
     };
     let mut judged = Vec::new();
     let mut probes_left = MAX_REVERSE_PROBES;
@@ -1169,38 +1169,32 @@ fn over_cap_refusal(
         if shared.is_empty() {
             continue;
         }
-        let judgement = judge(q);
-        if judgement != Judgement::Approved {
-            judged.push((
-                Carried::Shares {
-                    number: q.number,
-                    head_sha: q.head_sha.clone(),
-                    shared,
-                },
-                judgement,
-            ));
-        }
+        judged.push((
+            Carried::Shares {
+                number: q.number,
+                head_sha: q.head_sha.clone(),
+                shared,
+            },
+            judge(q),
+        ));
     }
-    decide(base, &judged).map(|refusal| with_retarget(refusal, head_ref))
+    Ok(judged)
 }
 
-/// Record `q` as unbounded unless the gate admits its head.
+/// Record `q` as unbounded, with its judgement.
 fn judge_unbounded(
     q: &OpenPr,
     total: usize,
     judge: &mut dyn FnMut(&OpenPr) -> Judgement,
     judged: &mut Vec<(Carried, Judgement)>,
 ) {
-    let judgement = judge(q);
-    if judgement != Judgement::Approved {
-        judged.push((
-            Carried::Unbounded {
-                number: q.number,
-                total,
-            },
-            judgement,
-        ));
-    }
+    judged.push((
+        Carried::Unbounded {
+            number: q.number,
+            total,
+        },
+        judge(q),
+    ));
 }
 
 fn unreadable_overlap(q: &OpenPr, error: String) -> (Carried, Judgement) {
@@ -1550,6 +1544,9 @@ fn rest_commits(run_gh: RunGh<'_>, repo: &str, number: u64) -> Result<BTreeSet<S
 }
 
 mod landed;
+mod preflight;
+use preflight::link_refusal;
+pub(in crate::app) use preflight::{Preflight, preflight};
 
 #[cfg(test)]
 mod stacked_verdict_tests;

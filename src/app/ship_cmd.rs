@@ -108,6 +108,9 @@ pub(super) struct ShipCommandArgs {
     /// `shipyard pr --stacked-on <n>`: label the pull request `stacked:<n>`
     /// once it is known. `None` for every other path.
     pub(super) stacked_on: Option<u64>,
+    /// `shipyard pr --not-stacked`: skip the explicit-stack declaration check
+    /// once the carried-commit approval guard has passed.
+    pub(super) not_stacked: bool,
     /// The "what happens next" block `shipyard pr` printed for this pull
     /// request, carried so every output path (queued, delegated, final) shows
     /// it. `None` for `ship`.
@@ -379,6 +382,7 @@ pub(super) fn ship_command<W: Write>(
                     &args.base,
                     &crate::landability::gate::resolve_base(config),
                     args.stacked_on,
+                    args.not_stacked,
                     &branch,
                     &pushed_head,
                 )?;

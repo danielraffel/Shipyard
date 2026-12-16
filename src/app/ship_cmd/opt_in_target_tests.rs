@@ -175,6 +175,7 @@ fn ship_args(pr: Option<u64>, gh: Option<std::path::PathBuf>) -> ShipCommandArgs
         leave_unarmed: false,
         body_append: None,
         stacked_on: None,
+        not_stacked: false,
         next_steps: None,
     }
 }
