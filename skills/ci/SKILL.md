@@ -4978,3 +4978,21 @@ The same job then runs `scripts/verify-generated-changelog.sh` on pull requests.
 ## The macOS build leg of the release is a health check, not a gate
 
 `release.yml`'s `build` matrix has a `macos-arm64` leg that only proves the unsigned binary builds; it uploads nothing. `sign-and-upload-macos` builds, signs, notarizes and verifies the shipped DMG itself. That one leg is `continue-on-error` and capped at 60 minutes, so a lost self-hosted runner ("The self-hosted runner lost communication with the server", no steps, 10 minutes after assignment) no longer fails `build` and withholds the Linux and Windows assets (v0.516.0). Every other leg, `live-smoke` and the `release` gate still fail closed. Do not widen the exemption to another leg, and read a red macOS leg as a runner-health signal, not a code failure.
+
+## PR macOS jobs yield to a waiting Release (`release-priority`)
+
+Release's macOS jobs and CI's `Test macOS ARM64` both request the self-hosted
+`local-mac` runners. GitHub gives a freed runner to any queued job whose labels
+match; it is not first in, first out, so a stream of PR jobs can starve a
+release (v0.517.0: build queued 03:10 to 04:48Z, sign-and-upload queued after
+that). A wait step inside the PR job cannot fix this, because the job already
+holds the Mac when its first step runs. A shared `concurrency` group cannot
+either: it keeps one running and one pending job per group and cancels the
+older pending one, so it would drop queued PR jobs and could drop a pending
+Release job. The `release-priority` job in `ci.yml` runs on `ubuntu-latest`,
+and `test` needs it, so a new PR job does not ask for a Mac while a Release run
+is queued or in progress. `scripts/release_priority_gate.py` waits at most 20
+minutes, ignores Release runs older than 3 hours, and never fails (API errors
+proceed). PR jobs already queued when the release starts still compete with it
+until they drain. A runner label only Release uses would remove that last race;
+that is a runner change and is the owner's call.

@@ -76,8 +76,34 @@ jobs:
           NAMESPACE_WINDOWS_RUNS_ON_JSON: ${{ vars.NAMESPACE_WINDOWS_RUNS_ON_JSON }}
         run: python3 scripts/ci_matrix.py --workflow ci --github-output
 
-  test:
+  # Release's macOS jobs and this workflow's macOS leg queue for the same
+  # self-hosted runners, and GitHub assigns a freed runner to any matching
+  # queued job, not the oldest. A step inside `test` cannot yield (the job
+  # already owns the runner), so the wait lives here, on a hosted runner,
+  # and `test` needs it. Bounded to 20 minutes and fail-open.
+  release-priority:
+    name: Yield to Release
     needs: resolve-runners
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            scripts/release_priority_gate.py
+          sparse-checkout-cone-mode: false
+      - name: Wait while a Release run is waiting for a Mac
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MATRIX_JSON: ${{ needs.resolve-runners.outputs.matrix_json }}
+        run: python3 scripts/release_priority_gate.py
+
+  test:
+    needs: [resolve-runners, release-priority]
     name: Test ${{ matrix.name }}
     runs-on: ${{ fromJSON(matrix.runs_on_json) }}
     strategy:
