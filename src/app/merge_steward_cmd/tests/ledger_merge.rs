@@ -133,23 +133,88 @@ fn the_saved_file_has_no_new_fields() {
     assert!(merged.get("baseline").is_none());
 }
 
+/// 2288-r2-f1: an unverifiable reload refuses the save; the disk stays.
 #[test]
-fn a_failed_reload_recovers_from_the_held_ledger() {
+fn an_unverifiable_reload_refuses_the_save_and_keeps_the_disk() {
+    let temp = tempfile::tempdir().expect("temp");
+    let path = ledger_in(&temp);
+    let _scoped = enable_scoped_saves(&path);
+    save_ledger(&path, &StewardLedger::default()).expect("seed");
+    let mut loaded = load_ledger(&path).expect("load");
+    fs::write(&path, b"{not valid json").expect("corrupt");
+    loaded.wake_records.insert("new".to_owned(), String::new());
+    let error = save_ledger(&path, &loaded).expect_err("refuse").message;
+    assert!(error.contains("refusing to save the ledger"), "{error}");
+    assert_eq!(fs::read(&path).expect("read"), b"{not valid json");
+}
+
+/// 2288-r2-f1: a save with no baseline merges instead of overwriting.
+#[test]
+fn a_save_without_a_baseline_merges_instead_of_overwriting() {
+    let temp = tempfile::tempdir().expect("temp");
+    let path = ledger_in(&temp);
+    let _scoped = enable_scoped_saves(&path);
+    let mut other = load_ledger(&path).expect("other");
+    other
+        .wake_records
+        .insert("theirs".to_owned(), String::new());
+    save_ledger(&path, &other).expect("other saves");
+    let mut fresh = StewardLedger::default();
+    fresh.wake_records.insert("ours".to_owned(), String::new());
+    save_ledger(&path, &fresh).expect("baseline-less save");
+    let keys: Vec<_> = load_ledger(&path)
+        .expect("merged")
+        .wake_records
+        .into_keys()
+        .collect();
+    assert_eq!(keys, ["ours", "theirs"]);
+}
+
+/// 2288-r2-f2: a duplicated field is rejected on load and on reload.
+#[test]
+fn a_duplicated_ledger_field_is_rejected_on_load_and_on_reload() {
+    let temp = tempfile::tempdir().expect("temp");
+    let path = ledger_in(&temp);
+    let _scoped = enable_scoped_saves(&path);
+    save_ledger(&path, &StewardLedger::default()).expect("seed");
+    let loaded = load_ledger(&path).expect("load");
+    let body = fs::read_to_string(&path).expect("read");
+    let duplicated = body.replacen('{', "{\"pending_cancellations\":{},", 1);
+    fs::write(&path, &duplicated).expect("write duplicated");
+    for error in [
+        load_ledger(&path).err().expect("load").message,
+        save_ledger(&path, &loaded).expect_err("reload").message,
+    ] {
+        assert!(error.contains("duplicate field"), "{error}");
+    }
+    assert_eq!(fs::read_to_string(&path).expect("read"), duplicated);
+}
+
+/// 2288-r2-f3: updating a record another pass removed is a conflict.
+#[cfg(unix)]
+#[test]
+fn an_update_to_a_concurrently_removed_pending_record_is_a_conflict() {
     let temp = tempfile::tempdir().expect("temp");
     let path = ledger_in(&temp);
     let _scoped = enable_scoped_saves(&path);
     let mut seed = StewardLedger::default();
-    seed.wake_records.insert("keep".to_owned(), "v".to_owned());
+    seed.pending_cancellations
+        .insert("run:100".to_owned(), pending_cancellation_record());
     save_ledger(&path, &seed).expect("seed");
-    let mut loaded = load_ledger(&path).expect("load");
-    fs::write(&path, b"{not valid json").expect("corrupt");
-    loaded
-        .wake_records
-        .insert("new".to_owned(), "v2".to_owned());
-    save_ledger(&path, &loaded).expect("recover corrupted ledger");
-    let recovered = load_ledger(&path).expect("read recovered ledger");
-    assert_eq!(recovered.wake_records.get("keep"), Some(&"v".to_owned()));
-    assert_eq!(recovered.wake_records.get("new"), Some(&"v2".to_owned()));
+    let mut ours = load_ledger(&path).expect("ours");
+    let mut other = load_ledger(&path).expect("other");
+    other.pending_cancellations.remove("run:100");
+    save_ledger(&path, &other).expect("other removes the record");
+    let error = crate::app::merge_steward_cmd::ledger::persist_pending_mutation_correlation(
+        &mut ours,
+        &path,
+        "run:100",
+        "new-correlation",
+        PendingMutationKind::ForceCancel,
+        "capacity_cancel_correlated",
+    )
+    .expect_err("a dropped correlation must not report success");
+    assert!(error.contains("removed or replaced"), "{error}");
 }
 
 /// Outside a scoped pass a save writes the ledger exactly as it always did:

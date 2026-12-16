@@ -2,6 +2,7 @@ use super::{
     CliFailure, LedgerAudit, OpenOptions, Path, PendingMutationKind, StewardLedger, Utc, Write, fs,
 };
 use crate::queue::replace_file_with_windows_retry;
+use serde_json::Value;
 
 pub(super) fn attempt_key(repo: &str, pr: u64, head: &str, run_id: u64) -> String {
     format!("{repo}#{pr}:{head}:{run_id}")
@@ -124,8 +125,8 @@ pub(super) fn load_existing_ledger(path: &Path) -> Result<Option<StewardLedger>,
             let invalid = |error: serde_json::Error| {
                 CliFailure::new(1, format!("invalid steward ledger: {error}"))
             };
-            let value: serde_json::Value = serde_json::from_str(&raw).map_err(invalid)?;
-            let ledger: StewardLedger = serde_json::from_value(value).map_err(invalid)?;
+            // Typed directly: a Value would collapse a duplicated field.
+            let ledger: StewardLedger = serde_json::from_str(&raw).map_err(invalid)?;
             if is_scoped(path) {
                 // Remember what was loaded, as the ledger serializes it, so a
                 // save can tell this process's changes from another's.
@@ -215,29 +216,48 @@ fn acquire_write_lock(
     }
 }
 
-/// What to write: the ledger as this process holds it, laid over what is on
-/// disk now when the process loaded the ledger (so another pass's entries
-/// survive), or the ledger as held when it did not load one.
-fn publishable(path: &Path, ledger: &StewardLedger, ours: &serde_json::Value) -> serde_json::Value {
+/// What a scoped save writes: the held ledger merged over the ledger on disk
+/// now. Under the write lock that read is the snapshot being replaced, so an
+/// unreadable or invalid one refuses the save; none on disk, or no baseline,
+/// merges onto the empty ledger. A pending cancellation this process changed
+/// must survive the merge exactly (correlation and kind), else it conflicts.
+fn publishable(
+    path: &Path,
+    ledger: &StewardLedger,
+    ours: &serde_json::Value,
+) -> Result<serde_json::Value, CliFailure> {
+    let refuse =
+        |detail: String| CliFailure::new(1, format!("refusing to save the ledger: {detail}"));
+    let empty = || {
+        serde_json::to_value(StewardLedger::default())
+            .map_err(|error| refuse(format!("could not encode the empty ledger: {error}")))
+    };
     let base = ledger
         .baseline
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let Some(base) = base else {
-        return ours.clone();
+    let base = match base {
+        Some(base) => base,
+        None => empty()?,
     };
-    // The caller holds the write lock, and every writer replaces the ledger
-    // atomically. A reload failure therefore cannot race a valid concurrent
-    // commit; recover the last good in-memory snapshot instead of leaving a
-    // corrupt ledger wedged until an operator repairs it.
-    let Ok(raw) = fs::read_to_string(path) else {
-        return ours.clone();
-    };
-    let Ok(disk) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return ours.clone();
+    let disk = match fs::read_to_string(path) {
+        Ok(raw) => {
+            // Typed, so a duplicated field is rejected, not collapsed.
+            let typed: StewardLedger = serde_json::from_str(&raw)
+                .map_err(|error| refuse(format!("the ledger on disk is invalid: {error}")))?;
+            serde_json::to_value(&typed)
+                .map_err(|error| refuse(format!("could not encode the ledger on disk: {error}")))?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => empty()?,
+        Err(error) => {
+            return Err(refuse(format!(
+                "could not read the ledger on disk: {error}"
+            )));
+        }
     };
     let mut merged = super::ledger_merge::merge(&base, ours, &disk);
+    require_pending_updates(&base, ours, &merged).map_err(refuse)?;
     // Entries from both passes are in write order; put them in time order
     // (`at` is RFC 3339 from one clock format) so the cap drops the oldest.
     if let Some(audit) = merged
@@ -258,7 +278,27 @@ fn publishable(path: &Path, ledger: &StewardLedger, ours: &serde_json::Value) ->
             audit.drain(..audit.len() - AUDIT_CAP);
         }
     }
-    merged
+    serde_json::from_value::<StewardLedger>(merged.clone())
+        .map_err(|error| refuse(format!("the merged ledger is invalid: {error}")))?;
+    Ok(merged)
+}
+
+fn require_pending_updates(base: &Value, ours: &Value, merged: &Value) -> Result<(), String> {
+    fn at<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+        value.get("pending_cancellations")?.get(key)
+    }
+    let held = ours.get("pending_cancellations").and_then(Value::as_object);
+    for (key, record) in held.into_iter().flatten() {
+        let kept = |field: &str| at(merged, key).and_then(|c| c.get(field)) == record.get(field);
+        if at(base, key) != Some(record)
+            && !(kept("mutation_correlation_id") && kept("mutation_kind"))
+        {
+            return Err(format!(
+                "pending cancellation {key} was removed or replaced by another pass; its update was not saved"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn write_ledger(
@@ -289,7 +329,7 @@ fn write_ledger(
         let ours = serde_json::to_value(ledger).map_err(encode)?;
         let lock = acquire_write_lock(path, lock_wait)?;
         let payload =
-            serde_json::to_vec_pretty(&publishable(path, ledger, &ours)).map_err(encode)?;
+            serde_json::to_vec_pretty(&publishable(path, ledger, &ours)?).map_err(encode)?;
         (payload, Some(ours), Some(lock))
     } else {
         (
