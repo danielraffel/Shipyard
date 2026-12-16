@@ -173,3 +173,114 @@ esac
     assert_eq!(rows[1]["claims_read"], false);
     assert!(rows[1].get("live_claims").is_none());
 }
+
+fn comment(id: u64, at: &str, login: &str, kind: &str, body: &str) -> String {
+    json!({"id": id, "at": at, "updated_at": at, "association": "NONE", "type": kind,
+           "login": login, "body": body})
+    .to_string()
+}
+
+fn tiebreak_rows(comments: &[String]) -> Value {
+    let temp = tempfile::tempdir().expect("temp");
+    let actions = fake_gh(
+        &temp,
+        &format!(
+            r#"
+case "$*" in
+  *"/issues/42/comments?"*) cat <<'JSON'
+{}
+JSON
+;;
+  *"/activity?"*) printf '%s' '[]' ;;
+  *) exit 1 ;;
+esac
+"#,
+            comments.join("\n")
+        ),
+    );
+    run_rows(&actions, vec![observed(42, false, "BLOCKED")])
+}
+
+const ADVERSARY_TAIL: &str = "\nreviewer: infra-review2\n<!-- session: Host/fleet-pass-reviewer-adversarial-m3-1 agent: infra-review2 -->\n";
+
+#[test]
+fn ownerless_facts_lists_a_tiebreak_request_nothing_has_ruled_on() {
+    let request = comment(
+        1,
+        "2026-12-15T20:00:00Z",
+        "shipyard-local[bot]",
+        "Bot",
+        "TIEBREAK-REQUEST: 1156-r3-f1 | 7d19cbba | ruling sought",
+    );
+    let rows = tiebreak_rows(&[request]);
+    assert_eq!(
+        rows[0]["unruled_tiebreaks"],
+        json!([{"ids": ["1156-r3-f1"], "posted_at": "2026-12-15T20:00:00Z"}])
+    );
+}
+
+#[test]
+fn ownerless_facts_closes_exactly_the_ids_the_adversary_ruled() {
+    let request = comment(
+        1,
+        "2026-12-15T20:00:00Z",
+        "shipyard-local[bot]",
+        "Bot",
+        "TIEBREAK-REQUEST: 1191-r1-f1, 1191-r1-f3 (third round)",
+    );
+    let ruling = comment(
+        2,
+        "2026-12-15T22:00:00Z",
+        "shipyard-local[bot]",
+        "Bot",
+        &format!("TIEBREAK-RULING: 1191-r1-f1 | abc | dispute upheld{ADVERSARY_TAIL}"),
+    );
+    let rows = tiebreak_rows(&[request.clone(), ruling]);
+    assert_eq!(
+        rows[0]["unruled_tiebreaks"][0]["ids"],
+        json!(["1191-r1-f3"])
+    );
+    // Rulings that do not count: another signer, a human, or before the request.
+    let wrong_signer = comment(
+        2,
+        "2026-12-15T22:00:00Z",
+        "shipyard-local[bot]",
+        "Bot",
+        "TIEBREAK-RULING: 1191-r1-f1 | abc | fixed\nreviewer: pulp-review\n<!-- session: Host/fleet-pass-reviewer-adversarial-m3-1 agent: pulp-review -->\n",
+    );
+    let human = comment(
+        3,
+        "2026-12-15T22:00:00Z",
+        "someone",
+        "User",
+        &format!("TIEBREAK-RULING: 1191-r1-f1 | abc | fixed{ADVERSARY_TAIL}"),
+    );
+    let early = comment(
+        4,
+        "2026-12-15T19:00:00Z",
+        "shipyard-local[bot]",
+        "Bot",
+        &format!("TIEBREAK-RULING: 1191-r1-f1 | abc | fixed{ADVERSARY_TAIL}"),
+    );
+    let rows = tiebreak_rows(&[request, wrong_signer, human, early]);
+    assert_eq!(
+        rows[0]["unruled_tiebreaks"][0]["ids"],
+        json!(["1191-r1-f1", "1191-r1-f3"])
+    );
+}
+
+#[test]
+fn ownerless_facts_ignores_a_tiebreak_request_from_a_human_account() {
+    let request = comment(
+        1,
+        "2026-12-15T20:00:00Z",
+        "someone",
+        "User",
+        "TIEBREAK-REQUEST: 1156-r3-f1",
+    );
+    assert!(
+        tiebreak_rows(&[request])[0]
+            .get("unruled_tiebreaks")
+            .is_none()
+    );
+}

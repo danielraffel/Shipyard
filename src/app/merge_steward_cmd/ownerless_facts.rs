@@ -16,6 +16,15 @@ pub(super) struct Row {
     claims_read: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     live_claims: Option<Vec<Claim>>,
+    /// TIEBREAK-REQUESTs no adversary ruling has answered, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unruled_tiebreaks: Vec<Tiebreak>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct Tiebreak {
+    ids: Vec<String>,
+    posted_at: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -50,6 +59,93 @@ fn parse_comments(raw: &str) -> Result<Vec<Value>, String> {
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).map_err(|error| error.to_string()))
         .collect()
+}
+
+const FLEET_BOT: &str = "shipyard-local[bot]";
+const ADVERSARY_SIGNER: &str = "infra-review2";
+
+fn finding_ids(text: &str) -> Vec<String> {
+    static IDS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = IDS.get_or_init(|| regex::Regex::new(r"\d+-r\d+-f\d+").expect("finding id pattern"));
+    let mut ids: Vec<String> = Vec::new();
+    for found in re.find_iter(text) {
+        if !ids.iter().any(|id| id == found.as_str()) {
+            ids.push(found.as_str().to_owned());
+        }
+    }
+    ids
+}
+
+fn fleet_bot(record: &Value) -> bool {
+    record.get("login").and_then(Value::as_str) == Some(FLEET_BOT)
+        && record.get("type").and_then(Value::as_str) == Some("Bot")
+}
+
+/// The adversary's own comment: the fleet bot, signed `infra-review2`, from an
+/// adversary pass session.
+fn adversary_comment(body: &str) -> bool {
+    let signed = body
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("reviewer: "))
+        .is_some_and(|name| name.trim() == ADVERSARY_SIGNER);
+    signed && body.contains("/fleet-pass-reviewer-adversarial-")
+}
+
+/// TIEBREAK-REQUESTs still waiting on the adversary. Either the reviewer or
+/// the repair lane posts one; the adversary answers with a later
+/// `TIEBREAK-RULING: <id> | <head> | <ruling>` line for each id. Mirrors
+/// `open_tiebreaks` in the fleet-pass `must-review.py`, which hands them to
+/// the adversary, so the queue and this census agree on what is open.
+fn unruled_tiebreaks(records: &[Value]) -> Vec<Tiebreak> {
+    let mut order: Vec<(DateTime<Utc>, &Value)> = records
+        .iter()
+        .filter_map(|record| {
+            let (posted, _) = crate::head_approval::comment_edit_stamps(record).ok()??;
+            Some((posted, record))
+        })
+        .collect();
+    order.sort_by_key(|(posted, _)| *posted);
+    let mut open = Vec::new();
+    for (index, (posted, record)) in order.iter().enumerate() {
+        let body = record
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !fleet_bot(record) {
+            continue;
+        }
+        let Some(request) = body
+            .lines()
+            .find_map(|line| line.strip_prefix("TIEBREAK-REQUEST:"))
+        else {
+            continue;
+        };
+        let named = finding_ids(request.split('|').next().unwrap_or_default());
+        let mut ruled: Vec<String> = Vec::new();
+        for (later_at, later) in &order[index + 1..] {
+            let later_body = later
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if later_at < posted || !fleet_bot(later) || !adversary_comment(later_body) {
+                continue;
+            }
+            for line in later_body.lines() {
+                if let Some(rest) = line.strip_prefix("TIEBREAK-RULING:") {
+                    ruled.extend(finding_ids(rest.split('|').next().unwrap_or_default()));
+                }
+            }
+        }
+        let ids: Vec<String> = named.into_iter().filter(|id| !ruled.contains(id)).collect();
+        if !ids.is_empty() {
+            open.push(Tiebreak {
+                ids,
+                posted_at: iso_z(*posted),
+            });
+        }
+    }
+    open
 }
 
 fn time(value: &str) -> Option<DateTime<Utc>> {
@@ -225,7 +321,10 @@ pub(super) fn annotate(
                 None => None,
             };
             match records {
-                Some(Ok(records)) => row.live_claims = live_claims(records, now),
+                Some(Ok(records)) => {
+                    row.unruled_tiebreaks = unruled_tiebreaks(&records);
+                    row.live_claims = live_claims(records, now);
+                }
                 Some(Err(error)) => rate_limited |= super::pass_budget::is_rate_limited(&error),
                 None => {}
             }
