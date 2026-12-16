@@ -190,7 +190,7 @@ def acl_grants_write(entry: pathlib.Path, rights: frozenset[str] = ACL_WRITES) -
             libc.acl_free(pointer)
     for line in lines[1:]:  # "!#acl 1", then tag:uuid:name:id:allow|deny:rights
         fields = line.split(":")
-        if len(fields) < 6 or (fields[-2] == "allow"
+        if len(fields) < 6 or (fields[-2].split(",")[0] != "deny"
                                and (not rights or rights & set(fields[-1].split(",")))):
             return True
     return False

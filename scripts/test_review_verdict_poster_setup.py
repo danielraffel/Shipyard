@@ -126,8 +126,7 @@ class KeyAndCodeOwnership(unittest.TestCase):
         return directory
 
     def test_a_symlink_in_a_directory_another_user_can_write_is_refused(self) -> None:
-        # The link's target passes, but whoever can write the link's
-        # directory can point it elsewhere after the check (2290-r1-f2).
+        # Whoever can write the link's directory can repoint it (2290-r1-f2).
         self.key.chmod(0o600)
         setup.check_trusted(self.key)
         link = self.open_dir() / "config.toml"
@@ -147,9 +146,7 @@ class KeyAndCodeOwnership(unittest.TestCase):
             setup.check_trusted(link)
 
     def test_a_relative_link_is_walked_from_where_it_really_leads(self) -> None:
-        # A packaged Python links through `../Cellar/...`: `..` is the parent
-        # of the directory the link really reached, and every directory on
-        # the way is checked.
+        # Homebrew links through `../Cellar/...`: `..` is the real parent, all checked.
         self.key.chmod(0o600)
         (self.keydir / "up").symlink_to("../keys/verdict.pem")
         self.assertEqual(setup.check_trusted(self.keydir / "up"), self.key.resolve())
@@ -173,8 +170,7 @@ class KeyAndCodeOwnership(unittest.TestCase):
             setup.check_tree(self.keydir)
 
     def test_a_symlinked_root_is_refused(self) -> None:
-        # 2290-r1-f3 round 2: a state_dir (or any tree root) that is itself a
-        # directory symlink; rglob may not walk through it.
+        # 2290-r1-f3: a tree root that is itself a directory symlink.
         outside = self.root / "outside"
         outside.mkdir(mode=0o700)
         (outside / "state.json").write_text("{}")
@@ -313,8 +309,7 @@ class SetupChecks(unittest.TestCase):
 
 
 class Round4Refusals(unittest.TestCase):
-    """2290-r4: the JWT's origin, unlistable trees, ACL grants, object types
-    and malformed input are refused, never passed."""
+    """2290-r4: JWT origin, unlistable trees, ACLs, object types, malformed input."""
 
     BASE = ConfigRefusals.body(None, APP_ID)  # type: ignore[arg-type]
 
@@ -426,12 +421,16 @@ class Round5Refusals(unittest.TestCase):
         subprocess.run(["/bin/chmod", "-h", "+a", "everyone allow write", str(link)], check=True)
         with self.assertRaisesRegex(setup.PosterError, "ACL granting write"):
             setup.check_trusted(link)
+        # Inherited or flagged entries (``allow,inherited``) and an unknown tag grant too.
+        subprocess.run(["/bin/chmod", "+a", "everyone allow add_file,file_inherit", str(root)], check=True)
+        for line in ("allow,inherited:read", "allow,inherited:write", "audit:read"):
+            text = f"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:{line}\n"
+            with self.subTest(line), mock.patch("ctypes.string_at", return_value=text.encode()):
+                self.assertTrue(setup.acl_grants_write(root, frozenset({"read", "write"})))
 
 
 class EnforcementClaims(unittest.TestCase):
-    """The docs say exactly what runs before the check: every module this
-    file imports at the top is named as running first, and no text claims
-    the check precedes every other module."""
+    """The docs name every module imported before the check; no text overclaims."""
 
     ROOT = pathlib.Path(__file__).resolve().parent.parent
     OVERCLAIMS = ("checked before any other module", "before any other module (the token",
