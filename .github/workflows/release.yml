@@ -86,6 +86,13 @@ jobs:
     needs: resolve-runners
     name: Build ${{ matrix.package_target }} [${{ matrix.provider }}]
     runs-on: ${{ fromJSON(matrix.runs_on_json) }}
+    # The macos-arm64 leg is a build health check only: it uploads nothing, and
+    # sign-and-upload-macos builds, signs and verifies the shipped DMG itself.
+    # A lost self-hosted runner (v0.516.0: "lost communication", no steps)
+    # must not withhold the Linux/Windows release assets, so that one leg
+    # cannot fail the matrix and is bounded. Every other leg still gates.
+    continue-on-error: ${{ matrix.package_target == 'macos-arm64' }}
+    timeout-minutes: ${{ matrix.package_target == 'macos-arm64' && 60 || 360 }}
     permissions:
       contents: read
     strategy:
