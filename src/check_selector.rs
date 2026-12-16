@@ -9,7 +9,12 @@
 //! last speak for all of them.
 //!
 //! So every reader that judges a commit's checks for one event goes through
-//! [`select_checks`]:
+//! [`select_checks`], or, for one required context, reads that context's
+//! runs by name ([`commit_check_runs_named`]) and attributes them the same
+//! way. Check runs are always read with `filter=all`
+//! ([`CHECK_RUN_FILTER`]): every candidate, not only the latest per name.
+//!
+//! A [`select_checks`] read:
 //!
 //! 1. It lists the commit's workflow runs for that one event
 //!    (`actions/runs?head_sha=<sha>&event=<event>`), page by page, and keeps
@@ -31,8 +36,10 @@
 //! Every read fails closed: an unreadable page, a page without its array or
 //! `total_count`, a listing that ends short of its count, or a listing past
 //! the page cap is an error, never a partial answer, and so is a listing that
-//! moved between pages (a changed `total_count` or a repeated row id), or a
-//! run of the event without a `check_suite_id`. What an empty suite set, an
+//! moved between pages (a changed `total_count` or a repeated row id), a
+//! row without a numeric id, more rows than `total_count`, a by-name listing
+//! with a row of another name, or a run of the event without a
+//! `check_suite_id`. What an empty suite set, an
 //! unattributed row or a foreign row means is the caller's decision, because
 //! it differs: the poison reader treats an empty suite set as unread and the
 //! others as "no verdict"; the stall reader, whose "absent" can dequeue,
@@ -60,6 +67,11 @@ pub const CHECK_RUN_PAGE: u32 = 100;
 /// are the oldest, so the first page alone can miss them. A Pulp tip carried
 /// 452 on 2026-12-16, so the cap leaves room for twice that.
 pub const MAX_CHECK_RUN_PAGES: u32 = 10;
+/// GitHub's check-run `filter`. Its default, `latest`, keeps only the most
+/// recent run of each name, so a later `push` run on a merged group's head
+/// would hide the group's own run of the same name. Every candidate is read
+/// and [`attribute`] decides which event owns it.
+pub const CHECK_RUN_FILTER: &str = "all";
 /// GitHub Actions' integration id: its check runs belong to a workflow run,
 /// which has an event.
 pub const ACTIONS_APP_ID: u64 = crate::reviewer_receipt::SHARED_ACTIONS_APP_ID;
@@ -185,14 +197,23 @@ fn read_all(
                 first_total.unwrap_or(total)
             ));
         }
-        if let Some(repeated) = listed
-            .iter()
-            .filter_map(|row| row.get("id").and_then(Value::as_u64))
-            .find(|id| !ids.insert(*id))
-        {
-            return Err(format!(
-                "{what} page {page} repeated row {repeated}; refusing a shifted reading"
-            ));
+        // A check-run row must carry its id: one without cannot be checked
+        // for repeats, so the listing cannot be shown complete. (A workflow
+        // run's identity is its check suite, which `event_runs` requires.)
+        for row in listed {
+            let Some(id) = row.get("id").and_then(Value::as_u64) else {
+                if key == "check_runs" {
+                    return Err(format!(
+                        "{what} page {page} had a row without a numeric id; refusing an unreadable listing"
+                    ));
+                }
+                continue;
+            };
+            if !ids.insert(id) {
+                return Err(format!(
+                    "{what} page {page} repeated row {id}; refusing a shifted reading"
+                ));
+            }
         }
         if listed.is_empty() && (rows.len() as u64) < total {
             return Err(format!(
@@ -201,7 +222,13 @@ fn read_all(
             ));
         }
         rows.extend(listed.iter().cloned());
-        if rows.len() as u64 >= total {
+        if rows.len() as u64 > total {
+            return Err(format!(
+                "{what} listed {} rows against a total_count of {total}; refusing an inconsistent listing",
+                rows.len()
+            ));
+        }
+        if rows.len() as u64 == total {
             return Ok(rows);
         }
     }
@@ -331,7 +358,9 @@ pub fn event_runs(
 /// pages.
 pub fn commit_check_runs(gh: &GhReader<'_>, repo: &str, sha: &str) -> Result<Vec<Value>, String> {
     let path_of = |page: u32| {
-        format!("repos/{repo}/commits/{sha}/check-runs?per_page={CHECK_RUN_PAGE}&page={page}")
+        format!(
+            "repos/{repo}/commits/{sha}/check-runs?per_page={CHECK_RUN_PAGE}&page={page}&filter={CHECK_RUN_FILTER}"
+        )
     };
     read_all(
         gh,
@@ -361,7 +390,7 @@ pub fn commit_check_runs_named(
     let encoded = crate::pr::url_encode(name);
     let path_of = |page: u32| {
         format!(
-            "repos/{repo}/commits/{sha}/check-runs?check_name={encoded}&per_page={CHECK_RUN_PAGE}&page={page}"
+            "repos/{repo}/commits/{sha}/check-runs?check_name={encoded}&per_page={CHECK_RUN_PAGE}&page={page}&filter={CHECK_RUN_FILTER}"
         )
     };
     let rows = read_all(
@@ -372,11 +401,21 @@ pub fn commit_check_runs_named(
         CHECK_RUN_PAGE,
         &format!("check runs named {name} of {sha}"),
     )?;
-    // GitHub's filter is re-checked: a row of another name never speaks here.
-    Ok(rows
-        .into_iter()
-        .filter(|row| row.get("name").and_then(Value::as_str) == Some(name))
-        .collect())
+    // GitHub's filter is re-checked. Every counted row must be the asked-for
+    // name: a row of another name, or without one, means the listing is not
+    // what was asked, and dropping it would count it toward completeness
+    // while hiding it, so the whole reading is refused.
+    if let Some(row) = rows
+        .iter()
+        .find(|row| row.get("name").and_then(Value::as_str) != Some(name))
+    {
+        return Err(format!(
+            "check runs named {name} of {sha} listed a row named {}; refusing an inconsistent listing",
+            row.get("name")
+                .map_or_else(|| "nothing".to_owned(), Value::to_string)
+        ));
+    }
+    Ok(rows)
 }
 
 /// Place one check run relative to an event's `suites`. A GitHub Actions run
