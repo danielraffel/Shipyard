@@ -140,7 +140,14 @@ fn max_age(hours: u64) -> Result<std::time::Duration, String> {
 
 /// What the trust judge would have done to every run already in the store.
 fn backtest(args: &TestBacktestArgs, cwd: &Path) -> Result<Value, String> {
-    let store = LocalStore::new(cwd.join(&args.store));
+    backtest_store(&LocalStore::new(cwd.join(&args.store)), args, cwd)
+}
+
+fn backtest_store(
+    store: &LocalStore,
+    args: &TestBacktestArgs,
+    cwd: &Path,
+) -> Result<Value, String> {
     let landed = ProtectedBranch::open(cwd)?;
     let max_age = max_age(args.max_age_hours)?;
     let (mut tally, mut keys, mut unreadable) = (Tally::default(), 0, 0);
@@ -410,6 +417,7 @@ fn git_text(cwd: &Path, args: &[&str]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     #[test]
     fn protected_policy_and_derivation_changes_report_policy_changed() {
         let dir = tempfile::tempdir().unwrap();
@@ -765,5 +773,52 @@ mod tests {
                 .unwrap_err()
                 .contains("--max-age-hours")
         );
+    }
+
+    fn lister_with_a_failing_entry(dir: &Path) -> std::io::Result<Vec<std::io::Result<PathBuf>>> {
+        let mut entries: Vec<_> = fs::read_dir(dir)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect();
+        entries.push(Err(std::io::Error::other("entry unreadable")));
+        Ok(entries)
+    }
+
+    fn lister_failing_in_key_directories(
+        dir: &Path,
+    ) -> std::io::Result<Vec<std::io::Result<PathBuf>>> {
+        if dir
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "keys")
+        {
+            lister_with_a_failing_entry(dir)
+        } else {
+            Ok(fs::read_dir(dir)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect())
+        }
+    }
+
+    #[test]
+    fn backtest_fails_or_reports_incomplete_when_the_store_scan_has_a_failing_entry() {
+        let (_dir, root) = repo("", "");
+        record_pass(&root);
+        let args = TestBacktestArgs {
+            store: "store".into(),
+            max_age_hours: 24,
+        };
+        let healthy = backtest(&args, &root).unwrap();
+        assert_eq!(healthy["complete"], true);
+        // A failing entry in the keys directory makes the whole backtest fail.
+        let broken_keys =
+            LocalStore::new(root.join("store")).with_lister(lister_with_a_failing_entry);
+        let error = backtest_store(&broken_keys, &args, &root).unwrap_err();
+        assert!(error.contains("could not be read"), "{error}");
+        // A failing entry inside a key directory marks the replay incomplete.
+        let broken_key =
+            LocalStore::new(root.join("store")).with_lister(lister_failing_in_key_directories);
+        let report = backtest_store(&broken_key, &args, &root).unwrap();
+        assert_eq!(report["complete"], false);
+        assert_eq!(report["unreadable"], 1);
     }
 }

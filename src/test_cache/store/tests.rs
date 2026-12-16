@@ -115,6 +115,57 @@ fn prune_removes_old_records_and_files_that_are_not_records() {
 fn directory_entries_that_cannot_be_read_are_counted_not_dropped() {
     let entries: Vec<std::io::Result<u8>> =
         vec![Ok(1), Err(std::io::Error::other("unreadable")), Ok(2)];
-    let (usable, broken) = super::split_entries(entries.into_iter());
+    let (usable, broken) = super::split_entries(entries);
     assert_eq!((usable, broken), (vec![1, 2], 1));
+}
+
+/// The real listing plus one entry that fails, as a directory read can.
+fn with_a_failing_entry(dir: &Path) -> std::io::Result<Vec<std::io::Result<PathBuf>>> {
+    let mut entries = list_dir(dir)?;
+    entries.push(Err(std::io::Error::other("entry unreadable")));
+    Ok(entries)
+}
+
+/// Fails only inside a key directory, so key listing still succeeds.
+fn failing_inside_key_directories(dir: &Path) -> std::io::Result<Vec<std::io::Result<PathBuf>>> {
+    let in_key = dir
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "keys");
+    if in_key {
+        with_a_failing_entry(dir)
+    } else {
+        list_dir(dir)
+    }
+}
+
+fn store_with_one_record(lister: Option<Lister>) -> (tempfile::TempDir, LocalStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalStore::new(dir.path());
+    store
+        .put(&Record::new(observation(Outcome::Pass, 1), at(1)).unwrap())
+        .unwrap();
+    let store = match lister {
+        Some(lister) => store.with_lister(lister),
+        None => store,
+    };
+    (dir, store)
+}
+
+#[test]
+fn key_listing_fails_when_a_directory_entry_cannot_be_read() {
+    let (_dir, healthy) = store_with_one_record(None);
+    assert_eq!(healthy.keys().unwrap(), vec![KEY.to_string()]);
+    let (_dir, broken) = store_with_one_record(Some(with_a_failing_entry));
+    let error = broken.keys().unwrap_err();
+    assert!(error.contains("could not be read"), "{error}");
+}
+
+#[test]
+fn a_failing_entry_inside_a_key_directory_is_counted_unreadable() {
+    let (_dir, healthy) = store_with_one_record(None);
+    assert_eq!(healthy.all_records(KEY).unwrap().unreadable, 0);
+    let (_dir, broken) = store_with_one_record(Some(failing_inside_key_directories));
+    let listing = broken.all_records(KEY).unwrap();
+    assert_eq!((listing.records.len(), listing.unreadable), (1, 1));
 }

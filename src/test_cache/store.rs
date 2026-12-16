@@ -168,16 +168,36 @@ pub(crate) trait ResultStore {
 /// A directory on this host.
 pub(crate) struct LocalStore {
     root: PathBuf,
+    lister: Lister,
+}
+
+/// Lists a directory as full paths, one result per entry, so a failing entry
+/// is a value a test can supply.
+type Lister = fn(&Path) -> std::io::Result<Vec<std::io::Result<PathBuf>>>;
+
+fn list_dir(dir: &Path) -> std::io::Result<Vec<std::io::Result<PathBuf>>> {
+    Ok(fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect())
 }
 
 impl LocalStore {
     pub(crate) fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            lister: list_dir,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_lister(mut self, lister: Lister) -> Self {
+        self.lister = lister;
+        self
     }
 
     /// Every key with a directory in the store, in sorted order.
     pub(crate) fn keys(&self) -> Result<Vec<String>, String> {
-        let dirs = match fs::read_dir(self.root.join("keys")) {
+        let dirs = match (self.lister)(&self.root.join("keys")) {
             Ok(dirs) => dirs,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(format!("cannot list the result store: {error}")),
@@ -190,7 +210,7 @@ impl LocalStore {
         }
         let mut keys: Vec<String> = dirs
             .into_iter()
-            .filter_map(|dir| dir.file_name().to_str().map(str::to_owned))
+            .filter_map(|dir| dir.file_name().and_then(|n| n.to_str()).map(str::to_owned))
             .filter(|name| is_hex(name, 64))
             .collect();
         keys.sort();
@@ -272,7 +292,7 @@ impl LocalStore {
 
     fn read_key(&self, key: &str, cap: usize) -> Result<Listing, String> {
         let dir = self.key_dir(key)?;
-        let entries = match fs::read_dir(&dir) {
+        let entries = match (self.lister)(&dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Listing::default());
@@ -282,8 +302,7 @@ impl LocalStore {
         let (entries, broken) = split_entries(entries);
         let mut files: Vec<_> = entries
             .into_iter()
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
             .collect();
         files.sort();
         let skipped = files.len().saturating_sub(cap);
@@ -304,7 +323,7 @@ impl LocalStore {
 
 /// Directory entries that could be read, and how many could not. A scan that
 /// drops the second number would report an incomplete store as whole.
-fn split_entries<T>(entries: impl Iterator<Item = std::io::Result<T>>) -> (Vec<T>, usize) {
+fn split_entries<T>(entries: impl IntoIterator<Item = std::io::Result<T>>) -> (Vec<T>, usize) {
     let mut usable = Vec::new();
     let mut broken = 0;
     for entry in entries {
