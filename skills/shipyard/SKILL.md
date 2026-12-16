@@ -6754,7 +6754,8 @@ whose rule binds an app the status came from (`waiting_review_status`); a
 failing review check run, an unknown description, or an unbound rule still
 groups. `unread_gate_from_status` likewise reads the approval status only
 under a bound rule, else the row stays `required_failed`. Merge-group poison judges every required context
-(it reads check runs only). `blocked_on` reads a `RequiredFailed` whose
+(it reads check runs only, one `check_name` listing per required context, so
+unrelated runs arriving on a busy tip do not shift the reading). `blocked_on` reads a `RequiredFailed` whose
 contexts are all review statuses as the approval gate's own token when it
 refuses (a HOLD stays `held`), else `awaiting_review:<contexts>` (actor
 reviewer, dwell `needs_review`, loop `awaiting_review`) when every
