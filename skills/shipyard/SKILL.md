@@ -94,6 +94,16 @@ Kick a pass by hand only once the checks are green, because the queue skips anyt
 The pass runner lives in fleet-handbook `scripts/pass-runner/` and is installed with its
 `scripts/install-pass-runner.sh`. See `docs/automated-draining.md`.
 
+## Unruled tiebreaks
+
+A `TIEBREAK-REQUEST: <ids> | <40-hex head> | <positions>` line on a PR (from the reviewer or the repair
+lane) waits for the adversary's ruling, posted as `Tiebreak ruling: <id> | <head> | <disposition>` and
+recorded in the adversary ruling ledger. The steward census lists the requests for the PR's current head
+that no recorded ruling has answered as `unruled_tiebreaks` (edited comments and rulings without a ledger
+row count for nothing; a missing ledger keeps the alert), and `tools/metrics/stall_classifier.py` reports
+one older than 2 hours as `tiebreak_unruled` in the `stalls=` summary line and the lead relay, beside any
+other stall the PR has. Do not push a fix for that id while the request is open; work the other ids.
+
 ## A stalled release build stops itself
 
 The macOS release downloads its locked crates in their own retried step
@@ -7375,7 +7385,8 @@ The steward tick includes a shadow-first `stall_classifier` pass. It reads the
 tick JSON and local ledgers only, reports one row per stalled PR, and adds a
 `stalls=<class>:<count>,...` field to the tick summary. The supported classes are
 quarantine false positives and long quarantines, abandoned or unnoticed HOLDs,
-unowned red CI, HOLD loops, and merged stack bases. Actions default to `shadow`;
+unowned red CI, HOLD loops, merged stack bases, and unruled tiebreaks (`tiebreak_unruled`:
+relay-only, reported beside the PR's own stall and never a repair dispatch). Actions default to `shadow`;
 an explicit `SHIPYARD_STALL_CLASSIFIER_<CLASS>=apply` records a repair dispatch
 locally. The classifier never runs PR code or performs admission, review, queue,
 merge or verdict writes. See `docs/stall-classifier.md`.

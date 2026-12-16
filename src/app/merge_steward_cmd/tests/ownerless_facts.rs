@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use super::super::ownerless_facts as facts;
 use super::*;
 
 fn observed(number: u64, draft: bool, merge_state: &str) -> ObservedPr {
@@ -172,4 +173,253 @@ esac
     assert_eq!(rows[1]["merge_state"], "UNKNOWN");
     assert_eq!(rows[1]["claims_read"], false);
     assert!(rows[1].get("live_claims").is_none());
+}
+
+fn comment(id: u64, at: &str, login: &str, kind: &str, body: &str) -> String {
+    json!({"id": id, "at": at, "updated_at": at, "association": "NONE", "type": kind,
+           "login": login, "body": body})
+    .to_string()
+}
+
+const HEAD: &str = "99403d83614a0e535a3d2a5bac391e5ab326b639";
+const OLD: &str = "1111111111111111111111111111111111111111";
+const REF: &str = "danielraffel/Shipyard#42";
+
+fn request(id: u64, at: &str, ids: &str, head: &str) -> Value {
+    serde_json::from_str(&comment(
+        id,
+        at,
+        "shipyard-local[bot]",
+        "Bot",
+        &format!("TIEBREAK-REQUEST: {ids} | {head} | reviewer says unfixed"),
+    ))
+    .expect("request")
+}
+
+fn ruling(id: u64, at: &str, finding: &str, head: &str, disposition: &str, signer: &str) -> Value {
+    serde_json::from_str(&comment(
+        id,
+        at,
+        "shipyard-local[bot]",
+        "Bot",
+        &format!(
+            "Tiebreak ruling: {finding} | {head} | {disposition}\n\nwhy\n\nreviewer: {signer}\n"
+        ),
+    ))
+    .expect("ruling")
+}
+
+fn ids(open: &[facts::Tiebreak]) -> Vec<Vec<String>> {
+    open.iter().map(|item| item.ids.clone()).collect()
+}
+
+fn open(records: &[Value], ledger: &facts::Ledger) -> Vec<Vec<String>> {
+    ids(&facts::unruled_tiebreaks(
+        records,
+        "danielraffel/Shipyard",
+        42,
+        HEAD,
+        ledger,
+    ))
+}
+
+fn recorded(id: u64, finding: &str, head: &str, disposition: &str) -> facts::Ledger {
+    facts::Ledger::with(id, REF, head, &format!("TIEBREAK:{finding}:{disposition}"))
+}
+
+#[test]
+fn ownerless_facts_lists_a_tiebreak_request_nothing_has_ruled_on() {
+    let temp = tempfile::tempdir().expect("temp");
+    let body = comment(
+        1,
+        "2026-12-15T20:00:00Z",
+        "shipyard-local[bot]",
+        "Bot",
+        &format!("TIEBREAK-REQUEST: 1156-r3-f1 | {HEAD} | ruling sought"),
+    );
+    let actions = fake_gh(
+        &temp,
+        &format!(
+            "case \"$*\" in\n  *\"/issues/42/comments?\"*) cat <<'JSON'\n{body}\nJSON\n;;\n  *\"/activity?\"*) printf '%s' '[]' ;;\n  *) exit 1 ;;\nesac\n"
+        ),
+    );
+    let rows = run_rows(&actions, vec![observed(42, false, "BLOCKED")]);
+    assert_eq!(
+        rows[0]["unruled_tiebreaks"],
+        json!([{"ids": ["1156-r3-f1"], "posted_at": "2026-12-15T20:00:00Z"}])
+    );
+    assert_eq!(rows[0]["tiebreaks_read"], true);
+}
+
+#[test]
+fn ownerless_facts_a_recorded_ruling_closes_exactly_its_id() {
+    let records = [
+        request(1, "2026-12-15T20:00:00Z", "1191-r1-f1, 1191-r1-f3", HEAD),
+        ruling(
+            2,
+            "2026-12-15T22:00:00Z",
+            "1191-r1-f1",
+            HEAD,
+            "dispute upheld",
+            "infra-review2",
+        ),
+    ];
+    let ledger = recorded(2, "1191-r1-f1", HEAD, "dispute upheld");
+    assert_eq!(open(&records, &ledger), vec![vec!["1191-r1-f3".to_owned()]]);
+}
+
+#[test]
+fn ownerless_facts_a_ruling_without_a_ledger_row_or_for_another_head_closes_nothing() {
+    let want = vec![vec!["1191-r1-f1".to_owned()]];
+    let req = request(1, "2026-12-15T20:00:00Z", "1191-r1-f1", HEAD);
+    let good = ruling(
+        2,
+        "2026-12-15T22:00:00Z",
+        "1191-r1-f1",
+        HEAD,
+        "fixed",
+        "infra-review2",
+    );
+    // No row, so a posted-form comment from the fleet bot proves nothing.
+    assert_eq!(
+        open(&[req.clone(), good.clone()], &facts::Ledger::default()),
+        want
+    );
+    // Control: with its row the same comment closes it.
+    assert!(
+        open(
+            &[req.clone(), good],
+            &recorded(2, "1191-r1-f1", HEAD, "fixed")
+        )
+        .is_empty()
+    );
+    for (case, record, ledger) in [
+        (
+            "ruling for another head",
+            ruling(
+                2,
+                "2026-12-15T22:00:00Z",
+                "1191-r1-f1",
+                OLD,
+                "fixed",
+                "infra-review2",
+            ),
+            recorded(2, "1191-r1-f1", OLD, "fixed"),
+        ),
+        (
+            "invalid disposition",
+            ruling(
+                2,
+                "2026-12-15T22:00:00Z",
+                "1191-r1-f1",
+                HEAD,
+                "maybe",
+                "infra-review2",
+            ),
+            recorded(2, "1191-r1-f1", HEAD, "maybe"),
+        ),
+        (
+            "another signer",
+            ruling(
+                2,
+                "2026-12-15T22:00:00Z",
+                "1191-r1-f1",
+                HEAD,
+                "fixed",
+                "pulp-review",
+            ),
+            recorded(2, "1191-r1-f1", HEAD, "fixed"),
+        ),
+        (
+            "ledger row for another disposition",
+            ruling(
+                2,
+                "2026-12-15T22:00:00Z",
+                "1191-r1-f1",
+                HEAD,
+                "fixed",
+                "infra-review2",
+            ),
+            recorded(2, "1191-r1-f1", HEAD, "unfixed"),
+        ),
+        (
+            "before the request",
+            ruling(
+                2,
+                "2026-12-15T19:00:00Z",
+                "1191-r1-f1",
+                HEAD,
+                "fixed",
+                "infra-review2",
+            ),
+            recorded(2, "1191-r1-f1", HEAD, "fixed"),
+        ),
+    ] {
+        assert_eq!(open(&[req.clone(), record], &ledger), want, "{case}");
+    }
+}
+
+#[test]
+fn ownerless_facts_an_edited_comment_counts_for_nothing() {
+    let mut edited_request = request(1, "2026-12-15T20:00:00Z", "1191-r1-f1", HEAD);
+    edited_request["updated_at"] = json!("2026-12-15T20:30:00Z");
+    assert!(open(&[edited_request], &facts::Ledger::default()).is_empty());
+    let req = request(1, "2026-12-15T20:00:00Z", "1191-r1-f1", HEAD);
+    let mut edited_ruling = ruling(
+        2,
+        "2026-12-15T22:00:00Z",
+        "1191-r1-f1",
+        HEAD,
+        "fixed",
+        "infra-review2",
+    );
+    edited_ruling["updated_at"] = json!("2026-12-15T23:00:00Z");
+    // An edited ruling cannot suppress the alert, even with a ledger row.
+    assert_eq!(
+        open(
+            &[req, edited_ruling],
+            &recorded(2, "1191-r1-f1", HEAD, "fixed")
+        ),
+        vec![vec!["1191-r1-f1".to_owned()]]
+    );
+}
+
+#[test]
+fn ownerless_facts_reads_every_request_record_and_skips_stale_quoted_or_headless_ones() {
+    let both = serde_json::from_str::<Value>(&comment(
+        1,
+        "2026-12-15T20:00:00Z",
+        "shipyard-local[bot]",
+        "Bot",
+        &format!("TIEBREAK-REQUEST: 1-r1-f1 | {HEAD} | a\nTIEBREAK-REQUEST: 2-r1-f1 | {HEAD} | b"),
+    ))
+    .expect("both");
+    assert_eq!(
+        open(&[both], &facts::Ledger::default()),
+        vec![vec!["1-r1-f1".to_owned()], vec!["2-r1-f1".to_owned()]]
+    );
+    let quoted = serde_json::from_str::<Value>(&comment(
+        1,
+        "2026-12-15T20:00:00Z",
+        "shipyard-local[bot]",
+        "Bot",
+        &format!("> TIEBREAK-REQUEST: 1-r1-f1 | {HEAD} | a\n```\nTIEBREAK-REQUEST: 2-r1-f1 | {HEAD} | b\n```\nTIEBREAK-REQUEST: 3-r1-f1"),
+    ))
+    .expect("quoted");
+    assert!(open(&[quoted], &facts::Ledger::default()).is_empty());
+    let stale = request(1, "2026-12-15T20:00:00Z", "1-r1-f1", OLD);
+    assert!(open(&[stale], &facts::Ledger::default()).is_empty());
+}
+
+#[test]
+fn ownerless_facts_ignores_a_tiebreak_request_from_a_human_account() {
+    let human = serde_json::from_str::<Value>(&comment(
+        1,
+        "2026-12-15T20:00:00Z",
+        "someone",
+        "User",
+        &format!("TIEBREAK-REQUEST: 1156-r3-f1 | {HEAD} | x"),
+    ))
+    .expect("human");
+    assert!(open(&[human], &facts::Ledger::default()).is_empty());
 }
