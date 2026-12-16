@@ -8,10 +8,12 @@ use serde_json::{Value, json};
 use super::CliFailure;
 use super::changed_surface_cmd::base_path_mode;
 use super::cli::{
-    RecordedContext, RecordedResult, TestCommand, TestExplainArgs, TestPlanArgs, TestRecordArgs,
+    RecordedContext, RecordedResult, TestBacktestArgs, TestCommand, TestExplainArgs, TestPlanArgs,
+    TestRecordArgs,
 };
 use super::reuse_rederive::git_bytes;
 use super::ship_cmd::executable_reuse_plan::platform_probe_output;
+use crate::test_cache::backtest::{GRADUATION_FAILURES, Tally, replay};
 use crate::test_cache::store::{Context, LocalStore, Observation, Outcome, Record, ResultStore};
 use crate::test_cache::trust::{self, Landed, Verdict};
 use crate::test_cache::{
@@ -28,6 +30,7 @@ pub(super) fn test_command(
         TestCommand::Explain(args) => observe(&args, cwd),
         TestCommand::Record(args) => record(&args, cwd),
         TestCommand::Plan(args) => plan(&args, cwd),
+        TestCommand::Backtest(args) => backtest(&args, cwd),
     }
     .map_err(|error| CliFailure::new(2, error))?;
     let output = if json {
@@ -125,23 +128,127 @@ fn record(args: &TestRecordArgs, cwd: &Path) -> Result<Value, String> {
     }))
 }
 
+/// The oldest result a command may count. Bounded so the conversion to a
+/// duration and to a timestamp cannot overflow.
+fn max_age(hours: u64) -> Result<std::time::Duration, String> {
+    const LIMIT_HOURS: u64 = 24 * 365 * 10;
+    if hours > LIMIT_HOURS {
+        return Err(format!("--max-age-hours must be at most {LIMIT_HOURS}"));
+    }
+    Ok(std::time::Duration::from_hours(hours))
+}
+
+/// What the trust judge would have done to every run already in the store.
+fn backtest(args: &TestBacktestArgs, cwd: &Path) -> Result<Value, String> {
+    backtest_store(&LocalStore::new(cwd.join(&args.store)), args, cwd)
+}
+
+fn backtest_store(
+    store: &LocalStore,
+    args: &TestBacktestArgs,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let landed = ProtectedBranch::open(cwd)?;
+    let max_age = max_age(args.max_age_hours)?;
+    let (mut tally, mut keys, mut unreadable) = (Tally::default(), 0, 0);
+    for key in store.keys()? {
+        let listing = store.all_records(&key)?;
+        unreadable += listing.unreadable;
+        keys += 1;
+        tally.merge(replay(&listing.records, max_age, &landed));
+    }
+    landed.finish()?;
+    let missed: Vec<Value> = tally
+        .missed
+        .iter()
+        .take(20)
+        .map(|m| json!({"key": m.key, "unit": m.unit, "commit": m.commit}))
+        .collect();
+    Ok(json!({
+        "schema": "shipyard-test-backtest/v1", "shadow": true,
+        "max_age_hours": args.max_age_hours, "keys": keys, "unreadable": unreadable,
+        "records": tally.records, "would_skip": tally.would_skip,
+        "failed_keyed": tally.failed_keyed, "would_skip_failed": tally.would_skip_failed,
+        "recall": tally.recall(), "miss_rate_upper_95": tally.miss_rate_upper_95(),
+        "complete": unreadable == 0,
+        "protected_tip": landed.tip,
+        "basis": "simulation: every record is judged against present-day origin/main, not the branch as it stood then",
+        "pooled_across_classes": true,
+        "graduation": "withheld",
+        "failure_population": {"reference": GRADUATION_FAILURES, "advisory": true},
+        "missed": missed,
+    }))
+}
+
 /// Ancestry of a record's commit against the protected branch, asked of git.
+/// The branch tip is pinned when opened. Git exit 0 is "landed" and exit 1 is
+/// a definite "not landed"; anything else is unknown and recorded, so a run
+/// that could not judge ancestry fails in `finish` instead of reading as
+/// "nothing landed".
 struct ProtectedBranch<'a> {
     root: &'a Path,
+    tip: String,
+    unknown: std::cell::RefCell<Vec<String>>,
+}
+
+impl<'a> ProtectedBranch<'a> {
+    /// The protected ref must exist: without it nothing could be called
+    /// landed, and a report would read as "no reusable history" rather than
+    /// "ancestry unknown".
+    fn open(root: &'a Path) -> Result<Self, String> {
+        let tip = git_text(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/remotes/origin/main^{commit}",
+            ],
+        )
+        .map_err(|_| {
+            "refs/remotes/origin/main is missing, so ancestry cannot be judged; fetch it first"
+                .to_string()
+        })?;
+        Ok(Self {
+            root,
+            tip: tip.trim().to_string(),
+            unknown: std::cell::RefCell::new(Vec::new()),
+        })
+    }
+
+    /// Fails when any ancestry question could not be answered.
+    fn finish(&self) -> Result<(), String> {
+        let unknown = self.unknown.borrow();
+        match unknown.first() {
+            None => Ok(()),
+            Some(first) => Err(format!(
+                "ancestry could not be determined for {} record(s), so the result would not be a measurement: {first}",
+                unknown.len()
+            )),
+        }
+    }
 }
 
 impl Landed for ProtectedBranch<'_> {
     fn landed(&self, commit: &str) -> bool {
-        git_bytes(
-            self.root,
-            &[
-                "merge-base",
-                "--is-ancestor",
-                commit,
-                "refs/remotes/origin/main",
-            ],
-        )
-        .is_ok()
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(self.root)
+            .args(["merge-base", "--is-ancestor", commit, &self.tip])
+            .output();
+        match output {
+            Ok(out) if out.status.success() => true,
+            Ok(out) if out.status.code() == Some(1) => false,
+            Ok(out) => {
+                let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                self.unknown.borrow_mut().push(format!("{commit}: {why}"));
+                false
+            }
+            Err(error) => {
+                self.unknown.borrow_mut().push(format!("{commit}: {error}"));
+                false
+            }
+        }
     }
 }
 
@@ -158,9 +265,9 @@ fn plan(args: &TestPlanArgs, cwd: &Path) -> Result<Value, String> {
         &["show", &format!("refs/remotes/origin/main:{CONFIG_PATH}")],
     )?)?;
     let store = LocalStore::new(cwd.join(&args.store));
-    let landed = ProtectedBranch { root: &root };
+    let landed = ProtectedBranch::open(&root)?;
     let now = chrono::Utc::now();
-    let max_age = std::time::Duration::from_hours(args.max_age_hours);
+    let max_age = max_age(args.max_age_hours)?;
     let mut units = Vec::new();
     for unit in &config.units {
         if !args.only.is_empty() && !args.only.contains(&unit.id) {
@@ -206,6 +313,7 @@ fn plan(args: &TestPlanArgs, cwd: &Path) -> Result<Value, String> {
         }));
     }
     let would_skip = units.iter().filter(|u| u["would_skip"] == true).count();
+    landed.finish()?;
     Ok(
         json!({"schema": "shipyard-test-plan/v1", "shadow": true, "max_age_hours": args.max_age_hours,
         "units": units.len(), "would_skip": would_skip, "plan": units}),
@@ -309,6 +417,7 @@ fn git_text(cwd: &Path, args: &[&str]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     #[test]
     fn protected_policy_and_derivation_changes_report_policy_changed() {
         let dir = tempfile::tempdir().unwrap();
@@ -517,5 +626,199 @@ mod tests {
         let orphan = plan(&plan_args(), &root).unwrap();
         assert_eq!(entry(&orphan, "fixture")["would_skip"], false);
         assert_eq!(entry(&orphan, "fixture")["reason"], "not-landed");
+    }
+
+    #[test]
+    fn backtest_replays_the_store_and_reports_the_failure_population() {
+        let (_dir, root) = repo("", "");
+        record_pass(&root);
+        let fail = TestRecordArgs {
+            unit: "fixture".into(),
+            units: "units.json".into(),
+            build_root: "build".into(),
+            store: "store".into(),
+            result: RecordedResult::Fail,
+            attempts: 1,
+            context: RecordedContext::MergeGroup,
+            fork: false,
+            duration: None,
+            prune_days: None,
+        };
+        record(&fail, &root).unwrap();
+        let args = TestBacktestArgs {
+            store: "store".into(),
+            max_age_hours: 24,
+        };
+        let report = backtest(&args, &root).unwrap();
+        assert_eq!(report["keys"], 1);
+        assert_eq!(report["records"], 2);
+        assert_eq!(report["failed_keyed"], 1);
+        assert_eq!(report["graduation"], "withheld");
+    }
+
+    #[test]
+    fn backtest_errors_when_the_protected_ref_is_missing() {
+        let (_dir, root) = repo("", "");
+        record_pass(&root);
+        git_bytes(&root, &["update-ref", "-d", "refs/remotes/origin/main"]).unwrap();
+        let args = TestBacktestArgs {
+            store: "store".into(),
+            max_age_hours: 24,
+        };
+        let error = backtest(&args, &root).unwrap_err();
+        assert!(error.contains("ancestry cannot be judged"), "{error}");
+    }
+
+    #[test]
+    fn undeterminable_ancestry_is_an_error_not_unlanded() {
+        let (_dir, root) = repo("", "");
+        let commit = git_text(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let broken = ProtectedBranch {
+            root: &root,
+            tip: "0".repeat(40),
+            unknown: std::cell::RefCell::new(Vec::new()),
+        };
+        assert!(!broken.landed(&commit));
+        let error = broken.finish().unwrap_err();
+        assert!(
+            error.contains("ancestry could not be determined"),
+            "{error}"
+        );
+        let sound = ProtectedBranch::open(&root).unwrap();
+        assert!(sound.landed(&commit));
+        sound.finish().unwrap();
+    }
+
+    #[test]
+    fn backtest_replays_the_whole_store_and_flags_incomplete_history() {
+        let (_dir, root) = repo("", "");
+        let explained = observe(
+            &TestExplainArgs {
+                unit: "fixture".into(),
+                units: "units.json".into(),
+                build_root: "build".into(),
+                against: None,
+            },
+            &root,
+        )
+        .unwrap();
+        let key = explained["digest"].as_str().unwrap().to_string();
+        let commit = git_text(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let store = LocalStore::new(root.join("store"));
+        let base = chrono::Utc::now() - chrono::Duration::hours(2);
+        for second in 0..258 {
+            let record = Record::new(
+                Observation {
+                    key: key.clone(),
+                    unit: "fixture".into(),
+                    outcome: Outcome::Pass,
+                    attempts: 1,
+                    commit: commit.clone(),
+                    context: Context::MergeGroup,
+                    fork: false,
+                    tree_clean: true,
+                    duration_seconds: None,
+                },
+                base + chrono::Duration::seconds(second),
+            )
+            .unwrap();
+            store.put(&record).unwrap();
+        }
+        let args = TestBacktestArgs {
+            store: "store".into(),
+            max_age_hours: 24,
+        };
+        let whole = backtest(&args, &root).unwrap();
+        assert_eq!(whole["records"], 258);
+        assert_eq!(whole["complete"], true);
+        fs::write(root.join("store/keys").join(&key).join("zz.json"), "{").unwrap();
+        let damaged = backtest(&args, &root).unwrap();
+        assert_eq!(damaged["complete"], false);
+    }
+
+    #[test]
+    fn backtest_withholds_graduation_and_labels_its_basis() {
+        let (_dir, root) = repo("", "");
+        record_pass(&root);
+        let args = TestBacktestArgs {
+            store: "store".into(),
+            max_age_hours: 24,
+        };
+        let report = backtest(&args, &root).unwrap();
+        assert_eq!(report["graduation"], "withheld");
+        assert_eq!(report["pooled_across_classes"], true);
+        assert!(report["basis"].as_str().unwrap().contains("present-day"));
+        assert!(report["failure_population"].get("met").is_none());
+    }
+
+    #[test]
+    fn an_absurd_max_age_is_a_cli_error_not_a_panic() {
+        let (_dir, root) = repo("", "");
+        let args = TestBacktestArgs {
+            store: "store".into(),
+            max_age_hours: u64::MAX,
+        };
+        let error = backtest(&args, &root).unwrap_err();
+        assert!(error.contains("--max-age-hours"), "{error}");
+        let mut plan_args = plan_args();
+        plan_args.max_age_hours = u64::MAX;
+        assert!(
+            plan(&plan_args, &root)
+                .unwrap_err()
+                .contains("--max-age-hours")
+        );
+    }
+
+    fn lister_with_a_failing_entry(dir: &Path) -> std::io::Result<Vec<std::io::Result<PathBuf>>> {
+        let mut entries: Vec<_> = fs::read_dir(dir)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect();
+        entries.push(Err(std::io::Error::other("entry unreadable")));
+        Ok(entries)
+    }
+
+    fn lister_failing_in_key_directories(
+        dir: &Path,
+    ) -> std::io::Result<Vec<std::io::Result<PathBuf>>> {
+        if dir
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "keys")
+        {
+            lister_with_a_failing_entry(dir)
+        } else {
+            Ok(fs::read_dir(dir)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect())
+        }
+    }
+
+    #[test]
+    fn backtest_fails_or_reports_incomplete_when_the_store_scan_has_a_failing_entry() {
+        let (_dir, root) = repo("", "");
+        record_pass(&root);
+        let args = TestBacktestArgs {
+            store: "store".into(),
+            max_age_hours: 24,
+        };
+        let healthy = backtest(&args, &root).unwrap();
+        assert_eq!(healthy["complete"], true);
+        // A failing entry in the keys directory makes the whole backtest fail.
+        let broken_keys =
+            LocalStore::new(root.join("store")).with_lister(lister_with_a_failing_entry);
+        let error = backtest_store(&broken_keys, &args, &root).unwrap_err();
+        assert!(error.contains("could not be read"), "{error}");
+        // A failing entry inside a key directory marks the replay incomplete.
+        let broken_key =
+            LocalStore::new(root.join("store")).with_lister(lister_failing_in_key_directories);
+        let report = backtest_store(&broken_key, &args, &root).unwrap();
+        assert_eq!(report["complete"], false);
+        assert_eq!(report["unreadable"], 1);
     }
 }

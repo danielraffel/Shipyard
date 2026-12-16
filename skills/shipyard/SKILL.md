@@ -7437,3 +7437,7 @@ does not create a recurring launchd failure.
 # Worktree classifier (`src/worktree_reap`)
 
 `worktree_reap::decide` classifies one checkout from facts a caller gathered; it runs no process and reads no repository. Any fact that is missing or malformed (an unreadable remote, a status row that does not parse, a worktree-list record that is truncated or duplicated) keeps the tree `Active`. A landed tree needs only 6 hours idle; orphaned work needs 2 days. A clone is landed only with no unpushed branches, no stash and no borrowers. Nothing removes a tree yet.
+
+# Test-cache `test backtest`
+
+`shipyard test backtest` replays a result store through the trust judge, judging each record against only earlier ones, and counts failed runs the judge would have hidden (`would_skip_failed`). It is a simulation against present-day `origin/main`, pooled across classes, so it reports counts and the 3/n bound (clamped to 1) as advisory and always withholds graduation. Unknown ancestry or a missing protected ref is an error, never "nothing landed". Details: `docs/test-cache.md`.
