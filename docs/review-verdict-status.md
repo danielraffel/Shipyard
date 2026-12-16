@@ -264,13 +264,19 @@ setup (exit 2, nothing posted) when:
   tokens every workflow or every pull-request-opening agent holds;
 - the key is not a 0600 regular file owned by the running user in a
   directory with no group or other access (the token helper's own check);
-- any file under `scripts/`, Python, its standard library, `gh`, `git`,
-  `openssl` or the config, or any component of its path as written, is owned
+- any file under `scripts/`, the interpreter, any directory on `sys.path`
+  and every file below it (the whole standard library, `lib-dynload`
+  included), any module already loaded, `gh`, `git`, `openssl` or the
+  config, or any directory or symlink the kernel walks to reach one, is owned
   by someone other than root or the running user, or is group- or
-  world-writable. A symlink on the way is followed and its target checked the
-  same way; a symlink to a directory inside `scripts/` is refused, and so is a
-  path with `..`. The scripts tree, Python and the config are checked before
-  any other module (the token helper included) is loaded;
+  world-writable. Each symlink is checked where it sits and followed, so `..`
+  in a target is the parent of the directory it really reached. A tree root,
+  or a directory inside `scripts/`, that is a symlink is refused. The code,
+  Python and the config are checked before any other module (the token
+  helper included) loads. Standard-library modules this file imports run
+  before any check can, as the interpreter does, so the poster's Python must
+  live where only its user can write (the owner runbook installs it in that
+  user's 0700 home); a tree that fails is refused, never used to post;
 - `state_dir` and everything in it, or the directory it will be created in,
   fails the same check: the poster's state decides what it skips;
 - `GET /app` with the key's JWT names another App or another bot login, the

@@ -146,8 +146,24 @@ class KeyAndCodeOwnership(unittest.TestCase):
         link.symlink_to(target)
         with self.assertRaisesRegex(setup.PosterError, "writable by group or others"):
             setup.check_trusted(link)
-        with self.assertRaisesRegex(setup.PosterError, "without '..'"):
-            setup.check_trusted(self.keydir / ".." / "keys" / "verdict.pem")
+
+    def test_a_relative_link_is_walked_from_where_it_really_leads(self) -> None:
+        # A packaged Python links through `../Cellar/...`: `..` is the parent
+        # of the directory the link really reached, and every directory on
+        # the way is checked.
+        self.key.chmod(0o600)
+        (self.keydir / "up").symlink_to("../keys/verdict.pem")
+        self.assertEqual(setup.check_trusted(self.keydir / "up"), self.key.resolve())
+        self.open_dir()
+        (self.root / "open" / "gh").write_text("")
+        (self.keydir / "escape").symlink_to("../open/gh")
+        with self.assertRaisesRegex(setup.PosterError, "open is writable by group or others"):
+            setup.check_trusted(self.keydir / "escape")
+        # A link inside a writable directory, reached through a trusted link.
+        (self.root / "open" / "inner").symlink_to(self.key)
+        (self.keydir / "via").symlink_to(self.root / "open" / "inner")
+        with self.assertRaisesRegex(setup.PosterError, "open is writable by group or others"):
+            setup.check_trusted(self.keydir / "via")
 
     def test_a_directory_symlink_in_the_code_tree_is_refused(self) -> None:
         # Its contents would escape the tree scan (2290-r1-f3).
@@ -156,6 +172,20 @@ class KeyAndCodeOwnership(unittest.TestCase):
         (self.keydir / "lib").symlink_to(outside)
         with self.assertRaisesRegex(setup.PosterError, "symlink to a directory"):
             setup.check_tree(self.keydir)
+
+    def test_a_symlinked_root_is_refused(self) -> None:
+        # 2290-r1-f3 round 2: a state_dir (or any tree root) that is itself a
+        # directory symlink; rglob may not walk through it.
+        outside = self.root / "outside"
+        outside.mkdir(mode=0o700)
+        (outside / "state.json").write_text("{}")
+        (outside / "state.json").chmod(0o666)
+        state = self.keydir / "state"
+        state.symlink_to(outside)
+        for check in (setup.check_tree, setup.check_state_dir):
+            with self.subTest(check=check.__name__), \
+                    self.assertRaisesRegex(setup.PosterError, "symlink to a directory"):
+                check(state)
 
     def test_a_state_directory_another_user_can_change_is_refused(self) -> None:
         # The poster's state decides what it skips (2290-r1-f4).
@@ -216,24 +246,70 @@ class SetupChecks(unittest.TestCase):
     """``check_code`` and ``check_setup`` cover every file the poster runs
     or trusts, its state and its key."""
 
-    def test_every_trusted_path_the_state_and_the_key_are_checked(self) -> None:
+    def test_the_tools_the_state_and_the_key_are_checked(self) -> None:
         checked: list[pathlib.Path] = []
         minter = mock.Mock(resolve_openssl=lambda: pathlib.Path("/usr/bin/openssl"))
-        conf = pathlib.Path("/c/poster.toml")
-        with mock.patch.object(setup, "check_tree") as tree, \
-                mock.patch.object(setup, "check_trusted", side_effect=checked.append), \
+        with mock.patch.object(setup, "check_trusted", side_effect=checked.append), \
                 mock.patch.object(setup, "which", return_value=pathlib.Path("/usr/bin/git")), \
                 mock.patch.object(setup, "check_state_dir") as state, \
                 mock.patch.object(setup, "check_key") as key:
-            setup.check_code(conf)
-            tree.assert_called_once_with(setup.SCRIPTS)
             setup.check_setup(config(), minter)
-        self.assertEqual(checked, [pathlib.Path(os.path.abspath(sys.executable)),
-                                   pathlib.Path(os.path.abspath(os.__file__)), conf,
-                                   pathlib.Path("/usr/bin/gh"), pathlib.Path("/usr/bin/git"),
+        self.assertEqual(checked, [pathlib.Path("/usr/bin/gh"), pathlib.Path("/usr/bin/git"),
                                    pathlib.Path("/usr/bin/openssl")])
         state.assert_called_once_with(pathlib.Path("/s"))
         key.assert_called_once_with(minter, pathlib.Path("/k/key.pem"))
+
+    def code(self) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+        """A trusted scripts tree, a standard library on sys.path, a config."""
+        root = private_root(self)
+        scripts, stdlib = root / "scripts", root / "lib" / "python3"
+        for directory in (scripts, stdlib / "json"):
+            directory.mkdir(parents=True, mode=0o700)
+        (stdlib / "argparse.py").write_text("")
+        (stdlib / "json" / "__init__.py").write_text("")
+        conf = root / "poster.toml"
+        conf.write_text("")
+        return scripts, stdlib, conf
+
+    def check_code(self, scripts: pathlib.Path, stdlib: pathlib.Path, conf: pathlib.Path,
+                   modules: list[Any] | None = None) -> None:
+        # This host's own interpreter and modules are not what is under test.
+        python = stdlib / "python3"
+        python.touch()
+        with mock.patch.object(setup, "SCRIPTS", scripts):
+            setup.check_code(conf, str(python), [str(scripts), str(stdlib)], modules or [])
+
+    def test_the_whole_standard_library_on_the_path_is_checked(self) -> None:
+        # 2290-r2-f1: every module the interpreter can import, not only os.
+        scripts, stdlib, conf = self.code()
+        self.check_code(scripts, stdlib, conf)
+        for module in (stdlib / "argparse.py", stdlib / "json" / "__init__.py"):
+            module.chmod(0o666)
+            with self.subTest(module=module.name), \
+                    self.assertRaisesRegex(setup.PosterError, module.name):
+                self.check_code(scripts, stdlib, conf)
+            module.chmod(0o600)
+
+    def test_a_module_already_loaded_from_elsewhere_is_checked(self) -> None:
+        scripts, stdlib, conf = self.code()
+        open_dir = scripts.parent / "open"
+        open_dir.mkdir()
+        (open_dir / "loaded.py").write_text("")
+        open_dir.chmod(0o777)
+        loaded = mock.Mock(__spec__=mock.Mock(origin=str(open_dir / "loaded.py")))
+        with self.assertRaisesRegex(setup.PosterError, "open is writable"):
+            self.check_code(scripts, stdlib, conf, [loaded])
+
+    def test_the_scripts_tree_and_the_config_are_checked(self) -> None:
+        scripts, stdlib, conf = self.code()
+        (scripts / "shipyard-github-app-token").write_text("")
+        (scripts / "shipyard-github-app-token").chmod(0o646)
+        with self.assertRaisesRegex(setup.PosterError, "shipyard-github-app-token"):
+            self.check_code(scripts, stdlib, conf)
+        (scripts / "shipyard-github-app-token").chmod(0o600)
+        conf.chmod(0o666)
+        with self.assertRaisesRegex(setup.PosterError, "poster.toml"):
+            self.check_code(scripts, stdlib, conf)
 
 
 class CheckEntryPoint(unittest.TestCase):

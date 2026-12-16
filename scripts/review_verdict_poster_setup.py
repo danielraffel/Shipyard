@@ -129,36 +129,61 @@ def load_config(path: pathlib.Path) -> Config:
                   api_url.rstrip("/"))
 
 
-def check_trusted(path: pathlib.Path, uid: int | None = None, _links: int = 0) -> None:
-    """Refuse ``path`` unless every component of it, as written, is owned by
-    root or this user and writable by no one else, and every symlink on the
-    way leads to a path that passes the same check.
+def check_trusted(path: pathlib.Path, uid: int | None = None) -> pathlib.Path:
+    """Refuse ``path`` unless every directory and file the kernel walks to
+    reach it is owned by root or this user and writable by no one else. Its
+    real path.
 
     Anyone who can write a file this process executes, or a directory above
-    it, can run code as this user and read the key. Checking only the
-    resolved path would miss a writable directory holding a symlink to it,
-    where the link can be swapped after the check."""
+    it, can run code as this user and read the key. The walk follows the path
+    as written, one component at a time: each symlink is checked where it
+    sits (whoever can write its directory can repoint it) and then followed,
+    its target walked the same way, so ``..`` in a target is the parent of
+    the directory the link really led to."""
     uid = os.geteuid() if uid is None else uid
-    if _links > 40:
-        raise PosterError(f"{path} has too many symlinks")
-    if not path.is_absolute() or ".." in path.parts:
-        raise PosterError(f"{path} must be an absolute path without '..'")
-    for part in (path, *path.parents):
-        try:
-            info = part.lstat()
-            target = pathlib.Path(os.readlink(part)) if stat.S_ISLNK(info.st_mode) else None
-        except OSError as error:
-            raise PosterError(f"{part} cannot be checked: {error}") from error
-        if info.st_uid not in (0, uid):
-            raise PosterError(f"{part} is owned by uid {info.st_uid}, not root or this user; "
-                              f"another user could change {path}")
-        if target is not None:
-            # A link's own mode means nothing; where it leads must pass.
-            check_trusted(target if target.is_absolute() else part.parent / target,
-                          uid, _links + 1)
-        elif stat.S_IMODE(info.st_mode) & 0o022:
-            raise PosterError(f"{part} is writable by group or others; "
-                              f"another user could change {path}")
+    if not path.is_absolute():
+        raise PosterError(f"{path} must be an absolute path")
+    root = pathlib.Path("/")
+    _check_entry(root, uid, path)
+    return _walk(root, path.parts[1:], uid, path, 0)
+
+
+def _check_entry(entry: pathlib.Path, uid: int, path: pathlib.Path) -> os.stat_result:
+    try:
+        info = entry.lstat()
+    except OSError as error:
+        raise PosterError(f"{entry} cannot be checked: {error}") from error
+    if info.st_uid not in (0, uid):
+        raise PosterError(f"{entry} is owned by uid {info.st_uid}, not root or this user; "
+                          f"another user could change {path}")
+    # A link's own mode means nothing; where it leads is walked next.
+    if not stat.S_ISLNK(info.st_mode) and stat.S_IMODE(info.st_mode) & 0o022:
+        raise PosterError(f"{entry} is writable by group or others; "
+                          f"another user could change {path}")
+    return info
+
+
+def _walk(current: pathlib.Path, parts: tuple[str, ...], uid: int, path: pathlib.Path,
+          links: int) -> pathlib.Path:
+    """Walk ``parts`` from the real directory ``current``; the real path."""
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            current = current.parent
+            continue
+        entry = current / part
+        info = _check_entry(entry, uid, path)
+        if stat.S_ISLNK(info.st_mode):
+            if links >= 40:
+                raise PosterError(f"{path} has too many symlinks")
+            target = pathlib.Path(os.readlink(entry))
+            start = pathlib.Path("/") if target.is_absolute() else current
+            current = _walk(start, target.parts[1:] if target.is_absolute() else target.parts,
+                            uid, path, links + 1)
+        else:
+            current = entry
+    return current
 
 
 def check_tree(root: pathlib.Path, uid: int | None = None) -> None:
@@ -166,6 +191,11 @@ def check_tree(root: pathlib.Path, uid: int | None = None) -> None:
     loads sibling files by path, so a hand list would miss the next one. A
     symlink to a directory is refused: its contents would escape the scan."""
     uid = os.geteuid() if uid is None else uid
+    if root.is_symlink():
+        # rglob does not walk through a symlinked root on every supported
+        # Python, so its contents would escape the scan.
+        raise PosterError(f"{root} is a symlink to a directory; its contents "
+                          f"would not be checked")
     check_trusted(root, uid)
     for entry in root.rglob("*"):
         if entry.is_symlink():
@@ -235,13 +265,33 @@ def which(name: str) -> pathlib.Path:
     return pathlib.Path(found)
 
 
-def check_code(config_path: pathlib.Path) -> None:
-    """Everything this process would run or read its settings from, checked
-    before it loads any module but this one: the scripts tree, Python, its
-    standard library and the config."""
+def check_code(config_path: pathlib.Path, executable: str | None = None,
+               search_path: list[str] | None = None,
+               modules: list[ModuleType] | None = None) -> None:
+    """Everything this process runs or reads its settings from, checked
+    before it loads any module but this one: the scripts tree, the
+    interpreter, every directory on ``sys.path`` it imports from (the whole
+    standard library tree, ``lib-dynload`` included), each module already
+    loaded, and the config.
+
+    A standard-library module imported before this check runs before it, as
+    the interpreter itself does: no check inside the process can precede
+    them. This refuses such a tree, so a tampered one is not used to post;
+    the poster's deployment keeps it in a directory only its user can
+    write (docs/review-verdict-status.md)."""
     check_tree(SCRIPTS)
-    for path in (pathlib.Path(sys.executable), pathlib.Path(os.__file__), config_path):
-        check_trusted(pathlib.Path(os.path.abspath(path)))
+    check_trusted(pathlib.Path(os.path.abspath(executable or sys.executable)))
+    for entry in sys.path if search_path is None else search_path:
+        directory = pathlib.Path(os.path.abspath(entry or os.curdir))
+        if directory.is_dir():
+            check_tree(check_trusted(directory))
+        elif directory.exists():  # a zip archive on the path
+            check_trusted(directory)
+    for module in list(sys.modules.values()) if modules is None else modules:
+        origin = getattr(getattr(module, "__spec__", None), "origin", None)
+        if isinstance(origin, str) and origin.startswith("/"):
+            check_trusted(pathlib.Path(origin))
+    check_trusted(pathlib.Path(os.path.abspath(config_path)))
 
 
 def check_setup(config: Config, minter: ModuleType) -> None:
