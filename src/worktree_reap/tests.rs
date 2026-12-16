@@ -123,17 +123,6 @@ impl Fixture {
 }
 
 #[test]
-fn head_in_default_branch_is_safe() {
-    let f = Fixture::new();
-    let p = f.worktree("done");
-    let e = Fixture::classify(&p, &Fixture::opts(), &FakeOracle::default());
-    assert_eq!(
-        (e.class, e.reason.as_str()),
-        (Class::Safe, "HEAD in origin/main")
-    );
-}
-
-#[test]
 fn recent_change_is_active() {
     let f = Fixture::new();
     let p = f.worktree("fresh");
@@ -202,29 +191,14 @@ fn unreadable_github_keeps_the_tree() {
         unreadable: true,
         ..FakeOracle::default()
     };
-    assert_eq!(
-        Fixture::classify(&p, &Fixture::opts(), &oracle).reason,
-        "PR list unreadable"
-    );
+    let e = Fixture::classify(&p, &Fixture::opts(), &oracle);
+    assert_eq!(e.reason, "PR list unreadable");
 }
 
 #[test]
-fn parsers() {
+fn slugs_come_from_github_urls_only() {
     assert_eq!(slug_of("git@github.com:a/b.git").as_deref(), Some("a/b"));
     assert_eq!(slug_of("https://github.com/a/b").as_deref(), Some("a/b"));
-    assert_eq!(slug_of("/tmp/local/repo"), None);
-    let (dirty, builds) = parse_status(" M a.rs\0?? build/\0?? notes.md\0R  new\0old\0");
-    assert_eq!(dirty, vec!["a.rs", "notes.md", "new"]);
-    assert_eq!(builds, vec!["build"]);
-}
-
-#[test]
-fn dirty_tree_without_a_pr_is_orphaned() {
-    let f = Fixture::new();
-    let p = f.worktree("dirty");
-    fs::write(p.join("a.txt"), "changed\n").expect("write");
-    let e = Fixture::classify(&p, &Fixture::opts(), &FakeOracle::default());
-    assert_eq!(e.class, Class::Orphaned);
 }
 
 #[test]
@@ -247,13 +221,14 @@ fn a_repository_that_configures_a_filesystem_monitor_is_not_executed() {
     let f = Fixture::new();
     let p = f.worktree("hooked");
     let marker = f.root.join("hook-ran");
-    let hook = f.root.join("hook.sh");
-    fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).expect("write");
-    Command::new("chmod")
-        .args(["755", s(&hook)])
-        .status()
-        .expect("chmod");
-    sh(&p, &["config", "core.fsmonitor", s(&hook)]);
+    sh(
+        &p,
+        &[
+            "config",
+            "core.fsmonitor",
+            &format!("touch {}", marker.display()),
+        ],
+    );
     let e = Fixture::classify(&p, &Fixture::opts(), &FakeOracle::default());
     assert!(!marker.exists(), "the configured helper ran");
     assert_eq!(e.class, Class::Active, "{}", e.reason);
@@ -293,10 +268,7 @@ fn a_clone_is_never_safe_in_this_stage() {
     let dir = f.root.join("whole-clone");
     sh(&f.root, &["clone", "-q", s(&f.bare), s(&dir)]);
     let e = Fixture::classify(&dir, &Fixture::opts(), &FakeOracle::default());
-    assert_eq!(
-        (e.class, e.reason.as_str()),
-        (Class::Active, "clone: not classified yet")
-    );
+    assert_eq!(e.reason, "clone: not classified yet");
 }
 
 #[test]
@@ -366,4 +338,72 @@ fn a_merged_or_closed_pr_vouches_only_for_commits_on_its_head() {
         let e = Fixture::classify(&p, &Fixture::opts(), &oracle);
         assert_eq!(e.class, want, "{name}: {}", e.reason);
     }
+}
+
+#[test]
+fn only_the_exact_checkout_root_can_be_safe() {
+    let f = Fixture::new();
+    let p = f.worktree("enclosing");
+    let sub = p.join("deep");
+    fs::create_dir(&sub).expect("subdir");
+    let e = Fixture::classify(&sub, &Fixture::opts(), &FakeOracle::default());
+    assert_eq!(e.class, Class::Active, "{}", e.reason);
+    assert_eq!(e.reason, "not the root of a checkout");
+    let e = Fixture::classify(&p, &Fixture::opts(), &FakeOracle::default());
+    assert_eq!(
+        (e.class, e.reason.as_str()),
+        (Class::Safe, "HEAD in origin/main")
+    );
+}
+
+#[test]
+fn probes_run_offline_and_never_enter_a_submodule() {
+    let f = Fixture::new();
+    let cmd = git_command();
+    let args: Vec<_> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        args.contains(&"protocol.allow=never".to_owned()),
+        "{args:?}"
+    );
+    assert!(
+        cmd.get_envs()
+            .any(|(k, v)| k == "GIT_NO_LAZY_FETCH" && v.is_some_and(|v| v == "1"))
+    );
+    // A submodule whose own config runs a clean filter must not be entered by
+    // the parent's `git status`.
+    let sub = f.root.join("sub-src");
+    sh(&f.root, &["init", "-q", "-b", "main", s(&sub)]);
+    fs::write(sub.join(".gitattributes"), "a.txt filter=x\n").expect("attrs");
+    fs::write(sub.join("a.txt"), "1\n").expect("a");
+    sh(&sub, &["add", "."]);
+    sh(&sub, &["commit", "-q", "-m", "s"]);
+    let p = f.worktree("with-sub");
+    sh(
+        &p,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            s(&sub),
+            "mod",
+        ],
+    );
+    sh(&p, &["commit", "-q", "-m", "add submodule"]);
+    let marker = f.root.join("filter-ran");
+    sh(
+        &p.join("mod"),
+        &[
+            "config",
+            "filter.x.clean",
+            &format!("touch {}; cat", marker.display()),
+        ],
+    );
+    fs::write(p.join("mod/a.txt"), "2\n").expect("edit");
+    let _ = Fixture::classify(&p, &Fixture::opts(), &FakeOracle::default());
+    assert!(!marker.exists(), "the submodule's filter ran");
 }

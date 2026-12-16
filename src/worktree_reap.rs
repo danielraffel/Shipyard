@@ -1,4 +1,4 @@
-//! Classify and retire agent worktrees whose work has landed.
+//! Classify agent worktrees whose work has landed.
 //!
 //! Every checkout under a set of roots lands in exactly one class:
 //!
@@ -6,17 +6,12 @@
 //!   (HEAD is in the remote default branch, or its PR is merged or closed and
 //!   every local commit is on that PR). Only this class is ever removed.
 //! * `Orphaned`: unpushed commits or dirty paths with no open PR. Never removed.
-//! * `Active`: an open PR, a recent change, a live process, a lock, a keep
-//!   marker, or anything this module could not read. Kept.
+//! * `Active`: an open PR, a recent change, a live process, a lock, or
+//!   anything this module could not read. Kept.
 //! * `NonGit`: a directory that is not a checkout. Listed only.
 //!
-//! A root holding thousands of trees costs a few git calls per tree. A fact that
-//! cannot be read keeps the tree.
-//!
-//! Removal never uses `rm -rf`: a registered worktree goes through
-//! `git worktree remove` (no `--force`), then `git worktree prune` and
-//! `git branch -d`; a clone, or an untracked build directory that blocks git,
-//! goes through `trash` when one is installed and otherwise stays.
+//! A fact that cannot be read keeps the tree. This module only classifies; it
+//! never removes anything.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -24,15 +19,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
-use serde::Serialize;
-
 const DAY: f64 = 86_400.0;
 
 /// Class a tree is put in.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Class {
-    /// Landed and idle: removed by `--apply`.
+    /// Landed and idle: safe to remove.
     Safe,
     /// Unpushed or dirty work with no open PR: never removed.
     Orphaned,
@@ -43,13 +35,10 @@ pub enum Class {
 }
 
 /// How a directory is stored.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
     /// Linked worktree of another repository.
     Worktree,
-    /// A repository with its own `.git` directory.
-    Clone,
     /// Not a checkout.
     NonGit,
 }
@@ -86,17 +75,8 @@ pub struct Options {
     pub cwds: Option<HashSet<PathBuf>>,
 }
 
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            min_age_days: 2.0,
-            cwds: None,
-        }
-    }
-}
-
 /// One directory under a root.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 #[allow(missing_docs, reason = "fields are named for what they hold")]
 pub struct Entry {
     pub path: PathBuf,
@@ -110,14 +90,9 @@ pub struct Entry {
     pub age_days: Option<f64>,
     pub unpushed: Option<u64>,
     pub dirty: Option<usize>,
-    pub size_kb: Option<u64>,
-    #[serde(skip)]
     common: Option<PathBuf>,
-    #[serde(skip)]
     gitdir: Option<PathBuf>,
-    #[serde(skip)]
     is_clone: bool,
-    #[serde(skip)]
     untracked_build: Vec<String>,
 }
 
@@ -142,7 +117,6 @@ impl Entry {
             age_days: None,
             unpushed: None,
             dirty: None,
-            size_kb: None,
             common: None,
             gitdir: None,
             is_clone: false,
@@ -174,22 +148,20 @@ fn run(mut cmd: Command) -> Option<(bool, String)> {
 /// command-line overrides below win over repository config, the environment
 /// overrides are dropped, and [`config_untrusted`] keeps any tree whose own
 /// config could still reach a helper.
+/// Offline, no-helper boundary applied to every probe: no filesystem monitor,
+/// hooks, pager, untracked cache, transport (so no promisor fetch) or submodule
+/// recursion, whatever the repository's own config says.
+const HARDENING: &str = "-c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat \
+-c core.untrackedCache=false -c protocol.allow=never -c submodule.recurse=false";
+
 fn git_command() -> Command {
     let mut cmd = Command::new("git");
-    cmd.args([
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "core.pager=cat",
-        "-c",
-        "core.untrackedCache=false",
-    ])
-    .env_remove("GIT_EXTERNAL_DIFF")
-    .env_remove("GIT_PAGER")
-    .env_remove("GIT_SSH_COMMAND")
-    .env_remove("GIT_ASKPASS");
+    cmd.args(HARDENING.split(' '))
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .env_remove("GIT_PAGER")
+        .env_remove("GIT_SSH_COMMAND")
+        .env_remove("GIT_ASKPASS");
     cmd
 }
 
@@ -204,7 +176,6 @@ fn git_code(path: &Path, args: &[&str]) -> Option<i32> {
     let mut cmd = git_command();
     cmd.arg("-C").arg(path).args(args);
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .ok()?
         .status
@@ -269,14 +240,6 @@ fn git_ok(path: &Path, args: &[&str]) -> bool {
     git(path, args).is_some_and(|(ok, _)| ok)
 }
 
-fn sorted_children(dir: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = fs::read_dir(dir)
-        .map(|rd| rd.filter_map(Result::ok).map(|e| e.path()).collect())
-        .unwrap_or_default();
-    out.sort();
-    out
-}
-
 // --------------------------------------------------------------------------- facts
 /// `owner/repo` from a GitHub remote URL (ssh or https).
 #[must_use]
@@ -297,15 +260,8 @@ pub fn slug_of(url: &str) -> Option<String> {
 }
 
 fn is_build_dir(top: &str) -> bool {
-    top == "_build"
-        || top == ".build"
-        || top == "target"
-        || top == "node_modules"
-        || top == "DerivedData"
-        || top == ".cache"
-        || top == "build"
-        || top == "cmake-build-debug"
-        || top == "cmake-build-release"
+    const NAMES: &str = "_build .build target node_modules DerivedData .cache build cmake-build-debug cmake-build-release";
+    NAMES.split(' ').any(|n| n == top)
 }
 
 /// Split `status --porcelain=v1 -z` output into dirty paths and untracked
@@ -338,25 +294,17 @@ pub fn parse_status(out: &str) -> (Vec<String>, Vec<String>) {
 }
 
 fn newest_mtime(entry: &Entry) -> Option<SystemTime> {
-    let mut newest: Option<SystemTime> = None;
-    let mut see = |p: &Path| {
-        if let Ok(t) = fs::symlink_metadata(p).and_then(|m| m.modified()) {
-            newest = Some(newest.map_or(t, |n| n.max(t)));
-        }
-    };
-    let scan = |dir: &Path, see: &mut dyn FnMut(&Path)| {
-        see(dir);
-        for c in sorted_children(dir) {
-            see(&c);
-        }
-    };
-    scan(&entry.path, &mut see);
-    if let Some(gd) = &entry.gitdir {
-        for f in ["HEAD", "index", "logs/HEAD"] {
-            see(&gd.join(f));
-        }
+    let mut paths = vec![entry.path.clone()];
+    if let Ok(rd) = fs::read_dir(&entry.path) {
+        paths.extend(rd.filter_map(Result::ok).map(|e| e.path()));
     }
-    newest
+    if let Some(gd) = &entry.gitdir {
+        paths.extend(["HEAD", "index", "logs/HEAD"].map(|f| gd.join(f)));
+    }
+    paths
+        .iter()
+        .filter_map(|p| fs::symlink_metadata(p).and_then(|m| m.modified()).ok())
+        .max()
 }
 
 fn gather(entry: &mut Entry) -> bool {
@@ -487,8 +435,16 @@ pub fn classify(entry: &mut Entry, opts: &Options, prs: &dyn PrOracle) {
     let common = entry.common.clone().unwrap_or_default();
     let table = worktree_table(&common);
     let me = fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
-    if !entry.is_clone && table.get(&me).copied().unwrap_or(false) {
-        return entry.done(Class::Active, "worktree locked");
+    let top = git(&entry.path, &["rev-parse", "--show-toplevel"])
+        .filter(|(ok, _)| *ok)
+        .and_then(|(_, o)| fs::canonicalize(o.trim_end_matches('\n')).ok());
+    if top.as_ref() != Some(&me) {
+        return entry.done(Class::Active, "not the root of a checkout");
+    }
+    match table.get(&me) {
+        Some(false) => {}
+        Some(true) => return entry.done(Class::Active, "worktree locked"),
+        None => return entry.done(Class::Active, "worktree not in the repository's list"),
     }
     classify_work(entry, prs);
 }
@@ -509,7 +465,13 @@ fn classify_work(entry: &mut Entry, prs: &dyn PrOracle) {
     let path = entry.path.clone();
     let Some((true, status)) = git(
         &path,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--ignore-submodules=all",
+            "--untracked-files=normal",
+        ],
     ) else {
         return entry.done(Class::Active, "git status failed");
     };
