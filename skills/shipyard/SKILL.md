@@ -1596,6 +1596,17 @@ time, and last push time when repository activity proves it. Use
 `claims_read` to distinguish unread comments from a successful read with
 an empty `live_claims` list.
 
+The m3 tick (`tools/steward-tick/shipyard-steward-tick.sh`) runs repositories one
+after another. `SHIPYARD_STEWARD_PARALLEL=1` (default off) runs up to
+`SHIPYARD_STEWARD_PARALLEL_JOBS` (default 2, cap 3) at once, each pass with
+`--scoped-lock`, and only when the installed binary's `runner steward --help`
+exits 0 within `SHIPYARD_STEWARD_PROBE_TIMEOUT_S` (default 20) and declares that
+exact option; otherwise it logs `parallel=off reason=binary_lacks_scoped_lock`
+or `reason=probe_failed` and stays sequential. Passes of one owner (one GitHub
+App installation, one REST budget) never overlap, so each reads the budget after
+the previous pass of that owner has spent it. A worker that exits nonzero logs
+`<repo> worker exited rc=<n>`.
+
 A row dated from its head push (a draft, a head with no check yet) reads the
 head's committer date once: the answer is fixed by the sha, so the pass caches
 it under `steward-read-cache/` beside the ledger. See the
