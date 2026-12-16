@@ -1130,17 +1130,24 @@ cross-checks the `gh-readonly-queue/<base>/pr-<N>-<parent>` ref (the parent comm
 about 30 seconds before failing closed; a group it cannot resolve is never
 reported approved.
 
-`review_verdict_status.judge` is the one decision behind the status, and it
-owns every input that could loosen it. It pins the repository policy
-(`pin_repository_policy`: review on, rebase carry on, signers from the base
-config, an empty guards directory of its own), so no caller judges under a
-host's switches. It binds its own targets (`review_targets`): every open pull
-request whose head is the head, the given pull request only if it is open at
-that head, or the verified merge-group entries holding it at that head; no
-target is `NothingToJudge`, never `success`. It always reads the event's own
-HOLD evidence; a caller's `supplemental_holds` only add to it. `run` calls
-it; a new poster of the status calls it too rather than repeating any of it.
-Tests: `SharedJudgement`.
+`review_verdict_status.evaluate(Request)` is the one decision behind the
+status, and it owns every input that could loosen it. A `Request` carries
+only facts: the repository, the head, optional pull request numbers, a
+`merge_group` payload and comment event payloads. `evaluate` pins the
+repository policy (`pin_repository_policy`: review on, rebase carry on,
+signers from the base config, an empty guards directory of its own), so no
+caller judges under a host's switches. It binds its own targets
+(`review_targets`): every open pull request whose head is the head, a given
+pull request only if it is open at that head, or the verified merge-group
+entries holding it at that head; no target is `NothingToJudge`, an unbound
+one `TargetsUnresolved`, never `success`. The verdict App whose HOLD history
+counts comes from the default branch's `[auto_merge] review_verdict_app`
+only. It gathers every HOLD record (each comment payload of this repository
+naming this head, the status history, the carry source, the queue members
+ahead) before any refusal picks the description, so a held head always gets
+the `a HOLD naming head` marker. `run` calls it; a new poster of the status
+calls it too rather than repeating any of it. Tests: `HostCallerParity`,
+which drives it under hostile host settings and compares it with `run`.
 
 ## An approval counts only for the base it was given against
 

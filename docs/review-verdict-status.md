@@ -126,9 +126,9 @@ DELETE 204; `issues: write` alone and a read-only token got 403). So:
     by anyone else does start a run, and its payload (the deleted body, or
     `changes.body.from`) is judged the same way. Later runs read the head's
     status history: a `review-verdict` `failure` starting `a HOLD naming head
-    <sha>`, posted by this job's own creator, keeps the head held. That
-    creator is the verdict App's bot once `REVIEW_VERDICT_APP_BOT_LOGIN` names
-    it, else `github-actions[bot]`, never both.
+    <sha>`, posted by `github-actions[bot]` or by the verdict App the default
+    branch's config names (`[auto_merge] review_verdict_app = "<slug>[bot]"`),
+    keeps the head held. No host setting names that App.
   - The steward's ledger. A head any steward pass finds held is written to
     the steward's own ledger (`held_heads`, kept 30 days), and the steward's
     gate refuses it from then on, and the native-arm backstop skips it,
@@ -230,9 +230,10 @@ status already leaves the rule unmet. The token is never printed.
 Not yet wired (future rollout): `.github/workflows/review-verdict.yml` today
 sets only `GH_TOKEN`, so the job posts as GitHub Actions alone and the App
 leg is inactive. The planned workflow adds a token mint step with
-`continue-on-error: true` and gives the poster step `REVIEW_VERDICT_APP_ID`,
-`REVIEW_VERDICT_APP_BOT_LOGIN` and `REVIEW_VERDICT_APP_TOKEN`; until then the
-script's App leg runs only where those variables are set by hand.
+`continue-on-error: true` and gives the poster step `REVIEW_VERDICT_APP_ID`
+and `REVIEW_VERDICT_APP_TOKEN`; until then the script's App leg runs only
+where those variables are set by hand. The App leg posts nothing, and exits
+1, while the default branch's config names no `review_verdict_app`.
 
 The steward maps a commit status to the App that posted it by its creator.
 GitHub Actions maps always. The verdict App maps only when the steward host's

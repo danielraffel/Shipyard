@@ -24,6 +24,8 @@ import test_ghapp_queue_arm_guard as arm  # noqa: E402
 
 STATUS = pathlib.Path(__file__).with_name("review_verdict_status.py")
 SIGNERS = '[auto_merge]\nreviewer_signers = ["pulp-review", "infra-review2"]\n'
+# The same base naming its verdict App, the only source of that identity.
+APP_SIGNERS = SIGNERS + 'review_verdict_app = "fleet-verdict[bot]"\n'
 # The stamp ghapp adds on the reviewer's host; the status refuses an App
 # APPROVE without one.
 STAMP = "<!-- session: Daniels-Mac-Studio-m3/review-1 -->"
@@ -454,7 +456,9 @@ class ReviewVerdictStatus(unittest.TestCase):
                     "pullRequest": {"number": 784, "headRefOid": HEAD}}]
         queue = {"data": {"repository": {"mergeQueue": {"entries": {"nodes": entries}}}}}
         trail = [self.comment(SIGNED_APPROVE.format(head=HEAD), "2026-10-12T15:00:00Z")]
-        answers = [("entries(first:100)", {"json": queue}), *self.answers(trail, SIGNERS)]
+        answers = [("entries(first:100)", {"json": queue}),
+                   (f"/commits/{other}/statuses?", {"pages": [[]]}),
+                   *self.answers(trail, SIGNERS)]
         result = self.post(answers, "merge_group", self.queue_event())
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertNotIn(f"statuses/{HEAD}", self.calls())
@@ -872,22 +876,27 @@ class TamperedVerdicts(unittest.TestCase):
         self.history = [held]
         self.post(self.answers(self.approved(), SIGNERS))
         self.assertEqual(self.posted()["state"], "failure")
-        # With the App configured, the App's own failure holds, and so does
-        # the github-actions one: it may be a HOLD posted before the App
-        # existed, or one the App leg could not post.
-        app = {"REVIEW_VERDICT_APP_BOT_LOGIN": "fleet-verdict[bot]"}
+        # With the App named on the base, the App's own failure holds, and so
+        # does the github-actions one: it may be a HOLD posted before the App
+        # existed, or one the App leg could not post. A host setting naming
+        # another bot changes nothing.
+        host = {"REVIEW_VERDICT_APP_BOT_LOGIN": "someone-else[bot]"}
         self.history = []
-        self.post(self.answers(self.approved(), SIGNERS), **app)
+        self.post(self.answers(self.approved(), APP_SIGNERS), **host)
         self.assertEqual(self.posted()["state"], "success", "control: no history")
         self.history = [dict(held, creator={"login": "someone-else[bot]"})]
-        self.post(self.answers(self.approved(), SIGNERS), **app)
-        self.assertEqual(self.posted()["state"], "success", "another creator's status")
+        self.post(self.answers(self.approved(), APP_SIGNERS), **host)
+        self.assertEqual(self.posted()["state"], "success", "a host-named creator's status")
         self.history = [held]
-        self.post(self.answers(self.approved(), SIGNERS), **app)
+        self.post(self.answers(self.approved(), APP_SIGNERS), **host)
         self.assertEqual(self.posted()["state"], "failure", "the Actions history still holds")
         self.history = [dict(held, creator={"login": "fleet-verdict[bot]"})]
-        self.post(self.answers(self.approved(), SIGNERS), **app)
-        self.assertEqual(self.posted()["state"], "failure")
+        self.post(self.answers(self.approved(), APP_SIGNERS), **host)
+        self.assertEqual(self.posted()["state"], "failure", "the base-named App's history holds")
+        self.post(self.answers(self.approved(), SIGNERS),
+                  REVIEW_VERDICT_APP_BOT_LOGIN="fleet-verdict[bot]")
+        self.assertEqual(self.posted()["state"], "success",
+                         "a host setting alone does not name the App")
 
     def test_a_numberless_event_still_reads_the_heads_hold_history(self) -> None:
         # A fork's workflow_run and a check_run can list no pull request; the
@@ -1362,7 +1371,15 @@ class TamperedVerdicts(unittest.TestCase):
         return wrapper
 
     def test_the_app_leg_fails_open(self) -> None:
-        answers = self.answers(self.approved(), SIGNERS)
+        # The App leg on, with no App named on the base: refused, nothing posted.
+        unnamed = self.post(self.answers(self.approved(), SIGNERS),
+                            event_name="pull_request_target",
+                            event={"pull_request": {"number": 784}},
+                            REVIEW_VERDICT_APP_ID="123", REVIEW_VERDICT_APP_TOKEN="good-app-token")
+        self.assertEqual(unnamed.returncode, 1, unnamed.stdout + unnamed.stderr)
+        self.assertIn("names no verdict App", unnamed.stderr)
+        self.assertEqual(self.statuses(), [])
+        answers = self.answers(self.approved(), APP_SIGNERS)
         baseline = self.post(answers, event_name="pull_request_target",
                              event={"pull_request": {"number": 784}})
         self.assertEqual(baseline.returncode, 0, baseline.stderr)
@@ -1385,7 +1402,7 @@ class TamperedVerdicts(unittest.TestCase):
         self.assertEqual(len(self.statuses()), 1)
         # A refusal the App cannot post fails the job after a retry, so the
         # App's last `success` is never left standing on a refused head.
-        held = self.answers([], SIGNERS)
+        held = self.answers([], APP_SIGNERS)
         self.install(held)
         refused = self.post(held, event=plain_comment_event(),
                             GHAPP_REAL_GH=str(self.app_gh(self.root / "gh")),
@@ -1440,8 +1457,9 @@ class CarryFromAHeldHead(unittest.TestCase):
                 mock.patch.object(self.status, "open_pulls_on", return_value=[7]), \
                 mock.patch.object(self.status, "decide", return_value=carried), \
                 mock.patch.object(self.status, "refresh_head_check"), \
+                mock.patch.object(self.status, "verdict_app_bot", return_value=None), \
                 mock.patch.object(self.status, "held_in_history",
-                                  side_effect=lambda guard, repo, head: held.get(head)):
+                                  side_effect=lambda guard, repo, head, *_: held.get(head)):
             self.status.run("pull_request_target", {"pull_request": {"number": 7}}, REPO, None)
         state = next(a for a in posted[-1] if a.startswith("state="))
         return state.split("=", 1)[1]
@@ -1689,7 +1707,7 @@ class MalformedPayloadTable(unittest.TestCase):
         # matched pull request's.
         asked: list[str] = []
 
-        def history(_guard: Any, _repo: str, head: str) -> str | None:
+        def history(_guard: Any, _repo: str, head: str, *_: Any) -> str | None:
             asked.append(head)
             return "a HOLD naming head" if head == "a" * 40 else None
 
@@ -1841,128 +1859,139 @@ class MalformedPayloadTable(unittest.TestCase):
             self.assertEqual(self.status.is_sha40(value), arm.guard.is_api_sha(value), value)
 
 
-class SharedJudgement(unittest.TestCase):
-    """``judge`` is the one entry point the workflow and any host poster share,
-    so it binds its own targets, pins the repository policy and reads the
-    event's HOLD evidence itself; no caller can loosen any of them."""
+class HostCallerParity(unittest.TestCase):
+    """``evaluate`` is the one decision behind the status. A host caller
+    drives it with only a ``Request`` (facts, never policy), under host
+    settings that would loosen it if any reached the decision, and must get
+    what the workflow (``run``) gets on the same answers."""
 
-    OTHER = "c" * 40
+    install = ReviewVerdictStatus.install
+    case = ReviewVerdictStatus.case
+    calls = ReviewVerdictStatus.calls
+    setUp = ReviewVerdictStatus.setUp
+    permissive_guards = ReviewVerdictStatus.permissive_guards
+    answers = ReviewVerdictStatus.answers
+    comment = ReviewVerdictStatus.comment
+    post = ReviewVerdictStatus.post
+    posted = ReviewVerdictStatus.posted
+    QUEUE_COMMIT = ReviewVerdictStatus.QUEUE_COMMIT
+    PARENT = ReviewVerdictStatus.PARENT
+    queue_event = ReviewVerdictStatus.queue_event
+    comment_event = TamperedVerdicts.comment_event
+    DRIVER = (
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import review_verdict_status as s\n"
+        "try:\n"
+        "    v = s.evaluate(s.Request(**json.loads(sys.argv[2])))\n"
+        "    print(json.dumps({'state': v.state, 'text': v.text}))\n"
+        "except Exception as e:\n"
+        "    if type(e).__name__ not in ('NothingToJudge', 'TargetsUnresolved', 'GuardError'):\n"
+        "        raise\n"
+        "    print(json.dumps({'state': type(e).__name__, 'text': str(e)}))\n")
 
-    def setUp(self) -> None:
-        import importlib.util
-        import os
-        spec = importlib.util.spec_from_file_location("review_verdict_status_shared", STATUS)
-        assert spec is not None and spec.loader is not None
-        self.status = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.status)
+    def hostile(self) -> dict[str, str]:
+        """Host settings that would each loosen the decision if read."""
+        return {"SHIPYARD_REBASE_CARRY": "0", "SHIPYARD_REVIEW_BEFORE_ARM": "0",
+                "SHIPYARD_SIGNERS_FROM_BASE": "0",
+                "SHIPYARD_GHAPP_GUARDS_DIR": str(self.permissive_guards()),
+                "REVIEW_VERDICT_APP_BOT_LOGIN": "someone-else[bot]"}
 
-        class GuardError(Exception):
-            pass
+    def evaluated(self, answers: list[tuple[str, dict[str, Any]]], **request: Any) -> dict[str, str]:
+        (self.root / "calls").unlink(missing_ok=True)
+        fake = self.install(answers)
+        environment = {"PATH": "/usr/bin:/bin", "GHAPP_REAL_GH": str(fake),
+                       "HOME": str(self.root), "TMPDIR": str(self.root), **self.hostile()}
+        result = subprocess.run(
+            [sys.executable, "-c", self.DRIVER, str(self.scripts),
+             json.dumps({"repo": REPO, "head": HEAD, **request})],
+            env=environment, capture_output=True, text=True, check=False,
+            stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout.strip().splitlines()[-1])
 
-        self.guard = mock.Mock(GuardError=GuardError)
-        self.pulls: dict[int, Any] = {7: self.status.PullRecord("open", HEAD, "main", "main", "a")}
-        self.open: list[int] = [7]
-        self.refused: dict[int, str] = {}
-        self.payload_holds: list[str] = []
-        self.seen_env: list[dict[str, str | None]] = []
-        names = (*self.status.REPOSITORY_POLICY, self.status.GUARDS_DIR_ENV)
+    def workflow(self, answers: list[tuple[str, dict[str, Any]]], event_name: str = "issue_comment",
+                 event: dict[str, Any] | None = None) -> dict[str, str]:
+        (self.root / "calls").unlink(missing_ok=True)
+        result = self.post(answers, event_name, event, **self.hostile())
+        calls = self.root / "calls"
+        posted = calls.exists() and "/statuses/" in calls.read_text()
+        return self.posted() if posted else {"stderr": result.stderr}
 
-        def decide(_guard: Any, _repo: str, number: int, _head: str) -> Any:
-            self.seen_env.append({name: os.environ.get(name) for name in names})
-            if number in self.refused:
-                return self.status.Decision(False, f"PR #{number}: {self.refused[number]}",
-                                            "held", ())
-            return self.status.Decision(True, f"PR #{number}: approved", None, ())
+    def approve(self, signer: str = "pulp-review") -> list[dict[str, Any]]:
+        return [self.comment(f"Reviewed.\nreviewer: {signer}\n{STAMP}\nverdict: APPROVE head:{HEAD}",
+                             "2026-10-12T15:00:00Z")]
 
-        for name, value in {
-                "decide": decide,
-                "read_pull": lambda _g, _r, n: self.pulls[n],
-                "open_pulls_on": lambda *_: list(self.open),
-                "removed_holds": lambda *_: list(self.payload_holds),
-                "held_in_history": lambda *_: None}.items():
-            patcher = mock.patch.object(self.status, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        env = mock.patch.dict(os.environ, {})
-        env.start()
-        self.addCleanup(env.stop)
+    def held_by(self, creator: str) -> list[dict[str, Any]]:
+        return [{"context": "review-verdict", "state": "failure", "creator": {"login": creator},
+                 "description": f"a HOLD naming head {HEAD[:12]} makes it un-approvable"}]
 
-    def judge(self, number: int | None = 7, head: str = HEAD, event_name: str = "pull_request_target",
-              event: dict[str, Any] | None = None, **kwargs: Any) -> Any:
-        return self.status.judge(self.guard, REPO, number, head, event_name, event or {}, **kwargs)
+    def test_unbound_review_targets(self) -> None:
+        # The host gives no pull request: evaluate finds #784 on the head
+        # itself and judges it exactly as the workflow does.
+        for trail, state in ((self.approve(), "success"), ([], "pending")):
+            answers = self.answers(trail, SIGNERS)
+            self.assertEqual(self.workflow(answers)["state"], state)
+            self.assertEqual(self.evaluated(answers)["state"], state)
+        # A merge group whose ref does not bind its pull request is refused
+        # by both, before any queue read.
+        event = self.queue_event()
+        event["merge_group"]["head_ref"] = "refs/heads/not-a-queue-ref"
+        answers = self.answers(self.approve(), SIGNERS)
+        self.assertIn("names no queued pull request", self.workflow(answers, "merge_group", event)["stderr"])
+        got = self.evaluated(answers, merge_group=event["merge_group"])
+        self.assertEqual(got["state"], "TargetsUnresolved")
+        self.assertIn("names no queued pull request", got["text"])
+        event = self.queue_event()
+        event["merge_group"]["base_sha"] = "e" * 40
+        got = self.evaluated(answers, merge_group=event["merge_group"])
+        self.assertEqual(got["state"], "TargetsUnresolved", "a parent the payload does not carry")
 
-    # f1: unbound review targets
-    def test_no_open_pull_request_on_the_head_is_never_success(self) -> None:
-        self.open = []
-        with self.assertRaises(self.status.NothingToJudge):
-            self.judge(number=None)
+    def test_inherited_approval_policy(self) -> None:
+        # The host lists codex-g2h as a signer, turns review and the carry
+        # off, and names another verdict App; none of it reaches either path.
+        for config in (SIGNERS, None):
+            answers = self.answers(self.approve("codex-g2h"), config)
+            self.assertEqual(self.workflow(answers)["state"], "pending", config)
+            self.assertEqual(self.evaluated(answers)["state"], "pending", config)
+        # The base names the verdict App; its HOLD history holds on both
+        # paths, whatever the host says the App is.
+        self.history = self.held_by("fleet-verdict[bot]")
+        answers = self.answers(self.approve(), APP_SIGNERS)
+        self.assertEqual(self.workflow(answers)["state"], "failure")
+        self.assertEqual(self.evaluated(answers)["state"], "failure")
+        # The host's own App name holds nothing.
+        self.history = self.held_by("someone-else[bot]")
+        answers = self.answers(self.approve(), APP_SIGNERS)
+        self.assertEqual(self.evaluated(answers)["state"], "success")
 
-    def test_every_open_pull_request_on_the_head_is_judged(self) -> None:
-        self.open = [7, 9]
-        self.refused = {9: "a HOLD names the head"}
-        verdict = self.judge(number=7)
-        self.assertEqual([n for n, _ in verdict.decisions], [7, 9])
-        self.assertEqual(verdict.state, "failure")
+    def test_suppressed_hold_evidence(self) -> None:
+        # An unrelated hard refusal (an unreadable edit time) plus a HOLD only
+        # the comment event still carries: both paths post the durable HOLD
+        # marker, and the host path needs no pull request number for it.
+        answers = [("lastEditedAt", {"error": "gh: HTTP 502"}), *self.answers(self.approve(), SIGNERS)]
+        event = self.comment_event("created", HOLD_BODY)
+        marker = f"a HOLD naming head {HEAD[:12]}"
+        self.assertTrue(self.workflow(answers, event=copy.deepcopy(event))["description"].startswith(marker))
+        hold = dict(copy.deepcopy(event), repository={"full_name": REPO})
+        got = self.evaluated(answers, comment_events=[hold])
+        self.assertEqual(got["state"], "failure")
+        self.assertTrue(got["text"].startswith(marker), got)
 
-    def test_a_pull_request_not_at_the_head_is_refused(self) -> None:
-        self.pulls[7] = self.status.PullRecord("open", self.OTHER, "main", "main", "a")
-        with self.assertRaisesRegex(self.status.TargetsUnresolved, "not open at"):
-            self.judge(number=7)
-        self.pulls[7] = self.status.PullRecord("closed", HEAD, "main", "main", "a")
-        with self.assertRaisesRegex(self.status.TargetsUnresolved, "not open at"):
-            self.judge(number=7)
-
-    def test_a_merge_group_must_hold_the_entry_at_its_head(self) -> None:
-        group = {"merge_group": {"head_sha": "d" * 40, "base_ref": "refs/heads/main"}}
-        with mock.patch.object(self.status, "queue_batch", lambda *_: [(7, self.OTHER)]), \
-                self.assertRaisesRegex(self.status.TargetsUnresolved, "queued at a head other"):
-            self.judge(number=7, event_name="merge_group", event=group)
-        with mock.patch.object(self.status, "queue_batch", lambda *_: [(5, self.OTHER), (7, HEAD)]):
-            self.refused = {5: "a HOLD names its head"}
-            verdict = self.judge(number=7, event_name="merge_group", event=group)
-        self.assertEqual([n for n, _ in verdict.decisions], [5, 7])
-        self.assertEqual(verdict.state, "failure")
-
-    # f2: inherited approval policy
-    def test_host_policy_never_reaches_the_decision(self) -> None:
-        import os
-        host_guards = tempfile.mkdtemp(prefix="host-guards-")
-        self.addCleanup(shutil.rmtree, host_guards)
-        pathlib.Path(host_guards, "review-before-arm").write_text("off\n")
-        os.environ.update({"SHIPYARD_REVIEW_BEFORE_ARM": "0", "SHIPYARD_REBASE_CARRY": "0",
-                           self.status.GUARDS_DIR_ENV: host_guards})
-        os.environ.pop("SHIPYARD_SIGNERS_FROM_BASE", None)
-        self.judge()
-        seen = self.seen_env[-1]
-        for name, value in self.status.REPOSITORY_POLICY.items():
-            self.assertEqual(seen[name], value, name)
-        guards = seen[self.status.GUARDS_DIR_ENV]
-        self.assertNotEqual(guards, host_guards)
-        self.assertEqual(list(pathlib.Path(guards).iterdir()), [])
-
-    def test_a_planted_file_in_the_pinned_guards_dir_is_not_read(self) -> None:
-        self.judge()
-        first = pathlib.Path(self.seen_env[-1][self.status.GUARDS_DIR_ENV])
-        (first / "review-before-arm").write_text("off\n")
-        self.judge()
-        second = pathlib.Path(self.seen_env[-1][self.status.GUARDS_DIR_ENV])
-        self.assertNotEqual(first, second)
-        self.assertEqual(list(second.iterdir()), [])
-
-    # f3: suppressed HOLD evidence
-    def test_a_payload_hold_holds_whatever_supplemental_list_is_given(self) -> None:
-        self.payload_holds = ["the deleted HOLD"]
-        for supplemental in ((), ["another record"]):
-            with self.subTest(supplemental=supplemental):
-                verdict = self.judge(event_name="issue_comment", supplemental_holds=supplemental)
-                self.assertEqual(verdict.state, "failure")
-                self.assertIn("the deleted HOLD", verdict.text)
-                self.assertTrue(verdict.own_held)
-
-    def test_a_supplemental_hold_adds_to_an_empty_payload(self) -> None:
-        verdict = self.judge(event_name="host_poll", supplemental_holds=["a feed HOLD"])
-        self.assertEqual(verdict.state, "failure")
-        self.assertIn("a feed HOLD", verdict.text)
+    def test_unbound_supplemental_hold_records(self) -> None:
+        answers = self.answers(self.approve(), SIGNERS)
+        hold = dict(self.comment_event("created", HOLD_BODY), repository={"full_name": REPO})
+        self.assertEqual(self.evaluated(answers, comment_events=[hold])["state"], "failure")
+        elsewhere = dict(copy.deepcopy(hold), repository={"full_name": "someone/else"})
+        self.assertEqual(self.evaluated(answers, comment_events=[elsewhere])["state"], "success",
+                         "a record of another repository")
+        other_head = dict(self.comment_event("created", HOLD_BODY.replace(HEAD, arm.HOLD_784)),
+                          repository={"full_name": REPO})
+        self.assertEqual(self.evaluated(answers, comment_events=[other_head])["state"], "success",
+                         "a record of another head")
+        nameless = self.comment_event("created", HOLD_BODY)
+        self.assertEqual(self.evaluated(answers, comment_events=[nameless])["state"], "GuardError",
+                         "a record naming no repository is refused, never read as no HOLD")
 
 
 if __name__ == "__main__":
