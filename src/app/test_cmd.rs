@@ -134,12 +134,13 @@ fn backtest(args: &TestBacktestArgs, cwd: &Path) -> Result<Value, String> {
     let landed = ProtectedBranch::open(cwd)?;
     let max_age = std::time::Duration::from_hours(args.max_age_hours);
     let (mut tally, mut keys, mut unreadable) = (Tally::default(), 0, 0);
-    for key in store.keys() {
-        let listing = store.records(&key)?;
+    for key in store.keys()? {
+        let listing = store.all_records(&key)?;
         unreadable += listing.unreadable;
         keys += 1;
         tally.merge(replay(&listing.records, max_age, &landed));
     }
+    landed.finish()?;
     let missed: Vec<Value> = tally
         .missed
         .iter()
@@ -152,16 +153,25 @@ fn backtest(args: &TestBacktestArgs, cwd: &Path) -> Result<Value, String> {
         "records": tally.records, "would_skip": tally.would_skip,
         "failed_keyed": tally.failed_keyed, "would_skip_failed": tally.would_skip_failed,
         "recall": tally.recall(), "miss_rate_upper_95": tally.miss_rate_upper_95(),
-        "failure_population": {
-            "required": GRADUATION_FAILURES, "met": tally.failure_population_met(),
-        },
+        "complete": unreadable == 0,
+        "protected_tip": landed.tip,
+        "basis": "simulation: every record is judged against present-day origin/main, not the branch as it stood then",
+        "pooled_across_classes": true,
+        "graduation": "withheld",
+        "failure_population": {"reference": GRADUATION_FAILURES, "advisory": true},
         "missed": missed,
     }))
 }
 
 /// Ancestry of a record's commit against the protected branch, asked of git.
+/// The branch tip is pinned when opened. Git exit 0 is "landed" and exit 1 is
+/// a definite "not landed"; anything else is unknown and recorded, so a run
+/// that could not judge ancestry fails in `finish` instead of reading as
+/// "nothing landed".
 struct ProtectedBranch<'a> {
     root: &'a Path,
+    tip: String,
+    unknown: std::cell::RefCell<Vec<String>>,
 }
 
 impl<'a> ProtectedBranch<'a> {
@@ -169,7 +179,7 @@ impl<'a> ProtectedBranch<'a> {
     /// landed, and a report would read as "no reusable history" rather than
     /// "ancestry unknown".
     fn open(root: &'a Path) -> Result<Self, String> {
-        git_bytes(
+        let tip = git_text(
             root,
             &[
                 "rev-parse",
@@ -182,22 +192,46 @@ impl<'a> ProtectedBranch<'a> {
             "refs/remotes/origin/main is missing, so ancestry cannot be judged; fetch it first"
                 .to_string()
         })?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            tip: tip.trim().to_string(),
+            unknown: std::cell::RefCell::new(Vec::new()),
+        })
+    }
+
+    /// Fails when any ancestry question could not be answered.
+    fn finish(&self) -> Result<(), String> {
+        let unknown = self.unknown.borrow();
+        match unknown.first() {
+            None => Ok(()),
+            Some(first) => Err(format!(
+                "ancestry could not be determined for {} record(s), so the result would not be a measurement: {first}",
+                unknown.len()
+            )),
+        }
     }
 }
 
 impl Landed for ProtectedBranch<'_> {
     fn landed(&self, commit: &str) -> bool {
-        git_bytes(
-            self.root,
-            &[
-                "merge-base",
-                "--is-ancestor",
-                commit,
-                "refs/remotes/origin/main",
-            ],
-        )
-        .is_ok()
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(self.root)
+            .args(["merge-base", "--is-ancestor", commit, &self.tip])
+            .output();
+        match output {
+            Ok(out) if out.status.success() => true,
+            Ok(out) if out.status.code() == Some(1) => false,
+            Ok(out) => {
+                let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                self.unknown.borrow_mut().push(format!("{commit}: {why}"));
+                false
+            }
+            Err(error) => {
+                self.unknown.borrow_mut().push(format!("{commit}: {error}"));
+                false
+            }
+        }
     }
 }
 
@@ -262,6 +296,7 @@ fn plan(args: &TestPlanArgs, cwd: &Path) -> Result<Value, String> {
         }));
     }
     let would_skip = units.iter().filter(|u| u["would_skip"] == true).count();
+    landed.finish()?;
     Ok(
         json!({"schema": "shipyard-test-plan/v1", "shadow": true, "max_age_hours": args.max_age_hours,
         "units": units.len(), "would_skip": would_skip, "plan": units}),
@@ -600,7 +635,7 @@ mod tests {
         assert_eq!(report["keys"], 1);
         assert_eq!(report["records"], 2);
         assert_eq!(report["failed_keyed"], 1);
-        assert_eq!(report["failure_population"]["met"], false);
+        assert_eq!(report["graduation"], "withheld");
     }
 
     #[test]
@@ -614,5 +649,93 @@ mod tests {
         };
         let error = backtest(&args, &root).unwrap_err();
         assert!(error.contains("ancestry cannot be judged"), "{error}");
+    }
+
+    #[test]
+    fn undeterminable_ancestry_is_an_error_not_unlanded() {
+        let (_dir, root) = repo("", "");
+        let commit = git_text(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let broken = ProtectedBranch {
+            root: &root,
+            tip: "0".repeat(40),
+            unknown: std::cell::RefCell::new(Vec::new()),
+        };
+        assert!(!broken.landed(&commit));
+        let error = broken.finish().unwrap_err();
+        assert!(
+            error.contains("ancestry could not be determined"),
+            "{error}"
+        );
+        let sound = ProtectedBranch::open(&root).unwrap();
+        assert!(sound.landed(&commit));
+        sound.finish().unwrap();
+    }
+
+    #[test]
+    fn backtest_replays_the_whole_store_and_flags_incomplete_history() {
+        let (_dir, root) = repo("", "");
+        let explained = observe(
+            &TestExplainArgs {
+                unit: "fixture".into(),
+                units: "units.json".into(),
+                build_root: "build".into(),
+                against: None,
+            },
+            &root,
+        )
+        .unwrap();
+        let key = explained["digest"].as_str().unwrap().to_string();
+        let commit = git_text(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let store = LocalStore::new(root.join("store"));
+        let base = chrono::Utc::now() - chrono::Duration::hours(2);
+        for second in 0..258 {
+            let record = Record::new(
+                Observation {
+                    key: key.clone(),
+                    unit: "fixture".into(),
+                    outcome: Outcome::Pass,
+                    attempts: 1,
+                    commit: commit.clone(),
+                    context: Context::MergeGroup,
+                    fork: false,
+                    tree_clean: true,
+                    duration_seconds: None,
+                },
+                base + chrono::Duration::seconds(second),
+            )
+            .unwrap();
+            store.put(&record).unwrap();
+        }
+        let args = TestBacktestArgs {
+            store: "store".into(),
+            max_age_hours: 24,
+        };
+        let whole = backtest(&args, &root).unwrap();
+        assert_eq!(whole["records"], 258);
+        assert_eq!(whole["complete"], true);
+        fs::write(root.join("store/keys").join(&key).join("zz.json"), "{").unwrap();
+        let damaged = backtest(&args, &root).unwrap();
+        assert_eq!(damaged["complete"], false);
+    }
+
+    #[test]
+    fn backtest_withholds_graduation_and_labels_its_basis() {
+        let (_dir, root) = repo("", "");
+        record_pass(&root);
+        let args = TestBacktestArgs {
+            store: "store".into(),
+            max_age_hours: 24,
+        };
+        let report = backtest(&args, &root).unwrap();
+        assert_eq!(report["graduation"], "withheld");
+        assert_eq!(report["pooled_across_classes"], true);
+        assert!(report["basis"].as_str().unwrap().contains("present-day"));
+        assert!(report["failure_population"].get("met").is_none());
     }
 }

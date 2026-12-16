@@ -23,7 +23,8 @@ pub(crate) const RESULT_SCHEMA: &str = "shipyard-test-result/v1";
 /// Larger files are not records.
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
 /// A key's history beyond this many files is ignored (newest kept).
-const MAX_RECORDS_PER_KEY: usize = 256;
+/// Newest records read per key; a run's history window.
+pub(crate) const MAX_RECORDS_PER_KEY: usize = 256;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -175,9 +176,11 @@ impl LocalStore {
     }
 
     /// Every key with a directory in the store, in sorted order.
-    pub(crate) fn keys(&self) -> Vec<String> {
-        let Ok(dirs) = fs::read_dir(self.root.join("keys")) else {
-            return Vec::new();
+    pub(crate) fn keys(&self) -> Result<Vec<String>, String> {
+        let dirs = match fs::read_dir(self.root.join("keys")) {
+            Ok(dirs) => dirs,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("cannot list the result store: {error}")),
         };
         let mut keys: Vec<String> = dirs
             .flatten()
@@ -185,7 +188,7 @@ impl LocalStore {
             .filter(|name| is_hex(name, 64))
             .collect();
         keys.sort();
-        keys
+        Ok(keys)
     }
 
     fn key_dir(&self, key: &str) -> Result<PathBuf, String> {
@@ -251,9 +254,24 @@ impl ResultStore for LocalStore {
     }
 
     fn records(&self, key: &str) -> Result<Listing, String> {
+        self.read_key(key, MAX_RECORDS_PER_KEY)
+    }
+}
+
+impl LocalStore {
+    /// Every record for `key`, with no history window.
+    pub(crate) fn all_records(&self, key: &str) -> Result<Listing, String> {
+        self.read_key(key, usize::MAX)
+    }
+
+    fn read_key(&self, key: &str, cap: usize) -> Result<Listing, String> {
         let dir = self.key_dir(key)?;
-        let Ok(entries) = fs::read_dir(&dir) else {
-            return Ok(Listing::default());
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Listing::default());
+            }
+            Err(error) => return Err(format!("cannot read {}: {error}", dir.display())),
         };
         let mut files: Vec<_> = entries
             .flatten()
@@ -261,7 +279,7 @@ impl ResultStore for LocalStore {
             .map(|entry| entry.path())
             .collect();
         files.sort();
-        let skipped = files.len().saturating_sub(MAX_RECORDS_PER_KEY);
+        let skipped = files.len().saturating_sub(cap);
         let mut listing = Listing {
             unreadable: skipped,
             ..Listing::default()

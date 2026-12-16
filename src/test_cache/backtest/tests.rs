@@ -99,7 +99,7 @@ fn replay_order_does_not_depend_on_the_order_records_are_given() {
 }
 
 #[test]
-fn zero_hidden_failures_give_a_three_over_n_bound_and_graduate_at_thirty() {
+fn zero_hidden_failures_give_a_three_over_n_bound() {
     let mut tally = Tally::default();
     for _ in 0..GRADUATION_FAILURES - 1 {
         tally.merge(Tally {
@@ -108,17 +108,14 @@ fn zero_hidden_failures_give_a_three_over_n_bound_and_graduate_at_thirty() {
             ..Tally::default()
         });
     }
-    assert!(!tally.failure_population_met());
     tally.merge(Tally {
         records: 1,
         failed_keyed: 1,
         ..Tally::default()
     });
-    assert!(tally.failure_population_met());
     assert_eq!(tally.recall(), Some(1.0));
     assert_eq!(tally.miss_rate_upper_95(), Some(0.1));
     tally.would_skip_failed = 1;
-    assert!(!tally.failure_population_met());
     assert_eq!(tally.miss_rate_upper_95(), None);
 }
 
@@ -126,5 +123,20 @@ fn zero_hidden_failures_give_a_three_over_n_bound_and_graduate_at_thirty() {
 fn an_empty_population_reports_no_rates() {
     let tally = Tally::default();
     assert_eq!((tally.recall(), tally.miss_rate_upper_95()), (None, None));
-    assert!(!tally.failure_population_met());
+}
+
+#[test]
+fn the_bound_is_clamped_to_one_for_tiny_samples() {
+    let tiny = Tally {
+        records: 1,
+        failed_keyed: 1,
+        ..Tally::default()
+    };
+    assert_eq!(tiny.miss_rate_upper_95(), Some(1.0));
+    let two = Tally {
+        records: 2,
+        failed_keyed: 2,
+        ..Tally::default()
+    };
+    assert_eq!(two.miss_rate_upper_95(), Some(1.0));
 }

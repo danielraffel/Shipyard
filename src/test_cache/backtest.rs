@@ -8,10 +8,11 @@
 
 use std::time::Duration;
 
-use super::store::{Outcome, Record};
+use super::store::{MAX_RECORDS_PER_KEY, Outcome, Record};
 use super::trust::{Landed, Verdict, judge};
 
-/// Failed keyed runs a class needs before its shadow evidence counts.
+/// Failed keyed runs a class needs before its shadow evidence is worth reading.
+/// Reported as a reference only; this command does not grant graduation.
 pub(crate) const GRADUATION_FAILURES: usize = 30;
 
 /// A failed run the judge would have hidden.
@@ -56,13 +57,10 @@ impl Tally {
         if self.failed_keyed == 0 || self.would_skip_failed > 0 {
             return None;
         }
-        Some(ratio(3, self.failed_keyed))
-    }
-
-    /// The failure-population part of the shadow-to-enforce rule. The other
-    /// parts (controls, positive control, nightly) are outside this command.
-    pub(crate) fn failure_population_met(&self) -> bool {
-        self.failed_keyed >= GRADUATION_FAILURES && self.would_skip_failed == 0
+        // Rule of three: assumes independent failures drawn from the population
+        // that will be judged; with fewer than 3 failures it says nothing, so
+        // it is clamped to 1.
+        Some(ratio(3, self.failed_keyed).min(1.0))
     }
 }
 
@@ -83,8 +81,10 @@ pub(crate) fn replay(records: &[Record], max_age: Duration, landed: &impl Landed
             .filter(|record| record.recorded_at < current.recorded_at)
             .map(|record| (*record).clone())
             .collect();
+        // Production reads only the newest records per key; replay the same window.
+        let earlier = &earlier[earlier.len().saturating_sub(MAX_RECORDS_PER_KEY)..];
         let reusable = matches!(
-            judge(&earlier, current.recorded_at, max_age, landed),
+            judge(earlier, current.recorded_at, max_age, landed),
             Verdict::Reuse(_)
         );
         tally.records += 1;

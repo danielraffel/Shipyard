@@ -7397,5 +7397,4 @@ does not create a recurring launchd failure.
 
 # Test-cache `test backtest`
 
-`shipyard test backtest` replays a result store through the trust judge, judging each record against only earlier ones, and counts failed runs the judge would have hidden (`would_skip_failed`). Zero hidden in n failed keyed runs gives a 3/n upper bound on the miss rate; 30 failed keyed runs with none hidden is the failure-population condition for graduating a class, not the whole rule. Details: `docs/test-cache.md`.
-
+`shipyard test backtest` replays a result store through the trust judge, judging each record against only earlier ones, and counts failed runs the judge would have hidden (`would_skip_failed`). It is a simulation against present-day `origin/main`, pooled across classes, so it reports counts and the 3/n bound (clamped to 1) as advisory and always withholds graduation. Unknown ancestry or a missing protected ref is an error, never "nothing landed". Details: `docs/test-cache.md`.
