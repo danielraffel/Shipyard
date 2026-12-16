@@ -32,6 +32,12 @@ XCODE_LICENSE_SHIM = (
 )
 
 
+# The variables ``ghapp`` reads the stamp's session, agent and provider from.
+AMBIENT_IDENTITY = ("SHIPYARD_STAMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
+                    "CODEX_COMPANION_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID",
+                    "SHIPYARD_AGENT_ID", "SHIPYARD_PROVIDER")
+
+
 class GhappWrapperTests(unittest.TestCase):
     def test_privileged_grammar_matches_verified_fleet_native_help(self) -> None:
         wrapper = WRAPPER.read_text(encoding="utf-8")
@@ -230,6 +236,11 @@ class GhappWrapperTests(unittest.TestCase):
         self.environment.pop("GH_TOKEN", None)
         self.environment.pop("GITHUB_TOKEN", None)
         self.environment.pop("GH_HOST", None)
+        # The wrapper stamps the session and provider it finds in these, so a
+        # test run inside a Claude or Codex session (every agent's) would
+        # stamp that session's identity instead of the fixture's.
+        for name in AMBIENT_IDENTITY:
+            self.environment.pop(name, None)
         self.write_resolver_context()
 
     def tearDown(self) -> None:
@@ -1910,6 +1921,16 @@ class GhappWrapperTests(unittest.TestCase):
             script += f'pathlib.Path(sys.argv[-1].split("=@", 1)[1]).write_text({body!r})\n'
         script += f"sys.stdout.buffer.write(('\\0'.join({fields!r}) + '\\0').encode())\n"
         (self.root / "guards/verdict-session-stamp").write_text(script, encoding="utf-8")
+
+    def test_an_ambient_agent_session_does_not_reach_the_fixture(self) -> None:
+        # Every variable the wrapper takes its stamp identity from is one the
+        # fixture clears; the wrapper must name no other.
+        wrapper = self.wrapper.read_text()
+        start = wrapper.index("ghapp_identity_session=unattributed")
+        block = wrapper[start:wrapper.index("host=\"$(/bin/hostname)\"", start)]
+        read = set(re.findall(r"\b(?:SHIPYARD|CLAUDE|CODEX)_[A-Z_]+\b", block))
+        self.assertEqual(read, set(AMBIENT_IDENTITY))
+        self.assertFalse(read & set(self.environment))
 
     def test_stamper_cannot_replace_ordinary_comment_text(self) -> None:
         endpoint = "repos/owner/repo/issues/5/comments"
