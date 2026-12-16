@@ -1645,6 +1645,12 @@ App installation, one REST budget) never overlap, so each reads the budget after
 the previous pass of that owner has spent it. A worker that exits nonzero logs
 `<repo> worker exited rc=<n>`.
 
+The steward ledger (`merge-steward.json`) can be saved by a three-way merge
+of what a pass loaded, what it holds and what is on disk, so passes for
+different repositories keep each other's entries. No command enables it yet,
+and every save is unchanged until the scoped-lock pass ships. See the
+[merge-steward reference](references/merge-steward.md#merging-ledger-saves).
+
 A row dated from its head push (a draft, a head with no check yet) reads the
 head's committer date once: the answer is fixed by the sha, so the pass caches
 it under `steward-read-cache/` beside the ledger. See the

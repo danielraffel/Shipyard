@@ -646,3 +646,22 @@ merge-group run. That fast-follow may ship only with the identical durable
 witness and failure proof plus a final exact nonterminal-run and absent-queue
 revalidation through the existing write-ahead cancellation guard. Queue
 removal alone is not cancellation authority.
+
+## Merging ledger saves
+
+`ledger.rs` can save `merge-steward.json` by merge instead of overwriting it.
+That is the groundwork for running passes for different repositories at the same time. No command turns it on yet: until one does, every save writes the struct exactly as before and takes no
+write lock.
+
+A merging save is a three-way merge (`ledger_merge.rs`): what the process
+loaded, what it holds now, and what is on disk now, under a short write lock
+(`merge-steward.json.write.lock`) held for the reload, merge and rename only.
+The process's added, changed and removed keys are applied to the disk copy.
+Maps merge key by key and arrays as multisets (two equal audit entries are two
+events), so shared maps such as `rate_limit_cooldowns` keep every writer's
+entries. If both changed one leaf, the saving process wins. An entry another
+writer removed stays removed even if this process changed it. A ledger that
+did not exist yet loads as the empty ledger and still saves by merge, so two
+first writers keep each other's entries. The merged `audit` list is sorted by
+`at` and capped at 1,000, keeping the newest; a merged file has its keys
+sorted.
