@@ -177,7 +177,11 @@ replays its heads in queue order with `git merge-tree`. The result is checked
 against a fresh queue read before admission. A conflict reports the blocking
 PR and paths, and the next steward pass reevaluates the candidate. The replay
 uses a temporary bare repository. An empty queue uses GitHub's proposed merge
-commit when its parents match the current base and candidate head.
+commit when its parents match the current base and candidate head. GitHub can
+leave that commit on an older base for hours after the base moves; the
+steward then replays the candidate against the live base itself. A replay
+that cannot run keeps the PR at `waiting_base_mergeability`, never admitted on
+the stale answer.
 
 The steward checks the native-arm backstop before probing lead routes. It
 handles at most five pending pages per repository per pass, giving pages
