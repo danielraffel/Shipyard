@@ -125,6 +125,7 @@ ACTIONS_BOT = "github-actions[bot]"
 # public; only the token, minted per job from a main-only environment, is not.
 APP_ID_ENV = "REVIEW_VERDICT_APP_ID"
 APP_TOKEN_ENV = "REVIEW_VERDICT_APP_TOKEN"
+APP_BOT_ENV = "REVIEW_VERDICT_APP_BOT_LOGIN"
 
 
 # The ``issue_comment`` actions GitHub sends. Any other action is a payload
@@ -631,10 +632,10 @@ def removed_holds(guard: ModuleType, repo: str, head: str,
     return holds
 
 
-def status_creators(app_bot: str | None) -> frozenset[str]:
+def status_creators() -> set[str]:
     """The creators whose ``review-verdict`` HOLD failures hold a head:
-    ``github-actions[bot]``, and the verdict App's bot too when the default
-    branch's config names it (``verdict_app_bot``), never a host setting.
+    ``github-actions[bot]``, and the verdict App's bot too once
+    ``REVIEW_VERDICT_APP_BOT_LOGIN`` names it.
 
     The job posts every status as ``github-actions[bot]`` and only then, when
     its token could be minted, as the App (``post_as_app``), so a HOLD
@@ -642,23 +643,23 @@ def status_creators(app_bot: str | None) -> frozenset[str]:
     is in the Actions history alone. Dropping that history would let a held
     head read as unheld. Counting it fails closed: a HOLD failure another
     workflow posts can only hold a head, never admit one."""
-    return frozenset({ACTIONS_BOT, app_bot} if app_bot else {ACTIONS_BOT})
+    app_bot = os.environ.get(APP_BOT_ENV, "").strip()
+    return {ACTIONS_BOT, app_bot} if app_bot else {ACTIONS_BOT}
 
 
 def held_member(guard: ModuleType, repo: str, targets: list[tuple[int, str]],
-                head: str, creators: frozenset[str] = frozenset({ACTIONS_BOT})) -> str | None:
+                head: str) -> str | None:
     """The first merge-group member other than the one at ``head`` whose head
     this job once failed for a HOLD (see ``held_in_history``), if any."""
     for member, member_head in targets:
         if member_head != head:
-            held = held_in_history(guard, repo, member_head, creators)
+            held = held_in_history(guard, repo, member_head)
             if held is not None:
                 return f"queued PR #{member} stays held: {held}"
     return None
 
 
-def held_in_history(guard: ModuleType, repo: str, head: str,
-                    creators: frozenset[str] = frozenset({ACTIONS_BOT})) -> str | None:
+def held_in_history(guard: ModuleType, repo: str, head: str) -> str | None:
     """A failure this job once posted on ``head`` for a HOLD, if any.
 
     A HOLD makes its head un-approvable, and the head's status history keeps
@@ -667,7 +668,7 @@ def held_in_history(guard: ModuleType, repo: str, head: str,
     case-insensitively (a GitHub login is), so a case variant holds too."""
     what = f"the statuses on {head[:12]}"
     marker = f"{HOLD_PREFIX}{head[:12]}".lower()
-    creators = {creator.lower() for creator in creators}
+    creators = {creator.lower() for creator in status_creators()}
     for page in read_pages(guard, f"repos/{repo}/commits/{head}/statuses?per_page=100", what):
         if not isinstance(page, list):
             raise guard.GuardError(f"{what} are unreadable")
@@ -791,8 +792,6 @@ class Judgement(NamedTuple):
     # status history, or the head an approval carries from) holds the head.
     # A live counted HOLD is a refusal in ``decisions`` instead.
     own_held: bool
-    # The verdict App's bot login the default branch's config names, if any.
-    app_bot: str | None
 
 
 class Request(NamedTuple):
@@ -824,9 +823,6 @@ class TargetsUnresolved(Exception):
 REPOSITORY_POLICY = {"SHIPYARD_REVIEW_BEFORE_ARM": "1", "SHIPYARD_REBASE_CARRY": "1",
                      "SHIPYARD_SIGNERS_FROM_BASE": "1"}
 GUARDS_DIR_ENV = "SHIPYARD_GHAPP_GUARDS_DIR"
-# ``[auto_merge] review_verdict_app``: the verdict App's ``<slug>[bot]``.
-VERDICT_APP_KEY = "review_verdict_app"
-BOT_LOGIN = re.compile(r"[a-z0-9][a-z0-9-]{0,33}\[bot\]")
 _pinned_guards_dir: pathlib.Path | None = None
 
 
@@ -846,30 +842,6 @@ def pin_repository_policy() -> None:
         directory = pathlib.Path(tempfile.mkdtemp(prefix="review-verdict-guards-"))
         _pinned_guards_dir = directory
     os.environ[GUARDS_DIR_ENV] = str(directory)
-
-
-def verdict_app_bot(guard: ModuleType, repo: str, branch: str) -> str | None:
-    """The verdict App's bot login, from the default branch's
-    ``[auto_merge] review_verdict_app`` only; ``None`` when unset. A config
-    that cannot be parsed, or a value that is not an App's ``<slug>[bot]``
-    (or names GitHub Actions), raises ``GuardError``: an App the repository
-    names but this cannot read would drop that App's HOLD history."""
-    import tomllib
-    text = guard.base_config_text(repo, branch)
-    if text is None:
-        return None
-    try:
-        table = tomllib.loads(text).get("auto_merge", {})
-    except tomllib.TOMLDecodeError as error:
-        raise guard.GuardError(f"the base config cannot be parsed: {error}") from error
-    value = table.get(VERDICT_APP_KEY) if isinstance(table, dict) else None
-    if value is None:
-        return None
-    if (not isinstance(value, str) or not BOT_LOGIN.fullmatch(value)
-            or value.lower() == ACTIONS_BOT):
-        raise guard.GuardError(f"[auto_merge] {VERDICT_APP_KEY} = {value!r} is not a verdict "
-                               "App's '<slug>[bot]'")
-    return value
 
 
 def review_targets(guard: ModuleType, request: Request) -> tuple[list[tuple[int, str]], int | None]:
@@ -904,14 +876,12 @@ def evaluate(request: Request) -> Judgement:
     """The ``review-verdict`` status for ``request.head``: the one decision
     the workflow (``run``) and any host poster share.
 
-    It owns everything that could loosen the decision: it pins the
-    repository policy and loads the guard itself, binds its own targets
-    (``review_targets``), reads the verdict App's identity from the default
-    branch's config (``verdict_app_bot``), and gathers every HOLD record (the
-    comment event payloads, the head's status history, a live counted HOLD,
-    the head an approval carries from) before any refusal decides the
-    description. A head any record holds gets the ``a HOLD naming head``
-    failure, whatever else refuses it, so a later judgement still finds it."""
+    It pins the repository policy and loads the guard itself, and binds its
+    own targets (``review_targets``). The decision is ``run``'s as it was
+    before this extraction: the decisions alone describe a refused head; a
+    head they do not refuse is still held by a HOLD a comment event payload
+    carries, by a failure this job once posted on it (``held_in_history``),
+    or by a held head its approval carries from."""
     global _pull_cache
     pin_repository_policy()
     os.environ.setdefault("GHAPP_REAL_GH", shutil.which("gh") or "gh")
@@ -927,43 +897,37 @@ def evaluate(request: Request) -> Judgement:
 def _evaluate(guard: ModuleType, request: Request) -> Judgement:
     repo, head = request.repo, request.head
     targets, number = review_targets(guard, request)
-    app_bot = verdict_app_bot(guard, repo, read_pull(guard, repo, targets[0][0]).default_branch)
-    creators = status_creators(app_bot)
     decisions = [(n, decide(guard, repo, n, target_head))
                  for n, target_head in targets]
-    # Every HOLD record, before any refusal can decide the description.
-    held = None
-    for payload in request.comment_events:
-        removed = removed_holds(guard, repo, head, payload)
-        if removed:
-            held = (f"{HOLD_PREFIX}{head[:12]} was removed after it was posted "
-                    f"({removed[0]}); it still holds")
-            break
-    if held is None:
-        held = held_in_history(guard, repo, head, creators)
-    # A live counted HOLD on this head, from any pull request sharing it,
-    # describes the head before any other refusal, so its status history
-    # keeps it after the comment is gone.
-    marker = f"{HOLD_PREFIX}{head[:12]}".lower()
-    if held is None:
-        held = next((describe(False, d.message) for _, d in decisions if not d.allowed
-                     and describe(False, d.message).lower().startswith(marker)), None)
-    # A held head's approval never carries: with the HOLD comment deleted, a
-    # merge of the base would otherwise carry it to this head.
-    for source in sorted({d.carried_from for _, d in decisions if d.carried_from}):
-        if held is not None:
-            break
-        source_held = held_in_history(guard, repo, source, creators)
-        if source_held is not None:
-            held = (f"{HOLD_PREFIX}{head[:12]}'s approval is carried from held head "
-                    f"{source[:12]} ({source_held})")
-    own_held = held is not None
     state, text, allowed, awaiting = summarize(decisions, head, number)
-    if held is not None:
-        state, allowed, awaiting = "failure", False, False
-        text = held if len(held) <= DESCRIPTION_LIMIT else held[: DESCRIPTION_LIMIT - 1] + "…"
-        print(f"review-verdict: head {head} stays held: {held}")
-    return Judgement(state, text, allowed, awaiting, decisions, own_held, app_bot)
+    own_held = False
+    if state != "failure":
+        # A HOLD deleted or edited away still holds: from a comment event's
+        # own payload, else from a failure this job posted on the head before.
+        held = None
+        for payload in request.comment_events:
+            removed = removed_holds(guard, repo, head, payload)
+            if removed:
+                held = (f"{HOLD_PREFIX}{head[:12]} was removed after it was posted "
+                        f"({removed[0]}); it still holds")
+                break
+        if held is None:
+            held = held_in_history(guard, repo, head)
+        # A held head's approval never carries: with the HOLD comment deleted,
+        # a merge of the base would otherwise carry it to this head.
+        for source in sorted({d.carried_from for _, d in decisions if d.carried_from}):
+            if held is not None:
+                break
+            source_held = held_in_history(guard, repo, source)
+            if source_held is not None:
+                held = (f"{HOLD_PREFIX}{head[:12]}'s approval is carried from held head "
+                        f"{source[:12]} ({source_held})")
+        own_held = held is not None
+        if held is not None:
+            state, allowed, awaiting = "failure", False, False
+            text = held if len(held) <= DESCRIPTION_LIMIT else held[: DESCRIPTION_LIMIT - 1] + "…"
+            print(f"review-verdict: head {head} stays held: {held}")
+    return Judgement(state, text, allowed, awaiting, decisions, own_held)
 
 
 def summarize(decisions: list[tuple[int, Decision]], head: str,
@@ -1068,9 +1032,6 @@ def run_merge_group(guard: ModuleType, event: dict[str, Any], repo: str, number:
     except guard.GuardError as error:
         print(f"review-verdict: {error}", file=sys.stderr)
         return 1
-    # The same trusted HOLD writers as ``evaluate``: from the default branch.
-    branch = read_pull(guard, repo, number).default_branch
-    creators = status_creators(verdict_app_bot(guard, repo, branch))
     decisions = [(n, decide(guard, repo, n, target_head))
                  for n, target_head in targets]
     state, text, allowed, awaiting = summarize(decisions, head, number)
@@ -1078,13 +1039,13 @@ def run_merge_group(guard: ModuleType, event: dict[str, Any], repo: str, number:
     if state != "failure":
         # A HOLD deleted or edited away still holds: from a failure this job
         # posted on the head before (a merge_group event has no comment).
-        held = held_in_history(guard, repo, head, creators)
+        held = held_in_history(guard, repo, head)
         # A held head's approval never carries: with the HOLD comment deleted,
         # a merge of the base would otherwise carry it to this head.
         for source in sorted({d.carried_from for _, d in decisions if d.carried_from}):
             if held is not None:
                 break
-            source_held = held_in_history(guard, repo, source, creators)
+            source_held = held_in_history(guard, repo, source)
             if source_held is not None:
                 held = (f"{HOLD_PREFIX}{head[:12]}'s approval is carried from held head "
                         f"{source[:12]} ({source_held})")
@@ -1092,7 +1053,7 @@ def run_merge_group(guard: ModuleType, event: dict[str, Any], repo: str, number:
         # A queue commit carries every member ahead of the matched one, so a
         # HOLD deleted from any of them still holds the whole group.
         if held is None:
-            held = held_member(guard, repo, targets, head, creators)
+            held = held_member(guard, repo, targets, head)
         if held is not None:
             state, allowed, awaiting = "failure", False, False
             text = held if len(held) <= DESCRIPTION_LIMIT else held[: DESCRIPTION_LIMIT - 1] + "…"

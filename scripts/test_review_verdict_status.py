@@ -24,8 +24,6 @@ import test_ghapp_queue_arm_guard as arm  # noqa: E402
 
 STATUS = pathlib.Path(__file__).with_name("review_verdict_status.py")
 SIGNERS = '[auto_merge]\nreviewer_signers = ["pulp-review", "infra-review2"]\n'
-# The same base naming its verdict App, the only source of that identity.
-APP_SIGNERS = SIGNERS + 'review_verdict_app = "fleet-verdict[bot]"\n'
 # The stamp ghapp adds on the reviewer's host; the status refuses an App
 # APPROVE without one.
 STAMP = "<!-- session: Daniels-Mac-Studio-m3/review-1 -->"
@@ -456,9 +454,7 @@ class ReviewVerdictStatus(unittest.TestCase):
                     "pullRequest": {"number": 784, "headRefOid": HEAD}}]
         queue = {"data": {"repository": {"mergeQueue": {"entries": {"nodes": entries}}}}}
         trail = [self.comment(SIGNED_APPROVE.format(head=HEAD), "2026-10-12T15:00:00Z")]
-        answers = [("entries(first:100)", {"json": queue}),
-                   (f"/commits/{other}/statuses?", {"pages": [[]]}),
-                   *self.answers(trail, SIGNERS)]
+        answers = [("entries(first:100)", {"json": queue}), *self.answers(trail, SIGNERS)]
         result = self.post(answers, "merge_group", self.queue_event())
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertNotIn(f"statuses/{HEAD}", self.calls())
@@ -876,27 +872,22 @@ class TamperedVerdicts(unittest.TestCase):
         self.history = [held]
         self.post(self.answers(self.approved(), SIGNERS))
         self.assertEqual(self.posted()["state"], "failure")
-        # With the App named on the base, the App's own failure holds, and so
-        # does the github-actions one: it may be a HOLD posted before the App
-        # existed, or one the App leg could not post. A host setting naming
-        # another bot changes nothing.
-        host = {"REVIEW_VERDICT_APP_BOT_LOGIN": "someone-else[bot]"}
+        # With the App configured, the App's own failure holds, and so does
+        # the github-actions one: it may be a HOLD posted before the App
+        # existed, or one the App leg could not post.
+        app = {"REVIEW_VERDICT_APP_BOT_LOGIN": "fleet-verdict[bot]"}
         self.history = []
-        self.post(self.answers(self.approved(), APP_SIGNERS), **host)
+        self.post(self.answers(self.approved(), SIGNERS), **app)
         self.assertEqual(self.posted()["state"], "success", "control: no history")
         self.history = [dict(held, creator={"login": "someone-else[bot]"})]
-        self.post(self.answers(self.approved(), APP_SIGNERS), **host)
-        self.assertEqual(self.posted()["state"], "success", "a host-named creator's status")
+        self.post(self.answers(self.approved(), SIGNERS), **app)
+        self.assertEqual(self.posted()["state"], "success", "another creator's status")
         self.history = [held]
-        self.post(self.answers(self.approved(), APP_SIGNERS), **host)
+        self.post(self.answers(self.approved(), SIGNERS), **app)
         self.assertEqual(self.posted()["state"], "failure", "the Actions history still holds")
         self.history = [dict(held, creator={"login": "fleet-verdict[bot]"})]
-        self.post(self.answers(self.approved(), APP_SIGNERS), **host)
-        self.assertEqual(self.posted()["state"], "failure", "the base-named App's history holds")
-        self.post(self.answers(self.approved(), SIGNERS),
-                  REVIEW_VERDICT_APP_BOT_LOGIN="fleet-verdict[bot]")
-        self.assertEqual(self.posted()["state"], "success",
-                         "a host setting alone does not name the App")
+        self.post(self.answers(self.approved(), SIGNERS), **app)
+        self.assertEqual(self.posted()["state"], "failure")
 
     def test_a_numberless_event_still_reads_the_heads_hold_history(self) -> None:
         # A fork's workflow_run and a check_run can list no pull request; the
@@ -1449,9 +1440,8 @@ class CarryFromAHeldHead(unittest.TestCase):
                 mock.patch.object(self.status, "open_pulls_on", return_value=[7]), \
                 mock.patch.object(self.status, "decide", return_value=carried), \
                 mock.patch.object(self.status, "refresh_head_check"), \
-                mock.patch.object(self.status, "verdict_app_bot", return_value=None), \
                 mock.patch.object(self.status, "held_in_history",
-                                  side_effect=lambda guard, repo, head, *_: held.get(head)):
+                                  side_effect=lambda guard, repo, head: held.get(head)):
             self.status.run("pull_request_target", {"pull_request": {"number": 7}}, REPO, None)
         state = next(a for a in posted[-1] if a.startswith("state="))
         return state.split("=", 1)[1]
@@ -1494,57 +1484,14 @@ class CarryFromAHeldHead(unittest.TestCase):
 
 
 class HoldRecordsStayBound(unittest.TestCase):
-    """Every HOLD record is bound to the head it names: a live HOLD on the
-    head is its durable marker whatever else refuses it, and a record of
-    another repository never becomes this head's."""
+    """A comment payload's HOLD record is bound to the repository it names:
+    one of another repository never becomes this head's, and one naming no
+    readable repository is refused."""
 
     H = HEAD
 
     def setUp(self) -> None:
         CarryFromAHeldHead.setUp(self)  # type: ignore[arg-type]
-
-    def posted(self, targets: list[tuple[int, str]], decisions: dict[int, Any],
-               held: dict[str, str], number: int = 784) -> tuple[list[str], dict[str, str]]:
-        from unittest import mock
-        posted: list[list[str]] = []
-        pull = {"state": "open", "head": {"sha": self.H}, "user": {"login": "author"},
-                "base": {"ref": "main", "repo": {"default_branch": "main"}}}
-
-        def real_gh(arguments: list[str]) -> Any:
-            if "/statuses/" in " ".join(arguments):
-                posted.append(arguments)
-                return {}
-            return pull
-
-        self.guard.run_real_gh = real_gh
-        event = {"pull_request": {"number": number}}
-        with mock.patch.object(self.status, "load_guard", return_value=self.guard), \
-                mock.patch.object(self.status, "event_target", return_value=(number, None)), \
-                mock.patch.object(self.status, "review_targets", return_value=(targets, number)), \
-                mock.patch.object(self.status, "decide",
-                                  side_effect=lambda g, r, n, h: decisions[n]), \
-                mock.patch.object(self.status, "refresh_head_check"), \
-                mock.patch.object(self.status, "verdict_app_bot", return_value=None), \
-                mock.patch.object(self.status, "held_in_history",
-                                  side_effect=lambda guard, repo, head, *_: held.get(head)):
-            self.status.run("pull_request_target", event, REPO, None)
-        return [a for call in posted for a in call if a.startswith("description=")], held
-
-    def hold(self, head: str) -> Any:
-        return self.status.Decision(
-            False, f"PR #1: a HOLD naming head {head[:12]} makes it un-approvable (x)", None, ())
-
-    def test_a_live_hold_outranks_another_pull_requests_refusal(self) -> None:
-        # 2271-r1-f3: #785 shares the head with a live HOLD; #784 (the event's
-        # pull request) is refused for its base. The posted description must
-        # be the HOLD marker, so the history keeps it after the comment goes.
-        wrong_base = self.status.Decision(False, "PR #784: targets release, not main",
-                                          "wrong_base", ())
-        described, _ = self.posted([(784, self.H), (785, self.H)],
-                                   {784: wrong_base, 785: self.hold(self.H)}, {})
-        self.assertEqual(len(described), 1)
-        self.assertTrue(described[0].startswith(f"description=a HOLD naming head {self.H[:12]}"),
-                        described)
 
     def test_a_malformed_repository_identity_is_refused_not_foreign(self) -> None:
         # 2271-r2-f1: a payload whose repository cannot be read may be the
@@ -1764,7 +1711,7 @@ class MalformedPayloadTable(unittest.TestCase):
         # matched pull request's.
         asked: list[str] = []
 
-        def history(_guard: Any, _repo: str, head: str, *_: Any) -> str | None:
+        def history(_guard: Any, _repo: str, head: str) -> str | None:
             asked.append(head)
             return "a HOLD naming head" if head == "a" * 40 else None
 
@@ -1951,8 +1898,7 @@ class HostCallerParity(unittest.TestCase):
         """Host settings that would each loosen the decision if read."""
         return {"SHIPYARD_REBASE_CARRY": "0", "SHIPYARD_REVIEW_BEFORE_ARM": "0",
                 "SHIPYARD_SIGNERS_FROM_BASE": "0",
-                "SHIPYARD_GHAPP_GUARDS_DIR": str(self.permissive_guards()),
-                "REVIEW_VERDICT_APP_BOT_LOGIN": "someone-else[bot]"}
+                "SHIPYARD_GHAPP_GUARDS_DIR": str(self.permissive_guards())}
 
     def evaluated(self, answers: list[tuple[str, dict[str, Any]]], **request: Any) -> dict[str, str]:
         (self.root / "calls").unlink(missing_ok=True)
@@ -1998,22 +1944,12 @@ class HostCallerParity(unittest.TestCase):
         self.assertIn("names no queued pull request", self.workflow(answers, "merge_group", event)["stderr"])
 
     def test_inherited_approval_policy(self) -> None:
-        # The host lists codex-g2h as a signer, turns review and the carry
-        # off, and names another verdict App; none of it reaches either path.
+        # The host lists codex-g2h as a signer and turns review and the carry
+        # off; none of it reaches either path.
         for config in (SIGNERS, None):
             answers = self.answers(self.approve("codex-g2h"), config)
             self.assertEqual(self.workflow(answers)["state"], "pending", config)
             self.assertEqual(self.evaluated(answers)["state"], "pending", config)
-        # The base names the verdict App; its HOLD history holds on both
-        # paths, whatever the host says the App is.
-        self.history = self.held_by("fleet-verdict[bot]")
-        answers = self.answers(self.approve(), APP_SIGNERS)
-        self.assertEqual(self.workflow(answers)["state"], "failure")
-        self.assertEqual(self.evaluated(answers)["state"], "failure")
-        # The host's own App name holds nothing.
-        self.history = self.held_by("someone-else[bot]")
-        answers = self.answers(self.approve(), APP_SIGNERS)
-        self.assertEqual(self.evaluated(answers)["state"], "success")
 
     def red(self, answers: list[tuple[str, dict[str, Any]]], label: str) -> None:
         """Both paths refuse: the workflow posts no success and exits nonzero
@@ -2041,40 +1977,18 @@ class HostCallerParity(unittest.TestCase):
                 broken = [(n, answer) if n == needle else (n, a) for n, a in approved]
                 self.red(broken, label)
 
-    def test_a_missing_identity_makes_the_check_red(self) -> None:
-        # No verdict App named on the default branch: the Actions history
-        # still holds the head, so a missing App identity drops no HOLD.
+    def test_the_actions_history_holds_on_both_paths(self) -> None:
+        # A failure github-actions[bot] posted for a HOLD holds the head on
+        # the workflow and on evaluate alike.
         self.history = self.held_by("github-actions[bot]")
         answers = self.answers(self.approve(), SIGNERS)
         self.assertEqual(self.workflow(answers)["state"], "failure")
         self.assertEqual(self.evaluated(answers)["state"], "failure")
         self.history = []
-        # An App identity the default branch names but that cannot be read,
-        # or is not an App's bot, refuses rather than reading as unnamed.
-        for label, config in (
-                ("unparseable config", SIGNERS + "review_verdict_app = \n"),
-                ("not a string", SIGNERS + "review_verdict_app = 5\n"),
-                ("not a bot login", SIGNERS + 'review_verdict_app = "fleet-verdict"\n'),
-                ("names GitHub Actions", SIGNERS + 'review_verdict_app = "github-actions[bot]"\n')):
-            with self.subTest(label):
-                self.red(self.answers(self.approve(), config), label)
         # A HOLD record naming no repository is refused, never read as no HOLD.
         nameless = self.comment_event("created", HOLD_BODY)
         self.assertEqual(self.evaluated(self.answers(self.approve(), SIGNERS),
                                         comment_events=[nameless])["state"], "GuardError")
-
-    def test_suppressed_hold_evidence(self) -> None:
-        # An unrelated hard refusal (an unreadable edit time) plus a HOLD only
-        # the comment event still carries: both paths post the durable HOLD
-        # marker, and the host path needs no pull request number for it.
-        answers = [("lastEditedAt", {"error": "gh: HTTP 502"}), *self.answers(self.approve(), SIGNERS)]
-        event = self.comment_event("created", HOLD_BODY)
-        marker = f"a HOLD naming head {HEAD[:12]}"
-        self.assertTrue(self.workflow(answers, event=copy.deepcopy(event))["description"].startswith(marker))
-        hold = dict(copy.deepcopy(event), repository={"full_name": REPO})
-        got = self.evaluated(answers, comment_events=[hold])
-        self.assertEqual(got["state"], "failure")
-        self.assertTrue(got["text"].startswith(marker), got)
 
     def test_unbound_supplemental_hold_records(self) -> None:
         answers = self.answers(self.approve(), SIGNERS)
