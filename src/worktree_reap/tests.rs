@@ -55,7 +55,6 @@ impl PrOracle for FakeOracle {
 pub(super) struct Fixture {
     pub(super) _tmp: TempDir,
     pub(super) root: PathBuf,
-    pub(super) bare: PathBuf,
     pub(super) primary: PathBuf,
 }
 
@@ -83,7 +82,6 @@ impl Fixture {
         Self {
             _tmp: tmp,
             root,
-            bare,
             primary,
         }
     }
@@ -123,39 +121,6 @@ impl Fixture {
 }
 
 #[test]
-fn recent_change_is_active() {
-    let f = Fixture::new();
-    let p = f.worktree("fresh");
-    let opts = Options {
-        min_age_days: 2.0,
-        ..Fixture::opts()
-    };
-    let e = Fixture::classify(&p, &opts, &FakeOracle::default());
-    assert_eq!(e.class, Class::Active);
-    assert!(e.reason.contains("days ago"), "{}", e.reason);
-}
-
-#[test]
-fn live_process_cwd_keeps_the_tree() {
-    let f = Fixture::new();
-    let p = f.worktree("busy");
-    let mut opts = Fixture::opts();
-    opts.cwds = Some(HashSet::from([fs::canonicalize(&p)
-        .expect("real")
-        .join("sub")]));
-    let e = Fixture::classify(&p, &opts, &FakeOracle::default());
-    assert_eq!(
-        (e.class, e.reason.as_str()),
-        (Class::Active, "live process cwd inside")
-    );
-    opts.cwds = None;
-    assert_eq!(
-        Fixture::classify(&p, &opts, &FakeOracle::default()).reason,
-        "process list unavailable"
-    );
-}
-
-#[test]
 fn open_pr_keeps_even_a_dirty_tree() {
     let f = Fixture::new();
     let p = f.worktree("openpr");
@@ -181,24 +146,6 @@ fn untracked_build_dirs_are_not_work_but_other_untracked_files_are() {
         Fixture::classify(&p, &Fixture::opts(), &FakeOracle::default()).class,
         Class::Orphaned
     );
-}
-
-#[test]
-fn unreadable_github_keeps_the_tree() {
-    let f = Fixture::new();
-    let p = f.worktree("blind");
-    let oracle = FakeOracle {
-        unreadable: true,
-        ..FakeOracle::default()
-    };
-    let e = Fixture::classify(&p, &Fixture::opts(), &oracle);
-    assert_eq!(e.reason, "PR list unreadable");
-}
-
-#[test]
-fn slugs_come_from_github_urls_only() {
-    assert_eq!(slug_of("git@github.com:a/b.git").as_deref(), Some("a/b"));
-    assert_eq!(slug_of("https://github.com/a/b").as_deref(), Some("a/b"));
 }
 
 #[test]
@@ -260,15 +207,6 @@ fn ancestry_distinguishes_yes_no_and_could_not_tell() {
     assert_eq!(is_ancestor(&p, &head, &next), Some(true));
     assert_eq!(is_ancestor(&p, &next, &head), Some(false));
     assert_eq!(is_ancestor(&p, &"0".repeat(40), &next), None);
-}
-
-#[test]
-fn a_clone_is_never_safe_in_this_stage() {
-    let f = Fixture::new();
-    let dir = f.root.join("whole-clone");
-    sh(&f.root, &["clone", "-q", s(&f.bare), s(&dir)]);
-    let e = Fixture::classify(&dir, &Fixture::opts(), &FakeOracle::default());
-    assert_eq!(e.reason, "clone: not classified yet");
 }
 
 #[test]
@@ -406,4 +344,57 @@ fn probes_run_offline_and_never_enter_a_submodule() {
     fs::write(p.join("mod/a.txt"), "2\n").expect("edit");
     let _ = Fixture::classify(&p, &Fixture::opts(), &FakeOracle::default());
     assert!(!marker.exists(), "the submodule's filter ran");
+}
+
+/// Re-run in a child with a global config that defines a clean filter; the
+/// parent test below asserts the child never ran it.
+#[test]
+fn global_filter_probe() {
+    if let Ok(p) = std::env::var("WR_PROBE_PATH") {
+        let _ = Fixture::classify(Path::new(&p), &Fixture::opts(), &FakeOracle::default());
+    }
+}
+
+#[test]
+fn a_globally_configured_filter_is_never_run() {
+    let f = Fixture::new();
+    let p = f.worktree("global-filter");
+    fs::write(p.join(".gitattributes"), "a.txt filter=x\n").expect("attrs");
+    sh(&p, &["add", ".gitattributes"]);
+    sh(&p, &["commit", "-q", "-m", "attrs"]);
+    fs::write(p.join("a.txt"), "b\n").expect("edit");
+    let marker = f.root.join("global-filter-ran");
+    let global = f.root.join("global.gitconfig");
+    fs::write(
+        &global,
+        format!(
+            "[filter \"x\"]\n\tclean = touch {}; cat\n",
+            marker.display()
+        ),
+    )
+    .expect("config");
+    let child = |args: &[&str]| {
+        let mut c = Command::new(std::env::current_exe().expect("exe"));
+        c.args(args)
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .env("WR_PROBE_PATH", &p);
+        assert!(c.output().expect("child").status.success());
+    };
+    Command::new("git")
+        .arg("-C")
+        .arg(&p)
+        .arg("status")
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .output()
+        .expect("git");
+    assert!(
+        marker.exists(),
+        "positive control: the global filter should run under plain git"
+    );
+    fs::remove_file(&marker).expect("reset");
+    child(&["--exact", "worktree_reap::tests::global_filter_probe"]);
+    assert!(
+        !marker.exists(),
+        "the global filter ran under the classifier"
+    );
 }

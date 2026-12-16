@@ -150,14 +150,18 @@ fn run(mut cmd: Command) -> Option<(bool, String)> {
 /// config could still reach a helper.
 /// Offline, no-helper boundary applied to every probe: no filesystem monitor,
 /// hooks, pager, untracked cache, transport (so no promisor fetch) or submodule
-/// recursion, whatever the repository's own config says.
+/// recursion, whatever the repository's own, the global or the system config
+/// says (the last two are replaced by /dev/null in `git_command`).
 const HARDENING: &str = "-c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat \
--c core.untrackedCache=false -c protocol.allow=never -c submodule.recurse=false";
+-c core.untrackedCache=false -c protocol.allow=never -c submodule.recurse=false \
+-c core.attributesFile=/dev/null";
 
 fn git_command() -> Command {
     let mut cmd = Command::new("git");
     cmd.args(HARDENING.split(' '))
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env_remove("GIT_EXTERNAL_DIFF")
         .env_remove("GIT_PAGER")
         .env_remove("GIT_SSH_COMMAND")
@@ -215,19 +219,14 @@ fn config_untrusted(path: &Path) -> ConfigTrust {
         }
         for name in out.split('\0').filter(|n| !n.is_empty()) {
             let lower = name.to_ascii_lowercase();
-            let parts: Vec<&str> = lower.split('.').collect();
-            let last = parts.last().copied().unwrap_or("");
-            let risky = lower.starts_with("filter.")
-                || lower.starts_with("include.")
-                || lower.starts_with("includeif.")
+            // Deliberately broad: any filter, include, diff or merge setting keeps the tree.
+            let risky = ["filter.", "include", "diff.", "merge."]
+                .iter()
+                .any(|p| lower.starts_with(p))
                 || matches!(
                     lower.as_str(),
                     "core.fsmonitor" | "core.hookspath" | "core.sshcommand" | "core.pager"
-                )
-                || (lower.starts_with("diff.")
-                    && parts.len() >= 3
-                    && matches!(last, "command" | "textconv"))
-                || (lower.starts_with("merge.") && parts.len() >= 3 && last == "driver");
+                );
             if risky {
                 return ConfigTrust::Risky(name.to_owned());
             }
