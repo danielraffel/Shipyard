@@ -758,6 +758,74 @@ class StewardTickArchiveTests(unittest.TestCase):
         )
         stub.chmod(0o755)
 
+    @staticmethod
+    def ago(minutes):
+        from datetime import datetime, timedelta, timezone
+        return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def waiting(self, number, minutes, blocked_on="waiting_base_mergeability"):
+        """An approved, green head the steward would admit, not admitted."""
+        return {"number": number, "mutation": blocked_on, "error": None, "blocked_on": blocked_on,
+                "decision": {"action": "arm_merge_queue"}, "since": self.ago(minutes),
+                "since_source": "checks_green"}
+
+    def pass_line(self):
+        lines = [l for l in (self.log_dir / "summary.log").read_text().splitlines()
+                 if "acme/repo rc=" in l]
+        self.assertTrue(lines, "no pass line")
+        return lines[-1]
+
+    def error_lines(self):
+        return [l for l in (self.log_dir / "summary.log").read_text().splitlines()
+                if "acme/repo ERROR" in l]
+
+    # The Pulp wedge of 2026-12-15: four approved CLEAN heads held at
+    # waiting_base_mergeability for about 90 minutes behind a frozen base,
+    # each pass reading errors=0, and nothing looked wrong.
+    def test_a_frozen_merge_queue_raises_the_stall_alarm(self):
+        self.steward_prints_repo({"merge_queue": True, "prs": [
+            self.waiting(13785, 72), self.waiting(13800, 41),
+            {"number": 13811, "mutation": "none", "error": None, "blocked_on": "required_pending",
+             "decision": {"action": "wait"}, "since": self.ago(300)},
+        ]})
+        self.run_tick()
+        line = self.pass_line()
+        self.assertIn(" errors=0 ", line)
+        self.assertRegex(line, r" stalls=queue_stalled:7[23]\b")
+        [alarm] = self.error_lines()
+        self.assertRegex(alarm, r"acme/repo ERROR stalls=queue_stalled:7[23]m ")
+        self.assertRegex(alarm, r"#13785:waiting_base_mergeability:7[23]m")
+        self.assertRegex(alarm, r"#13800:waiting_base_mergeability:4[12]m")
+        self.assertNotIn("#13811", alarm)
+
+    def test_a_short_wait_raises_no_alarm(self):
+        self.steward_prints_repo({"merge_queue": True, "prs": [self.waiting(13800, 10)]})
+        self.run_tick()
+        self.assertNotIn("stalls=", self.pass_line())
+        self.assertEqual(self.error_lines(), [])
+
+    def test_a_queue_that_is_admitting_is_not_queue_stalled(self):
+        admitted = dict(self.waiting(13790, 5, "queued"), mutation="enqueued")
+        self.steward_prints_repo({"merge_queue": True, "prs": [admitted, self.waiting(13800, 45)]})
+        self.run_tick()
+        line = self.pass_line()
+        self.assertNotIn("queue_stalled", line)
+        self.assertRegex(line, r" stalls=pr_stalled:#13800:4[56]m\b")
+        [alarm] = self.error_lines()
+        self.assertIn("#13800:waiting_base_mergeability:", alarm)
+
+    def test_a_repo_without_a_merge_queue_reports_the_stalled_pr(self):
+        self.steward_prints_repo({"merge_queue": False, "prs": [self.waiting(7, 50, "admission_pending")]})
+        self.run_tick()
+        self.assertRegex(self.pass_line(), r" stalls=pr_stalled:#7:5[01]m\b")
+        [alarm] = self.error_lines()
+        self.assertIn("#7:admission_pending:", alarm)
+
+    def test_the_stall_threshold_is_configurable(self):
+        self.steward_prints_repo({"merge_queue": True, "prs": [self.waiting(13800, 20)]})
+        self.run_tick(SHIPYARD_STEWARD_STALL_MINUTES="15")
+        self.assertRegex(self.pass_line(), r" stalls=queue_stalled:2[01]\b")
+
     def test_a_dispatch_stall_report_is_summary_fields(self):
         self.steward_prints_repo({"mq_stall": {"summary": {
             "mq_stall": ["#825:run:46104476461:job:140854026289:68m"],

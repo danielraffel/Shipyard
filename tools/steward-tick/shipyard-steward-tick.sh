@@ -252,7 +252,43 @@ steward_one() {
     holds=$(jq -r '[.repos[]?.prs[]? | select(.structured_hold != null) | . as $pr | .structured_hold | "#\($pr.number):\(.kind)" + (if .condition then ":" + .condition else "" end) + ":" + (.outcome | split(":")[0]) | gsub("[[:space:][:cntrl:];=,]+";"_")] | join(",")' "$out" 2>/dev/null || true)
     local page_undelivered
     page_undelivered=$(jq -r '[.repos[]?.dwell?.overdue[]? | select(.page_undelivered != null) | "#\(.pr):level\(.level):\(.page_undelivered | gsub("[[:space:][:cntrl:];=,]+";"_"))"] | join(",")' "$out" 2>/dev/null || true)
-    echo "$stamp $repo rc=$rc $counts took=${took}s ver=$steward_ver launcher=$launcher_path invariants=$invariants red_everywhere=$red_everywhere recovery_store=$recovery_store${oldest:+ oldest=$oldest}${mq_stall:+ mq_stall=$mq_stall}${pr_stall:+ pr_stall=$pr_stall}${stall_act:+ stall_act=$stall_act}${stall_error:+ stall_error=$stall_error}${advisory_not_green:+ advisory_not_green=$advisory_not_green}${holds:+ holds=$holds}${page_undelivered:+ page_undelivered=$page_undelivered}" >> "$log_dir/summary.log"
+    # Stall alarm. A head the steward would admit (approved and green:
+    # decision arm_merge_queue, no error) that sits in a non-error wait past
+    # SHIPYARD_STEWARD_STALL_MINUTES (default 30) reads errors=0, so a wedge
+    # looks healthy (Pulp, 2026-12-15: four heads at waiting_base_mergeability
+    # for 90 minutes). On a merge-queue repo where nothing in this pass is
+    # admitted or queued, nothing can start a merge group: queue_stalled:<min>
+    # (the oldest wait). Otherwise each such head is pr_stalled:#<n>:<min>m.
+    # Either way an ERROR line names the heads and what they wait on.
+    local stall_minutes="${SHIPYARD_STEWARD_STALL_MINUTES:-30}" stalled stalls=""
+    case "$stall_minutes" in ''|*[!0-9]*) stall_minutes=30 ;; esac
+    stalled=$(jq -r --argjson limit "$stall_minutes" '
+      def age: (.since // "" | tostring | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z")
+                | (try fromdateiso8601 catch null)) as $t
+               | if $t == null then null else ((now - $t) / 60 | floor) end;
+      [.repos[]? as $r | $r.prs[]?
+        | select((.decision.action // "") == "arm_merge_queue" and .error == null)
+        | select((.blocked_on // "") as $b | ["admitted", "queued", "ready", "draft"] | index($b) | not)
+        | select(((.mutation // "") | tostring | test("enqueued|merged_exact_head")) | not)
+        | {n: .number, b: (.blocked_on // .mutation // "unknown" | tostring | gsub("[[:space:];=,]+"; "_")), m: age, q: ($r.merge_queue == true)}
+        | select(.m != null and .m >= $limit)] as $s
+      | ([.repos[]? as $r | $r.prs[]? | select(((.blocked_on // "") == "admitted" or (.blocked_on // "") == "queued")
+            or ((.mutation // "") | tostring | test("enqueued|merged_exact_head")))] | length) as $moving
+      | if ($s | length) == 0 then ""
+        elif ($s[0].q and $moving == 0) then
+          "queue_stalled:\([$s[].m] | max) \([$s[] | "#\(.n):\(.b):\(.m)m"] | join(","))"
+        else
+          "pr_stalled:\([$s[] | "#\(.n):\(.m)m"] | join(",")) \([$s[] | "#\(.n):\(.b):\(.m)m"] | join(","))"
+        end' "$out" 2>/dev/null || true)
+    if [ -n "$stalled" ]; then
+      stalls="${stalled%% *}"
+    fi
+    echo "$stamp $repo rc=$rc $counts took=${took}s ver=$steward_ver launcher=$launcher_path invariants=$invariants red_everywhere=$red_everywhere recovery_store=$recovery_store${oldest:+ oldest=$oldest}${mq_stall:+ mq_stall=$mq_stall}${pr_stall:+ pr_stall=$pr_stall}${stall_act:+ stall_act=$stall_act}${stall_error:+ stall_error=$stall_error}${advisory_not_green:+ advisory_not_green=$advisory_not_green}${holds:+ holds=$holds}${page_undelivered:+ page_undelivered=$page_undelivered}${stalls:+ stalls=$stalls}" >> "$log_dir/summary.log"
+    if [ -n "$stalls" ]; then
+      local stall_kind="${stalls%%:*}" stall_rest="${stalls#*:}"
+      [ "$stall_kind" = queue_stalled ] && stall_rest="${stall_rest}m"
+      echo "$stamp $repo ERROR stalls=$stall_kind:$stall_rest prs=${stalled#* }" >> "$log_dir/summary.log"
+    fi
     # Stall classifier is a read-only, shadow-first census. It consumes this
     # exact tick and writes only local evidence/dispatch intent; it never runs
     # PR code or performs admission/review effects.
