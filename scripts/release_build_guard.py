@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import json
 import os
 import signal
 import subprocess
@@ -437,14 +438,16 @@ def fetch_with_retries(
     env: dict[str, str] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     runner: Callable[..., None] = run_bounded,
+    args: list[str] | None = None,
 ) -> int:
     """``cargo fetch --locked`` with a hard limit per attempt, retried with backoff.
 
     Returns the attempt that succeeded. Every crate the lockfile names is
     downloaded and checksum-verified against ``Cargo.lock`` by cargo, for every
-    platform, so the build that follows needs no network.
+    platform, so the build that follows needs no network. ``args`` replaces
+    the cargo command (``cargo vendor`` uses the same retries).
     """
-    args = ["cargo", "fetch", "--locked"]
+    args = list(args) if args else ["cargo", "fetch", "--locked"]
     failures: list[str] = []
     for attempt in range(1, attempts + 1):
         print(f"crate fetch attempt {attempt}/{attempts}", flush=True)
@@ -466,8 +469,107 @@ def fetch_with_retries(
             print(f"retrying the crate fetch in {delay:.0f}s", flush=True)
             sleep(delay)
     raise BuildFailed(
-        f"cargo fetch --locked failed after {attempts} attempts:\n  " + "\n  ".join(failures)
+        f"{' '.join(args[:3])} failed after {attempts} attempts:\n  " + "\n  ".join(failures)
     )
+
+
+# The signing job rebuilds on a self-hosted runner whose path to crates.io can
+# stall (v0.517.0: "Updating crates.io index", 0 bytes, twice). A GitHub-hosted
+# job in the same run vendors the locked crates once; the signing job builds
+# from that directory and fetches from crates.io only when it is missing.
+CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+VENDOR_DIR_NAME = "vendor"
+
+
+def lock_sources(lock_text: str) -> set[str]:
+    return {
+        line.split("=", 1)[1].strip().strip('"')
+        for line in lock_text.splitlines()
+        if line.startswith("source = ")
+    }
+
+
+def vendor_archive(*, cwd: Path, archive: Path, diagnostics_dir: Path,
+                   runner: Callable[..., None] = run_bounded,
+                   sleep: Callable[[float], None] = time.sleep) -> str:
+    """Vendor every locked crate into ``archive`` (a tar.gz) and return its SHA-256.
+
+    Only crates.io sources are allowed, so the consumer's fixed source
+    replacement covers the whole lockfile.
+    """
+    import hashlib
+    import tarfile
+    import tempfile
+
+    other = lock_sources((cwd / "Cargo.lock").read_text(encoding="utf-8")) - {CRATES_IO_SOURCE}
+    if other:
+        raise BuildFailed(f"Cargo.lock has non-crates.io sources, cannot vendor: {sorted(other)}")
+    with tempfile.TemporaryDirectory(dir=archive.parent) as staging:
+        vendor = Path(staging) / VENDOR_DIR_NAME
+        fetch_with_retries(cwd=cwd, diagnostics_dir=diagnostics_dir, runner=runner, sleep=sleep,
+                           args=["cargo", "vendor", "--locked", "--versioned-dirs", str(vendor)])
+        if not vendor.is_dir() or not any(vendor.iterdir()):
+            raise BuildFailed(f"cargo vendor left no crates in {vendor}")
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(vendor, arcname=VENDOR_DIR_NAME)
+    return hashlib.sha256(archive.read_bytes()).hexdigest()
+
+
+def source_replacement(vendor_dir: Path) -> str:
+    # Written by this job, never taken from the artifact: a cargo config can
+    # name a rustc wrapper or linker, which would run inside the signed build.
+    return (
+        "\n[source.crates-io]\n"
+        'replace-with = "shipyard-vendored"\n'
+        "[source.shipyard-vendored]\n"
+        f"directory = {json.dumps(str(vendor_dir))}\n"
+    )
+
+
+def warn(message: str) -> None:
+    print(f"::warning title=Release crates fetched from crates.io::{message}", flush=True)
+
+
+def seed_crates(*, cwd: Path, archive: Path, sha256: str, dest: Path, cargo_home: str,
+                diagnostics_dir: Path, fetch: Callable[..., int] = fetch_with_retries) -> str:
+    """Point cargo at the vendored crates from ``archive``, or fall back to a fetch.
+
+    Returns ``"vendored"`` or ``"fetched"``. A digest mismatch is fatal: that
+    is not a missing artifact but different bytes than the producer recorded.
+    Cargo still checks every vendored crate against Cargo.lock under --locked.
+    """
+    import hashlib
+    import tarfile
+
+    if not cargo_home:
+        raise BuildFailed("CARGO_HOME is not set; refusing to write a shared cargo config")
+    sha256 = sha256.strip().lower()
+    if not archive.is_file() or not sha256:
+        why = "no vendored crate archive from this run" if not archive.is_file() else "no recorded digest"
+        warn(f"{why} ({archive}); fetching the locked crates from crates.io instead")
+        fetch(cwd=cwd, diagnostics_dir=diagnostics_dir)
+        return "fetched"
+    actual = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if actual != sha256:
+        raise BuildFailed(f"vendored crate archive digest {actual} does not match the recorded {sha256}")
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive, "r:gz") as tar:
+        members = tar.getmembers()
+        for member in members:
+            parts = Path(member.name).parts
+            if (member.name.startswith("/") or ".." in parts or not parts
+                    or parts[0] != VENDOR_DIR_NAME or not (member.isfile() or member.isdir())):
+                raise BuildFailed(f"vendored crate archive has an unexpected entry: {member.name!r}")
+        tar.extractall(dest, members=members)
+    vendor = (dest / VENDOR_DIR_NAME).resolve()
+    if not vendor.is_dir() or not any(vendor.iterdir()):
+        raise BuildFailed(f"vendored crate archive has no {VENDOR_DIR_NAME}/ directory")
+    config = Path(cargo_home) / "config.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    with config.open("a", encoding="utf-8") as handle:
+        handle.write(source_replacement(vendor))
+    print(f"building from vendored crates in {vendor} (digest {sha256})", flush=True)
+    return "vendored"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -476,13 +578,28 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Release build helpers")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("fetch", help="cargo fetch --locked with bounded retries")
-    parser.parse_args(argv)
+    vendor = sub.add_parser("vendor", help="vendor the locked crates into a tar.gz")
+    vendor.add_argument("--archive", required=True, type=Path)
+    vendor.add_argument("--github-output", type=Path)
+    seed = sub.add_parser("seed", help="use vendored crates, or fetch when they are missing")
+    seed.add_argument("--archive", required=True, type=Path)
+    seed.add_argument("--sha256", default="")
+    seed.add_argument("--dest", required=True, type=Path)
+    args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[1]
     diagnostics = os.environ.get(DIAGNOSTICS_ENV)
-    fetch_with_retries(
-        cwd=root,
-        diagnostics_dir=Path(diagnostics) if diagnostics else root / "dist" / "build-diagnostics",
-    )
+    diagnostics_dir = Path(diagnostics) if diagnostics else root / "dist" / "build-diagnostics"
+    if args.command == "vendor":
+        digest = vendor_archive(cwd=root, archive=args.archive, diagnostics_dir=diagnostics_dir)
+        print(f"vendored crate archive {args.archive} sha256 {digest}", flush=True)
+        if args.github_output:
+            with args.github_output.open("a", encoding="utf-8") as handle:
+                handle.write(f"sha256={digest}\n")
+    elif args.command == "seed":
+        seed_crates(cwd=root, archive=args.archive, sha256=args.sha256, dest=args.dest,
+                    cargo_home=os.environ.get("CARGO_HOME", ""), diagnostics_dir=diagnostics_dir)
+    else:
+        fetch_with_retries(cwd=root, diagnostics_dir=diagnostics_dir)
     return 0
 
 

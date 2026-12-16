@@ -337,11 +337,15 @@ class BoundedBuildTests(unittest.TestCase):
         )
         step = next(
             s for s in workflow["jobs"]["sign-and-upload-macos"]["steps"]
-            if s.get("name") == "Fetch locked crate sources with retries"
+            if s.get("name") == "Use vendored crate sources, else fetch with retries"
         )
         worst = guard.FETCH_ATTEMPTS * guard.FETCH_ATTEMPT_TIMEOUT_SECS + sum(guard.FETCH_BACKOFF_SECS)
         self.assertLessEqual(worst + 60, int(step["timeout-minutes"]) * 60)
-        self.assertEqual(step["run"].strip().splitlines()[-1], "python3 scripts/release_build_guard.py fetch")
+        self.assertTrue(step["run"].strip().splitlines()[-1].startswith("python3 scripts/release_build_guard.py seed "))
+        vendor = next(
+            s for s in workflow["jobs"]["vendor-crates"]["steps"] if s.get("id") == "vendor"
+        )
+        self.assertLessEqual(worst + 60, int(vendor["timeout-minutes"]) * 60)
 
     def test_timeout_is_configurable_and_validated(self) -> None:
         self.assertEqual(guard.timeout_seconds({}), 20 * 60)
@@ -385,6 +389,106 @@ class BoundedBuildTests(unittest.TestCase):
         bad = package_release.parse_args(["--target", "macos-arm64", "--build-only", "--skip-build"])
         with self.assertRaises(SystemExit):
             package_release.package(bad)
+
+
+class VendoredCrateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+        self.cargo_home = self.root / "cargo-home"
+        (self.root / "Cargo.lock").write_text(
+            f'[[package]]\nname = "a"\nsource = "{guard.CRATES_IO_SOURCE}"\n', encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self._temp.cleanup()
+
+    def _vendor(self) -> tuple[Path, str]:
+        archive = self.root / "crate-sources.tar.gz"
+        calls: list[list[str]] = []
+
+        def runner(args, **kwargs):
+            calls.append(args)
+            crate = Path(args[-1]) / "a-1.0.0"
+            crate.mkdir(parents=True)
+            (crate / ".cargo-checksum.json").write_text('{"files":{},"package":"x"}', encoding="utf-8")
+
+        with redirect_stdout(StringIO()):
+            digest = guard.vendor_archive(cwd=self.root, archive=archive,
+                                          diagnostics_dir=self.root / "diag", runner=runner)
+        self.assertEqual(calls[0][:4], ["cargo", "vendor", "--locked", "--versioned-dirs"])
+        return archive, digest
+
+    def _seed(self, archive: Path, digest: str, fetch=None) -> tuple[str, str]:
+        fetch = fetch or mock.Mock(return_value=1)
+        out = StringIO()
+        with redirect_stdout(out):
+            mode = guard.seed_crates(cwd=self.root, archive=archive, sha256=digest, dest=self.root / "src",
+                                     cargo_home=str(self.cargo_home), diagnostics_dir=self.root / "diag",
+                                     fetch=fetch)
+        return mode, out.getvalue()
+
+    def test_vendored_archive_replaces_crates_io_without_a_fetch(self) -> None:
+        archive, digest = self._vendor()
+        fetch = mock.Mock()
+        mode, _ = self._seed(archive, digest.upper(), fetch)
+        self.assertEqual(mode, "vendored")
+        fetch.assert_not_called()
+        config = (self.cargo_home / "config.toml").read_text(encoding="utf-8")
+        vendor = (self.root / "src" / "vendor").resolve()
+        self.assertIn('[source.crates-io]\nreplace-with = "shipyard-vendored"', config)
+        self.assertIn(f'directory = "{vendor}"', config)
+        self.assertTrue((vendor / "a-1.0.0" / ".cargo-checksum.json").is_file())
+        # The only config written is the fixed source replacement.
+        self.assertNotIn("rustc", config)
+        self.assertNotIn("linker", config)
+
+    def test_missing_archive_or_digest_falls_back_to_a_fetch_loudly(self) -> None:
+        archive, digest = self._vendor()
+        for path, sha in ((self.root / "absent.tar.gz", digest), (archive, "")):
+            with self.subTest(path=path.name, sha=sha):
+                fetch = mock.Mock(return_value=1)
+                mode, out = self._seed(path, sha, fetch)
+                self.assertEqual(mode, "fetched")
+                fetch.assert_called_once()
+                self.assertIn("::warning title=Release crates fetched from crates.io::", out)
+                self.assertFalse((self.cargo_home / "config.toml").exists())
+
+    def test_digest_mismatch_is_fatal_not_a_fallback(self) -> None:
+        archive, _ = self._vendor()
+        fetch = mock.Mock()
+        with self.assertRaises(guard.BuildFailed):
+            self._seed(archive, "0" * 64, fetch)
+        fetch.assert_not_called()
+        self.assertFalse((self.cargo_home / "config.toml").exists())
+
+    def test_archive_entries_outside_vendor_are_refused(self) -> None:
+        import hashlib
+        import tarfile
+
+        archive = self.root / "evil.tar.gz"
+        payload = self.root / "payload"
+        payload.write_text("x", encoding="utf-8")
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(payload, arcname="vendor/../../escape")
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        with self.assertRaises(guard.BuildFailed):
+            self._seed(archive, digest)
+
+    def test_unset_cargo_home_is_refused(self) -> None:
+        with self.assertRaises(guard.BuildFailed):
+            guard.seed_crates(cwd=self.root, archive=self.root / "x", sha256="", dest=self.root / "src",
+                              cargo_home="", diagnostics_dir=self.root, fetch=mock.Mock())
+
+    def test_vendor_refuses_a_lockfile_with_other_sources(self) -> None:
+        (self.root / "Cargo.lock").write_text(
+            'source = "git+https://example.com/x#abc"\n', encoding="utf-8")
+        with self.assertRaises(guard.BuildFailed):
+            guard.vendor_archive(cwd=self.root, archive=self.root / "a.tar.gz",
+                                 diagnostics_dir=self.root, runner=mock.Mock())
+
+    def test_repository_lockfile_uses_crates_io_only(self) -> None:
+        lock = (Path(__file__).resolve().parents[1] / "Cargo.lock").read_text(encoding="utf-8")
+        self.assertEqual(guard.lock_sources(lock), {guard.CRATES_IO_SOURCE})
 
 
 if __name__ == "__main__":
