@@ -7433,3 +7433,10 @@ does not create a recurring launchd failure.
 # Test-cache trust judge and `test plan`
 
 `shipyard test plan` judges each unit's recorded results with `test_cache::trust::judge`: only a single-attempt pass from a clean tree, outside forks and pull-request runs, whose commit is an ancestor of `origin/main` and is under 24 hours old, counts. Flaky or conflicting history under one key refuses reuse. The command is shadow only (`decision` is always `run`); a class set to `enforce` is reported as `withheld`. Details: `docs/test-cache.md`.
+
+## Release priority on the local Macs
+
+CI's macOS test job `needs` a hosted `release-priority` job that waits (at most
+20 minutes, fail-open) while a Release run is queued or in progress, so PR jobs
+stop taking the self-hosted runners a release is waiting for. Details are in
+`skills/ci/SKILL.md` ("PR macOS jobs yield to a waiting Release").
