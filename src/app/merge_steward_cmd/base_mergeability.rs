@@ -9,6 +9,19 @@ struct Snapshot {
     base: String,
     ahead: Vec<(u64, String)>,
     cached: BaseMergeability,
+    /// GitHub reports the head mergeable and ready, but its test merge is on
+    /// an older base. GitHub can leave that stale for hours after the base
+    /// moves, so the live base is checked by replaying the merge locally.
+    stale_test_merge: bool,
+}
+
+impl Snapshot {
+    /// Whether GitHub's cached answer must be confirmed by a local replay:
+    /// queued heads sit ahead of this one, or GitHub's test merge is stale.
+    fn needs_replay(&self) -> bool {
+        !matches!(self.cached, BaseMergeability::Conflict)
+            && (!self.ahead.is_empty() || self.stale_test_merge)
+    }
 }
 
 const QUERY: &str = "query StewardBaseMergeability($owner:String!,$name:String!,\
@@ -81,16 +94,17 @@ pub(super) fn read(
     ];
     let actions = actions.clone().with_repo_override(repo);
     let value = gh_json(&actions, &args, "live queue mergeability")?;
-    let Some(live) = snapshot(&value, base, pr)? else {
+    let number = pr.fact.number;
+    let head = pr.fact.head_sha.as_str();
+    let Some(live) = snapshot(&value, base, number, head)? else {
         return Ok(BaseMergeability::Pending);
     };
-    if live.ahead.is_empty() || matches!(live.cached, BaseMergeability::Conflict) {
+    if !live.needs_replay() {
         return Ok(live.cached);
     }
-    let head = pr.fact.head_sha.as_str();
     let result = replay_remote(repo, &live.base, &live.ahead, head)?;
     let confirmation = gh_json(&actions, &args, "queue mergeability confirmation")?;
-    if snapshot(&confirmation, base, pr)?.is_none_or(|next| next.base != live.base)
+    if snapshot(&confirmation, base, number, head)?.is_none_or(|next| next.base != live.base)
         || confirmation.pointer("/data/repository/mergeQueue")
             != value.pointer("/data/repository/mergeQueue")
     {
@@ -99,7 +113,12 @@ pub(super) fn read(
     Ok(result)
 }
 
-fn snapshot(value: &Value, base: &str, pr: &ObservedPr) -> Result<Option<Snapshot>, String> {
+fn snapshot(
+    value: &Value,
+    base: &str,
+    number: u64,
+    head_sha: &str,
+) -> Result<Option<Snapshot>, String> {
     if value.get("errors").is_some() {
         return Err("live base mergeability returned GraphQL errors".to_owned());
     }
@@ -112,8 +131,7 @@ fn snapshot(value: &Value, base: &str, pr: &ObservedPr) -> Result<Option<Snapsho
         return Ok(None);
     };
     let live = &repo["pullRequest"];
-    let head_sha = pr.fact.head_sha.as_str();
-    if live["number"].as_u64() != Some(pr.fact.number)
+    if live["number"].as_u64() != Some(number)
         || live["state"].as_str() != Some("OPEN")
         || live["isDraft"].as_bool() != Some(false)
         || live["baseRefName"].as_str() != Some(base)
@@ -121,38 +139,43 @@ fn snapshot(value: &Value, base: &str, pr: &ObservedPr) -> Result<Option<Snapsho
     {
         return Ok(None);
     }
-    let Some(ahead) = queue_heads(&repo["mergeQueue"]["entries"], pr.fact.number) else {
+    let Some(ahead) = queue_heads(&repo["mergeQueue"]["entries"], number) else {
         return Ok(None);
     };
     let mergeable = live["mergeable"].as_str();
     let state = live["mergeStateStatus"].as_str();
     // GitHub can still report MERGEABLE and return a test merge for an older
     // base. The test merge's parents bind the result to the live base and head.
-    let exact_parents = live
+    // The test merge's first parent is the base GitHub merged against.
+    let test_merge_base = live
         .pointer("/potentialMergeCommit/parents/nodes")
         .and_then(Value::as_array)
-        .is_some_and(|parents| {
+        .and_then(|parents| {
             let [first, second] = parents.as_slice() else {
-                return false;
+                return None;
             };
-            first["oid"].as_str() == Some(base_sha) && second["oid"].as_str() == Some(head_sha)
+            (second["oid"].as_str() == Some(head_sha))
+                .then(|| first["oid"].as_str())
+                .flatten()
         });
-    let cached = if mergeable == Some("CONFLICTING") || state == Some("DIRTY") {
-        BaseMergeability::Conflict
-    } else if mergeable == Some("MERGEABLE")
+    let ready = mergeable == Some("MERGEABLE")
         && state.is_some_and(|state| {
             state == "BLOCKED" || crate::auto_arm::merge_state_is_arm_ready(state)
-        })
-        && exact_parents
-    {
+        });
+    let mut stale_test_merge = false;
+    let cached = if mergeable == Some("CONFLICTING") || state == Some("DIRTY") {
+        BaseMergeability::Conflict
+    } else if ready && test_merge_base == Some(base_sha) {
         BaseMergeability::Clean
     } else {
+        stale_test_merge = ready && test_merge_base.is_some_and(is_full_sha);
         BaseMergeability::Pending
     };
     Ok(Some(Snapshot {
         base: base_sha.to_owned(),
         ahead,
         cached,
+        stale_test_merge,
     }))
 }
 
@@ -199,7 +222,13 @@ fn replay_remote(
 ) -> Result<BaseMergeability, String> {
     let dir = tempfile::tempdir().map_err(|error| format!("queue merge tree: {error}"))?;
     let deadline = Instant::now() + Duration::from_secs(45);
-    let remote = format!("https://github.com/{repo}.git");
+    // Unit tests never reach the network: their replay fails like an
+    // unreachable remote, which must leave the head waiting.
+    let remote = if cfg!(test) {
+        format!("file:///nonexistent/shipyard-test-remote/{repo}.git")
+    } else {
+        format!("https://github.com/{repo}.git")
+    };
     let format = if base.len() == 64 {
         "--object-format=sha256"
     } else {
@@ -379,5 +408,114 @@ mod tests {
         let after_removal =
             replay(path, deadline, &base, &[], &candidate).expect("replay empty queue");
         assert!(matches!(after_removal, BaseMergeability::Clean));
+    }
+
+    const LIVE: &str = "0385a4d7d9f98161a533068739fb6d86d24210d2";
+    const OLD: &str = "98f7f2f58f1c029a8fce3ab7284372e9f43a1454";
+    const HEAD: &str = "ca2f4b19a07485f7535b5002ac174912200878f3";
+
+    /// The live read of pulp#13800 on 2026-12-16: main had moved 21 commits
+    /// past the base of GitHub's test merge, which GitHub had not recomputed.
+    fn live_read(mergeable: &str, state: &str, merge_base: &str) -> Value {
+        serde_json::json!({"data": {"repository": {
+            "ref": {"target": {"oid": LIVE}},
+            "mergeQueue": {"entries": {"pageInfo": {"hasNextPage": false}, "nodes": []}},
+            "pullRequest": {
+                "number": 13800, "state": "OPEN", "isDraft": false,
+                "baseRefName": "main", "headRefOid": HEAD,
+                "mergeable": mergeable, "mergeStateStatus": state,
+                "potentialMergeCommit": {"parents": {"nodes": [
+                    {"oid": merge_base}, {"oid": HEAD}
+                ]}}
+            }
+        }}})
+    }
+
+    #[test]
+    fn a_test_merge_on_an_older_base_is_replayed_against_the_live_base() {
+        let live = snapshot(&live_read("MERGEABLE", "CLEAN", OLD), "main", 13800, HEAD)
+            .expect("read")
+            .expect("snapshot");
+        assert!(matches!(live.cached, BaseMergeability::Pending));
+        assert!(live.stale_test_merge);
+        assert!(live.ahead.is_empty());
+        assert!(
+            live.needs_replay(),
+            "a stale test merge must not wait forever"
+        );
+    }
+
+    #[test]
+    fn a_current_test_merge_is_clean_without_a_replay() {
+        let live = snapshot(&live_read("MERGEABLE", "CLEAN", LIVE), "main", 13800, HEAD)
+            .expect("read")
+            .expect("snapshot");
+        assert!(matches!(live.cached, BaseMergeability::Clean));
+        assert!(!live.needs_replay());
+    }
+
+    #[test]
+    fn a_stale_test_merge_that_github_does_not_call_mergeable_stays_pending() {
+        for (mergeable, state) in [("UNKNOWN", "UNKNOWN"), ("MERGEABLE", "UNKNOWN")] {
+            let live = snapshot(&live_read(mergeable, state, OLD), "main", 13800, HEAD)
+                .expect("read")
+                .expect("snapshot");
+            assert!(matches!(live.cached, BaseMergeability::Pending));
+            assert!(!live.needs_replay(), "{mergeable} {state}");
+        }
+        let conflict = snapshot(&live_read("CONFLICTING", "DIRTY", OLD), "main", 13800, HEAD)
+            .expect("read")
+            .expect("snapshot");
+        assert!(matches!(conflict.cached, BaseMergeability::Conflict));
+        assert!(!conflict.needs_replay());
+    }
+
+    #[test]
+    fn the_replay_of_a_stale_test_merge_reports_a_conflict_on_the_live_base() {
+        let dir = tempfile::tempdir().expect("repository");
+        let path = dir.path();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let git = |args: &[&str]| checked_git(path, deadline, args).expect("git command");
+        git(&["init", "--quiet"]);
+        let commit = |content: &str| {
+            std::fs::write(path.join("shared.txt"), content).expect("write file");
+            git(&["add", "shared.txt"]);
+            git(&["commit", "--quiet", "-m", content]);
+            git(&["rev-parse", "HEAD"]).trim().to_owned()
+        };
+        let old = commit("original");
+        let live = commit("main moved");
+        git(&["checkout", "--quiet", "--detach", &old]);
+        let head = commit("pr edit");
+        // GitHub's stale test merge (old + head) is clean; the live base is not.
+        assert!(matches!(
+            replay(path, deadline, &old, &[], &head).expect("old"),
+            BaseMergeability::Clean
+        ));
+        assert!(matches!(
+            replay(path, deadline, &live, &[], &head).expect("live"),
+            BaseMergeability::Conflict
+        ));
+        // A head that merges cleanly into the live base is admitted.
+        std::fs::write(path.join("other.txt"), "x").expect("write file");
+        git(&["checkout", "--quiet", "--detach", &live]);
+        git(&["add", "other.txt"]);
+        git(&["commit", "--quiet", "-m", "unrelated"]);
+        let clean_head = git(&["rev-parse", "HEAD"]).trim().to_owned();
+        let newer = {
+            git(&["checkout", "--quiet", "--detach", &live]);
+            std::fs::write(path.join("third.txt"), "y").expect("write file");
+            git(&["add", "third.txt"]);
+            git(&["commit", "--quiet", "-m", "main moved again"]);
+            git(&["rev-parse", "HEAD"]).trim().to_owned()
+        };
+        assert!(matches!(
+            replay(path, deadline, &newer, &[], &clean_head).expect("clean"),
+            BaseMergeability::Clean
+        ));
+        // A replay that cannot read the base is an error, which the caller
+        // reports as waiting_base_mergeability: never Clean.
+        let missing = "1111111111111111111111111111111111111111";
+        assert!(replay(path, deadline, missing, &[], &clean_head).is_err());
     }
 }

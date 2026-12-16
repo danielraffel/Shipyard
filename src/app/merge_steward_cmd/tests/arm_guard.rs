@@ -174,6 +174,9 @@ fn steward_enqueues_a_signed_exact_head_approval() {
 }
 
 #[test]
+/// GitHub's test merge is on an older base, so the steward replays the merge
+/// against the live base. A replay that cannot run (here: no remote) leaves the
+/// head waiting; it is never admitted on GitHub's stale answer.
 fn steward_defers_when_githubs_clean_merge_against_the_base_is_stale() {
     let stale = BASE_PROOF.replacen(
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
