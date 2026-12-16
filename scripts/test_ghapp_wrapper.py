@@ -1923,14 +1923,37 @@ class GhappWrapperTests(unittest.TestCase):
         (self.root / "guards/verdict-session-stamp").write_text(script, encoding="utf-8")
 
     def test_an_ambient_agent_session_does_not_reach_the_fixture(self) -> None:
-        # Every variable the wrapper takes its stamp identity from is one the
-        # fixture clears; the wrapper must name no other.
+        # Run the fixture as it runs inside an agent session: every identity
+        # variable set in the parent environment before setUp. An ordinary
+        # stamped comment must still carry only the fixture's identity; a
+        # leaked SHIPYARD_AGENT_ID or session id would make the wrapper expect
+        # another marker and refuse the write.
+        from unittest import mock
+        ambient = {name: f"ambient-{name.lower()}" for name in AMBIENT_IDENTITY}
+        ambient["SHIPYARD_PROVIDER"] = "claude"
+        self.tearDown()
+        with mock.patch.dict(os.environ, ambient):
+            self.setUp()
+        self.assertFalse(set(AMBIENT_IDENTITY) & set(self.environment))
+        endpoint = "repos/owner/repo/issues/5/comments"
+        source = self.root / "comment.txt"
+        source.write_bytes(b"ordinary note\n")
+        self.write_comment_stamper(endpoint, "ordinary note\n")
+        result = self.run_wrapper("api", endpoint, "-F", f"body=@{source}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("ambient-", self.gh_log.read_text())
+
+    def test_the_cleared_list_matches_the_wrappers_identity_block(self) -> None:
+        # A textual check, not a parser: it collects the bare SHIPYARD_*,
+        # CLAUDE_* and CODEX_* names (comments included) in the wrapper's
+        # identity block and compares them with AMBIENT_IDENTITY, so a name
+        # added there without being cleared here fails. A lookup spelled any
+        # other way is outside what it sees.
         wrapper = self.wrapper.read_text()
         start = wrapper.index("ghapp_identity_session=unattributed")
         block = wrapper[start:wrapper.index("host=\"$(/bin/hostname)\"", start)]
         read = set(re.findall(r"\b(?:SHIPYARD|CLAUDE|CODEX)_[A-Z_]+\b", block))
         self.assertEqual(read, set(AMBIENT_IDENTITY))
-        self.assertFalse(read & set(self.environment))
 
     def test_stamper_cannot_replace_ordinary_comment_text(self) -> None:
         endpoint = "repos/owner/repo/issues/5/comments"
