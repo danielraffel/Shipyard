@@ -94,6 +94,14 @@ Kick a pass by hand only once the checks are green, because the queue skips anyt
 The pass runner lives in fleet-handbook `scripts/pass-runner/` and is installed with its
 `scripts/install-pass-runner.sh`. See `docs/automated-draining.md`.
 
+## Unruled tiebreaks
+
+A `TIEBREAK-REQUEST` on a PR (from the reviewer or the repair lane) waits for the adversary's
+`TIEBREAK-RULING: <id> | <head> | <ruling>`. The steward census lists the ones nothing has answered
+as `unruled_tiebreaks`, and `tools/metrics/stall_classifier.py` reports one older than 2 hours as
+`tiebreak_unruled` in the `stalls=` summary line and the lead relay. Do not push a fix for that id
+while the request is open; work the other ids.
+
 ## A stalled release build stops itself
 
 The macOS release downloads its locked crates in their own retried step
