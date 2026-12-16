@@ -289,6 +289,13 @@ still open is converted to a draft, and the command fails naming the pull
 request URL, so a person can close it by hand. A pull request in that state is
 never left open and ready for review.
 
+The carried-commit check runs only when the pull request is about to be
+created. Against the configured base it refuses a branch that carries an open
+pull request's held or unapproved commits. It also refuses one that carries an
+approved open pull request's commits, unless the author passes
+`--stacked-on <n>` or `--not-stacked`. Opened unstacked, such a branch would
+hold its parent at admission until it was approved too.
+
 ## Preflight refusals happen before any state is written
 
 `ship --pr` runs `run_ship_preflight` before durable ship state mutates, so a
