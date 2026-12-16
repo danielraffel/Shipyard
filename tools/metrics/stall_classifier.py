@@ -20,7 +20,7 @@ from typing import Any
 UTC = dt.timezone.utc
 CLASSES = (
     "quarantine_probe_false_positive", "quarantine_long", "repair_abandoned",
-    "hold_unnoticed", "red_ci_unowned", "hold_loop", "stack_base_merged", "ownerless", "draft_stale",
+    "hold_unnoticed", "red_ci_unowned", "hold_loop", "stack_base_merged", "ownerless", "awaiting_land", "draft_stale",
 )
 THRESHOLD = dt.timedelta(minutes=60)
 QUARANTINE_LONG = dt.timedelta(hours=6)
@@ -93,6 +93,26 @@ def _excluded(row: dict[str, Any]) -> bool:
                or name.lower().startswith("parked/") for name in names)
 
 
+# The steward names who must act next. These actors are systems, not an agent that could
+# claim the PR: CI is running, the steward will land it, or the merge queue holds it.
+SYSTEM_ACTORS = frozenset({"ci", "steward", "nobody"})
+
+
+def _awaiting_land(row: dict[str, Any]) -> bool:
+    """True when the steward says nothing is left for an owner to do but wait for the system.
+
+    A PR on the landing path (checks running, admitted, queued) has no live claim and no
+    recent push because none is needed. Paging the lead for it is noise. A pending
+    `review-verdict` is excluded: that head is still waiting for a review, not for a land.
+    """
+    actor = str((row.get("next_action") or {}).get("actor") or "").lower()
+    if actor not in SYSTEM_ACTORS:
+        return False
+    pending = " ".join([str(row.get("blocked_detail") or ""),
+                        " ".join(map(str, (row.get("decision") or {}).get("contexts") or []))])
+    return "review-verdict" not in pending
+
+
 def _ownerless_state(row: dict[str, Any]) -> str:
     if row.get("draft") or (row.get("blocked_on") or "") == "draft":
         return "draft"
@@ -159,6 +179,9 @@ def classify(rows: list[dict[str, Any]], now: dt.datetime, claims: set[tuple[int
             # A stale draft is a backlog to sweep, not a PR waiting on an owner: it is counted
             # separately and never pages, so `ownerless` keeps meaning a non-draft with no live claim.
             kind, action = "draft_stale", "report"
+        elif ownerless and _awaiting_land(row):
+            # Counted so the backlog stays visible, but never paged: no owner can speed it up.
+            kind, action = "awaiting_land", "report"
         elif ownerless:
             kind, action = "ownerless", "page lead"
         elif quarantine and approve and not blocking and age >= 0:
@@ -182,8 +205,8 @@ def classify(rows: list[dict[str, Any]], now: dt.datetime, claims: set[tuple[int
             "class": kind, "pr": int(row.get("number", 0)), "head": row.get("head_sha"),
             "owner": _owner(row), "since": since.isoformat().replace("+00:00", "Z") if since else None,
             "age_minutes": age, "action": action,
-            "state": _ownerless_state(row) if kind in ("ownerless", "draft_stale") else None,
-            "owner_age_minutes": owner_age if kind in ("ownerless", "draft_stale") else None,
+            "state": _ownerless_state(row) if kind in ("ownerless", "awaiting_land", "draft_stale") else None,
+            "owner_age_minutes": owner_age if kind in ("ownerless", "awaiting_land", "draft_stale") else None,
             "mode": os.environ.get("SHIPYARD_STALL_CLASSIFIER_" + kind.upper(), "shadow").lower(),
         })
     return output
