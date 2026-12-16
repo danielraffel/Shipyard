@@ -273,21 +273,35 @@ mod tests {
         assert!(bodies[2].contains(r#""schema":{"type":"object"}"#));
     }
 
-    #[test]
-    fn fake_openai_server_returns_schema_json() {
+    /// The client timeout for tests that talk to a fake loopback server. A
+    /// loaded CI host can stall a thread for seconds; the production
+    /// timeout (`timeout_ms`, clamped) is not under test here.
+    const FAKE_SERVER_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// A fake OpenAI-compatible server for `requests` connections that reads
+    /// each whole request (`read_request`) before it replies, answering the
+    /// chat request (not the health check) after `delay`.
+    /// Replying after a partial read would close the connection while the
+    /// client is still sending, which the client reads as a failed request.
+    fn fake_openai_server(
+        requests: usize,
+        content: &'static str,
+        delay: Duration,
+    ) -> (String, thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let address = listener.local_addr().expect("address");
-        thread::spawn(move || {
-            for stream in listener.incoming().take(3) {
+        let server = thread::spawn(move || {
+            let mut seen = Vec::new();
+            for stream in listener.incoming().take(requests) {
                 let mut stream = stream.expect("stream");
-                let mut request = [0; 2048];
-                let size = stream.read(&mut request).expect("read");
-                let path = String::from_utf8_lossy(&request[..size]);
-                let body = if path.starts_with("GET /models") {
-                    "{}"
+                let text = read_request(&mut stream);
+                let body = if text.starts_with("GET ") {
+                    "{}".to_owned()
                 } else {
-                    r#"{"choices":[{"message":{"content":"{\"decision\":\"abstain\"}"}}]}"#
+                    thread::sleep(delay);
+                    json!({"choices": [{"message": {"content": content}}]}).to_string()
                 };
+                seen.push(text);
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -295,14 +309,73 @@ mod tests {
                 );
                 stream.write_all(reply.as_bytes()).expect("write");
             }
+            seen
         });
+        (format!("http://{address}/v1"), server)
+    }
+
+    #[test]
+    fn fake_openai_server_returns_schema_json() {
+        let (endpoint, server) = fake_openai_server(2, r#"{"decision":"abstain"}"#, Duration::ZERO);
         let provider = OpenAiProvider {
-            endpoint: format!("http://{address}/v1"),
+            endpoint,
             model: "test".to_owned(),
-            timeout: Duration::from_secs(2),
+            timeout: FAKE_SERVER_TIMEOUT,
         };
         let result = provider.consult("prompt", Some(r#"{"type":"object"}"#));
-        assert_eq!(result.answer["decision"], "abstain");
+        assert_eq!(
+            result.answer["decision"], "abstain",
+            "abstained instead: {:?}",
+            result.reason
+        );
         assert!(result.reason.is_none());
+        let seen = server.join().expect("server");
+        assert!(
+            seen[1].contains(r#""schema":{"type":"object"}"#),
+            "{:?}",
+            seen[1]
+        );
+    }
+
+    #[test]
+    fn a_reply_slower_than_the_old_two_second_timeout_still_answers() {
+        // The flake this guards: a host stalled past the 2 s the test once
+        // allowed read as a failed request (`answer` Null), not an answer.
+        let (endpoint, server) =
+            fake_openai_server(2, r#"{"decision":"abstain"}"#, Duration::from_millis(2100));
+        let provider = OpenAiProvider {
+            endpoint,
+            model: "test".to_owned(),
+            timeout: FAKE_SERVER_TIMEOUT,
+        };
+        let result = provider.consult("prompt", None);
+        assert_eq!(
+            result.answer["decision"], "abstain",
+            "abstained instead: {:?}",
+            result.reason
+        );
+        assert!(result.latency_ms >= 2100, "{} ms", result.latency_ms);
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn a_request_arriving_in_pieces_is_read_whole() {
+        // A single read() can return the headers before the body; the fake
+        // server must not reply until the body is in.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let client = thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(address).expect("connect");
+            stream
+                .write_all(b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 11\r\n\r\n")
+                .expect("headers");
+            stream.flush().expect("flush");
+            thread::sleep(Duration::from_millis(100));
+            stream.write_all(b"hello world").expect("body");
+        });
+        let (mut stream, _) = listener.accept().expect("accept");
+        let text = read_request(&mut stream);
+        client.join().expect("client");
+        assert!(text.ends_with("\r\n\r\nhello world"), "{text:?}");
     }
 }
