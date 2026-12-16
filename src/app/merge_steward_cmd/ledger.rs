@@ -231,20 +231,18 @@ fn publishable(
     let Some(base) = base else {
         return Ok(ours.clone());
     };
+    // The caller holds the write lock, and every writer replaces the ledger
+    // atomically. A reload failure therefore cannot race a valid concurrent
+    // commit; recover the last good in-memory snapshot instead of leaving a
+    // corrupt ledger wedged until an operator repairs it.
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ours.clone());
-        }
-        Err(error) => {
-            return Err(CliFailure::new(
-                1,
-                format!("could not read steward ledger {}: {error}", path.display()),
-            ));
-        }
+        Err(_) => return Ok(ours.clone()),
     };
-    let disk: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|error| CliFailure::new(1, format!("invalid steward ledger: {error}")))?;
+    let disk: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(disk) => disk,
+        Err(_) => return Ok(ours.clone()),
+    };
     let mut merged = super::ledger_merge::merge(&base, ours, &disk);
     // Entries from both passes are in write order; put them in time order
     // (`at` is RFC 3339 from one clock format) so the cap drops the oldest.

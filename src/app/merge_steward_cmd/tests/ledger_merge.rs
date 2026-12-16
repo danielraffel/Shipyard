@@ -134,7 +134,7 @@ fn the_saved_file_has_no_new_fields() {
 }
 
 #[test]
-fn a_failed_reload_leaves_the_existing_file_untouched() {
+fn a_failed_reload_recovers_from_the_held_ledger() {
     let temp = tempfile::tempdir().expect("temp");
     let path = ledger_in(&temp);
     let _scoped = enable_scoped_saves(&path);
@@ -143,13 +143,13 @@ fn a_failed_reload_leaves_the_existing_file_untouched() {
     save_ledger(&path, &seed).expect("seed");
     let mut loaded = load_ledger(&path).expect("load");
     fs::write(&path, b"{not valid json").expect("corrupt");
-    let before = fs::read(&path).expect("read corrupted ledger");
     loaded
         .wake_records
         .insert("new".to_owned(), "v2".to_owned());
-    let error = save_ledger(&path, &loaded).expect_err("corrupt reload must fail");
-    assert!(error.message.contains("invalid steward ledger"));
-    assert_eq!(fs::read(&path).expect("read after failed save"), before);
+    save_ledger(&path, &loaded).expect("recover corrupted ledger");
+    let recovered = load_ledger(&path).expect("read recovered ledger");
+    assert_eq!(recovered.wake_records.get("keep"), Some(&"v".to_owned()));
+    assert_eq!(recovered.wake_records.get("new"), Some(&"v2".to_owned()));
 }
 
 /// Outside a scoped pass a save writes the ledger exactly as it always did:
