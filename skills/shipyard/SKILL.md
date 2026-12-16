@@ -7409,3 +7409,7 @@ does not create a recurring launchd failure.
 # Test-cache result store and `test record`
 
 `shipyard test record <unit> --result pass|fail --attempts N --context branch|merge-group|pull-request` files one `shipyard-test-result/v1` record under `keys/<digest>/` in the store, keyed by the same digest `test explain` prints. The record carries a derived `flaky` flag (more than one attempt), the commit, `tree_clean` and `fork`, because a later judge decides reuse from those fields and never from the file's age or name. A unit that must run has no key and records nothing. The store is append-only; `--prune-days` removes only old records. Nothing reads the store to skip work yet. Details: `docs/test-cache.md`.
+
+# Test-cache trust judge and `test plan`
+
+`shipyard test plan` judges each unit's recorded results with `test_cache::trust::judge`: only a single-attempt pass from a clean tree, outside forks and pull-request runs, whose commit is an ancestor of `origin/main` and is under 24 hours old, counts. Flaky or conflicting history under one key refuses reuse. The command is shadow only (`decision` is always `run`); a class set to `enforce` is reported as `withheld`. Details: `docs/test-cache.md`.

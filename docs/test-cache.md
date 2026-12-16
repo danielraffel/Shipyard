@@ -64,3 +64,15 @@ another key or carries unknown fields is skipped and counted.
   bytes that are in no commit.
 - The store files and lists records. It decides nothing about reuse: a later
   stage judges a record from its fields, and never from where it was found.
+
+## Trust judge and `test plan`
+
+`shipyard test plan --units <json> --store <dir>` reads the result store and reports, per unit, whether a recorded result could have been reused. It is shadow only: every entry has `decision: "run"`, and nothing is skipped. A unit can be marked `would_skip` only when the newest record for its key:
+
+- passed on a single attempt, with no flaky or conflicting record under the same key;
+- was filed from a clean tree, outside a fork and outside a pull-request run;
+- names a commit that is an ancestor of `origin/main`;
+- is no older than `--max-age-hours` (default 24) and is not dated more than five minutes ahead.
+
+Otherwise the entry carries the first refusal reason (`no-record`, `divergent-outcomes`, `flaky`, `failed`, `dirty-tree`, `fork`, `pull-request`, `not-landed`, `expired`, `future-dated`). A unit may declare a `class` (declared under `[classes.<name>]` with `mode = 'shadow'` or `'enforce'`) and `never_skip = true`. An enforce class is reported as `enforcement: "withheld"` because this command never enforces.
+
