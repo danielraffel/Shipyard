@@ -110,3 +110,11 @@ fn prune_removes_old_records_and_files_that_are_not_records() {
     assert_eq!(store.prune(at(23)).unwrap(), 1);
     assert!(!dir.path().join("keys").join(KEY).exists());
 }
+
+#[test]
+fn directory_entries_that_cannot_be_read_are_counted_not_dropped() {
+    let entries: Vec<std::io::Result<u8>> =
+        vec![Ok(1), Err(std::io::Error::other("unreadable")), Ok(2)];
+    let (usable, broken) = super::split_entries(entries.into_iter());
+    assert_eq!((usable, broken), (vec![1, 2], 1));
+}

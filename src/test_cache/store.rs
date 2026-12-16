@@ -182,8 +182,14 @@ impl LocalStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(format!("cannot list the result store: {error}")),
         };
+        let (dirs, broken) = split_entries(dirs);
+        if broken > 0 {
+            return Err(format!(
+                "cannot list the result store: {broken} directory entries could not be read"
+            ));
+        }
         let mut keys: Vec<String> = dirs
-            .flatten()
+            .into_iter()
             .filter_map(|dir| dir.file_name().to_str().map(str::to_owned))
             .filter(|name| is_hex(name, 64))
             .collect();
@@ -273,15 +279,16 @@ impl LocalStore {
             }
             Err(error) => return Err(format!("cannot read {}: {error}", dir.display())),
         };
+        let (entries, broken) = split_entries(entries);
         let mut files: Vec<_> = entries
-            .flatten()
+            .into_iter()
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
             .map(|entry| entry.path())
             .collect();
         files.sort();
         let skipped = files.len().saturating_sub(cap);
         let mut listing = Listing {
-            unreadable: skipped,
+            unreadable: skipped + broken,
             ..Listing::default()
         };
         for path in files.into_iter().skip(skipped) {
@@ -293,6 +300,20 @@ impl LocalStore {
         listing.records.sort_by_key(|record| record.recorded_at);
         Ok(listing)
     }
+}
+
+/// Directory entries that could be read, and how many could not. A scan that
+/// drops the second number would report an incomplete store as whole.
+fn split_entries<T>(entries: impl Iterator<Item = std::io::Result<T>>) -> (Vec<T>, usize) {
+    let mut usable = Vec::new();
+    let mut broken = 0;
+    for entry in entries {
+        match entry {
+            Ok(entry) => usable.push(entry),
+            Err(_) => broken += 1,
+        }
+    }
+    (usable, broken)
 }
 
 fn read_record(path: &Path, key: &str) -> Option<Record> {

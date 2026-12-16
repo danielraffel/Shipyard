@@ -128,11 +128,21 @@ fn record(args: &TestRecordArgs, cwd: &Path) -> Result<Value, String> {
     }))
 }
 
+/// The oldest result a command may count. Bounded so the conversion to a
+/// duration and to a timestamp cannot overflow.
+fn max_age(hours: u64) -> Result<std::time::Duration, String> {
+    const LIMIT_HOURS: u64 = 24 * 365 * 10;
+    if hours > LIMIT_HOURS {
+        return Err(format!("--max-age-hours must be at most {LIMIT_HOURS}"));
+    }
+    Ok(std::time::Duration::from_hours(hours))
+}
+
 /// What the trust judge would have done to every run already in the store.
 fn backtest(args: &TestBacktestArgs, cwd: &Path) -> Result<Value, String> {
     let store = LocalStore::new(cwd.join(&args.store));
     let landed = ProtectedBranch::open(cwd)?;
-    let max_age = std::time::Duration::from_hours(args.max_age_hours);
+    let max_age = max_age(args.max_age_hours)?;
     let (mut tally, mut keys, mut unreadable) = (Tally::default(), 0, 0);
     for key in store.keys()? {
         let listing = store.all_records(&key)?;
@@ -250,7 +260,7 @@ fn plan(args: &TestPlanArgs, cwd: &Path) -> Result<Value, String> {
     let store = LocalStore::new(cwd.join(&args.store));
     let landed = ProtectedBranch::open(&root)?;
     let now = chrono::Utc::now();
-    let max_age = std::time::Duration::from_hours(args.max_age_hours);
+    let max_age = max_age(args.max_age_hours)?;
     let mut units = Vec::new();
     for unit in &config.units {
         if !args.only.is_empty() && !args.only.contains(&unit.id) {
@@ -737,5 +747,23 @@ mod tests {
         assert_eq!(report["pooled_across_classes"], true);
         assert!(report["basis"].as_str().unwrap().contains("present-day"));
         assert!(report["failure_population"].get("met").is_none());
+    }
+
+    #[test]
+    fn an_absurd_max_age_is_a_cli_error_not_a_panic() {
+        let (_dir, root) = repo("", "");
+        let args = TestBacktestArgs {
+            store: "store".into(),
+            max_age_hours: u64::MAX,
+        };
+        let error = backtest(&args, &root).unwrap_err();
+        assert!(error.contains("--max-age-hours"), "{error}");
+        let mut plan_args = plan_args();
+        plan_args.max_age_hours = u64::MAX;
+        assert!(
+            plan(&plan_args, &root)
+                .unwrap_err()
+                .contains("--max-age-hours")
+        );
     }
 }

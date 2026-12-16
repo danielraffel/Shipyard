@@ -84,6 +84,6 @@ The report gives `failed_keyed`, `would_skip_failed`, `recall`, and, only when n
 
 - every record is judged against present-day `origin/main`, pinned at the reported `protected_tip`, not the branch as it stood then;
 - counts pool every key and class and do not apply `never_skip`;
-- `complete` is false when any file in the store could not be read.
+- `complete` is false when any file or directory entry in the store could not be read. Replay selects its history window from parsed records and `test plan` selects it from files, so the two can differ only when unreadable files exist, which is exactly when `complete` is false.
 
 So the command withholds graduation (`graduation: "withheld"`) and prints the 30-failure figure only as a `reference`. If git cannot answer an ancestry question, or the protected ref is missing, the command fails instead of reporting no history. The control sample, positive control and nightly are separate conditions.

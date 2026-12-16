@@ -76,15 +76,15 @@ pub(crate) fn replay(records: &[Record], max_age: Duration, landed: &impl Landed
     ordered.sort_by_key(|record| record.recorded_at);
     let mut tally = Tally::default();
     for current in &ordered {
-        let earlier: Vec<Record> = ordered
+        // Production reads only the newest records per key; replay the same
+        // window, chosen before anything is cloned.
+        let end = ordered.partition_point(|record| record.recorded_at < current.recorded_at);
+        let earlier: Vec<Record> = ordered[end.saturating_sub(MAX_RECORDS_PER_KEY)..end]
             .iter()
-            .filter(|record| record.recorded_at < current.recorded_at)
             .map(|record| (*record).clone())
             .collect();
-        // Production reads only the newest records per key; replay the same window.
-        let earlier = &earlier[earlier.len().saturating_sub(MAX_RECORDS_PER_KEY)..];
         let reusable = matches!(
-            judge(earlier, current.recorded_at, max_age, landed),
+            judge(&earlier, current.recorded_at, max_age, landed),
             Verdict::Reuse(_)
         );
         tally.records += 1;
