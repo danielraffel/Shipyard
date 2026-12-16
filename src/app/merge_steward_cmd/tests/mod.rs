@@ -262,6 +262,7 @@ mod arm_guard;
 mod autonomy;
 #[cfg(unix)]
 mod base_poison;
+mod billing_blocked;
 mod blocked_on;
 #[cfg(unix)]
 mod capacity;
