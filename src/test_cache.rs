@@ -8,6 +8,8 @@ use crate::changed_surface::executable_reuse::{isolated_python, plain_relative_p
 use crate::dependency::sha256_hex;
 
 pub(crate) mod inputs;
+pub(crate) mod store;
+pub(crate) mod trust;
 
 pub(crate) const CONFIG_PATH: &str = ".shipyard/test.toml";
 const CONFIG_SCHEMA: &str = "shipyard-test-config/v1";
@@ -22,6 +24,25 @@ pub(crate) struct TestConfig {
     pub derivation_paths: Vec<String>,
     #[serde(default)]
     pub platform_probe: Vec<String>,
+    /// Rollout state per unit class. A class that is not declared is `shadow`.
+    #[serde(default)]
+    pub classes: BTreeMap<String, ClassConfig>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Mode {
+    /// Report what a plan would skip; skip nothing.
+    #[default]
+    Shadow,
+    /// Skipping is requested. This build still withholds it.
+    Enforce,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClassConfig {
+    pub mode: Mode,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,6 +64,11 @@ pub(crate) struct TestUnit {
     platform: BTreeMap<String, String>,
     pub cacheable: bool,
     pub cacheable_reason: Option<String>,
+    /// The rollout class this unit belongs to (`classes.<name>`).
+    pub class: Option<String>,
+    /// Never skipped whatever a store holds (timing, performance, GPU, network).
+    #[serde(default)]
+    pub never_skip: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -182,6 +208,13 @@ impl TestConfig {
                     .is_none_or(|reason| reason.trim().is_empty())
             {
                 return Err(format!("unit {:?} needs cacheable_reason", unit.id));
+            }
+            if unit
+                .class
+                .as_ref()
+                .is_some_and(|class| !config.classes.contains_key(class))
+            {
+                return Err(format!("unit {:?} names an undeclared class", unit.id));
             }
             if unit
                 .environment

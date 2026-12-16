@@ -40,3 +40,39 @@ does not prove hermeticity. This command leaves execution, environment and
 verdicts untouched. The store contract maps action digests to results and
 content digests to bytes. The key is REAPI-shaped. Wire compatibility
 requires real `ActionResult` protobufs.
+
+## Result store and `record`
+
+`shipyard test record UNIT --units units.json --store DIR --result pass|fail
+--context merge-group|branch|pull-request [--attempts N] [--fork] [--duration S]`
+files what one run produced, under the unit's action-key digest. It uses the
+same protected-base policy and key as `explain`, so a unit that must run (a
+changed policy, `cacheable = false`) files nothing and the output says why.
+`record` never skips or changes a test.
+
+Each record (`shipyard-test-result/v1`) holds the key, unit, outcome,
+attempts, the producing commit (`HEAD`), the context, `fork`, `tree_clean`,
+the time and the duration. The store keeps one file per record at
+`DIR/keys/<digest>/<time>-<record digest>.json`, written to a temporary name
+and renamed into place. A file that does not parse, is too large, names
+another key or carries unknown fields is skipped and counted.
+
+- More than one attempt stores `flaky = true`. The flag is derived from
+  `attempts`, and a record whose flag disagrees is refused.
+- `tree_clean` is false when `git status` shows any modified, staged or
+  untracked file. Keys hash working-tree bytes, so an unclean tree could key
+  bytes that are in no commit.
+- The store files and lists records. It decides nothing about reuse: a later
+  stage judges a record from its fields, and never from where it was found.
+
+## Trust judge and `test plan`
+
+`shipyard test plan --units <json> --store <dir>` reads the result store and reports, per unit, whether a recorded result could have been reused. It is shadow only: every entry has `decision: "run"`, and nothing is skipped. A unit can be marked `would_skip` only when the newest record for its key:
+
+- passed on a single attempt, with no flaky or conflicting record under the same key;
+- was filed from a clean tree, outside a fork and outside a pull-request run;
+- names a commit that is an ancestor of `origin/main`;
+- is no older than `--max-age-hours` (default 24) and is not dated more than five minutes ahead.
+
+Otherwise the entry carries the first refusal reason (`no-record`, `divergent-outcomes`, `flaky`, `failed`, `dirty-tree`, `fork`, `pull-request`, `not-landed`, `expired`, `future-dated`). A unit may declare a `class` (declared under `[classes.<name>]` with `mode = 'shadow'` or `'enforce'`) and `never_skip = true`. An enforce class is reported as `enforcement: "withheld"` because this command never enforces.
+

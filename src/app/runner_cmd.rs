@@ -522,7 +522,7 @@ fn runner_command_with_actions<W: Write>(
                 clones,
                 heal,
             },
-            actions.prepare_queue_guard_command(),
+            |repo| actions.prepare_queue_guard_command(repo),
             json,
             stdout,
         ),

@@ -1932,8 +1932,15 @@ impl GitHubActions {
             .map_err(|error| GitHubError::new(format!("failed to prepare gh command: {error}")))
     }
 
-    pub(crate) fn prepare_queue_guard_command(&self) -> Result<std::process::Command, String> {
-        self.prepare_gh_command(&[])
+    /// The `gh` command the bundled queue-arm guard runs under, with its token
+    /// resolved for `repo`. The caller's working directory is not a source of
+    /// that repository: the steward tick runs from a directory with no GitHub
+    /// remote, where a `token_command` placeholder has nothing to resolve from.
+    pub(crate) fn prepare_queue_guard_command(
+        &self,
+        repo: &str,
+    ) -> Result<std::process::Command, String> {
+        self.prepare_gh_command(&["api".to_owned(), format!("repos/{repo}")])
             .map_err(|error| format!("failed to prepare gh command: {error}"))
     }
 
@@ -2901,6 +2908,64 @@ cache_ttl_seconds = 300
         assert_eq!(target(&["api", "repos/o/r", "--repo", "o/other"]), None);
         assert_eq!(target(&["api", "repos/o"]), None);
         assert_eq!(target(&["auth", "status"]), None);
+    }
+
+    /// The steward tick runs `steward-invariants` from a directory with no
+    /// GitHub remote: the carry preflight's command must take its token from
+    /// a fleet repository, not from that directory.
+    #[cfg(unix)]
+    #[test]
+    fn the_queue_guard_command_resolves_its_token_from_a_fleet_repo_not_the_cwd() {
+        let temp = TempDir::new().expect("tempdir");
+        let cwd = temp.path().join("launchd-cwd");
+        std::fs::create_dir(&cwd).expect("cwd");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&cwd)
+                .status()
+                .expect("git")
+                .success()
+        );
+        let helper = temp.path().join("token-helper");
+        write_executable(
+            &helper,
+            r#"#!/bin/sh
+printf '{"token":"ghs_for_%s","expires_at":"2099-01-01T00:00:00Z"}' "$(printf '%s' "$1" | tr / _)"
+"#,
+        );
+        let config = LoadedConfig {
+            data: format!(
+                "[github.auth]\nsource = \"command\"\ntoken_command = [\"{}\", \"{{repo_slug}}\"]\n",
+                helper.display()
+            )
+            .parse()
+            .expect("config"),
+            global_dir: Path::new("/tmp/shipyard-global").to_path_buf(),
+            project_dir: None,
+            local_dir: None,
+            local_overlay_source: LocalOverlaySource::None,
+        };
+        let gh = temp.path().join("gh");
+        write_executable(&gh, "#!/bin/sh\nprintf '{}'\n");
+        let client =
+            super::GitHubActions::from_loaded_config(&cwd, &config).with_gh_binary_for_tests(&gh);
+        let error = client
+            .prepare_gh_command(&[])
+            .expect_err("a directory with no GitHub remote names no repository");
+        assert!(
+            error.to_string().contains("requires remote.origin.url"),
+            "{error}"
+        );
+        let command = client
+            .prepare_queue_guard_command("o/fleet")
+            .expect("the token resolves from the fleet repository");
+        let token = command
+            .get_envs()
+            .find(|(name, _)| *name == "GH_TOKEN")
+            .and_then(|(_, value)| value)
+            .expect("GH_TOKEN");
+        assert_eq!(token, "ghs_for_o_fleet");
     }
 
     #[cfg(unix)]

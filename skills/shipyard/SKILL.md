@@ -104,8 +104,9 @@ the guard records diagnostics (process tree, `lsof`, `sample`, last output,
 keychain state) and then kills cargo; once the guard exits, the next workflow
 step uploads them as a `release-build-diagnostics-*` artifact. With
 `RELEASE_HEAL_CANCEL_STALLED=true`, `release-heal.yml` also cancels and re-runs
-a run whose current step is far past its usual time. Read that artifact first
-when a release build hangs.
+a run whose current step is far past its usual time, and cancels (without a re-run) a
+stalled older tag's run that keeps a newer release pending behind the `release` group.
+Read that artifact first when a release build hangs.
 
 ## A blocked release messages the lead
 
@@ -1595,6 +1596,11 @@ time, and last push time when repository activity proves it. Use
 `claims_read` to distinguish unread comments from a successful read with
 an empty `live_claims` list.
 
+A row dated from its head push (a draft, a head with no check yet) reads the
+head's committer date once: the answer is fixed by the sha, so the pass caches
+it under `steward-read-cache/` beside the ledger. See the
+[merge-steward reference](references/merge-steward.md#what-a-pass-costs-github-api_calls).
+
 When a pass exits 1 but a repository's `errors` is empty, read that
 repository's `exit_reasons`: one entry per cause (`repo_errors:N`,
 `pr_errors:#A,#B` for pull-request refusals such as an unapproved carried
@@ -2512,6 +2518,9 @@ when nothing executable is found. `shipyard runner steward-invariants` reports
 a `carry_env` row that runs the bundled guard's `--self-test carry-env`
 preflight, so a steward whose gh cannot reach the credential mirror shows up as
 a failed invariant instead of a silent refusal on every pass.
+The probe resolves its `token_command` placeholder from the first repository in
+the fleet list, never from the working directory: the tick runs from a directory
+with no GitHub remote, where the placeholder has nothing to resolve from.
 
 Machine-global `token_command[0]` must name the stable public `ghapp`
 trampoline, not a path inside `auth-generations`. To repair a v0.137-era direct
@@ -4462,6 +4471,12 @@ and push; dispatching the workflow is not offered.
   and `next_action` (`actor: ci`, `stop: false`) begins "Not blocked": take
   other work, do not push, do not stop. Dwell limits treat it like
   `required_pending`.
+- **A job GitHub refused to start for billing is the owner's blocker.** When a
+  failed required check run carries "The job was not started because recent
+  account payments have failed or your spending limit needs to be increased",
+  `blocked_on` is `ci_billing_blocked:<contexts>` (`actor: owner`, stop), not
+  `required_pending`. Do not push, re-run or wait on the reviewer: the owner
+  clears the Actions billing limit, then the failed run is re-run.
 - **Labels.** `owner-decision`, `superseded` and `PARKED/<platform>` PRs are not
   exempt: they should never be queued, so on positive evidence they are
   dequeued like any other. Those three labels and the deliberate holds in
@@ -7385,3 +7400,11 @@ with a finite exponential backoff. Authentication helper timeouts count as
 transport failures only when the helper reports a timeout. Empty merge-receipt
 stores produce an `empty` health record and a zero exit, so a fresh producer
 does not create a recurring launchd failure.
+
+# Test-cache result store and `test record`
+
+`shipyard test record <unit> --result pass|fail --attempts N --context branch|merge-group|pull-request` files one `shipyard-test-result/v1` record under `keys/<digest>/` in the store, keyed by the same digest `test explain` prints. The record carries a derived `flaky` flag (more than one attempt), the commit, `tree_clean` and `fork`, because a later judge decides reuse from those fields and never from the file's age or name. A unit that must run has no key and records nothing. The store is append-only; `--prune-days` removes only old records. Nothing reads the store to skip work yet. Details: `docs/test-cache.md`.
+
+# Test-cache trust judge and `test plan`
+
+`shipyard test plan` judges each unit's recorded results with `test_cache::trust::judge`: only a single-attempt pass from a clean tree, outside forks and pull-request runs, whose commit is an ancestor of `origin/main` and is under 24 hours old, counts. Flaky or conflicting history under one key refuses reuse. The command is shadow only (`decision` is always `run`); a class set to `enforce` is reported as `withheld`. Details: `docs/test-cache.md`.
