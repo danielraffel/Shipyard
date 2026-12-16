@@ -1107,7 +1107,12 @@ grammar has one parser, `src/work_claim.rs`, used by the relay and `shipyard
 advance` too. `repair-claim-taken:` comments get the `ghapp` session stamp.
 All issue and pull-request comments written through `ghapp`, including claim
 and repair comments, also carry a hidden `shipyard-identity` marker naming the
-agent, session, host and provider. A stamp failure refuses the write. Agent
+agent, session, host and provider. A stamp failure refuses the write. The
+host comes from the system; the wrapper reads the session, agent and provider
+from `SHIPYARD_STAMP_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, the `CODEX_*`
+session ids, `SHIPYARD_AGENT_ID` and `SHIPYARD_PROVIDER`, so a test
+that runs it inside an agent session must clear them (`AMBIENT_IDENTITY` in
+`scripts/test_ghapp_wrapper.py`) or it stamps that session instead of its fixture. Agent
 commits receive the same fields in an `Agent-Identity:` trailer from the
 installed commit hook. A claim refusal prints the claimant marker text from
 the comment, labelled unverified (REST timestamps cannot rule out an edit in
@@ -7431,6 +7436,8 @@ removes only records that are stopped or orphaned, or that carry no status.
 # Optional local model: `shipyard consult`
 
 `shipyard consult --use <name> --prompt ...` asks an OpenAI-compatible endpoint for advisory JSON. A use is on only when `[local_model.uses]` sets it to `shadow`; any other value, including a typo, is off. The endpoint must be a plain `http://` loopback address, so a repository config cannot send prompts off the machine. Every failure abstains with a logged reason, and the answer never gates, merges, retries or posts. Details: `docs/local-model.md`.
+
+Testing it: a fake loopback server must read each whole request before it replies (`read_request` in `src/local_model.rs`); replying after one `read()` can close the connection while the client is still sending, which the client reports as a failed request and abstains. Tests that use `fake_openai_server` give the client `FAKE_SERVER_TIMEOUT` (30 s), not a production-sized timeout, so a stalled CI host does not read as an abstain.
 
 # The failure breaker counts a signatureless step per pull request
 
