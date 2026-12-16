@@ -1142,12 +1142,18 @@ pull request only if it is open at that head, or the verified merge-group
 entries holding it at that head; no target is `NothingToJudge`, an unbound
 one `TargetsUnresolved`, never `success`. The verdict App whose HOLD history
 counts comes from the default branch's `[auto_merge] review_verdict_app`
-only. It gathers every HOLD record (each comment payload of this repository
-naming this head, the status history, the carry source, the queue members
-ahead) before any refusal picks the description, so a held head always gets
-the `a HOLD naming head` marker. `run` calls it; a new poster of the status
+only. It gathers every HOLD record bound to this head (each comment payload
+of this repository naming it, its status history, a live counted HOLD from
+any pull request sharing it, its own approvals' carry sources) before any
+refusal or group-only reason picks the description, so a held head always
+gets the `a HOLD naming head` marker. Another queue member's history or carry
+source fails the group only (`held_member`) and is never written to this
+head. A payload whose repository is not a readable `OWNER/REPO` is refused.
+The App leg counts its post only when GitHub answers with the configured
+App's bot as the creator. `run` calls `evaluate`; a new poster of the status
 calls it too rather than repeating any of it. Tests: `HostCallerParity`,
-which drives it under hostile host settings and compares it with `run`.
+which drives it under hostile host settings and compares it with `run`, and
+`HoldRecordsStayBound`.
 
 ## An approval counts only for the base it was given against
 

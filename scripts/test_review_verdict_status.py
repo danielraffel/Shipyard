@@ -1366,6 +1366,13 @@ class TamperedVerdicts(unittest.TestCase):
             "#!/bin/sh\n"
             'if [ "$GH_TOKEN" = broken-app-token ]; then echo "HTTP 401 Bad credentials" >&2; '
             "exit 1; fi\n"
+            # An App post answers with the App that posted it.
+            'case "$GH_TOKEN" in good-app-token) bot="fleet-verdict[bot]";; '
+            'other-app-token) bot="someone-else[bot]";; *) bot="";; esac\n'
+            'if [ -n "$bot" ]; then ' f'{fake} "$@" >/dev/null || exit 1; '
+            'printf \'{"state":"posted","creator":{"login":"%s"}}\\n\' "$bot"; exit 0; fi\n'
+            'case "$*" in *statuses/*) [ -n "$FAIL_ACTIONS_WRITE" ] && '
+            '{ echo "HTTP 500" >&2; exit 1; };; esac\n'
             f'exec {fake} "$@"\n', encoding="utf-8")
         wrapper.chmod(0o755)
         return wrapper
@@ -1420,6 +1427,20 @@ class TamperedVerdicts(unittest.TestCase):
                          REVIEW_VERDICT_APP_ID="123", REVIEW_VERDICT_APP_TOKEN="good-app-token")
         self.assertEqual(good.returncode, 0, good.stderr)
         self.assertEqual(len(self.statuses()), 2)
+        self.assertIn("posted the same status as the verdict App", good.stdout)
+        # 2271-r1-f2: a valid token of another App posts, but as an App the
+        # history reader ignores: never counted, so a refusal fails the job,
+        # and an Actions write that also fails leaves it failed, not passed.
+        for actions_write_fails in (False, True):
+            self.install(held)
+            other = self.post(held, event=plain_comment_event(),
+                              GHAPP_REAL_GH=str(self.app_gh(self.root / "gh")),
+                              REVIEW_VERDICT_APP_ID="123", REVIEW_VERDICT_APP_TOKEN="other-app-token",
+                              FAIL_ACTIONS_WRITE="1" if actions_write_fails else "")
+            with self.subTest(actions_write_fails=actions_write_fails):
+                self.assertNotEqual(other.returncode, 0, other.stdout + other.stderr)
+                self.assertEqual(other.stdout.count("not counted as posted"), 2, other.stdout)
+                self.assertNotIn("posted the same status as the verdict App", other.stdout)
 
 
 class CarryFromAHeldHead(unittest.TestCase):
@@ -1499,6 +1520,103 @@ class CarryFromAHeldHead(unittest.TestCase):
         allowed, message = self.guard_gate({self.H: "2026-11-24T01:00:00Z"})
         self.assertFalse(allowed, message)
         self.assertIn("never carries", message)
+
+
+class HoldRecordsStayBound(unittest.TestCase):
+    """Every HOLD record is bound to the head it names: a live HOLD on the
+    head is its durable marker whatever else refuses it, and another queue
+    member's records never become this head's."""
+
+    H, M, SOURCE, QUEUE = HEAD, "9" * 40, "8" * 40, "c" * 40
+
+    def setUp(self) -> None:
+        CarryFromAHeldHead.setUp(self)  # type: ignore[arg-type]
+
+    def posted(self, targets: list[tuple[int, str]], decisions: dict[int, Any],
+               held: dict[str, str], event_name: str = "pull_request_target",
+               number: int = 784) -> tuple[list[str], dict[str, str]]:
+        from unittest import mock
+        posted: list[list[str]] = []
+        pull = {"state": "open", "head": {"sha": self.H}, "user": {"login": "author"},
+                "base": {"ref": "main", "repo": {"default_branch": "main"}}}
+
+        def real_gh(arguments: list[str]) -> Any:
+            if "/statuses/" in " ".join(arguments):
+                posted.append(arguments)
+                return {}
+            return pull
+
+        self.guard.run_real_gh = real_gh
+        event = ({"merge_group": {"head_sha": self.QUEUE}} if event_name == "merge_group"
+                 else {"pull_request": {"number": number}})
+        with mock.patch.object(self.status, "load_guard", return_value=self.guard), \
+                mock.patch.object(self.status, "event_target", return_value=(number, None)), \
+                mock.patch.object(self.status, "review_targets", return_value=(targets, number)), \
+                mock.patch.object(self.status, "decide",
+                                  side_effect=lambda g, r, n, h: decisions[n]), \
+                mock.patch.object(self.status, "refresh_head_check"), \
+                mock.patch.object(self.status, "verdict_app_bot", return_value=None), \
+                mock.patch.object(self.status, "held_in_history",
+                                  side_effect=lambda guard, repo, head, *_: held.get(head)):
+            self.status.run(event_name, event, REPO, None)
+        return [a for call in posted for a in call if a.startswith("description=")], held
+
+    def hold(self, head: str) -> Any:
+        return self.status.Decision(
+            False, f"PR #1: a HOLD naming head {head[:12]} makes it un-approvable (x)", None, ())
+
+    def test_a_live_hold_outranks_another_pull_requests_refusal(self) -> None:
+        # 2271-r1-f3: #785 shares the head with a live HOLD; #784 (the event's
+        # pull request) is refused for its base. The posted description must
+        # be the HOLD marker, so the history keeps it after the comment goes.
+        wrong_base = self.status.Decision(False, "PR #784: targets release, not main",
+                                          "wrong_base", ())
+        described, _ = self.posted([(784, self.H), (785, self.H)],
+                                   {784: wrong_base, 785: self.hold(self.H)}, {})
+        self.assertEqual(len(described), 1)
+        self.assertTrue(described[0].startswith(f"description=a HOLD naming head {self.H[:12]}"),
+                        described)
+
+    def test_a_queue_members_history_never_replaces_the_heads_live_hold(self) -> None:
+        # 2271-r1-f3: #10 ahead in the group has a HOLD in its history; #784's
+        # own live HOLD must still be what is posted on #784's head.
+        described, _ = self.posted([(10, self.M), (784, self.H)],
+                                   {10: self.hold(self.M), 784: self.hold(self.H)},
+                                   {self.M: f"a HOLD naming head {self.M[:12]}"}, "merge_group")
+        self.assertEqual(len(described), 1)
+        self.assertTrue(described[0].startswith(f"description=a HOLD naming head {self.H[:12]}"),
+                        described)
+
+    def test_a_members_carry_source_hold_stays_with_the_group(self) -> None:
+        # 2271-r2-f1: #10's approval is carried from a held head. The group
+        # fails, but nothing is written to #784's head, which outlives it.
+        carried = self.status.Decision(True, "PR #10: carried", None, (), self.SOURCE)
+        approved = self.status.Decision(True, "PR #784: approved", None, ())
+        described, _ = self.posted([(10, self.M), (784, self.H)], {10: carried, 784: approved},
+                                   {self.SOURCE: f"a HOLD naming head {self.SOURCE[:12]}"},
+                                   "merge_group")
+        self.assertEqual(described, [], "no status on the head for another member's carry")
+        described, _ = self.posted([(10, self.M), (784, self.H)], {10: carried, 784: approved},
+                                   {}, "merge_group")
+        self.assertEqual(described, [], "control: an unheld group posts nothing on the head")
+        # Its own carry source still holds this head, and is written to it.
+        mine = self.status.Decision(True, "PR #784: carried", None, (), self.SOURCE)
+        described, _ = self.posted([(10, self.M), (784, self.H)], {10: approved, 784: mine},
+                                   {self.SOURCE: f"a HOLD naming head {self.SOURCE[:12]}"},
+                                   "merge_group")
+        self.assertTrue(described and described[0].startswith(
+            f"description=a HOLD naming head {self.H[:12]}'s approval is carried"), described)
+
+    def test_a_malformed_repository_identity_is_refused_not_foreign(self) -> None:
+        # 2271-r2-f1: a payload whose repository cannot be read may be the
+        # only record of a deleted HOLD.
+        for name in ("octo/", "/handbook", "octo/handbook/extra", " octo/handbook",
+                     "octo handbook/x", "octo/hand book"):
+            payload = {"repository": {"full_name": name}, "action": "deleted"}
+            with self.subTest(name=name), self.assertRaises(self.guard.GuardError):
+                self.status.removed_holds(self.guard, REPO, self.H, payload)
+        self.assertEqual(self.status.removed_holds(
+            self.guard, REPO, self.H, {"repository": {"full_name": "other/repo"}}), [])
 
 
 class RollupMemberEdit(unittest.TestCase):

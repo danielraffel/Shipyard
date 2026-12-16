@@ -117,6 +117,8 @@ RECEIPT_REFUSAL = "reviewer claim receipt refused"
 # head's first 12 characters (the guard's own HOLD message, cut by
 # ``describe``). A later run reads it back from the head's status history.
 HOLD_PREFIX = "a HOLD naming head "
+# ``OWNER/REPO`` as GitHub spells it; anything else is unreadable, not foreign.
+REPO_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_.-]{1,100}")
 # The creator GitHub records on a status posted with a workflow's token.
 ACTIONS_BOT = "github-actions[bot]"
 # The dedicated verdict App's leg (see post_as_app). The id and bot login are
@@ -612,8 +614,8 @@ def removed_holds(guard: ModuleType, repo: str, head: str,
     HOLD": it may be the only record of a deleted HOLD."""
     repository = payload.get("repository") if isinstance(payload, dict) else None
     name = repository.get("full_name") if isinstance(repository, dict) else None
-    if not isinstance(name, str) or "/" not in name:
-        raise guard.GuardError("a comment event names no repository")
+    if not isinstance(name, str) or REPO_NAME.fullmatch(name) is None:
+        raise guard.GuardError(f"a comment event names no readable repository ({name!r})")
     if name.lower() != repo.lower():
         return []
     try:
@@ -653,14 +655,23 @@ def status_creators(app_bot: str | None) -> frozenset[str]:
 
 
 def held_member(guard: ModuleType, repo: str, targets: list[tuple[int, str]],
-                head: str, creators: frozenset[str] = frozenset({ACTIONS_BOT})) -> str | None:
+                head: str, creators: frozenset[str] = frozenset({ACTIONS_BOT}),
+                decisions: list[tuple[int, Decision]] = ()) -> str | None:
     """The first merge-group member other than the one at ``head`` whose head
-    this job once failed for a HOLD (see ``held_in_history``), if any."""
+    this job once failed for a HOLD (see ``held_in_history``), or whose
+    approval is carried from such a head, if any. A group-only reason: it
+    never names ``head``, so it is not written to ``head``'s history."""
+    carried = {n: d.carried_from for n, d in decisions if d.carried_from}
     for member, member_head in targets:
         if member_head != head:
             held = held_in_history(guard, repo, member_head, creators)
             if held is not None:
                 return f"queued PR #{member} stays held: {held}"
+            source = carried.get(member)
+            held = held_in_history(guard, repo, source, creators) if source else None
+            if held is not None:
+                return (f"queued PR #{member}'s approval is carried from held head "
+                        f"{source[:12]}: {held}")
     return None
 
 
@@ -708,7 +719,7 @@ def held_in_history(guard: ModuleType, repo: str, head: str,
     return None
 
 
-def post_as_app(arguments: list[str]) -> bool:
+def post_as_app(arguments: list[str], app_bot: str | None) -> bool:
     """Post the same status as the dedicated verdict App; whether it posted
     (``True`` too when no App is configured).
 
@@ -738,6 +749,16 @@ def post_as_app(arguments: list[str]) -> bool:
         tail = completed.stderr.replace(token, "***").strip()[-200:]
         print(f"::warning title=review-verdict App leg::the App post failed "
               f"(exit {completed.returncode}): {tail}")
+        return False
+    # The token must be the App the default branch names: a status any other
+    # App posts is one the next judgement's history reader ignores.
+    try:
+        creator = json.loads(completed.stdout).get("creator", {}).get("login")
+    except (ValueError, AttributeError):
+        creator = None
+    if not isinstance(creator, str) or app_bot is None or creator.lower() != app_bot:
+        print(f"::warning title=review-verdict App leg::the App token posted as {creator!r}, "
+              f"not the default branch's {VERDICT_APP_KEY} {app_bot!r}; not counted as posted")
         return False
     print("review-verdict: posted the same status as the verdict App")
     return True
@@ -966,9 +987,19 @@ def _evaluate(guard: ModuleType, request: Request) -> Judgement:
             break
     if held is None:
         held = held_in_history(guard, repo, head, creators)
+    # A live counted HOLD on this head, from any pull request sharing it,
+    # describes the head before any other refusal or a group-only reason, so
+    # its status history keeps it after the comment is gone.
+    marker = f"{HOLD_PREFIX}{head[:12]}".lower()
+    own = [d for n, d in decisions if dict(targets).get(n) == head]
+    if held is None:
+        held = next((describe(False, d.message) for d in own if not d.allowed
+                     and describe(False, d.message).lower().startswith(marker)), None)
     # A held head's approval never carries: with the HOLD comment deleted, a
-    # merge of the base would otherwise carry it to this head.
-    for source in sorted({d.carried_from for _, d in decisions if d.carried_from}):
+    # merge of the base would otherwise carry it to this head. Only this
+    # head's own approvals: another queue member's carry source is that
+    # member's, a group-only reason (``held_member``).
+    for source in sorted({d.carried_from for d in own if d.carried_from}):
         if held is not None:
             break
         source_held = held_in_history(guard, repo, source, creators)
@@ -979,7 +1010,7 @@ def _evaluate(guard: ModuleType, request: Request) -> Judgement:
     # A queue commit carries every member ahead of the matched one, so a
     # HOLD deleted from any of them still holds the whole group.
     if held is None and request.merge_group is not None:
-        held = held_member(guard, repo, targets, head, creators)
+        held = held_member(guard, repo, targets, head, creators, decisions)
     refused = [(n, d) for n, d in decisions if not d.allowed]
     allowed = not refused
     # Waiting is not failing: pending only when every refusal is "no counted
@@ -1090,7 +1121,8 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
             print(f"review-verdict: PR #{n}: {verdict}: {d.message}")
         print(f"review-verdict: {state} for the merge group; no status posted on {head}")
         return 0 if allowed else 1
-    app_posted = post_as_app(arguments) or (state != "success" and post_as_app(arguments))
+    app_posted = (post_as_app(arguments, verdict.app_bot)
+                  or (state != "success" and post_as_app(arguments, verdict.app_bot)))
     guard.run_real_gh(arguments)
     for n, d in decisions:
         verdict = "allowed" if d.allowed else "awaiting" if d.awaiting else "refused"
