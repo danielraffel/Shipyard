@@ -218,30 +218,24 @@ fn acquire_write_lock(
 /// What to write: the ledger as this process holds it, laid over what is on
 /// disk now when the process loaded the ledger (so another pass's entries
 /// survive), or the ledger as held when it did not load one.
-fn publishable(
-    path: &Path,
-    ledger: &StewardLedger,
-    ours: &serde_json::Value,
-) -> Result<serde_json::Value, CliFailure> {
+fn publishable(path: &Path, ledger: &StewardLedger, ours: &serde_json::Value) -> serde_json::Value {
     let base = ledger
         .baseline
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let Some(base) = base else {
-        return Ok(ours.clone());
+        return ours.clone();
     };
     // The caller holds the write lock, and every writer replaces the ledger
     // atomically. A reload failure therefore cannot race a valid concurrent
     // commit; recover the last good in-memory snapshot instead of leaving a
     // corrupt ledger wedged until an operator repairs it.
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(_) => return Ok(ours.clone()),
+    let Ok(raw) = fs::read_to_string(path) else {
+        return ours.clone();
     };
-    let disk: serde_json::Value = match serde_json::from_str(&raw) {
-        Ok(disk) => disk,
-        Err(_) => return Ok(ours.clone()),
+    let Ok(disk) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return ours.clone();
     };
     let mut merged = super::ledger_merge::merge(&base, ours, &disk);
     // Entries from both passes are in write order; put them in time order
@@ -264,7 +258,7 @@ fn publishable(
             audit.drain(..audit.len() - AUDIT_CAP);
         }
     }
-    Ok(merged)
+    merged
 }
 
 fn write_ledger(
@@ -295,7 +289,7 @@ fn write_ledger(
         let ours = serde_json::to_value(ledger).map_err(encode)?;
         let lock = acquire_write_lock(path, lock_wait)?;
         let payload =
-            serde_json::to_vec_pretty(&publishable(path, ledger, &ours)?).map_err(encode)?;
+            serde_json::to_vec_pretty(&publishable(path, ledger, &ours)).map_err(encode)?;
         (payload, Some(ours), Some(lock))
     } else {
         (
