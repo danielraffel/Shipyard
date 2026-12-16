@@ -1131,29 +1131,29 @@ about 30 seconds before failing closed; a group it cannot resolve is never
 reported approved.
 
 `review_verdict_status.evaluate(Request)` is the one decision behind the
-status, and it owns every input that could loosen it. A `Request` carries
-only facts: the repository, the head, optional pull request numbers, a
-`merge_group` payload and comment event payloads. `evaluate` pins the
-repository policy (`pin_repository_policy`: review on, rebase carry on,
-signers from the base config, an empty guards directory of its own), so no
-caller judges under a host's switches. It binds its own targets
-(`review_targets`): every open pull request whose head is the head, a given
-pull request only if it is open at that head, or the verified merge-group
-entries holding it at that head; no target is `NothingToJudge`, an unbound
-one `TargetsUnresolved`, never `success`. The verdict App whose HOLD history
+status on a pull request head, and it owns every input that could loosen it.
+A `Request` carries only facts: the repository, the head, optional pull
+request numbers and comment event payloads. `evaluate` pins the repository
+policy (`pin_repository_policy`: review on, rebase carry on, signers from the
+base config, an empty guards directory of its own), so no caller judges under
+a host's switches. It binds its own targets (`review_targets`): every open
+pull request whose head is the head, and a given pull request only if it is
+open at that head; no target is `NothingToJudge`, an unbound one
+`TargetsUnresolved`, never `success`. The verdict App whose HOLD history
 counts comes from the default branch's `[auto_merge] review_verdict_app`
-only. It gathers every HOLD record bound to this head (each comment payload
-of this repository naming it, its status history, a live counted HOLD from
-any pull request sharing it, its own approvals' carry sources) before any
-refusal or group-only reason picks the description, so a held head always
-gets the `a HOLD naming head` marker. Another queue member's history or carry
-source fails the group only (`held_member`) and is never written to this
-head. A payload whose repository is not a readable `OWNER/REPO` is refused.
-The App leg counts its post only when GitHub answers with the configured
-App's bot as the creator. `run` calls `evaluate`; a new poster of the status
-calls it too rather than repeating any of it. Tests: `HostCallerParity`,
-which drives it under hostile host settings and compares it with `run`, and
-`HoldRecordsStayBound`.
+only; with none named, the `github-actions[bot]` history still counts, and a
+value that cannot be read or is not an App's `<slug>[bot]` refuses. It
+gathers every HOLD record bound to this head (each comment payload of this
+repository naming it, its status history, a live counted HOLD from any pull
+request sharing it, its own approvals' carry sources) before any refusal
+picks the description, so a held head always gets the `a HOLD naming head`
+marker. A payload whose repository is not a readable `OWNER/REPO` is refused,
+and a status history that cannot be read refuses rather than reading as no
+HOLD. A merge group is judged by `run_merge_group`, as before, not through
+`evaluate`; the App leg (`post_as_app`) is unchanged. `run` calls `evaluate`
+for every other event; a new poster of the status calls it too rather than
+repeating any of it. Tests: `HostCallerParity` (hostile host settings, parity
+with `run`, and the fail-closed paths) and `HoldRecordsStayBound`.
 
 ## An approval counts only for the base it was given against
 

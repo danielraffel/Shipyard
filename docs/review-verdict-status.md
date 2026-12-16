@@ -232,8 +232,7 @@ sets only `GH_TOKEN`, so the job posts as GitHub Actions alone and the App
 leg is inactive. The planned workflow adds a token mint step with
 `continue-on-error: true` and gives the poster step `REVIEW_VERDICT_APP_ID`
 and `REVIEW_VERDICT_APP_TOKEN`; until then the script's App leg runs only
-where those variables are set by hand. The App leg posts nothing, and exits
-1, while the default branch's config names no `review_verdict_app`.
+where those variables are set by hand.
 
 The steward maps a commit status to the App that posted it by its creator.
 GitHub Actions maps always. The verdict App maps only when the steward host's

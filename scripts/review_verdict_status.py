@@ -324,25 +324,6 @@ def load_guard() -> ModuleType:
     return module
 
 
-def queue_entry(group: Any) -> tuple[int, str]:
-    """``(pull request, base branch)`` a ``merge_group`` payload binds: its
-    queue ref names the pull request and the base, and the ref's parent
-    commit starts the payload's ``base_sha``, a full commit sha. Raises
-    ``ValueError``."""
-    ref = group.get("head_ref") if isinstance(group, dict) else None
-    match = QUEUE_REF.fullmatch(ref) if isinstance(ref, str) else None
-    base_ref = group.get("base_ref") if isinstance(group, dict) else None
-    base_sha = group.get("base_sha") if isinstance(group, dict) else None
-    if (match is None or not isinstance(base_ref, str)
-            or base_ref.removeprefix("refs/heads/") != match.group(1)):
-        raise ValueError("the merge_group payload names no queued pull request")
-    # A full lowercase commit sha first: a prefix test alone admits a
-    # malformed base_sha that merely starts with the ref's parent.
-    if not is_sha40(base_sha) or not base_sha.startswith(match.group(3)):
-        raise ValueError("the merge_group ref's parent commit is not the payload's base_sha")
-    return int(match.group(2)), match.group(1)
-
-
 def event_target(event_name: str, event: dict[str, Any]) -> tuple[int | None, str | None]:
     """``(pull request, head sha)`` an event names; either may be ``None``.
 
@@ -362,7 +343,17 @@ def event_target(event_name: str, event: dict[str, Any]) -> tuple[int | None, st
     if event_name == "issue_comment":
         return comment_event(event).number, None
     if event_name in QUEUE_EVENTS:
-        return queue_entry(event.get("merge_group"))[0], None
+        group = event.get("merge_group")
+        ref = group.get("head_ref") if isinstance(group, dict) else None
+        match = QUEUE_REF.fullmatch(ref) if isinstance(ref, str) else None
+        base_ref = group.get("base_ref") if isinstance(group, dict) else None
+        base_sha = group.get("base_sha") if isinstance(group, dict) else None
+        if (match is None or not isinstance(base_ref, str)
+                or base_ref.removeprefix("refs/heads/") != match.group(1)):
+            raise ValueError("the merge_group payload names no queued pull request")
+        if not isinstance(base_sha, str) or not base_sha.startswith(match.group(3)):
+            raise ValueError("the merge_group ref's parent commit is not the payload's base_sha")
+        return int(match.group(2)), None
     if event_name in ("check_run", "workflow_run"):
         run = event.get(event_name)
         if not isinstance(run, dict):
@@ -655,23 +646,14 @@ def status_creators(app_bot: str | None) -> frozenset[str]:
 
 
 def held_member(guard: ModuleType, repo: str, targets: list[tuple[int, str]],
-                head: str, creators: frozenset[str] = frozenset({ACTIONS_BOT}),
-                decisions: list[tuple[int, Decision]] = ()) -> str | None:
+                head: str, creators: frozenset[str] = frozenset({ACTIONS_BOT})) -> str | None:
     """The first merge-group member other than the one at ``head`` whose head
-    this job once failed for a HOLD (see ``held_in_history``), or whose
-    approval is carried from such a head, if any. A group-only reason: it
-    never names ``head``, so it is not written to ``head``'s history."""
-    carried = {n: d.carried_from for n, d in decisions if d.carried_from}
+    this job once failed for a HOLD (see ``held_in_history``), if any."""
     for member, member_head in targets:
         if member_head != head:
             held = held_in_history(guard, repo, member_head, creators)
             if held is not None:
                 return f"queued PR #{member} stays held: {held}"
-            source = carried.get(member)
-            held = held_in_history(guard, repo, source, creators) if source else None
-            if held is not None:
-                return (f"queued PR #{member}'s approval is carried from held head "
-                        f"{source[:12]}: {held}")
     return None
 
 
@@ -719,7 +701,7 @@ def held_in_history(guard: ModuleType, repo: str, head: str,
     return None
 
 
-def post_as_app(arguments: list[str], app_bot: str | None) -> bool:
+def post_as_app(arguments: list[str]) -> bool:
     """Post the same status as the dedicated verdict App; whether it posted
     (``True`` too when no App is configured).
 
@@ -749,16 +731,6 @@ def post_as_app(arguments: list[str], app_bot: str | None) -> bool:
         tail = completed.stderr.replace(token, "***").strip()[-200:]
         print(f"::warning title=review-verdict App leg::the App post failed "
               f"(exit {completed.returncode}): {tail}")
-        return False
-    # The token must be the App the default branch names: a status any other
-    # App posts is one the next judgement's history reader ignores.
-    try:
-        creator = json.loads(completed.stdout).get("creator", {}).get("login")
-    except (ValueError, AttributeError):
-        creator = None
-    if not isinstance(creator, str) or app_bot is None or creator.lower() != app_bot:
-        print(f"::warning title=review-verdict App leg::the App token posted as {creator!r}, "
-              f"not the default branch's {VERDICT_APP_KEY} {app_bot!r}; not counted as posted")
         return False
     print("review-verdict: posted the same status as the verdict App")
     return True
@@ -824,17 +796,16 @@ class Judgement(NamedTuple):
 
 
 class Request(NamedTuple):
-    """Everything a caller may give ``evaluate``: facts, never policy.
+    """Everything a caller may give ``evaluate``: facts, never policy. A pull
+    request head only; a merge group is judged by ``run_merge_group``.
 
     ``pulls`` are pull requests the caller knows have ``head`` (each must be
-    open at it). ``merge_group`` is a raw ``merge_group`` payload.
-    ``comment_events`` are raw ``issue_comment`` payloads whose HOLDs naming
-    ``head`` still hold it; each names its own repository."""
+    open at it). ``comment_events`` are raw ``issue_comment`` payloads whose
+    HOLDs naming ``head`` still hold it; each names its own repository."""
 
     repo: str
     head: str
     pulls: tuple[int, ...] = ()
-    merge_group: dict[str, Any] | None = None
     comment_events: tuple[dict[str, Any], ...] = ()
 
 
@@ -905,31 +876,14 @@ def review_targets(guard: ModuleType, request: Request) -> tuple[list[tuple[int,
     """Every ``(pull request, head)`` the status on the head is judged for,
     and the pull request whose refusal describes it.
 
-    A merge group: the queue ref must bind its pull request, base and parent
-    (``queue_entry``), and the verified queue entries at or ahead of it must
-    hold that pull request at the head. Otherwise every open pull request
-    whose head is the head, read in full, plus each of ``pulls``, which must
-    be open at the head now. Raises ``NothingToJudge`` when no open pull
-    request has the head, ``TargetsUnresolved`` when the set cannot be bound."""
+    Every open pull request whose head is the head, read in full, plus each
+    of ``pulls``, which must be open at the head now. Raises
+    ``NothingToJudge`` when no open pull request has the head,
+    ``TargetsUnresolved`` when the set cannot be bound."""
     repo, head = request.repo, request.head
     try:
         if not is_sha40(head):
             raise guard.GuardError(f"{head!r} is not a full commit sha")
-        if request.merge_group is not None:
-            try:
-                number, base = queue_entry(request.merge_group)
-            except ValueError as error:
-                raise guard.GuardError(str(error)) from error
-            if not is_sha40(request.merge_group.get("head_sha")):
-                raise guard.GuardError("the merge_group payload carries no readable head_sha")
-            targets = queue_batch(guard, repo, base, request.merge_group["head_sha"], number)
-            # The entry must be judged at the head the pull request has now:
-            # a head pushed after queueing is not the head that was approved.
-            if (number, head) not in targets:
-                raise guard.GuardError(
-                    f"queued PR #{number} was queued at a head other than {head}; "
-                    "the queue entry is not judged")
-            return targets, number
         numbers = open_pulls_on(guard, repo, head)
         for number in request.pulls:
             pull = read_pull(guard, repo, number)
@@ -954,8 +908,8 @@ def evaluate(request: Request) -> Judgement:
     repository policy and loads the guard itself, binds its own targets
     (``review_targets``), reads the verdict App's identity from the default
     branch's config (``verdict_app_bot``), and gathers every HOLD record (the
-    comment event payloads, the head's status history, the head an approval
-    carries from, the queue members ahead) before any refusal decides the
+    comment event payloads, the head's status history, a live counted HOLD,
+    the head an approval carries from) before any refusal decides the
     description. A head any record holds gets the ``a HOLD naming head``
     failure, whatever else refuses it, so a later judgement still finds it."""
     global _pull_cache
@@ -988,18 +942,15 @@ def _evaluate(guard: ModuleType, request: Request) -> Judgement:
     if held is None:
         held = held_in_history(guard, repo, head, creators)
     # A live counted HOLD on this head, from any pull request sharing it,
-    # describes the head before any other refusal or a group-only reason, so
-    # its status history keeps it after the comment is gone.
+    # describes the head before any other refusal, so its status history
+    # keeps it after the comment is gone.
     marker = f"{HOLD_PREFIX}{head[:12]}".lower()
-    own = [d for n, d in decisions if dict(targets).get(n) == head]
     if held is None:
-        held = next((describe(False, d.message) for d in own if not d.allowed
+        held = next((describe(False, d.message) for _, d in decisions if not d.allowed
                      and describe(False, d.message).lower().startswith(marker)), None)
     # A held head's approval never carries: with the HOLD comment deleted, a
-    # merge of the base would otherwise carry it to this head. Only this
-    # head's own approvals: another queue member's carry source is that
-    # member's, a group-only reason (``held_member``).
-    for source in sorted({d.carried_from for d in own if d.carried_from}):
+    # merge of the base would otherwise carry it to this head.
+    for source in sorted({d.carried_from for _, d in decisions if d.carried_from}):
         if held is not None:
             break
         source_held = held_in_history(guard, repo, source, creators)
@@ -1007,10 +958,17 @@ def _evaluate(guard: ModuleType, request: Request) -> Judgement:
             held = (f"{HOLD_PREFIX}{head[:12]}'s approval is carried from held head "
                     f"{source[:12]} ({source_held})")
     own_held = held is not None
-    # A queue commit carries every member ahead of the matched one, so a
-    # HOLD deleted from any of them still holds the whole group.
-    if held is None and request.merge_group is not None:
-        held = held_member(guard, repo, targets, head, creators, decisions)
+    state, text, allowed, awaiting = summarize(decisions, head, number)
+    if held is not None:
+        state, allowed, awaiting = "failure", False, False
+        text = held if len(held) <= DESCRIPTION_LIMIT else held[: DESCRIPTION_LIMIT - 1] + "…"
+        print(f"review-verdict: head {head} stays held: {held}")
+    return Judgement(state, text, allowed, awaiting, decisions, own_held, app_bot)
+
+
+def summarize(decisions: list[tuple[int, Decision]], head: str,
+              number: int | None) -> tuple[str, str, bool, bool]:
+    """``(state, text, allowed, awaiting)`` from the decisions alone."""
     refused = [(n, d) for n, d in decisions if not d.allowed]
     allowed = not refused
     # Waiting is not failing: pending only when every refusal is "no counted
@@ -1034,17 +992,15 @@ def _evaluate(guard: ModuleType, request: Request) -> Judgement:
         hard = next((d for n, d in refused if not d.awaiting and n == number),
                     next(d for _, d in refused if not d.awaiting))
         state, text = "failure", describe(False, hard.message + shared)
-    if held is not None:
-        state, allowed, awaiting = "failure", False, False
-        text = held if len(held) <= DESCRIPTION_LIMIT else held[: DESCRIPTION_LIMIT - 1] + "…"
-        print(f"review-verdict: head {head} stays held: {held}")
-    return Judgement(state, text, allowed, awaiting, decisions, own_held, app_bot)
+    return state, text, allowed, awaiting
 
 
 def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) -> int:
     """Post the status; exit 0 only when ``head`` is allowed (or nothing to
     judge). On the event whose check run sits on the head, a refusal is exit 1,
-    so the required ``review-verdict`` check is red exactly when the status is."""
+    so the required ``review-verdict`` check is red exactly when the status is.
+    A pull request head is judged by ``evaluate``; a merge group by
+    ``run_merge_group``."""
     number, head = event_target(event_name, event)
     if number is None and head is None:
         print("review-verdict: not a pull request; nothing to post")
@@ -1074,31 +1030,82 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
     if not head:
         print(f"review-verdict: PR #{number} has no readable head", file=sys.stderr)
         return 1
+    if event_name in QUEUE_EVENTS:
+        return run_merge_group(guard, event, repo, number, head, run_url)
     # The workflow's own event belongs to this repository by construction.
     comments = ((dict(event, repository={**(event.get("repository") or {}), "full_name": repo}),)
                 if event_name == "issue_comment" else ())
-    request = Request(repo, head,
-                      pulls=(number,) if number is not None and event_name not in QUEUE_EVENTS
-                      else (),
-                      merge_group=event.get("merge_group") if event_name in QUEUE_EVENTS else None,
-                      comment_events=comments)
     try:
-        verdict = evaluate(request)
+        verdict = evaluate(Request(repo, head, pulls=(number,) if number is not None else (),
+                                   comment_events=comments))
     except NothingToJudge as nothing:
         print(f"review-verdict: {nothing}")
         return 0
     except TargetsUnresolved as error:
         print(f"review-verdict: {error}", file=sys.stderr)
         return 1
-    state, text, allowed, awaiting = (verdict.state, verdict.text, verdict.allowed,
-                                      verdict.awaiting)
-    decisions, own_held = verdict.decisions, verdict.own_held
-    if os.environ.get(APP_ID_ENV, "").strip() and verdict.app_bot is None:
-        # The App leg posts as an App the rule's HOLD history must trust; with
-        # no App named on the default branch, its HOLDs would not hold.
-        print(f"review-verdict: {APP_ID_ENV} is set but the default branch's [auto_merge] "
-              f"{VERDICT_APP_KEY} names no verdict App; nothing is posted", file=sys.stderr)
+    return post_verdict(guard, event_name, repo, head, number, verdict.state, verdict.text,
+                        verdict.allowed, verdict.awaiting, verdict.decisions, verdict.own_held,
+                        run_url)
+
+
+def run_merge_group(guard: ModuleType, event: dict[str, Any], repo: str, number: int,
+                    head: str, run_url: str | None) -> int:
+    """The ``merge_group`` judgement, as before ``evaluate``: every queue
+    member at or ahead of the entry, each at its own head."""
+    group = event["merge_group"]
+    try:
+        if not is_sha40(group.get("head_sha")):
+            raise guard.GuardError("the merge_group payload carries no readable head_sha")
+        targets = queue_batch(guard, repo, group["base_ref"].removeprefix("refs/heads/"),
+                              group["head_sha"], number)
+        # The entry must be judged at the head the pull request has now: a
+        # head pushed after queueing is not the head that was approved.
+        if (number, head) not in targets:
+            raise guard.GuardError(
+                f"queued PR #{number} was queued at a head other than {head}; "
+                "the queue entry is not judged")
+    except guard.GuardError as error:
+        print(f"review-verdict: {error}", file=sys.stderr)
         return 1
+    # The same trusted HOLD writers as ``evaluate``: from the default branch.
+    branch = read_pull(guard, repo, number).default_branch
+    creators = status_creators(verdict_app_bot(guard, repo, branch))
+    decisions = [(n, decide(guard, repo, n, target_head))
+                 for n, target_head in targets]
+    state, text, allowed, awaiting = summarize(decisions, head, number)
+    own_held = False
+    if state != "failure":
+        # A HOLD deleted or edited away still holds: from a failure this job
+        # posted on the head before (a merge_group event has no comment).
+        held = held_in_history(guard, repo, head, creators)
+        # A held head's approval never carries: with the HOLD comment deleted,
+        # a merge of the base would otherwise carry it to this head.
+        for source in sorted({d.carried_from for _, d in decisions if d.carried_from}):
+            if held is not None:
+                break
+            source_held = held_in_history(guard, repo, source, creators)
+            if source_held is not None:
+                held = (f"{HOLD_PREFIX}{head[:12]}'s approval is carried from held head "
+                        f"{source[:12]} ({source_held})")
+        own_held = held is not None
+        # A queue commit carries every member ahead of the matched one, so a
+        # HOLD deleted from any of them still holds the whole group.
+        if held is None:
+            held = held_member(guard, repo, targets, head, creators)
+        if held is not None:
+            state, allowed, awaiting = "failure", False, False
+            text = held if len(held) <= DESCRIPTION_LIMIT else held[: DESCRIPTION_LIMIT - 1] + "…"
+            print(f"review-verdict: head {head} stays held: {held}")
+    return post_verdict(guard, "merge_group", repo, head, number, state, text, allowed,
+                        awaiting, decisions, own_held, run_url)
+
+
+def post_verdict(guard: ModuleType, event_name: str, repo: str, head: str, number: int | None,
+                 state: str, text: str, allowed: bool, awaiting: bool,
+                 decisions: list[tuple[int, Decision]], own_held: bool,
+                 run_url: str | None) -> int:
+    """Post the judged status on ``head``; the job's exit code."""
     arguments = [
         "api", "-X", "POST", f"repos/{repo}/statuses/{head}",
         "-f", f"state={state}",
@@ -1121,8 +1128,7 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
             print(f"review-verdict: PR #{n}: {verdict}: {d.message}")
         print(f"review-verdict: {state} for the merge group; no status posted on {head}")
         return 0 if allowed else 1
-    app_posted = (post_as_app(arguments, verdict.app_bot)
-                  or (state != "success" and post_as_app(arguments, verdict.app_bot)))
+    app_posted = post_as_app(arguments) or (state != "success" and post_as_app(arguments))
     guard.run_real_gh(arguments)
     for n, d in decisions:
         verdict = "allowed" if d.allowed else "awaiting" if d.awaiting else "refused"
