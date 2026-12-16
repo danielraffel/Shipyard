@@ -1086,7 +1086,11 @@ grammar has one parser, `src/work_claim.rs`, used by the relay and `shipyard
 advance` too. `repair-claim-taken:` comments get the `ghapp` session stamp.
 All issue and pull-request comments written through `ghapp`, including claim
 and repair comments, also carry a hidden `shipyard-identity` marker naming the
-agent, session, host and provider. A stamp failure refuses the write. Agent
+agent, session, host and provider. A stamp failure refuses the write. The
+wrapper reads those from `SHIPYARD_STAMP_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`,
+the `CODEX_*` session ids, `SHIPYARD_AGENT_ID` and `SHIPYARD_PROVIDER`, so a test
+that runs it inside an agent session must clear them (`AMBIENT_IDENTITY` in
+`scripts/test_ghapp_wrapper.py`) or it stamps that session instead of its fixture. Agent
 commits receive the same fields in an `Agent-Identity:` trailer from the
 installed commit hook. A claim refusal prints the claimant marker text from
 the comment, labelled unverified (REST timestamps cannot rule out an edit in
