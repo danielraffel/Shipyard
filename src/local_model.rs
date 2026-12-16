@@ -340,7 +340,8 @@ mod tests {
     #[test]
     fn a_reply_slower_than_the_old_two_second_timeout_still_answers() {
         // The flake this guards: a host stalled past the 2 s the test once
-        // allowed read as a failed request (`answer` Null), not an answer.
+        // allowed read as a failed request: an abstention (`answer` is
+        // `{"abstain": true, "reason": ...}`), not the model's answer.
         let (endpoint, server) =
             fake_openai_server(2, r#"{"decision":"abstain"}"#, Duration::from_millis(2100));
         let provider = OpenAiProvider {
@@ -360,22 +361,36 @@ mod tests {
 
     #[test]
     fn a_request_arriving_in_pieces_is_read_whole() {
-        // A single read() can return the headers before the body; the fake
-        // server must not reply until the body is in.
-        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
-        let address = listener.local_addr().expect("address");
-        let client = thread::spawn(move || {
-            let mut stream = std::net::TcpStream::connect(address).expect("connect");
-            stream
-                .write_all(b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 11\r\n\r\n")
-                .expect("headers");
+        // A single read() can return the headers before the body, and a body
+        // larger than one read buffer arrives over several reads; the fake
+        // server must not reply until all of it is in.
+        let (endpoint, server) = fake_openai_server(1, "{}", Duration::ZERO);
+        let address = endpoint
+            .trim_start_matches("http://")
+            .trim_end_matches("/v1")
+            .to_owned();
+        let body = "x".repeat(8192);
+        let mut stream = std::net::TcpStream::connect(address).expect("connect");
+        write!(
+            stream,
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .expect("headers");
+        stream.flush().expect("flush");
+        for piece in body.as_bytes().chunks(3000) {
+            thread::sleep(Duration::from_millis(50));
+            stream.write_all(piece).expect("body");
             stream.flush().expect("flush");
-            thread::sleep(Duration::from_millis(100));
-            stream.write_all(b"hello world").expect("body");
-        });
-        let (mut stream, _) = listener.accept().expect("accept");
-        let text = read_request(&mut stream);
-        client.join().expect("client");
-        assert!(text.ends_with("\r\n\r\nhello world"), "{text:?}");
+        }
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).expect("reply");
+        assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply:?}");
+        let seen = server.join().expect("server");
+        assert!(
+            seen[0].ends_with(&format!("\r\n\r\n{body}")),
+            "read {} bytes",
+            seen[0].len()
+        );
     }
 }
