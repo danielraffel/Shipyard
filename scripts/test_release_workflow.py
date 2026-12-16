@@ -70,6 +70,22 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("    permissions:\n      contents: read\n", live)
         self.assertNotIn("write", live.split("steps:", 1)[0])
 
+    def test_only_the_macos_health_check_leg_is_non_gating(self) -> None:
+        text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        build = text.split("\n  build:\n", 1)[1].split("\n  # Release gate:", 1)[0]
+        # The leg uploads nothing; the signing job builds the shipped DMG itself.
+        self.assertIn("macOS release artifacts are intentionally not uploaded", build)
+        self.assertIn("--build-only", text.split("  sign-and-upload-macos:", 1)[1])
+        # Only that leg may fail without failing `build`, and it is time-bounded.
+        self.assertIn("continue-on-error: ${{ matrix.package_target == 'macos-arm64' }}", build)
+        self.assertIn("timeout-minutes: ${{ matrix.package_target == 'macos-arm64' && 60 || 360 }}", build)
+        self.assertEqual(build.count("continue-on-error"), 1 + build.count("continue-on-error: true"))
+        # Control: the release gate still requires `build` to succeed, and the
+        # live smoke and the release job stay fail-closed.
+        release = text.split("  release:\n", 1)[1].split("\n  sign-and-upload-macos:", 1)[0]
+        self.assertIn('if [[ "$BUILD_RESULT" != success || "$LIVE_SMOKE_RESULT" != success ]]', release)
+        self.assertNotIn("continue-on-error", text.split("  live-smoke:", 1)[1].split("\n  release:", 1)[0])
+
     def test_macos_publication_retries_with_the_release_gate(self) -> None:
         text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         signing = text.split("  sign-and-upload-macos:\n", 1)[1]
