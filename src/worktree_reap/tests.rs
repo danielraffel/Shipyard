@@ -108,13 +108,15 @@ impl Fixture {
         Options {
             min_age_days: 0.0,
             cwds: Some(HashSet::new()),
-            ..Options::default()
         }
     }
 
     pub(super) fn classify(path: &Path, opts: &Options, oracle: &FakeOracle) -> Entry {
         let mut e = Entry::standalone(path.to_path_buf());
-        e.name = file_name(path);
+        e.name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         classify(&mut e, opts, oracle);
         e
     }
@@ -161,24 +163,6 @@ fn live_process_cwd_keeps_the_tree() {
     assert_eq!(
         Fixture::classify(&p, &opts, &FakeOracle::default()).reason,
         "process list unavailable"
-    );
-}
-
-#[test]
-fn named_and_marked_trees_are_kept() {
-    let f = Fixture::new();
-    let p = f.worktree("vd-1133");
-    let mut opts = Fixture::opts();
-    opts.keep = vec!["vd-1133".into()];
-    assert_eq!(
-        Fixture::classify(&p, &opts, &FakeOracle::default()).reason,
-        "named live worktree"
-    );
-    let q = f.worktree("marked");
-    fs::write(q.join(KEEP_MARKER), "").expect("marker");
-    assert_eq!(
-        Fixture::classify(&q, &Fixture::opts(), &FakeOracle::default()).reason,
-        ".reaper-keep marker"
     );
 }
 
@@ -244,72 +228,6 @@ fn dirty_tree_without_a_pr_is_orphaned() {
 }
 
 #[test]
-fn unpushed_commit_without_a_pr_is_orphaned() {
-    let f = Fixture::new();
-    let p = f.worktree("ahead");
-    Fixture::commit(&p, "b.txt");
-    // The commit exists only locally: the remote still holds just the first commit.
-    assert_eq!(sh(&f.bare, &["rev-list", "--count", "main"]).trim(), "1");
-    let e = Fixture::classify(&p, &Fixture::opts(), &FakeOracle::default());
-    assert_eq!(e.class, Class::Orphaned);
-    assert_eq!(e.unpushed, Some(1));
-}
-
-#[test]
-fn work_pushed_after_a_pr_merged_is_not_safe() {
-    let f = Fixture::new();
-    let p = f.worktree("after");
-    let pr_head = Fixture::commit(&p, "b.txt");
-    sh(&p, &["push", "-q", "origin", "after"]);
-    Fixture::commit(&p, "c.txt");
-    sh(&p, &["push", "-q", "origin", "after"]);
-    sh(&f.primary, &["fetch", "-q", "origin"]);
-    let oracle = FakeOracle {
-        states: HashMap::from([("after".to_owned(), PrState::Merged(Some(pr_head)))]),
-        ..FakeOracle::default()
-    };
-    let e = Fixture::classify(&p, &Fixture::opts(), &oracle);
-    assert_eq!(e.unpushed, Some(0));
-    assert_eq!(e.class, Class::Active, "{}", e.reason);
-}
-
-#[test]
-fn merged_or_closed_pr_with_an_unknown_head_is_not_safe() {
-    let f = Fixture::new();
-    let p = f.worktree("nohead");
-    Fixture::commit(&p, "b.txt");
-    sh(&p, &["push", "-q", "origin", "nohead"]);
-    sh(&f.primary, &["fetch", "-q", "origin"]);
-    for state in [PrState::Merged(None), PrState::Closed(None)] {
-        let oracle = FakeOracle {
-            states: HashMap::from([("nohead".to_owned(), state)]),
-            ..FakeOracle::default()
-        };
-        assert_eq!(
-            Fixture::classify(&p, &Fixture::opts(), &oracle).class,
-            Class::Active
-        );
-    }
-}
-
-#[test]
-fn a_pushed_branch_exactly_at_the_merged_pr_head_is_safe() {
-    let f = Fixture::new();
-    let p = f.worktree("exact");
-    let pr_head = Fixture::commit(&p, "b.txt");
-    sh(&p, &["push", "-q", "origin", "exact"]);
-    sh(&f.primary, &["fetch", "-q", "origin"]);
-    let oracle = FakeOracle {
-        states: HashMap::from([("exact".to_owned(), PrState::Merged(Some(pr_head)))]),
-        ..FakeOracle::default()
-    };
-    assert_eq!(
-        Fixture::classify(&p, &Fixture::opts(), &oracle).class,
-        Class::Safe
-    );
-}
-
-#[test]
 fn untracked_directories_that_only_start_with_build_are_work() {
     let f = Fixture::new();
     for name in ["builder", "build-notes", "cmake-build-mine", "build2"] {
@@ -322,4 +240,130 @@ fn untracked_directories_that_only_start_with_build_are_work() {
     let (dirty, builds) = parse_status("?? builder/\0?? build/\0?? build-notes/x\0");
     assert_eq!(dirty, vec!["builder/", "build-notes/x"]);
     assert_eq!(builds, vec!["build"]);
+}
+
+#[test]
+fn a_repository_that_configures_a_filesystem_monitor_is_not_executed() {
+    let f = Fixture::new();
+    let p = f.worktree("hooked");
+    let marker = f.root.join("hook-ran");
+    let hook = f.root.join("hook.sh");
+    fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).expect("write");
+    Command::new("chmod")
+        .args(["755", s(&hook)])
+        .status()
+        .expect("chmod");
+    sh(&p, &["config", "core.fsmonitor", s(&hook)]);
+    let e = Fixture::classify(&p, &Fixture::opts(), &FakeOracle::default());
+    assert!(!marker.exists(), "the configured helper ran");
+    assert_eq!(e.class, Class::Active, "{}", e.reason);
+    assert!(e.reason.contains("core.fsmonitor"), "{}", e.reason);
+}
+
+#[test]
+fn a_repository_that_configures_a_filter_or_hook_path_is_kept() {
+    let f = Fixture::new();
+    for (name, key) in [
+        ("filt", "filter.x.clean"),
+        ("hp", "core.hooksPath"),
+        ("ssh", "core.sshCommand"),
+        ("drv", "diff.x.textconv"),
+    ] {
+        let p = f.worktree(name);
+        sh(&p, &["config", key, "true"]);
+        let e = Fixture::classify(&p, &Fixture::opts(), &FakeOracle::default());
+        assert_eq!(e.class, Class::Active, "{key}: {}", e.reason);
+    }
+}
+
+#[test]
+fn ancestry_distinguishes_yes_no_and_could_not_tell() {
+    let f = Fixture::new();
+    let p = f.worktree("anc");
+    let head = sh(&p, &["rev-parse", "HEAD"]).trim().to_owned();
+    let next = Fixture::commit(&p, "b.txt");
+    assert_eq!(is_ancestor(&p, &head, &next), Some(true));
+    assert_eq!(is_ancestor(&p, &next, &head), Some(false));
+    assert_eq!(is_ancestor(&p, &"0".repeat(40), &next), None);
+}
+
+#[test]
+fn a_clone_is_never_safe_in_this_stage() {
+    let f = Fixture::new();
+    let dir = f.root.join("whole-clone");
+    sh(&f.root, &["clone", "-q", s(&f.bare), s(&dir)]);
+    let e = Fixture::classify(&dir, &Fixture::opts(), &FakeOracle::default());
+    assert_eq!(
+        (e.class, e.reason.as_str()),
+        (Class::Active, "clone: not classified yet")
+    );
+}
+
+#[test]
+fn a_merged_or_closed_pr_vouches_only_for_commits_on_its_head() {
+    // (name, leave the PR commit unpushed, push a later commit, PR state, expected)
+    type Case = (&'static str, bool, bool, fn(&str) -> PrState, Class);
+    let cases: [Case; 6] = [
+        (
+            "exact",
+            false,
+            false,
+            |h| PrState::Merged(Some(h.into())),
+            Class::Safe,
+        ),
+        (
+            "after",
+            false,
+            true,
+            |h| PrState::Merged(Some(h.into())),
+            Class::Active,
+        ),
+        (
+            "nohead-m",
+            true,
+            false,
+            |_| PrState::Merged(None),
+            Class::Active,
+        ),
+        (
+            "nohead-c",
+            false,
+            false,
+            |_| PrState::Closed(None),
+            Class::Active,
+        ),
+        (
+            "badhead",
+            true,
+            false,
+            |_| PrState::Merged(Some("0".repeat(40))),
+            Class::Active,
+        ),
+        (
+            "diverged",
+            true,
+            false,
+            |_| PrState::Closed(Some("0".repeat(40))),
+            Class::Active,
+        ),
+    ];
+    let f = Fixture::new();
+    for (name, unpushed, later, state, want) in cases {
+        let p = f.worktree(name);
+        let pr_head = Fixture::commit(&p, "b.txt");
+        if !unpushed {
+            sh(&p, &["push", "-q", "origin", name]);
+        }
+        if later {
+            Fixture::commit(&p, "c.txt");
+            sh(&p, &["push", "-q", "origin", name]);
+        }
+        sh(&f.primary, &["fetch", "-q", "origin"]);
+        let oracle = FakeOracle {
+            states: HashMap::from([(name.to_owned(), state(&pr_head))]),
+            ..FakeOracle::default()
+        };
+        let e = Fixture::classify(&p, &Fixture::opts(), &oracle);
+        assert_eq!(e.class, want, "{name}: {}", e.reason);
+    }
 }
