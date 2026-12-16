@@ -43,8 +43,7 @@ def private_root(test: unittest.TestCase) -> pathlib.Path:
 def config(publish: str = "both", **overrides: Any) -> setup.Config:
     values = dict(app_id=APP_ID, bot_login=BOT, private_key=pathlib.Path("/k/key.pem"),
                   repos=("octo/handbook",), publish=publish, state_dir=pathlib.Path("/s"),
-                  gh=pathlib.Path("/usr/bin/gh"), rejudge_seconds=900,
-                  api_url="https://api.github.com")
+                  gh=pathlib.Path("/usr/bin/gh"), rejudge_seconds=900)
     values.update(overrides)
     return setup.Config(**values)
 
@@ -249,7 +248,8 @@ class SetupChecks(unittest.TestCase):
     def test_the_tools_the_state_and_the_key_are_checked(self) -> None:
         checked: list[pathlib.Path] = []
         minter = mock.Mock(resolve_openssl=lambda: pathlib.Path("/usr/bin/openssl"))
-        with mock.patch.object(setup, "check_trusted", side_effect=checked.append), \
+        with mock.patch.object(setup, "check_trusted",
+                               side_effect=lambda p: checked.append(p) or pathlib.Path("/bin/sh")), \
                 mock.patch.object(setup, "which", return_value=pathlib.Path("/usr/bin/git")), \
                 mock.patch.object(setup, "check_state_dir") as state, \
                 mock.patch.object(setup, "check_key") as key:
@@ -310,6 +310,95 @@ class SetupChecks(unittest.TestCase):
         conf.chmod(0o666)
         with self.assertRaisesRegex(setup.PosterError, "poster.toml"):
             self.check_code(scripts, stdlib, conf)
+
+
+class Round4Refusals(unittest.TestCase):
+    """2290-r4: the JWT's origin, unlistable trees, ACL grants, object types
+    and malformed input are refused, never passed."""
+
+    def write_config(self, text: bytes) -> pathlib.Path:
+        path = private_root(self) / "poster.toml"
+        path.write_bytes(text)
+        return path
+
+    BASE = (f'[review_verdict_poster]\napp_id = {APP_ID}\nbot_login = "{BOT}"\n'
+            'private_key = "/k/key.pem"\nrepos = ["octo/handbook"]\nstate_dir = "/s"\n'
+            'gh = "/usr/bin/gh"\n')
+
+    def test_the_jwt_goes_only_to_github(self) -> None:
+        # f1: a configured endpoint would receive the signed JWT and its
+        # answer would stand as the App's identity.
+        path = self.write_config((self.BASE + 'api_url = "https://evil.example"\n').encode())
+        minter = mock.Mock(HelperError=MINTER.HelperError)
+        with mock.patch.object(setup, "load_module", return_value=minter), \
+                mock.patch.object(setup, "check_code"), mock.patch.object(setup, "check_setup"), \
+                redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(setup.main(["--config", str(path), "--check"]), 2)
+        self.assertIn("unknown keys: api_url", err.getvalue())
+        minter.api_get.assert_not_called()
+        self.assertEqual(setup.API_URL, "https://api.github.com")
+
+    def test_a_subtree_that_cannot_be_listed_is_refused(self) -> None:
+        # f2: lookup without listing would hide files from the scan.
+        root = private_root(self)
+        hidden = root / "hidden"
+        hidden.mkdir(mode=0o700)
+        (hidden / "evil.py").write_text("")
+        hidden.chmod(0o100)
+        with self.assertRaisesRegex(setup.PosterError, "cannot be listed"):
+            setup.check_tree(root)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS ACLs")
+    def test_a_mode_clean_acl_write_grant_is_refused(self) -> None:
+        # f3: the mode bits pass; the ACL lets everyone write.
+        import subprocess
+        root = private_root(self)
+        target = root / "code.py"
+        target.write_text("")
+        target.chmod(0o600)
+        setup.check_trusted(target)
+        subprocess.run(["/bin/chmod", "+a", "everyone deny delete", str(target)], check=True)
+        setup.check_trusted(target)  # a deny entry grants nothing
+        subprocess.run(["/bin/chmod", "+a", "everyone allow write", str(target)], check=True)
+        with self.assertRaisesRegex(setup.PosterError, "ACL granting write"):
+            setup.check_trusted(target)
+        with self.assertRaisesRegex(setup.PosterError, "another user"):
+            setup.check_tree(root)
+
+    def test_each_path_must_be_the_type_its_consumer_needs(self) -> None:
+        # f4: a file as the state directory, a directory as gh.
+        root = private_root(self)
+        (root / "state").write_text("")
+        with self.assertRaisesRegex(setup.PosterError, "not a directory"):
+            setup.check_state_dir(root / "state")
+        (root / "file").write_text("")
+        with self.assertRaisesRegex(setup.PosterError, "not a directory"):
+            setup.check_state_dir(root / "file" / "state")
+        minter = mock.Mock(resolve_openssl=lambda: pathlib.Path(sys.executable))
+        for gh in (root, root / "file"):
+            with self.subTest(gh=gh), \
+                    mock.patch.object(setup, "check_trusted", side_effect=lambda p: p), \
+                    mock.patch.object(setup, "check_state_dir"), \
+                    mock.patch.object(setup, "check_key"), \
+                    self.assertRaisesRegex(setup.PosterError, "not an executable file"):
+                setup.check_setup(config(gh=gh), minter)
+
+    def test_malformed_input_is_a_refusal_not_a_crash(self) -> None:
+        # f5: every one of these exits 2 through the CLI, or is PosterError.
+        for label, text in (("publish array", self.BASE.encode() + b'publish = ["both"]\n'),
+                            ("publish table", self.BASE.encode() + b'publish = {a = 1}\n'),
+                            ("invalid UTF-8", self.BASE.encode() + b'# \xff\xfe\n')):
+            with self.subTest(label), mock.patch.object(setup, "check_code"), \
+                    redirect_stderr(io.StringIO()) as err:
+                code = setup.main(["--config", str(self.write_config(text)), "--check"])
+                self.assertEqual(code, 2, err.getvalue())
+        perms = APP["permissions"]
+        for label, app in (("string id", dict(APP, id=str(APP_ID))), ("bool id", dict(APP, id=True)),
+                           ("float id", dict(APP, id=float(APP_ID))), ("slug not text", dict(APP, slug=5)),
+                           ("list level", dict(APP, permissions={**perms, "checks": ["write"]})),
+                           ("table level", dict(APP, permissions={**perms, "issues": {"r": 1}}))):
+            with self.subTest(label), self.assertRaises(setup.PosterError):
+                setup.check_app(app, config())
 
 
 class EnforcementClaims(unittest.TestCase):

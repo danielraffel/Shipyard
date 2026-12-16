@@ -1149,7 +1149,10 @@ reported approved.
 `scripts/review_verdict_poster_setup.py --config <toml> --check` checks a host
 poster's setup and posts nothing: it refuses the Actions (15368) or
 `shipyard-local` (3878000) App id, a key not 0600 in a 0700 directory owned
-by the user, code, tools or state another user could change (every directory
+by the user, code, tools or state another user could change through mode bits
+or an ACL write grant, an unlistable subtree, a state path or tool of the wrong
+type, malformed config or `GET /app` fields, the JWT sent anywhere but
+api.github.com (every directory
 and symlink walked, the whole `sys.path` tree and loaded modules included,
 symlinked tree roots and directory symlinks in `scripts/` refused, checked
 before the token helper or any repository module loads, but after the

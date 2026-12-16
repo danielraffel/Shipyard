@@ -268,8 +268,12 @@ setup (exit 2, nothing posted) when:
   and every file below it (the whole standard library, `lib-dynload`
   included), any module already loaded, `gh`, `git`, `openssl` or the
   config, or any directory or symlink the kernel walks to reach one, is owned
-  by someone other than root or the running user, or is group- or
-  world-writable. Each symlink is checked where it sits and followed, so `..`
+  by someone other than root or the running user, is group- or
+  world-writable, or carries an ACL that lets anyone write it (on macOS an
+  `allow` entry with a write right; on Linux any access or default ACL). A
+  directory below a checked tree that cannot be listed is refused, as are a
+  state directory or its parent that is not a directory and a `gh`, `git` or
+  `openssl` that is not an executable file. Each symlink is checked where it sits and followed, so `..`
   in a target is the parent of the directory it really reached. A tree root,
   or a directory inside `scripts/`, that is a symlink is refused.
 
@@ -299,8 +303,12 @@ setup (exit 2, nothing posted) when:
 The config is one `[review_verdict_poster]` table: `app_id`, `bot_login`
 (`<slug>[bot]`), `private_key`, `repos` (distinct `OWNER/REPO`), `publish`
 (`check_run`, `status` or `both`), `state_dir`, `gh` (absolute paths), and
-optional `rejudge_seconds` (60..86400) and `api_url` (https). An unknown key is
-refused. `--check` posts nothing and mints no installation token.
+optional `rejudge_seconds` (60..86400). An unknown key, a value of the wrong
+type, or a config that is not UTF-8 is refused (exit 2). The App's JWT goes
+only to `https://api.github.com`: no setting can send it elsewhere, since the
+answer is trusted as the App's identity. `--check` posts nothing and mints no
+installation token, and its success line names the configured repositories
+without claiming the App is installed on them.
 
 ## The job is the check
 

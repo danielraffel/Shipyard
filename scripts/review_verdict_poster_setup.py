@@ -53,6 +53,13 @@ ALLOWED_PERMISSIONS = {
 READ_PERMISSIONS = ("contents", "pull_requests", "issues", "actions", "checks", "statuses")
 BOT_LOGIN = re.compile(r"[a-z0-9][a-z0-9-]{0,33}\[bot\]")
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
+# The only origin the App's JWT is sent to: the answer is trusted as the
+# App's identity and permissions, so no config may redirect it.
+API_URL = "https://api.github.com"
+# ACL rights that let another principal change a file or what a directory
+# holds (macOS ``acl_to_text`` names).
+ACL_WRITES = frozenset({"write", "append", "writeattr", "writeextattr", "writesecurity",
+                        "chown", "delete", "delete_child", "add_file", "add_subdirectory"})
 
 
 class PosterError(Exception):
@@ -69,7 +76,6 @@ class Config:
     state_dir: pathlib.Path
     gh: pathlib.Path
     rejudge_seconds: int
-    api_url: str
 
 
 def load_module(name: str, path: pathlib.Path) -> ModuleType:
@@ -93,12 +99,12 @@ def load_config(path: pathlib.Path) -> Config:
     import tomllib  # 3.11+, as the rule itself needs
     try:
         table = tomllib.loads(path.read_text(encoding="utf-8")).get(TABLE)
-    except (OSError, tomllib.TOMLDecodeError) as error:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise PosterError(f"{path} is unreadable: {error}") from error
     if not isinstance(table, dict):
         raise PosterError(f"{path} has no [{TABLE}] table")
     known = {"app_id", "bot_login", "private_key", "repos", "publish", "state_dir", "gh",
-             "rejudge_seconds", "api_url"}
+             "rejudge_seconds"}
     if set(table) - known:
         raise PosterError(f"[{TABLE}] has unknown keys: {', '.join(sorted(set(table) - known))}")
     app_id = table.get("app_id")
@@ -116,17 +122,13 @@ def load_config(path: pathlib.Path) -> Config:
             or len(set(repos)) != len(repos)):
         raise PosterError(f"[{TABLE}] repos must list distinct OWNER/REPO slugs")
     publish = table.get("publish", "check_run")
-    if publish not in PUBLISH_MODES:
+    if not isinstance(publish, str) or publish not in PUBLISH_MODES:
         raise PosterError(f"[{TABLE}] publish must be one of {sorted(PUBLISH_MODES)}")
     rejudge = table.get("rejudge_seconds", 900)
     if not isinstance(rejudge, int) or isinstance(rejudge, bool) or not 60 <= rejudge <= 86400:
         raise PosterError(f"[{TABLE}] rejudge_seconds must be 60..86400")
-    api_url = table.get("api_url", "https://api.github.com")
-    if not isinstance(api_url, str) or not api_url.startswith("https://"):
-        raise PosterError(f"[{TABLE}] api_url must be https")
     return Config(app_id, bot_login, absolute(table, "private_key"), tuple(repos), publish,
-                  absolute(table, "state_dir"), absolute(table, "gh"), rejudge,
-                  api_url.rstrip("/"))
+                  absolute(table, "state_dir"), absolute(table, "gh"), rejudge)
 
 
 def check_trusted(path: pathlib.Path, uid: int | None = None) -> pathlib.Path:
@@ -160,7 +162,48 @@ def _check_entry(entry: pathlib.Path, uid: int, path: pathlib.Path) -> os.stat_r
     if not stat.S_ISLNK(info.st_mode) and stat.S_IMODE(info.st_mode) & 0o022:
         raise PosterError(f"{entry} is writable by group or others; "
                           f"another user could change {path}")
+    if not stat.S_ISLNK(info.st_mode) and acl_grants_write(entry):
+        raise PosterError(f"{entry} has an ACL granting write access; "
+                          f"another user could change {path}")
     return info
+
+
+def acl_grants_write(entry: pathlib.Path) -> bool:
+    """Whether an ACL lets anyone change ``entry`` beyond its mode bits: on
+    macOS an ``allow`` entry with a write right, on Linux any access or
+    default ACL. An ACL that cannot be read counts as granting."""
+    if sys.platform == "darwin":
+        import ctypes
+        import errno
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        libc.acl_get_link_np.restype = ctypes.c_void_p
+        libc.acl_to_text.restype = ctypes.c_void_p
+        libc.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        libc.acl_free.argtypes = [ctypes.c_void_p]
+        acl = libc.acl_get_link_np(os.fsencode(entry), 0x100)  # ACL_TYPE_EXTENDED
+        if not acl:
+            return ctypes.get_errno() != errno.ENOENT
+        try:
+            text = libc.acl_to_text(acl, None)
+            if not text:
+                return True
+            try:
+                lines = ctypes.string_at(text).decode("utf-8", "replace").splitlines()
+            finally:
+                libc.acl_free(text)
+        finally:
+            libc.acl_free(acl)
+        for line in lines[1:]:  # "!#acl 1", then tag:uuid:name:id:allow|deny:rights
+            fields = line.split(":")
+            if len(fields) < 6 or (fields[-2] == "allow"
+                                   and ACL_WRITES & set(fields[-1].split(","))):
+                return True
+        return False
+    try:
+        names = os.listxattr(entry, follow_symlinks=False)
+    except OSError as error:
+        return getattr(error, "errno", None) not in (95, 61)  # ENOTSUP, ENODATA
+    return bool({"system.posix_acl_access", "system.posix_acl_default"} & set(names))
 
 
 def _walk(current: pathlib.Path, parts: tuple[str, ...], uid: int, path: pathlib.Path,
@@ -192,12 +235,14 @@ def check_tree(root: pathlib.Path, uid: int | None = None) -> None:
     symlink to a directory is refused: its contents would escape the scan."""
     uid = os.geteuid() if uid is None else uid
     if root.is_symlink():
-        # rglob does not walk through a symlinked root on every supported
-        # Python, so its contents would escape the scan.
+        # The scan does not walk through a symlinked root, so its contents
+        # would escape it.
         raise PosterError(f"{root} is a symlink to a directory; its contents "
                           f"would not be checked")
     check_trusted(root, uid)
-    for entry in root.rglob("*"):
+    if not root.is_dir():
+        raise PosterError(f"{root} is not a directory")
+    for entry in _entries(root):
         if entry.is_symlink():
             if entry.is_dir():
                 raise PosterError(f"{entry} is a symlink to a directory; its contents "
@@ -205,9 +250,27 @@ def check_tree(root: pathlib.Path, uid: int | None = None) -> None:
             check_trusted(entry, uid)
             continue
         info = entry.lstat()
-        if info.st_uid not in (0, uid) or stat.S_IMODE(info.st_mode) & 0o022:
+        if (info.st_uid not in (0, uid) or stat.S_IMODE(info.st_mode) & 0o022
+                or acl_grants_write(entry)):
             raise PosterError(f"{entry} is writable by, or owned by, another user; "
                               f"another user could change the code in {root}")
+
+
+def _entries(directory: pathlib.Path) -> list[pathlib.Path]:
+    """Every entry below ``directory``, refusing any it cannot list: a
+    directory that allows lookup but not listing would hide files from the
+    scan that the process can still open by name."""
+    found = []
+    try:
+        with os.scandir(directory) as listing:
+            children = [pathlib.Path(child.path) for child in listing]
+    except OSError as error:
+        raise PosterError(f"{directory} cannot be listed: {error}") from error
+    for child in children:
+        found.append(child)
+        if child.is_dir() and not child.is_symlink():
+            found.extend(_entries(child))
+    return found
 
 
 def check_state_dir(state_dir: pathlib.Path, uid: int | None = None) -> None:
@@ -216,13 +279,14 @@ def check_state_dir(state_dir: pathlib.Path, uid: int | None = None) -> None:
     will be created in, must be this user's alone."""
     if os.path.lexists(state_dir):
         check_tree(state_dir, uid)
-    else:
-        check_trusted(state_dir.parent, uid)
+    elif not check_trusted(state_dir.parent, uid).is_dir():
+        raise PosterError(f"{state_dir.parent} is not a directory")
 
 
 def check_key(minter: ModuleType, key: pathlib.Path) -> None:
     """The token helper's own key check: a 0600 regular file owned by this
     user, in a directory owned by this user with no group or other access."""
+    check_trusted(key)
     try:
         minter.validate_private_key(key)
     except minter.HelperError as error:
@@ -232,13 +296,16 @@ def check_key(minter: ModuleType, key: pathlib.Path) -> None:
 def check_app(app: Any, config: Config) -> dict[str, str]:
     """``GET /app`` with the key's JWT: it must be the configured App, and
     hold no write permission beyond what it posts. Its permissions."""
-    if not isinstance(app, dict) or app.get("id") != config.app_id:
-        got = app.get("id") if isinstance(app, dict) else None
-        raise PosterError(f"the key belongs to App {got}, not the configured {config.app_id}")
-    if f"{app.get('slug')}[bot]" != config.bot_login:
-        raise PosterError(f"the App's bot is {app.get('slug')}[bot], not {config.bot_login}")
+    got = app.get("id") if isinstance(app, dict) else None
+    if type(got) is not int or got != config.app_id:
+        raise PosterError(f"the key belongs to App {got!r}, not the configured {config.app_id}")
+    slug = app.get("slug")
+    if not isinstance(slug, str) or f"{slug}[bot]" != config.bot_login:
+        raise PosterError(f"the App's bot is {slug}[bot], not {config.bot_login}")
     permissions = app.get("permissions")
-    if not isinstance(permissions, dict):
+    if (not isinstance(permissions, dict)
+            or not all(isinstance(k, str) and isinstance(v, str)
+                       for k, v in permissions.items())):
         raise PosterError("the App's permissions are unreadable")
     lacking = [name for name in ("metadata", *READ_PERMISSIONS)
                if permissions.get(name) not in ("read", "write")]
@@ -298,7 +365,9 @@ def check_code(config_path: pathlib.Path, executable: str | None = None,
 def check_setup(config: Config, minter: ModuleType) -> None:
     """The tools the poster runs, its state and its key."""
     for path in (config.gh, which("git"), minter.resolve_openssl()):
-        check_trusted(pathlib.Path(os.path.abspath(path)))
+        real = check_trusted(pathlib.Path(os.path.abspath(path)))
+        if not real.is_file() or not os.access(real, os.X_OK):
+            raise PosterError(f"{path} is not an executable file")
     check_state_dir(config.state_dir)
     check_key(minter, config.private_key)
 
@@ -321,12 +390,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         check_setup(config, minter)
         jwt = minter.build_jwt(str(config.app_id), config.private_key)
-        check_app(minter.api_get(config.api_url, "/app", jwt), config)
+        check_app(minter.api_get(API_URL, "/app", jwt), config)
     except (PosterError, minter.HelperError) as error:
         print(f"review-verdict-poster: refused: {error}", file=sys.stderr)
         return 2
     print(f"review-verdict-poster: setup ok for App {config.app_id} ({config.bot_login}), "
-          f"publishing {config.publish} on {', '.join(config.repos)}")
+          f"(publish = {config.publish}; configured repos {', '.join(config.repos)}, "
+          "installation access not checked)")
     return 0
 
 
