@@ -269,16 +269,17 @@ def check_code(config_path: pathlib.Path, executable: str | None = None,
                search_path: list[str] | None = None,
                modules: list[ModuleType] | None = None) -> None:
     """Everything this process runs or reads its settings from, checked
-    before it loads any module but this one: the scripts tree, the
+    before the token helper or any repository module loads: the scripts tree, the
     interpreter, every directory on ``sys.path`` it imports from (the whole
     standard library tree, ``lib-dynload`` included), each module already
     loaded, and the config.
 
     A standard-library module imported before this check runs before it, as
     the interpreter itself does: no check inside the process can precede
-    them. This refuses such a tree, so a tampered one is not used to post;
-    the poster's deployment keeps it in a directory only its user can
-    write (docs/review-verdict-status.md)."""
+    them, nor this file's entry path, which ``__file__`` resolves first. This
+    refuses such a tree, so a tampered one is not used to post; keeping it
+    from running is the launcher's job (``python -I`` from a path only the
+    poster's user can write; docs/review-verdict-status.md)."""
     check_tree(SCRIPTS)
     check_trusted(pathlib.Path(os.path.abspath(executable or sys.executable)))
     for entry in sys.path if search_path is None else search_path:
@@ -309,7 +310,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="check the setup and exit; nothing is posted")
     args = parser.parse_args(argv)
     try:
-        # Nothing but this file runs before the code it loads is checked.
+        # Before the token helper or any repository module loads; the
+        # standard-library imports above have already run (see check_code).
         check_code(args.config)
         config = load_config(args.config)
         minter = load_module("shipyard_github_app_token", MINTER_SCRIPT)

@@ -312,6 +312,41 @@ class SetupChecks(unittest.TestCase):
             self.check_code(scripts, stdlib, conf)
 
 
+class EnforcementClaims(unittest.TestCase):
+    """The docs say exactly what runs before the check: every module this
+    file imports at the top is named as running first, and no text claims
+    the check precedes every other module."""
+
+    ROOT = pathlib.Path(__file__).resolve().parent.parent
+    OVERCLAIMS = ("checked before any other module", "before any other module (the token",
+                  "checked before it loads any module but this one",
+                  "Nothing but this file runs before")
+
+    def test_every_module_imported_before_the_check_is_named(self) -> None:
+        import ast
+        tree = ast.parse(pathlib.Path(setup.__file__).read_text(encoding="utf-8"))
+        imported = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
+                imported.add(node.module.split(".")[0])
+        docs = (self.ROOT / "docs/review-verdict-status.md").read_text(encoding="utf-8")
+        section = docs[docs.index("## The verdict App poster's setup"):]
+        section = section[:section.index("\n## ", 1)]
+        self.assertTrue(imported)
+        for name in sorted(imported):
+            self.assertIn(f"`{name}`", section, f"{name} runs before the check")
+        self.assertIn("-I", section)
+
+    def test_no_text_claims_the_check_precedes_every_module(self) -> None:
+        for relative in ("docs/review-verdict-status.md", "skills/shipyard/SKILL.md",
+                         "scripts/review_verdict_poster_setup.py"):
+            text = " ".join((self.ROOT / relative).read_text(encoding="utf-8").split())
+            for claim in self.OVERCLAIMS:
+                self.assertNotIn(claim, text, relative)
+
+
 class CheckEntryPoint(unittest.TestCase):
     """``--check`` exits 2 on any refusal and 0 only after ``GET /app``."""
 

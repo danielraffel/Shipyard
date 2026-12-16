@@ -271,12 +271,24 @@ setup (exit 2, nothing posted) when:
   by someone other than root or the running user, or is group- or
   world-writable. Each symlink is checked where it sits and followed, so `..`
   in a target is the parent of the directory it really reached. A tree root,
-  or a directory inside `scripts/`, that is a symlink is refused. The code,
-  Python and the config are checked before any other module (the token
-  helper included) loads. Standard-library modules this file imports run
-  before any check can, as the interpreter does, so the poster's Python must
-  live where only its user can write (the owner runbook installs it in that
-  user's 0700 home); a tree that fails is refused, never used to post;
+  or a directory inside `scripts/`, that is a symlink is refused.
+
+  These checks run inside the process, so they come after what the process
+  has already run: the interpreter's own startup modules, and the
+  standard-library modules this file imports at the top (`argparse`,
+  `dataclasses`, `importlib`, `os`, `pathlib`, `re`, `shutil`, `stat`,
+  `sys`, `types`, `typing`), and its entry path, which `__file__` resolves
+  before the check sees it. They do come before the token helper, `tomllib`
+  and any repository module loads, and a tree that fails is refused, never
+  used to post. They detect a tampered tree; they cannot keep one from
+  running. The launcher has to provide that: start the poster as
+  `<python> -I <absolute path>/review_verdict_poster_setup.py`, with
+  `-I` so neither the script's directory, the working directory nor
+  `PYTHON*` settings reach `sys.path`. Every directory on that literal path,
+  every symlink in it, and the Python itself must be writable only by root or
+  the poster's user (the owner runbook installs both in that user's 0700
+  home). A launcher that checks this before any import is not built yet
+  (Shipyard issue 2315);
 - `state_dir` and everything in it, or the directory it will be created in,
   fails the same check: the poster's state decides what it skips;
 - `GET /app` with the key's JWT names another App or another bot login, the
