@@ -1181,6 +1181,27 @@ cross-checks the `gh-readonly-queue/<base>/pr-<N>-<parent>` ref (the parent comm
 about 30 seconds before failing closed; a group it cannot resolve is never
 reported approved.
 
+`review_verdict_status.evaluate(Request)` is the one decision behind the
+status on a pull request head, extracted from `run` with no change to the
+decision. A `Request` carries only facts: the repository, the head, optional
+pull request numbers and comment event payloads. `evaluate` pins the
+repository policy (`pin_repository_policy`: review on, rebase carry on,
+signers from the base config, an empty guards directory of its own), so no
+caller judges under a host's switches. It binds its own targets
+(`review_targets`): every open pull request whose head is the head, and a
+given pull request only if it is open at that head; no target is
+`NothingToJudge`, an unbound one `TargetsUnresolved`, never `success`. A
+comment payload's HOLD counts only for the repository it names, and a
+payload naming no readable `OWNER/REPO` is refused. The HOLD records outside
+the live comments (the payload, the head's status history, its approvals'
+carry sources) are read only when the decisions do not already refuse the
+head, as before. A merge group is judged by `run_merge_group`, as before, not
+through `evaluate`; the verdict App's identity and the App leg
+(`post_as_app`) are unchanged. `run` calls `evaluate` for every other event;
+a new poster of the status calls it too rather than repeating any of it.
+Tests: `HostCallerParity` (hostile host settings, parity with `run`, and the
+fail-closed paths) and `HoldRecordsStayBound`.
+
 ## An approval counts only for the base it was given against
 
 A reviewer judges a pull request's diff against its base. A child stacked on

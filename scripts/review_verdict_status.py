@@ -117,6 +117,8 @@ RECEIPT_REFUSAL = "reviewer claim receipt refused"
 # head's first 12 characters (the guard's own HOLD message, cut by
 # ``describe``). A later run reads it back from the head's status history.
 HOLD_PREFIX = "a HOLD naming head "
+# ``OWNER/REPO`` as GitHub spells it; anything else is unreadable, not foreign.
+REPO_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_.-]{1,100}")
 # The creator GitHub records on a status posted with a workflow's token.
 ACTIONS_BOT = "github-actions[bot]"
 # The dedicated verdict App's leg (see post_as_app). The id and bot login are
@@ -259,10 +261,24 @@ def comment_event(event: Any) -> CommentEvent:
     return CommentEvent(number, action, comment, tuple(bodies))
 
 
+# Pull requests read during one ``evaluate`` (``None`` outside one), so the
+# binding read and the decision's own read are one REST call.
+_pull_cache: dict[tuple[str, int], PullRecord] | None = None
+
+
 def read_pull(guard: ModuleType, repo: str, number: int) -> PullRecord:
     """The one reader of a pull request's REST answer: its state (one of
     ``PULL_STATES``), head sha (``is_sha40``), base ref and repository default
     branch (``is_text``) and author login (``is_login``), or ``GuardError``."""
+    if _pull_cache is not None and (repo, number) in _pull_cache:
+        return _pull_cache[(repo, number)]
+    record = _read_pull(guard, repo, number)
+    if _pull_cache is not None:
+        _pull_cache[(repo, number)] = record
+    return record
+
+
+def _read_pull(guard: ModuleType, repo: str, number: int) -> PullRecord:
     pull = guard.run_real_gh(["api", f"repos/{repo}/pulls/{number}"])
     if not isinstance(pull, dict):
         raise guard.GuardError(f"PR #{number} is unreadable")
@@ -573,9 +589,9 @@ def open_pulls_on(guard: ModuleType, repo: str, head: str) -> list[int]:
                   if pull["state"] == "open" and pull["head"]["sha"] == head.lower())
 
 
-def removed_holds(guard: ModuleType, repo: str, number: int, head: str,
-                  event_name: str, event: dict[str, Any]) -> list[str]:
-    """Counted HOLDs naming ``head`` that this comment event carries.
+def removed_holds(guard: ModuleType, repo: str, head: str,
+                  payload: dict[str, Any]) -> list[str]:
+    """Counted HOLDs naming ``head`` that one ``issue_comment`` payload carries.
 
     Any token with ``pull-requests: write`` can delete or edit any comment and
     keep its author (merge-queue-rehearsal#47), so the comment listing alone
@@ -583,22 +599,25 @@ def removed_holds(guard: ModuleType, repo: str, number: int, head: str,
     own event payload still carries the text: the posted or deleted body,
     and on an edit the body before it (``changes.body.from``). Each is
     judged by the guard's own rule for a HOLD, under the default branch's
-    policy. Only HOLDs count from the payload, never an APPROVE."""
-    if event_name != "issue_comment":
+    policy and the author of the payload's own pull request. Only HOLDs count
+    from the payload, never an APPROVE, and only a HOLD naming exactly
+    ``head``. A payload of another repository holds nothing here; one whose
+    repository or comment cannot be read is refused, never read as "no
+    HOLD": it may be the only record of a deleted HOLD."""
+    repository = payload.get("repository") if isinstance(payload, dict) else None
+    name = repository.get("full_name") if isinstance(repository, dict) else None
+    if not isinstance(name, str) or REPO_NAME.fullmatch(name) is None:
+        raise guard.GuardError(f"a comment event names no readable repository ({name!r})")
+    if name.lower() != repo.lower():
         return []
-    # A comment event whose payload cannot be read is refused, never read as
-    # "no HOLD removed": the payload is the only record of a deleted HOLD.
     try:
-        parsed = comment_event(event)
+        parsed = comment_event(payload)
     except ValueError as error:
         raise guard.GuardError(str(error)) from error
-    if parsed.number is None:
-        raise guard.GuardError("the comment event names no pull request")
-    comment = parsed.comment
-    if not any("HOLD" in body for body in parsed.bodies):
+    if parsed.number is None or not any("HOLD" in body for body in parsed.bodies):
         return []
-    pull = read_pull(guard, repo, number)
-    author = pull.author
+    comment = parsed.comment
+    pull = read_pull(guard, repo, parsed.number)
     policy = guard.review_policy(
         guard.base_config_text(repo, pull.default_branch), repo, True)
     holds = []
@@ -607,7 +626,7 @@ def removed_holds(guard: ModuleType, repo: str, number: int, head: str,
                   "author_association": comment.get("author_association"),
                   "created_at": comment.get("created_at"), "body": body}
         for _, verdict, named, what in guard.counting_verdicts(
-                author, [record], [], policy):
+                pull.author, [record], [], policy):
             if verdict == "HOLD" and named == head.lower() and what not in holds:
                 holds.append(what)
     return holds
@@ -761,71 +780,159 @@ def refresh_head_check(guard: ModuleType, repo: str, head: str) -> None:
     print(f"review-verdict: re-ran run {newest['id']} so the check on {head} follows the verdict")
 
 
-def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) -> int:
-    """Post the status; exit 0 only when ``head`` is allowed (or nothing to
-    judge). On the event whose check run sits on the head, a refusal is exit 1,
-    so the required ``review-verdict`` check is red exactly when the status is."""
-    number, head = event_target(event_name, event)
-    if number is None and head is None:
-        print("review-verdict: not a pull request; nothing to post")
-        return 0
-    # The guard's own switches, pinned: review is on and the rebase carry is
-    # on (this status is the repository-side rule), and no host's guards
-    # directory is read.
-    os.environ["SHIPYARD_REVIEW_BEFORE_ARM"] = "1"
-    os.environ["SHIPYARD_REBASE_CARRY"] = "1"
-    # Signers only from the base config: a runner has no host signers file,
-    # and a required repository that lists none admits no App APPROVE.
-    os.environ["SHIPYARD_SIGNERS_FROM_BASE"] = "1"
-    os.environ["SHIPYARD_GHAPP_GUARDS_DIR"] = tempfile.mkdtemp(prefix="review-verdict-guards-")
+class Judgement(NamedTuple):
+    """The status one head gets: what to post and why."""
+
+    state: str
+    text: str
+    allowed: bool
+    awaiting: bool
+    decisions: list[tuple[int, Decision]]
+    # A HOLD found outside the live comments (a comment event payload, the
+    # status history, or the head an approval carries from) holds the head.
+    # A live counted HOLD is a refusal in ``decisions`` instead.
+    own_held: bool
+
+
+class Request(NamedTuple):
+    """Everything a caller may give ``evaluate``: facts, never policy. A pull
+    request head only; a merge group is judged by ``run_merge_group``.
+
+    ``pulls`` are pull requests the caller knows have ``head`` (each must be
+    open at it). ``comment_events`` are raw ``issue_comment`` payloads whose
+    HOLDs naming ``head`` still hold it; each names its own repository."""
+
+    repo: str
+    head: str
+    pulls: tuple[int, ...] = ()
+    comment_events: tuple[dict[str, Any], ...] = ()
+
+
+class NothingToJudge(Exception):
+    """No open pull request has the head: there is no status to post."""
+
+
+class TargetsUnresolved(Exception):
+    """The pull requests to judge the head for could not be bound to it."""
+
+
+# The guard's switches for the repository-side rule: review on, the rebase
+# carry on, and signers only from the base config (a runner has no host
+# signers file, and a required repository that lists none admits no App
+# APPROVE). ``evaluate`` pins them on every call, whoever calls it.
+REPOSITORY_POLICY = {"SHIPYARD_REVIEW_BEFORE_ARM": "1", "SHIPYARD_REBASE_CARRY": "1",
+                     "SHIPYARD_SIGNERS_FROM_BASE": "1"}
+GUARDS_DIR_ENV = "SHIPYARD_GHAPP_GUARDS_DIR"
+_pinned_guards_dir: pathlib.Path | None = None
+
+
+def pin_repository_policy() -> None:
+    """Pin ``REPOSITORY_POLICY`` and point the guard at an empty guards
+    directory of this process's own, so no host's opt-outs, signers, hold
+    records or switches reach the decision. A pinned directory that gained
+    a file, or is gone, is replaced by a new empty one."""
+    global _pinned_guards_dir
+    os.environ.update(REPOSITORY_POLICY)
+    directory = _pinned_guards_dir
+    try:
+        usable = directory is not None and not any(directory.iterdir())
+    except OSError:
+        usable = False
+    if not usable:
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="review-verdict-guards-"))
+        _pinned_guards_dir = directory
+    os.environ[GUARDS_DIR_ENV] = str(directory)
+
+
+def review_targets(guard: ModuleType, request: Request) -> tuple[list[tuple[int, str]], int | None]:
+    """Every ``(pull request, head)`` the status on the head is judged for,
+    and the pull request whose refusal describes it.
+
+    Every open pull request whose head is the head, read in full, plus each
+    of ``pulls``, which must be open at the head now. Raises
+    ``NothingToJudge`` when no open pull request has the head,
+    ``TargetsUnresolved`` when the set cannot be bound."""
+    repo, head = request.repo, request.head
+    try:
+        if not is_sha40(head):
+            raise guard.GuardError(f"{head!r} is not a full commit sha")
+        numbers = open_pulls_on(guard, repo, head)
+        for number in request.pulls:
+            pull = read_pull(guard, repo, number)
+            if pull.state != "open" or pull.head != head:
+                raise guard.GuardError(
+                    f"PR #{number} is {pull.state} at head {pull.head}, not open at {head}; "
+                    "it is not judged for this head")
+            if number not in numbers:
+                numbers.append(number)
+    except guard.GuardError as error:
+        raise TargetsUnresolved(str(error)) from error
+    if not numbers:
+        raise NothingToJudge(f"no open pull request has head {head}; nothing to post")
+    return [(n, head) for n in sorted(numbers)], (request.pulls[0] if request.pulls else None)
+
+
+def evaluate(request: Request) -> Judgement:
+    """The ``review-verdict`` status for ``request.head``: the one decision
+    the workflow (``run``) and any host poster share.
+
+    It pins the repository policy and loads the guard itself, and binds its
+    own targets (``review_targets``). The decision is ``run``'s as it was
+    before this extraction: the decisions alone describe a refused head; a
+    head they do not refuse is still held by a HOLD a comment event payload
+    carries, by a failure this job once posted on it (``held_in_history``),
+    or by a held head its approval carries from."""
+    global _pull_cache
+    pin_repository_policy()
     os.environ.setdefault("GHAPP_REAL_GH", shutil.which("gh") or "gh")
     guard = load_guard()
     install_read_retries(guard)
-    if number is not None:
-        try:
-            pull = read_pull(guard, repo, number)
-        except guard.GuardError as error:
-            # A pull request with no readable state is not "closed": closed
-            # posts nothing and exits 0.
-            print(f"review-verdict: {error}", file=sys.stderr)
-            return 1
-        if event_name in QUEUE_EVENTS and pull.state != "open":
-            print(f"review-verdict: queued PR #{number} is {pull.state}; the queue entry is "
-                  "not judged", file=sys.stderr)
-            return 1
-        if pull.state != "open":
-            print(f"review-verdict: PR #{number} is {pull.state}; nothing to post")
-            return 0
-        head = pull.head
-    if not head:
-        print(f"review-verdict: PR #{number} has no readable head", file=sys.stderr)
-        return 1
-    if event_name in QUEUE_EVENTS:
-        group = event["merge_group"]
-        try:
-            if not is_sha40(group.get("head_sha")):
-                raise guard.GuardError("the merge_group payload carries no readable head_sha")
-            targets = queue_batch(guard, repo, group["base_ref"].removeprefix("refs/heads/"),
-                                  group["head_sha"], number)
-            # The entry must be judged at the head the pull request has now: a
-            # head pushed after queueing is not the head that was approved.
-            if (number, head) not in targets:
-                raise guard.GuardError(
-                    f"queued PR #{number} was queued at a head other than {head}; "
-                    "the queue entry is not judged")
-        except guard.GuardError as error:
-            print(f"review-verdict: {error}", file=sys.stderr)
-            return 1
-    else:
-        numbers = open_pulls_on(guard, repo, head)
-        if number is not None and number not in numbers:
-            numbers.append(number)
-        if not numbers:
-            print(f"review-verdict: no open pull request has head {head}; nothing to post")
-            return 0
-        targets = [(n, head) for n in sorted(numbers)]
+    _pull_cache = {}
+    try:
+        return _evaluate(guard, request)
+    finally:
+        _pull_cache = None
+
+
+def _evaluate(guard: ModuleType, request: Request) -> Judgement:
+    repo, head = request.repo, request.head
+    targets, number = review_targets(guard, request)
     decisions = [(n, decide(guard, repo, n, target_head))
                  for n, target_head in targets]
+    state, text, allowed, awaiting = summarize(decisions, head, number)
+    own_held = False
+    if state != "failure":
+        # A HOLD deleted or edited away still holds: from a comment event's
+        # own payload, else from a failure this job posted on the head before.
+        held = None
+        for payload in request.comment_events:
+            removed = removed_holds(guard, repo, head, payload)
+            if removed:
+                held = (f"{HOLD_PREFIX}{head[:12]} was removed after it was posted "
+                        f"({removed[0]}); it still holds")
+                break
+        if held is None:
+            held = held_in_history(guard, repo, head)
+        # A held head's approval never carries: with the HOLD comment deleted,
+        # a merge of the base would otherwise carry it to this head.
+        for source in sorted({d.carried_from for _, d in decisions if d.carried_from}):
+            if held is not None:
+                break
+            source_held = held_in_history(guard, repo, source)
+            if source_held is not None:
+                held = (f"{HOLD_PREFIX}{head[:12]}'s approval is carried from held head "
+                        f"{source[:12]} ({source_held})")
+        own_held = held is not None
+        if held is not None:
+            state, allowed, awaiting = "failure", False, False
+            text = held if len(held) <= DESCRIPTION_LIMIT else held[: DESCRIPTION_LIMIT - 1] + "…"
+            print(f"review-verdict: head {head} stays held: {held}")
+    return Judgement(state, text, allowed, awaiting, decisions, own_held)
+
+
+def summarize(decisions: list[tuple[int, Decision]], head: str,
+              number: int | None) -> tuple[str, str, bool, bool]:
+    """``(state, text, allowed, awaiting)`` from the decisions alone."""
     refused = [(n, d) for n, d in decisions if not d.allowed]
     allowed = not refused
     # Waiting is not failing: pending only when every refusal is "no counted
@@ -849,18 +956,90 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
         hard = next((d for n, d in refused if not d.awaiting and n == number),
                     next(d for _, d in refused if not d.awaiting))
         state, text = "failure", describe(False, hard.message + shared)
+    return state, text, allowed, awaiting
+
+
+def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) -> int:
+    """Post the status; exit 0 only when ``head`` is allowed (or nothing to
+    judge). On the event whose check run sits on the head, a refusal is exit 1,
+    so the required ``review-verdict`` check is red exactly when the status is.
+    A pull request head is judged by ``evaluate``; a merge group by
+    ``run_merge_group``."""
+    number, head = event_target(event_name, event)
+    if number is None and head is None:
+        print("review-verdict: not a pull request; nothing to post")
+        return 0
+    # The guard's own switches, pinned before the guard loads; evaluate()
+    # pins them again, so no caller can judge under a host's policy.
+    pin_repository_policy()
+    os.environ.setdefault("GHAPP_REAL_GH", shutil.which("gh") or "gh")
+    guard = load_guard()
+    install_read_retries(guard)
+    if number is not None:
+        try:
+            pull = read_pull(guard, repo, number)
+        except guard.GuardError as error:
+            # A pull request with no readable state is not "closed": closed
+            # posts nothing and exits 0.
+            print(f"review-verdict: {error}", file=sys.stderr)
+            return 1
+        if event_name in QUEUE_EVENTS and pull.state != "open":
+            print(f"review-verdict: queued PR #{number} is {pull.state}; the queue entry is "
+                  "not judged", file=sys.stderr)
+            return 1
+        if pull.state != "open":
+            print(f"review-verdict: PR #{number} is {pull.state}; nothing to post")
+            return 0
+        head = pull.head
+    if not head:
+        print(f"review-verdict: PR #{number} has no readable head", file=sys.stderr)
+        return 1
+    if event_name in QUEUE_EVENTS:
+        return run_merge_group(guard, event, repo, number, head, run_url)
+    # The workflow's own event belongs to this repository by construction.
+    comments = ((dict(event, repository={**(event.get("repository") or {}), "full_name": repo}),)
+                if event_name == "issue_comment" else ())
+    try:
+        verdict = evaluate(Request(repo, head, pulls=(number,) if number is not None else (),
+                                   comment_events=comments))
+    except NothingToJudge as nothing:
+        print(f"review-verdict: {nothing}")
+        return 0
+    except TargetsUnresolved as error:
+        print(f"review-verdict: {error}", file=sys.stderr)
+        return 1
+    return post_verdict(guard, event_name, repo, head, number, verdict.state, verdict.text,
+                        verdict.allowed, verdict.awaiting, verdict.decisions, verdict.own_held,
+                        run_url)
+
+
+def run_merge_group(guard: ModuleType, event: dict[str, Any], repo: str, number: int,
+                    head: str, run_url: str | None) -> int:
+    """The ``merge_group`` judgement, as before ``evaluate``: every queue
+    member at or ahead of the entry, each at its own head."""
+    group = event["merge_group"]
+    try:
+        if not is_sha40(group.get("head_sha")):
+            raise guard.GuardError("the merge_group payload carries no readable head_sha")
+        targets = queue_batch(guard, repo, group["base_ref"].removeprefix("refs/heads/"),
+                              group["head_sha"], number)
+        # The entry must be judged at the head the pull request has now: a
+        # head pushed after queueing is not the head that was approved.
+        if (number, head) not in targets:
+            raise guard.GuardError(
+                f"queued PR #{number} was queued at a head other than {head}; "
+                "the queue entry is not judged")
+    except guard.GuardError as error:
+        print(f"review-verdict: {error}", file=sys.stderr)
+        return 1
+    decisions = [(n, decide(guard, repo, n, target_head))
+                 for n, target_head in targets]
+    state, text, allowed, awaiting = summarize(decisions, head, number)
     own_held = False
     if state != "failure":
-        # A HOLD deleted or edited away still holds: from this event's own
-        # payload, else from a failure this job posted on the head before.
-        # A numberless event (a fork's ``workflow_run``, a ``check_run``)
-        # still reads the head's status history; only the payload check
-        # needs a pull request number.
-        removed = (removed_holds(guard, repo, number, head, event_name, event)
-                   if number is not None else [])
-        held = (f"{HOLD_PREFIX}{head[:12]} was removed after it was posted "
-                f"({removed[0]}); it still holds") if removed else held_in_history(
-                    guard, repo, head)
+        # A HOLD deleted or edited away still holds: from a failure this job
+        # posted on the head before (a merge_group event has no comment).
+        held = held_in_history(guard, repo, head)
         # A held head's approval never carries: with the HOLD comment deleted,
         # a merge of the base would otherwise carry it to this head.
         for source in sorted({d.carried_from for _, d in decisions if d.carried_from}):
@@ -873,12 +1052,21 @@ def run(event_name: str, event: dict[str, Any], repo: str, run_url: str | None) 
         own_held = held is not None
         # A queue commit carries every member ahead of the matched one, so a
         # HOLD deleted from any of them still holds the whole group.
-        if held is None and event_name in QUEUE_EVENTS:
+        if held is None:
             held = held_member(guard, repo, targets, head)
         if held is not None:
             state, allowed, awaiting = "failure", False, False
             text = held if len(held) <= DESCRIPTION_LIMIT else held[: DESCRIPTION_LIMIT - 1] + "…"
             print(f"review-verdict: head {head} stays held: {held}")
+    return post_verdict(guard, "merge_group", repo, head, number, state, text, allowed,
+                        awaiting, decisions, own_held, run_url)
+
+
+def post_verdict(guard: ModuleType, event_name: str, repo: str, head: str, number: int | None,
+                 state: str, text: str, allowed: bool, awaiting: bool,
+                 decisions: list[tuple[int, Decision]], own_held: bool,
+                 run_url: str | None) -> int:
+    """Post the judged status on ``head``; the job's exit code."""
     arguments = [
         "api", "-X", "POST", f"repos/{repo}/statuses/{head}",
         "-f", f"state={state}",
