@@ -206,8 +206,6 @@ def classify(rows: list[dict[str, Any]], now: dt.datetime, claims: set[tuple[int
             # A stale draft is a backlog to sweep, not a PR waiting on an owner: it is counted
             # separately and never pages, so `ownerless` keeps meaning a non-draft with no live claim.
             kind, action = "draft_stale", "report"
-        elif tiebreak_wait is not None and not draft:
-            kind, action = "tiebreak_unruled", "route to the adversary"
         elif ownerless and _awaiting_land(row):
             # Counted so the backlog stays visible, but never paged: no owner can speed it up.
             kind, action = "awaiting_land", "report"
@@ -229,15 +227,25 @@ def classify(rows: list[dict[str, Any]], now: dt.datetime, claims: set[tuple[int
         elif token.startswith("stack_base_merged") or token == "stale_stack_base" or (token == "merge_state:BEHIND" and row.get("base_pr_merged")):
             kind, action = "stack_base_merged", "repair dispatch (merge main)"
         else:
+            kind, action = None, ""
+        if tiebreak_wait is not None and not draft:
+            # Reported beside the PR's own stall, never instead of it: an unruled tiebreak must not
+            # hide a red required check or an unowned HOLD that still needs its repair dispatch.
+            output.append({
+                "class": "tiebreak_unruled", "pr": int(row.get("number", 0)), "head": row.get("head_sha"),
+                "owner": _owner(row), "since": tiebreak_wait[0].isoformat().replace("+00:00", "Z"),
+                "age_minutes": max(0, int((now - tiebreak_wait[0]).total_seconds() // 60)),
+                "action": "route to the adversary", "tiebreak_ids": tiebreak_wait[1],
+                "state": None, "owner_age_minutes": None,
+                "mode": os.environ.get("SHIPYARD_STALL_CLASSIFIER_TIEBREAK_UNRULED", "shadow").lower(),
+            })
+        if kind is None:
             continue
-        if kind == "tiebreak_unruled" and tiebreak_wait:
-            since = tiebreak_wait[0]
-            age = max(0, int((now - since).total_seconds() // 60))
         output.append({
             "class": kind, "pr": int(row.get("number", 0)), "head": row.get("head_sha"),
             "owner": _owner(row), "since": since.isoformat().replace("+00:00", "Z") if since else None,
             "age_minutes": age, "action": action,
-            "tiebreak_ids": tiebreak_wait[1] if kind == "tiebreak_unruled" and tiebreak_wait else None,
+            "tiebreak_ids": None,
             "state": _ownerless_state(row) if kind in ("ownerless", "awaiting_land", "draft_stale") else None,
             "owner_age_minutes": owner_age if kind in ("ownerless", "awaiting_land", "draft_stale") else None,
             "mode": os.environ.get("SHIPYARD_STALL_CLASSIFIER_" + kind.upper(), "shadow").lower(),
@@ -307,7 +315,9 @@ def run(tick_path: Path, summary_path: Path, state_dir: Path, now: dt.datetime |
             suffix = f" oldest=ownerless:{oldest}m" if oldest is not None else ""
             handle.write(f"{now.strftime('%Y%m%dT%H%M%SZ')} stalls={census}{suffix}\n")
         for item in all_rows:
-            if item["mode"] != "apply" or item["action"] == "page review owner":
+            # tiebreak_unruled is relay-only: the adversary's queue reads the request itself, and no
+            # consumer acts on a dispatch record addressed to it.
+            if item["mode"] != "apply" or item["action"] == "page review owner" or item["class"] == "tiebreak_unruled":
                 continue
             key = f"{item['repo']}#{item['pr']}@{item.get('head')}:{item['class']}"
             previous = parse_time(actions.get(key))

@@ -1,3 +1,4 @@
+import os
 import datetime as dt
 import json
 import tempfile
@@ -268,11 +269,41 @@ class ClassifierTests(unittest.TestCase):
         return row(1156, "held", hours=hours, unruled_tiebreaks=[{"ids": list(ids), "posted_at": posted}], **extra)
 
     def test_a_tiebreak_unruled_past_two_hours_is_a_stall_with_its_ids_and_wait(self):
-        items = sc.classify([self.tiebreak(3, ids=("1191-r1-f1", "1191-r1-f3"))], NOW)
-        self.assertEqual([i["class"] for i in items], ["tiebreak_unruled"])
+        items = [i for i in sc.classify([self.tiebreak(3, ids=("1191-r1-f1", "1191-r1-f3"))], NOW)
+                 if i["class"] == "tiebreak_unruled"]
+        self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["tiebreak_ids"], ["1191-r1-f1", "1191-r1-f3"])
         self.assertEqual(items[0]["age_minutes"], 180)
         self.assertEqual(items[0]["action"], "route to the adversary")
+
+    def test_a_tiebreak_does_not_hide_an_unowned_required_failure_or_hold(self):
+        """2305-r1-f3: both classes report; the repair dispatch for the red check survives."""
+        red = row(1200, "required_failed:macos", hours=3, unruled_tiebreaks=[
+            {"ids": ["1200-r1-f1"], "posted_at": (NOW - dt.timedelta(hours=3)).isoformat().replace("+00:00", "Z")}])
+        self.assertEqual(sorted(self.kinds([red])), ["red_ci_unowned", "tiebreak_unruled"])
+        # Control: without the tiebreak the red check is classified as before.
+        self.assertEqual(self.kinds([row(1200, "required_failed:macos", hours=3)]), ["red_ci_unowned"])
+
+    def test_a_tiebreak_never_writes_a_repair_dispatch_even_in_apply_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tick, summary, state = Path(tmp, "tick.json"), Path(tmp, "summary.log"), Path(tmp, "state")
+            state.mkdir()
+            tick.write_text(json.dumps({"repos": [{"repo": "Generous-Corp/vellum", "prs": [self.tiebreak(3)]}]}))
+            sent, original = [], sc._notify_tiebreak
+            sc._notify_tiebreak = lambda item: sent.append(item) or True
+            old = os.environ.get("SHIPYARD_STALL_CLASSIFIER_TIEBREAK_UNRULED")
+            os.environ["SHIPYARD_STALL_CLASSIFIER_TIEBREAK_UNRULED"] = "apply"
+            try:
+                sc.run(tick, summary, state, NOW)
+            finally:
+                sc._notify_tiebreak = original
+                if old is None:
+                    os.environ.pop("SHIPYARD_STALL_CLASSIFIER_TIEBREAK_UNRULED", None)
+                else:
+                    os.environ["SHIPYARD_STALL_CLASSIFIER_TIEBREAK_UNRULED"] = old
+            self.assertEqual(len(sent), 1)
+            dispatch = state / "repair-dispatches.jsonl"
+            self.assertNotIn("tiebreak_unruled", dispatch.read_text() if dispatch.exists() else "")
 
     def test_a_tiebreak_under_two_hours_unreadable_or_absent_is_not_a_stall(self):
         self.assertNotIn("tiebreak_unruled", self.kinds([self.tiebreak(1.5)]))
