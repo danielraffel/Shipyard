@@ -60,43 +60,42 @@ static SCOPED_SAVES: std::sync::Mutex<std::collections::BTreeSet<std::path::Path
 /// Keeps `path` in merge-save mode until dropped.
 #[cfg_attr(
     not(test),
-    expect(
-        dead_code,
-        reason = "the --scoped-lock steward pass turns merging saves on; it lands next"
-    )
+    expect(dead_code, reason = "the --scoped-lock pass lands next")
 )]
 pub(super) struct ScopedSaves(std::path::PathBuf);
 
 /// Save and load `path` by merge, for a scoped pass.
 #[cfg_attr(
     not(test),
-    expect(
-        dead_code,
-        reason = "the --scoped-lock steward pass turns merging saves on; it lands next"
-    )
+    expect(dead_code, reason = "the --scoped-lock pass lands next")
 )]
 pub(super) fn enable_scoped_saves(path: &Path) -> ScopedSaves {
-    SCOPED_SAVES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(path.to_path_buf());
+    scoped_saves().insert(path.to_path_buf());
     ScopedSaves(path.to_path_buf())
 }
 
 impl Drop for ScopedSaves {
     fn drop(&mut self) {
-        SCOPED_SAVES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.0);
+        scoped_saves().remove(&self.0);
     }
 }
 
-fn is_scoped(path: &Path) -> bool {
+fn baseline(ledger: &StewardLedger) -> std::sync::MutexGuard<'_, Option<Value>> {
+    ledger
+        .baseline
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn scoped_saves() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<std::path::PathBuf>>
+{
     SCOPED_SAVES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains(path)
+}
+
+fn is_scoped(path: &Path) -> bool {
+    scoped_saves().contains(path)
 }
 
 pub(super) fn load_ledger(path: &Path) -> Result<StewardLedger, CliFailure> {
@@ -111,10 +110,7 @@ pub(super) fn load_ledger(path: &Path) -> Result<StewardLedger, CliFailure> {
         let empty = serde_json::to_value(&ledger).map_err(|error| {
             CliFailure::new(1, format!("could not encode steward ledger: {error}"))
         })?;
-        *ledger
-            .baseline
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(empty);
+        *baseline(&ledger) = Some(empty);
     }
     Ok(ledger)
 }
@@ -131,10 +127,7 @@ pub(super) fn load_existing_ledger(path: &Path) -> Result<Option<StewardLedger>,
                 // Remember what was loaded, as the ledger serializes it, so a
                 // save can tell this process's changes from another's.
                 let held = serde_json::to_value(&ledger).map_err(invalid)?;
-                *ledger
-                    .baseline
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(held);
+                *baseline(&ledger) = Some(held);
             }
             Ok(Some(ledger))
         }
@@ -175,43 +168,30 @@ fn acquire_write_lock(
 ) -> Result<crate::file_lock::LockedFile, CliFailure> {
     use fs2::FileExt as _;
     let lock_path = path.with_extension("json.write.lock");
+    let fail = |what: &str, why: String| {
+        CliFailure::new(1, format!("{what} {}: {why}", lock_path.display()))
+    };
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)
-        .map_err(|error| {
-            CliFailure::new(
-                1,
-                format!(
-                    "could not open ledger write lock {}: {error}",
-                    lock_path.display()
-                ),
-            )
-        })?;
+        .map_err(|error| fail("could not open ledger write lock", error.to_string()))?;
     let deadline = std::time::Instant::now() + wait;
     loop {
         match file.try_lock_exclusive() {
             Ok(()) => return Ok(crate::file_lock::LockedFile::new(file)),
             Err(error) if crate::merge_queue_control::lock_is_contended(&error) => {
                 if std::time::Instant::now() >= deadline {
-                    return Err(CliFailure::new(
-                        1,
-                        format!(
-                            "could not lock steward ledger writes {}: another save is in progress",
-                            lock_path.display()
-                        ),
+                    return Err(fail(
+                        "could not lock steward ledger writes",
+                        "another save is in progress".into(),
                     ));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            Err(error) => {
-                return Err(CliFailure::new(
-                    1,
-                    format!("could not lock {}: {error}", lock_path.display()),
-                ));
-            }
+            Err(error) => return Err(fail("could not lock", error.to_string())),
         }
     }
 }
@@ -220,7 +200,7 @@ fn acquire_write_lock(
 /// now. Under the write lock that read is the snapshot being replaced, so an
 /// unreadable or invalid one refuses the save; none on disk, or no baseline,
 /// merges onto the empty ledger. A pending cancellation this process changed
-/// must survive the merge exactly (correlation and kind), else it conflicts.
+/// must be unchanged on disk since the load, else the save conflicts.
 fn publishable(
     path: &Path,
     ledger: &StewardLedger,
@@ -232,15 +212,7 @@ fn publishable(
         serde_json::to_value(StewardLedger::default())
             .map_err(|error| refuse(format!("could not encode the empty ledger: {error}")))
     };
-    let base = ledger
-        .baseline
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let base = match base {
-        Some(base) => base,
-        None => empty()?,
-    };
+    let base = baseline(ledger).clone().map_or_else(empty, Ok)?;
     let disk = match fs::read_to_string(path) {
         Ok(raw) => {
             // Typed, so a duplicated field is rejected, not collapsed.
@@ -257,22 +229,16 @@ fn publishable(
         }
     };
     let mut merged = super::ledger_merge::merge(&base, ours, &disk);
-    require_pending_updates(&base, ours, &merged).map_err(refuse)?;
+    require_pending_updates(&base, ours, &disk, &merged).map_err(refuse)?;
     // Entries from both passes are in write order; put them in time order
     // (`at` is RFC 3339 from one clock format) so the cap drops the oldest.
-    if let Some(audit) = merged
-        .get_mut("audit")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        audit.sort_by(|a, b| {
-            let at = |entry: &serde_json::Value| {
-                entry
-                    .get("at")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_owned()
-            };
-            at(a).cmp(&at(b))
+    if let Some(audit) = merged.get_mut("audit").and_then(Value::as_array_mut) {
+        audit.sort_by_key(|entry| {
+            entry
+                .get("at")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
         });
         if audit.len() > AUDIT_CAP {
             audit.drain(..audit.len() - AUDIT_CAP);
@@ -283,15 +249,30 @@ fn publishable(
     Ok(merged)
 }
 
-fn require_pending_updates(base: &Value, ours: &Value, merged: &Value) -> Result<(), String> {
-    fn at<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
-        value.get("pending_cancellations")?.get(key)
-    }
-    let held = ours.get("pending_cancellations").and_then(Value::as_object);
-    for (key, record) in held.into_iter().flatten() {
-        let kept = |field: &str| at(merged, key).and_then(|c| c.get(field)) == record.get(field);
-        if at(base, key) != Some(record)
-            && !(kept("mutation_correlation_id") && kept("mutation_kind"))
+/// A pending cancellation this pass added, changed or removed must be on disk
+/// exactly as loaded (every field: a same-correlation replacement still
+/// conflicts) and survive the merge as the pass holds it.
+fn require_pending_updates(
+    base: &Value,
+    ours: &Value,
+    disk: &Value,
+    merged: &Value,
+) -> Result<(), String> {
+    let at = |value: &Value, key: &str| value.get("pending_cancellations")?.get(key).cloned();
+    let held = |value: &Value| {
+        value
+            .get("pending_cancellations")
+            .and_then(Value::as_object)
+            .cloned()
+    };
+    let keys: std::collections::BTreeSet<String> = [held(base), held(ours)]
+        .into_iter()
+        .flatten()
+        .flat_map(|map| map.into_iter().map(|(key, _)| key))
+        .collect();
+    for key in keys {
+        let mine = at(ours, &key);
+        if at(base, &key) != mine && (at(disk, &key) != at(base, &key) || at(merged, &key) != mine)
         {
             return Err(format!(
                 "pending cancellation {key} was removed or replaced by another pass; its update was not saved"
@@ -376,10 +357,7 @@ fn write_ledger(
     #[cfg(windows)]
     sync_parent_directory(path);
     if let Some(ours) = ours {
-        *ledger
-            .baseline
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ours);
+        *baseline(ledger) = Some(ours);
     }
     Ok(())
 }

@@ -190,10 +190,10 @@ fn a_duplicated_ledger_field_is_rejected_on_load_and_on_reload() {
     assert_eq!(fs::read_to_string(&path).expect("read"), duplicated);
 }
 
-/// 2288-r2-f3: updating a record another pass removed is a conflict.
+/// 2288-r2-f3: updating a pending record another pass removed or replaced
+/// (even with the same correlation and kind) is a conflict; disk is kept.
 #[cfg(unix)]
-#[test]
-fn an_update_to_a_concurrently_removed_pending_record_is_a_conflict() {
+fn assert_concurrent_pending_change_conflicts(change: impl FnOnce(&mut StewardLedger)) {
     let temp = tempfile::tempdir().expect("temp");
     let path = ledger_in(&temp);
     let _scoped = enable_scoped_saves(&path);
@@ -203,8 +203,9 @@ fn an_update_to_a_concurrently_removed_pending_record_is_a_conflict() {
     save_ledger(&path, &seed).expect("seed");
     let mut ours = load_ledger(&path).expect("ours");
     let mut other = load_ledger(&path).expect("other");
-    other.pending_cancellations.remove("run:100");
-    save_ledger(&path, &other).expect("other removes the record");
+    change(&mut other);
+    save_ledger(&path, &other).expect("other changes the record");
+    let before = fs::read_to_string(&path).expect("read");
     let error = crate::app::merge_steward_cmd::ledger::persist_pending_mutation_correlation(
         &mut ours,
         &path,
@@ -215,6 +216,30 @@ fn an_update_to_a_concurrently_removed_pending_record_is_a_conflict() {
     )
     .expect_err("a dropped correlation must not report success");
     assert!(error.contains("removed or replaced"), "{error}");
+    assert_eq!(fs::read_to_string(&path).expect("read"), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_update_to_a_concurrently_removed_pending_record_is_a_conflict() {
+    assert_concurrent_pending_change_conflicts(|other| {
+        other.pending_cancellations.remove("run:100");
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn an_update_to_a_concurrently_replaced_pending_record_is_a_conflict() {
+    assert_concurrent_pending_change_conflicts(|other| {
+        let replaced = other
+            .pending_cancellations
+            .get_mut("run:100")
+            .expect("record");
+        "new-correlation".clone_into(&mut replaced.mutation_correlation_id);
+        replaced.mutation_kind = PendingMutationKind::ForceCancel;
+        replaced.head_sha = "c".repeat(40);
+        replaced.phase = PendingCancellationPhase::Skipped;
+    });
 }
 
 /// Outside a scoped pass a save writes the ledger exactly as it always did:
