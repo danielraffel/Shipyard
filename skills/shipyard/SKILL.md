@@ -7401,6 +7401,8 @@ removes only records that are stopped or orphaned, or that carry no status.
 
 `shipyard consult --use <name> --prompt ...` asks an OpenAI-compatible endpoint for advisory JSON. A use is on only when `[local_model.uses]` sets it to `shadow`; any other value, including a typo, is off. The endpoint must be a plain `http://` loopback address, so a repository config cannot send prompts off the machine. Every failure abstains with a logged reason, and the answer never gates, merges, retries or posts. Details: `docs/local-model.md`.
 
+Testing it: a fake loopback server must read each whole request before it replies (`read_request` in `src/local_model.rs`); replying after one `read()` can close the connection while the client is still sending, which the client reports as a failed request and abstains. Tests give the client `FAKE_SERVER_TIMEOUT` (30 s), not a production-sized timeout, so a stalled CI host does not read as an abstain.
+
 # The failure breaker counts a signatureless step per pull request
 
 An ejection whose failing step names no test and prints no environment signature is counted under `check: step <name>` with the pull request in the breaker key, so a recurring compile or lint break on one pull request trips the count rules. Unrelated pull requests failing the same step never share a key, so the 3-PR rule cannot open on them. An ejection that mixes signed and signatureless steps stays uncounted.
