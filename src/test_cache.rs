@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::changed_surface::executable_reuse::{isolated_python, plain_relative_path};
 use crate::dependency::sha256_hex;
 
+pub(crate) mod backtest;
 pub(crate) mod inputs;
 pub(crate) mod store;
 pub(crate) mod trust;

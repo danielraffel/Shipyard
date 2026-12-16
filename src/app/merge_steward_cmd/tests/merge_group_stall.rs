@@ -921,8 +921,8 @@ fn group_reader(
         }
         if line.contains("/check-runs") {
             let page = line
-                .split("page=")
-                .last()
+                .split(['?', '&'])
+                .find_map(|part| part.strip_prefix("page="))
                 .and_then(|page| page.parse::<usize>().ok())
                 .unwrap_or(1);
             return check_pages

@@ -391,7 +391,7 @@ pub fn merged_prs(messages: &[&str]) -> BTreeSet<u64> {
 /// The newest check per required context on one head, counting only the
 /// check runs the merge group owns.
 ///
-/// Selection is [`check_selector::select_checks`] for the `merge_group`
+/// Selection is [`check_selector::select_checks_named`] for the `merge_group`
 /// event: a GitHub Actions check run counts only when its check suite belongs
 /// to one of the group's own merge-group runs, another integration's check
 /// run keeps the rule it always had, and a run whose integration or suite
@@ -404,7 +404,12 @@ fn group_checks(
     sha: &str,
     required: &[RequiredCheck],
 ) -> Result<Vec<GroupCheck>, String> {
-    let selected = check_selector::select_checks(gh, repo, sha, CheckEvent::MergeGroup)?;
+    // Only the required contexts decide the group, so only their check runs
+    // are read: a busy tip's other runs keep arriving and would shift a read
+    // of its whole listing (Pulp 0385a4d7, 451 then 452 rows, 2026-12-16).
+    let names: Vec<&str> = required.iter().map(|rule| rule.context.as_str()).collect();
+    let selected =
+        check_selector::select_checks_named(gh, repo, sha, CheckEvent::MergeGroup, &names)?;
     if selected.event_runs.suites.is_empty() {
         return Err(format!(
             "no merge-group check suite could be read for {sha}"

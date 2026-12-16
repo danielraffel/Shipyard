@@ -23,7 +23,8 @@ pub(crate) const RESULT_SCHEMA: &str = "shipyard-test-result/v1";
 /// Larger files are not records.
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
 /// A key's history beyond this many files is ignored (newest kept).
-const MAX_RECORDS_PER_KEY: usize = 256;
+/// Newest records read per key; a run's history window.
+pub(crate) const MAX_RECORDS_PER_KEY: usize = 256;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -167,11 +168,53 @@ pub(crate) trait ResultStore {
 /// A directory on this host.
 pub(crate) struct LocalStore {
     root: PathBuf,
+    lister: Lister,
+}
+
+/// Lists a directory as full paths, one result per entry, so a failing entry
+/// is a value a test can supply.
+type Lister = fn(&Path) -> std::io::Result<Vec<std::io::Result<PathBuf>>>;
+
+fn list_dir(dir: &Path) -> std::io::Result<Vec<std::io::Result<PathBuf>>> {
+    Ok(fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect())
 }
 
 impl LocalStore {
     pub(crate) fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            lister: list_dir,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_lister(mut self, lister: Lister) -> Self {
+        self.lister = lister;
+        self
+    }
+
+    /// Every key with a directory in the store, in sorted order.
+    pub(crate) fn keys(&self) -> Result<Vec<String>, String> {
+        let dirs = match (self.lister)(&self.root.join("keys")) {
+            Ok(dirs) => dirs,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("cannot list the result store: {error}")),
+        };
+        let (dirs, broken) = split_entries(dirs);
+        if broken > 0 {
+            return Err(format!(
+                "cannot list the result store: {broken} directory entries could not be read"
+            ));
+        }
+        let mut keys: Vec<String> = dirs
+            .into_iter()
+            .filter_map(|dir| dir.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+            .filter(|name| is_hex(name, 64))
+            .collect();
+        keys.sort();
+        Ok(keys)
     }
 
     fn key_dir(&self, key: &str) -> Result<PathBuf, String> {
@@ -237,19 +280,34 @@ impl ResultStore for LocalStore {
     }
 
     fn records(&self, key: &str) -> Result<Listing, String> {
+        self.read_key(key, MAX_RECORDS_PER_KEY)
+    }
+}
+
+impl LocalStore {
+    /// Every record for `key`, with no history window.
+    pub(crate) fn all_records(&self, key: &str) -> Result<Listing, String> {
+        self.read_key(key, usize::MAX)
+    }
+
+    fn read_key(&self, key: &str, cap: usize) -> Result<Listing, String> {
         let dir = self.key_dir(key)?;
-        let Ok(entries) = fs::read_dir(&dir) else {
-            return Ok(Listing::default());
+        let entries = match (self.lister)(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Listing::default());
+            }
+            Err(error) => return Err(format!("cannot read {}: {error}", dir.display())),
         };
+        let (entries, broken) = split_entries(entries);
         let mut files: Vec<_> = entries
-            .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-            .map(|entry| entry.path())
+            .into_iter()
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
             .collect();
         files.sort();
-        let skipped = files.len().saturating_sub(MAX_RECORDS_PER_KEY);
+        let skipped = files.len().saturating_sub(cap);
         let mut listing = Listing {
-            unreadable: skipped,
+            unreadable: skipped + broken,
             ..Listing::default()
         };
         for path in files.into_iter().skip(skipped) {
@@ -261,6 +319,20 @@ impl ResultStore for LocalStore {
         listing.records.sort_by_key(|record| record.recorded_at);
         Ok(listing)
     }
+}
+
+/// Directory entries that could be read, and how many could not. A scan that
+/// drops the second number would report an incomplete store as whole.
+fn split_entries<T>(entries: impl IntoIterator<Item = std::io::Result<T>>) -> (Vec<T>, usize) {
+    let mut usable = Vec::new();
+    let mut broken = 0;
+    for entry in entries {
+        match entry {
+            Ok(entry) => usable.push(entry),
+            Err(_) => broken += 1,
+        }
+    }
+    (usable, broken)
 }
 
 fn read_record(path: &Path, key: &str) -> Option<Record> {

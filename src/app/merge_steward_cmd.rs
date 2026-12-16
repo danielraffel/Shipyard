@@ -2394,7 +2394,7 @@ mod cancellation_revalidation;
 mod cancellation_terminalization;
 mod capacity_cancellation;
 mod carried_commits;
-pub(super) use carried_commits::{PassCache, Refusal, preflight_refusal};
+pub(super) use carried_commits::{PassCache, Preflight, Refusal, preflight};
 mod base_mergeability;
 mod code_owner_wait;
 mod defect_fix_removals;

@@ -9,8 +9,14 @@ census to `summary.log`.
 
 The classes are `quarantine_probe_false_positive`, `quarantine_long`,
 `repair_abandoned`, `hold_unnoticed`, `red_ci_unowned`, `hold_loop`,
-`stack_base_merged`, `ownerless` and `draft_stale`. An ownerless row is a non-draft
-with no live repair claim and no usable recent owner activity. A draft that meets
+`stack_base_merged`, `ownerless`, `awaiting_land`, `draft_stale` and `tiebreak_unruled`. A
+`tiebreak_unruled` row is a TIEBREAK-REQUEST (posted by the fleet bot, reviewer or repair lane) that no adversary
+recorded adversary ruling has answered for 2 hours (relay-only: it never writes a repair dispatch, and it is reported in addition to the PR's own stall class); the steward census supplies it as `unruled_tiebreaks`, the row names the
+ids and the wait, and its relay message is throttled like the ownerless one. An ownerless row is a non-draft
+with no live repair claim and no usable recent owner activity. When the steward's
+`next_action.actor` is `ci`, `steward` or `nobody` and no `review-verdict` is pending,
+the PR is waiting on the system (checks running, admitted or queued), so it is
+`awaiting_land`: counted in the census, never paged. A draft that meets
 the same test after 72 hours is `draft_stale`: counted in the census, never paged.
 Other rows use six hours and require two hours without a push, verdict or claim
 transition. `superseded`, `owner-decision`, `parked`, `PARKED/*` and `shipyard:hold`

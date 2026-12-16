@@ -777,6 +777,15 @@ fn someone_elses_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
                  to do."
             ),
         ),
+        "waiting_base_mergeability" => NextAction::new(
+            Actor::Steward,
+            format!(
+                "The steward could not yet confirm that the head merges into the live \
+                 {base}{detail_suffix}: GitHub's mergeability was not current, so the steward \
+                 replays the merge itself on the next pass. Nothing to do. Do not push or merge \
+                 {base} for this."
+            ),
+        ),
         "waiting_full_test_tier" | "waiting_enqueue_requirements" => NextAction::new(
             Actor::Ci,
             format!("Admission waits on {token}. Nothing to do."),

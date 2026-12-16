@@ -2,7 +2,8 @@
 # Single admission writer: run Shipyard's steward locally for each repo.
 # Shipyard re-checks exact-head approval before every enqueue/arm and fails
 # closed; gh must resolve to the ghapp wrapper so arms are guarded and ledgered.
-# Repos run one after another: they share one steward state lock.
+# Repos run one after another, sharing one steward state lock, unless
+# SHIPYARD_STEWARD_PARALLEL=1 opts in to scoped-lock passes (see below).
 set -uo pipefail
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 case "$(command -v gh)" in "$HOME/.local/bin/gh") ;; *) echo "refusing: gh is not the ghapp wrapper" >&2; exit 2;; esac
@@ -193,7 +194,7 @@ steward_one() {
     return 0
   fi
   local t0=$SECONDS
-  (cd "$dir" && timeout 840 "$steward_bin" runner steward --repo "$repo" --base main --arm-unqueued --apply --json --pass-budget-secs 600 ${invariant_args[@]+"${invariant_args[@]}"}) >"$out" 2>"$out.err"
+  (cd "$dir" && timeout 840 "$steward_bin" runner steward --repo "$repo" --base main --arm-unqueued --apply --json --pass-budget-secs 600 ${scoped_args[@]+"${scoped_args[@]}"} ${invariant_args[@]+"${invariant_args[@]}"}) >"$out" 2>"$out.err"
   rc=$?
   local took=$((SECONDS - t0))
   # Three outcomes: a completed pass (rc 0, or rc 1 when it only refused some
@@ -251,7 +252,43 @@ steward_one() {
     holds=$(jq -r '[.repos[]?.prs[]? | select(.structured_hold != null) | . as $pr | .structured_hold | "#\($pr.number):\(.kind)" + (if .condition then ":" + .condition else "" end) + ":" + (.outcome | split(":")[0]) | gsub("[[:space:][:cntrl:];=,]+";"_")] | join(",")' "$out" 2>/dev/null || true)
     local page_undelivered
     page_undelivered=$(jq -r '[.repos[]?.dwell?.overdue[]? | select(.page_undelivered != null) | "#\(.pr):level\(.level):\(.page_undelivered | gsub("[[:space:][:cntrl:];=,]+";"_"))"] | join(",")' "$out" 2>/dev/null || true)
-    echo "$stamp $repo rc=$rc $counts took=${took}s ver=$steward_ver launcher=$launcher_path invariants=$invariants red_everywhere=$red_everywhere recovery_store=$recovery_store${oldest:+ oldest=$oldest}${mq_stall:+ mq_stall=$mq_stall}${pr_stall:+ pr_stall=$pr_stall}${stall_act:+ stall_act=$stall_act}${stall_error:+ stall_error=$stall_error}${advisory_not_green:+ advisory_not_green=$advisory_not_green}${holds:+ holds=$holds}${page_undelivered:+ page_undelivered=$page_undelivered}" >> "$log_dir/summary.log"
+    # Stall alarm. A head the steward would admit (approved and green:
+    # decision arm_merge_queue, no error) that sits in a non-error wait past
+    # SHIPYARD_STEWARD_STALL_MINUTES (default 30) reads errors=0, so a wedge
+    # looks healthy (Pulp, 2026-12-15: four heads at waiting_base_mergeability
+    # for 90 minutes). On a merge-queue repo where nothing in this pass is
+    # admitted or queued, nothing can start a merge group: queue_stalled:<min>
+    # (the oldest wait). Otherwise each such head is pr_stalled:#<n>:<min>m.
+    # Either way an ERROR line names the heads and what they wait on.
+    local stall_minutes="${SHIPYARD_STEWARD_STALL_MINUTES:-30}" stalled stalls=""
+    case "$stall_minutes" in ''|*[!0-9]*) stall_minutes=30 ;; esac
+    stalled=$(jq -r --argjson limit "$stall_minutes" '
+      def age: (.since // "" | tostring | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z")
+                | (try fromdateiso8601 catch null)) as $t
+               | if $t == null then null else ((now - $t) / 60 | floor) end;
+      [.repos[]? as $r | $r.prs[]?
+        | select((.decision.action // "") == "arm_merge_queue" and .error == null)
+        | select((.blocked_on // "") as $b | ["admitted", "queued", "ready", "draft"] | index($b) | not)
+        | select(((.mutation // "") | tostring | test("enqueued|merged_exact_head")) | not)
+        | {n: .number, b: (.blocked_on // .mutation // "unknown" | tostring | gsub("[[:space:];=,]+"; "_")), m: age, q: ($r.merge_queue == true)}
+        | select(.m != null and .m >= $limit)] as $s
+      | ([.repos[]? as $r | $r.prs[]? | select(((.blocked_on // "") == "admitted" or (.blocked_on // "") == "queued")
+            or ((.mutation // "") | tostring | test("enqueued|merged_exact_head")))] | length) as $moving
+      | if ($s | length) == 0 then ""
+        elif ($s[0].q and $moving == 0) then
+          "queue_stalled:\([$s[].m] | max) \([$s[] | "#\(.n):\(.b):\(.m)m"] | join(","))"
+        else
+          "pr_stalled:\([$s[] | "#\(.n):\(.m)m"] | join(",")) \([$s[] | "#\(.n):\(.b):\(.m)m"] | join(","))"
+        end' "$out" 2>/dev/null || true)
+    if [ -n "$stalled" ]; then
+      stalls="${stalled%% *}"
+    fi
+    echo "$stamp $repo rc=$rc $counts took=${took}s ver=$steward_ver launcher=$launcher_path invariants=$invariants red_everywhere=$red_everywhere recovery_store=$recovery_store${oldest:+ oldest=$oldest}${mq_stall:+ mq_stall=$mq_stall}${pr_stall:+ pr_stall=$pr_stall}${stall_act:+ stall_act=$stall_act}${stall_error:+ stall_error=$stall_error}${advisory_not_green:+ advisory_not_green=$advisory_not_green}${holds:+ holds=$holds}${page_undelivered:+ page_undelivered=$page_undelivered}${stalls:+ stalls=$stalls}" >> "$log_dir/summary.log"
+    if [ -n "$stalls" ]; then
+      local stall_kind="${stalls%%:*}" stall_rest="${stalls#*:}"
+      [ "$stall_kind" = queue_stalled ] && stall_rest="${stall_rest}m"
+      echo "$stamp $repo ERROR stalls=$stall_kind:$stall_rest prs=${stalled#* }" >> "$log_dir/summary.log"
+    fi
     # Stall classifier is a read-only, shadow-first census. It consumes this
     # exact tick and writes only local evidence/dispatch intent; it never runs
     # PR code or performs admission/review effects.
@@ -268,9 +305,9 @@ steward_one() {
   fi
 }
 
-# Cadence tiers. Every pass takes the one steward state lock, so repos are
-# visited one after another and a tick lasts as long as all its passes
-# together. Repos that land work are visited on every tick; the repos listed
+# Cadence tiers. By default every pass takes the one steward state lock, so
+# repos are visited one after another and a tick lasts as long as all its
+# passes together (the parallel opt-in below changes only the dispatch). Repos that land work are visited on every tick; the repos listed
 # in fleet-repos-cold.txt (one per line, same form as fleet-repos.txt, which
 # stays the list of what is admitted and reviewed) are visited only when
 # SHIPYARD_STEWARD_COLD_INTERVAL_S (default 1200) have passed since their last
@@ -309,16 +346,109 @@ if [ "$cold_total" -gt 0 ]; then
   echo "$stamp cadence hot=${#hot_repos[@]} cold_visited=${#cold_visit[@]} cold_deferred=$((cold_total - ${#cold_visit[@]}))" >> "$log_dir/summary.log"
 fi
 
-for repo in ${hot_repos[@]+"${hot_repos[@]}"} ${cold_visit[@]+"${cold_visit[@]}"}; do
-  [ -d "$clones/${repo#*/}/.git" ] || { echo "$stamp $repo missing config clone at $clones/${repo#*/}" >> "$log_dir/summary.log"; continue; }
-  # Sequential: every repo's pass takes the same steward state lock.
+# Parallel passes (default off): SHIPYARD_STEWARD_PARALLEL=1 runs up to
+# SHIPYARD_STEWARD_PARALLEL_JOBS (default 2, at most 3) single-repository
+# passes at once. Every pass of an opted-in tick gets --scoped-lock, even when
+# only one runs at a time, and passes of different repositories merge their
+# saves into the one ledger (Shipyard docs: "Parallel passes").
+# The installed binary must declare --scoped-lock: the tick can be deployed
+# before the binary. The probe is bounded (SHIPYARD_STEWARD_PROBE_TIMEOUT_S,
+# default 20) and must exit 0 with --scoped-lock as an option declaration in
+# clap's option column, not a longer option or a description mentioning it.
+# Anything else keeps the sequential tick and logs why.
+scoped_args=()
+parallel_jobs=1
+if [ "${SHIPYARD_STEWARD_PARALLEL:-0}" = 1 ]; then
+  probe_timeout="${SHIPYARD_STEWARD_PROBE_TIMEOUT_S:-20}"
+  case "$probe_timeout" in ''|*[!0-9]*|0) probe_timeout=20 ;; esac
+  steward_help=$(timeout "$probe_timeout" "$steward_bin" runner steward --help 2>/dev/null)
+  probe_rc=$?
+  if [ "$probe_rc" -ne 0 ]; then
+    echo "$stamp parallel=off reason=probe_failed rc=$probe_rc" >> "$log_dir/summary.log"
+  elif grep -Eq '^ {2,6}(-[[:alnum:]], )?--scoped-lock[[:space:]]*$' <<<"$steward_help"; then
+    scoped_args=(--scoped-lock)
+    # Normalize before any numeric test: digits only, no leading zeros, and
+    # anything longer than one digit is above the cap.
+    parallel_jobs="${SHIPYARD_STEWARD_PARALLEL_JOBS:-2}"
+    case "$parallel_jobs" in ''|*[!0-9]*) parallel_jobs=2 ;; esac
+    parallel_jobs="${parallel_jobs#"${parallel_jobs%%[!0]*}"}"
+    if [ -z "$parallel_jobs" ]; then parallel_jobs=1
+    elif [ "${#parallel_jobs}" -gt 1 ] || [ "$parallel_jobs" -gt 3 ]; then parallel_jobs=3
+    fi
+    echo "$stamp parallel=on jobs=$parallel_jobs" >> "$log_dir/summary.log"
+  else
+    echo "$stamp parallel=off reason=binary_lacks_scoped_lock" >> "$log_dir/summary.log"
+  fi
+fi
+
+visit_repo() {
+  local repo=$1
   steward_one "$repo"
   if [ -n "${cold_visit[*]-}" ] && printf '%s\n' "${cold_visit[@]}" | grep -qxF -- "$repo"; then
     mkdir -p "$cold_state" 2>/dev/null \
       && date +%s > "$cold_state/.${repo//\//_}.tmp" 2>/dev/null \
       && mv -f "$cold_state/.${repo//\//_}.tmp" "$cold_state/${repo//\//_}" 2>/dev/null || true
   fi
+}
+
+# A pass reads its installation's REST budget before it starts and spends it
+# while it runs, so two passes on one installation could both see a budget only
+# one may spend. A GitHub App installation is per account: passes of one owner
+# never overlap, and each still reads the budget after the previous pass of
+# that owner has finished, as in the sequential tick. A pending repo whose
+# owner is busy waits without holding up repos of other owners.
+pending=()
+for repo in ${hot_repos[@]+"${hot_repos[@]}"} ${cold_visit[@]+"${cold_visit[@]}"}; do
+  [ -d "$clones/${repo#*/}/.git" ] || { echo "$stamp $repo missing config clone at $clones/${repo#*/}" >> "$log_dir/summary.log"; continue; }
+  if [ "$parallel_jobs" -gt 1 ]; then
+    pending+=("$repo")
+  else
+    # Sequential: every repo's pass takes the same steward state lock.
+    visit_repo "$repo"
+  fi
 done
+if [ "${#pending[@]}" -gt 0 ]; then
+  # bash 3.2: no associative arrays and no `wait -n`. Parallel indexed arrays
+  # hold the running workers; each is reaped with its own `wait` so a worker
+  # that dies before writing its summary line is still logged.
+  run_pids=() run_repos=()
+  reap_workers() {
+    local i rc keep_pids=() keep_repos=()
+    for i in ${run_pids[@]+"${!run_pids[@]}"}; do
+      if kill -0 "${run_pids[$i]}" 2>/dev/null; then
+        keep_pids+=("${run_pids[$i]}"); keep_repos+=("${run_repos[$i]}")
+      else
+        wait "${run_pids[$i]}"; rc=$?
+        [ "$rc" -eq 0 ] || echo "$stamp ${run_repos[$i]} worker exited rc=$rc" >> "$log_dir/summary.log"
+      fi
+    done
+    run_pids=(${keep_pids[@]+"${keep_pids[@]}"})
+    run_repos=(${keep_repos[@]+"${keep_repos[@]}"})
+  }
+  owner_busy() {
+    local r
+    for r in ${run_repos[@]+"${run_repos[@]}"}; do
+      [ "${r%%/*}" = "${1%%/*}" ] && return 0
+    done
+    return 1
+  }
+  while [ "${#pending[@]}" -gt 0 ] || [ "${#run_pids[@]}" -gt 0 ]; do
+    reap_workers
+    rest_pending=()
+    for repo in ${pending[@]+"${pending[@]}"}; do
+      if [ "${#run_pids[@]}" -lt "$parallel_jobs" ] && ! owner_busy "$repo"; then
+        visit_repo "$repo" &
+        run_pids+=("$!"); run_repos+=("$repo")
+      else
+        rest_pending+=("$repo")
+      fi
+    done
+    pending=(${rest_pending[@]+"${rest_pending[@]}"})
+    [ "${#pending[@]}" -gt 0 ] || [ "${#run_pids[@]}" -gt 0 ] || break
+    sleep 1
+  done
+fi
+wait
 
 # Optional fleet report publication. It is bounded and never fails the tick.
 if [ -n "${SHIPYARD_FLEET_REPORT_ISSUE:-}" ]; then

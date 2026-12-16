@@ -20,6 +20,8 @@ use crate::pr_next_steps::NextSteps;
 use crate::writer_domain_lease::LeasedStderr;
 
 mod fold;
+mod implicit_stack;
+pub(super) use implicit_stack::refuse_implicit_stack;
 
 // A CLI argument bag: one bool per user-facing flag is the shape the
 // command line already has, and grouping them into sub-structs would
@@ -41,6 +43,9 @@ pub(super) struct PrCommandArgs {
     /// `--stacked-on <n>`: the author intends a pull request stacked on open
     /// pull request `n`, whose head branch is the non-default base.
     pub(super) stacked_on: Option<u64>,
+    /// `--not-stacked`: this branch deliberately carries another open pull
+    /// request's commits while targeting the configured base.
+    pub(super) not_stacked: bool,
     pub(super) refuse_no_patch: bool,
     pub(super) refuse_oversize: bool,
     pub(super) skip_targets: Vec<String>,
@@ -246,7 +251,7 @@ fn stacked_body_note(parent: u64, base: &str, configured: &str) -> String {
 
 /// Check, from the parent's REST pull request, that `--stacked-on <n>` names
 /// an open same-repository pull request whose head branch is `--base`. Pure.
-fn check_stacked_parent(
+pub(super) fn check_stacked_parent(
     parent_json: &str,
     repo: &str,
     parent: u64,
@@ -309,64 +314,6 @@ fn verify_stacked_parent(
         .run_gh(&["api".to_owned(), format!("repos/{repo}/pulls/{parent}")])
         .map_err(|error| refuse(format!("#{parent} is unreadable: {error}")))?;
     check_stacked_parent(&raw, &repo, parent, base).map_err(refuse)
-}
-
-/// Refuse an implicit stack before a pull request is created. A branch that
-/// carries another open pull request's unapproved commits, opened against the
-/// configured base without `--stacked-on`, would be reviewed and merged as if
-/// it stood alone. The guard reads the pushed head through GitHub, so it runs
-/// once the head is final and on origin (see `ship_cmd`), and it fails closed:
-/// an unreadable policy, compare or listing refuses. An explicit
-/// `--stacked-on` or a base other than the configured one is the supported
-/// retarget flow and skips it.
-pub(super) fn refuse_implicit_stack(
-    actions: &crate::cloud::GitHubActions,
-    repo: &str,
-    base: &str,
-    configured_base: &str,
-    stacked_on: Option<u64>,
-    head_ref: &str,
-    head_sha: &str,
-) -> Result<(), CliFailure> {
-    if base != configured_base || stacked_on.is_some() {
-        return Ok(());
-    }
-    if repo.is_empty() {
-        return Err(CliFailure::new(
-            2,
-            "cannot check carried commits: no GitHub origin remote",
-        ));
-    }
-    let mut cache = super::merge_steward_cmd::PassCache::default();
-    let Some(refusal) = super::merge_steward_cmd::preflight_refusal(
-        actions, repo, base, head_ref, head_sha, &mut cache,
-    ) else {
-        return Ok(());
-    };
-    Err(CliFailure::new(
-        2,
-        format!(
-            "{}; {}. No pull request was created.",
-            refusal.token,
-            implicit_stack_next_action(&refusal)
-        ),
-    ))
-}
-
-fn implicit_stack_next_action(refusal: &super::merge_steward_cmd::Refusal) -> String {
-    if let Some(number) = refusal.token.strip_prefix("carries_unapproved_commits:#") {
-        let count = refusal
-            .detail
-            .strip_prefix("carries ")
-            .and_then(|detail| detail.split_once(" commit(s) of #"))
-            .and_then(|(count, _)| count.parse::<usize>().ok())
-            .map_or_else(|| "some".to_owned(), |count| count.to_string());
-        format!(
-            "next_action: this branch carries {count} commits of #{number}; target #{number}'s branch, wait for #{number} to land, or drop those commits"
-        )
-    } else {
-        format!("next_action: {}", refusal.detail)
-    }
 }
 
 /// Required contexts from config alone, for the open-time verdict.
@@ -681,6 +628,7 @@ fn ship_command_args(
         leave_unarmed: args.arm_auto_merge.leaves_unarmed(),
         body_append: args.body_append,
         stacked_on: args.stacked_on,
+        not_stacked: args.not_stacked,
         next_steps: Some(next_steps),
     }
 }
@@ -1785,6 +1733,7 @@ mod tests {
             skip_landability: false,
             stacked: false,
             stacked_on: None,
+            not_stacked: false,
             refuse_no_patch: false,
             refuse_oversize: false,
             skip_targets: Vec::new(),
@@ -2444,7 +2393,7 @@ mod tests {
                     .to_owned(),
         };
         assert_eq!(
-            implicit_stack_next_action(&refusal),
+            super::implicit_stack::implicit_stack_next_action(&refusal),
             "next_action: this branch carries 3 commits of #13573; target #13573's branch, wait for #13573 to land, or drop those commits"
         );
     }
