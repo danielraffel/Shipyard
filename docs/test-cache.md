@@ -76,3 +76,14 @@ another key or carries unknown fields is skipped and counted.
 
 Otherwise the entry carries the first refusal reason (`no-record`, `divergent-outcomes`, `flaky`, `failed`, `dirty-tree`, `fork`, `pull-request`, `not-landed`, `expired`, `future-dated`). A unit may declare a `class` (declared under `[classes.<name>]` with `mode = 'shadow'` or `'enforce'`) and `never_skip = true`. An enforce class is reported as `enforcement: "withheld"` because this command never enforces.
 
+## `test backtest`
+
+`shipyard test backtest --store <dir>` replays every record in the store, with no per-key history cap. Each record is judged against only the records filed strictly before it (the newest 256 per key, as in production), with the same judge and age limit as `test plan`. A failed run that the judge would have answered with a reusable result is a would-skip failure: a failure a graduated class would have hidden.
+
+The report gives `failed_keyed`, `would_skip_failed`, `recall`, and, only when no failure was hidden, `miss_rate_upper_95` as 3/n over the failed keyed runs, clamped to 1. The 3/n rule assumes independent failures drawn from the population that will be judged, so read it as advisory. The report is a simulation, not a measurement of past decisions, for three reasons:
+
+- every record is judged against present-day `origin/main`, pinned at the reported `protected_tip`, not the branch as it stood then;
+- counts pool every key and class and do not apply `never_skip`;
+- `complete` is false when any file or directory entry in the store could not be read. Replay selects its history window from parsed records and `test plan` selects it from files, so the two can differ only when unreadable files exist, which is exactly when `complete` is false.
+
+So the command withholds graduation (`graduation: "withheld"`) and prints the 30-failure figure only as a `reference`. If git cannot answer an ancestry question, or the protected ref is missing, the command fails instead of reporting no history. The control sample, positive control and nightly are separate conditions.

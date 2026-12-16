@@ -183,11 +183,35 @@ impl Canned {
         // An exact path first, so the run listing and one head's merge-group
         // runs (same path, different query) can answer differently.
         let key = path.split('?').next().unwrap_or(&path).to_owned();
-        self.responses
-            .get(&path)
-            .or_else(|| self.responses.get(&key))
-            .map(Value::to_string)
-            .ok_or_else(|| format!("gh: Not Found (HTTP 404) {key}"))
+        if let Some(exact) = self.responses.get(&path) {
+            return Ok(exact.to_string());
+        }
+        let whole = self
+            .responses
+            .get(&key)
+            .ok_or_else(|| format!("gh: Not Found (HTTP 404) {key}"))?;
+        // A by-name read answered from the commit's whole listing gets what
+        // GitHub's `check_name` filter returns: only that name's rows.
+        let Some(encoded) = path
+            .split(['?', '&'])
+            .find_map(|part| part.strip_prefix("check_name="))
+        else {
+            return Ok(whole.to_string());
+        };
+        let rows = whole["check_runs"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .filter(|row| {
+                        row["name"]
+                            .as_str()
+                            .is_some_and(|name| crate::pr::url_encode(name) == encoded)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Ok(json!({"total_count": rows.len(), "check_runs": rows}).to_string())
     }
 }
 
@@ -472,10 +496,10 @@ fn read_stops_after_the_newest_group_passes_everything() {
         matches!(health, MergeGroupHealth::Clear { .. }),
         "{health:?}"
     );
-    // The run listing, then the newest head's merge-group runs and its check
-    // runs; no older head is read.
+    // The run listing, then the newest head's merge-group runs and one check
+    // run listing per required context; no older head is read.
     let calls = canned.calls.borrow();
-    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls.len(), 4, "{calls:?}");
 }
 
 #[test]
@@ -775,15 +799,18 @@ fn a_group_check_run_beyond_the_first_page_still_decides() {
             format!("repos/o/r/commits/{sha}/check-runs"),
             page_of(&push_rows, 102),
         );
+        // Each required context is read by name; this one's listing is the
+        // 100 push runs and, on page 2, the group's own pass.
+        canned
+            .responses
+            .insert(named_path(sha, CONTEXT, 1), page_of(&push_rows, 101));
         canned.responses.insert(
-            format!("repos/o/r/commits/{sha}/check-runs?per_page=100&page=2"),
-            page_of(
-                &[
-                    (CONTEXT, "success", base + 2, GROUP_SUITE),
-                    (GATE, "success", base + 1, GROUP_SUITE),
-                ],
-                102,
-            ),
+            named_path(sha, CONTEXT, 2),
+            page_of(&[(CONTEXT, "success", base + 2, GROUP_SUITE)], 101),
+        );
+        canned.responses.insert(
+            named_path(sha, GATE, 1),
+            page_of(&[(GATE, "success", base + 1, GROUP_SUITE)], 1),
         );
     }
     let health = read_canned(&canned);
@@ -796,20 +823,174 @@ fn a_group_check_run_beyond_the_first_page_still_decides() {
 }
 
 /// A listing longer than the page cap is unread, never a partial verdict.
+/// Every page carries new ids, so the read reaches the cap rather than
+/// stopping at a repeated row, and says why it refused.
 #[test]
 fn a_check_run_listing_beyond_the_page_cap_is_unknown() {
     let mut canned = two_merged_heads((&[GROUP_SUITE], &[]), (&[GROUP_SUITE], &[]));
-    let push_rows = (0..100)
-        .map(|offset| (CONTEXT, "failure", 5_000 - offset, PUSH_SUITE))
-        .collect::<Vec<_>>();
-    // Every page answers with the same full page of a 1000-row listing.
-    canned.responses.insert(
-        format!("repos/o/r/commits/{NEWER}/check-runs"),
-        page_of(&push_rows, 1_000),
+    let cap = crate::check_selector::MAX_CHECK_RUN_PAGES;
+    let total = cap as usize * 100 + 1;
+    for page in 1..=cap {
+        let top = 100_000 - u64::from(page - 1) * 100;
+        let rows = (0..100)
+            .map(|offset| (CONTEXT, "failure", top - offset, PUSH_SUITE))
+            .collect::<Vec<_>>();
+        canned
+            .responses
+            .insert(named_path(NEWER, CONTEXT, page), page_of(&rows, total));
+    }
+    let health = read_canned(&canned);
+    match &health {
+        MergeGroupHealth::Unknown { detail } => {
+            assert!(
+                detail.contains(&format!("more than {}", cap * 100)),
+                "{detail}"
+            );
+        }
+        other => panic!("a listing past the cap was read: {other:?}"),
+    }
+}
+
+/// The group's own run on page 6, past the former five-page cap, still
+/// decides: this read failed as unknown with a cap of five.
+#[test]
+fn a_group_check_run_on_page_six_still_decides() {
+    let mut canned = two_merged_heads((&[GROUP_SUITE], &[]), (&[GROUP_SUITE], &[]));
+    for (sha, base) in [(NEWER, 10_000_u64), (OLDER, 20_000)] {
+        for page in 1..=5_u32 {
+            let top = base + 1_000 - u64::from(page - 1) * 100;
+            let rows = (0..100)
+                .map(|offset| (CONTEXT, "failure", top - offset, PUSH_SUITE))
+                .collect::<Vec<_>>();
+            canned
+                .responses
+                .insert(named_path(sha, CONTEXT, page), page_of(&rows, 501));
+        }
+        canned.responses.insert(
+            named_path(sha, CONTEXT, 6),
+            page_of(&[(CONTEXT, "success", base + 2, GROUP_SUITE)], 501),
+        );
+        canned.responses.insert(
+            named_path(sha, GATE, 1),
+            page_of(&[(GATE, "success", base + 1, GROUP_SUITE)], 1),
+        );
+    }
+    let health = read_canned(&canned);
+    match &health {
+        MergeGroupHealth::Clear { passed, .. } => {
+            assert!(passed.contains(&CONTEXT.to_owned()), "{health:?}");
+        }
+        other => panic!("the group's own pass on page 6 was missed: {other:?}"),
+    }
+}
+
+fn named_path(sha: &str, name: &str, page: u32) -> String {
+    format!(
+        "repos/o/r/commits/{sha}/check-runs?check_name={}&per_page=100&page={page}&filter=all",
+        crate::pr::url_encode(name)
+    )
+}
+
+/// Pulp 0385a4d7 (2026-12-16): the tip's whole listing grew from 451 to 452
+/// rows between pages, as unrelated runs kept arriving. Only the required
+/// contexts decide the group, and their own listings were stable, so the
+/// health is read, not unknown.
+#[test]
+fn unrelated_check_runs_added_during_the_read_do_not_make_health_unknown() {
+    let mut canned = two_merged_heads((&[GROUP_SUITE], &[]), (&[GROUP_SUITE], &[]));
+    for (sha, base) in [(NEWER, 1_000), (OLDER, 2_000)] {
+        let other = (0..100)
+            .map(|offset| {
+                (
+                    "macOS test tier record",
+                    "success",
+                    base + 300 - offset,
+                    PUSH_SUITE,
+                )
+            })
+            .collect::<Vec<_>>();
+        // The whole listing shifts: a read of it is refused.
+        canned.responses.insert(
+            format!("repos/o/r/commits/{sha}/check-runs"),
+            page_of(&other, 451),
+        );
+        canned.responses.insert(
+            format!("repos/o/r/commits/{sha}/check-runs?per_page=100&page=2&filter=all"),
+            page_of(&other, 452),
+        );
+        canned.responses.insert(
+            named_path(sha, CONTEXT, 1),
+            page_of(&[(CONTEXT, "success", base + 2, GROUP_SUITE)], 1),
+        );
+        canned.responses.insert(
+            named_path(sha, GATE, 1),
+            page_of(&[(GATE, "success", base + 1, GROUP_SUITE)], 1),
+        );
+    }
+    let health = read_canned(&canned);
+    assert!(
+        matches!(health, MergeGroupHealth::Clear { .. }),
+        "unrelated runs made the base unread: {health:?}"
     );
+}
+
+/// A required context's own listing that moves under the read is still a
+/// shifted reading: the health stays unknown (fail closed).
+#[test]
+fn a_required_context_listing_that_shifts_is_still_unknown() {
+    let mut canned = two_merged_heads((&[GROUP_SUITE], &[]), (&[GROUP_SUITE], &[]));
+    for (sha, base) in [(NEWER, 1_000), (OLDER, 2_000)] {
+        let rows = (0..100)
+            .map(|offset| (CONTEXT, "failure", base + 200 - offset, PUSH_SUITE))
+            .collect::<Vec<_>>();
+        canned
+            .responses
+            .insert(named_path(sha, CONTEXT, 1), page_of(&rows, 101));
+        canned.responses.insert(
+            named_path(sha, CONTEXT, 2),
+            page_of(&[(CONTEXT, "success", base + 2, GROUP_SUITE)], 102),
+        );
+        canned.responses.insert(
+            named_path(sha, GATE, 1),
+            page_of(&[(GATE, "success", base + 1, GROUP_SUITE)], 1),
+        );
+    }
     let health = read_canned(&canned);
     assert!(
         matches!(health, MergeGroupHealth::Unknown { .. }),
         "{health:?}"
     );
+}
+
+/// A required context's listing that is inconsistent (a row of another
+/// name, or more rows than its count) leaves the base unread, never a
+/// verdict from what remains.
+#[test]
+fn an_inconsistent_required_context_listing_is_unknown() {
+    for (rows, total) in [
+        (
+            vec![
+                (CONTEXT, "success", 1_002, GROUP_SUITE),
+                (GATE, "failure", 1_003, GROUP_SUITE),
+            ],
+            2,
+        ),
+        (
+            vec![
+                (CONTEXT, "success", 1_002, GROUP_SUITE),
+                (CONTEXT, "failure", 1_003, GROUP_SUITE),
+            ],
+            1,
+        ),
+    ] {
+        let mut canned = two_merged_heads((&[GROUP_SUITE], &[]), (&[GROUP_SUITE], &[]));
+        canned
+            .responses
+            .insert(named_path(NEWER, CONTEXT, 1), page_of(&rows, total));
+        let health = read_canned(&canned);
+        assert!(
+            matches!(&health, MergeGroupHealth::Unknown { detail } if detail.contains("inconsistent")),
+            "{health:?}"
+        );
+    }
 }

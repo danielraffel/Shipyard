@@ -17,7 +17,8 @@ the allowance. `--json` prints one document for a completed evaluation,
 including `"opted_in": false` when the table is absent (a configuration or
 revision error exits 2 on stderr with no document). The base is verified as one
 commit, replacement refs and submodule ignore settings are ignored, and a path
-that is not valid UTF-8 is refused.
+that is not valid UTF-8 is refused. Only regular files are measured: a symlink
+or submodule is never counted, and one replaced by a file has an empty baseline.
 
 The read-only `shipyard flow owners --alerts PATH --owners PATH` report folds
 the alert log by id and checks the `state_since` owner-ledger contract. It
@@ -93,10 +94,22 @@ Kick a pass by hand only once the checks are green, because the queue skips anyt
 The pass runner lives in fleet-handbook `scripts/pass-runner/` and is installed with its
 `scripts/install-pass-runner.sh`. See `docs/automated-draining.md`.
 
+## Unruled tiebreaks
+
+A `TIEBREAK-REQUEST: <ids> | <40-hex head> | <positions>` line on a PR (from the reviewer or the repair
+lane) waits for the adversary's ruling, posted as `Tiebreak ruling: <id> | <head> | <disposition>` and
+recorded in the adversary ruling ledger. The steward census lists the requests for the PR's current head
+that no recorded ruling has answered as `unruled_tiebreaks` (edited comments and rulings without a ledger
+row count for nothing; a missing ledger keeps the alert), and `tools/metrics/stall_classifier.py` reports
+one older than 2 hours as `tiebreak_unruled` in the `stalls=` summary line and the lead relay, beside any
+other stall the PR has. Do not push a fix for that id while the request is open; work the other ids.
+
 ## A stalled release build stops itself
 
-The macOS release downloads its locked crates in their own retried step
-(`release_build_guard.py fetch`), then builds offline, bounded at 20 minutes in
+The macOS release takes its locked crates from the same run's GitHub-hosted
+`vendor-crates` job, digest-checked (`release_build_guard.py seed`; it warns and
+falls back to a retried `cargo fetch --locked` only when that archive is
+missing), then builds offline, bounded at 20 minutes in
 its own step. Notarization uploads once and polls `notarytool info <id>`; the
 id is in the job log, the step summary and the `notary-submission-*` artifact.
 On a stall
@@ -107,6 +120,10 @@ step uploads them as a `release-build-diagnostics-*` artifact. With
 a run whose current step is far past its usual time, and cancels (without a re-run) a
 stalled older tag's run that keeps a newer release pending behind the `release` group.
 Read that artifact first when a release build hangs.
+
+## The macOS build leg of the release is a health check, not a gate
+
+`release.yml`'s `build` matrix has a `macos-arm64` leg that only proves the unsigned binary builds; it uploads nothing. `sign-and-upload-macos` builds, signs, notarizes and verifies the shipped DMG itself. That one leg is `continue-on-error` and capped at 60 minutes, so a lost self-hosted runner ("The self-hosted runner lost communication with the server", no steps, 10 minutes after assignment) no longer fails `build` and withholds the Linux and Windows assets (v0.516.0). Every other leg, `live-smoke` and the `release` gate still fail closed. Do not widen the exemption to another leg, and read a red macOS leg as a runner-health signal, not a code failure.
 
 ## A blocked release messages the lead
 
@@ -132,6 +149,17 @@ so an approval would survive a retarget); the review wait returns only once a
 non-main reviewer path exists (fleet-handbook PR 140, parked).
 `shipyard pr --base release/...` prints this before opening and proceeds
 without `--stacked-on`.
+
+On a base that requires head approval, a branch opened against the
+configured base that carries commits of another open pull request refuses
+(exit 2, nothing created) even when that pull request is approved: opened
+unstacked, the new pull request would hold the other one at admission
+(`carries_unapproved_commits`) until it is approved itself. The refusal offers
+`--stacked-on <n> --base <its head branch>` only when the steward could prove
+that stack (the parent is open, not a draft, in this repository, and its head
+is in the branch's history); otherwise it says why, and the branch drops those
+commits or passes `--not-stacked`. `--not-stacked` never waives a held or
+unapproved carried commit.
 
 `shipyard pr` pushes the branch before it asks `gh pr create` for the PR, so a
 failed creation leaves the branch on the remote and no PR. When `gh pr create`
@@ -191,7 +219,11 @@ replays its heads in queue order with `git merge-tree`. The result is checked
 against a fresh queue read before admission. A conflict reports the blocking
 PR and paths, and the next steward pass reevaluates the candidate. The replay
 uses a temporary bare repository. An empty queue uses GitHub's proposed merge
-commit when its parents match the current base and candidate head.
+commit when its parents match the current base and candidate head. GitHub can
+leave that commit on an older base for hours after the base moves; the
+steward then replays the candidate against the live base itself. A replay
+that cannot run keeps the PR at `waiting_base_mergeability`, never admitted on
+the stale answer.
 
 The steward checks the native-arm backstop before probing lead routes. It
 handles at most five pending pages per repository per pass, giving pages
@@ -1077,7 +1109,12 @@ grammar has one parser, `src/work_claim.rs`, used by the relay and `shipyard
 advance` too. `repair-claim-taken:` comments get the `ghapp` session stamp.
 All issue and pull-request comments written through `ghapp`, including claim
 and repair comments, also carry a hidden `shipyard-identity` marker naming the
-agent, session, host and provider. A stamp failure refuses the write. Agent
+agent, session, host and provider. A stamp failure refuses the write. The
+host comes from the system; the wrapper reads the session, agent and provider
+from `SHIPYARD_STAMP_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, the `CODEX_*`
+session ids, `SHIPYARD_AGENT_ID` and `SHIPYARD_PROVIDER`, so a test
+that runs it inside an agent session must clear them (`AMBIENT_IDENTITY` in
+`scripts/test_ghapp_wrapper.py`) or it stamps that session instead of its fixture. Agent
 commits receive the same fields in an `Agent-Identity:` trailer from the
 installed commit hook. A claim refusal prints the claimant marker text from
 the comment, labelled unverified (REST timestamps cannot rule out an edit in
@@ -1389,9 +1426,10 @@ nothing.
 `src/check_selector.rs` (`select_checks(gh, repo, sha, CheckEvent)`) is the
 shared reader for "which check run decides this context on this commit, for
 this event". It lists `actions/runs?head_sha=<sha>&event=<event>` (re-checking
-head and event) and the commit's check runs (up to 5 pages each, numeric
-`total_count` required on every page; a changed count or repeated id between
-pages, or an event run without `check_suite_id`, is an error), counts a GitHub
+head and event; up to 5 pages) and the commit's check runs (`filter=all`, up
+to 10 pages; numeric `total_count` required on every page; a changed count or
+repeated id between pages, a check run without a numeric id, more rows than
+the count, or an event run without `check_suite_id`, is an error), counts a GitHub
 Actions check run only inside the event's check suites, keeps runs with no
 suite or app apart as `unattributed` and other events' as `foreign`, and `newest(context, app)` returns the largest check-run id
 (`cmp_id_then_time`). Any unreadable or incomplete page is an `Err`. Callers
@@ -6749,8 +6787,11 @@ the back` or `... is NOT queued`.
 than from main or its tip: `actions/runs?event=merge_group` (one page,
 distinct `gh-readonly-queue/<base>/` heads, at most six), each head's
 `actions/runs?head_sha=<head>&event=merge_group` check suites and all of its
-check runs (paged to `total_count`, at most five pages, else `Unknown`; a
-merged head's own group runs are the oldest rows) (stopping once every
+check runs, read per required context by name
+(`check_selector::commit_check_runs_named`, `filter=all`, paged to
+`total_count`, at most ten pages, else `Unknown`; a row of another name or
+more rows than the count is `Unknown`; a merged head's own group runs are the
+oldest rows) (stopping once every
 required context passed in its newest verdict),
 `compare/<base>...<head>` merge-commit subjects for the pull-request sets of
 groups in a failing streak only, and the poisoned check's first failure
@@ -6785,7 +6826,8 @@ whose rule binds an app the status came from (`waiting_review_status`); a
 failing review check run, an unknown description, or an unbound rule still
 groups. `unread_gate_from_status` likewise reads the approval status only
 under a bound rule, else the row stays `required_failed`. Merge-group poison judges every required context
-(it reads check runs only). `blocked_on` reads a `RequiredFailed` whose
+(it reads check runs only, one `check_name` listing per required context, so
+unrelated runs arriving on a busy tip do not shift the reading). `blocked_on` reads a `RequiredFailed` whose
 contexts are all review statuses as the approval gate's own token when it
 refuses (a HOLD stays `held`), else `awaiting_review:<contexts>` (actor
 reviewer, dwell `needs_review`, loop `awaiting_review`) when every
@@ -6852,7 +6894,7 @@ request does not hold the repository for the retention. The tick's own lock now 
 whose `merge_group_heads` sha has no active run of any event in the census,
 reads `check_selector::select_checks(.., MergeGroup)`
 (`actions/runs?head_sha=&event=merge_group`, then `commits/<sha>/check-runs`
-up to 5 pages) and `commits/<sha>/statuses`. Runs are the group's own
+with `filter=all`, up to 10 pages) and `commits/<sha>/statuses`. Runs are the group's own
 `merge_group` runs; presence counts owned and foreign check runs (GitHub's
 rule is commit, context and app). A failed or incomplete read, a full
 statuses page, or an unattributed check run (no suite id or app) named for a
@@ -7356,7 +7398,8 @@ The steward tick includes a shadow-first `stall_classifier` pass. It reads the
 tick JSON and local ledgers only, reports one row per stalled PR, and adds a
 `stalls=<class>:<count>,...` field to the tick summary. The supported classes are
 quarantine false positives and long quarantines, abandoned or unnoticed HOLDs,
-unowned red CI, HOLD loops, and merged stack bases. Actions default to `shadow`;
+unowned red CI, HOLD loops, merged stack bases, and unruled tiebreaks (`tiebreak_unruled`:
+relay-only, reported beside the PR's own stall and never a repair dispatch). Actions default to `shadow`;
 an explicit `SHIPYARD_STALL_CLASSIFIER_<CLASS>=apply` records a repair dispatch
 locally. The classifier never runs PR code or performs admission, review, queue,
 merge or verdict writes. See `docs/stall-classifier.md`.
@@ -7402,6 +7445,8 @@ removes only records that are stopped or orphaned, or that carry no status.
 
 `shipyard consult --use <name> --prompt ...` asks an OpenAI-compatible endpoint for advisory JSON. A use is on only when `[local_model.uses]` sets it to `shadow`; any other value, including a typo, is off. The endpoint must be a plain `http://` loopback address, so a repository config cannot send prompts off the machine. Every failure abstains with a logged reason, and the answer never gates, merges, retries or posts. Details: `docs/local-model.md`.
 
+Testing it: a fake loopback server must read each whole request before it replies (`read_request` in `src/local_model.rs`); replying after one `read()` can close the connection while the client is still sending, which the client reports as a failed request and abstains. Tests that use `fake_openai_server` give the client `FAKE_SERVER_TIMEOUT` (30 s), not a production-sized timeout, so a stalled CI host does not read as an abstain.
+
 # The failure breaker counts a signatureless step per pull request
 
 An ejection whose failing step names no test and prints no environment signature is counted under `check: step <name>` with the pull request in the breaker key, so a recurring compile or lint break on one pull request trips the count rules. Unrelated pull requests failing the same step never share a key, so the 3-PR rule cannot open on them. An ejection that mixes signed and signatureless steps stays uncounted.
@@ -7425,3 +7470,11 @@ does not create a recurring launchd failure.
 # Test-cache trust judge and `test plan`
 
 `shipyard test plan` judges each unit's recorded results with `test_cache::trust::judge`: only a single-attempt pass from a clean tree, outside forks and pull-request runs, whose commit is an ancestor of `origin/main` and is under 24 hours old, counts. Flaky or conflicting history under one key refuses reuse. The command is shadow only (`decision` is always `run`); a class set to `enforce` is reported as `withheld`. Details: `docs/test-cache.md`.
+
+# Worktree classifier (`src/worktree_reap`)
+
+`worktree_reap::decide` classifies one checkout from facts a caller gathered; it runs no process and reads no repository. Any fact that is missing or malformed (an unreadable remote, a status row that does not parse, a worktree-list record that is truncated or duplicated) keeps the tree `Active`. A landed tree needs only 6 hours idle; orphaned work needs 2 days. A clone is landed only with no unpushed branches, no stash and no borrowers. Nothing removes a tree yet.
+
+# Test-cache `test backtest`
+
+`shipyard test backtest` replays a result store through the trust judge, judging each record against only earlier ones, and counts failed runs the judge would have hidden (`would_skip_failed`). It is a simulation against present-day `origin/main`, pooled across classes, so it reports counts and the 3/n bound (clamped to 1) as advisory and always withholds graduation. Unknown ancestry or a missing protected ref is an error, never "nothing landed". Details: `docs/test-cache.md`.

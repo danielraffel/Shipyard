@@ -32,6 +32,12 @@ XCODE_LICENSE_SHIM = (
 )
 
 
+# The variables ``ghapp`` reads the stamp's session, agent and provider from.
+AMBIENT_IDENTITY = ("SHIPYARD_STAMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
+                    "CODEX_COMPANION_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID",
+                    "SHIPYARD_AGENT_ID", "SHIPYARD_PROVIDER")
+
+
 class GhappWrapperTests(unittest.TestCase):
     def test_privileged_grammar_matches_verified_fleet_native_help(self) -> None:
         wrapper = WRAPPER.read_text(encoding="utf-8")
@@ -230,6 +236,11 @@ class GhappWrapperTests(unittest.TestCase):
         self.environment.pop("GH_TOKEN", None)
         self.environment.pop("GITHUB_TOKEN", None)
         self.environment.pop("GH_HOST", None)
+        # The wrapper stamps the session and provider it finds in these, so a
+        # test run inside a Claude or Codex session (every agent's) would
+        # stamp that session's identity instead of the fixture's.
+        for name in AMBIENT_IDENTITY:
+            self.environment.pop(name, None)
         self.write_resolver_context()
 
     def tearDown(self) -> None:
@@ -1910,6 +1921,39 @@ class GhappWrapperTests(unittest.TestCase):
             script += f'pathlib.Path(sys.argv[-1].split("=@", 1)[1]).write_text({body!r})\n'
         script += f"sys.stdout.buffer.write(('\\0'.join({fields!r}) + '\\0').encode())\n"
         (self.root / "guards/verdict-session-stamp").write_text(script, encoding="utf-8")
+
+    def test_an_ambient_agent_session_does_not_reach_the_fixture(self) -> None:
+        # Run the fixture as it runs inside an agent session: every identity
+        # variable set in the parent environment before setUp. An ordinary
+        # stamped comment must still carry only the fixture's identity; a
+        # leaked SHIPYARD_AGENT_ID or session id would make the wrapper expect
+        # another marker and refuse the write.
+        from unittest import mock
+        ambient = {name: f"ambient-{name.lower()}" for name in AMBIENT_IDENTITY}
+        ambient["SHIPYARD_PROVIDER"] = "claude"
+        self.tearDown()
+        with mock.patch.dict(os.environ, ambient):
+            self.setUp()
+        self.assertFalse(set(AMBIENT_IDENTITY) & set(self.environment))
+        endpoint = "repos/owner/repo/issues/5/comments"
+        source = self.root / "comment.txt"
+        source.write_bytes(b"ordinary note\n")
+        self.write_comment_stamper(endpoint, "ordinary note\n")
+        result = self.run_wrapper("api", endpoint, "-F", f"body=@{source}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("ambient-", self.gh_log.read_text())
+
+    def test_the_cleared_list_matches_the_wrappers_identity_block(self) -> None:
+        # A textual check, not a parser: it collects the bare SHIPYARD_*,
+        # CLAUDE_* and CODEX_* names (comments included) in the wrapper's
+        # identity block and compares them with AMBIENT_IDENTITY, so a name
+        # added there without being cleared here fails. A lookup spelled any
+        # other way is outside what it sees.
+        wrapper = self.wrapper.read_text()
+        start = wrapper.index("ghapp_identity_session=unattributed")
+        block = wrapper[start:wrapper.index("host=\"$(/bin/hostname)\"", start)]
+        read = set(re.findall(r"\b(?:SHIPYARD|CLAUDE|CODEX)_[A-Z_]+\b", block))
+        self.assertEqual(read, set(AMBIENT_IDENTITY))
 
     def test_stamper_cannot_replace_ordinary_comment_text(self) -> None:
         endpoint = "repos/owner/repo/issues/5/comments"

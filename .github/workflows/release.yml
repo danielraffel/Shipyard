@@ -86,6 +86,13 @@ jobs:
     needs: resolve-runners
     name: Build ${{ matrix.package_target }} [${{ matrix.provider }}]
     runs-on: ${{ fromJSON(matrix.runs_on_json) }}
+    # The macos-arm64 leg is a build health check only: it uploads nothing, and
+    # sign-and-upload-macos builds, signs and verifies the shipped DMG itself.
+    # A lost self-hosted runner (v0.516.0: "lost communication", no steps)
+    # must not withhold the Linux/Windows release assets, so that one leg
+    # cannot fail the matrix and is bounded. Every other leg still gates.
+    continue-on-error: ${{ matrix.package_target == 'macos-arm64' }}
+    timeout-minutes: ${{ matrix.package_target == 'macos-arm64' && 60 || 360 }}
     permissions:
       contents: read
     strategy:
@@ -190,6 +197,54 @@ jobs:
           target/release/shipyard-workstream-provider --version
           echo "macOS release artifacts are intentionally not uploaded from this unsigned build."
           echo "Run scripts/release-macos-local.sh --tag ${{ github.ref_name }} --upload to sign, notarize, upload, verify, and publish."
+
+  # The signing job rebuilds on a self-hosted runner whose path to crates.io
+  # can stall at "Updating crates.io index" with nothing transferred. This
+  # GitHub-hosted job vendors every locked crate once (checksum-verified
+  # against Cargo.lock by cargo) into one tar.gz, and records its SHA-256 as a
+  # job output; the signing job downloads it from this run only and refuses
+  # any other bytes. See scripts/release_build_guard.py vendor/seed.
+  vendor-crates:
+    needs: resolve-runners
+    name: Vendor locked crate sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.vendor.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master, 2026-10-13
+        with:
+          toolchain: stable
+
+      - name: Vendor locked crates with retries
+        id: vendor
+        timeout-minutes: 27
+        env:
+          SHIPYARD_RELEASE_BUILD_DIAGNOSTICS_DIR: ${{ runner.temp }}/shipyard-vendor-diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/crate-sources"
+          python3 scripts/release_build_guard.py vendor \
+            --archive "$RUNNER_TEMP/crate-sources/crate-sources.tar.gz" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Upload vendored crate sources
+        id: upload
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: release-crate-sources
+          path: ${{ runner.temp }}/crate-sources/crate-sources.tar.gz
+          if-no-files-found: error
+          retention-days: 3
 
   # Release gate: the built binary's bulk GitHub reads must succeed against a
   # real repository before anything is published. v0.302.0-v0.307.0 shipped an
@@ -341,7 +396,7 @@ jobs:
           draft: true
 
   sign-and-upload-macos:
-    needs: [resolve-runners, release]
+    needs: [resolve-runners, release, vendor-crates]
     # Keep this gate rerunnable with `gh run rerun --failed` when the release
     # job withheld publication after a transient smoke failure.
     if: always() && startsWith(github.ref, 'refs/tags/v') && vars.CI_MACOS_SIGNING_ENABLED == 'true'
@@ -352,15 +407,15 @@ jobs:
     # the tagged commit's own workflow, so the v* tag rulesets, not this file,
     # are what keep an unmerged commit away from them.
     environment: release
-    # Backstop over the per-step limits below: toolchain 45 + crate fetch 27
-    # + build 27 + identity 10 + sign/notarize 105 + submission record 5
+    # Backstop over the per-step limits below: toolchain 45 + crate download 5
+    # + crate seed/fetch 27 + build 27 + identity 10 + sign/notarize 105 + submission record 5
     # + attestation 3 x 5 with 30 s and 90 s of backoff + publish 20
-    # + keychain restore 10 = 266 minutes, plus slack for the unbounded steps
+    # + keychain restore 10 = 271 minutes, plus slack for the unbounded steps
     # (runner set-up, checkout, the publication check). The workflow test
     # counts each backoff as 3 minutes and requires 10 minutes of slack.
     # A stall can never hold the release draft for the 6-hour default, and the
     # always() keychain restore still runs when the job is cancelled.
-    timeout-minutes: 280
+    timeout-minutes: 285
     # Uploads the DMG and publishes the release (contents) after attesting it.
     permissions:
       attestations: write
@@ -440,21 +495,36 @@ jobs:
           esac
           rustc --version | grep -q "^rustc ${SHIPYARD_RELEASE_RUST_TOOLCHAIN} "
 
-      # The crate download is the release build's only network use, so it runs
-      # on its own: `cargo fetch --locked` (every crate checksum-verified
-      # against Cargo.lock) with a 5-minute cap per attempt, 4 attempts and
-      # backoff, plus cargo's own network retries and sparse index
-      # (scripts/release_build_guard.py). v0.461.0 and v0.467.0 failed on one
-      # crates.io "transfer too slow" on Shipyard-m1-01. The build step below
-      # then runs offline, so its time limit measures compilation only.
-      - name: Fetch locked crate sources with retries
+      # The build reads crates from the vendor-crates job of this run: the
+      # archive is checked against that job's recorded SHA-256, and cargo
+      # checks each crate against Cargo.lock under --locked. The cargo config
+      # pointing at it is written here into the fresh per-run CARGO_HOME, never
+      # taken from the artifact. Only when the archive is missing does this
+      # fall back, with a warning, to `cargo fetch --locked` with a 5-minute
+      # cap per attempt, 4 attempts and backoff (v0.461.0, v0.467.0 and
+      # v0.517.0 stalled or failed on crates.io from a self-hosted runner).
+      # Either way a Cargo.lock naming any source but crates.io is refused.
+      # The build step below then runs offline, so its time limit measures
+      # compilation only.
+      - name: Download vendored crate sources from this run
+        if: needs.vendor-crates.result == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          artifact-ids: ${{ needs.vendor-crates.outputs.artifact_id }}
+          path: ${{ runner.temp }}/shipyard-crates-${{ github.run_id }}-${{ github.run_attempt }}/download
+
+      - name: Use vendored crate sources, else fetch with retries
         timeout-minutes: 27
         env:
+          VENDOR_SHA256: ${{ needs.vendor-crates.outputs.sha256 }}
+          CRATES_DIR: ${{ runner.temp }}/shipyard-crates-${{ github.run_id }}-${{ github.run_attempt }}
           SHIPYARD_RELEASE_BUILD_DIAGNOSTICS_DIR: ${{ runner.temp }}/shipyard-build-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/release_build_guard.py fetch
+          python3 scripts/release_build_guard.py seed --archive "$CRATES_DIR/download/crate-sources.tar.gz" --sha256 "$VENDOR_SHA256" --dest "$CRATES_DIR/src"
 
       # The build has its own step, before any signing secret or keychain is in
       # play, with a hard limit inside it. v0.464.0's build sat at 0% CPU for
