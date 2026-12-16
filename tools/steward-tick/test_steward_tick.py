@@ -576,6 +576,12 @@ class StewardTickArchiveTests(unittest.TestCase):
                 "decision": {"action": "arm_merge_queue"}, "since": self.ago(minutes),
                 "since_source": "checks_green"}
 
+    def pass_line(self):
+        lines = [l for l in (self.log_dir / "summary.log").read_text().splitlines()
+                 if "acme/repo rc=" in l]
+        self.assertTrue(lines, "no pass line")
+        return lines[-1]
+
     def error_lines(self):
         return [l for l in (self.log_dir / "summary.log").read_text().splitlines()
                 if "acme/repo ERROR" in l]
@@ -590,7 +596,7 @@ class StewardTickArchiveTests(unittest.TestCase):
              "decision": {"action": "wait"}, "since": self.ago(300)},
         ]})
         self.run_tick()
-        line = self.summary_line()
+        line = self.pass_line()
         self.assertIn(" errors=0 ", line)
         self.assertRegex(line, r" stalls=queue_stalled:7[23]\b")
         [alarm] = self.error_lines()
@@ -602,14 +608,14 @@ class StewardTickArchiveTests(unittest.TestCase):
     def test_a_short_wait_raises_no_alarm(self):
         self.steward_prints_repo({"merge_queue": True, "prs": [self.waiting(13800, 10)]})
         self.run_tick()
-        self.assertNotIn("stalls=", self.summary_line())
+        self.assertNotIn("stalls=", self.pass_line())
         self.assertEqual(self.error_lines(), [])
 
     def test_a_queue_that_is_admitting_is_not_queue_stalled(self):
         admitted = dict(self.waiting(13790, 5, "queued"), mutation="enqueued")
         self.steward_prints_repo({"merge_queue": True, "prs": [admitted, self.waiting(13800, 45)]})
         self.run_tick()
-        line = self.summary_line()
+        line = self.pass_line()
         self.assertNotIn("queue_stalled", line)
         self.assertRegex(line, r" stalls=pr_stalled:#13800:4[56]m\b")
         [alarm] = self.error_lines()
@@ -618,14 +624,14 @@ class StewardTickArchiveTests(unittest.TestCase):
     def test_a_repo_without_a_merge_queue_reports_the_stalled_pr(self):
         self.steward_prints_repo({"merge_queue": False, "prs": [self.waiting(7, 50, "admission_pending")]})
         self.run_tick()
-        self.assertRegex(self.summary_line(), r" stalls=pr_stalled:#7:5[01]m\b")
+        self.assertRegex(self.pass_line(), r" stalls=pr_stalled:#7:5[01]m\b")
         [alarm] = self.error_lines()
         self.assertIn("#7:admission_pending:", alarm)
 
     def test_the_stall_threshold_is_configurable(self):
         self.steward_prints_repo({"merge_queue": True, "prs": [self.waiting(13800, 20)]})
         self.run_tick(SHIPYARD_STEWARD_STALL_MINUTES="15")
-        self.assertRegex(self.summary_line(), r" stalls=queue_stalled:2[01]\b")
+        self.assertRegex(self.pass_line(), r" stalls=queue_stalled:2[01]\b")
 
     def test_a_dispatch_stall_report_is_summary_fields(self):
         self.steward_prints_repo({"mq_stall": {"summary": {
