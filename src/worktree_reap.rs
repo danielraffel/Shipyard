@@ -1,28 +1,23 @@
-//! Classify agent worktrees whose work has landed.
+//! Decide which agent worktrees have landed and can be retired.
 //!
-//! Every checkout under a set of roots lands in exactly one class:
+//! This module is the decision core only. It runs no subprocess and reads no
+//! repository: a caller hands it the facts it gathered ([`Facts`]) and gets
+//! back one [`Class`] with a reason. Gathering facts from foreign repositories
+//! (git probes, process lists, GitHub) is deliberately kept out so that nothing
+//! here can execute repository-controlled code.
 //!
 //! * `Safe`: clean, idle, no process inside, and its work is provably elsewhere
 //!   (HEAD is in the remote default branch, or its PR is merged or closed and
-//!   every local commit is on that PR). Only this class is ever removed.
-//! * `Orphaned`: unpushed commits or dirty paths with no open PR. Never removed.
-//! * `Active`: an open PR, a recent change, a live process, a lock, or
-//!   anything this module could not read. Kept.
-//! * `NonGit`: a directory that is not a checkout. Listed only.
-//!
-//! A fact that cannot be read keeps the tree. This module only classifies; it
-//! never removes anything.
+//!   HEAD is on that PR). Only this class may ever be removed.
+//! * `Orphaned`: unpushed commits or dirty paths with no open PR.
+//! * `Active`: an open PR, a recent change, a live process, a lock, or any fact
+//!   that is missing or could not be read. Kept.
+//! * `NonGit`: a directory that is not a checkout.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::SystemTime;
 
-const DAY: f64 = 86_400.0;
-
-/// Class a tree is put in.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+/// Outcome for one directory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Class {
     /// Landed and idle: safe to remove.
     Safe,
@@ -31,15 +26,6 @@ pub enum Class {
     /// In use, recent, or unreadable: kept.
     Active,
     /// Not a git checkout: listed only.
-    NonGit,
-}
-
-/// How a directory is stored.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Kind {
-    /// Linked worktree of another repository.
-    Worktree,
-    /// Not a checkout.
     NonGit,
 }
 
@@ -58,7 +44,7 @@ pub enum PrState {
     Unknown,
 }
 
-/// Source of pull-request facts. Tests use a fake; production uses `GitHub`.
+/// Source of pull-request facts.
 pub trait PrOracle: Sync {
     /// Head branch names with an open PR, or `None` when the listing failed.
     fn open_heads(&self, slug: &str) -> Option<HashSet<String>>;
@@ -66,187 +52,50 @@ pub trait PrOracle: Sync {
     fn branch_state(&self, slug: &str, branch: &str) -> PrState;
 }
 
-/// Tunables for one pass.
-#[derive(Clone, Debug)]
-pub struct Options {
-    /// Trees changed more recently than this many days stay `Active`.
-    pub min_age_days: f64,
-    /// Live process working directories; `None` keeps every tree.
-    pub cwds: Option<HashSet<PathBuf>>,
-}
-
-/// One directory under a root.
-#[derive(Clone, Debug)]
-#[allow(missing_docs, reason = "fields are named for what they hold")]
-pub struct Entry {
-    pub path: PathBuf,
-    pub name: String,
-    pub kind: Kind,
-    pub class: Class,
-    pub reason: String,
-    pub branch: Option<String>,
-    pub head: Option<String>,
-    pub slug: Option<String>,
+/// Facts about one checkout. `None` always means "could not be established".
+#[derive(Clone, Debug, Default)]
+pub struct Facts {
+    /// The directory is a git checkout at all.
+    pub is_checkout: bool,
+    /// It is a standalone clone rather than a linked worktree.
+    pub is_clone: bool,
+    /// The directory is exactly the checkout's top level.
+    pub is_root: Option<bool>,
+    /// `Some(locked)` when the owning repository's worktree list has a complete
+    /// record for this directory.
+    pub registered: Option<bool>,
+    /// Days since the newest change, when every age input was readable.
     pub age_days: Option<f64>,
+    /// A live process has its working directory inside; `None` if unknown.
+    pub live_cwd: Option<bool>,
+    /// Raw `status --porcelain=v1 -z` output, when it was read safely.
+    pub status: Option<String>,
+    /// Commits not on any remote, when counted.
     pub unpushed: Option<u64>,
-    pub dirty: Option<usize>,
-    common: Option<PathBuf>,
-    gitdir: Option<PathBuf>,
-    is_clone: bool,
-    untracked_build: Vec<String>,
+    /// HEAD is in the remote default branch, when checked.
+    pub in_default: Option<bool>,
+    /// `owner/repo` of the origin, when recognised.
+    pub slug: Option<String>,
+    /// Checked-out branch, when on one.
+    pub branch: Option<String>,
 }
 
-impl Entry {
-    /// An entry for one explicit checkout path.
-    #[must_use]
-    pub fn standalone(path: PathBuf) -> Self {
-        let name = path.display().to_string();
-        Self::new(path, name, Kind::Worktree)
-    }
+/// Idle days required before a tree can be anything but `Active`.
+pub const MIN_AGE_DAYS: f64 = 2.0;
 
-    fn new(path: PathBuf, name: String, kind: Kind) -> Self {
-        Self {
-            path,
-            name,
-            kind,
-            class: Class::Active,
-            reason: String::new(),
-            branch: None,
-            head: None,
-            slug: None,
-            age_days: None,
-            unpushed: None,
-            dirty: None,
-            common: None,
-            gitdir: None,
-            is_clone: false,
-            untracked_build: Vec::new(),
-        }
-    }
+const BUILD_NAMES: &str = "_build .build target node_modules DerivedData .cache build cmake-build-debug cmake-build-release";
 
-    fn done(&mut self, class: Class, reason: impl Into<String>) {
-        self.class = class;
-        self.reason = reason.into();
-    }
-}
-
-// --------------------------------------------------------------------------- process helpers
-fn run(mut cmd: Command) -> Option<(bool, String)> {
-    cmd.env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    let out = cmd.output().ok()?;
-    Some((
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-    ))
-}
-
-/// A `git` command that cannot run helpers named by the repository it inspects.
-///
-/// Candidate checkouts are other people's repositories: their config can name a
-/// filesystem monitor, hooks or filters that `git status` would execute. The
-/// command-line overrides below win over repository config, the environment
-/// overrides are dropped, and [`config_untrusted`] keeps any tree whose own
-/// config could still reach a helper.
-/// Offline, no-helper boundary applied to every probe: no filesystem monitor,
-/// hooks, pager, untracked cache, transport (so no promisor fetch) or submodule
-/// recursion, whatever the repository's own, the global or the system config
-/// says (the last two are replaced by /dev/null in `git_command`).
-const HARDENING: &str = "-c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat \
--c core.untrackedCache=false -c protocol.allow=never -c submodule.recurse=false \
--c core.attributesFile=/dev/null";
-
-fn git_command() -> Command {
-    let mut cmd = Command::new("git");
-    cmd.args(HARDENING.split(' '))
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env_remove("GIT_EXTERNAL_DIFF")
-        .env_remove("GIT_PAGER")
-        .env_remove("GIT_SSH_COMMAND")
-        .env_remove("GIT_ASKPASS");
-    cmd
-}
-
-fn git(path: &Path, args: &[&str]) -> Option<(bool, String)> {
-    let mut cmd = git_command();
-    cmd.arg("-C").arg(path).args(args);
-    run(cmd)
-}
-
-/// Exit code of a git command, or `None` when it could not run.
-fn git_code(path: &Path, args: &[&str]) -> Option<i32> {
-    let mut cmd = git_command();
-    cmd.arg("-C").arg(path).args(args);
-    cmd.env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .ok()?
-        .status
-        .code()
-}
-
-/// Whether `a` is an ancestor of (or equal to) `b`: `None` when git could not tell.
-fn is_ancestor(path: &Path, a: &str, b: &str) -> Option<bool> {
-    match git_code(path, &["merge-base", "--is-ancestor", a, b])? {
-        0 => Some(true),
-        1 => Some(false),
-        _ => None,
-    }
-}
-
-/// Whether the repository's own config can make git run a program.
-enum ConfigTrust {
-    /// Config could not be read.
-    Unreadable,
-    /// This setting can run a program.
-    Risky(String),
-    /// Nothing in the repository's config names a helper.
-    Clean,
-}
-
-/// Scan the repository's own config for settings that can make git run a program.
-fn config_untrusted(path: &Path) -> ConfigTrust {
-    for scope in ["--local", "--worktree"] {
-        let Some((ok, out)) = git(path, &["config", scope, "--list", "--name-only", "-z"]) else {
-            return ConfigTrust::Unreadable;
-        };
-        if !ok {
-            if scope == "--worktree" {
-                continue;
-            }
-            return ConfigTrust::Unreadable;
-        }
-        for name in out.split('\0').filter(|n| !n.is_empty()) {
-            let lower = name.to_ascii_lowercase();
-            // Deliberately broad: any filter, include, diff or merge setting keeps the tree.
-            let risky = ["filter.", "include", "diff.", "merge."]
-                .iter()
-                .any(|p| lower.starts_with(p))
-                || matches!(
-                    lower.as_str(),
-                    "core.fsmonitor" | "core.hookspath" | "core.sshcommand" | "core.pager"
-                );
-            if risky {
-                return ConfigTrust::Risky(name.to_owned());
-            }
-        }
-    }
-    ConfigTrust::Clean
-}
-
-fn git_ok(path: &Path, args: &[&str]) -> bool {
-    git(path, args).is_some_and(|(ok, _)| ok)
-}
-
-// --------------------------------------------------------------------------- facts
-/// `owner/repo` from a GitHub remote URL (ssh or https).
+/// `owner/repo` from a GitHub remote URL (ssh, ssh:// or https).
 #[must_use]
 pub fn slug_of(url: &str) -> Option<String> {
     let url = url.trim().trim_end_matches('/');
-    let rest = url
-        .strip_prefix("git@github.com:")
-        .or_else(|| url.strip_prefix("https://github.com/"))?;
+    let rest = [
+        "git@github.com:",
+        "ssh://git@github.com/",
+        "https://github.com/",
+    ]
+    .iter()
+    .find_map(|p| url.strip_prefix(p))?;
     let rest = rest.strip_suffix(".git").unwrap_or(rest);
     let mut parts = rest.split('/');
     let (owner, repo) = (parts.next()?, parts.next()?);
@@ -258,18 +107,14 @@ pub fn slug_of(url: &str) -> Option<String> {
     (parts.next().is_none() && ok(owner) && ok(repo)).then(|| format!("{owner}/{repo}"))
 }
 
-fn is_build_dir(top: &str) -> bool {
-    const NAMES: &str = "_build .build target node_modules DerivedData .cache build cmake-build-debug cmake-build-release";
-    NAMES.split(' ').any(|n| n == top)
-}
-
-/// Split `status --porcelain=v1 -z` output into dirty paths and untracked
-/// top-level build directories (which are not work).
+/// Split `status --porcelain=v1 -z` output into dirty paths and the names of
+/// untracked build directories. Only an untracked directory entry (trailing
+/// slash) whose name is exactly a known build name counts as generated output;
+/// a plain file called `build` is work.
 #[must_use]
 pub fn parse_status(out: &str) -> (Vec<String>, Vec<String>) {
-    let mut dirty = Vec::new();
-    let mut builds: Vec<String> = Vec::new();
-    let mut toks = out.split('\0');
+    let (mut dirty, mut builds) = (Vec::new(), Vec::new());
+    let mut toks = out.split('\0').filter(|t| !t.is_empty());
     while let Some(t) = toks.next() {
         if t.len() < 4 {
             continue;
@@ -278,244 +123,95 @@ pub fn parse_status(out: &str) -> (Vec<String>, Vec<String>) {
         if code.starts_with(['R', 'C']) {
             toks.next();
         }
-        if code == "??" {
-            let top = path.split('/').next().unwrap_or(path);
-            if is_build_dir(top) {
-                if !builds.iter().any(|b| b == top) {
-                    builds.push(top.to_owned());
-                }
-                continue;
+        if code == "??"
+            && let Some((top, _)) = path.split_once('/')
+            && BUILD_NAMES.split(' ').any(|n| n == top)
+        {
+            if !builds.iter().any(|b| b == top) {
+                builds.push(top.to_owned());
             }
+            continue;
         }
         dirty.push(path.to_owned());
     }
     (dirty, builds)
 }
 
-fn newest_mtime(entry: &Entry) -> Option<SystemTime> {
-    let mut paths = vec![entry.path.clone()];
-    if let Ok(rd) = fs::read_dir(&entry.path) {
-        paths.extend(rd.filter_map(Result::ok).map(|e| e.path()));
-    }
-    if let Some(gd) = &entry.gitdir {
-        paths.extend(["HEAD", "index", "logs/HEAD"].map(|f| gd.join(f)));
-    }
-    paths
-        .iter()
-        .filter_map(|p| fs::symlink_metadata(p).and_then(|m| m.modified()).ok())
-        .max()
-}
-
-fn gather(entry: &mut Entry) -> bool {
-    let Some((true, out)) = git(
-        &entry.path,
-        &["rev-parse", "--git-dir", "--git-common-dir", "HEAD"],
-    ) else {
-        return false;
-    };
-    let parts: Vec<&str> = out.split_whitespace().collect();
-    if parts.len() < 3 {
-        return false;
-    }
-    let base = entry.path.clone();
-    let abs = |p: &str| {
-        let pb = PathBuf::from(p);
-        if pb.is_absolute() { pb } else { base.join(pb) }
-    };
-    let (gd, common) = (abs(parts[0]), abs(parts[1]));
-    entry.is_clone = fs::canonicalize(&gd).ok() == fs::canonicalize(&common).ok();
-    entry.gitdir = Some(gd);
-    entry.common = Some(common);
-    entry.head = Some(parts[2].to_owned());
-    entry.branch = git(&entry.path, &["symbolic-ref", "-q", "--short", "HEAD"])
-        .filter(|(ok, o)| *ok && !o.trim().is_empty())
-        .map(|(_, o)| o.trim().to_owned());
-    entry.slug = git(&entry.path, &["config", "--get", "remote.origin.url"])
-        .filter(|(ok, _)| *ok)
-        .and_then(|(_, o)| slug_of(&o));
-    true
-}
-
-fn default_ref(path: &Path) -> Option<&'static str> {
-    // origin/HEAD is not trusted: some clones point it at a feature branch.
-    ["refs/remotes/origin/main", "refs/remotes/origin/master"]
-        .into_iter()
-        .find(|r| git_ok(path, &["rev-parse", "-q", "--verify", r]))
-}
-
-/// Primary-repo argv prefix for a common git dir.
-fn git_for_common(common: &Path) -> Vec<String> {
-    if common.file_name().is_some_and(|n| n == ".git") {
-        vec![
-            "-C".into(),
-            common.parent().unwrap_or(common).display().to_string(),
-        ]
-    } else {
-        vec!["--git-dir".into(), common.display().to_string()]
-    }
-}
-
-/// `realpath -> locked` for every worktree of the repo owning `common`.
-fn worktree_table(common: &Path) -> BTreeMap<PathBuf, bool> {
-    let mut cmd = git_command();
-    cmd.args(git_for_common(common))
-        .args(["worktree", "list", "--porcelain"]);
+/// Parse `git worktree list --porcelain` into `directory -> locked`. A record
+/// is accepted only when it is complete (a `worktree` line and a `HEAD` line);
+/// any malformed or truncated listing yields `None`, so a failed listing can
+/// never register a directory as unlocked.
+#[must_use]
+pub fn parse_worktree_list(out: &str) -> Option<BTreeMap<String, bool>> {
     let mut table = BTreeMap::new();
-    let Some((_, out)) = run(cmd) else {
-        return table;
-    };
-    let mut cur: Option<PathBuf> = None;
-    for line in out.lines() {
-        if let Some(p) = line.strip_prefix("worktree ") {
-            let rp = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
-            table.insert(rp.clone(), false);
-            cur = Some(rp);
-        } else if line.split(' ').next() == Some("locked")
-            && let Some(c) = &cur
-        {
-            table.insert(c.clone(), true);
+    for record in out.split("\n\n").filter(|r| !r.trim().is_empty()) {
+        let (mut dir, mut head, mut locked) = (None, false, false);
+        for line in record.lines() {
+            match line.split_once(' ').unwrap_or((line, "")) {
+                ("worktree", p) if !p.is_empty() => dir = Some(p),
+                ("HEAD", h) if !h.is_empty() => head = true,
+                ("locked", _) => locked = true,
+                _ => {}
+            }
         }
+        table.insert(dir.filter(|_| head)?.to_owned(), locked);
     }
-    table
+    (!table.is_empty()).then_some(table)
 }
 
-fn under_live_cwd(path: &Path, cwds: &HashSet<PathBuf>) -> bool {
-    let rp = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    cwds.iter().any(|c| c.starts_with(&rp))
-}
-
-// --------------------------------------------------------------------------- classification
-/// Put `entry` in a class. Cheap protections run first, API calls last.
-pub fn classify(entry: &mut Entry, opts: &Options, prs: &dyn PrOracle) {
-    if entry.kind == Kind::NonGit {
-        if entry.reason.is_empty() {
-            entry.reason = "not a git checkout".into();
+/// Classify one directory from its facts. `on_pr_head` answers whether HEAD is
+/// an ancestor of (or equal to) the given PR head: `None` when it could not be
+/// checked. Every missing fact keeps the tree `Active`.
+#[must_use]
+pub fn decide(
+    f: &Facts,
+    prs: &dyn PrOracle,
+    on_pr_head: &dyn Fn(&str) -> Option<bool>,
+) -> (Class, String) {
+    let keep = |why: &str| (Class::Active, why.to_owned());
+    if !f.is_checkout {
+        return (Class::NonGit, "not a git checkout".into());
+    }
+    match f.age_days {
+        None => return keep("age unreadable"),
+        Some(a) if a < MIN_AGE_DAYS => {
+            return keep(&format!("changed less than {MIN_AGE_DAYS} days ago"));
         }
-        entry.class = Class::NonGit;
-        entry.age_days = age_days(entry);
-        return;
+        Some(_) => {}
     }
-    if !gather(entry) {
-        entry.class = Class::NonGit;
-        entry.reason = "broken git link (worktree metadata gone); not removed".into();
-        entry.age_days = age_days(entry);
-        return;
-    }
-    entry.age_days = age_days(entry);
-    if entry.age_days.unwrap_or(0.0) < opts.min_age_days {
-        return entry.done(
-            Class::Active,
-            format!("changed less than {} days ago", opts.min_age_days),
-        );
-    }
-    let Some(cwds) = &opts.cwds else {
-        return entry.done(Class::Active, "process list unavailable");
-    };
-    if under_live_cwd(&entry.path, cwds) {
-        return entry.done(Class::Active, "live process cwd inside");
-    }
-    if entry.is_clone {
-        // Clones are judged whole (every branch, stash, borrowed objects); that
-        // lands in a follow-up, so until then none is ever SAFE.
-        return entry.done(Class::Active, "clone: not classified yet");
-    }
-    match config_untrusted(&entry.path) {
-        ConfigTrust::Unreadable => {
-            return entry.done(Class::Active, "repository config unreadable");
-        }
-        ConfigTrust::Risky(name) => {
-            return entry.done(
-                Class::Active,
-                format!("repository config {name} can run a program; not inspected further"),
-            );
-        }
-        ConfigTrust::Clean => {}
-    }
-    let common = entry.common.clone().unwrap_or_default();
-    let table = worktree_table(&common);
-    let me = fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
-    let top = git(&entry.path, &["rev-parse", "--show-toplevel"])
-        .filter(|(ok, _)| *ok)
-        .and_then(|(_, o)| fs::canonicalize(o.trim_end_matches('\n')).ok());
-    if top.as_ref() != Some(&me) {
-        return entry.done(Class::Active, "not the root of a checkout");
-    }
-    match table.get(&me) {
+    match f.live_cwd {
+        None => return keep("process list unavailable"),
+        Some(true) => return keep("live process cwd inside"),
         Some(false) => {}
-        Some(true) => return entry.done(Class::Active, "worktree locked"),
-        None => return entry.done(Class::Active, "worktree not in the repository's list"),
     }
-    classify_work(entry, prs);
-}
-
-fn age_days(entry: &Entry) -> Option<f64> {
-    let t = newest_mtime(entry)?;
-    Some(
-        SystemTime::now()
-            .duration_since(t)
-            .unwrap_or_default()
-            .as_secs_f64()
-            / DAY,
-    )
-}
-
-#[allow(clippy::too_many_lines)]
-fn classify_work(entry: &mut Entry, prs: &dyn PrOracle) {
-    let path = entry.path.clone();
-    let Some((true, status)) = git(
-        &path,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--ignore-submodules=all",
-            "--untracked-files=normal",
-        ],
-    ) else {
-        return entry.done(Class::Active, "git status failed");
+    if f.is_clone {
+        return keep("clone: not classified yet");
+    }
+    if f.is_root != Some(true) {
+        return keep("not the root of a checkout");
+    }
+    match f.registered {
+        None => return keep("worktree not in the repository's list"),
+        Some(true) => return keep("worktree locked"),
+        Some(false) => {}
+    }
+    let (Some(status), Some(unpushed)) = (&f.status, f.unpushed) else {
+        return keep("status or unpushed count unreadable");
     };
-    let (dirty, builds) = parse_status(&status);
-    entry.untracked_build = builds;
-    let unpushed = git(
-        &path,
-        &["rev-list", "--count", "HEAD", "--not", "--remotes"],
-    )
-    .filter(|(ok, _)| *ok)
-    .and_then(|(_, o)| o.trim().parse::<u64>().ok());
-    let Some(unpushed) = unpushed else {
-        return entry.done(Class::Active, "cannot count unpushed commits");
-    };
-    let dref = default_ref(&path);
-    let in_default = dref.is_some_and(|r| is_ancestor(&path, "HEAD", r) == Some(true));
-    entry.dirty = Some(dirty.len());
-    entry.unpushed = Some(unpushed);
-
-    let checkable = entry.slug.is_some() && entry.branch.is_some();
+    let (dirty, _) = parse_status(status);
+    let checkable = f.slug.is_some() && f.branch.is_some();
+    let (slug, branch) = (
+        f.slug.as_deref().unwrap_or_default(),
+        f.branch.as_deref().unwrap_or_default(),
+    );
     if checkable {
-        let (slug, branch) = (
-            entry.slug.clone().unwrap_or_default(),
-            entry.branch.clone().unwrap_or_default(),
-        );
-        match prs.open_heads(&slug) {
-            None => return entry.done(Class::Active, "PR list unreadable"),
-            Some(heads) if heads.contains(&branch) => return entry.done(Class::Active, "open PR"),
+        match prs.open_heads(slug) {
+            None => return keep("PR list unreadable"),
+            Some(h) if h.contains(branch) => return keep("open PR"),
             Some(_) => {}
         }
     }
-    let mut state = PrState::NoPr;
-    if checkable && (unpushed > 0 || !in_default) {
-        state = prs.branch_state(
-            entry.slug.as_deref().unwrap_or_default(),
-            entry.branch.as_deref().unwrap_or_default(),
-        );
-        if state == PrState::Open {
-            return entry.done(Class::Active, "open PR");
-        }
-    } else if !checkable {
-        state = PrState::NoPr;
-    }
-
-    let orphan = |entry: &mut Entry, dirty: usize| {
+    let orphan = |dirty: usize| {
         let mut what = Vec::new();
         if dirty > 0 {
             what.push(format!("{dirty} dirty path(s)"));
@@ -528,58 +224,33 @@ fn classify_work(entry: &mut Entry, prs: &dyn PrOracle) {
         } else {
             "no PR to check"
         };
-        entry.done(Class::Orphaned, format!("{}, {tail}", what.join(", ")));
+        (Class::Orphaned, format!("{}, {tail}", what.join(", ")))
     };
     if !dirty.is_empty() {
-        return orphan(entry, dirty.len());
+        return orphan(dirty.len());
     }
-    if in_default && unpushed == 0 {
-        let r = dref
-            .unwrap_or("origin/main")
-            .trim_start_matches("refs/remotes/");
-        return entry.done(Class::Safe, format!("HEAD in {r}"));
+    if f.in_default.is_none() {
+        return keep("default-branch ancestry unreadable");
     }
-    // Everything below needs a merged or closed PR to vouch for HEAD. It does so
-    // only for the commits it holds: HEAD must equal or descend from nothing
-    // beyond the PR head, and any doubt (no head, git failed) keeps the tree.
-    let unvouched = |entry: &mut Entry, why: &str| {
-        if unpushed > 0 {
-            orphan(entry, 0);
-        } else {
-            entry.done(Class::Active, why.to_owned());
-        }
+    if f.in_default == Some(true) && unpushed == 0 {
+        return (Class::Safe, "HEAD in the default branch".into());
+    }
+    let state = if checkable {
+        prs.branch_state(slug, branch)
+    } else {
+        PrState::NoPr
     };
-    match &state {
-        PrState::Unknown => entry.done(Class::Active, "PR state unreadable"),
-        PrState::Merged(None) | PrState::Closed(None) => {
-            entry.done(Class::Active, "PR head unknown");
-        }
-        PrState::Merged(Some(pr_head)) | PrState::Closed(Some(pr_head)) => {
-            let head = entry.head.clone().unwrap_or_default();
-            let anc = if head == *pr_head {
-                Some(true)
-            } else {
-                is_ancestor(&path, &head, pr_head)
-            };
-            match anc {
-                None => entry.done(
-                    Class::Active,
-                    "ancestry of HEAD on the PR head could not be checked",
-                ),
-                Some(false) => unvouched(entry, "HEAD is not on the merged or closed PR"),
-                Some(true) => entry.done(
-                    Class::Safe,
-                    if matches!(state, PrState::Merged(_)) {
-                        "PR merged"
-                    } else {
-                        "PR closed"
-                    },
-                ),
-            }
-        }
-        PrState::NoPr | PrState::Open => {
-            unvouched(entry, "pushed, not in default branch, no merged PR");
-        }
+    let unvouched = |why: &str| if unpushed > 0 { orphan(0) } else { keep(why) };
+    match state {
+        PrState::Unknown => keep("PR state unreadable"),
+        PrState::Open => keep("open PR"),
+        PrState::Merged(None) | PrState::Closed(None) => keep("PR head unknown"),
+        PrState::Merged(Some(h)) | PrState::Closed(Some(h)) => match on_pr_head(&h) {
+            None => keep("ancestry of HEAD on the PR head could not be checked"),
+            Some(false) => unvouched("HEAD is not on the merged or closed PR"),
+            Some(true) => (Class::Safe, "PR merged or closed, HEAD on its head".into()),
+        },
+        PrState::NoPr => unvouched("pushed, not in default branch, no merged PR"),
     }
 }
 
