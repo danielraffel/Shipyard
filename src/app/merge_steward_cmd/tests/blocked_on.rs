@@ -3212,3 +3212,35 @@ esac
     head_commit_time(&actions, &ReadCache::open(&dir, now), "o/r", &other);
     assert_eq!(reads(), 4);
 }
+
+/// Pulp #13800 (2026-12-16): an approved head waiting on the live base
+/// mergeability read gets a real next action, not "Unrecognized token".
+#[test]
+fn waiting_base_mergeability_has_a_steward_next_action() {
+    let policy = app_bound_policy(&["macos"]);
+    let pr = pr_with(13800, &[], "CLEAN", &json!([]));
+    let stall = Stall {
+        blocked_on: "waiting_base_mergeability".to_owned(),
+        ..Stall::default()
+    };
+    let next = crate::app::merge_steward_cmd::next_action::for_row(
+        &crate::app::merge_steward_cmd::next_action::RowContext {
+            repo: "Generous-Corp/pulp",
+            base: "main",
+            pr: &pr.fact,
+            policy: &policy,
+            error: None,
+        },
+        &stall,
+    );
+    assert_eq!(
+        next.actor,
+        crate::app::merge_steward_cmd::next_action::Actor::Steward
+    );
+    assert!(
+        !next.action.contains("Unrecognized token"),
+        "{}",
+        next.action
+    );
+    assert!(next.action.contains("live main"), "{}", next.action);
+}
