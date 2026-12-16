@@ -84,3 +84,36 @@ contradict each other.
 Env wins. This mirrors every other Shipyard config lever so a
 one-shot CI override (`SHIPYARD_SKILL_SYNC_SCRIPT=... shipyard pr`)
 works without editing committed config.
+
+## Size ratchet gate
+
+Repositories can make file growth a required validation stage with
+`shipyard gate size-ratchet --base origin/main`. The gate reads the tracked
+`[size_ratchet]` table from `.shipyard/config.toml`, compares physical lines in
+each changed text file, and ignores binary and deleted files.
+
+```toml
+[size_ratchet]
+limit = 1000
+growth = 0
+include = ["**/*"]
+exclude = ["**/fixtures/**", "**/generated/**", "**/*lock*"]
+```
+
+The settings are read from the merge base, so a pull request cannot raise its
+own limit, and a repository with no `[size_ratchet]` table there has not opted
+in: the gate passes and says nothing was checked (with `--json`, one document with
+`"opted_in": false`, no findings and the reason). The default limit is 1000
+lines and the default growth allowance is zero.
+Crossing the limit fails, and so does growing an already-over-limit file by more
+than the growth allowance; a shrink passes. Unknown keys in the table (including
+the removed `exceptions` and `port_hook`) are refused, so a misspelt limit cannot
+fall back to the default. Binary is decided from the file's content (a NUL byte
+in its first 8000 bytes), never from `.gitattributes`; a binary replaced by text
+is measured as a new file. The comparison names one resolved head and a verified
+base commit, ignores replacement refs and submodule ignore settings, is
+repository-wide whatever `diff.relative` says, and refuses a path that is not
+valid UTF-8. Renames are not followed: a moved file is measured as a new file.
+
+Add the command to a repository's `[validation]` command when opting in. Keep
+the table out of repositories that are still in the canary phase.

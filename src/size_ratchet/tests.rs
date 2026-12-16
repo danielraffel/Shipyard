@@ -1,0 +1,520 @@
+//! Tests for the changed-file line-count ratchet gate.
+
+use super::run;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use tempfile::TempDir;
+
+fn repo() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    git(dir.path(), &["config", "user.email", "test@example.com"]);
+    git(dir.path(), &["config", "user.name", "Test"]);
+    dir
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    assert!(
+        Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+fn commit(dir: &Path, message: &str) {
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-qm", message]);
+}
+
+fn check(dir: &Path, config: &str) -> (u8, String) {
+    let mut output = Vec::new();
+    let (fork, head) = super::revisions(dir, "base").unwrap();
+    let code = super::run_with_config(dir, &fork, &head, Some(config), false, &mut output).unwrap();
+    (code, String::from_utf8(output).unwrap())
+}
+
+#[test]
+fn crossing_limit_fails() {
+    let dir = scenario(&[("file.txt", text(1))], &[("file.txt", text(1001))]);
+    let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
+    assert_eq!(code, 1);
+    assert!(output.contains("rule=crossed limit"));
+}
+
+#[test]
+fn growth_shrink_and_empty_diff_are_reported() {
+    let dir = scenario(&[("file.txt", text(1002))], &[("file.txt", text(1003))]);
+    let limit = "[size_ratchet]\nlimit = 1000\n";
+    let (code, output) = check(dir.path(), limit);
+    assert_eq!(code, 1);
+    assert!(output.contains("rule=grew over limit"));
+    fs::write(dir.path().join("file.txt"), big(1001)).unwrap();
+    commit(dir.path(), "shrink");
+    assert_eq!(check(dir.path(), limit).0, 0);
+    let mut bytes = Vec::new();
+    let code = super::run_with_config(dir.path(), "HEAD", "HEAD", Some(limit), false, &mut bytes);
+    assert_eq!(code.unwrap(), 0);
+    assert!(
+        String::from_utf8(bytes)
+            .unwrap()
+            .contains("checked 0 changed text files")
+    );
+}
+
+#[test]
+fn excludes_pass_only_what_they_name() {
+    let dir = scenario(
+        &[("fixture.txt", text(1)), ("ported.txt", text(1))],
+        &[("fixture.txt", text(1001)), ("ported.txt", text(1001))],
+    );
+    let both = "[size_ratchet]\nlimit = 1000\nexclude = [\"*.txt\"]\n";
+    assert_eq!(check(dir.path(), both).0, 0);
+    let one = "[size_ratchet]\nlimit = 1000\nexclude = [\"fixture.txt\"]\n";
+    let (code, output) = check(dir.path(), one);
+    assert_eq!(code, 1, "{output}");
+    assert!(output.contains("ported.txt") && !output.contains("fixture.txt base"));
+}
+
+#[test]
+fn binary_and_deleted_files_are_ignored() {
+    let dir = repo();
+    fs::write(
+        dir.path().join("gone.txt"),
+        (0..1001).map(|_| "a\n").collect::<String>(),
+    )
+    .unwrap();
+    fs::write(dir.path().join("binary.bin"), [0, 159, 146, 150]).unwrap();
+    commit(dir.path(), "base");
+    git(dir.path(), &["branch", "base"]);
+    fs::remove_file(dir.path().join("gone.txt")).unwrap();
+    fs::write(dir.path().join("binary.bin"), [0, 159, 146, 150, 0, 1]).unwrap();
+    commit(dir.path(), "delete and binary");
+    let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
+    assert_eq!(code, 0);
+    assert!(output.contains("checked 0 changed text files"));
+}
+
+fn big(lines: usize) -> String {
+    (0..lines).map(|_| "a\n").collect()
+}
+
+/// 2252-r9-f1 (descoped): renames are not followed, so a moved over-limit
+/// file is a new file and crosses the limit.
+#[test]
+fn a_renamed_over_limit_file_is_measured_as_new() {
+    let dir = repo();
+    fs::write(dir.path().join("old.txt"), big(1500)).unwrap();
+    commit(dir.path(), "base");
+    git(dir.path(), &["branch", "base"]);
+    git(dir.path(), &["mv", "old.txt", "new.txt"]);
+    commit(dir.path(), "rename");
+    let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
+    assert_eq!(code, 1, "{output}");
+    assert!(output.contains("new.txt base=0 head=1500"), "{output}");
+}
+
+/// 2252-r9-f2: two best common ancestors are refused, never picked between.
+#[test]
+fn an_ambiguous_merge_base_is_refused() {
+    let dir = scenario(&[("a.txt", text(1))], &[]);
+    for name in ["x", "y"] {
+        git(dir.path(), &["switch", "-q", "-c", name, "base"]);
+        fs::write(dir.path().join(format!("{name}.txt")), "x\n").unwrap();
+        commit(dir.path(), name);
+    }
+    git(dir.path(), &["switch", "-q", "-c", "m1", "x"]);
+    git(dir.path(), &["merge", "-q", "--no-edit", "y"]);
+    git(dir.path(), &["switch", "-q", "-c", "m2", "y"]);
+    git(dir.path(), &["merge", "-q", "--no-edit", "x"]);
+    git(dir.path(), &["branch", "-f", "base", "m1"]);
+    let error = super::revisions(dir.path(), "base").unwrap_err();
+    assert!(error.contains("ambiguous"), "{error}");
+}
+
+#[test]
+fn base_counts_use_the_fork_point_not_the_moved_base_tip() {
+    let dir = repo();
+    fs::write(dir.path().join("big.txt"), big(1200)).unwrap();
+    commit(dir.path(), "fork");
+    git(dir.path(), &["branch", "feature"]);
+    fs::write(dir.path().join("big.txt"), big(800)).unwrap();
+    commit(dir.path(), "main shrinks it");
+    git(dir.path(), &["branch", "base"]);
+    git(dir.path(), &["checkout", "-q", "feature"]);
+    fs::write(dir.path().join("big.txt"), big(1200)).unwrap();
+    fs::write(dir.path().join("other.txt"), "x\n").unwrap();
+    commit(dir.path(), "feature touches other");
+    let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
+    assert_eq!(code, 0, "{output}");
+}
+
+#[test]
+fn json_output_is_one_document_with_its_findings() {
+    let dir = scenario(&[("file.txt", text(1))], &[("file.txt", text(1050))]);
+    let (fork, head) = super::revisions(dir.path(), "base").unwrap();
+    let mut bytes = Vec::new();
+    let config = Some("[size_ratchet]\nlimit = 1000\n");
+    super::run_with_config(dir.path(), &fork, &head, config, true, &mut bytes).unwrap();
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).expect("the output is a single JSON document");
+    assert_eq!(value["findings"][0]["path"], "file.txt");
+}
+
+#[test]
+fn submodule_pointer_and_excluded_paths_never_error() {
+    let dir = scenario(&[("a.txt", text(1))], &[]);
+    add_submodule(dir.path());
+    fs::write(dir.path().join("gen.txt"), big(1500)).unwrap();
+    commit(dir.path(), "submodule and generated");
+    let config = "[size_ratchet]\nlimit = 1000\nexclude = [\"gen.txt\"]\n";
+    let (code, output) = check(dir.path(), config);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("checked 1 changed text files"), "{output}");
+}
+
+/// 2252-r2-f2: the enumeration overrides every submodule ignore setting. The
+/// behaviour cannot be told apart on every Git version, so the invocation
+/// itself is pinned.
+#[test]
+fn the_enumeration_overrides_submodule_ignore_settings() {
+    assert!(super::DIFF_FLAGS.contains(&"--ignore-submodules=none"));
+}
+
+/// A custom include and a nondefault limit committed at the base decide the result.
+#[test]
+fn a_custom_include_and_a_nondefault_limit_control_the_result() {
+    let dir = scenario(
+        &[("src/a.txt", text(50)), ("other/b.txt", text(50))],
+        &[("src/a.txt", text(150)), ("other/b.txt", text(150))],
+    );
+    let (code, output) = check(
+        dir.path(),
+        "[size_ratchet]\nlimit = 100\ninclude = [\"src/**\"]\n",
+    );
+    assert_eq!(code, 1, "{output}");
+    assert!(
+        output.contains("src/a.txt") && !output.contains("other/b.txt"),
+        "{output}"
+    );
+    assert_eq!(check(dir.path(), "[size_ratchet]\nlimit = 1000\n").0, 0);
+}
+
+/// 2252-r7-f1: the policy is read as committed, whatever the attributes and
+/// textconv settings say, and a committed policy is applied end to end.
+#[test]
+fn the_tracked_policy_is_read_as_committed_bytes() {
+    let dir = scenario(
+        &[
+            (
+                ".shipyard/config.toml",
+                b"[size_ratchet]\nlimit = 100\n".to_vec(),
+            ),
+            (
+                ".gitattributes",
+                b".shipyard/config.toml diff=conv\n".to_vec(),
+            ),
+            ("a.txt", text(50)),
+        ],
+        &[("a.txt", text(150))],
+    );
+    git(
+        dir.path(),
+        &["config", "diff.conv.textconv", "echo [nothing]; true"],
+    );
+    let mut out = Vec::new();
+    let code = run(dir.path(), "base", false, &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("a.txt base=50 head=150 rule=crossed limit"),
+        "{out}"
+    );
+}
+
+/// 2252-r8-f1: a symbolic link at the policy path is not configuration.
+#[cfg(unix)]
+#[test]
+fn a_symlink_at_the_policy_path_is_refused() {
+    let dir = scenario(&[("a.txt", text(1))], &[]);
+    fs::create_dir_all(dir.path().join(".shipyard")).unwrap();
+    std::os::unix::fs::symlink("#x", dir.path().join(".shipyard/config.toml")).unwrap();
+    commit(dir.path(), "policy as a link");
+    git(dir.path(), &["branch", "-f", "base"]);
+    let error = run(dir.path(), "base", false, &mut Vec::new()).unwrap_err();
+    assert!(error.contains("not a regular file"), "{error}");
+}
+
+/// 2252-r3-f5: a misspelt setting is refused.
+#[test]
+fn unknown_settings_are_refused() {
+    let error = super::read_config(Some("[size_ratchet]\nlimt = 5\n")).unwrap_err();
+    assert!(error.contains("unknown field"), "{error}");
+    let error = super::read_config(Some("[size_ratchet]\nexceptions = []\n")).unwrap_err();
+    assert!(error.contains("unknown field"), "{error}");
+}
+
+/// 2252-r5-f1 and r5-f2: an option-shaped base is refused, and replacement
+/// refs cannot substitute the blobs the gate reads.
+#[test]
+fn the_base_is_verified_and_replacement_objects_are_ignored() {
+    let dir = scenario(&[("a.txt", text(1))], &[("a.txt", text(1500))]);
+    assert!(super::revisions(dir.path(), "--all").is_err());
+    fs::write(dir.path().join("small.txt"), "x\n").unwrap();
+    let hash = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let small = hash(&["hash-object", "-w", "small.txt"]);
+    let big = hash(&["rev-parse", "HEAD:a.txt"]);
+    git(dir.path(), &["replace", &big, &small]);
+    let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
+    assert_eq!(code, 1, "{output}");
+}
+
+/// 2252-r3-f6 and r4-f1: a file replacing a directory is a new file, and a
+/// blob that cannot be read is an error, never an empty file.
+#[test]
+fn a_file_replacing_a_directory_is_new_and_an_unreadable_blob_errors() {
+    for (lines, code) in [(10, 0), (1500, 1)] {
+        let dir = scenario(&[("dir/x.txt", text(3))], &[]);
+        fs::remove_dir_all(dir.path().join("dir")).unwrap();
+        fs::write(dir.path().join("dir"), big(lines)).unwrap();
+        commit(dir.path(), "replace the directory with a file");
+        assert_eq!(check(dir.path(), "[size_ratchet]\nlimit = 1000\n").0, code);
+    }
+    let dir = scenario(&[("a.txt", text(1))], &[]);
+    assert!(super::blob(dir.path(), &"1".repeat(40)).is_err());
+}
+
+/// 2252-r3-f9: an over-limit file without an exception may grow by exactly
+/// the allowance and no more.
+#[test]
+fn the_growth_allowance_applies_to_an_ordinary_over_limit_file() {
+    let config = "[size_ratchet]\nlimit = 1000\ngrowth = 50\n";
+    for (head, code) in [(1150, 0), (1151, 1)] {
+        let dir = scenario(&[("big.txt", text(1100))], &[("big.txt", text(head))]);
+        assert_eq!(check(dir.path(), config).0, code, "head {head}");
+    }
+}
+
+/// A repository whose `base` branch holds `before`, and whose head holds
+/// `after` on top of it.
+fn scenario(before: &[(&str, Vec<u8>)], after: &[(&str, Vec<u8>)]) -> TempDir {
+    let dir = repo();
+    let write = |files: &[(&str, Vec<u8>)]| {
+        for (name, bytes) in files {
+            let path = dir.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+    };
+    write(before);
+    commit(dir.path(), "base");
+    git(dir.path(), &["branch", "base"]);
+    if !after.is_empty() {
+        write(after);
+        commit(dir.path(), "change");
+    }
+    dir
+}
+
+fn text(lines: usize) -> Vec<u8> {
+    big(lines).into_bytes()
+}
+
+/// Add a one-file submodule at `vendor` to the repository at `dir`.
+fn add_submodule(dir: &Path) {
+    let sub = repo();
+    fs::write(sub.path().join("s.txt"), "s\n").unwrap();
+    commit(sub.path(), "sub");
+    let url = sub.path().to_str().unwrap();
+    let add = [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        url,
+        "vendor",
+    ];
+    git(dir, &add);
+}
+
+const CONFIG_FILE: &str = ".shipyard/config.toml";
+/// 2252-r3-f2: a binary replaced by a large text file is measured with an
+/// empty baseline.
+#[test]
+fn a_binary_replaced_by_oversized_text_is_measured_as_new() {
+    let dir = scenario(&[("b.dat", vec![0u8, 1, 2])], &[("b.dat", text(1500))]);
+    let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
+    assert_eq!(code, 1, "{output}");
+    assert!(
+        output.contains("b.dat base=0 head=1500 rule=crossed limit"),
+        "{output}"
+    );
+}
+
+/// 2252-r3-f3: two Git paths that read the same once decoded lossily are
+/// refused, not merged into one.
+#[cfg(unix)]
+#[test]
+fn paths_that_are_not_utf8_are_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = scenario(&[("a.txt", text(1))], &[]);
+    for name in [&b"p\xff.txt"[..], &b"p\xfe.txt"[..]] {
+        let blob = Command::new("git")
+            .args(["hash-object", "-w", "a.txt"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let sha = String::from_utf8(blob.stdout).unwrap();
+        let mut spec = format!("100644,{},", sha.trim()).into_bytes();
+        spec.extend_from_slice(name);
+        assert!(
+            Command::new("git")
+                .args(["update-index", "--add", "--cacheinfo"])
+                .arg(std::ffi::OsStr::from_bytes(&spec))
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    // `git add .` would drop index entries with no file on disk.
+    git(
+        dir.path(),
+        &[
+            "commit",
+            "-qm",
+            "two paths that collapse to one lossy string",
+        ],
+    );
+    let (fork, head) = super::revisions(dir.path(), "base").unwrap();
+    let config = Some("[size_ratchet]\nlimit = 1000\n");
+    let error = super::run_with_config(dir.path(), &fork, &head, config, false, &mut Vec::new())
+        .unwrap_err();
+    assert!(error.contains("not valid UTF-8"), "{error}");
+}
+
+/// 2252-r2-f2: a submodule replaced by a file keeps old mode 160000.
+#[test]
+fn a_submodule_replaced_by_a_file_is_measured_as_a_new_file() {
+    let dir = repo();
+    fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    commit(dir.path(), "seed");
+    add_submodule(dir.path());
+    commit(dir.path(), "base with a submodule");
+    git(dir.path(), &["branch", "base"]);
+    git(dir.path(), &["rm", "-qf", "vendor"]);
+    let _ = fs::remove_dir_all(dir.path().join(".git/modules/vendor"));
+    fs::write(dir.path().join("vendor"), big(1500)).unwrap();
+    commit(dir.path(), "replace the submodule with a large file");
+    // 2252-r2-f2: submodule ignore settings must not hide the replacement.
+    git(dir.path(), &["config", "diff.ignoreSubmodules", "all"]);
+    let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
+    assert_eq!(code, 1, "{output}");
+    assert!(
+        output.contains("vendor base=0 head=1500 rule=crossed limit"),
+        "{output}"
+    );
+}
+
+/// 2252-r10-f1: a symlink blob holds its target path, so it is not a baseline.
+#[cfg(unix)]
+#[test]
+fn a_symlink_replaced_by_a_file_is_measured_as_a_new_file() {
+    let dir = repo();
+    fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    std::os::unix::fs::symlink("a.txt", dir.path().join("link")).unwrap();
+    commit(dir.path(), "base with a symlink");
+    git(dir.path(), &["branch", "base"]);
+    fs::remove_file(dir.path().join("link")).unwrap();
+    fs::write(dir.path().join("link"), "one line\n").unwrap();
+    commit(dir.path(), "replace the symlink with a file");
+    let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 0\n");
+    assert_eq!(code, 1, "{output}");
+    assert!(output.contains("link base=0 head=1"), "{output}");
+}
+
+/// 2252-r10-f1: a head symlink is not file content and never counts.
+#[cfg(unix)]
+#[test]
+fn a_head_symlink_does_not_count_toward_the_limit() {
+    let dir = repo();
+    fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    commit(dir.path(), "seed");
+    git(dir.path(), &["branch", "base"]);
+    std::os::unix::fs::symlink("a.txt", dir.path().join("link")).unwrap();
+    commit(dir.path(), "add a symlink");
+    let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 0\n");
+    assert_eq!(code, 0, "{output}");
+}
+
+/// 2252-r1-f1: `git diff --numstat` honours a `.gitattributes` the change
+/// itself adds, so marking a text file binary skipped it.
+#[test]
+fn a_planted_gitattributes_cannot_make_a_text_file_binary() {
+    let dir = scenario(
+        &[("a.txt", text(1))],
+        &[
+            (".gitattributes", b"*.txt binary -diff\n".to_vec()),
+            ("a.txt", text(1500)),
+        ],
+    );
+    let (code, output) = check(dir.path(), "[size_ratchet]\nlimit = 1000\n");
+    assert_eq!(code, 1, "{output}");
+    assert!(
+        output.contains("a.txt base=1 head=1500 rule=crossed limit"),
+        "{output}"
+    );
+}
+
+/// Content that really is binary is still skipped, whatever the attributes say.
+#[test]
+fn content_with_a_nul_byte_is_binary_whatever_the_attributes_say() {
+    let mut bytes = vec![0u8];
+    bytes.extend(text(1500));
+    let dir = scenario(
+        &[("b.dat", vec![0u8, 1, 2])],
+        &[
+            (".gitattributes", b"*.dat text\n".to_vec()),
+            ("b.dat", bytes),
+        ],
+    );
+    assert_eq!(check(dir.path(), "[size_ratchet]\nlimit = 1000\n").0, 0);
+}
+
+#[test]
+fn an_unrelated_base_names_the_merge_base_failure() {
+    let dir = repo();
+    fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    commit(dir.path(), "base");
+    let mut out = Vec::new();
+    let error = run(dir.path(), "no-such-base", false, &mut out).unwrap_err();
+    assert!(
+        error.contains("cannot resolve base no-such-base"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_change_cannot_raise_its_own_limit() {
+    let dir = scenario(
+        &[(CONFIG_FILE, b"[size_ratchet]\nlimit = 1000\n".to_vec())],
+        &[
+            (CONFIG_FILE, b"[size_ratchet]\nlimit = 5000\n".to_vec()),
+            ("big.txt", text(1500)),
+        ],
+    );
+    let mut out = Vec::new();
+    let code = run(dir.path(), "base", false, &mut out).unwrap();
+    assert_eq!(code, 1, "{}", String::from_utf8_lossy(&out));
+}

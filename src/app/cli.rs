@@ -173,6 +173,12 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: Box<MetricsCommand>,
     },
+    /// Run repository-local gates.
+    Gate {
+        /// Gate to run.
+        #[command(subcommand)]
+        command: GateCommand,
+    },
     /// Inspect and move Shipyard GitHub auth config without secrets.
     Auth {
         /// Auth subcommand.
@@ -1891,6 +1897,17 @@ pub(super) enum CiProfileCommand {
         /// .shipyard/ci-profiles/<name>.toml, then ci-profiles/<name>.toml.
         #[arg(long = "profile-file")]
         profile_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum GateCommand {
+    /// Ratchet changed text files against a configured line-count ceiling.
+    #[command(name = "size-ratchet")]
+    SizeRatchet {
+        /// Git revision to compare with HEAD.
+        #[arg(long, default_value = "origin/main")]
+        base: String,
     },
 }
 
