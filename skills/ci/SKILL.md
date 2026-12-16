@@ -1310,8 +1310,12 @@ The signing step refuses binaries whose SHA-256 differs from the build step's.
 The macOS release build runs in its own step, "Build release binaries under a
 hard time limit" (`scripts/release_build_guard.py`): cargo stops after
 `SHIPYARD_RELEASE_BUILD_TIMEOUT_MINUTES` (20), offline (`CARGO_NET_OFFLINE=true`)
-because the step before it, "Fetch locked crate sources with retries", runs
-`cargo fetch --locked` with 4 capped attempts, and with closed
+because the step before it, "Use vendored crate sources, else fetch with
+retries", points cargo at the crates the GitHub-hosted `vendor-crates` job of
+the same run vendored (archive checked against that job's SHA-256 output, cargo
+config written by the signing job, never taken from the artifact). Only a
+missing archive falls back, with a `::warning::`, to `cargo fetch --locked`
+with 4 capped attempts; a digest mismatch fails. It runs with closed
 stdin, and a stall first writes the process tree, `lsof`, `sample` output, the
 last 200 lines and the keychain state to the `release-build-diagnostics-*`
 artifact (v0.464.0's build sat at 0% CPU for over an hour). It never publishes by itself and does nothing unless
@@ -2284,8 +2288,9 @@ reinstall); only an incomplete install is reinstalled. An installed `rustup` is
 reused only when it is byte-identical to the pinned `rustup-init`, and rustup's
 download servers are pinned to `static.rust-lang.org`. The build puts
 the toolchain's own `bin/` first on `PATH` (no rustup proxies), and `CARGO_HOME`
-is a fresh directory under `RUNNER_TEMP`, so crate sources are still fetched
-per run; `target/` is the clean checkout's.
+is a fresh directory under `RUNNER_TEMP`, so crate sources come per run from
+the `vendor-crates` artifact of the same run (or a fallback fetch); `target/`
+is the clean checkout's.
 
 The path is fixed because the self-hosted Macs run LuLu, an interactive
 outbound firewall that approves each executable path. A toolchain under a

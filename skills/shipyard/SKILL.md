@@ -106,8 +106,10 @@ other stall the PR has. Do not push a fix for that id while the request is open;
 
 ## A stalled release build stops itself
 
-The macOS release downloads its locked crates in their own retried step
-(`release_build_guard.py fetch`), then builds offline, bounded at 20 minutes in
+The macOS release takes its locked crates from the same run's GitHub-hosted
+`vendor-crates` job, digest-checked (`release_build_guard.py seed`; it warns and
+falls back to a retried `cargo fetch --locked` only when that archive is
+missing), then builds offline, bounded at 20 minutes in
 its own step. Notarization uploads once and polls `notarytool info <id>`; the
 id is in the job log, the step summary and the `notary-submission-*` artifact.
 On a stall

@@ -226,6 +226,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         expected = {
             "resolve-runners": {"contents": "read"},
             "build": {"contents": "read"},
+            "vendor-crates": {"contents": "read"},
             "live-smoke": {"contents": "read"},
             "release": signing,
             "sign-and-upload-macos": signing,
@@ -475,7 +476,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 bounded += 3  # a fixed sleep of at most 90s
             elif name.startswith(
                 ("Sign, notarize", "Install pinned Rust", "Publish the", "Attest", "Import Developer ID",
-                 "Build release", "Fetch locked", "Upload the notarization", "Restore user keychains")
+                 "Build release", "Use vendored", "Download vendored", "Upload the notarization", "Restore user keychains")
             ):
                 self.fail(f"long-running step {name!r} has no timeout-minutes")
         return bounded
@@ -491,20 +492,39 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(restore["if"], "always()")
         self.assertLessEqual(int(restore["timeout-minutes"]), 10)
 
-    def test_macos_crates_are_fetched_with_retries_and_the_build_is_offline(self) -> None:
+    def test_macos_crates_come_from_this_runs_vendor_job_and_the_build_is_offline(self) -> None:
         job = self._macos_job()
+        self.assertIn("vendor-crates", job["needs"])
         names = [s.get("name", "") for s in job["steps"]]
-        fetch_index = names.index("Fetch locked crate sources with retries")
+        download_index = names.index("Download vendored crate sources from this run")
+        seed_index = names.index("Use vendored crate sources, else fetch with retries")
         build_index = names.index("Build release binaries under a hard time limit")
         # After the pinned toolchain is verified, directly before the build.
-        self.assertLess(names.index("Verify the release build uses the pinned toolchain"), fetch_index)
-        self.assertEqual(fetch_index + 1, build_index)
-        fetch, build = job["steps"][fetch_index], job["steps"][build_index]
-        self.assertNotIn("secrets.", json.dumps(fetch))
+        self.assertLess(names.index("Verify the release build uses the pinned toolchain"), download_index)
+        self.assertEqual([download_index + 1, seed_index + 1], [seed_index, build_index])
+        download, seed, build = (job["steps"][i] for i in (download_index, seed_index, build_index))
+        # Same run only, pinned to the producer's upload; a missing artifact falls through to the fetch.
+        self.assertEqual(set(download["with"]), {"artifact-ids", "path"})
+        self.assertEqual(download["with"]["artifact-ids"], "${{ needs.vendor-crates.outputs.artifact_id }}")
+        self.assertIs(download["continue-on-error"], True)
+        self.assertEqual(seed["env"]["VENDOR_SHA256"], "${{ needs.vendor-crates.outputs.sha256 }}")
+        self.assertIn("--sha256 \"$VENDOR_SHA256\"", seed["run"])
+        self.assertNotIn("secrets.", json.dumps(seed))
         self.assertEqual(build["env"]["CARGO_NET_OFFLINE"], "true")
         # Fetch logs land where the failure-only diagnostics upload looks.
-        self.assertEqual(fetch["env"]["SHIPYARD_RELEASE_BUILD_DIAGNOSTICS_DIR"],
+        self.assertEqual(seed["env"]["SHIPYARD_RELEASE_BUILD_DIAGNOSTICS_DIR"],
                          build["env"]["SHIPYARD_RELEASE_BUILD_DIAGNOSTICS_DIR"])
+
+    def test_vendor_job_is_github_hosted_and_records_the_archive_digest(self) -> None:
+        import yaml
+
+        job = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["vendor-crates"]
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        self.assertEqual(job["outputs"]["sha256"], "${{ steps.vendor.outputs.sha256 }}")
+        self.assertEqual(job["outputs"]["artifact_id"], "${{ steps.upload.outputs.artifact-id }}")
+        self.assertNotIn("secrets.", json.dumps(job))
+        upload = next(s for s in job["steps"] if s.get("id") == "upload")
+        self.assertTrue(upload["with"]["path"].endswith("/crate-sources.tar.gz"))
 
     def test_notary_submission_record_is_uploaded_even_when_signing_fails(self) -> None:
         job = self._macos_job()
