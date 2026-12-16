@@ -108,8 +108,8 @@ pub(super) struct ShipCommandArgs {
     /// `shipyard pr --stacked-on <n>`: label the pull request `stacked:<n>`
     /// once it is known. `None` for every other path.
     pub(super) stacked_on: Option<u64>,
-    /// `shipyard pr --not-stacked`: the branch deliberately carries another
-    /// open pull request's commits; skips the stacked-descendant refusal.
+    /// `shipyard pr --not-stacked`: skip the explicit-stack declaration check
+    /// once the carried-commit approval guard has passed.
     pub(super) not_stacked: bool,
     /// The "what happens next" block `shipyard pr` printed for this pull
     /// request, carried so every output path (queued, delegated, final) shows

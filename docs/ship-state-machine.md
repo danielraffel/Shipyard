@@ -290,11 +290,16 @@ request URL, so a person can close it by hand. A pull request in that state is
 never left open and ready for review.
 
 The carried-commit check runs only when the pull request is about to be
-created. Against the configured base it refuses a branch that carries an open
-pull request's held or unapproved commits. It also refuses one that carries an
-approved open pull request's commits, unless the author passes
-`--stacked-on <n>` or `--not-stacked`. Opened unstacked, such a branch would
-hold its parent at admission until it was approved too.
+created, and only on a configured base that requires head approval; the
+steward skips the same gate on any other base. There it refuses a branch that
+carries an open pull request's held or unapproved commits. It also refuses one
+that carries an approved open pull request's commits unless the author passes
+`--stacked-on <n>` or `--not-stacked`: opened unstacked, such a branch would
+hold its parent at admission until it was approved too. It offers
+`--stacked-on <n> --base <head branch>` only when the steward could prove that
+stack: the parent is open, not a draft, in this repository, and its head is in
+the branch's history. Otherwise it names why, and the branch drops those
+commits or passes `--not-stacked`.
 
 ## Preflight refusals happen before any state is written
 

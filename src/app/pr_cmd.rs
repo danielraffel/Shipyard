@@ -20,6 +20,8 @@ use crate::pr_next_steps::NextSteps;
 use crate::writer_domain_lease::LeasedStderr;
 
 mod fold;
+mod implicit_stack;
+pub(super) use implicit_stack::refuse_implicit_stack;
 
 // A CLI argument bag: one bool per user-facing flag is the shape the
 // command line already has, and grouping them into sub-structs would
@@ -249,7 +251,7 @@ fn stacked_body_note(parent: u64, base: &str, configured: &str) -> String {
 
 /// Check, from the parent's REST pull request, that `--stacked-on <n>` names
 /// an open same-repository pull request whose head branch is `--base`. Pure.
-fn check_stacked_parent(
+pub(super) fn check_stacked_parent(
     parent_json: &str,
     repo: &str,
     parent: u64,
@@ -312,87 +314,6 @@ fn verify_stacked_parent(
         .run_gh(&["api".to_owned(), format!("repos/{repo}/pulls/{parent}")])
         .map_err(|error| refuse(format!("#{parent} is unreadable: {error}")))?;
     check_stacked_parent(&raw, &repo, parent, base).map_err(refuse)
-}
-
-/// Refuse an implicit stack before a pull request is created. A branch that
-/// carries another open pull request's unapproved commits, opened against the
-/// configured base without `--stacked-on`, would be reviewed and merged as if
-/// it stood alone. The guard reads the pushed head through GitHub, so it runs
-/// once the head is final and on origin (see `ship_cmd`), and it fails closed:
-/// an unreadable policy, compare or listing refuses. An explicit
-/// `--stacked-on` or a base other than the configured one is the supported
-/// retarget flow and skips it.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn refuse_implicit_stack(
-    actions: &crate::cloud::GitHubActions,
-    repo: &str,
-    base: &str,
-    configured_base: &str,
-    stacked_on: Option<u64>,
-    not_stacked: bool,
-    head_ref: &str,
-    head_sha: &str,
-) -> Result<(), CliFailure> {
-    if base != configured_base || stacked_on.is_some() {
-        return Ok(());
-    }
-    if repo.is_empty() {
-        return Err(CliFailure::new(
-            2,
-            "cannot check carried commits: no GitHub origin remote",
-        ));
-    }
-    let mut cache = super::merge_steward_cmd::PassCache::default();
-    let Some(refusal) = super::merge_steward_cmd::preflight_refusal(
-        actions, repo, base, head_ref, head_sha, &mut cache,
-    ) else {
-        if not_stacked {
-            return Ok(());
-        }
-        // Approved commits pass the guard above, but a branch built on an
-        // open pull request and opened against the base would hold that
-        // parent at admission until this one is approved too (vellum #1178
-        // held by #1209, 2026-12-15). Say which way the stack goes.
-        return match super::merge_steward_cmd::preflight_carried_open_pr(
-            actions, repo, base, head_ref, head_sha, &mut cache,
-        ) {
-            None => Ok(()),
-            Some(parent) => Err(CliFailure::new(
-                2,
-                format!(
-                    "this branch carries commits of open #{parent}, so opened against `{base}` \
-                     it would hold #{parent} at admission until this pull request is approved \
-                     too. Pass `--stacked-on {parent} --base <#{parent}'s head branch>` to stack \
-                     it, or `--not-stacked` if it deliberately carries #{parent}'s commits. No \
-                     pull request was created."
-                ),
-            )),
-        };
-    };
-    Err(CliFailure::new(
-        2,
-        format!(
-            "{}; {}. No pull request was created.",
-            refusal.token,
-            implicit_stack_next_action(&refusal)
-        ),
-    ))
-}
-
-fn implicit_stack_next_action(refusal: &super::merge_steward_cmd::Refusal) -> String {
-    if let Some(number) = refusal.token.strip_prefix("carries_unapproved_commits:#") {
-        let count = refusal
-            .detail
-            .strip_prefix("carries ")
-            .and_then(|detail| detail.split_once(" commit(s) of #"))
-            .and_then(|(count, _)| count.parse::<usize>().ok())
-            .map_or_else(|| "some".to_owned(), |count| count.to_string());
-        format!(
-            "next_action: this branch carries {count} commits of #{number}; target #{number}'s branch, wait for #{number} to land, or drop those commits"
-        )
-    } else {
-        format!("next_action: {}", refusal.detail)
-    }
 }
 
 /// Required contexts from config alone, for the open-time verdict.
@@ -2472,7 +2393,7 @@ mod tests {
                     .to_owned(),
         };
         assert_eq!(
-            implicit_stack_next_action(&refusal),
+            super::implicit_stack::implicit_stack_next_action(&refusal),
             "next_action: this branch carries 3 commits of #13573; target #13573's branch, wait for #13573 to land, or drop those commits"
         );
     }

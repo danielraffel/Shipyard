@@ -133,13 +133,16 @@ non-main reviewer path exists (fleet-handbook PR 140, parked).
 `shipyard pr --base release/...` prints this before opening and proceeds
 without `--stacked-on`.
 
-A branch opened against the configured base that carries commits of another
-open pull request refuses (exit 2, nothing created) even when that pull
-request is approved: opened unstacked, the new pull request would hold the
-other one at admission (`carries_unapproved_commits`) until it is approved
-itself. Pass `--stacked-on <n>` with `--base` set to that pull request's head
-branch, or `--not-stacked` when the branch deliberately carries its commits.
-`--not-stacked` never waives a held or unapproved carried commit.
+On a base that requires head approval, a branch opened against the
+configured base that carries commits of another open pull request refuses
+(exit 2, nothing created) even when that pull request is approved: opened
+unstacked, the new pull request would hold the other one at admission
+(`carries_unapproved_commits`) until it is approved itself. The refusal offers
+`--stacked-on <n> --base <its head branch>` only when the steward could prove
+that stack (the parent is open, not a draft, in this repository, and its head
+is in the branch's history); otherwise it says why, and the branch drops those
+commits or passes `--not-stacked`. `--not-stacked` never waives a held or
+unapproved carried commit.
 
 `shipyard pr` pushes the branch before it asks `gh pr create` for the PR, so a
 failed creation leaves the branch on the remote and no PR. When `gh pr create`
