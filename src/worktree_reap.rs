@@ -14,7 +14,7 @@
 //!   that is missing or could not be read. Kept.
 //! * `NonGit`: a directory that is not a checkout.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 /// Outcome for one directory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -135,28 +135,6 @@ pub fn parse_status(out: &str) -> (Vec<String>, Vec<String>) {
         dirty.push(path.to_owned());
     }
     (dirty, builds)
-}
-
-/// Parse `git worktree list --porcelain` into `directory -> locked`. A record
-/// is accepted only when it is complete (a `worktree` line and a `HEAD` line);
-/// any malformed or truncated listing yields `None`, so a failed listing can
-/// never register a directory as unlocked.
-#[must_use]
-pub fn parse_worktree_list(out: &str) -> Option<BTreeMap<String, bool>> {
-    let mut table = BTreeMap::new();
-    for record in out.split("\n\n").filter(|r| !r.trim().is_empty()) {
-        let (mut dir, mut head, mut locked) = (None, false, false);
-        for line in record.lines() {
-            match line.split_once(' ').unwrap_or((line, "")) {
-                ("worktree", p) if !p.is_empty() => dir = Some(p),
-                ("HEAD", h) if !h.is_empty() => head = true,
-                ("locked", _) => locked = true,
-                _ => {}
-            }
-        }
-        table.insert(dir.filter(|_| head)?.to_owned(), locked);
-    }
-    (!table.is_empty()).then_some(table)
 }
 
 /// Classify one directory from its facts. `on_pr_head` answers whether HEAD is

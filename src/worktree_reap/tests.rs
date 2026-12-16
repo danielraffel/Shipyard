@@ -123,22 +123,6 @@ fn build_output_is_not_work_but_lookalikes_and_plain_files_are() {
 }
 
 #[test]
-fn the_worktree_list_must_be_complete_to_prove_registration() {
-    let ok =
-        "worktree /a\nHEAD abc\nbranch refs/heads/x\n\nworktree /b path\nHEAD def\nlocked reason\n";
-    let t = parse_worktree_list(ok).expect("parsed");
-    assert_eq!((t["/a"], t["/b path"]), (false, true));
-    for bad in [
-        "",
-        "worktree /a\n",
-        "worktree /a\nHEAD abc\n\nworktree /b\n",
-        "garbage",
-    ] {
-        assert!(parse_worktree_list(bad).is_none(), "{bad:?}");
-    }
-}
-
-#[test]
 fn slugs_come_from_github_urls_only() {
     for u in [
         "git@github.com:a/b.git",
