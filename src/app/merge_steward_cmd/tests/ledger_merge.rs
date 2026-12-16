@@ -124,12 +124,32 @@ fn the_saved_file_has_no_new_fields() {
     save_ledger(&path, &ledger).expect("legacy save");
     let legacy: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).expect("read")).expect("json");
+    let _scoped = enable_scoped_saves(&path);
     let loaded = load_ledger(&path).expect("load");
     save_ledger(&path, &loaded).expect("merged save");
     let merged: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).expect("read")).expect("json");
     assert_eq!(legacy, merged);
     assert!(merged.get("baseline").is_none());
+}
+
+#[test]
+fn a_failed_reload_leaves_the_existing_file_untouched() {
+    let temp = tempfile::tempdir().expect("temp");
+    let path = ledger_in(&temp);
+    let _scoped = enable_scoped_saves(&path);
+    let mut seed = StewardLedger::default();
+    seed.wake_records.insert("keep".to_owned(), "v".to_owned());
+    save_ledger(&path, &seed).expect("seed");
+    let mut loaded = load_ledger(&path).expect("load");
+    fs::write(&path, b"{not valid json").expect("corrupt");
+    let before = fs::read(&path).expect("read corrupted ledger");
+    loaded
+        .wake_records
+        .insert("new".to_owned(), "v2".to_owned());
+    let error = save_ledger(&path, &loaded).expect_err("corrupt reload must fail");
+    assert!(error.message.contains("invalid steward ledger"));
+    assert_eq!(fs::read(&path).expect("read after failed save"), before);
 }
 
 /// Outside a scoped pass a save writes the ledger exactly as it always did:
