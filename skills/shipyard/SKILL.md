@@ -109,6 +109,10 @@ a run whose current step is far past its usual time, and cancels (without a re-r
 stalled older tag's run that keeps a newer release pending behind the `release` group.
 Read that artifact first when a release build hangs.
 
+## The macOS build leg of the release is a health check, not a gate
+
+`release.yml`'s `build` matrix has a `macos-arm64` leg that only proves the unsigned binary builds; it uploads nothing. `sign-and-upload-macos` builds, signs, notarizes and verifies the shipped DMG itself. That one leg is `continue-on-error` and capped at 60 minutes, so a lost self-hosted runner ("The self-hosted runner lost communication with the server", no steps, 10 minutes after assignment) no longer fails `build` and withholds the Linux and Windows assets (v0.516.0). Every other leg, `live-smoke` and the `release` gate still fail closed. Do not widen the exemption to another leg, and read a red macOS leg as a runner-health signal, not a code failure.
+
 ## A blocked release messages the lead
 
 A release that is not public, complete and installable 90 minutes after its
