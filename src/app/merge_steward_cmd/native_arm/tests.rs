@@ -1652,19 +1652,29 @@ mod implicit_stack_guard {
         base: &str,
         stacked_on: Option<u64>,
     ) -> Result<(), crate::app::CliFailure> {
+        guard_with(actions, base, stacked_on, false)
+    }
+
+    fn guard_with(
+        actions: &GitHubActions,
+        base: &str,
+        stacked_on: Option<u64>,
+        not_stacked: bool,
+    ) -> Result<(), crate::app::CliFailure> {
         refuse_implicit_stack(
             actions,
             "owner/repo",
             base,
             "main",
             stacked_on,
+            not_stacked,
             "feature",
             HEAD,
         )
     }
 
     #[test]
-    fn a_branch_carrying_a_held_commit_is_refused_and_an_approved_one_is_not() {
+    fn a_branch_carrying_a_held_commit_is_refused_even_when_not_stacked() {
         for (reviews, comments, refused) in [
             (String::new(), held(), true),
             (approved(), String::new(), false),
@@ -1675,7 +1685,8 @@ mod implicit_stack_guard {
                 &temp,
                 &carrying_a_commit_of_11361(&log.display().to_string(), &reviews, &comments),
             );
-            let result = guard(&actions, "main", None);
+            // `--not-stacked` never waives a held carried commit.
+            let result = guard_with(&actions, "main", None, true);
             if refused {
                 let error = result.expect_err("a held carried commit refuses");
                 assert_eq!(error.code, 2);
@@ -1691,9 +1702,39 @@ mod implicit_stack_guard {
                     error.message
                 );
             } else {
-                result.expect("an approved carried commit admits");
+                result.expect("an approved carried commit admits with --not-stacked");
             }
         }
+    }
+
+    /// vellum #1178 and #1209 (2026-12-15): #1209 was built on approved
+    /// #1178 but opened against main, so the steward held #1178 until #1209
+    /// was approved too. A branch carrying an open pull request's commits,
+    /// approved or not, must say which way the stack goes.
+    #[test]
+    fn a_branch_built_on_an_approved_open_pr_must_say_whether_it_is_stacked() {
+        let temp = tempfile::tempdir().expect("temp");
+        let log = temp.path().join("calls.log");
+        let actions = fake_gh(
+            &temp,
+            &carrying_a_commit_of_11361(&log.display().to_string(), &approved(), ""),
+        );
+        let error = guard(&actions, "main", None).expect_err("an unstated stack refuses");
+        assert_eq!(error.code, 2);
+        assert!(error.message.contains("open #11361"), "{}", error.message);
+        assert!(
+            error.message.contains("--stacked-on 11361"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("--not-stacked"), "{}", error.message);
+        assert!(
+            error.message.contains("No pull request was created"),
+            "{}",
+            error.message
+        );
+        guard_with(&actions, "main", None, true).expect("--not-stacked opens it");
+        guard(&actions, "main", Some(11361)).expect("--stacked-on opens it");
     }
 
     #[test]
@@ -1729,8 +1770,9 @@ mod implicit_stack_guard {
         let actions = fake_gh(&temp, &script);
         guard(&actions, "main", None).expect("approval not required admits");
         assert!(log.exists(), "the policy was read");
-        let error = refuse_implicit_stack(&actions, "", "main", "main", None, "feature", HEAD)
-            .expect_err("no GitHub origin refuses");
+        let error =
+            refuse_implicit_stack(&actions, "", "main", "main", None, false, "feature", HEAD)
+                .expect_err("no GitHub origin refuses");
         assert!(
             error.message.contains("no GitHub origin"),
             "{}",

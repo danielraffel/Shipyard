@@ -266,6 +266,33 @@ pub(in crate::app) fn preflight_refusal(
     refusal_for(actions, repo, base, &policy, &candidate, None, cache)
 }
 
+/// The open pull request a branch carries commits of, approved or not, before
+/// its pull request exists: `shipyard pr` asks the author to stack on it
+/// instead of opening a pull request that would hold it. An over-cap pull
+/// request that may share commits is named too, so the author decides with
+/// `--not-stacked`. A read failure names none: the admission guard that runs
+/// first has already read the same census and refuses on its own errors.
+pub(in crate::app) fn preflight_carried_open_pr(
+    actions: &super::GitHubActions,
+    repo: &str,
+    base: &str,
+    head_ref: &str,
+    head_sha: &str,
+    cache: &mut PassCache,
+) -> Option<u64> {
+    let run_gh = |argv: &[String]| actions.run_gh(argv).map_err(|error| error.to_string());
+    // Judge every carried pull request unapproved: the question is only
+    // whether there is one, not whether admission would refuse it.
+    let mut judge = |_: &OpenPr| Judgement::Unapproved("open pull request".to_owned());
+    let refusal = refusal_with(
+        &run_gh, repo, base, 0, head_ref, head_sha, cache, &mut judge,
+    )?;
+    refusal
+        .token
+        .rsplit_once('#')
+        .and_then(|(_, number)| number.parse().ok())
+}
+
 /// Which other open pull requests P carries commits of. Pure.
 #[must_use]
 pub(super) fn carried(candidate: &Candidate<'_>, others: &[OpenPr]) -> Vec<Carried> {

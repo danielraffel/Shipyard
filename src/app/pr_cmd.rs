@@ -41,6 +41,9 @@ pub(super) struct PrCommandArgs {
     /// `--stacked-on <n>`: the author intends a pull request stacked on open
     /// pull request `n`, whose head branch is the non-default base.
     pub(super) stacked_on: Option<u64>,
+    /// `--not-stacked`: this branch deliberately carries another open pull
+    /// request's commits while targeting the configured base.
+    pub(super) not_stacked: bool,
     pub(super) refuse_no_patch: bool,
     pub(super) refuse_oversize: bool,
     pub(super) skip_targets: Vec<String>,
@@ -319,12 +322,14 @@ fn verify_stacked_parent(
 /// an unreadable policy, compare or listing refuses. An explicit
 /// `--stacked-on` or a base other than the configured one is the supported
 /// retarget flow and skips it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn refuse_implicit_stack(
     actions: &crate::cloud::GitHubActions,
     repo: &str,
     base: &str,
     configured_base: &str,
     stacked_on: Option<u64>,
+    not_stacked: bool,
     head_ref: &str,
     head_sha: &str,
 ) -> Result<(), CliFailure> {
@@ -341,7 +346,28 @@ pub(super) fn refuse_implicit_stack(
     let Some(refusal) = super::merge_steward_cmd::preflight_refusal(
         actions, repo, base, head_ref, head_sha, &mut cache,
     ) else {
-        return Ok(());
+        if not_stacked {
+            return Ok(());
+        }
+        // Approved commits pass the guard above, but a branch built on an
+        // open pull request and opened against the base would hold that
+        // parent at admission until this one is approved too (vellum #1178
+        // held by #1209, 2026-12-15). Say which way the stack goes.
+        return match super::merge_steward_cmd::preflight_carried_open_pr(
+            actions, repo, base, head_ref, head_sha, &mut cache,
+        ) {
+            None => Ok(()),
+            Some(parent) => Err(CliFailure::new(
+                2,
+                format!(
+                    "this branch carries commits of open #{parent}, so opened against `{base}` \
+                     it would hold #{parent} at admission until this pull request is approved \
+                     too. Pass `--stacked-on {parent} --base <#{parent}'s head branch>` to stack \
+                     it, or `--not-stacked` if it deliberately carries #{parent}'s commits. No \
+                     pull request was created."
+                ),
+            )),
+        };
     };
     Err(CliFailure::new(
         2,
@@ -681,6 +707,7 @@ fn ship_command_args(
         leave_unarmed: args.arm_auto_merge.leaves_unarmed(),
         body_append: args.body_append,
         stacked_on: args.stacked_on,
+        not_stacked: args.not_stacked,
         next_steps: Some(next_steps),
     }
 }
@@ -1785,6 +1812,7 @@ mod tests {
             skip_landability: false,
             stacked: false,
             stacked_on: None,
+            not_stacked: false,
             refuse_no_patch: false,
             refuse_oversize: false,
             skip_targets: Vec::new(),
