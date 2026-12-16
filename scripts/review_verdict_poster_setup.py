@@ -162,48 +162,38 @@ def _check_entry(entry: pathlib.Path, uid: int, path: pathlib.Path) -> os.stat_r
     if not stat.S_ISLNK(info.st_mode) and stat.S_IMODE(info.st_mode) & 0o022:
         raise PosterError(f"{entry} is writable by group or others; "
                           f"another user could change {path}")
-    if not stat.S_ISLNK(info.st_mode) and acl_grants_write(entry):
+    if acl_grants_write(entry):
         raise PosterError(f"{entry} has an ACL granting write access; "
                           f"another user could change {path}")
     return info
 
 
-def acl_grants_write(entry: pathlib.Path) -> bool:
-    """Whether an ACL lets anyone change ``entry`` beyond its mode bits: on
-    macOS an ``allow`` entry with a write right, on Linux any access or
-    default ACL. An ACL that cannot be read counts as granting."""
-    if sys.platform == "darwin":
-        import ctypes
-        import errno
-        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
-        libc.acl_get_link_np.restype = ctypes.c_void_p
-        libc.acl_to_text.restype = ctypes.c_void_p
-        libc.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        libc.acl_free.argtypes = [ctypes.c_void_p]
-        acl = libc.acl_get_link_np(os.fsencode(entry), 0x100)  # ACL_TYPE_EXTENDED
-        if not acl:
-            return ctypes.get_errno() != errno.ENOENT
-        try:
-            text = libc.acl_to_text(acl, None)
-            if not text:
-                return True
-            try:
-                lines = ctypes.string_at(text).decode("utf-8", "replace").splitlines()
-            finally:
-                libc.acl_free(text)
-        finally:
-            libc.acl_free(acl)
-        for line in lines[1:]:  # "!#acl 1", then tag:uuid:name:id:allow|deny:rights
-            fields = line.split(":")
-            if len(fields) < 6 or (fields[-2] == "allow"
-                                   and ACL_WRITES & set(fields[-1].split(","))):
-                return True
+def acl_grants_write(entry: pathlib.Path, rights: frozenset[str] = ACL_WRITES) -> bool:
+    """Whether a macOS ACL ``allow`` entry grants any of ``rights`` (all if empty);
+    an unreadable ACL counts. On Linux a POSIX ACL's named entries are capped
+    by its mask, the group mode bits, which the group-write refusal covers."""
+    if sys.platform != "darwin":
         return False
-    try:
-        names = os.listxattr(entry, follow_symlinks=False)
-    except OSError as error:
-        return getattr(error, "errno", None) not in (95, 61)  # ENOTSUP, ENODATA
-    return bool({"system.posix_acl_access", "system.posix_acl_default"} & set(names))
+    import ctypes
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    libc.acl_get_link_np.restype = libc.acl_to_text.restype = ctypes.c_void_p
+    libc.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+    acl = libc.acl_get_link_np(os.fsencode(entry), 0x100)  # ACL_TYPE_EXTENDED
+    if not acl:
+        return ctypes.get_errno() != 2  # ENOENT: no ACL
+    text = libc.acl_to_text(acl, None)
+    # An ACL whose text cannot be read leaves one short (refusing) line.
+    lines = ctypes.string_at(text).decode("utf-8", "replace").splitlines() if text else ["", "?"]
+    for pointer in (text, acl):
+        if pointer:
+            libc.acl_free(pointer)
+    for line in lines[1:]:  # "!#acl 1", then tag:uuid:name:id:allow|deny:rights
+        fields = line.split(":")
+        if len(fields) < 6 or (fields[-2] == "allow"
+                               and (not rights or rights & set(fields[-1].split(",")))):
+            return True
+    return False
 
 
 def _walk(current: pathlib.Path, parts: tuple[str, ...], uid: int, path: pathlib.Path,
@@ -287,6 +277,11 @@ def check_key(minter: ModuleType, key: pathlib.Path) -> None:
     """The token helper's own key check: a 0600 regular file owned by this
     user, in a directory owned by this user with no group or other access."""
     check_trusted(key)
+    # The key must be private, not only unchangeable: no ACL may grant
+    # anyone read or traversal the 0600/0700 modes do not show.
+    for private in (key, key.parent):
+        if acl_grants_write(private, frozenset()):
+            raise PosterError(f"{private} has an ACL granting access; the key must be private")
     try:
         minter.validate_private_key(key)
     except minter.HelperError as error:

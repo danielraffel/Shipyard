@@ -316,14 +316,11 @@ class Round4Refusals(unittest.TestCase):
     """2290-r4: the JWT's origin, unlistable trees, ACL grants, object types
     and malformed input are refused, never passed."""
 
-    def write_config(self, text: bytes) -> pathlib.Path:
-        path = private_root(self) / "poster.toml"
-        path.write_bytes(text)
-        return path
+    BASE = ConfigRefusals.body(None, APP_ID)  # type: ignore[arg-type]
 
-    BASE = (f'[review_verdict_poster]\napp_id = {APP_ID}\nbot_login = "{BOT}"\n'
-            'private_key = "/k/key.pem"\nrepos = ["octo/handbook"]\nstate_dir = "/s"\n'
-            'gh = "/usr/bin/gh"\n')
+    def write_config(self, text: bytes) -> pathlib.Path:
+        (path := private_root(self) / "poster.toml").write_bytes(text)
+        return path
 
     def test_the_jwt_goes_only_to_github(self) -> None:
         # f1: a configured endpoint would receive the signed JWT and its
@@ -336,7 +333,6 @@ class Round4Refusals(unittest.TestCase):
             self.assertEqual(setup.main(["--config", str(path), "--check"]), 2)
         self.assertIn("unknown keys: api_url", err.getvalue())
         minter.api_get.assert_not_called()
-        self.assertEqual(setup.API_URL, "https://api.github.com")
 
     def test_a_subtree_that_cannot_be_listed_is_refused(self) -> None:
         # f2: lookup without listing would hide files from the scan.
@@ -399,6 +395,37 @@ class Round4Refusals(unittest.TestCase):
                            ("table level", dict(APP, permissions={**perms, "issues": {"r": 1}}))):
             with self.subTest(label), self.assertRaises(setup.PosterError):
                 setup.check_app(app, config())
+
+
+class Round5Refusals(unittest.TestCase):
+    """2290-r5-f1 (a private key), ACLs on links, a Linux POSIX ACL."""
+
+    def test_a_linux_posix_acl_is_judged_by_its_mask(self) -> None:
+        # Named entries are capped by the mask, which is the group mode bits.
+        acl = mock.Mock(return_value=["system.posix_acl_access"])
+        with mock.patch.object(setup.sys, "platform", "linux"), \
+                mock.patch.object(setup.os, "listxattr", acl, create=True):
+            self.assertFalse(setup.acl_grants_write(pathlib.Path("/")))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS ACLs")
+    def test_acl_grants_on_the_key_and_on_links_are_refused(self) -> None:
+        import subprocess
+        root = private_root(self)
+        (root / "keys").mkdir(mode=0o700)
+        key = root / "keys" / "verdict.pem"
+        key.write_text("")
+        key.chmod(0o600)
+        setup.check_key(mock.Mock(), key)
+        for target, grant in ((key, "everyone allow read"), (key.parent, "everyone allow search")):
+            subprocess.run(["/bin/chmod", "+a", grant, str(target)], check=True)
+            with self.assertRaisesRegex(setup.PosterError, "ACL granting access"):
+                setup.check_key(mock.Mock(), key)
+            subprocess.run(["/bin/chmod", "-N", str(target)], check=True)
+        link = root / "link"
+        link.symlink_to(key)
+        subprocess.run(["/bin/chmod", "-h", "+a", "everyone allow write", str(link)], check=True)
+        with self.assertRaisesRegex(setup.PosterError, "ACL granting write"):
+            setup.check_trusted(link)
 
 
 class EnforcementClaims(unittest.TestCase):

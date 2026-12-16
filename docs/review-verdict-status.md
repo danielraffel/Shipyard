@@ -269,16 +269,16 @@ setup (exit 2, nothing posted) when:
   included), any module already loaded, `gh`, `git`, `openssl` or the
   config, or any directory or symlink the kernel walks to reach one, is owned
   by someone other than root or the running user, is group- or
-  world-writable, or carries an ACL that lets anyone write it (on macOS an
-  `allow` entry with a write right; on Linux any access or default ACL). A
-  directory below a checked tree that cannot be listed is refused, as are a
-  state directory or its parent that is not a directory and a `gh`, `git` or
-  `openssl` that is not an executable file. Each symlink is checked where it sits and followed, so `..`
-  in a target is the parent of the directory it really reached. A tree root,
+  world-writable, or has a macOS ACL `allow` entry with a write right (on
+  Linux the ACL mask is the group mode bits); the key and its directory may
+  have no ACL `allow` entry. An unlistable directory in a checked tree, a
+  non-directory state path and a non-executable tool are refused. Each
+  symlink is checked where it sits and followed, so `..` in a target is the
+  parent of the directory it really reached. A tree root,
   or a directory inside `scripts/`, that is a symlink is refused.
 
-  These checks run inside the process, so they come after what the process
-  has already run: the interpreter's own startup modules, and the
+  These checks run inside the process, after what it has already run: the
+  interpreter's own startup modules, and the
   standard-library modules this file imports at the top (`argparse`,
   `dataclasses`, `importlib`, `os`, `pathlib`, `re`, `shutil`, `stat`,
   `sys`, `types`, `typing`), and its entry path, which `__file__` resolves
