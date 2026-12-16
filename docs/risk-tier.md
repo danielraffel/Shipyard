@@ -102,7 +102,10 @@ python3 scripts/risk_tier.py --repo Generous-Corp/pulp --pr 11172 --gh ghapp --j
 ```
 
 It prints the assessment and posts nothing unless `--post` is given
-(`--check-run` adds a neutral check run with the full list).
+(`--check-run` adds a neutral check run with the full list). `--post` sends
+its body with `--input -`, which `ghapp` refuses for every status and
+check-run write ([`ghapp-guards.md`](ghapp-guards.md)), so post with `gh`
+and a token, as the workflow does.
 
 ## Copying it to another repository
 

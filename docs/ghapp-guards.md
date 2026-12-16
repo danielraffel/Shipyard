@@ -877,6 +877,53 @@ makes with its own token.
 Off, it reads nothing. Roll it out one host at a time; roll back by removing
 the file.
 
+### The review verdict's contexts are never written through `ghapp`
+
+A required status check is met by a commit status, or a check run, of its name
+from the App the rule binds. Every agent's `ghapp` posts as the fleet App, so
+once a ruleset binds `review-verdict` or `review-verdict-local` to that App,
+one `ghapp api` call could satisfy it. `ghapp` therefore refuses, with no
+override:
+
+- any non-GET request to a `statuses` or `check-runs` route whose `context` or
+  `name` field is either context, compared without case or surrounding spaces;
+- any non-GET request to such a route whose fields are not inline (an
+  `--input` body, or an `@file` or `@-` value), whatever its context, because
+  the body is not read. Post a status through `ghapp` with `-f key=value`
+  fields. `scripts/risk_tier.py --gh ghapp --post` sends `--input -` and is
+  refused; in GitHub Actions it runs with `gh`, which this does not touch.
+
+The other ways to hide the field or the route are stopped as well:
+
+- the request parser reads a short flag with its value attached (`-XPOST`,
+  `-fcontext=...`), so the rule sees that field;
+- a route with an encoded or relative path or a query string makes the wrapper
+  require the stamper's answer, and the stamper refuses it (with no stamper,
+  the request fails closed);
+- the GraphQL check-run mutations are not on the stamper's allowlist, and
+  GraphQL has no mutation that creates a commit status.
+
+A check-run `PATCH` without a `name` field is allowed. That is safe while the
+review verdict is a commit status, which cannot be edited, or a check run of
+another App (the hosted `review-verdict` belongs to GitHub Actions). It would
+need closing if this App ever posted the verdict as a check run.
+
+The merge steward posts `review-verdict-local` through its own native gh
+(`github.auth.privileged_gh_binary`), never through `ghapp`, and the hosted
+`review-verdict` comes from GitHub Actions; neither is affected. The rule
+stops an accidental or casual post through this wrapper. It does not stop a
+deliberate actor, who can still:
+
+- run `ghapp token --repo OWNER/REPO`, which prints a JSON object holding the
+  App's installation-wide token (scoped to one repository only with
+  `--scope-repository`), or read the App key and token cache the agent's own
+  user can read, and call GitHub directly;
+- run an older wrapper without this rule: an earlier generation under
+  `~/.local/share/shipyard/auth-generations/<id>/ghapp`, or an older
+  `scripts/ghapp` in a checkout.
+
+Only a verdict App that no agent holds closes that.
+
 ### A held head is not approvable
 
 A HOLD makes its head un-approvable: the review gate ignores every APPROVE

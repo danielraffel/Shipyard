@@ -1181,6 +1181,18 @@ cross-checks the `gh-readonly-queue/<base>/pr-<N>-<parent>` ref (the parent comm
 about 30 seconds before failing closed; a group it cannot resolve is never
 reported approved.
 
+## `ghapp` never writes the review verdict's contexts
+
+`ghapp` refuses any non-GET `statuses` or `check-runs` request whose
+`context` or `name` is `review-verdict` or `review-verdict-local` (any case,
+trimmed), with no override: every agent's `ghapp` posts as the App a ruleset
+may bind those contexts to. It also refuses any such request whose fields
+come from `--input` or an `@file`/`@-` value, whatever the context, so post
+statuses through `ghapp` with inline `-f` fields
+(`risk_tier.py --gh ghapp --post` is refused). Gotcha: this is not a reason to post the status another way; the
+merge steward posts `review-verdict-local` through its own native gh and the
+hosted job posts `review-verdict`. See `docs/ghapp-guards.md`.
+
 ## An approval counts only for the base it was given against
 
 A reviewer judges a pull request's diff against its base. A child stacked on
