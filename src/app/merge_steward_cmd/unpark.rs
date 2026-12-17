@@ -8,11 +8,25 @@
 //! parked-on: <owner>/<repo>#<n>[, <owner>/<repo>#<n> ...] [label=<name>]
 //! ```
 //!
-//! Only the newest unedited comment from a trusted repository author or the
-//! fleet App holding a valid marker line counts, and a PR author cannot unpark
-//! its own head. `label=` names the governed label (`PARKED/*` or
-//! `shipyard:hold`); without it the line governs every such label. A line with
-//! a malformed reference, an unknown `label=` or a self-reference is ignored.
+//! Only the newest unedited comment holding a valid marker line counts, and
+//! only when its writer is at least as trusted as whoever placed the hold:
+//!
+//! - a trusted non-author: an `OWNER`, `MEMBER` or `COLLABORATOR`, or the
+//!   fleet App on a pull request the App did not open; or
+//! - the principal that applied every label the line governs, read from the
+//!   newest `labeled` issue event for that label. A missing event or actor
+//!   fails closed.
+//!
+//! A PR author therefore cannot release a hold someone else placed on its own
+//! head. The fleet App is one shared principal for every agent, so the second
+//! rule lets any fleet agent release a hold another agent placed through the
+//! App. That is no new power: the App can already add and remove the label
+//! directly. A hold a human placed on an App-opened PR still needs that human
+//! or a trusted non-author.
+//!
+//! `label=` names the governed label (`PARKED/*` or `shipyard:hold`); without
+//! it the line governs every such label. A line with a malformed reference, an
+//! unknown `label=` or a self-reference is ignored.
 //!
 //! For a pull request with a skip label the steward reads its comments once.
 //! When every reference is merged (a pull request) or closed (an issue) it
@@ -145,12 +159,12 @@ fn body(comment: &Value) -> &str {
     comment.get("body").and_then(Value::as_str).unwrap_or("")
 }
 
-/// Whether a comment may control the parked labels on `author`'s pull request.
+/// Whether a trusted principal other than the PR author wrote `comment`.
 ///
 /// A comment body is mutable by principals with pull-request write access, so
 /// an edited comment cannot preserve the authority of its original author.
-fn trusted_marker_comment(comment: &Value, author: Option<&str>) -> bool {
-    if marker_comment_edited(comment) {
+fn trusted_non_author(comment: &Value, author: Option<&str>) -> bool {
+    if !trusted_writer(comment) {
         return false;
     }
     let Some(author) = author else {
@@ -159,19 +173,61 @@ fn trusted_marker_comment(comment: &Value, author: Option<&str>) -> bool {
     let Some(login) = comment.pointer("/user/login").and_then(Value::as_str) else {
         return false;
     };
-    let association = comment.get("author_association").and_then(Value::as_str);
-    let fleet_bot = comment.pointer("/user/type").and_then(Value::as_str) == Some("Bot")
-        && crate::head_approval::is_fleet_author(login);
-    if !fleet_bot
-        && !association
-            .is_some_and(|value| crate::head_approval::TRUSTED_ASSOCIATIONS.contains(&value))
-    {
-        return false;
-    }
     if normalized_login(author) == normalized_login(login) {
         return false;
     }
+    let association = comment.get("author_association").and_then(Value::as_str);
     crate::head_approval::trusted_reviewer(login, association, Some(author))
+}
+
+/// An unedited comment by the fleet App or a trusted association.
+fn trusted_writer(comment: &Value) -> bool {
+    if marker_comment_edited(comment) {
+        return false;
+    }
+    let Some(login) = comment.pointer("/user/login").and_then(Value::as_str) else {
+        return false;
+    };
+    let association = comment.get("author_association").and_then(Value::as_str);
+    let fleet_bot = comment.pointer("/user/type").and_then(Value::as_str) == Some("Bot")
+        && crate::head_approval::is_fleet_author(login);
+    fleet_bot
+        || association
+            .is_some_and(|value| crate::head_approval::TRUSTED_ASSOCIATIONS.contains(&value))
+}
+
+/// Whether the writer of `comment` applied every label `groups` govern. The
+/// newest `labeled` event decides; a missing event or actor fails closed, and
+/// the login and account type must both match so a user cannot pose as the App.
+fn placed_by_writer(
+    comment: &Value,
+    groups: &[Group],
+    labels: &[String],
+    events: &[Value],
+) -> bool {
+    if !trusted_writer(comment) {
+        return false;
+    }
+    let (Some(login), Some(kind)) = (
+        comment.pointer("/user/login").and_then(Value::as_str),
+        comment.pointer("/user/type").and_then(Value::as_str),
+    ) else {
+        return false;
+    };
+    let governed = groups
+        .iter()
+        .flat_map(|group| governed_labels(group, labels))
+        .collect::<Vec<_>>();
+    !governed.is_empty()
+        && governed.iter().all(|label| {
+            last_label_event(events, label).is_some_and(|(_, event)| {
+                event
+                    .pointer("/actor/login")
+                    .and_then(Value::as_str)
+                    .is_some_and(|actor| actor.eq_ignore_ascii_case(login))
+                    && event.pointer("/actor/type").and_then(Value::as_str) == Some(kind)
+            })
+        })
 }
 
 fn normalized_login(value: &str) -> String {
@@ -200,17 +256,24 @@ fn marker_comment_edited(comment: &Value) -> bool {
     }
 }
 
+/// What marker trust reads about the pull request.
+#[derive(Clone, Copy)]
+pub(super) struct PrView<'a> {
+    pub(super) author: Option<&'a str>,
+    pub(super) labels: &'a [String],
+    pub(super) events: &'a [Value],
+}
+
 /// The newest trusted marker comment, ignoring lines that point back to this
 /// pull request before the comment can win over an older valid marker.
 fn newest_markers_for_pr(
     comments: &[Value],
-    author: Option<&str>,
+    pr: PrView<'_>,
     repo: &str,
     number: u64,
 ) -> Vec<Group> {
     comments
         .iter()
-        .filter(|comment| trusted_marker_comment(comment, author))
         .filter_map(|comment| {
             let posted_at = comment_time(comment);
             let groups = parse_markers(body(comment))
@@ -225,7 +288,9 @@ fn newest_markers_for_pr(
                     group
                 })
                 .collect::<Vec<_>>();
-            (!groups.is_empty()).then_some((posted_at, groups))
+            let trusted = trusted_non_author(comment, pr.author)
+                || placed_by_writer(comment, &groups, pr.labels, pr.events);
+            (trusted && !groups.is_empty()).then_some((posted_at, groups))
         })
         .max_by_key(|(at, _)| *at)
         .map(|(_, groups)| groups)
@@ -315,7 +380,8 @@ pub(super) fn judge(
     }
 }
 
-fn last_governed_label_at(events: &[Value], label: &str) -> Option<DateTime<Utc>> {
+/// The newest `labeled` event for `label` and when it happened.
+fn last_label_event<'a>(events: &'a [Value], label: &str) -> Option<(DateTime<Utc>, &'a Value)> {
     events
         .iter()
         .filter(|event| event.get("event").and_then(Value::as_str) == Some("labeled"))
@@ -325,8 +391,12 @@ fn last_governed_label_at(events: &[Value], label: &str) -> Option<DateTime<Utc>
                 .and_then(Value::as_str)
                 .is_some_and(|name| name.eq_ignore_ascii_case(label))
         })
-        .filter_map(comment_time)
-        .max()
+        .filter_map(|event| comment_time(event).map(|at| (at, event)))
+        .max_by_key(|(at, _)| *at)
+}
+
+fn last_governed_label_at(events: &[Value], label: &str) -> Option<DateTime<Utc>> {
+    last_label_event(events, label).map(|(at, _)| at)
 }
 
 /// A marker only applies to labels that were present when it was posted. This
@@ -551,15 +621,16 @@ pub(super) fn reconcile_unpark(
             );
         }
     };
-    let candidate_markers =
-        newest_markers_for_pr(&comments, pr.fact.author.as_deref(), repo, number);
+    let markers_present = comments
+        .iter()
+        .any(|comment| trusted_writer(comment) && !parse_markers(body(comment)).is_empty());
     let owner_events_needed = pr
         .fact
         .labels
         .iter()
         .any(|label| label.eq_ignore_ascii_case(OWNER_DECISION))
         && comments.iter().any(is_repaired);
-    let events = if candidate_markers.is_empty() && !owner_events_needed {
+    let events = if !markers_present && !owner_events_needed {
         Vec::new()
     } else {
         match read_all(
@@ -580,7 +651,12 @@ pub(super) fn reconcile_unpark(
     if owner_decision_flag(pr, &comments, &events) {
         mutations.push(format!("owner_decision_maybe_stale=#{number}"));
     }
-    let current_markers: Vec<Group> = candidate_markers
+    let view = PrView {
+        author: pr.fact.author.as_deref(),
+        labels: &pr.fact.labels,
+        events: &events,
+    };
+    let current_markers: Vec<Group> = newest_markers_for_pr(&comments, view, repo, number)
         .into_iter()
         .filter(|group| marker_is_current(group, &pr.fact.labels, &events))
         .collect();
