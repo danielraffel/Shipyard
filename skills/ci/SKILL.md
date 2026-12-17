@@ -4978,7 +4978,7 @@ same trigger and group; keep the three (workflow, template, docs) in step.
 
 The `Test` job runs `shipyard pr-size --base main` on pull requests only, with `fetch-depth: 0` so the three-dot diff has a merge base. The pre-push hook runs the same check when `SHIPYARD_PREPUSH_BASE` is an `origin/<branch>` ref (the default), and only warns when `shipyard` is not on PATH. A stacked child is measured against main by default; set `SHIPYARD_PREPUSH_BASE` to the parent branch to measure its own slice.
 
-The same job then runs `scripts/verify-generated-changelog.sh` on pull requests. It is the proof step a `[review] generated_paths` entry for `CHANGELOG.md` names: when the pull request changes `CHANGELOG.md` it fetches the tags and fails unless `shipyard changelog check --json` reports `drift: false` (the command itself exits 0 on drift, so the script reads the field). A pull request that leaves `CHANGELOG.md` alone passes it untouched.
+The same job then runs `scripts/verify-generated-changelog.sh` on pull requests. It is the proof step a `[review] generated_paths` entry for `CHANGELOG.md` names: when the pull request changes `CHANGELOG.md` it fetches the tags and fails unless `shipyard changelog check --json` exits 0 and reports `drift: false`. The check also reads the repository's GitHub release list so only published releases are linked, so the step receives `GH_TOKEN` from the job's `github.token`; an unreadable release list fails the step instead of passing it. A pull request that leaves `CHANGELOG.md` alone passes it untouched.
 
 ## The macOS build leg of the release is a health check, not a gate
 
