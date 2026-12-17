@@ -249,24 +249,26 @@ fn overlapping_marker_lines_fail_closed() {
 }
 
 fn marker_comment(at: &str, body: &str) -> Value {
+    let mut comment = comment_by("maintainer", "User", "OWNER", at);
+    comment["created_at"] = json!(at);
+    comment["body"] = json!(body);
+    comment
+}
+
+/// A `parked-on: a/b#1` comment created at 10:00 and last updated at `updated`.
+fn comment_by(login: &str, kind: &str, association: &str, updated: &str) -> Value {
     json!({
-        "created_at": at,
-        "updated_at": at,
-        "body": body,
-        "user": {"login": "maintainer", "type": "User"},
-        "author_association": "OWNER"
+        "created_at": "2026-12-17T10:00:00Z",
+        "updated_at": updated,
+        "body": "parked-on: a/b#1",
+        "user": {"login": login, "type": kind},
+        "author_association": association
     })
 }
 
 #[test]
 fn untrusted_commenters_cannot_unpark_a_pr() {
-    let comment = json!({
-        "created_at": "2026-12-17T10:00:00Z",
-        "updated_at": "2026-12-17T10:00:00Z",
-        "body": "parked-on: a/b#1",
-        "user": {"login": "random-user", "type": "User"},
-        "author_association": "NONE"
-    });
+    let comment = comment_by("random-user", "User", "NONE", "2026-12-17T10:00:00Z");
     assert!(newest_markers(&[comment], Some("contributor")).is_empty());
 }
 
@@ -284,37 +286,19 @@ fn the_pr_author_cannot_override_a_trusted_marker() {
 
 #[test]
 fn the_fleet_app_can_post_a_marker() {
-    let comment = json!({
-        "created_at": "2026-12-17T10:00:00Z",
-        "updated_at": "2026-12-17T10:00:00Z",
-        "body": "parked-on: a/b#1",
-        "user": {"login": "shipyard-local[bot]", "type": "Bot"},
-        "author_association": "NONE"
-    });
+    let comment = comment_by("shipyard-local[bot]", "Bot", "NONE", "2026-12-17T10:00:00Z");
     assert_eq!(newest_markers(&[comment], Some("contributor")).len(), 1);
 }
 
 #[test]
 fn the_fleet_app_cannot_unpark_its_own_pr() {
-    let comment = json!({
-        "created_at": "2026-12-17T10:00:00Z",
-        "updated_at": "2026-12-17T10:00:00Z",
-        "body": "parked-on: a/b#1",
-        "user": {"login": "shipyard-local[bot]", "type": "Bot"},
-        "author_association": "NONE"
-    });
+    let comment = comment_by("shipyard-local[bot]", "Bot", "NONE", "2026-12-17T10:00:00Z");
     assert!(newest_markers(&[comment], Some("shipyard-local")).is_empty());
 }
 
 #[test]
 fn edited_marker_comments_are_ignored() {
-    let comment = json!({
-        "created_at": "2026-12-17T10:00:00Z",
-        "updated_at": "2026-12-17T10:01:00Z",
-        "body": "parked-on: a/b#1",
-        "user": {"login": "maintainer", "type": "User"},
-        "author_association": "OWNER"
-    });
+    let comment = comment_by("maintainer", "User", "OWNER", "2026-12-17T10:01:00Z");
     assert!(newest_markers(&[comment], Some("contributor")).is_empty());
 }
 
