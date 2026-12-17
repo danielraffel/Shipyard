@@ -681,6 +681,9 @@ struct MutationApplyContext<'a> {
     /// Changed files this pass read for the generated-path batch guard. See
     /// `generated_paths`.
     changed_files: std::cell::RefCell<generated_paths::PassCache>,
+    /// States of the items parked pull requests wait on, read this pass.
+    /// See `unpark`.
+    unpark: std::cell::RefCell<unpark::PassCache>,
     /// The base's ejection guards ([`crate::merge_steward::EjectionGuards`]).
     ejection_guards: crate::merge_steward::EjectionGuards,
     /// The pass's host autonomy clamp, re-read right before a removal or a
@@ -2445,6 +2448,7 @@ mod structured_holds;
 mod superseded;
 mod terminal_handoff;
 mod unapproved_admission;
+mod unpark;
 mod unstable_repair;
 pub(super) use carried_commits::STACKED_LABEL_PREFIX;
 pub(super) use infra_rerun::Mode as InfraRerunMode;

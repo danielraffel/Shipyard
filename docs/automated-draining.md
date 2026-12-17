@@ -309,6 +309,40 @@ excuses only that platform's CI, never a HOLD that names a code defect. If only
 the owner can fix it (secrets, environments), close it with a tracking issue
 rather than leaving it open.
 
+### Unparking: a parked pull request whose blocker cleared
+
+The skip is deliberate, but nothing else re-examines a parked pull request, so
+the steward does. Whoever parks a pull request leaves a marker in a comment:
+
+```text
+parked-on: <owner>/<repo>#<n>[, <owner>/<repo>#<n> ...] [label=<name>]
+```
+
+The newest comment with a valid marker line wins. `label=` names the label the
+line governs (`PARKED/<platform>` or `shipyard:hold`); without it the line
+governs every such label on the pull request. A line with a malformed
+reference, any other `label=` (including `owner-decision`) or a reference to
+the pull request itself is ignored.
+
+Each apply pass, for a pull request that carries `PARKED/*`, `shipyard:hold`
+or `owner-decision`, the steward reads its comments once (nothing is read for
+other pull requests) and judges the newest marker:
+
+- Every referenced pull request is merged and every issue closed: it removes
+  the governed labels, posts `unparked: <refs> merged; <label> removed, PR
+  re-enters the pipeline`, and the row reports `unparked=#<pr>`. The pull
+  request then goes through review like any other.
+- A referenced pull request is closed unmerged: it posts one comment asking
+  for a human look (row token `unpark_needs_look=#<pr>`) and leaves the label.
+- Anything is still open or unreadable: nothing happens.
+
+`owner-decision` is never removed, since it records the owner's call. When a
+`repaired:` comment is newer than the label, the row reports
+`owner_decision_maybe_stale=#<pr>` so a lead can check whether the decision was
+already applied. A `stacked:<n>` label whose parent landed is cleared by the
+steward already (`stacked_label_cleared=#<pr>`); the base is never retargeted
+by hand. Referenced states are read once per pass and reused.
+
 That's the whole loop. When it stalls, the reason shows up in one place: the
 steward's per-pass summary (how many PRs it admitted, how many are waiting for
 approval, and any errors). In the m3 tick's `summary.log`, `waiting_approval`
@@ -498,7 +532,7 @@ close anything. See [superseded-close.md](superseded-close.md).
 | `ejection_cap` | The queue removed this head too often since its last approval | reviewer, or a new push |
 | `approval_unread` | The approval gate could not be read this pass | next pass |
 | `owner_decision` | Labelled `owner-decision` | owner |
-| `excluded_label:<label>` | `superseded`, `PARKED/<platform>`, `shipyard:hold` or the opt-out label. It outranks a DIRTY or red head, so a held pull request never reads a repair-lane token | whoever owns the label; never the repair lane |
+| `excluded_label:<label>` | `superseded`, `PARKED/<platform>`, `shipyard:hold` or the opt-out label (a `parked-on:` marker releases `PARKED/*` and `shipyard:hold` when its blockers land: see Unparking). It outranks a DIRTY or red head, so a held pull request never reads a repair-lane token | whoever owns the label; never the repair lane |
 | `excluded_label:shipyard:no-auto-merge` | A hold: the opt-out label, with a comment naming what it waits for (`hold-condition:` lines) | any agent that neither wrote nor approved it: `shipyard advance OWNER/REPO#N --release-hold` once every named condition is met, or with `--decision` naming the DECISIONS entry that releases it. It checks green required checks and the steward's exact-head approval itself, writes through `ghapp`, and audits the act ([advance](advance.md)) |
 | `provenance_blocked:<labels>` | A provenance-blocking label | owner |
 | `stale_merge_ref:<contexts>` | Approved (the gate approves this exact head), and every red required context went red on a test merge commit that no longer exists: its failing run is a `pull_request` run of this head whose tested base is not the base of the pull request's current `merge_commit_sha`, and the same context is green on the base tip. A red on the current merge ref never reads this, however old. See [Stale merge refs](#stale-merge-refs) | steward: retriggers it through `shipyard advance --retrigger` |

@@ -1113,6 +1113,7 @@ pub(super) fn apply_pr_plans_with_poison(
         approval_blockers: std::cell::RefCell::default(),
         carried_commits: std::cell::RefCell::default(),
         changed_files: std::cell::RefCell::default(),
+        unpark: std::cell::RefCell::default(),
         ejection_guards: policy.ejection_guards.clone(),
         autonomy: Some(&args.autonomy),
         base_poison,
@@ -1328,6 +1329,19 @@ pub(super) fn apply_pr_plans_with_poison(
                 }));
             }
             error = stacked_error;
+        }
+        if args.apply
+            && error.is_none()
+            && let Some(context) = mutation_context.as_ref()
+        {
+            let (unpark_mutation, unpark_error) =
+                super::unpark::reconcile_unpark(context, pr, ledger);
+            if let Some(unpark_mutation) = unpark_mutation {
+                mutation = Some(mutation.map_or(unpark_mutation.clone(), |prior| {
+                    format!("{prior},{unpark_mutation}")
+                }));
+            }
+            error = unpark_error;
         }
         if args.apply && error.is_none() {
             if let Some(context) = mutation_context.as_ref() {
