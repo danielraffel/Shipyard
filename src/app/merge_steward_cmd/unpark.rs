@@ -225,7 +225,7 @@ fn newest_markers_for_pr(
                     group
                 })
                 .collect::<Vec<_>>();
-            (!groups.is_empty()).then(|| (posted_at, groups))
+            (!groups.is_empty()).then_some((posted_at, groups))
         })
         .max_by_key(|(at, _)| *at)
         .map(|(_, groups)| groups)
