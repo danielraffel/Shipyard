@@ -68,6 +68,7 @@ impl Ref {
 pub(super) struct Group {
     refs: Vec<Ref>,
     label: Option<String>,
+    posted_at: Option<DateTime<Utc>>,
 }
 
 /// What a referenced item is now.
@@ -117,7 +118,8 @@ fn parse_ref(token: &str) -> Option<Ref> {
 
 fn parse_line(line: &str) -> Option<Group> {
     let line = line.trim();
-    if line.len() < MARKER.len() || !line[..MARKER.len()].eq_ignore_ascii_case(MARKER) {
+    let prefix = line.get(..MARKER.len())?;
+    if !prefix.eq_ignore_ascii_case(MARKER) {
         return None;
     }
     let rest = line[MARKER.len()..].trim();
@@ -132,7 +134,11 @@ fn parse_line(line: &str) -> Option<Group> {
         None => (rest, None),
     };
     let refs = refs.split(',').map(parse_ref).collect::<Option<Vec<_>>>()?;
-    (!refs.is_empty()).then_some(Group { refs, label })
+    (!refs.is_empty()).then_some(Group {
+        refs,
+        label,
+        posted_at: None,
+    })
 }
 
 /// The valid marker lines of one comment body.
@@ -213,8 +219,47 @@ pub(super) fn newest_markers(comments: &[Value], author: Option<&str>) -> Vec<Gr
         .iter()
         .filter(|comment| trusted_marker_comment(comment, author))
         .filter_map(|comment| {
-            let groups = parse_markers(body(comment));
+            let posted_at = comment_time(comment);
+            let groups = parse_markers(body(comment))
+                .into_iter()
+                .map(|mut group| {
+                    group.posted_at = posted_at;
+                    group
+                })
+                .collect::<Vec<_>>();
             (!groups.is_empty()).then(|| (comment_time(comment), groups))
+        })
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, groups)| groups)
+        .unwrap_or_default()
+}
+
+/// The newest trusted marker comment, ignoring lines that point back to this
+/// pull request before the comment can win over an older valid marker.
+fn newest_markers_for_pr(
+    comments: &[Value],
+    author: Option<&str>,
+    repo: &str,
+    number: u64,
+) -> Vec<Group> {
+    comments
+        .iter()
+        .filter(|comment| trusted_marker_comment(comment, author))
+        .filter_map(|comment| {
+            let posted_at = comment_time(comment);
+            let groups = parse_markers(body(comment))
+                .into_iter()
+                .filter(|group| {
+                    !group.refs.iter().any(|reference| {
+                        reference.number == number && reference.repo.eq_ignore_ascii_case(repo)
+                    })
+                })
+                .map(|mut group| {
+                    group.posted_at = posted_at;
+                    group
+                })
+                .collect::<Vec<_>>();
+            (!groups.is_empty()).then(|| (posted_at, groups))
         })
         .max_by_key(|(at, _)| *at)
         .map(|(_, groups)| groups)
@@ -256,14 +301,8 @@ pub(super) enum Verdict {
     Wait,
 }
 
-/// Judge `group` against the pull request's `labels`. `read` returns the
-/// state of a reference (`None` when unreadable). Pure.
-pub(super) fn judge(
-    group: &Group,
-    labels: &[String],
-    read: &mut dyn FnMut(&Ref) -> Option<RefState>,
-) -> Verdict {
-    let governed: Vec<String> = labels
+fn governed_labels(group: &Group, labels: &[String]) -> Vec<String> {
+    labels
         .iter()
         .filter(|label| is_governable(label))
         .filter(|label| {
@@ -273,7 +312,17 @@ pub(super) fn judge(
                 .is_none_or(|named| named.eq_ignore_ascii_case(label))
         })
         .cloned()
-        .collect();
+        .collect()
+}
+
+/// Judge `group` against the pull request's `labels`. `read` returns the
+/// state of a reference (`None` when unreadable). Pure.
+pub(super) fn judge(
+    group: &Group,
+    labels: &[String],
+    read: &mut dyn FnMut(&Ref) -> Option<RefState>,
+) -> Verdict {
+    let governed = governed_labels(group, labels);
     if governed.is_empty() {
         return Verdict::Wait;
     }
@@ -298,6 +347,44 @@ pub(super) fn judge(
     } else {
         Verdict::Wait
     }
+}
+
+fn last_governed_label_at(events: &[Value], label: &str) -> Option<DateTime<Utc>> {
+    events
+        .iter()
+        .filter(|event| event.get("event").and_then(Value::as_str) == Some("labeled"))
+        .filter(|event| {
+            event
+                .pointer("/label/name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.eq_ignore_ascii_case(label))
+        })
+        .filter_map(comment_time)
+        .max()
+}
+
+/// A marker only applies to labels that were present when it was posted. This
+/// prevents an old marker from releasing a newly applied hold.
+fn marker_is_current(group: &Group, labels: &[String], events: &[Value]) -> bool {
+    let Some(posted_at) = group.posted_at else {
+        return false;
+    };
+    let governed = governed_labels(group, labels);
+    !governed.is_empty()
+        && governed.iter().all(|label| {
+            last_governed_label_at(events, label).is_none_or(|labeled_at| posted_at > labeled_at)
+        })
+}
+
+/// Ambiguous marker lines fail closed before any label mutation. This covers
+/// both two unscoped lines and an unscoped line overlapping a label-specific
+/// line.
+fn markers_overlap(groups: &[Group], labels: &[String]) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    groups
+        .iter()
+        .flat_map(|group| governed_labels(group, labels))
+        .any(|label| !seen.insert(label.to_ascii_lowercase()))
 }
 
 /// Whether a `repaired:` comment is newer than the moment `owner-decision`
@@ -396,13 +483,7 @@ fn read_ref(context: &MutationApplyContext<'_>, reference: &Ref) -> Option<RefSt
 }
 
 /// Whether `pr` carries `owner-decision` and a later `repaired:` comment.
-fn owner_decision_flag(
-    context: &MutationApplyContext<'_>,
-    pr: &ObservedPr,
-    comments: &[Value],
-) -> bool {
-    let repo = &context.observation.repo;
-    let number = pr.fact.number;
+fn owner_decision_flag(pr: &ObservedPr, comments: &[Value], events: &[Value]) -> bool {
     let has_repaired = comments.iter().any(|comment| {
         body(comment)
             .lines()
@@ -413,13 +494,8 @@ fn owner_decision_flag(
         .iter()
         .any(|label| label.eq_ignore_ascii_case(OWNER_DECISION))
         && has_repaired
-        && read_all(
-            context,
-            &format!("repos/{repo}/issues/{number}/events?per_page=100"),
-        )
-        .ok()
-        .and_then(|events| last_labeled_at(&events))
-        .is_some_and(|labeled_at| owner_decision_maybe_stale(comments, labeled_at))
+        && last_labeled_at(events)
+            .is_some_and(|labeled_at| owner_decision_maybe_stale(comments, labeled_at))
 }
 
 /// Post the once-only "needs a look" comment for `refs`.
@@ -520,32 +596,72 @@ pub(super) fn reconcile_unpark(
             );
         }
     };
+    let candidate_markers =
+        newest_markers_for_pr(&comments, pr.fact.author.as_deref(), repo, number);
+    let owner_events_needed = pr
+        .fact
+        .labels
+        .iter()
+        .any(|label| label.eq_ignore_ascii_case(OWNER_DECISION))
+        && comments.iter().any(|comment| {
+            body(comment)
+                .lines()
+                .any(|line| line.trim().to_ascii_lowercase().starts_with("repaired:"))
+        });
+    let events = if candidate_markers.is_empty() && !owner_events_needed {
+        Vec::new()
+    } else {
+        match read_all(
+            context,
+            &format!("repos/{repo}/issues/{number}/events?per_page=100"),
+        ) {
+            Ok(events) => events,
+            Err(error) => {
+                return (
+                    None,
+                    Some(format!("PR #{number} label events unreadable: {error}")),
+                );
+            }
+        }
+    };
     let mut mutations = Vec::new();
     let mut errors = Vec::new();
-    if owner_decision_flag(context, pr, &comments) {
+    if owner_decision_flag(pr, &comments, &events) {
         mutations.push(format!("owner_decision_maybe_stale=#{number}"));
     }
-    for group in newest_markers(&comments, pr.fact.author.as_deref()) {
-        let verdict = judge(&group, &pr.fact.labels, &mut |reference| {
-            read_ref(context, reference)
-        });
-        let (mutation, error) = match verdict {
-            Verdict::Wait => (None, None),
-            Verdict::NeedsLook { refs } => post_look(context, number, &refs, &comments),
-            Verdict::Unpark {
-                labels,
-                refs,
-                all_prs,
-            } => unpark_now(
-                context,
-                pr,
-                ledger,
-                &labels,
-                &unparked_comment(&refs, all_prs, &labels),
-            ),
-        };
-        mutations.extend(mutation);
-        errors.extend(error);
+    let current_markers: Vec<Group> = candidate_markers
+        .into_iter()
+        .filter(|group| marker_is_current(group, &pr.fact.labels, &events))
+        .collect();
+    let overlap = markers_overlap(&current_markers, &pr.fact.labels);
+    if overlap {
+        errors.push(format!(
+            "PR #{number} has overlapping parked-on markers; leaving labels unchanged"
+        ));
+    }
+    if !overlap {
+        for group in current_markers {
+            let verdict = judge(&group, &pr.fact.labels, &mut |reference| {
+                read_ref(context, reference)
+            });
+            let (mutation, error) = match verdict {
+                Verdict::Wait => (None, None),
+                Verdict::NeedsLook { refs } => post_look(context, number, &refs, &comments),
+                Verdict::Unpark {
+                    labels,
+                    refs,
+                    all_prs,
+                } => unpark_now(
+                    context,
+                    pr,
+                    ledger,
+                    &labels,
+                    &unparked_comment(&refs, all_prs, &labels),
+                ),
+            };
+            mutations.extend(mutation);
+            errors.extend(error);
+        }
     }
     (
         (!mutations.is_empty()).then(|| mutations.join(",")),

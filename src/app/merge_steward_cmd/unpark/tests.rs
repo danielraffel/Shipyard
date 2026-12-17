@@ -175,6 +175,7 @@ fn malformed_markers_are_ignored() {
         "see parked-on: a/b#1",
         "> quoted parked-on: a/b#1",
         "parked-on a/b#1",
+        "123456789🚀",
     ] {
         assert!(parse_markers(line).is_empty(), "{line:?} must be ignored");
     }
@@ -200,6 +201,46 @@ fn the_newest_comment_with_a_marker_wins() {
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].refs[0].text(), "a/b#2");
     assert!(newest_markers(&[], None).is_empty());
+}
+
+#[test]
+fn a_self_reference_is_ignored_before_an_older_marker_can_be_replaced() {
+    let comments = vec![
+        marker_comment("2026-12-17T10:00:00Z", "parked-on: a/b#2"),
+        marker_comment("2026-12-17T11:00:00Z", "parked-on: A/B#1"),
+    ];
+    let groups = newest_markers_for_pr(&comments, Some("contributor"), "a/b", 1);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].refs[0].text(), "a/b#2");
+}
+
+#[test]
+fn a_marker_before_a_new_label_application_cannot_release_the_new_hold() {
+    let comments = vec![marker_comment(
+        "2026-12-17T10:00:00Z",
+        "parked-on: a/b#1 label=PARKED/mac",
+    )];
+    let groups = newest_markers_for_pr(&comments, Some("contributor"), "x/y", 2);
+    let events = vec![json!({
+        "event": "labeled",
+        "label": {"name": "PARKED/mac"},
+        "created_at": "2026-12-17T11:00:00Z"
+    })];
+    assert!(!marker_is_current(
+        &groups[0],
+        &labels(&["PARKED/mac"]),
+        &events
+    ));
+}
+
+#[test]
+fn overlapping_marker_lines_fail_closed() {
+    let comments = vec![marker_comment(
+        "2026-12-17T10:00:00Z",
+        "parked-on: a/b#1\nparked-on: a/b#2 label=PARKED/mac",
+    )];
+    let groups = newest_markers(&comments, Some("contributor"));
+    assert!(markers_overlap(&groups, &labels(&["PARKED/mac"])));
 }
 
 fn marker_comment(at: &str, body: &str) -> Value {
