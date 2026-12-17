@@ -212,7 +212,7 @@ class PrePushRustGateTests(unittest.TestCase):
         # with "could not determine which binary to run" and the required Test job fails.
         lines = [
             line.strip()
-            for line in (ROOT / ".github/workflows/ci.yml").read_text().splitlines()
+            for line in (ROOT / ".github/actions/ci-test/action.yml").read_text().splitlines()
             if "cargo run" in line and "pr-size" in line
         ]
         self.assertEqual(len(lines), 1, lines)

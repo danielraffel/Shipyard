@@ -5004,7 +5004,7 @@ How it is wired in `ci.yml`:
   runs, merge groups) goes to `other_matrix_json`.
 - `test` runs `other_matrix_json` and needs only `resolve-runners`, so those
   rows never wait. `test-release-pool` runs `release_pool_matrix_json`. Both are
-  named `Test ${{ matrix.name }}` and run the same steps (the shared
+  named `Test <matrix name>` (the matrix row's `name`) and run the same steps (the shared
   `.github/actions/ci-test` action), so the required `Test macOS ARM64` check
   name is unchanged. The matrices are disjoint, so one job reports each name.
 - `release-priority` runs on `ubuntu-latest`, only when a pool row exists, and
