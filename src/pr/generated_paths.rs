@@ -7,7 +7,10 @@ const CONFIG_PATH: &str = ".shipyard/config.toml";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Declaration {
+    /// An exact file (`path`) or, when `dir` is true, every file beneath an
+    /// exact directory (`dir`).
     path: String,
+    dir: bool,
     proof_check: String,
     proof_inputs: Vec<String>,
 }
@@ -15,6 +18,8 @@ struct Declaration {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct Declarations {
     entries: Vec<Declaration>,
+    /// Lowercased proof inputs named in `[review] generated_index_inputs`.
+    index_inputs: BTreeSet<String>,
     invalid: Option<String>,
 }
 
@@ -26,13 +31,22 @@ impl Declarations {
         else {
             return Self::default();
         };
-        match parse(value) {
-            Ok(entries) => Self {
+        let index_inputs = project
+            .and_then(|table| table.get("review"))
+            .and_then(|review| review.get("generated_index_inputs"));
+        match parse(value).and_then(|entries| {
+            let index_inputs = parse_index_inputs(index_inputs, &entries)?;
+            check_directories(&entries, &index_inputs)?;
+            Ok((entries, index_inputs))
+        }) {
+            Ok((entries, index_inputs)) => Self {
                 entries,
+                index_inputs,
                 invalid: None,
             },
             Err(reason) => Self {
                 entries: Vec::new(),
+                index_inputs: BTreeSet::new(),
                 invalid: Some(reason),
             },
         }
@@ -43,7 +57,7 @@ impl Declarations {
         cwd: &Path,
         base: &str,
         diff: &str,
-    ) -> Result<BTreeMap<&str, &str>, String> {
+    ) -> Result<BTreeMap<String, &str>, String> {
         if let Some(reason) = &self.invalid {
             return Err(reason.clone());
         }
@@ -58,12 +72,18 @@ impl Declarations {
             .flat_map(|entry| entry.proof_inputs.iter())
             .map(|path| path.to_ascii_lowercase())
             .collect();
-        let directories: BTreeSet<_> = self
-            .entries
-            .iter()
-            .map(|entry| entry.path.to_ascii_lowercase())
-            .chain(proof_inputs.iter().cloned())
-            .map(|path| directory(&path).to_owned())
+        // A directory declaration names its own directory; a file declaration
+        // and each proof input name the directory that holds them.
+        let declared_dirs = self.entries.iter().map(|entry| {
+            let path = entry.path.to_ascii_lowercase();
+            if entry.dir {
+                path
+            } else {
+                directory(&path).to_owned()
+            }
+        });
+        let directories: BTreeSet<String> = declared_dirs
+            .chain(proof_inputs.iter().map(|input| directory(input).to_owned()))
             .collect();
 
         // Match the review projection's governance and shadowing checks. The local
@@ -81,24 +101,38 @@ impl Declarations {
             {
                 return Err("the branch changes Shipyard configuration or GitHub Actions".into());
             }
-            if proof_inputs.contains(&path) {
+            if proof_inputs.contains(&path)
+                && !(self.index_inputs.contains(&path)
+                    && change.regular
+                    && !change.added
+                    && only_adds_index_entries(cwd, base, &change.path))
+            {
                 return Err("the branch changes a proof input".into());
             }
-            if change.added && directories.iter().any(|dir| related(dir, directory(&path))) {
-                return Err("the branch adds a file near a declared path or proof input".into());
+            if change.added {
+                // A regular file added beneath a declared directory is output
+                // the proof step verifies. No proof input other than a JSON
+                // index can sit in that directory (`check_directories`).
+                let covered = change.regular && self.directory_entry(&change.path).is_some();
+                if !covered && directories.iter().any(|dir| related(dir, directory(&path))) {
+                    return Err("the branch adds a file near a declared path or proof input".into());
+                }
             }
         }
 
-        let modified: BTreeSet<_> = changes
+        let eligible: BTreeMap<_, _> = changes
             .iter()
-            .filter(|change| change.regular_modified)
-            .map(|change| change.path.as_str())
-            .collect();
-        let eligible: BTreeMap<_, _> = self
-            .entries
-            .iter()
-            .filter(|entry| modified.contains(entry.path.as_str()))
-            .map(|entry| (entry.path.as_str(), entry.proof_check.as_str()))
+            .filter(|change| {
+                change.regular && !proof_inputs.contains(&change.path.to_ascii_lowercase())
+            })
+            .filter_map(|change| {
+                let entry = self
+                    .entries
+                    .iter()
+                    .find(|entry| !entry.dir && entry.path == change.path && !change.added)
+                    .or_else(|| self.directory_entry(&change.path))?;
+                Some((change.path.clone(), entry.proof_check.as_str()))
+            })
             .collect();
         if eligible.is_empty() {
             return Ok(eligible);
@@ -118,7 +152,21 @@ impl Declarations {
         Ok(eligible)
     }
 
+    /// The directory declaration that covers `path`, if any.
+    fn directory_entry(&self, path: &str) -> Option<&Declaration> {
+        self.entries.iter().find(|entry| {
+            entry.dir
+                && path
+                    .strip_prefix(entry.path.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
     fn declared_files_are_regular(&self, cwd: &Path) -> bool {
+        let files: Vec<_> = self.entries.iter().filter(|entry| !entry.dir).collect();
+        if files.is_empty() {
+            return true;
+        }
         let output = git_supervised()
             .args([
                 "--literal-pathspecs",
@@ -128,7 +176,7 @@ impl Declarations {
                 "HEAD",
                 "--",
             ])
-            .args(self.entries.iter().map(|entry| &entry.path))
+            .args(files.iter().map(|entry| &entry.path))
             .current_dir(cwd)
             .output();
         output.is_ok_and(|output| {
@@ -139,7 +187,7 @@ impl Declarations {
                 return false;
             };
             let records = tree.split(|byte| *byte == 0);
-            records.clone().count() == self.entries.len()
+            records.clone().count() == files.len()
                 && records
                     .into_iter()
                     .all(|record| record.starts_with(b"100644 blob "))
@@ -165,7 +213,11 @@ fn parse(value: &toml::Value) -> Result<Vec<Declaration>, String> {
                     .filter(|value| !value.trim().is_empty())
                     .ok_or_else(|| error(&format!("requires a non-empty {key}")))
             };
-            let path = required_string("path")?;
+            let (path, dir) = match (table.contains_key("path"), table.contains_key("dir")) {
+                (true, false) => (required_string("path")?, false),
+                (false, true) => (required_string("dir")?, true),
+                _ => return Err(error("requires exactly one of path or dir")),
+            };
             let proof_check = required_string("proof_check")?;
             required_string("proof_step")?;
             let proof_inputs = table
@@ -191,11 +243,113 @@ fn parse(value: &toml::Value) -> Result<Vec<Declaration>, String> {
             }
             Ok(Declaration {
                 path: path.to_owned(),
+                dir,
                 proof_check: proof_check.to_owned(),
                 proof_inputs: inputs.into_iter().map(str::to_owned).collect(),
             })
         })
         .collect()
+}
+
+/// Read `[review] generated_index_inputs`: proof inputs that are JSON indexes,
+/// where a change that only adds new entries keeps the exemption.
+fn parse_index_inputs(
+    value: Option<&toml::Value>,
+    entries: &[Declaration],
+) -> Result<BTreeSet<String>, String> {
+    let Some(value) = value else {
+        return Ok(BTreeSet::new());
+    };
+    let error = || "generated_index_inputs requires an array of declared proof_inputs".to_owned();
+    let declared: BTreeSet<_> = entries
+        .iter()
+        .flat_map(|entry| entry.proof_inputs.iter())
+        .map(String::as_str)
+        .collect();
+    let mut inputs = BTreeSet::new();
+    for input in value.as_array().ok_or_else(error)? {
+        let input = input
+            .as_str()
+            .filter(|input| declared.contains(input))
+            .ok_or_else(error)?;
+        if !inputs.insert(input.to_ascii_lowercase()) {
+            return Err("generated_index_inputs repeats a path".into());
+        }
+    }
+    Ok(inputs)
+}
+
+/// A directory declaration may not hold a proof input other than an index
+/// input: its files would be exempt output and inputs at once.
+fn check_directories(
+    entries: &[Declaration],
+    index_inputs: &BTreeSet<String>,
+) -> Result<(), String> {
+    for entry in entries.iter().filter(|entry| entry.dir) {
+        let dir = entry.path.to_ascii_lowercase();
+        let inside = entries
+            .iter()
+            .flat_map(|entry| entry.proof_inputs.iter())
+            .map(|input| input.to_ascii_lowercase())
+            .any(|input| !index_inputs.contains(&input) && input.starts_with(&format!("{dir}/")));
+        if inside {
+            return Err(format!(
+                "dir {} holds a proof input that is not a generated index input",
+                entry.path
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the change to `path` between the merge base and HEAD only inserts
+/// new members into one JSON object, leaving every existing value unchanged.
+/// Anything unreadable, unparseable or otherwise different returns false.
+fn only_adds_index_entries(cwd: &Path, base: &str, path: &str) -> bool {
+    let Some(merge_base) = git_stdout(cwd, &["merge-base", &format!("origin/{base}"), "HEAD"])
+    else {
+        return false;
+    };
+    let read = |commit: &str| {
+        git_stdout(cwd, &["show", &format!("{commit}:{path}")])
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    };
+    let commit = String::from_utf8_lossy(&merge_base).trim().to_owned();
+    match (read(&commit), read("HEAD")) {
+        (Some(old), Some(new)) => adds_members_to_one_object(&old, &new) == Some(true),
+        _ => false,
+    }
+}
+
+/// `Some(true)` when `new` is `old` with members added to exactly one object,
+/// `Some(false)` when they are equal, and `None` for any other difference.
+fn adds_members_to_one_object(old: &serde_json::Value, new: &serde_json::Value) -> Option<bool> {
+    use serde_json::Value;
+    if old == new {
+        return Some(false);
+    }
+    let (Value::Object(old), Value::Object(new)) = (old, new) else {
+        return None;
+    };
+    let added = new.keys().any(|key| !old.contains_key(key));
+    let mut grown = usize::from(added);
+    for (key, old_value) in old {
+        let new_value = new.get(key)?;
+        if added {
+            // Members of the object that gains entries must stay identical.
+            if old_value != new_value {
+                return None;
+            }
+        } else if adds_members_to_one_object(old_value, new_value)? {
+            grown += 1;
+        }
+    }
+    (grown == 1).then_some(true)
+}
+
+fn git_stdout(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let output = git_supervised().args(args).current_dir(cwd).output().ok()?;
+    output.status.success().then_some(output.stdout)
 }
 
 fn exact_path(path: &str) -> bool {
@@ -219,7 +373,9 @@ fn related(a: &str, b: &str) -> bool {
 struct Change {
     path: String,
     added: bool,
-    regular_modified: bool,
+    /// Added or modified, and a non-executable regular file on both sides
+    /// that exist.
+    regular: bool,
 }
 
 fn changes(cwd: &Path, diff: &str) -> Option<Vec<Change>> {
@@ -250,7 +406,9 @@ fn changes(cwd: &Path, diff: &str) -> Option<Vec<Change>> {
         changes.push(Change {
             path: path.to_owned(),
             added: status == "A",
-            regular_modified: status == "M" && old_mode == ":100644" && new_mode == "100644",
+            regular: new_mode == "100644"
+                && ((status == "M" && old_mode == ":100644")
+                    || (status == "A" && old_mode == ":000000")),
         });
     }
     Some(changes)
