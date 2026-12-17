@@ -18,6 +18,11 @@ fn states(table: &'static [(&'static str, RefState)]) -> impl FnMut(&Ref) -> Opt
     }
 }
 
+/// Selection for a pull request no marker can name.
+fn newest_markers(comments: &[Value], author: Option<&str>) -> Vec<Group> {
+    newest_markers_for_pr(comments, author, "o/self", 0)
+}
+
 const MERGED: RefState = RefState::Done { issue: false };
 
 #[test]

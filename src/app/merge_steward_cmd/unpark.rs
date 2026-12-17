@@ -213,27 +213,6 @@ fn marker_comment_edited(comment: &Value) -> bool {
     }
 }
 
-/// The marker lines of the newest trusted comment that holds a valid one.
-pub(super) fn newest_markers(comments: &[Value], author: Option<&str>) -> Vec<Group> {
-    comments
-        .iter()
-        .filter(|comment| trusted_marker_comment(comment, author))
-        .filter_map(|comment| {
-            let posted_at = comment_time(comment);
-            let groups = parse_markers(body(comment))
-                .into_iter()
-                .map(|mut group| {
-                    group.posted_at = posted_at;
-                    group
-                })
-                .collect::<Vec<_>>();
-            (!groups.is_empty()).then(|| (comment_time(comment), groups))
-        })
-        .max_by_key(|(at, _)| *at)
-        .map(|(_, groups)| groups)
-        .unwrap_or_default()
-}
-
 /// The newest trusted marker comment, ignoring lines that point back to this
 /// pull request before the comment can win over an older valid marker.
 fn newest_markers_for_pr(
