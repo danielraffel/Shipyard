@@ -38,7 +38,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use super::handoff::{remove_label, run_steward_write};
+use super::handoff::remove_label;
 use super::{
     MutationApplyContext, ObservedPr, StewardLedger, acquire_pr_mutation_guard, record_audit,
 };
@@ -338,6 +338,107 @@ fn read_ref(context: &MutationApplyContext<'_>, reference: &Ref) -> Option<RefSt
     state
 }
 
+/// Whether `pr` carries `owner-decision` and a later `repaired:` comment.
+fn owner_decision_flag(
+    context: &MutationApplyContext<'_>,
+    pr: &ObservedPr,
+    comments: &[Value],
+) -> bool {
+    let repo = &context.observation.repo;
+    let number = pr.fact.number;
+    let has_repaired = comments.iter().any(|comment| {
+        body(comment)
+            .lines()
+            .any(|line| line.trim().to_ascii_lowercase().starts_with("repaired:"))
+    });
+    pr.fact
+        .labels
+        .iter()
+        .any(|label| label.eq_ignore_ascii_case(OWNER_DECISION))
+        && has_repaired
+        && read_all(
+            context,
+            &format!("repos/{repo}/issues/{number}/events?per_page=100"),
+        )
+        .ok()
+        .and_then(|events| last_labeled_at(&events))
+        .is_some_and(|labeled_at| owner_decision_maybe_stale(comments, labeled_at))
+}
+
+/// Post the once-only "needs a look" comment for `refs`.
+fn post_look(
+    context: &MutationApplyContext<'_>,
+    number: u64,
+    refs: &[Ref],
+    comments: &[Value],
+) -> (Option<String>, Option<String>) {
+    let marker = look_marker(refs);
+    if comments
+        .iter()
+        .any(|comment| body(comment).contains(&marker))
+    {
+        return (None, None);
+    }
+    match super::merge_group_stall::post_comment(
+        context.actions,
+        &context.observation.repo,
+        number,
+        &look_comment(refs),
+    ) {
+        Ok(()) => (Some(format!("unpark_needs_look=#{number}")), None),
+        Err(error) => (None, Some(format!("PR #{number} look comment: {error}"))),
+    }
+}
+
+/// Remove `labels` from `pr` and say so.
+fn unpark_now(
+    context: &MutationApplyContext<'_>,
+    pr: &ObservedPr,
+    ledger: &mut StewardLedger,
+    labels: &[String],
+    comment: &str,
+) -> (Option<String>, Option<String>) {
+    let repo = &context.observation.repo;
+    let number = pr.fact.number;
+    let guard = match acquire_pr_mutation_guard(
+        context.mutation_control,
+        context.observation,
+        pr,
+        "runner steward unpark",
+    ) {
+        Ok(guard) => guard,
+        Err(error) => return (None, Some(error)),
+    };
+    let removed = labels
+        .iter()
+        .try_for_each(|label| remove_label(context.actions, repo, number, label))
+        .map_err(|error| error.message);
+    if let Err(error) = removed {
+        let _ = guard.finish("unpark_failed");
+        return (None, Some(error));
+    }
+    let action = format!("unparked=#{number}");
+    record_audit(
+        ledger,
+        repo,
+        &format!("pr:{number}:{}", pr.fact.head_sha),
+        &action,
+    );
+    let mut errors = Vec::new();
+    if let Err(error) = guard.finish(&action) {
+        errors.push(format!("unpark audit failed: {error}"));
+    }
+    if let Err(error) =
+        super::merge_group_stall::post_comment(context.actions, repo, number, comment)
+    {
+        errors.push(format!("PR #{number} unparked comment: {error}"));
+    }
+    (
+        Some(action),
+        (!errors.is_empty()).then(|| errors.join("; ")),
+    )
+}
+
 /// Run the detector for `pr`. Returns the row's mutation and error, like the
 /// other label reconcilers.
 pub(super) fn reconcile_unpark(
@@ -364,106 +465,30 @@ pub(super) fn reconcile_unpark(
     };
     let mut mutations = Vec::new();
     let mut errors = Vec::new();
-
-    if pr
-        .fact
-        .labels
-        .iter()
-        .any(|label| label.eq_ignore_ascii_case(OWNER_DECISION))
-        && comments.iter().any(|comment| {
-            body(comment)
-                .lines()
-                .any(|line| line.trim().to_ascii_lowercase().starts_with("repaired:"))
-        })
-        && let Ok(events) = read_all(
-            context,
-            &format!("repos/{repo}/issues/{number}/events?per_page=100"),
-        )
-        && let Some(labeled_at) = last_labeled_at(&events)
-        && owner_decision_maybe_stale(&comments, labeled_at)
-    {
+    if owner_decision_flag(context, pr, &comments) {
         mutations.push(format!("owner_decision_maybe_stale=#{number}"));
     }
-
     for group in newest_markers(&comments) {
         let verdict = judge(&group, &pr.fact.labels, &mut |reference| {
             read_ref(context, reference)
         });
-        match verdict {
-            Verdict::Wait => {}
-            Verdict::NeedsLook { refs } => {
-                let marker = look_marker(&refs);
-                if comments
-                    .iter()
-                    .any(|comment| body(comment).contains(&marker))
-                {
-                    continue;
-                }
-                match run_steward_write(
-                    context.actions,
-                    &[
-                        "api".to_owned(),
-                        "-X".to_owned(),
-                        "POST".to_owned(),
-                        format!("repos/{repo}/issues/{number}/comments"),
-                        "-f".to_owned(),
-                        format!("body={}", look_comment(&refs)),
-                    ],
-                ) {
-                    Ok(_) => mutations.push(format!("unpark_needs_look=#{number}")),
-                    Err(error) => errors.push(format!("PR #{number} look comment: {error}")),
-                }
-            }
+        let (mutation, error) = match verdict {
+            Verdict::Wait => (None, None),
+            Verdict::NeedsLook { refs } => post_look(context, number, &refs, &comments),
             Verdict::Unpark {
                 labels,
                 refs,
                 all_prs,
-            } => {
-                let guard = match acquire_pr_mutation_guard(
-                    context.mutation_control,
-                    context.observation,
-                    pr,
-                    "runner steward unpark",
-                ) {
-                    Ok(guard) => guard,
-                    Err(error) => {
-                        errors.push(error);
-                        continue;
-                    }
-                };
-                let removed = labels
-                    .iter()
-                    .try_for_each(|label| remove_label(context.actions, repo, number, label))
-                    .map_err(|error| error.message);
-                match removed {
-                    Ok(()) => {
-                        let action = format!("unparked=#{number}");
-                        record_audit(
-                            ledger,
-                            repo,
-                            &format!("pr:{number}:{}", pr.fact.head_sha),
-                            &action,
-                        );
-                        if let Err(error) = guard.finish(&action) {
-                            errors.push(format!("unpark audit failed: {error}"));
-                        }
-                        mutations.push(action);
-                        if let Err(error) = super::merge_group_stall::post_comment(
-                            context.actions,
-                            repo,
-                            number,
-                            &unparked_comment(&refs, all_prs, &labels),
-                        ) {
-                            errors.push(format!("PR #{number} unparked comment: {error}"));
-                        }
-                    }
-                    Err(error) => {
-                        let _ = guard.finish("unpark_failed");
-                        errors.push(error);
-                    }
-                }
-            }
-        }
+            } => unpark_now(
+                context,
+                pr,
+                ledger,
+                &labels,
+                &unparked_comment(&refs, all_prs, &labels),
+            ),
+        };
+        mutations.extend(mutation);
+        errors.extend(error);
     }
     (
         (!mutations.is_empty()).then(|| mutations.join(",")),
