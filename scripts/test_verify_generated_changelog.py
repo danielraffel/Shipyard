@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The generated-changelog proof step passes only when the file matches the tags."""
+"""The proof step requires a successful check and a clean drift verdict."""
 import os
 import stat
 import subprocess
@@ -33,9 +33,9 @@ class VerifyGeneratedChangelogTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def fake_cargo(self, report):
+    def fake_cargo(self, report, status=0):
         cargo = self.bin / "cargo"
-        cargo.write_text(f"#!/bin/sh\nprintf '%s' '{report}'\n")
+        cargo.write_text(f"#!/bin/sh\nprintf '%s' '{report}'\nexit {status}\n")
         cargo.chmod(cargo.stat().st_mode | stat.S_IEXEC)
 
     def run_step(self):
@@ -46,7 +46,8 @@ class VerifyGeneratedChangelogTests(unittest.TestCase):
 
     def change_changelog(self):
         (self.work / "CHANGELOG.md").write_text("new\n")
-        git(self.work, "commit", "-am", "regenerate")
+        git(self.work, "add", "CHANGELOG.md")
+        git(self.work, "commit", "-m", "regenerate")
 
     def test_a_branch_that_leaves_the_changelog_alone_has_nothing_to_prove(self):
         self.fake_cargo('{"drift": true}')
@@ -54,17 +55,25 @@ class VerifyGeneratedChangelogTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("nothing to verify", result.stdout)
 
-    def test_a_changed_changelog_that_matches_the_tags_passes(self):
+    def test_a_changed_changelog_with_a_clean_report_passes(self):
         self.change_changelog()
         self.fake_cargo('{"drift": false}')
         self.assertEqual(self.run_step().returncode, 0)
 
-    def test_a_changed_changelog_that_drifts_from_the_tags_fails(self):
+    def test_a_changed_changelog_with_drift_fails(self):
         self.change_changelog()
-        self.fake_cargo('{"drift": true}')
+        self.fake_cargo('{"drift": true}', status=1)
         result = self.run_step()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("differs from what the generator writes", result.stderr)
+        self.assertIn('"drift": true', result.stdout)
+        self.assertIn("Could not verify", result.stderr)
+
+    def test_a_failed_release_lookup_cannot_pass(self):
+        self.change_changelog()
+        self.fake_cargo('', status=1)
+        result = self.run_step()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("matches the tag history", result.stdout)
 
     def test_a_git_diff_failure_fails_instead_of_reading_as_unchanged(self):
         self.fake_cargo('{"drift": false}')

@@ -27,14 +27,20 @@ Shipyard-owned changelog regeneration + post-tag commit-back. Opt-in via `[relea
 
 ## How drift is caught
 
-`shipyard changelog check` rebuilds from scratch and compares to the file on disk. Any difference is "drift." Wire it into CI:
+`shipyard changelog regenerate` and `shipyard changelog check` use local tags for the entries and the GitHub Releases API for their links. A tag without a published release gets a plain heading. Both commands require GitHub CLI authentication for the repository in `repo_url`. If the release list cannot be read, regeneration leaves the file alone and verification fails.
+
+`shipyard changelog check` compares the rendered output to the file on disk. If a release publishes between regeneration and verification, regenerate again to add its link. Wire the check into CI:
 
 ```yaml
-- name: Check CHANGELOG.md is in sync with tags
+{% raw %}
+- name: Check CHANGELOG.md against tags and published releases
+  env:
+    GH_TOKEN: ${{ github.token }}
   run: shipyard changelog check
+{% endraw %}
 ```
 
-Exit codes: `0` clean, `1` drift, `2` config missing / tag missing.
+Exit codes are `0` for a match, `1` for drift or a read failure, and `2` for missing config or missing tag notes.
 
 ## Config reference — `[release.changelog]`
 

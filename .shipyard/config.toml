@@ -41,12 +41,13 @@ skip_commit_patterns = [
 # The release bot's changelog regeneration is far over the pull request size
 # cap by construction. It is declared generated, so its lines are counted
 # separately; the CI step below proves the committed file equals what
-# `shipyard changelog regenerate` writes from the tags.
+# `shipyard changelog regenerate` writes from the tags and published releases.
 [[review.generated_paths]]
 path = "CHANGELOG.md"
 proof_check = "Test macOS ARM64"
 proof_step = "Verify generated changelog"
 proof_inputs = [
+  ".github/actions/ci-test/action.yml",
   "scripts/verify-generated-changelog.sh",
   "src/app/changelog_cmd.rs",
   "src/changelog.rs",

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -161,12 +162,16 @@ pub fn build_entries(
 
 /// Render the full `CHANGELOG.md` body.
 #[must_use]
-pub fn render_changelog(entries: &[ChangelogEntry], cfg: &ChangelogConfig) -> String {
+pub fn render_changelog<S: std::hash::BuildHasher>(
+    entries: &[ChangelogEntry],
+    cfg: &ChangelogConfig,
+    published_tags: &HashSet<String, S>,
+) -> String {
     let mut lines = vec![
         format!("# {}", cfg.title),
         String::new(),
         format!(
-            "All notable changes to {} are documented here. Each entry links",
+            "All notable changes to {} are documented here. Each published version links",
             cfg.product
         ),
         format!("to its [GitHub Release]({}/releases).", cfg.repo_url),
@@ -178,7 +183,12 @@ pub fn render_changelog(entries: &[ChangelogEntry], cfg: &ChangelogConfig) -> St
     }
     for entry in entries {
         lines.push(format!(r#"<a id="{}"></a>"#, anchor(entry)));
-        lines.push(format!("## [{}] - {}", entry.version, entry.date));
+        let version = if published_tags.contains(&entry.tag) {
+            format!("[{}]", entry.version)
+        } else {
+            entry.version.clone()
+        };
+        lines.push(format!("## {version} - {}", entry.date));
         lines.push(String::new());
         for (number, subject) in &entry.prs {
             lines.push(format!(
@@ -188,7 +198,10 @@ pub fn render_changelog(entries: &[ChangelogEntry], cfg: &ChangelogConfig) -> St
         }
         lines.push(String::new());
     }
-    for entry in entries {
+    for entry in entries
+        .iter()
+        .filter(|entry| published_tags.contains(&entry.tag))
+    {
         lines.push(format!(
             "[{}]: {}/releases/tag/{}",
             entry.version, cfg.repo_url, entry.tag
@@ -441,13 +454,19 @@ skip_commit_patterns = ["^docs:"]
             prs: vec![(2, "feat: next".to_owned())],
         };
 
-        let changelog = render_changelog(&[current.clone(), previous.clone()], &cfg);
+        let changelog = render_changelog(
+            &[current.clone(), previous.clone()],
+            &cfg,
+            &HashSet::from([current.tag.clone()]),
+        );
         let notes = render_release_notes(&current, Some(&previous), &cfg);
 
         assert!(changelog.contains("# Changelog"));
         assert!(changelog.contains(r#"<a id="v020"></a>"#));
         assert!(changelog.contains("- feat: next ([#2](https://github.com/owner/repo/pull/2))"));
         assert!(changelog.contains("[0.2.0]: https://github.com/owner/repo/releases/tag/v0.2.0"));
+        assert!(changelog.contains("## 0.1.0 - 2026-04-24"));
+        assert!(!changelog.contains("/releases/tag/v0.1.0"));
         assert!(notes.contains("## What's new in v0.2.0"));
         assert!(notes.contains("- feat: next (#2)"));
         assert!(notes.contains("**Previous release:** [v0.1.0]"));

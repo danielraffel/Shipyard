@@ -3,7 +3,7 @@
 #
 # Declaring CHANGELOG.md a generated path in `[review] generated_paths` lets the
 # size guard count its lines separately. That is sound only if the committed
-# file is regenerable from the tags, so this step fails on any drift. Pull
+# file matches the tag history and published releases. Pull
 # requests that do not change CHANGELOG.md have nothing to prove and pass.
 set -euo pipefail
 
@@ -24,12 +24,12 @@ case "$status" in
         ;;
 esac
 git fetch --tags --force origin
-report="$(cargo run --quiet --locked --bin shipyard -- changelog check --json)"
+status=0
+report="$(cargo run --quiet --locked --bin shipyard -- changelog check --json)" || status=$?
 echo "$report"
-# `changelog check` exits 0 on drift; the verdict is the `drift` field.
-if printf '%s' "$report" | python3 -c 'import json,sys; sys.exit(1 if json.load(sys.stdin)["drift"] is not False else 0)'; then
-    echo "CHANGELOG.md matches the tags."
-else
-    echo "CHANGELOG.md differs from what the generator writes from the tags." >&2
-    exit 1
+if [[ "$status" == 0 ]] && printf '%s' "$report" | python3 -c 'import json,sys; sys.exit(1 if json.load(sys.stdin)["drift"] is not False else 0)'; then
+    echo "CHANGELOG.md matches the tag history and published releases."
+    exit 0
 fi
+echo "Could not verify that CHANGELOG.md matches the generator output for the tag history and published releases." >&2
+exit 1
