@@ -32,10 +32,12 @@ Shipyard-owned changelog regeneration + post-tag commit-back. Opt-in via `[relea
 `shipyard changelog check` compares the rendered output to the file on disk. If a release publishes between regeneration and verification, regenerate again to add its link. Wire the check into CI:
 
 ```yaml
+{% raw %}
 - name: Check CHANGELOG.md against tags and published releases
   env:
     GH_TOKEN: ${{ github.token }}
   run: shipyard changelog check
+{% endraw %}
 ```
 
 Exit codes are `0` for a match, `1` for drift or a read failure, and `2` for missing config or missing tag notes.
