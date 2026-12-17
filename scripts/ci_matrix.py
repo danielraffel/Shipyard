@@ -304,9 +304,43 @@ def workflow_matrix(workflow: str, env: Mapping[str, str] = os.environ) -> dict[
     return {"include": rows}
 
 
+def _has_self_hosted_label(selector: str) -> bool:
+    try:
+        decoded = json.loads(selector)
+    except ValueError:
+        return False
+    labels = [decoded] if isinstance(decoded, str) else decoded
+    return isinstance(labels, list) and any(str(l).lower() == "self-hosted" for l in labels)
+
+
+def split_release_pool(
+    matrix: Mapping[str, list[dict[str, str]]], env: Mapping[str, str]
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Split rows into (release pool, other).
+
+    Release's macOS jobs queue for the self-hosted runners. Only a pull
+    request row that targets a self-hosted selector can compete with them, so
+    only those rows are scheduled behind the release-priority job. Rows on
+    hosted runners, and every row of a push or manual run, are not.
+    """
+    if _env(env, "GITHUB_EVENT_NAME") != "pull_request":
+        return [], list(matrix["include"])
+    pool: list[dict[str, str]] = []
+    other: list[dict[str, str]] = []
+    for row in matrix["include"]:
+        (pool if _has_self_hosted_label(row["runs_on_json"]) else other).append(row)
+    return pool, other
+
+
 def workflow_outputs(workflow: str, env: Mapping[str, str] = os.environ) -> dict[str, str]:
+    matrix = workflow_matrix(workflow, env)
+    pool, other = split_release_pool(matrix, env)
     outputs = {
-        "matrix_json": json.dumps(workflow_matrix(workflow, env), separators=(",", ":")),
+        "matrix_json": json.dumps(matrix, separators=(",", ":")),
+        "release_pool_matrix_json": json.dumps({"include": pool}, separators=(",", ":")),
+        "other_matrix_json": json.dumps({"include": other}, separators=(",", ":")),
+        "has_release_pool_rows": "true" if pool else "false",
+        "has_other_rows": "true" if other else "false",
         "platform_focus": platform_focus(env),
     }
     for target_key in TARGETS:

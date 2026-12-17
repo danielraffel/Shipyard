@@ -4983,3 +4983,42 @@ The same job then runs `scripts/verify-generated-changelog.sh` on pull requests.
 ## The macOS build leg of the release is a health check, not a gate
 
 `release.yml`'s `build` matrix has a `macos-arm64` leg that only proves the unsigned binary builds; it uploads nothing. `sign-and-upload-macos` builds, signs, notarizes and verifies the shipped DMG itself. That one leg is `continue-on-error` and capped at 60 minutes, so a lost self-hosted runner ("The self-hosted runner lost communication with the server", no steps, 10 minutes after assignment) no longer fails `build` and withholds the Linux and Windows assets (v0.516.0). Every other leg, `live-smoke` and the `release` gate still fail closed. Do not widen the exemption to another leg, and read a red macOS leg as a runner-health signal, not a code failure.
+
+## PR macOS jobs yield to a waiting Release (`release-priority`)
+
+Release's macOS jobs and CI's `Test macOS ARM64` both request the self-hosted
+`local-mac` runners. GitHub gives a freed runner to any queued job whose labels
+match; it is not first in, first out, so a stream of PR jobs can starve a
+release (v0.517.0: build queued 03:10 to 04:48Z, sign-and-upload queued after
+that). A wait step inside the PR job cannot fix this, because the job already
+holds the Mac when its first step runs. A shared `concurrency` group cannot
+either: it keeps one running and one pending job per group and cancels the
+older pending one, so it would drop queued PR jobs and could drop a pending
+Release job.
+
+How it is wired in `ci.yml`:
+
+- `ci_matrix.py` splits the CI matrix by event and label. Rows of a pull
+  request whose selector carries `self-hosted` go to
+  `release_pool_matrix_json`; every other row (hosted rows, pushes, manual
+  runs, merge groups) goes to `other_matrix_json`.
+- `test` runs `other_matrix_json` and needs only `resolve-runners`, so those
+  rows never wait. `test-release-pool` runs `release_pool_matrix_json`. Both are
+  named `Test <matrix name>` (the matrix row's `name`) and run the same steps (the shared
+  `.github/actions/ci-test` action), so the required `Test macOS ARM64` check
+  name is unchanged. The matrices are disjoint, so one job reports each name.
+- `release-priority` runs on `ubuntu-latest`, only when a pool row exists, and
+  `test-release-pool` needs it. The job is `continue-on-error` and the pool job
+  runs on `!cancelled()`, so a checkout failure, a timeout or a script error
+  never skips or fails the Mac test.
+- `scripts/release_priority_gate.py` holds only for demand it can see: a job in
+  the latest attempt of a queued or running Release run that is still `queued`
+  and asks for labels overlapping a pool row. A Release in a hosted-only stage
+  holds nothing. A job queued more than 3 hours (its `started_at`, else
+  `created_at`) is treated as abandoned. One monotonic 20-minute deadline covers
+  every API read and sleep; no request starts after it, and each request's
+  timeout is capped by what is left. Any error fails open.
+
+PR jobs already queued when the release starts still compete with it until they
+drain. A runner label only Release uses would remove that last race; that is a
+runner change and is the owner's call.

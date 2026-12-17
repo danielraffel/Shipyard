@@ -57,6 +57,10 @@ jobs:
       linux_runs_on_json: ${{ steps.resolve.outputs.linux_runs_on_json }}
       linux_provider: ${{ steps.resolve.outputs.linux_provider }}
       platform_focus: ${{ steps.resolve.outputs.platform_focus }}
+      release_pool_matrix_json: ${{ steps.resolve.outputs.release_pool_matrix_json }}
+      other_matrix_json: ${{ steps.resolve.outputs.other_matrix_json }}
+      has_release_pool_rows: ${{ steps.resolve.outputs.has_release_pool_rows }}
+      has_other_rows: ${{ steps.resolve.outputs.has_other_rows }}
     steps:
       - uses: actions/checkout@v5
 
@@ -76,80 +80,76 @@ jobs:
           NAMESPACE_WINDOWS_RUNS_ON_JSON: ${{ vars.NAMESPACE_WINDOWS_RUNS_ON_JSON }}
         run: python3 scripts/ci_matrix.py --workflow ci --github-output
 
+  # Release's macOS jobs and this PR workflow's macOS leg queue for the same
+  # self-hosted runners, and GitHub assigns a freed runner to any matching
+  # queued job, not the oldest. A step inside `test` cannot yield (the job
+  # already owns the runner), so the wait lives here, on a hosted runner.
+  # Only pull request rows that target a self-hosted pool need it
+  # (`release_pool_matrix_json`); every other row is scheduled by `test`
+  # without waiting. This job is advisory: it never fails the run (its
+  # script fails open, `continue-on-error` covers a checkout or timeout
+  # failure) and `test-release-pool` runs whatever this job's result is.
+  release-priority:
+    name: Yield to Release
+    needs: resolve-runners
+    if: needs.resolve-runners.outputs.has_release_pool_rows == 'true'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            scripts/release_priority_gate.py
+          sparse-checkout-cone-mode: false
+      - name: Wait while a Release run is waiting for a Mac
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POOL_MATRIX_JSON: ${{ needs.resolve-runners.outputs.release_pool_matrix_json }}
+        run: python3 scripts/release_priority_gate.py
+
+  # Rows that never share the Release runner pool (hosted rows, pushes,
+  # manual dispatches). They do not wait for `release-priority`.
   test:
     needs: resolve-runners
+    if: needs.resolve-runners.outputs.has_other_rows == 'true'
     name: Test ${{ matrix.name }}
     runs-on: ${{ fromJSON(matrix.runs_on_json) }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.resolve-runners.outputs.matrix_json) }}
+      matrix: ${{ fromJSON(needs.resolve-runners.outputs.other_matrix_json) }}
     steps:
       - uses: actions/checkout@v5
         with:
           # The size gate diffs against the merge base with main.
           fetch-depth: 0
+      - uses: ./.github/actions/ci-test
 
-      - name: Read Rust toolchain
-        id: rust-toolchain
-        shell: bash
-        run: echo "channel=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master, 2026-10-13
+  # Pull request rows on the self-hosted pool Release also uses. Same check
+  # name as `test` (the required `Test macOS ARM64` context is unchanged);
+  # the matrices are disjoint, so exactly one job reports each name.
+  # `!cancelled()` lets it run when `release-priority` failed or was skipped.
+  test-release-pool:
+    needs: [resolve-runners, release-priority]
+    if: >-
+      ${{ !cancelled()
+      && needs.resolve-runners.result == 'success'
+      && needs.resolve-runners.outputs.has_release_pool_rows == 'true' }}
+    name: Test ${{ matrix.name }}
+    runs-on: ${{ fromJSON(matrix.runs_on_json) }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve-runners.outputs.release_pool_matrix_json) }}
+    steps:
+      - uses: actions/checkout@v5
         with:
-          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
-          components: rustfmt, clippy
-
-      - name: Assert Rust toolchain
-        shell: bash
-        run: |
-          expected=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)
-          actual=$(rustc --version | awk '{print $2}')
-          test "$actual" = "$expected"
-
-      # Restore on GitHub-hosted runners only: self-hosted Macs keep target/
-      # warm locally and never had an entry to restore. Only pushes to main
-      # save, so PR runs read main's entry instead of writing their own.
-      - name: Cache cargo
-        if: runner.environment == 'github-hosted'
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          cache-on-failure: false
-          # Its macOS save hook invokes interactive `sudo purge`, which can
-          # strand a self-hosted runner indefinitely.
-          save-if: ${{ github.ref == 'refs/heads/main' && runner.os != 'macOS' }}
-
-      - name: Enforce pull request size
-        if: github.event_name == 'pull_request'
-        shell: bash
-        run: |
-          git fetch --no-tags origin main:refs/remotes/origin/main
-          cargo run --quiet --locked --bin shipyard -- pr-size --base main
-
-      - name: Verify generated changelog
-        if: github.event_name == 'pull_request'
-        shell: bash
-        run: scripts/verify-generated-changelog.sh
-
-      - name: Check formatting
-        run: cargo fmt --all --check
-
-      - name: Run tests
-        env:
-          # Never let a self-hosted runner's production Shipyard config alter
-          # unit-test routing, auth, or mutation authority.
-          SHIPYARD_TEST_HOME: ${{ runner.temp }}
-          # The CLI dispatch enum is sized for the executable's normal stack.
-          # Rust test-harness worker threads default smaller on Linux/Windows.
-          RUST_MIN_STACK: 8388608
-        # Self-hosted Macs are shared gate hosts: cap parallelism there
-        # (scripts/ci-capped-run.sh). Unchanged elsewhere.
-        shell: bash
-        run: scripts/ci-capped-run.sh cargo test --all-targets --locked --features ci-test-home
-
-      - name: Run clippy
-        shell: bash
-        run: scripts/ci-capped-run.sh cargo clippy --all-targets --locked -- -D warnings
+          # The size gate diffs against the merge base with main.
+          fetch-depth: 0
+      - uses: ./.github/actions/ci-test
 
   coverage:
     needs: resolve-runners
@@ -230,7 +230,7 @@ jobs:
   # advisory: it never gates the run, and none of its failures fail it.
   ci-cause:
     name: ci-cause (advisory)
-    needs: [test, coverage, packaging-helper]
+    needs: [test, test-release-pool, coverage, packaging-helper]
     if: ${{ !cancelled() && contains(needs.*.result, 'failure') }}
     runs-on: ubuntu-latest
     continue-on-error: true

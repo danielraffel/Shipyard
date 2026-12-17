@@ -1,0 +1,70 @@
+name: CI test steps
+description: >-
+  Toolchain, size and changelog gates, format, tests and clippy for the CI
+  `test` jobs. Shared so the release-pool job and the other rows run identical
+  steps. The caller checks out the repository first (fetch-depth 0).
+runs:
+  using: composite
+  steps:
+  - name: Read Rust toolchain
+    id: rust-toolchain
+    shell: bash
+    run: echo "channel=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+  - name: Install Rust
+    uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master, 2026-10-13
+    with:
+      toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+      components: rustfmt, clippy
+
+  - name: Assert Rust toolchain
+    shell: bash
+    run: |
+      expected=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)
+      actual=$(rustc --version | awk '{print $2}')
+      test "$actual" = "$expected"
+
+  # Restore on GitHub-hosted runners only: self-hosted Macs keep target/
+  # warm locally and never had an entry to restore. Only pushes to main
+  # save, so PR runs read main's entry instead of writing their own.
+  - name: Cache cargo
+    if: runner.environment == 'github-hosted'
+    uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+    with:
+      cache-on-failure: false
+      # Its macOS save hook invokes interactive `sudo purge`, which can
+      # strand a self-hosted runner indefinitely.
+      save-if: ${{ github.ref == 'refs/heads/main' && runner.os != 'macOS' }}
+
+  - name: Enforce pull request size
+    if: github.event_name == 'pull_request'
+    shell: bash
+    run: |
+      git fetch --no-tags origin main:refs/remotes/origin/main
+      cargo run --quiet --locked --bin shipyard -- pr-size --base main
+
+  - name: Verify generated changelog
+    if: github.event_name == 'pull_request'
+    shell: bash
+    run: scripts/verify-generated-changelog.sh
+
+  - name: Check formatting
+    shell: bash
+    run: cargo fmt --all --check
+
+  - name: Run tests
+    env:
+      # Never let a self-hosted runner's production Shipyard config alter
+      # unit-test routing, auth, or mutation authority.
+      SHIPYARD_TEST_HOME: ${{ runner.temp }}
+      # The CLI dispatch enum is sized for the executable's normal stack.
+      # Rust test-harness worker threads default smaller on Linux/Windows.
+      RUST_MIN_STACK: 8388608
+    # Self-hosted Macs are shared gate hosts: cap parallelism there
+    # (scripts/ci-capped-run.sh). Unchanged elsewhere.
+    shell: bash
+    run: scripts/ci-capped-run.sh cargo test --all-targets --locked --features ci-test-home
+
+  - name: Run clippy
+    shell: bash
+    run: scripts/ci-capped-run.sh cargo clippy --all-targets --locked -- -D warnings

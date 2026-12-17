@@ -273,8 +273,8 @@ class CiMatrixTests(unittest.TestCase):
         self.assertFalse(ci_matrix.is_fork_pull_request(env))
         without_context = {"REQUESTED_PROVIDER": "local"}
         self.assertEqual(
-            ci_matrix.workflow_outputs("ci", env),
-            ci_matrix.workflow_outputs("ci", without_context),
+            ci_matrix.workflow_outputs("ci", env)["matrix_json"],
+            ci_matrix.workflow_outputs("ci", without_context)["matrix_json"],
         )
         self.assertEqual(ci_matrix.skipped_notices("ci", env), [])
         # The Sandbox M3 canary is the exception: no pull request runs it.
@@ -439,6 +439,40 @@ class CiMatrixTests(unittest.TestCase):
             ci.count(guard),
         )
 
+    def test_pull_request_local_rows_are_split_into_the_release_pool(self) -> None:
+        pr = {"REQUESTED_PROVIDER": "local", "GITHUB_EVENT_NAME": "pull_request",
+              "PLATFORM_FOCUS": "all", "PR_HEAD_REPO": "danielraffel/shipyard",
+              "GITHUB_REPOSITORY": "danielraffel/shipyard"}
+        out = ci_matrix.workflow_outputs("ci", pr)
+        pool = json.loads(out["release_pool_matrix_json"])["include"]
+        other = json.loads(out["other_matrix_json"])["include"]
+        self.assertEqual([r["key"] for r in pool], ["macos-arm64"])
+        self.assertEqual(sorted(r["key"] for r in other), ["linux", "windows"])
+        self.assertEqual((out["has_release_pool_rows"], out["has_other_rows"]), ("true", "true"))
+        # Disjoint, and together exactly the full matrix.
+        full = json.loads(out["matrix_json"])["include"]
+        self.assertEqual(sorted(r["key"] for r in pool + other), sorted(r["key"] for r in full))
+
+    def test_hosted_provider_pull_request_has_no_release_pool_rows(self) -> None:
+        env = {"REQUESTED_PROVIDER": "github-hosted", "GITHUB_EVENT_NAME": "pull_request"}
+        out = ci_matrix.workflow_outputs("ci", env)
+        self.assertEqual((out["has_release_pool_rows"], out["has_other_rows"]), ("false", "true"))
+
+    def test_push_and_dispatch_rows_never_wait_for_release(self) -> None:
+        for event in ("push", "workflow_dispatch", "merge_group"):
+            with self.subTest(event=event):
+                env = {"REQUESTED_PROVIDER": "local", "GITHUB_EVENT_NAME": event}
+                out = ci_matrix.workflow_outputs("ci", env)
+                self.assertEqual(out["has_release_pool_rows"], "false")
+                self.assertEqual(out["has_other_rows"], "true")
+                self.assertEqual(out["other_matrix_json"], out["matrix_json"])
+
+    def test_unrelated_self_hosted_selector_is_still_a_pool_candidate_only_by_label(self) -> None:
+        env = {"REQUESTED_PROVIDER": "local", "GITHUB_EVENT_NAME": "pull_request",
+               "LOCAL_MACOS_ARM64_RUNS_ON_JSON": '"macos-latest"'}
+        out = ci_matrix.workflow_outputs("ci", env)
+        self.assertEqual(out["has_release_pool_rows"], "false")
+
     def test_workflows_do_not_implicitly_route_macos_to_local_runner(self) -> None:
         root = Path(__file__).resolve().parents[1]
         workflow_dir = root / ".github" / "workflows"
@@ -456,7 +490,11 @@ class CiMatrixTests(unittest.TestCase):
             for line in path.read_text(encoding="utf-8").splitlines():
                 stripped = line.strip()
                 if stripped.startswith("name:") and "${{ matrix." in stripped:
-                    names.setdefault(stripped, []).append(path.name)
+                    files = names.setdefault(stripped, [])
+                    # Two jobs of one workflow may share a name when their
+                    # matrices are disjoint (the release-pool split of `test`).
+                    if path.name not in files:
+                        files.append(path.name)
         duplicated = {name: files for name, files in names.items() if len(files) > 1}
         self.assertEqual(duplicated, {})
         self.assertIn("name: Test ${{ matrix.name }}", names)
@@ -467,8 +505,13 @@ class CiMatrixTests(unittest.TestCase):
         guarded_save = (
             "save-if: ${{ github.ref == 'refs/heads/main' && runner.os != 'macOS' }}"
         )
+        action = (root / ".github/actions/ci-test/action.yml").read_text(encoding="utf-8")
+        self.assertEqual(action.count("uses: Swatinem/rust-cache@"), 1)
+        self.assertEqual(action.count(guarded_save), 1)
+        self.assertEqual(action.count("if: runner.environment == 'github-hosted'"), 1)
         for relative, expected in (
-            (".github/workflows/ci.yml", 2),
+            # Coverage only; the test jobs' cache step lives in the shared action.
+            (".github/workflows/ci.yml", 1),
             (".github/workflows/sandbox-e2e.yml", 1),
             # Release-profile builds never restored a cache entry, so they
             # carry none at all.
@@ -492,6 +535,8 @@ class CiMatrixTests(unittest.TestCase):
     def test_ci_rust_tests_do_not_inherit_runner_shipyard_configuration(self) -> None:
         root = Path(__file__).resolve().parents[1]
         workflow = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        # The test jobs' steps live in the shared action; coverage stays here.
+        workflow += (root / ".github/actions/ci-test/action.yml").read_text(encoding="utf-8")
         self.assertEqual(workflow.count("SHIPYARD_TEST_HOME: ${{ runner.temp }}"), 2)
         self.assertEqual(workflow.count("--features ci-test-home"), 2)
         self.assertIn("Never let a self-hosted runner's production Shipyard", workflow)

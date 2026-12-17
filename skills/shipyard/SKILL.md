@@ -7503,6 +7503,16 @@ does not create a recurring launchd failure.
 
 `shipyard test plan` judges each unit's recorded results with `test_cache::trust::judge`: only a single-attempt pass from a clean tree, outside forks and pull-request runs, whose commit is an ancestor of `origin/main` and is under 24 hours old, counts. Flaky or conflicting history under one key refuses reuse. The command is shadow only (`decision` is always `run`); a class set to `enforce` is reported as `withheld`. Details: `docs/test-cache.md`.
 
+## Release priority on the local Macs
+
+CI splits its test matrix. Pull request rows that target a self-hosted runner run
+in `test-release-pool`, which `needs` an advisory hosted `release-priority` job;
+every other row runs in `test` and never waits. The job waits (at most 20
+minutes, fail-open) while the current attempt of a Release run has a Mac job
+still queued, so new PR jobs stop taking the runners a release is waiting for.
+A failed or skipped gate never skips the test. Details are in
+`skills/ci/SKILL.md` ("PR macOS jobs yield to a waiting Release").
+
 # Worktree classifier (`src/worktree_reap`)
 
 `worktree_reap::decide` classifies one checkout from facts a caller gathered; it runs no process and reads no repository. Any fact that is missing or malformed (an unreadable remote, a status row that does not parse, a worktree-list record that is truncated or duplicated) keeps the tree `Active`. A landed tree needs only 6 hours idle; orphaned work needs 2 days. A clone is landed only with no unpushed branches, no stash and no borrowers. Nothing removes a tree yet.
