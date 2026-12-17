@@ -191,15 +191,85 @@ fn a_valid_line_among_noise_parses_with_case_and_spacing_tolerance() {
 #[test]
 fn the_newest_comment_with_a_marker_wins() {
     let comments = vec![
-        json!({"created_at": "2026-12-16T10:00:00Z", "body": "parked-on: a/b#1"}),
-        json!({"created_at": "2026-12-17T10:00:00Z", "body": "parked-on: a/b#2"}),
-        json!({"created_at": "2026-12-17T11:00:00Z", "body": "just chatting"}),
-        json!({"created_at": "2026-12-17T12:00:00Z", "body": "parked-on: broken"}),
+        marker_comment("2026-12-16T10:00:00Z", "parked-on: a/b#1"),
+        marker_comment("2026-12-17T10:00:00Z", "parked-on: a/b#2"),
+        marker_comment("2026-12-17T11:00:00Z", "just chatting"),
+        marker_comment("2026-12-17T12:00:00Z", "parked-on: broken"),
     ];
-    let groups = newest_markers(&comments);
+    let groups = newest_markers(&comments, Some("contributor"));
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].refs[0].text(), "a/b#2");
-    assert!(newest_markers(&[]).is_empty());
+    assert!(newest_markers(&[], None).is_empty());
+}
+
+fn marker_comment(at: &str, body: &str) -> Value {
+    json!({
+        "created_at": at,
+        "updated_at": at,
+        "body": body,
+        "user": {"login": "maintainer", "type": "User"},
+        "author_association": "OWNER"
+    })
+}
+
+#[test]
+fn untrusted_commenters_cannot_unpark_a_pr() {
+    let comment = json!({
+        "created_at": "2026-12-17T10:00:00Z",
+        "updated_at": "2026-12-17T10:00:00Z",
+        "body": "parked-on: a/b#1",
+        "user": {"login": "random-user", "type": "User"},
+        "author_association": "NONE"
+    });
+    assert!(newest_markers(&[comment], Some("contributor")).is_empty());
+}
+
+#[test]
+fn missing_pr_author_keeps_the_marker_untrusted() {
+    let comment = marker_comment("2026-12-17T10:00:00Z", "parked-on: a/b#1");
+    assert!(newest_markers(&[comment], None).is_empty());
+}
+
+#[test]
+fn the_pr_author_cannot_override_a_trusted_marker() {
+    let comment = marker_comment("2026-12-17T10:00:00Z", "parked-on: a/b#1");
+    assert!(newest_markers(&[comment], Some("maintainer")).is_empty());
+}
+
+#[test]
+fn the_fleet_app_can_post_a_marker() {
+    let comment = json!({
+        "created_at": "2026-12-17T10:00:00Z",
+        "updated_at": "2026-12-17T10:00:00Z",
+        "body": "parked-on: a/b#1",
+        "user": {"login": "shipyard-local[bot]", "type": "Bot"},
+        "author_association": "NONE"
+    });
+    assert_eq!(newest_markers(&[comment], Some("contributor")).len(), 1);
+}
+
+#[test]
+fn the_fleet_app_cannot_unpark_its_own_pr() {
+    let comment = json!({
+        "created_at": "2026-12-17T10:00:00Z",
+        "updated_at": "2026-12-17T10:00:00Z",
+        "body": "parked-on: a/b#1",
+        "user": {"login": "shipyard-local[bot]", "type": "Bot"},
+        "author_association": "NONE"
+    });
+    assert!(newest_markers(&[comment], Some("shipyard-local")).is_empty());
+}
+
+#[test]
+fn edited_marker_comments_are_ignored() {
+    let comment = json!({
+        "created_at": "2026-12-17T10:00:00Z",
+        "updated_at": "2026-12-17T10:01:00Z",
+        "body": "parked-on: a/b#1",
+        "user": {"login": "maintainer", "type": "User"},
+        "author_association": "OWNER"
+    });
+    assert!(newest_markers(&[comment], Some("contributor")).is_empty());
 }
 
 #[test]

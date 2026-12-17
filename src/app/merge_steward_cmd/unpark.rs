@@ -12,11 +12,12 @@
 //! parked-on: <owner>/<repo>#<n>[, <owner>/<repo>#<n> ...] [label=<name>]
 //! ```
 //!
-//! The newest comment holding a valid marker line wins. `label=` names the
-//! label the line governs, `PARKED/*` or `shipyard:hold`; without it the line
-//! governs every such label on the pull request. A line with any malformed
-//! reference, an unknown `label=` or a reference to the pull request itself
-//! is ignored whole.
+//! The newest unedited comment from a trusted repository author or the fleet
+//! App holding a valid marker line wins. A PR author cannot unpark its own
+//! head. `label=` names the label the line governs, `PARKED/*` or
+//! `shipyard:hold`; without it the line governs every such label on the pull
+//! request. A line with any malformed reference, an unknown `label=` or a
+//! reference to the pull request itself is ignored whole.
 //!
 //! Each pass, for a pull request with a skip label, the steward reads its
 //! comments once (and only then). When every referenced item is merged (a
@@ -151,10 +152,66 @@ fn body(comment: &Value) -> &str {
     comment.get("body").and_then(Value::as_str).unwrap_or("")
 }
 
-/// The marker lines of the newest comment that holds a valid one.
-pub(super) fn newest_markers(comments: &[Value]) -> Vec<Group> {
+/// Whether a comment may control the parked labels on `author`'s pull request.
+///
+/// A comment body is mutable by principals with pull-request write access, so
+/// an edited comment cannot preserve the authority of its original author.
+fn trusted_marker_comment(comment: &Value, author: Option<&str>) -> bool {
+    if marker_comment_edited(comment) {
+        return false;
+    }
+    let Some(author) = author else {
+        return false;
+    };
+    let Some(login) = comment.pointer("/user/login").and_then(Value::as_str) else {
+        return false;
+    };
+    let association = comment.get("author_association").and_then(Value::as_str);
+    let fleet_bot = comment.pointer("/user/type").and_then(Value::as_str) == Some("Bot")
+        && crate::head_approval::is_fleet_author(login);
+    if !fleet_bot
+        && !association
+            .is_some_and(|value| crate::head_approval::TRUSTED_ASSOCIATIONS.contains(&value))
+    {
+        return false;
+    }
+    if normalized_login(author) == normalized_login(login) {
+        return false;
+    }
+    crate::head_approval::trusted_reviewer(login, association, Some(author))
+}
+
+fn normalized_login(value: &str) -> String {
+    let value = value.strip_prefix("app/").unwrap_or(value);
+    value
+        .strip_suffix("[bot]")
+        .unwrap_or(value)
+        .to_ascii_lowercase()
+}
+
+/// REST issue comments use `created_at`, while the approval reader's compact
+/// records call that field `at`; keep this reader fail-closed on either shape.
+fn marker_comment_edited(comment: &Value) -> bool {
+    let Some(created) = comment.get("created_at").and_then(Value::as_str) else {
+        return true;
+    };
+    let Some(updated) = comment.get("updated_at").and_then(Value::as_str) else {
+        return true;
+    };
+    match (
+        DateTime::parse_from_rfc3339(created),
+        DateTime::parse_from_rfc3339(updated),
+    ) {
+        (Ok(created), Ok(updated)) => created != updated,
+        _ => true,
+    }
+}
+
+/// The marker lines of the newest trusted comment that holds a valid one.
+pub(super) fn newest_markers(comments: &[Value], author: Option<&str>) -> Vec<Group> {
     comments
         .iter()
+        .filter(|comment| trusted_marker_comment(comment, author))
         .filter_map(|comment| {
             let groups = parse_markers(body(comment));
             (!groups.is_empty()).then(|| (comment_time(comment), groups))
@@ -468,7 +525,7 @@ pub(super) fn reconcile_unpark(
     if owner_decision_flag(context, pr, &comments) {
         mutations.push(format!("owner_decision_maybe_stale=#{number}"));
     }
-    for group in newest_markers(&comments) {
+    for group in newest_markers(&comments, pr.fact.author.as_deref()) {
         let verdict = judge(&group, &pr.fact.labels, &mut |reference| {
             read_ref(context, reference)
         });

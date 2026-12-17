@@ -4568,9 +4568,12 @@ and push; dispatching the workflow is not offered.
   `parked-on: <owner>/<repo>#<n>[, ...] [label=<name>]`. When every referenced PR is
   merged or issue closed, the steward removes the governed label, comments
   `unparked: ...` and reports `unparked=#<pr>`; a ref closed unmerged gets one
-  `unpark_needs_look=#<pr>` comment and keeps the label. `owner-decision` is never
-  removed (a later `repaired:` comment reports `owner_decision_maybe_stale=#<pr>`).
-  Write the marker when you park a PR on another PR. See `docs/automated-draining.md`.
+  `unpark_needs_look=#<pr>` comment and keeps the label. Only an unedited marker
+  from a trusted repository author (`OWNER`, `MEMBER` or `COLLABORATOR`) or the
+  fleet App counts, and the PR author cannot unpark its own head.
+  `owner-decision` is never removed (a later `repaired:` comment reports
+  `owner_decision_maybe_stale=#<pr>`). Write the marker when you park a PR on
+  another PR. See `docs/automated-draining.md`.
 - **Labels.** `owner-decision`, `superseded` and `PARKED/<platform>` PRs are not
   exempt: they should never be queued, so on positive evidence they are
   dequeued like any other. Those three labels and the deliberate holds in
