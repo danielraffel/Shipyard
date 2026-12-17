@@ -46,17 +46,20 @@ Each entry has exactly four keys:
 | `proof_step` | Non-empty name of the step in that check's job that does the verification. |
 | `proof_inputs` | Non-empty array of exact paths, no repeats: every file the job runs or reads to reach that step. |
 
-No two entries may name the same `path` or `dir`.
+Validity is judged per entry. An entry that breaks a rule is refused: it
+exempts nothing, Shipyard prints why, and the other entries still apply.
+Entries refuse each other, and both are refused, when they name the same
+`path` or `dir` (ignoring ASCII case), when one `dir` lies inside another, or
+when a `path` lies inside a `dir`. A `dir` entry is refused when a proof input
+lies beneath its directory and is not listed in `generated_index_inputs`. Such
+a file would be both exempt output and an input to its own proof.
 
-`generated_index_inputs` is an optional array. Each item must appear in some
-entry's `proof_inputs`, and may appear once.
+`generated_index_inputs` is an optional array of unique strings. A name that is
+not in some valid entry's `proof_inputs` is refused on its own.
 
-A `dir` entry may not hold a proof input beneath its directory unless that
-input is listed in `generated_index_inputs`. Such a file would be both exempt
-output and an input to its own proof.
-
-Any violation makes the whole declaration malformed. A malformed declaration
-exempts nothing, and Shipyard prints the reason.
+Only a malformed table as a whole exempts nothing at all: `generated_paths`
+that is not an array, or `generated_index_inputs` that is not an array of
+unique strings.
 
 ## Which changed files are exempt
 
@@ -64,17 +67,16 @@ A changed file is exempt when all of these hold:
 
 - it is a non-executable regular file (mode `100644`) on every side that exists;
 - it is not a proof input;
-- it is modified and named by a `path` entry, or it is added or modified and
-  lies beneath a `dir` entry's directory.
+- it is added or modified, and it is named by a `path` entry or lies beneath a
+  `dir` entry's directory.
 
-An added file at a `path` entry is not exempt. Deleted files and type changes
-are never exempt. Paths compare exactly; a different letter case does not
+Deleted files and type changes are never exempt. Paths compare exactly; a different letter case does not
 match.
 
 A `path` entry whose file is absent at the head, such as one declared ahead of
 the change that adds it, is skipped and reported. The other entries still
 apply. A `path` entry whose file is present but is not a non-executable regular
-file voids every exemption.
+file is skipped and reported the same way.
 
 ## What voids every exemption
 
@@ -87,8 +89,8 @@ request, and every line counts:
   (below);
 - an added file whose directory is the same as, above, or below the directory
   of a `path` entry, a `dir` entry's directory, or any proof input. An added
-  regular file beneath a `dir` entry's directory is exempt from this rule,
-  because it is declared output.
+  regular file at a `path` entry or beneath a `dir` entry's directory is
+  exempt from this rule, because it is declared output.
 
 These comparisons ignore ASCII case. A path with non-ASCII characters voids
 the exemption.

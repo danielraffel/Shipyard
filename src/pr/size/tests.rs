@@ -152,15 +152,13 @@ fn branch_only_declarations_do_not_exempt_lines() {
 }
 
 #[test]
-fn an_added_declared_file_counts() {
+fn an_added_file_at_a_declared_path_is_exempt() {
     let repo = Repo::new(DECLARATIONS, false);
     repo.modify_declared();
-    assert_eq!(repo.measure().lines, 20);
-    assert_eq!(repo.measure().generated_paths, 0);
-
-    let existing = Repo::new(DECLARATIONS, true);
-    existing.modify_declared();
-    existing.assert_excludes_both(0);
+    let count = repo.measure();
+    assert_eq!(count.lines, 0);
+    assert_eq!(count.generated_paths, 2);
+    assert_eq!(count.generated_diagnostic, None);
 }
 
 #[test]
@@ -205,8 +203,25 @@ fn a_config_or_actions_edit_voids_all_declarations() {
 }
 
 #[test]
-fn a_missing_proof_check_disables_the_route_and_explains_why() {
+fn a_malformed_entry_is_refused_alone_and_explained() {
     let declarations = DECLARATIONS.replace("proof_check = \"check-a\"\n", "");
+    let repo = Repo::new(&declarations, true);
+    repo.modify_declared();
+    let count = repo.measure();
+    // snapshots/a.json (7 added, 1 deleted) counts; catalog/b.json is still exempt.
+    assert_eq!(count.lines, 8);
+    assert_eq!(count.generated_paths, 1);
+    assert_eq!(count.generated_diagnostic, None);
+    assert_eq!(
+        count.generated_notes,
+        ["entry 1 requires a non-empty proof_check"]
+    );
+}
+
+#[test]
+fn a_malformed_review_table_voids_every_entry() {
+    let declarations =
+        format!("[review]\ngenerated_index_inputs = \"tools/verify.py\"\n{DECLARATIONS}");
     let repo = Repo::new(&declarations, true);
     repo.modify_declared();
     let count = repo.measure();
@@ -214,7 +229,7 @@ fn a_missing_proof_check_disables_the_route_and_explains_why() {
     assert_eq!(count.generated_paths, 0);
     assert_eq!(
         count.generated_diagnostic.as_deref(),
-        Some("entry 1 requires a non-empty proof_check")
+        Some("generated_index_inputs requires an array of unique paths")
     );
 }
 
@@ -473,7 +488,7 @@ fn an_index_entry_does_not_lift_the_addition_rule() {
 }
 
 #[test]
-fn an_index_input_that_is_not_a_declared_proof_input_is_malformed() {
+fn an_index_input_that_is_not_a_declared_proof_input_is_refused() {
     let declarations = index_declarations(true).replace(
         "generated_index_inputs = [\"registry/index.json\"]",
         "generated_index_inputs = [\"registry/other.json\"]",
@@ -481,11 +496,11 @@ fn an_index_input_that_is_not_a_declared_proof_input_is_malformed() {
     let repo = Repo::new(&declarations, true);
     repo.modify_declared();
     let count = repo.measure();
-    assert_eq!(count.lines, 21);
-    assert_eq!(count.generated_paths, 0);
+    assert_eq!(count.lines, 0);
+    assert_eq!(count.generated_paths, 2);
     assert_eq!(
-        count.generated_diagnostic.as_deref(),
-        Some("generated_index_inputs requires an array of declared proof_inputs")
+        count.generated_notes,
+        ["generated_index_inputs names registry/other.json, which is not a declared proof input"]
     );
 }
 
@@ -596,23 +611,34 @@ fn an_executable_file_beneath_a_declared_directory_voids_it() {
 }
 
 #[test]
-fn a_malformed_directory_declaration_exempts_nothing() {
-    for (declarations, reason) in [
+fn a_malformed_or_overlapping_directory_declaration_exempts_nothing() {
+    let nested_dir = format!(
+        "{RECORDS}\n[[review.generated_paths]]\ndir = \"records/b\"\nproof_check = \"check-b\"\nproof_step = \"Compare\"\nproof_inputs = [\"tools/verify.py\"]\n"
+    );
+    let path_in_dir = format!(
+        "{RECORDS}\n[[review.generated_paths]]\npath = \"records/a/data.json\"\nproof_check = \"check-a\"\nproof_step = \"Compare\"\nproof_inputs = [\"tools/verify.py\"]\n"
+    );
+    for (declarations, reasons) in [
         (
             RECORDS.replace(
                 "dir = \"records\"",
                 "dir = \"records\"\npath = \"records/a\"",
             ),
-            "entry 1 requires exactly one of path or dir",
+            vec![
+                "entry 1 requires exactly one of path or dir",
+                "generated_index_inputs names records/index.json, which is not a declared proof input",
+            ],
         ),
         (
             RECORDS.replace("\"tools/verify.py\"", "\"records/verify.py\""),
-            "dir records holds a proof input that is not a generated index input",
+            vec!["dir records holds a proof input that is not a generated index input"],
         ),
+        (nested_dir, vec!["records and records/b overlap"]),
+        (path_in_dir, vec!["records and records/a/data.json overlap"]),
     ] {
         let count = new_record(&declarations).measure();
-        assert_eq!(count.generated_paths, 0, "{reason}");
-        assert_eq!(count.generated_diagnostic.as_deref(), Some(reason));
+        assert_eq!(count.generated_paths, 0, "{reasons:?}");
+        assert_eq!(count.generated_notes, reasons);
     }
 }
 
@@ -631,11 +657,14 @@ fn a_declared_path_absent_at_head_is_skipped_and_reported() {
     repo.assert_excludes_both(0);
     let count = repo.measure();
     assert_eq!(count.generated_diagnostic, None);
-    assert_eq!(count.missing_declared, ["snapshots/absent.json"]);
+    assert_eq!(
+        count.generated_notes,
+        ["skipped snapshots/absent.json: absent at HEAD"]
+    );
 }
 
 #[test]
-fn a_declared_path_present_but_executable_voids_the_exemption() {
+fn a_declared_path_present_but_executable_is_skipped_alone() {
     let declarations =
         format!("{DECLARATIONS}{ABSENT}").replace("snapshots/absent.json", "src/notes.txt");
     let repo = Repo::new(&declarations, true);
@@ -643,10 +672,11 @@ fn a_declared_path_present_but_executable_voids_the_exemption() {
     // The index entry, so later `git add .` runs cannot reset the mode.
     repo.git(&["update-index", "--chmod=+x", "src/notes.txt"]);
     repo.git(&["commit", "-qm", "Make notes executable"]);
+    repo.assert_excludes_both(0);
     let count = repo.measure();
-    assert_eq!(count.generated_paths, 0);
+    assert_eq!(count.generated_diagnostic, None);
     assert_eq!(
-        count.generated_diagnostic.as_deref(),
-        Some("a declared path could not be read or is not a non-executable regular file")
+        count.generated_notes,
+        ["skipped src/notes.txt: not a non-executable regular file"]
     );
 }
