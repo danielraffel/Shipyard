@@ -162,10 +162,10 @@ pub fn build_entries(
 
 /// Render the full `CHANGELOG.md` body.
 #[must_use]
-pub fn render_changelog(
+pub fn render_changelog<S: std::hash::BuildHasher>(
     entries: &[ChangelogEntry],
     cfg: &ChangelogConfig,
-    published_tags: &HashSet<String>,
+    published_tags: &HashSet<String, S>,
 ) -> String {
     let mut lines = vec![
         format!("# {}", cfg.title),
