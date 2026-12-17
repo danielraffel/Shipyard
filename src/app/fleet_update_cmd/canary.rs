@@ -38,7 +38,7 @@ const UNOBSERVED_DEFER_REASONS: [&str; 2] = ["observation_in_progress", "steward
 /// Waits between smoke runs: short enough for a rollout, long enough for a
 /// dropped connection or a GitHub 5xx to clear.
 pub(super) const SMOKE_RETRY_BACKOFF: [Duration; 2] =
-    [Duration::from_secs(20), Duration::from_secs(60)];
+    [Duration::from_secs(20), Duration::from_mins(1)];
 
 /// Error text that means GitHub could not be reached or answered badly, not
 /// that the binary under test misbehaves.

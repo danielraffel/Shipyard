@@ -903,6 +903,7 @@ fn apply_plans<W: Write, O: HostOps>(
     apply_plans_with_pins(plans, skipped_current, &[], &[], target, json, stdout, ops)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_plans_with_pins<W: Write, O: HostOps>(
     plans: &[HostUpdatePlan],
     skipped_current: &[String],
@@ -1442,6 +1443,7 @@ struct FleetSummary<'a> {
     skipped_quarantined: &'a [fleet_state::QuarantinedHost],
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_fleet_summary<W: Write>(
     stdout: &mut W,
     json: bool,

@@ -3751,6 +3751,7 @@ where
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn pausing_ops(
     smoke: Vec<canary::SmokeOutcome>,
 ) -> PausingOps<
