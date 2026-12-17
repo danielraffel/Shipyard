@@ -4564,6 +4564,16 @@ and push; dispatching the workflow is not offered.
   `blocked_on` is `ci_billing_blocked:<contexts>` (`actor: owner`, stop), not
   `required_pending`. Do not push, re-run or wait on the reviewer: the owner
   clears the Actions billing limit, then the failed run is re-run.
+- **Unparking.** A parked PR (`PARKED/*`, `shipyard:hold`) carries a comment line
+  `parked-on: <owner>/<repo>#<n>[, ...] [label=<name>]`. When every referenced PR is
+  merged or issue closed, the steward removes the governed label, comments
+  `unparked: ...` and reports `unparked=#<pr>`; a ref closed unmerged gets one
+  `unpark_needs_look=#<pr>` comment and keeps the label. Only an unedited marker
+  from a trusted repository author (`OWNER`, `MEMBER` or `COLLABORATOR`) or the
+  fleet App counts, and the PR author cannot unpark its own head.
+  `owner-decision` is never removed (a later `repaired:` comment reports
+  `owner_decision_maybe_stale=#<pr>`). Write the marker when you park a PR on
+  another PR.
 - **Labels.** `owner-decision`, `superseded` and `PARKED/<platform>` PRs are not
   exempt: they should never be queued, so on positive evidence they are
   dequeued like any other. Those three labels and the deliberate holds in
