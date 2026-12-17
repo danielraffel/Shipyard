@@ -35,6 +35,25 @@ pub(super) const MIN_ADMISSION_CLEAN_TARGET: [u64; 3] = [0, 94, 0];
 /// Defer reasons returned before any GitHub read: they prove nothing.
 const UNOBSERVED_DEFER_REASONS: [&str; 2] = ["observation_in_progress", "stewardship_in_progress"];
 
+/// Waits between smoke runs: short enough for a rollout, long enough for a
+/// dropped connection or a GitHub 5xx to clear.
+pub(super) const SMOKE_RETRY_BACKOFF: [Duration; 2] =
+    [Duration::from_secs(20), Duration::from_secs(60)];
+
+/// Error text that means GitHub could not be reached or answered badly, not
+/// that the binary under test misbehaves.
+const TRANSIENT_MARKERS: [&str; 9] = [
+    "unexpected eof",
+    "connection reset",
+    "connection refused",
+    "broken pipe",
+    "timed out",
+    "timeout",
+    "deadline exceeded",
+    "tls handshake",
+    "http 5",
+];
+
 /// What the canary smoke runs against.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(super) struct SmokeSpec {
@@ -78,6 +97,30 @@ impl SmokeOutcome {
         }
     }
 
+    /// Whether this failure came only from GitHub observation errors (EOF,
+    /// timeouts, 5xx) and so deserves another run of the smoke. Every failing
+    /// probe must carry such an error; a missing result, a crashed binary, a
+    /// rejected query or a failure with no probe detail is never transient.
+    pub(super) fn is_transient_observation_failure(&self) -> bool {
+        let Self::Failed { probes, .. } = self else {
+            return false;
+        };
+        let failing = probes
+            .iter()
+            .filter(|probe| !probe_observed(probe))
+            .collect::<Vec<_>>();
+        !failing.is_empty()
+            && failing.iter().all(|probe| {
+                probe.reason.as_deref() == Some("observation_failed")
+                    && probe.error.as_deref().is_some_and(|error| {
+                        let error = error.to_ascii_lowercase();
+                        TRANSIENT_MARKERS
+                            .iter()
+                            .any(|marker| error.contains(marker))
+                    })
+            })
+    }
+
     pub(super) fn summary(&self) -> String {
         match self {
             Self::Passed { probes } => format!(
@@ -95,6 +138,19 @@ impl SmokeOutcome {
             Self::Failed { reason, .. } => format!("canary smoke FAILED: {reason}"),
             Self::Skipped { reason } => format!("canary smoke SKIPPED: {reason}"),
         }
+    }
+}
+
+/// A probe that proves GitHub was observed: `admit`, or a `defer` decided after
+/// a read. The named-repository check stays in [`judge`].
+fn probe_observed(probe: &SmokeProbe) -> bool {
+    match (probe.exit_code, probe.verdict.as_deref()) {
+        (Some(0), Some("admit")) => true,
+        (Some(3), Some("defer")) => probe
+            .reason
+            .as_deref()
+            .is_some_and(|reason| !UNOBSERVED_DEFER_REASONS.contains(&reason)),
+        _ => false,
     }
 }
 
