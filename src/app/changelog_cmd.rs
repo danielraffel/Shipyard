@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::{CliFailure, cli::ChangelogCommand};
@@ -12,6 +13,7 @@ use crate::changelog::{
     render_release_notes,
 };
 use crate::config::LoadedConfig;
+use crate::gh::{GhAuthPolicy, GhClient, GhSupervision, parse_github_remote_slug};
 use crate::identity::{ProductIdentity, RuntimeMode};
 use crate::output::write_json_envelope;
 
@@ -131,7 +133,7 @@ fn changelog_regenerate<W: Write>(
 ) -> Result<ExitCode, CliFailure> {
     let config = LoadedConfig::load_from_cwd(mode, cwd)
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
-    let Some(cfg) = load_enabled_config(&config, json, stdout)? else {
+    let Some(mut cfg) = load_enabled_config(&config, json, stdout)? else {
         return Ok(ExitCode::from(2));
     };
     let entries =
@@ -141,7 +143,19 @@ fn changelog_regenerate<W: Write>(
         return changelog_release_notes(tag, &entries, &cfg, json, stdout);
     }
 
-    let rendered = render_changelog(&entries, &cfg);
+    let repo = parse_github_remote_slug(&cfg.repo_url).ok_or_else(|| {
+        CliFailure::new(
+            1,
+            "release.changelog.repo_url must name a GitHub repository",
+        )
+    })?;
+    let client = GhClient::from_loaded_config(&config)
+        .map_err(|error| CliFailure::new(1, error.to_string()))?
+        .with_repo_override(&repo)
+        .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    let published_tags = published_release_tags(&client, cwd, &repo)?;
+    cfg.repo_url = format!("https://github.com/{repo}");
+    let rendered = render_changelog(&entries, &cfg, &published_tags);
     if print_stdout {
         write!(stdout, "{rendered}").map_err(|error| CliFailure::new(1, error.to_string()))?;
         return Ok(ExitCode::SUCCESS);
@@ -164,6 +178,76 @@ fn changelog_regenerate<W: Write>(
     fs::write(&path, rendered).map_err(|error| CliFailure::new(1, error.to_string()))?;
     render_changelog_regenerate(&path, drift, entries.len(), json, stdout)?;
     Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Deserialize)]
+struct ChangelogRelease {
+    tag_name: String,
+    draft: bool,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    published_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+}
+
+fn published_release_tags(
+    client: &GhClient,
+    cwd: &Path,
+    repo: &str,
+) -> Result<HashSet<String>, CliFailure> {
+    let endpoint = format!("repos/{repo}/releases?per_page=100");
+    let output = client
+        .prepare_command(
+            cwd,
+            None,
+            GhSupervision::Unsupervised,
+            GhAuthPolicy::Default,
+        )
+        .map_err(|error| CliFailure::new(1, error.to_string()))?
+        .args([
+            "api",
+            "--hostname",
+            "github.com",
+            "--paginate",
+            "--slurp",
+            &endpoint,
+        ])
+        .output()
+        .map_err(|error| CliFailure::new(1, format!("could not list GitHub releases: {error}")))?;
+    if !output.status.success() {
+        return Err(CliFailure::new(
+            1,
+            format!(
+                "could not list GitHub releases for {repo}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    parse_published_release_tags(&output.stdout).map_err(|error| {
+        CliFailure::new(
+            1,
+            format!("invalid GitHub release list for {repo}: {error}"),
+        )
+    })
+}
+
+fn parse_published_release_tags(bytes: &[u8]) -> Result<HashSet<String>, String> {
+    let pages: Vec<Vec<ChangelogRelease>> =
+        serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    if pages.is_empty() {
+        return Err("no response pages".to_owned());
+    }
+    let mut tags = HashSet::new();
+    for release in pages.into_iter().flatten() {
+        if release.tag_name.trim().is_empty() {
+            return Err("release has no tag name".to_owned());
+        }
+        if !release.draft {
+            if release.published_at.is_none() {
+                return Err("non-draft release has no publication timestamp".to_owned());
+            }
+            tags.insert(release.tag_name);
+        }
+    }
+    Ok(tags)
 }
 
 fn changelog_release_notes<W: Write>(
@@ -631,9 +715,11 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn changelog_regenerate_json_writes_file_from_tags() {
         let temp = tempfile::tempdir().expect("tempdir");
         seed_changelog_repo(temp.path());
+        seed_release_list(temp.path());
         let cli = Cli::parse_from([
             "shipyard",
             "--json",
@@ -651,21 +737,32 @@ mod tests {
         assert!(stderr.is_empty());
         let payload: Value = serde_json::from_slice(&stdout).expect("json payload");
         assert_eq!(payload["command"], "changelog:regenerate");
-        assert_eq!(payload["versions"], 2);
+        assert_eq!(payload["versions"], 4);
         assert_eq!(payload["drift_before"], true);
         let changelog =
             std::fs::read_to_string(temp.path().join("CHANGELOG.md")).expect("generated changelog");
         assert!(changelog.contains("# Changelog"));
-        assert!(changelog.contains(r#"<a id="v020"></a>"#));
+        assert!(changelog.contains(r#"<a id="v05180"></a>"#));
         assert!(changelog.contains("- feat: next ([#3](https://github.com/example/demo/pull/3))"));
         assert!(!changelog.contains("chore: bump package version"));
-        assert!(changelog.contains("[0.1.0]: https://github.com/example/demo/releases/tag/v0.1.0"));
+        for version in ["0.515.0", "0.516.0"] {
+            assert!(changelog.contains(&format!("## {version} - ")));
+            assert!(!changelog.contains(&format!("/releases/tag/v{version}")));
+        }
+        for version in ["0.517.0", "0.518.0"] {
+            assert!(changelog.contains(&format!("## [{version}] - ")));
+            assert!(changelog.contains(&format!(
+                "[{version}]: https://github.com/example/demo/releases/tag/v{version}"
+            )));
+        }
     }
 
     #[test]
+    #[cfg(unix)]
     fn changelog_check_reports_sync_and_drift() {
         let temp = tempfile::tempdir().expect("tempdir");
         seed_changelog_repo(temp.path());
+        seed_release_list(temp.path());
         let regenerate = Cli::parse_from([
             "shipyard",
             "--cwd",
@@ -697,7 +794,14 @@ mod tests {
         assert_eq!(payload["command"], "changelog:check");
         assert_eq!(payload["drift"], false);
 
-        std::fs::write(temp.path().join("CHANGELOG.md"), "stale\n").expect("stale changelog");
+        let path = temp.path().join("CHANGELOG.md");
+        let generated = std::fs::read_to_string(&path).expect("generated changelog");
+        let invalid = generated.replace("## 0.516.0 - ", "## [0.516.0] - ");
+        std::fs::write(
+            path,
+            format!("{invalid}[0.516.0]: https://github.com/example/demo/releases/tag/v0.516.0\n"),
+        )
+        .expect("plant unpublished release link");
         let check = Cli::parse_from([
             "shipyard",
             "--json",
@@ -717,6 +821,24 @@ mod tests {
     }
 
     #[test]
+    fn release_list_requires_publication_evidence() {
+        for invalid in [
+            "[]",
+            r#"[[{"tag_name":"v0.515.0","published_at":null}]]"#,
+            r#"[[{"tag_name":"v0.515.0","draft":true}]]"#,
+            r#"[[{"tag_name":"v0.515.0","draft":false,"published_at":null}]]"#,
+            r#"[[{"tag_name":"v0.515.0","draft":false,"published_at":"unknown"}]]"#,
+        ] {
+            assert!(super::parse_published_release_tags(invalid.as_bytes()).is_err());
+        }
+        assert!(
+            super::parse_published_release_tags(b"[[]]")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn changelog_release_notes_prints_tag_notes() {
         let temp = tempfile::tempdir().expect("tempdir");
         seed_changelog_repo(temp.path());
@@ -727,7 +849,7 @@ mod tests {
             "changelog",
             "regenerate",
             "--release-notes",
-            "v0.2.0",
+            "v0.518.0",
         ]);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -737,9 +859,9 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(stderr.is_empty());
         let output = String::from_utf8(stdout).expect("stdout");
-        assert!(output.contains("## What's new in v0.2.0"));
+        assert!(output.contains("## What's new in v0.518.0"));
         assert!(output.contains("- feat: next (#3)"));
-        assert!(output.contains("**Previous release:** [v0.1.0]"));
+        assert!(output.contains("**Previous release:** [v0.517.0]"));
     }
 
     #[test]
@@ -800,15 +922,53 @@ mod tests {
         )
         .expect("config");
         commit(root, "chore: config");
+        for version in ["v0.515.0", "v0.516.0"] {
+            std::fs::write(root.join("early.txt"), version).expect("early");
+            commit(root, "fix: earlier change (#4)");
+            git(root, &["tag", version]);
+        }
         std::fs::write(root.join("one.txt"), "one\n").expect("one");
         commit(root, "feat: initial (#1)");
-        git(root, &["tag", "v0.1.0"]);
+        git(root, &["tag", "v0.517.0"]);
         std::fs::write(root.join("bump.txt"), "bump\n").expect("bump");
         commit(root, "chore: bump package version (#2)");
-        git(root, &["tag", "v0.1.1"]);
+        git(root, &["tag", "v0.517.1"]);
         std::fs::write(root.join("two.txt"), "two\n").expect("two");
         commit(root, "feat: next (#3)");
-        git(root, &["tag", "v0.2.0"]);
+        git(root, &["tag", "v0.518.0"]);
+    }
+
+    #[cfg(unix)]
+    fn seed_release_list(root: &Path) {
+        use std::sync::LazyLock;
+
+        static FIXTURE: LazyLock<(tempfile::TempDir, std::path::PathBuf)> = LazyLock::new(|| {
+            let temp = tempfile::tempdir().expect("fixture directory");
+            let executable = crate::test_support::compile_native_test_program(
+                temp.path(),
+                "gh",
+                r##"
+fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    assert_eq!(args, ["api", "--hostname", "github.com", "--paginate", "--slurp", "repos/example/demo/releases?per_page=100"]);
+    print!("{}", r#"[[{"tag_name":"v0.515.0","draft":true,"published_at":null},
+                      {"tag_name":"v0.518.0","draft":false,"published_at":"2026-12-16T10:34:15Z"}],
+                     [{"tag_name":"v0.517.0","draft":false,"published_at":"2026-12-16T06:49:46Z"}]]"#);
+}
+"##,
+            );
+            (temp, executable)
+        });
+        let local = root.join(".shipyard.local");
+        std::fs::create_dir(&local).expect("local config directory");
+        std::fs::write(
+            local.join("config.toml"),
+            format!(
+                "[github.auth]\nsource = \"gh-cli\"\nscope_to_repository = false\nambient_gh_binary = {:?}\n",
+                FIXTURE.1
+            ),
+        )
+        .expect("write GitHub fixture config");
     }
 
     fn commit(root: &Path, message: &str) {
