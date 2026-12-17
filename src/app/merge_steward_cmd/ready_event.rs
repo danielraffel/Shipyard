@@ -535,6 +535,7 @@ pub(super) fn admit_ready_event(
         approval_blockers: std::cell::RefCell::default(),
         carried_commits: std::cell::RefCell::default(),
         changed_files: std::cell::RefCell::default(),
+        unpark: std::cell::RefCell::default(),
         ejection_guards: policy.ejection_guards.clone(),
         autonomy: Some(&args.autonomy),
         base_poison: base_poison.as_ref(),

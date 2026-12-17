@@ -711,6 +711,7 @@ impl GitHubReads<'_> {
             approval_blockers: std::cell::RefCell::default(),
             carried_commits: std::cell::RefCell::default(),
             changed_files: std::cell::RefCell::default(),
+            unpark: std::cell::RefCell::default(),
             ejection_guards: crate::merge_steward::EjectionGuards::default(),
             autonomy: None,
             base_poison: None,
