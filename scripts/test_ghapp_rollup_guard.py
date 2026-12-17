@@ -270,6 +270,33 @@ class RollupAcceptance(unittest.TestCase):
             comment["body"] = f"verdict: HOLD head:{heads[0]}"
             self.assertIsNotNone(guard.member_review(REPO, 11, heads[0], policy, True))
 
+    def test_member_review_hands_the_carry_its_trailer_review_base(self) -> None:
+        hub, heads, _ = self.rollup(["a.txt"])
+        earlier, base = "e" * 40, "f" * 40
+        comment = {"id": 5, "user": {"login": "shipyard-review[bot]", "type": "Bot"},
+                   "author_association": "NONE", "created_at": "2026-10-04T00:00:00Z",
+                   "updated_at": "2026-10-04T00:00:00Z", "node_id": "IC_5",
+                   "body": (f"reviewer: shipyard-review\nreview-base: {base}\n"
+                            f"verdict: APPROVE head:{earlier}")}
+        policy = guard.review_policy('[auto_merge]\narm_requires_head_approval = true\n'
+                                     'reviewer_identities = ["shipyard-review[bot]"]\n',
+                                     REPO, False)
+        pages = {f"repos/{REPO}/issues/11/comments?per_page=100": [comment],
+                 f"repos/{REPO}/pulls/11/reviews?per_page=100": []}
+        carry = mock.Mock(return_value=None)
+        with mock.patch.object(guard, "run_real_gh", side_effect=hub), \
+                mock.patch.object(guard, "_rest_pages", side_effect=pages.__getitem__), \
+                mock.patch.object(guard, "merge_only_carry", carry), \
+                mock.patch.object(guard, "carry_limits", return_value=None), \
+                mock.patch.object(guard, "comment_last_edited", return_value=None):
+            self.assertIsNone(guard.member_review(REPO, 11, heads[0], policy, False))
+            self.assertEqual(carry.call_args.kwargs["reviewed_base"], base)
+            # Control: a line outside the trailer hands it none.
+            comment["body"] = (f"review-base: {base}\nreviewer: shipyard-review\n"
+                               f"verdict: APPROVE head:{earlier}")
+            self.assertIsNone(guard.member_review(REPO, 11, heads[0], policy, False))
+            self.assertIsNone(carry.call_args.kwargs["reviewed_base"])
+
     def test_a_member_retargeted_after_its_approval_is_refused(self) -> None:
         hub, heads, _ = self.rollup(["a.txt"])
         comment = {"id": 5, "user": {"login": "shipyard-review[bot]", "type": "Bot"},
