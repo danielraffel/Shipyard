@@ -307,7 +307,7 @@ fn missing_pr_author_keeps_the_marker_untrusted() {
 }
 
 #[test]
-fn the_pr_author_cannot_override_a_trusted_marker() {
+fn the_pr_author_cannot_override_a_hold_it_did_not_place() {
     let comment = marker_comment("2026-12-17T10:00:00Z", "parked-on: a/b#1");
     assert!(newest_markers(&[comment], Some("maintainer")).is_empty());
 }
@@ -319,7 +319,7 @@ fn the_fleet_app_can_post_a_marker() {
 }
 
 #[test]
-fn the_fleet_app_cannot_unpark_its_own_pr() {
+fn the_fleet_app_cannot_unpark_its_own_pr_without_its_own_label_event() {
     let comment = comment_by("shipyard-local[bot]", "Bot", "NONE", "2026-12-17T10:00:00Z");
     assert!(newest_markers(&[comment], Some("shipyard-local")).is_empty());
 }

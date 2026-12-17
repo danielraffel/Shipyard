@@ -318,9 +318,13 @@ the steward does. Whoever parks a pull request leaves a marker in a comment:
 parked-on: <owner>/<repo>#<n>[, <owner>/<repo>#<n> ...] [label=<name>]
 ```
 
-The newest unedited comment from a trusted repository author (`OWNER`, `MEMBER`
-or `COLLABORATOR`) or the fleet App with a valid marker line wins. A pull
-request author cannot unpark its own pull request. `label=` names the label the
+The newest unedited comment with a valid marker line wins when its writer is a
+trusted non-author (`OWNER`, `MEMBER`, `COLLABORATOR`, or the fleet App on a
+pull request the App did not open) or applied every label the line governs, per
+the newest `labeled` issue event (a missing event or actor fails closed). A
+pull request author cannot escape a hold someone else placed. Every fleet agent
+comments as the one fleet App, so any agent may release a hold the App placed,
+which the App could already do by removing the label. `label=` names the label the
 line governs (`PARKED/<platform>` or `shipyard:hold`); without it the line
 governs every such label on the pull request. A line with a malformed
 reference, any other `label=` (including `owner-decision`) or a reference to

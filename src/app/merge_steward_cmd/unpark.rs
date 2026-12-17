@@ -623,7 +623,7 @@ pub(super) fn reconcile_unpark(
     };
     let markers_present = comments
         .iter()
-        .any(|comment| !parse_markers(body(comment)).is_empty());
+        .any(|comment| trusted_writer(comment) && !parse_markers(body(comment)).is_empty());
     let owner_events_needed = pr
         .fact
         .labels
