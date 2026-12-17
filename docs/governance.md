@@ -331,31 +331,10 @@ pull request. `shipyard pr` uses the same count before pushing. It warns above
 The size policy layers the tracked `.shipyard/config.toml` at `origin/<base>`
 over the machine-global config.
 
-Declare generated files in the tracked config on the remote default branch.
-Each entry names one exact repository-relative path and the check, step, and
-exact inputs that verify its contents. Shipyard also accepts an inline array of
-entries named `generated_paths` under `[review]`.
-
-```toml
-[[review.generated_paths]]
-path = "snapshots/report.json"
-proof_check = "verify-snapshots"
-proof_step = "Compare snapshots with the exporter"
-proof_inputs = ["tools/verify-snapshots.py", ".github/workflows/snapshots.yml"]
-```
-
-The local base must match the remote default branch tip. Modified
-non-executable regular files at declared paths can qualify for the line
-exemption. The file limit still includes them. Shipyard reports malformed
-entries and counts all affected lines. It requires ASCII paths for the
-exemption so it can compare paths without ambiguity.
-
-A change to any proof input, Shipyard's tracked config, or files under
-`.github/workflows/` or `.github/actions/` voids the entire exemption. An
-addition also voids it when the new file's directory is the same as, above,
-or below a declared path's or proof input's directory.
-
-The terminal and the PR body's **PR size** section report the excluded lines,
-path count, and proof check names. The guard can run before the head is pushed.
-At review time, the fleet reviewer verifies that the named check is required
-and that both the check and step passed at the exact PR head.
+Generated files a required check verifies can be declared in
+`[[review.generated_paths]]` on the default branch, as one exact `path` or a
+whole `dir`. Their lines leave the count while no proof input, Shipyard
+config, or workflow changes. An index listed in `generated_index_inputs` may
+gain new entries without voiding the exemption. The terminal and the PR body's
+**PR size** section report the excluded lines. [Generated paths](generated-paths.md)
+is the schema and the full set of rules, shared with the fleet reviewer.

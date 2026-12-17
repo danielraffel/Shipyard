@@ -30,6 +30,8 @@ pub(super) struct SizeCount {
     generated_paths: usize,
     proof_checks: BTreeSet<String>,
     generated_diagnostic: Option<String>,
+    /// Refused or skipped declarations; the others still apply.
+    generated_notes: Vec<String>,
 }
 
 impl SizeCount {
@@ -51,6 +53,9 @@ impl SizeCount {
     pub(super) fn report(&self) {
         if let Some(reason) = &self.generated_diagnostic {
             eprintln!("warning: [review] generated_paths disabled: {reason}");
+        }
+        for note in &self.generated_notes {
+            eprintln!("note: [review] generated_paths: {note}");
         }
         if let Some(summary) = self.generated_summary() {
             eprintln!("{summary}");
@@ -76,9 +81,15 @@ pub(super) fn measure(
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    let mut count = SizeCount::default();
+    let mut count = SizeCount {
+        generated_notes: declarations.refused.clone(),
+        ..SizeCount::default()
+    };
     let generated = match declarations.eligible(cwd, base, &spec) {
-        Ok(paths) => paths,
+        Ok((paths, notes)) => {
+            count.generated_notes.extend(notes);
+            paths
+        }
         Err(reason) => {
             count.generated_diagnostic = Some(reason);
             BTreeMap::new()
