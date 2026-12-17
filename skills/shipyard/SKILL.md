@@ -1443,6 +1443,12 @@ wait bound, shared with the gate-cost metric; do not add a third copy.
 `fleet-reconcile/attempts.json` in the controller's state dir (the directory
 keeps its original name so earlier ledgers stay readable) records a host
 quarantined after a failed rollback and the tag that failure made terminal.
+A rollout that skips a quarantined host reports verdict `attention` (never
+`verified`) and a `quarantined_hosts` list with each host's tag, reason, since,
+age and `clear_command`; a rollout where every selected host is quarantined
+exits 10. A canary smoke that fails only on GitHub observation errors (EOF,
+timeouts, 5xx) is rerun up to three times with backoff before the canary is
+rolled back.
 Fields written by earlier releases (attempt counts, `last_outcome`, alert
 bookkeeping) are ignored on read and dropped on the next write. A change that leaves the ledger as it was writes
 nothing.

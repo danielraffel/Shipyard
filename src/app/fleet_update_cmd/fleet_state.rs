@@ -73,6 +73,54 @@ pub(super) struct Quarantine {
     pub(super) since: DateTime<Utc>,
 }
 
+/// A quarantined host as a rollout reports it: enough to act on without
+/// reading the ledger.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(super) struct QuarantinedHost {
+    pub(super) host_class: String,
+    pub(super) tag: String,
+    pub(super) reason: String,
+    pub(super) since: DateTime<Utc>,
+    pub(super) age_seconds: i64,
+    pub(super) clear_command: String,
+}
+
+impl QuarantinedHost {
+    pub(super) fn new(host_class: &str, quarantine: &Quarantine, now: DateTime<Utc>) -> Self {
+        Self {
+            host_class: host_class.to_owned(),
+            tag: quarantine.tag.clone(),
+            reason: quarantine.reason.clone(),
+            since: quarantine.since,
+            age_seconds: (now - quarantine.since).num_seconds().max(0),
+            clear_command: format!("shipyard runner fleet-update --clear-host {host_class}"),
+        }
+    }
+
+    /// `host-a (quarantined 20d 3h, since 2026-11-27T22:46:00Z)`.
+    pub(super) fn describe(&self) -> String {
+        format!(
+            "{} (quarantined {}, since {})",
+            self.host_class,
+            human_age(self.age_seconds),
+            self.since.format("%Y-%m-%dT%H:%M:%SZ")
+        )
+    }
+}
+
+fn human_age(seconds: i64) -> String {
+    let (days, hours, minutes) = (
+        seconds / 86_400,
+        seconds % 86_400 / 3_600,
+        seconds % 3_600 / 60,
+    );
+    match (days, hours) {
+        (0, 0) => format!("{minutes}m"),
+        (0, _) => format!("{hours}h {minutes}m"),
+        _ => format!("{days}d {hours}h"),
+    }
+}
+
 /// Read, change and atomically rewrite the ledger. A change that leaves the
 /// ledger as it was writes nothing: the ledger lives in the protected
 /// production state tree, and an idle tick must not touch it.
