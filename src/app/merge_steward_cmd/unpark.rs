@@ -366,30 +366,23 @@ fn markers_overlap(groups: &[Group], labels: &[String]) -> bool {
         .any(|label| !seen.insert(label.to_ascii_lowercase()))
 }
 
+fn is_repaired(comment: &Value) -> bool {
+    body(comment)
+        .lines()
+        .any(|line| line.trim().to_ascii_lowercase().starts_with("repaired:"))
+}
+
 /// Whether a `repaired:` comment is newer than the moment `owner-decision`
 /// was last applied (`labeled_at`). Pure.
 pub(super) fn owner_decision_maybe_stale(comments: &[Value], labeled_at: DateTime<Utc>) -> bool {
     comments.iter().any(|comment| {
-        body(comment)
-            .lines()
-            .any(|line| line.trim().to_ascii_lowercase().starts_with("repaired:"))
-            && comment_time(comment).is_some_and(|at| at > labeled_at)
+        is_repaired(comment) && comment_time(comment).is_some_and(|at| at > labeled_at)
     })
 }
 
 /// When `owner-decision` was last applied, from issue events. Pure.
 pub(super) fn last_labeled_at(events: &[Value]) -> Option<DateTime<Utc>> {
-    events
-        .iter()
-        .filter(|event| event.get("event").and_then(Value::as_str) == Some("labeled"))
-        .filter(|event| {
-            event
-                .pointer("/label/name")
-                .and_then(Value::as_str)
-                .is_some_and(|name| name.eq_ignore_ascii_case(OWNER_DECISION))
-        })
-        .filter_map(comment_time)
-        .max()
+    last_governed_label_at(events, OWNER_DECISION)
 }
 
 fn unparked_comment(refs: &[Ref], all_prs: bool, labels: &[String]) -> String {
@@ -463,11 +456,7 @@ fn read_ref(context: &MutationApplyContext<'_>, reference: &Ref) -> Option<RefSt
 
 /// Whether `pr` carries `owner-decision` and a later `repaired:` comment.
 fn owner_decision_flag(pr: &ObservedPr, comments: &[Value], events: &[Value]) -> bool {
-    let has_repaired = comments.iter().any(|comment| {
-        body(comment)
-            .lines()
-            .any(|line| line.trim().to_ascii_lowercase().starts_with("repaired:"))
-    });
+    let has_repaired = comments.iter().any(is_repaired);
     pr.fact
         .labels
         .iter()
@@ -582,11 +571,7 @@ pub(super) fn reconcile_unpark(
         .labels
         .iter()
         .any(|label| label.eq_ignore_ascii_case(OWNER_DECISION))
-        && comments.iter().any(|comment| {
-            body(comment)
-                .lines()
-                .any(|line| line.trim().to_ascii_lowercase().starts_with("repaired:"))
-        });
+        && comments.iter().any(is_repaired);
     let events = if candidate_markers.is_empty() && !owner_events_needed {
         Vec::new()
     } else {
