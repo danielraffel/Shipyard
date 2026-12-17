@@ -71,6 +71,11 @@ An added file at a `path` entry is not exempt. Deleted files and type changes
 are never exempt. Paths compare exactly; a different letter case does not
 match.
 
+A `path` entry whose file is absent at the head, such as one declared ahead of
+the change that adds it, is skipped and reported. The other entries still
+apply. A `path` entry whose file is present but is not a non-executable regular
+file voids every exemption.
+
 ## What voids every exemption
 
 Any of these in the pull request voids every declaration for that pull
