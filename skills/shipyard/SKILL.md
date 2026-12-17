@@ -4569,8 +4569,11 @@ and push; dispatching the workflow is not offered.
   merged or issue closed, the steward removes the governed label, comments
   `unparked: ...` and reports `unparked=#<pr>`; a ref closed unmerged gets one
   `unpark_needs_look=#<pr>` comment and keeps the label. Only an unedited marker
-  from a trusted repository author (`OWNER`, `MEMBER` or `COLLABORATOR`) or the
-  fleet App counts, and the PR author cannot unpark its own head.
+  counts, written by a trusted non-author (`OWNER`, `MEMBER`, `COLLABORATOR`, or
+  the fleet App on a PR it did not open) or by whoever applied the governed
+  label, per its newest `labeled` event (no readable event, no unpark). So a
+  fleet agent may release a hold the App placed, even on an App-opened PR, but
+  never a hold a human placed, and a PR author never escapes someone else's hold.
   `owner-decision` is never removed (a later `repaired:` comment reports
   `owner_decision_maybe_stale=#<pr>`). Write the marker when you park a PR on
   another PR.

@@ -18,9 +18,24 @@ fn states(table: &'static [(&'static str, RefState)]) -> impl FnMut(&Ref) -> Opt
     }
 }
 
-/// Selection for a pull request no marker can name.
+/// Selection for a pull request no marker can name, with no label events.
 fn newest_markers(comments: &[Value], author: Option<&str>) -> Vec<Group> {
-    newest_markers_for_pr(comments, author, "o/self", 0)
+    newest_held(comments, author, &[], &[])
+}
+
+/// Selection for a pull request carrying `held` labels with `events`.
+fn newest_held(
+    comments: &[Value],
+    author: Option<&str>,
+    held: &[String],
+    events: &[Value],
+) -> Vec<Group> {
+    let view = PrView {
+        author,
+        labels: held,
+        events,
+    };
+    newest_markers_for_pr(comments, view, "o/self", 0)
 }
 
 const MERGED: RefState = RefState::Done { issue: false };
@@ -209,7 +224,16 @@ fn a_self_reference_is_ignored_before_an_older_marker_can_be_replaced() {
         marker_comment("2026-12-17T10:00:00Z", "parked-on: a/b#2"),
         marker_comment("2026-12-17T11:00:00Z", "parked-on: A/B#1"),
     ];
-    let groups = newest_markers_for_pr(&comments, Some("contributor"), "a/b", 1);
+    let groups = newest_markers_for_pr(
+        &comments,
+        PrView {
+            author: Some("contributor"),
+            labels: &[],
+            events: &[],
+        },
+        "a/b",
+        1,
+    );
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].refs[0].text(), "a/b#2");
 }
@@ -220,7 +244,16 @@ fn a_marker_before_a_new_label_application_cannot_release_the_new_hold() {
         "2026-12-17T10:00:00Z",
         "parked-on: a/b#1 label=PARKED/mac",
     )];
-    let groups = newest_markers_for_pr(&comments, Some("contributor"), "x/y", 2);
+    let groups = newest_markers_for_pr(
+        &comments,
+        PrView {
+            author: Some("contributor"),
+            labels: &[],
+            events: &[],
+        },
+        "x/y",
+        2,
+    );
     let events = vec![json!({
         "event": "labeled",
         "label": {"name": "PARKED/mac"},
@@ -289,6 +322,98 @@ fn the_fleet_app_can_post_a_marker() {
 fn the_fleet_app_cannot_unpark_its_own_pr() {
     let comment = comment_by("shipyard-local[bot]", "Bot", "NONE", "2026-12-17T10:00:00Z");
     assert!(newest_markers(&[comment], Some("shipyard-local")).is_empty());
+}
+
+const APP: &str = "shipyard-local[bot]";
+
+/// The newest event applying `shipyard:hold`, by `login` of account `kind`.
+fn hold_by(login: &str, kind: &str) -> Value {
+    json!({
+        "event": "labeled",
+        "label": {"name": "shipyard:hold"},
+        "actor": {"login": login, "type": kind},
+        "created_at": "2026-12-17T09:00:00Z"
+    })
+}
+
+fn app_marker() -> Value {
+    comment_by(APP, "Bot", "NONE", "2026-12-17T10:00:00Z")
+}
+
+#[test]
+fn the_app_releases_a_hold_it_placed_on_its_own_pr() {
+    let held = labels(&["shipyard:hold"]);
+    let events = [hold_by(APP, "Bot")];
+    let groups = newest_held(&[app_marker()], Some(APP), &held, &events);
+    assert_eq!(groups.len(), 1);
+    assert!(marker_is_current(&groups[0], &held, &events));
+}
+
+#[test]
+fn the_app_cannot_release_a_human_hold_on_its_own_pr() {
+    let held = labels(&["shipyard:hold"]);
+    let events = [hold_by("maintainer", "User")];
+    assert!(newest_held(&[app_marker()], Some(APP), &held, &events).is_empty());
+}
+
+#[test]
+fn a_user_named_like_the_app_does_not_match_an_app_hold() {
+    let held = labels(&["shipyard:hold"]);
+    let events = [hold_by(APP, "User")];
+    assert!(newest_held(&[app_marker()], Some(APP), &held, &events).is_empty());
+}
+
+#[test]
+fn a_human_author_cannot_release_an_app_hold_on_its_own_pr() {
+    let held = labels(&["shipyard:hold"]);
+    let events = [hold_by(APP, "Bot")];
+    let own = comment_by(
+        "contributor",
+        "User",
+        "COLLABORATOR",
+        "2026-12-17T10:00:00Z",
+    );
+    assert!(newest_held(&[own], Some("contributor"), &held, &events).is_empty());
+}
+
+#[test]
+fn a_trusted_non_author_releases_any_hold() {
+    let held = labels(&["shipyard:hold"]);
+    let events = [hold_by(APP, "Bot")];
+    let marker = marker_comment("2026-12-17T10:00:00Z", "parked-on: a/b#1");
+    assert_eq!(newest_held(&[marker], Some(APP), &held, &events).len(), 1);
+}
+
+#[test]
+fn an_edited_app_marker_fails_even_when_the_app_placed_the_hold() {
+    let held = labels(&["shipyard:hold"]);
+    let events = [hold_by(APP, "Bot")];
+    let edited = comment_by(APP, "Bot", "NONE", "2026-12-17T10:01:00Z");
+    assert!(newest_held(&[edited], Some(APP), &held, &events).is_empty());
+}
+
+#[test]
+fn a_missing_or_unreadable_label_event_fails_closed() {
+    let held = labels(&["shipyard:hold"]);
+    let mut no_actor = hold_by(APP, "Bot");
+    no_actor.as_object_mut().unwrap().remove("actor");
+    let mut no_time = hold_by(APP, "Bot");
+    no_time["created_at"] = json!("yesterday");
+    for events in [vec![], vec![no_actor], vec![no_time]] {
+        assert!(newest_held(&[app_marker()], Some(APP), &held, &events).is_empty());
+    }
+    // A marker that governs nothing the PR carries has no placer to match.
+    let events = [hold_by(APP, "Bot")];
+    assert!(newest_held(&[app_marker()], Some(APP), &[], &events).is_empty());
+}
+
+#[test]
+fn the_newest_hold_decides_who_placed_it() {
+    let held = labels(&["shipyard:hold"]);
+    let mut human = hold_by("maintainer", "User");
+    human["created_at"] = json!("2026-12-17T09:30:00Z");
+    let events = [hold_by(APP, "Bot"), human];
+    assert!(newest_held(&[app_marker()], Some(APP), &held, &events).is_empty());
 }
 
 #[test]
