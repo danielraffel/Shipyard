@@ -450,6 +450,11 @@ struct StewardLedger {
     held_heads: held_ledger::HeldHeads,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     held_posted_at: held_ledger::HeldHeads,
+    /// The ledger as this process last loaded or saved it, so a save writes
+    /// only this process's changes on top of what is on disk now. See
+    /// `ledger_merge`. Never persisted.
+    #[serde(skip)]
+    baseline: std::sync::Mutex<Option<Value>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -2394,7 +2399,7 @@ mod cancellation_revalidation;
 mod cancellation_terminalization;
 mod capacity_cancellation;
 mod carried_commits;
-pub(super) use carried_commits::{PassCache, Refusal, preflight_refusal};
+pub(super) use carried_commits::{PassCache, Preflight, Refusal, preflight};
 mod base_mergeability;
 mod code_owner_wait;
 mod defect_fix_removals;
@@ -2410,6 +2415,7 @@ mod held_withdrawal;
 pub(super) mod infra_rerun;
 pub(super) mod invariants;
 mod ledger;
+mod ledger_merge;
 mod merge_group_stall;
 mod mq_stall;
 mod mutation_outcome;

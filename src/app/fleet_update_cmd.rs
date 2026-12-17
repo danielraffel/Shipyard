@@ -434,7 +434,7 @@ pub(super) fn run_fleet_update<W: Write>(
     // An unreadable ledger fails closed before any host is touched.
     let ledger = fleet_state::read_ledger(&runtime_paths.state_dir)
         .map_err(|error| CliFailure::new(fleet_state::EXIT_FLEET_UNKNOWN, error))?;
-    let quarantined = exclude_quarantined(&mut plans, &ledger);
+    let quarantined = exclude_quarantined(&mut plans, &ledger, chrono::Utc::now());
     let pins =
         fleet_pin::parse_fleet_pins(&config.data).map_err(|error| CliFailure::new(2, error))?;
     let configured_classes = classes
@@ -479,6 +479,7 @@ pub(super) fn run_fleet_update<W: Write>(
         &plans,
         &skipped_current,
         &pinned,
+        &quarantined,
         &target,
         json,
         stdout,
@@ -494,22 +495,31 @@ pub(super) fn run_fleet_update<W: Write>(
     if !quarantined.is_empty() {
         let _ = writeln!(
             std::io::stderr(),
-            "fleet-update: skipped quarantined host(s) {}; clear with `shipyard runner fleet-update --clear-host <class>` once fixed",
-            quarantined.join(", ")
+            "fleet-update: ATTENTION skipped quarantined host(s) {}; clear with `shipyard runner fleet-update --clear-host <class>` once fixed",
+            quarantined
+                .iter()
+                .map(fleet_state::QuarantinedHost::describe)
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
     result
 }
 
-/// Drop quarantined host classes from `plans`, returning their names.
+/// Drop quarantined host classes from `plans`, returning what to report.
 fn exclude_quarantined(
     plans: &mut Vec<HostUpdatePlan>,
     ledger: &fleet_state::RolloutLedger,
-) -> Vec<String> {
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<fleet_state::QuarantinedHost> {
     let quarantined = plans
         .iter()
-        .filter(|plan| ledger.quarantined.contains_key(&plan.class))
-        .map(|plan| plan.class.clone())
+        .filter_map(|plan| {
+            ledger
+                .quarantined
+                .get(&plan.class)
+                .map(|quarantine| fleet_state::QuarantinedHost::new(&plan.class, quarantine, now))
+        })
         .collect::<Vec<_>>();
     plans.retain(|plan| !ledger.quarantined.contains_key(&plan.class));
     quarantined
@@ -539,7 +549,7 @@ fn exclude_pinned(
 fn refuse_fully_quarantined(
     plans: &[HostUpdatePlan],
     skipped_current: &[String],
-    quarantined: &[String],
+    quarantined: &[fleet_state::QuarantinedHost],
     skipped_pinned: &[String],
 ) -> Option<CliFailure> {
     if plans.is_empty()
@@ -561,8 +571,17 @@ fn refuse_fully_quarantined(
     Some(CliFailure::new(
         fleet_state::EXIT_FLEET_BLOCKED,
         format!(
-            "fleet update blocked: every selected host is quarantined ({}); nothing was applied or verified. Fix the host, then `shipyard runner fleet-update --clear-host <class>`",
-            quarantined.join(", ")
+            "fleet update blocked: every selected host is quarantined ({}); nothing was applied or verified. Fix the host, then clear it: {}",
+            quarantined
+                .iter()
+                .map(fleet_state::QuarantinedHost::describe)
+                .collect::<Vec<_>>()
+                .join(", "),
+            quarantined
+                .iter()
+                .map(|host| format!("`{}`", host.clear_command))
+                .collect::<Vec<_>>()
+                .join(" or ")
         ),
     ))
 }
@@ -656,6 +675,10 @@ impl HostOps for LiveOps<'_> {
                 reason,
             },
         }
+    }
+
+    fn pause(&mut self, duration: std::time::Duration) {
+        std::thread::sleep(duration);
     }
 
     fn rollback(
@@ -837,6 +860,8 @@ trait HostOps {
         plan: &HostUpdatePlan,
         evidence: &HostUpdateEvidence,
     ) -> canary::SmokeOutcome;
+    /// Wait between canary smoke retries. A no-op by default so tests never sleep.
+    fn pause(&mut self, _duration: std::time::Duration) {}
     /// Restore `previous` (the pre-update version) on this host.
     fn rollback(
         &mut self,
@@ -875,13 +900,15 @@ fn apply_plans<W: Write, O: HostOps>(
     stdout: &mut W,
     ops: &mut O,
 ) -> Result<ExitCode, RolloutFailure> {
-    apply_plans_with_pins(plans, skipped_current, &[], target, json, stdout, ops)
+    apply_plans_with_pins(plans, skipped_current, &[], &[], target, json, stdout, ops)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_plans_with_pins<W: Write, O: HostOps>(
     plans: &[HostUpdatePlan],
     skipped_current: &[String],
     skipped_pinned: &[String],
+    skipped_quarantined: &[fleet_state::QuarantinedHost],
     target: &str,
     json: bool,
     stdout: &mut W,
@@ -918,6 +945,7 @@ fn apply_plans_with_pins<W: Write, O: HostOps>(
                     not_attempted: &not_attempted,
                     skipped_current,
                     skipped_pinned,
+                    skipped_quarantined,
                 },
             )?;
             let lagging = std::iter::once(plan.class.clone())
@@ -964,6 +992,7 @@ fn apply_plans_with_pins<W: Write, O: HostOps>(
             not_attempted: &[],
             skipped_current,
             skipped_pinned,
+            skipped_quarantined,
         },
     )?;
     Ok(ExitCode::SUCCESS)
@@ -1202,7 +1231,24 @@ fn canary_gate<W: Write, O: HostOps>(
     previous: Option<&str>,
     canary_pending: &mut bool,
 ) -> Result<Option<HostFailure>, CliFailure> {
-    let smoke = ops.canary_smoke(plan, evidence);
+    let mut smoke = ops.canary_smoke(plan, evidence);
+    // A smoke that failed only on GitHub observation errors says nothing about
+    // the binary: run it again, bounded, before rolling the canary back (which
+    // is itself a GitHub-dependent step that can fail and quarantine the host).
+    for backoff in canary::SMOKE_RETRY_BACKOFF {
+        if !smoke.is_transient_observation_failure() {
+            break;
+        }
+        render_canary_smoke(stdout, json, target, plan, &smoke)?;
+        let _ = writeln!(
+            std::io::stderr(),
+            "fleet-update: {} canary smoke hit a transient GitHub error; retrying in {}s",
+            plan.class,
+            backoff.as_secs()
+        );
+        ops.pause(backoff);
+        smoke = ops.canary_smoke(plan, evidence);
+    }
     render_canary_smoke(stdout, json, target, plan, &smoke)?;
     if matches!(smoke, canary::SmokeOutcome::Passed { .. }) {
         *canary_pending = false;
@@ -1394,8 +1440,10 @@ struct FleetSummary<'a> {
     not_attempted: &'a [String],
     skipped_current: &'a [String],
     skipped_pinned: &'a [String],
+    skipped_quarantined: &'a [fleet_state::QuarantinedHost],
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_fleet_summary<W: Write>(
     stdout: &mut W,
     json: bool,
@@ -1417,6 +1465,9 @@ fn render_fleet_summary<W: Write>(
             Value::from(
                 match (summary.failed, summary.rollback_failed, summary.deferred) {
                     (None | Some(_), _, true) => "deferred",
+                    // A rollout that skipped a quarantined host did not reach
+                    // the whole fleet, whatever the other hosts did.
+                    (None, _, false) if !summary.skipped_quarantined.is_empty() => "attention",
                     (None, _, false) if !summary.skipped_pinned.is_empty() => "deferred",
                     (None, _, false) => "verified",
                     (Some(_), false, false) => "failed",
@@ -1447,6 +1498,11 @@ fn render_fleet_summary<W: Write>(
             "skipped_pinned_hosts".to_owned(),
             Value::from(summary.skipped_pinned.to_vec()),
         );
+        data.insert(
+            "quarantined_hosts".to_owned(),
+            serde_json::to_value(summary.skipped_quarantined)
+                .map_err(|error| CliFailure::new(1, error.to_string()))?,
+        );
         write_json_envelope(stdout, "runner.fleet-update", data)
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
     } else if let Some((host, reason)) = summary.failed
@@ -1470,7 +1526,19 @@ fn render_fleet_summary<W: Write>(
         )
         .map_err(io)?;
     } else {
-        if summary.skipped_pinned.is_empty() {
+        if !summary.skipped_quarantined.is_empty() {
+            writeln!(
+                stdout,
+                "fleet {target}: ATTENTION; verified: [{}]; quarantined and NOT updated: [{}]; clear each with `shipyard runner fleet-update --clear-host <class>`",
+                verified_names.join(", "),
+                summary
+                    .skipped_quarantined
+                    .iter()
+                    .map(fleet_state::QuarantinedHost::describe)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else if summary.skipped_pinned.is_empty() {
             writeln!(
                 stdout,
                 "fleet {target}: every host verified: [{}]; already current: [{}]",

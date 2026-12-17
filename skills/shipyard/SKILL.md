@@ -94,10 +94,22 @@ Kick a pass by hand only once the checks are green, because the queue skips anyt
 The pass runner lives in fleet-handbook `scripts/pass-runner/` and is installed with its
 `scripts/install-pass-runner.sh`. See `docs/automated-draining.md`.
 
+## Unruled tiebreaks
+
+A `TIEBREAK-REQUEST: <ids> | <40-hex head> | <positions>` line on a PR (from the reviewer or the repair
+lane) waits for the adversary's ruling, posted as `Tiebreak ruling: <id> | <head> | <disposition>` and
+recorded in the adversary ruling ledger. The steward census lists the requests for the PR's current head
+that no recorded ruling has answered as `unruled_tiebreaks` (edited comments and rulings without a ledger
+row count for nothing; a missing ledger keeps the alert), and `tools/metrics/stall_classifier.py` reports
+one older than 2 hours as `tiebreak_unruled` in the `stalls=` summary line and the lead relay, beside any
+other stall the PR has. Do not push a fix for that id while the request is open; work the other ids.
+
 ## A stalled release build stops itself
 
-The macOS release downloads its locked crates in their own retried step
-(`release_build_guard.py fetch`), then builds offline, bounded at 20 minutes in
+The macOS release takes its locked crates from the same run's GitHub-hosted
+`vendor-crates` job, digest-checked (`release_build_guard.py seed`; it warns and
+falls back to a retried `cargo fetch --locked` only when that archive is
+missing), then builds offline, bounded at 20 minutes in
 its own step. Notarization uploads once and polls `notarytool info <id>`; the
 id is in the job log, the step summary and the `notary-submission-*` artifact.
 On a stall
@@ -137,6 +149,17 @@ so an approval would survive a retarget); the review wait returns only once a
 non-main reviewer path exists (fleet-handbook PR 140, parked).
 `shipyard pr --base release/...` prints this before opening and proceeds
 without `--stacked-on`.
+
+On a base that requires head approval, a branch opened against the
+configured base that carries commits of another open pull request refuses
+(exit 2, nothing created) even when that pull request is approved: opened
+unstacked, the new pull request would hold the other one at admission
+(`carries_unapproved_commits`) until it is approved itself. The refusal offers
+`--stacked-on <n> --base <its head branch>` only when the steward could prove
+that stack (the parent is open, not a draft, in this repository, and its head
+is in the branch's history); otherwise it says why, and the branch drops those
+commits or passes `--not-stacked`. `--not-stacked` never waives a held or
+unapproved carried commit.
 
 `shipyard pr` pushes the branch before it asks `gh pr create` for the PR, so a
 failed creation leaves the branch on the remote and no PR. When `gh pr create`
@@ -1086,7 +1109,12 @@ grammar has one parser, `src/work_claim.rs`, used by the relay and `shipyard
 advance` too. `repair-claim-taken:` comments get the `ghapp` session stamp.
 All issue and pull-request comments written through `ghapp`, including claim
 and repair comments, also carry a hidden `shipyard-identity` marker naming the
-agent, session, host and provider. A stamp failure refuses the write. Agent
+agent, session, host and provider. A stamp failure refuses the write. The
+host comes from the system; the wrapper reads the session, agent and provider
+from `SHIPYARD_STAMP_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, the `CODEX_*`
+session ids, `SHIPYARD_AGENT_ID` and `SHIPYARD_PROVIDER`, so a test
+that runs it inside an agent session must clear them (`AMBIENT_IDENTITY` in
+`scripts/test_ghapp_wrapper.py`) or it stamps that session instead of its fixture. Agent
 commits receive the same fields in an `Agent-Identity:` trailer from the
 installed commit hook. A claim refusal prints the claimant marker text from
 the comment, labelled unverified (REST timestamps cannot rule out an edit in
@@ -1152,6 +1180,27 @@ below its position as a member, each needing an exact-head APPROVE. It
 cross-checks the `gh-readonly-queue/<base>/pr-<N>-<parent>` ref (the parent commit, matched against the payload `base_sha`) and retries for
 about 30 seconds before failing closed; a group it cannot resolve is never
 reported approved.
+
+`review_verdict_status.evaluate(Request)` is the one decision behind the
+status on a pull request head, extracted from `run` with no change to the
+decision. A `Request` carries only facts: the repository, the head, optional
+pull request numbers and comment event payloads. `evaluate` pins the
+repository policy (`pin_repository_policy`: review on, rebase carry on,
+signers from the base config, an empty guards directory of its own), so no
+caller judges under a host's switches. It binds its own targets
+(`review_targets`): every open pull request whose head is the head, and a
+given pull request only if it is open at that head; no target is
+`NothingToJudge`, an unbound one `TargetsUnresolved`, never `success`. A
+comment payload's HOLD counts only for the repository it names, and a
+payload naming no readable `OWNER/REPO` is refused. The HOLD records outside
+the live comments (the payload, the head's status history, its approvals'
+carry sources) are read only when the decisions do not already refuse the
+head, as before. A merge group is judged by `run_merge_group`, as before, not
+through `evaluate`; the verdict App's identity and the App leg
+(`post_as_app`) are unchanged. `run` calls `evaluate` for every other event;
+a new poster of the status calls it too rather than repeating any of it.
+Tests: `HostCallerParity` (hostile host settings, parity with `run`, and the
+fail-closed paths) and `HoldRecordsStayBound`.
 
 ## An approval counts only for the base it was given against
 
@@ -1266,11 +1315,16 @@ unlanded sibling would land the revert unreviewed.
 
 A merge queue defeats the first-parent rule on its own: it lands a queued
 merge commit by a fast-forward, so a head built on a queued sibling's commit
-that reverts it passes once the queue lands. On a base with a merge queue the
-deciding approval must therefore carry `review-base: <sha>` (the
-`merge_base_commit` of the comparison the reviewer read), and no merge base
-may be newer than it; without the line the carry refuses there. Reviewers on
-Pulp and Vellum must emit it or every carry there needs a new verdict. The
+that reverts it passes once the queue lands. The deciding approval must
+therefore carry `review-base: <sha>` (the `merge_base_commit` of the
+comparison the reviewer read), and no merge base may be newer than it;
+without the line the carry refuses on every base, since a queue turned off
+later leaves no sign. The line counts only in the verdict's signature block,
+below the last `reviewer:` line (beside `session:`, `verdict:`,
+`accept-review-item:` and one-line stamp lines only), exactly once, and must
+be an ancestor of the approved head; quoted text above the signature counts
+for nothing. Reviewers on Pulp and Vellum must write it below `reviewer:`, or
+every carry there needs a new verdict. The
 rebase carry runs the same check, since a refused merge carry falls through
 to it. The fetched tip must be the one the API reports, and an https fetch
 needs a GitHub App token (`ghs_`): run it under `ghapp`. A check that cannot
@@ -1389,6 +1443,12 @@ wait bound, shared with the gate-cost metric; do not add a third copy.
 `fleet-reconcile/attempts.json` in the controller's state dir (the directory
 keeps its original name so earlier ledgers stay readable) records a host
 quarantined after a failed rollback and the tag that failure made terminal.
+A rollout that skips a quarantined host reports verdict `attention` (never
+`verified`) and a `quarantined_hosts` list with each host's tag, reason, since,
+age and `clear_command`; a rollout where every selected host is quarantined
+exits 10. A canary smoke that fails only on GitHub observation errors (EOF,
+timeouts, 5xx) is rerun up to three times with backoff before the canary is
+rolled back.
 Fields written by earlier releases (attempt counts, `last_outcome`, alert
 bookkeeping) are ignored on read and dropped on the next write. A change that leaves the ledger as it was writes
 nothing.
@@ -1616,6 +1676,12 @@ or `reason=probe_failed` and stays sequential. Passes of one owner (one GitHub
 App installation, one REST budget) never overlap, so each reads the budget after
 the previous pass of that owner has spent it. A worker that exits nonzero logs
 `<repo> worker exited rc=<n>`.
+
+The steward ledger (`merge-steward.json`) can be saved by a three-way merge
+of what a pass loaded, what it holds and what is on disk, so passes for
+different repositories keep each other's entries. No command enables it yet,
+and every save is unchanged until the scoped-lock pass ships. See the
+[merge-steward reference](references/merge-steward.md#merging-ledger-saves).
 
 A row dated from its head push (a draft, a head with no check yet) reads the
 head's committer date once: the answer is fixed by the sha, so the pass caches
@@ -7364,7 +7430,8 @@ The steward tick includes a shadow-first `stall_classifier` pass. It reads the
 tick JSON and local ledgers only, reports one row per stalled PR, and adds a
 `stalls=<class>:<count>,...` field to the tick summary. The supported classes are
 quarantine false positives and long quarantines, abandoned or unnoticed HOLDs,
-unowned red CI, HOLD loops, and merged stack bases. Actions default to `shadow`;
+unowned red CI, HOLD loops, merged stack bases, and unruled tiebreaks (`tiebreak_unruled`:
+relay-only, reported beside the PR's own stall and never a repair dispatch). Actions default to `shadow`;
 an explicit `SHIPYARD_STALL_CLASSIFIER_<CLASS>=apply` records a repair dispatch
 locally. The classifier never runs PR code or performs admission, review, queue,
 merge or verdict writes. See `docs/stall-classifier.md`.
@@ -7410,6 +7477,8 @@ removes only records that are stopped or orphaned, or that carry no status.
 
 `shipyard consult --use <name> --prompt ...` asks an OpenAI-compatible endpoint for advisory JSON. A use is on only when `[local_model.uses]` sets it to `shadow`; any other value, including a typo, is off. The endpoint must be a plain `http://` loopback address, so a repository config cannot send prompts off the machine. Every failure abstains with a logged reason, and the answer never gates, merges, retries or posts. Details: `docs/local-model.md`.
 
+Testing it: a fake loopback server must read each whole request before it replies (`read_request` in `src/local_model.rs`); replying after one `read()` can close the connection while the client is still sending, which the client reports as a failed request and abstains. Tests that use `fake_openai_server` give the client `FAKE_SERVER_TIMEOUT` (30 s), not a production-sized timeout, so a stalled CI host does not read as an abstain.
+
 # The failure breaker counts a signatureless step per pull request
 
 An ejection whose failing step names no test and prints no environment signature is counted under `check: step <name>` with the pull request in the breaker key, so a recurring compile or lint break on one pull request trips the count rules. Unrelated pull requests failing the same step never share a key, so the 3-PR rule cannot open on them. An ejection that mixes signed and signatureless steps stays uncounted.
@@ -7440,3 +7509,11 @@ CI's macOS test job `needs` a hosted `release-priority` job that waits (at most
 20 minutes, fail-open) while a Release run is queued or in progress, so PR jobs
 stop taking the self-hosted runners a release is waiting for. Details are in
 `skills/ci/SKILL.md` ("PR macOS jobs yield to a waiting Release").
+
+# Worktree classifier (`src/worktree_reap`)
+
+`worktree_reap::decide` classifies one checkout from facts a caller gathered; it runs no process and reads no repository. Any fact that is missing or malformed (an unreadable remote, a status row that does not parse, a worktree-list record that is truncated or duplicated) keeps the tree `Active`. A landed tree needs only 6 hours idle; orphaned work needs 2 days. A clone is landed only with no unpushed branches, no stash and no borrowers. Nothing removes a tree yet.
+
+# Test-cache `test backtest`
+
+`shipyard test backtest` replays a result store through the trust judge, judging each record against only earlier ones, and counts failed runs the judge would have hidden (`would_skip_failed`). It is a simulation against present-day `origin/main`, pooled across classes, so it reports counts and the 3/n bound (clamped to 1) as advisory and always withholds graduation. Unknown ancestry or a missing protected ref is an error, never "nothing landed". Details: `docs/test-cache.md`.

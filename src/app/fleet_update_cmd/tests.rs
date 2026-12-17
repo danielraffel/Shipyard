@@ -2444,8 +2444,14 @@ fn quarantined_hosts_are_excluded_from_every_rollout() {
             since: chrono::Utc::now(),
         },
     );
-    let skipped = exclude_quarantined(&mut plans, &ledger);
-    assert_eq!(skipped, ["m5"]);
+    let skipped = exclude_quarantined(&mut plans, &ledger, chrono::Utc::now());
+    assert_eq!(
+        skipped
+            .iter()
+            .map(|h| h.host_class.as_str())
+            .collect::<Vec<_>>(),
+        ["m5"]
+    );
     assert_eq!(
         plans
             .iter()
@@ -3534,6 +3540,7 @@ fn pinned_hosts_are_deferred_in_the_fleet_summary() {
         &plans,
         &[],
         &pinned,
+        &[],
         "v0.137.0",
         true,
         &mut output,
@@ -3552,17 +3559,260 @@ fn pinned_hosts_are_deferred_in_the_fleet_summary() {
     assert_eq!(summary["skipped_pinned_hosts"], serde_json::json!(["m3"]));
 }
 
+fn quarantined_host(
+    class: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> fleet_state::QuarantinedHost {
+    fleet_state::QuarantinedHost::new(
+        class,
+        &fleet_state::Quarantine {
+            tag: "v0.136.0".to_owned(),
+            reason: "rollback failed".to_owned(),
+            since: now - chrono::Duration::hours(20 * 24 + 3),
+        },
+        now,
+    )
+}
+
 #[test]
 fn a_rollout_with_every_quarantine_guard_blocks_when_all_hosts_quarantined() {
-    let failure = refuse_fully_quarantined(&[], &[], &["m5studio".to_owned()], &[])
+    let now = chrono::Utc::now();
+    let failure = refuse_fully_quarantined(&[], &[], &[quarantined_host("host-a", now)], &[])
         .expect("nothing applied or confirmed must fail");
     assert_eq!(failure.code, fleet_state::EXIT_FLEET_BLOCKED);
-    assert!(failure.message.contains("m5studio"), "{}", failure.message);
+    assert!(failure.message.contains("host-a"), "{}", failure.message);
+    assert!(failure.message.contains("20d 3h"), "{}", failure.message);
     assert!(
-        failure.message.contains("--clear-host"),
+        failure
+            .message
+            .contains("shipyard runner fleet-update --clear-host host-a"),
         "{}",
         failure.message
     );
+}
+
+#[test]
+fn a_rollout_that_skips_a_quarantined_host_is_attention_not_verified() {
+    let plans = ["host-b"]
+        .iter()
+        .map(|name| host_update_plan(&named_host(name), "v0.137.0").expect("plan"))
+        .collect::<Vec<_>>();
+    let quarantined = vec![quarantined_host("host-a", chrono::Utc::now())];
+    let mut output = Vec::new();
+    apply_plans_with_pins(
+        &plans,
+        &[],
+        &[],
+        &quarantined,
+        "v0.137.0",
+        true,
+        &mut output,
+        &mut TestOps {
+            execute: |_: &HostUpdatePlan| Ok(evidence("0.137.0")),
+            verify: verified_ok,
+            rollback: rolled_back_ok,
+            installed: Some("0.136.0".to_owned()),
+            rollbacks: Vec::new(),
+        },
+    )
+    .expect("the unquarantined host still rolls out");
+    let summary = rollout_receipts(output).last().cloned().expect("summary");
+    assert_eq!(summary["verdict"], "attention");
+    assert_eq!(summary["verified_hosts"], serde_json::json!(["host-b"]));
+    let listed = &summary["quarantined_hosts"][0];
+    assert_eq!(listed["host_class"], "host-a");
+    assert_eq!(listed["tag"], "v0.136.0");
+    assert!(listed["age_seconds"].as_i64().expect("age") > 20 * 86_400);
+    assert_eq!(
+        listed["clear_command"],
+        "shipyard runner fleet-update --clear-host host-a"
+    );
+}
+
+#[test]
+fn a_rollout_with_no_quarantine_still_reports_verified() {
+    let plans = ["host-b"]
+        .iter()
+        .map(|name| host_update_plan(&named_host(name), "v0.137.0").expect("plan"))
+        .collect::<Vec<_>>();
+    let mut output = Vec::new();
+    apply_plans_with_pins(
+        &plans,
+        &[],
+        &[],
+        &[],
+        "v0.137.0",
+        true,
+        &mut output,
+        &mut TestOps {
+            execute: |_: &HostUpdatePlan| Ok(evidence("0.137.0")),
+            verify: verified_ok,
+            rollback: rolled_back_ok,
+            installed: Some("0.136.0".to_owned()),
+            rollbacks: Vec::new(),
+        },
+    )
+    .expect("rolls out");
+    let summary = rollout_receipts(output).last().cloned().expect("summary");
+    assert_eq!(summary["verdict"], "verified");
+    assert_eq!(summary["quarantined_hosts"], serde_json::json!([]));
+}
+
+fn transient_probe(error: &str) -> canary::SmokeOutcome {
+    canary::SmokeOutcome::Failed {
+        probes: vec![canary::SmokeProbe {
+            repo: "o/a".to_owned(),
+            exit_code: Some(1),
+            verdict: Some("error".to_owned()),
+            reason: Some("observation_failed".to_owned()),
+            error: Some(error.to_owned()),
+        }],
+        reason: format!("o/a: {error}"),
+    }
+}
+
+#[test]
+fn only_github_observation_errors_are_transient_smoke_failures() {
+    for error in [
+        "Get \"https://api.github.com/repos/o/a\": unexpected EOF",
+        "context deadline exceeded: request timed out after 107s",
+        "HTTP 502: Bad Gateway",
+        "connection reset by peer",
+    ] {
+        assert!(
+            transient_probe(error).is_transient_observation_failure(),
+            "{error}"
+        );
+    }
+    // Negative controls: a rejected query, a crash, a missing result and a
+    // pass are never retried.
+    assert!(
+        !transient_probe("GraphQL: exceeds the maximum limit of 500,000")
+            .is_transient_observation_failure()
+    );
+    assert!(!transient_probe("HTTP 401: Bad credentials").is_transient_observation_failure());
+    let crashed = canary::judge(
+        &smoke_spec_for(&["o/a"]),
+        "SHIPYARD_CANARY_SMOKE=o/a|2|\nSHIPYARD_CANARY_SMOKE_STDERR=o/a|unexpected EOF\n",
+    );
+    assert!(!crashed.is_transient_observation_failure());
+    assert!(
+        !canary::SmokeOutcome::Failed {
+            probes: Vec::new(),
+            reason: "unexpected EOF".to_owned(),
+        }
+        .is_transient_observation_failure()
+    );
+    assert!(
+        !canary::SmokeOutcome::Passed { probes: Vec::new() }.is_transient_observation_failure()
+    );
+}
+
+/// [`CanaryOps`] that records the pauses a rollout takes.
+struct PausingOps<E, V, R> {
+    inner: CanaryOps<E, V, R>,
+    pauses: Vec<std::time::Duration>,
+}
+
+impl<E, V, R> HostOps for PausingOps<E, V, R>
+where
+    E: FnMut(&HostUpdatePlan) -> Result<HostUpdateEvidence, evidence::PlanPhaseError>,
+    V: FnMut(&HostUpdatePlan, u32) -> verify::HostVerification,
+    R: FnMut(&HostUpdatePlan, Option<&str>) -> rollback::RollbackOutcome,
+{
+    fn installed_version(&mut self, plan: &HostUpdatePlan) -> Option<String> {
+        self.inner.installed_version(plan)
+    }
+    fn execute(
+        &mut self,
+        plan: &HostUpdatePlan,
+    ) -> Result<HostUpdateEvidence, evidence::PlanPhaseError> {
+        self.inner.execute(plan)
+    }
+    fn verify(&mut self, plan: &HostUpdatePlan, daemon_pid: u32) -> verify::HostVerification {
+        self.inner.verify(plan, daemon_pid)
+    }
+    fn canary_smoke(
+        &mut self,
+        plan: &HostUpdatePlan,
+        evidence: &HostUpdateEvidence,
+    ) -> canary::SmokeOutcome {
+        self.inner.canary_smoke(plan, evidence)
+    }
+    fn pause(&mut self, duration: std::time::Duration) {
+        self.pauses.push(duration);
+    }
+    fn rollback(
+        &mut self,
+        plan: &HostUpdatePlan,
+        previous: Option<&str>,
+    ) -> rollback::RollbackOutcome {
+        self.inner.rollback(plan, previous)
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn pausing_ops(
+    smoke: Vec<canary::SmokeOutcome>,
+) -> PausingOps<
+    impl FnMut(&HostUpdatePlan) -> Result<HostUpdateEvidence, evidence::PlanPhaseError>,
+    fn(&HostUpdatePlan, u32) -> verify::HostVerification,
+    fn(&HostUpdatePlan, Option<&str>) -> rollback::RollbackOutcome,
+> {
+    PausingOps {
+        inner: CanaryOps {
+            inner: TestOps {
+                execute: |_: &HostUpdatePlan| Ok(evidence("0.137.0")),
+                verify: verified_ok,
+                rollback: rolled_back_ok,
+                installed: Some("0.136.0".to_owned()),
+                rollbacks: Vec::new(),
+            },
+            smoke,
+            smoked: Vec::new(),
+        },
+        pauses: Vec::new(),
+    }
+}
+
+#[test]
+fn a_transient_canary_smoke_failure_is_retried_before_the_canary_is_rolled_back() {
+    let plans = three_plans();
+    let mut ops = pausing_ops(vec![
+        transient_probe("unexpected EOF"),
+        transient_probe("request timed out"),
+        canary::SmokeOutcome::Passed { probes: Vec::new() },
+    ]);
+    apply_plans(&plans, &[], "v0.137.0", true, &mut Vec::new(), &mut ops)
+        .expect("the smoke passes on the third run");
+    assert_eq!(ops.inner.smoked.len(), 3);
+    assert_eq!(ops.pauses, canary::SMOKE_RETRY_BACKOFF);
+    assert!(ops.inner.inner.rollbacks.is_empty());
+}
+
+#[test]
+fn a_persistent_transient_canary_failure_stops_after_the_bounded_retries() {
+    let plans = three_plans();
+    let mut ops = pausing_ops(vec![
+        transient_probe("unexpected EOF"),
+        transient_probe("unexpected EOF"),
+        transient_probe("unexpected EOF"),
+        transient_probe("unexpected EOF"),
+    ]);
+    apply_plans(&plans, &[], "v0.137.0", true, &mut Vec::new(), &mut ops)
+        .expect_err("three transient failures still fail the rollout");
+    assert_eq!(ops.inner.smoked.len(), 3, "bounded at three runs");
+    assert_eq!(ops.inner.inner.rollbacks.len(), 1);
+}
+
+#[test]
+fn a_real_canary_failure_is_not_retried() {
+    let plans = three_plans();
+    let mut ops = pausing_ops(vec![transient_probe("GraphQL: exceeds the maximum limit")]);
+    apply_plans(&plans, &[], "v0.137.0", true, &mut Vec::new(), &mut ops)
+        .expect_err("a real failure stops the rollout");
+    assert_eq!(ops.inner.smoked.len(), 1);
+    assert!(ops.pauses.is_empty());
 }
 
 #[test]
@@ -3576,14 +3826,28 @@ fn a_rollout_with_every_pin_guard_blocks_when_all_hosts_pinned() {
 
 #[test]
 fn a_rollout_with_every_quarantine_guard_stays_quiet_when_work_remains() {
-    let plans = [host_update_plan(&named_host("m1"), "v0.137.0").expect("plan")];
+    let now = chrono::Utc::now();
+    let plans = [host_update_plan(&named_host("host-b"), "v0.137.0").expect("plan")];
     // Negative controls: the guard must stay quiet for each healthy shape.
-    assert!(refuse_fully_quarantined(&plans, &[], &["m5studio".to_owned()], &[]).is_none());
     assert!(
-        refuse_fully_quarantined(&[], &["m1".to_owned()], &["m5studio".to_owned()], &[]).is_none()
+        refuse_fully_quarantined(&plans, &[], &[quarantined_host("host-a", now)], &[]).is_none()
+    );
+    assert!(
+        refuse_fully_quarantined(
+            &[],
+            &["host-b".to_owned()],
+            &[quarantined_host("host-a", now)],
+            &[]
+        )
+        .is_none()
     );
     assert!(refuse_fully_quarantined(&[], &[], &[], &[]).is_none());
-    let mixed = refuse_fully_quarantined(&[], &[], &["m5studio".to_owned()], &["m3".to_owned()])
-        .expect("quarantine must remain fail-closed when pins are also present");
+    let mixed = refuse_fully_quarantined(
+        &[],
+        &[],
+        &[quarantined_host("host-a", now)],
+        &["host-c".to_owned()],
+    )
+    .expect("quarantine must remain fail-closed when pins are also present");
     assert_eq!(mixed.code, fleet_state::EXIT_FLEET_BLOCKED);
 }

@@ -1483,6 +1483,28 @@ class CarryFromAHeldHead(unittest.TestCase):
         self.assertIn("never carries", message)
 
 
+class HoldRecordsStayBound(unittest.TestCase):
+    """A comment payload's HOLD record is bound to the repository it names:
+    one of another repository never becomes this head's, and one naming no
+    readable repository is refused."""
+
+    H = HEAD
+
+    def setUp(self) -> None:
+        CarryFromAHeldHead.setUp(self)  # type: ignore[arg-type]
+
+    def test_a_malformed_repository_identity_is_refused_not_foreign(self) -> None:
+        # 2271-r2-f1: a payload whose repository cannot be read may be the
+        # only record of a deleted HOLD.
+        for name in ("octo/", "/handbook", "octo/handbook/extra", " octo/handbook",
+                     "octo handbook/x", "octo/hand book"):
+            payload = {"repository": {"full_name": name}, "action": "deleted"}
+            with self.subTest(name=name), self.assertRaises(self.guard.GuardError):
+                self.status.removed_holds(self.guard, REPO, self.H, payload)
+        self.assertEqual(self.status.removed_holds(
+            self.guard, REPO, self.H, {"repository": {"full_name": "other/repo"}}), [])
+
+
 class RollupMemberEdit(unittest.TestCase):
     """A rollup member's approval meets the same GraphQL edit rule."""
 
@@ -1839,6 +1861,149 @@ class MalformedPayloadTable(unittest.TestCase):
             self.assertEqual(self.status.is_login(value), arm.guard.is_login(value), value)
         for value in (HEAD, *BAD_SHAS):
             self.assertEqual(self.status.is_sha40(value), arm.guard.is_api_sha(value), value)
+
+
+class HostCallerParity(unittest.TestCase):
+    """``evaluate`` is the one decision behind the status. A host caller
+    drives it with only a ``Request`` (facts, never policy), under host
+    settings that would loosen it if any reached the decision, and must get
+    what the workflow (``run``) gets on the same answers."""
+
+    install = ReviewVerdictStatus.install
+    case = ReviewVerdictStatus.case
+    calls = ReviewVerdictStatus.calls
+    setUp = ReviewVerdictStatus.setUp
+    permissive_guards = ReviewVerdictStatus.permissive_guards
+    answers = ReviewVerdictStatus.answers
+    comment = ReviewVerdictStatus.comment
+    post = ReviewVerdictStatus.post
+    posted = ReviewVerdictStatus.posted
+    QUEUE_COMMIT = ReviewVerdictStatus.QUEUE_COMMIT
+    PARENT = ReviewVerdictStatus.PARENT
+    queue_event = ReviewVerdictStatus.queue_event
+    comment_event = TamperedVerdicts.comment_event
+    DRIVER = (
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import review_verdict_status as s\n"
+        "try:\n"
+        "    v = s.evaluate(s.Request(**json.loads(sys.argv[2])))\n"
+        "    print(json.dumps({'state': v.state, 'text': v.text}))\n"
+        "except Exception as e:\n"
+        "    if type(e).__name__ not in ('NothingToJudge', 'TargetsUnresolved', 'GuardError'):\n"
+        "        raise\n"
+        "    print(json.dumps({'state': type(e).__name__, 'text': str(e)}))\n")
+
+    def hostile(self) -> dict[str, str]:
+        """Host settings that would each loosen the decision if read."""
+        return {"SHIPYARD_REBASE_CARRY": "0", "SHIPYARD_REVIEW_BEFORE_ARM": "0",
+                "SHIPYARD_SIGNERS_FROM_BASE": "0",
+                "SHIPYARD_GHAPP_GUARDS_DIR": str(self.permissive_guards())}
+
+    def evaluated(self, answers: list[tuple[str, dict[str, Any]]], **request: Any) -> dict[str, str]:
+        (self.root / "calls").unlink(missing_ok=True)
+        fake = self.install(answers)
+        environment = {"PATH": "/usr/bin:/bin", "GHAPP_REAL_GH": str(fake),
+                       "HOME": str(self.root), "TMPDIR": str(self.root), **self.hostile()}
+        result = subprocess.run(
+            [sys.executable, "-c", self.DRIVER, str(self.scripts),
+             json.dumps({"repo": REPO, "head": HEAD, **request})],
+            env=environment, capture_output=True, text=True, check=False,
+            stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout.strip().splitlines()[-1])
+
+    def workflow(self, answers: list[tuple[str, dict[str, Any]]], event_name: str = "issue_comment",
+                 event: dict[str, Any] | None = None) -> dict[str, str]:
+        (self.root / "calls").unlink(missing_ok=True)
+        result = self.post(answers, event_name, event, **self.hostile())
+        calls = self.root / "calls"
+        posted = calls.exists() and "/statuses/" in calls.read_text()
+        return self.posted() if posted else {"stderr": result.stderr}
+
+    def approve(self, signer: str = "pulp-review") -> list[dict[str, Any]]:
+        return [self.comment(f"Reviewed.\nreviewer: {signer}\n{STAMP}\nverdict: APPROVE head:{HEAD}",
+                             "2026-10-12T15:00:00Z")]
+
+    def held_by(self, creator: str) -> list[dict[str, Any]]:
+        return [{"context": "review-verdict", "state": "failure", "creator": {"login": creator},
+                 "description": f"a HOLD naming head {HEAD[:12]} makes it un-approvable"}]
+
+    def test_unbound_review_targets(self) -> None:
+        # The host gives no pull request: evaluate finds #784 on the head
+        # itself and judges it exactly as the workflow does.
+        for trail, state in ((self.approve(), "success"), ([], "pending")):
+            answers = self.answers(trail, SIGNERS)
+            self.assertEqual(self.workflow(answers)["state"], state)
+            self.assertEqual(self.evaluated(answers)["state"], state)
+        # A merge group whose ref does not bind its pull request is refused
+        # before any queue read (merge groups are judged by run_merge_group).
+        event = self.queue_event()
+        event["merge_group"]["head_ref"] = "refs/heads/not-a-queue-ref"
+        answers = self.answers(self.approve(), SIGNERS)
+        self.assertIn("names no queued pull request", self.workflow(answers, "merge_group", event)["stderr"])
+
+    def test_inherited_approval_policy(self) -> None:
+        # The host lists codex-g2h as a signer and turns review and the carry
+        # off; none of it reaches either path.
+        for config in (SIGNERS, None):
+            answers = self.answers(self.approve("codex-g2h"), config)
+            self.assertEqual(self.workflow(answers)["state"], "pending", config)
+            self.assertEqual(self.evaluated(answers)["state"], "pending", config)
+
+    def red(self, answers: list[tuple[str, dict[str, Any]]], label: str) -> None:
+        """Both paths refuse: the workflow posts no success and exits nonzero
+        (its required check is red), and evaluate raises instead of judging."""
+        (self.root / "calls").unlink(missing_ok=True)
+        result = self.post(answers, **self.hostile())
+        self.assertNotEqual(result.returncode, 0, label + ": " + result.stdout)
+        calls = self.root / "calls"
+        statuses = [line for line in calls.read_text().splitlines()
+                    if "/statuses/" in line] if calls.exists() else []
+        self.assertFalse([line for line in statuses if "state=success" in line], label)
+        self.assertEqual(self.evaluated(answers)["state"], "GuardError", label)
+
+    def test_a_history_read_error_makes_the_check_red(self) -> None:
+        # The head's status history may hold a HOLD whose comment is gone, so
+        # a history that cannot be read never reads as "no HOLD".
+        needle = f"/commits/{HEAD}/statuses?"
+        approved = self.answers(self.approve(), SIGNERS)
+        self.assertEqual(self.workflow(approved)["state"], "success", "control")
+        self.assertEqual(self.evaluated(approved)["state"], "success", "control")
+        for label, answer in (("HTTP error", {"error": "gh: HTTP 502"}),
+                              ("not a list", {"pages": [{"message": "x"}]}),
+                              ("malformed row", {"pages": [[{"context": "review-verdict"}]]})):
+            with self.subTest(label):
+                broken = [(n, answer) if n == needle else (n, a) for n, a in approved]
+                self.red(broken, label)
+
+    def test_the_actions_history_holds_on_both_paths(self) -> None:
+        # A failure github-actions[bot] posted for a HOLD holds the head on
+        # the workflow and on evaluate alike.
+        self.history = self.held_by("github-actions[bot]")
+        answers = self.answers(self.approve(), SIGNERS)
+        self.assertEqual(self.workflow(answers)["state"], "failure")
+        self.assertEqual(self.evaluated(answers)["state"], "failure")
+        self.history = []
+        # A HOLD record naming no repository is refused, never read as no HOLD.
+        nameless = self.comment_event("created", HOLD_BODY)
+        self.assertEqual(self.evaluated(self.answers(self.approve(), SIGNERS),
+                                        comment_events=[nameless])["state"], "GuardError")
+
+    def test_unbound_supplemental_hold_records(self) -> None:
+        answers = self.answers(self.approve(), SIGNERS)
+        hold = dict(self.comment_event("created", HOLD_BODY), repository={"full_name": REPO})
+        self.assertEqual(self.evaluated(answers, comment_events=[hold])["state"], "failure")
+        elsewhere = dict(copy.deepcopy(hold), repository={"full_name": "someone/else"})
+        self.assertEqual(self.evaluated(answers, comment_events=[elsewhere])["state"], "success",
+                         "a record of another repository")
+        other_head = dict(self.comment_event("created", HOLD_BODY.replace(HEAD, arm.HOLD_784)),
+                          repository={"full_name": REPO})
+        self.assertEqual(self.evaluated(answers, comment_events=[other_head])["state"], "success",
+                         "a record of another head")
+        nameless = self.comment_event("created", HOLD_BODY)
+        self.assertEqual(self.evaluated(answers, comment_events=[nameless])["state"], "GuardError",
+                         "a record naming no repository is refused, never read as no HOLD")
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import os
 import datetime as dt
 import json
 import tempfile
@@ -32,7 +33,7 @@ class ClassifierTests(unittest.TestCase):
             row(13463, "held", level=2),
             row(1558, "stack_base_merged"),
         ]
-        self.assertEqual(self.kinds(rows), [kind for kind in sc.CLASSES if kind not in ("ownerless", "awaiting_land", "draft_stale")])
+        self.assertEqual(self.kinds(rows), [kind for kind in sc.CLASSES if kind not in ("ownerless", "awaiting_land", "draft_stale", "tiebreak_unruled")])
 
     def test_negative_controls_do_not_fire(self):
         rows = [
@@ -262,6 +263,80 @@ class ClassifierTests(unittest.TestCase):
                 else:
                     os.environ["SHIPYARD_STALL_CLASSIFIER_QUARANTINE_PROBE_FALSE_POSITIVE"] = old
             self.assertEqual(len((state / "repair-dispatches.jsonl").read_text().splitlines()), 1)
+
+    def tiebreak(self, hours, ids=("1156-r3-f1",), **extra):
+        posted = (NOW - dt.timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
+        return row(1156, "held", hours=hours, unruled_tiebreaks=[{"ids": list(ids), "posted_at": posted}], **extra)
+
+    def test_a_tiebreak_unruled_past_two_hours_is_a_stall_with_its_ids_and_wait(self):
+        items = [i for i in sc.classify([self.tiebreak(3, ids=("1191-r1-f1", "1191-r1-f3"))], NOW)
+                 if i["class"] == "tiebreak_unruled"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["tiebreak_ids"], ["1191-r1-f1", "1191-r1-f3"])
+        self.assertEqual(items[0]["age_minutes"], 180)
+        self.assertEqual(items[0]["action"], "route to the adversary")
+
+    def test_a_tiebreak_does_not_hide_an_unowned_required_failure_or_hold(self):
+        """2305-r1-f3: both classes report; the repair dispatch for the red check survives."""
+        red = row(1200, "required_failed:macos", hours=3, unruled_tiebreaks=[
+            {"ids": ["1200-r1-f1"], "posted_at": (NOW - dt.timedelta(hours=3)).isoformat().replace("+00:00", "Z")}])
+        self.assertEqual(sorted(self.kinds([red])), ["red_ci_unowned", "tiebreak_unruled"])
+        # Control: without the tiebreak the red check is classified as before.
+        self.assertEqual(self.kinds([row(1200, "required_failed:macos", hours=3)]), ["red_ci_unowned"])
+
+    def test_a_tiebreak_never_writes_a_repair_dispatch_even_in_apply_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tick, summary, state = Path(tmp, "tick.json"), Path(tmp, "summary.log"), Path(tmp, "state")
+            state.mkdir()
+            tick.write_text(json.dumps({"repos": [{"repo": "Generous-Corp/vellum", "prs": [self.tiebreak(3)]}]}))
+            sent, original = [], sc._notify_tiebreak
+            sc._notify_tiebreak = lambda item: sent.append(item) or True
+            old = os.environ.get("SHIPYARD_STALL_CLASSIFIER_TIEBREAK_UNRULED")
+            os.environ["SHIPYARD_STALL_CLASSIFIER_TIEBREAK_UNRULED"] = "apply"
+            try:
+                sc.run(tick, summary, state, NOW)
+            finally:
+                sc._notify_tiebreak = original
+                if old is None:
+                    os.environ.pop("SHIPYARD_STALL_CLASSIFIER_TIEBREAK_UNRULED", None)
+                else:
+                    os.environ["SHIPYARD_STALL_CLASSIFIER_TIEBREAK_UNRULED"] = old
+            self.assertEqual(len(sent), 1)
+            dispatch = state / "repair-dispatches.jsonl"
+            self.assertNotIn("tiebreak_unruled", dispatch.read_text() if dispatch.exists() else "")
+
+    def test_a_tiebreak_under_two_hours_unreadable_or_absent_is_not_a_stall(self):
+        self.assertNotIn("tiebreak_unruled", self.kinds([self.tiebreak(1.5)]))
+        bad = row(7, "held", unruled_tiebreaks=[{"ids": ["7-r1-f1"], "posted_at": "not a time"}])
+        self.assertNotIn("tiebreak_unruled", self.kinds([bad]))
+        self.assertNotIn("tiebreak_unruled", self.kinds([row(8, "held", hours=5)]))
+
+    def test_the_oldest_request_sets_the_wait_and_a_parked_pr_is_skipped(self):
+        two = row(9, "held", unruled_tiebreaks=[
+            {"ids": ["9-r1-f1"], "posted_at": (NOW - dt.timedelta(hours=3)).isoformat().replace("+00:00", "Z")},
+            {"ids": ["9-r2-f1"], "posted_at": (NOW - dt.timedelta(hours=5)).isoformat().replace("+00:00", "Z")}])
+        item = sc.classify([two], NOW)[0]
+        self.assertEqual((item["age_minutes"], item["tiebreak_ids"]), (300, ["9-r2-f1"]))
+        parked = self.tiebreak(4, labels=[{"name": "PARKED/windows"}])
+        self.assertEqual(sc.classify([parked], NOW), [])
+
+    def test_the_census_line_counts_it_and_the_lead_is_told_once_per_window(self):
+        sent = []
+        original = sc._notify_tiebreak
+        sc._notify_tiebreak = lambda item: sent.append(item) or True
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                tick = root / "tick.json"
+                tick.write_text(json.dumps({"repos": [{"repo": "Generous-Corp/vellum", "prs": [self.tiebreak(3)]}]}))
+                summary = root / "summary.log"
+                sc.run(tick, summary, root / "state", NOW)
+                sc.run(tick, summary, root / "state", NOW + dt.timedelta(minutes=30))
+                self.assertIn("tiebreak_unruled:1", summary.read_text())
+        finally:
+            sc._notify_tiebreak = original
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["tiebreak_ids"], ["1156-r3-f1"])
 
 
 if __name__ == "__main__":

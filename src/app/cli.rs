@@ -1139,6 +1139,15 @@ pub(super) enum Command {
         /// run only after it is retargeted onto the base.
         #[arg(long = "stacked-on", visible_alias = "stack-base", value_name = "PR")]
         stacked_on: Option<u64>,
+        /// This branch deliberately carries commits of another open, approved
+        /// pull request while targeting the configured base. On a base that
+        /// requires head approval, such a branch refuses without it (or
+        /// `--stacked-on <n>`, offered when the steward could prove that
+        /// parent): opened unstacked, its pull request would hold the other
+        /// one at admission until it is approved itself. Unapproved carried
+        /// commits refuse either way.
+        #[arg(long = "not-stacked", conflicts_with = "stacked_on")]
+        not_stacked: bool,
         /// Refuse to open a PR when GitHub withholds a per-file patch needed for review.
         #[arg(long = "refuse-no-patch")]
         refuse_no_patch: bool,
@@ -2425,6 +2434,8 @@ pub(crate) enum TestCommand {
     Record(TestRecordArgs),
     /// Report what each unit's stored results would let a run skip (shadow: nothing is skipped).
     Plan(TestPlanArgs),
+    /// Replay a result store and report how many failures the trust judge would have hidden.
+    Backtest(TestBacktestArgs),
 }
 
 #[derive(Debug, Args)]
@@ -2442,6 +2453,16 @@ pub(crate) struct TestPlanArgs {
     #[arg(long = "unit")]
     pub(crate) only: Vec<String>,
     /// Oldest result a plan may count, in hours.
+    #[arg(long, default_value_t = 24)]
+    pub(crate) max_age_hours: u64,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct TestBacktestArgs {
+    /// Result store directory.
+    #[arg(long)]
+    pub(crate) store: PathBuf,
+    /// Oldest result the judge may count, in hours.
     #[arg(long, default_value_t = 24)]
     pub(crate) max_age_hours: u64,
 }
