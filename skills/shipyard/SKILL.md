@@ -4564,16 +4564,6 @@ and push; dispatching the workflow is not offered.
   `blocked_on` is `ci_billing_blocked:<contexts>` (`actor: owner`, stop), not
   `required_pending`. Do not push, re-run or wait on the reviewer: the owner
   clears the Actions billing limit, then the failed run is re-run.
-- **Unparking.** A parked PR (`PARKED/*`, `shipyard:hold`) carries a comment line
-  `parked-on: <owner>/<repo>#<n>[, ...] [label=<name>]`. When every referenced PR is
-  merged or issue closed, the steward removes the governed label, comments
-  `unparked: ...` and reports `unparked=#<pr>`; a ref closed unmerged gets one
-  `unpark_needs_look=#<pr>` comment and keeps the label. Only an unedited marker
-  from a trusted repository author (`OWNER`, `MEMBER` or `COLLABORATOR`) or the
-  fleet App counts, and the PR author cannot unpark its own head.
-  `owner-decision` is never removed (a later `repaired:` comment reports
-  `owner_decision_maybe_stale=#<pr>`). Write the marker when you park a PR on
-  another PR. See `docs/automated-draining.md`.
 - **Labels.** `owner-decision`, `superseded` and `PARKED/<platform>` PRs are not
   exempt: they should never be queued, so on positive evidence they are
   dequeued like any other. Those three labels and the deliberate holds in
@@ -7297,7 +7287,7 @@ Shipyard telemetry.
 
 ## Pull request size norm
 
-`shipyard pr` counts substantive changed lines against the base, excluding generated files, lockfiles, vendored paths, fixtures, and version files, plus any `[pr.size] exclude_globs` in `.shipyard/config.toml` (configured globs add to the built-in exclusions and never replace them). Over 400 counted lines it warns with the measured first-review HOLD rates and suggests a stack. Over 1,000 counted lines, or over the reviewer packet's 150 changed files, it refuses to open the pull request (exit 2) unless the repository is listed in `[pr.size] exempt_repositories`; a stack slice opened with `--stacked-on` names its parent's head branch as `--base`, so only the slice's own lines count against the same limit. Thresholds come from `[pr.size] warn_threshold` and `refuse_threshold` only; no flag or environment variable bypasses the refusal. The policy comes from the machine-global config and `.shipyard/config.toml` at `origin/<base>`; the branch's own copy and the local overlay are ignored (a differing `[pr.size]` prints a warning). `shipyard pr-size [--base <b>] [--stack-base <pr>]` runs the same check alone. A refusal after `--fold` puts the branch back at its pre-fold commit, and a diff that cannot be counted refuses rather than opening the pull request. The count and the active thresholds are printed in the pull request body. The guard also reports the lines it excludes under base-declared `[review] generated_paths`. See the [PR size policy](../../docs/governance.md#pull-request-size) for declaration and proof rules.
+`shipyard pr` counts substantive changed lines against the base, excluding generated files, lockfiles, vendored paths, fixtures, and version files, plus any `[pr.size] exclude_globs` in `.shipyard/config.toml` (configured globs add to the built-in exclusions and never replace them). Over 400 counted lines it warns with the measured first-review HOLD rates and suggests a stack. Over 1,000 counted lines, or over the reviewer packet's 150 changed files, it refuses to open the pull request (exit 2) unless the repository is listed in `[pr.size] exempt_repositories`; a stack slice opened with `--stacked-on` names its parent's head branch as `--base`, so only the slice's own lines count against the same limit. Thresholds come from `[pr.size] warn_threshold` and `refuse_threshold` only; no flag or environment variable bypasses the refusal. The policy comes from the machine-global config and `.shipyard/config.toml` at `origin/<base>`; the branch's own copy and the local overlay are ignored (a differing `[pr.size]` prints a warning). `shipyard pr-size [--base <b>] [--stack-base <pr>]` runs the same check alone. A refusal after `--fold` puts the branch back at its pre-fold commit, and a diff that cannot be counted refuses rather than opening the pull request. The count and the active thresholds are printed in the pull request body. The guard also reports the lines it excludes under base-declared `[review] generated_paths`, which name one exact `path` or a whole `dir`; an index listed in `[review] generated_index_inputs` may gain new JSON entries without voiding them. See [Generated paths](../../docs/generated-paths.md) for the schema and voiding rules.
 
 The `Verify generated changelog` step of `Test macOS ARM64` checks a changed
 `CHANGELOG.md` against the tag history and the published GitHub releases.

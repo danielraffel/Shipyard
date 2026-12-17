@@ -1,38 +1,25 @@
 //! Release a pull request parked on work that has since landed.
 //!
 //! A pull request carrying `PARKED/<x>`, `shipyard:hold` or `owner-decision`
-//! is skipped on purpose: it stops the repair lanes spending passes on a
-//! blocked head. Nothing used to look again when the blocker cleared, so a
-//! pull request parked on another repository's change sat for hours after
-//! that change merged.
-//!
-//! The parking agent leaves a marker in a pull request comment:
+//! is skipped on purpose, but nothing used to look again when the blocker
+//! cleared. The parking agent leaves a marker in a pull request comment:
 //!
 //! ```text
 //! parked-on: <owner>/<repo>#<n>[, <owner>/<repo>#<n> ...] [label=<name>]
 //! ```
 //!
-//! The newest unedited comment from a trusted repository author or the fleet
-//! App holding a valid marker line wins. A PR author cannot unpark its own
-//! head. `label=` names the label the line governs, `PARKED/*` or
-//! `shipyard:hold`; without it the line governs every such label on the pull
-//! request. A line with any malformed reference, an unknown `label=` or a
-//! reference to the pull request itself is ignored whole.
+//! Only the newest unedited comment from a trusted repository author or the
+//! fleet App holding a valid marker line counts, and a PR author cannot unpark
+//! its own head. `label=` names the governed label (`PARKED/*` or
+//! `shipyard:hold`); without it the line governs every such label. A line with
+//! a malformed reference, an unknown `label=` or a self-reference is ignored.
 //!
-//! Each pass, for a pull request with a skip label, the steward reads its
-//! comments once (and only then). When every referenced item is merged (a
-//! pull request) or closed (an issue), it removes the governed labels and
-//! posts one `unparked:` comment; the pull request re-enters review on its
-//! own. A reference to a pull request closed without merging posts one
-//! comment asking for a human look and keeps the label. An open or unreadable
-//! reference keeps the label.
-//!
-//! `owner-decision` is never removed here: it records the owner's call. When
-//! a `repaired:` comment is newer than the label, the row reports
-//! `owner_decision_maybe_stale=#<pr>` so a lead can check it.
-//!
-//! Referenced states are cached for the pass, so a blocker shared by many
-//! parked pull requests costs one read.
+//! For a pull request with a skip label the steward reads its comments once.
+//! When every reference is merged (a pull request) or closed (an issue) it
+//! removes the governed labels and posts one `unparked:` comment. A reference
+//! closed without merging posts one comment asking for a human look and keeps
+//! the label. `owner-decision` is never removed; a newer `repaired:` comment
+//! reports `owner_decision_maybe_stale=#<pr>` instead.
 
 use std::collections::BTreeMap;
 
