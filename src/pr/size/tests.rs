@@ -615,3 +615,38 @@ fn a_malformed_directory_declaration_exempts_nothing() {
         assert_eq!(count.generated_diagnostic.as_deref(), Some(reason));
     }
 }
+
+const ABSENT: &str = r#"
+[[review.generated_paths]]
+path = "snapshots/absent.json"
+proof_check = "check-c"
+proof_step = "Compare later snapshot"
+proof_inputs = ["tools/verify.py"]
+"#;
+
+#[test]
+fn a_declared_path_absent_at_head_is_skipped_and_reported() {
+    let repo = Repo::new(&format!("{DECLARATIONS}{ABSENT}"), true);
+    repo.modify_declared();
+    repo.assert_excludes_both(0);
+    let count = repo.measure();
+    assert_eq!(count.generated_diagnostic, None);
+    assert_eq!(count.missing_declared, ["snapshots/absent.json"]);
+}
+
+#[test]
+fn a_declared_path_present_but_executable_voids_the_exemption() {
+    let declarations =
+        format!("{DECLARATIONS}{ABSENT}").replace("snapshots/absent.json", "src/notes.txt");
+    let repo = Repo::new(&declarations, true);
+    repo.modify_declared();
+    // The index entry, so later `git add .` runs cannot reset the mode.
+    repo.git(&["update-index", "--chmod=+x", "src/notes.txt"]);
+    repo.git(&["commit", "-qm", "Make notes executable"]);
+    let count = repo.measure();
+    assert_eq!(count.generated_paths, 0);
+    assert_eq!(
+        count.generated_diagnostic.as_deref(),
+        Some("a declared path could not be read or is not a non-executable regular file")
+    );
+}

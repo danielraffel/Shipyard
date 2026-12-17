@@ -30,6 +30,8 @@ pub(super) struct SizeCount {
     generated_paths: usize,
     proof_checks: BTreeSet<String>,
     generated_diagnostic: Option<String>,
+    /// Declared files absent at HEAD, skipped without voiding the others.
+    missing_declared: Vec<String>,
 }
 
 impl SizeCount {
@@ -51,6 +53,13 @@ impl SizeCount {
     pub(super) fn report(&self) {
         if let Some(reason) = &self.generated_diagnostic {
             eprintln!("warning: [review] generated_paths disabled: {reason}");
+        }
+        if !self.missing_declared.is_empty() {
+            eprintln!(
+                "note: [review] generated_paths skipped {} declared paths absent at HEAD: {}",
+                self.missing_declared.len(),
+                self.missing_declared.join(", ")
+            );
         }
         if let Some(summary) = self.generated_summary() {
             eprintln!("{summary}");
@@ -78,7 +87,10 @@ pub(super) fn measure(
     }
     let mut count = SizeCount::default();
     let generated = match declarations.eligible(cwd, base, &spec) {
-        Ok(paths) => paths,
+        Ok((paths, missing)) => {
+            count.missing_declared = missing;
+            paths
+        }
         Err(reason) => {
             count.generated_diagnostic = Some(reason);
             BTreeMap::new()

@@ -57,12 +57,12 @@ impl Declarations {
         cwd: &Path,
         base: &str,
         diff: &str,
-    ) -> Result<BTreeMap<String, &str>, String> {
+    ) -> Result<(BTreeMap<String, &str>, Vec<String>), String> {
         if let Some(reason) = &self.invalid {
             return Err(reason.clone());
         }
         if self.entries.is_empty() {
-            return Ok(BTreeMap::new());
+            return Ok((BTreeMap::new(), Vec::new()));
         }
 
         let changes = changes(cwd, diff).ok_or("could not read changed paths and statuses")?;
@@ -135,21 +135,22 @@ impl Declarations {
             })
             .collect();
         if eligible.is_empty() {
-            return Ok(eligible);
+            return Ok((eligible, Vec::new()));
         }
         // A stack author can declare paths on their own branch. The reviewer
         // accepts declarations only on the repository's default branch.
         if !is_default_branch(cwd, base) {
             return Err("the base is not the verified default branch of origin".into());
         }
-        if !self.declared_files_are_regular(cwd) {
-            return Err(
-                "a declared path is missing or is not a non-executable regular file".into(),
-            );
-        }
+        // A declared file can be absent at HEAD, for example declared ahead of
+        // the change that adds it. It is skipped and reported; the other
+        // declarations still apply.
+        let missing = self
+            .missing_declared_files(cwd)
+            .ok_or("a declared path could not be read or is not a non-executable regular file")?;
         // Only the reviewer can verify the required check and named step at
         // the remote PR head. The size guard also runs before the first push.
-        Ok(eligible)
+        Ok((eligible, missing))
     }
 
     /// The directory declaration that covers `path`, if any.
@@ -162,10 +163,12 @@ impl Declarations {
         })
     }
 
-    fn declared_files_are_regular(&self, cwd: &Path) -> bool {
+    /// Declared files absent at HEAD, or `None` when the tree cannot be read
+    /// or a declared file is present but is not a non-executable regular file.
+    fn missing_declared_files(&self, cwd: &Path) -> Option<Vec<String>> {
         let files: Vec<_> = self.entries.iter().filter(|entry| !entry.dir).collect();
         if files.is_empty() {
-            return true;
+            return Some(Vec::new());
         }
         let output = git_supervised()
             .args([
@@ -178,20 +181,29 @@ impl Declarations {
             ])
             .args(files.iter().map(|entry| &entry.path))
             .current_dir(cwd)
-            .output();
-        output.is_ok_and(|output| {
-            if !output.status.success() {
-                return false;
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let mut present = BTreeSet::new();
+        for record in output.stdout.split(|byte| *byte == 0) {
+            if record.is_empty() {
+                continue;
             }
-            let Some(tree) = output.stdout.strip_suffix(&[0]) else {
-                return false;
-            };
-            let records = tree.split(|byte| *byte == 0);
-            records.clone().count() == files.len()
-                && records
-                    .into_iter()
-                    .all(|record| record.starts_with(b"100644 blob "))
-        })
+            let (mode, path) = std::str::from_utf8(record).ok()?.split_once('\t')?;
+            if !mode.starts_with("100644 blob ") {
+                return None;
+            }
+            present.insert(path);
+        }
+        Some(
+            files
+                .iter()
+                .filter(|entry| !present.contains(entry.path.as_str()))
+                .map(|entry| entry.path.clone())
+                .collect(),
+        )
     }
 }
 
