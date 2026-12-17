@@ -4994,10 +4994,31 @@ that). A wait step inside the PR job cannot fix this, because the job already
 holds the Mac when its first step runs. A shared `concurrency` group cannot
 either: it keeps one running and one pending job per group and cancels the
 older pending one, so it would drop queued PR jobs and could drop a pending
-Release job. The `release-priority` job in `ci.yml` runs on `ubuntu-latest`,
-and `test` needs it, so a new PR job does not ask for a Mac while a Release run
-is queued or in progress. `scripts/release_priority_gate.py` waits at most 20
-minutes, ignores Release runs older than 3 hours, and never fails (API errors
-proceed). PR jobs already queued when the release starts still compete with it
-until they drain. A runner label only Release uses would remove that last race;
-that is a runner change and is the owner's call.
+Release job.
+
+How it is wired in `ci.yml`:
+
+- `ci_matrix.py` splits the CI matrix by event and label. Rows of a pull
+  request whose selector carries `self-hosted` go to
+  `release_pool_matrix_json`; every other row (hosted rows, pushes, manual
+  runs, merge groups) goes to `other_matrix_json`.
+- `test` runs `other_matrix_json` and needs only `resolve-runners`, so those
+  rows never wait. `test-release-pool` runs `release_pool_matrix_json`. Both are
+  named `Test ${{ matrix.name }}` and run the same steps (the shared
+  `.github/actions/ci-test` action), so the required `Test macOS ARM64` check
+  name is unchanged. The matrices are disjoint, so one job reports each name.
+- `release-priority` runs on `ubuntu-latest`, only when a pool row exists, and
+  `test-release-pool` needs it. The job is `continue-on-error` and the pool job
+  runs on `!cancelled()`, so a checkout failure, a timeout or a script error
+  never skips or fails the Mac test.
+- `scripts/release_priority_gate.py` holds only for demand it can see: a job in
+  the latest attempt of a queued or running Release run that is still `queued`
+  and asks for labels overlapping a pool row. A Release in a hosted-only stage
+  holds nothing. A job queued more than 3 hours (its `started_at`, else
+  `created_at`) is treated as abandoned. One monotonic 20-minute deadline covers
+  every API read and sleep; no request starts after it, and each request's
+  timeout is capped by what is left. Any error fails open.
+
+PR jobs already queued when the release starts still compete with it until they
+drain. A runner label only Release uses would remove that last race; that is a
+runner change and is the owner's call.

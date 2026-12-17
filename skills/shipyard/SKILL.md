@@ -7505,9 +7505,12 @@ does not create a recurring launchd failure.
 
 ## Release priority on the local Macs
 
-CI's macOS test job `needs` a hosted `release-priority` job that waits (at most
-20 minutes, fail-open) while a Release run is queued or in progress, so PR jobs
-stop taking the self-hosted runners a release is waiting for. Details are in
+CI splits its test matrix. Pull request rows that target a self-hosted runner run
+in `test-release-pool`, which `needs` an advisory hosted `release-priority` job;
+every other row runs in `test` and never waits. The job waits (at most 20
+minutes, fail-open) while the current attempt of a Release run has a Mac job
+still queued, so new PR jobs stop taking the runners a release is waiting for.
+A failed or skipped gate never skips the test. Details are in
 `skills/ci/SKILL.md` ("PR macOS jobs yield to a waiting Release").
 
 # Worktree classifier (`src/worktree_reap`)
