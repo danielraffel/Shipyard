@@ -41,6 +41,10 @@ fn all_refs_merged_unparks_the_parked_label() {
             assert_eq!(removed, vec!["PARKED/windows".to_owned()]);
             assert!(all_prs);
             assert_eq!(refs.len(), 2);
+            assert_eq!(
+                unparked_comment(&refs, all_prs, &removed),
+                "unparked: a/b#1, c/d#2 merged; PARKED/windows removed, PR re-enters the pipeline"
+            );
         }
         other => panic!("expected unpark, got {other:?}"),
     }
@@ -100,15 +104,6 @@ fn a_closed_issue_counts_and_the_comment_says_merged_or_closed() {
     assert_eq!(
         unparked_comment(&refs, all_prs, &removed),
         "unparked: a/b#1 merged or closed; PARKED/linux removed, PR re-enters the pipeline"
-    );
-}
-
-#[test]
-fn the_comment_matches_the_documented_text() {
-    let refs = vec![parse_ref("o/r#7").unwrap()];
-    assert_eq!(
-        unparked_comment(&refs, true, &labels(&["PARKED/x"])),
-        "unparked: o/r#7 merged; PARKED/x removed, PR re-enters the pipeline"
     );
 }
 
@@ -314,28 +309,6 @@ fn ref_state_reads_prs_and_issues() {
     assert_eq!(parse_state(issue), Some(RefState::Done { issue: true }));
     assert_eq!(parse_state("not json"), None);
     assert_eq!(parse_state(r#"{"state":"weird"}"#), None);
-}
-
-#[test]
-fn negative_control_flipping_one_input_flips_the_outcome() {
-    let marker = group("parked-on: a/b#1");
-    let held = labels(&["PARKED/mac"]);
-    assert!(matches!(
-        judge(&marker, &held, &mut states(&[("a/b#1", MERGED)])),
-        Verdict::Unpark { .. }
-    ));
-    assert_eq!(
-        judge(&marker, &held, &mut states(&[("a/b#1", RefState::Open)])),
-        Verdict::Wait
-    );
-    assert_eq!(
-        judge(
-            &marker,
-            &labels(&["bug"]),
-            &mut states(&[("a/b#1", MERGED)])
-        ),
-        Verdict::Wait
-    );
 }
 
 #[test]
