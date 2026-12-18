@@ -28,6 +28,7 @@ pub(super) struct SizeCount {
     pub(super) lines: usize,
     generated_lines: usize,
     generated_paths: usize,
+    counted_generated_exclusions: Vec<String>,
     proof_checks: BTreeSet<String>,
     generated_diagnostic: Option<String>,
     /// Refused or skipped declarations; the others still apply.
@@ -59,6 +60,12 @@ impl SizeCount {
         }
         if let Some(summary) = self.generated_summary() {
             eprintln!("{summary}");
+        }
+        for path in &self.counted_generated_exclusions {
+            eprintln!(
+                "Counted {} (generated directory exclusion)",
+                path.escape_debug()
+            );
         }
     }
 }
@@ -118,6 +125,9 @@ pub(super) fn measure(
             count.proof_checks.insert(proof.escape_debug().to_string());
         } else {
             count.lines = count.lines.saturating_add(lines);
+            if declarations.excludes(&path) {
+                count.counted_generated_exclusions.push(path.into_owned());
+            }
         }
     }
     Ok(count)

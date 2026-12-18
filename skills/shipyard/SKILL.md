@@ -185,6 +185,11 @@ counts and limits, and `size_check_complete` says whether they were verified.
 Compare counts exclude context and diff headers. The check covers only the
 line and file limits; it does not measure diff or per-file byte size.
 
+Use `exclude` on a base-declared generated directory to keep hand-written
+companion files in the size count and review. A regular file that matches the
+pattern can be added beside generated output without voiding the exemption.
+See [the generated paths schema](https://github.com/danielraffel/Shipyard/blob/main/docs/generated-paths.md).
+
 ## PR stacking and admission
 
 `shipyard pr` requires `--stacked-on <n>` for a non-default base that is not

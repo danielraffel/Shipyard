@@ -1,16 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use crate::head_approval::glob_match;
 use crate::supervised::git_supervised;
 
 const CONFIG_PATH: &str = ".shipyard/config.toml";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Declaration {
-    /// An exact file (`path`) or, when `dir` is true, every file beneath an
-    /// exact directory (`dir`).
     path: String,
     dir: bool,
+    exclude: Vec<String>,
     proof_check: String,
     proof_inputs: Vec<String>,
 }
@@ -118,10 +118,8 @@ impl Declarations {
                 return Err("the branch changes a proof input".into());
             }
             if change.added {
-                // A regular file added at a declared path or beneath a declared
-                // directory is output the proof step verifies. No proof input
-                // other than a JSON index can sit in a declared directory.
-                let covered = change.regular && self.entry_for(&change.path).is_some();
+                // Excluded regular files stay counted without shadowing any proof.
+                let covered = change.regular && self.covering_entry(&change.path).is_some();
                 if !covered && directories.iter().any(|dir| related(dir, directory(&path))) {
                     return Err("the branch adds a file near a declared path or proof input".into());
                 }
@@ -134,7 +132,10 @@ impl Declarations {
                 change.regular && !proof_inputs.contains(&change.path.to_ascii_lowercase())
             })
             .filter_map(|change| {
-                let entry = self.entry_for(&change.path)?;
+                let entry = self.covering_entry(&change.path)?;
+                if entry.excludes(&change.path) {
+                    return None;
+                }
                 Some((change.path.clone(), entry.proof_check.as_str()))
             })
             .collect();
@@ -157,8 +158,12 @@ impl Declarations {
         Ok((eligible, notes))
     }
 
-    /// The entry that declares `path` exactly or covers it with a directory.
-    fn entry_for(&self, path: &str) -> Option<&Declaration> {
+    pub(super) fn excludes(&self, path: &str) -> bool {
+        self.covering_entry(path)
+            .is_some_and(|entry| entry.excludes(path))
+    }
+
+    fn covering_entry(&self, path: &str) -> Option<&Declaration> {
         self.entries.iter().find(|entry| {
             if entry.dir {
                 inside(path, &entry.path)
@@ -215,6 +220,16 @@ impl Declarations {
     }
 }
 
+impl Declaration {
+    fn excludes(&self, path: &str) -> bool {
+        relative_to(path, &self.path).is_some_and(|relative| {
+            self.exclude
+                .iter()
+                .any(|pattern| glob_match(pattern, relative))
+        })
+    }
+}
+
 fn parse_entry(entry: &toml::Value) -> Result<Declaration, String> {
     let table = entry.as_table().ok_or("must be a table")?;
     let required_string = |key| {
@@ -236,9 +251,30 @@ fn parse_entry(entry: &toml::Value) -> Result<Declaration, String> {
         .and_then(toml::Value::as_array)
         .filter(|inputs| !inputs.is_empty())
         .ok_or("requires a non-empty proof_inputs array")?;
-    if table.len() != 4 {
+    let exclude = table.get("exclude");
+    if exclude.is_some() && !dir {
+        return Err("only dir entries accept exclude".into());
+    }
+    if table.len() != 4 + usize::from(exclude.is_some()) {
         return Err("has an unknown key".into());
     }
+    let exclude = match exclude {
+        Some(value) => value
+            .as_array()
+            .and_then(|patterns| {
+                patterns
+                    .iter()
+                    .map(|pattern| {
+                        pattern
+                            .as_str()
+                            .filter(|pattern| exclude_glob(pattern))
+                            .map(str::to_owned)
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or("requires an array of directory-relative exclude patterns")?,
+        None => Vec::new(),
+    };
     if !exact_path(path) {
         return Err("requires an exact repository-relative path".into());
     }
@@ -255,6 +291,7 @@ fn parse_entry(entry: &toml::Value) -> Result<Declaration, String> {
     Ok(Declaration {
         path: path.to_owned(),
         dir,
+        exclude,
         proof_check: proof_check.to_owned(),
         proof_inputs: inputs.into_iter().map(str::to_owned).collect(),
     })
@@ -295,9 +332,8 @@ fn parse_index_inputs(
 }
 
 /// Refuse entries that conflict: two entries for the same path, a directory
-/// inside another declared directory, a file inside a declared directory, and
-/// a directory that holds a proof input other than an index input. Both sides
-/// of a conflict are refused.
+/// inside another declared directory, or a file inside a declared directory.
+/// Refuse a directory that excludes a proof input or holds a non-index input.
 fn refuse_conflicts(
     entries: Vec<Declaration>,
     index_inputs: &BTreeSet<String>,
@@ -311,7 +347,6 @@ fn refuse_conflicts(
         .iter()
         .flat_map(|entry| entry.proof_inputs.iter())
         .map(|input| input.to_ascii_lowercase())
-        .filter(|input| !index_inputs.contains(input))
         .collect();
     let mut drop = BTreeSet::new();
     for (i, entry) in entries.iter().enumerate() {
@@ -323,7 +358,25 @@ fn refuse_conflicts(
                 drop.extend([i, j]);
             }
         }
-        if entry.dir && inputs.iter().any(|input| inside(input, &lower[i])) {
+        if !entry.dir {
+            continue;
+        }
+        let patterns: Vec<_> = entry
+            .exclude
+            .iter()
+            .map(|pattern| pattern.to_ascii_lowercase())
+            .collect();
+        if inputs.iter().any(|input| {
+            relative_to(input, &lower[i]).is_some_and(|relative| {
+                patterns.iter().any(|pattern| glob_match(pattern, relative))
+            })
+        }) {
+            refused.push(format!("dir {} excludes a proof input", entry.path));
+            drop.insert(i);
+        } else if inputs
+            .iter()
+            .any(|input| !index_inputs.contains(input) && inside(input, &lower[i]))
+        {
             refused.push(format!(
                 "dir {} holds a proof input that is not a generated index input",
                 entry.path
@@ -341,8 +394,11 @@ fn refuse_conflicts(
 
 /// Whether `path` lies beneath directory `dir`.
 fn inside(path: &str, dir: &str) -> bool {
-    path.strip_prefix(dir)
-        .is_some_and(|rest| rest.starts_with('/'))
+    relative_to(path, dir).is_some()
+}
+
+fn relative_to<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+    path.strip_prefix(dir)?.strip_prefix('/')
 }
 
 /// Whether the change to `path` between the merge base and HEAD only inserts
@@ -396,8 +452,20 @@ fn git_stdout(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
 }
 
 fn exact_path(path: &str) -> bool {
+    relative_path(path) && !path.contains(['*', '?'])
+}
+
+fn exclude_glob(pattern: &str) -> bool {
+    relative_path(pattern)
+        && !matches!(pattern.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..])
+        && pattern
+            .split('/')
+            .all(|part| part == "**" || !part.contains("**"))
+}
+
+fn relative_path(path: &str) -> bool {
     path.is_ascii()
-        && !path.contains(['\\', '*', '?', '[', ']', '\0'])
+        && !path.contains(['\\', '[', ']', '\0'])
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
