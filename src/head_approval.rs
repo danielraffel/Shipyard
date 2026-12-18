@@ -111,6 +111,7 @@ mod blocker;
 pub mod guard;
 pub mod mirror;
 mod rebase;
+pub mod review_base;
 pub mod trusted_signal;
 
 pub use base_change::BaseChange;
@@ -3399,34 +3400,52 @@ fn with_carry(run_gh: RunGh<'_>, input: &CarryInput<'_>, gate: HeadGate) -> Head
         return gate;
     }
     let excluded = input.policy.carry_excluded_paths();
-    let rebase =
-        match merge_only_carry_record(run_gh, input.repo, input.pr, &from, input.head, &excluded) {
-            Ok(carry) => {
-                if !input.policy.dry_run {
-                    rebase::log_merge_carry(
-                        input.repo,
-                        input.pr,
-                        &from,
-                        input.head,
-                        &carry,
-                        approval.comment_id(),
-                    );
-                }
-                false
+    // The base the deciding approval's review was shown; a review object
+    // records none, and then nothing carries.
+    let reviewed_base = review_base::comment_review_base(input.comments, approval.comment_id());
+    let rebase = match merge_only_carry_record(
+        run_gh,
+        input.repo,
+        input.pr,
+        &from,
+        input.head,
+        &excluded,
+        reviewed_base.as_deref(),
+    ) {
+        Ok(carry) => {
+            if !input.policy.dry_run {
+                rebase::log_merge_carry(
+                    input.repo,
+                    input.pr,
+                    &from,
+                    input.head,
+                    &carry,
+                    approval.comment_id(),
+                );
             }
-            Err(_) if input.policy.rebase_carry || host_rebase_carry() => {
-                match rebase_carry(run_gh, input.repo, input.pr, &from, input.head, &excluded) {
-                    Ok(record) => {
-                        if !input.policy.dry_run {
-                            rebase::log_carry(input.repo, input.pr, &from, input.head, &record);
-                        }
-                        true
+            false
+        }
+        Err(_) if input.policy.rebase_carry || host_rebase_carry() => {
+            match rebase_carry(
+                run_gh,
+                input.repo,
+                input.pr,
+                &from,
+                input.head,
+                &excluded,
+                reviewed_base.as_deref(),
+            ) {
+                Ok(record) => {
+                    if !input.policy.dry_run {
+                        rebase::log_carry(input.repo, input.pr, &from, input.head, &record);
                     }
-                    Err(_) => return gate,
+                    true
                 }
+                Err(_) => return gate,
             }
-            Err(_) => return gate,
-        };
+        }
+        Err(_) => return gate,
+    };
     HeadGate::Approved {
         approval: Approval::Carried {
             from_head: from,
@@ -3651,7 +3670,9 @@ fn rename_source_moved(
 /// Every merged parent, and every merge base of `from` and the newest merged
 /// parent, must also lie on the base branch's first-parent history, read from
 /// the base branch's tip in a local git mirror
-/// ([`mirror::merge_base_refusal`]); a check that cannot run refuses.
+/// ([`mirror::merge_base_refusal`]), and no merge base may be newer than
+/// `reviewed_base`, the base the approval's review was shown; a check that
+/// cannot run, or an approval that recorded no review base, refuses.
 ///
 /// # Errors
 ///
@@ -3662,12 +3683,13 @@ pub fn merge_only_carry(
     pr: u64,
     from: &str,
     to: &str,
+    reviewed_base: Option<&str>,
 ) -> Result<(), String> {
     let excluded: Vec<String> = DEFAULT_CARRY_EXCLUDED_PATHS
         .iter()
         .map(|path| (*path).to_owned())
         .collect();
-    merge_only_carry_record(run_gh, repo, pr, from, to, &excluded).map(|_| ())
+    merge_only_carry_record(run_gh, repo, pr, from, to, &excluded, reviewed_base).map(|_| ())
 }
 
 /// What a merge-only carry checked, for the carry log.
@@ -3698,6 +3720,7 @@ pub fn merge_only_carry_record(
     from: &str,
     to: &str,
     excluded: &[String],
+    reviewed_base: Option<&str>,
 ) -> Result<MergeCarry, String> {
     let base = run_gh(&[
         "api".to_owned(),
@@ -3787,10 +3810,16 @@ pub fn merge_only_carry_record(
     // Last, since it fetches: every merged parent and every merge base must be
     // on the base branch's first-parent history, read from its tip
     // ([`mirror::merge_base_refusal`]).
-    if let Some(newest) = newest_merged.as_deref()
-        && let Some(why) = mirror::merge_base_refusal(repo, &base, from, &merged_parents, newest)
-    {
-        return Err(why);
+    if let Some(newest) = newest_merged.as_deref() {
+        first_parent_refusal(
+            run_gh,
+            repo,
+            &base,
+            from,
+            &merged_parents,
+            newest,
+            reviewed_base,
+        )?;
     }
     Ok(MergeCarry {
         merges,
@@ -3798,6 +3827,40 @@ pub fn merge_only_carry_record(
         new_base: base_after,
         files: before.len(),
     })
+}
+
+/// Why the carry is off the base's first-parent history or past the review
+/// base ([`mirror::merge_base_refusal`]), read against the base tip GitHub
+/// reports.
+fn first_parent_refusal(
+    run_gh: RunGh<'_>,
+    repo: &str,
+    base: &str,
+    from: &str,
+    merged_parents: &[String],
+    newest: &str,
+    reviewed_base: Option<&str>,
+) -> Result<(), String> {
+    // The fetched base tip must be the one GitHub reports.
+    let api_tip = run_gh(&[
+        "api".to_owned(),
+        format!("repos/{repo}/git/ref/heads/{base}"),
+        "--jq".to_owned(),
+        ".object.sha".to_owned(),
+    ])
+    .map_err(|why| {
+        format!("its merge base cannot be checked (cannot read the tip of {base}: {why})")
+    })?;
+    mirror::merge_base_refusal(
+        repo,
+        base,
+        from,
+        merged_parents,
+        newest,
+        reviewed_base,
+        &api_tip,
+    )
+    .map_or(Ok(()), Err)
 }
 
 /// Why the files the pull request changes at `to` are not the ones, with

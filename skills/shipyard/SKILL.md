@@ -1356,9 +1356,13 @@ verdict id and both merge bases. Read-only evaluations (`dry_run`: the
 
 The Rust twin, `head_approval::mirror::merge_base_refusal`, matches the guard's
 base-tip anchor and mirror hardening: it reads the base tip's first-parent
-history, with the same pins, steering files and exact config keys. It does not
-yet read or require a review base, so on a merge-queue base a Rust carry rests
-on the first-parent checks alone until that lands.
+history, with the same pins, steering files and exact config keys. It also
+requires the fetched tip to be the one the API reports, and reads the review
+base from the deciding APPROVE comment's signature block
+(`head_approval::review_base`) under the guard's rules: none recorded, one off
+the first-parent history, one that is not an ancestor of the approved head, or
+a merge base newer than it refuses the carry. Its rebase carry runs the same
+check on the approved head and the new merge base, as the guard's does.
 
 ## A required check bound to Actions is not bound to a workflow
 

@@ -1605,15 +1605,17 @@ fn a_reports_gate_read_writes_no_carry_log() {
         "timelineItems": {"pageInfo": {"hasPreviousPage": false}, "nodes": []}}}}});
     let ledger = StewardLedger::default();
     let (gate, blocker, _) = crate::head_approval::with_guards_dir(guards.path(), || {
-        crate::head_approval::with_host_review_default(true, || {
-            crate::app::merge_steward_cmd::pr_mutations::report_gate_with(
-                &run_gh,
-                &observation,
-                &pr,
-                &policy,
-                &queue,
-                &ledger,
-            )
+        history.mirrored(|| {
+            crate::head_approval::with_host_review_default(true, || {
+                crate::app::merge_steward_cmd::pr_mutations::report_gate_with(
+                    &run_gh,
+                    &observation,
+                    &pr,
+                    &policy,
+                    &queue,
+                    &ledger,
+                )
+            })
         })
     })
     .expect("gate");
@@ -1625,16 +1627,18 @@ fn a_reports_gate_read_writes_no_carry_log() {
         "a report wrote a carry"
     );
     crate::head_approval::with_guards_dir(guards.path(), || {
-        crate::head_approval::with_host_review_default(true, || {
-            crate::app::merge_steward_cmd::pr_mutations::evaluate_head_gate_with(
-                &run_gh,
-                &observation,
-                &pr,
-                &head,
-                &policy,
-                &queue,
-                &ledger,
-            )
+        history.mirrored(|| {
+            crate::head_approval::with_host_review_default(true, || {
+                crate::app::merge_steward_cmd::pr_mutations::evaluate_head_gate_with(
+                    &run_gh,
+                    &observation,
+                    &pr,
+                    &head,
+                    &policy,
+                    &queue,
+                    &ledger,
+                )
+            })
         })
     })
     .expect("gate");
@@ -2529,15 +2533,17 @@ fn the_gate_restores_verified_hold_time_and_accepts_legacy_ledger_rows() {
         "timelineItems": {"pageInfo": {"hasPreviousPage": false}, "nodes": []}}}}});
     let gate = |ledger: &StewardLedger| {
         crate::head_approval::with_guards_dir(guards.path(), || {
-            crate::head_approval::with_host_review_default(true, || {
-                crate::app::merge_steward_cmd::pr_mutations::report_gate_with(
-                    &run_gh,
-                    &observation,
-                    &pr,
-                    &policy,
-                    &queue,
-                    ledger,
-                )
+            history.mirrored(|| {
+                crate::head_approval::with_host_review_default(true, || {
+                    crate::app::merge_steward_cmd::pr_mutations::report_gate_with(
+                        &run_gh,
+                        &observation,
+                        &pr,
+                        &policy,
+                        &queue,
+                        ledger,
+                    )
+                })
             })
         })
         .expect("gate")
