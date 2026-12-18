@@ -115,7 +115,7 @@ elif [ "${SHIPYARD_STEWARD_LAUNCHER:-on}" != off ] && [ ! -e "$launcher_record" 
 fi
 # Config-only sparse clones live on the internal disk: a launchd job that opens
 # a path on /Volumes blocks in the kernel waiting on an invisible privacy prompt.
-clones="$HOME/.local/share/shipyard-steward"
+clones="${SHIPYARD_STEWARD_CLONES_DIR:-$HOME/.local/share/shipyard-steward}"
 # Evidence retention: per-tick JSON stays live for SHIPYARD_STEWARD_LIVE_DAYS
 # days (default 3), then is bundled by UTC day. Bundled ticks stay for
 # SHIPYARD_STEWARD_ARCHIVE_RETENTION_DAYS days (default 180). Archive problems
@@ -309,15 +309,16 @@ steward_one() {
 # repos are visited one after another and a tick lasts as long as all its
 # passes together (the parallel opt-in below changes only the dispatch). Repos that land work are visited on every tick; the repos listed
 # in fleet-repos-cold.txt (one per line, same form as fleet-repos.txt, which
-# stays the list of what is admitted and reviewed) are visited only when
-# SHIPYARD_STEWARD_COLD_INTERVAL_S (default 1200) have passed since their last
-# visit, at most SHIPYARD_STEWARD_COLD_PER_TICK (default 2) per tick, most
-# overdue first. Each repo still runs in exactly this one loop. Without the
+# stays the list of what is admitted and reviewed) are due after a wake or
+# when SHIPYARD_STEWARD_COLD_INTERVAL_S (default 1200) have passed since their
+# last visit. Wakes rank first within the SHIPYARD_STEWARD_COLD_PER_TICK cap
+# (default 2). Each group is ordered by oldest visit first. Without the
 # file, or with SHIPYARD_STEWARD_COLD=off, every repo is visited every tick.
 cold_file="${SHIPYARD_STEWARD_COLD_FILE:-$clones/fleet-repos-cold.txt}"
 cold_interval="${SHIPYARD_STEWARD_COLD_INTERVAL_S:-1200}"
 cold_per_tick="${SHIPYARD_STEWARD_COLD_PER_TICK:-2}"
 cold_state="$clones/cold-visits"
+cold_wake="$clones/cold-wake"
 case "$cold_interval" in ''|*[!0-9]*) cold_interval=1200 ;; esac
 case "$cold_per_tick" in ''|*[!0-9]*) cold_per_tick=2 ;; esac
 now_epoch=$(date +%s)
@@ -327,23 +328,33 @@ cold_total=0
 for repo in "${repos[@]}"; do
   if [ "${SHIPYARD_STEWARD_COLD:-on}" != off ] && [ -f "$cold_file" ] && grep -qxF -- "$repo" "$cold_file" 2>/dev/null; then
     cold_total=$((cold_total + 1))
-    last=$(cat "$cold_state/${repo//\//_}" 2>/dev/null || echo 0)
+    repo_key="${repo//\//_}"
+    visit="$cold_state/$repo_key"
+    wake="$cold_wake/$repo_key"
+    last=$(cat "$visit" 2>/dev/null || echo 0)
     case "$last" in ''|*[!0-9]*) last=0 ;; esac
-    if [ $((now_epoch - last)) -ge "$cold_interval" ]; then
-      due_lines+=("$last $repo")
+    # The system Bash can miss a wake within the same second as a visit.
+    if [ -f "$wake" ] && { [ ! -e "$visit" ] || [ -n "$(find "$wake" -newer "$visit" -print)" ]; }; then
+      due_lines+=("0 $last $repo")
+    elif [ $((now_epoch - last)) -ge "$cold_interval" ]; then
+      due_lines+=("1 $last $repo")
     fi
   else
     hot_repos+=("$repo")
   fi
 done
 cold_visit=()
+cold_woken=0
 if [ "${#due_lines[@]}" -gt 0 ]; then
-  while IFS= read -r line; do
-    cold_visit+=("${line#* }")
-  done < <(printf '%s\n' "${due_lines[@]}" | sort -n | head -n "$cold_per_tick")
+  while IFS=' ' read -r rank last repo; do
+    cold_visit+=("$repo")
+    if [ "$rank" = 0 ]; then
+      cold_woken=$((cold_woken + 1))
+    fi
+  done < <(printf '%s\n' "${due_lines[@]}" | sort -k1,1n -k2,2n | head -n "$cold_per_tick")
 fi
 if [ "$cold_total" -gt 0 ]; then
-  echo "$stamp cadence hot=${#hot_repos[@]} cold_visited=${#cold_visit[@]} cold_deferred=$((cold_total - ${#cold_visit[@]}))" >> "$log_dir/summary.log"
+  echo "$stamp cadence hot=${#hot_repos[@]} cold_visited=${#cold_visit[@]} cold_deferred=$((cold_total - ${#cold_visit[@]})) cold_woken=$cold_woken" >> "$log_dir/summary.log"
 fi
 
 # Parallel passes (default off): SHIPYARD_STEWARD_PARALLEL=1 runs up to

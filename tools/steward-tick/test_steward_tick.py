@@ -10,6 +10,7 @@ from pathlib import Path
 
 
 SCRIPT = Path(__file__).with_name("shipyard-steward-tick.sh")
+REQUEST_WAKE = SCRIPT.with_name("request-cold-wake.sh")
 
 
 class StewardTickArchiveTests(unittest.TestCase):
@@ -33,6 +34,7 @@ class StewardTickArchiveTests(unittest.TestCase):
         for path in local.iterdir():
             path.chmod(0o755)
         self.env = os.environ.copy()
+        self.env.pop("SHIPYARD_STEWARD_CLONES_DIR", None)
         self.env.update(
             HOME=str(self.home),
             PATH=f"{local}:/usr/bin:/bin",
@@ -318,7 +320,7 @@ class StewardTickArchiveTests(unittest.TestCase):
         self.assertEqual(self.visited(), ["acme/pulp", "acme/vellum", "acme/c"])
         self.run_tick()
         self.assertEqual(self.visited(), ["acme/pulp", "acme/vellum"])
-        self.assertIn("cadence hot=2 cold_visited=0 cold_deferred=3",
+        self.assertIn("cadence hot=2 cold_visited=0 cold_deferred=3 cold_woken=0",
                       (self.log_dir / "summary.log").read_text())
 
     def test_a_cold_repo_comes_due_again_after_its_interval(self):
@@ -337,6 +339,85 @@ class StewardTickArchiveTests(unittest.TestCase):
         (state / "acme_c").write_text(str(int(time.time()) - 100))
         self.run_tick()
         self.assertEqual(self.visited(), ["acme/pulp", "acme/b", "acme/a"])
+
+    def cold_path(self, directory, name):
+        return self.home / ".local" / "share" / "shipyard-steward" / directory / f"acme_{name}"
+
+    def record_cold_visit(self, name, epoch):
+        visit = self.cold_path("cold-visits", name)
+        visit.parent.mkdir(exist_ok=True)
+        visit.write_text(f"{epoch}\n")
+        os.utime(visit, (epoch, epoch))
+
+    def request_wake(self, *args, **env):
+        return subprocess.run([str(REQUEST_WAKE), *args], env={**self.env, **env},
+                              text=True, capture_output=True)
+
+    def test_woken_cold_repo_is_visited_inside_its_interval(self):
+        self.cadence_fleet([], ["a"])
+        visit_time = int(time.time()) - 100
+        self.record_cold_visit("a", visit_time)
+        result = self.request_wake("acme/a")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        marker = self.cold_path("cold-wake", "a")
+        marker_time = visit_time + 0.5
+        os.utime(marker, (marker_time, marker_time))
+
+        self.assertEqual(self.run_tick().returncode, 0)
+        self.assertEqual(self.visited(), ["acme/a"])
+        self.assertIn("cadence hot=0 cold_visited=1 cold_deferred=0 cold_woken=1",
+                      (self.log_dir / "summary.log").read_text())
+
+        self.assertEqual(self.run_tick().returncode, 0)
+        self.assertEqual(self.visited(), [])
+        self.assertTrue(marker.is_file())
+
+    def test_wake_older_than_the_last_visit_is_ignored(self):
+        self.cadence_fleet([], ["a"])
+        result = self.request_wake("acme/a")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        marker = self.cold_path("cold-wake", "a")
+        now = int(time.time())
+        os.utime(marker, (now - 100, now - 100))
+        self.record_cold_visit("a", now - 50)
+
+        self.assertEqual(self.run_tick().returncode, 0)
+        self.assertEqual(self.visited(), [])
+
+    def test_cold_cap_prefers_wakes_then_the_oldest_visit(self):
+        self.cadence_fleet([], ["a", "b", "c"])
+        now = int(time.time())
+        self.record_cold_visit("a", now - 50)
+        self.record_cold_visit("b", now - 100)
+        self.record_cold_visit("c", now - 5000)
+        for name in ("a", "b"):
+            result = self.request_wake(f"acme/{name}")
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        for expected in ("b", "a", "c"):
+            self.assertEqual(self.run_tick(SHIPYARD_STEWARD_COLD_PER_TICK="1").returncode, 0)
+            self.assertEqual(self.visited(), [f"acme/{expected}"])
+
+    def test_request_wake_rejects_invalid_repository_names(self):
+        invalid = [(), ("acme/a", "extra"), ("",), ("acme",), ("/a",), ("acme/",),
+                   ("acme/a/b",), ("../a",), ("acme/..",), ("acme/a..b",),
+                   ("acme/.",), ("acme/a b",), ("ac_me/a",)]
+        for args in invalid:
+            with self.subTest(args=args):
+                self.assertEqual(self.request_wake(*args).returncode, 2)
+        self.assertFalse(self.cold_path("cold-wake", "a").parent.exists())
+
+    def test_tick_and_request_wake_use_the_same_clones_override(self):
+        self.cadence_fleet([], ["a"])
+        self.record_cold_visit("a", int(time.time()) - 100)
+        clones = self.home / "alternate clones"
+        self.cold_path("cold-visits", "a").parent.parent.rename(clones)
+        env = {"SHIPYARD_STEWARD_CLONES_DIR": str(clones)}
+        result = self.request_wake("acme/a", **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((clones / "cold-wake" / "acme_a").is_file())
+        self.assertEqual(self.run_tick(**env).returncode, 0)
+        self.assertEqual(self.visited(), ["acme/a"])
 
     def test_without_a_cold_list_every_repo_is_visited_every_tick(self):
         self.cadence_fleet(["pulp"], ["a", "b", "c"], cold_listed=False)

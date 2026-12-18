@@ -668,14 +668,23 @@ fleet of thirteen repositories, five of which land work, was visited every
 Listing a repository in `fleet-repos-cold.txt`, next to `fleet-repos.txt`
 (same one-per-line form, `#` comments allowed), makes it a cold repository.
 `fleet-repos.txt` still decides what is admitted and reviewed. Every other
-repository is visited on every tick. A cold repository is visited when
+repository is visited on every tick. A cold repository is due when
 `SHIPYARD_STEWARD_COLD_INTERVAL_S` (default 1200) seconds have passed since its
-last visit, at most `SHIPYARD_STEWARD_COLD_PER_TICK` (default 2) per tick, the
-most overdue first; its last visit is the epoch in
-`cold-visits/<owner>_<repo>` beside the lists. Each tick that has a cold list
-logs `cadence hot=N cold_visited=N cold_deferred=N`. Without the file, or with
-`SHIPYARD_STEWARD_COLD=off`, every repository is visited on every tick. To
-revert, delete `fleet-repos-cold.txt`.
+last visit. The tick records the visit in `cold-visits/<owner>_<repo>`.
+
+Run `tools/steward-tick/request-cold-wake.sh <owner/repo>` when approved work
+is ready. It touches `cold-wake/<owner>_<repo>`. The tick and the script use
+`SHIPYARD_STEWARD_CLONES_DIR` (default `$HOME/.local/share/shipyard-steward`).
+A marker newer than the last visit makes the repository due on the next tick.
+Wake requests take priority over interval visits. Within each group, the
+oldest visits come first. Both groups share the
+`SHIPYARD_STEWARD_COLD_PER_TICK` cap (default 2). The visit stamp consumes
+the wake.
+
+The cadence line logs `hot=N cold_visited=N cold_deferred=N cold_woken=N`.
+`cold_woken` counts wake requests selected within the cap. Without
+`fleet-repos-cold.txt`, or with `SHIPYARD_STEWARD_COLD=off`, every
+repository is visited on every tick.
 
 ## Ejection guards
 
