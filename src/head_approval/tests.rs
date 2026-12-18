@@ -3456,13 +3456,11 @@ fn a_merge_that_only_flips_a_prs_file_mode_needs_a_new_verdict() {
             .starts_with("100755")
     );
     assert!(matches!(history.gate(&head), HeadGate::NotApproved { .. }));
-    assert_eq!(
-        history.refusal(&head),
-        format!(
-            "guard.c at {} does not keep the mode approved at {}",
-            &head[..12],
-            &history.approved[..12]
-        )
+    let why = history.refusal(&head);
+    assert!(why.contains("does not keep the mode approved"), "{why}");
+    assert!(
+        why.contains("the merge-tree rule:") && why.contains("the merge was edited"),
+        "{why}"
     );
     // Control: the honest merge reads the same trees and carries.
     let honest = history.merge(|_| {});
@@ -3477,11 +3475,20 @@ fn a_merge_that_only_flips_a_prs_file_mode_needs_a_new_verdict() {
 #[test]
 fn a_merge_that_adds_a_line_needs_a_new_verdict() {
     let history = History::new(false);
+    history.edit_base_line(50);
     let head = history.merge(|history| {
         let text = history.read("guard.c") + "  backdoor();\n";
         history.write("guard.c", text.as_bytes());
     });
     assert!(matches!(history.gate(&head), HeadGate::NotApproved { .. }));
+    let why = history.refusal(&head);
+    assert!(
+        why.contains("is not the blob approved") && why.contains("the merge was edited"),
+        "{why}"
+    );
+    history
+        .carry_record(&history.merge(|_| {}), &[])
+        .expect("clean merge carries");
 }
 
 #[test]
@@ -3497,10 +3504,18 @@ fn a_file_both_the_pr_and_the_base_changed_needs_a_new_verdict() {
         history.git(&["checkout", &approved, "--", "guard.c"]);
     });
     assert!(matches!(history.gate(&head), HeadGate::NotApproved { .. }));
-    assert_eq!(
-        history.refusal(&head),
-        "guard.c was changed by both the pull request and the base"
+    let why = history.refusal(&head);
+    assert!(
+        why.starts_with("guard.c was changed by both the pull request and the base"),
+        "{why}"
     );
+    assert!(
+        why.contains("the merge-tree rule:") && why.contains("the merge was edited"),
+        "{why}"
+    );
+    history
+        .carry_record(&history.merge(|_| {}), &[])
+        .expect("clean merge carries");
 }
 
 #[test]
@@ -4487,6 +4502,7 @@ fn a_newest_merge_of_an_older_base_commit_needs_a_new_verdict() {
 #[test]
 fn sequential_merges_of_newer_base_commits_carry() {
     let history = History::new(false);
+    history.edit_base_line(50);
     history.merge(|_| {});
     let head = history.merge_again(0);
     let excluded = super::ApprovalPolicy::default().carry_excluded_paths();
@@ -4605,7 +4621,7 @@ fn a_rebase_carry_refuses_a_pull_request_touching_an_excluded_path() {
 
 // ---------------------------------------------------------------------------
 // The merge-only carry's merge base must be on the base's first-parent
-// history (mirror::merge_base_refusal).
+// history (mirror::check_carry).
 // ---------------------------------------------------------------------------
 
 /// The pull request is built on an unlanded sibling that adds the guard line,
@@ -4636,6 +4652,13 @@ fn a_revert_of_a_sibling_that_lands_by_a_merge_commit_does_not_carry() {
     assert!(matches!(history.gate(&head), HeadGate::NotApproved { .. }));
     let refused = history.refusal(&head);
     assert!(refused.contains("first-parent history"), "{refused}");
+
+    history.edit_base_line(50);
+    let refused = history.refusal(&history.merge(|_| {}));
+    assert!(
+        refused.contains("the merge-tree rule:") && refused.contains("first-parent history"),
+        "{refused}"
+    );
 }
 
 /// The honest stacked case pays for the rule: its merge base is the landed
@@ -4651,6 +4674,7 @@ fn a_stacked_pull_request_whose_parent_lands_by_a_merge_commit_does_not_carry() 
 #[test]
 fn a_carry_whose_merge_base_cannot_be_checked_is_refused() {
     let history = History::new(false);
+    history.edit_base_line(50);
     let head = history.merge(|_| {});
     let excluded = super::ApprovalPolicy::default().carry_excluded_paths();
     // Control: the same merge carries.
@@ -4684,10 +4708,19 @@ fn a_carry_whose_merge_base_cannot_be_checked_is_refused() {
     ] {
         let refused = read(remote).expect_err("refused");
         assert!(
-            refused.contains("its merge base cannot be checked") && refused.contains(expected),
+            refused.contains("the merge-tree rule: its merge base cannot be checked")
+                && refused.contains(expected),
             "{refused}"
         );
     }
+    let tip = history.git(&["rev-parse", "main"]);
+    let why =
+        super::mirror::merge_tree(history.dir.path(), &history.approved, &tip, &"f".repeat(40))
+            .expect_err("missing head");
+    assert!(
+        why.contains("cannot read") && why.contains("'s tree"),
+        "{why}"
+    );
 }
 
 /// One way to tamper with a carry mirror, and the refusal it draws.
@@ -4848,6 +4881,10 @@ fn a_criss_cross_with_one_merge_base_off_the_first_parent_history_does_not_carry
         "a lone merge base must be the one on the first-parent history"
     );
     let head = history.merge(|_| {});
+    let newest = history.git(&["rev-parse", "main"]);
+    let why = super::mirror::merge_tree(history.dir.path(), &history.approved, &newest, &head)
+        .expect_err("criss-cross");
+    assert!(why.contains("have 2 merge bases, not one"), "{why}");
     let excluded = super::ApprovalPolicy::default().carry_excluded_paths();
     let refused = history.carry_record(&head, &excluded).expect_err("refused");
     let expected = format!(
@@ -4997,6 +5034,9 @@ fn a_dry_evaluation_judges_carries_without_logging_them() {
     let before = std::fs::read(&log).expect("log");
     let merged = History::new(false);
     let merge_head = merged.merge(|_| {});
+    let overlapping = History::new(false);
+    overlapping.edit_base_line(50);
+    let tree_head = overlapping.merge(|_| {});
     let rebased = History::new(false);
     let rebase_head = rebased.rebase(|history| history.write("more.txt", b"more base\n"), |_| {});
     let evaluate = |history: &History, head: &str, dry_run: bool| {
@@ -5019,7 +5059,11 @@ fn a_dry_evaluation_judges_carries_without_logging_them() {
             })
             .expect("readable")
     };
-    for (history, head) in [(&merged, &merge_head), (&rebased, &rebase_head)] {
+    for (history, head) in [
+        (&merged, &merge_head),
+        (&overlapping, &tree_head),
+        (&rebased, &rebase_head),
+    ] {
         assert!(matches!(
             evaluate(history, head, true),
             HeadGate::Approved {
@@ -5029,15 +5073,31 @@ fn a_dry_evaluation_judges_carries_without_logging_them() {
     }
     assert_eq!(std::fs::read(&log).expect("log"), before);
     evaluate(&merged, &merge_head, false);
+    evaluate(&overlapping, &tree_head, false);
     evaluate(&rebased, &rebase_head, false);
     let rows: Vec<Value> = std::fs::read_to_string(&log)
         .expect("log")
         .lines()
         .map(|line| serde_json::from_str(line).expect("json"))
         .collect();
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 4);
     assert_eq!(rows[1]["kind"], "merge");
-    assert_eq!(rows[2]["kind"], "rebase");
+    assert_eq!(rows[1]["rule"], "blob");
+    assert!(rows[1].get("tree").is_none());
+    assert!(rows[1].get("blob_refusal").is_none());
+    assert_eq!(rows[2]["kind"], "merge");
+    assert_eq!(rows[2]["rule"], "merge-tree");
+    assert_eq!(
+        rows[2]["tree"],
+        overlapping.git(&["rev-parse", &format!("{tree_head}^{{tree}}")])
+    );
+    assert!(
+        rows[2]["blob_refusal"]
+            .as_str()
+            .expect("blob refusal")
+            .contains("is not the blob approved")
+    );
+    assert_eq!(rows[3]["kind"], "rebase");
 }
 
 #[test]
@@ -5847,11 +5907,15 @@ impl History {
 #[test]
 fn a_merge_carry_without_a_review_base_is_refused() {
     let history = History::new(false);
+    history.edit_base_line(50);
     let head = history.merge(|_| {});
     let refused = history
         .carry_reviewed(&head, None, None)
         .expect_err("refused");
-    assert!(refused.contains("records no review base"), "{refused}");
+    assert!(
+        refused.contains("the merge-tree rule:") && refused.contains("records no review base"),
+        "{refused}"
+    );
     // Control: the review base the history recorded carries.
     let base = history.review_base();
     assert_eq!(
@@ -5865,6 +5929,7 @@ fn a_merge_carry_without_a_review_base_is_refused() {
 #[test]
 fn a_review_base_off_the_first_parent_history_or_not_an_ancestor_is_refused() {
     let history = History::new(false);
+    history.edit_base_line(50);
     let head = history.merge(|_| {});
     // The approved head itself is off main's first-parent history.
     let refused = history
@@ -5880,7 +5945,8 @@ fn a_review_base_off_the_first_parent_history_or_not_an_ancestor_is_refused() {
         .carry_reviewed(&head, Some(&tip), None)
         .expect_err("refused");
     assert!(
-        refused.contains("is not an ancestor of the approved head"),
+        refused.contains("the merge-tree rule:")
+            && refused.contains("is not an ancestor of the approved head"),
         "{refused}"
     );
 }
@@ -5908,8 +5974,12 @@ fn a_merge_base_newer_than_the_review_base_is_refused() {
     ]);
     history.git(&["checkout", "-q", "-b", "pr2"]);
     history.git(&["revert", "--no-edit", "-m", "1", "HEAD"]);
+    let pr_text = history
+        .read("guard.c")
+        .replace("line 10\n", "reviewed line\n");
+    history.write("guard.c", pr_text.as_bytes());
     history.write("feature.txt", b"harmless\n");
-    history.git(&["add", "feature.txt"]);
+    history.git(&["add", "feature.txt", "guard.c"]);
     history.git(&["commit", "-qm", "feature"]);
     history.approved = history.git(&["rev-parse", "HEAD"]);
     history.mark_review_base();
@@ -5920,6 +5990,7 @@ fn a_merge_base_newer_than_the_review_base_is_refused() {
     history.write("other.txt", b"after the queue\n");
     history.git(&["add", "other.txt"]);
     history.git(&["commit", "-qm", "base after the queue"]);
+    history.edit_base_line(50);
     let head = history.merge(|_| {});
     assert!(
         !history
@@ -5930,7 +6001,8 @@ fn a_merge_base_newer_than_the_review_base_is_refused() {
         .carry_reviewed(&head, Some(&reviewed), None)
         .expect_err("refused");
     assert!(
-        refused.contains("is newer than the review base"),
+        refused.contains("the merge-tree rule:")
+            && refused.contains("is newer than the review base"),
         "{refused}"
     );
     // Control: a review that was shown Q carries.
@@ -6001,4 +6073,175 @@ fn a_rebase_carry_needs_the_review_base_and_the_first_parent_history() {
         refused.contains("the merge base") && refused.contains("first-parent history"),
         "{refused}"
     );
+}
+
+impl History {
+    fn edit_base_line(&self, line: u32) {
+        self.git(&["checkout", "-q", "main"]);
+        let text = self
+            .read("guard.c")
+            .replace(&format!("line {line}\n"), &format!("base line {line}\n"));
+        self.write("guard.c", text.as_bytes());
+        self.git(&["commit", "-qam", "base edit"]);
+    }
+}
+
+#[test]
+fn merge_tree_carry_refuses_a_new_binary_blob() {
+    let history = History::new(false);
+    history.edit_base_line(50);
+    history
+        .carry_record(&history.merge(|_| {}), &[])
+        .expect("text carries");
+    let binary = history.merge(|h| h.write("guard.c", (h.read("guard.c") + "\0\n").as_bytes()));
+    assert_eq!(
+        history.refusal(&binary),
+        "the pull request changes a binary file (guard.c)"
+    );
+}
+
+#[test]
+fn merge_tree_refuses_conflicts_with_or_without_a_union_attribute() {
+    let history = History::new(false);
+    history.edit_base_line(50);
+    history
+        .carry_record(&history.merge(|_| {}), &[])
+        .expect("disjoint edits carry");
+    history.edit_base_line(10);
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(history.dir.path())
+            .args(args)
+            .output()
+            .expect("git runs")
+    };
+    let tip = history.git(&["rev-parse", "main"]);
+    let conflict = git(&[
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        &history.approved,
+        &tip,
+    ]);
+    assert_eq!(conflict.status.code(), Some(1));
+    let stdout = String::from_utf8(conflict.stdout).expect("tree");
+    let tree = stdout.lines().next().expect("conflict tree");
+    let head = history.git(&[
+        "commit-tree",
+        tree,
+        "-p",
+        &history.approved,
+        "-p",
+        "main",
+        "-m",
+        "Merge main",
+    ]);
+    let why = history.refusal(&head);
+    assert!(
+        why.contains("conflicts, so the head resolved a conflict"),
+        "{why}"
+    );
+
+    history.write(".gitattributes", b"guard.c merge=union\n");
+    history.git(&["add", ".gitattributes"]);
+    history.git(&["commit", "-qm", "base attributes"]);
+    history.write(".git/info/attributes", b"guard.c merge=union\n");
+    let union = history.merge(|_| {});
+    let why = history.refusal(&union);
+    assert!(
+        why.contains("conflicts, so the head resolved a conflict"),
+        "{why}"
+    );
+}
+
+#[test]
+fn merge_tree_carry_keeps_the_reviewed_paths_statuses_and_sources() {
+    let history = History::new(false);
+    history.edit_base_line(50);
+    let head = history.merge(|_| {});
+    let before = (
+        files(&["guard.c"]),
+        String::new(),
+        sources(&[("guard.c", "old.c")]),
+    );
+    assert_eq!(super::merge_tree_paths_moved(&before, &before), None);
+    let mut after = before.clone();
+    after.0.get_mut("guard.c").expect("guard.c").0 = "added".to_owned();
+    assert!(
+        super::merge_tree_paths_moved(&before, &after)
+            .expect("status changed")
+            .contains("is added at the head")
+    );
+    after.0.clone_from(&before.0);
+    after
+        .2
+        .insert("guard.c".to_owned(), "different.c".to_owned());
+    assert!(
+        super::merge_tree_paths_moved(&before, &after)
+            .expect("source changed")
+            .contains("renames are not the approved head's")
+    );
+    let tip = history.git(&["rev-parse", "main"]);
+    history
+        .carry_record(&head, &[])
+        .expect("matching listing carries");
+
+    history.git(&["checkout", "-q", "main"]);
+    for (path, reason) in [
+        ("prod.c", "changes other files"),
+        (
+            ".github/workflows/guard.c",
+            "it changes .github/workflows/guard.c",
+        ),
+    ] {
+        std::fs::create_dir_all(history.dir.path().join(path).parent().expect("parent"))
+            .expect("directory");
+        history.git(&["mv", "guard.c", path]);
+        history.git(&["commit", "-qm", "base rename"]);
+        let why = history.refusal(&history.merge(|_| {}));
+        assert!(why.contains(reason), "{why}");
+        history.git(&["checkout", "-q", "main"]);
+        history.git(&["reset", "-q", "--hard", &tip]);
+    }
+}
+
+#[test]
+fn merge_tree_directory_rename_refuses_in_either_destination() {
+    let mut history = History::new(false);
+    history.git(&["checkout", "-q", "-B", "main", &history.review_base()]);
+    std::fs::create_dir(history.dir.path().join("src")).expect("src");
+    history.write("src/old.c", b"old\n");
+    history.git(&["add", "src"]);
+    history.git(&["commit", "-qm", "base directory"]);
+    history.mark_review_base();
+    history.git(&["checkout", "-qb", "add-file"]);
+    history.git(&["cherry-pick", &history.approved]);
+    history.write("src/new.c", b"new\n");
+    history.git(&["add", "src/new.c"]);
+    history.git(&["commit", "-qm", "add source file"]);
+    history.approved = history.git(&["rev-parse", "HEAD"]);
+    history.edit_base_line(50);
+    let clean = history.merge(|_| {});
+    history
+        .carry_record(&clean, &[])
+        .expect("no directory move");
+    history.git(&["checkout", "-q", "main"]);
+    history.git(&["mv", "src", "lib"]);
+    history.git(&["commit", "-qm", "base directory move"]);
+    for (setting, reason) in [("false", "conflicts"), ("true", "changes other files")] {
+        history.git(&["checkout", "-q", "-B", "head", &history.approved]);
+        history.git(&[
+            "-c",
+            &format!("merge.directoryRenames={setting}"),
+            "merge",
+            "-qm",
+            "Merge main",
+            "main",
+        ]);
+        let why = history.refusal(&history.git(&["rev-parse", "HEAD"]));
+        assert!(
+            why.contains("the merge-tree rule:") && why.contains(reason),
+            "{why}"
+        );
+    }
 }

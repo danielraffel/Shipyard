@@ -17,7 +17,8 @@
 //! fetched from [`MIRROR_REMOTE_ENV`] (a URL or path with `{repo}` replaced;
 //! default [`MIRROR_REMOTE_DEFAULT`]). A check that cannot run refuses the
 //! carry, so `off` in either stops every merge-only carry on this host. The
-//! Python guard's `carry_merge_base_refusal` is the same.
+//! Python guard's `carry_merge_base_refusal` is the same. Both can also prove
+//! the new head tree under the same mirror lock.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -34,6 +35,7 @@ pub const MIRROR_REMOTE_DEFAULT: &str = "https://github.com/{repo}.git";
 /// `CARRY_MIRROR_DEFAULT_GH` is the same.
 pub const DEFAULT_GH: &str = "/opt/homebrew/bin/gh";
 const FETCH_TIMEOUT: Duration = Duration::from_mins(10);
+const MERGE_TREE_TIMEOUT: Duration = Duration::from_mins(5);
 const QUICK_TIMEOUT: Duration = Duration::from_mins(1);
 /// Longer than a fetch another check may be running under the lock.
 const LOCK_WAIT: Duration = Duration::from_mins(11);
@@ -57,6 +59,15 @@ const PINS: [&str; 14] = [
     "gc.writeCommitGraph=false",
     "-c",
     "core.hooksPath=/dev/null",
+];
+
+const MERGE_TREE_PINS: [&str; 6] = [
+    "-c",
+    "merge.renames=true",
+    "-c",
+    "merge.directoryRenames=conflict",
+    "-c",
+    "merge.renormalize=false",
 ];
 
 /// The only local config keys a mirror may hold: what `git init --bare` and
@@ -324,16 +335,8 @@ fn no_review_base() -> String {
         .to_owned()
 }
 
-/// Why the merge-only carry from `approved` across merges of `merged` (the
-/// newest being `newest`) into a pull request on `base` is refused, or
-/// `None`. Every merged parent, and every merge base of `approved` and
-/// `newest`, must be on `base`'s first-parent history read from its tip,
-/// which must be `api_tip`, the tip the API reports. No merge base may be
-/// newer than `reviewed_base`, the base the approval's review was shown,
-/// which must itself be on that history and an ancestor of `approved`; an
-/// approval that recorded none refuses on every base, since a merge queue
-/// lands a queued commit by a fast-forward and a queue turned off later
-/// leaves no sign. A check that cannot run refuses.
+/// Why the approved head cannot carry across the merged parents on the
+/// base's first-parent history, or `None` if the history and review base agree.
 #[must_use]
 pub fn merge_base_refusal(
     repo: &str,
@@ -344,20 +347,38 @@ pub fn merge_base_refusal(
     reviewed_base: Option<&str>,
     api_tip: &str,
 ) -> Option<String> {
-    let unchecked = |why: &str| Some(format!("its merge base cannot be checked ({why})"));
-    let (root, template) = match settings() {
-        Ok(settings) => settings,
-        Err(why) => return unchecked(&why),
-    };
+    check_carry(
+        repo,
+        base,
+        (approved, None),
+        merged,
+        newest,
+        reviewed_base,
+        api_tip,
+    )
+    .err()
+}
+
+/// Check the base's first-parent history against the recorded review base.
+/// If a candidate head is supplied, also return the tree of its clean merge.
+pub(super) fn check_carry(
+    repo: &str,
+    base: &str,
+    (approved, head): (&str, Option<&str>),
+    merged: &[String],
+    newest: &str,
+    reviewed_base: Option<&str>,
+    api_tip: &str,
+) -> Result<Option<String>, String> {
+    let unchecked = |why: &str| format!("its merge base cannot be checked ({why})");
+    let (root, template) = settings().map_err(|why| unchecked(&why))?;
     if !repo_name_ok(repo) {
-        return unchecked(&format!("{repo:?} is not a repository name"));
+        return Err(unchecked(&format!("{repo:?} is not a repository name")));
     }
     if !branch_name_ok(base) {
-        return unchecked(&format!("{base:?} is not a branch name"));
+        return Err(unchecked(&format!("{base:?} is not a branch name")));
     }
-    let Some(reviewed_base) = reviewed_base else {
-        return Some(no_review_base());
-    };
+    let reviewed_base = reviewed_base.ok_or_else(no_review_base)?;
     let subject = Subject {
         base,
         approved: approved.to_ascii_lowercase(),
@@ -366,39 +387,36 @@ pub fn merge_base_refusal(
         reviewed_base: reviewed_base.to_ascii_lowercase(),
         api_tip: api_tip.trim().to_ascii_lowercase(),
     };
+    let head = head.map(str::to_ascii_lowercase);
     if !full_sha(&subject.api_tip) {
-        return unchecked(&format!("cannot read the tip of {base}"));
+        return Err(unchecked(&format!("cannot read the tip of {base}")));
     }
     if ![&subject.approved, &subject.newest, &subject.reviewed_base]
         .into_iter()
         .chain(&subject.merged)
+        .chain(&head)
         .all(|sha| full_sha(sha))
     {
-        return unchecked("a commit is not a full SHA");
+        return Err(unchecked("a commit is not a full SHA"));
     }
-    match check(&root, &template, repo, &subject) {
-        Ok(refusal) => refusal,
-        Err(why) => unchecked(&why),
-    }
-}
-
-fn check(
-    root: &Path,
-    template: &str,
-    repo: &str,
-    subject: &Subject<'_>,
-) -> Result<Option<String>, String> {
-    let (mirror, lock) = open(root, template, repo)?;
+    let (mirror, _lock) = open(&root, &template, repo).map_err(|why| unchecked(&why))?;
     let mut wanted: Vec<&str> = vec![&subject.approved, &subject.newest];
-    for sha in subject.merged.iter().chain([&subject.reviewed_base]) {
+    for sha in subject
+        .merged
+        .iter()
+        .chain([&subject.reviewed_base])
+        .chain(&head)
+    {
         if !wanted.contains(&sha.as_str()) {
             wanted.push(sha);
         }
     }
-    fetch(&mirror, subject.base, &wanted)?;
-    let refusal = off_first_parent(&mirror, subject);
-    drop(lock);
-    refusal
+    fetch(&mirror, base, &wanted).map_err(|why| unchecked(&why))?;
+    if let Some(why) = off_first_parent(&mirror, &subject).map_err(|why| unchecked(&why))? {
+        return Err(why);
+    }
+    head.map(|head| merge_tree(&mirror, &subject.approved, &subject.newest, &head))
+        .transpose()
 }
 
 /// The repository's mirror, created and configured, and the lock that holds
@@ -702,6 +720,75 @@ fn off_first_parent(mirror: &Path, subject: &Subject<'_>) -> Result<Option<Strin
     Ok(None)
 }
 
+pub(super) fn merge_tree(
+    mirror: &Path,
+    approved: &str,
+    newest: &str,
+    head: &str,
+) -> Result<String, String> {
+    let bases = git(
+        Some(mirror),
+        &["merge-base", "--all", approved, newest],
+        QUICK_TIMEOUT,
+        true,
+    )?;
+    if bases.code != Some(0) {
+        return Err(format!(
+            "cannot read the merge bases of {}",
+            &approved[..12]
+        ));
+    }
+    let count = bases.stdout.split_whitespace().count();
+    if count != 1 {
+        return Err(format!(
+            "{} and {} have {count} merge bases, not one, so git's merge is not one the review can stand for",
+            &approved[..12],
+            &newest[..12]
+        ));
+    }
+    let read = git(
+        Some(mirror),
+        &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
+        QUICK_TIMEOUT,
+        true,
+    )?;
+    let tree = read.stdout.trim();
+    if read.code != Some(0) || !full_sha(tree) {
+        return Err(format!("cannot read {}'s tree", &head[..12]));
+    }
+    // The partial clone fetches merge inputs on demand. PINS supplies empty attributes.
+    let mut args = MERGE_TREE_PINS.to_vec();
+    args.extend([
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        approved,
+        newest,
+    ]);
+    let merge = git(Some(mirror), &args, MERGE_TREE_TIMEOUT, false)?;
+    if merge.code == Some(1) {
+        return Err(format!(
+            "merging {} into {} conflicts, so the head resolved a conflict no reviewer was shown",
+            &newest[..12],
+            &approved[..12]
+        ));
+    }
+    let written = merge.stdout.lines().next().unwrap_or_default().trim();
+    if merge.code != Some(0) || !full_sha(written) {
+        return Err(format!("git merge-tree failed: {}", tail(&merge.stderr)));
+    }
+    if written != tree {
+        return Err(format!(
+            "{}'s tree is not git's merge of {} and {} ({}): the merge was edited",
+            &head[..12],
+            &approved[..12],
+            &newest[..12],
+            &written[..12]
+        ));
+    }
+    Ok(written.to_owned())
+}
+
 /// Whether `commit` is an ancestor of (or is) `descendant`.
 fn is_ancestor(mirror: &Path, commit: &str, descendant: &str) -> Result<bool, String> {
     let done = git(
@@ -745,6 +832,26 @@ fn on_first_parent(mirror: &Path, tip: &str, commit: &str) -> Result<bool, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_tree_pins_override_git_defaults() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        let path = repo.path().to_str().expect("path");
+        let init =
+            git(None, &["init", "-q", "--bare", path], QUICK_TIMEOUT, true).expect("git init");
+        assert_eq!(init.code, Some(0));
+        for (key, expected) in [
+            ("attr.tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904"),
+            ("merge.renames", "true"),
+            ("merge.directoryRenames", "conflict"),
+            ("merge.renormalize", "false"),
+        ] {
+            let mut args = MERGE_TREE_PINS.to_vec();
+            args.extend(["config", "--get", key]);
+            let read = git(Some(repo.path()), &args, QUICK_TIMEOUT, true).expect("git config");
+            assert_eq!(read.stdout.trim(), expected, "{key}");
+        }
+    }
 
     #[test]
     fn the_credential_helper_names_only_a_shell_inert_gh() {
