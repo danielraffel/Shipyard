@@ -622,6 +622,37 @@ head no verdict names. The approval carries to it only when all of these hold:
 The same checks gate a carry across a rebase: the merge bases of the approved
 head and the new merge base must meet them.
 
+**The merge-tree rule.** The blob and base-change conditions above refuse
+whenever the base changed a file the PR changes, so an approved head that
+merged its base was reviewed again in full almost every time. When they
+refuse (any of them: a different blob, mode, file set or rename source, or a
+file both sides changed), the guard tries a second rule instead of refusing
+outright. It carries only when every other condition above still holds (the
+merge chain, the caps, excluded paths, binary files, and the first-parent,
+base-tip and review-base conditions) and, in the same mirror under the same
+lock:
+
+* the head changes the same files as the approved head, with the same
+  status and rename sources: git's merge follows a base rename, and would
+  otherwise move a reviewed change into a file the review never showed;
+* the approved head and the newest merged parent have exactly one merge base;
+* `git merge-tree --write-tree <approved> <newest merged parent>` exits clean;
+* the tree it writes is exactly the head's tree.
+
+Every line the head lands is then reviewed PR content or base content,
+combined by git's own merge, the operation a merge queue performs. A
+conflict resolution, a hand edit in the merge, or a criss-cross refuses.
+The merge runs with the mirror's pins plus `merge.renames=true`,
+`merge.directoryRenames=conflict` and `merge.renormalize=false`; attributes
+are pinned to the empty tree, so a `merge=union` attribute cannot resolve a
+conflict. The binary check also reads, at the head, every file the head
+lists differently from the approved head. A proof that cannot run keeps the
+carry refused, and its refusal names both the blob rule's reason and the
+merge-tree rule's. Only the Python guard applies this rule for now; the Rust
+twin (`head_approval`) still carries by the blob rule alone, so a head this
+rule carries is refused there and only lands through a fresh verdict until
+the twin catches up.
+
 The first-parent and review-base conditions are read with git, since the
 compare API names only one merge base. The guard keeps a bare blob-less
 partial clone per repository under `SHIPYARD_CARRY_MIRROR_DIR` (default
@@ -695,7 +726,9 @@ Three guardrails apply to every carry, merge-only or across a rebase:
 Every merge-only carry a landing accepts is appended to the guards directory's
 `carries.jsonl`, as rebase carries already were, with `kind: merge`:
 `approved` and `head`, both merge bases (`old_base`, `new_base`), the number
-of `merges`, and the deciding verdict's `verdict_comment_id` (or
+of `merges`, the `rule` that decided (`blob` or `merge-tree`, with the
+proved `tree` and the blob rule's refusal, `blob_refusal`, for the latter),
+and the deciding verdict's `verdict_comment_id` (or
 `verdict_review_id`) and `signer`. The Rust twin (`head_approval`) applies the
 same three guardrails and logs its merge carries the same way. Only landings
 log: a read-only evaluation judges the carry without appending a row, rebase

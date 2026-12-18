@@ -4040,6 +4040,237 @@ class ReviewBeforeArm(unittest.TestCase):
         result = self.land(history, head)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("guard.c was changed by both the pull request and the base", result.stderr)
+        self.assertIn("is not git's merge", result.stderr)
+
+    # The merge-tree rule: a base edit to a file the pull request changes
+    # carries when the head is exactly git's clean merge, and only under the
+    # same first-parent, base-tip and review-base conditions as the blob rule.
+
+    def base_edit_history(self, name: str = "repo", **kwargs: Any) -> "CarryHistory":
+        """The pull request adds the guard line at 10; the base then edits
+        line 50 of the same file."""
+        history = CarryHistory(self.root / name, **kwargs)
+        history.on_base(lambda: history.replace_line(50, "line 50 from the base\n"))
+        return history
+
+    def test_a_clean_merge_of_a_base_edit_to_a_pr_file_carries_by_the_merge_tree_rule(
+            self) -> None:
+        history = self.base_edit_history()
+        head = history.merge()
+        merged = history.git("show", f"{head}:guard.c")
+        self.assertIn("authorized", merged)
+        self.assertIn("line 50 from the base", merged)
+        result = self.land(history, head)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [record] = self.logged_carries()
+        self.assertEqual((record["kind"], record["rule"], record["tree"]),
+                         ("merge", "merge-tree", history.git("rev-parse", f"{head}^{{tree}}")))
+        # Control: without the proof the blob rule alone refuses the same head.
+        (self.guards / "carries.jsonl").unlink()
+        refused = self.land(history, head, SHIPYARD_CARRY_MIRROR_REMOTE="off")
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("is not the blob approved", refused.stderr)
+        self.assertIn("the merge-tree rule: its merge base cannot be checked", refused.stderr)
+        self.assertEqual(self.logged_carries(), [])
+
+    def test_a_blob_carry_is_logged_as_the_blob_rule(self) -> None:
+        history = CarryHistory(self.root / "repo")
+        result = self.land(history, history.merge())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [record] = self.logged_carries()
+        self.assertEqual(record["rule"], "blob")
+        self.assertNotIn("tree", record)
+
+    def test_a_hand_edit_in_a_merge_of_a_base_edit_does_not_carry(self) -> None:
+        history = self.base_edit_history()
+        head = history.merge(edit=lambda: history.append("guard.c", "  backdoor();\n"))
+        result = self.land(history, head)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("the merge-tree rule:", result.stderr)
+        self.assertIn("is not git's merge", result.stderr)
+        self.assertEqual(self.logged_carries(), [])
+        # Control: the honest merge of the same base carries.
+        self.assertEqual(self.land(history, history.merge()).returncode, 0)
+
+    def test_a_resolved_conflict_does_not_carry(self) -> None:
+        history = CarryHistory(self.root / "repo")
+        history.on_base(lambda: history.replace_line(10, "line ten (base)\n"))
+        history.git("checkout", "-q", "-B", "head", history.approved)
+        done = subprocess.run(["git", "merge", "-q", "main"], cwd=history.path,
+                              capture_output=True, text=True)
+        self.assertNotEqual(done.returncode, 0, "the scenario needs a conflict")
+        text = (history.path / "guard.c").read_text()
+        history.write("guard.c", "".join(
+            line + "\n" for line in text.splitlines()
+            if not line.startswith(("<<<<<<<", "=======", ">>>>>>>"))).encode())
+        history.git("commit", "-qam", "Merge branch 'main' into pr")
+        head = history.git("rev-parse", "HEAD")
+        result = self.land(history, head)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("conflicts, so the head resolved a conflict", result.stderr)
+        self.assertEqual(self.logged_carries(), [])
+
+    def test_a_union_merge_attribute_does_not_resolve_a_conflict(self) -> None:
+        # The base's own .gitattributes asks for a union merge of guard.c, so
+        # the author's git merges a conflict silently; the proof reads no
+        # attributes (pinned to the empty tree, in a bare mirror), sees the
+        # conflict, and refuses.
+        history = CarryHistory(self.root / "repo")
+
+        def base_edit() -> None:
+            history.write(".gitattributes", b"guard.c merge=union\n")
+            history.git("add", ".gitattributes")
+            history.replace_line(10, "line ten (base)\n")
+        history.on_base(base_edit)
+        # The author's checkout reads attributes from its work tree, which
+        # is the approved side: give its git the same rule.
+        (history.path / ".git" / "info").mkdir(exist_ok=True)
+        (history.path / ".git" / "info" / "attributes").write_text("guard.c merge=union\n")
+        history.git("checkout", "-q", "-B", "head", history.approved)
+        history.git("merge", "-q", "--no-edit", "-m", "Merge branch 'main' into pr", "main")
+        head = history.git("rev-parse", "HEAD")
+        result = self.land(history, head)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("conflicts", result.stderr)
+
+    def test_a_merge_tree_carry_needs_the_review_base(self) -> None:
+        history = self.base_edit_history()
+        head = history.merge()
+        approve = next(c for c in review_fixture("shipyard-784-comments.json")[0]
+                       if c["id"] == APPROVE_784_COMMENT)
+        unrecorded = [comment_like(approve, created_at=recent(2), body=(
+            "reviewer: infra-review2\n"
+            "session: infra-review2 (team-lead team, agent infra-review2, host m3)\n"
+            f"verdict: APPROVE head:{history.approved}"))]
+        result = self.land(history, head, comments=unrecorded)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("the merge-tree rule:", result.stderr)
+        self.assertIn("records no review base", result.stderr)
+        # A review base that is not an ancestor of the approved head.
+        later = history.git("rev-parse", "main")
+        result = self.land(history, head, comments=[comment_like(
+            approve, created_at=recent(2), body=self.approval_body(history, later))])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("is not an ancestor of the approved head", result.stderr)
+        # Control: the history's own review base carries.
+        self.assertEqual(self.land(history, head).returncode, 0)
+
+    def test_a_merge_tree_carry_off_the_first_parent_history_does_not_carry(self) -> None:
+        # The sibling's revert case, with the base also editing guard.c so the
+        # blob rule refuses and the merge-tree rule is what is asked: git
+        # merges cleanly, and the first-parent condition still refuses.
+        history = AbsorbedHistory(self.root / "repo", revert=True, base_edits_guard=True)
+        head = history.merge()
+        result = self.land(history, head)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("first-parent history", result.stderr)
+        self.assertEqual(self.logged_carries(), [])
+
+    def test_a_merge_tree_carry_past_the_review_base_does_not_carry(self) -> None:
+        history = AbsorbedHistory(self.root / "repo", revert=False, base_edits_guard=True,
+                                  queued=True)
+        head = history.merge()
+        result = self.land(history, head, queue=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("newer than the review base", result.stderr)
+        self.assertEqual(self.logged_carries(), [])
+
+    def test_a_base_rename_of_a_pr_file_does_not_carry(self) -> None:
+        # git's merge follows the rename and lands the reviewed line in a file
+        # the review never showed, so the merge-tree rule keeps the files.
+        history = CarryHistory(self.root / "repo")
+        history.git("checkout", "-q", "main")
+        (history.path / "deploy").mkdir()
+        history.git("mv", "guard.c", "deploy/prod.c")
+        history.git("commit", "-qm", "base: move guard.c")
+        head = history.merge()
+        self.assertIn("authorized", history.git("show", f"{head}:deploy/prod.c"))
+        result = self.land(history, head)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("the head changes other files than the approved head did", result.stderr)
+        self.assertEqual(self.logged_carries(), [])
+
+    def test_a_base_directory_rename_conflicts_and_does_not_carry(self) -> None:
+        # The pull request adds src/new.c; the base renames src/ to lib/.
+        # Wherever the author's merge puts new.c, the carry refuses: in lib/
+        # the head changes another file than the approved head did, and in
+        # src/ the proof (merge.directoryRenames=conflict) reports a conflict.
+        history = CarryHistory(self.root / "repo")
+        history.git("checkout", "-q", "main")
+        (history.path / "src").mkdir()
+        history.write("src/old.c", b"old\n")
+        history.git("add", "src/old.c")
+        history.git("commit", "-qm", "base: src")
+        history.git("checkout", "-q", "-b", "pr2", "main")
+        history.replace_line(10, "line 10\n  if (!authorized) return;\n")
+        history.write("src/new.c", b"new\n")
+        history.git("add", "-A")
+        history.git("commit", "-qm", "pr: guard and src/new.c")
+        history.approved = history.git("rev-parse", "HEAD")
+        history.review_base = history.git("merge-base", history.approved, "main")
+        history.git("checkout", "-q", "main")
+        history.git("mv", "src", "lib")
+        history.replace_line(50, "line 50 from the base\n")
+        history.git("commit", "-qam", "base: src is lib")
+        for keep in ("lib", "src"):
+            with self.subTest(author_keeps=keep):
+                # The author's git reports the same conflict; the author
+                # settles it by putting new.c in ``keep``.
+                history.git("checkout", "-q", "-f", "-B", "head", history.approved)
+                subprocess.run(["git", "merge", "-q", "--no-commit", "main"], cwd=history.path,
+                               capture_output=True, check=False)
+                for name in ("lib/new.c", "src/new.c"):
+                    subprocess.run(["git", "rm", "-q", "--cached", "--ignore-unmatch", name],
+                                   cwd=history.path, capture_output=True, check=True)
+                    (history.path / name).unlink(missing_ok=True)
+                (history.path / keep).mkdir(exist_ok=True)
+                history.write(f"{keep}/new.c", b"new\n")
+                history.git("add", "-A")
+                history.git("commit", "-qm", "Merge branch 'main' into pr")
+                head = history.git("rev-parse", "HEAD")
+                result = self.land(history, head)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(self.logged_carries(), [])
+
+    def test_a_merge_tree_carry_across_two_merges_carries(self) -> None:
+        history = self.base_edit_history()
+        history.merge()
+        history.on_base(lambda: history.replace_line(55, "line 55 from the base\n"))
+        head = history.merge_again()
+        result = self.land(history, head)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [record] = self.logged_carries()
+        self.assertEqual((record["rule"], record["merges"]), ("merge-tree", 2))
+        self.assertIn("is not the blob approved", record["blob_refusal"])
+
+    def test_a_base_rename_of_a_pr_file_into_a_protected_path_does_not_carry(self) -> None:
+        history = CarryHistory(self.root / "repo")
+        history.git("checkout", "-q", "main")
+        (history.path / ".github" / "workflows").mkdir(parents=True)
+        history.git("mv", "guard.c", ".github/workflows/guard.c")
+        history.git("commit", "-qm", "base: move guard.c")
+        head = history.merge()
+        self.assertIn("authorized", history.git("show", f"{head}:.github/workflows/guard.c"))
+        result = self.land(history, head)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(".github/workflows/guard.c", result.stderr)
+        self.assertEqual(self.logged_carries(), [])
+
+    def test_a_merge_that_makes_a_pr_file_binary_does_not_carry(self) -> None:
+        history = self.base_edit_history()
+        head = history.merge(edit=lambda: history.append("guard.c", "\x00nul\n"))
+        result = self.land(history, head)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("changes a binary file (guard.c)", result.stderr)
+
+    def test_a_merge_tree_carry_whose_proof_cannot_run_is_refused(self) -> None:
+        history = self.base_edit_history()
+        head = history.merge()
+        result = self.land(history, head,
+                           SHIPYARD_CARRY_MIRROR_REMOTE=str(self.root / "nowhere"))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("the merge-tree rule: its merge base cannot be checked", result.stderr)
+        self.assertEqual(self.logged_carries(), [])
 
     def test_a_hold_on_the_new_head_is_not_overridden_by_a_carry(self) -> None:
         history = CarryHistory(self.root / "repo")
@@ -5421,6 +5652,50 @@ class CarryMirrorGit(unittest.TestCase):
                 self.fail(f"grandchild {child} outlived the timeout")
 
 
+class MergeTreeProof(unittest.TestCase):
+    """_merge_tree_refusal on a scratch repository read in place."""
+
+    def setUp(self) -> None:
+        self.root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def test_a_criss_cross_has_two_merge_bases_and_does_not_carry(self) -> None:
+        history = CarryHistory(self.root / "repo")
+        # Criss-cross: the base merges the approved head while the pull
+        # request merges the base's previous commit.
+        history.git("checkout", "-q", "-B", "side", "main")
+        history.git("merge", "-q", "--no-ff", "--no-edit", history.approved)
+        newest = history.git("rev-parse", "HEAD")
+        history.git("checkout", "-q", "-B", "pr2", history.approved)
+        history.git("merge", "-q", "--no-ff", "--no-edit", "main")
+        approved = history.git("rev-parse", "HEAD")
+        self.assertEqual(len(history.git("merge-base", "--all", approved, newest).split()), 2)
+        history.git("checkout", "-q", "-B", "head", approved)
+        history.git("merge", "-q", "--no-edit", newest)
+        head = history.git("rev-parse", "HEAD")
+        refusal = guard._merge_tree_refusal(history.path, approved, newest, head, None)
+        self.assertIn("have 2 merge bases, not one", refusal or "")
+
+    def test_the_proof_writes_the_tree_and_refuses_a_different_one(self) -> None:
+        history = CarryHistory(self.root / "repo")
+        history.on_base(lambda: history.replace_line(50, "line 50 from the base\n"))
+        newest = history.git("rev-parse", "main")
+        head = history.merge()
+        record: dict[str, Any] = {}
+        self.assertIsNone(guard._merge_tree_refusal(history.path, history.approved, newest,
+                                                    head, record))
+        self.assertEqual(record["tree"], history.git("rev-parse", f"{head}^{{tree}}"))
+        edited = history.merge(edit=lambda: history.append("guard.c", "x\n"))
+        refusal = guard._merge_tree_refusal(history.path, history.approved, newest, edited, None)
+        self.assertIn("is not git's merge", refusal or "")
+
+    def test_an_unreadable_head_is_unavailable_not_a_carry(self) -> None:
+        history = CarryHistory(self.root / "repo")
+        newest = history.git("rev-parse", "main")
+        with self.assertRaises(guard._MirrorUnavailable):
+            guard._merge_tree_refusal(history.path, history.approved, newest, "f" * 40, None)
+
+
 class MergeCarryRenames(unittest.TestCase):
     """The merge-only carry counts rename sources (in-process, over crafted
     comparison answers, since the git-backed fake lists no renames)."""
@@ -5448,9 +5723,16 @@ class MergeCarryRenames(unittest.TestCase):
                 return {"status": "ahead", "files": base_files}
             raise AssertionError(f"unexpected read {arguments}")
 
+        def first_parent(*_: Any, merge_tree_head: str | None = None, **__: Any) -> str | None:
+            # The first-parent checks pass; a merge-tree proof is not git's merge.
+            return None if merge_tree_head is None else "not git's merge"
+
+        mirror = (mock.patch.object(guard, "carry_merge_base_refusal", side_effect=first_parent)
+                  if not isinstance(guard.carry_merge_base_refusal, mock.Mock)
+                  else contextlib.nullcontext())
         with mock.patch.object(guard, "run_real_gh", side_effect=fake), \
                 mock.patch.object(guard, "tree_modes", return_value={"b.py": 0o100644}), \
-                mock.patch.object(guard, "carry_merge_base_refusal", return_value=None):
+                mirror:
             return guard.merge_only_carry("o/r", "main", self.APPROVED, self.HEAD)
 
     @staticmethod
@@ -5463,13 +5745,22 @@ class MergeCarryRenames(unittest.TestCase):
 
     def test_a_base_edit_to_the_prs_rename_source_does_not_carry(self) -> None:
         refusal = self.carry("a.py", "a.py", [self.edited("a.py")])
-        self.assertEqual(refusal, "a.py was changed by both the pull request and the base")
+        self.assertEqual(refusal, "a.py was changed by both the pull request and the base; "
+                                  "the merge-tree rule: not git's merge")
         # Control: a base edit elsewhere carries.
         self.assertIsNone(self.carry("a.py", "a.py", [self.edited("elsewhere.py")]))
 
+    def test_a_merge_tree_pass_that_proved_no_tree_does_not_carry(self) -> None:
+        # Fail closed: a mirror check that returns no refusal but wrote no
+        # tree for the merge-tree rule is not a proof.
+        with mock.patch.object(guard, "carry_merge_base_refusal", return_value=None):
+            refusal = self.carry("a.py", "a.py", [self.edited("a.py")])
+        self.assertIn("the merge-tree rule: no tree was proved", refusal or "")
+
     def test_a_base_rename_of_the_prs_rename_source_does_not_carry(self) -> None:
         refusal = self.carry("a.py", "a.py", [self.edited("moved.py", previous="a.py")])
-        self.assertEqual(refusal, "a.py was changed by both the pull request and the base")
+        self.assertEqual(refusal, "a.py was changed by both the pull request and the base; "
+                                  "the merge-tree rule: not git's merge")
 
     def test_a_different_rename_source_does_not_carry(self) -> None:
         refusal = self.carry("a.py", "c.py", [])

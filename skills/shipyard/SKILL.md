@@ -1336,6 +1336,17 @@ needs a GitHub App token (`ghs_`): run it under `ghapp`. A check that cannot
 run refuses the carry; tests point the mirror at their own repository (`land`
 in the Python suite, `History::mirrored` in Rust).
 
+When the blob rule refuses (the base also changed a PR file), the guard
+tries the merge-tree rule: with every condition above still holding, the
+head must change the same files (status and rename sources too) as the
+approved head, the approved head and the newest merged parent must have one
+merge base, and
+`git merge-tree --write-tree` of the two must exit clean with exactly the
+head's tree, run in the same mirror with attributes pinned and directory
+renames as conflicts. A conflict, a hand edit or a proof that cannot run
+refuses. The carry log records `rule: blob|merge-tree`. Only the Python guard
+has this rule so far; `head_approval` still needs the blob rule.
+
 Three guardrails bound every carry, in the guard and in `head_approval`:
 - **Excluded paths:** a PR touching `[auto_merge] carry_excluded_paths` never
   carries, and never joins a rollup. The default list is workflows,
