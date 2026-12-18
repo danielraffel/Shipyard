@@ -1,10 +1,103 @@
 # Changelog
 
-All notable changes to Shipyard are documented here. Each entry links
+All notable changes to Shipyard are documented here. Each published version links
 to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 
+<a id="v05221"></a>
+## 0.522.1 - 2026-12-18
+
+- release/version at land ([#2373](https://github.com/danielraffel/Shipyard/pull/2373))
+- lane/shipyard generated dir exclude ([#2372](https://github.com/danielraffel/Shipyard/pull/2372))
+- lane/shipyard cold wake ([#2370](https://github.com/danielraffel/Shipyard/pull/2370))
+
+<a id="v05220"></a>
+## [0.522.0] - 2026-12-17
+
+- release/version at land ([#2365](https://github.com/danielraffel/Shipyard/pull/2365))
+- fix/unpark label actor ([#2364](https://github.com/danielraffel/Shipyard/pull/2364))
+- docs/steward unpark automated draining ([#2363](https://github.com/danielraffel/Shipyard/pull/2363))
+
+<a id="v05210"></a>
+## [0.521.0] - 2026-12-17
+
+- release/version at land ([#2362](https://github.com/danielraffel/Shipyard/pull/2362))
+- feat/steward unpark ([#2359](https://github.com/danielraffel/Shipyard/pull/2359))
+
+<a id="v05203"></a>
+## [0.520.3] - 2026-12-17
+
+- release/version at land ([#2361](https://github.com/danielraffel/Shipyard/pull/2361))
+- sizeguard/additive index entry ([#2360](https://github.com/danielraffel/Shipyard/pull/2360))
+
+<a id="v05202"></a>
+## [0.520.2] - 2026-12-17
+
+- release/version at land ([#2357](https://github.com/danielraffel/Shipyard/pull/2357))
+- lane/shipyard 2262 changelog ([#2356](https://github.com/danielraffel/Shipyard/pull/2356))
+
+<a id="v05201"></a>
+## [0.520.1] - 2026-12-17
+
+- release/version at land ([#2355](https://github.com/danielraffel/Shipyard/pull/2355))
+- ci/release priority gate ([#2310](https://github.com/danielraffel/Shipyard/pull/2310))
+
+<a id="v05200"></a>
+## [0.520.0] - 2026-12-16
+
+- release/version at land ([#2352](https://github.com/danielraffel/Shipyard/pull/2352))
+- fix/fleet update quarantine visible ([#2351](https://github.com/danielraffel/Shipyard/pull/2351))
+- release/version at land ([#2350](https://github.com/danielraffel/Shipyard/pull/2350))
+- fix/carry review base trailer python ([#2209](https://github.com/danielraffel/Shipyard/pull/2209))
+- release/version at land ([#2349](https://github.com/danielraffel/Shipyard/pull/2349))
+- feature/review verdict judge ([#2271](https://github.com/danielraffel/Shipyard/pull/2271))
+
+<a id="v05190"></a>
+## [0.519.0] - 2026-12-16
+
+- release/version at land ([#2334](https://github.com/danielraffel/Shipyard/pull/2334))
+- feat/steward ledger merge ([#2288](https://github.com/danielraffel/Shipyard/pull/2288))
+
+<a id="v05180"></a>
+## [0.518.0] - 2026-12-16
+
+- release/version at land ([#2300](https://github.com/danielraffel/Shipyard/pull/2300))
+- chrome/worktrees reap probe ([#2313](https://github.com/danielraffel/Shipyard/pull/2313))
+- sign vendored crates ([#2319](https://github.com/danielraffel/Shipyard/pull/2319))
+- fix/ghapp wrapper test ambient identity ([#2311](https://github.com/danielraffel/Shipyard/pull/2311))
+- feat/tiebreak unruled stall ([#2305](https://github.com/danielraffel/Shipyard/pull/2305))
+- feat/pr require stacked on ([#2291](https://github.com/danielraffel/Shipyard/pull/2291))
+- lane/ssel backtest ([#2278](https://github.com/danielraffel/Shipyard/pull/2278))
+- chrome/worktrees reap 1 ([#2272](https://github.com/danielraffel/Shipyard/pull/2272))
+- ci/release macos leg nongating ([#2296](https://github.com/danielraffel/Shipyard/pull/2296))
+- fix/check run read converges ([#2287](https://github.com/danielraffel/Shipyard/pull/2287))
+
+<a id="v05170"></a>
+## [0.517.0] - 2026-12-15
+
+- release/version at land ([#2268](https://github.com/danielraffel/Shipyard/pull/2268))
+- feat/tick stall alarm ([#2283](https://github.com/danielraffel/Shipyard/pull/2283))
+- sr followup tests ([#2286](https://github.com/danielraffel/Shipyard/pull/2286))
+- fix/base health shifted read ([#2282](https://github.com/danielraffel/Shipyard/pull/2282))
+- feat/steward tick parallel ([#2267](https://github.com/danielraffel/Shipyard/pull/2267))
+- lane/stall awaiting land ([#2275](https://github.com/danielraffel/Shipyard/pull/2275))
+- lane/size ratchet ([#2252](https://github.com/danielraffel/Shipyard/pull/2252))
+- lane/ssel plan ([#2276](https://github.com/danielraffel/Shipyard/pull/2276))
+- lane/ssel store ([#2270](https://github.com/danielraffel/Shipyard/pull/2270))
+- fix/heal older run holds group ([#2269](https://github.com/danielraffel/Shipyard/pull/2269))
+- codex/billing refused row and probe window ([#2265](https://github.com/danielraffel/Shipyard/pull/2265))
+- perf/steward commit date cache ([#2264](https://github.com/danielraffel/Shipyard/pull/2264))
+
+<a id="v05160"></a>
+## 0.516.0 - 2026-12-15
+
+- release/version at land ([#2257](https://github.com/danielraffel/Shipyard/pull/2257))
+- release/changelog sync ([#2235](https://github.com/danielraffel/Shipyard/pull/2235))
+- lane/carry env fleet repo ([#2256](https://github.com/danielraffel/Shipyard/pull/2256))
+- lane/guard verdict rule ([#2255](https://github.com/danielraffel/Shipyard/pull/2255))
+- lane/changelog declaration ([#2254](https://github.com/danielraffel/Shipyard/pull/2254))
+
 <a id="v05150"></a>
-## [0.515.0] - 2026-12-15
+## 0.515.0 - 2026-12-15
 
 - release/version at land ([#2253](https://github.com/danielraffel/Shipyard/pull/2253))
 - lane/changelog generated path ([#2247](https://github.com/danielraffel/Shipyard/pull/2247))
@@ -783,7 +876,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - metrics/drain watch logs 20261113 ([#1302](https://github.com/danielraffel/Shipyard/pull/1302))
 
 <a id="v04200"></a>
-## [0.420.0] - 2026-11-13
+## 0.420.0 - 2026-11-13
 
 - release/version at land ([#1320](https://github.com/danielraffel/Shipyard/pull/1320))
 - feat/shipyard launcher app ([#1307](https://github.com/danielraffel/Shipyard/pull/1307))
@@ -857,7 +950,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - fix/review required fleet ssh ([#1243](https://github.com/danielraffel/Shipyard/pull/1243))
 
 <a id="v04121"></a>
-## [0.412.1] - 2026-11-11
+## 0.412.1 - 2026-11-11
 
 - release/version at land ([#1242](https://github.com/danielraffel/Shipyard/pull/1242))
 - fix/review required watchdog ([#1241](https://github.com/danielraffel/Shipyard/pull/1241))
@@ -971,20 +1064,20 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - fix/bound macos notarization ([#1186](https://github.com/danielraffel/Shipyard/pull/1186))
 
 <a id="v04000"></a>
-## [0.400.0] - 2026-11-09
+## 0.400.0 - 2026-11-09
 
 - release/version at land ([#1182](https://github.com/danielraffel/Shipyard/pull/1182))
 - fix/steward exit reason ([#1181](https://github.com/danielraffel/Shipyard/pull/1181))
 - security/trusted signal headed filter ([#1180](https://github.com/danielraffel/Shipyard/pull/1180))
 
 <a id="v03991"></a>
-## [0.399.1] - 2026-11-09
+## 0.399.1 - 2026-11-09
 
 - release/version at land ([#1179](https://github.com/danielraffel/Shipyard/pull/1179))
 - security/trusted signal gate ([#1178](https://github.com/danielraffel/Shipyard/pull/1178))
 
 <a id="v03990"></a>
-## [0.399.0] - 2026-11-09
+## 0.399.0 - 2026-11-09
 
 - release/version at land ([#1177](https://github.com/danielraffel/Shipyard/pull/1177))
 - feat/no stacking by default ([#1170](https://github.com/danielraffel/Shipyard/pull/1170))
@@ -1023,7 +1116,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - fix/steward admission lock and deferred order ([#1159](https://github.com/danielraffel/Shipyard/pull/1159))
 
 <a id="v03930"></a>
-## [0.393.0] - 2026-11-08
+## 0.393.0 - 2026-11-08
 
 - release/version at land ([#1160](https://github.com/danielraffel/Shipyard/pull/1160))
 - perf/steward pass api budget ([#1153](https://github.com/danielraffel/Shipyard/pull/1153))
@@ -1037,31 +1130,31 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - tools/fleet pass graphql ([#1150](https://github.com/danielraffel/Shipyard/pull/1150))
 
 <a id="v03910"></a>
-## [0.391.0] - 2026-11-07
+## 0.391.0 - 2026-11-07
 
 - release/version at land ([#1151](https://github.com/danielraffel/Shipyard/pull/1151))
 - fix/steward pass budget ([#1148](https://github.com/danielraffel/Shipyard/pull/1148))
 
 <a id="v03900"></a>
-## [0.390.0] - 2026-11-07
+## 0.390.0 - 2026-11-07
 
 - release/version at land ([#1145](https://github.com/danielraffel/Shipyard/pull/1145))
 - fix/admission readonly ledger snapshot ([#1144](https://github.com/danielraffel/Shipyard/pull/1144))
 
 <a id="v03891"></a>
-## [0.389.1] - 2026-11-07
+## 0.389.1 - 2026-11-07
 
 - release/version at land ([#1143](https://github.com/danielraffel/Shipyard/pull/1143))
 - tools/fleet pass versioned ([#1142](https://github.com/danielraffel/Shipyard/pull/1142))
 
 <a id="v03890"></a>
-## [0.389.0] - 2026-11-05
+## 0.389.0 - 2026-11-05
 
 - release/version at land ([#1141](https://github.com/danielraffel/Shipyard/pull/1141))
 - fix/carried commits own diff ([#1140](https://github.com/danielraffel/Shipyard/pull/1140))
 
 <a id="v03880"></a>
-## [0.388.0] - 2026-11-04
+## 0.388.0 - 2026-11-04
 
 - release/version at land ([#1138](https://github.com/danielraffel/Shipyard/pull/1138))
 - feat/steward guard admission ([#1136](https://github.com/danielraffel/Shipyard/pull/1136))
@@ -1073,19 +1166,19 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - fix/steward observation 5xx 20261104 ([#1134](https://github.com/danielraffel/Shipyard/pull/1134))
 
 <a id="v03861"></a>
-## [0.386.1] - 2026-11-04
+## 0.386.1 - 2026-11-04
 
 - release/version at land ([#1133](https://github.com/danielraffel/Shipyard/pull/1133))
 - feature/app token release bot ([#1131](https://github.com/danielraffel/Shipyard/pull/1131))
 
 <a id="v03860"></a>
-## [0.386.0] - 2026-11-04
+## 0.386.0 - 2026-11-04
 
 - release/version at land ([#1132](https://github.com/danielraffel/Shipyard/pull/1132))
 - fix/review verdict pending ([#1124](https://github.com/danielraffel/Shipyard/pull/1124))
 
 <a id="v03850"></a>
-## [0.385.0] - 2026-11-03
+## 0.385.0 - 2026-11-03
 
 - release/version at land ([#1130](https://github.com/danielraffel/Shipyard/pull/1130))
 - fix/steward recovery same pass ([#1127](https://github.com/danielraffel/Shipyard/pull/1127))
@@ -1175,12 +1268,12 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - ci/release concurrency ([#1062](https://github.com/danielraffel/Shipyard/pull/1062))
 
 <a id="v03820"></a>
-## [0.382.0] - 2026-10-30
+## 0.382.0 - 2026-10-30
 
 - feat/steward lazy hydrate ([#1053](https://github.com/danielraffel/Shipyard/pull/1053))
 
 <a id="v03810"></a>
-## [0.381.0] - 2026-10-30
+## 0.381.0 - 2026-10-30
 
 - fix/steward arm live revalidation ([#1059](https://github.com/danielraffel/Shipyard/pull/1059))
 - codex/capacity observation puller 20261030 ([#1050](https://github.com/danielraffel/Shipyard/pull/1050))
@@ -1189,28 +1282,28 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - codex/state machine b1 docs 20261028 ([#1001](https://github.com/danielraffel/Shipyard/pull/1001))
 
 <a id="v03800"></a>
-## [0.380.0] - 2026-10-30
+## 0.380.0 - 2026-10-30
 
 - codex/metrics auth envelope schema 20261028 ([#998](https://github.com/danielraffel/Shipyard/pull/998))
 
 <a id="v03799"></a>
-## [0.379.9] - 2026-10-30
+## 0.379.9 - 2026-10-30
 
 - codex/observer budget 20261029 ([#1029](https://github.com/danielraffel/Shipyard/pull/1029))
 - codex/baseline state retention 20261030 ([#1048](https://github.com/danielraffel/Shipyard/pull/1048))
 
 <a id="v03798"></a>
-## [0.379.8] - 2026-10-30
+## 0.379.8 - 2026-10-30
 
 - codex/metrics observation integration 20261030 ([#1047](https://github.com/danielraffel/Shipyard/pull/1047))
 
 <a id="v03797"></a>
-## [0.379.7] - 2026-10-30
+## 0.379.7 - 2026-10-30
 
 - codex/route shadow windows fix 20261029 ([#1028](https://github.com/danielraffel/Shipyard/pull/1028))
 
 <a id="v03796"></a>
-## [0.379.6] - 2026-10-30
+## 0.379.6 - 2026-10-30
 
 - fix/reviewer identity binding 20261028 ([#992](https://github.com/danielraffel/Shipyard/pull/992))
 - codex/cause observer launchd 20261030 ([#1043](https://github.com/danielraffel/Shipyard/pull/1043))
@@ -1230,7 +1323,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - docs/readme local first description ([#985](https://github.com/danielraffel/Shipyard/pull/985))
 
 <a id="v03791"></a>
-## [0.379.1] - 2026-10-30
+## 0.379.1 - 2026-10-30
 
 - codex/baseline evidence refresh 20261030 ([#1054](https://github.com/danielraffel/Shipyard/pull/1054))
 - codex/metrics retention index 20261030 ([#1026](https://github.com/danielraffel/Shipyard/pull/1026))
@@ -1248,116 +1341,116 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - fix(metrics): retry transient baseline provider reads ([#1041](https://github.com/danielraffel/Shipyard/pull/1041))
 
 <a id="v03780"></a>
-## [0.378.0] - 2026-10-30
+## 0.378.0 - 2026-10-30
 
 - metrics: score archived failure causes in gate-cost ([#1045](https://github.com/danielraffel/Shipyard/pull/1045))
 
 <a id="v03770"></a>
-## [0.377.0] - 2026-10-30
+## 0.377.0 - 2026-10-30
 
 - feat(metrics): report superseded-job runtime for repeated work ([#1044](https://github.com/danielraffel/Shipyard/pull/1044))
 
 <a id="v03760"></a>
-## [0.376.0] - 2026-10-30
+## 0.376.0 - 2026-10-30
 
 - codex/cause record archive fail closed 20261029 ([#1040](https://github.com/danielraffel/Shipyard/pull/1040))
 
 <a id="v03740"></a>
-## [0.374.0] - 2026-10-29
+## 0.374.0 - 2026-10-29
 
 - fix(steward): preserve repository provenance for queue reads ([#1035](https://github.com/danielraffel/Shipyard/pull/1035))
 
 <a id="v03730"></a>
-## [0.373.0] - 2026-10-29
+## 0.373.0 - 2026-10-29
 
 - fix(merge-steward): fall back to REST for open PR census ([#1034](https://github.com/danielraffel/Shipyard/pull/1034))
 - test(metrics): align missing receipt event ordering ([#1031](https://github.com/danielraffel/Shipyard/pull/1031))
 - fix/receiptless merged cancel ([#982](https://github.com/danielraffel/Shipyard/pull/982))
 
 <a id="v03720"></a>
-## [0.372.0] - 2026-10-28
+## 0.372.0 - 2026-10-28
 
 - fix/baseline receipt optional 20261026 ([#963](https://github.com/danielraffel/Shipyard/pull/963))
 - codex/warm pool member observability ([#966](https://github.com/danielraffel/Shipyard/pull/966))
 
 <a id="v03710"></a>
-## [0.371.0] - 2026-10-28
+## 0.371.0 - 2026-10-28
 
 - feat/repo aware landing coordinator 20261026 ([#962](https://github.com/danielraffel/Shipyard/pull/962))
 - feat/risk tier report only ([#955](https://github.com/danielraffel/Shipyard/pull/955))
 
 <a id="v03700"></a>
-## [0.370.0] - 2026-10-28
+## 0.370.0 - 2026-10-28
 
 - fix(steward): run the scheduled arming pass from launchd under HOLD ([#952](https://github.com/danielraffel/Shipyard/pull/952))
 
 <a id="v03691"></a>
-## [0.369.1] - 2026-10-28
+## 0.369.1 - 2026-10-28
 
 - fix(wait): preserve required checks across app identities ([#951](https://github.com/danielraffel/Shipyard/pull/951))
 
 <a id="v03690"></a>
-## [0.369.0] - 2026-10-28
+## 0.369.0 - 2026-10-28
 
 - feat(auth): repository-scoped git credential helper ([#957](https://github.com/danielraffel/Shipyard/pull/957))
 - metrics: import TartCI fleet capacity receipts ([#953](https://github.com/danielraffel/Shipyard/pull/953))
 - fix(baseline): keep collecting when receipt handoff is unavailable ([#965](https://github.com/danielraffel/Shipyard/pull/965))
 
 <a id="v03680"></a>
-## [0.368.0] - 2026-10-28
+## 0.368.0 - 2026-10-28
 
 - feat: show fixing push in human cause advice ([#971](https://github.com/danielraffel/Shipyard/pull/971))
 - fix: run pinned Rust gates on capable hosts ([#975](https://github.com/danielraffel/Shipyard/pull/975))
 
 <a id="v03671"></a>
-## [0.367.1] - 2026-10-28
+## 0.367.1 - 2026-10-28
 
 - fix(merge): fail closed on private queue ambiguity ([#972](https://github.com/danielraffel/Shipyard/pull/972))
 
 <a id="v03670"></a>
-## [0.367.0] - 2026-10-28
+## 0.367.0 - 2026-10-28
 
 - fix(steward): hydrate implicit fleet pull request checks ([#979](https://github.com/danielraffel/Shipyard/pull/979))
 - feat(metrics): supervise merge receipt handoff freshness ([#950](https://github.com/danielraffel/Shipyard/pull/950))
 
 <a id="v03664"></a>
-## [0.366.4] - 2026-10-26
+## 0.366.4 - 2026-10-26
 
 - fix/release upload ghapp 20261026 ([#949](https://github.com/danielraffel/Shipyard/pull/949))
 
 <a id="v03663"></a>
-## [0.366.3] - 2026-10-26
+## 0.366.3 - 2026-10-26
 
 - fix/release upload ghapp 20261026 ([#948](https://github.com/danielraffel/Shipyard/pull/948))
 
 <a id="v03662"></a>
-## [0.366.2] - 2026-10-26
+## 0.366.2 - 2026-10-26
 
 - fix/release upload grammar 20261026 ([#947](https://github.com/danielraffel/Shipyard/pull/947))
 
 <a id="v03661"></a>
-## [0.366.1] - 2026-10-26
+## 0.366.1 - 2026-10-26
 
 - fix(release): bind signing snapshot to runner home ([#946](https://github.com/danielraffel/Shipyard/pull/946))
 
 <a id="v03660"></a>
-## [0.366.0] - 2026-10-26
+## 0.366.0 - 2026-10-26
 
 - feat(carry): add carry_excluded_paths_extra and carry_excluded_paths_allow ([#945](https://github.com/danielraffel/Shipyard/pull/945))
 
 <a id="v03650"></a>
-## [0.365.0] - 2026-10-26
+## 0.365.0 - 2026-10-26
 
 - fix: scrub macOS compiler temp paths ([#944](https://github.com/danielraffel/Shipyard/pull/944))
 - fix(metrics): install baseline collector in managed state ([#943](https://github.com/danielraffel/Shipyard/pull/943))
 
 <a id="v03642"></a>
-## [0.364.2] - 2026-10-26
+## 0.364.2 - 2026-10-26
 
 - fix: preserve merge commit in wait snapshots ([#942](https://github.com/danielraffel/Shipyard/pull/942))
 
 <a id="v03641"></a>
-## [0.364.1] - 2026-10-26
+## 0.364.1 - 2026-10-26
 
 - fix(rollup): merge_train kill switch, .shipyard/** never carries, #940 follow-ups ([#941](https://github.com/danielraffel/Shipyard/pull/941))
 
@@ -1367,7 +1460,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - feat(train): generic rollup batching, off by default (#935) ([#940](https://github.com/danielraffel/Shipyard/pull/940))
 
 <a id="v03630"></a>
-## [0.363.0] - 2026-10-26
+## 0.363.0 - 2026-10-26
 
 - feat(train): an off-by-default merge train switch with read-only stages and metrics ([#937](https://github.com/danielraffel/Shipyard/pull/937))
 
@@ -1402,12 +1495,12 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - feat(queue): triage, prioritize, and resume a pull-request CI backlog ([#927](https://github.com/danielraffel/Shipyard/pull/927))
 
 <a id="v03552"></a>
-## [0.355.2] - 2026-10-24
+## 0.355.2 - 2026-10-24
 
 - fix/sandbox canary trusted only 20261024 ([#925](https://github.com/danielraffel/Shipyard/pull/925))
 
 <a id="v03551"></a>
-## [0.355.1] - 2026-10-24
+## 0.355.1 - 2026-10-24
 
 - fix/ci uutils and windows flakes 20261024 ([#926](https://github.com/danielraffel/Shipyard/pull/926))
 
@@ -1454,28 +1547,28 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - Avoid duplicate read-only admission census ([#915](https://github.com/danielraffel/Shipyard/pull/915))
 
 <a id="v03490"></a>
-## [0.349.0] - 2026-10-23
+## 0.349.0 - 2026-10-23
 
 - Keep bulk PR census lightweight ([#914](https://github.com/danielraffel/Shipyard/pull/914))
 
 <a id="v03481"></a>
-## [0.348.1] - 2026-10-23
+## 0.348.1 - 2026-10-23
 
 - Extend transient release smoke backoff ([#913](https://github.com/danielraffel/Shipyard/pull/913))
 
 <a id="v03480"></a>
-## [0.348.0] - 2026-10-23
+## 0.348.0 - 2026-10-23
 
 - Bound open PR observation queries ([#912](https://github.com/danielraffel/Shipyard/pull/912))
 
 <a id="v03471"></a>
-## [0.347.1] - 2026-10-23
+## 0.347.1 - 2026-10-23
 
 - Version release smoke gate changes ([#911](https://github.com/danielraffel/Shipyard/pull/911))
 - Retry transient release smoke observations ([#910](https://github.com/danielraffel/Shipyard/pull/910))
 
 <a id="v03460"></a>
-## [0.346.0] - 2026-10-23
+## 0.346.0 - 2026-10-23
 
 - fix/guardian mixed timeout foreign reconcile ([#901](https://github.com/danielraffel/Shipyard/pull/901))
 
@@ -1552,7 +1645,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - fix/cause record named at ([#856](https://github.com/danielraffel/Shipyard/pull/856))
 
 <a id="v03370"></a>
-## [0.337.0] - 2026-10-16
+## 0.337.0 - 2026-10-16
 
 - feat/c2 v7 signatures ([#855](https://github.com/danielraffel/Shipyard/pull/855))
 
@@ -1584,7 +1677,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - feat/cause record coverage ([#848](https://github.com/danielraffel/Shipyard/pull/848))
 
 <a id="v03312"></a>
-## [0.331.2] - 2026-10-15
+## 0.331.2 - 2026-10-15
 
 - fix/followup signers status pages ([#845](https://github.com/danielraffel/Shipyard/pull/845))
 - ci/reviewer signers config ([#847](https://github.com/danielraffel/Shipyard/pull/847))
@@ -1621,7 +1714,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - fix/app only approvals ([#836](https://github.com/danielraffel/Shipyard/pull/836))
 
 <a id="v03271"></a>
-## [0.327.1] - 2026-10-14
+## 0.327.1 - 2026-10-14
 
 - fix/c2 ninja symptom rank ([#835](https://github.com/danielraffel/Shipyard/pull/835))
 
@@ -1657,7 +1750,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - feat/ci cause sinks ([#826](https://github.com/danielraffel/Shipyard/pull/826))
 
 <a id="v03240"></a>
-## [0.324.0] - 2026-10-13
+## 0.324.0 - 2026-10-13
 
 - feat/c2 cause record ([#825](https://github.com/danielraffel/Shipyard/pull/825))
 
@@ -1692,12 +1785,12 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - docs/readme recent features ([#817](https://github.com/danielraffel/Shipyard/pull/817))
 
 <a id="v03210"></a>
-## [0.321.0] - 2026-10-13
+## 0.321.0 - 2026-10-13
 
 - feat/scorecard export cases v1 ([#815](https://github.com/danielraffel/Shipyard/pull/815))
 
 <a id="v03201"></a>
-## [0.320.1] - 2026-10-13
+## 0.320.1 - 2026-10-13
 
 - ci/cache hygiene 20261013 ([#814](https://github.com/danielraffel/Shipyard/pull/814))
 
@@ -1722,7 +1815,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - fix/daemon stop family waits ([#811](https://github.com/danielraffel/Shipyard/pull/811))
 
 <a id="v03161"></a>
-## [0.316.1] - 2026-10-13
+## 0.316.1 - 2026-10-13
 
 - fix/sandbox concurrent session inbox ([#810](https://github.com/danielraffel/Shipyard/pull/810))
 
@@ -1739,7 +1832,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - feat/episode scoring ([#805](https://github.com/danielraffel/Shipyard/pull/805))
 
 <a id="v03141"></a>
-## [0.314.1] - 2026-10-13
+## 0.314.1 - 2026-10-13
 
 - fix/review carry mode ([#804](https://github.com/danielraffel/Shipyard/pull/804))
 - feat/watch inputs ([#800](https://github.com/danielraffel/Shipyard/pull/800))
@@ -1766,7 +1859,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - feat/scorecard selection recall ([#795](https://github.com/danielraffel/Shipyard/pull/795))
 
 <a id="v03110"></a>
-## [0.311.0] - 2026-10-13
+## 0.311.0 - 2026-10-13
 
 - feat/scorecard same sha flakes ([#799](https://github.com/danielraffel/Shipyard/pull/799))
 
@@ -1873,7 +1966,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - fix/durable state writes ([#753](https://github.com/danielraffel/Shipyard/pull/753))
 
 <a id="v02940"></a>
-## [0.294.0] - 2026-10-10
+## 0.294.0 - 2026-10-10
 
 - fix/daemon repo drift ([#754](https://github.com/danielraffel/Shipyard/pull/754))
 
@@ -1934,7 +2027,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - feat(queue): add fail-closed cross-repository digest ([#745](https://github.com/danielraffel/Shipyard/pull/745))
 
 <a id="v02850"></a>
-## [0.285.0] - 2026-10-08
+## 0.285.0 - 2026-10-08
 
 - feat/pr watch ejected green ([#744](https://github.com/danielraffel/Shipyard/pull/744))
 
@@ -2125,7 +2218,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - feature/changed surface plan record ([#692](https://github.com/danielraffel/Shipyard/pull/692))
 
 <a id="v02580"></a>
-## [0.258.0] - 2026-10-02
+## 0.258.0 - 2026-10-02
 
 - fix/prune shows rename check reason ([#694](https://github.com/danielraffel/Shipyard/pull/694))
 
@@ -2208,28 +2301,28 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - feat/opt in targets ([#655](https://github.com/danielraffel/Shipyard/pull/655))
 
 <a id="v02400"></a>
-## [0.240.0] - 2026-10-01
+## 0.240.0 - 2026-10-01
 
 - fix/webhook split read ([#654](https://github.com/danielraffel/Shipyard/pull/654))
 
 <a id="v02391"></a>
-## [0.239.1] - 2026-10-01
+## 0.239.1 - 2026-10-01
 
 - fix/ghapp api error body to stderr ([#659](https://github.com/danielraffel/Shipyard/pull/659))
 
 <a id="v02390"></a>
-## [0.239.0] - 2026-10-01
+## 0.239.0 - 2026-10-01
 
 - fix/fleet reconcile terminal failures ([#663](https://github.com/danielraffel/Shipyard/pull/663))
 
 <a id="v02382"></a>
-## [0.238.2] - 2026-10-01
+## 0.238.2 - 2026-10-01
 
 - fix/validation signals missing check runs ([#662](https://github.com/danielraffel/Shipyard/pull/662))
 - docs/ci adoption audit ([#653](https://github.com/danielraffel/Shipyard/pull/653))
 
 <a id="v02381"></a>
-## [0.238.1] - 2026-09-30
+## 0.238.1 - 2026-09-30
 
 - fix/gate cost cache writer lease ([#671](https://github.com/danielraffel/Shipyard/pull/671))
 - feature/exe dev pilot ([#635](https://github.com/danielraffel/Shipyard/pull/635))
@@ -2414,7 +2507,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - fix/release ci keychain ignores host secrets ([#613](https://github.com/danielraffel/Shipyard/pull/613))
 
 <a id="v02130"></a>
-## [0.213.0] - 2026-09-24
+## 0.213.0 - 2026-09-24
 
 - feat/landing test tier receipt decisions ([#612](https://github.com/danielraffel/Shipyard/pull/612))
 
@@ -2709,7 +2802,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - feature/dispatch wedge detection 20260831 ([#531](https://github.com/danielraffel/Shipyard/pull/531))
 
 <a id="v01451"></a>
-## [0.145.1] - 2026-09-01
+## 0.145.1 - 2026-09-01
 
 - fix/bounded wait subscribers 20260831 ([#530](https://github.com/danielraffel/Shipyard/pull/530))
 - fix(sandbox): recover exact retained guardian timeout ([#533](https://github.com/danielraffel/Shipyard/pull/533))
@@ -2809,7 +2902,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - fix(auth): preserve privileged binaries on import ([#508](https://github.com/danielraffel/Shipyard/pull/508))
 
 <a id="v01310"></a>
-## [0.131.0] - 2026-08-30
+## 0.131.0 - 2026-08-30
 
 - fix: harden fleet auth crash recovery ([#504](https://github.com/danielraffel/Shipyard/pull/504))
 
@@ -2839,7 +2932,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - feat: complete durable stewardship and recovery hardening ([#499](https://github.com/danielraffel/Shipyard/pull/499))
 
 <a id="v01273"></a>
-## [0.127.3] - 2026-08-29
+## 0.127.3 - 2026-08-29
 
 - feat: land durable stewardship and resume ([#498](https://github.com/danielraffel/Shipyard/pull/498))
 
@@ -2854,7 +2947,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - fix: release capacity after exact-head merge ([#492](https://github.com/danielraffel/Shipyard/pull/492))
 
 <a id="v01261"></a>
-## [0.126.1] - 2026-08-27
+## 0.126.1 - 2026-08-27
 
 - test: stabilize failed installer download fixture ([#487](https://github.com/danielraffel/Shipyard/pull/487))
 
@@ -2974,7 +3067,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - fix: reject unsafe selected-test resume ([#461](https://github.com/danielraffel/Shipyard/pull/461))
 
 <a id="v01090"></a>
-## [0.109.0] - 2026-08-22
+## 0.109.0 - 2026-08-22
 
 - feature/changed surface selected build v3 20260822 ([#460](https://github.com/danielraffel/Shipyard/pull/460))
 
@@ -3064,7 +3157,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - feat(queue-scheduler): terminate-on-already-merged observation (GEN-32) ([#435](https://github.com/danielraffel/Shipyard/pull/435))
 
 <a id="v0950"></a>
-## [0.95.0] - 2026-08-16
+## 0.95.0 - 2026-08-16
 
 - feat: local-first CI profiles ([#434](https://github.com/danielraffel/Shipyard/pull/434))
 
@@ -3179,7 +3272,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - fix/release codesign keychain 20260813 ([#406](https://github.com/danielraffel/Shipyard/pull/406))
 
 <a id="v0871"></a>
-## [0.87.1] - 2026-08-13
+## 0.87.1 - 2026-08-13
 
 - fix(release): preserve macOS user keychain state ([#405](https://github.com/danielraffel/Shipyard/pull/405))
 
@@ -3331,7 +3424,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - feat: add runner metrics store and VM profile planning ([#361](https://github.com/danielraffel/Shipyard/pull/361))
 
 <a id="v0710"></a>
-## [0.71.0] - 2026-06-11
+## 0.71.0 - 2026-06-11
 
 - feat: add CI routing profile planner ([#360](https://github.com/danielraffel/Shipyard/pull/360))
 - fix(gh): expand {repo_slug} from the served repo, not just the daemon CWD ([#357](https://github.com/danielraffel/Shipyard/pull/357))
@@ -3608,12 +3701,12 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 - installer: SHIPYARD_VERSION + SHIPYARD_INSTALL_DIR env vars + canonical-location docs + FAQ ([#132](https://github.com/danielraffel/Shipyard/pull/132))
 
 <a id="v0330"></a>
-## [0.33.0] - 2026-04-23
+## 0.33.0 - 2026-04-23
 
 - config: compare main_checkout to repo toplevel, not cwd (#178) ([#185](https://github.com/danielraffel/Shipyard/pull/185))
 
 <a id="v0320"></a>
-## [0.32.0] - 2026-04-22
+## 0.32.0 - 2026-04-22
 
 - daemon: 24h forced reconcile window closes aged-terminal blind spot (#176) ([#182](https://github.com/danielraffel/Shipyard/pull/182))
 - ci+release: default runner provider via repo variable (prefer Namespace) ([#187](https://github.com/danielraffel/Shipyard/pull/187))
@@ -3974,7 +4067,15 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 
 - feat/shipyard phases 1 4 ([#1](https://github.com/danielraffel/Shipyard/pull/1))
 
-[0.515.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.515.0
+[0.522.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.522.0
+[0.521.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.521.0
+[0.520.3]: https://github.com/danielraffel/Shipyard/releases/tag/v0.520.3
+[0.520.2]: https://github.com/danielraffel/Shipyard/releases/tag/v0.520.2
+[0.520.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.520.1
+[0.520.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.520.0
+[0.519.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.519.0
+[0.518.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.518.0
+[0.517.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.517.0
 [0.514.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.514.0
 [0.513.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.513.0
 [0.512.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.512.0
@@ -4086,7 +4187,6 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 [0.423.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.423.0
 [0.422.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.422.0
 [0.421.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.421.0
-[0.420.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.420.0
 [0.419.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.419.0
 [0.418.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.418.0
 [0.417.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.417.0
@@ -4096,7 +4196,6 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 [0.414.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.414.0
 [0.413.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.413.0
 [0.412.2]: https://github.com/danielraffel/Shipyard/releases/tag/v0.412.2
-[0.412.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.412.1
 [0.412.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.412.0
 [0.411.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.411.0
 [0.410.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.410.0
@@ -4114,72 +4213,28 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 [0.402.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.402.0
 [0.401.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.401.0
 [0.400.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.400.1
-[0.400.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.400.0
-[0.399.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.399.1
-[0.399.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.399.0
 [0.398.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.398.0
 [0.397.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.397.0
 [0.396.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.396.0
 [0.395.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.395.0
 [0.394.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.394.0
-[0.393.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.393.0
 [0.392.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.392.0
-[0.391.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.391.0
-[0.390.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.390.0
-[0.389.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.389.1
-[0.389.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.389.0
-[0.388.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.388.0
 [0.387.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.387.0
-[0.386.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.386.1
-[0.386.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.386.0
-[0.385.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.385.0
 [0.384.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.384.0
 [0.383.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.383.0
 [0.382.2]: https://github.com/danielraffel/Shipyard/releases/tag/v0.382.2
 [0.382.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.382.1
-[0.382.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.382.0
-[0.381.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.381.0
-[0.380.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.380.0
-[0.379.9]: https://github.com/danielraffel/Shipyard/releases/tag/v0.379.9
-[0.379.8]: https://github.com/danielraffel/Shipyard/releases/tag/v0.379.8
-[0.379.7]: https://github.com/danielraffel/Shipyard/releases/tag/v0.379.7
-[0.379.6]: https://github.com/danielraffel/Shipyard/releases/tag/v0.379.6
 [0.379.3]: https://github.com/danielraffel/Shipyard/releases/tag/v0.379.3
 [0.379.2]: https://github.com/danielraffel/Shipyard/releases/tag/v0.379.2
-[0.379.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.379.1
 [0.379.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.379.0
 [0.378.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.378.1
-[0.378.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.378.0
-[0.377.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.377.0
-[0.376.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.376.0
-[0.374.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.374.0
-[0.373.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.373.0
-[0.372.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.372.0
-[0.371.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.371.0
-[0.370.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.370.0
-[0.369.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.369.1
-[0.369.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.369.0
-[0.368.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.368.0
-[0.367.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.367.1
-[0.367.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.367.0
-[0.366.4]: https://github.com/danielraffel/Shipyard/releases/tag/v0.366.4
-[0.366.3]: https://github.com/danielraffel/Shipyard/releases/tag/v0.366.3
-[0.366.2]: https://github.com/danielraffel/Shipyard/releases/tag/v0.366.2
-[0.366.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.366.1
-[0.366.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.366.0
-[0.365.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.365.0
-[0.364.2]: https://github.com/danielraffel/Shipyard/releases/tag/v0.364.2
-[0.364.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.364.1
 [0.364.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.364.0
-[0.363.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.363.0
 [0.362.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.362.0
 [0.361.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.361.0
 [0.359.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.359.0
 [0.358.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.358.0
 [0.357.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.357.0
 [0.356.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.356.0
-[0.355.2]: https://github.com/danielraffel/Shipyard/releases/tag/v0.355.2
-[0.355.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.355.1
 [0.355.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.355.0
 [0.354.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.354.0
 [0.353.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.353.0
@@ -4188,11 +4243,6 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 [0.350.2]: https://github.com/danielraffel/Shipyard/releases/tag/v0.350.2
 [0.350.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.350.1
 [0.350.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.350.0
-[0.349.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.349.0
-[0.348.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.348.1
-[0.348.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.348.0
-[0.347.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.347.1
-[0.346.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.346.0
 [0.345.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.345.0
 [0.344.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.344.1
 [0.344.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.344.0
@@ -4203,47 +4253,38 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 [0.339.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.339.0
 [0.338.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.338.1
 [0.338.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.338.0
-[0.337.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.337.0
 [0.336.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.336.0
 [0.335.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.335.0
 [0.334.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.334.0
 [0.333.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.333.0
 [0.332.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.332.0
-[0.331.2]: https://github.com/danielraffel/Shipyard/releases/tag/v0.331.2
 [0.331.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.331.1
 [0.331.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.331.0
 [0.330.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.330.0
 [0.329.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.329.1
 [0.329.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.329.0
 [0.328.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.328.0
-[0.327.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.327.1
 [0.327.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.327.0
 [0.326.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.326.1
 [0.326.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.326.0
 [0.325.2]: https://github.com/danielraffel/Shipyard/releases/tag/v0.325.2
 [0.325.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.325.1
 [0.325.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.325.0
-[0.324.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.324.0
 [0.323.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.323.0
 [0.322.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.322.0
 [0.321.3]: https://github.com/danielraffel/Shipyard/releases/tag/v0.321.3
 [0.321.2]: https://github.com/danielraffel/Shipyard/releases/tag/v0.321.2
 [0.321.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.321.1
-[0.321.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.321.0
-[0.320.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.320.1
 [0.320.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.320.0
 [0.319.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.319.0
 [0.318.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.318.0
 [0.317.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.317.0
-[0.316.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.316.1
 [0.316.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.316.0
 [0.315.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.315.0
-[0.314.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.314.1
 [0.314.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.314.0
 [0.313.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.313.1
 [0.313.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.313.0
 [0.312.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.312.0
-[0.311.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.311.0
 [0.310.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.310.1
 [0.310.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.310.0
 [0.309.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.309.0
@@ -4264,7 +4305,6 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 [0.297.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.297.0
 [0.296.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.296.0
 [0.295.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.295.0
-[0.294.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.294.0
 [0.293.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.293.0
 [0.292.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.292.0
 [0.291.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.291.0
@@ -4276,7 +4316,6 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 [0.286.2]: https://github.com/danielraffel/Shipyard/releases/tag/v0.286.2
 [0.286.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.286.1
 [0.286.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.286.0
-[0.285.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.285.0
 [0.284.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.284.0
 [0.283.3]: https://github.com/danielraffel/Shipyard/releases/tag/v0.283.3
 [0.283.2]: https://github.com/danielraffel/Shipyard/releases/tag/v0.283.2
@@ -4314,7 +4353,6 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 [0.261.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.261.0
 [0.260.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.260.0
 [0.259.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.259.0
-[0.258.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.258.0
 [0.257.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.257.0
 [0.256.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.256.0
 [0.254.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.254.0
@@ -4330,11 +4368,6 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 [0.244.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.244.0
 [0.243.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.243.0
 [0.242.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.242.0
-[0.240.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.240.0
-[0.239.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.239.1
-[0.239.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.239.0
-[0.238.2]: https://github.com/danielraffel/Shipyard/releases/tag/v0.238.2
-[0.238.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.238.1
 [0.238.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.238.0
 [0.237.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.237.0
 [0.236.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.236.1
@@ -4370,7 +4403,6 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 [0.215.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.215.0
 [0.214.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.214.0
 [0.213.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.213.1
-[0.213.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.213.0
 [0.212.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.212.0
 [0.211.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.211.0
 [0.210.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.210.0
@@ -4426,7 +4458,6 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 [0.148.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.148.0
 [0.147.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.147.0
 [0.146.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.146.0
-[0.145.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.145.1
 [0.145.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.145.0
 [0.144.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.144.0
 [0.143.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.143.0
@@ -4445,16 +4476,13 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 [0.132.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.132.1
 [0.132.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.132.0
 [0.131.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.131.1
-[0.131.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.131.0
 [0.130.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.130.1
 [0.130.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.130.0
 [0.129.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.129.0
 [0.128.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.128.0
 [0.127.4]: https://github.com/danielraffel/Shipyard/releases/tag/v0.127.4
-[0.127.3]: https://github.com/danielraffel/Shipyard/releases/tag/v0.127.3
 [0.127.2]: https://github.com/danielraffel/Shipyard/releases/tag/v0.127.2
 [0.126.2]: https://github.com/danielraffel/Shipyard/releases/tag/v0.126.2
-[0.126.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.126.1
 [0.126.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.126.0
 [0.125.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.125.0
 [0.124.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.124.0
@@ -4477,7 +4505,6 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 [0.112.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.112.0
 [0.111.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.111.0
 [0.110.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.110.0
-[0.109.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.109.0
 [0.108.2]: https://github.com/danielraffel/Shipyard/releases/tag/v0.108.2
 [0.108.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.108.1
 [0.108.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.108.0
@@ -4495,7 +4522,6 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 [0.97.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.97.0
 [0.96.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.96.1
 [0.96.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.96.0
-[0.95.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.95.0
 [0.94.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.94.0
 [0.93.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.93.0
 [0.92.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.92.1
@@ -4517,7 +4543,6 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 [0.87.4]: https://github.com/danielraffel/Shipyard/releases/tag/v0.87.4
 [0.87.3]: https://github.com/danielraffel/Shipyard/releases/tag/v0.87.3
 [0.87.2]: https://github.com/danielraffel/Shipyard/releases/tag/v0.87.2
-[0.87.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.87.1
 [0.87.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.87.0
 [0.86.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.86.0
 [0.85.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.85.0
@@ -4545,7 +4570,6 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 [0.74.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.74.0
 [0.73.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.73.0
 [0.72.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.72.0
-[0.71.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.71.0
 [0.70.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.70.0
 [0.69.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.69.0
 [0.68.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.68.1
@@ -4592,8 +4616,6 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 [0.36.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.36.0
 [0.35.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.35.0
 [0.34.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.34.0
-[0.33.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.33.0
-[0.32.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.32.0
 [0.31.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.31.0
 [0.30.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.30.0
 [0.29.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.29.0
