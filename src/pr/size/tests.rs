@@ -523,6 +523,7 @@ fn new_record(declarations: &str) -> Repo {
     repo.git(&["checkout", "-q", "main"]);
     repo.write("records/index.json", INDEX_BASE);
     repo.write("records/a/data.json", "old\n");
+    repo.write("records/a/record.json", "old\n");
     repo.commit();
     repo.git(&["push", "-q", "origin", "main"]);
     repo.git(&["fetch", "-q", "origin", "main"]);
@@ -533,6 +534,110 @@ fn new_record(declarations: &str) -> Repo {
     repo.write("records/index.json", INDEX_ADDED);
     repo.commit();
     repo
+}
+
+fn record_exclusions(exclude: &str) -> String {
+    format!("{RECORDS}exclude = {exclude}\n")
+}
+
+#[test]
+fn excluded_record_counts_without_voiding_either_declaration() {
+    let declarations = format!("{}{ABSENT}", record_exclusions(r#"["**/record.json"]"#))
+        .replace("snapshots/absent.json", FIRST);
+    let repo = new_record(&declarations);
+    repo.write(FIRST, "updated\n");
+    repo.commit();
+    let count = repo.measure();
+    assert_eq!(count.generated_diagnostic, None);
+    assert_eq!(count.lines, 8);
+    assert_eq!(count.generated_paths, 3);
+    assert_eq!(count.generated_lines, 17);
+    assert_eq!(
+        count.counted_generated_exclusions,
+        ["records/b/record.json"]
+    );
+}
+
+#[test]
+fn excluded_record_modifications_and_deletions_keep_other_files_exempt() {
+    let repo = new_record(&record_exclusions(r#"["?/rec*.json"]"#));
+    repo.write("records/a/record.json", "edited\nrewritten\n");
+    repo.commit();
+    let count = repo.measure();
+    assert_eq!((count.lines, count.generated_paths), (11, 2));
+    assert_eq!(
+        count.counted_generated_exclusions,
+        ["records/a/record.json", "records/b/record.json"]
+    );
+
+    repo.git(&["rm", "records/a/record.json"]);
+    repo.commit();
+    let count = repo.measure();
+    assert_eq!((count.lines, count.generated_paths), (9, 2));
+    assert_eq!(
+        count.counted_generated_exclusions,
+        ["records/a/record.json", "records/b/record.json"]
+    );
+}
+
+#[test]
+fn exclusions_match_from_the_declared_directory_with_exact_case() {
+    let repo = new_record(&record_exclusions(r#"["record.json", "OTHER.json"]"#));
+    repo.write("records/record.json", "counted\n");
+    repo.write("records/other.json", "exempt\n");
+    repo.commit();
+    let count = repo.measure();
+    assert_eq!((count.lines, count.generated_paths), (4, 4));
+    assert_eq!(count.counted_generated_exclusions, ["records/record.json"]);
+}
+
+#[test]
+fn malformed_exclusions_refuse_only_their_entry() {
+    for exclude in [
+        r#""record.json""#,
+        "[false]",
+        r#"["/record.json"]"#,
+        r#"["C:/record.json"]"#,
+        r#"["a/../record.json"]"#,
+        r#"["a//record.json"]"#,
+        r#"["a/./record.json"]"#,
+        r#"["a/**record.json"]"#,
+        r#"["record[1].json"]"#,
+    ] {
+        let declarations = format!("{}{DECLARATIONS}", record_exclusions(exclude));
+        let repo = new_record(&declarations);
+        repo.modify_declared();
+        let count = repo.measure();
+        assert_eq!((count.lines, count.generated_paths), (23, 2), "{exclude}");
+        assert!(count.generated_notes[0].contains("exclude"), "{exclude}");
+    }
+
+    let repo = Repo::new(&format!("{DECLARATIONS}exclude = []\n"), true);
+    repo.modify_declared();
+    let count = repo.measure();
+    assert_eq!((count.lines, count.generated_paths), (13, 1));
+    assert!(count.generated_notes[0].contains("exclude"));
+}
+
+#[test]
+fn an_excluded_proof_input_refuses_the_directory_even_if_it_is_an_index() {
+    let declarations = format!(
+        "{}{}",
+        record_exclusions(r#"["INDEX.json"]"#),
+        DECLARATIONS.replace("support/verify.py", "records/index.json")
+    )
+    .replace(
+        r#"["tools/verify.py", "records/index.json"]"#,
+        r#"["tools/verify.py"]"#,
+    );
+    let repo = Repo::new(&declarations, true);
+    repo.modify_declared();
+    let count = repo.measure();
+    assert_eq!((count.lines, count.generated_paths), (0, 2));
+    assert_eq!(
+        count.generated_notes,
+        ["dir records excludes a proof input"]
+    );
 }
 
 #[test]
@@ -602,6 +707,19 @@ fn an_executable_file_beneath_a_declared_directory_voids_it() {
     repo.write("records/b/run.sh", "new\n");
     repo.git(&["update-index", "--add", "--chmod=+x", "records/b/run.sh"]);
     repo.git(&["commit", "-qm", "Add executable"]);
+    let count = repo.measure();
+    assert_eq!(count.generated_paths, 0);
+    assert_eq!(
+        count.generated_diagnostic.as_deref(),
+        Some("the branch adds a file near a declared path or proof input")
+    );
+}
+
+#[test]
+fn an_excluded_executable_addition_still_voids_the_exemption() {
+    let repo = new_record(&record_exclusions(r#"["**/record.json"]"#));
+    repo.git(&["update-index", "--chmod=+x", "records/b/record.json"]);
+    repo.git(&["commit", "-qm", "Make the record executable"]);
     let count = repo.measure();
     assert_eq!(count.generated_paths, 0);
     assert_eq!(
