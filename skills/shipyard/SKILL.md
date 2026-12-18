@@ -1344,8 +1344,8 @@ merge base, and
 `git merge-tree --write-tree` of the two must exit clean with exactly the
 head's tree, run in the same mirror with attributes pinned and directory
 renames as conflicts. A conflict, a hand edit or a proof that cannot run
-refuses. The carry log records `rule: blob|merge-tree`. Only the Python guard
-has this rule so far; `head_approval` still needs the blob rule.
+refuses. Both the Python guard and Rust `head_approval` log the rule. A
+merge-tree carry also records the proved tree and why the blob rule refused.
 
 Three guardrails bound every carry, in the guard and in `head_approval`:
 - **Excluded paths:** a PR touching `[auto_merge] carry_excluded_paths` never

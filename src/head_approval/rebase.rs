@@ -140,7 +140,8 @@ pub fn rebase_carry(
     }
     // The merge bases of the approved head and the new merge base must meet
     // the merge carry's first-parent, base-tip and review-base conditions.
-    super::first_parent_refusal(run_gh, repo, &base, from, &[], &new_base, reviewed_base)?;
+    let heads = (from, None);
+    super::mirror_carry(run_gh, repo, &base, heads, &[], &new_base, reviewed_base)?;
     let base_touched = if status == "ahead" {
         let (moved, _, moved_sources) =
             compare_files(run_gh, repo, &format!("{old_base}...{new_base}")).map_err(unreadable)?;
@@ -553,13 +554,12 @@ fn merge_carry_entry(
         "pr": pr,
         "approved": from,
         "head": to,
-        "old_base": carry.old_base,
-        "new_base": carry.new_base,
-        "merges": carry.merges,
-        "files": carry.files,
         "verdict_comment_id": verdict,
     });
     if let Some(map) = entry.as_object_mut() {
+        if let Value::Object(proof) = serde_json::json!(carry) {
+            map.extend(proof);
+        }
         map.extend(super::writer_identity());
     }
     entry

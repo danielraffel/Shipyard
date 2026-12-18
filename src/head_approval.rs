@@ -3663,14 +3663,13 @@ fn rename_source_moved(
 ///
 /// It carries only when every commit on the first-parent chain from `to`
 /// back to `from` is a two-parent merge whose merged parent is on the base,
-/// and every file the pull request changes has, at `to`, the same blob and
-/// mode it had at `from`. A file the base also changed since `from`, or any binary
-/// change in the pull request, needs a new verdict: a merge could move or
-/// swap content that a diff of the changed lines cannot see.
+/// and either the reviewed files keep their blobs and modes without base edits,
+/// or git reproduces the head tree with a clean merge and the reviewed paths,
+/// statuses and rename sources still match. Binary changes refuse both rules.
 /// Every merged parent, and every merge base of `from` and the newest merged
 /// parent, must also lie on the base branch's first-parent history, read from
 /// the base branch's tip in a local git mirror
-/// ([`mirror::merge_base_refusal`]), and no merge base may be newer than
+/// ([`mirror::check_carry`]), and no merge base may be newer than
 /// `reviewed_base`, the base the approval's review was shown; a check that
 /// cannot run, or an approval that recorded no review base, refuses.
 ///
@@ -3703,6 +3702,15 @@ pub struct MergeCarry {
     pub new_base: String,
     /// Files the pull request changes.
     pub files: usize,
+    #[serde(flatten)]
+    proof: MergeProof,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "rule", rename_all = "kebab-case")]
+enum MergeProof {
+    Blob,
+    MergeTree { tree: String, blob_refusal: String },
 }
 
 /// [`merge_only_carry`] with the pull request's excluded paths, returning
@@ -3743,34 +3751,109 @@ pub fn merge_only_carry_record(
     // three-dot listing can pick the other one, and an approval that carried
     // stops carrying with no new push, so the head is reviewed again.
     let pin = newest_merged.as_deref().unwrap_or(base.as_str());
-    let (before, base_before, before_sources) =
-        compare_files(run_gh, repo, &format!("{pin}...{from}"))?;
-    let (after, base_after, after_sources) = compare_files(run_gh, repo, &format!("{pin}...{to}"))?;
-    let changed: std::collections::BTreeSet<&str> = before
+    let before = compare_files(run_gh, repo, &format!("{pin}...{from}"))?;
+    let after = compare_files(run_gh, repo, &format!("{pin}...{to}"))?;
+    let changed = before
+        .0
         .keys()
-        .chain(after.keys())
-        .chain(before_sources.values())
-        .chain(after_sources.values())
-        .map(String::as_str)
-        .collect();
+        .chain(after.0.keys())
+        .chain(before.2.values())
+        .chain(after.2.values())
+        .map(String::as_str);
     if let Some(why) = carry_excluded(changed, excluded) {
         return Err(why);
     }
-    for (name, (_, sha, patch)) in &before {
+    let changed_blobs = after.0.iter().filter(|(name, (status, sha, _))| {
+        before
+            .0
+            .get(*name)
+            .is_none_or(|(old_status, old_sha, _)| (old_status, old_sha) != (status, sha))
+    });
+    for (name, (_, sha, patch)) in before.0.iter().chain(changed_blobs) {
         if !patch && blob_is_binary(run_gh, repo, sha)? {
             return Err(format!("the pull request changes a binary file ({name})"));
         }
     }
-    if let Some(why) = blobs_moved(&before, &after, from, to) {
-        return Err(why);
+    let blob_refusal = blob_rule_refusal(run_gh, repo, from, to, &before, &after)?;
+    let proof = if let Some(blob_refusal) = blob_refusal {
+        let Some(newest) = newest_merged.as_deref() else {
+            return Err(blob_refusal);
+        };
+        let refused = |why: &str| format!("{blob_refusal}; the merge-tree rule: {why}");
+        if let Some(why) = merge_tree_paths_moved(&before, &after) {
+            return Err(refused(&why));
+        }
+        let tree = mirror_carry(
+            run_gh,
+            repo,
+            &base,
+            (from, Some(to)),
+            &merged_parents,
+            newest,
+            reviewed_base,
+        )
+        .map_err(|why| refused(&why))?
+        .ok_or_else(|| refused("no tree was proved"))?;
+        MergeProof::MergeTree { tree, blob_refusal }
+    } else {
+        if let Some(newest) = newest_merged.as_deref() {
+            mirror_carry(
+                run_gh,
+                repo,
+                &base,
+                (from, None),
+                &merged_parents,
+                newest,
+                reviewed_base,
+            )?;
+        }
+        MergeProof::Blob
+    };
+    Ok(MergeCarry {
+        merges,
+        files: before.0.len(),
+        old_base: before.1,
+        new_base: after.1,
+        proof,
+    })
+}
+
+fn merge_tree_paths_moved(before: &PrFiles, after: &PrFiles) -> Option<String> {
+    if let Some(name) = changed_path(&before.0, &after.0) {
+        return Some(format!(
+            "the head changes other files than the approved head did ({name}), so a reviewed \
+             change would land in a file the review did not show"
+        ));
     }
-    if let Some(name) = rename_source_moved(&before_sources, &after_sources) {
-        return Err(format!(
+    for (name, (status, _, _)) in &before.0 {
+        let (after_status, _, _) = &after.0[name];
+        if status != after_status {
+            return Some(format!(
+                "{name} is {after_status} at the head, {status} when approved"
+            ));
+        }
+    }
+    (before.2 != after.2).then(|| "the head's renames are not the approved head's".to_owned())
+}
+
+fn blob_rule_refusal(
+    run_gh: RunGh<'_>,
+    repo: &str,
+    from: &str,
+    to: &str,
+    (before, base_before, before_sources): &PrFiles,
+    (after, base_after, after_sources): &PrFiles,
+) -> Result<Option<String>, String> {
+    if let Some(why) = blobs_moved(before, after, from, to) {
+        return Ok(Some(why));
+    }
+    if let Some(name) = rename_source_moved(before_sources, after_sources) {
+        return Ok(Some(format!(
             "{name} is renamed from {} at {}, from {} when approved",
             after_sources.get(&name).map_or("nothing", String::as_str),
             short(to),
             before_sources.get(&name).map_or("nothing", String::as_str),
-        ));
+        )));
     }
     // The comparison carries no file mode, so a merge that only flips a
     // file's executable bit keeps its blob: read the modes themselves.
@@ -3786,61 +3869,39 @@ pub fn merge_only_carry_record(
             .iter()
             .find(|name| approved_modes.get(**name) != head_modes.get(**name))
         {
-            return Err(format!(
+            return Ok(Some(format!(
                 "{name} at {} does not keep the mode approved at {}",
                 short(to),
                 short(from)
-            ));
+            )));
         }
     }
     if base_before != base_after {
         let (moved, _, moved_sources) =
             compare_files(run_gh, repo, &format!("{base_before}...{base_after}"))?;
         if let Some(name) = touched_by_base(
-            &before,
-            &[&before_sources, &after_sources],
+            before,
+            &[before_sources, after_sources],
             &moved,
             &moved_sources,
         ) {
-            return Err(format!(
+            return Ok(Some(format!(
                 "{name} was changed by both the pull request and the base"
-            ));
+            )));
         }
     }
-    // Last, since it fetches: every merged parent and every merge base must be
-    // on the base branch's first-parent history, read from its tip
-    // ([`mirror::merge_base_refusal`]).
-    if let Some(newest) = newest_merged.as_deref() {
-        first_parent_refusal(
-            run_gh,
-            repo,
-            &base,
-            from,
-            &merged_parents,
-            newest,
-            reviewed_base,
-        )?;
-    }
-    Ok(MergeCarry {
-        merges,
-        old_base: base_before,
-        new_base: base_after,
-        files: before.len(),
-    })
+    Ok(None)
 }
 
-/// Why the carry is off the base's first-parent history or past the review
-/// base ([`mirror::merge_base_refusal`]), read against the base tip GitHub
-/// reports.
-fn first_parent_refusal(
+fn mirror_carry(
     run_gh: RunGh<'_>,
     repo: &str,
     base: &str,
-    from: &str,
+    heads: (&str, Option<&str>),
     merged_parents: &[String],
     newest: &str,
     reviewed_base: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     // The fetched base tip must be the one GitHub reports.
     let api_tip = run_gh(&[
         "api".to_owned(),
@@ -3851,31 +3912,36 @@ fn first_parent_refusal(
     .map_err(|why| {
         format!("its merge base cannot be checked (cannot read the tip of {base}: {why})")
     })?;
-    mirror::merge_base_refusal(
+    mirror::check_carry(
         repo,
         base,
-        from,
+        heads,
         merged_parents,
         newest,
         reviewed_base,
         &api_tip,
     )
-    .map_or(Ok(()), Err)
 }
 
-/// Why the files the pull request changes at `to` are not the ones, with
-/// the blobs, approved at `from`, or `None`.
+fn changed_path<'a>(
+    before: &'a std::collections::BTreeMap<String, (String, String, bool)>,
+    after: &'a std::collections::BTreeMap<String, (String, String, bool)>,
+) -> Option<&'a str> {
+    before
+        .keys()
+        .filter(|name| !after.contains_key(*name))
+        .chain(after.keys().filter(|name| !before.contains_key(*name)))
+        .min()
+        .map(String::as_str)
+}
+
 fn blobs_moved(
     before: &std::collections::BTreeMap<String, (String, String, bool)>,
     after: &std::collections::BTreeMap<String, (String, String, bool)>,
     from: &str,
     to: &str,
 ) -> Option<String> {
-    if let Some(name) = before
-        .keys()
-        .find(|name| !after.contains_key(*name))
-        .or_else(|| after.keys().find(|name| !before.contains_key(*name)))
-    {
+    if let Some(name) = changed_path(before, after) {
         return Some(format!(
             "the set of files the pull request changes moved ({name})"
         ));
