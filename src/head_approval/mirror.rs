@@ -306,19 +306,34 @@ fn tail(text: &str) -> String {
 }
 
 /// What the check reads: the base branch, the approved head, every merged
-/// parent on the carried chain, and the newest of them.
+/// parent on the carried chain, the newest of them, the base the review was
+/// shown, and the base tip the API reports.
 struct Subject<'a> {
     base: &'a str,
     approved: String,
     merged: Vec<String>,
     newest: String,
+    reviewed_base: String,
+    api_tip: String,
+}
+
+/// The refusal when the deciding approval recorded no review base.
+fn no_review_base() -> String {
+    "the approval records no review base (a `review-base: <sha>` line in its verdict \
+     trailer), so the carry cannot tell what the review was shown"
+        .to_owned()
 }
 
 /// Why the merge-only carry from `approved` across merges of `merged` (the
 /// newest being `newest`) into a pull request on `base` is refused, or
 /// `None`. Every merged parent, and every merge base of `approved` and
-/// `newest`, must be on `base`'s first-parent history read from its tip; a
-/// check that cannot run refuses.
+/// `newest`, must be on `base`'s first-parent history read from its tip,
+/// which must be `api_tip`, the tip the API reports. No merge base may be
+/// newer than `reviewed_base`, the base the approval's review was shown,
+/// which must itself be on that history and an ancestor of `approved`; an
+/// approval that recorded none refuses on every base, since a merge queue
+/// lands a queued commit by a fast-forward and a queue turned off later
+/// leaves no sign. A check that cannot run refuses.
 #[must_use]
 pub fn merge_base_refusal(
     repo: &str,
@@ -326,6 +341,8 @@ pub fn merge_base_refusal(
     approved: &str,
     merged: &[String],
     newest: &str,
+    reviewed_base: Option<&str>,
+    api_tip: &str,
 ) -> Option<String> {
     let unchecked = |why: &str| Some(format!("its merge base cannot be checked ({why})"));
     let (root, template) = match settings() {
@@ -338,15 +355,23 @@ pub fn merge_base_refusal(
     if !branch_name_ok(base) {
         return unchecked(&format!("{base:?} is not a branch name"));
     }
+    let Some(reviewed_base) = reviewed_base else {
+        return Some(no_review_base());
+    };
     let subject = Subject {
         base,
         approved: approved.to_ascii_lowercase(),
         merged: merged.iter().map(|sha| sha.to_ascii_lowercase()).collect(),
         newest: newest.to_ascii_lowercase(),
+        reviewed_base: reviewed_base.to_ascii_lowercase(),
+        api_tip: api_tip.trim().to_ascii_lowercase(),
     };
-    if !std::iter::once(&subject.approved)
+    if !full_sha(&subject.api_tip) {
+        return unchecked(&format!("cannot read the tip of {base}"));
+    }
+    if ![&subject.approved, &subject.newest, &subject.reviewed_base]
+        .into_iter()
         .chain(&subject.merged)
-        .chain(std::iter::once(&subject.newest))
         .all(|sha| full_sha(sha))
     {
         return unchecked("a commit is not a full SHA");
@@ -365,7 +390,7 @@ fn check(
 ) -> Result<Option<String>, String> {
     let (mirror, lock) = open(root, template, repo)?;
     let mut wanted: Vec<&str> = vec![&subject.approved, &subject.newest];
-    for sha in &subject.merged {
+    for sha in subject.merged.iter().chain([&subject.reviewed_base]) {
         if !wanted.contains(&sha.as_str()) {
             wanted.push(sha);
         }
@@ -601,6 +626,13 @@ fn off_first_parent(mirror: &Path, subject: &Subject<'_>) -> Result<Option<Strin
         return Err(format!("cannot read the tip of {}", subject.base));
     }
     let base = subject.base;
+    if tip != subject.api_tip {
+        return Err(format!(
+            "the fetched tip of {base}, {}, is not the {} GitHub reports",
+            &tip[..12],
+            &subject.api_tip[..12]
+        ));
+    }
     for merged in &subject.merged {
         if !on_first_parent(mirror, tip, merged)? {
             return Ok(Some(format!(
@@ -625,7 +657,7 @@ fn off_first_parent(mirror: &Path, subject: &Subject<'_>) -> Result<Option<Strin
             &newest[..12]
         )));
     }
-    for found in found {
+    for found in &found {
         if !on_first_parent(mirror, tip, found)? {
             return Ok(Some(format!(
                 "the merge base {} of {} and {} is not on {base}'s first-parent history: the \
@@ -637,7 +669,52 @@ fn off_first_parent(mirror: &Path, subject: &Subject<'_>) -> Result<Option<Strin
             )));
         }
     }
+    let reviewed = &subject.reviewed_base;
+    if !on_first_parent(mirror, tip, reviewed)? {
+        return Ok(Some(format!(
+            "the review base {} the approval recorded is not on {base}'s first-parent history",
+            &reviewed[..12]
+        )));
+    }
+    if !is_ancestor(mirror, reviewed, approved)? {
+        return Ok(Some(format!(
+            "the review base {} the approval recorded is not an ancestor of the approved \
+             head {}: the merge base of a comparison against the head always is, so the \
+             line does not name the comparison the reviewer read",
+            &reviewed[..12],
+            &approved[..12]
+        )));
+    }
+    for found in found {
+        if !is_ancestor(mirror, found, reviewed)? {
+            return Ok(Some(format!(
+                "the merge base {} of {} and {} is newer than the review base {} the \
+                 approval recorded: {base} took in a commit the approved head carried after \
+                 the review (a merge-queue commit it was built on), so the comparison the \
+                 reviewer read no longer shows what the head changes",
+                &found[..12],
+                &approved[..12],
+                &newest[..12],
+                &reviewed[..12]
+            )));
+        }
+    }
     Ok(None)
+}
+
+/// Whether `commit` is an ancestor of (or is) `descendant`.
+fn is_ancestor(mirror: &Path, commit: &str, descendant: &str) -> Result<bool, String> {
+    let done = git(
+        Some(mirror),
+        &["merge-base", "--is-ancestor", commit, descendant],
+        QUICK_TIMEOUT,
+        true,
+    )?;
+    match done.code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!("cannot read {}'s history", &commit[..12])),
+    }
 }
 
 /// Whether `commit` is on `tip`'s first-parent history: `tip~n` is `commit`,
@@ -732,7 +809,15 @@ mod tests {
         let sha = "0".repeat(40);
         let mirrors = tempfile::tempdir().expect("tempdir");
         let refused = with_mirror(mirrors.path(), "/nonexistent", || {
-            merge_base_refusal("a/b", "-main", &sha, std::slice::from_ref(&sha), &sha)
+            merge_base_refusal(
+                "a/b",
+                "-main",
+                &sha,
+                std::slice::from_ref(&sha),
+                &sha,
+                Some(&sha),
+                &sha,
+            )
         })
         .expect("refused");
         assert!(

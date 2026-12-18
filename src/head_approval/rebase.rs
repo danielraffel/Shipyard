@@ -99,6 +99,7 @@ pub fn rebase_carry(
     from: &str,
     to: &str,
     excluded: &[String],
+    reviewed_base: Option<&str>,
 ) -> Result<CarryRecord, String> {
     let unreadable = |error: String| format!("the rebase carry cannot be checked ({error})");
     let base = run_gh(&[
@@ -137,6 +138,9 @@ pub fn rebase_carry(
             short(&old_base)
         ));
     }
+    // The merge bases of the approved head and the new merge base must meet
+    // the merge carry's first-parent, base-tip and review-base conditions.
+    super::first_parent_refusal(run_gh, repo, &base, from, &[], &new_base, reviewed_base)?;
     let base_touched = if status == "ahead" {
         let (moved, _, moved_sources) =
             compare_files(run_gh, repo, &format!("{old_base}...{new_base}")).map_err(unreadable)?;

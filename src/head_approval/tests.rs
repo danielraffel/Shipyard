@@ -2628,6 +2628,8 @@ pub(crate) struct History {
     config: Option<&'static str>,
     /// Lines written above the fleet App's APPROVE.
     verdict_note: &'static str,
+    /// Lines written between the review base and the verdict line.
+    verdict_extra: String,
 }
 
 impl History {
@@ -2647,6 +2649,7 @@ impl History {
             skipped_required: false,
             config: None,
             verdict_note: "",
+            verdict_extra: String::new(),
         };
         history.git(&["init", "-q", "-b", "main"]);
         history.git(&["config", "user.email", "r@r"]);
@@ -2681,6 +2684,7 @@ impl History {
         }
         history.git(&["commit", "-qam", "pr: add guard"]);
         let approved = history.git(&["rev-parse", "HEAD"]);
+        history.mark_review_base();
         history.git(&["checkout", "-q", "main"]);
         history.write("other.txt", b"unrelated\n");
         history.git(&["add", "other.txt"]);
@@ -2709,6 +2713,7 @@ impl History {
             skipped_required: false,
             config: None,
             verdict_note: "",
+            verdict_extra: String::new(),
         };
         history.git(&["init", "-q", "-b", "main"]);
         history.git(&["config", "user.email", "r@r"]);
@@ -2733,6 +2738,7 @@ impl History {
         history.git(&["add", "feature.txt"]);
         history.git(&["commit", "-qm", "feature"]);
         let approved = history.git(&["rev-parse", "HEAD"]);
+        history.mark_review_base();
         if sibling_moves_on {
             history.git(&["checkout", "-q", "sibling"]);
             history.write("other.txt", b"sibling moves on\n");
@@ -2826,6 +2832,17 @@ impl History {
         .expect("readable")
     }
 
+    /// Record the base as the review saw it: the approval's `review-base:`
+    /// line is the merge base of the approved head and this commit.
+    pub(crate) fn mark_review_base(&self) {
+        self.git(&["update-ref", "refs/review/base", "main"]);
+    }
+
+    /// The review base the fleet App's approval records.
+    pub(crate) fn review_base(&self) -> String {
+        self.git(&["merge-base", &self.approved, "refs/review/base"])
+    }
+
     /// Let the carry's git mirror fetch unadvertised commits from here.
     fn serve_commits(&self) {
         self.git(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
@@ -2839,15 +2856,28 @@ impl History {
     }
 
     fn rebase_refusal(&self, head: &str) -> String {
-        super::rebase_carry(
-            &|args: &[String]| self.gh(args),
-            "danielraffel/tartci",
-            7,
-            &self.approved,
-            head,
-            &super::ApprovalPolicy::default().carry_excluded_paths(),
-        )
-        .expect_err("refused")
+        self.rebase_reviewed(head, Some(&self.review_base()))
+            .expect_err("refused")
+    }
+
+    /// The rebase carry from the approved head to `head`, with the approval
+    /// recording `reviewed_base`.
+    fn rebase_reviewed(
+        &self,
+        head: &str,
+        reviewed_base: Option<&str>,
+    ) -> Result<super::rebase::CarryRecord, String> {
+        self.mirrored(|| {
+            super::rebase_carry(
+                &|args: &[String]| self.gh(args),
+                "danielraffel/tartci",
+                7,
+                &self.approved,
+                head,
+                &super::ApprovalPolicy::default().carry_excluded_paths(),
+                reviewed_base,
+            )
+        })
     }
 
     /// GitHub's answer to a tree query: each `dN:object(expression:"<sha>:<dir>")`
@@ -2947,24 +2977,33 @@ impl History {
             let signer = if self.config.is_some() {
                 "reviewer: pulp-review\n<!-- session: Daniels-Mac-Studio-m3/review-1 -->\n"
             } else {
-                ""
+                "reviewer: pulp-review\n"
             };
             // Now: a carry needs a verdict younger than MAX_CARRY_AGE_HOURS.
             let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-            return Some(Ok(fleet(
+            let mut comment = fleet(
                 &now,
                 &format!(
-                    "{}{signer}verdict: APPROVE head:{}",
-                    self.verdict_note, self.approved
+                    "{}{signer}review-base: {}\n{}verdict: APPROVE head:{}",
+                    self.verdict_note,
+                    self.review_base(),
+                    self.verdict_extra,
+                    self.approved
                 ),
-            )
-            .to_string()));
+            );
+            comment["id"] = json!(4242);
+            comment["node_id"] = json!("IC_4242");
+            comment["updated_at"] = json!(now);
+            return Some(Ok(comment.to_string()));
         }
         None
     }
 
     pub(crate) fn gh(&self, args: &[String]) -> Result<String, String> {
         let joined = args.join(" ");
+        if joined.contains("lastEditedAt") && joined.contains("IC_4242") {
+            return Ok(json!({"data": {"node": {"lastEditedAt": null}}}).to_string());
+        }
         if joined.contains(":object(expression:") {
             return Ok(self.trees(&joined));
         }
@@ -2979,6 +3018,9 @@ impl History {
         }
         if joined.contains("pulls/7 --jq .base.ref") {
             return Ok("main\n".to_owned());
+        }
+        if joined.contains("git/ref/heads/main --jq .object.sha") {
+            return Ok(self.git(&["rev-parse", "main"]) + "\n");
         }
         if joined.contains("BASE_REF_CHANGED_EVENT") {
             return Ok(super::base_change::NO_BASE_CHANGES.to_owned());
@@ -3146,6 +3188,7 @@ impl History {
                 &self.approved,
                 head,
                 excluded,
+                Some(&self.review_base()),
             )
         })
     }
@@ -3159,6 +3202,7 @@ impl History {
                 pr,
                 &self.approved,
                 head,
+                Some(&self.review_base()),
             )
         })
         .expect_err("refused")
@@ -3211,15 +3255,19 @@ fn review_verdict_carries_a_clean_rebase_only_with_the_rebase_carry_on() {
     let mut history = History::new(false);
     history.config = Some("[auto_merge]\nreviewer_signers = [\"pulp-review\"]\n");
     let head = history.rebase(|history| history.write("more.txt", b"more base\n"), |_| {});
+    // The rebase carry reads the merge bases from the mirror.
     let judge = |carry: bool| {
-        crate::review_verdict::review_verdict(
-            &|args: &[String]| history.gh(args),
-            "danielraffel/tartci",
-            7,
-            Some(&head),
-            carry,
-        )
-        .expect("readable")
+        history
+            .mirrored(|| {
+                crate::review_verdict::review_verdict(
+                    &|args: &[String]| history.gh(args),
+                    "danielraffel/tartci",
+                    7,
+                    Some(&head),
+                    carry,
+                )
+            })
+            .expect("readable")
     };
     let on = judge(true);
     assert!(on.allowed(), "{on:?}");
@@ -4546,6 +4594,7 @@ fn a_rebase_carry_refuses_a_pull_request_touching_an_excluded_path() {
         &history.approved,
         &head,
         &["guard.c".to_owned()],
+        Some(&history.review_base()),
     )
     .expect_err("refused");
     assert!(
@@ -4618,6 +4667,7 @@ fn a_carry_whose_merge_base_cannot_be_checked_is_refused() {
                 &history.approved,
                 &head,
                 &excluded,
+                Some(&history.review_base()),
             )
         };
         match remote {
@@ -5757,4 +5807,198 @@ fn full_object_id_markers_accept_sha256_and_reject_sha1_prefixes() {
     ));
     assert!(super::is_api_sha(&sha256));
     assert!(super::is_api_sha(prefix));
+}
+
+// ---------------------------------------------------------------------------
+// The review base (the Python guard's `review_base`): no merge base of the
+// approved head and the newest merged parent may be newer than the base the
+// approval's review was shown, which must be on the base's first-parent
+// history and an ancestor of the approved head; none recorded refuses.
+// ---------------------------------------------------------------------------
+
+impl History {
+    /// [`Self::carry_record`] with `reviewed_base`, and the base tip the
+    /// API reports replaced by `api_tip` when given.
+    fn carry_reviewed(
+        &self,
+        head: &str,
+        reviewed_base: Option<&str>,
+        api_tip: Option<&str>,
+    ) -> Result<super::MergeCarry, String> {
+        let excluded = super::ApprovalPolicy::default().carry_excluded_paths();
+        let gh = |args: &[String]| match api_tip {
+            Some(tip) if args.join(" ").contains("git/ref/heads/main") => Ok(format!("{tip}\n")),
+            _ => self.gh(args),
+        };
+        self.mirrored(|| {
+            super::merge_only_carry_record(
+                &gh,
+                "danielraffel/tartci",
+                7,
+                &self.approved,
+                head,
+                &excluded,
+                reviewed_base,
+            )
+        })
+    }
+}
+
+#[test]
+fn a_merge_carry_without_a_review_base_is_refused() {
+    let history = History::new(false);
+    let head = history.merge(|_| {});
+    let refused = history
+        .carry_reviewed(&head, None, None)
+        .expect_err("refused");
+    assert!(refused.contains("records no review base"), "{refused}");
+    // Control: the review base the history recorded carries.
+    let base = history.review_base();
+    assert_eq!(
+        history
+            .carry_reviewed(&head, Some(&base), None)
+            .map(|c| c.merges),
+        Ok(1)
+    );
+}
+
+#[test]
+fn a_review_base_off_the_first_parent_history_or_not_an_ancestor_is_refused() {
+    let history = History::new(false);
+    let head = history.merge(|_| {});
+    // The approved head itself is off main's first-parent history.
+    let refused = history
+        .carry_reviewed(&head, Some(&history.approved), None)
+        .expect_err("refused");
+    assert!(
+        refused.contains("is not on main's first-parent history"),
+        "{refused}"
+    );
+    // main's tip is on that history but not an ancestor of the approved head.
+    let tip = history.git(&["rev-parse", "main"]);
+    let refused = history
+        .carry_reviewed(&head, Some(&tip), None)
+        .expect_err("refused");
+    assert!(
+        refused.contains("is not an ancestor of the approved head"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_merge_base_newer_than_the_review_base_is_refused() {
+    // A sibling is queued as Q (main plus the sibling). The pull request is
+    // built on Q, reverts the sibling and adds feature.txt; its review
+    // against main shows feature.txt alone. The queue lands Q by a
+    // fast-forward, so every first-parent check passes, and only the review
+    // base shows the sibling was not in the review.
+    let mut history = History::new(false);
+    history.git(&["checkout", "-q", "-b", "sibling", "main"]);
+    history.write("sib.txt", b"sibling\n");
+    history.git(&["add", "sib.txt"]);
+    history.git(&["commit", "-qm", "sibling"]);
+    history.git(&["checkout", "-q", "-b", "queue", "main"]);
+    history.git(&[
+        "merge",
+        "-q",
+        "--no-ff",
+        "-m",
+        "Merge the sibling (queued)",
+        "sibling",
+    ]);
+    history.git(&["checkout", "-q", "-b", "pr2"]);
+    history.git(&["revert", "--no-edit", "-m", "1", "HEAD"]);
+    history.write("feature.txt", b"harmless\n");
+    history.git(&["add", "feature.txt"]);
+    history.git(&["commit", "-qm", "feature"]);
+    history.approved = history.git(&["rev-parse", "HEAD"]);
+    history.mark_review_base();
+    let reviewed = history.review_base();
+    assert_eq!(reviewed, history.git(&["rev-parse", "main"]));
+    history.git(&["checkout", "-q", "main"]);
+    history.git(&["merge", "-q", "--ff-only", "queue"]);
+    history.write("other.txt", b"after the queue\n");
+    history.git(&["add", "other.txt"]);
+    history.git(&["commit", "-qm", "base after the queue"]);
+    let head = history.merge(|_| {});
+    assert!(
+        !history
+            .git(&["ls-tree", "--name-only", &head])
+            .contains("sib.txt")
+    );
+    let refused = history
+        .carry_reviewed(&head, Some(&reviewed), None)
+        .expect_err("refused");
+    assert!(
+        refused.contains("is newer than the review base"),
+        "{refused}"
+    );
+    // Control: a review that was shown Q carries.
+    let queued = history.git(&["rev-parse", "queue"]);
+    assert_eq!(
+        history
+            .carry_reviewed(&head, Some(&queued), None)
+            .map(|c| c.merges),
+        Ok(1)
+    );
+}
+
+#[test]
+fn a_fetched_tip_that_is_not_the_api_tip_is_refused() {
+    let history = History::new(false);
+    let head = history.merge(|_| {});
+    let base = history.review_base();
+    let other = history.git(&["rev-parse", "main~1"]);
+    let refused = history
+        .carry_reviewed(&head, Some(&base), Some(&other))
+        .expect_err("refused");
+    assert!(
+        refused.contains("cannot be checked") && refused.contains("GitHub reports"),
+        "{refused}"
+    );
+    let refused = history
+        .carry_reviewed(&head, Some(&base), Some("not a sha"))
+        .expect_err("refused");
+    assert!(refused.contains("cannot read the tip of main"), "{refused}");
+}
+
+#[test]
+fn an_approval_whose_trailer_records_no_single_review_base_does_not_carry() {
+    // Two review-base lines in the signature block record none.
+    let mut history = History::new(false);
+    let head = history.merge(|_| {});
+    let control = history.gate(&head);
+    assert!(
+        matches!(control, HeadGate::Approved { .. }),
+        "control: {control:?}"
+    );
+    history.verdict_extra = format!("review-base: {}\n", history.review_base());
+    let gate = history.gate(&head);
+    assert!(!matches!(gate, HeadGate::Approved { .. }), "{gate:?}");
+}
+
+#[test]
+fn a_rebase_carry_needs_the_review_base_and_the_first_parent_history() {
+    let history = History::new(false);
+    let head = history.rebase(|history| history.write("more.txt", b"more base\n"), |_| {});
+    // Control: the rebase carries with the review base the history recorded.
+    let base = history.review_base();
+    assert!(
+        history.rebase_reviewed(&head, Some(&base)).is_ok(),
+        "{:?}",
+        history.rebase_reviewed(&head, Some(&base))
+    );
+    let refused = history.rebase_reviewed(&head, None).expect_err("refused");
+    assert!(refused.contains("records no review base"), "{refused}");
+    // A rebase onto a sibling that landed by a merge commit: the merge base
+    // of the approved head and the new merge base is the sibling's own.
+    let history = History::absorbed(true);
+    let head = history.rebase(|_| {}, |_| {});
+    let refused = history
+        .rebase_reviewed(&head, Some(&history.review_base()))
+        .expect_err("refused");
+    assert!(
+        refused.contains("the merge base") && refused.contains("first-parent history"),
+        "{refused}"
+    );
 }
