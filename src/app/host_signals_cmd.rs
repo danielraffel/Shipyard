@@ -157,30 +157,55 @@ fn ps_parent(pid: u32) -> Option<(u32, String)> {
     Some((parent, parts.next().unwrap_or("").trim().to_owned()))
 }
 
-fn attribution(report: &Report, session_ids: &[String]) -> Attribution {
-    let mut pid = report.pid;
-    for _ in 0..32 {
-        let Some(current) = pid else { break };
-        let Some((parent, command)) = ps_parent(current) else {
-            break;
-        };
-        if command.contains("codex-lane")
-            && let Some(name) = command
-                .split("--name")
-                .nth(1)
-                .and_then(|s| s.split_whitespace().next())
-        {
-            return Attribution::Session(name.to_owned());
+fn attribution_with_lookup<F>(report: &Report, session_ids: &[String], lookup: &F) -> Attribution
+where
+    F: Fn(u32) -> Option<(u32, String)>,
+{
+    let walk = |start: u32| {
+        let mut pid = Some(start);
+        let mut live = false;
+        for _ in 0..32 {
+            let Some(current) = pid else { break };
+            let Some((parent, command)) = lookup(current) else {
+                break;
+            };
+            live = true;
+            if command.contains("codex-lane")
+                && let Some(name) = command
+                    .split("--name")
+                    .nth(1)
+                    .and_then(|s| s.split_whitespace().next())
+            {
+                return Some(Attribution::Session(name.to_owned()));
+            }
+            if let Some(id) = session_ids.iter().find(|id| command.contains(id.as_str())) {
+                return Some(Attribution::Session(id.clone()));
+            }
+            if parent == 0 || parent == current {
+                break;
+            }
+            pid = Some(parent);
         }
-        if let Some(id) = session_ids.iter().find(|id| command.contains(id.as_str())) {
-            return Attribution::Session(id.clone());
-        }
-        if parent == 0 || parent == current {
-            break;
-        }
-        pid = Some(parent);
+        live.then_some(Attribution::Unattributed)
+    };
+
+    // Crash reports outlive the crashed process. Start with the recorded live
+    // parent and only fall back to the report PID when that parent is gone.
+    if let Some(parent) = report.parent_pid
+        && let Some(result) = walk(parent)
+    {
+        return result;
+    }
+    if let Some(pid) = report.pid
+        && let Some(result) = walk(pid)
+    {
+        return result;
     }
     Attribution::Unattributed
+}
+
+fn attribution(report: &Report, session_ids: &[String]) -> Attribution {
+    attribution_with_lookup(report, session_ids, &ps_parent)
 }
 
 fn render_plist(binary: &Path) -> String {
@@ -440,5 +465,50 @@ mod tests {
         )
         .unwrap();
         assert!(is_fingerprinted(&report));
+    }
+
+    #[test]
+    fn attribution_starts_at_live_parent_of_crashed_process() {
+        let report = Report {
+            path: PathBuf::new(),
+            process: "worker".to_owned(),
+            parent_pid: Some(200),
+            pid: Some(100),
+            proc_launch: None,
+            responsible: None,
+            top_frame: "crash".to_owned(),
+        };
+        let lookup = |pid| match pid {
+            200 => Some((300, "codex-lane --name session-parent".to_owned())),
+            100 => None,
+            _ => None,
+        };
+
+        assert_eq!(
+            attribution_with_lookup(&report, &[], &lookup),
+            Attribution::Session("session-parent".to_owned())
+        );
+    }
+
+    #[test]
+    fn attribution_falls_back_to_live_pid_when_parent_is_gone() {
+        let report = Report {
+            path: PathBuf::new(),
+            process: "worker".to_owned(),
+            parent_pid: Some(200),
+            pid: Some(100),
+            proc_launch: None,
+            responsible: None,
+            top_frame: "crash".to_owned(),
+        };
+        let lookup = |pid| match pid {
+            100 => Some((1, "codex-lane --name session-fallback".to_owned())),
+            _ => None,
+        };
+
+        assert_eq!(
+            attribution_with_lookup(&report, &[], &lookup),
+            Attribution::Session("session-fallback".to_owned())
+        );
     }
 }
