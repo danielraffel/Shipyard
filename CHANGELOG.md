@@ -3,8 +3,15 @@
 All notable changes to Shipyard are documented here. Each published version links
 to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 
+<a id="v05240"></a>
+## 0.524.0 - 2026-12-19
+
+- release/version at land ([#2394](https://github.com/danielraffel/Shipyard/pull/2394))
+- lane/shipyard host signals ([#2388](https://github.com/danielraffel/Shipyard/pull/2388))
+- release/changelog sync ([#2383](https://github.com/danielraffel/Shipyard/pull/2383))
+
 <a id="v05231"></a>
-## 0.523.1 - 2026-12-18
+## [0.523.1] - 2026-12-18
 
 - release/version at land ([#2382](https://github.com/danielraffel/Shipyard/pull/2382))
 - lane/shipyard rust merge tree carry ([#2381](https://github.com/danielraffel/Shipyard/pull/2381))
@@ -4083,6 +4090,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 
 - feat/shipyard phases 1 4 ([#1](https://github.com/danielraffel/Shipyard/pull/1))
 
+[0.523.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.523.1
 [0.523.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.523.0
 [0.522.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.522.1
 [0.522.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.522.0
