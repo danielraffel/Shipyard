@@ -532,7 +532,21 @@ fn markdown(data: &Value) -> String {
         }
         out.push('\n');
     }
+    pool_markdown(&mut out, data);
+    if let Some(sessions) = data.get("sessions").and_then(Value::as_array) {
+        sessions_markdown(&mut out, sessions);
+    }
+    out
+}
+
+fn pool_markdown(out: &mut String, data: &Value) {
     out.push_str("## Pool\n\n");
+    let _ = writeln!(
+        out,
+        "Host crash signals: {} routed, {} fingerprinted\n",
+        data["host_signals"]["routed"].as_u64().unwrap_or(0),
+        data["host_signals"]["fingerprinted"].as_u64().unwrap_or(0)
+    );
     let _ = write!(
         out,
         "Claude pool: {}\n\nHosts:\n",
@@ -550,10 +564,6 @@ fn markdown(data: &Value) -> String {
     } else {
         let _ = writeln!(out, "{}", source_line(&data["hosts"]));
     }
-    if let Some(sessions) = data.get("sessions").and_then(Value::as_array) {
-        sessions_markdown(&mut out, sessions);
-    }
-    out
 }
 
 fn sessions_markdown(out: &mut String, sessions: &[Value]) {
@@ -645,7 +655,8 @@ pub(super) fn run<W: Write>(
     )
 }
 
-#[allow(clippy::too_many_arguments)] // CLI boundary keeps publication options explicit.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+// CLI boundary keeps publication options explicit and report assembly auditable.
 pub(super) fn run_with_options<W: Write>(
     state_dir: &Path,
     format: &str,
@@ -715,6 +726,30 @@ pub(super) fn run_with_options<W: Write>(
         dwell_cmd::expire_hold_advice(snapshot, now);
     }
     let mut data = report_with_snapshot_source(snapshots, hosts_file, &snapshot_source);
+    data["host_signals"] = std::fs::read_to_string(state_dir.join("host-signals/state.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map_or_else(
+            || json!({"status": "unavailable"}),
+            |state| {
+                json!({
+                    "status": "available",
+                    "routed": state.get("routed").and_then(Value::as_u64).unwrap_or(0),
+                    "fingerprinted": state
+                        .get("fingerprinted")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    "unattributed": state
+                        .get("unattributed")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    "pending": state
+                        .get("pending")
+                        .and_then(Value::as_object)
+                        .map_or(0, serde_json::Map::len)
+                })
+            },
+        );
     if include_sessions {
         let mut rows = session_cmd::read(state_dir)
             .into_iter()
@@ -751,6 +786,22 @@ mod tests {
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn pool_section_shows_host_crash_counts_before_pool_status() {
+        let data = json!({
+            "invariants": [],
+            "owner_actions": [],
+            "repos": [],
+            "host_signals": {"routed": 3, "fingerprinted": 7},
+            "pool": "ready",
+            "hosts": [{"host": "mac", "status": "online"}],
+        });
+
+        assert!(markdown(&data).ends_with(
+            "## Pool\n\nHost crash signals: 3 routed, 7 fingerprinted\n\nClaude pool: ready\n\nHosts:\n- mac: online\n"
+        ));
+    }
 
     #[test]
     fn fixture_snapshots_group_rows_and_owner_actions() {

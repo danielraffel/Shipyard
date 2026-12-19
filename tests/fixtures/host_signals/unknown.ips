@@ -1,0 +1,1 @@
+{"procName":"mystery-worker","pid":99999,"parentPid":1,"procLaunch":"2026-12-18 10:00:00.0000 -0800","faultingThread":{"frames":[{"imagePath":"/Users/REDACTED/mystery","symbol":"mystery_top"}]}}

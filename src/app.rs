@@ -54,6 +54,7 @@ mod governance_cmd;
 mod governance_onboard_cmd;
 mod guards_cmd;
 mod hold_cmd;
+mod host_signals_cmd;
 mod init_cmd;
 mod inspect_cmd;
 mod landability_cmd;
@@ -881,6 +882,15 @@ where
                 stdout,
             );
         }
+        Command::HostSignals { command } => {
+            return host_signals_cmd::run(
+                command,
+                &runtime_paths.state_dir,
+                &runtime_paths.global_dir,
+                cli.json,
+                stdout,
+            );
+        }
         Command::Inspect {
             profile,
             repo,
@@ -1319,6 +1329,7 @@ fn handle_operational_variant<W: Write>(
         | Command::Session { .. }
         | Command::Owner { .. }
         | Command::Relay { .. }
+        | Command::HostSignals { .. }
         | Command::BaseHealth { .. }
         | Command::Diagnose { .. }
         | Command::Consult { .. }
