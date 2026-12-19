@@ -221,8 +221,9 @@ fn address_for(attribution: &Attribution, root: &Path, relay: &RelayConfig) -> O
         let mut records = crate::owner_registry::load_all(root)
             .into_iter()
             .filter(|r| {
-                r.session.as_deref() == Some(id.as_str())
-                    || r.agent.as_deref() == Some(id.as_str()) && !r.released
+                !r.released
+                    && (r.session.as_deref() == Some(id.as_str())
+                        || r.agent.as_deref() == Some(id.as_str()))
             })
             .collect::<Vec<_>>();
         records.sort_by_key(|r| r.registered_at);
