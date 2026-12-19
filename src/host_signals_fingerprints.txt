@@ -1,0 +1,4 @@
+# process<TAB>top non-system frame
+pulp-isolated-scanner-crash-helper	die
+pulp-clap-worker	die
+exe_*	check

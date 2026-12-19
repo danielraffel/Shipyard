@@ -533,6 +533,12 @@ fn markdown(data: &Value) -> String {
         out.push('\n');
     }
     out.push_str("## Pool\n\n");
+    let _ = writeln!(
+        out,
+        "Host crash signals: {} routed, {} fingerprinted\n",
+        data["host_signals"]["routed"].as_u64().unwrap_or(0),
+        data["host_signals"]["fingerprinted"].as_u64().unwrap_or(0)
+    );
     let _ = write!(
         out,
         "Claude pool: {}\n\nHosts:\n",
@@ -715,6 +721,10 @@ pub(super) fn run_with_options<W: Write>(
         dwell_cmd::expire_hold_advice(snapshot, now);
     }
     let mut data = report_with_snapshot_source(snapshots, hosts_file, &snapshot_source);
+    data["host_signals"] = std::fs::read_to_string(state_dir.join("host-signals/state.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| json!({"status": "unavailable"}));
     if include_sessions {
         let mut rows = session_cmd::read(state_dir)
             .into_iter()

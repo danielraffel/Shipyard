@@ -1,0 +1,1 @@
+{"procName":"CoreSimulatorService","pid":99997,"parentPid":1,"responsibleProc":"SimulatorTrampoline","procLaunch":"2026-12-18 10:02:00.0000 -0800","faultingThread":{"frames":[{"imagePath":"/System/Library/CoreSimulator","symbol":"system_frame"}]}}

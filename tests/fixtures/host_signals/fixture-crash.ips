@@ -1,0 +1,1 @@
+{"procName":"pulp-isolated-scanner-crash-helper","pid":99998,"parentPid":1,"procLaunch":"2026-12-18 10:01:00.0000 -0800","faultingThread":{"frames":[{"imagePath":"/Users/REDACTED/helper","symbol":"die"}]}}
