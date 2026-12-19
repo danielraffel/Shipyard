@@ -528,6 +528,11 @@ pub(super) fn run<W: Write>(
                     ),
                 )
                 .map_err(|e| CliFailure::new(1, e.to_string()))?;
+                // Replace an existing registration so install remains safe to
+                // repeat after editing the plist.
+                let _ = Command::new("launchctl")
+                    .args(["bootout", &launchctl_domain(), &path.to_string_lossy()])
+                    .status();
                 let status = Command::new("launchctl")
                     .args(["bootstrap", &launchctl_domain(), &path.to_string_lossy()])
                     .status()
