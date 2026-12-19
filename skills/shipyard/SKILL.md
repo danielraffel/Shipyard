@@ -11,7 +11,9 @@ description: Shipyard operations guardrails. Use when working in /Users/danielra
 `~/Library/Logs/DiagnosticReports`. Use `shipyard host-signals status` to check
 whether the watcher file exists and `shipyard host-signals uninstall` to remove
 it. The Pool section of `shipyard fleet-report` shows the local recorded counts
-for routed crashes and crashes suppressed by a known fingerprint.
+for routed crashes and crashes suppressed by a known fingerprint. Set
+`SHIPYARD_HOST_SIGNALS_FALLBACK=host/surface` for an explicit host-wide
+destination when a crash cannot be attributed to a live session.
 
 ## File-size ratchet
 

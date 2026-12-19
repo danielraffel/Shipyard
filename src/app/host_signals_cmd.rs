@@ -2,11 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use chrono::{Timelike, Utc};
+use chrono::{DateTime, Duration, Timelike, Utc};
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -26,10 +28,15 @@ struct State {
     processed: Vec<String>,
     dedup: BTreeMap<String, String>,
     #[serde(default)]
-    pending: BTreeMap<String, String>,
+    pending: BTreeMap<String, PendingDelivery>,
     fingerprinted: u64,
     routed: u64,
     unattributed: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PendingDelivery {
+    owner: Attribution,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,7 +50,7 @@ struct Report {
     top_frame: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 enum Attribution {
     Session(String),
     Unattributed,
@@ -174,7 +181,14 @@ fn is_fingerprinted(report: &Report) -> bool {
         })
 }
 
-fn ps_parent(pid: u32) -> Option<(u32, String)> {
+#[derive(Clone, Debug)]
+struct ProcessInfo {
+    parent: u32,
+    command: String,
+    started_at: DateTime<Utc>,
+}
+
+fn ps_parent(pid: u32) -> Option<ProcessInfo> {
     let output = Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "ppid=,command="])
         .output()
@@ -185,22 +199,54 @@ fn ps_parent(pid: u32) -> Option<(u32, String)> {
     let text = String::from_utf8_lossy(&output.stdout);
     let mut parts = text.trim().splitn(2, char::is_whitespace);
     let parent = parts.next()?.trim().parse().ok()?;
-    Some((parent, parts.next().unwrap_or("").trim().to_owned()))
+    let started = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .output()
+        .ok()?;
+    if !started.status.success() {
+        return None;
+    }
+    let started_at = DateTime::parse_from_str(
+        String::from_utf8_lossy(&started.stdout).trim(),
+        "%a %b %e %H:%M:%S %Y",
+    )
+    .ok()?
+    .with_timezone(&Utc);
+    Some(ProcessInfo {
+        parent,
+        command: parts.next().unwrap_or("").trim().to_owned(),
+        started_at,
+    })
+}
+
+fn report_time(report: &Report) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_str(report.proc_launch.as_deref()?, "%Y-%m-%d %H:%M:%S%.f %z")
+        .ok()
+        .map(|time| time.with_timezone(&Utc))
 }
 
 fn attribution_with_lookup<F>(report: &Report, session_ids: &[String], lookup: &F) -> Attribution
 where
-    F: Fn(u32) -> Option<(u32, String)>,
+    F: Fn(u32) -> Option<ProcessInfo>,
 {
     let walk = |start: u32| {
         let mut pid = Some(start);
         let mut live = false;
         for _ in 0..32 {
             let Some(current) = pid else { break };
-            let Some((parent, command)) = lookup(current) else {
+            let Some(info) = lookup(current) else {
                 break;
             };
+            let Some(crash_time) = report_time(report) else {
+                break;
+            };
+            if info.started_at > crash_time + Duration::minutes(5) {
+                break;
+            }
             live = true;
+            let ProcessInfo {
+                parent, command, ..
+            } = info;
             if command.contains("codex-lane")
                 && let Some(name) = command
                     .split("--name")
@@ -252,12 +298,25 @@ fn render_plist(binary: &Path) -> String {
     let binary = xml_escape(&binary.to_string_lossy());
     let reports = xml_escape(&reports_path().to_string_lossy());
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{LABEL}</string><key>ProgramArguments</key><array><string>{}</string><string>host-signals</string><string>scan</string></array><key>WatchPaths</key><array><string>{}</string></array><key>RunAtLoad</key><true/></dict></plist>\n",
-        binary, reports
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{LABEL}</string><key>ProgramArguments</key><array><string>{binary}</string><string>host-signals</string><string>scan</string></array><key>WatchPaths</key><array><string>{reports}</string></array><key>RunAtLoad</key><true/><key>StartInterval</key><integer>60</integer></dict></plist>\n"
     )
 }
 
 fn address_for(attribution: &Attribution, root: &Path) -> Option<Address> {
+    address_for_with_fallback(
+        attribution,
+        root,
+        std::env::var("SHIPYARD_HOST_SIGNALS_FALLBACK")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn address_for_with_fallback(
+    attribution: &Attribution,
+    root: &Path,
+    fallback: Option<&str>,
+) -> Option<Address> {
     if let Attribution::Session(id) = attribution {
         let mut records = crate::owner_registry::load_all(root)
             .into_iter()
@@ -276,9 +335,13 @@ fn address_for(attribution: &Attribution, root: &Path) -> Option<Address> {
             });
         }
     }
+    if matches!(attribution, Attribution::Unattributed) {
+        return fallback.and_then(|value| Address::parse(value.trim()).ok());
+    }
     None
 }
 
+#[allow(clippy::too_many_lines)]
 fn scan(
     root: &Path,
     global: &Path,
@@ -286,6 +349,21 @@ fn scan(
     json_output: bool,
     out: &mut impl Write,
 ) -> Result<ExitCode, CliFailure> {
+    let lock_path = root.join("host-signals/scan.lock");
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| CliFailure::new(1, e.to_string()))?;
+    }
+    let scan_lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| CliFailure::new(1, e.to_string()))?;
+    scan_lock
+        .lock_exclusive()
+        .map_err(|e| CliFailure::new(1, format!("host-signals scan lock: {e}")))?;
+    let _scan_lock = scan_lock;
     let mut state = load_state(root)?;
     let runtime = RuntimePaths::current_with_overrides(
         RuntimeMode::Shipyard,
@@ -326,7 +404,10 @@ fn scan(
             state.pending.remove(&key);
             continue;
         }
-        let owner = attribution(&report, &sessions);
+        let owner = state.pending.get(&key).map_or_else(
+            || attribution(&report, &sessions),
+            |pending| pending.owner.clone(),
+        );
         let first_attempt = !state.pending.contains_key(&key);
         if owner == Attribution::Unattributed && first_attempt {
             state.unattributed += 1;
@@ -349,7 +430,7 @@ fn scan(
         }
         let dedup_hour = hour.to_rfc3339();
         let Some(address) = address_for(&owner, root) else {
-            state.pending.insert(key, dedup_hour);
+            state.pending.insert(key, PendingDelivery { owner });
             continue;
         };
         let message = format!(
@@ -370,7 +451,7 @@ fn scan(
             sent += 1;
             state.routed += 1;
         } else {
-            state.pending.insert(key, dedup_hour);
+            state.pending.insert(key, PendingDelivery { owner });
         }
     }
     save_state(root, &state)?;
@@ -548,12 +629,21 @@ mod tests {
             process: "worker".to_owned(),
             parent_pid: Some(200),
             pid: Some(100),
-            proc_launch: None,
+            proc_launch: Some("2026-12-18 10:00:00.0000 -0800".to_owned()),
             responsible: None,
             top_frame: "crash".to_owned(),
         };
         let lookup = |pid| match pid {
-            200 => Some((300, "codex-lane --name session-parent".to_owned())),
+            200 => Some(ProcessInfo {
+                parent: 300,
+                command: "codex-lane --name session-parent".to_owned(),
+                started_at: DateTime::parse_from_str(
+                    "2026-12-18 09:59:00 -0800",
+                    "%Y-%m-%d %H:%M:%S %z",
+                )
+                .unwrap()
+                .with_timezone(&Utc),
+            }),
             _ => None,
         };
 
@@ -570,18 +660,73 @@ mod tests {
             process: "worker".to_owned(),
             parent_pid: Some(200),
             pid: Some(100),
-            proc_launch: None,
+            proc_launch: Some("2026-12-18 10:00:00.0000 -0800".to_owned()),
             responsible: None,
             top_frame: "crash".to_owned(),
         };
         let lookup = |pid| match pid {
-            100 => Some((1, "codex-lane --name session-fallback".to_owned())),
+            100 => Some(ProcessInfo {
+                parent: 1,
+                command: "codex-lane --name session-fallback".to_owned(),
+                started_at: DateTime::parse_from_str(
+                    "2026-12-18 09:59:00 -0800",
+                    "%Y-%m-%d %H:%M:%S %z",
+                )
+                .unwrap()
+                .with_timezone(&Utc),
+            }),
             _ => None,
         };
 
         assert_eq!(
             attribution_with_lookup(&report, &[], &lookup),
             Attribution::Session("session-fallback".to_owned())
+        );
+    }
+
+    #[test]
+    fn rejects_pid_started_after_the_crash_timestamp() {
+        let report = Report {
+            path: PathBuf::new(),
+            process: "worker".to_owned(),
+            parent_pid: Some(200),
+            pid: Some(100),
+            proc_launch: Some("2026-12-18 10:00:00.0000 -0800".to_owned()),
+            responsible: None,
+            top_frame: "crash".to_owned(),
+        };
+        let lookup = |_pid| {
+            Some(ProcessInfo {
+                parent: 1,
+                command: "codex-lane --name reused-session".to_owned(),
+                started_at: DateTime::parse_from_str(
+                    "2026-12-18 10:10:00 -0800",
+                    "%Y-%m-%d %H:%M:%S %z",
+                )
+                .unwrap()
+                .with_timezone(&Utc),
+            })
+        };
+
+        assert_eq!(
+            attribution_with_lookup(&report, &[], &lookup),
+            Attribution::Unattributed
+        );
+    }
+
+    #[test]
+    fn unattributed_reports_use_explicit_host_fallback() {
+        assert_eq!(
+            address_for_with_fallback(
+                &Attribution::Unattributed,
+                Path::new("/tmp"),
+                Some("m3/surface:42"),
+            ),
+            Some(Address {
+                host: "m3".to_owned(),
+                surface: "surface:42".to_owned(),
+                socket: None,
+            })
         );
     }
 }
