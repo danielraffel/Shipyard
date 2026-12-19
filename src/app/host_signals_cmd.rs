@@ -153,38 +153,32 @@ fn ps_parent(pid: u32) -> Option<(u32, String)> {
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let mut parts = text.trim().splitn(2, char::is_whitespace);
-    let ppid = parts.next()?.trim().parse().ok()?;
-    Some((ppid, parts.next().unwrap_or("").trim().to_owned()))
+    let parent = parts.next()?.trim().parse().ok()?;
+    Some((parent, parts.next().unwrap_or("").trim().to_owned()))
 }
 
 fn attribution(report: &Report, session_ids: &[String]) -> Attribution {
     let mut pid = report.pid;
     for _ in 0..32 {
         let Some(current) = pid else { break };
-        let Some((ppid, command)) = ps_parent(current) else {
+        let Some((parent, command)) = ps_parent(current) else {
             break;
         };
-        if let Some(name) = command
-            .split("--name")
-            .nth(1)
-            .and_then(|s| s.split_whitespace().next())
+        if command.contains("codex-lane")
+            && let Some(name) = command
+                .split("--name")
+                .nth(1)
+                .and_then(|s| s.split_whitespace().next())
         {
-            if command.contains("codex-lane") {
-                return Attribution::Session(name.to_owned());
-            }
+            return Attribution::Session(name.to_owned());
         }
         if let Some(id) = session_ids.iter().find(|id| command.contains(id.as_str())) {
             return Attribution::Session(id.clone());
         }
-        if command.contains("claude") || command.contains("codex") {
-            if let Some(id) = session_ids.iter().find(|id| command.contains(id.as_str())) {
-                return Attribution::Session(id.clone());
-            }
-        }
-        if ppid == 0 || ppid == current {
+        if parent == 0 || parent == current {
             break;
         }
-        pid = Some(ppid);
+        pid = Some(parent);
     }
     Attribution::Unattributed
 }
@@ -218,8 +212,7 @@ fn address_for(attribution: &Attribution, root: &Path, relay: &RelayConfig) -> O
     relay
         .repo
         .values()
-        .filter_map(|fallback| fallback.lead.clone())
-        .next()
+        .find_map(|fallback| fallback.lead.clone())
 }
 
 fn scan(
@@ -260,9 +253,8 @@ fn scan(
             continue;
         }
         state.processed.push(key);
-        let report = match parse_report(path.clone()) {
-            Ok(r) => r,
-            Err(_) => continue,
+        let Ok(report) = parse_report(path) else {
+            continue;
         };
         count += 1;
         if is_fingerprinted(&report) {
@@ -278,7 +270,7 @@ fn scan(
             .and_then(|d| d.with_second(0))
             .and_then(|d| d.with_nanosecond(0))
             .unwrap_or_else(Utc::now);
-        let owner_key = format!("{:?}", owner);
+        let owner_key = format!("{owner:?}");
         let dedup = format!("{}|{}|{}", report.process, report.top_frame, owner_key);
         if state
             .dedup
@@ -326,8 +318,10 @@ fn launchctl_domain() -> String {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| format!("gui/{}", String::from_utf8_lossy(&o.stdout).trim()))
-        .unwrap_or_else(|| "gui/0".to_owned())
+        .map_or_else(
+            || "gui/0".to_owned(),
+            |output| format!("gui/{}", String::from_utf8_lossy(&output.stdout).trim()),
+        )
 }
 
 pub(super) fn run<W: Write>(

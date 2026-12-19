@@ -532,6 +532,14 @@ fn markdown(data: &Value) -> String {
         }
         out.push('\n');
     }
+    pool_markdown(&mut out, data);
+    if let Some(sessions) = data.get("sessions").and_then(Value::as_array) {
+        sessions_markdown(&mut out, sessions);
+    }
+    out
+}
+
+fn pool_markdown(out: &mut String, data: &Value) {
     out.push_str("## Pool\n\n");
     let _ = writeln!(
         out,
@@ -556,10 +564,6 @@ fn markdown(data: &Value) -> String {
     } else {
         let _ = writeln!(out, "{}", source_line(&data["hosts"]));
     }
-    if let Some(sessions) = data.get("sessions").and_then(Value::as_array) {
-        sessions_markdown(&mut out, sessions);
-    }
-    out
 }
 
 fn sessions_markdown(out: &mut String, sessions: &[Value]) {
@@ -761,6 +765,22 @@ mod tests {
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn pool_section_shows_host_crash_counts_before_pool_status() {
+        let data = json!({
+            "invariants": [],
+            "owner_actions": [],
+            "repos": [],
+            "host_signals": {"routed": 3, "fingerprinted": 7},
+            "pool": "ready",
+            "hosts": [{"host": "mac", "status": "online"}],
+        });
+
+        assert!(markdown(&data).ends_with(
+            "## Pool\n\nHost crash signals: 3 routed, 7 fingerprinted\n\nClaude pool: ready\n\nHosts:\n- mac: online\n"
+        ));
+    }
 
     #[test]
     fn fixture_snapshots_group_rows_and_owner_actions() {

@@ -5,6 +5,14 @@ description: Shipyard operations guardrails. Use when working in /Users/danielra
 
 # Shipyard
 
+## macOS crash reports
+
+`shipyard host-signals install` installs a launchd watcher for
+`~/Library/Logs/DiagnosticReports`. Use `shipyard host-signals status` to check
+whether the watcher file exists and `shipyard host-signals uninstall` to remove
+it. The Pool section of `shipyard fleet-report` shows the local recorded counts
+for routed crashes and crashes suppressed by a known fingerprint.
+
 ## File-size ratchet
 
 Use `shipyard gate size-ratchet --base origin/main` as a repository validation

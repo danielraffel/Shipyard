@@ -762,7 +762,7 @@ pub(super) enum Command {
         #[arg(long = "max-passes", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
         max_passes: Option<u64>,
     },
-    /// Watch macOS DiagnosticReports and relay attributed crashes to sessions.
+    /// Watch macOS diagnostic reports and relay attributed crashes to sessions.
     #[command(name = "host-signals")]
     HostSignals {
         #[command(subcommand)]
@@ -1395,9 +1395,9 @@ pub(super) enum Command {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum HostSignalsCommand {
-    /// Install the DiagnosticReports launchd watcher.
+    /// Install the launchd watcher for macOS diagnostic reports.
     Install,
-    /// Remove the DiagnosticReports launchd watcher.
+    /// Remove the launchd watcher for macOS diagnostic reports.
     Uninstall,
     /// Process reports present now. An explicit path is useful for fixtures.
     Scan {
