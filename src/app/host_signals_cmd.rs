@@ -366,18 +366,21 @@ pub(super) fn run<W: Write>(
         ),
         HostSignalsCommand::Status => {
             let state = load_state(root)?;
-            writeln!(
-                out,
-                "{}",
-                if plist_path().is_file() {
-                    "installed"
-                } else {
-                    "not installed"
-                }
-            )
-            .unwrap();
             if json_output {
-                writeln!(out, "{}", serde_json::to_string(&state).unwrap()).unwrap();
+                let mut value = serde_json::to_value(&state).unwrap();
+                value["installed"] = json!(plist_path().is_file());
+                writeln!(out, "{}", value).unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "{}",
+                    if plist_path().is_file() {
+                        "installed"
+                    } else {
+                        "not installed"
+                    }
+                )
+                .unwrap();
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -394,9 +397,16 @@ pub(super) fn run<W: Write>(
                     ),
                 )
                 .map_err(|e| CliFailure::new(1, e.to_string()))?;
-                let _ = Command::new("launchctl")
+                let status = Command::new("launchctl")
                     .args(["bootstrap", &launchctl_domain(), &path.to_string_lossy()])
-                    .status();
+                    .status()
+                    .map_err(|error| CliFailure::new(1, format!("launchctl bootstrap: {error}")))?;
+                if !status.success() {
+                    return Err(CliFailure::new(
+                        1,
+                        format!("launchctl bootstrap failed: {status}"),
+                    ));
+                }
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -408,9 +418,19 @@ pub(super) fn run<W: Write>(
             #[cfg(target_os = "macos")]
             {
                 let path = plist_path();
-                let _ = Command::new("launchctl")
+                if !path.is_file() {
+                    return Ok(ExitCode::SUCCESS);
+                }
+                let status = Command::new("launchctl")
                     .args(["bootout", &launchctl_domain(), &path.to_string_lossy()])
-                    .status();
+                    .status()
+                    .map_err(|error| CliFailure::new(1, format!("launchctl bootout: {error}")))?;
+                if !status.success() {
+                    return Err(CliFailure::new(
+                        1,
+                        format!("launchctl bootout failed: {status}"),
+                    ));
+                }
                 let _ = fs::remove_file(path);
             }
             #[cfg(not(target_os = "macos"))]
