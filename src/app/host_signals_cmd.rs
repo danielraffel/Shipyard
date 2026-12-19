@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use chrono::{DateTime, Duration, Timelike, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDateTime, TimeZone, Timelike, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -206,11 +206,12 @@ fn ps_parent(pid: u32) -> Option<ProcessInfo> {
     if !started.status.success() {
         return None;
     }
-    let started_at = DateTime::parse_from_str(
+    let started_at = NaiveDateTime::parse_from_str(
         String::from_utf8_lossy(&started.stdout).trim(),
         "%a %b %e %H:%M:%S %Y",
     )
-    .ok()?
+    .ok()
+    .and_then(|time| Local.from_local_datetime(&time).single())?
     .with_timezone(&Utc);
     Some(ProcessInfo {
         parent,
