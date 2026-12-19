@@ -239,11 +239,21 @@ fn attribution(report: &Report, session_ids: &[String]) -> Attribution {
     attribution_with_lookup(report, session_ids, &ps_parent)
 }
 
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 fn render_plist(binary: &Path) -> String {
+    let binary = xml_escape(&binary.to_string_lossy());
+    let reports = xml_escape(&reports_path().to_string_lossy());
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{LABEL}</string><key>ProgramArguments</key><array><string>{}</string><string>host-signals</string><string>scan</string></array><key>WatchPaths</key><array><string>{}</string></array><key>RunAtLoad</key><true/></dict></plist>\n",
-        binary.display(),
-        reports_path().display()
+        binary, reports
     )
 }
 
@@ -513,6 +523,13 @@ mod tests {
         assert_eq!(report.process, "standard-worker");
         assert_eq!(report.parent_pid, Some(456));
         assert_eq!(report.top_frame, "worker_main");
+    }
+
+    #[test]
+    fn render_plist_escapes_xml_path_text() {
+        let plist = render_plist(Path::new("/tmp/worker&<debug>\"'"));
+        assert!(plist.contains("/tmp/worker&amp;&lt;debug&gt;&quot;&apos;"));
+        assert!(!plist.contains("/tmp/worker&<debug>\"'"));
     }
 
     #[test]
