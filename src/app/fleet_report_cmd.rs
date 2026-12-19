@@ -727,7 +727,25 @@ pub(super) fn run_with_options<W: Write>(
     let mut data = report_with_snapshot_source(snapshots, hosts_file, &snapshot_source);
     data["host_signals"] = std::fs::read_to_string(state_dir.join("host-signals/state.json"))
         .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map(|state| {
+            json!({
+                "status": "available",
+                "routed": state.get("routed").and_then(Value::as_u64).unwrap_or(0),
+                "fingerprinted": state
+                    .get("fingerprinted")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                "unattributed": state
+                    .get("unattributed")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                "pending": state
+                    .get("pending")
+                    .and_then(Value::as_object)
+                    .map_or(0, serde_json::Map::len)
+            })
+        })
         .unwrap_or_else(|| json!({"status": "unavailable"}));
     if include_sessions {
         let mut rows = session_cmd::read(state_dir)

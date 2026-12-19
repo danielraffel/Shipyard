@@ -15,7 +15,7 @@ use super::cli::HostSignalsCommand;
 use super::owner_cmd::{local_host, machine_relay_config};
 use crate::identity::RuntimeMode;
 use crate::paths::RuntimePaths;
-use crate::relay::config::{Address, RelayConfig};
+use crate::relay::config::Address;
 use crate::relay::transport::{ProcessRunner, send};
 
 const LABEL: &str = "com.danielraffel.shipyard.host-signals";
@@ -25,6 +25,8 @@ const FINGERPRINTS: &str = include_str!("../host_signals_fingerprints.txt");
 struct State {
     processed: Vec<String>,
     dedup: BTreeMap<String, String>,
+    #[serde(default)]
+    pending: BTreeMap<String, String>,
     fingerprinted: u64,
     routed: u64,
     unattributed: u64,
@@ -77,9 +79,20 @@ fn string(value: &Value, key: &str) -> Option<String> {
 }
 
 fn top_frame(value: &Value) -> String {
-    value
+    let frames = value
         .pointer("/faultingThread/frames")
         .and_then(Value::as_array)
+        .or_else(|| {
+            let thread = value.get("faultingThread")?.as_u64()?;
+            let thread = usize::try_from(thread).ok()?;
+            value
+                .get("threads")?
+                .as_array()?
+                .get(thread)?
+                .get("frames")?
+                .as_array()
+        });
+    frames
         .into_iter()
         .flatten()
         .find_map(|frame| {
@@ -87,7 +100,20 @@ fn top_frame(value: &Value) -> String {
                 .get("imagePath")
                 .or_else(|| frame.get("imageName"))
                 .and_then(Value::as_str)
-                .unwrap_or("");
+                .map(str::to_owned)
+                .or_else(|| {
+                    let image = frame.get("imageIndex")?.as_u64()?;
+                    let image = usize::try_from(image).ok()?;
+                    value
+                        .get("usedImages")?
+                        .as_array()?
+                        .get(image)?
+                        .get("path")
+                        .or_else(|| value.get("usedImages")?.as_array()?.get(image)?.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
             let system = image.starts_with("/System/")
                 || image.starts_with("/usr/lib/")
                 || image.starts_with("libsystem")
@@ -96,9 +122,8 @@ fn top_frame(value: &Value) -> String {
                 frame
                     .get("symbol")
                     .and_then(Value::as_str)
-                    .or_else(|| frame.get("imageName").and_then(Value::as_str))
-                    .unwrap_or(image)
-                    .to_owned()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| image.clone())
             })
         })
         .unwrap_or_else(|| "<unknown>".to_owned())
@@ -106,7 +131,14 @@ fn top_frame(value: &Value) -> String {
 
 fn parse_report(path: PathBuf) -> Result<Report, String> {
     let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let value: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let mut value = None;
+    for document in serde_json::Deserializer::from_str(&text).into_iter::<Value>() {
+        let document = document.map_err(|e| e.to_string())?;
+        if document.get("procName").is_some() {
+            value = Some(document);
+        }
+    }
+    let value = value.ok_or_else(|| "missing crash report payload".to_owned())?;
     let process = string(&value, "procName").ok_or_else(|| "missing procName".to_owned())?;
     Ok(Report {
         path,
@@ -216,7 +248,7 @@ fn render_plist(binary: &Path) -> String {
     )
 }
 
-fn address_for(attribution: &Attribution, root: &Path, relay: &RelayConfig) -> Option<Address> {
+fn address_for(attribution: &Attribution, root: &Path) -> Option<Address> {
     if let Attribution::Session(id) = attribution {
         let mut records = crate::owner_registry::load_all(root)
             .into_iter()
@@ -235,10 +267,7 @@ fn address_for(attribution: &Attribution, root: &Path, relay: &RelayConfig) -> O
             });
         }
     }
-    relay
-        .repo
-        .values()
-        .find_map(|fallback| fallback.lead.clone())
+    None
 }
 
 fn scan(
@@ -278,17 +307,19 @@ fn scan(
         if state.processed.contains(&key) {
             continue;
         }
-        state.processed.push(key);
         let Ok(report) = parse_report(path) else {
             continue;
         };
         count += 1;
         if is_fingerprinted(&report) {
             state.fingerprinted += 1;
+            state.processed.push(key.clone());
+            state.pending.remove(&key);
             continue;
         }
         let owner = attribution(&report, &sessions);
-        if owner == Attribution::Unattributed {
+        let first_attempt = !state.pending.contains_key(&key);
+        if owner == Attribution::Unattributed && first_attempt {
             state.unattributed += 1;
         }
         let hour = Utc::now()
@@ -303,25 +334,34 @@ fn scan(
             .get(&dedup)
             .is_some_and(|value| value == &hour.to_rfc3339())
         {
+            state.processed.push(key.clone());
+            state.pending.remove(&key);
             continue;
         }
-        state.dedup.insert(dedup, hour.to_rfc3339());
-        if let Some(address) = address_for(&owner, root, &relay) {
-            let message = format!(
-                "host crash: {} ({}) top frame {}{}",
-                report.process,
-                owner_key,
-                report.top_frame,
-                report
-                    .proc_launch
-                    .as_deref()
-                    .map(|s| format!(" launched {s}"))
-                    .unwrap_or_default()
-            );
-            if send(&runner, &relay, &local, &address, &message, &mut routes).is_ok() {
-                sent += 1;
-                state.routed += 1;
-            }
+        let dedup_hour = hour.to_rfc3339();
+        let Some(address) = address_for(&owner, root) else {
+            state.pending.insert(key, dedup_hour);
+            continue;
+        };
+        let message = format!(
+            "host crash: {} ({}) top frame {}{}",
+            report.process,
+            owner_key,
+            report.top_frame,
+            report
+                .proc_launch
+                .as_deref()
+                .map(|s| format!(" launched {s}"))
+                .unwrap_or_default()
+        );
+        if send(&runner, &relay, &local, &address, &message, &mut routes).is_ok() {
+            state.processed.push(key.clone());
+            state.pending.remove(&key);
+            state.dedup.insert(dedup, dedup_hour);
+            sent += 1;
+            state.routed += 1;
+        } else {
+            state.pending.insert(key, dedup_hour);
         }
     }
     save_state(root, &state)?;
@@ -464,19 +504,16 @@ mod tests {
         let unknown = parse_report(root.join("tests/fixtures/host_signals/unknown.ips")).unwrap();
         assert!(is_fingerprinted(&fixture));
         assert!(!is_fingerprinted(&unknown));
-        let mut relay = RelayConfig::default();
-        relay.repo.insert(
-            "o/r".to_owned(),
-            crate::relay::config::RepoFallbacks {
-                lead: Some(Address {
-                    host: "lead".to_owned(),
-                    surface: "surface".to_owned(),
-                    socket: None,
-                }),
-                repair_lane: None,
-            },
-        );
-        assert!(address_for(&Attribution::Unattributed, root, &relay).is_some());
+        assert!(address_for(&Attribution::Unattributed, root).is_none());
+    }
+
+    #[test]
+    fn parses_standard_two_document_ips_and_resolves_faulting_thread_indices() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let report = parse_report(root.join("tests/fixtures/host_signals/standard.ips")).unwrap();
+        assert_eq!(report.process, "standard-worker");
+        assert_eq!(report.parent_pid, Some(456));
+        assert_eq!(report.top_frame, "worker_main");
     }
 
     #[test]

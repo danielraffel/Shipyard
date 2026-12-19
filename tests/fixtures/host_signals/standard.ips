@@ -1,0 +1,2 @@
+{"bug_type":"309","timestamp":"2026-12-18 10:03:00.0000 -0800","incident_id":"REDACTED"}
+{"procName":"standard-worker","pid":123,"parentPid":456,"faultingThread":1,"threads":[{"frames":[{"imageIndex":0,"symbol":"__pthread_kill"}]},{"frames":[{"imageIndex":1,"symbol":"worker_main"}]}],"usedImages":[{"name":"libsystem_kernel.dylib","path":"/usr/lib/system/libsystem_kernel.dylib"},{"name":"standard-worker","path":"/Users/REDACTED/standard-worker"}]}
