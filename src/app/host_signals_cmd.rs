@@ -122,8 +122,7 @@ fn top_frame(value: &Value) -> String {
                 frame
                     .get("symbol")
                     .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| image.clone())
+                    .map_or_else(|| image.clone(), str::to_owned)
             })
         })
         .unwrap_or_else(|| "<unknown>".to_owned())
@@ -410,7 +409,7 @@ pub(super) fn run<W: Write>(
             if json_output {
                 let mut value = serde_json::to_value(&state).unwrap();
                 value["installed"] = json!(plist_path().is_file());
-                writeln!(out, "{}", value).unwrap();
+                writeln!(out, "{value}").unwrap();
             } else {
                 writeln!(
                     out,
@@ -538,7 +537,6 @@ mod tests {
         };
         let lookup = |pid| match pid {
             200 => Some((300, "codex-lane --name session-parent".to_owned())),
-            100 => None,
             _ => None,
         };
 

@@ -655,7 +655,8 @@ pub(super) fn run<W: Write>(
     )
 }
 
-#[allow(clippy::too_many_arguments)] // CLI boundary keeps publication options explicit.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+// CLI boundary keeps publication options explicit and report assembly auditable.
 pub(super) fn run_with_options<W: Write>(
     state_dir: &Path,
     format: &str,
@@ -728,25 +729,27 @@ pub(super) fn run_with_options<W: Write>(
     data["host_signals"] = std::fs::read_to_string(state_dir.join("host-signals/state.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .map(|state| {
-            json!({
-                "status": "available",
-                "routed": state.get("routed").and_then(Value::as_u64).unwrap_or(0),
-                "fingerprinted": state
-                    .get("fingerprinted")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                "unattributed": state
-                    .get("unattributed")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                "pending": state
-                    .get("pending")
-                    .and_then(Value::as_object)
-                    .map_or(0, serde_json::Map::len)
-            })
-        })
-        .unwrap_or_else(|| json!({"status": "unavailable"}));
+        .map_or_else(
+            || json!({"status": "unavailable"}),
+            |state| {
+                json!({
+                    "status": "available",
+                    "routed": state.get("routed").and_then(Value::as_u64).unwrap_or(0),
+                    "fingerprinted": state
+                        .get("fingerprinted")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    "unattributed": state
+                        .get("unattributed")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    "pending": state
+                        .get("pending")
+                        .and_then(Value::as_object)
+                        .map_or(0, serde_json::Map::len)
+                })
+            },
+        );
     if include_sessions {
         let mut rows = session_cmd::read(state_dir)
             .into_iter()
