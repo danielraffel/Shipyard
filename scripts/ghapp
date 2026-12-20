@@ -2960,6 +2960,33 @@ fi
 ghapp_tmp_root="${TMPDIR:-/tmp}"
 ghapp_tmp_root="${ghapp_tmp_root%/}"
 ghapp_uid="$(/usr/bin/id -u)"
+ghapp_stat_field() {
+    local field="$1"
+    local path="$2"
+    local bsd_format=""
+    local gnu_format=""
+    local value=""
+    case "$field" in
+        owner)
+            bsd_format='%u'
+            gnu_format='%u'
+            ;;
+        mtime)
+            bsd_format='%m'
+            gnu_format='%Y'
+            ;;
+        *)
+            return 2
+            ;;
+    esac
+    if value="$(LC_ALL=C /usr/bin/stat -f "$bsd_format" "$path" 2>/dev/null)"; then
+        /usr/bin/printf '%s\n' "$value"
+    elif value="$(LC_ALL=C /usr/bin/stat -c "$gnu_format" "$path" 2>/dev/null)"; then
+        /usr/bin/printf '%s\n' "$value"
+    else
+        return 1
+    fi
+}
 ghapp_private_root="$ghapp_tmp_root/shipyard-ghapp"
 if [[ -L "$ghapp_private_root" || ( -e "$ghapp_private_root" && ! -d "$ghapp_private_root" ) ]]; then
     echo "ghapp: private temporary directory is not a directory" >&2
@@ -2972,7 +2999,7 @@ if [[ ! -e "$ghapp_private_root" ]]; then
     }
 fi
 if [[ -L "$ghapp_private_root" || ! -d "$ghapp_private_root" || \
-      "$(/usr/bin/stat -f '%u' "$ghapp_private_root" 2>/dev/null)" != "$ghapp_uid" ]]; then
+      "$(ghapp_stat_field owner "$ghapp_private_root")" != "$ghapp_uid" ]]; then
     echo "ghapp: private temporary directory is not owned by the current user" >&2
     exit 1
 fi
@@ -2984,7 +3011,7 @@ fi
 # Keep cleaning leftovers from the pre-private-parent layout, but at most once
 # per day. The stamp itself is private and contains no credential material.
 ghapp_legacy_stamp="$ghapp_private_root/.legacy-sweep"
-if [[ ! -e "$ghapp_legacy_stamp" || "$(( $(/bin/date +%s) - $(/usr/bin/stat -f '%m' "$ghapp_legacy_stamp" 2>/dev/null || echo 0) ))" -ge 86400 ]]; then
+if [[ ! -e "$ghapp_legacy_stamp" || "$(( $(/bin/date +%s) - $(ghapp_stat_field mtime "$ghapp_legacy_stamp" 2>/dev/null || echo 0) ))" -ge 86400 ]]; then
     /usr/bin/find "$ghapp_tmp_root" -maxdepth 1 -type d -name 'shipyard-ghapp-gh.*' \
         -user "$ghapp_uid" -mmin +60 -exec /bin/rm -rf -- {} + 2>/dev/null || true
     (umask 077 && : > "$ghapp_legacy_stamp")

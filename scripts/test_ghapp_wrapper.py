@@ -735,6 +735,45 @@ class GhappWrapperTests(unittest.TestCase):
         self.assertEqual(private.stat().st_mode & 0o777, 0o700)
         self.assertEqual(private.stat().st_uid, os.getuid())
 
+    def test_private_parent_and_legacy_stamp_use_gnu_stat_fallback(self) -> None:
+        gnu_stat = shutil.which("gstat")
+        native_is_gnu = subprocess.run(
+            ["/usr/bin/stat", "--version"],
+            text=True,
+            capture_output=True,
+            check=False,
+        ).returncode == 0
+        if not native_is_gnu and gnu_stat is None:
+            self.skipTest("GNU stat is unavailable on this BSD-stat host")
+        if not native_is_gnu:
+            self.wrapper.write_text(
+                self.wrapper.read_text(encoding="utf-8").replace(
+                    "/usr/bin/stat", gnu_stat
+                ),
+                encoding="utf-8",
+            )
+            self.wrapper.chmod(0o755)
+
+        tmp = self.root / "tmp"
+        tmp.mkdir()
+        private = tmp / "shipyard-ghapp"
+        private.mkdir(mode=0o700)
+        stamp = private / ".legacy-sweep"
+        stamp.write_text("", encoding="utf-8")
+        legacy = tmp / "shipyard-ghapp-gh.LEGACY1"
+        legacy.mkdir(mode=0o700)
+        old = time.time() - 3 * 3600
+        os.utime(legacy, (old, old))
+        self.environment["TMPDIR"] = str(tmp)
+
+        result = self.run_wrapper("pr", "view", "7", "--repo", "owner/repo")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(
+            legacy.exists(),
+            "a recent legacy-sweep stamp must be read with GNU stat and suppress the sweep",
+        )
+
     def test_symlinked_private_parent_is_refused(self) -> None:
         tmp = self.root / "tmp"
         tmp.mkdir()
