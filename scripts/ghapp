@@ -2979,13 +2979,12 @@ ghapp_stat_field() {
             return 2
             ;;
     esac
-    if value="$(LC_ALL=C /usr/bin/stat -f "$bsd_format" "$path" 2>/dev/null)"; then
-        /usr/bin/printf '%s\n' "$value"
-    elif value="$(LC_ALL=C /usr/bin/stat -c "$gnu_format" "$path" 2>/dev/null)"; then
-        /usr/bin/printf '%s\n' "$value"
+    if /usr/bin/stat --version >/dev/null 2>&1; then
+        value="$(LC_ALL=C /usr/bin/stat -c "$gnu_format" "$path" 2>/dev/null)" || return 1
     else
-        return 1
+        value="$(LC_ALL=C /usr/bin/stat -f "$bsd_format" "$path" 2>/dev/null)" || return 1
     fi
+    /usr/bin/printf '%s\n' "$value"
 }
 ghapp_private_root="$ghapp_tmp_root/shipyard-ghapp"
 if [[ -L "$ghapp_private_root" || ( -e "$ghapp_private_root" && ! -d "$ghapp_private_root" ) ]]; then
