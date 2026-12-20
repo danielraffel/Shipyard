@@ -67,6 +67,11 @@ runs:
     shell: bash
     run: scripts/ci-capped-run.sh cargo test --all-targets --locked --features ci-test-home
 
+  - name: Run macOS ACL helper tests
+    if: runner.os == 'macOS'
+    shell: bash
+    run: scripts/ci-capped-run.sh cargo test --manifest-path macos-acl/Cargo.toml --offline
+
   - name: Run clippy
     shell: bash
     run: scripts/ci-capped-run.sh cargo clippy --all-targets --locked -- -D warnings
