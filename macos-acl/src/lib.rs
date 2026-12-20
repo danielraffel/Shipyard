@@ -35,7 +35,13 @@ pub fn has_extended_acl(path: &Path) -> io::Result<bool> {
             acl_get_entry(acl, ACL_FIRST_ENTRY, entry)
         });
     }
-    std::fs::symlink_metadata(path)?;
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ACL lookup does not follow symlink paths",
+        ));
+    }
     let c_path = CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
     let acl = unsafe { acl_get_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
@@ -88,7 +94,7 @@ fn check_entry_and_free(
 
 #[cfg(test)]
 mod tests {
-    use super::{Acl, acl_not_found_result, check_entry_and_free, has_extended_acl};
+    use super::{Acl, check_entry_and_free, has_extended_acl};
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -128,18 +134,14 @@ mod tests {
     }
 
     #[test]
-    fn replacement_during_acl_lookup_is_not_reported_as_acl_free() {
+    fn pathname_acl_lookup_failure_is_not_reported_as_acl_free() {
         let root = fresh_private_tempdir();
-        let path = root.join("target");
-        std::fs::write(&path, b"original").unwrap();
-        let original = root.join("original");
-        let replacement = root.join("replacement");
-        std::fs::write(&replacement, b"replacement").unwrap();
-        std::fs::rename(&path, &original).unwrap();
-        std::fs::rename(&replacement, &path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        std::fs::rename(&original, &path).unwrap();
-        assert!(acl_not_found_result(&path).is_err());
+        let path = root.join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(
+            has_extended_acl(&path).is_err(),
+            "an ambiguous pathname ACL lookup must refuse the path"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -179,12 +181,10 @@ mod tests {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock before epoch")
-            .as_nanos();
+            .as_nanos()
+            % 100_000_000;
         for attempt in 0..128 {
-            let candidate = base.join(format!(
-                "shipyard-macos-acl-{}-{nonce}-{attempt}",
-                std::process::id()
-            ));
+            let candidate = base.join(format!("ma-{}-{nonce}-{attempt}", std::process::id()));
             let mut builder = std::fs::DirBuilder::new();
             builder.mode(0o700);
             match builder.create(&candidate) {
