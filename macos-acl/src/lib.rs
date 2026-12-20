@@ -23,7 +23,10 @@ pub fn has_extended_acl(path: &Path) -> io::Result<bool> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
     let acl = unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) };
     if acl.is_null() {
-        return Ok(false);
+        // NULL with ENOENT means the path has no extended ACL. Any other error
+        // (permission, I/O) is unknown, and the caller refuses unknown paths.
+        let error = io::Error::last_os_error();
+        return if error.kind() == io::ErrorKind::NotFound { Ok(false) } else { Err(error) };
     }
     let mut entry = std::ptr::null_mut::<c_void>();
     let has_entry = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) == 0 };
@@ -32,4 +35,36 @@ pub fn has_extended_acl(path: &Path) -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     Ok(has_entry && !entry.is_null())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_extended_acl;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn plain_file_has_no_acl_and_an_unreadable_lookup_is_an_error() {
+        let root = std::env::temp_dir().join(format!("macos-acl-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("plain");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(has_extended_acl(&file).unwrap(), false);
+
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        let inside = locked.join("inside");
+        std::fs::write(&inside, b"x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = has_extended_acl(&inside);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        // Root can search a mode-000 directory, so the lookup succeeds there.
+        if unsafe { geteuid() } != 0 {
+            assert!(result.is_err(), "a lookup that could not search the directory must not read as no ACL");
+        }
+    }
+
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
 }
