@@ -19,18 +19,19 @@ unsafe extern "C" {
 
 /// Returns whether `path` has at least one entry in its extended macOS ACL.
 pub fn has_extended_acl(path: &Path) -> io::Result<bool> {
-    let path = CString::new(path.as_os_str().as_encoded_bytes())
+    std::fs::symlink_metadata(path)?;
+    let c_path = CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
-    let acl = unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) };
+    let acl = unsafe { acl_get_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
     if acl.is_null() {
-        // NULL with ENOENT means the path has no extended ACL. Any other error
-        // (permission, I/O) is unknown, and the caller refuses unknown paths.
+        // A concurrent removal can make acl_get_link_np report ENOENT after
+        // the initial metadata check. Recheck existence before treating that
+        // result as a path with no extended ACL.
         let error = io::Error::last_os_error();
-        return if error.kind() == io::ErrorKind::NotFound {
-            Ok(false)
-        } else {
-            Err(error)
-        };
+        if error.kind() == io::ErrorKind::NotFound && std::fs::symlink_metadata(path).is_ok() {
+            return Ok(false);
+        }
+        return Err(error);
     }
     check_entry_and_free(acl, |acl, entry| unsafe {
         acl_get_entry(acl, ACL_FIRST_ENTRY, entry)
@@ -84,6 +85,7 @@ mod tests {
         let file = root.join("plain");
         std::fs::write(&file, b"x").unwrap();
         assert_eq!(has_extended_acl(&file).unwrap(), false);
+        assert!(has_extended_acl(&root.join("missing")).is_err());
 
         let locked = root.join("locked");
         std::fs::create_dir_all(&locked).unwrap();
