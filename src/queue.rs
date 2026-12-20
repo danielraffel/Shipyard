@@ -654,6 +654,9 @@ impl Queue {
         _drain_lock: &DrainLock,
         cancellations: &[QueuePendingCancellation],
     ) -> QueueResult<Vec<Job>> {
+        if cancellations.is_empty() {
+            return Ok(Vec::new());
+        }
         self.with_jobs_locked(|jobs| {
             let mut cancelled_jobs = Vec::new();
             let mut seen = BTreeSet::new();
@@ -955,8 +958,11 @@ impl Queue {
     ) -> QueueResult<T> {
         let _lock = StateLock::acquire(self.state_lock_file())?;
         let mut jobs = self.read_jobs_from_disk()?;
+        let before = Self::jobs_fingerprint(&jobs)?;
         let output = f(&mut jobs)?;
-        self.save_jobs_to_disk(&jobs)?;
+        if Self::jobs_fingerprint(&jobs)? != before {
+            self.save_jobs_to_disk(&jobs)?;
+        }
         Ok(output)
     }
 
@@ -969,8 +975,11 @@ impl Queue {
     ) -> QueueResult<T> {
         let _lock = StateLock::acquire(self.state_lock_file())?;
         let mut jobs = self.read_jobs_from_disk_strict()?;
+        let before = Self::jobs_fingerprint(&jobs)?;
         let output = f(&mut jobs)?;
-        self.save_jobs_to_disk(&jobs)?;
+        if Self::jobs_fingerprint(&jobs)? != before {
+            self.save_jobs_to_disk(&jobs)?;
+        }
         Ok(output)
     }
 
@@ -997,6 +1006,12 @@ impl Queue {
             Err(error) => return Err(error.into()),
         };
         parse_jobs_payload_strict(&raw)
+    }
+
+    fn jobs_fingerprint(jobs: &[Job]) -> QueueResult<[u8; 32]> {
+        let serialized =
+            serde_json::to_vec(&jobs.iter().map(Job::to_json_value).collect::<Vec<_>>())?;
+        Ok(Sha256::digest(serialized).into())
     }
 
     fn save_jobs_to_disk(&self, jobs: &[Job]) -> QueueResult<()> {
@@ -1565,6 +1580,8 @@ mod tests {
     use std::cell::Cell;
     use std::fs;
     use std::io;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
     use std::path::Path;
     use std::time::Duration;
 
@@ -2536,6 +2553,86 @@ mod tests {
         );
         let recent = queue.get_recent(10).expect("recent");
         assert!(recent.iter().any(|job| job.id == cancel_id));
+    }
+
+    #[test]
+    fn drain_owner_noop_cancellation_does_not_rewrite_jobs_file() {
+        let temp = queue_dir();
+        let state_dir = temp.path().to_path_buf();
+        let mut queue = Queue::new(&state_dir).expect("queue");
+        queue
+            .enqueue(job("main", "keep", &["mac"]))
+            .expect("enqueue");
+        let lock = queue.acquire_drain_lock().expect("lock").expect("held");
+        let queue_file = state_dir.join("queue.json");
+        let before = fs::metadata(&queue_file).expect("metadata");
+        let before_contents = fs::read(&queue_file).expect("contents");
+
+        assert!(
+            queue
+                .cancel_pending_jobs_for_drain(&lock, &[])
+                .expect("empty cancellation")
+                .is_empty()
+        );
+        assert_eq!(
+            queue
+                .cancel_pending_jobs_for_drain(
+                    &lock,
+                    &[QueuePendingCancellation {
+                        job_id: "missing".to_owned(),
+                        reason: "does not match".to_owned(),
+                        proof: None,
+                    }],
+                )
+                .expect("non-matching cancellation"),
+            Vec::<Job>::new()
+        );
+
+        let after = fs::metadata(&queue_file).expect("metadata after");
+        assert_eq!(
+            fs::read(&queue_file).expect("contents after"),
+            before_contents
+        );
+        #[cfg(unix)]
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(
+            after.modified().expect("mtime after"),
+            before.modified().expect("mtime")
+        );
+    }
+
+    #[test]
+    fn drain_owner_real_cancellation_persists_jobs_file() {
+        let temp = queue_dir();
+        let state_dir = temp.path().to_path_buf();
+        let mut queue = Queue::new(&state_dir).expect("queue");
+        let pending = job("main", "cancel", &["mac"]);
+        let job_id = pending.id.clone();
+        queue.enqueue(pending).expect("enqueue");
+        let lock = queue.acquire_drain_lock().expect("lock").expect("held");
+        let queue_file = state_dir.join("queue.json");
+        let before = fs::metadata(&queue_file).expect("metadata");
+
+        let cancelled = queue
+            .cancel_pending_jobs_for_drain(
+                &lock,
+                &[QueuePendingCancellation {
+                    job_id: job_id.clone(),
+                    reason: "requested".to_owned(),
+                    proof: None,
+                }],
+            )
+            .expect("cancel");
+
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].status, JobStatus::Cancelled);
+        let after = fs::metadata(&queue_file).expect("metadata after");
+        #[cfg(unix)]
+        assert_ne!(after.ino(), before.ino());
+        assert_eq!(
+            queue.get(&job_id).expect("get").expect("job").status,
+            JobStatus::Cancelled
+        );
     }
 
     #[test]
