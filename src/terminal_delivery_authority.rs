@@ -394,12 +394,11 @@ fn with_verified_socket<T>(
     socket: &std::path::Path,
     call: impl FnOnce(&std::path::Path) -> Result<T, TerminalCapabilityRefusal>,
 ) -> Result<T, TerminalCapabilityRefusal> {
-    let canonical_socket = canonical_socket_path(socket)?;
-    let before = verified_socket_identity(&canonical_socket)?;
+    let (canonical_socket, before) = resolve_socket_path(socket)?;
     let response = call(&canonical_socket);
     // cmux accepts only a path, not an open fd. A swap and swap-back within
     // one call remains possible; reject any endpoint change we can observe.
-    if verified_socket_identity(&canonical_socket)? != before {
+    if verified_socket_identity_resolved(&canonical_socket)? != before {
         return Err(TerminalCapabilityRefusal::Unobservable);
     }
     response
@@ -581,6 +580,13 @@ fn validate_cmux_inputs(
 fn verified_socket_identity(
     socket: &std::path::Path,
 ) -> Result<(u64, u64), TerminalCapabilityRefusal> {
+    resolve_socket_path(socket).map(|(_, identity)| identity)
+}
+
+#[cfg(target_os = "macos")]
+fn verified_socket_identity_resolved(
+    socket: &std::path::Path,
+) -> Result<(u64, u64), TerminalCapabilityRefusal> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::path::{Component, PathBuf};
 
@@ -588,7 +594,6 @@ fn verified_socket_identity(
     if !socket.is_absolute() {
         return Err(refuse);
     }
-    let socket = canonical_socket_path(socket)?;
     let effective_uid = nix::unistd::Uid::effective().as_raw();
     let mut path = PathBuf::new();
     let mut components = socket.components().peekable();
@@ -626,68 +631,143 @@ fn verified_socket_identity(
     Err(refuse)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 fn canonical_socket_path(
     socket: &std::path::Path,
 ) -> Result<std::path::PathBuf, TerminalCapabilityRefusal> {
-    use std::os::unix::fs::MetadataExt;
-    canonical_socket_path_with_owner(socket, |_, metadata| metadata.uid())
+    resolve_socket_path(socket).map(|(path, _)| path)
 }
 
 #[cfg(target_os = "macos")]
+fn resolve_socket_path(
+    socket: &std::path::Path,
+) -> Result<(std::path::PathBuf, (u64, u64)), TerminalCapabilityRefusal> {
+    resolve_socket_path_with_owner(socket, |_, metadata| {
+        use std::os::unix::fs::MetadataExt;
+        metadata.uid()
+    })
+}
+
+#[cfg(all(test, target_os = "macos"))]
 fn canonical_socket_path_with_owner(
     socket: &std::path::Path,
     owner: impl Fn(&std::path::Path, &std::fs::Metadata) -> u32,
 ) -> Result<std::path::PathBuf, TerminalCapabilityRefusal> {
-    use std::os::unix::fs::MetadataExt;
-    use std::path::{Component, PathBuf};
+    resolve_socket_path_with_owner(socket, owner).map(|(path, _)| path)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_socket_path_with_owner(
+    socket: &std::path::Path,
+    owner: impl Fn(&std::path::Path, &std::fs::Metadata) -> u32,
+) -> Result<(std::path::PathBuf, (u64, u64)), TerminalCapabilityRefusal> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::path::{Component, Path, PathBuf};
 
     let refuse = TerminalCapabilityRefusal::Unobservable;
     if !socket.is_absolute() {
         return Err(refuse);
     }
+    if socket
+        .components()
+        .any(|component| !matches!(component, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(refuse);
+    }
     let parent = socket.parent().ok_or(refuse)?;
     let effective_uid = nix::unistd::Uid::effective().as_raw();
-    let mut path = PathBuf::new();
-    let mut components = parent.components().peekable();
-    while let Some(component) = components.next() {
-        if !matches!(component, Component::RootDir | Component::Normal(_)) {
-            return Err(refuse);
+    let mut resolved = PathBuf::from("/");
+    let root = Path::new("/");
+    let root_metadata = root.symlink_metadata().map_err(|_| refuse)?;
+    if macos_acl::has_extended_acl(root).map_err(|_| refuse)?
+        || !root_metadata.is_dir()
+        || root_metadata.uid() != 0
+        || root_metadata.mode() & 0o022 != 0
+    {
+        return Err(refuse);
+    }
+    let mut components = resolved_components(parent)?;
+    let mut symlink_count = 0;
+    while let Some(component) = components.pop_front() {
+        if component == "." {
+            continue;
         }
-        path.push(component);
-        let metadata = path.symlink_metadata().map_err(|_| refuse)?;
-        if macos_acl::has_extended_acl(&path).map_err(|_| refuse)? {
+        if component == ".." {
+            if !resolved.pop() {
+                return Err(refuse);
+            }
+            if resolved.as_os_str().is_empty() {
+                resolved.push("/");
+            }
+            continue;
+        }
+        let candidate = resolved.join(&component);
+        let metadata = candidate.symlink_metadata().map_err(|_| refuse)?;
+        if macos_acl::has_extended_acl(&candidate).map_err(|_| refuse)? {
             return Err(refuse);
         }
         if metadata.file_type().is_symlink() {
-            if !trusted_symlink_owner(owner(&path, &metadata), effective_uid) {
+            if !trusted_symlink_owner(owner(&candidate, &metadata), effective_uid) {
                 return Err(refuse);
             }
-            let containing = path.parent().ok_or(refuse)?;
-            let containing_metadata = containing.symlink_metadata().map_err(|_| refuse)?;
-            if macos_acl::has_extended_acl(containing).map_err(|_| refuse)? {
+            symlink_count += 1;
+            if symlink_count > 40 {
                 return Err(refuse);
             }
-            let sticky = containing_metadata.mode() & 0o1000 != 0;
-            if !containing_metadata.is_dir()
-                || (containing_metadata.uid() != 0 && containing_metadata.uid() != effective_uid)
-                || (containing_metadata.mode() & 0o022 != 0
-                    && !(containing_metadata.uid() == 0 && sticky))
-            {
-                return Err(refuse);
+            let target = std::fs::read_link(&candidate).map_err(|_| refuse)?;
+            let mut expanded = resolved_components(&target)?;
+            if target.is_absolute() {
+                resolved = PathBuf::from("/");
             }
+            expanded.append(&mut components);
+            components = expanded;
+            continue;
         }
-        if components.peek().is_some() && !metadata.file_type().is_symlink() && !metadata.is_dir() {
+        if !metadata.is_dir()
+            || (metadata.uid() != 0 && metadata.uid() != effective_uid)
+            || (metadata.mode() & 0o022 != 0
+                && !(metadata.uid() == 0 && metadata.mode() & 0o1000 != 0))
+        {
             return Err(refuse);
         }
+        resolved.push(component);
     }
     let final_name = socket.file_name().ok_or(refuse)?;
-    let final_path = parent.canonicalize().map_err(|_| refuse)?.join(final_name);
+    let final_path = resolved.join(final_name);
     let metadata = final_path.symlink_metadata().map_err(|_| refuse)?;
-    if metadata.file_type().is_symlink() {
+    if macos_acl::has_extended_acl(&final_path).map_err(|_| refuse)? {
         return Err(refuse);
     }
-    Ok(final_path)
+    let parent_metadata = resolved.symlink_metadata().map_err(|_| refuse)?;
+    if metadata.file_type().is_symlink()
+        || !metadata.file_type().is_socket()
+        || metadata.uid() != effective_uid
+        || (metadata.mode() & 0o022 != 0 && parent_metadata.mode() & 0o1000 == 0)
+    {
+        return Err(refuse);
+    }
+    Ok((final_path, (metadata.dev(), metadata.ino())))
+}
+
+#[cfg(target_os = "macos")]
+fn resolved_components(
+    path: &std::path::Path,
+) -> Result<std::collections::VecDeque<std::ffi::OsString>, TerminalCapabilityRefusal> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::Component;
+
+    let mut components = VecDeque::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(value) => components.push_back(value.to_owned()),
+            Component::CurDir => components.push_back(OsString::from(".")),
+            Component::ParentDir => components.push_back(OsString::from("..")),
+            Component::Prefix(_) => return Err(TerminalCapabilityRefusal::Unobservable),
+        }
+    }
+    Ok(components)
 }
 
 #[cfg(target_os = "macos")]
@@ -718,7 +798,8 @@ mod tests {
     #[test]
     fn sticky_namespace_rejects_alias_owned_by_another_user() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-        let directory = tempfile::tempdir().unwrap();
+        use std::os::unix::net::UnixListener;
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o1700))
             .unwrap();
         let target = directory.path().join("target");
@@ -728,14 +809,15 @@ mod tests {
         let socket = target.join("cmux.sock");
         // This test exercises ancestor canonicalization; socket type is
         // checked separately by verified_socket_identity.
-        std::fs::write(&socket, b"").unwrap();
+        let _listener = UnixListener::bind(&socket).unwrap();
         let alias_socket = link.join("cmux.sock");
         assert!(canonical_socket_path(&alias_socket).is_ok());
         let uid = nix::unistd::Uid::effective().as_raw();
         let foreign_uid = if uid == 1 { 2 } else { 1 };
+        let canonical_link = link.parent().unwrap().canonicalize().unwrap().join("alias");
         assert_eq!(
             canonical_socket_path_with_owner(&alias_socket, |path, metadata| {
-                if path == link {
+                if path == canonical_link {
                     foreign_uid
                 } else {
                     metadata.uid()
@@ -747,14 +829,50 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn cmux_runtime_socket_is_observable_in_a_sticky_directory() {
-        use std::os::unix::fs::PermissionsExt;
+    fn canonicalization_rejects_untrusted_links_inside_a_trusted_alias() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
         use std::os::unix::net::UnixListener;
 
-        let directory = tempfile::tempdir_in("/tmp").expect("temporary directory");
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o1700))
-            .expect("sticky directory permissions");
-        let socket = directory.path().join("cmux-nightly.sock");
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o1700)).unwrap();
+        let outer = root.path().join("outer");
+        std::fs::create_dir(&outer).unwrap();
+        std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let untrusted = root.path().join("untrusted");
+        std::fs::create_dir(&untrusted).unwrap();
+        std::fs::set_permissions(&untrusted, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let hidden = outer.join("hidden");
+        symlink(&untrusted, &hidden).unwrap();
+        let alias = root.path().join("alias");
+        symlink(&hidden, &alias).unwrap();
+        let socket = untrusted.join("cmux.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(canonical_socket_path(&alias.join("cmux.sock")).is_ok());
+        std::fs::set_permissions(&untrusted, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        assert_eq!(
+            canonical_socket_path(&alias.join("cmux.sock")),
+            Err(TerminalCapabilityRefusal::Unobservable)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cmux_runtime_socket_is_observable_in_a_sticky_directory() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::net::UnixListener;
+
+        let real_directory = tempfile::tempdir_in("/private/tmp").expect("temporary directory");
+        std::fs::set_permissions(
+            real_directory.path(),
+            std::fs::Permissions::from_mode(0o1700),
+        )
+        .expect("sticky directory permissions");
+        let alias_directory = tempfile::tempdir_in("/private/tmp").expect("alias directory");
+        let alias = alias_directory.path().join("alias");
+        symlink(real_directory.path(), &alias).expect("trusted socket alias");
+        let socket = alias.join("cmux-nightly.sock");
         let _listener = UnixListener::bind(&socket).expect("unix socket");
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666))
             .expect("cmux socket permissions");
@@ -783,7 +901,7 @@ mod tests {
         use std::os::unix::net::UnixListener;
 
         let directory = tempfile::tempdir_in("/tmp").expect("temporary directory");
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o0777))
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o0700))
             .expect("directory permissions");
         let socket = directory.path().join("cmux.sock");
         let _listener = UnixListener::bind(&socket).expect("unix socket");
@@ -798,6 +916,18 @@ mod tests {
                 "codex"
             ),
             Err(TerminalCapabilityRefusal::Unobservable)
+        );
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o1700))
+            .expect("sticky directory permissions");
+        assert!(
+            validate_cmux_inputs(
+                "/bin/sh",
+                socket.to_str().expect("socket path"),
+                "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                "native",
+                "codex"
+            )
+            .is_ok()
         );
     }
 
@@ -834,16 +964,18 @@ mod tests {
         let trusted = tempfile::tempdir_in("/tmp").unwrap();
         let parent = trusted.path().join("trusted");
         std::fs::create_dir(&parent).unwrap();
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o1700)).unwrap();
-        let socket = parent.join("cmux.sock");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o0700)).unwrap();
+        let untrusted = trusted.path().join("untrusted");
+        std::fs::create_dir(&untrusted).unwrap();
+        std::fs::set_permissions(&untrusted, std::fs::Permissions::from_mode(0o0777)).unwrap();
+        let socket = untrusted.join("cmux.sock");
         let _listener = UnixListener::bind(&socket).unwrap();
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666)).unwrap();
-        assert!(verified_socket_identity(&socket).is_ok());
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
         let directory = tempfile::tempdir_in("/tmp").unwrap();
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o0777))
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o0700))
             .unwrap();
         let link = directory.path().join("alias");
-        symlink(&parent, &link).unwrap();
+        symlink(&untrusted, &link).unwrap();
         assert_eq!(
             verified_socket_identity(&link.join("cmux.sock")),
             Err(TerminalCapabilityRefusal::Unobservable)
@@ -871,6 +1003,35 @@ mod tests {
             }),
             Err(TerminalCapabilityRefusal::Unobservable)
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn canonical_ancestor_replaced_by_symlink_is_unobservable() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let parent = directory.path().join("socket-dir");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = parent.join("cmux.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let canonical_socket = canonical_socket_path(&socket).unwrap();
+        let canonical_parent = canonical_socket.parent().unwrap().to_owned();
+        let renamed_parent = canonical_parent.with_file_name(format!(
+            "{}-original",
+            canonical_parent.file_name().unwrap().to_string_lossy()
+        ));
+        let result = with_verified_socket(&socket, |_| {
+            std::fs::rename(&canonical_parent, &renamed_parent).unwrap();
+            symlink(&renamed_parent, &canonical_parent).unwrap();
+            Ok(42)
+        });
+        std::fs::remove_file(&canonical_parent).unwrap();
+        std::fs::rename(&renamed_parent, &canonical_parent).unwrap();
+        assert_eq!(result, Err(TerminalCapabilityRefusal::Unobservable));
     }
 
     #[cfg(target_os = "macos")]
