@@ -47,6 +47,7 @@ mod fleet_report_cmd;
 mod fleet_status_cmd;
 mod fleet_update_cmd;
 mod flow_owners_cmd;
+mod flow_status_cmd;
 mod gate_cmd;
 mod git_credential_cmd;
 mod governance_audit_cmd;
@@ -488,22 +489,26 @@ where
                 stdout,
             );
         }
-        Command::Flow { command } => {
-            let FlowCommand::Owners {
+        Command::Flow { command } => match command {
+            FlowCommand::Status => {
+                return flow_status_cmd::status_command(&runtime_paths.state_dir, cli.json, stdout);
+            }
+            FlowCommand::Owners {
                 alerts,
                 owners,
                 now,
                 max_unowned_min,
-            } = command;
-            return flow_owners_cmd::owners_command(
-                &alerts,
-                &owners,
-                now.as_deref(),
-                max_unowned_min,
-                cli.json,
-                stdout,
-            );
-        }
+            } => {
+                return flow_owners_cmd::owners_command(
+                    &alerts,
+                    &owners,
+                    now.as_deref(),
+                    max_unowned_min,
+                    cli.json,
+                    stdout,
+                );
+            }
+        },
         command @ (Command::Status
         | Command::Evidence { .. }
         | Command::Logs { .. }

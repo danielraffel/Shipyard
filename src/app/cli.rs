@@ -1410,6 +1410,8 @@ pub(super) enum HostSignalsCommand {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum FlowCommand {
+    /// Show the durable PR flow monitor table.
+    Status,
     /// Report ownerless, reopened, and regressed alerts.
     Owners {
         /// Append-only alert JSONL log.

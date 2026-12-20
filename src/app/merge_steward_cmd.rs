@@ -1650,12 +1650,98 @@ pub(super) fn steward_command<W: Write>(
             &mut unhealthy,
         );
     }
+    if let Err(error) = update_flow_monitor(
+        &runtime_paths.state_dir,
+        &runtime_paths.global_dir,
+        &args.repos,
+        &reports,
+    ) {
+        // Monitoring is a side channel. A failed ledger write must be visible
+        // in the tick output but cannot change merge admission's result.
+        reports.iter_mut().for_each(|report| {
+            report
+                .errors
+                .push(format!("flow monitor unavailable: {error}"))
+        });
+    }
     render_report(stdout, json_output, args.apply, &ledger_path, &reports)?;
     Ok(if unhealthy {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
     })
+}
+
+fn update_flow_monitor(
+    state_dir: &Path,
+    global_dir: &Path,
+    repos: &[String],
+    reports: &[RepoReport],
+) -> Result<(), String> {
+    let config =
+        crate::config::LoadedConfig::load_machine_global_from_dir(global_dir.to_path_buf())
+            .map_err(|e| e.to_string())?;
+    let report_value = serde_json::to_value(reports).map_err(|e| e.to_string())?;
+    let path = state_dir.join("flow-monitor.json");
+    let ledger = crate::flow_monitor::load(&path)?;
+    let result =
+        crate::flow_monitor::run_pass(&config.data, repos, &report_value, ledger, Utc::now());
+    crate::flow_monitor::save(&path, &result.ledger)?;
+    if !result.alerts.is_empty() {
+        let alert_path = state_dir.join("flow-monitor-alerts.jsonl");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(alert_path)
+            .map_err(|e| e.to_string())?;
+        let relay = crate::relay::config::parse(&config.data).map_err(|e| e.to_string())?;
+        let local = super::owner_cmd::local_host(&relay);
+        let runner = crate::relay::transport::ProcessRunner {
+            timeout: std::time::Duration::from_secs(40),
+        };
+        let mut routes = crate::relay::transport::Routes::default();
+        for alert in result.alerts {
+            let repo = alert.key.split('#').next().unwrap_or_default();
+            if relay.enabled
+                && relay.mode == crate::relay::config::Mode::Send
+                && let Some(address) = relay.fallbacks(repo).lead
+            {
+                let text = format!(
+                    "flow alert {}: {}\nEvidence: {}\nNext action: {}",
+                    alert.state, alert.reason, alert.evidence, alert.next_action
+                );
+                let _ = crate::relay::transport::send(
+                    &runner,
+                    &relay,
+                    &local,
+                    &address,
+                    &text,
+                    &mut routes,
+                );
+            }
+            writeln!(
+                file,
+                "{}",
+                serde_json::to_string(&alert).map_err(|e| e.to_string())?
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(digest) = result.digest {
+        let digest_path = state_dir.join("flow-monitor-digests.jsonl");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(digest_path)
+            .map_err(|e| e.to_string())?;
+        writeln!(
+            file,
+            "{}",
+            serde_json::to_string(&digest).map_err(|e| e.to_string())?
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// `actions` for one repository's pass: scoped to `repo` for the token

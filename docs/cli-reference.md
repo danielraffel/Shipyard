@@ -964,3 +964,10 @@ coverage counts and are never treated as zero. It never infers cost from
 numeric-looking IDs or changes queue authority. In JSON, `joined_durations` and
 `unknown_durations` count distinct superseded jobs, while `observations` and
 `shadow_rows` preserve raw shadow-row coverage.
+
+### Flow monitor
+
+`shipyard flow status` prints the durable PR-level flow table maintained by the
+steward tick. Add `--json` for the ledger object, including state entry times and
+last alert times. State meanings, defaults, configuration overrides, and the
+follow-up lane scope are documented in [the flow monitor guide](flow-monitor.md).

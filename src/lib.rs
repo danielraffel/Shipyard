@@ -108,6 +108,8 @@ pub mod fleet_epoch;
 pub mod fleet_service;
 /// Typed slot assertions: is a free macOS VM slot being withheld, and why?
 pub mod fleet_slot;
+/// Durable PR flow monitor driven by steward reports.
+pub mod flow_monitor;
 /// Read-only gate-minutes-per-merged-PR, batch fullness and receipt reuse.
 pub mod gate_cost;
 /// Repo-local gate script resolution for `shipyard pr`.

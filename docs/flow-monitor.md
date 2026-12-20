@@ -1,0 +1,36 @@
+# PR flow monitor
+
+The steward updates a durable flow ledger after each pass. It reads the same
+per-repository report, so monitoring adds no GitHub census. The ledger is in the
+Shipyard state directory as `flow-monitor.json`; alerts are appended to
+`flow-monitor-alerts.jsonl` for the configured lead relay to consume.
+
+The first slice monitors these PR-level states:
+
+| State | Default budget | Next action |
+|---|---:|---|
+| `repair_claim_released_question` | 10 minutes | answer the repair decision question |
+| `repaired_no_verdict` | 45 minutes | re-request review on the exact head |
+| `approved_green_not_enqueued` | one steward pass (5 minutes default) | run the next steward admission pass |
+| `merge_group_runner_stalled` | 30 minutes (p90 placeholder) | inspect runner and capacity evidence |
+
+An item records `entered_at`. Once overdue it alerts, then alerts again every
+budget interval until the state changes or the PR leaves the report. A state
+change resets the repeat timer. `shipyard flow status` prints the current table;
+`--json` returns the complete ledger.
+
+Budgets can be overridden in the existing Shipyard config, globally or per
+repository:
+
+```toml
+[flow_monitor]
+repaired_no_verdict_secs = 2700
+approved_green_not_enqueued_secs = 300
+
+[flow_monitor.repo."OWNER/REPO"]
+merge_group_runner_stalled_secs = 1800
+```
+
+The pass reports the steward's already-counted REST and GraphQL reads. Lane
+holds, unpublished lane results, launcher failures, and host-capacity episodes
+remain a follow-up slice.
