@@ -507,6 +507,14 @@ cancels a run with a job in progress when prioritizing, and mutates only under
 the merge-queue mutation guard. The default play is in the `ci` skill under
 "Draining a GitHub CI backlog".
 
+## Local execution queue writes
+
+An idle supervisor tick may read `queue.json` without changing its modification
+time. The queue's locked mutation helpers save the file only when the serialized
+job list changes. An empty pending cancellation request skips the queue read.
+A nonempty request can still save the file if it trims terminal jobs, even when
+no pending job matches.
+
 ## Webhook repository identity
 
 Webhook registrar repository keys are canonical lowercase `owner/name` values
