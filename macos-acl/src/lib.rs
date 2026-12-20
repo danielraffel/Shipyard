@@ -26,7 +26,11 @@ pub fn has_extended_acl(path: &Path) -> io::Result<bool> {
         // NULL with ENOENT means the path has no extended ACL. Any other error
         // (permission, I/O) is unknown, and the caller refuses unknown paths.
         let error = io::Error::last_os_error();
-        return if error.kind() == io::ErrorKind::NotFound { Ok(false) } else { Err(error) };
+        return if error.kind() == io::ErrorKind::NotFound {
+            Ok(false)
+        } else {
+            Err(error)
+        };
     }
     let mut entry = std::ptr::null_mut::<c_void>();
     let has_entry = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) == 0 };
@@ -60,7 +64,10 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
         // Root can search a mode-000 directory, so the lookup succeeds there.
         if unsafe { geteuid() } != 0 {
-            assert!(result.is_err(), "a lookup that could not search the directory must not read as no ACL");
+            assert!(
+                result.is_err(),
+                "a lookup that could not search the directory must not read as no ACL"
+            );
         }
     }
 
