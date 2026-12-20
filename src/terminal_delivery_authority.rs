@@ -631,6 +631,15 @@ fn canonical_socket_path(
     socket: &std::path::Path,
 ) -> Result<std::path::PathBuf, TerminalCapabilityRefusal> {
     use std::os::unix::fs::MetadataExt;
+    canonical_socket_path_with_owner(socket, |_, metadata| metadata.uid())
+}
+
+#[cfg(target_os = "macos")]
+fn canonical_socket_path_with_owner(
+    socket: &std::path::Path,
+    owner: impl Fn(&std::path::Path, &std::fs::Metadata) -> u32,
+) -> Result<std::path::PathBuf, TerminalCapabilityRefusal> {
+    use std::os::unix::fs::MetadataExt;
     use std::path::{Component, PathBuf};
 
     let refuse = TerminalCapabilityRefusal::Unobservable;
@@ -651,6 +660,9 @@ fn canonical_socket_path(
             return Err(refuse);
         }
         if metadata.file_type().is_symlink() {
+            if !trusted_symlink_owner(owner(&path, &metadata), effective_uid) {
+                return Err(refuse);
+            }
             let containing = path.parent().ok_or(refuse)?;
             let containing_metadata = containing.symlink_metadata().map_err(|_| refuse)?;
             if macos_acl::has_extended_acl(containing).map_err(|_| refuse)? {
@@ -678,6 +690,11 @@ fn canonical_socket_path(
     Ok(final_path)
 }
 
+#[cfg(target_os = "macos")]
+fn trusted_symlink_owner(owner: u32, effective_uid: u32) -> bool {
+    owner == 0 || owner == effective_uid
+}
+
 #[cfg_attr(
     not(target_os = "macos"),
     expect(
@@ -696,6 +713,35 @@ fn is_uuid(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sticky_namespace_rejects_alias_owned_by_another_user() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o1700))
+            .unwrap();
+        let target = directory.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = directory.path().join("alias");
+        symlink(&target, &link).unwrap();
+        let socket = target.join("cmux.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let alias_socket = link.join("cmux.sock");
+        assert!(canonical_socket_path(&alias_socket).is_ok());
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let foreign_uid = if uid == 1 { 2 } else { 1 };
+        assert_eq!(
+            canonical_socket_path_with_owner(&alias_socket, |path, metadata| {
+                if path == link {
+                    foreign_uid
+                } else {
+                    metadata.uid()
+                }
+            }),
+            Err(TerminalCapabilityRefusal::Unobservable)
+        );
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

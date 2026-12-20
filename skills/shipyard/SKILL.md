@@ -4730,8 +4730,9 @@ On macOS, cmux Nightly can create its Unix socket with mode `0666`.
 Shipyard requires an absolute socket path with no `..`. It resolves the
 socket's parent directory to its canonical path, so the macOS system links
 `/tmp` and `/var` work. A symlink ancestor is followed only when the directory
-holding it passes the ancestor rule below, and the socket itself must not be a
-symlink. Shipyard validates the canonical path and passes that path to cmux.
+holding it passes the ancestor rule below and the symlink is owned by root or
+the effective user. The socket itself must not be a symlink. Shipyard validates
+the canonical path and passes that path to cmux.
 Each ancestor must be a directory owned by root or the effective user. A group- or
 other-writable ancestor is allowed only if root owns it and its sticky bit is set.
 On macOS, any accepted ancestor directory or the socket itself that carries an
