@@ -717,6 +717,36 @@ class GhappWrapperTests(unittest.TestCase):
                     json.loads(dump.read_text(encoding="utf-8"))
                 )
 
+    def test_per_call_config_directory_is_under_private_parent(self) -> None:
+        tmp = self.root / "tmp"
+        tmp.mkdir()
+        self.environment["TMPDIR"] = str(tmp)
+        observed = self.root / "gh-config-path"
+        self.gh.write_text(
+            f"#!{sys.executable}\n"
+            f"from pathlib import Path\nPath({str(observed)!r}).write_text(__import__('os').environ['GH_CONFIG_DIR'])\n",
+            encoding="utf-8",
+        )
+        self.gh.chmod(0o755)
+        result = self.run_wrapper("pr", "view", "7", "--repo", "owner/repo")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        private = tmp / "shipyard-ghapp"
+        self.assertEqual(Path(observed.read_text(encoding="utf-8")).parent, private)
+        self.assertEqual(private.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(private.stat().st_uid, os.getuid())
+
+    def test_symlinked_private_parent_is_refused(self) -> None:
+        tmp = self.root / "tmp"
+        tmp.mkdir()
+        target = self.root / "elsewhere"
+        target.mkdir()
+        (tmp / "shipyard-ghapp").symlink_to(target, target_is_directory=True)
+        self.environment["TMPDIR"] = str(tmp)
+        result = self.run_wrapper("pr", "view", "7", "--repo", "owner/repo")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("private temporary directory", result.stderr)
+        self.assertFalse(self.gh_log.exists(), "native gh must not run")
+
     def test_a_signal_stops_native_gh_removes_the_token_and_is_re_raised(self) -> None:
         # Native gh is a child of the wrapper so the credential directory can be
         # removed; every signal that ends the wrapper must stop gh, remove the
@@ -876,19 +906,30 @@ class GhappWrapperTests(unittest.TestCase):
         tmp = self.root / "tmp"
         tmp.mkdir()
         self.environment["TMPDIR"] = str(tmp)
-        stale = tmp / "shipyard-ghapp-gh.STALE1"
-        fresh = tmp / "shipyard-ghapp-gh.FRESH1"
+        private = tmp / "shipyard-ghapp"
+        private.mkdir(mode=0o700)
+        stale = private / "shipyard-ghapp-gh.STALE1"
+        fresh = private / "shipyard-ghapp-gh.FRESH1"
+        legacy = tmp / "shipyard-ghapp-gh.LEGACY1"
+        nested = tmp / "unrelated"
+        nested.mkdir()
+        nested_old = nested / "shipyard-ghapp-gh.NESTED"
         for directory in (stale, fresh):
             directory.mkdir(mode=0o700)
             (directory / "hosts.yml").write_text("x", encoding="utf-8")
+        legacy.mkdir(mode=0o700)
+        nested_old.mkdir(mode=0o700)
         old = time.time() - 3 * 3600
-        os.utime(stale, (old, old))
+        for directory in (stale, legacy, nested_old):
+            os.utime(directory, (old, old))
         result = self.run_wrapper("pr", "view", "7", "--repo", "danielraffel/Shipyard")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(stale.exists(), "an hour-old directory must be swept")
+        self.assertFalse(legacy.exists(), "an old pre-parent directory must be swept")
         self.assertTrue(fresh.exists(), "a recent directory may belong to a live call")
+        self.assertTrue(nested_old.exists(), "the sweep must not walk unrelated TMPDIR entries")
         self.assertEqual(
-            [p for p in tmp.glob("shipyard-ghapp-gh.*") if p != fresh], []
+            [p for p in private.glob("shipyard-ghapp-gh.*") if p != fresh], []
         )
 
     def test_a_token_of_an_unexpected_shape_is_refused_before_it_is_written(self) -> None:
