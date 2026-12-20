@@ -4734,31 +4734,6 @@ For an already-created PR, the submitting agent must run
 That command writes a
 successful `shipyard/steward-handoff` status on the expected head, re-reads the
 PR, and only then adds `shipyard:managed` and removes `shipyard:unmanaged`.
-On macOS, cmux Nightly can create its Unix socket with mode `0666`.
-Shipyard requires an absolute socket path with no `..`. It resolves the
-socket's parent directory to its canonical path, so the macOS system links
-`/tmp` and `/var` work. A symlink ancestor is followed only when the directory
-holding it passes the ancestor rule below and the symlink is owned by root or
-the effective user. The socket itself must not be a symlink. Shipyard validates
-the canonical path and passes that path to cmux.
-Each ancestor must be a directory owned by root or the effective user. A group- or
-other-writable ancestor is allowed only if root owns it and its sticky bit is set.
-Every accepted path component must be on a mount that enforces ownership; volumes
-with macOS's `MNT_IGNORE_OWNERSHIP` flag are refused.
-On macOS, any accepted ancestor directory or the socket itself that carries an
-extended ACL is refused, even when its mode bits and owner pass these checks.
-The socket must belong to the effective user. Socket and directory owners are
-checked independently; they need not match. A group- or other-writable socket
-also requires a sticky immediate parent within this trusted path.
-Before and after each cmux call, Shipyard checks the path and socket device,
-inode, type and owner. A changed endpoint makes the response unobservable.
-The cmux CLI accepts a path, not an open file descriptor, so the endpoint
-is not bound to a descriptor. Under the ownership rules above, only the
-effective user or root can replace the socket entry, and both already control
-that user's cmux sessions; a swap and swap-back within one call needs that
-same authority. Shipyard still requires a live
-surface and process before granting terminal authority.
-
 Shipyard persists a stable private machine identity on first use; later host
 renames, launcher environments, or machine-tag changes cannot strand replay.
 If the original provider session expires, a replacement agent must explicitly
