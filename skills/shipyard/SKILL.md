@@ -4741,6 +4741,14 @@ take the same immutable work item with `--transfer-agent-owner` plus explicit
 `--agent-provider` and `--agent-session-id`. The transfer cannot change the
 head, workstream, context, or disposition and increments the durable ownership
 generation; ordinary invocations never adopt another session implicitly.
+
+On a managed PR, the apply-mode steward carries forward an existing receipt
+when GitHub confirms that the current head descends from the recorded head on
+the same PR branch. It preserves the workstream, repair route, and origin.
+If it cannot establish that lineage, `handoff_missing` stays in effect and the
+relay pages the owner or lead once for that head. Review and CI still apply
+to the current head.
+
 The apply-mode steward inventories all other open PRs as `unmanaged`, adds the
 explanatory `shipyard:unmanaged` label, but never enqueues, reruns, cancels, or
 signals recovery for them.

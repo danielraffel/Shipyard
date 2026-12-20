@@ -246,6 +246,9 @@ impl RelayEvent {
                     base_pr.map_or("?".to_owned(), |n| n.to_string())
                 )
             }
+            Self::Overdue { state, head, .. } if state == "handoff_missing" => {
+                head.to_ascii_lowercase()
+            }
             Self::Overdue {
                 state,
                 head,

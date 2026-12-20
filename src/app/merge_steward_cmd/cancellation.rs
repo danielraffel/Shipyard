@@ -134,40 +134,16 @@ pub(super) fn apply_repo_plan(
     mutation_control: Option<&MutationControl>,
     global_dir: Option<&Path>,
 ) -> (RepoReport, bool, usize) {
-    // A repair push changes the immutable GitHub head, so the old status no
-    // longer satisfies management. Carry the private receipt and status only
-    // when GitHub proves the new head descends from the recorded head.
     let mut observation_owned = observation.clone();
-    for pr in &mut observation_owned.prs {
-        let managed = pr
-            .fact
-            .labels
-            .iter()
-            .any(|label| label.eq_ignore_ascii_case(&args.managed_label));
-        let missing = !super::has_successful_status(&pr.fact, &args.handoff_context);
-        if managed && missing && args.apply {
-            if let Ok(Some(_old_head)) = super::handoff::carry_forward_handoff(
-                actions,
-                ledger_path.parent().unwrap_or_else(|| Path::new(".")),
-                &observation_owned.repo,
-                pr.fact.number,
-                &pr.fact.head_branch,
-                &pr.fact.head_sha,
-                true,
-            ) {
-                pr.fact.checks.push(super::StewardCheck {
-                    name: args.handoff_context.clone(),
-                    source: crate::merge_steward::StewardCheckSource::StatusContext,
-                    app_id: None,
-                    status: "COMPLETED".to_owned(),
-                    conclusion: Some("SUCCESS".to_owned()),
-                    run_id: None,
-                    observed_at: Some(Utc::now().to_rfc3339()),
-                    check_id: None,
-                    description: Some("Carried forward managed handoff".to_owned()),
-                });
-            }
-        }
+    if args.apply
+        && let Some(control) = mutation_control
+    {
+        super::handoff::carry_forward_missing_handoffs(
+            actions,
+            args,
+            &control.state_dir,
+            &mut observation_owned,
+        );
     }
     let observation = &observation_owned;
     mark_phase(actions, "prelude");

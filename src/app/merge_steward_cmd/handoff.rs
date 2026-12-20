@@ -169,6 +169,8 @@ struct DurableStewardHandoff {
     created_at: String,
     updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    head_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     carried_forward_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     carried_forward_at: Option<String>,
@@ -253,7 +255,7 @@ where
         .into_iter()
         .next()
         .ok_or_else(|| CliFailure::new(1, "repository was not resolved"))?;
-    verify_exact_open_pr(actions, &repo, args.pr, &args.head)?;
+    let pull = read_exact_open_pr(actions, &repo, args.pr, &args.head)?;
     let agent = resolve_handoff_agent(args, resolve_agent)?;
     let origin_machine = if args.apply {
         resolve_origin_machine(runtime_paths)?
@@ -280,6 +282,12 @@ where
             &origin_machine,
             agent_route.clone(),
         )?;
+        if receipt.head_branch.is_none() {
+            receipt.head_branch = pull
+                .pointer("/head/ref")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
         let starting_phase = receipt.phase;
         if let (Some(agent), Some(route), Some(route_path)) =
             (agent.as_ref(), agent_route.as_ref(), route_path.as_ref())
@@ -848,8 +856,11 @@ fn agent_route_reference(agent: &AgentResumeContext, origin_machine: &str) -> Ag
 }
 
 fn handoff_directory(runtime_paths: &RuntimePaths, repo: &str, pr: u64) -> std::path::PathBuf {
-    runtime_paths
-        .state_dir
+    handoff_state_directory(&runtime_paths.state_dir, repo, pr)
+}
+
+fn handoff_state_directory(state_dir: &Path, repo: &str, pr: u64) -> std::path::PathBuf {
+    state_dir
         .join("merge-steward")
         .join("handoffs")
         .join(encode_path_segment(&repo.to_ascii_lowercase()))
@@ -1173,82 +1184,193 @@ fn new_handoff_receipt(
         phase: HandoffPhase::Intent,
         created_at: now.clone(),
         updated_at: now,
+        head_branch: None,
         carried_forward_from: None,
         carried_forward_at: None,
     }
 }
 
-/// Carry a managed handoff to a pushed head when GitHub proves the old head is
-/// an ancestor of the new head. The receipt remains the authority for the
-/// workstream, repair route, and origin; only the immutable head changes.
-pub(super) fn carry_forward_handoff(
+pub(super) fn carry_forward_missing_handoffs(
+    actions: &GitHubActions,
+    args: &super::StewardCommandArgs,
+    state_dir: &Path,
+    observation: &mut super::RepoObservation,
+) {
+    if !args.managed_label.eq_ignore_ascii_case(MANAGED_LABEL)
+        || !args.handoff_context.eq_ignore_ascii_case(HANDOFF_CONTEXT)
+    {
+        return;
+    }
+    for pr in &mut observation.prs {
+        let managed = pr
+            .fact
+            .labels
+            .iter()
+            .any(|label| label.eq_ignore_ascii_case(MANAGED_LABEL));
+        if managed
+            && !super::has_successful_status(&pr.fact, HANDOFF_CONTEXT)
+            && carry_forward_handoff(actions, state_dir, &observation.repo, &pr.fact)
+                .is_ok_and(|carried| carried)
+        {
+            pr.fact.checks.push(super::StewardCheck {
+                name: HANDOFF_CONTEXT.to_owned(),
+                source: crate::merge_steward::StewardCheckSource::StatusContext,
+                app_id: None,
+                status: "COMPLETED".to_owned(),
+                conclusion: Some("SUCCESS".to_owned()),
+                run_id: None,
+                observed_at: Some(Utc::now().to_rfc3339()),
+                check_id: None,
+                description: Some("Carried forward managed handoff".to_owned()),
+            });
+        }
+    }
+}
+
+fn previous_managed_handoff(
+    directory: &Path,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<Option<DurableStewardHandoff>, CliFailure> {
+    let mut candidates = BTreeMap::new();
+    for entry in fs::read_dir(directory).map_err(|error| CliFailure::new(1, error.to_string()))? {
+        let path = entry
+            .map_err(|error| CliFailure::new(1, error.to_string()))?
+            .path();
+        let Some(previous_head) = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|sha| {
+                is_full_sha(sha)
+                    && !sha.eq_ignore_ascii_case(head)
+                    && path.extension().is_some_and(|ext| ext == "json")
+            })
+        else {
+            continue;
+        };
+        if let Some(receipt) = load_handoff(&path)?
+            && receipt.phase == HandoffPhase::Managed
+        {
+            validate_handoff_receipt_integrity(&receipt, repo, pr, previous_head)?;
+            let updated_at = chrono::DateTime::parse_from_rfc3339(&receipt.updated_at)
+                .map_err(|error| CliFailure::new(1, error.to_string()))?;
+            candidates
+                .entry(updated_at)
+                .or_insert_with(Vec::new)
+                .push(receipt);
+        }
+    }
+    Ok(candidates.pop_last().and_then(|(_, mut latest)| {
+        if latest.len() == 1 {
+            latest.pop()
+        } else {
+            None
+        }
+    }))
+}
+
+fn carry_forward_handoff(
     actions: &GitHubActions,
     state_dir: &Path,
     repo: &str,
-    pr: u64,
-    branch: &str,
-    head: &str,
-    apply: bool,
-) -> Result<Option<String>, String> {
-    let directory = state_dir
-        .join("merge-steward")
-        .join("handoffs")
-        .join(encode_path_segment(&repo.to_ascii_lowercase()))
-        .join(format!("pr-{pr}"));
-    let entries = match fs::read_dir(&directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.to_string()),
-    };
-    let mut candidates = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| load_handoff(&entry.path()).ok().flatten())
-        .filter(|receipt| {
-            receipt.phase == HandoffPhase::Managed && receipt.repo.eq_ignore_ascii_case(repo)
-        })
-        .filter(|receipt| !receipt.head_sha.eq_ignore_ascii_case(head))
-        .collect::<Vec<_>>();
-    candidates.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    let Some(existing) = candidates.into_iter().next() else {
-        return Ok(None);
-    };
-    let compare = actions
-        .run_gh(&[
-            "api".to_owned(),
-            format!("repos/{repo}/compare/{}...{head}", existing.head_sha),
-        ])
-        .map_err(|error| error.to_string())?;
-    let comparison: Value = serde_json::from_str(&compare).map_err(|error| error.to_string())?;
-    if !carry_forward_eligible(
-        true,
-        true,
-        true,
-        comparison.get("status").and_then(Value::as_str),
-        comparison.get("ahead_by").and_then(Value::as_u64).unwrap_or(0),
-    ) {
-        return Ok(None);
+    pr: &super::StewardPullRequest,
+) -> Result<bool, CliFailure> {
+    let head = &pr.head_sha;
+    if !is_full_sha(head) || pr.head_branch.is_empty() {
+        return Ok(false);
     }
-    if !apply {
-        return Ok(Some(existing.head_sha));
+    let directory = handoff_state_directory(state_dir, repo, pr.number);
+    if !directory
+        .try_exists()
+        .map_err(|error| CliFailure::new(1, error.to_string()))?
+    {
+        return Ok(false);
     }
-    let mut carried = existing.clone();
-    carried.head_sha = head.to_ascii_lowercase();
-    carried.revision = carried
-        .revision
-        .checked_add(1)
-        .ok_or_else(|| "handoff receipt revision overflow".to_owned())?;
-    carried.updated_at = Utc::now().to_rfc3339();
-    carried.carried_forward_at = Some(carried.updated_at.clone());
-    carried.carried_forward_from = Some(existing.head_sha.clone());
+    let _lock = acquire_handoff_lock(&directory, head)?;
     let path = handoff_path(&directory, head);
-    save_private_json(&path, &carried, "carried-forward handoff receipt")
-        .map_err(|error| error.message)?;
+    let receipt = if let Some(receipt) = load_handoff(&path)? {
+        validate_handoff_receipt_integrity(&receipt, repo, pr.number, head)?;
+        if receipt.carried_forward_from.is_none()
+            || receipt.head_branch.as_deref() != Some(pr.head_branch.as_str())
+        {
+            return Ok(false);
+        }
+        receipt
+    } else {
+        let Some(mut prior) = previous_managed_handoff(&directory, repo, pr.number, head)? else {
+            return Ok(false);
+        };
+        if prior
+            .head_branch
+            .as_deref()
+            .is_some_and(|branch| branch != pr.head_branch)
+        {
+            return Ok(false);
+        }
+        let comparison = gh_json(
+            actions,
+            &[
+                "api".to_owned(),
+                format!("repos/{repo}/compare/{}...{head}", prior.head_sha),
+            ],
+            "handoff ancestry",
+        )
+        .map_err(|error| CliFailure::new(1, error))?;
+        if comparison.get("status").and_then(Value::as_str) != Some("ahead")
+            || comparison.get("behind_by").and_then(Value::as_u64) != Some(0)
+            || comparison
+                .get("ahead_by")
+                .and_then(Value::as_u64)
+                .is_none_or(|ahead| ahead == 0)
+        {
+            return Ok(false);
+        }
+        prior.carried_forward_from = Some(std::mem::replace(
+            &mut prior.head_sha,
+            head.to_ascii_lowercase(),
+        ));
+        prior.head_branch = Some(pr.head_branch.clone());
+        prior.carried_forward_at = Some(Utc::now().to_rfc3339());
+        prior.phase = HandoffPhase::Intent;
+        prior
+    };
+    // The head ref is fixed for a PR. Legacy receipts bind it through the
+    // same repository and PR number; newer receipts also store the ref.
+    let live_actions = actions.clone().without_read_caches();
+    let pull = read_exact_open_pr(&live_actions, repo, pr.number, head)?;
+    if pull.pointer("/head/ref").and_then(Value::as_str) != Some(pr.head_branch.as_str())
+        || !pull
+            .get("labels")
+            .and_then(Value::as_array)
+            .is_some_and(|labels| {
+                labels.iter().any(|label| {
+                    label
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| name.eq_ignore_ascii_case(MANAGED_LABEL))
+                })
+            })
+    {
+        return Ok(false);
+    }
+
+    publish_carried_handoff(&live_actions, repo, head, &path, receipt)
+}
+
+fn publish_carried_handoff(
+    actions: &GitHubActions,
+    repo: &str,
+    head: &str,
+    path: &Path,
+    receipt: DurableStewardHandoff,
+) -> Result<bool, CliFailure> {
     let args = StewardHandoffArgs {
         repo: Some(repo.to_owned()),
-        pr,
+        pr: receipt.pr,
         head: head.to_owned(),
-        workstream_id: carried.workstream_id.clone(),
-        context_url: carried.context_url.clone(),
+        workstream_id: receipt.workstream_id.clone(),
+        context_url: receipt.context_url.clone(),
         agent_provider: None,
         agent_session_id: None,
         agent_parent_session_id: None,
@@ -1256,24 +1378,14 @@ pub(super) fn carry_forward_handoff(
         transfer_agent_owner: false,
         apply: true,
     };
-    write_handoff_status(actions, repo, &args).map_err(|error| error.message)?;
-    let _ = branch; // the open PR identity binds the branch; retained for callers' proof.
-    Ok(Some(existing.head_sha))
-}
-
-#[must_use]
-fn carry_forward_eligible(
-    managed: bool,
-    has_prior_receipt: bool,
-    same_branch: bool,
-    compare_status: Option<&str>,
-    ahead_by: u64,
-) -> bool {
-    managed
-        && has_prior_receipt
-        && same_branch
-        && compare_status == Some("ahead")
-        && ahead_by > 0
+    if receipt.phase == HandoffPhase::Intent {
+        persist_handoff(path, receipt, HandoffPhase::Managed)?;
+    }
+    if !handoff_status_is_present(actions, repo, &args)? {
+        write_handoff_status(actions, repo, &args)?;
+        return handoff_status_is_present(actions, repo, &args);
+    }
+    Ok(true)
 }
 
 fn validate_existing_handoff(
@@ -1584,6 +1696,15 @@ pub(super) fn verify_exact_open_pr(
     pr: u64,
     expected_head: &str,
 ) -> Result<(), CliFailure> {
+    read_exact_open_pr(actions, repo, pr, expected_head).map(|_| ())
+}
+
+fn read_exact_open_pr(
+    actions: &GitHubActions,
+    repo: &str,
+    pr: u64,
+    expected_head: &str,
+) -> Result<Value, CliFailure> {
     let value = gh_json(
         actions,
         &["api".to_owned(), format!("repos/{repo}/pulls/{pr}")],
@@ -1607,7 +1728,7 @@ pub(super) fn verify_exact_open_pr(
             format!("PR #{pr} head drift: expected {expected_head}, current {current}"),
         ));
     }
-    Ok(())
+    Ok(value)
 }
 
 fn write_handoff_status(
@@ -3273,22 +3394,101 @@ fn main() {{
         assert_eq!(std::fs::read_to_string(count).expect("count"), "1");
     }
 
+    #[cfg(unix)]
     #[test]
-    fn carry_forward_accepts_managed_descendant_on_same_branch() {
-        assert!(carry_forward_eligible(true, true, true, Some("ahead"), 1));
-    }
+    fn carry_forward_requires_a_managed_descendant_on_the_same_branch() {
+        use std::os::unix::fs::PermissionsExt;
 
-    #[test]
-    fn carry_forward_refuses_non_descendant_and_unmanaged_heads() {
-        assert!(!carry_forward_eligible(true, true, true, Some("diverged"), 2));
-        assert!(!carry_forward_eligible(false, true, true, Some("ahead"), 1));
-        assert!(!carry_forward_eligible(true, true, false, Some("ahead"), 1));
-    }
-
-    #[test]
-    fn carry_forward_requires_a_prior_receipt_and_positive_delta() {
-        assert!(!carry_forward_eligible(true, false, true, Some("ahead"), 1));
-        assert!(!carry_forward_eligible(true, true, true, Some("ahead"), 0));
-        assert!(!carry_forward_eligible(true, true, true, None, 1));
+        let repo = "owner/repo";
+        let prior_args = explicit_agent_args("codex", "repair-session");
+        let head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let branch = "repair";
+        for (comparison, prior_branch, labels, expected) in [
+            ("ahead", None, vec![MANAGED_LABEL], true),
+            ("ahead", Some(branch), vec![MANAGED_LABEL], true),
+            ("diverged", Some(branch), vec![MANAGED_LABEL], false),
+            ("ahead", Some("another-branch"), vec![MANAGED_LABEL], false),
+            ("ahead", Some(branch), vec![], false),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let directory = handoff_state_directory(temp.path(), repo, prior_args.pr);
+            ensure_private_directory(&directory).unwrap();
+            let route = route_for(&prior_args, "m3");
+            let mut prior = new_handoff_receipt(
+                &prior_args,
+                repo.to_owned(),
+                prior_args.head.clone(),
+                "m3",
+                route.owner_id.clone(),
+                Some(route),
+            );
+            prior.head_branch = prior_branch.map(str::to_owned);
+            let prior = persist_handoff(
+                &handoff_path(&directory, &prior_args.head),
+                prior,
+                HandoffPhase::Managed,
+            )
+            .unwrap();
+            let pull = serde_json::json!({
+                "state": "open", "head": {"sha":head, "ref":branch},
+                "labels": labels.iter().map(|label| serde_json::json!({"name":label})).collect::<Vec<_>>(),
+            });
+            let compare = serde_json::json!({
+                "status":comparison, "ahead_by":1, "behind_by":u32::from(comparison != "ahead"),
+            });
+            let status = serde_json::json!([{
+                "id":123, "state":"success", "context":HANDOFF_CONTEXT,
+                "created_at":"2026-12-20T16:00:00Z", "description":"Managed handoff GEN-7",
+                "target_url": prior_args.context_url,
+            }]);
+            let gh = temp.path().join("gh");
+            let writes = temp.path().join("writes");
+            fs::write(&gh, format!(r#"#!/bin/sh
+case "$*" in
+  *repos/{repo}/compare/{old}...{head}) printf '%s' '{compare}';;
+  *repos/{repo}/pulls/7) printf '%s' '{pull}';;
+  *"-X POST repos/{repo}/statuses/{head}"*) printf 'write\n' >> '{writes}';;
+  *repos/{repo}/commits/{head}/statuses\?*) if [ -f '{writes}' ]; then printf '%s' '{status}'; else printf '[]'; fi;;
+  *) exit 9;;
+esac
+"#, old = prior_args.head, writes = writes.display())).unwrap();
+            fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+            let actions = GitHubActions::hermetic_for_tests(temp.path(), gh)
+                .with_pass(std::sync::Arc::new(crate::gh_pass::GhPass::caching()));
+            let pr = super::super::observation::parse_pr(
+                &serde_json::json!({
+                    "id":"PR_7", "number":7, "isDraft":false, "baseRefName":"main",
+                    "headRefOid":head, "headRefName":branch, "mergeStateStatus":"CLEAN",
+                    "author":{"login":"owner"}, "statusCheckRollup":[],
+                    "labels":[{"name":MANAGED_LABEL}],
+                }),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            let target = handoff_path(&directory, head);
+            assert_eq!(
+                carry_forward_handoff(&actions, temp.path(), repo, &pr.fact).unwrap(),
+                expected
+            );
+            if expected {
+                let current = load_handoff(&target).unwrap().unwrap();
+                assert_eq!(current.phase, HandoffPhase::Managed);
+                assert_eq!(current.head_branch.as_deref(), Some(branch));
+                assert_eq!(
+                    current.carried_forward_from.as_deref(),
+                    Some(prior.head_sha.as_str())
+                );
+                assert!(current.carried_forward_at.is_some());
+                assert_eq!(current.workstream_id, prior.workstream_id);
+                assert_eq!(current.repair_route, prior.repair_route);
+                assert_eq!(current.agent_route, prior.agent_route);
+                assert_eq!(current.origin_machine, prior.origin_machine);
+                assert!(carry_forward_handoff(&actions, temp.path(), repo, &pr.fact).unwrap());
+                assert_eq!(fs::read_to_string(&writes).unwrap(), "write\n");
+            } else {
+                assert!(!target.exists());
+                assert!(!writes.exists());
+            }
+        }
     }
 }

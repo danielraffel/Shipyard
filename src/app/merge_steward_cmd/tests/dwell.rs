@@ -4085,3 +4085,52 @@ mod hold_regressions;
 
 #[path = "dwell_upgrade.rs"]
 mod stack_entry_upgrade;
+
+#[test]
+fn handoff_missing_pages_once_per_managed_head_after_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, None, None, &[MANAGED_LABEL]), pr(2, None, None, &[])],
+        vec![
+            report(1, "handoff_missing", Some(10)),
+            report(2, "handoff_missing", Some(10)),
+        ],
+    );
+    pass.reports
+        .iter_mut()
+        .for_each(|row| row.decision = StewardDecision::HandoffMissing);
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let pager = lead_pager(&config, &runner);
+    let first = pass.run_with_page(&mut StewardLedger::default(), &FakeActs::default(), &pager);
+    assert_eq!(first.overdue.len(), 1);
+    assert_eq!(first.overdue[0].pr, 1);
+    assert!(first.overdue[0].page_delivered.is_some());
+    pass.now += chrono::Duration::minutes(90);
+    let repeated = pass.run_with_page(
+        &mut reload_dwell_ledger(&temp),
+        &FakeActs::default(),
+        &pager,
+    );
+    assert_eq!(repeated.overdue[0].level, 1);
+    assert_eq!(runner.messages.borrow().len(), 1);
+
+    pass.observation.prs[0].fact.head_sha = REPAIR_HEAD.to_owned();
+    pass.reports[0].head_sha = REPAIR_HEAD.to_owned();
+    pass.read_page_pr = Some(&|_| {
+        Ok(json!({
+            "state":"open", "base":{"ref":"main"}, "body":"",
+            "head":{"sha":REPAIR_HEAD, "repo":{"full_name":"owner/repo"}}
+        }))
+    });
+    let mut restarted = reload_dwell_ledger(&temp);
+    pass.run_with_page(&mut restarted, &FakeActs::default(), &pager);
+    pass.now += chrono::Duration::minutes(5);
+    pass.run_with_page(
+        &mut reload_dwell_ledger(&temp),
+        &FakeActs::default(),
+        &pager,
+    );
+    assert_eq!(runner.messages.borrow().len(), 2);
+}
