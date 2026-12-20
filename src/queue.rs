@@ -1580,6 +1580,7 @@ mod tests {
     use std::cell::Cell;
     use std::fs;
     use std::io;
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
     use std::time::Duration;
@@ -2592,6 +2593,7 @@ mod tests {
             fs::read(&queue_file).expect("contents after"),
             before_contents
         );
+        #[cfg(unix)]
         assert_eq!(after.ino(), before.ino());
         assert_eq!(
             after.modified().expect("mtime after"),
@@ -2625,6 +2627,7 @@ mod tests {
         assert_eq!(cancelled.len(), 1);
         assert_eq!(cancelled[0].status, JobStatus::Cancelled);
         let after = fs::metadata(&queue_file).expect("metadata after");
+        #[cfg(unix)]
         assert_ne!(after.ino(), before.ino());
         assert_eq!(
             queue.get(&job_id).expect("get").expect("job").status,
