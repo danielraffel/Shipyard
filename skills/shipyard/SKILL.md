@@ -4743,6 +4743,8 @@ the effective user. The socket itself must not be a symlink. Shipyard validates
 the canonical path and passes that path to cmux.
 Each ancestor must be a directory owned by root or the effective user. A group- or
 other-writable ancestor is allowed only if root owns it and its sticky bit is set.
+Every accepted path component must be on a mount that enforces ownership; volumes
+with macOS's `MNT_IGNORE_OWNERSHIP` flag are refused.
 On macOS, any accepted ancestor directory or the socket itself that carries an
 extended ACL is refused, even when its mode bits and owner pass these checks.
 The socket must belong to the effective user. Socket and directory owners are

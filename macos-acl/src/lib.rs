@@ -80,8 +80,7 @@ mod tests {
 
     #[test]
     fn plain_file_has_no_acl_and_an_unreadable_lookup_is_an_error() {
-        let root = std::env::temp_dir().join(format!("macos-acl-test-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = fresh_private_tempdir();
         let file = root.join("plain");
         std::fs::write(&file, b"x").unwrap();
         assert_eq!(has_extended_acl(&file).unwrap(), false);
@@ -101,6 +100,31 @@ mod tests {
                 "a lookup that could not search the directory must not read as no ACL"
             );
         }
+    }
+
+    fn fresh_private_tempdir() -> std::path::PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let base = std::env::temp_dir();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        for attempt in 0..128 {
+            let candidate = base.join(format!(
+                "shipyard-macos-acl-{}-{nonce}-{attempt}",
+                std::process::id()
+            ));
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&candidate) {
+                Ok(()) => return candidate,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create private temporary directory: {error}"),
+            }
+        }
+        panic!("could not allocate a unique private temporary directory")
     }
 
     unsafe extern "C" {

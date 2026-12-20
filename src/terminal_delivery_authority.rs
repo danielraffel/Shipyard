@@ -604,6 +604,9 @@ fn verified_socket_identity_resolved(
         }
         path.push(component);
         let metadata = path.symlink_metadata().map_err(|_| refuse)?;
+        if !ownership_enforced_mount(&path) {
+            return Err(refuse);
+        }
         if macos_acl::has_extended_acl(&path).map_err(|_| refuse)? {
             return Err(refuse);
         }
@@ -629,6 +632,20 @@ fn verified_socket_identity_resolved(
         parent_is_sticky = sticky;
     }
     Err(refuse)
+}
+
+#[cfg(target_os = "macos")]
+const MNT_IGNORE_OWNERSHIP: u64 = 0x0020_0000;
+
+#[cfg(target_os = "macos")]
+fn mount_flags_enforce_ownership(flags: u64) -> bool {
+    flags & MNT_IGNORE_OWNERSHIP == 0
+}
+
+#[cfg(target_os = "macos")]
+fn ownership_enforced_mount(path: &std::path::Path) -> bool {
+    rustix::fs::statfs(path)
+        .is_ok_and(|stats| mount_flags_enforce_ownership(u64::from(stats.f_flags)))
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -679,7 +696,8 @@ fn resolve_socket_path_with_owner(
     let mut resolved = PathBuf::from("/");
     let root = Path::new("/");
     let root_metadata = root.symlink_metadata().map_err(|_| refuse)?;
-    if macos_acl::has_extended_acl(root).map_err(|_| refuse)?
+    if !ownership_enforced_mount(root)
+        || macos_acl::has_extended_acl(root).map_err(|_| refuse)?
         || !root_metadata.is_dir()
         || root_metadata.uid() != 0
         || root_metadata.mode() & 0o022 != 0
@@ -703,7 +721,9 @@ fn resolve_socket_path_with_owner(
         }
         let candidate = resolved.join(&component);
         let metadata = candidate.symlink_metadata().map_err(|_| refuse)?;
-        if macos_acl::has_extended_acl(&candidate).map_err(|_| refuse)? {
+        if !ownership_enforced_mount(&candidate)
+            || macos_acl::has_extended_acl(&candidate).map_err(|_| refuse)?
+        {
             return Err(refuse);
         }
         if metadata.file_type().is_symlink() {
@@ -735,7 +755,9 @@ fn resolve_socket_path_with_owner(
     let final_name = socket.file_name().ok_or(refuse)?;
     let final_path = resolved.join(final_name);
     let metadata = final_path.symlink_metadata().map_err(|_| refuse)?;
-    if macos_acl::has_extended_acl(&final_path).map_err(|_| refuse)? {
+    if !ownership_enforced_mount(&final_path)
+        || macos_acl::has_extended_acl(&final_path).map_err(|_| refuse)?
+    {
         return Err(refuse);
     }
     let parent_metadata = resolved.symlink_metadata().map_err(|_| refuse)?;
@@ -793,6 +815,14 @@ fn is_uuid(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ownership_ignored_mounts_are_not_trusted() {
+        assert!(mount_flags_enforce_ownership(0));
+        assert!(!mount_flags_enforce_ownership(MNT_IGNORE_OWNERSHIP));
+        assert!(!mount_flags_enforce_ownership(MNT_IGNORE_OWNERSHIP | 0x1));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
