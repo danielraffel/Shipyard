@@ -32,19 +32,51 @@ pub fn has_extended_acl(path: &Path) -> io::Result<bool> {
             Err(error)
         };
     }
+    check_entry_and_free(acl, |acl, entry| unsafe {
+        acl_get_entry(acl, ACL_FIRST_ENTRY, entry)
+    })
+}
+
+fn check_entry_and_free(
+    acl: Acl,
+    get_entry: impl FnOnce(Acl, *mut AclEntry) -> c_int,
+) -> io::Result<bool> {
     let mut entry = std::ptr::null_mut::<c_void>();
-    let has_entry = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) == 0 };
+    let result = get_entry(acl, &mut entry);
+    // Capture errno before acl_free can overwrite it. On macOS, a nonzero
+    // acl_get_entry result is an error; absence of an ACL is handled above.
+    let entry_error = (result != 0).then(io::Error::last_os_error);
     let free_result = unsafe { acl_free(acl.cast()) };
+    if let Some(error) = entry_error {
+        return Err(error);
+    }
     if free_result != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(has_entry && !entry.is_null())
+    if entry.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ACL entry is null",
+        ));
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::has_extended_acl;
+    use super::{Acl, check_entry_and_free, has_extended_acl};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn entry_lookup_error_is_not_an_empty_acl() {
+        unsafe extern "C" {
+            fn acl_init(count: i32) -> Acl;
+        }
+        let acl = unsafe { acl_init(1) };
+        assert!(!acl.is_null());
+        let result = check_entry_and_free(acl, |_, _| -1);
+        assert!(result.is_err(), "entry lookup errors must refuse the path");
+    }
 
     #[test]
     fn plain_file_has_no_acl_and_an_unreadable_lookup_is_an_error() {
