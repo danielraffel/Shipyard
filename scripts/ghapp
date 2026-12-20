@@ -2979,10 +2979,12 @@ ghapp_stat_field() {
             return 2
             ;;
     esac
-    if /usr/bin/stat --version >/dev/null 2>&1; then
-        value="$(LC_ALL=C /usr/bin/stat -c "$gnu_format" "$path" 2>/dev/null)" || return 1
+    if value="$(LC_ALL=C /usr/bin/stat -c "$gnu_format" "$path" 2>/dev/null)"; then
+        :
+    elif value="$(LC_ALL=C /usr/bin/stat -f "$bsd_format" "$path" 2>/dev/null)"; then
+        :
     else
-        value="$(LC_ALL=C /usr/bin/stat -f "$bsd_format" "$path" 2>/dev/null)" || return 1
+        return 1
     fi
     /usr/bin/printf '%s\n' "$value"
 }
