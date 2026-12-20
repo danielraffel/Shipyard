@@ -19,7 +19,7 @@ unsafe extern "C" {
 
 /// Returns whether `path` has at least one entry in its extended macOS ACL.
 pub fn has_extended_acl(path: &Path) -> io::Result<bool> {
-    std::fs::symlink_metadata(path)?;
+    let before = std::fs::symlink_metadata(path)?;
     let c_path = CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
     let acl = unsafe { acl_get_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
@@ -28,14 +28,31 @@ pub fn has_extended_acl(path: &Path) -> io::Result<bool> {
         // the initial metadata check. Recheck existence before treating that
         // result as a path with no extended ACL.
         let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::NotFound && std::fs::symlink_metadata(path).is_ok() {
-            return Ok(false);
+        if error.kind() == io::ErrorKind::NotFound {
+            return acl_not_found_result(path, &before);
         }
         return Err(error);
     }
     check_entry_and_free(acl, |acl, entry| unsafe {
         acl_get_entry(acl, ACL_FIRST_ENTRY, entry)
     })
+}
+
+fn acl_not_found_result(path: &Path, before: &std::fs::Metadata) -> io::Result<bool> {
+    let after = std::fs::symlink_metadata(path)?;
+    if object_identity(before) == object_identity(&after) {
+        Ok(false)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Other,
+            "path changed during ACL lookup",
+        ))
+    }
+}
+
+fn object_identity(metadata: &std::fs::Metadata) -> (u64, u64, u32) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino(), metadata.mode())
 }
 
 fn check_entry_and_free(
@@ -65,7 +82,7 @@ fn check_entry_and_free(
 
 #[cfg(test)]
 mod tests {
-    use super::{Acl, check_entry_and_free, has_extended_acl};
+    use super::{Acl, acl_not_found_result, check_entry_and_free, has_extended_acl};
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -102,6 +119,47 @@ mod tests {
                 "a lookup that could not search the directory must not read as no ACL"
             );
         }
+    }
+
+    #[test]
+    fn replacement_during_acl_lookup_is_not_reported_as_acl_free() {
+        let root = fresh_private_tempdir();
+        let path = root.join("target");
+        std::fs::write(&path, b"original").unwrap();
+        let before = std::fs::symlink_metadata(&path).unwrap();
+        let replacement = root.join("replacement");
+        std::fs::write(&replacement, b"replacement").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert!(acl_not_found_result(&path, &before).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn extended_acl_is_detected_and_removed() {
+        use std::process::Command;
+
+        let root = fresh_private_tempdir();
+        let file = root.join("acl");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(
+            Command::new("/bin/chmod")
+                .args(["+a", "everyone allow read"])
+                .arg(&file)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(has_extended_acl(&file).unwrap());
+        assert!(
+            Command::new("/bin/chmod")
+                .args(["-N"])
+                .arg(&file)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(!has_extended_acl(&file).unwrap());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     fn fresh_private_tempdir() -> std::path::PathBuf {
