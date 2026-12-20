@@ -599,6 +599,9 @@ fn verified_socket_identity(
         }
         path.push(component);
         let metadata = path.symlink_metadata().map_err(|_| refuse)?;
+        if macos_acl::has_extended_acl(&path).map_err(|_| refuse)? {
+            return Err(refuse);
+        }
         if metadata.file_type().is_symlink() {
             return Err(refuse);
         }
@@ -644,9 +647,15 @@ fn canonical_socket_path(
         }
         path.push(component);
         let metadata = path.symlink_metadata().map_err(|_| refuse)?;
+        if macos_acl::has_extended_acl(&path).map_err(|_| refuse)? {
+            return Err(refuse);
+        }
         if metadata.file_type().is_symlink() {
             let containing = path.parent().ok_or(refuse)?;
             let containing_metadata = containing.symlink_metadata().map_err(|_| refuse)?;
+            if macos_acl::has_extended_acl(containing).map_err(|_| refuse)? {
+                return Err(refuse);
+            }
             let sticky = containing_metadata.mode() & 0o1000 != 0;
             if !containing_metadata.is_dir()
                 || (containing_metadata.uid() != 0 && containing_metadata.uid() != effective_uid)
@@ -828,6 +837,53 @@ mod tests {
         let _listener = UnixListener::bind(&socket).unwrap();
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666)).unwrap();
         assert!(verified_socket_identity(&socket).is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn extended_acl_on_directory_or_socket_is_unobservable() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let acl_directory = directory.path().join("acl");
+        std::fs::create_dir(&acl_directory).unwrap();
+        std::fs::set_permissions(&acl_directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = acl_directory.join("cmux.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            Command::new("/bin/chmod")
+                .args(["+a", "everyone allow delete_child"])
+                .arg(&acl_directory)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            verified_socket_identity(&socket),
+            Err(TerminalCapabilityRefusal::Unobservable)
+        );
+
+        let plain = tempfile::tempdir_in("/private/tmp").unwrap();
+        let plain_socket = plain.path().join("cmux.sock");
+        let _plain_listener = UnixListener::bind(&plain_socket).unwrap();
+        std::fs::set_permissions(&plain_socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(verified_socket_identity(&plain_socket).is_ok());
+
+        assert!(
+            Command::new("/bin/chmod")
+                .args(["+a", "everyone allow write"])
+                .arg(&plain_socket)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            verified_socket_identity(&plain_socket),
+            Err(TerminalCapabilityRefusal::Unobservable)
+        );
     }
 
     fn request() -> TerminalCapabilityRequest {

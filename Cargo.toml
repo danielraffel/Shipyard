@@ -57,6 +57,9 @@ known-folders = "1.4.2"
 process-wrap = { version = "9.1.0", default-features = false, features = ["std", "job-object"] }
 winapi-util = "0.1.11"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+macos-acl = { path = "macos-acl" }
+
 [lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }

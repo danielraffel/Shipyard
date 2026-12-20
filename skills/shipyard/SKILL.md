@@ -4734,6 +4734,8 @@ holding it passes the ancestor rule below, and the socket itself must not be a
 symlink. Shipyard validates the canonical path and passes that path to cmux.
 Each ancestor must be a directory owned by root or the effective user. A group- or
 other-writable ancestor is allowed only if root owns it and its sticky bit is set.
+On macOS, any accepted ancestor directory or the socket itself that carries an
+extended ACL is refused, even when its mode bits and owner pass these checks.
 The socket must belong to the effective user. Socket and directory owners are
 checked independently; they need not match. A group- or other-writable socket
 also requires a sticky immediate parent within this trusted path.
