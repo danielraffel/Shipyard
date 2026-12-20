@@ -726,7 +726,9 @@ mod tests {
         let link = directory.path().join("alias");
         symlink(&target, &link).unwrap();
         let socket = target.join("cmux.sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        // This test exercises ancestor canonicalization; socket type is
+        // checked separately by verified_socket_identity.
+        std::fs::write(&socket, b"").unwrap();
         let alias_socket = link.join("cmux.sock");
         assert!(canonical_socket_path(&alias_socket).is_ok());
         let uid = nix::unistd::Uid::effective().as_raw();
