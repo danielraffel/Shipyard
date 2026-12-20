@@ -4726,6 +4726,11 @@ For an already-created PR, the submitting agent must run
 That command writes a
 successful `shipyard/steward-handoff` status on the expected head, re-reads the
 PR, and only then adds `shipyard:managed` and removes `shipyard:unmanaged`.
+On macOS, cmux Nightly can create its Unix socket with mode `0666` in `/tmp`.
+Shipyard accepts a group- or other-writable socket only if root or the effective
+user owns both the socket and its sticky parent directory. It still requires a
+live surface and process before granting terminal authority.
+
 Shipyard persists a stable private machine identity on first use; later host
 renames, launcher environments, or machine-tag changes cannot strand replay.
 If the original provider session expires, a replacement agent must explicitly
