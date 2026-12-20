@@ -2,6 +2,7 @@
 
 use std::ffi::CString;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::path::Path;
 
@@ -13,23 +14,38 @@ const ACL_FIRST_ENTRY: c_int = 0;
 
 unsafe extern "C" {
     fn acl_get_link_np(path: *const c_char, acl_type: c_uint) -> Acl;
+    fn acl_get_fd_np(fd: c_int, acl_type: c_uint) -> Acl;
     fn acl_get_entry(acl: Acl, entry_id: c_int, entry: *mut AclEntry) -> c_int;
     fn acl_free(obj: *mut c_void) -> c_int;
 }
 
 /// Returns whether `path` has at least one entry in its extended macOS ACL.
 pub fn has_extended_acl(path: &Path) -> io::Result<bool> {
-    let before = std::fs::symlink_metadata(path)?;
+    if let Ok(file) = std::fs::File::open(path) {
+        let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            let error = io::Error::last_os_error();
+            return if error.kind() == io::ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(error)
+            };
+        }
+        return check_entry_and_free(acl, |acl, entry| unsafe {
+            acl_get_entry(acl, ACL_FIRST_ENTRY, entry)
+        });
+    }
+    std::fs::symlink_metadata(path)?;
     let c_path = CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
     let acl = unsafe { acl_get_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
     if acl.is_null() {
-        // A concurrent removal can make acl_get_link_np report ENOENT after
-        // the initial metadata check. Recheck existence before treating that
-        // result as a path with no extended ACL.
+        // A concurrent removal can make acl_get_link_np report ENOENT. A
+        // pathname lookup cannot establish whether the original object was
+        // restored, so absence is ambiguous and must fail closed.
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::NotFound {
-            return acl_not_found_result(path, &before);
+            return acl_not_found_result(path);
         }
         return Err(error);
     }
@@ -38,21 +54,11 @@ pub fn has_extended_acl(path: &Path) -> io::Result<bool> {
     })
 }
 
-fn acl_not_found_result(path: &Path, before: &std::fs::Metadata) -> io::Result<bool> {
-    let after = std::fs::symlink_metadata(path)?;
-    if object_identity(before) == object_identity(&after) {
-        Ok(false)
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::Other,
-            "path changed during ACL lookup",
-        ))
-    }
-}
-
-fn object_identity(metadata: &std::fs::Metadata) -> (u64, u64, u32) {
-    use std::os::unix::fs::MetadataExt;
-    (metadata.dev(), metadata.ino(), metadata.mode())
+fn acl_not_found_result(_path: &Path) -> io::Result<bool> {
+    Err(io::Error::new(
+        io::ErrorKind::Other,
+        "ACL lookup could not establish object continuity",
+    ))
 }
 
 fn check_entry_and_free(
@@ -126,11 +132,14 @@ mod tests {
         let root = fresh_private_tempdir();
         let path = root.join("target");
         std::fs::write(&path, b"original").unwrap();
-        let before = std::fs::symlink_metadata(&path).unwrap();
+        let original = root.join("original");
         let replacement = root.join("replacement");
         std::fs::write(&replacement, b"replacement").unwrap();
+        std::fs::rename(&path, &original).unwrap();
         std::fs::rename(&replacement, &path).unwrap();
-        assert!(acl_not_found_result(&path, &before).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&original, &path).unwrap();
+        assert!(acl_not_found_result(&path).is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
