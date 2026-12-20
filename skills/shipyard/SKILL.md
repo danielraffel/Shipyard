@@ -4726,10 +4726,19 @@ For an already-created PR, the submitting agent must run
 That command writes a
 successful `shipyard/steward-handoff` status on the expected head, re-reads the
 PR, and only then adds `shipyard:managed` and removes `shipyard:unmanaged`.
-On macOS, cmux Nightly can create its Unix socket with mode `0666` in `/tmp`.
-Shipyard accepts a group- or other-writable socket only if root or the effective
-user owns both the socket and its sticky parent directory. It still requires a
-live surface and process before granting terminal authority.
+On macOS, cmux Nightly can create its Unix socket with mode `0666`.
+Shipyard requires an absolute socket path with no symlink components or `..`.
+Use `/private/tmp/...` instead of the `/tmp/...` symlink on macOS.
+Each ancestor must be a directory owned by root or the effective user. A group- or
+other-writable ancestor is allowed only if root owns it and its sticky bit is set.
+The socket must belong to the effective user. Socket and directory owners are
+checked independently; they need not match. A group- or other-writable socket
+also requires a sticky immediate parent within this trusted path.
+Before and after each cmux call, Shipyard checks the path and socket device,
+inode, type and owner. A changed endpoint makes the response unobservable.
+The cmux CLI accepts a path, not an open file descriptor, so a swap and
+swap-back within one call remains a risk. Shipyard still requires a live
+surface and process before granting terminal authority.
 
 Shipyard persists a stable private machine identity on first use; later host
 renames, launcher environments, or machine-tag changes cannot strand replay.

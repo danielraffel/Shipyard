@@ -381,6 +381,33 @@ fn cmux_json_with_timeout(
     args: &[&str],
     timeout: std::time::Duration,
 ) -> Result<serde_json::Value, TerminalCapabilityRefusal> {
+    with_verified_socket(std::path::Path::new(socket_path), || {
+        cmux_json_unchecked(cli_path, socket_path, args, timeout)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn with_verified_socket<T>(
+    socket: &std::path::Path,
+    call: impl FnOnce() -> Result<T, TerminalCapabilityRefusal>,
+) -> Result<T, TerminalCapabilityRefusal> {
+    let before = verified_socket_identity(socket)?;
+    let response = call();
+    // cmux accepts only a path, not an open fd. A swap and swap-back within
+    // one call remains possible; reject any endpoint change we can observe.
+    if verified_socket_identity(socket)? != before {
+        return Err(TerminalCapabilityRefusal::Unobservable);
+    }
+    response
+}
+
+#[cfg(target_os = "macos")]
+fn cmux_json_unchecked(
+    cli_path: &str,
+    socket_path: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value, TerminalCapabilityRefusal> {
     use std::io::{Read, Seek, SeekFrom};
     use std::process::{Command, Stdio};
     let mut stdout = tempfile::tempfile().map_err(|_| TerminalCapabilityRefusal::Unobservable)?;
@@ -518,7 +545,6 @@ fn validate_cmux_inputs(
     native_session_id: &str,
     provider_kind: &str,
 ) -> Result<(), TerminalCapabilityRefusal> {
-    use std::os::unix::fs::FileTypeExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
     let cli = Path::new(cli_path);
@@ -526,9 +552,7 @@ fn validate_cmux_inputs(
     let cli_metadata = cli
         .metadata()
         .map_err(|_| TerminalCapabilityRefusal::Unobservable)?;
-    let socket_metadata = socket
-        .symlink_metadata()
-        .map_err(|_| TerminalCapabilityRefusal::Unobservable)?;
+    verified_socket_identity(socket)?;
     let effective_uid = nix::unistd::Uid::effective().as_raw();
     if !cli.is_absolute()
         || !socket.is_absolute()
@@ -536,9 +560,6 @@ fn validate_cmux_inputs(
         || (cli_metadata.uid() != 0 && cli_metadata.uid() != effective_uid)
         || cli_metadata.permissions().mode() & 0o022 != 0
         || cli_metadata.permissions().mode() & 0o111 == 0
-        || !socket_metadata.file_type().is_socket()
-        || (socket_metadata.uid() != 0 && socket_metadata.uid() != effective_uid)
-        || !socket_is_observable(socket, &socket_metadata, effective_uid)
         || !is_uuid(surface_id)
         || native_session_id.trim().is_empty()
         || provider_kind.is_empty()
@@ -553,25 +574,48 @@ fn validate_cmux_inputs(
 }
 
 #[cfg(target_os = "macos")]
-fn socket_is_observable(
+fn verified_socket_identity(
     socket: &std::path::Path,
-    metadata: &std::fs::Metadata,
-    effective_uid: u32,
-) -> bool {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+) -> Result<(u64, u64), TerminalCapabilityRefusal> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::path::{Component, PathBuf};
 
-    if metadata.permissions().mode() & 0o022 == 0 {
-        return true;
+    let refuse = TerminalCapabilityRefusal::Unobservable;
+    if !socket.is_absolute() {
+        return Err(refuse);
     }
-    let Some(parent) = socket.parent() else {
-        return false;
-    };
-    let Ok(parent_metadata) = parent.metadata() else {
-        return false;
-    };
-    parent_metadata.is_dir()
-        && (parent_metadata.uid() == 0 || parent_metadata.uid() == effective_uid)
-        && parent_metadata.permissions().mode() & 0o1000 != 0
+    let effective_uid = nix::unistd::Uid::effective().as_raw();
+    let mut path = PathBuf::new();
+    let mut components = socket.components().peekable();
+    let mut parent_is_sticky = false;
+    while let Some(component) = components.next() {
+        if !matches!(component, Component::RootDir | Component::Normal(_)) {
+            return Err(refuse);
+        }
+        path.push(component);
+        let metadata = path.symlink_metadata().map_err(|_| refuse)?;
+        if metadata.file_type().is_symlink() {
+            return Err(refuse);
+        }
+        if components.peek().is_none() {
+            if !metadata.file_type().is_socket()
+                || metadata.uid() != effective_uid
+                || (metadata.mode() & 0o022 != 0 && !parent_is_sticky)
+            {
+                return Err(refuse);
+            }
+            return Ok((metadata.dev(), metadata.ino()));
+        }
+        let sticky = metadata.mode() & 0o1000 != 0;
+        if !metadata.is_dir()
+            || (metadata.uid() != 0 && metadata.uid() != effective_uid)
+            || (metadata.mode() & 0o022 != 0 && !(metadata.uid() == 0 && sticky))
+        {
+            return Err(refuse);
+        }
+        parent_is_sticky = sticky;
+    }
+    Err(refuse)
 }
 
 #[cfg_attr(
@@ -599,8 +643,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
-        let directory = tempfile::tempdir().expect("temporary directory");
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o1777))
+        let directory = tempfile::tempdir_in("/private/tmp").expect("temporary directory");
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o1700))
             .expect("sticky directory permissions");
         let socket = directory.path().join("cmux-nightly.sock");
         let _listener = UnixListener::bind(&socket).expect("unix socket");
@@ -624,7 +668,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir_in("/private/tmp").expect("temporary directory");
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o0777))
             .expect("directory permissions");
         let socket = directory.path().join("cmux.sock");
@@ -641,6 +685,89 @@ mod tests {
             ),
             Err(TerminalCapabilityRefusal::Unobservable)
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn socket_with_untrusted_grandparent_is_unobservable() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir_in("/private/tmp").unwrap();
+        let parent = directory.path().join("trusted");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o1700)).unwrap();
+        let socket = parent.join("cmux.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(verified_socket_identity(&socket).is_ok());
+        for mode in [0o770, 0o707] {
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+            assert_eq!(
+                verified_socket_identity(&socket),
+                Err(TerminalCapabilityRefusal::Unobservable)
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn socket_with_symlinked_ancestor_is_unobservable() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir_in("/private/tmp").unwrap();
+        let parent = directory.path().join("trusted");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o1700)).unwrap();
+        let socket = parent.join("cmux.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(verified_socket_identity(&socket).is_ok());
+        let link = directory.path().join("alias");
+        symlink(&parent, &link).unwrap();
+        assert_eq!(
+            verified_socket_identity(&link.join("cmux.sock")),
+            Err(TerminalCapabilityRefusal::Unobservable)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn socket_swapped_during_call_is_unobservable() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir_in("/private/tmp").unwrap();
+        let socket = directory.path().join("cmux.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(with_verified_socket(&socket, || Ok(42)), Ok(42));
+        let mut replacement = None;
+        assert_eq!(
+            with_verified_socket(&socket, || {
+                std::fs::rename(&socket, directory.path().join("original.sock")).unwrap();
+                replacement = Some(UnixListener::bind(&socket).unwrap());
+                std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+                Ok(42)
+            }),
+            Err(TerminalCapabilityRefusal::Unobservable)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn writable_socket_in_root_owned_sticky_directory_is_observable() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let reservation = tempfile::NamedTempFile::new_in("/private/tmp").unwrap();
+        let socket = reservation.into_temp_path();
+        std::fs::remove_file(&socket).unwrap();
+        let _listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(verified_socket_identity(&socket).is_ok());
     }
 
     fn request() -> TerminalCapabilityRequest {
