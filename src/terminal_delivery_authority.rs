@@ -538,7 +538,7 @@ fn validate_cmux_inputs(
         || cli_metadata.permissions().mode() & 0o111 == 0
         || !socket_metadata.file_type().is_socket()
         || (socket_metadata.uid() != 0 && socket_metadata.uid() != effective_uid)
-        || socket_metadata.permissions().mode() & 0o022 != 0
+        || !socket_is_observable(socket, &socket_metadata, effective_uid)
         || !is_uuid(surface_id)
         || native_session_id.trim().is_empty()
         || provider_kind.is_empty()
@@ -550,6 +550,28 @@ fn validate_cmux_inputs(
         return Err(TerminalCapabilityRefusal::Unobservable);
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn socket_is_observable(
+    socket: &std::path::Path,
+    metadata: &std::fs::Metadata,
+    effective_uid: u32,
+) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if metadata.permissions().mode() & 0o022 == 0 {
+        return true;
+    }
+    let Some(parent) = socket.parent() else {
+        return false;
+    };
+    let Ok(parent_metadata) = parent.metadata() else {
+        return false;
+    };
+    parent_metadata.is_dir()
+        && (parent_metadata.uid() == 0 || parent_metadata.uid() == effective_uid)
+        && parent_metadata.permissions().mode() & 0o1000 != 0
 }
 
 #[cfg_attr(
@@ -570,6 +592,56 @@ fn is_uuid(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cmux_runtime_socket_is_observable_in_a_sticky_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o1777))
+            .expect("sticky directory permissions");
+        let socket = directory.path().join("cmux-nightly.sock");
+        let _listener = UnixListener::bind(&socket).expect("unix socket");
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666))
+            .expect("cmux socket permissions");
+        assert!(
+            validate_cmux_inputs(
+                "/bin/sh",
+                socket.to_str().expect("socket path"),
+                "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                "native",
+                "codex"
+            )
+            .is_ok()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn writable_socket_in_a_non_sticky_directory_is_unobservable() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o0777))
+            .expect("directory permissions");
+        let socket = directory.path().join("cmux.sock");
+        let _listener = UnixListener::bind(&socket).expect("unix socket");
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666))
+            .expect("socket permissions");
+        assert_eq!(
+            validate_cmux_inputs(
+                "/bin/sh",
+                socket.to_str().expect("socket path"),
+                "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                "native",
+                "codex"
+            ),
+            Err(TerminalCapabilityRefusal::Unobservable)
+        );
+    }
 
     fn request() -> TerminalCapabilityRequest {
         TerminalCapabilityRequest::Cmux {
