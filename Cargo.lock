@@ -606,6 +606,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
+name = "macos-acl"
+version = "0.1.0"
+
+[[package]]
 name = "memchr"
 version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -932,6 +936,7 @@ dependencies = [
  "glob",
  "hex",
  "known-folders",
+ "macos-acl",
  "nix",
  "process-wrap",
  "regex",
