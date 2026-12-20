@@ -412,7 +412,19 @@ pub(super) fn run(
         .listing
         .map(|listing| stacked_on_merged_base(listing, observation))
         .unwrap_or_default();
-    let (sightings, skipped) = sightings(reports, &stacked);
+    let (mut sightings, skipped) = sightings(reports, &stacked);
+    let managed: BTreeSet<_> = observation
+        .prs
+        .iter()
+        .filter(|pr| {
+            pr.fact
+                .labels
+                .iter()
+                .any(|label| label.eq_ignore_ascii_case(super::MANAGED_LABEL))
+        })
+        .map(|pr| pr.fact.number)
+        .collect();
+    sightings.retain(|row| row.token != "handoff_missing" || managed.contains(&row.number));
     let mut observed: BTreeSet<u64> = observation.prs.iter().map(|pr| pr.fact.number).collect();
     if let Some(listing) = input.listing {
         observed.extend(listing.iter().map(|pr| pr.number));
@@ -1729,7 +1741,8 @@ fn overdue_record(
         .find(|pr| pr.fact.number == number);
     let author = observed.and_then(|pr| pr.fact.author.clone());
     let threshold = input.dwell_policy.page_lead_from_level;
-    let page_eligible = threshold > 0 && row.overdue.level >= threshold;
+    let page_eligible = row.overdue.state == DwellState::HandoffMissing
+        || (threshold > 0 && row.overdue.level >= threshold);
     let registered = if role == "author" {
         let repo = &input.observation.repo;
         let local = input

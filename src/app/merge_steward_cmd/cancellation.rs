@@ -134,6 +134,18 @@ pub(super) fn apply_repo_plan(
     mutation_control: Option<&MutationControl>,
     global_dir: Option<&Path>,
 ) -> (RepoReport, bool, usize) {
+    let mut observation_owned = observation.clone();
+    if args.apply
+        && let Some(control) = mutation_control
+    {
+        super::handoff::carry_forward_missing_handoffs(
+            actions,
+            args,
+            &control.state_dir,
+            &mut observation_owned,
+        );
+    }
+    let observation = &observation_owned;
     mark_phase(actions, "prelude");
     // Settle earlier uncertain admissions first, so a pull request whose
     // enqueue GitHub plainly took or refused is not held behind it.
