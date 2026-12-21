@@ -224,6 +224,37 @@ fn remote_daemon_auth_probe_executes_the_typed_parser_in_a_scrubbed_environment(
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn remote_rollout_uses_the_macos_user_temp_even_with_a_shared_path_collision() {
+    let temp = tempfile::tempdir().expect("temp");
+    let binary = temp.path().join("shipyard");
+    std::fs::File::create(temp.path().join("shipyard-ghapp")).expect("shared path collision");
+    crate::test_support::write_executable_script(
+        &binary,
+        r#"#!/bin/bash
+root="${TMPDIR:-$(/usr/bin/dirname "$0")}"
+if [ -f "$root/shipyard-ghapp" ]; then
+    echo "ghapp: private temporary directory is not a directory" >&2
+    exit 1
+fi
+test "$root" = "$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)" || exit 1
+exit 42
+"#,
+    );
+    let plan = host_update_plan(&host(Some("m1"), binary.to_str()), "v0.525.0").expect("plan");
+    let output = Command::new("/bin/bash")
+        .args(["-c", &plan.command])
+        .env_clear()
+        .env("HOME", temp.path())
+        .env("TMPDIR", temp.path())
+        .output()
+        .expect("run up to the first host probe");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(42), "{stderr}");
+    assert!(stderr.contains("checking installed binaries"), "{stderr}");
+}
+
 #[cfg(unix)]
 #[test]
 fn remote_generation_context_probe_executes_exact_mode_and_global_dir_checks() {
@@ -2482,8 +2513,13 @@ fn a_fleet_update_rollback_failure_quarantines_and_alerts() {
     assert_eq!(alerts.len(), 1);
     assert_eq!(alerts[0].0, fleet_state::alert_title("v0.209.0"));
     assert!(alerts[0].1.contains("--clear-host m5"));
+    assert!(!alerts[0].1.contains("ROLLBACK TO v0.208.0 FAILED"));
     let ledger = fleet_state::read_ledger(temp.path()).expect("ledger");
     assert_eq!(ledger.quarantined["m5"].tag, "v0.209.0");
+    assert_eq!(
+        ledger.quarantined["m5"].reason,
+        "ROLLBACK TO v0.208.0 FAILED"
+    );
     assert!(ledger.tags["v0.209.0"].terminal.is_some());
 
     // Clearing the host releases the quarantine and reopens its terminal tag.
