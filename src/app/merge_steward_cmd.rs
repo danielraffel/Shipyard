@@ -2512,6 +2512,7 @@ pub(super) mod invariants;
 mod ledger;
 mod ledger_merge;
 mod merge_group_stall;
+mod merge_invariants;
 mod mq_stall;
 mod mutation_outcome;
 mod native_arm;

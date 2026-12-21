@@ -59,6 +59,39 @@ by check as well as by run, so a fresh run of the same check on the same head
 cannot buy a second rerun. The carrier's `redispatch` class uses the same
 classifier and the same budget of one.
 
+### Merged-tree invariants
+
+On a base without a native merge queue, declare checks in the top-level
+`merge_invariants` list in the protected branch's `.shipyard/config.toml`.
+This example checks the fleet-handbook digest layout.
+
+```toml
+[[merge_invariants]]
+name = "pass-runner-digests"
+command = ["python3", "-I", "scripts/pass-runner/verify-sha256sums.py", "{tree}/scripts/pass-runner"]
+timeout_secs = 5
+```
+
+The steward reads the policy at the exact base commit and checks the merged
+tree of that commit and the approved head. Commands run in the base checkout
+with a cleared environment and the host's absolute PATH entries. The steward
+passes arguments directly and expands `{tree}` to the scratch merge worktree.
+Write read-only verifiers that treat it as data. Use a unique name of up to
+64 ASCII letters, digits, hyphens or underscores. Timeouts are 1 to 30
+seconds per command, with up to 60 seconds for the list. The host needs
+Git with `merge-tree --write-tree` and read access to the repository through
+its steward clone's GitHub origin or the repository's HTTPS URL.
+
+The steward stops at the first failure, posts one notice per head and
+invariant, and routes the exact head to the standing repair lane as a merge
+conflict. A missing file or empty list skips the scratch merge. An unreadable
+policy or checkout holds the merge for the steward to retry. Native merge
+queues use their own integration checks.
+
+GitHub binds the merge mutation to the approved head. The steward rereads the
+base just before sending it and defers if it changed. This relies on the
+steward remaining the sole writer for that base during the final read and merge.
+
 ### Infra reruns (`--infra-rerun`, every open pull request)
 
 A required check that FAILED for an infrastructure reason is a separate case

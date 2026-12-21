@@ -13,6 +13,8 @@ ticket, publishes a pending ref, and leaves placement to the queue. Read it
 with `shipyard gate status TICKET`, wait with `shipyard gate wait TICKET`, or
 cancel it with `shipyard gate cancel TICKET`. A queued ticket
 is owned work and must not be abandoned because hosts are busy.
+If publication fails, repeat submit: it republishes the saved head before
+queuing the durable `publishing` ticket.
 
 ## Gate host admission
 
@@ -4531,9 +4533,11 @@ There the steward merges an owned head with `mergePullRequest`
 (`expectedHeadOid` = that head, `MERGE`) through the ordinary `gh`/`ghapp` path,
 only when every required check (from the live ruleset) is green at that head,
 the exact-head approval gate returns `Approved` (`NotRequired` is refused), and
-GitHub reports it `CLEAN`, or `UNSTABLE` under an advisory list. `UNSTABLE`
-means every required rule is met and some other check is red or pending (an
-unmet required rule is `BLOCKED`). The steward merges such a head only when
+GitHub reports it `CLEAN`, or `UNSTABLE` under an advisory list. The steward
+runs any [configured merged-tree invariants](references/merge-steward.md#merged-tree-invariants)
+before admitting the approved head.
+`UNSTABLE` means every required rule is met and some other check is red or
+pending (an unmet required rule is `BLOCKED`). The steward merges such a head only when
 the base's `.shipyard/config.toml` sets `[auto_merge] unstable_advisory_checks
 = ["zizmor (report only)"]` and that list names (exact, case-sensitive
 name) every check on the head that no required rule selects and that is red
@@ -7650,3 +7654,18 @@ A failed or skipped gate never skips the test. Details are in
 # Test-cache `test backtest`
 
 `shipyard test backtest` replays a result store through the trust judge, judging each record against only earlier ones, and counts failed runs the judge would have hidden (`would_skip_failed`). It is a simulation against present-day `origin/main`, pooled across classes, so it reports counts and the 3/n bound (clamped to 1) as advisory and always withholds graduation. Unknown ancestry or a missing protected ref is an error, never "nothing landed". Details: `docs/test-cache.md`.
+
+### Park a goal on a dependency
+
+Use `shipyard wait-for --pr OWNER/REPO#NUMBER --state merged --resume "Continue the release" --notify SURFACE`
+and keep the returned wait ID. Use `--state actionable` for a PR that needs
+attention, `--state closed` for either PR closure or merge, `--issue OWNER/REPO#NUMBER
+--state closed` for issue closure, or `--release OWNER/REPO@TAG` for publication.
+Run `shipyard waits --surface SURFACE` to see open waits.
+
+Run `shipyard agent register --surface SURFACE --goal "TEXT"` when starting a
+goal. Before ending a blocked turn, name a gate ticket, wait ID, or the issue
+holding the owner-decision ask. Keep working on independent items. The send
+relay on the registering host checks dependencies in its configured repositories
+and sends resume or blocker guidance through cmux. It pages the configured
+repository lead when a wait exceeds its budget, which defaults to 24 hours.

@@ -736,6 +736,18 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: OwnerCommand,
     },
+    /// Register a dependency and return its wait ID.
+    WaitFor(WaitForArgs),
+    /// List open dependency waits and their age.
+    Waits {
+        #[arg(long)]
+        surface: Option<String>,
+    },
+    /// Register an agent goal for stall detection.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
     /// Deliver pull-request events (merged, closed, ejected, verdict,
     /// required red/green, conflicts after the base moved, repair claims,
     /// stacked base merged) to the session that owns each pull request.
@@ -4165,6 +4177,36 @@ pub(super) enum DaemonLauncherCommand {
     /// Stop starting the daemon through launchd. The running daemon is left
     /// alone; the next refresh spawns it directly.
     Uninstall,
+}
+
+#[derive(Debug, clap::Args)]
+#[command(group(clap::ArgGroup::new("wait-target").required(true)))]
+pub(super) struct WaitForArgs {
+    #[arg(long, group = "wait-target", value_name = "OWNER/REPO#NUMBER")]
+    pub pr: Option<String>,
+    #[arg(long, group = "wait-target", value_name = "OWNER/REPO#NUMBER")]
+    pub issue: Option<String>,
+    #[arg(long, group = "wait-target", value_name = "OWNER/REPO@TAG")]
+    pub release: Option<String>,
+    #[arg(long, value_enum)]
+    pub state: Option<crate::relay::waits::PrState>,
+    #[arg(long, value_name = "TEXT")]
+    pub resume: String,
+    #[arg(long, value_name = "SURFACE")]
+    pub notify: String,
+    #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(1..))]
+    pub budget_hours: u32,
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub(super) enum AgentCommand {
+    /// Watch this cmux surface for an unresolved blocker.
+    Register {
+        #[arg(long)]
+        surface: String,
+        #[arg(long)]
+        goal: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

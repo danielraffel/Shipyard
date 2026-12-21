@@ -223,6 +223,9 @@ pub fn run<W: Write>(
             if let Some(old) = existing.iter().find(|t| {
                 t.repo == repo && t.tree == tree && t.gate == gate && t.state != "cancelled"
             }) {
+                if matches!(old.state.as_str(), "publishing" | "queued") {
+                    publish(cwd, &root, old.clone())?;
+                }
                 return print(
                     out,
                     json,
@@ -249,20 +252,7 @@ pub fn run<W: Write>(
                 result_file,
                 alert_sent: false,
             };
-            atomic_json(&root.join(format!("tickets/{ticket}.json")), &value)?;
-            let pending = format!("refs/shipyard/pending/{ticket}");
-            let pushed = Command::new("git")
-                .args([
-                    "-C",
-                    cwd.to_str().unwrap_or("."),
-                    "push",
-                    "origin",
-                    &format!("{head}:{pending}"),
-                ])
-                .status();
-            if !pushed.map_err(|e| e.to_string())?.success() {
-                return Err("could not publish pending gate ref".into());
-            }
+            let value = publish(cwd, &root, value)?;
             print(out, json, &value)
         }
         GateCommand::Status { ticket } => {
@@ -294,6 +284,19 @@ pub fn run<W: Write>(
             }
         }
     }
+}
+
+// Persist intent before the external effect, but do not make unpublished work
+// runnable. A retry republishes the same immutable head and finishes this transition.
+fn publish(cwd: &Path, root: &Path, mut ticket: Ticket) -> Result<Ticket, String> {
+    let path = root.join(format!("tickets/{}.json", ticket.ticket));
+    ticket.state = "publishing".into();
+    atomic_json(&path, &ticket)?;
+    let pending = format!("{}:refs/shipyard/pending/{}", ticket.head, ticket.ticket);
+    git(cwd, &["push", "origin", &pending])?;
+    ticket.state = "queued".into();
+    atomic_json(&path, &ticket)?;
+    Ok(ticket)
 }
 
 fn read_ticket(state: &Path, ticket: &str) -> Result<Ticket, String> {
@@ -428,7 +431,7 @@ mod tests {
         atomic_json(&root.join(format!("tickets/{name}.json")), &t).unwrap();
     }
     #[test]
-    fn dedupe_key_and_priority_order() {
+    fn priority_order() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("gate-queue");
         fs::create_dir_all(root.join("tickets")).unwrap();
@@ -459,15 +462,226 @@ mod tests {
         assert!(s.place_once().unwrap().unwrap().passed);
         assert_eq!(read_ticket(d.path(), "x").unwrap().attempts, 2);
     }
+    fn execute(
+        command: GateCommand,
+        cwd: &Path,
+        state: &Path,
+    ) -> Result<serde_json::Value, String> {
+        let mut out = Vec::new();
+        assert_eq!(run(command, cwd, state, true, &mut out)?, ExitCode::SUCCESS);
+        Ok(serde_json::from_slice(&out).unwrap())
+    }
+    fn submit() -> GateCommand {
+        GateCommand::Submit {
+            repo: "owner/repo".into(),
+            gate: "test".into(),
+            priority: Priority::New,
+            notify: None,
+            result_file: None,
+        }
+    }
+    // Environment-sensitive command fixtures run in a separate process so alert
+    // hooks and Git identity cannot leak into other tests or the user's config.
     #[test]
-    fn cancel_is_terminal() {
-        let d = tempfile::tempdir().unwrap();
-        let root = d.path().join("gate-queue");
+    #[cfg(unix)]
+    fn command_lifecycle_and_publication_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("GATE_QUEUE_FIXTURE").is_none() {
+            let d = tempfile::tempdir().unwrap();
+            let hook = d.path().join("alert");
+            fs::write(
+                &hook,
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$GATE_ALERT_LOG\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::gate_queue::tests::command_lifecycle_and_publication_recovery",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", d.path())
+                .env("TMPDIR", d.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GATE_QUEUE_FIXTURE", d.path())
+                .env("SHIPYARD_GATE_ALERT_HOOK", hook)
+                .env("GATE_ALERT_LOG", d.path().join("alerts"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        check_publication_and_commands();
+        check_alert_delivery();
+    }
+    #[cfg(unix)]
+    fn check_publication_and_commands() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = PathBuf::from(std::env::var_os("GATE_QUEUE_FIXTURE").unwrap());
+        let cwd = dir.join("repo");
+        let remote = dir.join("remote.git");
+        fs::create_dir(&cwd).unwrap();
+        git(&cwd, &["init"]).unwrap();
+        git(&cwd, &["config", "user.name", "Fixture"]).unwrap();
+        git(&cwd, &["config", "user.email", "fixture@example.invalid"]).unwrap();
+        git(&cwd, &["commit", "--allow-empty", "-m", "fixture"]).unwrap();
+        git(&cwd, &["init", "--bare", remote.to_str().unwrap()]).unwrap();
+        git(&cwd, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+        let reject = remote.join("hooks/pre-receive");
+        fs::write(&reject, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&reject, fs::Permissions::from_mode(0o755)).unwrap();
+        let state = dir.join("state");
+        assert!(execute(submit(), &cwd, &state).is_err());
+        let pending = read_tickets(&state.join("gate-queue")).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].state, "publishing");
+        assert!(
+            Scheduler::new(
+                &state,
+                Fake {
+                    hosts: vec![],
+                    refusals: 0
+                }
+            )
+            .next()
+            .unwrap()
+            .is_none()
+        );
+        let id = pending[0].ticket.clone();
+        let reference = format!("refs/shipyard/pending/{id}");
+        assert!(git(&remote, &["rev-parse", "--verify", &reference]).is_err());
+        fs::remove_file(reject).unwrap();
+        git(
+            &cwd,
+            &["commit", "--allow-empty", "-m", "same tree, new head"],
+        )
+        .unwrap();
+        // Re-enter the command with only persisted state after publication fails.
+        let retried = execute(submit(), &cwd, &state).unwrap();
+        assert_eq!(retried["ticket"], id);
+        assert_eq!(retried["deduped"], true);
+        assert_eq!(
+            git(&remote, &["rev-parse", &reference]).unwrap(),
+            pending[0].head
+        );
+        assert_eq!(read_tickets(&state.join("gate-queue")).unwrap().len(), 1);
+        // A lost publication or legacy queued ticket is also repaired by dedupe.
+        git(&remote, &["update-ref", "-d", &reference]).unwrap();
+        assert_eq!(execute(submit(), &cwd, &state).unwrap()["ticket"], id);
+        assert_eq!(
+            git(&remote, &["rev-parse", &reference]).unwrap(),
+            pending[0].head
+        );
+        let status = execute(GateCommand::Status { ticket: id.clone() }, &cwd, &state).unwrap();
+        assert_eq!(status["state"], "queued");
+        assert!(
+            execute(
+                GateCommand::Wait {
+                    ticket: id.clone(),
+                    timeout: 0
+                },
+                &cwd,
+                &state
+            )
+            .unwrap_err()
+            .contains("timed out")
+        );
+        assert_eq!(
+            execute(GateCommand::Cancel { ticket: id.clone() }, &cwd, &state).unwrap()["state"],
+            "cancelled"
+        );
+        assert_eq!(
+            execute(
+                GateCommand::Wait {
+                    ticket: id,
+                    timeout: 0
+                },
+                &cwd,
+                &state
+            )
+            .unwrap()["state"],
+            "cancelled"
+        );
+        check_completion(&cwd, &dir);
+    }
+    #[cfg(unix)]
+    fn check_completion(cwd: &Path, dir: &Path) {
+        let success = dir.join("success");
+        let submitted = execute(submit(), cwd, &success).unwrap();
+        let id = submitted["ticket"].as_str().unwrap();
+        assert_eq!(submitted["state"], "queued");
+        assert_eq!(execute(submit(), cwd, &success).unwrap()["deduped"], true);
+        let scheduler = Scheduler::new(
+            &success,
+            Fake {
+                hosts: vec!["good".into()],
+                refusals: 0,
+            },
+        );
+        scheduler.place_once().unwrap().unwrap();
+        assert_eq!(
+            execute(
+                GateCommand::Wait {
+                    ticket: id.into(),
+                    timeout: 0
+                },
+                cwd,
+                &success
+            )
+            .unwrap()["state"],
+            "passed"
+        );
+        let mut failed = read_ticket(&success, id).unwrap();
+        failed.state = "failed".into();
+        scheduler.save(&failed).unwrap();
+        assert_eq!(
+            execute(
+                GateCommand::Wait {
+                    ticket: id.into(),
+                    timeout: 0
+                },
+                cwd,
+                &success
+            )
+            .unwrap()["state"],
+            "failed"
+        );
+    }
+    #[cfg(unix)]
+    fn check_alert_delivery() {
+        let dir = PathBuf::from(std::env::var_os("GATE_QUEUE_FIXTURE").unwrap());
+        let alert_state = dir.join("alert-state");
+        let root = alert_state.join("gate-queue");
         fs::create_dir_all(root.join("tickets")).unwrap();
-        ticket(&root, "x", "r", Priority::New, 1);
-        let mut t = read_ticket(d.path(), "x").unwrap();
-        t.state = "cancelled".into();
-        atomic_json(&root.join("tickets/x.json"), &t).unwrap();
-        assert_eq!(read_ticket(d.path(), "x").unwrap().state, "cancelled");
+        ticket(&root, "old", "repo", Priority::New, ALERT_AFTER + 1);
+        let scheduler = Scheduler::new(
+            &alert_state,
+            Fake {
+                hosts: vec![],
+                refusals: 0,
+            },
+        );
+        scheduler.place_once().unwrap();
+        assert!(read_ticket(&alert_state, "old").unwrap().alert_sent);
+        let restarted = Scheduler::new(
+            &alert_state,
+            Fake {
+                hosts: vec![],
+                refusals: 0,
+            },
+        );
+        restarted.place_once().unwrap();
+        ticket(&root, "young", "repo", Priority::Mq, 0);
+        restarted.place_once().unwrap();
+        assert!(!read_ticket(&alert_state, "young").unwrap().alert_sent);
+        assert_eq!(fs::read_to_string(dir.join("alerts")).unwrap(), "old\n");
     }
 }

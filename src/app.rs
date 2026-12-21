@@ -111,6 +111,7 @@ mod test_cmd;
 mod update_cmd;
 mod verdicts_cmd;
 mod wait_cmd;
+mod wait_for_cmd;
 mod watch_cmd;
 mod watch_local_cmd;
 mod who_cmd;
@@ -866,6 +867,9 @@ where
                 stdout,
             );
         }
+        command @ (Command::WaitFor(_) | Command::Waits { .. } | Command::Agent { .. }) => {
+            return wait_for_cmd::run(command, &runtime_paths.state_dir, cli.json, stdout);
+        }
         Command::Relay {
             follow,
             interval,
@@ -1350,6 +1354,9 @@ fn handle_operational_variant<W: Write>(
         | Command::FleetReport { .. }
         | Command::Session { .. }
         | Command::Owner { .. }
+        | Command::WaitFor(_)
+        | Command::Waits { .. }
+        | Command::Agent { .. }
         | Command::Relay { .. }
         | Command::HostSignals { .. }
         | Command::BaseHealth { .. }
