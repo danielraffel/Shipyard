@@ -1030,6 +1030,7 @@ class GhappWrapperTests(unittest.TestCase):
         fresh = private / "shipyard-ghapp-gh.FRESH1"
         legacy_parent = tmp / "shipyard-ghapp"
         legacy_parent.mkdir(mode=0o700)
+        (legacy_parent / ".legacy-sweep").write_text("", encoding="utf-8")
         legacy = tmp / "shipyard-ghapp-gh.LEGACY1"
         nested = tmp / "unrelated"
         nested.mkdir()
