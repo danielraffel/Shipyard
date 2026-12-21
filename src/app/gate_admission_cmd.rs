@@ -6,6 +6,12 @@
     clippy::too_many_arguments,
     clippy::needless_pass_by_value
 )]
+use super::CliFailure;
+use crate::config::LoadedConfig;
+use crate::output::write_json_envelope;
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -14,17 +20,8 @@ use std::process::ExitCode;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use fs2::FileExt;
-use serde::{Deserialize, Serialize};
-use serde_json::json;
 use toml::Value as TomlValue;
 use wait_timeout::ChildExt;
-
-use super::CliFailure;
-use crate::config::LoadedConfig;
-use crate::output::write_json_envelope;
-
 #[derive(Clone, Debug)]
 struct HostPolicy {
     name: String,
@@ -36,7 +33,6 @@ struct HostPolicy {
     tartci_host: Option<String>,
     gate_cores: u32,
 }
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct Slot {
     slot_id: String,
@@ -45,9 +41,7 @@ struct Slot {
     lane: String,
     created_at: u64,
 }
-
 static SLOT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
 fn policy(config: &LoadedConfig) -> Result<(bool, Vec<HostPolicy>), String> {
     let Some(section) = config.data.get("gate_admission") else {
         return Ok((false, Vec::new()));
@@ -82,7 +76,6 @@ fn policy(config: &LoadedConfig) -> Result<(bool, Vec<HostPolicy>), String> {
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok((enabled, out))
 }
-
 fn parse_host(name: &str, value: &TomlValue) -> Result<HostPolicy, String> {
     let t = value
         .as_table()
@@ -142,7 +135,6 @@ fn parse_host(name: &str, value: &TomlValue) -> Result<HostPolicy, String> {
         gate_cores,
     })
 }
-
 #[derive(Debug, PartialEq, Eq)]
 struct GovernorCapacity {
     leased: u32,
@@ -150,15 +142,6 @@ struct GovernorCapacity {
     asking: u32,
     granted: u32,
 }
-
-fn number_after(text: &str, prefix: &str) -> Option<u32> {
-    let rest = text.strip_prefix(prefix)?.trim_start();
-    rest.split(|c: char| !c.is_ascii_digit())
-        .next()
-        .filter(|part| !part.is_empty())
-        .and_then(|part| part.parse().ok())
-}
-
 fn parse_governor_explain(text: &str) -> Result<GovernorCapacity, String> {
     let now = text
         .lines()
@@ -174,7 +157,12 @@ fn parse_governor_explain(text: &str) -> Result<GovernorCapacity, String> {
         .lines()
         .find_map(|line| line.strip_prefix("a gate VM asking "))
         .and_then(|line| {
-            let asking = number_after(line, "")?;
+            let asking = line
+                .trim_start()
+                .split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()?;
             let granted = line
                 .split(" would get ")
                 .nth(1)?
@@ -195,7 +183,6 @@ fn parse_governor_explain(text: &str) -> Result<GovernorCapacity, String> {
         granted: gate.1,
     })
 }
-
 fn tartci_capacity(host: &HostPolicy) -> Result<GovernorCapacity, String> {
     let target = host
         .tartci_host
@@ -233,7 +220,6 @@ fn tartci_capacity(host: &HostPolicy) -> Result<GovernorCapacity, String> {
     let capacity = parse_governor_explain(&String::from_utf8_lossy(&output.stdout))?;
     validate_governor_capacity(host, capacity)
 }
-
 fn validate_governor_capacity(
     host: &HostPolicy,
     capacity: GovernorCapacity,
@@ -246,7 +232,6 @@ fn validate_governor_capacity(
     }
     Ok(capacity)
 }
-
 fn tartci_slot_cap(
     host: &HostPolicy,
     probe: Result<GovernorCapacity, String>,
@@ -278,7 +263,6 @@ fn tartci_slot_cap(
         )),
     }
 }
-
 fn slots_dir(state: &Path) -> PathBuf {
     state.join("gate-admission")
 }
@@ -288,7 +272,6 @@ fn host_path(state: &Path, host: &str) -> PathBuf {
 fn lock_path(state: &Path, host: &str) -> PathBuf {
     slots_dir(state).join(format!("{host}.lock"))
 }
-
 fn read_slots(path: &Path) -> Result<Vec<Slot>, String> {
     let mut text = String::new();
     match File::open(path) {
@@ -339,7 +322,6 @@ fn pid_alive(pid: u32) -> bool {
         }
     }
 }
-
 fn update_slots(
     state: &Path,
     host: &HostPolicy,
@@ -357,7 +339,7 @@ fn update_slots(
     let path = host_path(state, &host.name);
     let mut slots = read_slots(&path)?
         .into_iter()
-        .filter(pid_slot_alive)
+        .filter(|slot| pid_alive(slot.pid))
         .collect::<Vec<_>>();
     f(&mut slots)?;
     let temp = path.with_extension("json.tmp");
@@ -370,10 +352,6 @@ fn update_slots(
     lock.unlock().ok();
     Ok(slots)
 }
-fn pid_slot_alive(slot: &Slot) -> bool {
-    pid_alive(slot.pid)
-}
-
 fn new_slot_id(host: &str, owner_pid: u32) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -382,7 +360,6 @@ fn new_slot_id(host: &str, owner_pid: u32) -> String {
     let sequence = SLOT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     format!("{host}-{owner_pid}-{}-{now}-{sequence}", std::process::id())
 }
-
 pub(super) fn gate_admit_command<W: Write>(
     config: &LoadedConfig,
     state: &Path,
@@ -403,8 +380,8 @@ pub(super) fn gate_admit_command<W: Write>(
             json!({"deferred":true,"reasons":["disabled"]}),
         );
     }
-    let owner_pid = owner_pid
-        .ok_or_else(|| CliFailure::new(2, "gate admission requires --owner-pid"))?;
+    let owner_pid =
+        owner_pid.ok_or_else(|| CliFailure::new(2, "gate admission requires --owner-pid"))?;
     if !pid_alive(owner_pid) {
         return Err(CliFailure::new(
             2,
@@ -484,7 +461,6 @@ pub(super) fn gate_admit_command<W: Write>(
     }
     emit(stdout, json_out, "runner.gate-admit", object)
 }
-
 pub(super) fn gate_release_command<W: Write>(
     state: &Path,
     slot_id: String,
@@ -543,7 +519,6 @@ pub(super) fn gate_release_command<W: Write>(
         json!({"released":released,"slot_id":slot_id}),
     )
 }
-
 pub(super) fn gate_classify_command<W: Write>(
     log: &Path,
     host: String,
@@ -561,7 +536,6 @@ pub(super) fn gate_classify_command<W: Write>(
         json!({"classification":classification,"rule":rule,"host":host}),
     )
 }
-
 fn classify(
     text: &str,
     host_load: Option<f64>,
@@ -590,25 +564,23 @@ fn classify(
         "no such file or directory",
         "cannot find binary",
     ];
-    if missing.iter().any(|needle| lower.contains(needle))
-        && has_subsecond_elapsed(&lower)
-    {
+    if missing.iter().any(|needle| lower.contains(needle)) && has_subsecond_elapsed(&lower) {
         return ("code", "missing_toolchain_or_binary");
     }
     if lower.lines().any(|line| {
-        let has_ssh = line.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "ssh");
+        let has_ssh = line
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "ssh");
         has_ssh
             && (line.contains("ssh exited rc 255")
                 || line.contains("ssh exit status 255")
                 || line.contains("ssh session lost")
                 || line.contains("ssh connection reset"))
-    })
-    {
+    }) {
         return ("host_caused", "ssh_session_loss");
     }
     ("code", "unknown")
 }
-
 fn has_subsecond_elapsed(text: &str) -> bool {
     text.split_whitespace().any(|token| {
         let Some(value) = token.strip_prefix("elapsed:") else {
@@ -618,7 +590,6 @@ fn has_subsecond_elapsed(text: &str) -> bool {
         value.parse::<f64>().is_ok_and(|seconds| seconds < 1.0)
     })
 }
-
 fn emit<W: Write>(
     stdout: &mut W,
     json_out: bool,
@@ -639,47 +610,72 @@ fn emit<W: Write>(
     }
     Ok(ExitCode::SUCCESS)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn host(name: &str, max_concurrent: u32) -> HostPolicy {
+        HostPolicy {
+            name: name.into(),
+            max_concurrent,
+            refuses_compiles: false,
+            repos: vec![],
+            max_load: None,
+            load5: None,
+            tartci_host: None,
+            gate_cores: 7,
+        }
+    }
+    fn config() -> LoadedConfig {
+        LoadedConfig {
+            data: r#"[gate_admission]
+enabled = true
+[gate_admission.hosts.m1]
+max_concurrent = 1"#
+                .parse()
+                .unwrap(),
+            global_dir: PathBuf::new(),
+            project_dir: None,
+            local_dir: None,
+            local_overlay_source: crate::config::LocalOverlaySource::None,
+        }
+    }
+    fn assert_class(text: &str, load: Option<f64>, max: Option<f64>, expected: &str) {
+        assert_eq!(classify(text, load, max).0, expected);
+    }
+    fn slot(id: &str, pid: u32) -> Slot {
+        Slot {
+            slot_id: id.into(),
+            pid,
+            repo: "r".into(),
+            lane: "l".into(),
+            created_at: 0,
+        }
+    }
     #[test]
     fn timeout_host_rule() {
-        assert_eq!(
-            classify(
-                "CTest ***Failed: timeout after 120.01 sec",
-                Some(9.0),
-                Some(4.0)
-            )
-            .0,
-            "host_caused"
+        assert_class(
+            "CTest ***Failed: timeout after 120.01 sec",
+            Some(9.0),
+            Some(4.0),
+            "host_caused",
         );
     }
     #[test]
     fn dirty_worktree_overrides_timeout_evidence() {
-        assert_eq!(
-            classify(
-                "timeout after 120 sec\nworking tree is dirty",
-                Some(9.0),
-                Some(4.0)
-            )
-            .0,
-            "code"
+        assert_class(
+            "timeout after 120 sec\nworking tree is dirty",
+            Some(9.0),
+            Some(4.0),
+            "code",
         );
     }
     #[test]
     fn ordinary_failure_is_not_host_timeout() {
-        assert_eq!(
-            classify("CTest ***Failed 0.02 sec", Some(9.0), Some(4.0)).0,
-            "code"
-        );
+        assert_class("CTest ***Failed 0.02 sec", Some(9.0), Some(4.0), "code");
     }
     #[test]
     fn missing_binary_rule() {
-        assert_eq!(
-            classify("elapsed: 0.2s command not found", None, None).0,
-            "code"
-        );
+        assert_class("elapsed: 0.2s command not found", None, None, "code");
     }
     #[test]
     fn missing_binary_without_subsecond_elapsed_is_unknown_code() {
@@ -690,22 +686,24 @@ mod tests {
     }
     #[test]
     fn ssh_rule() {
-        assert_eq!(classify("ssh exited rc 255", None, None).0, "host_caused");
+        assert_class("ssh exited rc 255", None, None, "host_caused");
     }
     #[test]
     fn unrelated_ssh_and_255_text_is_code() {
-        assert_eq!(classify("ssh retry budget is 255", None, None).0, "code");
+        assert_class("ssh retry budget is 255", None, None, "code");
     }
     #[test]
     fn dirty_is_code() {
-        assert_eq!(
-            classify("working tree is dirty ssh rc 255", Some(9.0), Some(4.0)).0,
-            "code"
+        assert_class(
+            "working tree is dirty ssh rc 255",
+            Some(9.0),
+            Some(4.0),
+            "code",
         );
     }
     #[test]
     fn unknown_is_code() {
-        assert_eq!(classify("failure", None, None).0, "code");
+        assert_class("failure", None, None, "code");
     }
     #[test]
     fn parses_real_tartci_governor_text() {
@@ -730,16 +728,8 @@ a gate VM asking 7 would get 7\n";
     }
     #[test]
     fn tartci_probe_failure_falls_back_to_static_cap() {
-        let host = HostPolicy {
-            name: "m3".into(),
-            max_concurrent: 2,
-            refuses_compiles: false,
-            repos: vec![],
-            max_load: None,
-            load5: None,
-            tartci_host: Some("m3".into()),
-            gate_cores: 7,
-        };
+        let mut host = host("m3", 2);
+        host.tartci_host = Some("m3".into());
         let (cap, reason) =
             tartci_slot_cap(&host, Err("SSH governor probe timed out".into())).unwrap();
         assert_eq!(cap, 2);
@@ -747,16 +737,8 @@ a gate VM asking 7 would get 7\n";
     }
     #[test]
     fn zero_governor_grant_refuses_host() {
-        let host = HostPolicy {
-            name: "m3".into(),
-            max_concurrent: 2,
-            refuses_compiles: false,
-            repos: vec![],
-            max_load: None,
-            load5: None,
-            tartci_host: Some("m3".into()),
-            gate_cores: 7,
-        };
+        let mut host = host("m3", 2);
+        host.tartci_host = Some("m3".into());
         let reason = tartci_slot_cap(
             &host,
             Ok(GovernorCapacity {
@@ -768,19 +750,7 @@ a gate VM asking 7 would get 7\n";
         )
         .unwrap_err();
         assert!(reason.contains("tartci_no_gate_cores"));
-    }
-    #[test]
-    fn zero_governor_grant_refuses_even_when_gate_size_differs() {
-        let host = HostPolicy {
-            name: "m3".into(),
-            max_concurrent: 2,
-            refuses_compiles: false,
-            repos: vec![],
-            max_load: None,
-            load5: None,
-            tartci_host: Some("m3".into()),
-            gate_cores: 8,
-        };
+        host.gate_cores = 8;
         let capacity = GovernorCapacity {
             leased: 26,
             total: 26,
@@ -806,16 +776,7 @@ a gate VM asking 7 would get 7\n";
     #[test]
     fn concurrent_admits_are_capped() {
         let dir = tempfile::tempdir().unwrap();
-        let host = HostPolicy {
-            name: "m1".into(),
-            max_concurrent: 2,
-            refuses_compiles: false,
-            repos: vec![],
-            max_load: None,
-            load5: None,
-            tartci_host: None,
-            gate_cores: 7,
-        };
+        let host = host("m1", 2);
         let granted = std::sync::Arc::new(std::sync::Mutex::new(0usize));
         let mut joins = Vec::new();
         for i in 0..10 {
@@ -826,13 +787,7 @@ a gate VM asking 7 would get 7\n";
                 let mut got = false;
                 update_slots(&d, &h, |slots| {
                     if slots.len() < h.max_concurrent as usize {
-                        slots.push(Slot {
-                            slot_id: i.to_string(),
-                            pid: std::process::id(),
-                            repo: "r".into(),
-                            lane: "l".into(),
-                            created_at: 0,
-                        });
+                        slots.push(slot(&i.to_string(), std::process::id()));
                         got = true;
                     }
                     Ok(())
@@ -851,24 +806,9 @@ a gate VM asking 7 would get 7\n";
     #[test]
     fn dead_pid_is_reclaimed() {
         let dir = tempfile::tempdir().unwrap();
-        let host = HostPolicy {
-            name: "m1".into(),
-            max_concurrent: 1,
-            refuses_compiles: false,
-            repos: vec![],
-            max_load: None,
-            load5: None,
-            tartci_host: None,
-            gate_cores: 7,
-        };
+        let host = host("m1", 1);
         update_slots(dir.path(), &host, |slots| {
-            slots.push(Slot {
-                slot_id: "dead".into(),
-                pid: u32::MAX,
-                repo: "r".into(),
-                lane: "l".into(),
-                created_at: 0,
-            });
+            slots.push(slot("dead", u32::MAX));
             Ok(())
         })
         .unwrap();
@@ -882,61 +822,28 @@ a gate VM asking 7 would get 7\n";
         .unwrap();
         assert!(got);
     }
-
     #[test]
     fn malformed_slot_state_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
-        let host = HostPolicy {
-            name: "m1".into(),
-            max_concurrent: 1,
-            refuses_compiles: false,
-            repos: vec![],
-            max_load: None,
-            load5: None,
-            tartci_host: None,
-            gate_cores: 7,
-        };
+        let host = host("m1", 1);
         fs::create_dir_all(slots_dir(dir.path())).unwrap();
         fs::write(host_path(dir.path(), &host.name), b"not-json").unwrap();
         assert!(update_slots(dir.path(), &host, |_| Ok(())).is_err());
     }
-
     #[test]
     fn slot_ids_are_unique_for_one_owner() {
         let first = new_slot_id("m1", std::process::id());
         let second = new_slot_id("m1", std::process::id());
         assert_ne!(first, second);
     }
-
     #[test]
     fn release_removes_only_the_requested_slot() {
         let dir = tempfile::tempdir().unwrap();
-        let host = HostPolicy {
-            name: "m1".into(),
-            max_concurrent: 2,
-            refuses_compiles: false,
-            repos: vec![],
-            max_load: None,
-            load5: None,
-            tartci_host: None,
-            gate_cores: 7,
-        };
+        let host = host("m1", 2);
         update_slots(dir.path(), &host, |slots| {
             slots.extend([
-                Slot {
-                    slot_id: "one".into(),
-                    pid: std::process::id(),
-                    repo: "r".into(),
-                    lane: "l".into(),
-                    created_at: 0,
-                },
-                Slot {
-                    slot_id: "two".into(),
-                    pid: std::process::id(),
-                    repo: "r".into(),
-                    lane: "l".into(),
-                    created_at: 0,
-                },
+                slot("one", std::process::id()),
+                slot("two", std::process::id()),
             ]);
             Ok(())
         })
@@ -947,62 +854,30 @@ a gate VM asking 7 would get 7\n";
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].slot_id, "two");
     }
-
     #[cfg(unix)]
     #[test]
     fn long_lived_owner_survives_refresh_then_is_reclaimed_after_exit() {
         let dir = tempfile::tempdir().unwrap();
-        let host = HostPolicy {
-            name: "m1".into(),
-            max_concurrent: 1,
-            refuses_compiles: false,
-            repos: vec![],
-            max_load: None,
-            load5: None,
-            tartci_host: None,
-            gate_cores: 7,
-        };
+        let host = host("m1", 1);
         let mut owner = Command::new("sleep").arg("30").spawn().unwrap();
         let owner_pid = owner.id();
         update_slots(dir.path(), &host, |slots| {
-            slots.push(Slot {
-                slot_id: "live-owner".into(),
-                pid: owner_pid,
-                repo: "r".into(),
-                lane: "l".into(),
-                created_at: 0,
-            });
+            slots.push(slot("live-owner", owner_pid));
             Ok(())
         })
         .unwrap();
-
         let refreshed = update_slots(dir.path(), &host, |_| Ok(())).unwrap();
         assert_eq!(refreshed.len(), 1);
-
         owner.kill().unwrap();
         owner.wait().unwrap();
         let reclaimed = update_slots(dir.path(), &host, |_| Ok(())).unwrap();
         assert!(reclaimed.is_empty());
     }
-
     #[cfg(unix)]
     #[test]
     fn admission_uses_long_lived_owner_across_process_invocations() {
         let dir = tempfile::tempdir().unwrap();
-        let config = LoadedConfig {
-            data: r#"
-                [gate_admission]
-                enabled = true
-                [gate_admission.hosts.m1]
-                max_concurrent = 1
-            "#
-            .parse()
-            .unwrap(),
-            global_dir: PathBuf::new(),
-            project_dir: None,
-            local_dir: None,
-            local_overlay_source: crate::config::LocalOverlaySource::None,
-        };
+        let config = config();
         let mut owner = Command::new("sleep").arg("30").spawn().unwrap();
         let owner_pid = owner.id();
         let admit = |owner_pid, output: &mut Vec<u8>| {
@@ -1019,38 +894,22 @@ a gate VM asking 7 would get 7\n";
             )
             .unwrap();
         };
-
         let mut first = Vec::new();
         admit(owner_pid, &mut first);
         assert!(String::from_utf8_lossy(&first).contains("slot_id"));
         let mut second = Vec::new();
         admit(owner_pid, &mut second);
         assert!(String::from_utf8_lossy(&second).contains("deferred"));
-
         owner.kill().unwrap();
         owner.wait().unwrap();
         let mut third = Vec::new();
         admit(std::process::id(), &mut third);
         assert!(String::from_utf8_lossy(&third).contains("slot_id"));
     }
-
     #[test]
     fn admission_requires_explicit_owner_pid() {
         let dir = tempfile::tempdir().unwrap();
-        let config = LoadedConfig {
-            data: r#"
-                [gate_admission]
-                enabled = true
-                [gate_admission.hosts.m1]
-                max_concurrent = 1
-            "#
-            .parse()
-            .unwrap(),
-            global_dir: PathBuf::new(),
-            project_dir: None,
-            local_dir: None,
-            local_overlay_source: crate::config::LocalOverlaySource::None,
-        };
+        let config = config();
         let mut output = Vec::new();
         let error = gate_admit_command(
             &config,

@@ -7629,21 +7629,3 @@ A failed or skipped gate never skips the test. Details are in
 # Test-cache `test backtest`
 
 `shipyard test backtest` replays a result store through the trust judge, judging each record against only earlier ones, and counts failed runs the judge would have hidden (`would_skip_failed`). It is a simulation against present-day `origin/main`, pooled across classes, so it reports counts and the 3/n bound (clamped to 1) as advisory and always withholds graduation. Unknown ancestry or a missing protected ref is an error, never "nothing landed". Details: `docs/test-cache.md`.
-
-## Gate host admission
-
-Use `shipyard runner gate-admit --repo R --lane L --owner-pid "$$" --json`
-before any remote gate work when the machine config enables `[gate_admission]`.
-Hosts with
-`tartci_host` read the TartCI governor over bounded SSH and refuse a zero-core
-gate grant. Probe failures use the bounded static cap and appear in `reasons`.
-The command atomically
-reserves a per-host slot and returns a release command. Run that command in a
-cleanup trap. The reservation owner is the long-lived process passed to
-`--owner-pid` (the invoking parent process when omitted), so keep it alive until
-release; pass it explicitly on non-Unix platforms. Add `--touches-compiled` to
-exclude hosts configured with
-`refuses_compiles`, and pass repeated `--avoid` values when a host is known bad.
-Use `shipyard runner gate-classify --log FILE --host H --json` after a failure.
-Only an overloaded timeout or lost SSH session is host-caused. Unknown and dirty
-working-tree failures remain code failures.

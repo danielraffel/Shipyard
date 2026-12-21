@@ -3564,38 +3564,25 @@ pub(super) enum RunnerCommand {
         #[arg(long)]
         repo: Vec<String>,
     },
-    /// Reserve a configured host slot before starting a remote gate.
-    #[command(name = "gate-admit")]
     GateAdmit {
         #[arg(long)]
         repo: String,
         #[arg(long)]
         lane: String,
-        /// PID of the long-lived process that owns the reservation. Keep the
-        /// owner alive until gate-release runs.
-        #[arg(long = "owner-pid")]
         owner_pid: Option<u32>,
-        #[arg(long = "avoid")]
         avoid: Vec<String>,
-        #[arg(long = "touches-compiled")]
         touches_compiled: bool,
     },
-    /// Release a previously reserved gate host slot.
-    #[command(name = "gate-release")]
     GateRelease {
         #[arg(long)]
         slot: String,
     },
-    /// Classify a failed gate as host-caused or code-caused.
-    #[command(name = "gate-classify")]
     GateClassify {
         #[arg(long)]
         log: PathBuf,
         #[arg(long)]
         host: String,
-        #[arg(long = "host-load")]
         host_load: Option<f64>,
-        #[arg(long = "max-load")]
         max_load: Option<f64>,
     },
     /// Report VM-slot-aware free macOS capacity across `[host_class.*]` hosts
