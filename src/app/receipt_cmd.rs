@@ -147,7 +147,7 @@ fn query_escape(value: &str) -> String {
         .collect()
 }
 
-fn all_runs(value: Value) -> Result<Vec<Value>, String> {
+fn all_runs(value: &Value) -> Result<Vec<&Value>, String> {
     let pages = value
         .as_array()
         .ok_or_else(|| "check-runs response is not an array".to_owned())?;
@@ -157,7 +157,7 @@ fn all_runs(value: Value) -> Result<Vec<Value>, String> {
             .get("check_runs")
             .and_then(Value::as_array)
             .ok_or_else(|| "check-runs page has no check_runs array".to_owned())?;
-        runs.extend(page_runs.iter().cloned());
+        runs.extend(page_runs);
     }
     Ok(runs)
 }
@@ -243,14 +243,14 @@ pub(super) fn check<W: Write>(
         CliFailure::new(2, format!("receipt lookup returned invalid JSON: {error}"))
     })?;
     let now = Utc::now();
-    let found = all_runs(value)
+    let found = all_runs(&value)
         .map_err(|error| CliFailure::new(2, format!("receipt lookup failed: {error}")))?
         .into_iter()
         .filter(|run| run.get("name").and_then(Value::as_str) == Some(args.check.as_str()))
         .filter(|run| run.get("status").and_then(Value::as_str) == Some("completed"))
         .filter(|run| run.get("conclusion").and_then(Value::as_str) == Some("success"))
         .filter(|run| app_matches(run, &policy.producer_app))
-        .filter_map(|run| receipt_json(&run).ok().map(|receipt| (run, receipt)))
+        .filter_map(|run| receipt_json(run).ok().map(|receipt| (run, receipt)))
         .find(|(_, receipt)| {
             receipt_matches(
                 receipt,
@@ -273,7 +273,7 @@ pub(super) fn check<W: Write>(
     };
     let payload = serde_json::json!({"schema": RECEIPT_SCHEMA, "reuse": reuse, "key": key, "run_url": url, "fallback": !reuse});
     if json {
-        writeln!(stdout, "{}", payload).map_err(|error| CliFailure::new(1, error.to_string()))?;
+        writeln!(stdout, "{payload}").map_err(|error| CliFailure::new(1, error.to_string()))?;
     } else if reuse {
         writeln!(stdout, "receipt match: reuse {url}")
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
@@ -398,8 +398,23 @@ mod tests {
     }
 
     #[test]
+    fn lookup_borrows_check_runs_in_page_order() {
+        let pages = serde_json::json!([
+            {"total_count": 2, "check_runs": [{"name": "main_job", "status": "completed", "conclusion": "skipped"}]},
+            {"total_count": 2, "check_runs": [{"name": "main_job", "status": "completed", "conclusion": "success"}]}
+        ]);
+        let runs = all_runs(&pages).unwrap();
+        assert_eq!(
+            runs,
+            vec![&pages[0]["check_runs"][0], &pages[1]["check_runs"][0]]
+        );
+        assert!(std::ptr::eq(runs[0], &raw const pages[0]["check_runs"][0]));
+    }
+
+    #[test]
     fn malformed_lookup_is_an_error_and_cannot_skip_the_suite() {
-        assert!(all_runs(serde_json::json!({"check_runs": []})).is_err());
-        assert!(all_runs(serde_json::json!([{"wrong": []}])).is_err());
+        assert!(all_runs(&serde_json::json!({"check_runs": []})).is_err());
+        assert!(all_runs(&serde_json::json!([{"wrong": []}])).is_err());
+        assert!(all_runs(&serde_json::json!([{"check_runs": [{}]}, {"wrong": []}])).is_err());
     }
 }
