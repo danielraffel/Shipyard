@@ -841,6 +841,21 @@ Legacy v1 receipts stay readable but are excluded from
 `authenticated_safe_merge_summary`; this telemetry boundary grants no queue or
 merge authority.
 
+## Repository profiles
+
+Shipyard's Rust approval and steward code reads built-in compatibility profiles
+for exact-head review defaults, capacity preemption and stale PR workflow
+cleanup. The Pulp and Vellum profiles still require exact-head review by
+default. Pulp retains its advisory preemption preset and macOS `Build and Test`
+cleanup. Unlisted repositories use the generic profile, with exact-head
+admission, no built-in review requirement and no stale workflow cleanup.
+
+`RepoProfile::from_config` can parse `[repo_profiles."OWNER/REPO"]` overrides
+for an explicit caller. The current approval, preemption and stale-workflow
+paths use the built-in profiles above and do not apply those overrides
+automatically. See [Repository profile schema](../../docs/onboarding-a-repo.md)
+for the fields and the current adoption boundary.
+
 ## `inspect --profile`: what checks apply to comes from the repo
 
 `shipyard inspect --profile` reads what a project builds with, pins, runs on
@@ -7478,10 +7493,9 @@ is the map.
 preflight, render hashes, bounded waits, observed rulesets and the per-PR
 review-verdict sweep. `--apply` is not implemented yet and refuses; the plan
 performs GET requests only and stops with exit 9 on any failed read. The
-protected base may enable `[auto_merge] fleet_review_required = true`, which
-requires review exactly as `REVIEW_REQUIRED_REPOS` membership does, in both
-the Rust policy and `ghapp_queue_arm_guard.py`; the compiled list remains a
-floor. The rendered onboarding PR is limited to the two review-verdict
+protected base may enable `[auto_merge] fleet_review_required = true` in both
+the Rust policy and `ghapp_queue_arm_guard.py`. Built-in review requirements
+still apply. The rendered onboarding PR is limited to the two review-verdict
 workflows and the named config keys.
 
 ## In-process steward reads (`src/github_read`)

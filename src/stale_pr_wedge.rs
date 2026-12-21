@@ -1,4 +1,4 @@
-//! Transport-free Pulp stale PR concurrency-wedge classification.
+//! Transport-free stale PR concurrency-wedge classification.
 
 use serde::{Deserialize, Serialize};
 
@@ -41,10 +41,9 @@ pub struct StalePrRunWedgeCandidate {
 
 /// Plan at most one high-confidence stale PR concurrency-wedge cancellation.
 ///
-/// This rule is intentionally Pulp-only and macOS-first. It does not inspect
-/// or cancel Linux/Windows work, never selects push or merge-group runs, and
-/// preserves every exact-current-head run. Merge-group cleanup remains a
-/// separate rule requiring proven absence from a complete live merge queue.
+/// The compatibility profile enables this rule for the existing Pulp workflow.
+/// It remains macOS-first, never selects push or merge-group runs, and
+/// preserves every exact-current-head run.
 #[must_use]
 pub fn plan_stale_pr_run_wedges(
     repo: &str,
@@ -52,7 +51,8 @@ pub fn plan_stale_pr_run_wedges(
     pull_requests: &[StewardPullRequest],
     required_checks: &[RequiredCheck],
 ) -> Vec<StalePrRunWedgeCandidate> {
-    if !repo.eq_ignore_ascii_case("Generous-Corp/pulp")
+    let profile = crate::repo_profile::RepoProfile::for_repository(repo);
+    if profile.stale_wedge_workflow.as_deref() != Some("Build and Test")
         || !required_checks.iter().any(|check| check.context == "macos")
     {
         return Vec::new();
@@ -61,7 +61,7 @@ pub fn plan_stale_pr_run_wedges(
     let mut candidates = Vec::new();
     for old in runs {
         if old.event != "pull_request"
-            || old.workflow != "Build and Test"
+            || Some(old.workflow.as_str()) != profile.stale_wedge_workflow.as_deref()
             || !matches!(
                 old.status.to_ascii_lowercase().as_str(),
                 "queued" | "in_progress"
