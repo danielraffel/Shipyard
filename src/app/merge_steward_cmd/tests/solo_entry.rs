@@ -1997,6 +1997,55 @@ fn holding_gate() -> Gate {
     }
 }
 
+fn legacy_other_enqueue_hold(gate: &Gate, pr: u64) -> Option<String> {
+    let Gate::Solo {
+        solo,
+        holds_backlog: true,
+        forfeited,
+        ..
+    } = gate
+    else {
+        return None;
+    };
+    (pr != *solo && !forfeited.get()).then(|| format!("held_solo_entry:#{solo}"))
+}
+
+#[test]
+fn a_not_ready_reserved_pr_does_not_hold_another_ready_pr() {
+    let gate = Gate::Solo {
+        solo: SOLO,
+        phase: Phase::NotReady,
+        other_solos: BTreeSet::new(),
+        holds_backlog: true,
+        forfeited: std::cell::Cell::new(false),
+        line: String::new(),
+    };
+    assert_eq!(
+        legacy_other_enqueue_hold(&gate, PRODUCT).as_deref(),
+        Some("held_solo_entry:#7"),
+        "negative control: the old gate held the ready PR"
+    );
+    assert_eq!(admission_hold(Some(&gate), None, PRODUCT), None);
+    assert!(gate.backstop_allowed());
+}
+
+#[test]
+fn an_admissible_reserved_pr_still_holds_other_ready_prs() {
+    let gate = Gate::Solo {
+        solo: SOLO,
+        phase: Phase::Admit,
+        other_solos: BTreeSet::new(),
+        holds_backlog: true,
+        forfeited: std::cell::Cell::new(false),
+        line: String::new(),
+    };
+    assert_eq!(
+        admission_hold(Some(&gate), None, PRODUCT).as_deref(),
+        Some("held_solo_entry:#7")
+    );
+    assert!(!gate.backstop_allowed());
+}
+
 /// Review fix 4, earlier review F1: a confirmed red base holds the solo pull
 /// request, so the solo hold must not hold the fix. Only the pull request
 /// the base-poison path fast-tracks passes; nothing else does.

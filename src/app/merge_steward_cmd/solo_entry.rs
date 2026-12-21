@@ -577,7 +577,7 @@ impl Gate {
             return None;
         };
         if pr != *solo {
-            if !self.backstop_allowed() {
+            if self.reserves_backlog() {
                 return Some(format!("held_solo_entry:#{solo}"));
             }
             return other_solos
@@ -611,7 +611,20 @@ impl Gate {
     }
 
     pub(super) fn backstop_allowed(&self) -> bool {
-        !matches!(self, Self::Solo { holds_backlog: true, forfeited, .. } if !forfeited.get())
+        !self.reserves_backlog()
+    }
+
+    fn reserves_backlog(&self) -> bool {
+        matches!(
+            self,
+            Self::Solo {
+                phase,
+                holds_backlog: true,
+                forfeited,
+                ..
+            } if !forfeited.get()
+                && !matches!(phase, Phase::NotReady | Phase::Stale | Phase::Yielded)
+        )
     }
 
     pub(super) fn admitted_solo(&self) -> Option<u64> {
