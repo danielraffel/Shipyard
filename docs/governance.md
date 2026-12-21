@@ -275,9 +275,8 @@ document names no repository.
 ## Owner-out-of-the-loop onboarding (plan only)
 
 `shipyard governance onboard --repo OWNER/NAME` prints a read-only plan of
-Design A's onboarding steps. **`--apply` is not implemented yet**: the command
-refuses it before any read, and no step of the plan is executed. Nothing is
-written to GitHub, to a ruleset, or to local state.
+the onboarding steps. On the steward host, `--apply --through merged` runs
+the onboarding PR through exact-head approval, check validation, and merge.
 
 The plan makes GET requests only, and any read that fails stops it with exit 9
 rather than printing an empty value. It refuses (exit 1) a repository outside
@@ -294,8 +293,7 @@ rather than printing an empty value. It refuses (exit 1) a repository outside
   version-bump gate script (`shipyard pr` refuses the opt-out beside one); an
   existing `pr_gates` is never changed. Every other key and comment is kept,
   and the render refuses if anything else changed. `--reviewer-signer` and `--stamp-session` supply the lists;
-  without them the base's own lists are kept, and with neither the plan
-  refuses;
+  without them, the render keeps the base's lists or uses the fleet defaults;
 - the `required_status_checks` entries the tightening step would add:
   `review-verdict` and each `--require-check` (trimmed, deduplicated, a blank
   name refused), each bound to the GitHub Actions app (integration 15368);

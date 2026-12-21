@@ -1,9 +1,4 @@
 //! Design A governance onboarding: the read-only plan.
-//!
-//! `shipyard governance onboard` prints a plan and writes nothing. Every
-//! input is read from GitHub with GET requests, and any read that fails stops
-//! the plan (exit 9) instead of standing in an empty value. The write path
-//! (`--apply`) is not implemented; the CLI refuses it before any read.
 
 use std::collections::BTreeMap;
 
@@ -317,8 +312,7 @@ pub fn render_review_verdict(pin: &ShipyardPin) -> String {
 /// (a `true` is never lowered), and `shipyard pr` refuses `false` beside gate
 /// scripts. Every other key, table and comment is kept.
 ///
-/// An empty `signers` or `sessions` keeps the base's own list; when the base
-/// has none either, the render refuses.
+/// Empty inputs use the base's lists or the fleet defaults.
 pub fn render_config(
     existing: Option<&str>,
     signers: &[String],
@@ -336,17 +330,22 @@ pub fn render_config(
             "the base's .shipyard/config.toml does not parse: {error}"
         ))
     })?;
-    let existing_list = |key: &str| -> Option<Vec<String>> {
-        before
-            .get("auto_merge")?
-            .get(key)?
-            .as_array()?
-            .iter()
-            .map(|value| value.as_str().map(str::to_owned))
-            .collect()
+    let existing_list = |key: &str, defaults: &[&str]| -> Option<Vec<String>> {
+        let value = before
+            .get("auto_merge")
+            .and_then(|section| section.get(key));
+        match value {
+            None => Some(defaults.iter().map(ToString::to_string).collect()),
+            Some(value) => value
+                .as_array()?
+                .iter()
+                .map(|item| item.as_str().map(str::to_owned))
+                .collect(),
+        }
     };
     let signers = if signers.is_empty() {
-        existing_list("reviewer_signers").filter(|list| !list.is_empty())
+        existing_list("reviewer_signers", &["pulp-review", "infra-review2"])
+            .filter(|list| !list.is_empty())
     } else {
         Some(signers.to_vec())
     }
@@ -357,7 +356,8 @@ pub fn render_config(
         )
     })?;
     let sessions = if sessions.is_empty() {
-        existing_list("reviewer_stamp_sessions").filter(|list| !list.is_empty())
+        existing_list("reviewer_stamp_sessions", &["fleet-pass-reviewer-*"])
+            .filter(|list| !list.is_empty())
     } else {
         Some(sessions.to_vec())
     }
@@ -524,7 +524,7 @@ pub fn rendered_hashes(review: &str, trigger: &str, config: &str) -> BTreeMap<St
     ])
 }
 
-fn read_json(reader: &dyn GithubReader, path: &str) -> Result<Value, OnboardError> {
+pub(crate) fn read_json(reader: &dyn GithubReader, path: &str) -> Result<Value, OnboardError> {
     reader
         .get_json(path)
         .map_err(OnboardError::Unreadable)?
@@ -660,6 +660,41 @@ pub fn planned_required_checks(require_checks: &[String]) -> Result<Vec<Value>, 
         .collect())
 }
 
+pub(crate) fn render_files(
+    reader: &dyn GithubReader,
+    request: &OnboardRequest,
+    reference: &str,
+    pin: &ShipyardPin,
+) -> Result<(String, RenderedConfig), OnboardError> {
+    let repo = &request.repo;
+    let config_path = format!("repos/{repo}/contents/.shipyard/config.toml?ref={reference}");
+    let existing_config = reader
+        .get_raw(&config_path)
+        .map_err(OnboardError::Unreadable)?;
+
+    let mut gate_scripts_present = false;
+    for path in gate_script_paths(existing_config.as_deref()) {
+        let path = format!("repos/{repo}/contents/{path}?ref={reference}");
+        if reader
+            .get_raw(&path)
+            .map_err(OnboardError::Unreadable)?
+            .is_some()
+        {
+            gate_scripts_present = true;
+            break;
+        }
+    }
+
+    let review = render_review_verdict(pin);
+    let config = render_config(
+        existing_config.as_deref(),
+        &request.reviewer_signers,
+        &request.stamp_sessions,
+        gate_scripts_present,
+    )?;
+    Ok((review, config))
+}
+
 /// Build the read-only onboarding plan. Only GET requests are made, and the
 /// ownership and argument guards run before the first one.
 pub fn build_plan(
@@ -690,30 +725,11 @@ pub fn build_plan(
         .ok_or_else(|| OnboardError::Unreadable(format!("repos/{repo}: no default_branch")))?
         .to_owned();
     let pin = resolve_pin(reader, &request.shipyard_version)?;
-    let config_path = format!("repos/{repo}/contents/.shipyard/config.toml?ref={default_branch}");
-    let existing_config = reader
-        .get_raw(&config_path)
-        .map_err(OnboardError::Unreadable)?;
-
-    let mut gate_scripts_present = false;
-    for path in gate_script_paths(existing_config.as_deref()) {
-        let path = format!("repos/{repo}/contents/{path}?ref={default_branch}");
-        if reader
-            .get_raw(&path)
-            .map_err(OnboardError::Unreadable)?
-            .is_some()
-        {
-            gate_scripts_present = true;
-            break;
-        }
-    }
-
-    let review = render_review_verdict(&pin);
-    let config = render_config(
-        existing_config.as_deref(),
-        &request.reviewer_signers,
-        &request.stamp_sessions,
-        gate_scripts_present,
+    let (review, config) = render_files(
+        reader,
+        request,
+        &crate::required_check_policy::encode_path_segment(&default_branch),
+        &pin,
     )?;
     let hashes = rendered_hashes(&review, REVIEW_VERDICT_TRIGGER, &config.text);
     validate_path_allowlist(&hashes.keys().cloned().collect::<Vec<_>>())
@@ -738,7 +754,7 @@ pub fn build_plan(
     Ok(json!({
         "command": "governance onboard",
         "mode": "plan-only",
-        "apply": "not implemented; this command performs no GitHub writes",
+        "apply": "this plan performs no GitHub writes",
         "repo": repo,
         "profile": request.profile,
         "require_checks": request.require_checks,

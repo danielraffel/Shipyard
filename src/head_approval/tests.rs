@@ -221,7 +221,7 @@ fn a_review_that_is_not_an_approval_does_not_count() {
         "2026-10-04T01:00:00Z",
     )];
     assert_eq!(
-        find_approval(HEAD, &reviews, &[], &required(&[]), None),
+        find_approval(HEAD, &reviews, &[], &required(&["someone"]), None),
         None
     );
 }

@@ -7513,8 +7513,8 @@ procedure](../../docs/review-verdict-status.md#pin-the-review-trigger).
 
 `shipyard governance onboard --repo OWNER/NAME` prints a read-only plan:
 preflight, render hashes, bounded waits, observed rulesets and the per-PR
-review-verdict sweep. `--apply` is not implemented yet and refuses; the plan
-performs GET requests only and stops with exit 9 on any failed read. The
+review-verdict sweep. On the steward host, `--apply --through merged` opens
+or reuses the onboarding PR, waits for approval, and merges the evaluated head. The
 protected base may enable `[auto_merge] fleet_review_required = true` in both
 the Rust policy and `ghapp_queue_arm_guard.py`. Built-in review requirements
 still apply. The rendered onboarding PR is limited to the two review-verdict

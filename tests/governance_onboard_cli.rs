@@ -1,5 +1,4 @@
-//! `shipyard governance onboard --apply` is not implemented: it must refuse
-//! before any GitHub read, so no gh-compatible CLI is ever started.
+//! Onboarding CLI argument and configuration checks.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -46,7 +45,7 @@ fn onboard_with_args(root: &Path, extra: &[String]) -> std::process::Output {
 }
 
 #[test]
-fn apply_exits_1_without_starting_any_gh() {
+fn apply_requires_an_explicit_supported_stop_before_starting_gh() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let bin = root.join("bin");
@@ -60,7 +59,7 @@ fn apply_exits_1_without_starting_any_gh() {
     let output = onboard(root, &["--apply"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("--apply is not implemented"),
+        String::from_utf8_lossy(&output.stderr).contains("--apply requires --through"),
         "{output:?}"
     );
     assert!(
