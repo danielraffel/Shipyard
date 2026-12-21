@@ -209,14 +209,26 @@ pub const MAX_CARRY_MERGES: usize = 3;
 pub const MAX_CARRY_AGE_HOURS: i64 = 48;
 /// Tracked config file the setting is read from on the protected base.
 pub const CONFIG_PATH: &str = ".shipyard/config.toml";
-/// Compatibility export retained for callers that used the old compiled list.
-/// New policy is resolved by [`crate::repo_profile::RepoProfile`].
-pub const REVIEW_REQUIRED_REPOS: [&str; 0] = [];
+/// Repositories that require an approval of the exact head when their base
+/// config does not say. Kept equal to `REVIEW_REQUIRED_REPOS` in
+/// `scripts/ghapp_queue_arm_guard.py` (a test reads both).
+pub const REVIEW_REQUIRED_REPOS: [&str; 8] = [
+    "Generous-Corp/pulp",
+    "Generous-Corp/vellum",
+    "danielraffel/fleet-handbook",
+    "danielraffel/tartci",
+    "danielraffel/Shipyard",
+    "danielraffel/cmux-capacity-watchdog",
+    "danielraffel/fleet-ssh",
+    "danielraffel/spectr",
+];
 
-/// Whether the repository profile requires an exact-head review by default.
+/// Whether `repo` is one of [`REVIEW_REQUIRED_REPOS`].
 #[must_use]
 pub fn requires_review_by_default(repo: &str) -> bool {
-    crate::repo_profile::RepoProfile::for_repository(repo).review_required
+    REVIEW_REQUIRED_REPOS
+        .iter()
+        .any(|required| required.eq_ignore_ascii_case(repo))
 }
 
 /// Environment switch for [`host_review_default`]: `1` forces it on for one

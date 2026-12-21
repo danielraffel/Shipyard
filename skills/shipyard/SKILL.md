@@ -846,10 +846,11 @@ default. Pulp retains its advisory preemption preset and macOS `Build and Test`
 cleanup. Unlisted repositories use the generic profile, with exact-head
 admission, no built-in review requirement and no stale workflow cleanup.
 
-The layered config can load `[repo_profiles."OWNER/REPO"]` overrides. The
-approval, preemption and stale workflow defaults above use the built-in
-profiles. See [Onboarding a repository](../../docs/onboarding-a-repo.md) for
-the profile fields.
+`RepoProfile::from_config` can parse `[repo_profiles."OWNER/REPO"]` overrides
+for an explicit caller. The current approval, preemption and stale-workflow
+paths use the built-in profiles above and do not apply those overrides
+automatically. See [Repository profile schema](../../docs/onboarding-a-repo.md)
+for the fields and the current adoption boundary.
 
 ## `inspect --profile`: what checks apply to comes from the repo
 

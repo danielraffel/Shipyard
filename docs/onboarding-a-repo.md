@@ -1,7 +1,8 @@
-# Onboarding a repository
+# Repository profile schema
 
-Shipyard can manage a new repository with one short profile. Add this to the
-repository's `.shipyard/config.toml`:
+Shipyard has a library parser for a future per-repository profile. Adding this
+table to `.shipyard/config.toml` documents the intended schema, but does not
+change admission, approval, gate, receipt, or host behavior today:
 
 ```toml
 [repo_profiles."example-org/widgets"]
@@ -22,11 +23,10 @@ max_review_minutes = 45
 max_gate_minutes = 30
 ```
 
-Then add the repository to the steward's existing fleet list and run the
-repository gate. A merge-queue repository changes `merge_strategy` to
-`merge_queue`. The generic profile otherwise uses exact-head receipts and has
-no repository-specific behavior.
+The current admission paths use built-in compatibility profiles and do not
+read these overrides automatically. A merge-queue repository therefore cannot
+be onboarded by adding this table alone; the runtime caller must explicitly
+adopt the profile fields first.
 
-The profile is read through Shipyard's normal global, tracked project, and
-untracked local configuration layers. Protected-base policy continues to use
-the existing config re-layering rules.
+`RepoProfile::from_config` parses the table for such an explicit caller. The
+protected-base policy continues to use the existing config re-layering rules.

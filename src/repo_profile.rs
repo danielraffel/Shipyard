@@ -1,8 +1,12 @@
 //! Per-repository policy loaded from the layered Shipyard configuration.
+//!
+//! The config parser is a library seam for an explicit caller. Current
+//! admission paths intentionally use the built-in compatibility profiles and
+//! do not apply `[repo_profiles]` automatically.
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{LoadedConfig, table_get};
+use crate::config::LoadedConfig;
 
 /// Merge behavior for a repository.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -61,31 +65,29 @@ impl RepoProfile {
     #[must_use]
     pub fn for_repository(repo: &str) -> Self {
         let mut profile = Self::generic();
+        profile.review_required = crate::head_approval::REVIEW_REQUIRED_REPOS
+            .iter()
+            .any(|required| required.eq_ignore_ascii_case(repo));
         if repo.eq_ignore_ascii_case("Generous-Corp/pulp") {
-            profile.review_required = true;
             profile.required_checks = vec!["macos".to_owned()];
             profile.stale_wedge_workflow = Some("Build and Test".to_owned());
             profile.stale_wedge_job_labels = vec!["macos".to_owned()];
             profile.host_preferences = vec!["m1".to_owned(), "m3".to_owned()];
-        } else if repo.eq_ignore_ascii_case("Generous-Corp/vellum")
-            || repo.eq_ignore_ascii_case("danielraffel/fleet-handbook")
-            || repo.eq_ignore_ascii_case("danielraffel/tartci")
-            || repo.eq_ignore_ascii_case("danielraffel/Shipyard")
-            || repo.eq_ignore_ascii_case("danielraffel/cmux-capacity-watchdog")
-            || repo.eq_ignore_ascii_case("danielraffel/fleet-ssh")
-            || repo.eq_ignore_ascii_case("danielraffel/spectr")
-        {
-            profile.review_required = true;
         }
         profile
     }
 
-    /// Resolve a profile from `[repo_profiles]`, falling back to the generic
-    /// profile and preserving the compatibility defaults for known repos.
+    /// Parse an explicit `[repo_profiles]` override while preserving the
+    /// compatibility defaults for known repos. This helper is not implicitly
+    /// used by the current admission paths; callers must opt into it.
     #[must_use]
     pub fn from_config(repo: &str, config: &LoadedConfig) -> Self {
         let mut profile = Self::for_repository(repo);
-        let Some(table) = table_get(&config.data, &format!("repo_profiles.{repo}"))
+        let Some(table) = config
+            .data
+            .get("repo_profiles")
+            .and_then(toml::Value::as_table)
+            .and_then(|profiles| profiles.get(repo))
             .and_then(toml::Value::as_table)
         else {
             return profile;
@@ -176,7 +178,7 @@ mod tests {
         let mut data = toml::Table::new();
         let mut profiles = toml::Table::new();
         profiles.insert(
-            "example-org/widgets".to_owned(),
+            "example-org/widgets.rs".to_owned(),
             "required_checks = [\"test\"]\ngate_command = \"./ci/gate\"\nmerge_strategy = \"merge_queue\"\nreview_required = true"
                 .parse::<toml::Table>()
                 .unwrap()
@@ -190,7 +192,7 @@ mod tests {
             local_dir: None,
             local_overlay_source: crate::config::LocalOverlaySource::None,
         };
-        let profile = RepoProfile::from_config("example-org/widgets", &config);
+        let profile = RepoProfile::from_config("example-org/widgets.rs", &config);
         assert_eq!(profile.required_checks, ["test"]);
         assert_eq!(profile.gate_command, "./ci/gate");
         assert_eq!(profile.merge_strategy, MergeStrategy::MergeQueue);
