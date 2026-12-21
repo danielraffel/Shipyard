@@ -50,6 +50,7 @@ mod flow_owners_cmd;
 mod flow_status_cmd;
 mod gate_admission_cmd;
 mod gate_cmd;
+mod gate_queue;
 mod git_credential_cmd;
 mod governance_audit_cmd;
 mod governance_cmd;
@@ -454,7 +455,7 @@ where
             };
         }
         Command::Gate { command } => {
-            return gate_command(command, &cwd, cli.json, stdout);
+            return gate_command(command, &cwd, &runtime_paths.state_dir, cli.json, stdout);
         }
         Command::Auth { command } => {
             return auth_command(
