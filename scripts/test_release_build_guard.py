@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import importlib
 import os
 import shutil
@@ -406,21 +407,30 @@ class BoundedBuildTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             manifest = root / "m.sha256"
+            names = (package_release.BIN_NAME, package_release.COMPANION_BIN_NAME)
 
             def fake_path(target, cargo_target, name=package_release.BIN_NAME):
                 path = root / name
-                path.write_bytes(name.encode())
+                path.write_bytes(b"debug info\n" + name.encode())
                 return path
+
+            def fake_strip(command):
+                path = Path(command[2])
+                path.write_bytes(path.read_bytes().removeprefix(b"debug info\n"))
 
             with mock.patch.object(package_release, "build_release") as build, \
                     mock.patch.object(package_release, "default_binary_path", side_effect=fake_path), \
+                    mock.patch.object(package_release, "run", side_effect=fake_strip) as run, \
                     mock.patch.dict(os.environ, {package_release.BUILD_MANIFEST_ENV: str(manifest)}), \
                     redirect_stdout(StringIO()):
                 self.assertEqual(package_release.package(args), [])
             build.assert_called_once_with(None, package_release.TARGETS["macos-arm64"])
-            recorded = manifest.read_text(encoding="utf-8")
-        self.assertIn("  shipyard\n", recorded)
-        self.assertIn("  shipyard-workstream-provider\n", recorded)
+            self.assertEqual(run.call_args_list, [
+                mock.call(["/usr/bin/strip", "-S", str(root / name)]) for name in names
+            ])
+            self.assertEqual(manifest.read_text(encoding="utf-8").splitlines(), [
+                f"{hashlib.sha256(name.encode()).hexdigest()}  {name}" for name in names
+            ])
         bad = package_release.parse_args(["--target", "macos-arm64", "--build-only", "--skip-build"])
         with self.assertRaises(SystemExit):
             package_release.package(bad)
