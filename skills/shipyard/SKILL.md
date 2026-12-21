@@ -7472,7 +7472,8 @@ Repositories using the permissionless review trigger can pin the trusted
 Git blob with `REVIEW_VERDICT_TRIGGER_BLOB` in the default branch's verdict
 step. This blocks approval if the head removes or changes the trigger,
 including when approval arrives through a comment. Use the exact reviewed
-100644 file from the default branch. See the [activation and rotation
+100644 file from the default branch. Hold admission through activation
+and rotation until all open heads have fresh pinned verdicts. See the [activation and rotation
 procedure](../../docs/review-verdict-status.md#pin-the-review-trigger).
 
 ### `governance onboard`

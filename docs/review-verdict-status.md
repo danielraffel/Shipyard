@@ -318,13 +318,32 @@ than 100644, changed head, non-default base or unreadable proof refuses
 approval. The check also applies to comments and every member of a merge
 group. An absent setting retains the previous policy. An empty value fails.
 
-Enable this only after the reviewed trigger is on the default branch.
-Bring that file into older open heads before expecting approval. To change
-the trigger later, review and land the new pin first while the existing
-trigger is still present, then land the reviewed trigger matching that pin.
-Other heads must adopt the new trigger before approval. This guard covers
-file integrity. GitHub event delivery, cancelled runs and Actions outages
-still require the live admission check before merging.
+**Activation and rotation require a fresh verdict on every open head.**
+A pin affects only future runs. A green status on an existing commit can
+survive a policy change. Keep a new repository out of managed admission
+during onboarding. On an enrolled repository, coordinate a merge freeze
+covering all entry points except the reviewed migration itself. Keep the
+required checks in force. Do not proceed without that exclusion.
+
+1. Land the reviewed trigger and trusted poster with its pin on the default
+   branch. To rotate an existing pin, first land a reviewed poster change
+   pinning the replacement blob while the existing trigger is still present.
+   Then land the reviewed trigger matching the replacement pin.
+2. Enumerate all open pull requests, including drafts and stacked branches.
+   For every pre-migration head, bring in the default branch containing
+   the migration and push a fresh head, or keep that PR closed until it
+   has a fresh head. Re-running an old job can reuse the old workflow.
+3. Verify each current head has a new trusted verdict run from the pinned
+   policy and a matching status. Check the run source revision, head and
+   expected App. A pending or refused verdict keeps that head blocked.
+   Check that no pre-migration run remains in flight. Re-read all open
+   heads before resuming admission. Missing evidence or an unchanged old
+   head keeps the freeze in place.
+
+This guard covers file integrity. GitHub event delivery, cancelled runs
+and Actions outages still require the live admission check before merging.
+
+### Poster identity
 
 The poster checks out the default branch, never the pull request's code, and
 reads every comment and review from the API, so an APPROVE from an account
