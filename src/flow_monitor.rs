@@ -1,0 +1,501 @@
+//! Durable PR flow monitoring driven by the steward's per-pass report.
+//!
+//! The monitor deliberately consumes the steward report instead of making a
+//! second GitHub census. This keeps one read pass per repository and gives the
+//! lead a stable state age and repeatable next action.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+const AWAITING_VERDICT: &str = "awaiting_verdict";
+const APPROVED_NOT_ENQUEUED: &str = "approved_green_not_enqueued";
+const MERGE_GROUP_STALLED: &str = "merge_group_runner_stalled";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Item {
+    pub key: String,
+    pub repo: String,
+    pub pr: u64,
+    pub head: String,
+    pub state: String,
+    pub entered_at: DateTime<Utc>,
+    pub last_alert_at: Option<DateTime<Utc>>,
+    pub reason: String,
+    pub next_action: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Ledger {
+    pub items: BTreeMap<String, Item>,
+    pub last_digest_at: Option<DateTime<Utc>>,
+    pub last_digest_items: BTreeMap<String, String>,
+    pub last_api_calls: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Alert {
+    pub key: String,
+    pub state: String,
+    pub reason: String,
+    pub evidence: String,
+    pub next_action: String,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PassResult {
+    pub ledger: Ledger,
+    pub alerts: Vec<Alert>,
+    pub moved: Vec<String>,
+    pub api_calls: u64,
+    pub digest: Option<Value>,
+}
+
+fn budget_seconds(config: &toml::Table, repo: &str, state: &str) -> i64 {
+    let table = config.get("flow_monitor").and_then(toml::Value::as_table);
+    let repo_table = table
+        .and_then(|t| t.get("repo"))
+        .and_then(toml::Value::as_table)
+        .and_then(|t| t.get(repo))
+        .and_then(toml::Value::as_table);
+    let (key, default) = match state {
+        AWAITING_VERDICT => ("awaiting_verdict_secs", 2700),
+        APPROVED_NOT_ENQUEUED => ("approved_green_not_enqueued_secs", 300),
+        MERGE_GROUP_STALLED => ("merge_group_runner_stalled_secs", 1800),
+        _ => return 600,
+    };
+    repo_table
+        .and_then(|t| t.get(key))
+        .or_else(|| table.and_then(|t| t.get(key)))
+        .and_then(toml::Value::as_integer)
+        .filter(|v| *v >= 0)
+        .unwrap_or(default)
+}
+
+fn string(v: &Value, path: &str) -> Option<String> {
+    v.pointer(path).and_then(Value::as_str).map(str::to_owned)
+}
+
+/// Classify the PR-level states represented by the steward report. Unknown or
+/// incomplete rows are ignored so a partial read never creates a false alert.
+fn classify(repo: &str, pr: &Value) -> Option<(String, String, String, String)> {
+    let number = pr.get("number")?.as_u64()?;
+    let head = string(pr, "/head_sha")?;
+    let key = format!("{repo}#{number}@{head}");
+    let blocked = string(pr, "/blocked_on").unwrap_or_default();
+    let decision = string(pr, "/decision/action").unwrap_or_default();
+    // These are the fields emitted by the steward's serialized `PrReport`.
+    // Do not infer state from repair comments or other fields that only exist
+    // in the monitor's synthetic tests: the monitor must work on real ticks.
+    if blocked == "no_verdict" {
+        return Some((
+            key,
+            AWAITING_VERDICT.to_owned(),
+            "exact-head reviewer verdict is still missing".to_owned(),
+            "re-request review on this exact head".to_owned(),
+        ));
+    }
+    if decision == "arm_merge_queue" && !matches!(blocked.as_str(), "queued" | "merge_queue") {
+        return Some((
+            key,
+            APPROVED_NOT_ENQUEUED.to_owned(),
+            blocked.clone(),
+            "run the next steward admission pass".to_owned(),
+        ));
+    }
+    if blocked.starts_with("merge_group_stalled:")
+        || blocked.starts_with("merge_group_never_started:")
+    {
+        let reason = blocked.trim().to_owned();
+        return Some((
+            key,
+            MERGE_GROUP_STALLED.to_owned(),
+            if reason.is_empty() {
+                "merge-group job has no runner or exceeded p90".to_owned()
+            } else {
+                reason
+            },
+            "inspect runner and capacity evidence".to_owned(),
+        ));
+    }
+    None
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn run_pass(
+    config: &toml::Table,
+    repos: &[String],
+    reports: &Value,
+    mut ledger: Ledger,
+    now: DateTime<Utc>,
+) -> PassResult {
+    let prior_items = ledger.items.clone();
+    let observed_repos: std::collections::BTreeSet<&str> = reports
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|report| report.get("repo").and_then(Value::as_str))
+        .filter(|repo| repos.iter().any(|allowed| allowed == repo))
+        .filter(|repo| {
+            reports
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|report| report.get("repo").and_then(Value::as_str) == Some(*repo))
+                .is_some_and(|report| {
+                    report.get("prs").and_then(Value::as_array).is_some()
+                        && report.get("rate_limit_deferred").is_none_or(Value::is_null)
+                        && report
+                            .get("errors")
+                            .and_then(Value::as_array)
+                            .is_none_or(Vec::is_empty)
+                })
+        })
+        .collect();
+    // A scheduled tick may invoke the steward once per repository while all
+    // invocations share this ledger. Retain other repositories' rows, while
+    // replacing every row for repositories represented by this report so PRs
+    // that left the report are removed.
+    ledger
+        .items
+        .retain(|_, item| !observed_repos.contains(item.repo.as_str()));
+    let mut active = ledger.items;
+    let mut alerts = Vec::new();
+    let mut moved = Vec::new();
+    let mut api_calls = 0u64;
+    for repo_report in reports.as_array().into_iter().flatten() {
+        let repo = repo_report
+            .get("repo")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !repos.iter().any(|r| r == repo) {
+            continue;
+        }
+        for path in ["/api_calls/rest", "/api_calls/graphql"] {
+            let calls = repo_report
+                .pointer(path)
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            api_calls = api_calls.saturating_add(calls);
+        }
+        for pr in repo_report
+            .get("prs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some((key, state, reason, next_action)) = classify(repo, pr) else {
+                continue;
+            };
+            let head = string(pr, "/head_sha").unwrap_or_default();
+            let prior = prior_items.get(&key);
+            let entered_at = prior
+                .filter(|i| i.state == state)
+                .map_or(now, |i| i.entered_at);
+            let mut item = Item {
+                key: key.clone(),
+                repo: repo.to_owned(),
+                pr: pr.get("number").and_then(Value::as_u64).unwrap_or_default(),
+                head,
+                state: state.clone(),
+                entered_at,
+                last_alert_at: prior.and_then(|i| i.last_alert_at),
+                reason: reason.clone(),
+                next_action: next_action.clone(),
+            };
+            if prior.is_some_and(|i| i.state != state) {
+                moved.push(key.clone());
+                item.last_alert_at = None;
+            }
+            let budget = Duration::seconds(budget_seconds(config, repo, &state));
+            let overdue = now - item.entered_at >= budget;
+            let repeat = item.last_alert_at.is_none_or(|at| now - at >= budget);
+            if overdue && repeat {
+                alerts.push(Alert {
+                    key: key.clone(),
+                    state: state.clone(),
+                    reason: reason.clone(),
+                    evidence: format!("{repo} PR #{} head {}", item.pr, item.head),
+                    next_action: next_action.clone(),
+                    at: now,
+                });
+                item.last_alert_at = Some(now);
+            }
+            active.insert(key, item);
+        }
+    }
+    ledger.items = active;
+    let digest = if ledger
+        .last_digest_at
+        .is_none_or(|at| now - at >= Duration::hours(1))
+    {
+        let mut counts = BTreeMap::<String, usize>::new();
+        let mut oldest = BTreeMap::<String, String>::new();
+        for item in ledger.items.values() {
+            *counts.entry(item.state.clone()).or_default() += 1;
+            oldest
+                .entry(item.state.clone())
+                .and_modify(|value| {
+                    if item.entered_at.to_rfc3339() < *value {
+                        *value = item.entered_at.to_rfc3339();
+                    }
+                })
+                .or_insert_with(|| item.entered_at.to_rfc3339());
+        }
+        let value = serde_json::json!({"counts": counts, "oldest": oldest, "moved": moved.clone()});
+        ledger.last_digest_at = Some(now);
+        Some(value)
+    } else {
+        None
+    };
+    ledger.last_api_calls = api_calls;
+    PassResult {
+        ledger,
+        alerts,
+        moved,
+        api_calls,
+        digest,
+    }
+}
+
+pub fn load(path: &Path) -> Result<Ledger, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Ledger::default()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub fn save(path: &Path, ledger: &Ledger) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let text = serde_json::to_vec_pretty(ledger).map_err(|e| e.to_string())?;
+    let temp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let write_result = (|| {
+        let mut file = fs::File::create(&temp).map_err(|e| e.to_string())?;
+        file.write_all(&text).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        fs::rename(&temp, path).map_err(|e| e.to_string())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    write_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn report(pr: &Value) -> Value {
+        serde_json::json!([{"repo":"o/r","prs":[pr],"api_calls":{"rest":2,"graphql":3}}])
+    }
+    #[test]
+    fn request_totals_saturate_without_aborting_the_pass() {
+        let reports = serde_json::json!([
+            {"repo": "o/r", "api_calls": {"rest": u64::MAX, "graphql": 1}},
+            {"repo": "o/other", "api_calls": {"rest": 1}}
+        ]);
+        let result = run_pass(
+            &toml::Table::new(),
+            &["o/r".into(), "o/other".into()],
+            &reports,
+            Ledger::default(),
+            Utc::now(),
+        );
+        assert_eq!(
+            serde_json::to_value(result.ledger).unwrap()["last_api_calls"],
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn transition_records_entry_and_alert_repeats() {
+        let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
+        let pr = serde_json::json!({"number":1,"head_sha":"abc","decision":{"action":"arm_merge_queue"},"blocked_on":"handoff_missing"});
+        let first = run_pass(
+            &toml::Table::new(),
+            &["o/r".into()],
+            &report(&pr),
+            Ledger::default(),
+            now,
+        );
+        assert!(first.alerts.is_empty());
+        let later = now + Duration::seconds(300);
+        let second = run_pass(
+            &toml::Table::new(),
+            &["o/r".into()],
+            &report(&pr),
+            first.ledger,
+            later,
+        );
+        assert_eq!(second.alerts.len(), 1);
+        let before_repeat = run_pass(
+            &toml::Table::new(),
+            &["o/r".into()],
+            &report(&pr),
+            second.ledger,
+            later + Duration::seconds(299),
+        );
+        assert!(before_repeat.alerts.is_empty());
+        let repeat = run_pass(
+            &toml::Table::new(),
+            &["o/r".into()],
+            &report(&pr),
+            before_repeat.ledger,
+            later + Duration::seconds(300),
+        );
+        assert_eq!(repeat.alerts.len(), 1);
+        let third = run_pass(
+            &toml::Table::new(),
+            &["o/r".into()],
+            &serde_json::json!([]),
+            repeat.ledger,
+            later + Duration::seconds(600),
+        );
+        assert!(third.alerts.is_empty());
+    }
+    #[test]
+    fn negative_control_does_not_alert_unrelated_pr() {
+        let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
+        let pr = serde_json::json!({"number":2,"head_sha":"abc","decision":{"action":"waiting_required"},"blocked_on":"required_pending"});
+        let result = run_pass(
+            &toml::Table::new(),
+            &["o/r".into()],
+            &report(&pr),
+            Ledger::default(),
+            now + Duration::hours(2),
+        );
+        assert!(result.ledger.items.is_empty());
+    }
+
+    #[test]
+    fn state_change_resets_age_and_repeat_timer() {
+        let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
+        let first_pr = serde_json::json!({"number":3,"head_sha":"abc","decision":{"action":"arm_merge_queue"},"blocked_on":"handoff_missing"});
+        let first = run_pass(
+            &toml::Table::new(),
+            &["o/r".into()],
+            &report(&first_pr),
+            Ledger::default(),
+            now,
+        );
+        let repaired = serde_json::json!({"number":3,"head_sha":"abc","blocked_on":"no_verdict"});
+        let second = run_pass(
+            &toml::Table::new(),
+            &["o/r".into()],
+            &report(&repaired),
+            first.ledger,
+            now + Duration::hours(2),
+        );
+        assert_eq!(second.moved.len(), 1);
+        assert!(second.alerts.is_empty());
+        assert_eq!(
+            second.ledger.items.values().next().unwrap().entered_at,
+            now + Duration::hours(2)
+        );
+    }
+
+    #[test]
+    fn per_repository_pass_preserves_other_repositories() {
+        let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
+        let other = Item {
+            key: "o/other#9@old".to_owned(),
+            repo: "o/other".to_owned(),
+            pr: 9,
+            head: "old".to_owned(),
+            state: AWAITING_VERDICT.to_owned(),
+            entered_at: now,
+            last_alert_at: None,
+            reason: "waiting".to_owned(),
+            next_action: "review".to_owned(),
+        };
+        let mut ledger = Ledger::default();
+        ledger.items.insert(other.key.clone(), other);
+        let current = serde_json::json!({
+            "repo": "o/current",
+            "prs": [{"number": 1, "head_sha": "new", "blocked_on": "no_verdict"}],
+            "api_calls": {"rest": 1, "graphql": 0}
+        });
+        let result = run_pass(
+            &toml::Table::new(),
+            &["o/current".to_owned()],
+            &serde_json::json!([current]),
+            ledger,
+            now + Duration::seconds(1),
+        );
+        assert!(result.ledger.items.contains_key("o/other#9@old"));
+        assert!(result.ledger.items.contains_key("o/current#1@new"));
+    }
+
+    #[test]
+    fn classifies_emitted_blocked_tokens_without_synthetic_fields() {
+        let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
+        let reports = serde_json::json!([{
+            "repo": "o/r",
+            "prs": [
+                {"number": 1, "head_sha": "a", "blocked_on": "no_verdict", "repaired": true},
+                {"number": 2, "head_sha": "b", "blocked_on": "merge_group_stalled:macos", "merge_group_stalled": true},
+                {"number": 3, "head_sha": "c", "repair_claim": {"released": true, "question": "unsupported"}}
+            ]
+        }]);
+        let result = run_pass(
+            &toml::Table::new(),
+            &["o/r".to_owned()],
+            &reports,
+            Ledger::default(),
+            now,
+        );
+        assert_eq!(result.ledger.items.len(), 2);
+        assert_eq!(result.ledger.items["o/r#1@a"].state, AWAITING_VERDICT);
+        assert_eq!(result.ledger.items["o/r#2@b"].state, MERGE_GROUP_STALLED);
+    }
+
+    #[test]
+    fn deferred_repository_pass_preserves_existing_age() {
+        let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
+        let report = |blocked_on: &str| {
+            serde_json::json!([{
+                "repo": "o/r",
+                "prs": [{"number": 1, "head_sha": "a", "blocked_on": blocked_on}],
+                "errors": []
+            }])
+        };
+        let first = run_pass(
+            &toml::Table::new(),
+            &["o/r".to_owned()],
+            &report("no_verdict"),
+            Ledger::default(),
+            now,
+        );
+        let deferred = run_pass(
+            &toml::Table::new(),
+            &["o/r".to_owned()],
+            &serde_json::json!([{
+                "repo": "o/r",
+                "prs": [],
+                "errors": [],
+                "rate_limit_deferred": {"until": 1}
+            }]),
+            first.ledger,
+            now + Duration::hours(1),
+        );
+        let later = run_pass(
+            &toml::Table::new(),
+            &["o/r".to_owned()],
+            &report("no_verdict"),
+            deferred.ledger,
+            now + Duration::hours(2),
+        );
+        assert_eq!(
+            later.ledger.items["o/r#1@a"].entered_at, now,
+            "a deferred census must not reset the item's age"
+        );
+    }
+}
