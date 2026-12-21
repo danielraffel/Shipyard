@@ -231,18 +231,68 @@ pub(super) enum RepairCommentRead {
     HeadChanged,
 }
 
-/// Attribute a red head in the single-PR snapshot, outside the scheduled pass.
-pub(super) fn red_after_repair(
+/// Whether a pending repair can supply the next action for this blocker.
+pub(super) fn pending_repair_blocker(stall: &Stall) -> bool {
+    let token = stall.blocked_on.as_str();
+    token.starts_with("required_failed:")
+        || token.eq_ignore_ascii_case("merge_state:DIRTY")
+        || token == "handoff_missing"
+        || token == "held"
+        || token.starts_with("held:")
+}
+
+pub(super) fn pending_repair_action(
+    pending: &crate::work_claim::PendingHead,
+    now: DateTime<Utc>,
+) -> NextAction {
+    if pending.live {
+        NextAction::new(Actor::Operator, pending.waiting(now))
+    } else {
+        NextAction::new(Actor::Repair, pending.recovery())
+    }
+}
+
+/// Read repair ownership at the current head for the single-PR snapshot.
+pub(super) fn repair_advice(
     actions: &GitHubActions,
     observation: &RepoObservation,
     report: &PrReport,
 ) -> Result<Option<NextAction>, RepairCommentRead> {
-    if !report.blocked.blocked_on.starts_with("required_failed:") {
+    if !pending_repair_blocker(&report.blocked) {
         return Ok(None);
     }
     let Some(pr) = observation.prs.first().map(|observed| &observed.fact) else {
         return Ok(None);
     };
+    let comments = read_repair_comments(actions, &observation.repo, pr.number, &pr.head_sha)?;
+    let timestamps: Vec<_> = comments
+        .iter()
+        .map(|comment| {
+            comment
+                .created_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        })
+        .collect();
+    let trusted: Vec<_> = comments
+        .iter()
+        .zip(&timestamps)
+        .filter(|(comment, _)| comment.trusted_claim_author())
+        .map(|(comment, at)| crate::work_claim::ClaimComment {
+            id: comment.full_database_id.parse().unwrap_or_default(),
+            at,
+            body: &comment.body,
+            edited: !comment.unedited(),
+            fleet_bot: false,
+        })
+        .collect();
+    let now = Utc::now();
+    let claims = crate::work_claim::held_claims(&trusted);
+    if let Some(pending) = crate::work_claim::pending_head(&claims, &pr.head_sha, now) {
+        return Ok(Some(pending_repair_action(&pending, now)));
+    }
+    if !report.blocked.blocked_on.starts_with("required_failed:") {
+        return Ok(None);
+    }
     let failed: std::collections::BTreeSet<_> = observation
         .required_checks
         .iter()
@@ -259,7 +309,6 @@ pub(super) fn red_after_repair(
     if failed.is_empty() {
         return Ok(None);
     }
-    let comments = read_repair_comments(actions, &observation.repo, pr.number, &pr.head_sha)?;
     Ok(latest_repair_owner(&comments, &pr.head_sha).map(|owner| {
         let checks = failed.into_iter().collect::<Vec<_>>().join(", ");
         NextAction::new(
