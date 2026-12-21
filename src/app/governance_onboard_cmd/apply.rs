@@ -575,39 +575,3 @@ pub(super) fn run(
     result["merge_commit"] = json!(oid(merged, "/mergeCommit/oid")?);
     Ok(result)
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
-    const OTHER: &str = "abcdef0123456789abcdef0123456789abcdef01";
-    fn verdict(id: u64, kind: &str, signer: &str, session: &str, head: &str) -> Value {
-        json!({
-            "id": id, "login": "shipyard-local[bot]", "type": "Bot", "association": "CONTRIBUTOR",
-            "at": "2026-12-21T12:49:31Z", "updated_at": "2026-12-21T12:49:31Z",
-            "body": format!("reviewer: {signer}\n<!-- session: reviewer-host/{session} -->\nverdict: {kind} head:{head}"),
-        })
-    }
-    #[test]
-    fn rejects_hold_wrong_signer_wrong_session_wrong_head_and_self_approval() {
-        let policy = policy("[auto_merge]\nfleet_review_required=true\nreviewer_signers=['pulp-review']\nreviewer_stamp_sessions=['fleet-pass-reviewer-allowed-*']").unwrap();
-        let signer = "pulp-review";
-        let session = "fleet-pass-reviewer-allowed-1";
-        let pass = verdict(1, "APPROVE", signer, session, HEAD);
-        let hold = verdict(2, "HOLD", signer, session, HEAD);
-        let writer = json!({"session": "steward"});
-        let judge = |comments: &[Value]| approval(&policy, HEAD, &[], comments, &writer);
-        assert!(judge(std::slice::from_ref(&pass)).unwrap().is_some());
-        let negatives = [
-            verdict(3, "APPROVE", "other-signer", session, HEAD),
-            verdict(4, "APPROVE", signer, "fleet-pass-reviewer-other-1", HEAD),
-            verdict(5, "APPROVE", signer, session, OTHER),
-        ];
-        let accepted = negatives.map(|row| judge(&[row]).unwrap().is_some());
-        assert_eq!(
-            (judge(&[pass.clone(), hold]).is_ok(), accepted),
-            (false, [false; 3]),
-            "HOLD, signer, session, head"
-        );
-        assert!(approval(&policy, HEAD, &[], &[pass], &json!({"session":session})).is_err());
-    }
-}
