@@ -449,6 +449,11 @@ fn a_stale_solo_head_is_never_admitted_into_an_empty_queue() {
         gate.enqueue_hold(SOLO).as_deref(),
         Some("solo_entry_base_unreadable")
     );
+    assert_eq!(
+        gate.enqueue_hold(PRODUCT).as_deref(),
+        Some("held_solo_entry:#7"),
+        "an unreadable base comparison keeps the backlog held"
+    );
     assert!(gate.line().unwrap().contains("HTTP 502"));
     assert_eq!(behind_by_zero("0\n"), Ok(true));
     assert_eq!(behind_by_zero("3"), Ok(false));
@@ -596,9 +601,50 @@ fn an_unreadable_queue_admits_nothing() {
         gate.enqueue_hold(SOLO).as_deref(),
         Some("solo_entry_queue_unreadable")
     );
-    assert_eq!(gate.enqueue_hold(PRODUCT), None);
+    assert_eq!(
+        gate.enqueue_hold(PRODUCT).as_deref(),
+        Some("held_solo_entry:#7")
+    );
     assert!(gate.line().unwrap().contains("HTTP 502"));
     assert!(reads.dequeued.borrow().is_empty());
+}
+
+#[test]
+fn an_unreadable_admission_read_does_not_release_an_expired_reservation() {
+    let mut reads = FakeReads::release(&[]);
+    reads.queue = Err("HTTP 502".to_owned());
+    let mut ledger = StewardLedger::default();
+    let first = run(&settings(), &both(), &reads, &mut ledger, now());
+    assert!(is_hold(&first), "{first:?}");
+
+    let expired_while_unreadable = run(
+        &settings(),
+        &both(),
+        &reads,
+        &mut ledger,
+        now() + minutes(120),
+    );
+    assert!(
+        is_hold(&expired_while_unreadable),
+        "{expired_while_unreadable:?}"
+    );
+    assert!(
+        !expired_while_unreadable
+            .line()
+            .unwrap()
+            .contains("RELEASE WINDOW EXPIRED")
+    );
+
+    reads.queue = Ok(BTreeMap::new());
+    let released = run(
+        &settings(),
+        &both(),
+        &reads,
+        &mut ledger,
+        now() + minutes(121),
+    );
+    assert_free(&released);
+    assert!(released.line().unwrap().contains("RELEASE WINDOW EXPIRED"));
 }
 
 #[test]

@@ -1094,13 +1094,24 @@ fn pass(
             // waits for that, for at most one more `window_minutes`.
             let hard_stop =
                 engaged.engaged_at + ChronoDuration::minutes(2 * setting.window_minutes);
-            let queued = listed.map_or(engaged.queued, |pr| pr.fact.queue_position.is_some());
-            if queued && now >= engaged.engaged_at && now < hard_stop {
+            let listed_queued =
+                listed.map_or(engaged.queued, |pr| pr.fact.queue_position.is_some());
+            let queue_state = if listed_queued {
+                Ok(true)
+            } else {
+                reads
+                    .queue()
+                    .map(|positions| positions.contains_key(&engaged.solo))
+            };
+            if let Err(error) = queue_state.as_ref() {
+                let _ = write!(note, "; merge queue unreadable ({error}), hold kept");
+            }
+            if queue_state == Ok(true) && now >= engaged.engaged_at && now < hard_stop {
                 engaged.deadline =
                     (now + ChronoDuration::minutes(QUEUED_EXTENSION_MINUTES)).min(hard_stop);
                 "; past its window, HOLD EXTENDED while its entry is in the merge queue"
                     .clone_into(&mut events);
-            } else if !queued {
+            } else if queue_state == Ok(false) {
                 window
                     .released
                     .insert(released_key(engaged.solo, &engaged.head));
@@ -1365,7 +1376,10 @@ fn pass(
     {
         attempt.queued = positions.contains_key(&number);
     }
-    if attempt_expired(&attempt, now) && !attempt.queued {
+    if attempt_expired(&attempt, now)
+        && !attempt.queued
+        && !matches!(phase, Phase::QueueUnreadable | Phase::BaseUnreadable)
+    {
         window.released.insert(released_key(number, &attempt.head));
         return (
             inactive(&format!(
@@ -1392,7 +1406,11 @@ fn pass(
             phase = Phase::Yielded;
         }
     }
-    let holds_backlog = attempt.queued || matches!(phase, Phase::Admit | Phase::Waiting { .. });
+    let holds_backlog = attempt.queued
+        || matches!(
+            phase,
+            Phase::Admit | Phase::Waiting { .. } | Phase::QueueUnreadable | Phase::BaseUnreadable
+        );
     if holds_backlog {
         if !attempt.hold_yielded {
             attempt.hold_started_at.get_or_insert(now);
