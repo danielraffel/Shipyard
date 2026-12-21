@@ -419,13 +419,13 @@ impl CapacityPreemptionPolicy {
         }
     }
 
-    /// Select a built-in policy by canonical repository name.
-    ///
-    /// Only the canonical Pulp repository receives the Pulp preset. Repositories
-    /// with the same short name under another owner remain fail-closed.
+    /// Select the compatibility policy from the repository profile.
     #[must_use]
     pub fn for_repository(repo: &str) -> Self {
-        if repo.eq_ignore_ascii_case("Generous-Corp/pulp") {
+        if crate::repo_profile::RepoProfile::for_repository(repo)
+            .stale_wedge_workflow
+            .is_some()
+        {
             Self::pulp()
         } else {
             Self::disabled()
