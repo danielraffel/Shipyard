@@ -1,7 +1,6 @@
 //! Branch governance profiles and GitHub branch-protection application.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -104,9 +103,7 @@ impl GovernanceGh {
             .as_ref()
             .ok_or("missing onboarding scope")?;
         let mut input = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
-        input
-            .write_all(body.to_string().as_bytes())
-            .map_err(|error| error.to_string())?;
+        serde_json::to_writer(&mut input, body).map_err(|error| error.to_string())?;
         let mut command = self.command()?;
         command
             .args(["api", "--method", "POST", path, "--input"])

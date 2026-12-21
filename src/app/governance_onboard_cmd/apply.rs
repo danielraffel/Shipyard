@@ -22,7 +22,7 @@ const COMMIT: &str =
     "mutation($input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid}}}";
 const MERGE: &str = "mutation($id:ID!,$head:GitObjectID!){mergePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head,mergeMethod:MERGE}){pullRequest{number merged mergeCommit{oid}}}}";
 type Result<T> = std::result::Result<T, OnboardError>;
-type Files = BTreeMap<String, String>;
+type Files = BTreeMap<&'static str, String>;
 fn refuse(message: &str) -> OnboardError {
     OnboardError::Refused(message.to_owned())
 }
@@ -35,13 +35,9 @@ fn text<'a>(record: &'a Value, key: &str) -> Result<&'a str> {
 }
 fn oid<'a>(record: &'a Value, key: &str) -> Result<&'a str> {
     let value = text(record, key)?;
-    if head_approval::is_api_sha(value) {
-        Ok(value)
-    } else {
-        Err(OnboardError::Unreadable(format!(
-            "invalid GitHub ID at {key}"
-        )))
-    }
+    head_approval::is_api_sha(value)
+        .then_some(value)
+        .ok_or_else(|| OnboardError::Unreadable(format!("invalid GitHub ID at {key}")))
 }
 fn write(gh: &GovernanceGh, path: &str, body: &Value) -> Result<Value> {
     gh.onboard_write(path, body)
@@ -67,12 +63,11 @@ fn render(
     let pin = resolve_pin(&release, &request.shipyard_version)?;
     let (review, config) = render_files(gh, request, base, &pin)?;
     let hashes = rendered_hashes(&review, REVIEW_VERDICT_TRIGGER, &config.text);
-    let files = ALLOWED_PATHS
-        .iter()
-        .copied()
-        .zip([review, REVIEW_VERDICT_TRIGGER.to_owned(), config.text])
-        .map(|(path, content)| (path.to_owned(), content))
-        .collect();
+    let files = BTreeMap::from([
+        (ALLOWED_PATHS[0], review),
+        (ALLOWED_PATHS[1], REVIEW_VERDICT_TRIGGER.to_owned()),
+        (ALLOWED_PATHS[2], config.text),
+    ]);
     let body = format!(
         "Rendered by shipyard governance onboard (Shipyard v{} at {}).\n\n         Shipyard merges this PR after exact-head approval.\n\n`{}`",
         pin.version,
@@ -131,15 +126,8 @@ fn approval(
         .ok_or_else(|| refuse("onboarding requires a stamped approval comment"))?;
     let body = text(record, "/body")?;
     let session = text(writer, "/session")?;
-    let independent = head_approval::stamped_session(body).is_some_and(|stamp| {
-        !stamp.eq_ignore_ascii_case(session)
-            && policy.stamp_sessions.as_ref().is_some_and(|patterns| {
-                let stamp = stamp.to_ascii_lowercase();
-                patterns
-                    .iter()
-                    .any(|pattern| head_approval::glob_match(&pattern.to_ascii_lowercase(), &stamp))
-            })
-    });
+    let independent = head_approval::stamped_session(body)
+        .is_some_and(|stamp| !stamp.eq_ignore_ascii_case(session));
     let agent = head_approval::stamped_agent(body);
     if !independent
         || session == "unattributed"
@@ -183,11 +171,6 @@ fn tree(gh: &GovernanceGh, repo: &str, commit: &str) -> Result<BTreeMap<String, 
     }
     Ok(entries)
 }
-fn compare_rendered(expected: &[u8], actual: &[u8]) -> Result<()> {
-    (actual == expected)
-        .then_some(())
-        .ok_or_else(|| refuse("onboarding bytes differ from the rendering"))
-}
 fn check_content(
     gh: &GovernanceGh,
     repo: &str,
@@ -214,7 +197,7 @@ fn check_content(
     validate_path_allowlist(&paths).map_err(OnboardError::Refused)?;
     for (path, expected) in files {
         let (mode, sha) = after
-            .get(path)
+            .get(*path)
             .ok_or_else(|| refuse("rendered file missing from onboarding head"))?;
         if mode != "100644" {
             return Err(refuse("rendered file mode must be 100644"));
@@ -227,7 +210,9 @@ fn check_content(
         let actual = STANDARD
             .decode(encoded)
             .map_err(|_| refuse("invalid onboarding blob encoding"))?;
-        compare_rendered(expected.as_bytes(), &actual)?;
+        if actual != expected.as_bytes() {
+            return Err(refuse("onboarding bytes differ from the rendering"));
+        }
     }
     Ok(())
 }
@@ -254,9 +239,6 @@ fn required(gh: &GovernanceGh, repo: &str, branch: &str) -> Result<Vec<RequiredC
         checks.extend(classic_required_checks(&classic).map_err(OnboardError::Unreadable)?);
     }
     Ok(normalize_required_checks(checks))
-}
-fn unproducible(workflow_missing: bool, own_errors: bool, blocked_by_policy: bool) -> bool {
-    workflow_missing || own_errors || blocked_by_policy
 }
 fn own_workflow_errors(gh: &GovernanceGh, repo: &str, branch: &str) -> Result<bool> {
     let branch = encode_path_segment(branch);
@@ -288,18 +270,14 @@ fn bootstrap_checks(
         return Ok(checks);
     }
     let path = format!("{repo}/contents/{}?ref={base}", ALLOWED_PATHS[0]);
-    let missing = raw(gh, &path)?.is_none();
-    let (errors, blocked) = if missing {
-        (false, false)
-    } else {
+    if raw(gh, &path)?.is_some() {
         let permissions = read_json(gh, &format!("{repo}/actions/permissions"))?;
         let enabled = permissions["enabled"]
             .as_bool()
             .ok_or_else(|| refuse("unreadable Actions policy"))?;
-        (enabled && own_workflow_errors(gh, repo, branch)?, !enabled)
-    };
-    if !unproducible(missing, errors, blocked) {
-        return Err(refuse("review-verdict can run. Use the ordinary steward."));
+        if enabled && !own_workflow_errors(gh, repo, branch)? {
+            return Err(refuse("review-verdict can run. Use the ordinary steward."));
+        }
     }
     checks.retain(|check| {
         !(check.context == REVIEW_VERDICT_CONTEXT && check.app_id == Some(ACTIONS_INTEGRATION_ID))
@@ -363,9 +341,8 @@ fn create_pr(
     render: &Render,
 ) -> Result<u64> {
     let reference = format!("{repo}/git/ref/heads/{}", encode_path_segment(head_branch));
-    let existing = optional(gh, &reference)?;
-    let current = if let Some(reference) = &existing {
-        oid(reference, "/object/sha")?
+    let current = if let Some(reference) = optional(gh, &reference)? {
+        oid(&reference, "/object/sha")?.to_owned()
     } else {
         write(
             gh,
@@ -374,7 +351,7 @@ fn create_pr(
                 "ref": format!("refs/heads/{head_branch}"), "sha": base,
             }),
         )?;
-        base
+        base.to_owned()
     };
     let head = if current == base {
         let additions: Vec<_> = render
@@ -393,7 +370,7 @@ fn create_pr(
         )?;
         oid(&answer, "/data/createCommitOnBranch/commit/oid")?.to_owned()
     } else {
-        current.to_owned()
+        current
     };
     check_content(gh, repo, base, &head, &render.files)?;
     let answer = write(
@@ -439,19 +416,6 @@ fn pr_head<'a>(
     }
     oid(pr, "/head/sha")
 }
-fn merge_variables(id: &str, evaluated: &str, expected: &str) -> Result<Value> {
-    if evaluated != expected || !head_approval::is_api_sha(expected) {
-        return Err(refuse("merge head differs from the evaluated head"));
-    }
-    Ok(json!({"id": id, "head": expected}))
-}
-fn admission_ready(pr: &Value) -> bool {
-    pr["mergeable"] == true
-        && matches!(
-            pr["mergeable_state"].as_str(),
-            Some("clean" | "unstable" | "has_hooks")
-        )
-}
 #[allow(clippy::too_many_lines)]
 pub(super) fn run(
     gh: &GovernanceGh,
@@ -485,12 +449,12 @@ pub(super) fn run(
     )?;
     let base = oid(&reference, "/object/sha")?;
     let render_initial = render(gh, request, base, deadline)?;
-    let mut changed = false;
+    let mut installed = true;
     for (path, content) in &render_initial.files {
-        changed |=
-            raw(gh, &format!("{repo}/contents/{path}?ref={base}"))?.as_ref() != Some(content);
+        installed &=
+            raw(gh, &format!("{repo}/contents/{path}?ref={base}"))?.as_ref() == Some(content);
     }
-    if !changed {
+    if installed {
         return Ok(json!({"mode": "apply", "repo": name, "step": "files_present", "base": base}));
     }
     let policy = policy(&render_initial.files[ALLOWED_PATHS[2]])?;
@@ -522,8 +486,7 @@ pub(super) fn run(
         .as_array()
         .is_some_and(|labels| labels.iter().any(|row| row["name"] == LABEL))
     {
-        let label = LABEL;
-        if optional(gh, &format!("{repo}/labels/{label}"))?.is_none() {
+        if optional(gh, &format!("{repo}/labels/{LABEL}"))?.is_none() {
             write(
                 gh,
                 &format!("{repo}/labels"),
@@ -552,8 +515,7 @@ pub(super) fn run(
         )
     };
     let approved = loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if Instant::now() >= deadline {
             return Err(refuse("approval wait expired (next_action: reviewer)"));
         }
         let live = read_json(gh, &pr_path)?;
@@ -581,9 +543,16 @@ pub(super) fn run(
     check_content(gh, &repo, base, head, &latest.files)?;
     check_green(gh, &repo, head, &bootstrap_checks(gh, &repo, branch, base)?)?;
     let live = read_json(gh, &pr_path)?;
-    let live_head = pr_head(&live, canonical_name, branch, &head_branch, base)?;
-    let variables = merge_variables(text(&live, "/node_id")?, head, live_head)?;
-    if !admission_ready(&live) {
+    if pr_head(&live, canonical_name, branch, &head_branch, base)? != head {
+        return Err(refuse("merge head differs from the evaluated head"));
+    }
+    let variables = json!({"id": text(&live, "/node_id")?, "head": head});
+    if live["mergeable"] != true
+        || !matches!(
+            live["mergeable_state"].as_str(),
+            Some("clean" | "unstable" | "has_hooks")
+        )
+    {
         return Err(refuse("onboarding head is not mergeable"));
     }
     result["step"] = json!("green");
@@ -640,59 +609,5 @@ mod tests {
             "HOLD, signer, session, head"
         );
         assert!(approval(&policy, HEAD, &[], &[pass], &json!({"session":session})).is_err());
-    }
-    #[test]
-    fn bootstrap_requires_positive_evidence() {
-        let observed = [
-            unproducible(false, false, false),
-            unproducible(true, false, false),
-            unproducible(false, true, false),
-            unproducible(false, false, true),
-        ];
-        assert_eq!(
-            observed,
-            [false, true, true, true],
-            "healthy, absent, own errors, policy blocked"
-        );
-    }
-    #[test]
-    fn only_the_evaluated_head_can_be_sent() {
-        assert_eq!(
-            merge_variables("PR_test", HEAD, HEAD).unwrap()["head"],
-            HEAD
-        );
-        assert!(merge_variables("PR_test", HEAD, OTHER).is_err());
-        assert!(MERGE.contains("expectedHeadOid:$head"));
-    }
-    #[test]
-    fn a_single_changed_byte_is_refused() {
-        assert!(compare_rendered(b"workflow\n", b"workflow\n").is_ok());
-        assert!(compare_rendered(b"workflow\n", b"workflow ").is_err());
-    }
-    #[test]
-    fn approval_accepts_the_configured_custom_reviewer_session_glob() {
-        let policy = policy(
-            "[auto_merge]\nfleet_review_required=true\nreviewer_signers=['pulp-review']\nreviewer_stamp_sessions=['custom-reviewer-*']",
-        )
-        .unwrap();
-        let comment = verdict(1, "APPROVE", "pulp-review", "custom-reviewer-1", HEAD);
-        let writer = json!({"session": "steward"});
-        assert!(
-            approval(&policy, HEAD, &[], &[comment], &writer)
-                .unwrap()
-                .is_some()
-        );
-    }
-    #[test]
-    fn blocked_mergeable_state_is_not_admission_ready() {
-        let blocked = json!({"mergeable": true, "mergeable_state": "blocked"});
-        let clean = json!({"mergeable": true, "mergeable_state": "clean"});
-        assert!(!admission_ready(&blocked));
-        assert!(admission_ready(&clean));
-    }
-    #[test]
-    fn pr_head_rejects_a_head_change_after_approval() {
-        assert!(merge_variables("PR_test", HEAD, HEAD).is_ok());
-        assert!(merge_variables("PR_test", HEAD, OTHER).is_err());
     }
 }

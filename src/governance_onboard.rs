@@ -1,4 +1,8 @@
 //! Design A governance onboarding: the read-only plan.
+//!
+//! `shipyard governance onboard` prints a plan and writes nothing. Every
+//! input is read from GitHub with GET requests, and any read that fails stops
+//! the plan (exit 9) instead of standing in an empty value.
 
 use std::collections::BTreeMap;
 
@@ -331,17 +335,17 @@ pub fn render_config(
         ))
     })?;
     let existing_list = |key: &str, defaults: &[&str]| -> Option<Vec<String>> {
-        let value = before
+        let Some(value) = before
             .get("auto_merge")
-            .and_then(|section| section.get(key));
-        match value {
-            None => Some(defaults.iter().map(ToString::to_string).collect()),
-            Some(value) => value
-                .as_array()?
-                .iter()
-                .map(|item| item.as_str().map(str::to_owned))
-                .collect(),
-        }
+            .and_then(|section| section.get(key))
+        else {
+            return Some(defaults.iter().map(ToString::to_string).collect());
+        };
+        value
+            .as_array()?
+            .iter()
+            .map(|value| value.as_str().map(str::to_owned))
+            .collect()
     };
     let signers = if signers.is_empty() {
         existing_list("reviewer_signers", &["pulp-review", "infra-review2"])
@@ -667,31 +671,23 @@ pub(crate) fn render_files(
     pin: &ShipyardPin,
 ) -> Result<(String, RenderedConfig), OnboardError> {
     let repo = &request.repo;
-    let config_path = format!("repos/{repo}/contents/.shipyard/config.toml?ref={reference}");
-    let existing_config = reader
-        .get_raw(&config_path)
-        .map_err(OnboardError::Unreadable)?;
-    let gate_scripts_present = gate_script_paths(existing_config.as_deref())
-        .into_iter()
-        .map(|path| {
-            let path = format!("repos/{repo}/contents/{path}?ref={reference}");
-            Ok(reader
-                .get_raw(&path)
-                .map_err(OnboardError::Unreadable)?
-                .is_some())
-        })
-        .collect::<Result<Vec<_>, OnboardError>>()?
-        .into_iter()
-        .any(|present| present);
-    Ok((
-        render_review_verdict(pin),
-        render_config(
-            existing_config.as_deref(),
-            &request.reviewer_signers,
-            &request.stamp_sessions,
-            gate_scripts_present,
-        )?,
-    ))
+    let read = |path: &str| {
+        reader
+            .get_raw(&format!("repos/{repo}/contents/{path}?ref={reference}"))
+            .map_err(OnboardError::Unreadable)
+    };
+    let existing_config = read(".shipyard/config.toml")?;
+    let mut gate_scripts_present = false;
+    for path in gate_script_paths(existing_config.as_deref()) {
+        gate_scripts_present |= read(&path)?.is_some();
+    }
+    let config = render_config(
+        existing_config.as_deref(),
+        &request.reviewer_signers,
+        &request.stamp_sessions,
+        gate_scripts_present,
+    )?;
+    Ok((render_review_verdict(pin), config))
 }
 
 /// Build the read-only onboarding plan. Only GET requests are made, and the
@@ -724,12 +720,8 @@ pub fn build_plan(
         .ok_or_else(|| OnboardError::Unreadable(format!("repos/{repo}: no default_branch")))?
         .to_owned();
     let pin = resolve_pin(reader, &request.shipyard_version)?;
-    let (review, config) = render_files(
-        reader,
-        request,
-        &crate::required_check_policy::encode_path_segment(&default_branch),
-        &pin,
-    )?;
+    let reference = crate::required_check_policy::encode_path_segment(&default_branch);
+    let (review, config) = render_files(reader, request, &reference, &pin)?;
     let hashes = rendered_hashes(&review, REVIEW_VERDICT_TRIGGER, &config.text);
     validate_path_allowlist(&hashes.keys().cloned().collect::<Vec<_>>())
         .map_err(OnboardError::Refused)?;

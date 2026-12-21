@@ -51,11 +51,8 @@ pub(super) fn governance_onboard<W: Write>(
             .for_onboarding(&request.repo, deadline);
         let reader = GovernanceGh::ambient(cwd, Some(Path::new("ghread")))
             .for_onboarding(&request.repo, deadline);
-        return print(
-            apply::run(&gh, &reader, request, stop, deadline).map_err(failed)?,
-            json_mode,
-            stdout,
-        );
+        let result = apply::run(&gh, &reader, request, stop, deadline).map_err(failed)?;
+        return print(&result, json_mode, stdout);
     }
     // An explicit --gh-binary names the identity. Otherwise the identity comes
     // from the config, and a config that cannot be read stops the plan: falling
@@ -75,23 +72,26 @@ pub(super) fn governance_onboard<W: Write>(
         GovernanceGh::from_loaded_config(cwd, &config, None)
             .map_err(|error| CliFailure::new(9, error))?
     };
-    print(build_plan(&gh, request).map_err(failed)?, json_mode, stdout)
+    let plan = build_plan(&gh, request).map_err(failed)?;
+    print(&plan, json_mode, stdout)
 }
 
 fn print<W: Write>(
-    plan: serde_json::Value,
+    plan: &serde_json::Value,
     json_mode: bool,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
     if json_mode {
-        let serde_json::Value::Object(fields) = plan else {
-            return Err(CliFailure::new(1, "onboarding result must be an object"));
-        };
-        let data = fields.into_iter().collect();
+        let data = plan
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         write_json_envelope(stdout, "governance.onboard", data)
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
     } else {
-        serde_json::to_writer_pretty(&mut *stdout, &plan)
+        serde_json::to_writer_pretty(&mut *stdout, plan)
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
         writeln!(stdout).map_err(|error| CliFailure::new(1, error.to_string()))?;
     }
