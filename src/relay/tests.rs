@@ -961,6 +961,14 @@ impl FakeGitHub {
             }
             repository.insert(format!("pr{number}"), node);
         }
+        for (&number, pr) in &*self.prs.borrow() {
+            let alias = format!("waitItem{number}");
+            if query.contains(&format!("{alias}:")) {
+                let mut node = pr.node();
+                node["__typename"] = json!("PullRequest");
+                repository.insert(alias, node);
+            }
+        }
         if query.contains("open: pullRequests") {
             let nodes: Vec<Value> = self
                 .open_bodies
@@ -1033,7 +1041,11 @@ impl Harness {
     fn pass(&mut self, minute: i64, mode: Mode) -> super::pass::PassReport {
         let repos = vec![REPO.to_owned()];
         let gh = |args: &[String]| self.gh.run(args);
-        let steward_map = self.steward.clone();
+        let steward_map: BTreeMap<_, _> = self
+            .steward
+            .iter()
+            .map(|(&n, (head, text))| (n, (head.clone(), text.clone(), true)))
+            .collect();
         let steward = move |_: &str| steward_map.clone();
         let overdue_map = self.overdue.clone();
         let report = self.steward_report.clone();
@@ -2368,14 +2380,17 @@ fn a_null_alias_under_partial_errors_is_not_a_missing_pull_request() {
         "data": {"repository": {"defaultBranchRef": {"name": "main"}, "pr1": null}}})
     .to_string();
     let run = |_: &[String]| -> Result<String, String> { Ok(answer.clone()) };
-    let read = fetch(&run, REPO, &[1], false).expect("partial answer");
+    let read = fetch(&run, REPO, &[1], false, "").expect("partial answer");
     assert!(!read.prs.contains_key(&1));
     let clean =
         json!({"data": {"repository": {"defaultBranchRef": {"name": "main"}, "pr1": null}}})
             .to_string();
     let run = |_: &[String]| -> Result<String, String> { Ok(clean.clone()) };
     assert_eq!(
-        fetch(&run, REPO, &[1], false).expect("clean").prs.get(&1),
+        fetch(&run, REPO, &[1], false, "")
+            .expect("clean")
+            .prs
+            .get(&1),
         Some(&None)
     );
 }
@@ -2394,7 +2409,7 @@ fn a_truncated_chunk_is_retried_without_discarding_the_pass() {
         })
         .to_string())
     };
-    let read = fetch(&run, REPO, &[1], false).expect("retry succeeds");
+    let read = fetch(&run, REPO, &[1], false, "").expect("retry succeeds");
     assert_eq!(calls.get(), 2);
     assert_eq!(read.default_branch, "main");
     assert_eq!(read.prs.get(&1), Some(&None));
@@ -2473,20 +2488,22 @@ fn the_steward_report_reduces_to_next_actions_by_pull_request() {
     ]}]});
     let actions = steward_next_actions(&report);
     assert_eq!(actions.len(), 1);
-    assert_eq!(actions[&11808], (HEAD_A.to_owned(), "fix macos".to_owned()));
+    assert_eq!(actions[&11808].0, HEAD_A);
+    assert_eq!(actions[&11808].1, "fix macos");
+    assert!(actions[&11808].2);
 }
 
 #[test]
 fn the_batched_query_reads_every_owned_pull_request_in_one_call() {
-    let query = repo_query(&[1, 2, 3], true);
+    let query = repo_query(&[1, 2, 3], true, "");
     assert_eq!(query.matches(": pullRequest(number:").count(), 3);
     assert!(query.contains("open: pullRequests(states:OPEN"));
     assert!(query.contains("isRequired(pullRequestNumber:2)"));
-    assert!(!repo_query(&[1], false).contains("open:"));
+    assert!(!repo_query(&[1], false, "").contains("open:"));
     let gh = FakeGitHub::new(&[]);
     let numbers: Vec<u64> = (1..=(MAX_PRS_PER_QUERY as u64 + 1)).collect();
     let run = |args: &[String]| gh.run(args);
-    let read = fetch(&run, REPO, &numbers, true).expect("fetch");
+    let read = fetch(&run, REPO, &numbers, true, "").expect("fetch");
     assert_eq!(*gh.queries.borrow(), 2, "chunked past MAX_PRS_PER_QUERY");
     assert_eq!(read.prs.len(), numbers.len());
     assert!(
@@ -3150,4 +3167,53 @@ fn a_stamped_relay_fallback_leaves_owner_activity_unchanged() {
     assert!(!super::is_relay_message(
         "a human wrote shipyard-relay: later"
     ));
+}
+
+#[test]
+fn waits_resolve_once_after_restart_and_page_overdue_dependencies() {
+    use super::waits::{self, PrState, Wait};
+    let pr = Pr::open(7);
+    let mut h = Harness::new(
+        std::slice::from_ref(&pr),
+        FakeCmux::with(&[("m3", "", "surface:1"), ("m3", "", "surface:2")]),
+    );
+    h.config.repo.entry(REPO.to_owned()).or_default().lead = Some(address("m3", "surface:2"));
+    let dir = h.temp.path().to_owned();
+    for number in [7, 8] {
+        let mut wait = Wait::new(
+            &format!("{REPO}#{number}"),
+            "pr",
+            Some(PrState::Merged),
+            "surface:1".into(),
+            "Publish the release".into(),
+            1,
+        )
+        .unwrap();
+        wait.created = at(0);
+        waits::register(&dir, wait).unwrap();
+    }
+    h.pass(0, Mode::Send);
+    assert!(h.cmux.sends().is_empty());
+    h.gh.set(Pr {
+        state: "MERGED",
+        merged: true,
+        ..pr
+    });
+    h.pass(60, Mode::Shadow);
+    assert!(h.cmux.sends().is_empty());
+    h.pass(60, Mode::Send);
+    h.state = RelayState::default();
+    h.pass(61, Mode::Send);
+    assert_eq!(*h.gh.queries.borrow(), 4);
+    let open = waits::list(&dir, Some("surface:1"), at(61)).unwrap();
+    assert_eq!(open.len(), 1);
+    let messages: Vec<_> = h
+        .cmux
+        .sends()
+        .into_iter()
+        .map(|(_, _, msg)| msg.unwrap())
+        .collect();
+    assert_eq!(messages.len(), 2);
+    assert!(messages[0].contains("Resume: Publish the release"));
+    assert!(messages[1].contains("exceeded"));
 }
