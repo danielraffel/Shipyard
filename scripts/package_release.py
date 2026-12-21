@@ -353,7 +353,7 @@ def verify_signing_probe() -> None:
         )
 
 
-def build_release(cargo_target: str | None) -> None:
+def build_release(cargo_target: str | None, target: ReleaseTarget | None = None) -> None:
     args = [
         "cargo",
         "build",
@@ -369,14 +369,39 @@ def build_release(cargo_target: str | None) -> None:
     # A hard wall-clock limit, cargo network retries and closed stdin; a stall
     # writes diagnostics before the build is killed (scripts/release_build_guard.py).
     diagnostics = os.environ.get(release_build_guard.DIAGNOSTICS_ENV)
+    env = release_build_guard.build_env()
+    if target is not None and target.is_macos:
+        # Rust 1.98+ ships aarch64-apple-darwin rust-objcopy with an rpath
+        # that cannot reach rustup's libLLVM.dylib. Let Apple's strip handle
+        # the final binaries instead.
+        env["CARGO_PROFILE_RELEASE_STRIP"] = "false"
+        env["CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP"] = "false"
     release_build_guard.run_bounded(
         release_build_guard.with_verbose(args),
         cwd=ROOT,
         timeout=release_build_guard.timeout_seconds(),
         diagnostics_dir=Path(diagnostics) if diagnostics else ROOT / "dist" / "build-diagnostics",
         redact=redact_text,
-        env=release_build_guard.build_env(),
+        env=env,
     )
+    diagnostics_dir = Path(diagnostics) if diagnostics else ROOT / "dist" / "build-diagnostics"
+    log = diagnostics_dir / "cargo-build.log"
+    if log.is_file() and "stripping debug info with `rust-objcopy` failed" in log.read_text(
+        encoding="utf-8", errors="replace"
+    ):
+        raise SystemExit(
+            "release build used rust-objcopy stripping and failed; "
+            f"see {log}"
+        )
+
+
+def strip_macos_binaries(binaries: list[Path]) -> None:
+    """Strip release binaries with Apple's tool before signing."""
+    for binary in binaries:
+        before = binary.stat().st_size
+        run(["/usr/bin/strip", "-S", str(binary)])
+        after = binary.stat().st_size
+        print(f"stripped {binary.name}: {before} -> {after} bytes")
 
 
 class LaunchGateFailed(SystemExit):
@@ -1170,11 +1195,13 @@ def package(args: argparse.Namespace) -> list[Path]:
     if getattr(args, "build_only", False):
         if args.skip_build or args.binary or args.companion_binary:
             raise SystemExit("--build-only cannot be combined with --skip-build or --binary")
-        build_release(args.cargo_target)
+        build_release(args.cargo_target, target)
         built = [
             default_binary_path(target, args.cargo_target),
             default_binary_path(target, args.cargo_target, COMPANION_BIN_NAME),
         ]
+        if target.is_macos:
+            strip_macos_binaries(built)
         for path in built:
             print(f"built {path} sha256={sha256(path)}")
         if manifest := os.environ.get(BUILD_MANIFEST_ENV):
@@ -1182,7 +1209,13 @@ def package(args: argparse.Namespace) -> list[Path]:
         return []
 
     if not args.skip_build:
-        build_release(args.cargo_target)
+        build_release(args.cargo_target, target)
+
+    if target.is_macos and not args.skip_build:
+        strip_macos_binaries([
+            default_binary_path(target, args.cargo_target),
+            default_binary_path(target, args.cargo_target, COMPANION_BIN_NAME),
+        ])
 
     binary = args.binary or default_binary_path(target, args.cargo_target)
     companion_binary = args.companion_binary or default_binary_path(
