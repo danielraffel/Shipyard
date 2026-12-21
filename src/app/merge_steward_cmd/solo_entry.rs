@@ -1262,9 +1262,7 @@ fn pass(
         match phase {
             Phase::Admit | Phase::Waiting { .. } => {
                 attempt.queued = false;
-                if !solo_ready {
-                    phase = Phase::NotReady;
-                } else {
+                if solo_ready {
                     match reads.up_to_date(solo) {
                         Ok(true) => {}
                         Ok(false) => phase = Phase::Stale,
@@ -1273,6 +1271,8 @@ fn pass(
                             note = format!(" ({error})");
                         }
                     }
+                } else {
+                    phase = Phase::NotReady;
                 }
             }
 

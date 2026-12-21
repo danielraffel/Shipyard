@@ -2436,7 +2436,7 @@ fn two_ready_products_enter_when_the_solo_head_is_behind_base() {
     );
 
     reads.up_to_date = Ok(true);
-    let ready = run(
+    let admissible = run(
         &settings,
         &observation,
         &reads,
@@ -2444,7 +2444,7 @@ fn two_ready_products_enter_when_the_solo_head_is_behind_base() {
         now() + minutes(5),
     );
     assert_eq!(
-        admit_pass_rows(&observation, &ready, &mut ledger),
+        admit_pass_rows(&observation, &admissible, &mut ledger),
         vec![SOLO]
     );
 }
