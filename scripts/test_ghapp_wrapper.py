@@ -1047,7 +1047,7 @@ class GhappWrapperTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(stale.exists(), "an hour-old directory must be swept")
         self.assertFalse(legacy.exists(), "an old pre-parent directory must be swept")
-        self.assertFalse(legacy_parent.exists(), "the old shared parent must be removed")
+        self.assertTrue(legacy_parent.is_dir(), "the old shared parent must remain for older wrappers")
         self.assertTrue(fresh.exists(), "a recent directory may belong to a live call")
         self.assertTrue(nested_old.exists(), "the sweep must not walk unrelated TMPDIR entries")
         self.assertEqual(

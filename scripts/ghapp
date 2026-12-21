@@ -3019,17 +3019,11 @@ if [[ ! -e "$ghapp_legacy_stamp" || "$(( $(/bin/date +%s) - $(ghapp_stat_field m
     if [[ -d "$ghapp_legacy_private_root" && ! -L "$ghapp_legacy_private_root" && \
           "$(ghapp_stat_field owner "$ghapp_legacy_private_root")" == "$ghapp_uid" ]]; then
         # A legacy wrapper may still have an in-flight config directory here.
-        # Remove independently stale calls, then remove the parent only when
-        # it is empty; never recursively delete a live credential directory.
+        # Remove independently stale calls, but keep the parent so an older
+        # wrapper cannot lose it between its ownership check and mktemp call.
         /usr/bin/find "$ghapp_legacy_private_root" -mindepth 1 -maxdepth 1 \
             -type d -name 'shipyard-ghapp-gh.*' -user "$ghapp_uid" -mmin +60 \
             -exec /bin/rm -rf -- {} + 2>/dev/null || true
-        ghapp_old_legacy_stamp="$ghapp_legacy_private_root/.legacy-sweep"
-        if [[ -f "$ghapp_old_legacy_stamp" && ! -L "$ghapp_old_legacy_stamp" && \
-              "$(ghapp_stat_field owner "$ghapp_old_legacy_stamp" 2>/dev/null)" == "$ghapp_uid" ]]; then
-            /bin/rm -f -- "$ghapp_old_legacy_stamp"
-        fi
-        /bin/rmdir -- "$ghapp_legacy_private_root" 2>/dev/null || true
     fi
     (umask 077 && : > "$ghapp_legacy_stamp")
 fi
