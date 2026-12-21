@@ -7511,6 +7511,12 @@ New repositories may use SHA-256 object IDs (64 hex characters); existing ones s
 
 Changes to Shipyard steward behavior must carry this note or a reviewed skill-sync exception so the version-and-skill gate records the operational impact.
 
+The durable owner-request work queue is exposed through `shipyard work add`,
+`list`, `claim`, and `done`. Keep its records in the supervisor's durable
+store, require requester, repository, acceptance, owner, next action, and
+deadline fields, and retain the no-owner-after-30-minutes check when changing
+the intake surface.
+
 The steward's duplicate selector uses ID order for identified same-surface rows, timestamp groups for ID-less rows, and fail-closed cross-surface outcomes.
 
 The opt-in target tests in `src/app/ship_cmd/opt_in_target_tests.rs` assert the
