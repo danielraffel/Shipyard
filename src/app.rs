@@ -1515,7 +1515,9 @@ fn handle_setup_command<W: Write>(
         Command::Init { discover_only } => init_command(discover_only, mode, cwd, json, stdout),
         Command::Changelog { command } => changelog_command(command, mode, cwd, json, stdout),
         Command::Branch { command } => branch_command(command, mode, cwd, json, stdout),
-        Command::Governance { command } => governance_command(command, mode, cwd, json, stdout),
+        Command::Governance { command } => {
+            governance_command(command, mode, cwd, state_dir, json, stdout)
+        }
         Command::ReleaseBot { command } => {
             release_bot_command(command, mode, cwd, state_dir, json, stdout)
         }

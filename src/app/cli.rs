@@ -4578,8 +4578,7 @@ pub(super) enum BranchCommand {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum GovernanceCommand {
-    /// Print the read-only Design A onboarding plan for one repository.
-    /// `--apply` is not implemented yet and refuses.
+    /// Plan governance onboarding for one repository.
     Onboard {
         /// Repository to onboard.
         #[arg(long = "repo", value_name = "OWNER/NAME")]
@@ -4607,7 +4606,7 @@ pub(super) enum GovernanceCommand {
         /// gh-compatible CLI used for the reads (for example ghapp or ghread).
         #[arg(long = "gh-binary", value_name = "PATH")]
         gh_binary: Option<PathBuf>,
-        /// Not implemented yet: refuses before any read or write.
+        /// Apply through an explicitly named step, up to merged.
         #[arg(long)]
         apply: bool,
     },
