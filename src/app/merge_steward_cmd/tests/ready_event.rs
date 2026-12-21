@@ -110,6 +110,7 @@ impl Fixture {
 # CONFIG_ERROR: this fixture serves its own policy file
 printf '%s\n' "$*" >> '{log}'
 case "$*" in
+  "api repos/owner/repo/git/ref/heads/main") printf '%s' '{{"ref":"refs/heads/main","object":{{"type":"commit","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}}' ;;
   *"contents/.shipyard/config.toml"*) {policy} ;;
   *"pulls/42/reviews"*) printf '' ;;
   *"issues/42/comments"*) printf '%s\n' '{comments}' ;;

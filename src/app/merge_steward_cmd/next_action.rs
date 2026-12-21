@@ -940,11 +940,13 @@ fn awaiting_reviewer_action() -> NextAction {
     )
 }
 
-/// The tokens only the fleet operator or the next pass resolves.
+/// The tokens the operator, repair lane, or next pass resolves.
 fn operators_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
     let Facts {
         token,
         detail_suffix,
+        arg,
+        base,
         error,
         ..
     } = facts;
@@ -977,6 +979,16 @@ fn operators_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
         "required_policy_unknown" => NextAction::new(
             Actor::Operator,
             "The required-check policy could not be read. Nothing to do; next pass.".to_owned(),
+        ),
+        "merge_invariant_failed" => NextAction::new(
+            Actor::Repair,
+            format!(
+                "Merge {base} into the branch, fix invariant {arg}, and push the repaired head."
+            ),
+        ),
+        "merge_invariant_unreadable" => NextAction::new(
+            Actor::Steward,
+            "Read the merge invariant error and retry once the input is available.".to_owned(),
         ),
         "unclassified" => NextAction::unclassified(),
         _ => return None,
