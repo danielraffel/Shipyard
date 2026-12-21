@@ -3569,8 +3569,11 @@ pub(super) enum RunnerCommand {
         repo: String,
         #[arg(long)]
         lane: String,
+        #[arg(long)]
         owner_pid: Option<u32>,
+        #[arg(long)]
         avoid: Vec<String>,
+        #[arg(long)]
         touches_compiled: bool,
     },
     GateRelease {
@@ -3582,7 +3585,9 @@ pub(super) enum RunnerCommand {
         log: PathBuf,
         #[arg(long)]
         host: String,
+        #[arg(long)]
         host_load: Option<f64>,
+        #[arg(long)]
         max_load: Option<f64>,
     },
     /// Report VM-slot-aware free macOS capacity across `[host_class.*]` hosts
@@ -5225,6 +5230,16 @@ mod tests {
         AuthCommand, Cli, Command, DependencyCommand, PulpDependencyCommand, QueueHoldCommand,
         RunnerCommand, WaitCommand,
     };
+
+    #[test]
+    fn gate_admission_cli_parses_named_options() {
+        for args in [
+            "shipyard runner gate-admit --repo o/r --lane repair --owner-pid 42 --avoid m1 --touches-compiled",
+            "shipyard runner gate-classify --log gate.log --host m3 --host-load 8 --max-load 4",
+        ] {
+            Cli::try_parse_from(args.split_ascii_whitespace()).expect(args);
+        }
+    }
 
     #[test]
     fn parse_from_fits_a_default_test_worker_stack() {

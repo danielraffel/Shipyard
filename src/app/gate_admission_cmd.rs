@@ -483,7 +483,7 @@ pub(super) fn gate_release_command<W: Write>(
     };
     for entry in entries {
         let entry = entry.map_err(|error| CliFailure::new(1, error.to_string()))?;
-        if !entry.path().extension().is_some_and(|x| x == "json") {
+        if entry.path().extension().is_none_or(|x| x != "json") {
             continue;
         }
         let host = entry
@@ -627,10 +627,10 @@ mod tests {
     }
     fn config() -> LoadedConfig {
         LoadedConfig {
-            data: r#"[gate_admission]
+            data: r"[gate_admission]
 enabled = true
 [gate_admission.hosts.m1]
-max_concurrent = 1"#
+max_concurrent = 1"
                 .parse()
                 .unwrap(),
             global_dir: PathBuf::new(),
