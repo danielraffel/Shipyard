@@ -2988,7 +2988,7 @@ ghapp_stat_field() {
     fi
     /usr/bin/printf '%s\n' "$value"
 }
-ghapp_private_root="$ghapp_tmp_root/shipyard-ghapp"
+ghapp_private_root="$ghapp_tmp_root/shipyard-ghapp-$ghapp_uid"
 if [[ -L "$ghapp_private_root" || ( -e "$ghapp_private_root" && ! -d "$ghapp_private_root" ) ]]; then
     echo "ghapp: private temporary directory is not a directory" >&2
     exit 1
@@ -3015,6 +3015,16 @@ ghapp_legacy_stamp="$ghapp_private_root/.legacy-sweep"
 if [[ ! -e "$ghapp_legacy_stamp" || "$(( $(/bin/date +%s) - $(ghapp_stat_field mtime "$ghapp_legacy_stamp" 2>/dev/null || echo 0) ))" -ge 86400 ]]; then
     /usr/bin/find "$ghapp_tmp_root" -maxdepth 1 -type d -name 'shipyard-ghapp-gh.*' \
         -user "$ghapp_uid" -mmin +60 -exec /bin/rm -rf -- {} + 2>/dev/null || true
+    ghapp_legacy_private_root="$ghapp_tmp_root/shipyard-ghapp"
+    if [[ -d "$ghapp_legacy_private_root" && ! -L "$ghapp_legacy_private_root" && \
+          "$(ghapp_stat_field owner "$ghapp_legacy_private_root")" == "$ghapp_uid" ]]; then
+        # A legacy wrapper may still have an in-flight config directory here.
+        # Remove independently stale calls, but keep the parent so an older
+        # wrapper cannot lose it between its ownership check and mktemp call.
+        /usr/bin/find "$ghapp_legacy_private_root" -mindepth 1 -maxdepth 1 \
+            -type d -name 'shipyard-ghapp-gh.*' -user "$ghapp_uid" -mmin +60 \
+            -exec /bin/rm -rf -- {} + 2>/dev/null || true
+    fi
     (umask 077 && : > "$ghapp_legacy_stamp")
 fi
 ghapp_gh_config_dir="$(/usr/bin/mktemp -d "$ghapp_private_root/shipyard-ghapp-gh.XXXXXX")"

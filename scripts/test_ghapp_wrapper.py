@@ -259,6 +259,40 @@ class GhappWrapperTests(unittest.TestCase):
             timeout=timeout,
         )
 
+    def install_identity_stubs(self, uid: int, *, stat_uid: int | None = None) -> None:
+        fake_id = self.root / "id"
+        fake_id.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$GHAPP_TEST_UID\"\n",
+            encoding="utf-8",
+        )
+        fake_id.chmod(0o755)
+        fake_stat = self.root / "stat"
+        fake_stat.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            "path = pathlib.Path(sys.argv[-1])\n"
+            "format = sys.argv[2]\n"
+            "if format == '%u' and path.name.startswith('shipyard-ghapp'):\n"
+            "    print(os.environ.get('GHAPP_TEST_STAT_UID', os.stat(path).st_uid))\n"
+            "elif format in ('%m', '%Y'):\n"
+            "    print(int(path.stat().st_mtime))\n"
+            "else:\n"
+            "    print(os.stat(path).st_uid)\n",
+            encoding="utf-8",
+        )
+        fake_stat.chmod(0o755)
+        self.wrapper.write_text(
+            self.wrapper.read_text(encoding="utf-8")
+            .replace("/usr/bin/id", str(fake_id))
+            .replace("/usr/bin/stat", str(fake_stat)),
+            encoding="utf-8",
+        )
+        self.wrapper.chmod(0o755)
+        self.environment["GHAPP_TEST_UID"] = str(uid)
+        self.environment["GHAPP_TEST_STAT_UID"] = str(
+            uid if stat_uid is None else stat_uid
+        )
+
     def write_resolver_context(self, **overrides: object) -> None:
         payload: dict[str, object] = {
             "schema_version": 1,
@@ -730,10 +764,53 @@ class GhappWrapperTests(unittest.TestCase):
         self.gh.chmod(0o755)
         result = self.run_wrapper("pr", "view", "7", "--repo", "owner/repo")
         self.assertEqual(result.returncode, 0, result.stderr)
-        private = tmp / "shipyard-ghapp"
+        private = tmp / f"shipyard-ghapp-{os.getuid()}"
         self.assertEqual(Path(observed.read_text(encoding="utf-8")).parent, private)
         self.assertEqual(private.stat().st_mode & 0o777, 0o700)
         self.assertEqual(private.stat().st_uid, os.getuid())
+
+    def test_different_uids_get_different_private_parents(self) -> None:
+        tmp = self.root / "tmp"
+        tmp.mkdir()
+        self.environment["TMPDIR"] = str(tmp)
+        observed = self.root / "gh-config-path"
+        self.gh.write_text(
+            f"#!{sys.executable}\n"
+            f"from pathlib import Path\nPath({str(observed)!r}).write_text(__import__('os').environ['GH_CONFIG_DIR'])\n",
+            encoding="utf-8",
+        )
+        self.gh.chmod(0o755)
+
+        self.install_identity_stubs(4101)
+        first = self.run_wrapper("pr", "view", "7", "--repo", "owner/repo")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        first_parent = Path(observed.read_text(encoding="utf-8")).parent
+
+        self.install_identity_stubs(4102)
+        second = self.run_wrapper("pr", "view", "7", "--repo", "owner/repo")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        second_parent = Path(observed.read_text(encoding="utf-8")).parent
+
+        self.assertEqual(first_parent, tmp / "shipyard-ghapp-4101")
+        self.assertEqual(second_parent, tmp / "shipyard-ghapp-4102")
+        self.assertNotEqual(first_parent, second_parent)
+
+    def test_foreign_private_parent_is_refused_without_touching_other_uid(self) -> None:
+        tmp = self.root / "tmp"
+        tmp.mkdir()
+        self.environment["TMPDIR"] = str(tmp)
+        self.install_identity_stubs(4101, stat_uid=4102)
+        foreign = tmp / "shipyard-ghapp-4102"
+        foreign.mkdir(mode=0o700)
+        marker = foreign / "marker"
+        marker.write_text("keep", encoding="utf-8")
+
+        result = self.run_wrapper("pr", "view", "7", "--repo", "owner/repo")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("private temporary directory is not owned", result.stderr)
+        self.assertFalse(self.gh_log.exists(), "native gh must not run")
+        self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
 
     def test_private_parent_and_legacy_stamp_use_gnu_stat_fallback(self) -> None:
         gnu_stat = shutil.which("gstat")
@@ -756,7 +833,7 @@ class GhappWrapperTests(unittest.TestCase):
 
         tmp = self.root / "tmp"
         tmp.mkdir()
-        private = tmp / "shipyard-ghapp"
+        private = tmp / f"shipyard-ghapp-{os.getuid()}"
         private.mkdir(mode=0o700)
         stamp = private / ".legacy-sweep"
         stamp.write_text("", encoding="utf-8")
@@ -779,7 +856,9 @@ class GhappWrapperTests(unittest.TestCase):
         tmp.mkdir()
         target = self.root / "elsewhere"
         target.mkdir()
-        (tmp / "shipyard-ghapp").symlink_to(target, target_is_directory=True)
+        (tmp / f"shipyard-ghapp-{os.getuid()}").symlink_to(
+            target, target_is_directory=True
+        )
         self.environment["TMPDIR"] = str(tmp)
         result = self.run_wrapper("pr", "view", "7", "--repo", "owner/repo")
         self.assertNotEqual(result.returncode, 0)
@@ -945,10 +1024,13 @@ class GhappWrapperTests(unittest.TestCase):
         tmp = self.root / "tmp"
         tmp.mkdir()
         self.environment["TMPDIR"] = str(tmp)
-        private = tmp / "shipyard-ghapp"
+        private = tmp / f"shipyard-ghapp-{os.getuid()}"
         private.mkdir(mode=0o700)
         stale = private / "shipyard-ghapp-gh.STALE1"
         fresh = private / "shipyard-ghapp-gh.FRESH1"
+        legacy_parent = tmp / "shipyard-ghapp"
+        legacy_parent.mkdir(mode=0o700)
+        (legacy_parent / ".legacy-sweep").write_text("", encoding="utf-8")
         legacy = tmp / "shipyard-ghapp-gh.LEGACY1"
         nested = tmp / "unrelated"
         nested.mkdir()
@@ -965,11 +1047,30 @@ class GhappWrapperTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(stale.exists(), "an hour-old directory must be swept")
         self.assertFalse(legacy.exists(), "an old pre-parent directory must be swept")
+        self.assertTrue(legacy_parent.is_dir(), "the old shared parent must remain for older wrappers")
         self.assertTrue(fresh.exists(), "a recent directory may belong to a live call")
         self.assertTrue(nested_old.exists(), "the sweep must not walk unrelated TMPDIR entries")
         self.assertEqual(
             [p for p in private.glob("shipyard-ghapp-gh.*") if p != fresh], []
         )
+
+    def test_active_legacy_parent_is_preserved_during_cleanup(self) -> None:
+        tmp = self.root / "tmp"
+        tmp.mkdir()
+        self.environment["TMPDIR"] = str(tmp)
+        private = tmp / f"shipyard-ghapp-{os.getuid()}"
+        private.mkdir(mode=0o700)
+        legacy_parent = tmp / "shipyard-ghapp"
+        legacy_parent.mkdir(mode=0o700)
+        active = legacy_parent / "shipyard-ghapp-gh.ACTIVE1"
+        active.mkdir(mode=0o700)
+        (active / "hosts.yml").write_text("active", encoding="utf-8")
+
+        result = self.run_wrapper("pr", "view", "7", "--repo", "danielraffel/Shipyard")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(legacy_parent.is_dir())
+        self.assertEqual((active / "hosts.yml").read_text(encoding="utf-8"), "active")
 
     def test_a_token_of_an_unexpected_shape_is_refused_before_it_is_written(self) -> None:
         text = self.helper.read_text(encoding="utf-8")
