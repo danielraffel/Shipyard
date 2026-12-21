@@ -85,6 +85,18 @@ Compare response is unavailable or lacks counts, since the limits are then
 unverified. With the default warning,
 PR creation and validation continue.
 
+Before target preparation, validation, or claim fencing, `shipyard ship` runs
+the same local counted-line implementation used by `shipyard pr-size` and the
+pre-push hook. A head above the configured refusal threshold exits 2 with
+`needs-split` and spends no gate run. Existing PRs use their authenticated base,
+including implicit reuse; new PRs use the requested base. Missing refs are fetched,
+and unavailable comparisons or identity drift refuse as `unverified-size` before
+preparation. Supported base creation measures `origin/main` and verifies the
+created branch before pushing. All policy, proof and count reads use captured commits.
+JSON line refusals include `changed_lines` and `refusal_threshold`, even when both
+limits trip. File-only refusals include `changed_lines`, `changed_files` and
+`file_limit`, with the same `needs-split` status and exit 2.
+
 ### Deferred validation
 
 When `shipyard pr --skip-target` removes every selected target, it verifies
