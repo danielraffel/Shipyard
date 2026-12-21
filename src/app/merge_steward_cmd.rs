@@ -1686,7 +1686,9 @@ fn update_flow_monitor(
     let ledger = crate::flow_monitor::load(&path)?;
     let result =
         crate::flow_monitor::run_pass(&config.data, repos, &report_value, ledger, Utc::now());
-    crate::flow_monitor::save(&path, &result.ledger)?;
+    // Persist alert records before advancing the ledger's alert cursor. A
+    // malformed relay configuration must not suppress an alert for a full
+    // budget interval, so relay delivery is best-effort and non-fatal.
     if !result.alerts.is_empty() {
         let alert_path = state_dir.join("flow-monitor-alerts.jsonl");
         let mut file = OpenOptions::new()
@@ -1694,15 +1696,16 @@ fn update_flow_monitor(
             .append(true)
             .open(alert_path)
             .map_err(|e| e.to_string())?;
-        let relay = crate::relay::config::parse(&config.data)?;
-        let local = super::owner_cmd::local_host(&relay);
+        let relay = crate::relay::config::parse(&config.data).ok();
+        let local = relay.as_ref().map(super::owner_cmd::local_host);
         let runner = crate::relay::transport::ProcessRunner {
             timeout: std::time::Duration::from_secs(40),
         };
         let mut routes = crate::relay::transport::Routes::default();
         for alert in result.alerts {
             let repo = alert.key.split('#').next().unwrap_or_default();
-            if relay.enabled
+            if let (Some(relay), Some(local)) = (relay.as_ref(), local.as_ref())
+                && relay.enabled
                 && relay.mode == crate::relay::config::Mode::Send
                 && let Some(address) = relay.fallbacks(repo).lead
             {
@@ -1712,8 +1715,8 @@ fn update_flow_monitor(
                 );
                 let _ = crate::relay::transport::send(
                     &runner,
-                    &relay,
-                    &local,
+                    relay,
+                    local,
                     &address,
                     &text,
                     &mut routes,
@@ -1727,6 +1730,7 @@ fn update_flow_monitor(
             .map_err(|e| e.to_string())?;
         }
     }
+    crate::flow_monitor::save(&path, &result.ledger)?;
     if let Some(digest) = result.digest {
         let digest_path = state_dir.join("flow-monitor-digests.jsonl");
         let mut file = OpenOptions::new()

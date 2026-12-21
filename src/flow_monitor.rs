@@ -13,7 +13,6 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const RELEASED_QUESTION: &str = "repair_claim_released_question";
 const REPAIRED_NO_VERDICT: &str = "repaired_no_verdict";
 const APPROVED_NOT_ENQUEUED: &str = "approved_green_not_enqueued";
 const MERGE_GROUP_STALLED: &str = "merge_group_runner_stalled";
@@ -66,7 +65,6 @@ fn budget_seconds(config: &toml::Table, repo: &str, state: &str) -> i64 {
         .and_then(|t| t.get(repo))
         .and_then(toml::Value::as_table);
     let (key, default) = match state {
-        RELEASED_QUESTION => ("repair_claim_released_question_secs", 600),
         REPAIRED_NO_VERDICT => ("repaired_no_verdict_secs", 2700),
         APPROVED_NOT_ENQUEUED => ("approved_green_not_enqueued_secs", 300),
         MERGE_GROUP_STALLED => ("merge_group_runner_stalled_secs", 1800),
@@ -92,25 +90,10 @@ fn classify(repo: &str, pr: &Value) -> Option<(String, String, String, String)> 
     let key = format!("{repo}#{number}@{head}");
     let blocked = string(pr, "/blocked_on").unwrap_or_default();
     let decision = string(pr, "/decision/action").unwrap_or_default();
-    if let Some(claim) = pr.get("repair_claim").and_then(Value::as_object)
-        && claim.get("released").and_then(Value::as_bool) == Some(true)
-        && claim.get("question").and_then(Value::as_str).is_some()
-    {
-        let reason = claim
-            .get("question")
-            .and_then(Value::as_str)
-            .unwrap_or("decision needed")
-            .to_owned();
-        return Some((
-            key,
-            RELEASED_QUESTION.to_owned(),
-            reason,
-            "answer the repair decision question".to_owned(),
-        ));
-    }
-    if pr.get("repaired").and_then(Value::as_bool) == Some(true)
-        && (blocked.contains("review") || blocked.contains("verdict") || blocked == "no_verdict")
-    {
+    // These are the fields emitted by the steward's serialized `PrReport`.
+    // Do not infer state from repair comments or other fields that only exist
+    // in the monitor's synthetic tests: the monitor must work on real ticks.
+    if blocked == "no_verdict" {
         return Some((
             key,
             REPAIRED_NO_VERDICT.to_owned(),
@@ -126,9 +109,8 @@ fn classify(repo: &str, pr: &Value) -> Option<(String, String, String, String)> 
             "run the next steward admission pass".to_owned(),
         ));
     }
-    if pr.get("merge_group_stalled").is_some()
-        || blocked.starts_with("merge_group_")
-        || blocked.starts_with("merge_group_runner")
+    if blocked.starts_with("merge_group_stalled:")
+        || blocked.starts_with("merge_group_never_started:")
     {
         let reason = blocked.trim().to_owned();
         return Some((
@@ -145,6 +127,7 @@ fn classify(repo: &str, pr: &Value) -> Option<(String, String, String, String)> 
     None
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn run_pass(
     config: &toml::Table,
     repos: &[String],
@@ -152,7 +135,22 @@ pub fn run_pass(
     mut ledger: Ledger,
     now: DateTime<Utc>,
 ) -> PassResult {
-    let mut active = BTreeMap::new();
+    let prior_items = ledger.items.clone();
+    let observed_repos: std::collections::BTreeSet<&str> = reports
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|report| report.get("repo").and_then(Value::as_str))
+        .filter(|repo| repos.iter().any(|allowed| allowed == repo))
+        .collect();
+    // A scheduled tick may invoke the steward once per repository while all
+    // invocations share this ledger. Retain other repositories' rows, while
+    // replacing every row for repositories represented by this report so PRs
+    // that left the report are removed.
+    ledger
+        .items
+        .retain(|_, item| !observed_repos.contains(item.repo.as_str()));
+    let mut active = ledger.items;
     let mut alerts = Vec::new();
     let mut moved = Vec::new();
     let mut api_calls = 0u64;
@@ -181,7 +179,7 @@ pub fn run_pass(
                 continue;
             };
             let head = string(pr, "/head_sha").unwrap_or_default();
-            let prior = ledger.items.get(&key);
+            let prior = prior_items.get(&key);
             let entered_at = prior
                 .filter(|i| i.state == state)
                 .map_or(now, |i| i.entered_at);
@@ -264,8 +262,17 @@ pub fn save(path: &Path, ledger: &Ledger) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let text = serde_json::to_vec_pretty(ledger).map_err(|e| e.to_string())?;
-    let mut file = fs::File::create(path).map_err(|e| e.to_string())?;
-    file.write_all(&text).map_err(|e| e.to_string())
+    let temp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let write_result = (|| {
+        let mut file = fs::File::create(&temp).map_err(|e| e.to_string())?;
+        file.write_all(&text).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        fs::rename(&temp, path).map_err(|e| e.to_string())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    write_result
 }
 
 #[cfg(test)]
@@ -364,7 +371,7 @@ mod tests {
             Ledger::default(),
             now,
         );
-        let repaired = serde_json::json!({"number":3,"head_sha":"abc","repaired":true,"blocked_on":"no_verdict"});
+        let repaired = serde_json::json!({"number":3,"head_sha":"abc","blocked_on":"no_verdict"});
         let second = run_pass(
             &toml::Table::new(),
             &["o/r".into()],
@@ -378,5 +385,60 @@ mod tests {
             second.ledger.items.values().next().unwrap().entered_at,
             now + Duration::hours(2)
         );
+    }
+
+    #[test]
+    fn per_repository_pass_preserves_other_repositories() {
+        let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
+        let other = Item {
+            key: "o/other#9@old".to_owned(),
+            repo: "o/other".to_owned(),
+            pr: 9,
+            head: "old".to_owned(),
+            state: REPAIRED_NO_VERDICT.to_owned(),
+            entered_at: now,
+            last_alert_at: None,
+            reason: "waiting".to_owned(),
+            next_action: "review".to_owned(),
+        };
+        let mut ledger = Ledger::default();
+        ledger.items.insert(other.key.clone(), other);
+        let current = serde_json::json!({
+            "repo": "o/current",
+            "prs": [{"number": 1, "head_sha": "new", "blocked_on": "no_verdict"}],
+            "api_calls": {"rest": 1, "graphql": 0}
+        });
+        let result = run_pass(
+            &toml::Table::new(),
+            &["o/current".to_owned()],
+            &serde_json::json!([current]),
+            ledger,
+            now + Duration::seconds(1),
+        );
+        assert!(result.ledger.items.contains_key("o/other#9@old"));
+        assert!(result.ledger.items.contains_key("o/current#1@new"));
+    }
+
+    #[test]
+    fn classifies_emitted_blocked_tokens_without_synthetic_fields() {
+        let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
+        let reports = serde_json::json!([{
+            "repo": "o/r",
+            "prs": [
+                {"number": 1, "head_sha": "a", "blocked_on": "no_verdict", "repaired": true},
+                {"number": 2, "head_sha": "b", "blocked_on": "merge_group_stalled:macos", "merge_group_stalled": true},
+                {"number": 3, "head_sha": "c", "repair_claim": {"released": true, "question": "unsupported"}}
+            ]
+        }]);
+        let result = run_pass(
+            &toml::Table::new(),
+            &["o/r".to_owned()],
+            &reports,
+            Ledger::default(),
+            now,
+        );
+        assert_eq!(result.ledger.items.len(), 2);
+        assert_eq!(result.ledger.items["o/r#1@a"].state, REPAIRED_NO_VERDICT);
+        assert_eq!(result.ledger.items["o/r#2@b"].state, MERGE_GROUP_STALLED);
     }
 }
