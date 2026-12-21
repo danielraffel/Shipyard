@@ -1984,6 +1984,29 @@ pub(crate) enum GateCommand {
         #[arg(long, default_value = "origin/main")]
         base: String,
     },
+    /// Add a committed head to the durable gate queue.
+    Submit {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        gate: String,
+        #[arg(long, value_enum, default_value_t = super::gate_queue::Priority::New)]
+        priority: super::gate_queue::Priority,
+        #[arg(long)]
+        notify: Option<String>,
+        #[arg(long)]
+        result_file: Option<PathBuf>,
+    },
+    /// Show one ticket.
+    Status { ticket: String },
+    /// Wait for a ticket result.
+    Wait {
+        ticket: String,
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+    },
+    /// Cancel a queued ticket.
+    Cancel { ticket: String },
 }
 
 #[derive(Debug, Subcommand)]
