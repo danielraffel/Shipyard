@@ -5,6 +5,12 @@ description: Shipyard operations guardrails. Use when working in /Users/danielra
 
 # Shipyard
 
+## Gate host admission
+
+Use `shipyard runner gate-admit --repo R --lane L --owner-pid "$$" --json`
+from a shell that stays alive until the gate finishes. When admission is enabled
+and a slot is granted, run the returned release command from a cleanup trap.
+
 ## CI tree receipt lookup
 
 `shipyard receipt check` exits 0 on a matching completed pass. Keep the suite

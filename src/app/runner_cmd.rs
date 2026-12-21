@@ -284,6 +284,34 @@ fn runner_command_with_actions<W: Write>(
         RunnerCommand::Audit { repo } => {
             super::runner_provision_cmd::audit_command(cwd, actions, &repo, json, stdout)
         }
+        RunnerCommand::GateAdmit {
+            repo,
+            lane,
+            owner_pid,
+            avoid,
+            touches_compiled,
+        } => super::gate_admission_cmd::gate_admit_command(
+            config,
+            state_dir,
+            repo,
+            lane,
+            owner_pid,
+            avoid,
+            touches_compiled,
+            json,
+            stdout,
+        ),
+        RunnerCommand::GateRelease { slot } => {
+            super::gate_admission_cmd::gate_release_command(state_dir, slot, json, stdout)
+        }
+        RunnerCommand::GateClassify {
+            log,
+            host,
+            host_load,
+            max_load,
+        } => super::gate_admission_cmd::gate_classify_command(
+            &log, host, host_load, max_load, json, stdout,
+        ),
         RunnerCommand::Capacity => super::capacity_cmd::capacity_command(config, json, stdout),
         RunnerCommand::FleetStatus {
             repo,
