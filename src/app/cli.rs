@@ -373,6 +373,11 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: Box<ReuseCommand>,
     },
+    /// Check whether the exact merge-group tree already has a valid CI receipt.
+    Receipt {
+        #[command(subcommand)]
+        command: ReceiptCommand,
+    },
     /// Explain a shadow test action key.
     #[command(name = "test")]
     Test {
@@ -1391,6 +1396,44 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: RunnerCommand,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub(super) enum ReceiptCommand {
+    /// Look up a completed, unexpired receipt. Exit 0 to skip the suite,
+    /// exit 1 to run it, and exit 2 on lookup or policy errors.
+    Check(ReceiptCheckArgs),
+}
+
+#[derive(Debug, Args)]
+pub(super) struct ReceiptCheckArgs {
+    /// Exact tree SHA of the merge-group commit.
+    #[arg(long)]
+    pub(super) tree: String,
+    /// Required check name to reuse.
+    #[arg(long)]
+    pub(super) check: String,
+    /// Protected base branch whose policy is authoritative.
+    #[arg(long, default_value = "main")]
+    pub(super) base: String,
+    /// Base-owned receipt policy path.
+    #[arg(long, default_value = ".shipyard/receipt-policy.toml")]
+    pub(super) policy: String,
+    /// Repository slug. Defaults to the checkout's configured repository.
+    #[arg(long)]
+    pub(super) repo: Option<String>,
+    /// SHA-256 of the suite definition selected by the base policy.
+    #[arg(long)]
+    pub(super) suite_definition_sha256: String,
+    /// Digest of the runner image and compiler/toolchain closure.
+    #[arg(long)]
+    pub(super) toolchain_digest: String,
+    /// Runner architecture, such as `arm64`.
+    #[arg(long)]
+    pub(super) arch: String,
+    /// Allowlisted environment input, repeated as NAME=VALUE.
+    #[arg(long = "env")]
+    pub(super) env: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
