@@ -1366,7 +1366,14 @@ fn real_auth_transaction_publishes_the_atomic_generation_contract() {
         run_auth_transaction("#!/bin/sh\nprintf '{}\\n'\n");
     assert!(status.success());
     assert_installed_auth_generation(&wrapper, &binary, &helper);
-    assert!(temp.path().join("shipyard-ghapp").is_dir());
+    assert!(
+        temp.path()
+            .join(format!(
+                "shipyard-ghapp-{}",
+                nix::unistd::Uid::effective().as_raw()
+            ))
+            .is_dir()
+    );
 }
 
 #[cfg(target_os = "macos")]
