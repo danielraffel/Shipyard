@@ -5,7 +5,7 @@
 //! module records the work item's immutable input, lease, transitions, and
 //! outbox so a fresh supervisor can resume from the last committed head.
 
-#![allow(dead_code)]
+#![allow(dead_code, clippy::unnecessary_wraps, clippy::assigning_clones)]
 
 use std::fmt;
 use std::fs;
