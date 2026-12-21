@@ -590,6 +590,14 @@ fn ship_command_preflight_failure_happens_before_state_mutation() {
         Some(temp.path().join("global")),
         Some(temp.path().join("state")),
     );
+    let snapshot = temp.path().join("pr.json");
+    let head = git_capture(&["rev-parse", "HEAD"], &repo);
+    std::fs::write(
+        &snapshot,
+        serde_json::json!({"headRefName":"feature/test", "headRefOid":head,"baseRefName":"main"})
+            .to_string(),
+    )
+    .unwrap();
     let mut stdout = Vec::new();
 
     let error = ship_command(
@@ -605,7 +613,7 @@ fn ship_command_preflight_failure_happens_before_state_mutation() {
             merge_command: None,
             merge_result: Some(MergeResult::Success),
             gh_command: None,
-            pr_snapshot_file: None,
+            pr_snapshot_file: Some(snapshot),
             allow_unreachable_targets: false,
             allow_fleet_epoch_drift: false,
             skip_targets: Vec::new(),
@@ -773,7 +781,7 @@ exit 2
         next_steps: None,
     };
 
-    let context = super::resolve_pr_context(
+    let context = super::read_pr_context(
         &config,
         &args,
         &repo,
@@ -782,11 +790,9 @@ exit 2
             branch: "feature/test",
             head: &head,
         },
-        &"0".repeat(40),
-        None,
-        || panic!("an explicit PR already exists"),
     )
-    .expect("the exact live PR worktree remains supported");
+    .expect("exact live PR worktree")
+    .expect("explicit PR exists");
 
     assert_eq!(context.number, 7823);
     assert_eq!(context.base_branch, "main");
@@ -873,6 +879,7 @@ fn ship_command_without_pr_finds_existing_pr_after_preflight_and_push() {
     let repo = temp.path().join("repo");
     let remote = temp.path().join("remote.git");
     seed_repo_with_local_origin(&repo, &remote);
+    super::opt_in_target_tests::fake_pr_origin(&repo, &remote, &temp.path().join("ssh"));
     let gh = temp.path().join("gh");
     let gh_log = temp.path().join("gh.log");
     fake_gh(
@@ -1209,6 +1216,7 @@ fn ship_command_refuses_to_push_a_branch_another_session_has_claimed() {
         &format!(
             r#"
 echo "$@" >> "{}"
+if [ "$1 $2" = "pr list" ]; then echo '[]'; exit 0; fi
 case "$2" in
   repos/danielraffel/pulp/pulls\?state=open\&head=danielraffel:feature/test) echo 88; exit 0 ;;
 esac

@@ -63,7 +63,7 @@ impl Declarations {
     pub(super) fn eligible(
         &self,
         cwd: &Path,
-        base: &str,
+        comparison: &super::size::Comparison,
         diff: &str,
     ) -> Result<(BTreeMap<String, &str>, Vec<String>), String> {
         if let Some(reason) = &self.invalid {
@@ -113,7 +113,7 @@ impl Declarations {
                 && !(self.index_inputs.contains(&path)
                     && change.regular
                     && !change.added
-                    && only_adds_index_entries(cwd, base, &change.path))
+                    && only_adds_index_entries(cwd, comparison, &change.path))
             {
                 return Err("the branch changes a proof input".into());
             }
@@ -144,14 +144,14 @@ impl Declarations {
         }
         // A stack author can declare paths on their own branch. The reviewer
         // accepts declarations only on the repository's default branch.
-        if !is_default_branch(cwd, base) {
+        if !is_default_branch(cwd, &comparison.intended_base, &comparison.base_sha) {
             return Err("the base is not the verified default branch of origin".into());
         }
         // A declared file can be absent at HEAD, for example declared ahead of
         // the change that adds it, or present with another mode. Either way
         // only that entry is skipped and reported.
         let notes = self
-            .unusable_declared_files(cwd)
+            .unusable_declared_files(cwd, &comparison.head)
             .ok_or("could not read the declared paths at HEAD")?;
         // Only the reviewer can verify the required check and named step at
         // the remote PR head. The size guard also runs before the first push.
@@ -175,7 +175,7 @@ impl Declarations {
 
     /// A note for each declared file that is absent at HEAD or is not a
     /// non-executable regular file, or `None` when the tree cannot be read.
-    fn unusable_declared_files(&self, cwd: &Path) -> Option<Vec<String>> {
+    fn unusable_declared_files(&self, cwd: &Path, head: &str) -> Option<Vec<String>> {
         let files: Vec<_> = self.entries.iter().filter(|entry| !entry.dir).collect();
         if files.is_empty() {
             return Some(Vec::new());
@@ -186,7 +186,7 @@ impl Declarations {
                 "ls-tree",
                 "-z",
                 "--full-tree",
-                "HEAD",
+                head,
                 "--",
             ])
             .args(files.iter().map(|entry| &entry.path))
@@ -404,17 +404,12 @@ fn relative_to<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
 /// Whether the change to `path` between the merge base and HEAD only inserts
 /// new members into one JSON object, leaving every existing value unchanged.
 /// Anything unreadable, unparseable or otherwise different returns false.
-fn only_adds_index_entries(cwd: &Path, base: &str, path: &str) -> bool {
-    let Some(merge_base) = git_stdout(cwd, &["merge-base", &format!("origin/{base}"), "HEAD"])
-    else {
-        return false;
-    };
+fn only_adds_index_entries(cwd: &Path, comparison: &super::size::Comparison, path: &str) -> bool {
     let read = |commit: &str| {
         git_stdout(cwd, &["show", &format!("{commit}:{path}")])
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
     };
-    let commit = String::from_utf8_lossy(&merge_base).trim().to_owned();
-    match (read(&commit), read("HEAD")) {
+    match (read(&comparison.merge_base), read(&comparison.head)) {
         (Some(old), Some(new)) => adds_members_to_one_object(&old, &new) == Some(true),
         _ => false,
     }
@@ -525,22 +520,7 @@ fn changes(cwd: &Path, diff: &str) -> Option<Vec<Change>> {
     Some(changes)
 }
 
-fn is_default_branch(cwd: &Path, base: &str) -> bool {
-    let Ok(local) = git_supervised()
-        .args([
-            "rev-parse",
-            "--verify",
-            &format!("refs/remotes/origin/{base}^{{commit}}"),
-        ])
-        .current_dir(cwd)
-        .output()
-    else {
-        return false;
-    };
-    if !local.status.success() {
-        return false;
-    }
-    let oid = String::from_utf8_lossy(&local.stdout);
+fn is_default_branch(cwd: &Path, base: &str, oid: &str) -> bool {
     let symref = format!("ref: refs/heads/{base}\tHEAD");
     let tip = format!("{}\tHEAD", oid.trim_end());
     git_supervised()

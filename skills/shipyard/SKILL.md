@@ -7394,6 +7394,12 @@ Shipyard telemetry.
 
 ## Pull request size norm
 
+`shipyard ship` checks size before target preparation and claim fencing. It uses
+the existing PR's actual base, fetches missing refs and pins all reads to commits.
+Unavailable comparisons or identity drift refuse as `unverified-size`. JSON
+`needs-split` (exit 2) reports `changed_lines` and either `refusal_threshold` or
+`changed_files` plus `file_limit`; the line result wins when both limits trip.
+
 `shipyard pr` counts substantive changed lines against the base, excluding generated files, lockfiles, vendored paths, fixtures, and version files, plus any `[pr.size] exclude_globs` in `.shipyard/config.toml` (configured globs add to the built-in exclusions and never replace them). Over 400 counted lines it warns with the measured first-review HOLD rates and suggests a stack. Over 1,000 counted lines, or over the reviewer packet's 150 changed files, it refuses to open the pull request (exit 2) unless the repository is listed in `[pr.size] exempt_repositories`; a stack slice opened with `--stacked-on` names its parent's head branch as `--base`, so only the slice's own lines count against the same limit. Thresholds come from `[pr.size] warn_threshold` and `refuse_threshold` only; no flag or environment variable bypasses the refusal. The policy comes from the machine-global config and `.shipyard/config.toml` at `origin/<base>`; the branch's own copy and the local overlay are ignored (a differing `[pr.size]` prints a warning). `shipyard pr-size [--base <b>] [--stack-base <pr>]` runs the same check alone. A refusal after `--fold` puts the branch back at its pre-fold commit, and a diff that cannot be counted refuses rather than opening the pull request. The count and the active thresholds are printed in the pull request body. The guard also reports the lines it excludes under base-declared `[review] generated_paths`, which name one exact `path` or a whole `dir`; an index listed in `[review] generated_index_inputs` may gain new JSON entries without voiding them. See [Generated paths](../../docs/generated-paths.md) for the schema and voiding rules.
 
 The `Verify generated changelog` step of `Test macOS ARM64` checks a changed
