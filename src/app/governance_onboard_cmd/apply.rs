@@ -146,7 +146,12 @@ fn approval(
     let session = text(writer, "/session")?;
     let independent = head_approval::stamped_session(body).is_some_and(|stamp| {
         !stamp.eq_ignore_ascii_case(session)
-            && head_approval::glob_match("fleet-pass-reviewer-*", &stamp.to_ascii_lowercase())
+            && policy.stamp_sessions.as_ref().is_some_and(|patterns| {
+                let stamp = stamp.to_ascii_lowercase();
+                patterns
+                    .iter()
+                    .any(|pattern| head_approval::glob_match(&pattern.to_ascii_lowercase(), &stamp))
+            })
     });
     let agent = head_approval::stamped_agent(body);
     if !independent
@@ -195,9 +200,13 @@ fn tree(gh: &GovernanceGh, repo: &str, commit: &str) -> Result<BTreeMap<String, 
 }
 
 fn compare_rendered(expected: &[u8], actual: &[u8]) -> Result<()> {
-    (actual == expected)
-        .then_some(())
-        .ok_or_else(|| refuse("onboarding bytes differ from the rendering"))
+    (actual == expected).then_some(()).ok_or_else(|| {
+        refuse(&format!(
+            "onboarding bytes differ from the rendering (expected {} bytes, got {})",
+            expected.len(),
+            actual.len()
+        ))
+    })
 }
 
 fn check_content(
@@ -467,6 +476,14 @@ fn merge_variables(id: &str, evaluated: &str, expected: &str) -> Result<Value> {
     Ok(json!({"id": id, "head": expected}))
 }
 
+fn admission_ready(pr: &Value) -> bool {
+    pr["mergeable"] == true
+        && matches!(
+            pr["mergeable_state"].as_str(),
+            Some("clean" | "unstable" | "has_hooks")
+        )
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn run(
     gh: &GovernanceGh,
@@ -601,9 +618,7 @@ pub(super) fn run(
     let live = read_json(gh, &pr_path)?;
     let live_head = pr_head(&live, canonical_name, branch, &head_branch, base)?;
     let variables = merge_variables(text(&live, "/node_id")?, head, live_head)?;
-    let state = live["mergeable_state"].as_str();
-    let mergeable = matches!(state, Some("clean" | "unstable" | "has_hooks" | "blocked"));
-    if live["mergeable"] != true || !mergeable {
+    if !admission_ready(&live) {
         return Err(refuse("onboarding head is not mergeable"));
     }
     result["step"] = json!("green");
@@ -696,5 +711,34 @@ mod tests {
     fn a_single_changed_byte_is_refused() {
         assert!(compare_rendered(b"workflow\n", b"workflow\n").is_ok());
         assert!(compare_rendered(b"workflow\n", b"workflow ").is_err());
+    }
+
+    #[test]
+    fn approval_accepts_the_configured_custom_reviewer_session_glob() {
+        let policy = policy(
+            "[auto_merge]\nfleet_review_required=true\nreviewer_signers=['pulp-review']\nreviewer_stamp_sessions=['custom-reviewer-*']",
+        )
+        .unwrap();
+        let comment = verdict(1, "APPROVE", "pulp-review", "custom-reviewer-1", HEAD);
+        let writer = json!({"session": "steward"});
+        assert!(
+            approval(&policy, HEAD, &[], &[comment], &writer)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn blocked_mergeable_state_is_not_admission_ready() {
+        let blocked = json!({"mergeable": true, "mergeable_state": "blocked"});
+        let clean = json!({"mergeable": true, "mergeable_state": "clean"});
+        assert!(!admission_ready(&blocked));
+        assert!(admission_ready(&clean));
+    }
+
+    #[test]
+    fn pr_head_rejects_a_head_change_after_approval() {
+        assert!(merge_variables("PR_test", HEAD, HEAD).is_ok());
+        assert!(merge_variables("PR_test", HEAD, OTHER).is_err());
     }
 }
