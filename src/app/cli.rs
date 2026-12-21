@@ -223,6 +223,13 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: ReleaseBotCommand,
     },
+    /// Supervise durable agent work items.
+    #[command(name = "supervise")]
+    WorkSupervise {
+        /// Supervision subcommand.
+        #[command(subcommand)]
+        command: WorkSuperviseCommand,
+    },
     /// Show queue, active runs, and recent results.
     Status,
     /// Show last-good-SHA evidence per target.
@@ -2917,6 +2924,12 @@ pub(crate) struct PrWatchDigestArgs {
     /// Override the ledger path.
     #[arg(long = "state-file")]
     pub(crate) state_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum WorkSuperviseCommand {
+    /// Read-only list of durable work items and their next actions.
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
