@@ -204,6 +204,7 @@ pub(crate) fn claim_lines(body: &str) -> Vec<ClaimLine> {
         .into_iter()
         .filter_map(|act| match act {
             ClaimAct::Claim { owner, until, .. } => Some(ClaimLine { owner, until }),
+            ClaimAct::Pending { owner, until, .. } => Some(ClaimLine { owner, until }),
             ClaimAct::Release { .. } | ClaimAct::Take { .. } => None,
         })
         .collect()
@@ -244,6 +245,14 @@ pub(crate) enum ClaimAct {
         until: String,
         complete: bool,
     },
+    Pending {
+        owner: String,
+        head: String,
+        until: String,
+        reason: String,
+        gate: String,
+        complete: bool,
+    },
     /// `None`: a bare `repair-claim-released:`, which ends every earlier claim
     /// (as `repair_preclaim.py` reads it).
     Release {
@@ -269,8 +278,27 @@ pub(crate) fn claim_acts(body: &str) -> Vec<ClaimAct> {
         ))
         .expect("regex")
     });
+    static PENDING: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let pending = PENDING.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"^[ \t]*pending-head:[ \t]*(\S+)[ \t]+([0-9a-fA-F]{40})[ \t]+until[ \t]+",
+            r"(\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?Z)[ \t]+",
+            r"reason=(needs-host|needs-receipt)[ \t]+gate=(\S(?:.*\S)?)$"
+        ))
+        .expect("regex")
+    });
     body.lines()
         .filter_map(|line| {
+            if let Some(found) = pending.captures(line) {
+                return Some(ClaimAct::Pending {
+                    owner: found[1].to_owned(),
+                    head: found[2].to_owned(),
+                    until: found[3].to_owned(),
+                    reason: found[4].to_owned(),
+                    gate: found[5].to_owned(),
+                    complete: true,
+                });
+            }
             let found = re.captures(line)?;
             let group = |index: usize| found.get(index).map(|m| m.as_str().to_owned());
             if let (Some(owner), Some(until)) = (group(1), group(2)) {
@@ -299,6 +327,9 @@ pub(crate) fn claim_acts(body: &str) -> Vec<ClaimAct> {
 pub(crate) struct HeldClaim {
     pub(crate) owner: String,
     pub(crate) until: String,
+    pub(crate) pending_head: Option<String>,
+    pub(crate) pending_reason: Option<String>,
+    pub(crate) pending_gate: Option<String>,
     /// The comment that put the claim in this owner's hands.
     pub(crate) comment_id: u64,
     /// Whether the current holder posted a whole claim line with no trailing text.
@@ -440,6 +471,33 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
                         HeldClaim {
                             owner,
                             until,
+                            pending_head: None,
+                            pending_reason: None,
+                            pending_gate: None,
+                            comment_id: comment.id,
+                            direct: complete,
+                            claimed_at: comment.at.to_owned(),
+                            seq,
+                            identity: claim_identity(comment),
+                        },
+                    );
+                }
+                ClaimAct::Pending {
+                    owner,
+                    head,
+                    until,
+                    reason,
+                    gate,
+                    complete,
+                } => {
+                    held.insert(
+                        owner.clone(),
+                        HeldClaim {
+                            owner,
+                            until,
+                            pending_head: Some(head),
+                            pending_reason: Some(reason),
+                            pending_gate: Some(gate),
                             comment_id: comment.id,
                             direct: complete,
                             claimed_at: comment.at.to_owned(),
@@ -863,5 +921,41 @@ mod tests {
                 .identity
                 .is_some()
         );
+    }
+
+    #[test]
+    fn pending_head_parses_and_expires() {
+        let body = "pending-head: lane-a 0123456789abcdef0123456789abcdef01234567 until 2099-01-01T00:00Z reason=needs-host gate=macos host";
+        let acts = claim_acts(body);
+        assert_eq!(acts.len(), 1);
+        match &acts[0] {
+            ClaimAct::Pending {
+                owner,
+                head,
+                reason,
+                gate,
+                ..
+            } => {
+                assert_eq!(owner, "lane-a");
+                assert_eq!(head.len(), 40);
+                assert_eq!(reason, "needs-host");
+                assert_eq!(gate, "macos host");
+            }
+            _ => panic!("pending"),
+        }
+        assert!(
+            claim_acts(
+                "pending-head: lane-a badsha until 2099-01-01T00:00Z reason=needs-host gate=x"
+            )
+            .is_empty()
+        );
+        let comments = vec![ClaimComment {
+            id: 1,
+            at: "2026-01-01T00:00:00Z",
+            body: "pending-head: lane-a 0123456789abcdef0123456789abcdef01234567 until 2020-01-01T00:00Z reason=needs-host gate=x",
+            edited: false,
+            fleet_bot: true,
+        }];
+        assert!(held_claims(&comments)[0].live_at(Utc::now(), None) == false);
     }
 }

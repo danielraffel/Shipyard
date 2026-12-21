@@ -853,6 +853,16 @@ fn post_line(
     Ok((id, url))
 }
 
+/// Post a pending-head marker through the same ghapp comment path as claims.
+pub(crate) fn post_pending_line(
+    write: Write<'_>,
+    repo: &str,
+    pr: u64,
+    line: &str,
+) -> Result<(u64, String), TakeError> {
+    post_line(write, repo, pr, line)
+}
+
 /// Post `repair-claim: <owner> until <time>` on `repo#pr` and return the
 /// record that names it. Refused while another owner holds a live claim
 /// there: that is what `shipyard claim take` is for.

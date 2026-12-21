@@ -666,7 +666,9 @@ fn scan_comments(pr: &Value, head: &str) -> (Option<String>, Option<Claim>, Opti
                 && until.len() <= 64)
                 .then_some(Claim {
                     by: held.owner,
-                    until,
+                    until: held
+                        .pending_head
+                        .map_or(until.clone(), |head| format!("{until} pending-head={head}")),
                 })
         });
     (verdict, claim, last_comment_at)
@@ -767,6 +769,14 @@ pub(crate) fn summarize(
 
 /// The next step for the owner, in the register `pr_relay.py` established.
 pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
+    if let Some(claim) = &digest.claim {
+        if let Some((until, pending)) = claim.until.split_once(" pending-head=") {
+            return format!(
+                "waiting for capacity: pending head {pending} is owned by {} (until {until}); fetch it when capacity is available",
+                claim.by
+            );
+        }
+    }
     if digest.state == "MERGED" {
         return "merged; drop it from your waits and move to your next item".to_owned();
     }
