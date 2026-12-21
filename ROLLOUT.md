@@ -1,6 +1,6 @@
 # Merge carry rollout
 
-Shipyard#2512 is approved by the owner in the issue discussion. This lane adds `[auto_merge] merge_carry`, enabled by default for Shipyard's managed review repositories. The review-verdict evaluator carries only an APPROVE, never a HOLD, when the reviewed head is an ancestor, the first-parent merge chain is clean, merged-tree invariants pass, and the byte-exact PR diff has the same SHA-256 digest. The carry receipt records both heads and the digest.
+Shipyard issue #2512 is approved by the owner in the issue discussion. This lane adds `[auto_merge] merge_carry`, enabled by default for Shipyard's managed review repositories. The review-verdict evaluator carries only an APPROVE, never a HOLD, when the reviewed head is an ancestor, the first-parent merge chain is clean, merged-tree invariants pass, and the byte-exact PR diff has the same SHA-256 digest. The carry receipt records both heads and the digest.
 
 Enable the setting on the protected default branch, then let the normal standing reviewer and steward pick up new exact heads:
 

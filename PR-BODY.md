@@ -1,6 +1,6 @@
 ## Problem
 
-A PR that merges `main` without changing its own diff currently restarts exact-head review. Shipyard#2512, with owner approval recorded in the issue, asks to carry the APPROVE in that case. Decision (2) in Shipyard#838 authorizes the server-side carry; Shipyard#2500 merged-tree invariants remain required.
+A PR that merges `main` without changing its own diff currently restarts exact-head review. Shipyard issue #2512, with owner approval recorded in the issue, asks to carry the APPROVE in that case. Decision (2) in Shipyard issue #838 authorizes the server-side carry; Shipyard issue #2500 merged-tree invariants remain required.
 
 ## Change
 
@@ -11,7 +11,7 @@ A PR that merges `main` without changing its own diff currently restarts exact-h
 - Include both heads and `diff_sha256` in the carry receipt for auditability.
 - Add unit and temp-git integration coverage, including a modified-head refusal and disabled carry control.
 
-Predicted gain: Vellum open-to-merged median 5.16h -> under 2.5h, as measured in Shipyard#2512.
+Predicted gain: Vellum open-to-merged median 5.16h -> under 2.5h, as measured in Shipyard issue #2512.
 
 ## Validation
 
