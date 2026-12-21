@@ -33,6 +33,30 @@ use super::{
 /// the expression names the cause on stderr and the step fails closed.
 pub(super) const REMOTE_PYTHON: &str = r#""$(for shipyard_python_candidate in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do if test -x "$shipyard_python_candidate" && "$shipyard_python_candidate" -I -c '' >/dev/null 2>&1; then /usr/bin/printf '%s' "$shipyard_python_candidate"; exit 0; fi; done; /usr/bin/printf '%s\n' 'shipyard fleet: no runnable python3 (an Xcode license shim at /usr/bin/python3 exits 69 until sudo xcodebuild -license accept)' >&2; exit 1)""#;
 
+// ghapp v0.525.0 uses a fixed private parent under TMPDIR. The shared /tmp
+// fallback can already belong to a different user on a multi-user Mac.
+const FLEET_USER_TMPDIR: &str = r#"if [ "$(/usr/bin/uname -s)" = Darwin ]; then
+  if ! TMPDIR="$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)" ||
+     [ "${TMPDIR#/}" = "$TMPDIR" ] || [ -L "${TMPDIR%/}" ] ||
+     [ ! -d "$TMPDIR" ] || [ ! -O "$TMPDIR" ] || [ ! -w "$TMPDIR" ] ||
+     [ "$(/usr/bin/stat -f '%Lp' "$TMPDIR")" != 700 ]; then
+    /usr/bin/printf '%s\n' 'shipyard fleet: macOS did not provide a private writable user temporary directory' >&2
+    exit 1
+  fi
+  export TMPDIR
+fi"#;
+
+const REMOTE_UPDATE_CLEANUP: &str = r#"installer='' staging_dir=''
+fleet_update_cleanup() {
+  local status=$?
+  if [ "$status" -ne 0 ]; then
+    /usr/bin/printf 'shipyard fleet: failed while %s\n' "$fleet_step" >&2
+  fi
+  if [ -n "$installer" ]; then /bin/rm -f "$installer"; fi
+  if [ -n "$staging_dir" ]; then /bin/rm -rf "$staging_dir"; fi
+}
+trap fleet_update_cleanup EXIT"#;
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn remote_update_command(
     binary: &Path,
@@ -122,17 +146,25 @@ pub(super) fn remote_update_command(
     };
     let auth_header_setup = github_api_auth_header_setup();
     let script = format!(
-        "set -euo pipefail\n{}\n{}\n{}\n\
+        "set -euo pipefail\nfleet_step='selecting a temporary directory'\n\
+         {REMOTE_UPDATE_CLEANUP}\n{FLEET_USER_TMPDIR}\n\
+         fleet_step='checking installed binaries'\n{}\n\
+         fleet_step='checking installed auth support'\n{}\n{}\n\
+         fleet_step='reading daemon status before update'\n\
          before_status=\"$({} --mode {} --global-dir {} --state-dir {} --json daemon status | /usr/bin/tr -d '\\n')\"\n\
+         fleet_step='creating the release staging directory'\n\
          installer=\"$(/usr/bin/mktemp)\"; staging_dir=\"$(/usr/bin/mktemp -d)\"\n\
-         trap '/bin/rm -f \"$installer\"; /bin/rm -rf \"$staging_dir\"' EXIT\n\
+         fleet_step='resolving release download credentials'\n\
          token=\"$({})\"\n\
          {}\n\
+         fleet_step='downloading and checking the release installer'\n\
          /usr/bin/curl -fsSL --output \"$installer\" {}\n\
          test \"$(/usr/bin/shasum -a 256 \"$installer\" | /usr/bin/awk '{{print $1}}')\" = {}\n\
+         fleet_step='downloading and checking the release asset'\n\
          release_asset=\"$staging_dir/release-asset\"\n\
          /usr/bin/curl -fsSL -H \"@$auth_header\" -H 'Accept: application/octet-stream' --output \"$release_asset\" {}\n\
          release_asset_sha256=\"$(/usr/bin/shasum -a 256 \"$release_asset\" | /usr/bin/awk '{{print $1}}')\"; test \"$release_asset_sha256\" = {}\n\
+         fleet_step='downloading and checking auth support'\n\
          auth_helper_source=\"$staging_dir/shipyard-github-app-token\"; auth_wrapper_source=\"$staging_dir/ghapp\"; auth_close_guard_source=\"$staging_dir/pr-close-guard\"\n\
          /usr/bin/curl -fsSL -H \"@$auth_header\" --output \"$auth_helper_source\" {}\n\
          /usr/bin/curl -fsSL -H \"@$auth_header\" --output \"$auth_wrapper_source\" {}\n\
@@ -140,12 +172,16 @@ pub(super) fn remote_update_command(
          test \"$(/usr/bin/shasum -a 256 \"$auth_helper_source\" | /usr/bin/awk '{{print $1}}')\" = {}\n\
          test \"$(/usr/bin/shasum -a 256 \"$auth_wrapper_source\" | /usr/bin/awk '{{print $1}}')\" = {}\n\
          test \"$(/usr/bin/shasum -a 256 \"$auth_close_guard_source\" | /usr/bin/awk '{{print $1}}')\" = {}\n\
+         fleet_step='checking the staged release'\n\
          curl_shim=\"$staging_dir/curl-exact-asset\"; /usr/bin/printf '%s\\n' {} > \"$curl_shim\"; /bin/chmod 700 \"$curl_shim\"\n\
          SHIPYARD_NO_ADHOC_FALLBACK=1 SHIPYARD_FLEET_ASSET_PATH=\"$release_asset\" SHIPYARD_GITHUB_TOKEN=\"$token\" SHIPYARD_VERSION={} SHIPYARD_INSTALL_DIR=\"$staging_dir\" SHIPYARD_CURL_BIN=\"$curl_shim\" /bin/bash \"$installer\" >/dev/null\n\
          staged_binary=\"$staging_dir/shipyard\"; test \"$(\"$staged_binary\" --version)\" = {}\n\
          \"$staged_binary\" --mode {} --global-dir {} --state-dir {} update --to {} --check --unattended-fleet >/dev/null\n\
-         {}\nunset token\n{}\n{}\n{}\n\
+         fleet_step='installing and activating the release'\n\
+         {}\nunset token\n\
+         fleet_step='checking the installed release and auth generation'\n{}\n{}\n{}\n\
          {} --mode {} --global-dir {} --state-dir {} update --to {} --check --unattended-fleet >/dev/null\n\
+         fleet_step='checking the refreshed daemon'\n\
          after_status=\"$({} --mode {} --global-dir {} --state-dir {} --json daemon status | /usr/bin/tr -d '\\n')\"\n{}\n\
          printf '%s%s\\n' {} \"$before_primary_sha256\"; printf '%s%s\\n' {} \"$before_primary_version\"\n\
          printf '%s%s\\n' {} \"$before_companion_sha256\"; printf '%s%s\\n' {} \"$before_companion_version\"\n\
@@ -725,7 +761,7 @@ pub(super) fn local_update_command(plan: &HostUpdatePlan) -> String {
         false,
     );
     format!(
-        "set -euo pipefail; {}; staging_dir=\"$(/usr/bin/mktemp -d)\"; installer=\"$staging_dir/install.sh\"; release_asset=\"$staging_dir/release-asset\"; auth_helper_source=\"$staging_dir/shipyard-github-app-token\"; auth_wrapper_source=\"$staging_dir/ghapp\"; auth_close_guard_source=\"$staging_dir/pr-close-guard\"; curl_shim=\"$staging_dir/curl-exact-asset\"; trap '/bin/rm -rf \"$staging_dir\"' EXIT; token=\"$({})\"; {}; /usr/bin/curl -fsSL --output \"$installer\" {}; test \"$(/usr/bin/shasum -a 256 \"$installer\" | /usr/bin/awk '{{print $1}}')\" = {}; /usr/bin/curl -fsSL -H \"@$auth_header\" -H 'Accept: application/octet-stream' --output \"$release_asset\" {}; test \"$(/usr/bin/shasum -a 256 \"$release_asset\" | /usr/bin/awk '{{print $1}}')\" = {}; /usr/bin/curl -fsSL -H \"@$auth_header\" --output \"$auth_helper_source\" {}; /usr/bin/curl -fsSL -H \"@$auth_header\" --output \"$auth_wrapper_source\" {}; /usr/bin/curl -fsSL -H \"@$auth_header\" --output \"$auth_close_guard_source\" {}; unset token; test \"$(/usr/bin/shasum -a 256 \"$auth_helper_source\" | /usr/bin/awk '{{print $1}}')\" = {}; test \"$(/usr/bin/shasum -a 256 \"$auth_wrapper_source\" | /usr/bin/awk '{{print $1}}')\" = {}; test \"$(/usr/bin/shasum -a 256 \"$auth_close_guard_source\" | /usr/bin/awk '{{print $1}}')\" = {}; /usr/bin/printf '%s\\n' {} > \"$curl_shim\"; /bin/chmod 700 \"$curl_shim\"; {}",
+        "set -euo pipefail\n{FLEET_USER_TMPDIR}\n{}; staging_dir=\"$(/usr/bin/mktemp -d)\"; installer=\"$staging_dir/install.sh\"; release_asset=\"$staging_dir/release-asset\"; auth_helper_source=\"$staging_dir/shipyard-github-app-token\"; auth_wrapper_source=\"$staging_dir/ghapp\"; auth_close_guard_source=\"$staging_dir/pr-close-guard\"; curl_shim=\"$staging_dir/curl-exact-asset\"; trap '/bin/rm -rf \"$staging_dir\"' EXIT; token=\"$({})\"; {}; /usr/bin/curl -fsSL --output \"$installer\" {}; test \"$(/usr/bin/shasum -a 256 \"$installer\" | /usr/bin/awk '{{print $1}}')\" = {}; /usr/bin/curl -fsSL -H \"@$auth_header\" -H 'Accept: application/octet-stream' --output \"$release_asset\" {}; test \"$(/usr/bin/shasum -a 256 \"$release_asset\" | /usr/bin/awk '{{print $1}}')\" = {}; /usr/bin/curl -fsSL -H \"@$auth_header\" --output \"$auth_helper_source\" {}; /usr/bin/curl -fsSL -H \"@$auth_header\" --output \"$auth_wrapper_source\" {}; /usr/bin/curl -fsSL -H \"@$auth_header\" --output \"$auth_close_guard_source\" {}; unset token; test \"$(/usr/bin/shasum -a 256 \"$auth_helper_source\" | /usr/bin/awk '{{print $1}}')\" = {}; test \"$(/usr/bin/shasum -a 256 \"$auth_wrapper_source\" | /usr/bin/awk '{{print $1}}')\" = {}; test \"$(/usr/bin/shasum -a 256 \"$auth_close_guard_source\" | /usr/bin/awk '{{print $1}}')\" = {}; /usr/bin/printf '%s\\n' {} > \"$curl_shim\"; /bin/chmod 700 \"$curl_shim\"; {}",
         auth_contract,
         auth_token_command,
         auth_header_setup,
