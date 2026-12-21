@@ -1,12 +1,9 @@
 //! Onboarding CLI argument and configuration checks.
 #![cfg(unix)]
-
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
-
 const TEST_COMMIT: &str = "abcdef0123456789abcdef0123456789abcdef01";
-
 fn logging_gh(dir: &Path, name: &str, log: &Path) {
     let path = dir.join(name);
     std::fs::write(
@@ -19,7 +16,6 @@ fn logging_gh(dir: &Path, name: &str, log: &Path) {
     .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
-
 fn onboard(root: &Path, extra: &[&str]) -> std::process::Output {
     let bin = root.join("bin");
     let mut gh_binary = vec![
@@ -29,7 +25,6 @@ fn onboard(root: &Path, extra: &[&str]) -> std::process::Output {
     gh_binary.extend(extra.iter().map(|arg| (*arg).to_owned()));
     onboard_with_args(root, &gh_binary)
 }
-
 fn onboard_with_args(root: &Path, extra: &[String]) -> std::process::Output {
     let bin = root.join("bin");
     Command::new(env!("CARGO_BIN_EXE_shipyard"))
@@ -45,7 +40,6 @@ fn onboard_with_args(root: &Path, extra: &[String]) -> std::process::Output {
         .output()
         .expect("run isolated CLI")
 }
-
 #[test]
 fn apply_requires_an_explicit_supported_stop_before_starting_gh() {
     let temp = tempfile::tempdir().unwrap();
@@ -57,7 +51,6 @@ fn apply_requires_an_explicit_supported_stop_before_starting_gh() {
     for name in ["gh", "ghapp", "ghread"] {
         logging_gh(&bin, name, &log);
     }
-
     let output = onboard(root, &["--apply"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(
@@ -69,7 +62,6 @@ fn apply_requires_an_explicit_supported_stop_before_starting_gh() {
         "gh was started: {}",
         std::fs::read_to_string(&log).unwrap_or_default()
     );
-
     // Control: without --apply the same setup does reach the fake CLI.
     let output = onboard(root, &[]);
     assert_ne!(
@@ -79,7 +71,6 @@ fn apply_requires_an_explicit_supported_stop_before_starting_gh() {
     );
     assert!(log.exists(), "control: the plan reads through the fake CLI");
 }
-
 #[test]
 fn an_unreadable_config_fails_instead_of_falling_back_to_ambient_gh() {
     let temp = tempfile::tempdir().unwrap();
@@ -97,7 +88,6 @@ fn an_unreadable_config_fails_instead_of_falling_back_to_ambient_gh() {
     for name in ["gh", "ghapp", "ghread"] {
         logging_gh(&bin, name, &log);
     }
-
     // No --gh-binary: the identity must come from the config, and a config
     // that cannot be read must stop the plan before any CLI is started.
     let output = onboard_with_args(root, &[]);
@@ -111,7 +101,6 @@ fn an_unreadable_config_fails_instead_of_falling_back_to_ambient_gh() {
         "a gh-compatible CLI was started: {}",
         std::fs::read_to_string(&log).unwrap_or_default()
     );
-
     // Control: an explicit --gh-binary does not need the config.
     let output = onboard(root, &[]);
     assert_ne!(
@@ -121,7 +110,6 @@ fn an_unreadable_config_fails_instead_of_falling_back_to_ambient_gh() {
     );
     assert!(log.exists(), "control: --gh-binary reaches the fake CLI");
 }
-
 #[test]
 fn an_unreadable_local_overlay_fails_instead_of_falling_back_to_ambient_gh() {
     let temp = tempfile::tempdir().unwrap();
@@ -138,7 +126,6 @@ fn an_unreadable_local_overlay_fails_instead_of_falling_back_to_ambient_gh() {
     for name in ["gh", "ghapp", "ghread"] {
         logging_gh(&bin, name, &log);
     }
-
     // The malformed local overlay must stop the plan before any CLI runs.
     let output = onboard_with_args(root, &[]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -151,7 +138,6 @@ fn an_unreadable_local_overlay_fails_instead_of_falling_back_to_ambient_gh() {
         "a gh-compatible CLI was started: {}",
         std::fs::read_to_string(&log).unwrap_or_default()
     );
-
     // Control: an explicit --gh-binary bypasses config loading by design.
     let output = onboard(root, &[]);
     assert_ne!(
@@ -161,7 +147,6 @@ fn an_unreadable_local_overlay_fails_instead_of_falling_back_to_ambient_gh() {
     );
     assert!(log.exists(), "control: --gh-binary reaches the fake CLI");
 }
-
 #[test]
 fn apply_reaches_approval_check_and_merge_with_a_fake_github() {
     let temp = tempfile::tempdir().unwrap();
@@ -224,7 +209,7 @@ elif "/contents/.shipyard/config.toml" in path: sys.stdout.write(data["base"])
 elif "/contents/" in path: print("gh: Not Found (HTTP 404)", file=sys.stderr); sys.exit(1)
 elif "/pulls?state=open" in path: print('[]')
 elif path.endswith("/pulls/1"):
-    print(json.dumps({"state":"open","draft":False,"head":{"repo":{"full_name":"danielraffel/spectr"},"ref":"fleet/onboard-0.531.0","sha":"abcdef0123456789abcdef0123456789abcdef01"},"base":{"repo":{"full_name":"danielraffel/spectr"},"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":{"type":"Bot","login":"app/shipyard-local"},"auto_merge":None,"labels":[],"node_id":"PR_test","mergeable":True,"mergeable_state":"clean"}))
+    print(json.dumps({"state":"open","draft":False,"head":{"repo":{"full_name":"danielraffel/spectr"},"ref":"fleet/onboard-" + os.environ["SHIPYARD_VERSION"] + "","sha":"abcdef0123456789abcdef0123456789abcdef01"},"base":{"repo":{"full_name":"danielraffel/spectr"},"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":{"type":"Bot","login":"app/shipyard-local"},"auto_merge":None,"labels":[],"node_id":"PR_test","mergeable":True,"mergeable_state":"clean"}))
 elif "/reviews" in path: print('[]')
 elif "/issues/1/comments" in path: print(json.dumps([{"id":1,"user":{"login":"shipyard-local","type":"Bot"},"author_association":"CONTRIBUTOR","body":"reviewer: pulp-review\n<!-- session: host/custom-reviewer-1 -->\nverdict: APPROVE head:abcdef0123456789abcdef0123456789abcdef01","state":"","commit_id":"","updated_at":"2026-12-21T12:49:31Z","created_at":"2026-12-21T12:49:31Z"}]))
 elif "/git/commits/abcdef" in path: print(json.dumps({"parents":[{"sha":"0123456789abcdef0123456789abcdef01234567"}]}))
@@ -261,6 +246,7 @@ else: print('{}')
         .env("HOME", root)
         .env("SHIPYARD_FAKE_FIXTURE", &fixture)
         .env("SHIPYARD_FAKE_LOG", &log)
+        .env("SHIPYARD_VERSION", env!("CARGO_PKG_VERSION"))
         .env("CODEX_COMPANION_SESSION_ID", "steward")
         .output()
         .unwrap();

@@ -1,10 +1,3 @@
-use std::collections::BTreeMap;
-use std::thread;
-use std::time::{Duration, Instant};
-
-use base64::{Engine, engine::general_purpose::STANDARD};
-use serde_json::{Value, json};
-
 use crate::governance::GovernanceGh;
 use crate::governance_audit::GithubReader;
 use crate::governance_onboard::{
@@ -18,7 +11,11 @@ use crate::required_check_policy::{
     classic_required_checks, encode_path_segment, evaluated_required_checks,
     normalize_required_checks,
 };
-
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::thread;
+use std::time::{Duration, Instant};
 const LABEL: &str = "fleet:onboarding";
 const TITLE: &str = "Install Shipyard review workflows";
 const COMMIT: &str =
@@ -26,11 +23,9 @@ const COMMIT: &str =
 const MERGE: &str = "mutation($id:ID!,$head:GitObjectID!){mergePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head,mergeMethod:MERGE}){pullRequest{number merged mergeCommit{oid}}}}";
 type Result<T> = std::result::Result<T, OnboardError>;
 type Files = BTreeMap<String, String>;
-
 fn refuse(message: &str) -> OnboardError {
     OnboardError::Refused(message.to_owned())
 }
-
 fn text<'a>(record: &'a Value, key: &str) -> Result<&'a str> {
     record
         .pointer(key)
@@ -38,7 +33,6 @@ fn text<'a>(record: &'a Value, key: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| OnboardError::Unreadable(format!("missing {key} in GitHub response")))
 }
-
 fn oid<'a>(record: &'a Value, key: &str) -> Result<&'a str> {
     let value = text(record, key)?;
     if head_approval::is_api_sha(value) {
@@ -49,25 +43,20 @@ fn oid<'a>(record: &'a Value, key: &str) -> Result<&'a str> {
         )))
     }
 }
-
 fn write(gh: &GovernanceGh, path: &str, body: &Value) -> Result<Value> {
     gh.onboard_write(path, body)
         .map_err(OnboardError::Unreadable)
 }
-
 fn optional(gh: &GovernanceGh, path: &str) -> Result<Option<Value>> {
     gh.get_json(path).map_err(OnboardError::Unreadable)
 }
-
 fn raw(gh: &GovernanceGh, path: &str) -> Result<Option<String>> {
     gh.get_raw(path).map_err(OnboardError::Unreadable)
 }
-
 struct Render {
     files: Files,
     body: String,
 }
-
 fn render(
     gh: &GovernanceGh,
     request: &OnboardRequest,
@@ -92,7 +81,6 @@ fn render(
     );
     Ok(Render { files, body })
 }
-
 fn policy(config: &str) -> Result<ApprovalPolicy> {
     let table = config
         .parse::<toml::Table>()
@@ -116,7 +104,6 @@ fn policy(config: &str) -> Result<ApprovalPolicy> {
     policy.human_reviewer_logins.clear();
     Ok(policy)
 }
-
 fn approval(
     policy: &ApprovalPolicy,
     head: &str,
@@ -162,7 +149,6 @@ fn approval(
     }
     Ok(Some(approval))
 }
-
 fn records(gh: &GovernanceGh, repo: &str, number: u64, reviews: bool) -> Result<Vec<Value>> {
     let path = if reviews {
         format!("pulls/{number}/reviews")
@@ -177,7 +163,6 @@ fn records(gh: &GovernanceGh, repo: &str, number: u64, reviews: bool) -> Result<
         "at": row[if reviews { "submitted_at" } else { "created_at" }],
     })).collect())
 }
-
 fn tree(gh: &GovernanceGh, repo: &str, commit: &str) -> Result<BTreeMap<String, (String, String)>> {
     let response = read_json(gh, &format!("{repo}/git/trees/{commit}?recursive=1"))?;
     if response["truncated"].as_bool() != Some(false) {
@@ -198,17 +183,11 @@ fn tree(gh: &GovernanceGh, repo: &str, commit: &str) -> Result<BTreeMap<String, 
     }
     Ok(entries)
 }
-
 fn compare_rendered(expected: &[u8], actual: &[u8]) -> Result<()> {
-    (actual == expected).then_some(()).ok_or_else(|| {
-        refuse(&format!(
-            "onboarding bytes differ from the rendering (expected {} bytes, got {})",
-            expected.len(),
-            actual.len()
-        ))
-    })
+    (actual == expected)
+        .then_some(())
+        .ok_or_else(|| refuse("onboarding bytes differ from the rendering"))
 }
-
 fn check_content(
     gh: &GovernanceGh,
     repo: &str,
@@ -233,7 +212,6 @@ fn check_content(
         .cloned()
         .collect();
     validate_path_allowlist(&paths).map_err(OnboardError::Refused)?;
-
     for (path, expected) in files {
         let (mode, sha) = after
             .get(path)
@@ -253,7 +231,6 @@ fn check_content(
     }
     Ok(())
 }
-
 fn required(gh: &GovernanceGh, repo: &str, branch: &str) -> Result<Vec<RequiredCheck>> {
     let branch = encode_path_segment(branch);
     let rules = read_all_pages(gh, &format!("{repo}/rules/branches/{branch}?"))?;
@@ -278,11 +255,9 @@ fn required(gh: &GovernanceGh, repo: &str, branch: &str) -> Result<Vec<RequiredC
     }
     Ok(normalize_required_checks(checks))
 }
-
 fn unproducible(workflow_missing: bool, own_errors: bool, blocked_by_policy: bool) -> bool {
     workflow_missing || own_errors || blocked_by_policy
 }
-
 fn own_workflow_errors(gh: &GovernanceGh, repo: &str, branch: &str) -> Result<bool> {
     let branch = encode_path_segment(branch);
     let answer = read_json(
@@ -299,7 +274,6 @@ fn own_workflow_errors(gh: &GovernanceGh, repo: &str, branch: &str) -> Result<bo
             run["event"] == "pull_request_target" && run["conclusion"] == "startup_failure"
         }))
 }
-
 fn bootstrap_checks(
     gh: &GovernanceGh,
     repo: &str,
@@ -332,7 +306,6 @@ fn bootstrap_checks(
     });
     Ok(checks)
 }
-
 fn check_green(
     gh: &GovernanceGh,
     repo: &str,
@@ -381,7 +354,6 @@ fn check_green(
     }
     Ok(())
 }
-
 fn create_pr(
     gh: &GovernanceGh,
     repo: &str,
@@ -435,7 +407,6 @@ fn create_pr(
         .as_u64()
         .ok_or_else(|| refuse("missing onboarding PR number"))
 }
-
 fn pr_head<'a>(
     pr: &'a Value,
     repo: &str,
@@ -468,14 +439,12 @@ fn pr_head<'a>(
     }
     oid(pr, "/head/sha")
 }
-
 fn merge_variables(id: &str, evaluated: &str, expected: &str) -> Result<Value> {
     if evaluated != expected || !head_approval::is_api_sha(expected) {
         return Err(refuse("merge head differs from the evaluated head"));
     }
     Ok(json!({"id": id, "head": expected}))
 }
-
 fn admission_ready(pr: &Value) -> bool {
     pr["mergeable"] == true
         && matches!(
@@ -483,7 +452,6 @@ fn admission_ready(pr: &Value) -> bool {
             Some("clean" | "unstable" | "has_hooks")
         )
 }
-
 #[allow(clippy::too_many_lines)]
 pub(super) fn run(
     gh: &GovernanceGh,
@@ -531,7 +499,6 @@ pub(super) fn run(
     if stop == "preflight" {
         return Ok(result);
     }
-
     let writer = Value::Object(head_approval::writer_identity());
     if text(&writer, "/session")? == "unattributed" {
         return Err(refuse("an identified steward session is required"));
@@ -575,7 +542,6 @@ pub(super) fn run(
     if stop == "pr" {
         return Ok(result);
     }
-
     let approvals = || {
         approval(
             &policy,
@@ -608,7 +574,6 @@ pub(super) fn run(
     if stop == "approved" {
         return Ok(result);
     }
-
     if text(&read_json(gh, &repo)?, "/default_branch")? != branch {
         return Err(refuse("default branch changed during onboarding"));
     }
@@ -625,7 +590,6 @@ pub(super) fn run(
     if stop == "green" {
         return Ok(result);
     }
-
     let final_approval =
         approvals()?.ok_or_else(|| refuse("onboarding approval no longer counts"))?;
     let answer = write(
@@ -642,14 +606,11 @@ pub(super) fn run(
     result["merge_commit"] = json!(oid(merged, "/mergeCommit/oid")?);
     Ok(result)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
     const OTHER: &str = "abcdef0123456789abcdef0123456789abcdef01";
-
     fn verdict(id: u64, kind: &str, signer: &str, session: &str, head: &str) -> Value {
         json!({
             "id": id, "login": "shipyard-local[bot]", "type": "Bot", "association": "CONTRIBUTOR",
@@ -657,7 +618,6 @@ mod tests {
             "body": format!("reviewer: {signer}\n<!-- session: reviewer-host/{session} -->\nverdict: {kind} head:{head}"),
         })
     }
-
     #[test]
     fn rejects_hold_wrong_signer_wrong_session_wrong_head_and_self_approval() {
         let policy = policy("[auto_merge]\nfleet_review_required=true\nreviewer_signers=['pulp-review']\nreviewer_stamp_sessions=['fleet-pass-reviewer-allowed-*']").unwrap();
@@ -681,7 +641,6 @@ mod tests {
         );
         assert!(approval(&policy, HEAD, &[], &[pass], &json!({"session":session})).is_err());
     }
-
     #[test]
     fn bootstrap_requires_positive_evidence() {
         let observed = [
@@ -696,7 +655,6 @@ mod tests {
             "healthy, absent, own errors, policy blocked"
         );
     }
-
     #[test]
     fn only_the_evaluated_head_can_be_sent() {
         assert_eq!(
@@ -706,13 +664,11 @@ mod tests {
         assert!(merge_variables("PR_test", HEAD, OTHER).is_err());
         assert!(MERGE.contains("expectedHeadOid:$head"));
     }
-
     #[test]
     fn a_single_changed_byte_is_refused() {
         assert!(compare_rendered(b"workflow\n", b"workflow\n").is_ok());
         assert!(compare_rendered(b"workflow\n", b"workflow ").is_err());
     }
-
     #[test]
     fn approval_accepts_the_configured_custom_reviewer_session_glob() {
         let policy = policy(
@@ -727,7 +683,6 @@ mod tests {
                 .is_some()
         );
     }
-
     #[test]
     fn blocked_mergeable_state_is_not_admission_ready() {
         let blocked = json!({"mergeable": true, "mergeable_state": "blocked"});
@@ -735,7 +690,6 @@ mod tests {
         assert!(!admission_ready(&blocked));
         assert!(admission_ready(&clean));
     }
-
     #[test]
     fn pr_head_rejects_a_head_change_after_approval() {
         assert!(merge_variables("PR_test", HEAD, HEAD).is_ok());

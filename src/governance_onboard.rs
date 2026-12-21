@@ -671,28 +671,27 @@ pub(crate) fn render_files(
     let existing_config = reader
         .get_raw(&config_path)
         .map_err(OnboardError::Unreadable)?;
-
-    let mut gate_scripts_present = false;
-    for path in gate_script_paths(existing_config.as_deref()) {
-        let path = format!("repos/{repo}/contents/{path}?ref={reference}");
-        if reader
-            .get_raw(&path)
-            .map_err(OnboardError::Unreadable)?
-            .is_some()
-        {
-            gate_scripts_present = true;
-            break;
-        }
-    }
-
-    let review = render_review_verdict(pin);
-    let config = render_config(
-        existing_config.as_deref(),
-        &request.reviewer_signers,
-        &request.stamp_sessions,
-        gate_scripts_present,
-    )?;
-    Ok((review, config))
+    let gate_scripts_present = gate_script_paths(existing_config.as_deref())
+        .into_iter()
+        .map(|path| {
+            let path = format!("repos/{repo}/contents/{path}?ref={reference}");
+            Ok(reader
+                .get_raw(&path)
+                .map_err(OnboardError::Unreadable)?
+                .is_some())
+        })
+        .collect::<Result<Vec<_>, OnboardError>>()?
+        .into_iter()
+        .any(|present| present);
+    Ok((
+        render_review_verdict(pin),
+        render_config(
+            existing_config.as_deref(),
+            &request.reviewer_signers,
+            &request.stamp_sessions,
+            gate_scripts_present,
+        )?,
+    ))
 }
 
 /// Build the read-only onboarding plan. Only GET requests are made, and the
