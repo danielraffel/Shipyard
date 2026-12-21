@@ -9,7 +9,7 @@ The first slice monitors these PR-level states emitted by each steward report:
 
 | State | Default budget | Next action |
 |---|---:|---|
-| `repaired_no_verdict` | 45 minutes | re-request review on the exact head |
+| `awaiting_verdict` | 45 minutes | obtain a verdict on the exact head |
 | `approved_green_not_enqueued` | one steward pass (5 minutes default) | run the next steward admission pass |
 | `merge_group_runner_stalled` | 30 minutes (p90 placeholder) | inspect runner and capacity evidence |
 
@@ -25,7 +25,7 @@ globally or per repository:
 
 ```toml
 [flow_monitor]
-repaired_no_verdict_secs = 2700
+awaiting_verdict_secs = 2700
 approved_green_not_enqueued_secs = 300
 
 [flow_monitor.repo."OWNER/REPO"]

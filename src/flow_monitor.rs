@@ -13,7 +13,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const REPAIRED_NO_VERDICT: &str = "repaired_no_verdict";
+const AWAITING_VERDICT: &str = "awaiting_verdict";
 const APPROVED_NOT_ENQUEUED: &str = "approved_green_not_enqueued";
 const MERGE_GROUP_STALLED: &str = "merge_group_runner_stalled";
 
@@ -65,7 +65,7 @@ fn budget_seconds(config: &toml::Table, repo: &str, state: &str) -> i64 {
         .and_then(|t| t.get(repo))
         .and_then(toml::Value::as_table);
     let (key, default) = match state {
-        REPAIRED_NO_VERDICT => ("repaired_no_verdict_secs", 2700),
+        AWAITING_VERDICT => ("awaiting_verdict_secs", 2700),
         APPROVED_NOT_ENQUEUED => ("approved_green_not_enqueued_secs", 300),
         MERGE_GROUP_STALLED => ("merge_group_runner_stalled_secs", 1800),
         _ => return 600,
@@ -96,8 +96,8 @@ fn classify(repo: &str, pr: &Value) -> Option<(String, String, String, String)> 
     if blocked == "no_verdict" {
         return Some((
             key,
-            REPAIRED_NO_VERDICT.to_owned(),
-            "repaired: marker has no exact-head verdict".to_owned(),
+            AWAITING_VERDICT.to_owned(),
+            "exact-head reviewer verdict is still missing".to_owned(),
             "re-request review on this exact head".to_owned(),
         ));
     }
@@ -142,6 +142,21 @@ pub fn run_pass(
         .flatten()
         .filter_map(|report| report.get("repo").and_then(Value::as_str))
         .filter(|repo| repos.iter().any(|allowed| allowed == repo))
+        .filter(|repo| {
+            reports
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|report| report.get("repo").and_then(Value::as_str) == Some(*repo))
+                .is_some_and(|report| {
+                    report.get("prs").and_then(Value::as_array).is_some()
+                        && report.get("rate_limit_deferred").is_none_or(Value::is_null)
+                        && report
+                            .get("errors")
+                            .and_then(Value::as_array)
+                            .is_none_or(Vec::is_empty)
+                })
+        })
         .collect();
     // A scheduled tick may invoke the steward once per repository while all
     // invocations share this ledger. Retain other repositories' rows, while
@@ -395,7 +410,7 @@ mod tests {
             repo: "o/other".to_owned(),
             pr: 9,
             head: "old".to_owned(),
-            state: REPAIRED_NO_VERDICT.to_owned(),
+            state: AWAITING_VERDICT.to_owned(),
             entered_at: now,
             last_alert_at: None,
             reason: "waiting".to_owned(),
@@ -438,7 +453,49 @@ mod tests {
             now,
         );
         assert_eq!(result.ledger.items.len(), 2);
-        assert_eq!(result.ledger.items["o/r#1@a"].state, REPAIRED_NO_VERDICT);
+        assert_eq!(result.ledger.items["o/r#1@a"].state, AWAITING_VERDICT);
         assert_eq!(result.ledger.items["o/r#2@b"].state, MERGE_GROUP_STALLED);
+    }
+
+    #[test]
+    fn deferred_repository_pass_preserves_existing_age() {
+        let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
+        let report = |blocked_on: &str| {
+            serde_json::json!([{
+                "repo": "o/r",
+                "prs": [{"number": 1, "head_sha": "a", "blocked_on": blocked_on}],
+                "errors": []
+            }])
+        };
+        let first = run_pass(
+            &toml::Table::new(),
+            &["o/r".to_owned()],
+            &report("no_verdict"),
+            Ledger::default(),
+            now,
+        );
+        let deferred = run_pass(
+            &toml::Table::new(),
+            &["o/r".to_owned()],
+            &serde_json::json!([{
+                "repo": "o/r",
+                "prs": [],
+                "errors": [],
+                "rate_limit_deferred": {"until": 1}
+            }]),
+            first.ledger,
+            now + Duration::hours(1),
+        );
+        let later = run_pass(
+            &toml::Table::new(),
+            &["o/r".to_owned()],
+            &report("no_verdict"),
+            deferred.ledger,
+            now + Duration::hours(2),
+        );
+        assert_eq!(
+            later.ledger.items["o/r#1@a"].entered_at, now,
+            "a deferred census must not reset the item's age"
+        );
     }
 }

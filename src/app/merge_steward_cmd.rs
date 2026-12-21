@@ -1650,12 +1650,14 @@ pub(super) fn steward_command<W: Write>(
             &mut unhealthy,
         );
     }
-    if let Err(error) = update_flow_monitor(
-        &runtime_paths.state_dir,
-        &runtime_paths.global_dir,
-        &args.repos,
-        &reports,
-    ) {
+    if args.apply
+        && let Err(error) = update_flow_monitor(
+            &runtime_paths.state_dir,
+            &runtime_paths.global_dir,
+            &args.repos,
+            &reports,
+        )
+    {
         // Monitoring is a side channel. A failed ledger write must be visible
         // in the tick output but cannot change merge admission's result.
         for report in &mut reports {
