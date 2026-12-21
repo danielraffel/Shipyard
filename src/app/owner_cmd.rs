@@ -187,12 +187,19 @@ pub(super) fn register_after_push(
 ) -> String {
     let relay = match machine_relay_config(runtime_paths) {
         Ok(relay) => relay,
-        Err(error) => return format!("⚠︎ Owner not registered: {}", error.message),
+        Err(error) => {
+            return save_local_owner_without_relay(runtime_paths, repo, number, &error.message);
+        }
     };
-    // Opt-in per host: a machine without `[relay]` writes no hostnames or
-    // session ids into pull-request bodies.
+    // A machine without [relay] cannot publish a body marker, but it still
+    // records managed ownership locally for claim fencing and recovery.
     if !relay.configured || !relay.enabled {
-        return format!("▸ Owner of {repo}#{number} not registered (no [relay] on this host)");
+        return save_local_owner_without_relay(
+            runtime_paths,
+            repo,
+            number,
+            "no [relay] on this host",
+        );
     }
     let identity = this_session(&relay);
     let actions = gh_for(cwd, config, repo);
@@ -213,6 +220,24 @@ pub(super) fn register_after_push(
             owner_registry::register(&gh, &runtime_paths.state_dir, &pr, record).line()
         }
         Err(error) => format!("⚠︎ Owner of {repo}#{number} not registered: {error}"),
+    }
+}
+
+fn save_local_owner_without_relay(
+    runtime_paths: &RuntimePaths,
+    repo: &str,
+    number: u64,
+    reason: &str,
+) -> String {
+    let host = owner_registry::resolve_host_name(None, &|name| std::env::var(name).ok());
+    let identity = SessionIdentity::from_env(host, &|name| std::env::var(name).ok());
+    let record = identity.record(repo, number, Source::Ship, Utc::now());
+    match owner_registry::save(&runtime_paths.state_dir, &record) {
+        Ok(path) => format!(
+            "▸ Owner of {repo}#{number} stored locally at {} ({reason}; no body marker)",
+            path.display()
+        ),
+        Err(error) => format!("⚠︎ Owner not registered: {reason}; local store failed: {error}"),
     }
 }
 

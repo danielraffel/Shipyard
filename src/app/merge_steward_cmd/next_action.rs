@@ -104,6 +104,13 @@ impl NextAction {
         }
     }
 
+    /// The author has handed the pull request to automatic review and
+    /// admission. This stable action lets goal runners continue without
+    /// polling reviewer or queue state.
+    pub(crate) fn none_for_author() -> Self {
+        Self::new(Actor::Steward, "none_for_author".to_owned())
+    }
+
     /// A merged pull request.
     #[must_use]
     pub fn merged(head_branch: &str, base: &str, merged_at: Option<&str>) -> Self {
