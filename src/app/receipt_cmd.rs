@@ -73,8 +73,13 @@ fn policy_from_base(cwd: &Path, base: &str, path: &str) -> Result<ReceiptPolicy,
     if !output.status.success() {
         return Err(format!("base branch does not provide {path}"));
     }
-    let table = String::from_utf8(output.stdout)
-        .map_err(|error| format!("base receipt policy is not UTF-8: {error}"))?
+    let policy = String::from_utf8(output.stdout)
+        .map_err(|error| format!("base receipt policy is not UTF-8: {error}"))?;
+    parse_policy(&policy)
+}
+
+fn parse_policy(policy: &str) -> Result<ReceiptPolicy, String> {
+    let table = policy
         .parse::<toml::Table>()
         .map_err(|error| format!("base receipt policy does not parse: {error}"))?;
     let producer_app = table
@@ -129,10 +134,72 @@ fn app_matches(run: &Value, expected: &str) -> bool {
     app.and_then(|value| value.get("slug"))
         .and_then(Value::as_str)
         .is_some_and(|slug| slug == expected)
-        || app
-            .and_then(|value| value.get("name"))
-            .and_then(Value::as_str)
-            .is_some_and(|name| name == expected)
+}
+
+fn valid_tree_sha(tree: &str) -> bool {
+    (tree.len() == 40 || tree.len() == 64) && tree.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn checked_out_commit_for_tree(
+    head_commit: &str,
+    head_tree: &str,
+    requested_tree: &str,
+) -> Result<String, String> {
+    if head_tree != requested_tree {
+        return Err("checked-out HEAD tree does not match --tree".to_owned());
+    }
+    Ok(head_commit.to_owned())
+}
+
+fn resolve_checked_out_commit(cwd: &Path, requested_tree: &str) -> Result<String, String> {
+    let head_commit = Command::new("git")
+        .current_dir(cwd)
+        .args(["rev-parse", "--verify", "HEAD^{commit}"])
+        .output()
+        .map_err(|error| format!("resolve checked-out commit: {error}"))?;
+    if !head_commit.status.success() {
+        return Err("checked-out HEAD is not a commit".to_owned());
+    }
+    let head_tree = Command::new("git")
+        .current_dir(cwd)
+        .args(["rev-parse", "--verify", "HEAD^{tree}"])
+        .output()
+        .map_err(|error| format!("resolve checked-out tree: {error}"))?;
+    if !head_tree.status.success() {
+        return Err("checked-out HEAD has no tree".to_owned());
+    }
+    let commit = String::from_utf8(head_commit.stdout)
+        .map_err(|error| format!("checked-out commit is not UTF-8: {error}"))?;
+    let tree = String::from_utf8(head_tree.stdout)
+        .map_err(|error| format!("checked-out tree is not UTF-8: {error}"))?;
+    checked_out_commit_for_tree(commit.trim(), tree.trim(), requested_tree)
+}
+
+fn check_run_is_eligible(run: &Value, check_name: &str, expected_app: &str) -> bool {
+    run.get("name").and_then(Value::as_str) == Some(check_name)
+        && run.get("status").and_then(Value::as_str) == Some("completed")
+        && run.get("conclusion").and_then(Value::as_str) == Some("success")
+        && app_matches(run, expected_app)
+}
+
+fn parse_env_args(
+    entries: &[String],
+    allowlist: &BTreeSet<String>,
+) -> Result<BTreeMap<String, String>, String> {
+    entries
+        .iter()
+        .map(|entry| {
+            let (name, value) = entry
+                .split_once('=')
+                .ok_or_else(|| format!("--env must be NAME=VALUE: {entry}"))?;
+            if !allowlist.contains(name) {
+                return Err(format!(
+                    "environment name {name} is not in the base allowlist"
+                ));
+            }
+            Ok((name.to_owned(), value.to_owned()))
+        })
+        .collect()
 }
 
 fn query_escape(value: &str) -> String {
@@ -193,23 +260,15 @@ pub(super) fn check<W: Write>(
     json: bool,
     stdout: &mut W,
 ) -> Result<std::process::ExitCode, CliFailure> {
+    if !valid_tree_sha(&args.tree) {
+        return Err(CliFailure::new(
+            2,
+            "--tree must be a 40- or 64-character hexadecimal SHA",
+        ));
+    }
     let policy = policy_from_base(cwd, &args.base, &args.policy)
         .map_err(|error| CliFailure::new(2, error))?;
-    let env = args
-        .env
-        .iter()
-        .map(|entry| {
-            let (name, value) = entry
-                .split_once('=')
-                .ok_or_else(|| format!("--env must be NAME=VALUE: {entry}"))?;
-            if !policy.env_allowlist.contains(name) {
-                return Err(format!(
-                    "environment name {name} is not in the base allowlist"
-                ));
-            }
-            Ok((name.to_owned(), value.to_owned()))
-        })
-        .collect::<Result<BTreeMap<_, _>, String>>()
+    let env = parse_env_args(&args.env, &policy.env_allowlist)
         .map_err(|error| CliFailure::new(2, error))?;
     let input = ReceiptKeyInput {
         tree_sha: args.tree.clone(),
@@ -225,10 +284,12 @@ pub(super) fn check<W: Write>(
         .clone()
         .or_else(|| crate::landability::gate::resolve_repo(config, cwd))
         .ok_or_else(|| CliFailure::new(2, "No repo detected. Pass --repo OWNER/REPO."))?;
+    let commit =
+        resolve_checked_out_commit(cwd, &args.tree).map_err(|error| CliFailure::new(2, error))?;
     let actions = GitHubActions::from_loaded_config(cwd, config);
     let path = format!(
         "repos/{repository}/commits/{}/check-runs?check_name={}&per_page=100",
-        args.tree,
+        commit,
         query_escape(&args.check)
     );
     let value = actions
@@ -246,10 +307,7 @@ pub(super) fn check<W: Write>(
     let found = all_runs(&value)
         .map_err(|error| CliFailure::new(2, format!("receipt lookup failed: {error}")))?
         .into_iter()
-        .filter(|run| run.get("name").and_then(Value::as_str) == Some(args.check.as_str()))
-        .filter(|run| run.get("status").and_then(Value::as_str) == Some("completed"))
-        .filter(|run| run.get("conclusion").and_then(Value::as_str) == Some("success"))
-        .filter(|run| app_matches(run, &policy.producer_app))
+        .filter(|run| check_run_is_eligible(run, &args.check, &policy.producer_app))
         .filter_map(|run| receipt_json(run).ok().map(|receipt| (run, receipt)))
         .find(|(_, receipt)| {
             receipt_matches(
@@ -314,6 +372,103 @@ mod tests {
             arch: "arm64".to_owned(),
             env: BTreeMap::from([("FOO".to_owned(), "bar".to_owned())]),
         }
+    }
+
+    #[test]
+    fn app_binding_requires_the_exact_producer_slug() {
+        let trusted = serde_json::json!({
+            "app": {"slug": "shipyard-ci", "name": "Shipyard CI"}
+        });
+        assert!(app_matches(&trusted, "shipyard-ci"));
+
+        let wrong_slug = serde_json::json!({
+            "app": {"slug": "untrusted-app", "name": "shipyard-ci"}
+        });
+        assert!(!app_matches(&wrong_slug, "shipyard-ci"));
+
+        let name_only = serde_json::json!({"app": {"name": "shipyard-ci"}});
+        assert!(!app_matches(&name_only, "shipyard-ci"));
+        assert!(!app_matches(&serde_json::json!({}), "shipyard-ci"));
+    }
+
+    #[test]
+    fn check_run_filter_requires_completed_success_from_the_trusted_app() {
+        let base = serde_json::json!({
+            "name": "macos",
+            "status": "completed",
+            "conclusion": "success",
+            "app": {"slug": "shipyard-ci"}
+        });
+        assert!(check_run_is_eligible(&base, "macos", "shipyard-ci"));
+
+        for (field, value) in [
+            ("name", serde_json::json!("other")),
+            ("status", serde_json::json!("in_progress")),
+            ("conclusion", serde_json::json!("failure")),
+            ("app", serde_json::json!({"slug": "untrusted-app"})),
+        ] {
+            let mut run = base.clone();
+            run[field] = value;
+            assert!(
+                !check_run_is_eligible(&run, "macos", "shipyard-ci"),
+                "changed {field} must not remain eligible"
+            );
+        }
+    }
+
+    #[test]
+    fn policy_parser_enforces_required_fields_and_expiry_bounds() {
+        let valid = parse_policy(
+            "producer_app = \"shipyard-ci\"\nexpiry_seconds = 3600\nenv_allowlist = [\"CI_PLATFORM\"]\n",
+        )
+        .unwrap();
+        assert_eq!(valid.producer_app, "shipyard-ci");
+        assert_eq!(valid.expiry_seconds, 3600);
+        assert!(valid.env_allowlist.contains("CI_PLATFORM"));
+
+        for policy in [
+            "expiry_seconds = 3600\nenv_allowlist = [\"CI_PLATFORM\"]\n",
+            "producer_app = \"shipyard-ci\"\nexpiry_seconds = 3600\n",
+            "producer_app = \"shipyard-ci\"\nexpiry_seconds = 59\nenv_allowlist = []\n",
+            "producer_app = \"shipyard-ci\"\nexpiry_seconds = 604801\nenv_allowlist = []\n",
+            "producer_app = \"shipyard-ci\"\nexpiry_seconds = 3600\nenv_allowlist = [1]\n",
+        ] {
+            assert!(
+                parse_policy(policy).is_err(),
+                "accepted invalid policy: {policy}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_allowlist_rejects_unlisted_or_malformed_inputs() {
+        let allowlist = BTreeSet::from(["CI_PLATFORM".to_owned()]);
+        assert_eq!(
+            parse_env_args(&["CI_PLATFORM=macos".to_owned()], &allowlist)
+                .unwrap()
+                .get("CI_PLATFORM"),
+            Some(&"macos".to_owned())
+        );
+        assert!(parse_env_args(&["SECRET=value".to_owned()], &allowlist).is_err());
+        assert!(parse_env_args(&["CI_PLATFORM".to_owned()], &allowlist).is_err());
+    }
+
+    #[test]
+    fn tree_sha_must_be_a_40_or_64_character_hex_string() {
+        assert!(valid_tree_sha(&"a".repeat(40)));
+        assert!(valid_tree_sha(&"b".repeat(64)));
+        assert!(!valid_tree_sha(&"a".repeat(39)));
+        assert!(!valid_tree_sha(&format!("{}g", "a".repeat(39))));
+        assert!(!valid_tree_sha("not-a-sha"));
+    }
+
+    #[test]
+    fn check_run_lookup_requires_head_tree_to_match_requested_tree() {
+        assert_eq!(
+            checked_out_commit_for_tree("commit-sha", "tree-sha", "tree-sha").unwrap(),
+            "commit-sha"
+        );
+        assert!(checked_out_commit_for_tree("commit-sha", "other-tree", "tree-sha").is_err());
     }
 
     #[test]
