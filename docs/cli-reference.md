@@ -993,9 +993,8 @@ over-budget load, eligibility, and compile refusal are returned in `reasons`.
 When the TartCI probe cannot be parsed or reached, admission uses the configured
 static cap and records that fallback. A zero core grant refuses the host.
 An avoid list that removes every eligible host returns `reason = no_eligible_host`.
-The reservation is owned by the long-lived process identified by `--owner-pid`;
-on Unix, omitting it uses the invoking parent process. On other platforms,
-provide it explicitly. Keep that process alive until `gate-release` runs so
-stale slots can be reclaimed safely.
+The reservation is owned by the long-lived process identified by `--owner-pid`.
+Provide the PID explicitly and keep that process alive until `gate-release` runs
+so stale slots can be reclaimed safely.
 Classification returns `host_caused` for an overloaded timeout or SSH session
 loss. Missing tools and unknown failures return `code` so callers fail safe.

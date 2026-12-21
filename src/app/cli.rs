@@ -3571,9 +3571,8 @@ pub(super) enum RunnerCommand {
         repo: String,
         #[arg(long)]
         lane: String,
-        /// PID of the long-lived process that owns the reservation. On Unix,
-        /// defaults to the invoking parent process; other platforms require
-        /// this flag. Keep the owner alive until gate-release runs.
+        /// PID of the long-lived process that owns the reservation. Keep the
+        /// owner alive until gate-release runs.
         #[arg(long = "owner-pid")]
         owner_pid: Option<u32>,
         #[arg(long = "avoid")]

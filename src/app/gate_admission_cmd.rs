@@ -340,15 +340,6 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(unix)]
-fn default_owner_pid() -> Option<u32> {
-    nix::unistd::getppid().as_raw().try_into().ok()
-}
-
-#[cfg(not(unix))]
-fn default_owner_pid() -> Option<u32> {
-    None
-}
 fn update_slots(
     state: &Path,
     host: &HostPolicy,
@@ -412,9 +403,8 @@ pub(super) fn gate_admit_command<W: Write>(
             json!({"deferred":true,"reasons":["disabled"]}),
         );
     }
-    let owner_pid = owner_pid.or_else(default_owner_pid).ok_or_else(|| {
-        CliFailure::new(2, "gate admission requires --owner-pid on this platform")
-    })?;
+    let owner_pid = owner_pid
+        .ok_or_else(|| CliFailure::new(2, "gate admission requires --owner-pid"))?;
     if !pid_alive(owner_pid) {
         return Err(CliFailure::new(
             2,
@@ -601,18 +591,32 @@ fn classify(
         "cannot find binary",
     ];
     if missing.iter().any(|needle| lower.contains(needle))
-        && (lower.contains("0.") || lower.contains("under 1") || lower.contains("elapsed: 0"))
+        && has_subsecond_elapsed(&lower)
     {
         return ("code", "missing_toolchain_or_binary");
     }
-    if lower.contains("ssh")
-        && (lower.contains("255")
-            || lower.contains("session lost")
-            || lower.contains("connection reset"))
+    if lower.lines().any(|line| {
+        let has_ssh = line.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "ssh");
+        has_ssh
+            && (line.contains("ssh exited rc 255")
+                || line.contains("ssh exit status 255")
+                || line.contains("ssh session lost")
+                || line.contains("ssh connection reset"))
+    })
     {
         return ("host_caused", "ssh_session_loss");
     }
     ("code", "unknown")
+}
+
+fn has_subsecond_elapsed(text: &str) -> bool {
+    text.split_whitespace().any(|token| {
+        let Some(value) = token.strip_prefix("elapsed:") else {
+            return false;
+        };
+        let value = value.trim_end_matches('s');
+        value.parse::<f64>().is_ok_and(|seconds| seconds < 1.0)
+    })
 }
 
 fn emit<W: Write>(
@@ -678,8 +682,19 @@ mod tests {
         );
     }
     #[test]
+    fn missing_binary_without_subsecond_elapsed_is_unknown_code() {
+        assert_eq!(
+            classify("elapsed: 10.2s command not found", None, None).1,
+            "unknown"
+        );
+    }
+    #[test]
     fn ssh_rule() {
         assert_eq!(classify("ssh exited rc 255", None, None).0, "host_caused");
+    }
+    #[test]
+    fn unrelated_ssh_and_255_text_is_code() {
+        assert_eq!(classify("ssh retry budget is 255", None, None).0, "code");
     }
     #[test]
     fn dirty_is_code() {
@@ -933,6 +948,7 @@ a gate VM asking 7 would get 7\n";
         assert_eq!(remaining[0].slot_id, "two");
     }
 
+    #[cfg(unix)]
     #[test]
     fn long_lived_owner_survives_refresh_then_is_reclaimed_after_exit() {
         let dir = tempfile::tempdir().unwrap();
@@ -969,6 +985,7 @@ a gate VM asking 7 would get 7\n";
         assert!(reclaimed.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn admission_uses_long_lived_owner_across_process_invocations() {
         let dir = tempfile::tempdir().unwrap();
@@ -1015,5 +1032,39 @@ a gate VM asking 7 would get 7\n";
         let mut third = Vec::new();
         admit(std::process::id(), &mut third);
         assert!(String::from_utf8_lossy(&third).contains("slot_id"));
+    }
+
+    #[test]
+    fn admission_requires_explicit_owner_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = LoadedConfig {
+            data: r#"
+                [gate_admission]
+                enabled = true
+                [gate_admission.hosts.m1]
+                max_concurrent = 1
+            "#
+            .parse()
+            .unwrap(),
+            global_dir: PathBuf::new(),
+            project_dir: None,
+            local_dir: None,
+            local_overlay_source: crate::config::LocalOverlaySource::None,
+        };
+        let mut output = Vec::new();
+        let error = gate_admit_command(
+            &config,
+            dir.path(),
+            "owner/repo".into(),
+            "macos".into(),
+            None,
+            Vec::new(),
+            false,
+            false,
+            &mut output,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, 2);
+        assert!(error.message.contains("requires --owner-pid"));
     }
 }
