@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "shipyard"
-version = "0.532.0"
+version = "0.533.0"
 dependencies = [
  "atomicwrites",
  "base64 0.22.1",
