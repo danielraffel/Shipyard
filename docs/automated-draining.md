@@ -1337,7 +1337,8 @@ the queue it holds:
 branches = ["automation/pulp-observatory-coalesced"]
 version_file = "CMakeLists.txt"   # project(... VERSION x.y.z); any other file: its first x.y.z
 tag_prefix = "v"                  # default
-window_minutes = 120              # default; 1 to 1440
+window_minutes = 120             # default; 1 to 1440
+hold_minutes = 10                # default; 1 to 1440
 ```
 
 Absent, the steward reads nothing extra and behaves exactly as before.
@@ -1357,18 +1358,16 @@ shape, and an older binary that finds one refuses the whole ledger
   draft, it was opened by the fleet App, and its head branch is in this
   repository. A branch of the same name from a fork or another author is an
   ordinary pull request.
-- **A hold engages** on the first pass that sees a solo pull request that is
-  admission-ready: queued, or one the steward would enqueue with an approved
-  exact head. Before that, a solo pull request that is red, held or unapproved
-  changes nothing.
-- **Once engaged, the hold continues** while a solo pull request is open,
-  ready or not. A reconcile is rebuilt on the new base tip and reviewed again;
-  the backlog must not be admitted in that gap. Other rows report
-  `held_solo_entry:#<n>`, or `held_for_solo_attempt:#<n>` while the solo pull
-  request is not ready. The native-arm backstop arms nothing and the red-base
-  fix reorder does not jump a fix. `runner steward-admit-ready` skips the
-  repository while a hold is engaged (`solo_entry_hold_engaged`), not for the
-  whole window.
+- **The backlog waits while the solo entry is queued or its exact head is
+  approved, green and contains the base tip.** Other rows report
+  `held_solo_entry:#<n>`. A behind-base, red, pending or unapproved replacement
+  head leaves the backlog free to enter on the same pass. The solo attempt
+  stays open and gets the next empty-queue pass on which its head is ready.
+  The backlog and native-arm backstop resume after `hold_minutes` of
+  continuous reservation. The pass reports `solo_entry_hold_limit`. If the
+  solo entry is still queued, the steward removes it under the mutation
+  guard before resuming admission. A failed removal keeps the queue isolated
+  until the steward can confirm the entry has left.
 - **Only the tick enqueues a solo pull request.** `runner
   steward-admit-ready` never admits one (`solo_entry_candidate`), hold or no
   hold: the approval that makes it ready arrives there before any tick has
@@ -1377,13 +1376,13 @@ shape, and an older binary that finds one refuses the whole ledger
 - **The hold is for one pull request and ends when it merges or closes**
   (read from GitHub, so a census that misses it for a pass does not end the
   hold). The next reconcile, even if it is already open, starts its own
-  attempt. It also ends after `window_minutes` of holding. The clock starts
-  when the hold engages, not when the window opens. The expiry logs `solo
+  attempt. It also ends after `window_minutes` from selection. This clock
+  measures the attempt, including time spent waiting for a ready head. The expiry logs `solo
   entry: RELEASE WINDOW EXPIRED for <tag>` once and normal admission resumes.
-- **Past its window with the solo entry still in the merge queue, the hold
-  stays** (`HOLD EXTENDED`), because letting go would admit the backlog into
-  its push. The queue decides: the entry merges, or the queue removes it. The
-  extension ends at twice `window_minutes` whatever happens.
+- **A queued entry stays isolated at the attempt deadline.** The steward
+  extends the attempt (`HOLD EXTENDED`) while the earlier of the hold limit
+  and twice `window_minutes` has yet to fire. At expiry the steward removes
+  the entry before releasing the backlog.
 - **The hold lets go of a head that cannot be enqueued**: the queue removed
   it (on the next pass, also when its merge group failed before any pass saw
   the entry queued), the enqueue path refused it by name on 3 passes after the gate admitted

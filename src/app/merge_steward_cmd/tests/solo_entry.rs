@@ -237,6 +237,17 @@ fn settings() -> Settings {
     settings_for("owner/repo")
 }
 
+fn long_hold_settings() -> Settings {
+    let raw = format!(
+        "[\"owner/repo\"]\nbranches = [\"{SOLO_BRANCH}\"]\nversion_file = \"CMakeLists.txt\"\nhold_minutes = 1440\n"
+    );
+    Settings::from_value(Some(&toml::Value::Table(raw.parse().expect("toml"))))
+}
+
+fn held_at(ledger: &StewardLedger, at: DateTime<Utc>) -> bool {
+    hold_engaged(ledger, "owner/repo", "main", at, 10)
+}
+
 fn window(ledger: &StewardLedger) -> &Window {
     ledger
         .solo_entry_windows
@@ -253,7 +264,7 @@ fn minutes(count: i64) -> chrono::Duration {
 }
 
 fn is_hold(gate: &Gate) -> bool {
-    matches!(gate, Gate::Hold { .. })
+    !gate.backstop_allowed()
 }
 
 /// A gate that holds nothing: no token for either row, backstop free.
@@ -291,6 +302,8 @@ fn without_a_setting_nothing_is_read_and_nothing_is_held() {
         refused: 0,
         queued: false,
         own_dequeues: 0,
+        hold_started_at: None,
+        hold_yielded: false,
     });
     let key = window_key("owner/repo", "main");
     ledger.solo_entry_windows.insert(key.clone(), left);
@@ -312,7 +325,7 @@ fn without_a_setting_nothing_is_read_and_nothing_is_held() {
     assert!(reads.disarmed.borrow().is_empty());
     assert!(ledger.solo_entry_windows.is_empty());
     assert!(ledger.solo_entry_native_arms.is_empty());
-    assert!(!hold_engaged(&ledger, "owner/repo", "main", now()));
+    assert!(!held_at(&ledger, now()));
 }
 
 #[test]
@@ -356,15 +369,18 @@ fn a_ready_solo_pr_with_a_non_empty_queue_holds_everything_and_waits() {
         "{line}"
     );
     assert!(reads.dequeued.borrow().is_empty());
-    assert!(hold_engaged(&ledger, "owner/repo", "main", now()));
+    assert!(held_at(&ledger, now()));
 }
 
 #[cfg(unix)]
 #[test]
 fn held_rows_reach_no_github_call_on_the_enqueue_path() {
-    let gate = Gate::Hold {
+    let gate = Gate::Solo {
         solo: SOLO,
         phase: Phase::Waiting { ahead: 1 },
+        other_solos: BTreeSet::new(),
+        holds_backlog: true,
+        forfeited: std::cell::Cell::new(false),
         line: String::new(),
     };
     let (mutation, calls) = enqueue_under(&gate, &product_pr());
@@ -404,7 +420,7 @@ fn a_stale_solo_head_is_never_admitted_into_an_empty_queue() {
     assert!(
         matches!(
             gate,
-            Gate::Hold {
+            Gate::Solo {
                 phase: Phase::Stale,
                 ..
             }
@@ -417,8 +433,8 @@ fn a_stale_solo_head_is_never_admitted_into_an_empty_queue() {
     );
     assert_eq!(
         gate.enqueue_hold(PRODUCT).as_deref(),
-        Some("held_solo_entry:#7"),
-        "the hold continues while its owner rebuilds it"
+        None,
+        "the backlog can enter while the owner rebuilds the solo head"
     );
     assert!(
         gate.line()
@@ -426,7 +442,7 @@ fn a_stale_solo_head_is_never_admitted_into_an_empty_queue() {
             .contains("solo_entry_waiting:behind_base")
     );
 
-    // A comparison that cannot be read admits nothing either.
+    // An unavailable comparison still keeps the solo head out.
     reads.up_to_date = Err("solo head compare unreadable: HTTP 502".to_owned());
     let gate = run(&settings(), &both(), &reads, &mut ledger, now());
     assert_eq!(
@@ -440,6 +456,124 @@ fn a_stale_solo_head_is_never_admitted_into_an_empty_queue() {
     assert!(behind_by_zero("null").is_err());
 }
 
+#[test]
+fn the_default_hold_yields_after_ten_minutes_and_recovers_after_restart() {
+    let settings = settings();
+    let observation = both();
+    let waiting = FakeReads::release(&[(99, 1)]);
+    let mut ledger = StewardLedger::default();
+    let start = now();
+    for offset in [0, 9] {
+        let gate = run(
+            &settings,
+            &observation,
+            &waiting,
+            &mut ledger,
+            start + minutes(offset),
+        );
+        assert_eq!(
+            gate.enqueue_hold(PRODUCT).as_deref(),
+            Some("held_solo_entry:#7")
+        );
+    }
+    let at = start + minutes(10);
+    assert!(!held_at(&ledger, at));
+    let gate = run(&settings, &observation, &waiting, &mut ledger, at);
+    assert_eq!(gate.enqueue_hold(PRODUCT), None);
+    assert_eq!(
+        gate.enqueue_hold(SOLO).as_deref(),
+        Some("solo_entry_waiting:hold_limit")
+    );
+    assert!(
+        gate.line()
+            .unwrap()
+            .contains("solo_entry_hold_limit: 10 min")
+    );
+
+    let saved = serde_json::to_vec(&ledger).expect("serialize steward ledger");
+    let mut ledger = serde_json::from_slice(&saved).expect("restore steward ledger");
+    let gate = run(
+        &settings,
+        &observation,
+        &waiting,
+        &mut ledger,
+        at + minutes(5),
+    );
+    assert_eq!(gate.enqueue_hold(PRODUCT), None);
+    assert!(!gate.line().unwrap().contains("solo_entry_hold_limit"));
+
+    let gate = run(
+        &settings,
+        &observation,
+        &FakeReads::release(&[]),
+        &mut ledger,
+        at + minutes(10),
+    );
+    assert_eq!(gate.enqueue_hold(SOLO), None);
+    assert_eq!(
+        gate.enqueue_hold(PRODUCT).as_deref(),
+        Some("held_solo_entry:#7")
+    );
+}
+
+#[test]
+fn the_configured_hold_limit_removes_the_solo_entry_before_yielding() {
+    let raw = format!(
+        "[\"owner/repo\"]\nbranches = [\"{SOLO_BRANCH}\"]\nversion_file = \"CMakeLists.txt\"\nhold_minutes = 2\n"
+    );
+    let settings = Settings::from_value(Some(&toml::Value::Table(raw.parse().expect("toml"))));
+    let observation = observation_with(vec![
+        product_pr(),
+        pr(SOLO, SOLO_BRANCH, false, "SUCCESS", &[(SOLO, 1)]),
+    ]);
+    let reads = FakeReads::release(&[(SOLO, 1)]);
+    let mut ledger = StewardLedger::default();
+    assert!(is_hold(&run(
+        &settings,
+        &observation,
+        &reads,
+        &mut ledger,
+        now()
+    )));
+    let gate = run(
+        &settings,
+        &observation,
+        &reads,
+        &mut ledger,
+        now() + minutes(2),
+    );
+    assert_eq!(*reads.dequeued.borrow(), vec![SOLO]);
+    assert_eq!(gate.enqueue_hold(PRODUCT), None);
+    assert_eq!(
+        gate.enqueue_hold(SOLO).as_deref(),
+        Some("solo_entry_waiting:hold_limit")
+    );
+    assert!(
+        gate.line()
+            .unwrap()
+            .contains("solo_entry_hold_limit: 2 min")
+    );
+    assert!(!attempt(&ledger).queued);
+}
+
+#[test]
+fn a_stale_solo_head_does_not_stop_admission_when_the_queue_is_nonempty() {
+    let mut reads = FakeReads::release(&[(99, 1)]);
+    reads.up_to_date = Ok(false);
+    let gate = run(
+        &settings(),
+        &both(),
+        &reads,
+        &mut StewardLedger::default(),
+        now(),
+    );
+    assert_eq!(
+        gate.enqueue_hold(SOLO).as_deref(),
+        Some("solo_entry_waiting:behind_base")
+    );
+    assert_eq!(gate.enqueue_hold(PRODUCT), None);
+}
+
 /// Mutant "unreadable queue admits": a queue that cannot be read is never
 /// an empty queue.
 #[test]
@@ -451,7 +585,7 @@ fn an_unreadable_queue_admits_nothing() {
     assert!(
         matches!(
             gate,
-            Gate::Hold {
+            Gate::Solo {
                 phase: Phase::QueueUnreadable,
                 ..
             }
@@ -462,10 +596,7 @@ fn an_unreadable_queue_admits_nothing() {
         gate.enqueue_hold(SOLO).as_deref(),
         Some("solo_entry_queue_unreadable")
     );
-    assert_eq!(
-        gate.enqueue_hold(PRODUCT).as_deref(),
-        Some("held_solo_entry:#7")
-    );
+    assert_eq!(gate.enqueue_hold(PRODUCT), None);
     assert!(gate.line().unwrap().contains("HTTP 502"));
     assert!(reads.dequeued.borrow().is_empty());
 }
@@ -482,7 +613,7 @@ fn while_the_solo_entry_is_queued_nothing_is_admitted_behind_it() {
     assert!(
         matches!(
             gate,
-            Gate::Hold {
+            Gate::Solo {
                 phase: Phase::Queued,
                 ..
             }
@@ -513,7 +644,7 @@ fn an_entry_behind_the_solo_entry_is_reported_and_never_dequeued() {
     assert!(
         matches!(
             gate,
-            Gate::Hold {
+            Gate::Solo {
                 phase: Phase::Queued,
                 ..
             }
@@ -621,10 +752,7 @@ fn a_solo_pr_that_cannot_engage_a_hold_changes_nothing() {
         let gate = run(&settings(), &observation, &reads, &mut ledger, now());
         assert_free(&gate);
         assert!(reads.dequeued.borrow().is_empty(), "{name}");
-        assert!(
-            !hold_engaged(&ledger, "owner/repo", "main", now()),
-            "{name}"
-        );
+        assert!(!held_at(&ledger, now()), "{name}");
         assert_eq!(window(&ledger).attempts, 0, "{name}");
     }
 }
@@ -638,7 +766,7 @@ fn the_hold_clock_starts_when_the_hold_engages_not_when_the_window_opens() {
     let mut ledger = StewardLedger::default();
     let opened = now();
     let gate = run(
-        &settings(),
+        &long_hold_settings(),
         &observation_with(vec![product_pr()]),
         &reads,
         &mut ledger,
@@ -647,17 +775,17 @@ fn the_hold_clock_starts_when_the_hold_engages_not_when_the_window_opens() {
     assert_free(&gate);
     assert!(gate.line().unwrap().contains("no admission-ready"));
     assert_eq!(window(&ledger).opened_at, opened);
-    assert!(!hold_engaged(&ledger, "owner/repo", "main", opened));
+    assert!(!held_at(&ledger, opened));
 
     // Five hours later, far past `window_minutes`, the reconcile is ready.
     let engaged = opened + minutes(300);
-    let gate = run(&settings(), &both(), &reads, &mut ledger, engaged);
+    let gate = run(&long_hold_settings(), &both(), &reads, &mut ledger, engaged);
     assert!(is_hold(&gate), "{gate:?}");
     assert_eq!(attempt(&ledger).engaged_at, engaged);
     assert_eq!(attempt(&ledger).deadline, engaged + minutes(120));
 
     let gate = run(
-        &settings(),
+        &long_hold_settings(),
         &both(),
         &reads,
         &mut ledger,
@@ -668,22 +796,23 @@ fn the_hold_clock_starts_when_the_hold_engages_not_when_the_window_opens() {
         &ledger,
         "owner/repo",
         "main",
-        engaged + minutes(119)
+        engaged + minutes(119),
+        1440
     ));
 
     let expired = engaged + minutes(120);
-    let gate = run(&settings(), &both(), &reads, &mut ledger, expired);
+    let gate = run(&long_hold_settings(), &both(), &reads, &mut ledger, expired);
     assert_free(&gate);
     let line = gate.line().expect("line");
     assert!(line.contains("RELEASE WINDOW EXPIRED"), "{line}");
     // The minutes it held, counted from the engage (the window opened 5 h
     // earlier, and the setting may have changed since).
     assert!(line.contains("ended after 120 min"), "{line}");
-    assert!(!hold_engaged(&ledger, "owner/repo", "main", expired));
+    assert!(!held_at(&ledger, expired));
 
     // The expiry is logged once, and the same head never holds again.
     let gate = run(
-        &settings(),
+        &long_hold_settings(),
         &both(),
         &reads,
         &mut ledger,
@@ -703,7 +832,7 @@ fn a_new_head_starts_the_next_attempt_and_a_version_gets_three() {
     let mut at = now();
     for (number, head) in ["a", "b", "c"].into_iter().enumerate() {
         let observation = observation_with(vec![product_pr(), rebuilt(solo_pr(), head)]);
-        let gate = run(&settings(), &observation, &reads, &mut ledger, at);
+        let gate = run(&long_hold_settings(), &observation, &reads, &mut ledger, at);
         assert!(is_hold(&gate), "attempt {}: {gate:?}", number + 1);
         assert!(
             gate.line()
@@ -712,17 +841,17 @@ fn a_new_head_starts_the_next_attempt_and_a_version_gets_three() {
             "{gate:?}"
         );
         at += minutes(120);
-        let gate = run(&settings(), &observation, &reads, &mut ledger, at);
+        let gate = run(&long_hold_settings(), &observation, &reads, &mut ledger, at);
         assert_free(&gate);
         assert!(gate.line().unwrap().contains("EXPIRED"), "{gate:?}");
         at += minutes(1);
     }
     assert_eq!(window(&ledger).attempts, MAX_ATTEMPTS);
     let observation = observation_with(vec![product_pr(), rebuilt(solo_pr(), "d")]);
-    let gate = run(&settings(), &observation, &reads, &mut ledger, at);
+    let gate = run(&long_hold_settings(), &observation, &reads, &mut ledger, at);
     assert_free(&gate);
     assert!(gate.line().unwrap().contains("attempts"), "{gate:?}");
-    assert!(!hold_engaged(&ledger, "owner/repo", "main", at));
+    assert!(!held_at(&ledger, at));
 }
 
 /// Mutant "backwards clock does not expire": a clock that moved back must
@@ -741,17 +870,15 @@ fn a_clock_that_moves_back_ends_the_hold() {
     )));
     let earlier = engaged - minutes(1);
     assert!(attempt_expired(attempt(&ledger), earlier));
-    assert!(!hold_engaged(&ledger, "owner/repo", "main", earlier));
+    assert!(!held_at(&ledger, earlier));
     let gate = run(&settings(), &both(), &reads, &mut ledger, earlier);
     assert_free(&gate);
     assert!(gate.line().unwrap().contains("EXPIRED"), "{gate:?}");
 }
 
-/// Review fix 2: once a hold has engaged it continues while the reconcile
-/// is rebuilt on the new base tip and waits for review, and ends when the
-/// pull request merges.
+/// A rebuild keeps the solo attempt and lets the backlog enter during review.
 #[test]
-fn once_engaged_the_hold_continues_while_the_solo_pr_is_rebuilt() {
+fn a_solo_pr_rebuild_releases_the_backlog_and_keeps_the_attempt() {
     let mut reads = FakeReads::release(&[]);
     let mut ledger = StewardLedger::default();
     assert!(is_hold(&run(
@@ -771,7 +898,7 @@ fn once_engaged_the_hold_continues_while_the_solo_pr_is_rebuilt() {
     assert!(
         matches!(
             gate,
-            Gate::Hold {
+            Gate::Solo {
                 solo: SOLO,
                 phase: Phase::NotReady,
                 ..
@@ -779,24 +906,39 @@ fn once_engaged_the_hold_continues_while_the_solo_pr_is_rebuilt() {
         ),
         "{gate:?}"
     );
-    assert_eq!(
-        gate.enqueue_hold(PRODUCT).as_deref(),
-        Some("held_for_solo_attempt:#7")
-    );
+    assert_eq!(gate.enqueue_hold(PRODUCT), None);
     assert_eq!(
         gate.enqueue_hold(SOLO).as_deref(),
         Some("solo_entry_waiting:not_ready"),
         "a head that is not ready is never enqueued by the ordinary path"
     );
-    assert!(!gate.backstop_allowed());
-    assert!(gate.line().unwrap().contains("held_for_solo_attempt"));
+    assert!(gate.backstop_allowed());
+    assert!(
+        gate.line()
+            .unwrap()
+            .contains("solo_entry_waiting:not_ready")
+    );
+    assert!(!held_at(&ledger, later));
     assert!(!reads.calls.borrow().contains(&"queue".to_owned()));
-    // The hold follows the new head on the same clock.
+    // The release attempt follows the new head.
     assert_eq!(attempt(&ledger).head, "b".repeat(40));
     assert_eq!(attempt(&ledger).deadline, now() + minutes(120));
     assert_eq!(window(&ledger).attempts, 1);
 
-    // The control: the same unapproved head with no hold engaged holds nothing.
+    // The replacement head gets the next empty-queue pass once approved.
+    reads.approved = true;
+    let gate = run(
+        &settings(),
+        &observation,
+        &reads,
+        &mut ledger,
+        later + minutes(1),
+    );
+    assert!(is_hold(&gate));
+    assert_eq!(gate.enqueue_hold(SOLO), None);
+    reads.approved = false;
+
+    // The same unapproved head with no attempt leaves the gate inactive.
     let gate = run(
         &settings(),
         &observation,
@@ -819,12 +961,7 @@ fn once_engaged_the_hold_continues_while_the_solo_pr_is_rebuilt() {
     assert_free(&gate);
     assert!(gate.line().unwrap().contains("HOLD RELEASED"), "{gate:?}");
     assert!(window(&ledger).attempt.is_none());
-    assert!(!hold_engaged(
-        &ledger,
-        "owner/repo",
-        "main",
-        later + minutes(5)
-    ));
+    assert!(!held_at(&ledger, later + minutes(5)));
 }
 
 /// Re-review D: the hold ends when its solo pull request merges, even when
@@ -870,7 +1007,7 @@ fn the_hold_ends_on_the_merge_and_the_next_reconcile_is_a_new_attempt() {
     ));
     reads.same_repo = Ok(true);
     let gate = run(&settings(), &next, &reads, &mut ledger, now() + minutes(17));
-    assert!(matches!(gate, Gate::Hold { solo: 8, .. }), "{gate:?}");
+    assert!(matches!(gate, Gate::Solo { solo: 8, .. }), "{gate:?}");
     assert_eq!(window(&ledger).attempts, 2);
     assert_eq!(attempt(&ledger).engaged_at, now() + minutes(17));
 }
@@ -878,7 +1015,7 @@ fn the_hold_ends_on_the_merge_and_the_next_reconcile_is_a_new_attempt() {
 /// A census that misses the solo pull request for one pass does not end the
 /// hold: GitHub still says it is open. Neither does an unreadable state.
 #[test]
-fn a_census_that_misses_the_solo_pr_keeps_the_hold() {
+fn a_census_that_misses_the_solo_pr_keeps_the_attempt() {
     let mut reads = FakeReads::release(&[]);
     let mut ledger = StewardLedger::default();
     assert!(is_hold(&run(
@@ -905,7 +1042,7 @@ fn a_census_that_misses_the_solo_pr_keeps_the_hold() {
         assert!(
             matches!(
                 gate,
-                Gate::Hold {
+                Gate::Solo {
                     solo: SOLO,
                     phase: Phase::NotReady,
                     ..
@@ -913,15 +1050,15 @@ fn a_census_that_misses_the_solo_pr_keeps_the_hold() {
             ),
             "{gate:?}"
         );
-        assert_eq!(
-            gate.enqueue_hold(PRODUCT).as_deref(),
-            Some("held_for_solo_attempt:#7")
-        );
+        assert_eq!(gate.enqueue_hold(PRODUCT), None);
         assert_eq!(
             gate.enqueue_hold(8).as_deref(),
-            Some("held_for_solo_attempt:#7")
+            Some("solo_entry_waiting:reserved_for_#7")
         );
-        assert!(gate.line().unwrap().contains("hold kept"), "{gate:?}");
+        assert!(
+            gate.line().unwrap().contains("solo attempt kept"),
+            "{gate:?}"
+        );
     }
     assert_eq!(window(&ledger).attempts, 1);
 }
@@ -943,7 +1080,7 @@ fn a_queued_solo_entry_behind_the_base_removes_itself() {
     assert!(
         matches!(
             gate,
-            Gate::Hold {
+            Gate::Solo {
                 phase: Phase::Stale,
                 ..
             }
@@ -954,10 +1091,7 @@ fn a_queued_solo_entry_behind_the_base_removes_itself() {
         gate.enqueue_hold(SOLO).as_deref(),
         Some("solo_entry_waiting:behind_base")
     );
-    assert_eq!(
-        gate.enqueue_hold(PRODUCT).as_deref(),
-        Some("held_solo_entry:#7")
-    );
+    assert_eq!(gate.enqueue_hold(PRODUCT), None);
     let line = gate.line().expect("line");
     assert!(
         line.contains("dequeued its own entry (behind the base tip)"),
@@ -982,7 +1116,7 @@ fn a_queued_solo_entry_behind_the_base_removes_itself() {
     assert!(
         matches!(
             gate,
-            Gate::Hold {
+            Gate::Solo {
                 phase: Phase::Queued,
                 ..
             }
@@ -1004,14 +1138,14 @@ fn a_hold_past_its_window_stays_while_the_solo_entry_is_queued() {
     let reads = FakeReads::release(&[(SOLO, 1)]);
     let mut ledger = StewardLedger::default();
     assert!(is_hold(&run(
-        &settings(),
+        &long_hold_settings(),
         &queued,
         &reads,
         &mut ledger,
         now()
     )));
     let past = now() + minutes(125);
-    let gate = run(&settings(), &queued, &reads, &mut ledger, past);
+    let gate = run(&long_hold_settings(), &queued, &reads, &mut ledger, past);
     assert_eq!(
         gate.enqueue_hold(PRODUCT).as_deref(),
         Some("held_solo_entry:#7"),
@@ -1019,31 +1153,26 @@ fn a_hold_past_its_window_stays_while_the_solo_entry_is_queued() {
     );
     assert!(gate.line().unwrap().contains("HOLD EXTENDED"), "{gate:?}");
     // The ledger says so too, so `steward-admit-ready` keeps skipping.
-    assert!(hold_engaged(&ledger, "owner/repo", "main", past));
-    assert!(hold_engaged(
-        &ledger,
-        "owner/repo",
-        "main",
-        past + minutes(5)
-    ));
+    assert!(held_at(&ledger, past));
+    assert!(held_at(&ledger, past + minutes(5)));
 
     // The same moment with the solo not queued: the hold expires.
     let mut idle = StewardLedger::default();
     let waiting = FakeReads::release(&[(99, 1)]);
     assert!(is_hold(&run(
-        &settings(),
+        &long_hold_settings(),
         &both(),
         &waiting,
         &mut idle,
         now()
     )));
-    let gate = run(&settings(), &both(), &waiting, &mut idle, past);
+    let gate = run(&long_hold_settings(), &both(), &waiting, &mut idle, past);
     assert_free(&gate);
     assert!(gate.line().unwrap().contains("EXPIRED"), "{gate:?}");
 
     // The extension is bounded: at twice the window it expires even queued.
     let gate = run(
-        &settings(),
+        &long_hold_settings(),
         &queued,
         &reads,
         &mut ledger,
@@ -1054,14 +1183,14 @@ fn a_hold_past_its_window_stays_while_the_solo_entry_is_queued() {
     // A clock that moved back still ends it, queued or not.
     let mut back = StewardLedger::default();
     assert!(is_hold(&run(
-        &settings(),
+        &long_hold_settings(),
         &queued,
         &reads,
         &mut back,
         now()
     )));
     assert_free(&run(
-        &settings(),
+        &long_hold_settings(),
         &queued,
         &reads,
         &mut back,
@@ -1069,11 +1198,9 @@ fn a_hold_past_its_window_stays_while_the_solo_entry_is_queued() {
     ));
 }
 
-/// A head pushed while the solo entry is queued takes the entry out of the
-/// queue. That is a rebuild, not "the queue removed it": the hold stays on
-/// the new head, on that pass and on the next.
+/// A replacement head leaves the queue and waits for review without holding the backlog.
 #[test]
-fn a_head_pushed_while_the_solo_entry_is_queued_keeps_the_hold() {
+fn a_head_pushed_while_the_solo_entry_is_queued_releases_the_backlog() {
     let queued = observation_with(vec![
         product_pr(),
         pr(SOLO, SOLO_BRANCH, false, "SUCCESS", &[(SOLO, 1)]),
@@ -1099,11 +1226,7 @@ fn a_head_pushed_while_the_solo_entry_is_queued_keeps_the_hold() {
             &mut ledger,
             now() + minutes(5 * pass),
         );
-        assert_eq!(
-            gate.enqueue_hold(PRODUCT).as_deref(),
-            Some("held_for_solo_attempt:#7"),
-            "pass {pass}: {gate:?}"
-        );
+        assert_eq!(gate.enqueue_hold(PRODUCT), None, "pass {pass}: {gate:?}");
         assert_eq!(attempt(&ledger).head, "b".repeat(40));
         assert!(!attempt(&ledger).queued, "the new head was never queued");
     }
@@ -1187,11 +1310,13 @@ case "$*" in
   *"git/matching-refs/tags/v"*) printf '%s\n' 'refs/tags/v0.2.1' ;;
   *"pulls/7 --jq .head.repo.full_name"*) printf '%s\n' 'owner/repo' ;;
   *"/compare/main..."*"behind_by"*) echo 0 ;;
+  *"isInMergeQueue"*) printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"number":7,"state":"OPEN","headRefOid":"{head}","isInMergeQueue":false,"mergeQueueEntry":null,"autoMergeRequest":null}}}}}}}}' ;;
   *"mergeQueue"*) {queue} ;;
   *enqueuePullRequest*|*enablePullRequestAutoMerge*|*dequeuePullRequest*|*disablePullRequestAutoMerge*) echo "no mutation is allowed: $*" >&2; exit 90 ;;
   *) printf '%s' '{{}}' ;;
 esac
 "#,
+            head = solo_pr().fact.head_sha,
             queue = queue_answer(""),
         ),
     );
@@ -1421,7 +1546,7 @@ fn a_solo_head_the_enqueue_path_refuses_releases_the_hold_after_three_passes() {
         "{line}"
     );
     assert!(window(&ledger).attempt.is_none());
-    assert!(!hold_engaged(&ledger, "owner/repo", "main", now()));
+    assert!(!held_at(&ledger, now()));
 
     // The next pass holds nothing for that head.
     let gate = run(
@@ -1484,7 +1609,7 @@ fn a_failed_release_read_keeps_the_hold_for_three_passes_then_fails_open() {
         gate.line().unwrap().contains("HOLD RELEASED (fail open)"),
         "{gate:?}"
     );
-    assert!(!hold_engaged(&ledger, "owner/repo", "main", now()));
+    assert!(!held_at(&ledger, now()));
 }
 
 /// Review fix 7: while the hold is engaged the steward disables the
@@ -1714,6 +1839,7 @@ fn the_release_and_head_reads_ask_github_the_documented_questions() {
         version_file: "CMakeLists.txt".to_owned(),
         tag_prefix: "v".to_owned(),
         window_minutes: 120,
+        hold_minutes: 10,
     };
     let observation = observation_with(vec![solo_pr()]);
     let read = |tags: &str, release: &str, compare: &str, head_repo: &str| {
@@ -1815,9 +1941,12 @@ fn a_malformed_setting_is_reported_and_admission_runs_normally() {
 }
 
 fn holding_gate() -> Gate {
-    Gate::Hold {
+    Gate::Solo {
         solo: SOLO,
         phase: Phase::Waiting { ahead: 1 },
+        other_solos: BTreeSet::new(),
+        holds_backlog: true,
+        forfeited: std::cell::Cell::new(false),
         line: "solo_entry: #7 waiting".to_owned(),
     }
 }
@@ -2011,9 +2140,12 @@ esac"#
 #[test]
 fn the_solo_enqueue_rereads_the_queue_and_the_base_under_the_guard() {
     let solo = solo_pr();
-    let gate = Gate::Hold {
+    let gate = Gate::Solo {
         solo: SOLO,
         phase: Phase::Admit,
+        other_solos: BTreeSet::new(),
+        holds_backlog: true,
+        forfeited: std::cell::Cell::new(false),
         line: String::new(),
     };
     let entry = format!(
@@ -2081,9 +2213,12 @@ esac"#,
     let observation = observation_with(vec![product_pr(), solo.clone()]);
     let control = mutation_control(&temp, "studio", "studio");
     let ledger_path = temp.path().join("ledger.json");
-    let gate = Gate::Hold {
+    let gate = Gate::Solo {
         solo: SOLO,
         phase: Phase::Admit,
+        other_solos: BTreeSet::new(),
+        holds_backlog: true,
+        forfeited: std::cell::Cell::new(false),
         line: String::new(),
     };
     let mut context = mutation_apply_context(&actions, &observation, &ledger_path, &control);
@@ -2142,7 +2277,7 @@ fn the_documented_setting_loads_from_the_machine_global_config() {
     assert!(
         matches!(
             gate,
-            Gate::Hold {
+            Gate::Solo {
                 solo: SOLO,
                 phase: Phase::Admit,
                 ..
@@ -2161,6 +2296,16 @@ const WIRE_HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 /// base comparison answered by `queue` and `behind_by` (shell).
 #[cfg(unix)]
 fn enqueue_gh(temp: &tempfile::TempDir, queue: &str, behind_by: &str) -> GitHubActions {
+    enqueue_gh_for(temp, queue, behind_by, 42)
+}
+
+#[cfg(unix)]
+fn enqueue_gh_for(
+    temp: &tempfile::TempDir,
+    queue: &str,
+    behind_by: &str,
+    number: u64,
+) -> GitHubActions {
     let log = temp.path().join("calls");
     let marker = temp.path().join("enqueued");
     let approval = format!(
@@ -2175,19 +2320,19 @@ printf '%s\n' "$*" >> '{log}'
 ENQUEUED='{marker}'
 case "$*" in
   *"contents/.shipyard/config.toml"*) printf '%s\n' '[auto_merge]' 'reviewer_signers = ["pulp-review"]' ;;
-  *"--slurp"*"pulls/42/reviews"*) printf '%s' '[[]]' ;;
-  *"--slurp"*"issues/42/comments"*) printf '%s' '[[{approval}]]' ;;
+  *"--slurp"*"pulls/{number}/reviews"*) printf '%s' '[[]]' ;;
+  *"--slurp"*"issues/{number}/comments"*) printf '%s' '[[{approval}]]' ;;
   *"BASE_REF_CHANGED_EVENT"*) printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"baseRefName":"main","timelineItems":{{"filteredCount":0,"pageInfo":{{"hasNextPage":false}},"nodes":[]}}}}}}}}}}'; exit 0 ;;
   *"lastEditedAt"*) printf '%s' '{{"data":{{"node":{{"lastEditedAt":null}}}}}}' ;;
-  *"node(id:"*) printf '%s' '{{"data":{{"node":{{"number":42,"state":"OPEN","headRefOid":"{head}","baseRefName":"main","isInMergeQueue":false,"mergeQueueEntry":null,"autoMergeRequest":null,"repository":{{"nameWithOwner":"Generous-Corp/pulp"}},"labels":{{"totalCount":0,"nodes":[]}},"timelineItems":{{"pageInfo":{{"hasPreviousPage":false}},"nodes":[]}}}}}}}}' ;;
-  "api repos/Generous-Corp/pulp/pulls/42") printf '%s' '{{"number":42,"base":{{"ref":"main","repo":{{"default_branch":"main"}}}},"head":{{"sha":"{head}"}},"user":{{"login":"shipyard-local[bot]","type":"Bot"}}}}' ;;
-  *"isInMergeQueue"*) printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"number":42,"state":"OPEN","headRefOid":"{head}","isInMergeQueue":false,"mergeQueueEntry":null,"autoMergeRequest":null,"labels":{{"totalCount":0,"nodes":[]}},"timelineItems":{{"pageInfo":{{"hasPreviousPage":false}},"nodes":[]}}}}}}}}}}' ;;
+  *"node(id:"*) printf '%s' '{{"data":{{"node":{{"number":{number},"state":"OPEN","headRefOid":"{head}","baseRefName":"main","isInMergeQueue":false,"mergeQueueEntry":null,"autoMergeRequest":null,"repository":{{"nameWithOwner":"Generous-Corp/pulp"}},"labels":{{"totalCount":0,"nodes":[]}},"timelineItems":{{"pageInfo":{{"hasPreviousPage":false}},"nodes":[]}}}}}}}}' ;;
+  "api repos/Generous-Corp/pulp/pulls/{number}") printf '%s' '{{"number":{number},"base":{{"ref":"main","repo":{{"default_branch":"main"}}}},"head":{{"sha":"{head}"}},"user":{{"login":"shipyard-local[bot]","type":"Bot"}}}}' ;;
+  *"isInMergeQueue"*) printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"number":{number},"state":"OPEN","headRefOid":"{head}","isInMergeQueue":false,"mergeQueueEntry":null,"autoMergeRequest":null,"labels":{{"totalCount":0,"nodes":[]}},"timelineItems":{{"pageInfo":{{"hasPreviousPage":false}},"nodes":[]}}}}}}}}}}' ;;
   *"dequeuePullRequest"*) printf '%s' '{{"data":{{"dequeuePullRequest":{{"mergeQueueEntry":{{"id":"MQE"}}}}}}}}' ;;
   *"query=query("*"mergeQueue"*)
     {queue} ;;
   *"/compare/main..."*"behind_by"*) {behind_by} ;;
   "pr view "*)
-    printf '%s' '{{"id":"PR_kw","number":42,"state":"OPEN","isDraft":false,"baseRefName":"main","headRefOid":"{head}","headRefName":"{SOLO_BRANCH}","mergeStateStatus":"CLEAN","autoMergeRequest":null,"labels":[],"statusCheckRollup":[{{"__typename":"CheckRun","name":"macos","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":"https://github.com/owner/repo/actions/runs/100"}}]}}' ;;
+    printf '%s' '{{"id":"PR_kw","number":{number},"state":"OPEN","isDraft":false,"baseRefName":"main","headRefOid":"{head}","headRefName":"{SOLO_BRANCH}","mergeStateStatus":"CLEAN","autoMergeRequest":null,"labels":[],"author":{{"login":"app/shipyard-local"}},"statusCheckRollup":[{{"__typename":"CheckRun","name":"macos","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":"https://github.com/owner/repo/actions/runs/100"}}]}}' ;;
   *"stackConfig"*) printf '%s' '{{"data":{{"repository":{{"stackConfig":{{"text":"stacked_pr_mode = \"observe\"\n"}},"pullRequest":{{"headRefOid":"{head}","stack":null,"stackEntry":null}}}}}}}}' ;;
   *"stackEntry"*) printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"stack":null,"stackEntry":null}}}}}}}}' ;;
   *"enqueuePullRequest"*) : > "$ENQUEUED"; printf '%s' '{{"data":{{"enqueuePullRequest":{{"mergeQueueEntry":{{"position":1}}}}}}}}' ;;
@@ -2215,6 +2360,157 @@ fn queue_node(number: u64, position: u64, head: &str) -> String {
     )
 }
 
+#[cfg(unix)]
+fn admit_pass_rows(
+    observation: &RepoObservation,
+    gate: &Gate,
+    ledger: &mut StewardLedger,
+) -> Vec<u64> {
+    use crate::queue_arm_gate::tests_support::with_real_guard;
+
+    let mut positions = Vec::new();
+    let mut enqueued = Vec::new();
+    for pr in &observation.prs {
+        let temp = tempfile::tempdir().expect("temp");
+        let queue = if gate.admitted_solo() == Some(pr.fact.number) {
+            format!(
+                "if [ -f \"$ENQUEUED\" ]; then {}; else {}; fi",
+                queue_answer(&queue_node(pr.fact.number, 1, WIRE_HEAD)),
+                queue_answer("")
+            )
+        } else {
+            queue_answer(&positions.join(","))
+        };
+        let actions = enqueue_gh_for(&temp, &queue, "echo 0", pr.fact.number);
+        let control = mutation_control(&temp, "studio", "studio");
+        let ledger_path = temp.path().join("ledger.json");
+        let mut context = mutation_apply_context(&actions, observation, &ledger_path, &control);
+        context.solo_entry = Some(gate);
+        let guards = temp.path().join("guards");
+        fs::create_dir_all(&guards).expect("guards");
+        let arms = control.state_dir.join(crate::queue_arm_gate::ARMS_LEDGER);
+        let (mutation, error) = with_real_guard(&arms, &guards, || {
+            crate::head_approval::with_host_review_default(false, || {
+                mutate_pr_with_recovery(
+                    &context,
+                    pr,
+                    &queue_policy(),
+                    &StewardDecision::ArmMergeQueue,
+                    ledger,
+                    false,
+                )
+            })
+        });
+        let calls = fs::read_to_string(temp.path().join("calls")).unwrap_or_default();
+        assert!(error.is_none(), "{mutation:?} {error:?}\n{calls}");
+        if count(&calls, "enqueuePullRequest") > 0 {
+            assert_eq!(mutation.as_deref(), Some("enqueued"), "{calls}");
+            enqueued.push(pr.fact.number);
+            positions.push(queue_node(
+                pr.fact.number,
+                u64::try_from(positions.len()).unwrap() + 1,
+                WIRE_HEAD,
+            ));
+        }
+    }
+    enqueued
+}
+
+#[cfg(unix)]
+#[test]
+fn two_ready_products_enter_when_the_solo_head_is_behind_base() {
+    let mut observation = observation_with(vec![
+        rebuilt(product_pr(), "a"),
+        rebuilt(pr(43, "other-feature", false, "SUCCESS", &[]), "a"),
+        rebuilt(solo_pr(), "a"),
+    ]);
+    "Generous-Corp/pulp".clone_into(&mut observation.repo);
+    let settings = settings_for(&observation.repo);
+    let mut ledger = StewardLedger::default();
+    let mut reads = FakeReads::release(&[]);
+    reads.up_to_date = Ok(false);
+    let stale = run(&settings, &observation, &reads, &mut ledger, now());
+    assert_eq!(
+        admit_pass_rows(&observation, &stale, &mut ledger),
+        vec![42, 43]
+    );
+
+    reads.up_to_date = Ok(true);
+    let ready = run(
+        &settings,
+        &observation,
+        &reads,
+        &mut ledger,
+        now() + minutes(5),
+    );
+    assert_eq!(
+        admit_pass_rows(&observation, &ready, &mut ledger),
+        vec![SOLO]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_head_move_during_admission_releases_the_two_ready_products() {
+    let mut observation = observation_with(vec![
+        rebuilt(solo_pr(), "a"),
+        rebuilt(product_pr(), "a"),
+        rebuilt(pr(43, "other-feature", false, "SUCCESS", &[]), "a"),
+    ]);
+    "Generous-Corp/pulp".clone_into(&mut observation.repo);
+    let mut ledger = StewardLedger::default();
+    let gate = run(
+        &settings_for(&observation.repo),
+        &observation,
+        &FakeReads::release(&[]),
+        &mut ledger,
+        now(),
+    );
+    let temp = tempfile::tempdir().expect("temp");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/github/pr_never_armed.json");
+    let mut wire: Value = serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
+    let live = wire.pointer_mut("/data/repository/pullRequest").unwrap();
+    live["number"] = SOLO.into();
+    live["headRefOid"] = "b".repeat(40).into();
+    let live_path = temp.path().join("moved.json");
+    fs::write(&live_path, wire.to_string()).unwrap();
+    let actions = fake_gh(
+        &temp,
+        &format!(
+            r#"case "$*" in
+  *isInMergeQueue*) cat '{}' ;;
+  *) exit 2 ;;
+esac"#,
+            live_path.display()
+        ),
+    );
+    let control = mutation_control(&temp, "studio", "studio");
+    let ledger_path = temp.path().join("ledger.json");
+    let mut context = mutation_apply_context(&actions, &observation, &ledger_path, &control);
+    context.solo_entry = Some(&gate);
+    let (mutation, error) = crate::head_approval::with_host_review_default(false, || {
+        mutate_pr_with_recovery(
+            &context,
+            &observation.prs[0],
+            &queue_policy(),
+            &StewardDecision::ArmMergeQueue,
+            &mut ledger,
+            false,
+        )
+    });
+    assert_eq!(
+        mutation.as_deref(),
+        Some("solo_entry_waiting:head_moved"),
+        "{error:?}"
+    );
+    gate.forfeit_after_refusal(&report(SOLO, mutation.as_deref(), error.as_deref()));
+    assert_eq!(
+        admit_pass_rows(&observation, &gate, &mut ledger),
+        vec![42, 43]
+    );
+}
+
 /// The steward's real enqueue for solo pull request 42 under a gate that
 /// admits it: the mutation, the error and every `gh` call.
 #[cfg(unix)]
@@ -2222,9 +2518,12 @@ fn enqueue_solo(queue: &str, behind_by: &str) -> (Option<String>, Option<String>
     let pr = ready_pr();
     let mut observation = observation_for(pr.clone(), true);
     "Generous-Corp/pulp".clone_into(&mut observation.repo);
-    let gate = Gate::Hold {
+    let gate = Gate::Solo {
         solo: pr.fact.number,
         phase: Phase::Admit,
+        other_solos: BTreeSet::new(),
+        holds_backlog: true,
+        forfeited: std::cell::Cell::new(false),
         line: String::new(),
     };
     enqueue_solo_in(
@@ -2400,12 +2699,15 @@ case "$*" in
   *"git/matching-refs/tags/v"*) printf '%s\n' 'refs/tags/v0.2.1' ;;
   *"pulls/7 --jq .head.repo.full_name"*) printf '%s\n' 'owner/repo' ;;
   *"actions/runs"*) printf '%s' '{{"workflow_runs":[]}}' ;;
+  *"isInMergeQueue"*) printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"number":7,"state":"OPEN","headRefOid":"{head}","isInMergeQueue":false,"mergeQueueEntry":null,"autoMergeRequest":null}}}}}}}}' ;;
+  *"/compare/main..."*"behind_by"*) echo 0 ;;
   *"mergeQueue"*) {queue} ;;
   *enqueuePullRequest*|*enablePullRequestAutoMerge*|*dequeuePullRequest*|*disablePullRequestAutoMerge*) echo "no mutation is allowed: $*" >&2; exit 90 ;;
   *) printf '%s' '{{}}' ;;
 esac
 "#,
             log = log.display(),
+            head = solo_pr().fact.head_sha,
             queue = queue_answer(&entry),
         ),
     );
@@ -2468,7 +2770,7 @@ esac
     ] {
         assert_eq!(count(&calls, mutation), 0, "{calls}");
     }
-    assert!(hold_engaged(&ledger, "owner/repo", "main", Utc::now()));
+    assert!(held_at(&ledger, Utc::now()));
 }
 
 /// Rehearsal case 1 (inert): the same tick with no setting holds nothing
@@ -2631,9 +2933,12 @@ fn a_solo_entry_the_queue_ejects_within_one_tick_releases_the_hold_on_the_next_p
 fn the_solo_entrys_own_enqueue_counts_as_seen_queued() {
     let solo = solo_pr();
     let observation = both();
-    let gate = Gate::Hold {
+    let gate = Gate::Solo {
         solo: SOLO,
         phase: Phase::Admit,
+        other_solos: BTreeSet::new(),
+        holds_backlog: true,
+        forfeited: std::cell::Cell::new(false),
         line: String::new(),
     };
     let alone = queue_node(SOLO, 1, &solo.fact.head_sha);
@@ -2751,9 +3056,12 @@ esac"#,
             };
             assert_eq!(reads.dequeue(&solo, &mut ledger), Ok(()), "{site}");
         } else {
-            let gate = Gate::Hold {
+            let gate = Gate::Solo {
                 solo: SOLO,
                 phase: Phase::Admit,
+                other_solos: BTreeSet::new(),
+                holds_backlog: true,
+                forfeited: std::cell::Cell::new(false),
                 line: String::new(),
             };
             let mut context =

@@ -5297,28 +5297,22 @@ Python guard does not mirror this class, so do not expect a manual `ghapp` arm
 of such a head to pass.
 
 **A solo branch merges alone during a release window.** The steward host's
-`[merge_steward.solo_entry."<owner/name>"]` (`branches`, `version_file`,
-optional `tag_prefix` and `window_minutes`, default 120) names head branches
-whose pull request must merge alone while the base's version is unreleased
-(untagged, or its GitHub release missing or a draft). A hold engages when such
-a pull request (opened by the fleet App, from this repository) is ready, and
-continues until it merges or closes, for at most `window_minutes` from the
-engage (longer only while its entry is in the merge queue) and 3 attempts per
-version, which go to the first 3 reconciles after a bump. Only the tick
-enqueues it: `steward-admit-ready` reports `solo_entry_candidate`. During it every other row reports `held_solo_entry:#<n>`
-(`held_for_solo_attempt:#<n>` while the solo pull request is being rebuilt or
-reviewed), the backstop arms nothing and the steward disables auto-merge
-requests it armed itself. The solo pull request is enqueued only into an empty
-queue with a head that contains the base tip; otherwise it waits as
-`solo_entry_waiting:<k>_ahead` or `solo_entry_waiting:behind_base` (its owner
-rebuilds it; do not push to it). When an entry lands ahead of it the steward
-removes only its own entry (`dequeued_solo_entry:<k>_ahead`); an entry behind
-it is reported as `solo_entry_shared_batch_risk` and never touched. Nothing to
-do for a held row: it is admitted once the solo pull request merges or the
-hold ends (a solo entry the queue ejects ends it on the next pass), and the
-`solo_entry` line of the report says which
-(`HOLD RELEASED`, `RELEASE WINDOW EXPIRED`). The named fix for a confirmed red
-base is not held. See `docs/automated-draining.md` "Solo entry".
+`[merge_steward.solo_entry."<owner/name>"]` names branches and their
+`version_file`. Optional settings include `tag_prefix`, `window_minutes`
+(default 120 per attempt) and `hold_minutes` (default 10 per reservation).
+Only the tick enqueues the solo pull request into an empty queue with a
+head that contains the base tip. `steward-admit-ready` reports
+`solo_entry_candidate` for that pull request.
+
+Other ready pull requests wait as `held_solo_entry:#<n>` while the solo
+entry is queued or its exact head is approved, green and current with the
+base. A stale, red, pending or rebuilt head lets the backlog enter and gets
+priority on its next admissible empty-queue pass. At the hold limit the pass
+reports `solo_entry_hold_limit` and yields admission once the solo entry is
+out of the queue. The steward removes only the solo entry if an entry lands
+ahead of it or its reservation expires. An entry behind it is reported as
+`solo_entry_shared_batch_risk`. The named fix for a confirmed red base
+passes the hold. See `docs/automated-draining.md` “Solo entry.”
 
 **A flake that ejected several approved pull requests is re-enqueued once.**
 When the same failing test signature (each failing required check with the

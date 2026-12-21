@@ -12,7 +12,8 @@
 //! branches = ["automation/pulp-observatory-coalesced"]
 //! version_file = "CMakeLists.txt"   # where the release request's version lives
 //! tag_prefix = "v"                  # default
-//! window_minutes = 120              # default
+//! window_minutes = 120             # default
+//! hold_minutes = 10                # default
 //! ```
 //!
 //! The mode acts only inside a *release window*: the base's version (the
@@ -21,22 +22,21 @@
 //! own tag is missing or its GitHub release is missing or a draft. An open
 //! window holds nothing by itself.
 //!
-//! A *hold* engages on the first pass that sees an admission-ready solo pull
-//! request in the window: open, not a draft, authored by the fleet App from a
-//! branch of this repository, and either queued or one the steward would
-//! enqueue with an approved exact head. The hold is for that one pull request.
-//! Once engaged it lasts while that pull request is open, ready or not (the
-//! reconcile is rebuilt on the new base tip and reviewed again), and it ends
-//! when:
+//! An attempt selects an admission-ready solo pull request. The backlog
+//! waits only while that pull request is queued or its exact head is ready
+//! and contains the base tip. A stale head, a rebuild or a pending check
+//! lets the backlog enter while the attempt remains open.
 //!
-//! * that pull request merges or closes, read from GitHub (a census that
-//!   misses it for one pass ends nothing). The next reconcile, even when it
-//!   is already open, starts its own attempt;
-//! * the hold has run `window_minutes` (the clock starts when the hold
-//!   engages, never when the window opens). Past that with its entry still
-//!   in the merge queue the hold stays, so the backlog is not admitted into
-//!   its push, until the queue merges or removes it and for at most one more
-//!   `window_minutes`;
+//! A reservation expires after `hold_minutes`. The steward withdraws a
+//! queued solo entry before letting the backlog in. It then gives the solo
+//! pull request the next empty-queue pass on which its head is ready.
+//! Every expiry appears in the pass report as `solo_entry_hold_limit`.
+//!
+//! The attempt ends when:
+//!
+//! * the solo pull request merges or closes on GitHub;
+//! * the attempt reaches `window_minutes`, with a queue-draining extension
+//!   while the solo entry is in the queue;
 //! * the solo head cannot be enqueued: it left the queue unmerged (its own
 //!   enqueue counts as seen queued, so a merge group that fails within one
 //!   tick ends the hold on the next pass), the gate
@@ -83,6 +83,7 @@
 //! tick runs the checks above), and skips the whole repository while a hold
 //! is engaged.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -100,6 +101,7 @@ use super::{
 pub(super) const CONFIG_KEY: &str = "merge_steward.solo_entry";
 /// How long one hold lasts, from the pass that engaged it.
 pub(super) const DEFAULT_WINDOW_MINUTES: i64 = 120;
+const DEFAULT_HOLD_MINUTES: i64 = 10;
 /// Hold attempts per release version.
 pub(super) const MAX_ATTEMPTS: u32 = 3;
 /// Failed release reads in a row that keep the last known window.
@@ -118,7 +120,7 @@ const DISARM_AUDIT: &str = "solo_entry_disarmed_own_arm";
 /// The tag prefix before `x.y.z`.
 pub(super) const DEFAULT_TAG_PREFIX: &str = "v";
 /// Audit action recorded with the steward's own removal of its solo entry.
-const DEQUEUE_AUDIT: &str = "solo_entry_dequeued_behind";
+const DEQUEUE_AUDIT: &str = "solo_entry_dequeued";
 
 /// One repository's solo-entry setting.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -131,6 +133,8 @@ pub(crate) struct RepoSetting {
     pub(crate) tag_prefix: String,
     /// How long one hold lasts once it engages.
     pub(crate) window_minutes: i64,
+    /// Maximum time to reserve admission for a solo entry.
+    pub(crate) hold_minutes: i64,
 }
 
 /// `[merge_steward.solo_entry]`, read once per steward pass.
@@ -177,6 +181,13 @@ impl Settings {
     /// Whether `repo` has a well-formed setting.
     pub(super) fn configured(&self, repo: &str) -> bool {
         matches!(self.for_repo(repo), Some(Ok(_)))
+    }
+
+    pub(super) fn hold_minutes(&self, repo: &str) -> i64 {
+        match self.for_repo(repo) {
+            Some(Ok(setting)) => setting.hold_minutes,
+            _ => DEFAULT_HOLD_MINUTES,
+        }
     }
 
     /// Whether `pr` can be `repo`'s solo pull request ([`candidate`]) under a
@@ -239,11 +250,19 @@ fn parse_repo(repo: &str, value: &toml::Value) -> Result<RepoSetting, String> {
             .filter(|minutes| (1..=24 * 60).contains(minutes))
             .ok_or_else(|| format!("{at}.window_minutes must be 1 to 1440"))?,
     };
+    let hold_minutes = match table.get("hold_minutes") {
+        None => DEFAULT_HOLD_MINUTES,
+        Some(value) => value
+            .as_integer()
+            .filter(|minutes| (1..=24 * 60).contains(minutes))
+            .ok_or_else(|| format!("{at}.hold_minutes must be 1 to 1440"))?,
+    };
     Ok(RepoSetting {
         branches,
         version_file,
         tag_prefix,
         window_minutes,
+        hold_minutes,
     })
 }
 
@@ -289,6 +308,12 @@ pub(super) struct Attempt {
     /// The steward's own removals of the solo entry in this attempt.
     #[serde(default)]
     pub(super) own_dequeues: u32,
+    /// Start of the current uninterrupted reservation.
+    #[serde(default)]
+    pub(super) hold_started_at: Option<DateTime<Utc>>,
+    /// After expiry, wait for an empty queue without reserving admission.
+    #[serde(default)]
+    pub(super) hold_yielded: bool,
 }
 
 impl Window {
@@ -334,12 +359,20 @@ pub(super) fn hold_engaged(
     repo: &str,
     base: &str,
     now: DateTime<Utc>,
+    hold_minutes: i64,
 ) -> bool {
     ledger
         .solo_entry_windows
         .get(&window_key(repo, base))
         .and_then(|window| window.attempt.as_ref())
-        .is_some_and(|attempt| !attempt_expired(attempt, now))
+        .is_some_and(|attempt| {
+            attempt.queued
+                || (!attempt_expired(attempt, now)
+                    && !attempt.hold_yielded
+                    && attempt.hold_started_at.is_some_and(|start| {
+                        now >= start && now < start + ChronoDuration::minutes(hold_minutes)
+                    }))
+        })
 }
 
 /// `x.y.z` from `text`, as numbers.
@@ -497,8 +530,7 @@ pub(super) fn behind_by_zero(value: &str) -> Result<bool, String> {
 /// Where the solo pull request stands against the base's merge queue.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Phase {
-    /// The hold is engaged but the solo pull request is not admission-ready
-    /// (rebuilt and not approved yet, red, or held).
+    /// The solo pull request is waiting on approval or required checks.
     NotReady,
     /// Not queued; this many entries are in the queue, so it waits.
     Waiting { ahead: usize },
@@ -511,11 +543,12 @@ pub(super) enum Phase {
     Queued,
     /// Queued behind `ahead` entries: the steward removes its own entry.
     Behind { ahead: usize },
-    /// The queue could not be read: nothing is admitted this pass.
+    /// The queue could not be read.
     QueueUnreadable,
-    /// The solo head could not be compared with the base: nothing is
-    /// admitted this pass.
+    /// The solo head could not be compared with the base.
     BaseUnreadable,
+    /// The reservation reached its time limit.
+    Yielded,
 }
 
 /// The repository's solo-entry gate for one pass.
@@ -526,11 +559,14 @@ pub(super) enum Gate {
     Off,
     /// Configured, but nothing is held this pass; the line says why.
     Inactive { line: String },
-    /// An engaged hold: the solo pull request holds every other admission.
-    Hold {
+    /// The pass belongs to one solo attempt, with or without a reservation.
+    Solo {
         solo: u64,
         phase: Phase,
         line: String,
+        other_solos: BTreeSet<u64>,
+        holds_backlog: bool,
+        forfeited: Cell<bool>,
     },
 }
 
@@ -539,22 +575,35 @@ impl Gate {
     pub(super) fn line(&self) -> Option<String> {
         match self {
             Self::Off => None,
-            Self::Inactive { line } | Self::Hold { line, .. } => Some(line.clone()),
+            Self::Inactive { line } | Self::Solo { line, .. } => Some(line.clone()),
         }
     }
 
-    /// The token that holds `pr`'s enqueue this pass, or `None` when it may
-    /// be admitted as usual.
+    /// The token that holds `pr`'s enqueue this pass.
     pub(super) fn enqueue_hold(&self, pr: u64) -> Option<String> {
-        let Self::Hold { solo, phase, .. } = self else {
+        let Self::Solo {
+            solo,
+            phase,
+            other_solos,
+            forfeited,
+            ..
+        } = self
+        else {
             return None;
         };
         if pr != *solo {
-            return Some(match phase {
-                Phase::NotReady => format!("held_for_solo_attempt:#{solo}"),
-                _ => format!("held_solo_entry:#{solo}"),
-            });
+            if !self.backstop_allowed() {
+                return Some(format!("held_solo_entry:#{solo}"));
+            }
+            return other_solos
+                .contains(&pr)
+                .then(|| format!("solo_entry_waiting:reserved_for_#{solo}"));
         }
+        let phase = if forfeited.get() {
+            &Phase::NotReady
+        } else {
+            phase
+        };
         match phase {
             Phase::Admit => None,
             Phase::NotReady => Some("solo_entry_waiting:not_ready".to_owned()),
@@ -565,19 +614,55 @@ impl Gate {
             Phase::Queued => Some("solo_entry_queued".to_owned()),
             Phase::QueueUnreadable => Some("solo_entry_queue_unreadable".to_owned()),
             Phase::BaseUnreadable => Some("solo_entry_base_unreadable".to_owned()),
+            Phase::Yielded => Some("solo_entry_waiting:hold_limit".to_owned()),
         }
     }
 
-    /// Whether the native-arm backstop may run for the repository. Arming
-    /// hands the enqueue to GitHub at a time nothing controls, so it never
-    /// runs while a solo pull request holds admission.
-    pub(super) fn backstop_allowed(&self) -> bool {
-        !matches!(self, Self::Hold { .. })
+    /// Protect a solo entry that appeared after the pass read the queue.
+    pub(super) fn queued_solo(&self, pr: u64, positions: &BTreeMap<u64, u64>) -> Option<u64> {
+        match self {
+            Self::Solo { solo, .. } if *solo != pr && positions.contains_key(solo) => Some(*solo),
+            _ => None,
+        }
     }
 
-    /// The solo pull request this gate admits now, when it admits one.
+    pub(super) fn backstop_allowed(&self) -> bool {
+        !matches!(self, Self::Solo { holds_backlog: true, forfeited, .. } if !forfeited.get())
+    }
+
+    pub(super) fn admitted_solo(&self) -> Option<u64> {
+        match self {
+            Self::Solo {
+                solo,
+                phase: Phase::Admit,
+                forfeited,
+                ..
+            } if !forfeited.get() => Some(*solo),
+            _ => None,
+        }
+    }
+
+    /// Give up the reservation only on a refusal that proves the solo PR
+    /// could not enter and sent no enqueue.
+    pub(super) fn forfeit_after_refusal(&self, report: &super::PrReport) {
+        if self.admitted_solo() == Some(report.number)
+            && let Some(mutation) = &report.mutation
+            && mutation.split(',').any(|token| {
+                matches!(
+                    token,
+                    "solo_entry_waiting:behind_base"
+                        | "solo_entry_waiting:head_moved"
+                        | "solo_entry_waiting:not_ready"
+                )
+            })
+            && let Self::Solo { forfeited, .. } = self
+        {
+            forfeited.set(true);
+        }
+    }
+
     fn admits(&self, pr: u64) -> bool {
-        matches!(self, Self::Hold { solo, phase: Phase::Admit, .. } if *solo == pr)
+        self.admitted_solo() == Some(pr)
     }
 }
 
@@ -602,8 +687,8 @@ pub(super) fn admission_hold(
 ) -> Option<String> {
     let gate = gate?;
     let token = gate.enqueue_hold(pr)?;
-    let own = matches!(gate, Gate::Hold { solo, .. } if *solo == pr);
-    (own || !poison_fix_exempt(poison, pr)).then_some(token)
+    let own = matches!(gate, Gate::Solo { solo, .. } if *solo == pr);
+    (own || gate.backstop_allowed() || !poison_fix_exempt(poison, pr)).then_some(token)
 }
 
 /// Whether `mutation` (comma-separated tokens) says the pull request was
@@ -733,7 +818,13 @@ impl Reads for GitHubReads<'_> {
 
     fn approved(&self, pr: &ObservedPr, ledger: &StewardLedger) -> bool {
         super::pr_mutations::read_head_gate_for_report(self.actions, self.observation, pr, ledger)
-            .is_ok_and(|(gate, ..)| gate.allows())
+            .is_ok_and(|(gate, queue, ..)| {
+                gate.allows()
+                    && queue
+                        .pointer("/data/repository/pullRequest/headRefOid")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(pr.fact.head_sha.as_str())
+            })
     }
 
     fn same_repo(&self, pr: &ObservedPr) -> Result<bool, String> {
@@ -989,6 +1080,7 @@ fn pass(
     let mut events = String::new();
     let mut note = String::new();
     let mut attempt = window.attempt.take();
+    let starting_attempt = attempt.is_none();
     if let Some(engaged) = attempt.as_mut() {
         let listed = observation
             .prs
@@ -1002,13 +1094,13 @@ fn pass(
             // waits for that, for at most one more `window_minutes`.
             let hard_stop =
                 engaged.engaged_at + ChronoDuration::minutes(2 * setting.window_minutes);
-            let queued = same_head.is_some_and(|pr| pr.fact.queue_position.is_some());
+            let queued = listed.map_or(engaged.queued, |pr| pr.fact.queue_position.is_some());
             if queued && now >= engaged.engaged_at && now < hard_stop {
                 engaged.deadline =
                     (now + ChronoDuration::minutes(QUEUED_EXTENSION_MINUTES)).min(hard_stop);
                 "; past its window, HOLD EXTENDED while its entry is in the merge queue"
                     .clone_into(&mut events);
-            } else {
+            } else if !queued {
                 window
                     .released
                     .insert(released_key(engaged.solo, &engaged.head));
@@ -1058,14 +1150,14 @@ fn pass(
                 }
                 Ok(_) => {
                     note = format!(
-                        "; #{} is open but not in this pass's census, hold kept",
+                        "; #{} is open but not in this pass's census, solo attempt kept",
                         engaged.solo
                     );
                 }
                 Err(error) => {
                     note = format!(
                         "; #{} is not in this pass's census and its state is unreadable \
-                         ({error}), hold kept",
+                         ({error}), solo attempt kept",
                         engaged.solo
                     );
                 }
@@ -1131,10 +1223,6 @@ fn pass(
             );
         }
         window.attempts += 1;
-        events = format!(
-            "; HOLD ENGAGED (attempt {} of {MAX_ATTEMPTS}, at most {} min)",
-            window.attempts, setting.window_minutes
-        );
         (
             Attempt {
                 solo: solo.fact.number,
@@ -1144,6 +1232,8 @@ fn pass(
                 refused: 0,
                 queued: false,
                 own_dequeues: 0,
+                hold_started_at: None,
+                hold_yielded: false,
             },
             Some(solo),
             true,
@@ -1153,29 +1243,41 @@ fn pass(
     if let Some(solo) = solo
         && attempt.head != solo.fact.head_sha
     {
-        // Rebuilt: the hold follows the new head, on the same clock. The new
-        // head was never queued and never refused.
+        // A replacement head has its own approval and queue history.
         attempt.head.clone_from(&solo.fact.head_sha);
         attempt.refused = 0;
         attempt.queued = false;
     }
     let mut phase = Phase::NotReady;
-    if let Some(solo) = solo.filter(|_| solo_ready) {
+    let limit_reached = attempt
+        .hold_started_at
+        .is_some_and(|start| now >= start + ChronoDuration::minutes(setting.hold_minutes));
+    let yielding = limit_reached || attempt.hold_yielded || attempt_expired(&attempt, now);
+    if let Some(solo) = solo.filter(|pr| solo_ready || pr.fact.queue_position.is_some()) {
         let positions = reads.queue();
         let total = positions.as_ref().map_or(0, BTreeMap::len);
         phase = self::phase(number, positions.as_ref());
         // Why the solo entry must leave the queue, when it must.
         let mut leave = None;
         match phase {
-            Phase::Admit => match reads.up_to_date(solo) {
-                Ok(true) => {}
-                Ok(false) => phase = Phase::Stale,
-                Err(error) => {
-                    phase = Phase::BaseUnreadable;
-                    note = format!(" ({error})");
+            Phase::Admit | Phase::Waiting { .. } => {
+                attempt.queued = false;
+                if !solo_ready {
+                    phase = Phase::NotReady;
+                } else {
+                    match reads.up_to_date(solo) {
+                        Ok(true) => {}
+                        Ok(false) => phase = Phase::Stale,
+                        Err(error) => {
+                            phase = Phase::BaseUnreadable;
+                            note = format!(" ({error})");
+                        }
+                    }
                 }
-            },
+            }
+
             Phase::QueueUnreadable => {
+                attempt.queued |= solo.fact.queue_position.is_some();
                 note = format!(" ({})", positions.as_ref().err().map_or("", String::as_str));
             }
             Phase::Queued => {
@@ -1213,12 +1315,15 @@ fn pass(
                 attempt.queued = true;
                 leave = Some(format!("{ahead} ahead"));
             }
-            Phase::NotReady | Phase::Waiting { .. } | Phase::Stale | Phase::BaseUnreadable => {}
+            Phase::NotReady | Phase::Stale | Phase::BaseUnreadable | Phase::Yielded => {}
+        }
+        if yielding && phase == Phase::Queued && leave.is_none() {
+            leave = Some("solo-entry hold limit reached".to_owned());
         }
         if let Some(why) = leave {
             if !input.apply {
                 note = format!("; would dequeue its own entry ({why})");
-            } else if attempt.own_dequeues >= MAX_OWN_DEQUEUES {
+            } else if attempt.own_dequeues >= MAX_OWN_DEQUEUES && !yielding {
                 window.released.insert(released_key(number, &attempt.head));
                 return (
                     inactive(&format!(
@@ -1236,9 +1341,16 @@ fn pass(
                         attempt.own_dequeues += 1;
                         attempt.queued = false;
                         note = format!("; dequeued its own entry ({why}), retry next pass");
-                        if matches!(phase, Phase::Behind { .. }) {
-                            phase = Phase::Waiting {
-                                ahead: total.saturating_sub(1),
+                        if matches!(phase, Phase::Behind { .. } | Phase::Queued) {
+                            phase = match reads.up_to_date(solo) {
+                                Ok(true) => Phase::Waiting {
+                                    ahead: total.saturating_sub(1),
+                                },
+                                Ok(false) => Phase::Stale,
+                                Err(error) => {
+                                    let _ = write!(note, "; base comparison unreadable ({error})");
+                                    Phase::BaseUnreadable
+                                }
                             };
                         }
                     }
@@ -1247,36 +1359,85 @@ fn pass(
             }
         }
     }
-    note.push_str(&disarm_own_arms(reads, input, number, ledger));
-    let state = match &phase {
-        Phase::NotReady => {
-            "held_for_solo_attempt: it is not admission-ready yet (rebuilt, unapproved or red)"
-                .to_owned()
+    if solo.is_none()
+        && attempt.queued
+        && let Ok(positions) = reads.queue()
+    {
+        attempt.queued = positions.contains_key(&number);
+    }
+    if attempt_expired(&attempt, now) && !attempt.queued {
+        window.released.insert(released_key(number, &attempt.head));
+        return (
+            inactive(&format!(
+                "RELEASE WINDOW EXPIRED for {version}: #{number} left the queue{note}{read_note}"
+            )),
+            Some(window),
+        );
+    }
+    // Yield once at the limit, then wait for an empty queue before
+    // reserving admission again. A queued entry must first leave the queue.
+    if limit_reached {
+        attempt.hold_yielded = true;
+        attempt.hold_started_at = None;
+        let _ = write!(
+            events,
+            "; solo_entry_hold_limit: {} min",
+            setting.hold_minutes
+        );
+    }
+    if attempt.hold_yielded && !attempt.queued {
+        if !limit_reached && phase == Phase::Admit {
+            attempt.hold_yielded = false;
+        } else if matches!(phase, Phase::Admit | Phase::Waiting { .. }) {
+            phase = Phase::Yielded;
         }
+    }
+    let holds_backlog = attempt.queued || matches!(phase, Phase::Admit | Phase::Waiting { .. });
+    if holds_backlog {
+        if !attempt.hold_yielded {
+            attempt.hold_started_at.get_or_insert(now);
+        }
+        if starting_attempt {
+            let _ = write!(
+                events,
+                "; HOLD ENGAGED (attempt {} of {MAX_ATTEMPTS}, at most {} min)",
+                window.attempts, setting.hold_minutes
+            );
+        }
+        note.push_str(&disarm_own_arms(reads, input, number, ledger));
+    } else {
+        attempt.hold_started_at = None;
+    }
+    let state = match &phase {
+        Phase::NotReady => "solo_entry_waiting:not_ready".to_owned(),
         Phase::Waiting { ahead } => format!("waiting, {ahead} queue entries ahead"),
         Phase::Admit => "queue empty and head up to date, admitting it alone".to_owned(),
-        Phase::Stale => {
-            "solo_entry_waiting:behind_base: its head is behind the base tip; waiting for its \
-             owner to rebuild it"
-                .to_owned()
-        }
+        Phase::Stale => "solo_entry_waiting:behind_base".to_owned(),
         Phase::Queued => "queued with nothing ahead".to_owned(),
         Phase::Behind { ahead } => format!("queued behind {ahead}"),
-        Phase::QueueUnreadable => "merge queue unreadable; nothing admitted".to_owned(),
-        Phase::BaseUnreadable => "base comparison unreadable; nothing admitted".to_owned(),
+        Phase::QueueUnreadable => "merge queue unreadable".to_owned(),
+        Phase::BaseUnreadable => "base comparison unreadable".to_owned(),
+        Phase::Yielded => "waiting for an empty queue after yielding admission".to_owned(),
+    };
+    let admission = if holds_backlog {
+        "holds admission"
+    } else {
+        "lets other PRs enter"
     };
     let line = format!(
-        "solo entry: #{number} ({}) holds admission for {repo} for the {version} release (attempt \
-         {} of {MAX_ATTEMPTS}, {} min of hold left): {state}{note}{events}{read_note}",
+        "solo entry: #{number} ({}) {admission} for {repo} for the {version} release (attempt \
+         {} of {MAX_ATTEMPTS}): {state}{note}{events}{read_note}",
         solo.map_or(branches.as_str(), |solo| solo.fact.head_branch.as_str()),
         window.attempts,
-        (attempt.deadline - now).num_minutes()
     );
     window.attempt = Some(attempt);
     (
-        Gate::Hold {
+        Gate::Solo {
             solo: number,
             phase,
+            other_solos: candidates.iter().map(|pr| pr.fact.number).collect(),
+            holds_backlog,
+            forfeited: Cell::new(false),
             line,
         },
         Some(window),
@@ -1409,9 +1570,27 @@ pub(super) fn settle(
     ledger: &mut StewardLedger,
 ) -> Option<String> {
     let mut line = gate.line()?;
-    let Gate::Hold { solo, phase, .. } = gate else {
+    let Gate::Solo {
+        solo,
+        phase,
+        forfeited,
+        ..
+    } = gate
+    else {
         return Some(line);
     };
+    if forfeited.get() {
+        if apply
+            && let Some(attempt) = ledger
+                .solo_entry_windows
+                .get_mut(&window_key(&observation.repo, &observation.base))
+                .and_then(|window| window.attempt.as_mut())
+        {
+            attempt.hold_started_at = None;
+        }
+        line.push_str("; solo head no longer admissible, other PRs may enter");
+        return Some(line);
+    }
     let exempt = observation
         .prs
         .iter()
@@ -1419,7 +1598,7 @@ pub(super) fn settle(
         .filter(|number| number != solo && poison_fix_exempt(poison, *number))
         .map(|number| format!("#{number}"))
         .collect::<Vec<_>>();
-    if !exempt.is_empty() {
+    if !gate.backstop_allowed() && !exempt.is_empty() {
         let _ = write!(
             line,
             "; solo_entry_exempt_base_fix: {} passes the hold as the fix for the red base",
@@ -1532,7 +1711,7 @@ fn dequeue_with_context(
         context.mutation_control,
         context.observation,
         pr,
-        "runner steward dequeue its own solo entry (behind another entry or behind the base)",
+        "runner steward dequeue a solo entry",
     )?;
     match super::unapproved_admission::dequeue_under_guard(
         context,

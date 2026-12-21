@@ -27,6 +27,7 @@ pub(super) fn mutate_pr(
     mutate_pr_with_recovery(context, pr, policy, decision, ledger, false)
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn mutate_pr_with_recovery(
     context: &MutationApplyContext<'_>,
     pr: &ObservedPr,
@@ -41,11 +42,8 @@ pub(super) fn mutate_pr_with_recovery(
     ) {
         return (None, None);
     }
-    // While a solo pull request holds the repository, nothing else is
-    // admitted, and it is admitted only into an empty queue. First, before
-    // any read, so a held row costs nothing. The one exemption is the fix
-    // the base-poison path fast-tracks for a confirmed red base. See
-    // `solo_entry`.
+    // The solo gate reserves admission for a ready head and keeps a
+    // waiting solo head out of the ordinary path.
     if matches!(decision, StewardDecision::ArmMergeQueue)
         && let Some(token) = super::solo_entry::admission_hold(
             context.solo_entry,
@@ -55,6 +53,10 @@ pub(super) fn mutate_pr_with_recovery(
     {
         return (Some(token), None);
     }
+    let solo_admission = context
+        .solo_entry
+        .and_then(super::solo_entry::Gate::admitted_solo)
+        == Some(pr.fact.number);
     // A head removed from the queue for a defect is not put back until it
     // changes. Checked on the census head before any read, and again on the
     // live head below. See `defect_fix_removals`.
@@ -70,13 +72,26 @@ pub(super) fn mutate_pr_with_recovery(
     // `enqueue_pull_request_with_recovery` re-evaluates the gate on the live
     // head, so a moved head or a late HOLD is still refused fail-closed.
     if matches!(decision, StewardDecision::ArmMergeQueue)
-        && let Ok((gate, _events)) = read_head_gate(context, pr, ledger)
-        && !gate_admits(&gate, pr, policy)
+        && let Ok((gate, _, queue)) = read_head_gate_with_queue_state(context, pr, ledger)
     {
-        return (
-            Some("waiting_head_approval".to_owned()),
-            Some(gate_refusal(&gate, pr, policy)),
-        );
+        if solo_admission
+            && let Some(live) = queue.pointer("/data/repository/pullRequest")
+            && live.get("isInMergeQueue") == Some(&Value::Bool(false))
+            && let Some(head) = live.get("headRefOid").and_then(Value::as_str)
+        {
+            if head != pr.fact.head_sha {
+                return (Some("solo_entry_waiting:head_moved".to_owned()), None);
+            }
+            if !gate_admits(&gate, pr, policy) {
+                return (Some("solo_entry_waiting:not_ready".to_owned()), None);
+            }
+        }
+        if !gate_admits(&gate, pr, policy) {
+            return (
+                Some("waiting_head_approval".to_owned()),
+                Some(gate_refusal(&gate, pr, policy)),
+            );
+        }
     }
     let queue_positions = match merge_queue_snapshot(
         context.actions,
@@ -92,6 +107,14 @@ pub(super) fn mutate_pr_with_recovery(
         }
         Err(error) => return (None, Some(error)),
     };
+    if matches!(decision, StewardDecision::ArmMergeQueue)
+        && let Some(solo) = context
+            .solo_entry
+            .and_then(|gate| gate.queued_solo(pr.fact.number, &queue_positions))
+        && !super::solo_entry::poison_fix_exempt(context.base_poison, pr.fact.number)
+    {
+        return (Some(format!("held_solo_entry:#{solo}")), None);
+    }
     let live_pr = match pull_request_with_required_checks(
         context.actions,
         &context.observation.repo,
@@ -105,7 +128,16 @@ pub(super) fn mutate_pr_with_recovery(
         Err(error) => return (None, Some(error)),
     };
     let attempts = attempts_for(ledger, &context.observation.repo, &live_pr.fact);
-    if classify_pr(&live_pr.fact, policy, &attempts) != *decision {
+    let live_decision = classify_pr(&live_pr.fact, policy, &attempts);
+    if solo_admission && live_pr.fact.queue_position.is_none() {
+        if live_pr.fact.head_sha != pr.fact.head_sha {
+            return (Some("solo_entry_waiting:head_moved".to_owned()), None);
+        }
+        if live_decision != *decision {
+            return (Some("solo_entry_waiting:not_ready".to_owned()), None);
+        }
+    }
+    if live_decision != *decision {
         return (Some("skipped_after_live_revalidation".to_owned()), None);
     }
     let pr = &live_pr;

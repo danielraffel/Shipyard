@@ -599,6 +599,8 @@ fn an_engaged_solo_entry_hold_leaves_the_head_to_the_tick() {
         refused: 0,
         queued: false,
         own_dequeues: 0,
+        hold_started_at: Some(now - chrono::Duration::minutes(5)),
+        hold_yielded: false,
     };
     for (attempt, held) in [
         (Some(attempt(115)), true),
