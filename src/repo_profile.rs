@@ -98,7 +98,7 @@ impl RepoProfile {
                 .collect();
         }
         if let Some(value) = table.get("gate_command").and_then(toml::Value::as_str) {
-            profile.gate_command = value.to_owned();
+            value.clone_into(&mut profile.gate_command);
         }
         if let Some(value) = table.get("merge_strategy").and_then(toml::Value::as_str) {
             profile.merge_strategy = if value == "merge_queue" {
@@ -136,7 +136,7 @@ impl RepoProfile {
                 .collect();
         }
         if let Some(value) = table.get("receipt_policy").and_then(toml::Value::as_str) {
-            profile.receipt_policy = value.to_owned();
+            value.clone_into(&mut profile.receipt_policy);
         }
         if let Some(value) = table.get("review_required").and_then(toml::Value::as_bool) {
             profile.review_required = value;
