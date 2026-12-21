@@ -181,7 +181,7 @@ impl<R: GateRunner> Scheduler<R> {
     }
     fn requeue(&self, ticket: &Ticket) -> Result<(), String> {
         let _lock = lock(&self.root)?;
-        let current = read_ticket(&self.root.parent().unwrap_or(&self.root), &ticket.ticket)?;
+        let current = read_ticket(self.root.parent().unwrap_or(&self.root), &ticket.ticket)?;
         if current.state == "cancelled" {
             return Ok(());
         }
