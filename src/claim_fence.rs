@@ -817,7 +817,7 @@ pub(crate) fn claim_time(until: DateTime<Utc>) -> String {
 /// Post `body` as a comment on `repo#pr` through `write` and check that the
 /// posted body carries `line` (a guard may stamp the comment). Returns the
 /// comment's id and URL.
-fn post_line(
+pub(crate) fn post_line(
     write: Write<'_>,
     repo: &str,
     pr: u64,
