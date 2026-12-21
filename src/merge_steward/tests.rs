@@ -1471,7 +1471,7 @@ fn decision_for(checks: Vec<StewardCheck>) -> StewardDecision {
 
 #[test]
 fn rerun_success_with_earlier_timestamp_but_higher_id_is_green() {
-    // The stale failed attempt carries the LATER timestamp (a repeated DST
+    // The stale failed attempt carries the later timestamp (a repeated DST
     // hour); the rerun that passed has the higher check-run id.
     let failure = run_check("FAILURE", "2026-11-01T09:42:22Z", Some(124_798_936_965));
     let success = run_check("SUCCESS", "2026-11-01T09:23:21Z", Some(124_807_721_073));
@@ -1508,8 +1508,8 @@ fn a_cancelled_duplicate_followed_by_a_later_success_selects_the_success() {
         context: "required".to_owned(),
         app_id: None,
     };
-    let cancelled = run_check("CANCELLED", "2026-11-01T09:00:00Z", Some(100));
-    let success = run_check("SUCCESS", "2026-11-01T09:10:00Z", Some(101));
+    let cancelled = run_check("CANCELLED", "2026-11-01T08:32:18Z", Some(156_621_170_097));
+    let success = run_check("SUCCESS", "2026-11-01T08:51:20Z", Some(156_619_697_364));
     for checks in [
         vec![cancelled.clone(), success.clone()],
         vec![success.clone(), cancelled.clone()],
@@ -1517,6 +1517,114 @@ fn a_cancelled_duplicate_followed_by_a_later_success_selects_the_success() {
         let selected = selected_required_check(&checks, &rule).expect("selected");
         assert_eq!(selected.conclusion.as_deref(), Some("SUCCESS"));
         assert_eq!(decision_for(checks), StewardDecision::ArmMergeQueue);
+    }
+}
+
+#[test]
+fn a_newer_cancelled_duplicate_beats_an_older_success() {
+    let success = run_check("SUCCESS", "2026-11-01T09:00:00Z", Some(100));
+    let cancelled = run_check("CANCELLED", "2026-11-01T09:10:00Z", Some(101));
+    for checks in [
+        vec![success.clone(), cancelled.clone()],
+        vec![cancelled, success],
+    ] {
+        assert!(matches!(
+            decision_for(checks),
+            StewardDecision::RerunTransient { .. }
+        ));
+    }
+}
+
+#[test]
+fn a_cancelled_duplicate_without_id_yields_to_success() {
+    let cancelled = run_check("CANCELLED", "2026-11-01T09:42:22Z", None);
+    let success = run_check("SUCCESS", "2026-11-01T09:23:21Z", Some(101));
+    assert_eq!(
+        decision_for(vec![cancelled, success]),
+        StewardDecision::ArmMergeQueue
+    );
+}
+
+#[test]
+fn newer_cancelled_check_run_beats_an_older_success_status() {
+    let mut success = run_check("SUCCESS", "2026-11-01T09:00:00Z", Some(100));
+    success.source = StewardCheckSource::StatusContext;
+    let cancelled = run_check("CANCELLED", "2026-11-01T09:02:00Z", Some(102));
+    for checks in [
+        vec![success.clone(), cancelled.clone()],
+        vec![cancelled, success],
+    ] {
+        assert!(matches!(
+            decision_for(checks),
+            StewardDecision::RerunTransient { .. }
+        ));
+    }
+}
+
+#[test]
+fn mixed_surface_failure_beats_a_newer_cancelled_run() {
+    let mut failure = run_check("FAILURE", "2026-11-01T09:00:00Z", Some(101));
+    failure.source = StewardCheckSource::StatusContext;
+    let cancelled = run_check("CANCELLED", "2026-11-01T09:02:00Z", Some(102));
+    for checks in [
+        vec![failure.clone(), cancelled.clone()],
+        vec![cancelled, failure],
+    ] {
+        assert!(matches!(
+            decision_for(checks),
+            StewardDecision::RequiredFailed { .. }
+        ));
+    }
+}
+
+#[test]
+fn an_idless_pending_row_cannot_hide_a_higher_id_failure() {
+    let failure = run_check("FAILURE", "2026-11-01T09:00:00Z", Some(101));
+    let pending = run_check("", "2026-11-01T09:01:00Z", None);
+    let success = run_check("SUCCESS", "2026-11-01T09:02:00Z", Some(100));
+    let permutations = [
+        vec![failure.clone(), pending.clone(), success.clone()],
+        vec![failure.clone(), success.clone(), pending.clone()],
+        vec![pending.clone(), failure.clone(), success.clone()],
+        vec![pending.clone(), success.clone(), failure.clone()],
+        vec![success.clone(), failure.clone(), pending.clone()],
+        vec![success, pending, failure],
+    ];
+    for checks in permutations {
+        assert!(!matches!(
+            decision_for(checks),
+            StewardDecision::ArmMergeQueue
+        ));
+    }
+}
+
+#[test]
+fn newer_identified_failure_beats_an_older_idless_success() {
+    let failure = run_check("FAILURE", "2026-11-01T09:02:00Z", Some(101));
+    let success = run_check("SUCCESS", "2026-11-01T09:00:00Z", None);
+    for checks in [
+        vec![failure.clone(), success.clone()],
+        vec![success, failure],
+    ] {
+        assert!(matches!(
+            decision_for(checks),
+            StewardDecision::RequiredFailed { .. }
+        ));
+    }
+}
+
+#[test]
+fn identical_check_ids_keep_the_non_green_observation() {
+    let success = run_check("SUCCESS", "2026-11-01T09:02:00Z", Some(100));
+    let failure = run_check("FAILURE", "2026-11-01T09:00:00Z", Some(100));
+    for checks in [
+        vec![success.clone(), failure.clone()],
+        vec![failure, success],
+    ] {
+        assert!(matches!(
+            decision_for(checks),
+            StewardDecision::RequiredFailed { .. }
+        ));
     }
 }
 
@@ -1558,6 +1666,16 @@ fn status_context_uses_status_id_over_skewed_timestamp() {
 }
 
 #[test]
+fn equal_check_timestamps_use_the_larger_id() {
+    let older_id_failure = run_check("FAILURE", "2026-11-01T09:00:00Z", Some(100));
+    let newer_id_success = run_check("SUCCESS", "2026-11-01T09:00:00Z", Some(101));
+    assert_eq!(
+        decision_for(vec![older_id_failure, newer_id_success]),
+        StewardDecision::ArmMergeQueue
+    );
+}
+
+#[test]
 fn job_id_is_parsed_from_details_url() {
     assert_eq!(
         job_id_from_url("https://github.com/o/r/actions/runs/41289906175/job/124807721073"),
@@ -1570,14 +1688,17 @@ fn job_id_is_parsed_from_details_url() {
 }
 
 #[test]
-fn id_less_newer_check_beats_older_check_that_has_an_id() {
+fn id_less_success_cannot_hide_an_identified_failure() {
     let older_with_id = run_check("FAILURE", "2026-11-01T01:00:00Z", Some(999));
     let newer_without_id = run_check("SUCCESS", "2026-11-01T02:00:00Z", None);
     for checks in [
         vec![older_with_id.clone(), newer_without_id.clone()],
         vec![newer_without_id.clone(), older_with_id.clone()],
     ] {
-        assert_eq!(decision_for(checks), StewardDecision::ArmMergeQueue);
+        assert!(matches!(
+            decision_for(checks),
+            StewardDecision::RequiredFailed { .. }
+        ));
     }
 }
 

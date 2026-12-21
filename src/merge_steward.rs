@@ -37,9 +37,8 @@ pub struct StewardCheck {
     pub conclusion: Option<String>,
     /// Workflow run ID parsed from the details URL, when available.
     pub run_id: Option<u64>,
-    /// GitHub observation timestamp. Only a tiebreak: GitHub can stamp an
-    /// older attempt later than a newer one (the repeated hour of a DST change
-    /// did), so [`Self::check_id`] orders duplicates whenever both carry one.
+    /// GitHub observation timestamp used when duplicate IDs are unavailable or
+    /// tied; same-surface IDs otherwise provide the monotonic ordering.
     pub observed_at: Option<String>,
     /// Monotonic GitHub identifier of this observation: the check-run id (the
     /// Actions job id) for a check run, the status id for a commit status.
@@ -857,11 +856,8 @@ pub fn unstable_reds(pr: &StewardPullRequest, policy: &StewardPolicy) -> Vec<Uns
         .filter(|name| !name.eq_ignore_ascii_case(STEWARD_RECOVERY_CONTEXT))
         .filter(|name| !advisory.iter().any(|entry| entry.trim() == name))
         .filter_map(|name| {
-            let newest = pr
-                .checks
-                .iter()
-                .filter(|check| check.name.trim() == name)
-                .max_by(|left, right| cmp_recency(left, right))?;
+            let newest =
+                latest_observation(pr.checks.iter().filter(|check| check.name.trim() == name))?;
             let red = newest.status.eq_ignore_ascii_case("COMPLETED")
                 && matches!(
                     newest
@@ -1437,20 +1433,17 @@ pub fn is_awaiting_verdict_failure(state: &str, description: Option<&str>) -> bo
 #[must_use]
 pub fn approval_status_agrees(pr: &StewardPullRequest, policy: &StewardPolicy) -> bool {
     let context = policy.approval_context.trim();
-    pr.checks
-        .iter()
-        .filter(|check| {
-            check.source == StewardCheckSource::StatusContext
-                && check.name.eq_ignore_ascii_case(context)
-        })
-        .max_by(|left, right| cmp_recency(left, right))
-        .is_none_or(|status| {
-            status.status.eq_ignore_ascii_case("COMPLETED")
-                && status
-                    .conclusion
-                    .as_deref()
-                    .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("SUCCESS"))
-        })
+    latest_observation(pr.checks.iter().filter(|check| {
+        check.source == StewardCheckSource::StatusContext
+            && check.name.eq_ignore_ascii_case(context)
+    }))
+    .is_none_or(|status| {
+        status.status.eq_ignore_ascii_case("COMPLETED")
+            && status
+                .conclusion
+                .as_deref()
+                .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("SUCCESS"))
+    })
 }
 
 fn selected_checks<'a>(
@@ -1527,31 +1520,42 @@ pub(crate) fn selected_required_check<'a>(
     checks: &'a [StewardCheck],
     required: &RequiredCheck,
 ) -> Option<&'a StewardCheck> {
-    checks
-        .iter()
-        .filter(|check| {
-            check.name.eq_ignore_ascii_case(&required.context)
-                && required
-                    .app_id
-                    .is_none_or(|app_id| check.app_id == Some(app_id))
-        })
-        .max_by(|left, right| cmp_recency(left, right))
+    latest_observation(checks.iter().filter(|check| {
+        check.name.eq_ignore_ascii_case(&required.context)
+            && required
+                .app_id
+                .is_none_or(|app_id| check.app_id == Some(app_id))
+    }))
 }
 
 /// Order two observations of the same context, newest last.
 ///
-/// Two observations from the same surface that both carry a monotonic id are
-/// ordered by that id alone. Timestamps are not trusted for that: a clock
-/// change can stamp an older attempt later than a newer one. Anything else
-/// (mixed surfaces, or a missing id) falls back to the timestamp.
+/// Monotonic IDs order same-surface terminal observations whenever both are
+/// present; timestamps are only a fallback for mixed or incomplete rows. A
+/// cancelled run is an interruption rather than a result, so it sorts below
+/// every same-surface terminal result and cannot hide a failure or success.
 pub(crate) fn cmp_recency(left: &StewardCheck, right: &StewardCheck) -> std::cmp::Ordering {
-    let same_surface = left.source == right.source;
-    let recency = cmp_id_then_time(
-        left.check_id.filter(|_| same_surface),
-        right.check_id.filter(|_| same_surface),
-        &check_recency(left),
-        &check_recency(right),
-    );
+    if left.source == right.source
+        && let (Some(left_id), Some(right_id)) = (left.check_id, right.check_id)
+    {
+        if is_cancelled(left) != is_cancelled(right) {
+            if check_is_green(left) || check_is_green(right) {
+                let recency = check_recency(left).cmp(&check_recency(right));
+                if recency != std::cmp::Ordering::Equal {
+                    return recency;
+                }
+            } else if is_terminal_failure(left) != is_terminal_failure(right) {
+                return is_terminal_failure(left)
+                    .then_some(std::cmp::Ordering::Greater)
+                    .or_else(|| is_terminal_failure(right).then_some(std::cmp::Ordering::Less))
+                    .expect("terminal-failure mismatch has one failing side");
+            }
+        }
+        return left_id
+            .cmp(&right_id)
+            .then_with(|| check_is_green(right).cmp(&check_is_green(left)));
+    }
+    let recency = check_recency(left).cmp(&check_recency(right));
     if recency != std::cmp::Ordering::Equal {
         return recency;
     }
@@ -1561,10 +1565,171 @@ pub(crate) fn cmp_recency(left: &StewardCheck, right: &StewardCheck) -> std::cmp
     check_is_green(right).cmp(&check_is_green(left))
 }
 
-/// The one recency rule: ids decide only when BOTH sides have one; a missing
-/// id on either side (a run-level URL, a status without an id) falls back to
-/// `time`. Never rank `Some(id)` above `None`, which would let an older
-/// observation that happens to carry an id beat a newer one that does not.
+fn cmp_mixed_recency(left: &StewardCheck, right: &StewardCheck) -> std::cmp::Ordering {
+    if left.source == right.source {
+        return cmp_recency(left, right);
+    }
+    let left_cancelled = is_cancelled(left);
+    let right_cancelled = is_cancelled(right);
+    if left_cancelled != right_cancelled {
+        if is_terminal_failure(left) != is_terminal_failure(right) {
+            return is_terminal_failure(left)
+                .then_some(std::cmp::Ordering::Greater)
+                .or_else(|| is_terminal_failure(right).then_some(std::cmp::Ordering::Less))
+                .expect("terminal-failure mismatch has one failing side");
+        }
+        return left_cancelled
+            .then_some(std::cmp::Ordering::Greater)
+            .or_else(|| right_cancelled.then_some(std::cmp::Ordering::Less))
+            .expect("cancellation mismatch has one cancelled side");
+    }
+    let left_green = check_is_green(left);
+    let right_green = check_is_green(right);
+    if left_green != right_green {
+        return left_green
+            .then_some(std::cmp::Ordering::Less)
+            .or_else(|| right_green.then_some(std::cmp::Ordering::Greater))
+            .expect("outcome mismatch has one green side");
+    }
+    let recency = check_recency(left).cmp(&check_recency(right));
+    if recency != std::cmp::Ordering::Equal {
+        return recency;
+    }
+    check_is_green(right).cmp(&check_is_green(left))
+}
+
+fn latest_observation<'a, I>(checks: I) -> Option<&'a StewardCheck>
+where
+    I: IntoIterator<Item = &'a StewardCheck>,
+{
+    let mut by_source: [Vec<&StewardCheck>; 2] = [Vec::new(), Vec::new()];
+    for check in checks {
+        let index = match check.source {
+            StewardCheckSource::CheckRun => 0,
+            StewardCheckSource::StatusContext => 1,
+        };
+        by_source[index].push(check);
+    }
+    by_source
+        .into_iter()
+        .filter_map(latest_surface_observation)
+        .max_by(|left, right| cmp_mixed_recency(left, right))
+}
+
+fn latest_surface_observation<'a, I>(checks: I) -> Option<&'a StewardCheck>
+where
+    I: IntoIterator<Item = &'a StewardCheck>,
+{
+    let mut pending = Vec::new();
+    let mut terminal = Vec::new();
+    let mut cancelled = Vec::new();
+    for check in checks {
+        if is_cancelled(check) {
+            cancelled.push(check);
+        } else if !check.status.eq_ignore_ascii_case("COMPLETED") {
+            pending.push(check);
+        } else {
+            terminal.push(check);
+        }
+    }
+    let pending_winner = pick_identified_or_timestamp(pending);
+    let terminal_winner = pick_terminal(terminal);
+    if let (Some(pending), Some(terminal)) = (pending_winner, terminal_winner) {
+        return Some(if cmp_recency(pending, terminal).is_gt() {
+            pending
+        } else {
+            terminal
+        });
+    }
+    if let Some(pending) = pending_winner {
+        return Some(pending);
+    }
+    if let Some(winner) = terminal_winner {
+        if is_terminal_failure(winner) {
+            return Some(winner);
+        }
+        let identified_cancelled: Vec<_> = cancelled
+            .iter()
+            .copied()
+            .filter(|check| check.check_id.is_some())
+            .collect();
+        let cancellation_candidates = identified_cancelled;
+        if check_is_green(winner) && cancellation_candidates.is_empty() {
+            return Some(winner);
+        }
+        let mut candidates = vec![winner];
+        candidates.extend(cancellation_candidates);
+        return candidates
+            .into_iter()
+            .max_by(|left, right| cmp_recency(left, right));
+    }
+    pick_identified_or_timestamp(cancelled)
+}
+
+fn pick_terminal(checks: Vec<&StewardCheck>) -> Option<&StewardCheck> {
+    let identified: Vec<_> = checks
+        .iter()
+        .copied()
+        .filter(|check| check.check_id.is_some())
+        .collect();
+    let identified_winner = identified.into_iter().max_by(|left, right| {
+        left.check_id
+            .cmp(&right.check_id)
+            .then_with(|| check_is_green(right).cmp(&check_is_green(left)))
+    });
+    let unidentified_winner = checks
+        .into_iter()
+        .filter(|check| check.check_id.is_none())
+        .max_by(|left, right| cmp_recency(left, right));
+    match (identified_winner, unidentified_winner) {
+        (Some(with_id), Some(without_id))
+            if check_is_green(with_id) && !check_is_green(without_id) =>
+        {
+            Some(without_id)
+        }
+        (Some(with_id), Some(without_id))
+            if !check_is_green(with_id) && check_is_green(without_id) =>
+        {
+            Some(with_id)
+        }
+        (Some(with_id), _) => Some(with_id),
+        (None, Some(without_id)) => Some(without_id),
+        (None, None) => None,
+    }
+}
+
+fn pick_identified_or_timestamp(checks: Vec<&StewardCheck>) -> Option<&StewardCheck> {
+    let identified: Vec<_> = checks
+        .iter()
+        .copied()
+        .filter(|check| check.check_id.is_some())
+        .collect();
+    if !identified.is_empty() {
+        return identified.into_iter().max_by(|left, right| {
+            left.check_id
+                .cmp(&right.check_id)
+                .then_with(|| check_is_green(right).cmp(&check_is_green(left)))
+        });
+    }
+    checks
+        .into_iter()
+        .max_by(|left, right| cmp_recency(left, right))
+}
+
+fn is_cancelled(check: &StewardCheck) -> bool {
+    check
+        .conclusion
+        .as_deref()
+        .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("CANCELLED"))
+}
+
+fn is_terminal_failure(check: &StewardCheck) -> bool {
+    check.status.eq_ignore_ascii_case("COMPLETED") && !check_is_green(check) && !is_cancelled(check)
+}
+
+/// Compare IDs when both are available and otherwise compare the supplied
+/// timestamps. Callers that combine multiple observations must apply their
+/// own fail-closed policy before using this primitive.
 pub(crate) fn cmp_id_then_time<T: Ord>(
     left_id: Option<u64>,
     right_id: Option<u64>,
