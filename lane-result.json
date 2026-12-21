@@ -1,1 +1,0 @@
-{"schema":"1","repo":"danielraffel/Shipyard","branch":"lane/shipyard-pending-head","base":"main","head_sha":"fe83fe2192dd249eca114e3c969930801376d55d","pr_title":"Preserve committed repair heads as pending ownership","pr_body_file":"PR_BODY.md","gate_command":"~/bin/leased-build -- cargo test --all-targets --locked","claim_id":"lane/shipyard-pending-head","status":"needs-host"}
