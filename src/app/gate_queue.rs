@@ -169,25 +169,10 @@ impl<R: GateRunner> Scheduler<R> {
     }
     fn load(&self) -> Result<Vec<Ticket>, String> {
         let _lock = lock(&self.root)?;
-        let mut out = Vec::new();
-        let dir = self.root.join("tickets");
-        if !dir.exists() {
-            return Ok(out);
-        }
-        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-            let path = entry.map_err(|e| e.to_string())?.path();
-            if path.extension().and_then(|x| x.to_str()) == Some("json") {
-                let mut s = String::new();
-                File::open(path)
-                    .map_err(|e| e.to_string())?
-                    .read_to_string(&mut s)
-                    .map_err(|e| e.to_string())?;
-                out.push(serde_json::from_str(&s).map_err(|e| e.to_string())?);
-            }
-        }
-        Ok(out)
+        read_tickets(&self.root)
     }
     fn save(&self, ticket: &Ticket) -> Result<(), String> {
+        validate_ticket_id(&ticket.ticket)?;
         fs::create_dir_all(self.root.join("tickets")).map_err(|e| e.to_string())?;
         atomic_json(
             &self.root.join(format!("tickets/{}.json", ticket.ticket)),
@@ -289,6 +274,7 @@ pub fn run<W: Write>(
 // Persist intent before the external effect, but do not make unpublished work
 // runnable. A retry republishes the same immutable head and finishes this transition.
 fn publish(cwd: &Path, root: &Path, mut ticket: Ticket) -> Result<Ticket, String> {
+    validate_ticket_id(&ticket.ticket)?;
     let path = root.join(format!("tickets/{}.json", ticket.ticket));
     ticket.state = "publishing".into();
     atomic_json(&path, &ticket)?;
@@ -299,7 +285,18 @@ fn publish(cwd: &Path, root: &Path, mut ticket: Ticket) -> Result<Ticket, String
     Ok(ticket)
 }
 
+fn validate_ticket_id(ticket: &str) -> Result<(), String> {
+    if ticket.is_empty()
+        || !ticket
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
+        return Err("invalid gate ticket identifier".into());
+    }
+    Ok(())
+}
 fn read_ticket(state: &Path, ticket: &str) -> Result<Ticket, String> {
+    validate_ticket_id(ticket)?;
     let mut s = String::new();
     File::open(state.join(format!("gate-queue/tickets/{ticket}.json")))
         .map_err(|e| e.to_string())?
@@ -320,7 +317,9 @@ fn read_tickets(root: &Path) -> Result<Vec<Ticket>, String> {
                 .map_err(|e| e.to_string())?
                 .read_to_string(&mut s)
                 .map_err(|e| e.to_string())?;
-            out.push(serde_json::from_str(&s).map_err(|e| e.to_string())?);
+            let ticket: Ticket = serde_json::from_str(&s).map_err(|e| e.to_string())?;
+            validate_ticket_id(&ticket.ticket)?;
+            out.push(ticket);
         }
     }
     Ok(out)
@@ -461,6 +460,54 @@ mod tests {
         );
         assert!(s.place_once().unwrap().unwrap().passed);
         assert_eq!(read_ticket(d.path(), "x").unwrap().attempts, 2);
+    }
+    #[test]
+    fn ticket_paths_stay_inside_queue() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("gate-queue");
+        fs::create_dir_all(root.join("tickets")).unwrap();
+        ticket(&root, "safe", "repo", Priority::New, 0);
+        let bytes = fs::read(root.join("tickets/safe.json")).unwrap();
+        fs::write(root.join("outside.json"), &bytes).unwrap();
+        for id in ["../outside", "../../outside", "a/b", "a\\b", "", "."] {
+            for command in [
+                GateCommand::Status { ticket: id.into() },
+                GateCommand::Cancel { ticket: id.into() },
+                GateCommand::Wait {
+                    ticket: id.into(),
+                    timeout: 0,
+                },
+            ] {
+                assert!(
+                    execute(command, d.path(), d.path())
+                        .unwrap_err()
+                        .contains("invalid gate ticket")
+                );
+            }
+        }
+        assert_eq!(fs::read(root.join("outside.json")).unwrap(), bytes);
+        let scheduler = Scheduler::new(
+            d.path(),
+            Fake {
+                hosts: vec![],
+                refusals: 0,
+            },
+        );
+        let mut invalid = read_ticket(d.path(), "safe").unwrap();
+        invalid.ticket = "../outside".into();
+        assert!(
+            scheduler
+                .save(&invalid)
+                .unwrap_err()
+                .contains("invalid gate ticket")
+        );
+        atomic_json(&root.join("tickets/safe.json"), &invalid).unwrap();
+        assert!(
+            scheduler
+                .next()
+                .unwrap_err()
+                .contains("invalid gate ticket")
+        );
     }
     fn execute(
         command: GateCommand,
@@ -627,6 +674,12 @@ mod tests {
             },
         );
         scheduler.place_once().unwrap().unwrap();
+        let result: ResultRecord = serde_json::from_slice(
+            &fs::read(success.join(format!("gate-queue/{id}/result.json"))).unwrap(),
+        )
+        .unwrap();
+        assert!(result.passed);
+        assert_eq!(result.ticket, id);
         assert_eq!(
             execute(
                 GateCommand::Wait {
