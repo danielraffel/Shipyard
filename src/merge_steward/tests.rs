@@ -1470,11 +1470,9 @@ fn decision_for(checks: Vec<StewardCheck>) -> StewardDecision {
 }
 
 #[test]
-fn rerun_success_with_earlier_timestamp_but_higher_id_is_green() {
-    // The stale failed attempt carries the LATER timestamp (a repeated DST
-    // hour); the rerun that passed has the higher check-run id.
-    let failure = run_check("FAILURE", "2026-11-01T09:42:22Z", Some(124_798_936_965));
-    let success = run_check("SUCCESS", "2026-11-01T09:23:21Z", Some(124_807_721_073));
+fn latest_success_is_green_even_when_its_id_is_lower() {
+    let failure = run_check("FAILURE", "2026-11-01T09:23:21Z", Some(124_807_721_073));
+    let success = run_check("SUCCESS", "2026-11-01T09:42:22Z", Some(124_798_936_965));
     for checks in [
         vec![failure.clone(), success.clone()],
         vec![success.clone(), failure.clone()],
@@ -1484,9 +1482,9 @@ fn rerun_success_with_earlier_timestamp_but_higher_id_is_green() {
 }
 
 #[test]
-fn newer_failure_with_earlier_timestamp_but_higher_id_is_red() {
-    let success = run_check("SUCCESS", "2026-11-01T09:42:22Z", Some(100));
-    let failure = run_check("FAILURE", "2026-11-01T09:23:21Z", Some(200));
+fn latest_failure_is_red_even_when_its_id_is_lower() {
+    let success = run_check("SUCCESS", "2026-11-01T09:23:21Z", Some(200));
+    let failure = run_check("FAILURE", "2026-11-01T09:42:22Z", Some(100));
     for checks in [
         vec![success.clone(), failure.clone()],
         vec![failure.clone(), success.clone()],
@@ -1508,8 +1506,8 @@ fn a_cancelled_duplicate_followed_by_a_later_success_selects_the_success() {
         context: "required".to_owned(),
         app_id: None,
     };
-    let cancelled = run_check("CANCELLED", "2026-11-01T09:00:00Z", Some(100));
-    let success = run_check("SUCCESS", "2026-11-01T09:10:00Z", Some(101));
+    let cancelled = run_check("CANCELLED", "2026-11-01T08:32:18Z", Some(156_621_170_097));
+    let success = run_check("SUCCESS", "2026-11-01T08:51:20Z", Some(156_619_697_364));
     for checks in [
         vec![cancelled.clone(), success.clone()],
         vec![success.clone(), cancelled.clone()],
@@ -1531,7 +1529,7 @@ fn missing_ids_fall_back_to_timestamp_order() {
 }
 
 #[test]
-fn status_context_uses_status_id_over_skewed_timestamp() {
+fn status_context_uses_timestamp_before_status_id() {
     let policy = queue_policy();
     let context = crate::merge_steward::DEFAULT_APPROVAL_CONTEXT;
     let status = |conclusion: &str, at: &str, id: u64| StewardCheck {
@@ -1550,11 +1548,19 @@ fn status_context_uses_status_id_over_skewed_timestamp() {
         status("FAILURE", "2026-11-01T09:42:00Z", 5),
         status("SUCCESS", "2026-11-01T09:23:00Z", 9),
     ];
-    assert!(approval_status_agrees(&pr, &policy));
-    pr.checks.reverse();
-    assert!(approval_status_agrees(&pr, &policy));
-    pr.checks[0] = status("FAILURE", "2026-11-01T09:00:00Z", 12);
     assert!(!approval_status_agrees(&pr, &policy));
+    pr.checks.reverse();
+    assert!(!approval_status_agrees(&pr, &policy));
+}
+
+#[test]
+fn equal_check_timestamps_use_the_larger_id() {
+    let older_id_failure = run_check("FAILURE", "2026-11-01T09:00:00Z", Some(100));
+    let newer_id_success = run_check("SUCCESS", "2026-11-01T09:00:00Z", Some(101));
+    assert_eq!(
+        decision_for(vec![older_id_failure, newer_id_success]),
+        StewardDecision::ArmMergeQueue
+    );
 }
 
 #[test]

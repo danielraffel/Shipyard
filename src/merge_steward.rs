@@ -37,9 +37,8 @@ pub struct StewardCheck {
     pub conclusion: Option<String>,
     /// Workflow run ID parsed from the details URL, when available.
     pub run_id: Option<u64>,
-    /// GitHub observation timestamp. Only a tiebreak: GitHub can stamp an
-    /// older attempt later than a newer one (the repeated hour of a DST change
-    /// did), so [`Self::check_id`] orders duplicates whenever both carry one.
+    /// GitHub observation timestamp used to select the most recent duplicate.
+    /// The check ID breaks ties when timestamps are equal.
     pub observed_at: Option<String>,
     /// Monotonic GitHub identifier of this observation: the check-run id (the
     /// Actions job id) for a check run, the status id for a commit status.
@@ -1540,18 +1539,14 @@ pub(crate) fn selected_required_check<'a>(
 
 /// Order two observations of the same context, newest last.
 ///
-/// Two observations from the same surface that both carry a monotonic id are
-/// ordered by that id alone. Timestamps are not trusted for that: a clock
-/// change can stamp an older attempt later than a newer one. Anything else
-/// (mixed surfaces, or a missing id) falls back to the timestamp.
+/// GitHub's rollup chooses the most recent observation by timestamp. A check
+/// ID breaks ties, including when duplicate runs have equal timestamps.
 pub(crate) fn cmp_recency(left: &StewardCheck, right: &StewardCheck) -> std::cmp::Ordering {
-    let same_surface = left.source == right.source;
-    let recency = cmp_id_then_time(
-        left.check_id.filter(|_| same_surface),
-        right.check_id.filter(|_| same_surface),
-        &check_recency(left),
-        &check_recency(right),
-    );
+    let recency = check_recency(left).cmp(&check_recency(right));
+    if recency != std::cmp::Ordering::Equal {
+        return recency;
+    }
+    let recency = left.check_id.cmp(&right.check_id);
     if recency != std::cmp::Ordering::Equal {
         return recency;
     }
