@@ -412,7 +412,7 @@ pub(super) fn gate_admit_command<W: Write>(
                 stdout,
                 json_out,
                 "runner.gate-admit",
-                json!({"host":host.name,"slot_id":slot.slot_id,"release_cmd":release_cmd,"active":result.len()}),
+                json!({"host":host.name,"slot_id":slot.slot_id,"release_cmd":release_cmd,"active":result.len(),"reasons":[capacity_reason]}),
             );
         }
         reasons.push(format!("{}:capacity ({capacity_reason})", host.name));
