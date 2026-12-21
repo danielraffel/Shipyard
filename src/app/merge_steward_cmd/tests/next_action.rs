@@ -247,6 +247,33 @@ fn repaired_head_uses_the_latest_unreleased_claim() {
 
 #[cfg(unix)]
 #[test]
+fn pending_head_waits_for_capacity_and_becomes_claimable_at_expiry() {
+    let pending = "b".repeat(40);
+    for (until, actor, actionable) in [
+        ("2099-01-01T00:00Z", "operator", false),
+        ("2020-01-01T00:00Z", "repair", true),
+    ] {
+        let body = format!(
+            "pending-head: lane-a {pending} until {until} reason=needs-receipt gate=autoreview"
+        );
+        let comments = [repair_comment(
+            7_572_388_920,
+            "02:04:00",
+            "shipyard-local[bot]",
+            &body,
+        )];
+        let (snapshot, _) =
+            repaired_red_snapshot(&repair_comments_response(HEAD, false, &comments));
+        assert_eq!(snapshot["next_action"]["actor"], actor, "{snapshot:#}");
+        assert_eq!(snapshot["actionable"], actionable, "{snapshot:#}");
+        let action = repair_action(&snapshot);
+        assert!(action.contains(&pending), "{action}");
+        assert_eq!(action.contains("lane-a owns"), !actionable, "{action}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn repaired_head_uses_a_valid_agent_trailer_or_marks_the_login_as_fallback() {
     let bot = "shipyard-local[bot]";
     for (agent, owner) in [

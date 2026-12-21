@@ -4192,6 +4192,27 @@ pub(super) enum ClaimCommand {
         #[arg(long)]
         until: String,
     },
+    /// Publish a committed repair head as owned work while it waits for a gate.
+    Pending {
+        /// The pull request.
+        #[arg(long)]
+        pr: u64,
+        /// Exact OWNER/REPO. Defaults to the `origin` remote.
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+        /// The committed repair head.
+        #[arg(long, value_name = "SHA")]
+        head: String,
+        /// Why the head cannot be pushed yet.
+        #[arg(long, value_parser = ["needs-host", "needs-receipt"])]
+        reason: String,
+        /// Gate or capacity still required.
+        #[arg(long)]
+        gate: String,
+        /// When the pending ownership ends.
+        #[arg(long)]
+        until: String,
+    },
     /// Release the claim this worktree posted: post `repair-claim-released:
     /// <owner>` and remove the worktree's record.
     Release {
