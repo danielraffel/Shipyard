@@ -5,6 +5,12 @@ description: Shipyard operations guardrails. Use when working in /Users/danielra
 
 # Shipyard
 
+## CI tree receipt lookup
+
+`shipyard receipt check` exits 0 on a matching completed pass. Keep the suite
+as the default path in the consumer workflow. Exit 1 means a miss, and exit 2
+means the lookup or policy failed. Both cases must run the suite.
+
 ## macOS crash reports
 
 `shipyard host-signals install` installs a launchd watcher for

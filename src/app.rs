@@ -83,6 +83,7 @@ mod queue_digest_cmd;
 mod queue_hold_cmd;
 mod queue_observer_cmd;
 mod queue_quarantine_cmd;
+mod receipt_cmd;
 mod relay_cmd;
 mod release_bot_cmd;
 mod release_canary_cmd;
@@ -127,8 +128,8 @@ use self::cleanup_cmd::{
     validation_tmp_cleanup,
 };
 use self::cli::{
-    Cli, Command, EvidenceCommand, FlowCommand, MergeMethod, MergeResult, RunSubcommand,
-    ShipStateCommand, TargetsCommand, WatchSubcommand,
+    Cli, Command, EvidenceCommand, FlowCommand, MergeMethod, MergeResult, ReceiptCommand,
+    RunSubcommand, ShipStateCommand, TargetsCommand, WatchSubcommand,
 };
 use self::cloud_cmd::cloud_command;
 use self::command_evidence_cmd::{run_command_evidence, show_command_evidence};
@@ -1066,6 +1067,19 @@ where
                 stdout,
             );
         }
+        Command::Receipt { command } => {
+            let config = LoadedConfig::load_from_cwd_with_global_dir(
+                cli.mode.into(),
+                &cwd,
+                runtime_paths.global_dir.clone(),
+            )
+            .map_err(|error| CliFailure::new(1, error.to_string()))?;
+            match command {
+                ReceiptCommand::Check(args) => {
+                    return receipt_cmd::check(&args, &config, &cwd, cli.json, stdout);
+                }
+            }
+        }
         Command::Test { command } => {
             return test_cmd::test_command(command, &cwd, cli.json, stdout);
         }
@@ -1305,6 +1319,7 @@ fn handle_operational_variant<W: Write>(
         | Command::QueueDigest { .. }
         | Command::PrWatch { .. }
         | Command::Reuse { .. }
+        | Command::Receipt { .. }
         | Command::Test { .. }
         | Command::Cause { .. }
         | Command::ChangedSurfacePlan { .. }
