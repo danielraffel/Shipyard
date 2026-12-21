@@ -2512,6 +2512,7 @@ pub(super) mod invariants;
 mod ledger;
 mod ledger_merge;
 mod merge_group_stall;
+mod merge_invariants;
 mod mq_stall;
 mod mutation_outcome;
 mod native_arm;
@@ -2709,8 +2710,30 @@ pub(super) fn pr_next_action_snapshot_for_base(
             Value::from(required_contexts),
         );
         target.insert("pass_errors".to_owned(), Value::from(errors));
+
+        apply_author_handoff(target, &pr.decision);
     }
     Ok(snapshot)
+}
+
+/// Convert a managed review wait into the stable author handoff result.
+fn apply_author_handoff(target: &mut serde_json::Map<String, Value>, decision: &StewardDecision) {
+    let managed = !matches!(
+        decision,
+        StewardDecision::Unmanaged | StewardDecision::HandoffMissing
+    );
+    let reviewer_wait = target
+        .get("next_action")
+        .and_then(|next| next.get("actor"))
+        .and_then(Value::as_str)
+        == Some("reviewer");
+    if managed && reviewer_wait {
+        target.insert(
+            "next_action".to_owned(),
+            serde_json::to_value(next_action::NextAction::none_for_author()).unwrap_or(Value::Null),
+        );
+        target.insert("actionable".to_owned(), Value::Bool(false));
+    }
 }
 
 /// The dry-run admission pass over a one-row observation: the row for

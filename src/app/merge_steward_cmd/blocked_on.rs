@@ -590,6 +590,8 @@ fn arm_candidate(facts: &RowFacts<'_>, policy: &StewardPolicy) -> (Stall, SinceH
         part.starts_with("carries_unapproved_commits")
             || part.starts_with("carried_commits_over_cap")
             || part.starts_with("carried_commits_unreadable")
+            || part.starts_with("merge_invariant_failed:")
+            || **part == "merge_invariant_unreadable"
     }) {
         return green(
             (*part).to_owned(),

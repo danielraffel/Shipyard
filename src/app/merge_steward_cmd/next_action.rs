@@ -104,6 +104,13 @@ impl NextAction {
         }
     }
 
+    /// The author has handed the pull request to automatic review and
+    /// admission. This stable action lets goal runners continue without
+    /// polling reviewer or queue state.
+    pub(crate) fn none_for_author() -> Self {
+        Self::new(Actor::Steward, "none_for_author".to_owned())
+    }
+
     /// A merged pull request.
     #[must_use]
     pub fn merged(head_branch: &str, base: &str, merged_at: Option<&str>) -> Self {
@@ -940,11 +947,13 @@ fn awaiting_reviewer_action() -> NextAction {
     )
 }
 
-/// The tokens only the fleet operator or the next pass resolves.
+/// The tokens the operator, repair lane, or next pass resolves.
 fn operators_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
     let Facts {
         token,
         detail_suffix,
+        arg,
+        base,
         error,
         ..
     } = facts;
@@ -977,6 +986,16 @@ fn operators_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
         "required_policy_unknown" => NextAction::new(
             Actor::Operator,
             "The required-check policy could not be read. Nothing to do; next pass.".to_owned(),
+        ),
+        "merge_invariant_failed" => NextAction::new(
+            Actor::Repair,
+            format!(
+                "Merge {base} into the branch, fix invariant {arg}, and push the repaired head."
+            ),
+        ),
+        "merge_invariant_unreadable" => NextAction::new(
+            Actor::Steward,
+            "Read the merge invariant error and retry once the input is available.".to_owned(),
         ),
         "unclassified" => NextAction::unclassified(),
         _ => return None,

@@ -573,13 +573,8 @@ fn green_with_no_verdict_is_a_wait_not_an_action() {
         "{snapshot:#}\n{calls}"
     );
     assert_eq!(snapshot["actionable"], false);
-    assert_eq!(snapshot["next_action"]["actor"], "reviewer");
-    let action = snapshot["next_action"]["action"]
-        .as_str()
-        .expect("action text");
-    assert!(action.contains("nothing for the author to do"), "{action}");
-    // BEHIND on a merge-queue base is never a reason to merge main.
-    assert!(action.contains("do not merge main"), "{action}");
+    assert_eq!(snapshot["next_action"]["actor"], "steward");
+    assert_eq!(snapshot["next_action"]["action"], "none_for_author");
     assert_eq!(snapshot["merge_state"], "BEHIND");
 }
 
