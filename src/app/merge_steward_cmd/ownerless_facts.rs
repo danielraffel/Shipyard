@@ -16,12 +16,26 @@ pub(super) struct Row {
     claims_read: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     live_claims: Option<Vec<Claim>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_head: Option<crate::work_claim::PendingHead>,
     /// Whether the comments were read, so an empty `unruled_tiebreaks` means none and not unknown.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     tiebreaks_read: bool,
     /// TIEBREAK-REQUESTs no adversary ruling has answered, oldest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unruled_tiebreaks: Vec<Tiebreak>,
+}
+
+impl Row {
+    fn apply(self, report: &mut PrReport, now: DateTime<Utc>) {
+        if let Some(pending) = &self.pending_head
+            && super::next_action::pending_repair_blocker(&report.blocked)
+        {
+            report.blocked.next_action =
+                Some(super::next_action::pending_repair_action(pending, now));
+        }
+        report.blocked.ownerless = self;
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -300,7 +314,26 @@ fn read_comments_into(
 ) {
     row.unruled_tiebreaks = unruled_tiebreaks(&records, repo, pr.number, &pr.head_sha, ledger);
     row.tiebreaks_read = true;
-    row.live_claims = live_claims(records, now);
+    let Some(claims) = held_claims(records) else {
+        return;
+    };
+    row.pending_head = crate::work_claim::pending_head(&claims, &pr.head_sha, now);
+    row.live_claims = claims
+        .into_iter()
+        .filter(|claim| claim.live_at(now, None))
+        .filter(|claim| {
+            claim
+                .pending_head
+                .as_ref()
+                .is_none_or(|head| !head.eq_ignore_ascii_case(&pr.head_sha))
+        })
+        .map(|claim| {
+            Some(Claim {
+                owner: claim.owner,
+                until: iso_z(crate::work_claim::claim_expiry(&claim.until)?),
+            })
+        })
+        .collect();
 }
 
 fn time(value: &str) -> Option<DateTime<Utc>> {
@@ -311,7 +344,7 @@ fn iso_z(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
-fn live_claims(mut records: Vec<Value>, now: DateTime<Utc>) -> Option<Vec<Claim>> {
+fn held_claims(mut records: Vec<Value>) -> Option<Vec<crate::work_claim::HeldClaim>> {
     for record in &mut records {
         record.get("id")?.as_u64()?;
         record.get("body")?.as_str()?;
@@ -321,15 +354,7 @@ fn live_claims(mut records: Vec<Value>, now: DateTime<Utc>) -> Option<Vec<Claim>
         let (posted, updated) = crate::head_approval::comment_edit_stamps(record).ok()??;
         record["edited"] = Value::Bool(posted != updated);
     }
-    crate::work_claim::live_claims_in_records(&records, now)
-        .into_iter()
-        .map(|claim| {
-            Some(Claim {
-                owner: claim.owner,
-                until: iso_z(crate::work_claim::claim_expiry(&claim.until)?),
-            })
-        })
-        .collect()
+    Some(crate::work_claim::held_claims_in_records(&records))
 }
 
 /// The newest server event for the observed branch must still name its head.
@@ -485,6 +510,6 @@ pub(super) fn annotate(
             }
             row.claims_read = row.live_claims.is_some();
         }
-        report.blocked.ownerless = row;
+        row.apply(report, now);
     }
 }
