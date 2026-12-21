@@ -93,7 +93,7 @@ pub(crate) fn steward_actions(
     dir: Option<&Path>,
     repo: &str,
     max_age: Duration,
-) -> BTreeMap<u64, (String, String)> {
+) -> BTreeMap<u64, crate::relay::StewardAction> {
     newest_steward_report(dir, repo, max_age)
         .map(|report| crate::relay::steward_next_actions(&report))
         .unwrap_or_default()
@@ -108,6 +108,26 @@ pub(crate) fn steward_overdue(
     newest_steward_report(dir, repo, max_age)
         .map(|report| crate::relay::steward_overdue(&report))
         .unwrap_or_default()
+}
+
+// A missing watched item must not discard the owner-relay data in the same answer.
+fn wait_alias_errors(raw: &str) -> bool {
+    let Ok(answer) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    let Some(errors) = answer["errors"].as_array() else {
+        return false;
+    };
+    answer["data"]["repository"].is_object()
+        && !errors.is_empty()
+        && errors.iter().all(|error| {
+            let alias = error
+                .pointer("/path/1")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            error.pointer("/path/0").and_then(Value::as_str) == Some("repository")
+                && crate::relay::wait_alias(alias)
+        })
 }
 
 fn load_state(path: &Path) -> Result<RelayState, CliFailure> {
@@ -264,9 +284,14 @@ pub(super) fn relay_command<W: Write>(
                 .with_repo_override(repo)
                 .with_pass(Arc::clone(&pass));
             let gh = |gh_args: &[String]| {
-                actions
-                    .run_gh_with_timeout(gh_args, GITHUB_TIMEOUT)
-                    .map_err(|error| error.to_string())
+                let output = actions
+                    .run_gh_with_timeout_output(gh_args, GITHUB_TIMEOUT)
+                    .map_err(|error| error.to_string())?;
+                let raw = String::from_utf8_lossy(output.stdout());
+                if !output.success() && !wait_alias_errors(&raw) {
+                    return Err(output.command_error(gh_args).to_string());
+                }
+                Ok(raw.into_owned())
             };
             let steward = |repo: &str| steward_actions(tick_dir.as_deref(), repo, tick_age);
             let steward_overdue = |repo: &str| steward_overdue(tick_dir.as_deref(), repo, tick_age);
@@ -297,6 +322,16 @@ pub(super) fn relay_command<W: Write>(
             log.extend(report.log);
             repo_reports.extend(report.repos);
             api_calls.insert(repo.clone(), pass.report());
+        }
+        if mode == Mode::Send {
+            crate::relay::sentinel::pass(
+                &runtime_paths.state_dir,
+                &runner,
+                &relay,
+                &here,
+                &mut state,
+                &mut log,
+            );
         }
         crate::durable_file::replace_json(&state_path, &state, true).map_err(io_failure)?;
         append_log(&log_path, &log)?;
@@ -387,7 +422,7 @@ mod tests {
             "Generous-Corp/pulp",
             Duration::from_secs(600),
         );
-        assert_eq!(fresh.get(&5).map(|(_, a)| a.as_str()), Some("wait"));
+        assert_eq!(fresh.get(&5).map(|a| a.1.as_str()), Some("wait"));
         assert!(
             steward_actions(
                 Some(temp.path()),

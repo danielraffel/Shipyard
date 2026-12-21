@@ -86,7 +86,7 @@ pub(crate) struct RelayState {
 }
 
 /// The steward's `next_action` per pull request (head, text), for a repo.
-pub(crate) type StewardActions<'a> = dyn Fn(&str) -> BTreeMap<u64, (String, String)> + 'a;
+pub(crate) type StewardActions<'a> = dyn Fn(&str) -> BTreeMap<u64, super::StewardAction> + 'a;
 
 /// The steward's overdue rows per pull request, as relay events, for a repo.
 pub(crate) type StewardOverdue<'a> = dyn Fn(&str) -> super::OverdueNotices + 'a;
@@ -171,9 +171,23 @@ pub(crate) fn run_pass(input: &PassInput<'_>, state: &mut RelayState) -> PassRep
             repo: repo.clone(),
             ..RepoPass::default()
         };
-        if let Err(error) = run_repo(input, state, repo, &mut repo_pass, &mut report.log) {
+        let mut watch = super::waits::Watch::load(input.state_dir, repo).unwrap_or_else(|error| {
+            report
+                .log
+                .push(serde_json::json!({"kind":"wait_registry_error","error":error}));
+            super::waits::Watch::default()
+        });
+        if let Err(error) = run_repo(
+            input,
+            state,
+            repo,
+            &mut repo_pass,
+            &mut report.log,
+            &mut watch,
+        ) {
             repo_pass.errors.push(error);
         }
+        watch.deliver(input, repo, &mut state.routes, &mut report.log);
         report.repos.push(repo_pass);
     }
     let horizon = input.now - Duration::days(DONE_RETENTION_DAYS);
@@ -229,6 +243,7 @@ fn run_repo(
     repo: &str,
     repo_pass: &mut RepoPass,
     log: &mut Vec<Value>,
+    watch: &mut super::waits::Watch,
 ) -> Result<(), String> {
     // Owners registered on this host.
     for record in owner_registry::load_repo(input.state_dir, repo) {
@@ -262,7 +277,7 @@ fn run_repo(
         .filter(|t| t.repo == repo && t.done_at.is_none())
         .map(|t| t.pr)
         .collect();
-    let mut read = super::fetch(input.gh, repo, &live, true)?;
+    let mut read = super::fetch(input.gh, repo, &live, true, &watch.fields(&live))?;
     // A marker-sourced owner whose marker is gone from an open pull request's
     // body is forgotten. A pull request that merged or closed is no longer in
     // the open list, so its missing marker says nothing: its owner still gets
@@ -334,10 +349,11 @@ fn run_repo(
         }
     }
     if !discovered.is_empty() {
-        let extra = super::fetch(input.gh, repo, &discovered, false)?;
+        let extra = super::fetch(input.gh, repo, &discovered, false, "")?;
         read.prs.extend(extra.prs);
     }
     let steward = (input.steward)(repo);
+    watch.observe(&read, &steward);
     let window = Duration::minutes(input.config.rate_limit_minutes);
     for (number, node) in &read.prs {
         let Some(tracked) = state.prs.get_mut(&key(repo, *number)) else {
@@ -525,8 +541,8 @@ fn run_repo(
         }
         let steward_next = steward
             .get(number)
-            .filter(|(head, _)| *head == digest.head)
-            .map(|(_, text)| text.as_str());
+            .filter(|action| action.0 == digest.head)
+            .map(|action| action.1.as_str());
         let tracked_key = key(repo, *number);
         let tracked = state.prs.get_mut(&tracked_key).expect("tracked PR");
         let owner = dwell_owner(input, tracked, node.as_ref());

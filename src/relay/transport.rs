@@ -244,9 +244,13 @@ fn socket_args(socket: &str) -> Vec<String> {
 /// `read-screen` for `surface` on `socket`: succeeds only where the surface
 /// exists.
 pub(crate) fn probe_args(socket: &str, surface: &str) -> Vec<String> {
+    screen_args(socket, surface, "1")
+}
+
+pub(super) fn screen_args(socket: &str, surface: &str, lines: &str) -> Vec<String> {
     let mut args = socket_args(socket);
     args.extend(
-        ["read-screen", "--surface", surface, "--lines", "1"]
+        ["read-screen", "--surface", surface, "--lines", lines]
             .iter()
             .map(|s| (*s).to_owned()),
     );
