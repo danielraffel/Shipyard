@@ -22,16 +22,6 @@
 //! own tag is missing or its GitHub release is missing or a draft. An open
 //! window holds nothing by itself.
 //!
-//! An attempt selects an admission-ready solo pull request. The backlog
-//! waits only while that pull request is queued or its exact head is ready
-//! and contains the base tip. A stale head, a rebuild or a pending check
-//! lets the backlog enter while the attempt remains open.
-//!
-//! A reservation expires after `hold_minutes`. The steward withdraws a
-//! queued solo entry before letting the backlog in. It then gives the solo
-//! pull request the next empty-queue pass on which its head is ready.
-//! Every expiry appears in the pass report as `solo_entry_hold_limit`.
-//!
 //! The attempt ends when:
 //!
 //! * the solo pull request merges or closes on GitHub;
@@ -133,7 +123,6 @@ pub(crate) struct RepoSetting {
     pub(crate) tag_prefix: String,
     /// How long one hold lasts once it engages.
     pub(crate) window_minutes: i64,
-    /// Maximum time to reserve admission for a solo entry.
     pub(crate) hold_minutes: i64,
 }
 
@@ -308,10 +297,8 @@ pub(super) struct Attempt {
     /// The steward's own removals of the solo entry in this attempt.
     #[serde(default)]
     pub(super) own_dequeues: u32,
-    /// Start of the current uninterrupted reservation.
     #[serde(default)]
     pub(super) hold_started_at: Option<DateTime<Utc>>,
-    /// After expiry, wait for an empty queue without reserving admission.
     #[serde(default)]
     pub(super) hold_yielded: bool,
 }
@@ -530,10 +517,11 @@ pub(super) fn behind_by_zero(value: &str) -> Result<bool, String> {
 /// Where the solo pull request stands against the base's merge queue.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Phase {
-    /// The solo pull request is waiting on approval or required checks.
     NotReady,
     /// Not queued; this many entries are in the queue, so it waits.
-    Waiting { ahead: usize },
+    Waiting {
+        ahead: usize,
+    },
     /// Not queued, the queue is empty and its head contains the base tip:
     /// only it may be enqueued.
     Admit,
@@ -542,12 +530,11 @@ pub(super) enum Phase {
     /// Queued with nothing ahead of it.
     Queued,
     /// Queued behind `ahead` entries: the steward removes its own entry.
-    Behind { ahead: usize },
-    /// The queue could not be read.
+    Behind {
+        ahead: usize,
+    },
     QueueUnreadable,
-    /// The solo head could not be compared with the base.
     BaseUnreadable,
-    /// The reservation reached its time limit.
     Yielded,
 }
 
@@ -559,7 +546,6 @@ pub(super) enum Gate {
     Off,
     /// Configured, but nothing is held this pass; the line says why.
     Inactive { line: String },
-    /// The pass belongs to one solo attempt, with or without a reservation.
     Solo {
         solo: u64,
         phase: Phase,
@@ -579,7 +565,6 @@ impl Gate {
         }
     }
 
-    /// The token that holds `pr`'s enqueue this pass.
     pub(super) fn enqueue_hold(&self, pr: u64) -> Option<String> {
         let Self::Solo {
             solo,
@@ -618,7 +603,6 @@ impl Gate {
         }
     }
 
-    /// Protect a solo entry that appeared after the pass read the queue.
     pub(super) fn queued_solo(&self, pr: u64, positions: &BTreeMap<u64, u64>) -> Option<u64> {
         match self {
             Self::Solo { solo, .. } if *solo != pr && positions.contains_key(solo) => Some(*solo),
@@ -642,8 +626,6 @@ impl Gate {
         }
     }
 
-    /// Give up the reservation only on a refusal that proves the solo PR
-    /// could not enter and sent no enqueue.
     pub(super) fn forfeit_after_refusal(&self, report: &super::PrReport) {
         if self.admitted_solo() == Some(report.number)
             && let Some(mutation) = &report.mutation
