@@ -106,6 +106,7 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 pub mod base_change;
 mod blocker;
@@ -3781,7 +3782,6 @@ pub fn merge_only_carry_record(
     // GitHub may render different hunk context when the base moved. Compare
     // stable patch IDs, then hash that canonical PR-diff identity for the
     // auditable receipt.
-    use sha2::{Digest as _, Sha256};
     let diff = |range: String| {
         run_gh(&[
             "api".to_owned(),

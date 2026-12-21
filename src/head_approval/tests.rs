@@ -1354,8 +1354,10 @@ fn a_config_that_sets_the_key_decides_over_the_default() {
     let off: toml::Table = "[auto_merge]\narm_requires_head_approval = false\n"
         .parse()
         .expect("toml");
-    let mut expected = ApprovalPolicy::default();
-    expected.merge_carry = true;
+    let expected = ApprovalPolicy {
+        merge_carry: true,
+        ..ApprovalPolicy::default()
+    };
     assert_eq!(
         ApprovalPolicy::from_table_for_repo(&off, "Generous-Corp/pulp", true),
         expected
