@@ -1163,13 +1163,27 @@ pub(super) fn apply_pr_plans_with_poison(
             )
         })
         .collect::<Vec<_>>();
-    let order = super::pass_budget::processing_order(
+    let mut order = super::pass_budget::processing_order(
         &observation.repo,
         &observation.base,
         &observation.prs,
         &census_decisions,
         ledger,
     );
+    if let Some(solo) = solo_entry.and_then(super::solo_entry::Gate::admitted_solo)
+        && let Some(end) = order
+            .iter()
+            .position(|&index| observation.prs[index].fact.number == solo)
+        && let Some(start) = order[..end].iter().position(|&index| {
+            let pr = &observation.prs[index];
+            census_decisions[index] == StewardDecision::ArmMergeQueue
+                && pr.fact.queue_position.is_none()
+                && !pr.fact.auto_merge_active
+                && !super::held_withdrawal::applies(pr)
+        })
+    {
+        order[start..=end].rotate_right(1);
+    }
     let mut budget = super::pass_budget::PassBudget::new(args.pass_deadline);
     let mut evaluate = |pr: &ObservedPr| {
         let attempts = attempts_for(ledger, &observation.repo, &pr.fact);
@@ -1486,6 +1500,9 @@ pub(super) fn apply_pr_plans_with_poison(
             }
             None => evaluate(pr),
         };
+        if let Some(gate) = solo_entry {
+            gate.forfeit_after_refusal(&report);
+        }
         budget.observe(&report);
         indexed.push((index, report));
     }
