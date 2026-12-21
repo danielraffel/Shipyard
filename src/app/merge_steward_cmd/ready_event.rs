@@ -378,9 +378,8 @@ pub(super) fn admit_ready_event(
     // queue as empty and the head as up to date before it enqueues it, and
     // the event that makes it ready arrives here before any tick has engaged
     // a hold. See `solo_entry`.
-    if super::solo_entry::Settings::from_machine_global(&control.global_dir)
-        .solo_candidate(&observation.repo, pr)
-    {
+    let solo_settings = super::solo_entry::Settings::from_machine_global(&control.global_dir);
+    if solo_settings.solo_candidate(&observation.repo, pr) {
         return ReadyEventOutcome::skipped(event, apply, "solo_entry_candidate");
     }
     // The host autonomy clamp, read as the tick reads it: an admission here
@@ -485,7 +484,13 @@ pub(super) fn admit_ready_event(
     // A solo-entry hold the tick engaged: only the tick, which reads the
     // queue and the solo pull request, admits anything. An open release
     // window with no hold does not stop this path. See `solo_entry`.
-    if super::solo_entry::hold_engaged(&ledger, &observation.repo, &observation.base, now) {
+    if super::solo_entry::hold_engaged(
+        &ledger,
+        &observation.repo,
+        &observation.base,
+        now,
+        solo_settings.hold_minutes(&observation.repo),
+    ) {
         return ReadyEventOutcome::skipped(event, apply, "solo_entry_hold_engaged");
     }
     // The decision again, on the ledger the lock protects.
