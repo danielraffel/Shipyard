@@ -319,6 +319,8 @@ is judged alone. Configure `[pr.size] exempt_repositories`, `warn_threshold` and
 config to adjust the limits; no flag or environment variable bypasses it. The policy is read from the machine-global
 config and `.shipyard/config.toml` as committed at `origin/<base>`, never from the branch's own copy or the
 local overlay, so a PR cannot loosen the limit it is measured by. `shipyard pr-size` runs the check alone.
+`shipyard ship` checks the resolved PR base before preparing targets or claiming work.
+An oversized diff returns `needs-split` (exit 2); an unavailable or drifting comparison refuses as `unverified-size`.
 
 Modified files can also qualify for a base-declared `[review] generated_paths`
 exemption. The guard reports those lines and proof check names separately.

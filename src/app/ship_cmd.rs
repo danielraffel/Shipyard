@@ -138,6 +138,9 @@ mod metadata_authority;
 mod prepush_changed_surface;
 mod provenance;
 mod read_audit;
+mod size_preflight;
+#[cfg(all(test, unix))]
+mod size_preflight_tests;
 use changed_surface_execution::{ProductionCanaryEnvironment, apply_changed_surface_execution};
 use provenance::{AppliedStewardHandoff, apply_requested_steward_handoff, run_pr_provenance_hook};
 
@@ -185,46 +188,14 @@ pub(super) fn ship_command<W: Write>(
     // spend the same merge work and race a first lane's push.
     let expected_remote_head = origin_branch_sha(cwd, &branch).unwrap_or_else(|_| "0".repeat(40));
     let sha = git_required(cwd, &["rev-parse", "HEAD"])?;
-    // Refuse an oversized head before target preparation, validation gates or
-    // claim fencing can spend work on it. The same counter backs `pr-size` and
-    // the repository pre-push hook.
-    let remote_base = format!("origin/{}", args.base);
-    let has_size_base = git_optional(cwd, &["rev-parse", "--verify", &remote_base]).is_some()
-        && git_optional(cwd, &["merge-base", &remote_base, "HEAD"]).is_some();
-    if has_size_base
-        && let crate::pr::PrSizeStatus::NeedsSplit {
-            count,
-            refusal_threshold,
-        } = crate::pr::pre_gate_size_check(config, cwd, &args.base)
-            .map_err(|error| CliFailure::new(2, error.to_string()))?
-    {
-        if json_mode {
-            let _lease = acquire_for_protected_stdio()
-                .map_err(|error| CliFailure::new(1, error.to_string()))?;
-            write_json_envelope(
-                stdout,
-                "ship",
-                fields([
-                    ("status", Value::from("needs-split")),
-                    ("changed_lines", Value::from(count as u64)),
-                    ("refusal_threshold", Value::from(refusal_threshold as u64)),
-                ]),
-            )
-            .map_err(|error| CliFailure::new(1, error.to_string()))?;
-            stdout
-                .flush()
-                .map_err(|error| CliFailure::new(1, error.to_string()))?;
-        }
-        return Err(CliFailure::new(
-            2,
-            format!(
-                "needs-split: PR has {count} counted changed lines, above the configured refusal threshold of {refusal_threshold}. Split it before running gates or claiming work."
-            ),
-        ));
-    }
-    let commit_subject =
-        git_optional(cwd, &["log", "-1", "--format=%s", "HEAD"]).unwrap_or_default();
     let repo = git_repo_slug(cwd).unwrap_or_default();
+    let checkout = CheckoutIdentity {
+        repo: &repo,
+        branch: &branch,
+        head: &sha,
+    };
+    let size_preflight = size_preflight::check(&args, config, cwd, checkout, json_mode, stdout)?;
+    let commit_subject = git_optional(cwd, &["log", "-1", "--format=%s", &sha]).unwrap_or_default();
     let defer_native_preflight = match crate::metadata_authority::trusted_policy(config, &repo) {
         Ok(policy) => policy.is_some(),
         Err(error) => {
@@ -255,8 +226,10 @@ pub(super) fn ship_command<W: Write>(
             config.get_str("github.auth.source"),
         )?;
     }
-    if should_auto_create_base(&args.base, args.auto_create_base) {
-        maybe_auto_create_base_branch(cwd, &args.base, config, args.gh_command.as_deref());
+    if should_auto_create_base(&args.base, args.auto_create_base)
+        && let Some(start) = size_preflight.prospective_start()
+    {
+        maybe_auto_create_base_branch(cwd, &args.base, start, config, args.gh_command.as_deref());
     }
     let lane_policy = resolve_lane_policy(config, cwd);
     let prepush_enabled = args.pr.is_none() && prepush_changed_surface::shadow_enabled(config)?;
@@ -269,22 +242,9 @@ pub(super) fn ship_command<W: Write>(
     } else {
         Vec::new()
     };
-    let prepush_base = if prepush_enabled {
-        match find_pr_for_branch(config, cwd, args.gh_command.as_deref(), &branch) {
-            Ok(Some(info)) => Some(info.base),
-            Ok(None) => Some(args.base.clone()),
-            Err(error) => {
-                let _ = crate::writer_domain_lease::write_stderr(format_args!(
-                    "warning: existing PR base unavailable; declining pre-push changed-surface optimization: {error}"
-                ));
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let prepush_base = prepush_enabled.then(|| size_preflight.base(&args));
     let mut prospective_push = if prepush_enabled {
-        prepush_base.as_deref().map_or(Ok(None), |base| {
+        prepush_base.map_or(Ok(None), |base| {
             prepush_changed_surface::prepare(
                 config,
                 cwd,
@@ -306,6 +266,7 @@ pub(super) fn ship_command<W: Write>(
         (None, true) => PrepushShadow::Declined,
         (None, false) => PrepushShadow::Disabled,
     };
+    let verified_context = size_preflight.verify(config, &args, cwd, checkout)?;
     let mut patch_check = None;
     let pr_context = resolve_pr_context(
         config,
@@ -317,7 +278,7 @@ pub(super) fn ship_command<W: Write>(
             head: &sha,
         },
         &expected_remote_head,
-        prospective_push.as_mut(),
+        (prospective_push.as_mut(), verified_context),
         || {
             // The head the carried-commit guard approved, when it ran.
             let mut guarded_head: Option<String> = None;
@@ -1519,6 +1480,7 @@ fn should_auto_create_base(base: &str, flag: Option<bool>) -> bool {
 fn maybe_auto_create_base_branch(
     cwd: &Path,
     base: &str,
+    base_sha: &str,
     config: &LoadedConfig,
     gh_command: Option<&Path>,
 ) {
@@ -1526,9 +1488,6 @@ fn maybe_auto_create_base_branch(
         Some(false) => {}
         Some(true) | None => return,
     }
-    let Ok(base_sha) = origin_branch_sha(cwd, "main") else {
-        return;
-    };
     let refspec = format!("{base_sha}:refs/heads/{base}");
     let Ok(push) = crate::supervised::git_push_supervised(cwd)
         .args(["push", "origin", &refspec])
@@ -1558,7 +1517,11 @@ fn origin_branch_exists(cwd: &Path, branch: &str) -> Option<bool> {
         .current_dir(cwd)
         .output()
         .ok()?;
-    Some(output.status.success())
+    match output.status.code() {
+        Some(0) => Some(true),
+        Some(2) => Some(false),
+        _ => None,
+    }
 }
 
 fn origin_branch_sha(cwd: &Path, branch: &str) -> Result<String, String> {
@@ -1588,6 +1551,7 @@ fn origin_branch_sha(cwd: &Path, branch: &str) -> Result<String, String> {
         .ok_or_else(|| "git ls-remote returned no ref".to_owned())
 }
 
+#[derive(Debug, PartialEq)]
 struct ResolvedPrContext {
     number: u64,
     base_branch: String,
@@ -1633,15 +1597,12 @@ fn push_pr_branch(
     Ok(())
 }
 
-fn resolve_pr_context(
+fn read_pr_context(
     config: &LoadedConfig,
     args: &ShipCommandArgs,
     cwd: &Path,
     checkout: CheckoutIdentity<'_>,
-    expected_remote_head: &str,
-    prospective_push: Option<&mut prepush_changed_surface::ProspectivePush>,
-    create: impl FnOnce() -> Result<PrInfo, CliFailure>,
-) -> Result<ResolvedPrContext, CliFailure> {
+) -> Result<Option<ResolvedPrContext>, CliFailure> {
     if let Some(number) = args.pr {
         if let Some(path) = args.pr_snapshot_file.as_deref() {
             let value: Value = std::fs::read_to_string(path)
@@ -1669,12 +1630,12 @@ fn resolve_pr_context(
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| CliFailure::new(2, "PR snapshot omitted the exact head SHA"))?;
             validate_explicit_pr_checkout(number, checkout, None, pr_branch, pr_head)?;
-            return Ok(ResolvedPrContext {
+            return Ok(Some(ResolvedPrContext {
                 number,
                 base_branch,
                 pr_url: None,
                 pr_title: None,
-            });
+            }));
         }
         let checkout_info =
             get_pr_checkout_status(config, cwd, args.gh_command.as_deref(), &number.to_string())
@@ -1696,12 +1657,52 @@ fn resolve_pr_context(
             &info.branch,
             &checkout_info.head_sha,
         )?;
-        return Ok(ResolvedPrContext {
+        return Ok(Some(ResolvedPrContext {
             number,
             base_branch: info.base,
             pr_url: Some(info.url),
             pr_title: Some(info.title),
-        });
+        }));
+    }
+
+    let info = find_pr_for_branch(config, cwd, args.gh_command.as_deref(), checkout.branch)
+        .map_err(|error| CliFailure::new(2, format!("unverified-size: {error}")))?;
+    info.map(|info| {
+        if info.branch != checkout.branch
+            || pull_request_repo_slug(&info.url)
+                .is_none_or(|repo| !repo.eq_ignore_ascii_case(checkout.repo))
+            || info.base.is_empty()
+        {
+            return Err(CliFailure::new(
+                2,
+                "unverified-size: existing PR identity differs from checkout",
+            ));
+        }
+        Ok(ResolvedPrContext {
+            number: info.number,
+            base_branch: info.base,
+            pr_url: Some(info.url),
+            pr_title: Some(info.title),
+        })
+    })
+    .transpose()
+}
+
+fn resolve_pr_context(
+    config: &LoadedConfig,
+    args: &ShipCommandArgs,
+    cwd: &Path,
+    checkout: CheckoutIdentity<'_>,
+    expected_remote_head: &str,
+    preparation: (
+        Option<&mut prepush_changed_surface::ProspectivePush>,
+        Option<ResolvedPrContext>,
+    ),
+    create: impl FnOnce() -> Result<PrInfo, CliFailure>,
+) -> Result<ResolvedPrContext, CliFailure> {
+    let (prospective_push, context) = preparation;
+    if args.pr.is_some() {
+        return context.ok_or_else(|| CliFailure::new(2, "explicit PR disappeared"));
     }
 
     let fence_env =
@@ -1714,9 +1715,16 @@ fn resolve_pr_context(
         prospective_push,
         fence_env,
     )?;
-    let info = find_pr_for_branch(config, cwd, args.gh_command.as_deref(), checkout.branch)
-        .map_err(|error| CliFailure::new(1, error.to_string()))?
-        .map_or_else(create, Ok)?;
+    if read_pr_context(config, args, cwd, checkout)? != context {
+        return Err(CliFailure::new(
+            2,
+            "unverified-size: PR selection changed during push",
+        ));
+    }
+    if let Some(context) = context {
+        return Ok(context);
+    }
+    let info = create()?;
     if info.branch != checkout.branch {
         return Err(CliFailure::new(
             1,

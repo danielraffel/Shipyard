@@ -16,6 +16,7 @@ mod generated_paths;
 mod size;
 
 use generated_paths::Declarations;
+pub(crate) use size::Comparison as SizeComparison;
 pub use size::{changed_line_count, changed_line_count_with_policy};
 
 /// GitHub pull request metadata needed by ship orchestration.
@@ -102,6 +103,15 @@ pub enum PrSizeStatus {
         count: usize,
         /// Configured refusal threshold that the count exceeded.
         refusal_threshold: usize,
+    },
+    /// The reviewer cannot accept the measured number of changed files.
+    TooManyFiles {
+        /// Counted additions and deletions.
+        count: usize,
+        /// Number of changed paths, including excluded generated files.
+        files: usize,
+        /// Maximum number of paths the reviewer accepts.
+        file_limit: usize,
     },
 }
 
@@ -205,11 +215,20 @@ fn load_base_policy(
     cwd: &Path,
     base: &str,
 ) -> Result<(PrSizePolicy, Declarations), PrError> {
+    let base_sha = size::resolve_commit(cwd, &format!("refs/remotes/origin/{base}"))?;
+    load_policy_at(config, cwd, &base_sha)
+}
+
+fn load_policy_at(
+    config: &LoadedConfig,
+    cwd: &Path,
+    base: &str,
+) -> Result<(PrSizePolicy, Declarations), PrError> {
     let mut trusted = config.clone();
     trusted.local_dir = None;
     // Both runtime modes track the project file in the same directory.
     let (layered, source, project) =
-        trusted.with_project_table_at_ref(RuntimeMode::Shipyard, cwd, &format!("origin/{base}"));
+        trusted.with_project_table_at_ref(RuntimeMode::Shipyard, cwd, base);
     let layered = match source {
         ProjectLayerSource::GitRef(_) => layered,
         ProjectLayerSource::WorkingTreeFallback { .. } => {
@@ -219,7 +238,7 @@ fn load_base_policy(
     };
     if config.get("pr.size") != layered.get("pr.size") {
         eprintln!(
-            "warning: [pr.size] in this checkout differs from origin/{base}; the size policy is read from origin/{base} and the machine-global config only"
+            "warning: [pr.size] in this checkout differs from {base}; the size policy is read from {base} and the machine-global config only"
         );
     }
     Ok((
@@ -237,6 +256,10 @@ pub fn check_pr_size(
 ) -> Result<usize, PrError> {
     match pre_gate_size_check(config, cwd, base)? {
         PrSizeStatus::Pass { count } => Ok(count),
+        PrSizeStatus::TooManyFiles { files, .. } => Err(PrError::new(format!(
+            "{} No pull request was created.",
+            file_limit_decision(files, false).unwrap_err()
+        ))),
         PrSizeStatus::NeedsSplit {
             count,
             refusal_threshold,
@@ -260,9 +283,21 @@ pub fn pre_gate_size_check(
     cwd: &Path,
     base: &str,
 ) -> Result<PrSizeStatus, PrError> {
-    refresh_base(cwd, base);
-    let (policy, generated) = load_base_policy(config, cwd, base)?;
-    let measurement = size::measure(cwd, base, &policy, &generated)?;
+    let head = size::resolve_commit(cwd, "HEAD")?;
+    refresh_base(cwd, base)?;
+    let comparison = SizeComparison::capture(cwd, base, &head)?;
+    let status = pre_gate_size_check_at(config, cwd, &comparison)?;
+    comparison.verify(cwd)?;
+    Ok(status)
+}
+
+pub(crate) fn pre_gate_size_check_at(
+    config: &LoadedConfig,
+    cwd: &Path,
+    comparison: &SizeComparison,
+) -> Result<PrSizeStatus, PrError> {
+    let (policy, generated) = load_policy_at(config, cwd, &comparison.base_sha)?;
+    let measurement = size::measure_at(cwd, comparison, &policy, &generated)?;
     measurement.report();
     let count = measurement.lines;
     let exempt = repo_slug(cwd).is_ok_and(|repo| {
@@ -271,16 +306,18 @@ pub fn pre_gate_size_check(
             .iter()
             .any(|item| item.eq_ignore_ascii_case(&repo))
     });
-    let files = changed_file_count(cwd, base)?;
-    if let Err(message) = file_limit_decision(files, exempt) {
-        return Err(PrError::new(format!(
-            "{message} No pull request was created."
-        )));
-    }
     if size_decision(&policy, count, exempt).is_err() {
         return Ok(PrSizeStatus::NeedsSplit {
             count,
             refusal_threshold: policy.refuse_threshold,
+        });
+    }
+    let files = changed_file_count(cwd, comparison)?;
+    if file_limit_decision(files, exempt).is_err() {
+        return Ok(PrSizeStatus::TooManyFiles {
+            count,
+            files,
+            file_limit: REVIEW_FILE_LIMIT,
         });
     }
     if count > policy.warn_threshold {
@@ -292,18 +329,20 @@ pub fn pre_gate_size_check(
 }
 
 /// Update `origin/<base>` so lines already merged into the base are not counted. A
-/// stale ref can only inflate the count, so a failed fetch warns instead of blocking.
-fn refresh_base(cwd: &Path, base: &str) {
+/// failed fetch is reported so callers can refuse an unverified comparison.
+pub(crate) fn refresh_base(cwd: &Path, base: &str) -> Result<(), PrError> {
     let refspec = format!("+refs/heads/{base}:refs/remotes/origin/{base}");
     let fetched = crate::supervised::git_supervised()
         .args(["fetch", "--quiet", "--no-tags", "origin", &refspec])
         .current_dir(cwd)
         .output()
         .is_ok_and(|output| output.status.success());
-    if !fetched {
-        eprintln!(
-            "warning: could not refresh origin/{base}; the size count may include lines already merged into it"
-        );
+    if fetched {
+        Ok(())
+    } else {
+        Err(PrError::new(format!(
+            "unverified-size: could not refresh origin/{base}"
+        )))
     }
 }
 
@@ -317,8 +356,8 @@ fn file_limit_decision(files: usize, exempt: bool) -> Result<(), String> {
 }
 
 /// Count every file changed against the base, which is what the reviewer packet counts.
-fn changed_file_count(cwd: &Path, base: &str) -> Result<usize, PrError> {
-    let spec = format!("origin/{base}...HEAD");
+fn changed_file_count(cwd: &Path, comparison: &SizeComparison) -> Result<usize, PrError> {
+    let spec = comparison.diff();
     let output = crate::supervised::git_supervised()
         .args(["diff", "--name-only", "--no-renames", &spec])
         .current_dir(cwd)
@@ -326,7 +365,7 @@ fn changed_file_count(cwd: &Path, base: &str) -> Result<usize, PrError> {
         .map_err(|error| PrError::new(format!("failed to list changed files: {error}")))?;
     if !output.status.success() {
         return Err(PrError::new(format!(
-            "cannot list changed files against origin/{base}: {}",
+            "cannot list changed files: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
@@ -361,6 +400,7 @@ fn excluded_size_path(path: &str) -> bool {
     excluded_size_path_with_policy(
         Path::new("."),
         "origin/main",
+        "HEAD",
         path,
         &PrSizePolicy::default(),
     )
@@ -369,6 +409,7 @@ fn excluded_size_path(path: &str) -> bool {
 fn excluded_size_path_with_policy(
     cwd: &Path,
     base_ref: &str,
+    head: &str,
     path: &str,
     policy: &PrSizePolicy,
 ) -> bool {
@@ -396,7 +437,7 @@ fn excluded_size_path_with_policy(
         || lower.split('/').any(|part| {
             part == "generated" || part.ends_with(".generated") || part.contains(".generated.")
         })
-        || is_generated_file(cwd, base_ref, &normalized)
+        || is_generated_file(cwd, base_ref, head, &normalized)
         || matches!(
             lower.rsplit('/').next().unwrap_or(""),
             "version" | "version.txt" | "version.json"
@@ -430,8 +471,8 @@ fn git_show_blob(cwd: &Path, rev: &str, path: &str) -> Option<String> {
 
 /// A generated file is one whose committed header says so. A marker added to a file
 /// that already existed on the base without one does not exempt its lines.
-fn is_generated_file(cwd: &Path, base_ref: &str, path: &str) -> bool {
-    let Some(head) = git_show_blob(cwd, "HEAD", path) else {
+fn is_generated_file(cwd: &Path, base_ref: &str, head: &str, path: &str) -> bool {
+    let Some(head) = git_show_blob(cwd, head, path) else {
         return false;
     };
     if !has_generated_marker(&head) {
@@ -748,10 +789,12 @@ pub fn create_pr(
     title: &str,
     body: &str,
 ) -> Result<PrInfo, PrError> {
-    let (policy, generated) = load_base_policy(config, cwd, base)?;
+    let comparison = SizeComparison::capture(cwd, base, "HEAD")?;
+    let (policy, generated) = load_policy_at(config, cwd, &comparison.base_sha)?;
     // An unreadable diff refuses: a pull request is never opened without its
     // size having been measured against the trusted policy.
-    let count = size::measure(cwd, base, &policy, &generated)?;
+    let count = size::measure_at(cwd, &comparison, &policy, &generated)?;
+    comparison.verify(cwd)?;
     let body = format!("{body}{}", size::size_guidance(&count, &policy));
     count.report();
     eprintln!("▸ PR size: {} changed lines", count.lines);
@@ -1844,6 +1887,13 @@ mod tests {
         run(&["add", "."]);
         run(&["commit", "-qm", "base"]);
         run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run(&["remote", "add", "origin", "git@github.com:o/r.git"]);
+        run(&[
+            "config",
+            &format!("url.{}.insteadOf", dir.path().display()),
+            "git@github.com:o/r.git",
+        ]);
+        run(&["checkout", "-qb", "feature"]);
         for (path, lines) in files {
             let full = dir.path().join(path);
             std::fs::create_dir_all(full.parent().unwrap()).unwrap();
@@ -1927,6 +1977,7 @@ mod tests {
     #[test]
     fn stacked_slice_counts_against_its_parent_not_the_trunk() {
         let (dir, config) = size_repo(&[("src/parent.rs", 900)], "");
+        git_in(dir.path(), &["branch", "parent"]);
         // The parent branch is what `--base` names for a stacked PR.
         git_in(
             dir.path(),
@@ -2024,7 +2075,7 @@ mod tests {
             "body",
         )
         .unwrap_err();
-        assert!(error.to_string().contains("numstat"), "{error}");
+        assert!(error.to_string().contains("unverified-size"), "{error}");
     }
 
     #[test]
@@ -2045,7 +2096,7 @@ mod tests {
             let (dir, mut config) = size_repo(&[("src/a.rs", 250)], base);
             git_in(
                 dir.path(),
-                &["remote", "add", "origin", "git@github.com:o/r.git"],
+                &["remote", "set-url", "origin", "git@github.com:o/r.git"],
             );
             edit_config_on_branch(dir.path(), &mut config, weakened);
             let error = super::check_pr_size(&config, dir.path(), "main", None).unwrap_err();
@@ -2092,7 +2143,7 @@ mod tests {
             "[pr.size]\nexempt_repositories = [\"o/r\"]\n",
         );
         let _ = std::process::Command::new("git")
-            .args(["remote", "add", "origin", "git@github.com:o/r.git"])
+            .args(["remote", "set-url", "origin", "git@github.com:o/r.git"])
             .current_dir(dir.path())
             .status();
         assert_eq!(

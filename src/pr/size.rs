@@ -23,6 +23,67 @@ pub fn changed_line_count_with_policy(
     measure(cwd, base, policy, &Declarations::default()).map(|count| count.lines)
 }
 
+/// One immutable comparison shared by policy, inventory and generated proofs.
+pub(crate) struct Comparison {
+    pub(crate) base: String,
+    pub(crate) intended_base: String,
+    pub(crate) base_sha: String,
+    pub(crate) head: String,
+    pub(crate) merge_base: String,
+}
+
+impl Comparison {
+    pub(crate) fn capture(cwd: &Path, base: &str, head: &str) -> Result<Self, PrError> {
+        let base_sha = resolve_commit(cwd, &format!("refs/remotes/origin/{base}"))?;
+        let head = resolve_commit(cwd, head)?;
+        let merge_base = git_value(cwd, &["merge-base", &base_sha, &head])?;
+        Ok(Self {
+            base: base.to_owned(),
+            intended_base: base.to_owned(),
+            base_sha,
+            head,
+            merge_base,
+        })
+    }
+
+    pub(crate) fn diff(&self) -> String {
+        format!("{}..{}", self.merge_base, self.head)
+    }
+
+    pub(crate) fn verify(&self, cwd: &Path) -> Result<(), PrError> {
+        if resolve_commit(cwd, "HEAD")? != self.head
+            || resolve_commit(cwd, &format!("refs/remotes/origin/{}", self.base))? != self.base_sha
+        {
+            return Err(PrError::new(
+                "unverified-size: head or base changed during size verification",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn git_value(cwd: &Path, args: &[&str]) -> Result<String, PrError> {
+    let output = crate::supervised::git_supervised()
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|error| PrError::new(format!("unverified-size: {error}")))?;
+    if !output.status.success() {
+        return Err(PrError::new(format!(
+            "unverified-size: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+pub(super) fn resolve_commit(cwd: &Path, rev: &str) -> Result<String, PrError> {
+    git_value(
+        cwd,
+        &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+    )
+}
+
 #[derive(Default)]
 pub(super) struct SizeCount {
     pub(super) lines: usize,
@@ -76,7 +137,19 @@ pub(super) fn measure(
     policy: &PrSizePolicy,
     declarations: &Declarations,
 ) -> Result<SizeCount, PrError> {
-    let spec = format!("origin/{base}...HEAD");
+    let comparison = Comparison::capture(cwd, base, "HEAD")?;
+    let count = measure_at(cwd, &comparison, policy, declarations)?;
+    comparison.verify(cwd)?;
+    Ok(count)
+}
+
+pub(super) fn measure_at(
+    cwd: &Path,
+    comparison: &Comparison,
+    policy: &PrSizePolicy,
+    declarations: &Declarations,
+) -> Result<SizeCount, PrError> {
+    let spec = comparison.diff();
     let output = crate::supervised::git_supervised()
         .args(["diff", "--numstat", "--no-renames", "-z", &spec, "--"])
         .current_dir(cwd)
@@ -92,7 +165,7 @@ pub(super) fn measure(
         generated_notes: declarations.refused.clone(),
         ..SizeCount::default()
     };
-    let generated = match declarations.eligible(cwd, base, &spec) {
+    let generated = match declarations.eligible(cwd, comparison, &spec) {
         Ok((paths, notes)) => {
             count.generated_notes.extend(notes);
             paths
@@ -113,7 +186,13 @@ pub(super) fn measure(
         let deleted = fields.next().ok_or_else(malformed)?;
         let path = fields.next().ok_or_else(malformed)?;
         let path = String::from_utf8_lossy(path);
-        if excluded_size_path_with_policy(cwd, &format!("origin/{base}"), &path, policy) {
+        if excluded_size_path_with_policy(
+            cwd,
+            &comparison.base_sha,
+            &comparison.head,
+            &path,
+            policy,
+        ) {
             continue;
         }
         let added = numstat_count(&String::from_utf8_lossy(added), &path)?;

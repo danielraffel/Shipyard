@@ -1,8 +1,7 @@
 use super::*;
 use crate::config::LoadedConfig;
 use crate::pr::{
-    PrSizeStatus, changed_line_count, check_pr_size, has_generated_marker, load_base_policy,
-    pre_gate_size_check,
+    PrSizeStatus, check_pr_size, has_generated_marker, load_base_policy, pre_gate_size_check_at,
 };
 
 #[test]
@@ -258,37 +257,6 @@ fn the_guard_refuses_above_threshold_when_the_exemption_is_void() {
         error.contains("23 counted changed lines, above the configured refusal threshold of 20")
     );
     assert!(error.ends_with("No pull request was created."));
-}
-
-#[test]
-fn every_size_call_site_agrees_on_an_oversized_diff_and_pass_control() {
-    let repo = Repo::new("", true);
-    repo.write("src/notes.txt", &"new\n".repeat(30));
-    repo.commit();
-    let counted = changed_line_count(repo.dir.path(), "main").unwrap();
-    assert_eq!(counted, 31);
-    assert_eq!(
-        pre_gate_size_check(&repo.config, repo.dir.path(), "main").unwrap(),
-        PrSizeStatus::NeedsSplit {
-            count: counted,
-            refusal_threshold: 20,
-        }
-    );
-    assert!(check_pr_size(&repo.config, repo.dir.path(), "main", None).is_err());
-
-    let control = Repo::new("", true);
-    control.write("src/notes.txt", "new\nexplanation\n");
-    control.commit();
-    let counted = changed_line_count(control.dir.path(), "main").unwrap();
-    assert_eq!(counted, 3);
-    assert_eq!(
-        pre_gate_size_check(&control.config, control.dir.path(), "main").unwrap(),
-        PrSizeStatus::Pass { count: counted }
-    );
-    assert_eq!(
-        check_pr_size(&control.config, control.dir.path(), "main", None).unwrap(),
-        counted
-    );
 }
 
 #[test]
@@ -831,4 +799,58 @@ fn a_declared_path_present_but_executable_is_skipped_alone() {
         count.generated_notes,
         ["skipped src/notes.txt: not a non-executable regular file"]
     );
+}
+
+#[test]
+fn pinned_comparison_keeps_policy_markers_and_proof_inputs_at_the_captured_commits() {
+    let repo = index_change(true, INDEX_ADDED);
+    repo.write("src/new.rs", "line\n");
+    repo.commit();
+    let comparison = Comparison::capture(repo.dir.path(), "main", "HEAD").unwrap();
+    let (policy, declarations) =
+        crate::pr::load_policy_at(&repo.config, repo.dir.path(), &comparison.base_sha).unwrap();
+    let before = measure_at(repo.dir.path(), &comparison, &policy, &declarations).unwrap();
+    assert_eq!(before.lines, 4);
+    assert_eq!(before.generated_paths, 2);
+    repo.write("src/new.rs", "// @generated\nline\n");
+    repo.write(INDEX, "{}\n");
+    repo.write(INPUT, "changed proof\n");
+    repo.write(FIRST, "// @generated\nchanged\n");
+    repo.write(
+        CONFIG,
+        "[pr.size]\nwarn_threshold = 10000\nrefuse_threshold = 20000\n",
+    );
+    repo.commit();
+    repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let after = measure_at(repo.dir.path(), &comparison, &policy, &declarations).unwrap();
+    assert_eq!(before.lines, after.lines);
+    assert_eq!(before.generated_paths, after.generated_paths);
+    assert_eq!(before.generated_notes, after.generated_notes);
+    assert_eq!(
+        crate::pr::load_policy_at(&repo.config, repo.dir.path(), &comparison.base_sha)
+            .unwrap()
+            .0,
+        policy
+    );
+    assert_eq!(
+        crate::pr::changed_file_count(repo.dir.path(), &comparison).unwrap(),
+        4
+    );
+    assert!(comparison.verify(repo.dir.path()).is_err());
+}
+
+#[test]
+fn prospective_base_does_not_inherit_default_branch_generated_exemptions() {
+    let repo = Repo::new(DECLARATIONS, true);
+    repo.modify_declared();
+    let mut comparison = Comparison::capture(repo.dir.path(), "main", "HEAD").unwrap();
+    assert_eq!(
+        pre_gate_size_check_at(&repo.config, repo.dir.path(), &comparison).unwrap(),
+        PrSizeStatus::Pass { count: 0 }
+    );
+    comparison.intended_base = "release/new".into();
+    assert!(matches!(
+        pre_gate_size_check_at(&repo.config, repo.dir.path(), &comparison).unwrap(),
+        PrSizeStatus::NeedsSplit { count: 21, .. }
+    ));
 }
