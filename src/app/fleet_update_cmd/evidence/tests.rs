@@ -967,7 +967,59 @@ fn an_activation_refusal_names_the_identity_in_the_receipt() {
     )) else {
         panic!("failure");
     };
-    assert_eq!(detail, "update command exited 78");
+    assert_eq!(detail, "update command exited 78 (stderr tail: boom)");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_host_command_reports_redacted_output_tails_in_the_receipt() {
+    let mut plan = super::super::host_update_plan(&host(None), "v0.525.0").expect("plan");
+    plan.command = r"
+printf 'old stdout %5000s\n' ''
+printf 'old stderr %5000s\n' '' >&2
+printf 'staging reported ghs_test.payload\n'
+printf 'Authorization: Bearer test-credential\nwrapper refused the temp directory\n' >&2
+exit 1
+"
+    .to_owned();
+    let Err(PlanExecutionError::Failed(error)) =
+        run_update_command(&plan, Instant::now() + Duration::from_secs(5))
+    else {
+        panic!("the host command should fail");
+    };
+    let mut receipt = Vec::new();
+    super::super::command::render_host_result(
+        &mut receipt,
+        true,
+        &plan.target,
+        &plan,
+        false,
+        None,
+        Some(&error),
+    )
+    .expect("host result");
+    let receipt: serde_json::Value = serde_json::from_slice(&receipt).expect("JSON receipt");
+    assert_eq!(receipt["event"], "host_result");
+    assert_eq!(receipt["ok"], false);
+    assert_eq!(receipt["error"], error);
+    assert!(error.starts_with("update command exited 1"), "{error}");
+    assert!(
+        error.contains("wrapper refused the temp directory"),
+        "{error}"
+    );
+    assert!(
+        error.contains("staging reported <redacted-token>"),
+        "{error}"
+    );
+    for omitted in [
+        "old stdout",
+        "old stderr",
+        "test-credential",
+        "test.payload",
+    ] {
+        assert!(!error.contains(omitted), "{error}");
+    }
+    assert!(error.len() <= 4200, "error exceeded the receipt budget");
 }
 
 /// The launch binding renders the daemon argv from the repositories the
