@@ -94,7 +94,9 @@ impl<R: GateRunner> Scheduler<R> {
             .filter(|t| t.state == "queued")
             .collect::<Vec<_>>();
         let mut counts = HashMap::<String, usize>::new();
-        tickets.sort_by_key(|t| (t.priority.rank(), t.created));
+        for ticket in &tickets {
+            *counts.entry(ticket.repo.clone()).or_default() += 1;
+        }
         tickets.sort_by_key(|t| {
             (
                 t.priority.rank(),
@@ -102,9 +104,6 @@ impl<R: GateRunner> Scheduler<R> {
                 t.created,
             )
         });
-        if let Some(t) = tickets.first() {
-            *counts.entry(t.repo.clone()).or_default() += 1;
-        }
         Ok(tickets.into_iter().next())
     }
     #[allow(clippy::needless_continue)]
@@ -122,11 +121,7 @@ impl<R: GateRunner> Scheduler<R> {
                 }
             }
         }
-        self.save(&Ticket {
-            state: "queued".into(),
-            host: None,
-            ..ticket.clone()
-        })?;
+        self.requeue(&ticket)?;
         self.alert_if_due(&ticket)?;
         Ok(None)
     }
@@ -159,6 +154,11 @@ impl<R: GateRunner> Scheduler<R> {
         if ticket.alert_sent || now().saturating_sub(ticket.created) < ALERT_AFTER {
             return Ok(());
         }
+        let _lock = lock(&self.root)?;
+        let current = read_ticket(self.root.parent().unwrap_or(&self.root), &ticket.ticket)?;
+        if current.state != "queued" || current.alert_sent {
+            return Ok(());
+        }
         let mut updated = ticket.clone();
         updated.alert_sent = true;
         self.save(&updated)?;
@@ -178,6 +178,18 @@ impl<R: GateRunner> Scheduler<R> {
             &self.root.join(format!("tickets/{}.json", ticket.ticket)),
             ticket,
         )
+    }
+    fn requeue(&self, ticket: &Ticket) -> Result<(), String> {
+        let _lock = lock(&self.root)?;
+        let current = read_ticket(&self.root.parent().unwrap_or(&self.root), &ticket.ticket)?;
+        if current.state == "cancelled" {
+            return Ok(());
+        }
+        self.save(&Ticket {
+            state: "queued".into(),
+            host: None,
+            ..ticket.clone()
+        })
     }
 }
 
@@ -206,7 +218,10 @@ pub fn run<W: Write>(
             let _lock = lock(&root)?;
             let existing = read_tickets(&root)?;
             if let Some(old) = existing.iter().find(|t| {
-                t.repo == repo && t.tree == tree && t.gate == gate && t.state != "cancelled"
+                t.repo == repo
+                    && t.tree == tree
+                    && t.gate == gate
+                    && !matches!(t.state.as_str(), "cancelled" | "failed")
             }) {
                 if matches!(old.state.as_str(), "publishing" | "queued") {
                     publish(cwd, &root, old.clone())?;
@@ -217,11 +232,17 @@ pub fn run<W: Write>(
                     &serde_json::json!({"ticket":old.ticket,"deduped":true}),
                 );
             }
-            let ticket = format!(
+            let base_ticket = format!(
                 "{}-{}",
                 now(),
                 &hex(&[repo.as_bytes(), tree.as_bytes(), gate.as_bytes()].concat())[..12]
             );
+            let mut ticket = base_ticket.clone();
+            let mut suffix = 1;
+            while existing.iter().any(|old| old.ticket == ticket) {
+                ticket = format!("{base_ticket}-{suffix}");
+                suffix += 1;
+            }
             let value = Ticket {
                 ticket: ticket.clone(),
                 repo,
@@ -245,6 +266,8 @@ pub fn run<W: Write>(
             print(out, json, &value)
         }
         GateCommand::Cancel { ticket } => {
+            let root = state_dir.join("gate-queue");
+            let _lock = lock(&root)?;
             let mut value = read_ticket(state_dir, &ticket)?;
             if value.state == "queued" {
                 value.state = "cancelled".into();
@@ -444,6 +467,23 @@ mod tests {
             },
         );
         assert_eq!(s.next().unwrap().unwrap().ticket, "m");
+    }
+    #[test]
+    fn scheduler_favors_repositories_with_fewer_queued_tickets() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("gate-queue");
+        fs::create_dir_all(root.join("tickets")).unwrap();
+        ticket(&root, "busy-1", "busy", Priority::New, 3);
+        ticket(&root, "busy-2", "busy", Priority::New, 2);
+        ticket(&root, "quiet", "quiet", Priority::New, 1);
+        let scheduler = Scheduler::new(
+            d.path(),
+            Fake {
+                hosts: vec![],
+                refusals: 0,
+            },
+        );
+        assert_eq!(scheduler.next().unwrap().unwrap().ticket, "quiet");
     }
     #[test]
     fn refusal_replaces_without_fix_round() {
@@ -707,6 +747,9 @@ mod tests {
             .unwrap()["state"],
             "failed"
         );
+        let retried = execute(submit(), cwd, &success).unwrap();
+        assert_ne!(retried["ticket"], id);
+        assert_eq!(retried["state"], "queued");
     }
     #[cfg(unix)]
     fn check_alert_delivery() {
