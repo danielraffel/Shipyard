@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -46,6 +47,7 @@ pub struct GovernanceGh {
     cwd: PathBuf,
     client: GhClient,
     binary_override: Option<PathBuf>,
+    onboard_scope: Option<(String, Instant)>,
 }
 
 impl GovernanceGh {
@@ -60,6 +62,7 @@ impl GovernanceGh {
             cwd: cwd.to_path_buf(),
             client,
             binary_override: binary_override.map(Path::to_path_buf),
+            onboard_scope: None,
         })
     }
 
@@ -74,6 +77,7 @@ impl GovernanceGh {
             cwd: cwd.to_path_buf(),
             client,
             binary_override: binary_override.map(Path::to_path_buf),
+            onboard_scope: None,
         })
     }
 
@@ -84,18 +88,54 @@ impl GovernanceGh {
             cwd: cwd.to_path_buf(),
             client: GhClient::ambient(),
             binary_override: binary_override.map(Path::to_path_buf),
+            onboard_scope: None,
         }
     }
 
+    pub(crate) fn for_onboarding(mut self, repo: &str, deadline: Instant) -> Self {
+        self.onboard_scope = Some((repo.to_owned(), deadline));
+        self
+    }
+
+    pub(crate) fn onboard_write(&self, path: &str, body: &JsonValue) -> Result<JsonValue, String> {
+        let (_, deadline) = self
+            .onboard_scope
+            .as_ref()
+            .ok_or("missing onboarding scope")?;
+        let mut input = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
+        serde_json::to_writer(&mut input, body).map_err(|error| error.to_string())?;
+        let mut command = self.command()?;
+        command
+            .args(["api", "--method", "POST", path, "--input"])
+            .arg(input.path());
+        let output = crate::process::run_output_until(&mut command, *deadline, path)
+            .map_err(|error| format!("{error}. Re-run onboarding to reconcile GitHub state."))?;
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "POST {path} failed. Re-run onboarding to reconcile GitHub state. {detail}"
+            ));
+        }
+        serde_json::from_slice(&output.stdout).map_err(|error| format!("{path}: {error}"))
+    }
+
     fn command(&self) -> Result<Command, String> {
-        self.client
+        let mut command = self
+            .client
             .prepare_command(
                 &self.cwd,
                 self.binary_override.as_deref(),
                 GhSupervision::Unsupervised,
                 GhAuthPolicy::Default,
             )
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        if let Some((repo, _)) = &self.onboard_scope {
+            command
+                .env("GH_REPO", repo)
+                .env("SHIPYARD_GHAPP_REPO", repo)
+                .env("SHIPYARD_GH_APP_REPO", repo);
+        }
+        Ok(command)
     }
 
     /// `gh api --method GET <path>`; `Ok(None)` when GitHub answers 404.
@@ -112,11 +152,18 @@ impl GovernanceGh {
         if let Some(accept) = accept {
             command.args(["-H", accept]);
         }
-        let output = command
-            .output()
-            .map_err(|error| format!("failed to run gh api: {error}"))?;
+        let output = if let Some((_, deadline)) = &self.onboard_scope {
+            crate::process::run_output_until(&mut command, *deadline, path)
+                .map_err(|error| error.to_string())?
+        } else {
+            command
+                .output()
+                .map_err(|error| format!("failed to run gh api: {error}"))?
+        };
         if output.status.success() {
-            return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
+            return String::from_utf8(output.stdout)
+                .map(Some)
+                .map_err(|error| format!("{path}: {error}"));
         }
         let detail = String::from_utf8_lossy(if output.stderr.is_empty() {
             &output.stdout
@@ -125,7 +172,14 @@ impl GovernanceGh {
         })
         .trim()
         .to_owned();
-        if detail.contains("HTTP 404") || detail.contains("Not Found") {
+        let missing = if path.ends_with("/protection/required_status_checks") {
+            detail
+                .lines()
+                .any(|line| line == "gh: Branch not protected (HTTP 404)")
+        } else {
+            crate::head_approval::is_clean_not_found(&detail)
+        };
+        if missing {
             return Ok(None);
         }
         Err(format!(

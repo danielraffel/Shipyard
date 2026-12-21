@@ -409,13 +409,16 @@ fn a_key_replacing_a_table_header_is_written_with_spaces() {
 }
 
 #[test]
-fn config_render_without_signers_anywhere_is_refused() {
-    let error = render_config(None, &[], &["s".to_owned()], false).expect_err("no signers");
-    assert_eq!(error.exit_code(), 1);
-    let error = render_config(None, &["s".to_owned()], &[], false).expect_err("no sessions");
-    assert_eq!(error.exit_code(), 1);
-    let fresh = render_config(None, &["s".to_owned()], &["g".to_owned()], false).expect("fresh");
-    assert!(fresh.text.contains("fleet_review_required = true"));
+fn fresh_config_uses_fleet_signers_and_sessions() {
+    let fresh = render_config(None, &[], &[], false).expect("fresh");
+    for expected in [
+        "fleet_review_required = true",
+        "pulp-review",
+        "infra-review2",
+        "fleet-pass-reviewer-*",
+    ] {
+        assert!(fresh.text.contains(expected), "{expected}");
+    }
 }
 
 #[test]

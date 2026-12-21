@@ -1,16 +1,17 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use super::CliFailure;
 use crate::config::LoadedConfig;
 use crate::governance::GovernanceGh;
-use crate::governance_onboard::{OnboardRequest, build_plan};
+use crate::governance_onboard::{OnboardRequest, build_plan, is_owned_repo, validate_repo};
 use crate::identity::RuntimeMode;
 use crate::output::write_json_envelope;
 
-/// Run `governance onboard`: print the read-only plan. `--apply` is refused
-/// before any read; the write path is not implemented.
+mod apply;
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn governance_onboard<W: Write>(
     request: &OnboardRequest,
@@ -18,15 +19,40 @@ pub(super) fn governance_onboard<W: Write>(
     apply: bool,
     mode: RuntimeMode,
     cwd: &Path,
+    state_dir: &Path,
     json_mode: bool,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
+    let failed = |error: crate::governance_onboard::OnboardError| {
+        CliFailure::new(error.exit_code(), error.message().to_owned())
+    };
     if apply {
-        return Err(CliFailure::new(
-            1,
-            "governance onboard --apply is not implemented; run without --apply for the \
-             read-only plan. Nothing was read or written.",
-        ));
+        let Some(stop @ ("preflight" | "pr" | "approved" | "green" | "merged")) =
+            request.through.as_deref()
+        else {
+            return Err(CliFailure::new(
+                1,
+                "--apply requires --through preflight, pr, approved, green, or merged",
+            ));
+        };
+        validate_repo(&request.repo).map_err(|error| CliFailure::new(1, error))?;
+        if !is_owned_repo(&request.repo) || request.profile != "fleet" || gh_binary.is_some() {
+            return Err(CliFailure::new(
+                1,
+                "apply requires an owned fleet repository and uses ghapp",
+            ));
+        }
+        let _lock = super::merge_steward_cmd::try_acquire_ledger_lock(
+            &state_dir.join("merge-steward.json"),
+        )?
+        .ok_or_else(|| CliFailure::new(75, "the steward lock is held"))?;
+        let deadline = Instant::now() + Duration::from_mins(30);
+        let gh = GovernanceGh::ambient(cwd, Some(Path::new("ghapp")))
+            .for_onboarding(&request.repo, deadline);
+        let reader = GovernanceGh::ambient(cwd, Some(Path::new("ghread")))
+            .for_onboarding(&request.repo, deadline);
+        let result = apply::run(&gh, &reader, request, stop, deadline).map_err(failed)?;
+        return print(&result, json_mode, stdout);
     }
     // An explicit --gh-binary names the identity. Otherwise the identity comes
     // from the config, and a config that cannot be read stops the plan: falling
@@ -46,8 +72,15 @@ pub(super) fn governance_onboard<W: Write>(
         GovernanceGh::from_loaded_config(cwd, &config, None)
             .map_err(|error| CliFailure::new(9, error))?
     };
-    let plan = build_plan(&gh, request)
-        .map_err(|error| CliFailure::new(error.exit_code(), error.message().to_owned()))?;
+    let plan = build_plan(&gh, request).map_err(failed)?;
+    print(&plan, json_mode, stdout)
+}
+
+fn print<W: Write>(
+    plan: &serde_json::Value,
+    json_mode: bool,
+    stdout: &mut W,
+) -> Result<ExitCode, CliFailure> {
     if json_mode {
         let data = plan
             .as_object()
@@ -58,14 +91,9 @@ pub(super) fn governance_onboard<W: Write>(
         write_json_envelope(stdout, "governance.onboard", data)
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
     } else {
-        serde_json::to_writer_pretty(&mut *stdout, &plan)
+        serde_json::to_writer_pretty(&mut *stdout, plan)
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
         writeln!(stdout).map_err(|error| CliFailure::new(1, error.to_string()))?;
-        writeln!(
-            stdout,
-            "plan-only: no GitHub write was attempted (--apply is not implemented)"
-        )
-        .map_err(|error| CliFailure::new(1, error.to_string()))?;
     }
     Ok(ExitCode::SUCCESS)
 }
