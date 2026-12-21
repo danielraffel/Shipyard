@@ -11,12 +11,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use toml::Value as TomlValue;
+use wait_timeout::ChildExt;
 
 use super::CliFailure;
 use crate::config::LoadedConfig;
@@ -30,6 +32,8 @@ struct HostPolicy {
     repos: Vec<String>,
     max_load: Option<f64>,
     load5: Option<f64>,
+    tartci_host: Option<String>,
+    gate_cores: u32,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -118,7 +122,147 @@ fn parse_host(name: &str, value: &TomlValue) -> Result<HostPolicy, String> {
                 .and_then(TomlValue::as_integer)
                 .map(|v| v as f64)
         }),
+        tartci_host: t
+            .get("tartci_host")
+            .and_then(TomlValue::as_str)
+            .or_else(|| t.get("tartci").and_then(TomlValue::as_str))
+            .map(str::to_owned),
+        gate_cores: t
+            .get("gate_cores")
+            .and_then(TomlValue::as_integer)
+            .unwrap_or(7)
+            .try_into()
+            .map_err(|_| format!("host {name} gate_cores must be positive"))?,
     })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GovernorCapacity {
+    leased: u32,
+    total: u32,
+    asking: u32,
+    granted: u32,
+}
+
+fn number_after(text: &str, prefix: &str) -> Option<u32> {
+    let rest = text.strip_prefix(prefix)?.trim_start();
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()
+        .filter(|part| !part.is_empty())
+        .and_then(|part| part.parse().ok())
+}
+
+fn parse_governor_explain(text: &str) -> Result<GovernorCapacity, String> {
+    let now = text
+        .lines()
+        .find_map(|line| line.strip_prefix("now: "))
+        .and_then(|line| {
+            let mut values = line.split('/');
+            let leased = values.next()?.trim().parse().ok()?;
+            let total = values.next()?.split_whitespace().next()?.parse().ok()?;
+            Some((leased, total))
+        })
+        .ok_or_else(|| "missing or malformed now cores leased line".to_owned())?;
+    let gate = text
+        .lines()
+        .find_map(|line| line.strip_prefix("a gate VM asking "))
+        .and_then(|line| {
+            let asking = number_after(line, "")?;
+            let granted = line
+                .split(" would get ")
+                .nth(1)?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()?;
+            Some((asking, granted))
+        })
+        .ok_or_else(|| "missing or malformed gate VM capacity line".to_owned())?;
+    if gate.0 == 0 || now.1 == 0 || now.0 > now.1 {
+        return Err("governor capacity values are invalid".to_owned());
+    }
+    Ok(GovernorCapacity {
+        leased: now.0,
+        total: now.1,
+        asking: gate.0,
+        granted: gate.1,
+    })
+}
+
+fn tartci_capacity(host: &HostPolicy) -> Result<GovernorCapacity, String> {
+    let target = host
+        .tartci_host
+        .as_deref()
+        .ok_or_else(|| "TartCI host is not configured".to_owned())?;
+    let mut child = Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            target,
+            "tartci",
+            "governor",
+            "explain",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("SSH probe failed to start: {error}"))?;
+    let status = child
+        .wait_timeout(Duration::from_secs(8))
+        .map_err(|error| format!("SSH probe wait failed: {error}"))?;
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("SSH governor probe timed out".to_owned());
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("SSH probe output failed: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("SSH governor probe exited {}", output.status));
+    }
+    let capacity = parse_governor_explain(&String::from_utf8_lossy(&output.stdout))?;
+    if capacity.asking != host.gate_cores {
+        return Err(format!(
+            "governor gate size {} differs from configured {}",
+            capacity.asking, host.gate_cores
+        ));
+    }
+    Ok(capacity)
+}
+
+fn tartci_slot_cap(
+    host: &HostPolicy,
+    probe: Result<GovernorCapacity, String>,
+) -> Result<(u32, String), String> {
+    match probe {
+        Ok(capacity) if capacity.granted == 0 => Err(format!(
+            "tartci_no_gate_cores now={}/{} asking={} granted=0",
+            capacity.leased, capacity.total, capacity.asking
+        )),
+        Ok(capacity) => {
+            let dynamic_cap = capacity.granted / capacity.asking;
+            if dynamic_cap == 0 {
+                return Err(format!(
+                    "tartci_no_gate_cores now={}/{} asking={} granted={}",
+                    capacity.leased, capacity.total, capacity.asking, capacity.granted
+                ));
+            }
+            Ok((
+                host.max_concurrent.min(dynamic_cap),
+                format!(
+                    "tartci now={}/{} asking={} granted={}",
+                    capacity.leased, capacity.total, capacity.asking, capacity.granted
+                ),
+            ))
+        }
+        Err(error) => Ok((
+            host.max_concurrent,
+            format!("tartci probe fallback to static cap: {error}"),
+        )),
+    }
 }
 
 fn slots_dir(state: &Path) -> PathBuf {
@@ -231,9 +375,20 @@ pub(super) fn gate_admit_command<W: Write>(
             ));
             continue;
         }
+        let (slot_cap, capacity_reason) = if host.tartci_host.is_some() {
+            match tartci_slot_cap(&host, tartci_capacity(&host)) {
+                Ok(value) => value,
+                Err(reason) => {
+                    reasons.push(format!("{}:{reason}", host.name));
+                    continue;
+                }
+            }
+        } else {
+            (host.max_concurrent, "static max_concurrent".to_owned())
+        };
         let mut granted = None;
         let result = update_slots(state, &host, |slots| {
-            if slots.len() < host.max_concurrent as usize {
+            if slots.len() < slot_cap as usize {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -260,7 +415,7 @@ pub(super) fn gate_admit_command<W: Write>(
                 json!({"host":host.name,"slot_id":slot.slot_id,"release_cmd":release_cmd,"active":result.len()}),
             );
         }
-        reasons.push(format!("{}:capacity", host.name));
+        reasons.push(format!("{}:capacity ({capacity_reason})", host.name));
     }
     let no_eligible = reasons.iter().all(|r| {
         r.contains("avoided") || r.contains("repo_ineligible") || r.contains("refuses_compiles")
@@ -298,6 +453,8 @@ pub(super) fn gate_release_command<W: Write>(
                 repos: Vec::new(),
                 max_load: None,
                 load5: None,
+                tartci_host: None,
+                gate_cores: 7,
             };
             let _ = update_slots(state, &h, |slots| {
                 let before = slots.len();
@@ -429,6 +586,63 @@ mod tests {
         assert_eq!(classify("failure", None, None).0, "code");
     }
     #[test]
+    fn parses_real_tartci_governor_text() {
+        let text = "now: 26/26 cores leased (gate 7, non-gate 19, lent 7, interactive 19, background 0)\n\
+prompt reserve for the next gate job: 0 (configured)\n\
+interactive builds may grow non-gate use to 19\n\
+a gate VM asking 7 would get 7\n";
+        assert_eq!(
+            parse_governor_explain(text),
+            Ok(GovernorCapacity {
+                leased: 26,
+                total: 26,
+                asking: 7,
+                granted: 7
+            })
+        );
+    }
+    #[test]
+    fn tartci_probe_failure_falls_back_to_static_cap() {
+        let host = HostPolicy {
+            name: "m3".into(),
+            max_concurrent: 2,
+            refuses_compiles: false,
+            repos: vec![],
+            max_load: None,
+            load5: None,
+            tartci_host: Some("m3".into()),
+            gate_cores: 7,
+        };
+        let (cap, reason) =
+            tartci_slot_cap(&host, Err("SSH governor probe timed out".into())).unwrap();
+        assert_eq!(cap, 2);
+        assert!(reason.contains("fallback to static cap"));
+    }
+    #[test]
+    fn zero_governor_grant_refuses_host() {
+        let host = HostPolicy {
+            name: "m3".into(),
+            max_concurrent: 2,
+            refuses_compiles: false,
+            repos: vec![],
+            max_load: None,
+            load5: None,
+            tartci_host: Some("m3".into()),
+            gate_cores: 7,
+        };
+        let reason = tartci_slot_cap(
+            &host,
+            Ok(GovernorCapacity {
+                leased: 26,
+                total: 26,
+                asking: 7,
+                granted: 0,
+            }),
+        )
+        .unwrap_err();
+        assert!(reason.contains("tartci_no_gate_cores"));
+    }
+    #[test]
     fn concurrent_admits_are_capped() {
         let dir = tempfile::tempdir().unwrap();
         let host = HostPolicy {
@@ -438,6 +652,8 @@ mod tests {
             repos: vec![],
             max_load: None,
             load5: None,
+            tartci_host: None,
+            gate_cores: 7,
         };
         let granted = std::sync::Arc::new(std::sync::Mutex::new(0usize));
         let mut joins = Vec::new();
@@ -481,6 +697,8 @@ mod tests {
             repos: vec![],
             max_load: None,
             load5: None,
+            tartci_host: None,
+            gate_cores: 7,
         };
         update_slots(dir.path(), &host, |slots| {
             slots.push(Slot {

@@ -976,7 +976,9 @@ follow-up lane scope are documented in [the flow monitor guide](flow-monitor.md)
 
 Gate admission is disabled unless the machine-global Shipyard config sets
 `[gate_admission] enabled = true` and defines `hosts`. Each host may set
-`max_concurrent`, `repos`, `refuses_compiles`, `max_load`, and `load5`. A slot is
+`max_concurrent`, `repos`, `refuses_compiles`, `max_load`, `load5`, and optional
+`tartci_host` and `gate_cores` (default 7). TartCI hosts are probed over SSH
+with `BatchMode` and a short `ConnectTimeout` before a slot is reserved. A slot is
 reserved before remote gate work starts and should always be released in a
 `finally`/trap path.
 
@@ -988,6 +990,8 @@ shipyard runner gate-classify --log gate.log --host studio --host-load 9 --max-l
 
 Admission returns `host`, `slot_id`, and `release_cmd` when granted. Capacity,
 over-budget load, eligibility, and compile refusal are returned in `reasons`.
+When the TartCI probe cannot be parsed or reached, admission uses the configured
+static cap and records that fallback. A zero core grant refuses the host.
 An avoid list that removes every eligible host returns `reason = no_eligible_host`.
 Classification returns `host_caused` for an overloaded timeout or SSH session
 loss. Missing tools and unknown failures return `code` so callers fail safe.
