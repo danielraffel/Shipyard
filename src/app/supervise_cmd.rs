@@ -1,6 +1,6 @@
 use super::CliFailure;
 use super::cli::WorkCommand;
-use crate::work_item_supervisor::WorkItemStore;
+use crate::work_item_supervisor::{WorkItemStore, WorkRequest};
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
@@ -57,12 +57,14 @@ pub(super) fn work_command<W: Write>(
         } => {
             let item = store
                 .add(
-                    &id,
-                    &requester,
-                    &repo,
-                    &acceptance,
-                    &next_action,
-                    deadline,
+                    &WorkRequest {
+                        id: &id,
+                        requester: &requester,
+                        repository: &repo,
+                        acceptance: &acceptance,
+                        next_action: &next_action,
+                        deadline,
+                    },
                     chrono::Utc::now(),
                 )
                 .map_err(|error| CliFailure::new(1, error.to_string()))?;

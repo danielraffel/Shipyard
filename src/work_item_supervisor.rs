@@ -124,6 +124,16 @@ pub(crate) struct WorkItemStore {
     max_delivery_attempts: u32,
 }
 
+#[derive(Debug)]
+pub(crate) struct WorkRequest<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) requester: &'a str,
+    pub(crate) repository: &'a str,
+    pub(crate) acceptance: &'a str,
+    pub(crate) next_action: &'a str,
+    pub(crate) deadline: DateTime<Utc>,
+}
+
 impl WorkItemStore {
     pub(crate) fn new(state_dir: &Path) -> Self {
         Self {
@@ -230,19 +240,14 @@ impl WorkItemStore {
     /// Record an owner request in the same durable store used by the supervisor.
     pub(crate) fn add(
         &self,
-        id: &str,
-        requester: &str,
-        repository: &str,
-        acceptance: &str,
-        next_action: &str,
-        deadline: DateTime<Utc>,
+        request: &WorkRequest<'_>,
         now: DateTime<Utc>,
     ) -> Result<WorkItem, WorkItemError> {
-        let mut item = self.register(id, repository, "", "", now)?;
-        item.requester = Some(requester.to_owned());
-        item.acceptance = Some(acceptance.to_owned());
-        item.deadline = Some(deadline);
-        item.next_action = next_action.to_owned();
+        let mut item = self.register(request.id, request.repository, "", "", now)?;
+        item.requester = Some(request.requester.to_owned());
+        item.acceptance = Some(request.acceptance.to_owned());
+        item.deadline = Some(request.deadline);
+        item.next_action = request.next_action.to_owned();
         self.save(&item)?;
         Ok(item)
     }
@@ -679,12 +684,14 @@ mod tests {
         let deadline = now + Duration::hours(2);
         store
             .add(
-                "owner-1",
-                "daniel",
-                "danielraffel/Shipyard",
-                "CLI lists the request",
-                "route to a lane",
-                deadline,
+                &WorkRequest {
+                    id: "owner-1",
+                    requester: "daniel",
+                    repository: "danielraffel/Shipyard",
+                    acceptance: "CLI lists the request",
+                    next_action: "route to a lane",
+                    deadline,
+                },
                 now - Duration::minutes(31),
             )
             .expect("add");
@@ -705,12 +712,14 @@ mod tests {
         let now = Utc::now();
         WorkItemStore::new(temp.path())
             .add(
-                "recent",
-                "daniel",
-                "repo",
-                "accept",
-                "next",
-                now + Duration::hours(1),
+                &WorkRequest {
+                    id: "recent",
+                    requester: "daniel",
+                    repository: "repo",
+                    acceptance: "accept",
+                    next_action: "next",
+                    deadline: now + Duration::hours(1),
+                },
                 now - Duration::minutes(29),
             )
             .expect("add");
