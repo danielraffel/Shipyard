@@ -354,6 +354,7 @@ pub mod watch;
 pub mod webhook;
 /// Lease decision core for PR work claims and final push preconditions.
 pub(crate) mod work_claim;
+pub(crate) mod work_item_supervisor;
 
 pub mod webhook_prune;
 pub mod webhook_reconcile;

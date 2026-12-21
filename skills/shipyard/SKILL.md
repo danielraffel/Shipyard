@@ -4522,9 +4522,11 @@ There the steward merges an owned head with `mergePullRequest`
 (`expectedHeadOid` = that head, `MERGE`) through the ordinary `gh`/`ghapp` path,
 only when every required check (from the live ruleset) is green at that head,
 the exact-head approval gate returns `Approved` (`NotRequired` is refused), and
-GitHub reports it `CLEAN`, or `UNSTABLE` under an advisory list. `UNSTABLE`
-means every required rule is met and some other check is red or pending (an
-unmet required rule is `BLOCKED`). The steward merges such a head only when
+GitHub reports it `CLEAN`, or `UNSTABLE` under an advisory list. The steward
+runs any [configured merged-tree invariants](references/merge-steward.md#merged-tree-invariants)
+before admitting the approved head.
+`UNSTABLE` means every required rule is met and some other check is red or
+pending (an unmet required rule is `BLOCKED`). The steward merges such a head only when
 the base's `.shipyard/config.toml` sets `[auto_merge] unstable_advisory_checks
 = ["zizmor (report only)"]` and that list names (exact, case-sensitive
 name) every check on the head that no required rule selects and that is red
@@ -7466,6 +7468,14 @@ When two PRs share commits, the steward clears the earlier PR's overlap only
 while the later PR's listed head is approved with no HOLD, or once the shared
 commits are on the base. A later PR whose head merely contains the earlier
 head gets no shortcut: ancestry cannot say which PR introduced a shared commit.
+
+## Work-item status
+
+`shipyard supervise status` reads the local work-item store and lists each
+item's repository, owner, state, age since registration, and next action.
+Use `shipyard supervise status --json` for the stored records, including the
+committed head and lease timestamps. Both forms leave work items and leases
+untouched.
 
 ## Release-readiness canary
 

@@ -105,6 +105,7 @@ mod sandbox_audit_cmd;
 mod session_cmd;
 mod ship_cmd;
 mod ship_state_cmd;
+mod supervise_cmd;
 mod targets_cmd;
 mod test_cmd;
 mod update_cmd;
@@ -132,7 +133,7 @@ use self::cleanup_cmd::{
 };
 use self::cli::{
     Cli, Command, EvidenceCommand, FlowCommand, MergeMethod, MergeResult, ReceiptCommand,
-    RunSubcommand, ShipStateCommand, TargetsCommand, WatchSubcommand,
+    RunSubcommand, ShipStateCommand, TargetsCommand, WatchSubcommand, WorkSuperviseCommand,
 };
 use self::cloud_cmd::cloud_command;
 use self::command_evidence_cmd::{run_command_evidence, show_command_evidence};
@@ -512,6 +513,11 @@ where
                 );
             }
         },
+        Command::WorkSupervise {
+            command: WorkSuperviseCommand::Status,
+        } => {
+            return supervise_cmd::status_command(&runtime_paths.state_dir, cli.json, stdout);
+        }
         command @ (Command::Status
         | Command::Evidence { .. }
         | Command::Logs { .. }
@@ -1315,6 +1321,7 @@ fn handle_operational_variant<W: Write>(
         | Command::Governance { .. }
         | Command::ReleaseBot { .. }
         | Command::ReleaseCanary { .. }
+        | Command::WorkSupervise { .. }
         | Command::Status
         | Command::Evidence { .. }
         | Command::Logs { .. }
