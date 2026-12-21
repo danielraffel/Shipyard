@@ -5,6 +5,11 @@ description: "Cross-platform CI coordination with Shipyard: validates, ships, ma
 
 # CI Operations with Shipyard
 
+## Durable gate tickets
+
+`commands/gate.md` documents `shipyard gate submit`, `status`, `wait`, and
+`cancel`. Use these commands when a committed head is waiting for a gate host.
+
 ## One page of fleet status: `shipyard fleet-report`
 
 `shipyard fleet-report [--format md|json] [--hosts-file <path>]` renders every open PR the merge steward saw

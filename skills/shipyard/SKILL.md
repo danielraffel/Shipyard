@@ -5,6 +5,15 @@ description: Shipyard operations guardrails. Use when working in /Users/danielra
 
 # Shipyard
 
+## Durable gate queue
+
+When a committed head cannot run locally, submit it and continue other work.
+`shipyard gate submit --repo OWNER/REPO --gate NAME` returns a durable
+ticket, publishes a pending ref, and leaves placement to the queue. Read it
+with `shipyard gate status TICKET`, wait with `shipyard gate wait TICKET`, or
+cancel it with `shipyard gate cancel TICKET`. A queued ticket
+is owned work and must not be abandoned because hosts are busy.
+
 ## Gate host admission
 
 Use `shipyard runner gate-admit --repo R --lane L --owner-pid "$$" --json`
