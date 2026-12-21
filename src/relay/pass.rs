@@ -351,6 +351,7 @@ fn run_repo(
             node.as_ref(),
             &read.default_branch,
             &input.config.review_gates,
+            input.now,
         );
         if digest.state == "MISSING" {
             tracked.missing_passes += 1;

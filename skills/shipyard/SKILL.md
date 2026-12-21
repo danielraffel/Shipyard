@@ -841,6 +841,21 @@ Legacy v1 receipts stay readable but are excluded from
 `authenticated_safe_merge_summary`; this telemetry boundary grants no queue or
 merge authority.
 
+## Repository profiles
+
+Shipyard's Rust approval and steward code reads built-in compatibility profiles
+for exact-head review defaults, capacity preemption and stale PR workflow
+cleanup. The Pulp and Vellum profiles still require exact-head review by
+default. Pulp retains its advisory preemption preset and macOS `Build and Test`
+cleanup. Unlisted repositories use the generic profile, with exact-head
+admission, no built-in review requirement and no stale workflow cleanup.
+
+`RepoProfile::from_config` can parse `[repo_profiles."OWNER/REPO"]` overrides
+for an explicit caller. The current approval, preemption and stale-workflow
+paths use the built-in profiles above and do not apply those overrides
+automatically. See [Repository profile schema](../../docs/onboarding-a-repo.md)
+for the fields and the current adoption boundary.
+
 ## `inspect --profile`: what checks apply to comes from the repo
 
 `shipyard inspect --profile` reads what a project builds with, pins, runs on
@@ -1132,6 +1147,12 @@ released or taken claim, counts for nothing. The fleet runner's
 `SHIPYARD_CLAIM_OWNER` still names its own claims. On a refusal, take the claim:
 `shipyard claim take --from <owner> --reason "..."`, with the owner exactly as
 written; it posts `repair-claim-taken: <you> from <owner> reason=...`.
+When a committed repair waits for a host or receipt, set `SHIPYARD_CLAIM_OWNER`
+to the repair claim owner and run `shipyard claim pending --pr <n> --head <sha>
+--reason needs-host --gate <gate> --until 3h`. Use `needs-receipt` for a missing
+receipt. Run the command again to renew the deadline. The steward reports the
+pending commit after expiry so the next repairer can recover it.
+
 `repair-claim-released: <owner>` ends a claim (a bare one ends all). An
 unreadable time ends 4h after its comment, with a warning. The whole check has
 a 15s deadline, then lets the push go and says why. With no hook, check first:
@@ -7466,16 +7487,25 @@ explicit paths mapped to another skill, such as the external-contributor
 review documents, remain governed by that mapping. `scripts/skill_path_map.json`
 is the map.
 
+### Review event trigger integrity
+
+Repositories using the permissionless review trigger can pin the trusted
+Git blob with `REVIEW_VERDICT_TRIGGER_BLOB` in the default branch's verdict
+step. This blocks approval if the head removes or changes the trigger,
+including when approval arrives through a comment. Use the exact reviewed
+100644 file from the default branch. Hold admission through activation
+and rotation until all open heads have fresh pinned verdicts. See the [activation and rotation
+procedure](../../docs/review-verdict-status.md#pin-the-review-trigger).
+
 ### `governance onboard`
 
 `shipyard governance onboard --repo OWNER/NAME` prints a read-only plan:
 preflight, render hashes, bounded waits, observed rulesets and the per-PR
 review-verdict sweep. `--apply` is not implemented yet and refuses; the plan
 performs GET requests only and stops with exit 9 on any failed read. The
-protected base may enable `[auto_merge] fleet_review_required = true`, which
-requires review exactly as `REVIEW_REQUIRED_REPOS` membership does, in both
-the Rust policy and `ghapp_queue_arm_guard.py`; the compiled list remains a
-floor. The rendered onboarding PR is limited to the two review-verdict
+protected base may enable `[auto_merge] fleet_review_required = true` in both
+the Rust policy and `ghapp_queue_arm_guard.py`. Built-in review requirements
+still apply. The rendered onboarding PR is limited to the two review-verdict
 workflows and the named config keys.
 
 ## In-process steward reads (`src/github_read`)
