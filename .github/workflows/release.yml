@@ -544,6 +544,10 @@ jobs:
           # Every crate was fetched by the step above; a missing one fails at
           # once instead of downloading inside the build's time limit.
           CARGO_NET_OFFLINE: "true"
+          # Cargo's rust-objcopy is broken on aarch64-apple-darwin in Rust 1.98+.
+          # package_release.py strips the final binaries with /usr/bin/strip before signing.
+          CARGO_PROFILE_RELEASE_STRIP: "false"
+          CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: "false"
           # SHA-256 of both binaries; the signing step refuses any other bytes.
           SHIPYARD_RELEASE_BUILD_MANIFEST: ${{ runner.temp }}/shipyard-build-manifest-${{ github.run_id }}-${{ github.run_attempt }}.sha256
           SHIPYARD_RELEASE_BUILD_DIAGNOSTICS_DIR: ${{ runner.temp }}/shipyard-build-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
