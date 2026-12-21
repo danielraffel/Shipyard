@@ -7480,6 +7480,14 @@ while the later PR's listed head is approved with no HOLD, or once the shared
 commits are on the base. A later PR whose head merely contains the earlier
 head gets no shortcut: ancestry cannot say which PR introduced a shared commit.
 
+## Work-item status
+
+`shipyard supervise status` reads the local work-item store and lists each
+item's repository, owner, state, age since registration, and next action.
+Use `shipyard supervise status --json` for the stored records, including the
+committed head and lease timestamps. Both forms leave work items and leases
+untouched.
+
 ## Release-readiness canary
 
 `[release.canary]` in a repo's `.shipyard/config.toml` opts it into a daily,
