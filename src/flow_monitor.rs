@@ -13,27 +13,10 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const RELEASED_QUESTION: &str = "repair_claim_released_question";
-pub const REPAIRED_NO_VERDICT: &str = "repaired_no_verdict";
-pub const APPROVED_NOT_ENQUEUED: &str = "approved_green_not_enqueued";
-pub const MERGE_GROUP_STALLED: &str = "merge_group_runner_stalled";
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Budget {
-    pub seconds: i64,
-}
-
-impl Budget {
-    fn default_for(state: &str) -> i64 {
-        match state {
-            RELEASED_QUESTION => 600,
-            REPAIRED_NO_VERDICT => 2700,
-            APPROVED_NOT_ENQUEUED => 300,
-            MERGE_GROUP_STALLED => 1800,
-            _ => 600,
-        }
-    }
-}
+const RELEASED_QUESTION: &str = "repair_claim_released_question";
+const REPAIRED_NO_VERDICT: &str = "repaired_no_verdict";
+const APPROVED_NOT_ENQUEUED: &str = "approved_green_not_enqueued";
+const MERGE_GROUP_STALLED: &str = "merge_group_runner_stalled";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Item {
@@ -53,7 +36,7 @@ pub struct Ledger {
     pub items: BTreeMap<String, Item>,
     pub last_digest_at: Option<DateTime<Utc>>,
     pub last_digest_items: BTreeMap<String, String>,
-    pub last_api_calls: usize,
+    pub last_api_calls: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -71,30 +54,30 @@ pub struct PassResult {
     pub ledger: Ledger,
     pub alerts: Vec<Alert>,
     pub moved: Vec<String>,
-    pub api_calls: usize,
+    pub api_calls: u64,
     pub digest: Option<Value>,
 }
 
-pub fn budget_seconds(config: &toml::Table, repo: &str, state: &str) -> i64 {
+fn budget_seconds(config: &toml::Table, repo: &str, state: &str) -> i64 {
     let table = config.get("flow_monitor").and_then(toml::Value::as_table);
     let repo_table = table
         .and_then(|t| t.get("repo"))
         .and_then(toml::Value::as_table)
         .and_then(|t| t.get(repo))
         .and_then(toml::Value::as_table);
-    let key = match state {
-        RELEASED_QUESTION => "repair_claim_released_question_secs",
-        REPAIRED_NO_VERDICT => "repaired_no_verdict_secs",
-        APPROVED_NOT_ENQUEUED => "approved_green_not_enqueued_secs",
-        MERGE_GROUP_STALLED => "merge_group_runner_stalled_secs",
-        _ => return Budget::default_for(state),
+    let (key, default) = match state {
+        RELEASED_QUESTION => ("repair_claim_released_question_secs", 600),
+        REPAIRED_NO_VERDICT => ("repaired_no_verdict_secs", 2700),
+        APPROVED_NOT_ENQUEUED => ("approved_green_not_enqueued_secs", 300),
+        MERGE_GROUP_STALLED => ("merge_group_runner_stalled_secs", 1800),
+        _ => return 600,
     };
     repo_table
         .and_then(|t| t.get(key))
         .or_else(|| table.and_then(|t| t.get(key)))
         .and_then(toml::Value::as_integer)
         .filter(|v| *v >= 0)
-        .unwrap_or_else(|| Budget::default_for(state))
+        .unwrap_or(default)
 }
 
 fn string(v: &Value, path: &str) -> Option<String> {
@@ -103,7 +86,7 @@ fn string(v: &Value, path: &str) -> Option<String> {
 
 /// Classify the PR-level states represented by the steward report. Unknown or
 /// incomplete rows are ignored so a partial read never creates a false alert.
-pub fn classify(repo: &str, pr: &Value) -> Option<(String, String, String, String)> {
+fn classify(repo: &str, pr: &Value) -> Option<(String, String, String, String)> {
     let number = pr.get("number")?.as_u64()?;
     let head = string(pr, "/head_sha")?;
     let key = format!("{repo}#{number}@{head}");
@@ -172,7 +155,7 @@ pub fn run_pass(
     let mut active = BTreeMap::new();
     let mut alerts = Vec::new();
     let mut moved = Vec::new();
-    let mut api_calls = 0;
+    let mut api_calls = 0u64;
     for repo_report in reports.as_array().into_iter().flatten() {
         let repo = repo_report
             .get("repo")
@@ -181,14 +164,13 @@ pub fn run_pass(
         if !repos.iter().any(|r| r == repo) {
             continue;
         }
-        api_calls += repo_report
-            .pointer("/api_calls/rest")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
-        api_calls += repo_report
-            .pointer("/api_calls/graphql")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
+        for path in ["/api_calls/rest", "/api_calls/graphql"] {
+            let calls = repo_report
+                .pointer(path)
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            api_calls = api_calls.saturating_add(calls);
+        }
         for pr in repo_report
             .get("prs")
             .and_then(Value::as_array)
@@ -202,8 +184,7 @@ pub fn run_pass(
             let prior = ledger.items.get(&key);
             let entered_at = prior
                 .filter(|i| i.state == state)
-                .map(|i| i.entered_at)
-                .unwrap_or(now);
+                .map_or(now, |i| i.entered_at);
             let mut item = Item {
                 key: key.clone(),
                 repo: repo.to_owned(),
@@ -290,9 +271,28 @@ pub fn save(path: &Path, ledger: &Ledger) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn report(pr: Value) -> Value {
+    fn report(pr: &Value) -> Value {
         serde_json::json!([{"repo":"o/r","prs":[pr],"api_calls":{"rest":2,"graphql":3}}])
     }
+    #[test]
+    fn request_totals_saturate_without_aborting_the_pass() {
+        let reports = serde_json::json!([
+            {"repo": "o/r", "api_calls": {"rest": u64::MAX, "graphql": 1}},
+            {"repo": "o/other", "api_calls": {"rest": 1}}
+        ]);
+        let result = run_pass(
+            &toml::Table::new(),
+            &["o/r".into(), "o/other".into()],
+            &reports,
+            Ledger::default(),
+            Utc::now(),
+        );
+        assert_eq!(
+            serde_json::to_value(result.ledger).unwrap()["last_api_calls"],
+            u64::MAX
+        );
+    }
+
     #[test]
     fn transition_records_entry_and_alert_repeats() {
         let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
@@ -300,7 +300,7 @@ mod tests {
         let first = run_pass(
             &toml::Table::new(),
             &["o/r".into()],
-            &report(pr.clone()),
+            &report(&pr),
             Ledger::default(),
             now,
         );
@@ -309,17 +309,33 @@ mod tests {
         let second = run_pass(
             &toml::Table::new(),
             &["o/r".into()],
-            &report(pr),
+            &report(&pr),
             first.ledger,
             later,
         );
         assert_eq!(second.alerts.len(), 1);
+        let before_repeat = run_pass(
+            &toml::Table::new(),
+            &["o/r".into()],
+            &report(&pr),
+            second.ledger,
+            later + Duration::seconds(299),
+        );
+        assert!(before_repeat.alerts.is_empty());
+        let repeat = run_pass(
+            &toml::Table::new(),
+            &["o/r".into()],
+            &report(&pr),
+            before_repeat.ledger,
+            later + Duration::seconds(300),
+        );
+        assert_eq!(repeat.alerts.len(), 1);
         let third = run_pass(
             &toml::Table::new(),
             &["o/r".into()],
             &serde_json::json!([]),
-            second.ledger,
-            later + Duration::seconds(300),
+            repeat.ledger,
+            later + Duration::seconds(600),
         );
         assert!(third.alerts.is_empty());
     }
@@ -330,7 +346,7 @@ mod tests {
         let result = run_pass(
             &toml::Table::new(),
             &["o/r".into()],
-            &report(pr),
+            &report(&pr),
             Ledger::default(),
             now + Duration::hours(2),
         );
@@ -344,7 +360,7 @@ mod tests {
         let first = run_pass(
             &toml::Table::new(),
             &["o/r".into()],
-            &report(first_pr),
+            &report(&first_pr),
             Ledger::default(),
             now,
         );
@@ -352,7 +368,7 @@ mod tests {
         let second = run_pass(
             &toml::Table::new(),
             &["o/r".into()],
-            &report(repaired),
+            &report(&repaired),
             first.ledger,
             now + Duration::hours(2),
         );

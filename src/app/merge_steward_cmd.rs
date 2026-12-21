@@ -1658,11 +1658,11 @@ pub(super) fn steward_command<W: Write>(
     ) {
         // Monitoring is a side channel. A failed ledger write must be visible
         // in the tick output but cannot change merge admission's result.
-        reports.iter_mut().for_each(|report| {
+        for report in &mut reports {
             report
                 .errors
-                .push(format!("flow monitor unavailable: {error}"))
-        });
+                .push(format!("flow monitor unavailable: {error}"));
+        }
     }
     render_report(stdout, json_output, args.apply, &ledger_path, &reports)?;
     Ok(if unhealthy {
@@ -1694,7 +1694,7 @@ fn update_flow_monitor(
             .append(true)
             .open(alert_path)
             .map_err(|e| e.to_string())?;
-        let relay = crate::relay::config::parse(&config.data).map_err(|e| e.to_string())?;
+        let relay = crate::relay::config::parse(&config.data)?;
         let local = super::owner_cmd::local_host(&relay);
         let runner = crate::relay::transport::ProcessRunner {
             timeout: std::time::Duration::from_secs(40),
