@@ -2284,7 +2284,7 @@ pub fn decide_excusing(
 /// A HOLD makes its head un-approvable: no APPROVE naming the same head, from
 /// any reviewer, earlier or later, counts against it. Only a new head (a
 /// push) can be approved. The queue-arm guard's `_latest_on` is the same.
-fn head_hold<'a>(
+pub(crate) fn head_hold<'a>(
     head: &str,
     reviews: &'a [Value],
     comments: &'a [Value],

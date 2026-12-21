@@ -2381,7 +2381,7 @@ fn append_admission_audit(path: &Path, ledger: &StewardLedger) -> Result<(), Cli
     save_ledger(path, &sidecar)
 }
 
-fn try_acquire_ledger_lock(
+pub(super) fn try_acquire_ledger_lock(
     path: &Path,
 ) -> Result<Option<crate::file_lock::LockedFile>, CliFailure> {
     let lock_path = path.with_extension("json.lock");
