@@ -149,7 +149,7 @@ fn an_active_profile_selection_overrides_opt_in() {
     );
 }
 
-fn ship_args(pr: Option<u64>, gh: Option<std::path::PathBuf>) -> ShipCommandArgs {
+pub(super) fn ship_args(pr: Option<u64>, gh: Option<std::path::PathBuf>) -> ShipCommandArgs {
     ShipCommandArgs {
         allow_unserved_lanes: Vec::new(),
         allow_unreachable_triggers: Vec::new(),
@@ -187,6 +187,7 @@ fn ship_with_only_opt_in_targets_pushes_and_delegates_to_required_checks() {
     let repo = temp.path().join("repo");
     let remote = temp.path().join("remote.git");
     seed_repo_with_local_origin(&repo, &remote);
+    fake_pr_origin(&repo, &remote, &temp.path().join("ssh"));
     let gh = temp.path().join("gh");
     fake_gh(
         &gh,
@@ -288,7 +289,11 @@ fn ship_with_requested_opt_in_target_validates_it() {
 }
 
 #[cfg(unix)]
-fn fake_pr_origin(repo: &std::path::Path, remote: &std::path::Path, ssh: &std::path::Path) {
+pub(super) fn fake_pr_origin(
+    repo: &std::path::Path,
+    remote: &std::path::Path,
+    ssh: &std::path::Path,
+) {
     fake_gh(
         ssh,
         &format!(
@@ -478,7 +483,10 @@ case "$1 $2" in
         cat '{compare}' ;;
     {guard_case}
     'pr list')
-        {drift}
+        if git --git-dir='{remote}' rev-parse --verify refs/heads/feature/test >/dev/null 2>&1; then
+            :
+            {drift}
+        fi
         echo '[]' ;;
     'pr create')
         touch '{created}'
@@ -1462,6 +1470,15 @@ fn ship_skipping_the_only_default_target_exits_two_before_any_push() {
         Some(temp.path().join("state")),
     );
     let mut args = ship_args(Some(42), None);
+    let snapshot = temp.path().join("pr.json");
+    let head = git_capture(&["rev-parse", "HEAD"], &repo);
+    std::fs::write(
+        &snapshot,
+        serde_json::json!({"headRefName":"feature/test", "headRefOid":head,"baseRefName":"main"})
+            .to_string(),
+    )
+    .unwrap();
+    args.pr_snapshot_file = Some(snapshot);
     args.skip_targets = vec!["mac".to_owned()];
     let mut stdout = Vec::new();
 
@@ -1587,6 +1604,7 @@ fn delegated_prepush_shadow(shadow_on: bool) -> serde_json::Value {
     let repo = temp.path().join("repo");
     let remote = temp.path().join("remote.git");
     seed_repo_with_local_origin(&repo, &remote);
+    fake_pr_origin(&repo, &remote, &temp.path().join("ssh"));
     let gh = temp.path().join("gh");
     fake_gh(
         &gh,
@@ -1616,10 +1634,16 @@ exit 2
         Some(temp.path().join("global")),
         Some(temp.path().join("state")),
     );
+    let mut config = config_from(temp.path(), OPT_IN_MAC);
+    config.data.extend(
+        crate::test_support::refusing_gh_config()
+            .parse::<toml::Table>()
+            .unwrap(),
+    );
     let mut stdout = Vec::new();
     let code = ship_command(
         ship_args(None, Some(gh)),
-        &config_from(temp.path(), OPT_IN_MAC),
+        &config,
         &repo,
         &paths,
         true,
@@ -1641,8 +1665,7 @@ exit 2
 #[test]
 #[cfg(unix)]
 fn delegated_ship_still_attempts_the_prepush_shadow() {
-    // The fixture origin is a local path, so the shadow is attempted and then
-    // declines at observation; "declined" proves it was not gated off.
+    // The fake provider refuses the shadow observation; "declined" proves it was not gated off.
     assert_eq!(
         delegated_prepush_shadow(true),
         serde_json::json!({"planned": false, "reason": "declined"})
