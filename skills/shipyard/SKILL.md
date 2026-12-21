@@ -1532,8 +1532,12 @@ to 10 pages; numeric `total_count` required on every page; a changed count or
 repeated id between pages, a check run without a numeric id, more rows than
 the count, or an event run without `check_suite_id`, is an error), counts a GitHub
 Actions check run only inside the event's check suites, keeps runs with no
-suite or app apart as `unattributed` and other events' as `foreign`, and `newest(context, app)` returns the largest check-run id
-(`cmp_id_then_time`). Any unreadable or incomplete page is an `Err`. Callers
+suite or app apart as `unattributed` and other events' as `foreign`, and
+`src/check_selector.rs::newest(context, app)` is an event-scoped reader: it
+requires numeric check-run IDs and returns the largest one (`cmp_id_then_time`).
+It is not the steward's required-check selector, which
+uses the grouped fail-closed policy in `latest_observation`. Any unreadable or
+incomplete page is an `Err`. Callers
 decide what an empty suite set or an unattributed row means:
 `base_health::merge_group` treats no suite as unread and an unattributed row
 as no verdict; `merge_group_stall` treats an unattributed row named for a required context
@@ -7426,7 +7430,7 @@ In JSON, `baseline.exit` is the existing report-completeness field and
 
 ## Duplicate check recency
 
-When a required context has several observations (reruns), the steward, queue observer, reconcile and landing verdict pick the newest by monotonic id (check-run id, i.e. the Actions job id, or status id), never by timestamp alone: a clock change such as the repeated DST hour can stamp an older attempt later. Ids decide only when both sides have one; otherwise the timestamp does (`cmp_id_then_time`).
+When a required context has several observations (reruns), same-surface selectors order identified terminal observations by monotonic ID and order ID-less observations by timestamp. For a cancellation paired with a success, the steward uses the observation timestamp so a later successful rerun can replace an interrupted one; a terminal failure always outranks cancellation. The steward keeps identified and ID-less groups separate so an ID-less pending or failure cannot let a lower-ID success hide a higher-ID failure. Cross-surface winners fail closed: any non-green evidence outranks green evidence. Other selectors must document any different interruption policy at their own seam.
 
 ## Transient check observation failures
 
@@ -7474,10 +7478,7 @@ New repositories may use SHA-256 object IDs (64 hex characters); existing ones s
 
 Changes to Shipyard steward behavior must carry this note or a reviewed skill-sync exception so the version-and-skill gate records the operational impact.
 
-Required-check duplicate observations use the latest `started_at` or
-`completed_at` timestamp, with the check-run ID breaking equal-timestamp ties.
-Keep the census and live revalidation selectors aligned so a cancelled older
-run cannot override a newer successful run solely because its ID is larger.
+The steward's duplicate selector uses ID order for identified same-surface rows, timestamp groups for ID-less rows, and fail-closed cross-surface outcomes.
 
 The opt-in target tests in `src/app/ship_cmd/opt_in_target_tests.rs` assert the
 CI stack size supplied by `.cargo/config.toml`. Keep the assertion and the
