@@ -303,6 +303,29 @@ echoes success does not get this: point that job at this script with
   and its completion starts the poster through `workflow_run`, which runs the
   default branch's definition with the head read from the API.
 
+### Pin the review trigger
+
+If a pull request removes or disables its own trigger, later GitHub reviews
+cannot wake the poster through that workflow. To keep such a head from
+receiving a green verdict in the first place, set `REVIEW_VERDICT_TRIGGER_BLOB`
+in the trusted **Post review-verdict** step. Use a quoted literal from
+`git rev-parse HEAD:.github/workflows/review-verdict-trigger.yml` after
+reviewing the trigger. Never derive the pin from a pull request at runtime.
+
+For each approval the poster reads the exact commit and live pull request
+in one GraphQL request. A missing file, modified contents, file mode other
+than 100644, changed head, non-default base or unreadable proof refuses
+approval. The check also applies to comments and every member of a merge
+group. An absent setting retains the previous policy. An empty value fails.
+
+Enable this only after the reviewed trigger is on the default branch.
+Bring that file into older open heads before expecting approval. To change
+the trigger later, review and land the new pin first while the existing
+trigger is still present, then land the reviewed trigger matching that pin.
+Other heads must adopt the new trigger before approval. This guard covers
+file integrity. GitHub event delivery, cancelled runs and Actions outages
+still require the live admission check before merging.
+
 The poster checks out the default branch, never the pull request's code, and
 reads every comment and review from the API, so an APPROVE from an account
 the rule does not trust counts for nothing, whoever posts it.

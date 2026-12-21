@@ -213,6 +213,62 @@ class ReviewVerdictStatus(unittest.TestCase):
                          f"status {posted['state']} disagrees with the guard: {guard.stderr}")
         return posted["state"]
 
+    def test_pinned_trigger_blocks_suppression_even_after_an_approval(self) -> None:
+        # The same approved head must pass every entry point only with the
+        # trusted regular file. No untrusted workflow needs to run to detect
+        # a deletion or an edit.
+        pin = "b" * 40
+        answer = {"defaultBranchRef": {"name": "main"},
+                  "pullRequest": {"number": 784, "headRefOid": HEAD, "baseRefName": "main",
+                                  "state": "OPEN"},
+                  "object": {"oid": HEAD, "file": {"type": "blob", "mode": 0o100644, "oid": pin}}}
+        approved = self.comment(SIGNED_APPROVE.format(head=HEAD), "2026-10-12T15:00:00Z")
+        events = [("issue_comment", plain_comment_event()),
+                  ("pull_request_target", {"pull_request": {"number": 784}}),
+                  ("workflow_run", {"workflow_run": {"head_sha": HEAD, "pull_requests": []}})]
+        for kind, event in events:
+            for name, patch in [("intact", {}), ("deleted", {"file": None}),
+                                ("wrong commit", {"oid": "c" * 40}),
+                                ("symlink", {"file": {**answer["object"]["file"], "mode": 0o120000}}),
+                                ("disabled", {"file": {**answer["object"]["file"], "oid": "a" * 40}})]:
+                with self.subTest(kind=kind, case=name):
+                    repo = {**answer, "object": {**answer["object"], **patch}}
+                    answers = self.answers([approved], SIGNERS)
+                    answers.insert(0, ("ReviewTriggerProof", {"json": {"data": {"repository": repo}}}))
+                    result = self.post(answers, kind, event, REVIEW_VERDICT_TRIGGER_BLOB=pin)
+                    posted = self.posted()
+                    self.assertEqual(posted["url"], f"repos/{REPO}/statuses/{HEAD}")
+                    self.assertEqual(posted["state"], "success" if name == "intact" else "failure",
+                                     result.stderr)
+                    if kind == "pull_request_target":
+                        self.assertEqual(result.returncode, 0 if name == "intact" else 1)
+                    else:
+                        self.assertIn("/actions/runs/555/rerun", self.calls())
+
+        for name, patch in [("retarget", {"baseRefName": "other"}),
+                            ("new head", {"headRefOid": "c" * 40}),
+                            ("closed", {"state": "CLOSED"})]:
+            with self.subTest(case=name):
+                repo = {**answer, "pullRequest": {**answer["pullRequest"], **patch}}
+                answers = self.answers([approved], SIGNERS)
+                answers.insert(0, ("ReviewTriggerProof", {"json": {"data": {"repository": repo}}}))
+                self.post(answers, REVIEW_VERDICT_TRIGGER_BLOB=pin)
+                self.assertEqual(self.posted()["state"], "failure")
+
+    def test_trigger_evidence_must_be_complete_and_readable(self) -> None:
+        pin = "b" * 40
+        approved = self.comment(SIGNED_APPROVE.format(head=HEAD), "2026-10-12T15:00:00Z")
+        for expected, reply in [("", {}), ("short", {}), (pin, {"error": "access denied"}),
+                                (pin, {"json": None}), (pin, {"json": {"errors": ["denied"]}})]:
+            with self.subTest(pin=expected, reply=reply):
+                answers = self.answers([approved], SIGNERS)
+                answers.insert(0, ("ReviewTriggerProof", reply))
+                self.post(answers, REVIEW_VERDICT_TRIGGER_BLOB=expected)
+                self.assertEqual(self.posted()["state"], "failure")
+                self.assertIn("trigger", self.posted()["description"])
+                if not reply:
+                    self.assertNotIn("ReviewTriggerProof", self.calls())
+
     def test_signers_come_only_from_the_base_whatever_the_host_lists(self) -> None:
         # Every case runs beside a host signers file that allows codex-g2h,
         # pulp-review and infra-review2; the status must not read it.
