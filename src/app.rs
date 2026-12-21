@@ -48,6 +48,7 @@ mod fleet_status_cmd;
 mod fleet_update_cmd;
 mod flow_owners_cmd;
 mod flow_status_cmd;
+mod gate_admission_cmd;
 mod gate_cmd;
 mod git_credential_cmd;
 mod governance_audit_cmd;
