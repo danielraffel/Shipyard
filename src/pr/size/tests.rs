@@ -1,6 +1,9 @@
 use super::*;
 use crate::config::LoadedConfig;
-use crate::pr::{check_pr_size, has_generated_marker, load_base_policy};
+use crate::pr::{
+    PrSizeStatus, changed_line_count, check_pr_size, has_generated_marker, load_base_policy,
+    pre_gate_size_check,
+};
 
 #[test]
 fn guidance_renders_the_configured_thresholds() {
@@ -255,6 +258,37 @@ fn the_guard_refuses_above_threshold_when_the_exemption_is_void() {
         error.contains("23 counted changed lines, above the configured refusal threshold of 20")
     );
     assert!(error.ends_with("No pull request was created."));
+}
+
+#[test]
+fn every_size_call_site_agrees_on_an_oversized_diff_and_pass_control() {
+    let repo = Repo::new("", true);
+    repo.write("src/notes.txt", &"new\n".repeat(30));
+    repo.commit();
+    let counted = changed_line_count(repo.dir.path(), "main").unwrap();
+    assert_eq!(counted, 31);
+    assert_eq!(
+        pre_gate_size_check(&repo.config, repo.dir.path(), "main").unwrap(),
+        PrSizeStatus::NeedsSplit {
+            count: counted,
+            refusal_threshold: 20,
+        }
+    );
+    assert!(check_pr_size(&repo.config, repo.dir.path(), "main", None).is_err());
+
+    let control = Repo::new("", true);
+    control.write("src/notes.txt", "new\nexplanation\n");
+    control.commit();
+    let counted = changed_line_count(control.dir.path(), "main").unwrap();
+    assert_eq!(counted, 3);
+    assert_eq!(
+        pre_gate_size_check(&control.config, control.dir.path(), "main").unwrap(),
+        PrSizeStatus::Pass { count: counted }
+    );
+    assert_eq!(
+        check_pr_size(&control.config, control.dir.path(), "main", None).unwrap(),
+        counted
+    );
 }
 
 #[test]

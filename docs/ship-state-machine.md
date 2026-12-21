@@ -85,6 +85,11 @@ Compare response is unavailable or lacks counts, since the limits are then
 unverified. With the default warning,
 PR creation and validation continue.
 
+Before target preparation, validation, or claim fencing, `shipyard ship` runs
+the same local counted-line implementation used by `shipyard pr-size` and the
+pre-push hook. A head above the configured refusal threshold exits 2 with
+`needs-split` and spends no gate run.
+
 ### Deferred validation
 
 When `shipyard pr --skip-target` removes every selected target, it verifies

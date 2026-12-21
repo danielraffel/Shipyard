@@ -185,6 +185,43 @@ pub(super) fn ship_command<W: Write>(
     // spend the same merge work and race a first lane's push.
     let expected_remote_head = origin_branch_sha(cwd, &branch).unwrap_or_else(|_| "0".repeat(40));
     let sha = git_required(cwd, &["rev-parse", "HEAD"])?;
+    // Refuse an oversized head before target preparation, validation gates or
+    // claim fencing can spend work on it. The same counter backs `pr-size` and
+    // the repository pre-push hook.
+    let remote_base = format!("origin/{}", args.base);
+    let has_size_base = git_optional(cwd, &["rev-parse", "--verify", &remote_base]).is_some()
+        && git_optional(cwd, &["merge-base", &remote_base, "HEAD"]).is_some();
+    if has_size_base
+        && let crate::pr::PrSizeStatus::NeedsSplit {
+            count,
+            refusal_threshold,
+        } = crate::pr::pre_gate_size_check(config, cwd, &args.base)
+            .map_err(|error| CliFailure::new(2, error.to_string()))?
+    {
+        if json_mode {
+            let _lease = acquire_for_protected_stdio()
+                .map_err(|error| CliFailure::new(1, error.to_string()))?;
+            write_json_envelope(
+                stdout,
+                "ship",
+                fields([
+                    ("status", Value::from("needs-split")),
+                    ("changed_lines", Value::from(count as u64)),
+                    ("refusal_threshold", Value::from(refusal_threshold as u64)),
+                ]),
+            )
+            .map_err(|error| CliFailure::new(1, error.to_string()))?;
+            stdout
+                .flush()
+                .map_err(|error| CliFailure::new(1, error.to_string()))?;
+        }
+        return Err(CliFailure::new(
+            2,
+            format!(
+                "needs-split: PR has {count} counted changed lines, above the configured refusal threshold of {refusal_threshold}. Split it before running gates or claiming work."
+            ),
+        ));
+    }
     let commit_subject =
         git_optional(cwd, &["log", "-1", "--format=%s", "HEAD"]).unwrap_or_default();
     let repo = git_repo_slug(cwd).unwrap_or_default();

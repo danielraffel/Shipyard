@@ -88,6 +88,23 @@ pub struct PrSizePolicy {
     pub exempt_repositories: Vec<String>,
 }
 
+/// Result of the cheap size check that runs before validation or claim work.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PrSizeStatus {
+    /// The measured diff is within the configured refusal threshold.
+    Pass {
+        /// Counted additions and deletions.
+        count: usize,
+    },
+    /// The measured diff must be split before any expensive work starts.
+    NeedsSplit {
+        /// Counted additions and deletions.
+        count: usize,
+        /// Configured refusal threshold that the count exceeded.
+        refusal_threshold: usize,
+    },
+}
+
 impl Default for PrSizePolicy {
     fn default() -> Self {
         Self {
@@ -218,6 +235,31 @@ pub fn check_pr_size(
     base: &str,
     stack_base: Option<u64>,
 ) -> Result<usize, PrError> {
+    match pre_gate_size_check(config, cwd, base)? {
+        PrSizeStatus::Pass { count } => Ok(count),
+        PrSizeStatus::NeedsSplit {
+            count,
+            refusal_threshold,
+        } => {
+            let stack_detail = stack_base
+                .map(|pr| {
+                    format!(" Stack slice {pr} is also over the {refusal_threshold} line limit.")
+                })
+                .unwrap_or_default();
+            Err(PrError::new(format!(
+                "PR has {count} counted changed lines, above the configured refusal threshold of {refusal_threshold}. Split it into a stack before opening it.{stack_detail} No pull request was created."
+            )))
+        }
+    }
+}
+
+/// Run the shared size measurement and return a machine-readable pre-gate result.
+/// This performs no claim, gate, push or GitHub write.
+pub fn pre_gate_size_check(
+    config: &LoadedConfig,
+    cwd: &Path,
+    base: &str,
+) -> Result<PrSizeStatus, PrError> {
     refresh_base(cwd, base);
     let (policy, generated) = load_base_policy(config, cwd, base)?;
     let measurement = size::measure(cwd, base, &policy, &generated)?;
@@ -230,27 +272,23 @@ pub fn check_pr_size(
             .any(|item| item.eq_ignore_ascii_case(&repo))
     });
     let files = changed_file_count(cwd, base)?;
-    if let Err(message) =
-        size_decision(&policy, count, exempt).and_then(|()| file_limit_decision(files, exempt))
-    {
-        let stack_detail = stack_base
-            .map(|pr| {
-                format!(
-                    " Stack slice {pr} is also over the {limit} line limit.",
-                    limit = policy.refuse_threshold
-                )
-            })
-            .unwrap_or_default();
+    if let Err(message) = file_limit_decision(files, exempt) {
         return Err(PrError::new(format!(
-            "{message}{stack_detail} No pull request was created."
+            "{message} No pull request was created."
         )));
+    }
+    if size_decision(&policy, count, exempt).is_err() {
+        return Ok(PrSizeStatus::NeedsSplit {
+            count,
+            refusal_threshold: policy.refuse_threshold,
+        });
     }
     if count > policy.warn_threshold {
         eprintln!(
             "WARNING: PR has {count} counted changed lines. Historical first-review HOLD rates are 18% at 1-100, 39% at 101-400, 70% at 401-1,000, and 90% above 1,000. Split this change into a stack."
         );
     }
-    Ok(count)
+    Ok(PrSizeStatus::Pass { count })
 }
 
 /// Update `origin/<base>` so lines already merged into the base are not counted. A
