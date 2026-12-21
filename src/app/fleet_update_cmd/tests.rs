@@ -1362,10 +1362,11 @@ fn fleet_plan_refuses_pre_atomic_generation_targets_before_rendering() {
 #[cfg(target_os = "macos")]
 #[test]
 fn real_auth_transaction_publishes_the_atomic_generation_contract() {
-    let (status, _temp, wrapper, binary, helper) =
+    let (status, temp, wrapper, binary, helper) =
         run_auth_transaction("#!/bin/sh\nprintf '{}\\n'\n");
     assert!(status.success());
     assert_installed_auth_generation(&wrapper, &binary, &helper);
+    assert!(temp.path().join("shipyard-ghapp").is_dir());
 }
 
 #[cfg(target_os = "macos")]
@@ -1470,6 +1471,7 @@ fn run_auth_transaction(
         .args(["-c", &format!("set -Eeuo pipefail\n{script}")])
         .env_clear()
         .env("HOME", temp.path())
+        .env("TMPDIR", temp.path())
         .env(
             "PATH",
             format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display()),
