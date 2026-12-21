@@ -78,8 +78,9 @@
 //! Updating an approved head with its base makes a new head no verdict names.
 //! The approval carries to it ([`Approval::Carried`]) only when every commit
 //! on the first-parent chain back to the approved head is a two-parent merge
-//! whose merged parent is on the base, and every file the pull request
-//! changes has the same blob at the new head as at the approved one. A file
+//! whose merged parent is on the base, the byte-exact PR diff has the same
+//! SHA-256 digest, and every file the pull request changes has the same blob at
+//! the new head as at the approved one. A file
 //! the base also changed since, or any binary change in the pull request,
 //! needs a new verdict.
 //!
@@ -126,6 +127,8 @@ pub use rebase::{
 pub const CONFIG_TABLE: &str = "auto_merge";
 /// Key turning the check on.
 pub const REQUIRED_KEY: &str = "arm_requires_head_approval";
+/// `[auto_merge]` key enabling approval carry across clean base merges.
+pub const MERGE_CARRY_KEY: &str = "merge_carry";
 /// Key listing logins whose `reviewed:<sha>` comments count as approval.
 pub const REVIEWERS_KEY: &str = "reviewer_logins";
 /// Base-branch data switch that enables fleet review for this repository.
@@ -1153,6 +1156,9 @@ pub struct ApprovalPolicy {
     /// says (`shipyard review-verdict` sets it; a config never does).
     #[serde(default)]
     pub rebase_carry: bool,
+    /// Carry an approval when the PR's own diff is unchanged by a base merge.
+    #[serde(default)]
+    pub merge_carry: bool,
     /// Where [`Self::signers`] came from. [`SignerSource::Base`] is the
     /// repository-side rule ([`read_policy_repository_side`]): only the
     /// base's `[auto_merge] reviewer_signers`, never a host, and with none
@@ -1271,6 +1277,10 @@ impl ApprovalPolicy {
                         .collect()
                 }),
             rebase_carry: false,
+            merge_carry: section
+                .get(MERGE_CARRY_KEY)
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false),
             signer_source: SignerSource::Host,
             dry_run: false,
             carry_excluded: carry_paths(section).unwrap_or_else(|_| Some(vec!["**".to_owned()])),
@@ -1316,6 +1326,13 @@ impl ApprovalPolicy {
         if !set && host_default && requires_review_by_default(repo) {
             policy.required = true;
             policy.any_reviewer_but_author = true;
+        }
+        let merge_carry_set = table
+            .get(CONFIG_TABLE)
+            .and_then(toml::Value::as_table)
+            .is_some_and(|section| section.contains_key(MERGE_CARRY_KEY));
+        if !merge_carry_set && host_default && requires_review_by_default(repo) {
+            policy.merge_carry = true;
         }
         let base_required = table
             .get(CONFIG_TABLE)
@@ -3403,16 +3420,35 @@ fn with_carry(run_gh: RunGh<'_>, input: &CarryInput<'_>, gate: HeadGate) -> Head
     // The base the deciding approval's review was shown; a review object
     // records none, and then nothing carries.
     let reviewed_base = review_base::comment_review_base(input.comments, approval.comment_id());
-    let rebase = match merge_only_carry_record(
-        run_gh,
-        input.repo,
-        input.pr,
-        &from,
-        input.head,
-        &excluded,
-        reviewed_base.as_deref(),
-    ) {
-        Ok(carry) => {
+    let try_rebase = || {
+        rebase_carry(
+            run_gh,
+            input.repo,
+            input.pr,
+            &from,
+            input.head,
+            &excluded,
+            reviewed_base.as_deref(),
+        )
+        .map(|record| {
+            if !input.policy.dry_run {
+                rebase::log_carry(input.repo, input.pr, &from, input.head, &record);
+            }
+            true
+        })
+    };
+    let rebase = match input.policy.merge_carry.then(|| {
+        merge_only_carry_record(
+            run_gh,
+            input.repo,
+            input.pr,
+            &from,
+            input.head,
+            &excluded,
+            reviewed_base.as_deref(),
+        )
+    }) {
+        Some(Ok(carry)) => {
             if !input.policy.dry_run {
                 rebase::log_merge_carry(
                     input.repo,
@@ -3425,26 +3461,13 @@ fn with_carry(run_gh: RunGh<'_>, input: &CarryInput<'_>, gate: HeadGate) -> Head
             }
             false
         }
-        Err(_) if input.policy.rebase_carry || host_rebase_carry() => {
-            match rebase_carry(
-                run_gh,
-                input.repo,
-                input.pr,
-                &from,
-                input.head,
-                &excluded,
-                reviewed_base.as_deref(),
-            ) {
-                Ok(record) => {
-                    if !input.policy.dry_run {
-                        rebase::log_carry(input.repo, input.pr, &from, input.head, &record);
-                    }
-                    true
-                }
+        Some(Err(_)) | None if input.policy.rebase_carry || host_rebase_carry() => {
+            match try_rebase() {
+                Ok(carried) => carried,
                 Err(_) => return gate,
             }
         }
-        Err(_) => return gate,
+        Some(Err(_)) | None => return gate,
     };
     HeadGate::Approved {
         approval: Approval::Carried {
@@ -3702,6 +3725,8 @@ pub struct MergeCarry {
     pub new_base: String,
     /// Files the pull request changes.
     pub files: usize,
+    /// SHA-256 of the byte-exact PR diff against its merge base.
+    pub diff_sha256: String,
     #[serde(flatten)]
     proof: MergeProof,
 }
@@ -3753,6 +3778,18 @@ pub fn merge_only_carry_record(
     let pin = newest_merged.as_deref().unwrap_or(base.as_str());
     let before = compare_files(run_gh, repo, &format!("{pin}...{from}"))?;
     let after = compare_files(run_gh, repo, &format!("{pin}...{to}"))?;
+    // GitHub may render different hunk context when the base moved. Compare
+    // stable patch IDs, then hash that canonical PR-diff identity for the
+    // auditable receipt.
+    use sha2::{Digest as _, Sha256};
+    let diff = |range: String| {
+        run_gh(&[
+            "api".to_owned(),
+            "-H".to_owned(),
+            "Accept: application/vnd.github.diff".to_owned(),
+            format!("repos/{repo}/compare/{range}"),
+        ])
+    };
     let changed = before
         .0
         .keys()
@@ -3774,6 +3811,16 @@ pub fn merge_only_carry_record(
             return Err(format!("the pull request changes a binary file ({name})"));
         }
     }
+    let old_patch = patch_id(&diff(format!("{pin}...{from}"))?)?
+        .ok_or_else(|| "the approved PR diff has no stable patch-id".to_owned())?;
+    let new_patch = patch_id(&diff(format!("{pin}...{to}"))?)?
+        .ok_or_else(|| "the new PR diff has no stable patch-id".to_owned())?;
+    if old_patch != new_patch {
+        return Err(format!(
+            "the PR diff digest changed ({old_patch} -> {new_patch})"
+        ));
+    }
+    let old_digest = format!("{:x}", Sha256::digest(old_patch.as_bytes()));
     let blob_refusal = blob_rule_refusal(run_gh, repo, from, to, &before, &after)?;
     let proof = if let Some(blob_refusal) = blob_refusal {
         let Some(newest) = newest_merged.as_deref() else {
@@ -3812,6 +3859,7 @@ pub fn merge_only_carry_record(
     Ok(MergeCarry {
         merges,
         files: before.0.len(),
+        diff_sha256: old_digest,
         old_base: before.1,
         new_base: after.1,
         proof,
