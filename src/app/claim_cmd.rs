@@ -64,7 +64,22 @@ pub(super) fn claim_command<W: Write>(
             reason,
             gate,
             until,
-        } => pending_command(cwd, stdout, pr, repo, &head, &reason, &gate, &until),
+        } => {
+            let repo = repo_or_origin(cwd, repo)?;
+            let owner = std::env::var("SHIPYARD_CLAIM_OWNER")
+                .map_err(|_| CliFailure::new(2, "pending claim requires SHIPYARD_CLAIM_OWNER"))?;
+            let write = |repo: &str, args: &[String]| {
+                run_tool("ghapp", repo, args, true, WRITE_TIMEOUT).map_err(|error| error.text)
+            };
+            let line = pending_line(&owner, &head, &reason, &gate, &until, Utc::now())?;
+            let (.., url) =
+                crate::claim_fence::post_line(&write, &repo, pr, &line).map_err(|error| {
+                    CliFailure::new(1, format!("pending claim refused: {}", error.0))
+                })?;
+            writeln!(stdout, "{line}\nposted: {url}")
+                .map_err(|error| CliFailure::new(1, error.to_string()))?;
+            Ok(ExitCode::SUCCESS)
+        }
         ClaimCommand::Release { pr, repo } => release_command(cwd, stdout, pr, repo),
         ClaimCommand::Take {
             from,
@@ -148,47 +163,33 @@ fn post_command<W: Write>(
     Ok(ExitCode::SUCCESS)
 }
 
-fn pending_command<W: Write>(
-    cwd: &Path,
-    stdout: &mut W,
-    pr: u64,
-    repo: Option<String>,
+fn pending_line(
+    owner: &str,
     head: &str,
     reason: &str,
     gate: &str,
     until: &str,
-) -> Result<ExitCode, CliFailure> {
+    now: chrono::DateTime<Utc>,
+) -> Result<String, CliFailure> {
     if head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(CliFailure::new(2, "pending head must be a 40-hex SHA"));
     }
     if gate.trim().is_empty() || gate.contains(['\n', '\r']) {
         return Err(CliFailure::new(2, "--gate must be a non-empty single line"));
     }
-    let owner = std::env::var("SHIPYARD_CLAIM_OWNER")
-        .map_err(|_| CliFailure::new(2, "pending claim requires SHIPYARD_CLAIM_OWNER"))?;
-    if !crate::claim_fence::claim_owner_ok(&owner) {
+    if !crate::claim_fence::claim_owner_ok(owner) {
         return Err(CliFailure::new(
             2,
             "SHIPYARD_CLAIM_OWNER is not a valid claim owner",
         ));
     }
-    let repo = repo_or_origin(cwd, repo)?;
-    let now = Utc::now();
     let until = parse_until(until, now)
         .map_err(|error| CliFailure::new(2, format!("pending claim refused: {error}")))?;
-    let line = format!(
+    Ok(format!(
         "pending-head: {owner} {head} until {} reason={reason} gate={}",
         crate::claim_fence::claim_time(until),
         gate.trim()
-    );
-    let write = |repo: &str, args: &[String]| {
-        run_tool("ghapp", repo, args, true, WRITE_TIMEOUT).map_err(|error| error.text)
-    };
-    let (.., url) = crate::claim_fence::post_pending_line(&write, &repo, pr, &line)
-        .map_err(|error| CliFailure::new(1, format!("pending claim refused: {}", error.0)))?;
-    writeln!(stdout, "{line}\nposted: {url}")
-        .map_err(|error| CliFailure::new(1, error.to_string()))?;
-    Ok(ExitCode::SUCCESS)
+    ))
 }
 
 /// `shipyard claim release`: release the claim this worktree recorded.

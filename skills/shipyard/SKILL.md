@@ -1128,6 +1128,12 @@ released or taken claim, counts for nothing. The fleet runner's
 `SHIPYARD_CLAIM_OWNER` still names its own claims. On a refusal, take the claim:
 `shipyard claim take --from <owner> --reason "..."`, with the owner exactly as
 written; it posts `repair-claim-taken: <you> from <owner> reason=...`.
+When a committed repair waits for a host or receipt, set `SHIPYARD_CLAIM_OWNER`
+to the repair claim owner and run `shipyard claim pending --pr <n> --head <sha>
+--reason needs-host --gate <gate> --until 3h`. Use `needs-receipt` for a missing
+receipt. Run the command again to renew the deadline. The steward reports the
+pending commit after expiry so the next repairer can recover it.
+
 `repair-claim-released: <owner>` ends a claim (a bare one ends all). An
 unreadable time ends 4h after its comment, with a warning. The whole check has
 a 15s deadline, then lets the push go and says why. With no hook, check first:

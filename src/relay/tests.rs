@@ -164,7 +164,7 @@ fn verdict(kind: &str, head: &str) -> (String, String) {
 }
 
 fn digest(pr: &Pr) -> PrDigest {
-    summarize(Some(&pr.node()), "main", &gates())
+    summarize(Some(&pr.node()), "main", &gates(), Utc::now())
 }
 
 // ---------------------------------------------------------------- digest
@@ -232,7 +232,10 @@ fn the_digest_reads_claims_merges_and_stacking() {
     pr.state = "CLOSED";
     pr.merged = true;
     assert_eq!(digest(&pr).state, "MERGED");
-    assert_eq!(summarize(None, "main", &gates()).state, "MISSING");
+    assert_eq!(
+        summarize(None, "main", &gates(), Utc::now()).state,
+        "MISSING"
+    );
 }
 
 // ---------------------------------------------------------------- events
@@ -1705,7 +1708,7 @@ fn an_outsiders_verdict_or_claim_is_not_relayed() {
         {"body": "repair-claim: lane until 2026-11-09T14:00Z", "createdAt": "2026-11-09T12:01:00Z",
          "authorAssociation": "NONE", "author": {"__typename": "User", "login": "x"}},
     ]);
-    let d = summarize(Some(&node), "main", &gates());
+    let d = summarize(Some(&node), "main", &gates(), Utc::now());
     assert_eq!(d.verdict, None);
     assert_eq!(d.claim, None);
     assert_eq!(
@@ -1717,12 +1720,17 @@ fn an_outsiders_verdict_or_claim_is_not_relayed() {
     // `github-actions` with its GITHUB_TOKEN.
     node["comments"]["nodes"][0]["author"] =
         json!({"__typename": "Bot", "login": "github-actions"});
-    assert_eq!(summarize(Some(&node), "main", &gates()).verdict, None);
+    assert_eq!(
+        summarize(Some(&node), "main", &gates(), Utc::now()).verdict,
+        None
+    );
     // The fleet App (the fleet's reviewer) is trusted.
     node["comments"]["nodes"][0]["author"] =
         json!({"__typename": "Bot", "login": "shipyard-local"});
     assert_eq!(
-        summarize(Some(&node), "main", &gates()).verdict.as_deref(),
+        summarize(Some(&node), "main", &gates(), Utc::now())
+            .verdict
+            .as_deref(),
         Some("APPROVE")
     );
 }
@@ -1742,7 +1750,7 @@ fn more_contexts_than_one_page_is_never_green() {
     node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"] =
         json!({"totalCount": 140, "nodes": green()});
     assert_eq!(
-        summarize(Some(&node), "main", &gates()).checks,
+        summarize(Some(&node), "main", &gates(), Utc::now()).checks,
         Checks::Pending
     );
 }
@@ -2957,6 +2965,48 @@ fn checks_going_green_after_the_approval_run_the_admission() {
 }
 
 #[test]
+fn pending_head_owns_a_red_pr_until_expiry_or_push() {
+    let mut pr = Pr::open(1);
+    pr.checks = red();
+    pr.comments.push((
+        format!(
+            "pending-head: lane-a {HEAD_B} until 2026-12-21T01:00Z reason=needs-host gate=macos"
+        ),
+        "2026-12-21T00:00:00Z".to_owned(),
+    ));
+    let before = "2026-12-21T00:30:00Z".parse().unwrap();
+    let deadline = "2026-12-21T01:00:00Z".parse().unwrap();
+    let live = summarize(Some(&pr.node()), "main", &gates(), before);
+    assert_eq!(live.claim.as_ref().unwrap().by, "lane-a");
+    assert!(actionable_now(&live).is_empty());
+    let message = render_message(REPO, 1, &live, &[], Some("Repair the red head."));
+    assert!(
+        message.contains("Waiting for capacity. lane-a owns pending head"),
+        "{message}"
+    );
+    assert!(message.contains(HEAD_B), "{message}");
+    assert!(
+        live.pending_head
+            .as_ref()
+            .unwrap()
+            .waiting(before)
+            .contains("age 30m")
+    );
+
+    let expired = summarize(Some(&pr.node()), "main", &gates(), deadline);
+    assert!(expired.claim.is_none());
+    let actions = actionable_now(&expired);
+    assert_eq!(actions.len(), 1);
+    assert!(needs_an_owner(&actions[0], &expired));
+    assert!(next_step(&expired, 1).contains(HEAD_B));
+
+    pr.head = HEAD_B;
+    let pushed = summarize(Some(&pr.node()), "main", &gates(), before);
+    assert!(pushed.claim.is_none());
+    assert!(!next_step(&pushed, 1).contains("pending head"));
+}
+
+#[test]
 fn the_digest_reads_a_claim_with_a_note_and_a_minute_time() {
     // Generous-Corp/vellum#462, verbatim: the note and the minute time are
     // how people write claims, and the relay ignored this one.
@@ -3054,18 +3104,28 @@ fn an_edited_approve_is_not_relayed_and_an_edited_hold_is() {
     };
     node["comments"]["nodes"] = json!([comment("APPROVE", None)]);
     assert_eq!(
-        summarize(Some(&node), "main", &gates()).verdict.as_deref(),
+        summarize(Some(&node), "main", &gates(), Utc::now())
+            .verdict
+            .as_deref(),
         Some("APPROVE"),
         "control: unedited, it is relayed"
     );
     node["comments"]["nodes"] = json!([comment("APPROVE", Some("2026-11-09T12:05:00Z"))]);
-    assert_eq!(summarize(Some(&node), "main", &gates()).verdict, None);
+    assert_eq!(
+        summarize(Some(&node), "main", &gates(), Utc::now()).verdict,
+        None
+    );
     // The verdict pattern is case-blind, so the edit rule must be too.
     node["comments"]["nodes"] = json!([comment("approve", Some("2026-11-09T12:05:00Z"))]);
-    assert_eq!(summarize(Some(&node), "main", &gates()).verdict, None);
+    assert_eq!(
+        summarize(Some(&node), "main", &gates(), Utc::now()).verdict,
+        None
+    );
     node["comments"]["nodes"] = json!([comment("HOLD", Some("2026-11-09T12:05:00Z"))]);
     assert_eq!(
-        summarize(Some(&node), "main", &gates()).verdict.as_deref(),
+        summarize(Some(&node), "main", &gates(), Utc::now())
+            .verdict
+            .as_deref(),
         Some("HOLD")
     );
 }

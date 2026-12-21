@@ -203,8 +203,9 @@ pub(crate) fn claim_lines(body: &str) -> Vec<ClaimLine> {
     claim_acts(body)
         .into_iter()
         .filter_map(|act| match act {
-            ClaimAct::Claim { owner, until, .. } => Some(ClaimLine { owner, until }),
-            ClaimAct::Pending { owner, until, .. } => Some(ClaimLine { owner, until }),
+            ClaimAct::Claim { owner, until, .. } | ClaimAct::Pending { owner, until, .. } => {
+                Some(ClaimLine { owner, until })
+            }
             ClaimAct::Release { .. } | ClaimAct::Take { .. } => None,
         })
         .collect()
@@ -274,33 +275,31 @@ pub(crate) fn claim_acts(body: &str) -> Vec<ClaimAct> {
             r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:[ \t]*(?:Z|UTC|[+-]\d\d:\d\d))?\.?|\S+)",
             r"|repair-claim-released:[ \t]*(\S+)?",
             r"|repair-claim-taken:[ \t]*(\S+)[ \t]+from[ \t]+(\S+)",
-            r")",
-        ))
-        .expect("regex")
-    });
-    static PENDING: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let pending = PENDING.get_or_init(|| {
-        regex::Regex::new(concat!(
-            r"^[ \t]*pending-head:[ \t]*(\S+)[ \t]+([0-9a-fA-F]{40})[ \t]+until[ \t]+",
+            r"|pending-head:[ \t]*(\S+)[ \t]+([0-9a-fA-F]{40})[ \t]+until[ \t]+",
             r"(\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?Z)[ \t]+",
-            r"reason=(needs-host|needs-receipt)[ \t]+gate=(\S(?:.*\S)?)$"
+            r"reason=(needs-host|needs-receipt)[ \t]+gate=(\S(?:.*\S)?)$",
+            r")",
         ))
         .expect("regex")
     });
     body.lines()
         .filter_map(|line| {
-            if let Some(found) = pending.captures(line) {
+            let found = re.captures(line)?;
+            let group = |index: usize| found.get(index).map(|m| m.as_str().to_owned());
+            if let Some(owner) = group(6) {
+                let until = group(8)?;
+                if !crate::claim_fence::claim_owner_ok(&owner) || claim_expiry(&until).is_none() {
+                    return None;
+                }
                 return Some(ClaimAct::Pending {
-                    owner: found[1].to_owned(),
-                    head: found[2].to_owned(),
-                    until: found[3].to_owned(),
-                    reason: found[4].to_owned(),
-                    gate: found[5].to_owned(),
+                    owner,
+                    head: group(7)?,
+                    until,
+                    reason: group(9)?,
+                    gate: group(10)?,
                     complete: true,
                 });
             }
-            let found = re.captures(line)?;
-            let group = |index: usize| found.get(index).map(|m| m.as_str().to_owned());
             if let (Some(owner), Some(until)) = (group(1), group(2)) {
                 let complete = found
                     .get(0)
@@ -425,6 +424,70 @@ impl HeldClaim {
     pub(crate) fn live_at(&self, now: DateTime<Utc>, unreadable: Option<Duration>) -> bool {
         self.expires(unreadable).is_none_or(|until| until > now)
     }
+}
+
+/// The pending commit to report at the current PR head.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct PendingHead {
+    pub(crate) owner: String,
+    pub(crate) head: String,
+    pub(crate) until: String,
+    claimed_at: String,
+    pub(crate) live: bool,
+}
+
+impl PendingHead {
+    pub(crate) fn waiting(&self, now: DateTime<Utc>) -> String {
+        let age = DateTime::parse_from_rfc3339(&self.claimed_at).map_or_else(
+            |_| "age unknown".to_owned(),
+            |at| {
+                format!(
+                    "age {}m",
+                    (now - at.with_timezone(&Utc)).num_minutes().max(0)
+                )
+            },
+        );
+        format!(
+            "Waiting for capacity. {} owns pending head {} until {} ({age}).",
+            self.owner, self.head, self.until
+        )
+    }
+
+    pub(crate) fn recovery(&self) -> String {
+        format!(
+            "The claim on pending head {} expired. Claim the PR and recover that commit before starting a new repair.",
+            self.head
+        )
+    }
+}
+
+pub(crate) fn pending_head(
+    claims: &[HeldClaim],
+    head: &str,
+    now: DateTime<Utc>,
+) -> Option<PendingHead> {
+    let mut candidates = claims.iter().rev().filter(|claim| {
+        claim
+            .pending_head
+            .as_ref()
+            .is_some_and(|pending| !pending.eq_ignore_ascii_case(head))
+    });
+    let live = candidates.clone().find(|claim| claim.live_at(now, None));
+    if live.is_none()
+        && claims
+            .iter()
+            .any(|claim| claim.pending_head.is_none() && claim.live_at(now, None))
+    {
+        return None;
+    }
+    let claim = live.or_else(|| candidates.next())?;
+    Some(PendingHead {
+        owner: claim.owner.clone(),
+        head: claim.pending_head.clone()?,
+        until: claim.until.clone(),
+        claimed_at: claim.claimed_at.clone(),
+        live: live.is_some(),
+    })
 }
 
 /// One trusted comment, as the claim fold reads it.
@@ -949,6 +1012,14 @@ mod tests {
             )
             .is_empty()
         );
+        for malformed in [
+            body.replace("2099-01-01", "2099-02-30"),
+            body.replace("lane-a", "lane;a"),
+            body.replace("needs-host", "other"),
+            body.replace("macos host", ""),
+        ] {
+            assert!(claim_acts(&malformed).is_empty(), "{malformed}");
+        }
         let comments = vec![ClaimComment {
             id: 1,
             at: "2026-01-01T00:00:00Z",
@@ -956,6 +1027,6 @@ mod tests {
             edited: false,
             fleet_bot: true,
         }];
-        assert!(held_claims(&comments)[0].live_at(Utc::now(), None) == false);
+        assert!(!held_claims(&comments)[0].live_at(Utc::now(), None));
     }
 }

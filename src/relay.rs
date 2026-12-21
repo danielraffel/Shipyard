@@ -97,6 +97,8 @@ pub(crate) struct PrDigest {
     pub(crate) verdict: Option<String>,
     #[serde(default)]
     pub(crate) claim: Option<Claim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_head: Option<crate::work_claim::PendingHead>,
     /// The merged pull request whose head was this one's base.
     #[serde(default)]
     pub(crate) stacked_base_merged: Option<u64>,
@@ -439,7 +441,7 @@ pub(crate) fn derive_events(old: Option<&PrDigest>, new: &PrDigest) -> Vec<Relay
         });
     }
     if let Some(claim) = &new.claim
-        && old.claim.as_ref() != Some(claim)
+        && (old.claim.as_ref() != Some(claim) || old.pending_head != new.pending_head)
     {
         events.push(RelayEvent::ClaimTaken {
             by: claim.by.clone(),
@@ -472,7 +474,12 @@ pub(crate) fn derive_events(old: Option<&PrDigest>, new: &PrDigest) -> Vec<Relay
 /// has no history to compare with, so its first sighting is judged by its
 /// state, or a HOLD that landed before the relay looked would reach nobody.
 pub(crate) fn actionable_now(digest: &PrDigest) -> Vec<RelayEvent> {
-    if digest.state != "OPEN" {
+    if digest.state != "OPEN"
+        || digest
+            .pending_head
+            .as_ref()
+            .is_some_and(|pending| pending.live)
+    {
         return Vec::new();
     }
     let head = digest.head.clone();
@@ -505,6 +512,13 @@ pub(crate) fn actionable_now(digest: &PrDigest) -> Vec<RelayEvent> {
 /// owner: what needs an author's action at the head it is on now, never a
 /// merge, a green check, a claim, or a fact about a head that has moved.
 pub(crate) fn needs_an_owner(event: &RelayEvent, digest: &PrDigest) -> bool {
+    if digest
+        .pending_head
+        .as_ref()
+        .is_some_and(|pending| pending.live)
+    {
+        return false;
+    }
     let at_head = |head: &String| digest.state == "OPEN" && *head == digest.head;
     match event {
         RelayEvent::Verdict { verdict, head } => verdict == "HOLD" && at_head(head),
@@ -601,7 +615,14 @@ fn is_relay_message(body: &str) -> bool {
 
 /// Verdict at `head`, newest trusted repair claim, and newest comment time
 /// not written by the relay.
-fn scan_comments(pr: &Value, head: &str) -> (Option<String>, Option<Claim>, Option<String>) {
+fn scan_comments(
+    pr: &Value,
+    head: &str,
+) -> (
+    Option<String>,
+    Vec<crate::work_claim::HeldClaim>,
+    Option<String>,
+) {
     let comments = pr
         .pointer("/comments/nodes")
         .and_then(Value::as_array)
@@ -650,28 +671,24 @@ fn scan_comments(pr: &Value, head: &str) -> (Option<String>, Option<Claim>, Opti
             fleet_bot: false,
         });
     }
-    // The newest claim still held after releases and takes, read the way the
-    // push fence reads it. Comment text reaches an agent's prompt: keep only
-    // plain tokens (a time written with a space is relayed in RFC 3339).
-    let claim = crate::work_claim::held_claims(&claim_comments)
-        .pop()
-        .and_then(|held| {
-            let until = if crate::owner_registry::safe_value(&held.until) {
-                held.until.clone()
-            } else {
-                crate::work_claim::claim_expiry(&held.until)?.to_rfc3339()
-            };
-            (crate::owner_registry::safe_value(&held.owner)
-                && held.owner.len() <= 64
-                && until.len() <= 64)
-                .then_some(Claim {
-                    by: held.owner,
-                    until: held
-                        .pending_head
-                        .map_or(until.clone(), |head| format!("{until} pending-head={head}")),
-                })
-        });
-    (verdict, claim, last_comment_at)
+    (
+        verdict,
+        crate::work_claim::held_claims(&claim_comments),
+        last_comment_at,
+    )
+}
+
+fn relay_claim(held: crate::work_claim::HeldClaim) -> Option<Claim> {
+    let until = if crate::owner_registry::safe_value(&held.until) {
+        held.until
+    } else {
+        crate::work_claim::claim_expiry(&held.until)?.to_rfc3339()
+    };
+    (crate::owner_registry::safe_value(&held.owner) && held.owner.len() <= 64 && until.len() <= 64)
+        .then_some(Claim {
+            by: held.owner,
+            until,
+        })
 }
 
 /// Fold one `pullRequest` GraphQL node into a digest. `None` for a missing
@@ -680,6 +697,7 @@ pub(crate) fn summarize(
     node: Option<&Value>,
     default_branch: &str,
     review_gates: &BTreeSet<String>,
+    now: DateTime<Utc>,
 ) -> PrDigest {
     let Some(pr) = node.filter(|v| !v.is_null()) else {
         return PrDigest {
@@ -694,6 +712,7 @@ pub(crate) fn summarize(
             red: Vec::new(),
             verdict: None,
             claim: None,
+            pending_head: None,
             stacked_base_merged: None,
             last_comment_at: None,
             node_id: String::new(),
@@ -701,7 +720,19 @@ pub(crate) fn summarize(
     };
     let text = |key: &str| pr.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
     let head = text("headRefOid");
-    let (verdict, claim, last_comment_at) = scan_comments(pr, &head);
+    let (verdict, claims, last_comment_at) = scan_comments(pr, &head);
+    let pending_head = crate::work_claim::pending_head(&claims, &head, now);
+    let claim = if let Some(pending) = pending_head.as_ref().filter(|pending| pending.live) {
+        Some(Claim {
+            by: pending.owner.clone(),
+            until: pending.until.clone(),
+        })
+    } else {
+        claims
+            .into_iter()
+            .rfind(|claim| claim.pending_head.is_none())
+            .and_then(relay_claim)
+    };
     let contexts = pr
         .pointer("/commits/nodes/0/commit/statusCheckRollup/contexts/nodes")
         .and_then(Value::as_array)
@@ -761,6 +792,7 @@ pub(crate) fn summarize(
         red,
         verdict,
         claim,
+        pending_head,
         stacked_base_merged,
         last_comment_at,
         node_id: text("id"),
@@ -769,19 +801,14 @@ pub(crate) fn summarize(
 
 /// The next step for the owner, in the register `pr_relay.py` established.
 pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
-    if let Some(claim) = &digest.claim {
-        if let Some((until, pending)) = claim.until.split_once(" pending-head=") {
-            return format!(
-                "waiting for capacity: pending head {pending} is owned by {} (until {until}); fetch it when capacity is available",
-                claim.by
-            );
-        }
-    }
     if digest.state == "MERGED" {
         return "merged; drop it from your waits and move to your next item".to_owned();
     }
     if digest.state == "CLOSED" {
         return "closed without merging; check whether it was superseded".to_owned();
+    }
+    if let Some(next) = pending_step(digest) {
+        return next;
     }
     if digest.merge == "DIRTY" {
         return format!(
@@ -820,6 +847,17 @@ pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
         .to_owned()
 }
 
+fn pending_step(digest: &PrDigest) -> Option<String> {
+    let pending = digest
+        .pending_head
+        .as_ref()
+        .filter(|_| digest.state == "OPEN")?;
+    if pending.live {
+        return Some(pending.waiting(Utc::now()));
+    }
+    (!actionable_now(digest).is_empty()).then(|| pending.recovery())
+}
+
 /// The one line delivered for a batch of `events`. `steward_next` is the
 /// steward tick's `next_action` for this head, when fresh.
 pub(crate) fn render_message(
@@ -834,10 +872,12 @@ pub(crate) fn render_message(
         .map(RelayEvent::describe)
         .collect::<Vec<_>>()
         .join("; ");
-    let next = steward_next.map_or_else(
-        || next_step(digest, pr),
-        |text| format!("(steward) {}", text.trim()),
-    );
+    let next = pending_step(digest).unwrap_or_else(|| {
+        steward_next.map_or_else(
+            || next_step(digest, pr),
+            |text| format!("(steward) {}", text.trim()),
+        )
+    });
     let verdict = digest.verdict.as_deref().unwrap_or("none");
     let text = format!(
         "{MESSAGE_PREFIX} {repo}#{pr} {what}. Now: state={} merge={} checks={:?} review={verdict} \

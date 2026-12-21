@@ -817,7 +817,7 @@ pub(crate) fn claim_time(until: DateTime<Utc>) -> String {
 /// Post `body` as a comment on `repo#pr` through `write` and check that the
 /// posted body carries `line` (a guard may stamp the comment). Returns the
 /// comment's id and URL.
-fn post_line(
+pub(crate) fn post_line(
     write: Write<'_>,
     repo: &str,
     pr: u64,
@@ -851,16 +851,6 @@ fn post_line(
         .unwrap_or("(no url)")
         .to_owned();
     Ok((id, url))
-}
-
-/// Post a pending-head marker through the same ghapp comment path as claims.
-pub(crate) fn post_pending_line(
-    write: Write<'_>,
-    repo: &str,
-    pr: u64,
-    line: &str,
-) -> Result<(u64, String), TakeError> {
-    post_line(write, repo, pr, line)
 }
 
 /// Post `repair-claim: <owner> until <time>` on `repo#pr` and return the
