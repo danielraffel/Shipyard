@@ -1691,9 +1691,20 @@ fn ttl_seconds(value: u64) -> i64 {
     i64::try_from(value).expect("seconds value should be validated before use")
 }
 
-fn redact_token_like_text(input: &str) -> String {
+pub(crate) fn redact_token_like_text(input: &str) -> String {
     const TOKEN_PREFIXES: &[&str] = &["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"];
+    static CREDENTIAL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?im)\bauthorization[ \t]*:[ \t]*(?:bearer|basic|token)[ \t]+\S+",
+            r"|\b(?:[A-Z0-9_]*TOKEN|API[_-]?KEY|SECRET|PASSWORD)[ \t]*[:=][ \t]*",
+            r#"['"]?[A-Za-z0-9_.+/=-]{8,}"#,
+            r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+            r"|(?s:-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z))",
+        ))
+        .expect("credential pattern")
+    });
 
+    let input = CREDENTIAL.replace_all(input, "<redacted-token>");
     let mut output = String::with_capacity(input.len());
     let mut index = 0;
     while index < input.len() {
@@ -1720,7 +1731,7 @@ fn redact_token_like_text(input: &str) -> String {
 }
 
 fn is_token_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')
 }
 
 #[cfg(test)]

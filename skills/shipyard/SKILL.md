@@ -2435,6 +2435,11 @@ through a curl shim that also serves a `checksums.sha256` with the SHA-256 the
 controller pinned, so an install.sh that refuses releases without a checksums
 manifest still installs over fleet-update.
 
+On macOS, the update runs with the system's per-user temporary directory so
+ghapp's private parent stays outside shared `/tmp`. When the command fails, the
+`host_result.error` receipt includes bounded, redacted stderr and stdout tails.
+The remote command reports which step failed even when a check prints nothing.
+
 Set `[fleet_update] rollout_order = ["canary", "next", ...]` in machine-global
 config to choose the canary; unset keeps host-class declaration order. A name
 declared but not selected for the run is skipped, an undeclared name is
