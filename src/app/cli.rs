@@ -3564,8 +3564,6 @@ pub(super) enum RunnerCommand {
         #[arg(long)]
         repo: Vec<String>,
     },
-    /// Report VM-slot-aware free macOS capacity across `[host_class.*]` hosts
-    /// (`Σ max(0, cap − running macOS Tart VMs)`). Exit 1 if any host is unreadable.
     /// Reserve a configured host slot before starting a remote gate.
     #[command(name = "gate-admit")]
     GateAdmit {
@@ -3573,6 +3571,11 @@ pub(super) enum RunnerCommand {
         repo: String,
         #[arg(long)]
         lane: String,
+        /// PID of the long-lived process that owns the reservation. On Unix,
+        /// defaults to the invoking parent process; other platforms require
+        /// this flag. Keep the owner alive until gate-release runs.
+        #[arg(long = "owner-pid")]
+        owner_pid: Option<u32>,
         #[arg(long = "avoid")]
         avoid: Vec<String>,
         #[arg(long = "touches-compiled")]
@@ -3596,6 +3599,8 @@ pub(super) enum RunnerCommand {
         #[arg(long = "max-load")]
         max_load: Option<f64>,
     },
+    /// Report VM-slot-aware free macOS capacity across `[host_class.*]` hosts
+    /// (`Σ max(0, cap − running macOS Tart VMs)`). Exit 1 if any host is unreadable.
     Capacity,
     /// Read fleet capacity, tartci supervisor freshness, and queued macOS age.
     /// Exit 1 on unreadable hosts or queued-age-with-capacity alerts.

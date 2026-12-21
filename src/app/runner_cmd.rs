@@ -287,6 +287,7 @@ fn runner_command_with_actions<W: Write>(
         RunnerCommand::GateAdmit {
             repo,
             lane,
+            owner_pid,
             avoid,
             touches_compiled,
         } => super::gate_admission_cmd::gate_admit_command(
@@ -294,6 +295,7 @@ fn runner_command_with_actions<W: Write>(
             state_dir,
             repo,
             lane,
+            owner_pid,
             avoid,
             touches_compiled,
             json,
