@@ -7527,14 +7527,20 @@ procedure](../../docs/review-verdict-status.md#pin-the-review-trigger).
 
 ### `governance onboard`
 
-`shipyard governance onboard --repo OWNER/NAME` prints a read-only plan:
-preflight, render hashes, bounded waits, observed rulesets and the per-PR
-review-verdict sweep. `--apply` is not implemented yet and refuses; the plan
-performs GET requests only and stops with exit 9 on any failed read. The
-protected base may enable `[auto_merge] fleet_review_required = true` in both
-the Rust policy and `ghapp_queue_arm_guard.py`. Built-in review requirements
-still apply. The rendered onboarding PR is limited to the two review-verdict
-workflows and the named config keys.
+`shipyard governance onboard --repo OWNER/NAME` prints a read-only plan and
+exits 9 if a GitHub read fails.
+
+Add `--apply --through preflight` to check an owned fleet repo before writing.
+Apply uses `ghapp`, also checks `ghread` access for Generous-Corp, and takes the
+steward lock under a 30-minute deadline. The stop is required. Use `pr` to open
+or reuse the unarmed PR with the two review-verdict workflows and the Shipyard
+config changes. Use `approved` to wait for an independent stamped approval on
+that head, or `green` to also verify the rendered bytes, required checks, and
+mergeability. `merged` can merge that exact head. Enrollment is a separate step.
+
+A working required `review-verdict` workflow uses ordinary steward admission.
+Bootstrap can set aside only the Actions-bound `review-verdict` check when the
+workflow is missing or cannot start. All other required checks still apply.
 
 ## In-process steward reads (`src/github_read`)
 
