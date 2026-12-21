@@ -337,6 +337,8 @@ pub(crate) fn state_for(
         // A red check that is not required holds an approved UNSTABLE head:
         // the repair lane fixes it like a required red (see `unstable_repair`).
         "required_failed" | "unstable_failed" | "unstable_red_exhausted" => LoopState::RequiredRed,
+        // The repair lane handles semantic and textual merge conflicts through the same queue.
+        "merge_invariant_failed" => LoopState::Dirty,
         "held" => LoopState::Hold,
         // Removed from the queue and not put back at this head: a new head
         // is the way forward (a defect-fix removal included).
