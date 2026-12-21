@@ -7641,3 +7641,18 @@ A failed or skipped gate never skips the test. Details are in
 # Test-cache `test backtest`
 
 `shipyard test backtest` replays a result store through the trust judge, judging each record against only earlier ones, and counts failed runs the judge would have hidden (`would_skip_failed`). It is a simulation against present-day `origin/main`, pooled across classes, so it reports counts and the 3/n bound (clamped to 1) as advisory and always withholds graduation. Unknown ancestry or a missing protected ref is an error, never "nothing landed". Details: `docs/test-cache.md`.
+
+### Park a goal on a dependency
+
+Use `shipyard wait-for --pr OWNER/REPO#NUMBER --state merged --resume "Continue the release" --notify SURFACE`
+and keep the returned wait ID. Use `--state actionable` for a PR that needs
+attention, `--state closed` for either PR closure or merge, `--issue OWNER/REPO#NUMBER
+--state closed` for issue closure, or `--release OWNER/REPO@TAG` for publication.
+Run `shipyard waits --surface SURFACE` to see open waits.
+
+Run `shipyard agent register --surface SURFACE --goal "TEXT"` when starting a
+goal. Before ending a blocked turn, name a gate ticket, wait ID, or the issue
+holding the owner-decision ask. Keep working on independent items. The send
+relay on the registering host checks dependencies in its configured repositories
+and sends resume or blocker guidance through cmux. It pages the configured
+repository lead when a wait exceeds its budget, which defaults to 24 hours.

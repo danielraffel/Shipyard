@@ -149,6 +149,11 @@ shipyard owner register [--pr 123 | --all] [--repo OWNER/REPO]
                                              #   as the PR's owner: state dir + PR-body marker; shipyard pr/ship do it
 shipyard owner release --pr 123 [--repo OWNER/REPO]
                                              # hand the PR to the repo's repair lane
+shipyard wait-for --pr OWNER/REPO#NUMBER --state merged|actionable|closed --resume TEXT --notify SURFACE [--budget-hours 24]
+shipyard wait-for --issue OWNER/REPO#NUMBER --state closed --resume TEXT --notify SURFACE [--budget-hours 24]
+shipyard wait-for --release OWNER/REPO@TAG --resume TEXT --notify SURFACE [--budget-hours 24]
+shipyard waits [--surface SURFACE]           # list this host's open waits and their age
+shipyard agent register --surface SURFACE --goal TEXT
 shipyard relay [--follow] [--interval SECS] [--repo OWNER/REPO]... [--send|--shadow]
                                              # deliver merged/closed/ejected/verdict/required red-green/dirty-after-base-move/
                                              #   claim/stacked-base-merged to each PR's owner over cmux; one GraphQL query per

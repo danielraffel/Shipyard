@@ -40,7 +40,9 @@ pub(crate) mod config;
 pub(crate) mod dwell_delivery;
 mod legacy;
 pub(crate) mod pass;
+pub(crate) mod sentinel;
 pub(crate) mod transport;
+pub(crate) mod waits;
 
 #[cfg(test)]
 mod tests;
@@ -912,7 +914,7 @@ pub(crate) const MAX_PRS_PER_QUERY: usize = 10;
 /// One repository's query: the default branch, every number in `numbers`
 /// and, with `discover`, the bodies of the open pull requests (newest
 /// first), whose owner markers name owners registered on other hosts.
-pub(crate) fn repo_query(numbers: &[u64], discover: bool) -> String {
+pub(crate) fn repo_query(numbers: &[u64], discover: bool, watches: &str) -> String {
     let fields = numbers
         .iter()
         .map(|n| pr_fields(*n))
@@ -925,7 +927,7 @@ pub(crate) fn repo_query(numbers: &[u64], discover: bool) -> String {
     };
     format!(
         "query($owner:String!,$name:String!){{repository(owner:$owner,name:$name){{\
-         defaultBranchRef{{name}} {open} {fields}}}}}"
+         defaultBranchRef{{name}} {open} {fields} {watches}}}}}"
     )
 }
 
@@ -934,6 +936,7 @@ pub(crate) fn repo_query(numbers: &[u64], discover: bool) -> String {
 pub(crate) struct RepoRead {
     pub(crate) default_branch: String,
     pub(crate) prs: BTreeMap<u64, Option<Value>>,
+    pub(crate) waits: BTreeMap<String, Value>,
     /// Open pull-request bodies that carry an owner marker, by number.
     pub(crate) markers: BTreeMap<u64, String>,
     /// Open, non-draft pull requests with no owner marker (newest first):
@@ -948,6 +951,7 @@ pub(crate) fn fetch(
     repo: &str,
     numbers: &[u64],
     discover: bool,
+    watches: &str,
 ) -> Result<RepoRead, String> {
     let (owner, name) = repo
         .split_once('/')
@@ -963,7 +967,10 @@ pub(crate) fn fetch(
             "api".to_owned(),
             "graphql".to_owned(),
             "-f".to_owned(),
-            format!("query={}", repo_query(chunk, with_discovery)),
+            format!(
+                "query={}",
+                repo_query(chunk, with_discovery, if index == 0 { watches } else { "" })
+            ),
             "-f".to_owned(),
             format!("owner={owner}"),
             "-f".to_owned(),
@@ -1013,6 +1020,22 @@ pub(crate) fn fetch(
             }
             read.prs.insert(*number, node);
         }
+        if index == 0
+            && !watches.is_empty()
+            && let Some(fields) = repository.as_object()
+        {
+            for (alias, node) in fields {
+                if wait_alias(alias)
+                    && !value["errors"].as_array().is_some_and(|errors| {
+                        errors.iter().any(|error| {
+                            error.pointer("/path/1").and_then(Value::as_str) == Some(alias)
+                        })
+                    })
+                {
+                    read.waits.insert(alias.clone(), node.clone());
+                }
+            }
+        }
         if with_discovery {
             for node in repository
                 .pointer("/open/nodes")
@@ -1040,9 +1063,19 @@ pub(crate) fn fetch(
     Ok(read)
 }
 
+pub(crate) fn wait_alias(field: &str) -> bool {
+    ["waitItem", "waitRelease"].iter().any(|prefix| {
+        field
+            .strip_prefix(prefix)
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+pub(crate) type StewardAction = (String, String, bool);
+
 /// The steward's per-pass report, reduced to what the relay reuses: for each
 /// pull request, the head it judged and its `next_action`.
-pub(crate) fn steward_next_actions(report: &Value) -> BTreeMap<u64, (String, String)> {
+pub(crate) fn steward_next_actions(report: &Value) -> BTreeMap<u64, StewardAction> {
     let mut out = BTreeMap::new();
     for repo in report
         .get("repos")
@@ -1061,7 +1094,11 @@ pub(crate) fn steward_next_actions(report: &Value) -> BTreeMap<u64, (String, Str
                 pr.get("head_sha").and_then(Value::as_str),
                 pr.pointer("/next_action/action").and_then(Value::as_str),
             ) {
-                out.insert(number, (head.to_owned(), action.to_owned()));
+                let actor = pr.pointer("/next_action/actor").and_then(Value::as_str);
+                let actionable = pr["error"].is_null()
+                    && (matches!(actor, Some("author" | "repair" | "owner"))
+                        || pr.pointer("/next_action/stop").and_then(Value::as_bool) == Some(true));
+                out.insert(number, (head.to_owned(), action.to_owned(), actionable));
             }
         }
     }
