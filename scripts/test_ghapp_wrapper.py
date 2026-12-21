@@ -1053,6 +1053,24 @@ class GhappWrapperTests(unittest.TestCase):
             [p for p in private.glob("shipyard-ghapp-gh.*") if p != fresh], []
         )
 
+    def test_active_legacy_parent_is_preserved_during_cleanup(self) -> None:
+        tmp = self.root / "tmp"
+        tmp.mkdir()
+        self.environment["TMPDIR"] = str(tmp)
+        private = tmp / f"shipyard-ghapp-{os.getuid()}"
+        private.mkdir(mode=0o700)
+        legacy_parent = tmp / "shipyard-ghapp"
+        legacy_parent.mkdir(mode=0o700)
+        active = legacy_parent / "shipyard-ghapp-gh.ACTIVE1"
+        active.mkdir(mode=0o700)
+        (active / "hosts.yml").write_text("active", encoding="utf-8")
+
+        result = self.run_wrapper("pr", "view", "7", "--repo", "danielraffel/Shipyard")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(legacy_parent.is_dir())
+        self.assertEqual((active / "hosts.yml").read_text(encoding="utf-8"), "active")
+
     def test_a_token_of_an_unexpected_shape_is_refused_before_it_is_written(self) -> None:
         text = self.helper.read_text(encoding="utf-8")
         self.helper.write_text(
