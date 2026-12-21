@@ -503,7 +503,8 @@ impl WorkItemStore {
             .message_received_at
             .is_some_and(|received| (now - received).num_seconds() >= UNREAD_MESSAGE_AGE)
             && observation.unread_message.is_some();
-        if !goal_stalled && !(observation.idle && unread_old) {
+        let idle_with_old_message = observation.idle && unread_old;
+        if !(goal_stalled || idle_with_old_message) {
             return Ok(None);
         }
         let original = self
@@ -578,7 +579,7 @@ impl WorkItemStore {
             .outbox
             .iter()
             .filter(|message| message.kind == "owner-escalation")
-            .count() as u32
+            .count()
             + 1;
         let body = format!("owner escalation level {level} for work item {id} to {lead}");
         if item.outbox.iter().any(|message| message.body == body) {
@@ -888,6 +889,44 @@ mod tests {
     }
 
     #[test]
+    fn old_unread_message_reassigns_an_idle_session() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let now = Utc::now();
+        let store = WorkItemStore::new(temp.path());
+        store
+            .register("item", "r", "lane", "head", now)
+            .expect("register");
+        let mut observation = StalledSessionObservation {
+            session_id: "s".to_owned(),
+            state: "running".to_owned(),
+            idle: false,
+            unread_message: Some("answer".to_owned()),
+            message_received_at: Some(now - Duration::minutes(16)),
+            transcript_tail: "tail".to_owned(),
+        };
+        assert!(
+            store
+                .reassign_stalled_session("item", &observation, "fresh", now)
+                .expect("busy session")
+                .is_none()
+        );
+        observation.idle = true;
+        observation.message_received_at = Some(now - Duration::minutes(14));
+        assert!(
+            store
+                .reassign_stalled_session("item", &observation, "fresh", now)
+                .expect("recent message")
+                .is_none()
+        );
+        assert!(
+            store
+                .reassign_stalled_session("item", &observation, "fresh", now + Duration::minutes(2))
+                .expect("idle session with old message")
+                .is_some()
+        );
+    }
+
+    #[test]
     fn ownerless_escalation_deduplicates_and_bumps_level() {
         let temp = tempfile::tempdir().expect("tempdir");
         let now = Utc::now();
@@ -912,13 +951,15 @@ mod tests {
                 .is_none()
         );
         let later = now + Duration::minutes(31);
-        assert!(
-            store
-                .escalate_ownerless_with_liveness("item", false, later, "lead")
-                .expect("bump")
-                .expect("message")
-                .body
-                .contains("level 2")
+        let store = WorkItemStore::new(temp.path());
+        let next = store
+            .escalate_ownerless_with_liveness("item", false, later, "lead")
+            .expect("bump")
+            .expect("message");
+        assert_eq!(next.id, "item:owner-escalation:2");
+        assert_eq!(
+            next.body,
+            "owner escalation level 2 for work item item to lead"
         );
         assert!(
             store
