@@ -692,12 +692,17 @@ def validate_candidate(candidate, snapshot, output):
             target.unlink()
     for name, entry in entries.items():
         target = copy / name
+        target_mode = None
+        if target.is_file() and not target.is_symlink():
+            target_mode = stat.S_IMODE(target.stat().st_mode)
         if target.is_symlink() or target.is_file():
             target.unlink()
         elif target.exists():
             raise ValueError(f"cannot overlay pass-runner file onto a directory: {target}")
-        # follow_symlinks copies a managed symlink's resolved bytes, so resolve() never leaves the copy.
-        shutil.copy2(entry, target)
+        # Copy bytes from the assembled candidate, then retain the checkout mode for tracked files.
+        shutil.copyfile(entry, target)
+        if target_mode is not None:
+            target.chmod(target_mode)
     output.flush()
     return run_pass_runner(["bash", str(checkout / installer[1]), "--self-test-only", str(copy)],
                            cwd=checkout, env={**env, "FLEET_PASS_LIVE": str(copy)},
@@ -851,7 +856,10 @@ def deploy():
                 raise
             if run.returncode:
                 notes(published=False)
-                raise ValueError(f"assembled pass-runner self-test failed, log={out}")
+                output.flush()
+                refusing = [line.strip() for line in out.read_text().splitlines() if "refusing:" in line]
+                reason = f" reason={refusing[-1]}" if refusing else ""
+                raise ValueError(f"assembled pass-runner self-test failed{reason}, log={out}")
 
             if ({entry.name for entry in assembled.iterdir()} != expected_files | {manifest.name}
                     or sha(assembled / manifest.name) != hashlib.sha256(content).hexdigest()
