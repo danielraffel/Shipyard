@@ -3795,16 +3795,6 @@ pub fn merge_only_carry_record(
     let pin = newest_merged.as_deref().unwrap_or(base.as_str());
     let before = compare_files(run_gh, repo, &format!("{pin}...{from}"))?;
     let after = compare_files(run_gh, repo, &format!("{pin}...{to}"))?;
-    // Compare stable patch IDs as the carry gate, and retain the raw diff
-    // digests for an exact audit receipt.
-    let diff = |range: String| {
-        run_gh(&[
-            "api".to_owned(),
-            "-H".to_owned(),
-            "Accept: application/vnd.github.diff".to_owned(),
-            format!("repos/{repo}/compare/{range}"),
-        ])
-    };
     let changed = before
         .0
         .keys()
@@ -3826,14 +3816,8 @@ pub fn merge_only_carry_record(
             return Err(format!("the pull request changes a binary file ({name})"));
         }
     }
-    let old_diff = diff(format!("{pin}...{from}"))?;
-    let new_diff = diff(format!("{pin}...{to}"))?;
-    let old_patch = patch_id(&old_diff)?
-        .ok_or_else(|| "the approved PR diff has no stable patch-id".to_owned())?;
-    let new_patch = patch_id(&new_diff)?
-        .ok_or_else(|| "the new PR diff has no stable patch-id".to_owned())?;
-    let old_digest = format!("{:x}", Sha256::digest(old_diff.as_bytes()));
-    let new_digest = format!("{:x}", Sha256::digest(new_diff.as_bytes()));
+    let (old_digest, new_digest, old_patch, new_patch) =
+        merge_carry_diff_data(run_gh, repo, pin, from, to)?;
     let blob_refusal = blob_rule_refusal(run_gh, repo, from, to, &before, &after)?;
     let proof = if let Some(blob_refusal) = blob_refusal {
         let Some(newest) = newest_merged.as_deref() else {
@@ -3883,6 +3867,32 @@ pub fn merge_only_carry_record(
         new_base: after.1,
         proof,
     })
+}
+
+fn merge_carry_diff_data(
+    run_gh: RunGh<'_>,
+    repo: &str,
+    pin: &str,
+    from: &str,
+    to: &str,
+) -> Result<(String, String, String, String), String> {
+    let diff = |head: &str| {
+        run_gh(&[
+            "api".to_owned(),
+            "-H".to_owned(),
+            "Accept: application/vnd.github.diff".to_owned(),
+            format!("repos/{repo}/compare/{pin}...{head}"),
+        ])
+    };
+    let old_diff = diff(from)?;
+    let new_diff = diff(to)?;
+    let old_patch = patch_id(&old_diff)?
+        .ok_or_else(|| "the approved PR diff has no stable patch-id".to_owned())?;
+    let new_patch =
+        patch_id(&new_diff)?.ok_or_else(|| "the new PR diff has no stable patch-id".to_owned())?;
+    let old_digest = format!("{:x}", Sha256::digest(old_diff.as_bytes()));
+    let new_digest = format!("{:x}", Sha256::digest(new_diff.as_bytes()));
+    Ok((old_digest, new_digest, old_patch, new_patch))
 }
 
 fn merge_tree_paths_moved(before: &PrFiles, after: &PrFiles) -> Option<String> {

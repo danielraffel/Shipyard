@@ -3473,10 +3473,7 @@ fn a_merge_that_only_flips_a_prs_file_mode_needs_a_new_verdict() {
     );
     assert!(matches!(history.gate(&head), HeadGate::NotApproved { .. }));
     let why = history.refusal(&head);
-    assert!(
-        why.contains("does not keep the mode approved"),
-        "{why}"
-    );
+    assert!(why.contains("does not keep the mode approved"), "{why}");
     assert!(
         why.contains("the merge-tree rule:") && why.contains("the merge was edited"),
         "{why}"
@@ -4628,13 +4625,11 @@ fn merge_only_carry_records_a_sha256_diff_digest_and_refuses_modified_heads() {
         .expect("clean merge carries");
     assert_eq!(record.old_diff_sha256.len(), 64);
     assert_eq!(record.new_diff_sha256.len(), 64);
+    assert_eq!(record.old_diff_sha256, record.new_diff_sha256);
 
     let modified = history.merge(|history| history.write("feature.txt", b"changed after review\n"));
     let refusal = history.refusal(&modified);
-    assert!(
-        refusal.contains("PR diff patch-id changed") || refusal.contains("feature.txt"),
-        "{refusal}"
-    );
+    assert!(refusal.contains("feature.txt"), "{refusal}");
 }
 
 #[test]
@@ -6261,10 +6256,7 @@ fn merge_tree_carry_keeps_the_reviewed_paths_statuses_and_sources() {
         history.git(&["mv", "guard.c", path]);
         history.git(&["commit", "-qm", "base rename"]);
         let why = history.refusal(&history.merge(|_| {}));
-        assert!(
-            why.contains(reason),
-            "{why}"
-        );
+        assert!(why.contains(reason), "{why}");
         history.git(&["checkout", "-q", "main"]);
         history.git(&["reset", "-q", "--hard", &tip]);
     }
