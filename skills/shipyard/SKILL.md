@@ -491,6 +491,9 @@ capability, compare idempotency keys on replay, and reject checkpoints after
 lease expiry. These are local safety guards; authenticated cross-host identity
 and takeover still require a separate reviewed boundary and failure canary.
 
+A work-item record in `running` confirms a store transition. Check the
+execution supervisor's live worker receipt before counting it as dispatched.
+
 Metrics imports preserve exact-head safety when GitHub omits a workflow run's
 pull-request list: `pull_request` and `pull_request_target` runs may use the
 commit-to-pull-requests API, but zero or multiple matches remain unknown.
