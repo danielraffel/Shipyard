@@ -122,11 +122,11 @@ fn pr_reference(turn: &str, configured_repos: &[String]) -> Option<(String, u32)
     static PR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)\b").unwrap()
     });
+    static NUMBERED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bPR\s+#?([1-9][0-9]*)\b").unwrap());
     if let Some(found) = PR.captures(turn) {
         return Some((found[1].to_owned(), found[2].parse().ok()?));
     }
-    static NUMBERED: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\bPR\s+#?([1-9][0-9]*)\b").unwrap());
     let number = NUMBERED.captures(turn)?.get(1)?.as_str().parse().ok()?;
     (configured_repos.len() == 1).then(|| (configured_repos[0].clone(), number))
 }
