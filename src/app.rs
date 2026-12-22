@@ -519,6 +519,14 @@ where
         } => {
             return supervise_cmd::status_command(&runtime_paths.state_dir, cli.json, stdout);
         }
+        Command::Work { command } => {
+            return supervise_cmd::work_command(
+                command,
+                &runtime_paths.state_dir,
+                cli.json,
+                stdout,
+            );
+        }
         command @ (Command::Status
         | Command::Evidence { .. }
         | Command::Logs { .. }
@@ -1376,6 +1384,7 @@ fn handle_operational_variant<W: Write>(
         | Command::MergeQueue { .. }
         | Command::Autonomy { .. }
         | Command::Wait { .. }
+        | Command::Work { .. }
         | Command::Update(_) => unreachable!("command handled by top-level dispatch"),
     }
 }
