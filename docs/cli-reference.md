@@ -153,7 +153,9 @@ shipyard wait-for --pr OWNER/REPO#NUMBER --state merged|actionable|closed --resu
 shipyard wait-for --issue OWNER/REPO#NUMBER --state closed --resume TEXT --notify SURFACE [--budget-hours 24]
 shipyard wait-for --release OWNER/REPO@TAG --resume TEXT --notify SURFACE [--budget-hours 24]
 shipyard waits [--surface SURFACE]           # list this host's open waits and their age
-shipyard agent register --surface SURFACE --goal TEXT
+shipyard agent register --surface SURFACE --goal TEXT [--host FLEET_HOST]
+                                             # register a stall sentinel target; --host selects a remote
+                                             #   fleet host and CMUX_SOCKET_PATH selects its cmux socket
 shipyard relay [--follow] [--interval SECS] [--repo OWNER/REPO]... [--send|--shadow]
                                              # deliver merged/closed/ejected/verdict/required red-green/dirty-after-base-move/
                                              #   claim/stacked-base-merged to each PR's owner over cmux; one GraphQL query per

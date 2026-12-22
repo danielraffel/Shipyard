@@ -39,6 +39,8 @@ pub(crate) struct Wait {
     repo: String,
     target: Target,
     surface: String,
+    #[serde(default)]
+    host: Option<String>,
     resume: String,
     budget_hours: u32,
     pub(crate) created: DateTime<Utc>,
@@ -96,6 +98,7 @@ impl Wait {
             repo: repo.to_ascii_lowercase(),
             target,
             surface,
+            host: None,
             resume,
             budget_hours,
             created: Utc::now(),
@@ -211,6 +214,54 @@ pub(crate) fn reserve_stall(
     })
 }
 
+pub(crate) fn record_check_wait(
+    dir: &Path,
+    repo: &str,
+    pr: u32,
+    surface: &str,
+    resume: &str,
+) -> Result<bool, String> {
+    let repo = repo.to_ascii_lowercase();
+    edit(dir, |registry| {
+        if registry.waits.values().any(|wait| {
+            !wait.closed
+                && wait.repo == repo
+                && wait.surface == surface.rsplit_once('/').map_or(surface, |(_, value)| value)
+                && wait.host.as_deref() == surface.rsplit_once('/').map(|(host, _)| host)
+                && wait.target == Target::Pr(pr, PrState::Actionable)
+        }) {
+            return Ok(false);
+        }
+        let id = registry
+            .next
+            .checked_add(1)
+            .ok_or("wait ID space exhausted")?;
+        registry.next = id;
+        let mut wait = Wait::new(
+            &format!("{repo}#{pr}"),
+            "pr",
+            Some(PrState::Actionable),
+            surface
+                .rsplit_once('/')
+                .map_or(surface, |(_, value)| value)
+                .to_owned(),
+            resume.to_owned(),
+            24,
+        )?;
+        wait.host = surface.rsplit_once('/').map(|(host, _)| host.to_owned());
+        registry.waits.insert(id, wait);
+        Ok(true)
+    })
+}
+
+fn delivery_target(wait: &Wait, local_host: &str) -> Address {
+    Address {
+        host: wait.host.as_deref().unwrap_or(local_host).to_owned(),
+        surface: wait.surface.clone(),
+        socket: None,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Watch {
     waits: BTreeMap<u64, Wait>,
@@ -292,11 +343,7 @@ impl Watch {
                 break;
             }
             if let Some(outcome) = self.outcomes.get(&id).copied() {
-                let target = Address {
-                    host: input.local_host.to_owned(),
-                    surface: wait.surface,
-                    socket: None,
-                };
+                let target = delivery_target(&wait, input.local_host);
                 let text = match outcome {
                     Outcome::Ready => {
                         format!("Shipyard wait-{id} is ready. Resume: {}", wait.resume)
@@ -424,4 +471,53 @@ fn pr_waits_require_matching_state_and_head() {
             expected
         );
     }
+}
+
+#[test]
+fn check_wait_deduplication_normalizes_repository_case() {
+    let dir = tempfile::tempdir().expect("temp");
+    assert!(
+        record_check_wait(
+            dir.path(),
+            "Generous-Corp/pulp",
+            2526,
+            "m5/S1",
+            "Resume when checks finish.",
+        )
+        .expect("first wait")
+    );
+    assert!(
+        !record_check_wait(
+            dir.path(),
+            "Generous-Corp/pulp",
+            2526,
+            "m5/S1",
+            "Resume when checks finish.",
+        )
+        .expect("duplicate wait")
+    );
+    let registry = load(dir.path()).expect("registry");
+    assert_eq!(registry.waits.len(), 1);
+    assert_eq!(
+        registry.waits.values().next().unwrap().repo,
+        "generous-corp/pulp"
+    );
+}
+
+#[test]
+fn recorded_wait_delivery_targets_the_recorded_host() {
+    let wait = Wait::new(
+        "Generous-Corp/pulp#2526",
+        "pr",
+        Some(PrState::Actionable),
+        "S1".to_owned(),
+        "Resume when checks finish.".to_owned(),
+        24,
+    )
+    .expect("wait");
+    let mut wait = wait;
+    wait.host = Some("m5".to_owned());
+    let target = delivery_target(&wait, "m3");
+    assert_eq!(target.host, "m5");
+    assert_eq!(target.surface, "S1");
 }

@@ -167,6 +167,22 @@ stdout with the same transport-safe value rules, and then uses the normal
 delivery path. A failed resolver or an unset setting records the error and
 does not send to the role address.
 
+### Agent stall sentinel
+
+`shipyard agent register --surface <id> --goal <text> --host <host>` records a
+surface with its fleet host. `CMUX_SOCKET_PATH` or `CMUX_SOCKET` records the
+socket when a host runs more than one cmux instance. The relay reads registered
+and configured-host cmux trees over bounded SSH calls on every pass. A tree row
+whose screen says `Goal stalled` or `goal is blocked` is adopted automatically.
+An unreachable host produces one durable alert and is never treated as an empty
+tree.
+
+When a stalled response names `OWNER/REPO#NUMBER`, the relay re-reads that pull
+request at its current head. Terminal green checks, approval, or merge produce
+one notice that checks finished and the steward admits it. Checks still running
+create one typed actionable wait for that host and surface. Shadow mode keeps
+the same classification and fingerprinting while suppressing delivery.
+
 ### Never a verdict
 
 A message, or a fallback comment, that contains `verdict: APPROVE|HOLD`,

@@ -4275,6 +4275,9 @@ pub(super) enum AgentCommand {
         surface: String,
         #[arg(long)]
         goal: String,
+        /// Fleet host that owns the surface. Defaults to the local relay host.
+        #[arg(long)]
+        host: Option<String>,
     },
 }
 

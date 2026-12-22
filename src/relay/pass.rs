@@ -83,6 +83,8 @@ pub(crate) struct RelayState {
     pub(crate) prs: BTreeMap<String, Tracked>,
     #[serde(default)]
     pub(crate) routes: Routes,
+    #[serde(default)]
+    pub(crate) sentinel_unreachable_hosts: BTreeSet<String>,
 }
 
 /// The steward's `next_action` per pull request (head, text), for a repo.

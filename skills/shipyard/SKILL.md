@@ -16,6 +16,14 @@ is owned work and must not be abandoned because hosts are busy.
 If publication fails, repeat submit: it republishes the saved head before
 queuing the durable `publishing` ticket.
 
+## Relay stall sentinels are host-qualified
+
+Register a relay sentinel with its fleet host and cmux socket when the agent is
+remote. Discovery reads that host's cmux tree over a bounded SSH call. A host
+that cannot be reached emits one durable alert and is not treated as an empty
+surface list. When a stalled goal names a pull request, re-read that exact head
+before deciding whether to notify or record a typed wait for pending checks.
+
 ## Gate host admission
 
 Use `shipyard runner gate-admit --repo R --lane L --owner-pid "$$" --json`
