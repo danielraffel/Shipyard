@@ -25,14 +25,16 @@
 //! The attempt ends when:
 //!
 //! * the solo pull request merges or closes on GitHub;
-//! * the attempt reaches `window_minutes`, with a queue-draining extension
-//!   while the solo entry is in the queue;
+//! * the attempt reaches `window_minutes` while the solo entry is not in the
+//!   queue;
 //! * the solo head cannot be enqueued: it left the queue unmerged (its own
 //!   enqueue counts as seen queued, so a merge group that fails within one
 //!   tick ends the hold on the next pass), the gate
 //!   admitted it on [`MAX_REFUSED_PASSES`] passes and the enqueue path
 //!   refused it by name (a central HOLD or a failed read is not a refusal),
-//!   or the steward removed its own entry [`MAX_OWN_DEQUEUES`] times;
+//!   or the steward removed its own entry [`MAX_OWN_DEQUEUES`] times. A queued
+//!   entry at the hold limit stays until the queue reports a red required
+//!   check or removes it;
 //! * the release state could not be read for more than
 //!   [`MAX_READ_FAILURES`] passes in a row (fail open). Up to that many
 //!   failed reads keep the last known window, so one 5xx never drops a hold.
@@ -275,6 +277,9 @@ pub(super) struct Window {
     /// Release reads that failed in a row.
     #[serde(default)]
     pub(super) read_failures: u32,
+    /// Whether the attempt cap has already been reported for this version.
+    #[serde(default)]
+    pub(super) attempts_exhausted: bool,
 }
 
 /// One engaged hold.
@@ -313,6 +318,7 @@ impl Window {
             attempts: 0,
             released: BTreeSet::new(),
             read_failures: 0,
+            attempts_exhausted: false,
         }
     }
 
@@ -763,6 +769,8 @@ pub(super) trait Reads {
     /// The state of pull request `number`, read from GitHub: `open`,
     /// `closed` or `merged`.
     fn pr_state(&self, number: u64) -> Result<String, String>;
+    /// Whether the merge group's required checks include a red result.
+    fn merge_group_has_red_required_check(&self, pr: &ObservedPr) -> Result<bool, String>;
     /// Remove `pr`'s own queue entry under the mutation guard.
     fn dequeue(&self, pr: &ObservedPr, ledger: &mut StewardLedger) -> Result<(), String>;
     /// Disable the auto-merge request the steward armed on `pr`, under the
@@ -862,6 +870,31 @@ impl Reads for GitHubReads<'_> {
                 "open" | "closed" | "merged" => Ok(state),
                 other => Err(format!("unexpected pull request state {other:?}")),
             })
+    }
+
+    fn merge_group_has_red_required_check(&self, pr: &ObservedPr) -> Result<bool, String> {
+        let Some(head) = self.observation.merge_group_heads.get(&pr.fact.number) else {
+            return Ok(false);
+        };
+        let checks = super::observation::complete_checks_for_head(
+            self.actions,
+            &self.observation.repo,
+            head,
+        )?;
+        Ok(self.observation.required_checks.iter().any(|required| {
+            crate::merge_steward::selected_required_check(&checks, required).is_some_and(|check| {
+                check.status.eq_ignore_ascii_case("COMPLETED")
+                    && !matches!(
+                        check
+                            .conclusion
+                            .as_deref()
+                            .unwrap_or_default()
+                            .to_ascii_uppercase()
+                            .as_str(),
+                        "SUCCESS" | "NEUTRAL" | "SKIPPED"
+                    )
+            })
+        }))
     }
 
     fn dequeue(&self, pr: &ObservedPr, ledger: &mut StewardLedger) -> Result<(), String> {
@@ -1219,11 +1252,16 @@ fn pass(
             );
         };
         if window.attempts >= MAX_ATTEMPTS {
+            let exhausted_note = if window.attempts_exhausted {
+                "normal admission".to_owned()
+            } else {
+                window.attempts_exhausted = true;
+                format!("all {MAX_ATTEMPTS} hold attempts are spent; normal admission resumes")
+            };
             return (
                 inactive(&format!(
-                    "all {MAX_ATTEMPTS} hold attempts for {version} are spent; #{} is \
-                         admitted as any other pull request{read_note}",
-                    solo.fact.number
+                    "{exhausted_note}; #{} is admitted as any other pull request{read_note}",
+                    solo.fact.number,
                 )),
                 Some(window),
             );
@@ -1324,7 +1362,18 @@ fn pass(
             Phase::NotReady | Phase::Stale | Phase::BaseUnreadable | Phase::Yielded => {}
         }
         if yielding && phase == Phase::Queued && leave.is_none() {
-            leave = Some("solo-entry hold limit reached".to_owned());
+            match reads.merge_group_has_red_required_check(solo) {
+                Ok(true) => {
+                    leave =
+                        Some("solo-entry hold limit reached after a red required check".to_owned());
+                }
+                Ok(false) => {
+                    note.push_str("; solo-entry hold limit reached, waiting for the merge group");
+                }
+                Err(error) => {
+                    let _ = write!(note, "; merge-group checks unreadable ({error}), hold kept");
+                }
+            }
         }
         if let Some(why) = leave {
             if !input.apply {

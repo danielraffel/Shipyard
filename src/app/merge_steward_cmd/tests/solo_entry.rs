@@ -78,6 +78,7 @@ struct FakeReads {
     same_repo: Result<bool, String>,
     up_to_date: Result<bool, String>,
     state: Result<String, String>,
+    merge_group_red_required: Result<bool, String>,
     queue: Result<BTreeMap<u64, u64>, String>,
     calls: RefCell<Vec<String>>,
     dequeued: RefCell<Vec<u64>>,
@@ -92,6 +93,7 @@ impl FakeReads {
             same_repo: Ok(true),
             up_to_date: Ok(true),
             state: Ok("merged".to_owned()),
+            merge_group_red_required: Ok(false),
             queue: Ok(queue.iter().copied().collect()),
             calls: RefCell::default(),
             dequeued: RefCell::default(),
@@ -128,6 +130,9 @@ impl Reads for FakeReads {
     fn pr_state(&self, number: u64) -> Result<String, String> {
         self.calls.borrow_mut().push(format!("state:{number}"));
         self.state.clone()
+    }
+    fn merge_group_has_red_required_check(&self, _pr: &ObservedPr) -> Result<bool, String> {
+        self.merge_group_red_required.clone()
     }
     fn dequeue(&self, pr: &ObservedPr, _ledger: &mut StewardLedger) -> Result<(), String> {
         self.dequeued.borrow_mut().push(pr.fact.number);
@@ -531,7 +536,8 @@ fn the_configured_hold_limit_removes_the_solo_entry_before_yielding() {
         product_pr(),
         pr(SOLO, SOLO_BRANCH, false, "SUCCESS", &[(SOLO, 1)]),
     ]);
-    let reads = FakeReads::release(&[(SOLO, 1)]);
+    let mut reads = FakeReads::release(&[(SOLO, 1)]);
+    reads.merge_group_red_required = Ok(true);
     let mut ledger = StewardLedger::default();
     assert!(is_hold(&run(
         &settings,
@@ -559,6 +565,41 @@ fn the_configured_hold_limit_removes_the_solo_entry_before_yielding() {
             .contains("solo_entry_hold_limit: 2 min")
     );
     assert!(!attempt(&ledger).queued);
+}
+
+#[test]
+fn a_queued_solo_entry_waits_for_merge_group_checks_before_dequeueing() {
+    let raw = format!(
+        "[\"owner/repo\"]\nbranches = [\"{SOLO_BRANCH}\"]\nversion_file = \"CMakeLists.txt\"\nhold_minutes = 2\n"
+    );
+    let settings = Settings::from_value(Some(&toml::Value::Table(raw.parse().expect("toml"))));
+    let observation = observation_with(vec![
+        product_pr(),
+        pr(SOLO, SOLO_BRANCH, false, "SUCCESS", &[(SOLO, 1)]),
+    ]);
+    let reads = FakeReads::release(&[(SOLO, 1)]);
+    let mut ledger = StewardLedger::default();
+    assert!(is_hold(&run(
+        &settings,
+        &observation,
+        &reads,
+        &mut ledger,
+        now()
+    )));
+
+    let gate = run(
+        &settings,
+        &observation,
+        &reads,
+        &mut ledger,
+        now() + minutes(2),
+    );
+    assert!(reads.dequeued.borrow().is_empty());
+    assert_eq!(
+        gate.enqueue_hold(PRODUCT).as_deref(),
+        Some("held_solo_entry:#7")
+    );
+    assert!(gate.line().unwrap().contains("waiting for the merge group"));
 }
 
 #[test]
@@ -898,6 +939,18 @@ fn a_new_head_starts_the_next_attempt_and_a_version_gets_three() {
     assert_free(&gate);
     assert!(gate.line().unwrap().contains("attempts"), "{gate:?}");
     assert!(!held_at(&ledger, at));
+    let gate = run(
+        &long_hold_settings(),
+        &observation,
+        &reads,
+        &mut ledger,
+        at + minutes(1),
+    );
+    assert_free(&gate);
+    assert!(
+        !gate.line().unwrap().contains("attempts are spent"),
+        "{gate:?}"
+    );
 }
 
 /// Mutant "backwards clock does not expire": a clock that moved back must
@@ -1216,7 +1269,7 @@ fn a_hold_past_its_window_stays_while_the_solo_entry_is_queued() {
     assert_free(&gate);
     assert!(gate.line().unwrap().contains("EXPIRED"), "{gate:?}");
 
-    // The extension is bounded: at twice the window it expires even queued.
+    // A queued entry remains held after the extension while the queue runs.
     let gate = run(
         &long_hold_settings(),
         &queued,
@@ -1224,9 +1277,13 @@ fn a_hold_past_its_window_stays_while_the_solo_entry_is_queued() {
         &mut ledger,
         now() + minutes(240),
     );
-    assert_free(&gate);
-    assert!(gate.line().unwrap().contains("EXPIRED"), "{gate:?}");
-    // A clock that moved back still ends it, queued or not.
+    assert_eq!(
+        gate.enqueue_hold(PRODUCT).as_deref(),
+        Some("held_solo_entry:#7"),
+        "{gate:?}"
+    );
+    assert!(!gate.line().unwrap().contains("EXPIRED"), "{gate:?}");
+    // A clock that moved back still leaves a queued entry to the queue.
     let mut back = StewardLedger::default();
     assert!(is_hold(&run(
         &long_hold_settings(),
@@ -1235,13 +1292,18 @@ fn a_hold_past_its_window_stays_while_the_solo_entry_is_queued() {
         &mut back,
         now()
     )));
-    assert_free(&run(
+    let gate = run(
         &long_hold_settings(),
         &queued,
         &reads,
         &mut back,
         now() - minutes(1),
-    ));
+    );
+    assert_eq!(
+        gate.enqueue_hold(PRODUCT).as_deref(),
+        Some("held_solo_entry:#7"),
+        "{gate:?}"
+    );
 }
 
 /// A replacement head leaves the queue and waits for review without holding the backlog.
