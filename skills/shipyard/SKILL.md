@@ -7522,6 +7522,11 @@ New repositories may use SHA-256 object IDs (64 hex characters); existing ones s
 
 Changes to Shipyard steward behavior must carry this note or a reviewed skill-sync exception so the version-and-skill gate records the operational impact.
 
+The pre-gate PR size command reports `needs-split` for an over-limit diff and
+returns a refusal exit code. Relay sentinel classification keeps approved PRs
+with failed, cancelled, timed-out, or action-required checks in the repair
+queue so a stale approval cannot hide a red check.
+
 The durable owner-request work queue is exposed through `shipyard work add`,
 `list`, `claim`, and `done`. Keep its records in the supervisor's durable
 store, require requester, repository, acceptance, owner, next action, and

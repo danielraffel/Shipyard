@@ -1401,16 +1401,59 @@ fn handle_pr_size_variant<W: Write>(
     };
     let config = LoadedConfig::load_from_cwd(mode, cwd)
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
-    let count = crate::pr::check_pr_size(&config, cwd, &base, stack_base)
+    let status = crate::pr::pre_gate_size_check(&config, cwd, &base)
         .map_err(|error| CliFailure::new(2, error.to_string()))?;
+    let (count, failure) = render_pr_size_status(status, stack_base);
     if json {
-        crate::output::write_pretty_json(stdout, &serde_json::json!({"changed_lines": count}))
+        let output = serde_json::json!({
+            "changed_lines": count,
+            "status": if failure.is_some() { "needs-split" } else { "pass" },
+        });
+        crate::output::write_pretty_json(stdout, &output)
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
     } else {
         writeln!(stdout, "{count} counted changed lines")
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
+        if let Some(message) = &failure {
+            writeln!(stdout, "{message}").map_err(|error| CliFailure::new(1, error.to_string()))?;
+        }
     }
-    Ok(ExitCode::SUCCESS)
+    failure.map_or(Ok(ExitCode::SUCCESS), |message| {
+        Err(CliFailure::new(2, message))
+    })
+}
+
+fn render_pr_size_status(
+    status: crate::pr::PrSizeStatus,
+    stack_base: Option<u64>,
+) -> (usize, Option<String>) {
+    match status {
+        crate::pr::PrSizeStatus::Pass { count } => (count, None),
+        crate::pr::PrSizeStatus::NeedsSplit {
+            count,
+            refusal_threshold,
+        } => (
+            count,
+            Some(match stack_base {
+                Some(pr) => format!(
+                    "needs-split: {count} counted changed lines exceeds the refusal threshold of {refusal_threshold} (stack slice {pr})"
+                ),
+                None => format!(
+                    "needs-split: {count} counted changed lines exceeds the refusal threshold of {refusal_threshold}"
+                ),
+            }),
+        ),
+        crate::pr::PrSizeStatus::TooManyFiles {
+            count,
+            files,
+            file_limit,
+        } => (
+            count,
+            Some(format!(
+                "needs-split: {files} changed files exceeds the review limit of {file_limit}"
+            )),
+        ),
+    }
 }
 
 fn handle_rescue_variant<W: Write>(
@@ -2390,6 +2433,27 @@ mod tests {
     use crate::job::{Job, Priority, TargetResult, TargetStatus, ValidationMode};
     use crate::queue::Queue;
     use crate::ship_state::{DispatchedRun, ShipState, ShipStateStore};
+
+    #[test]
+    fn pr_size_status_marks_over_limit_work_as_needs_split() {
+        let (count, failure) = super::render_pr_size_status(
+            crate::pr::PrSizeStatus::NeedsSplit {
+                count: 1_001,
+                refusal_threshold: 1_000,
+            },
+            Some(42),
+        );
+        assert_eq!(count, 1_001);
+        assert_eq!(
+            failure.as_deref(),
+            Some(
+                "needs-split: 1001 counted changed lines exceeds the refusal threshold of 1000 (stack slice 42)"
+            )
+        );
+        let (_, pass) =
+            super::render_pr_size_status(crate::pr::PrSizeStatus::Pass { count: 999 }, None);
+        assert!(pass.is_none());
+    }
     use crate::warm_pool::{PoolEntry, WarmPool};
 
     fn git(args: &[&str], cwd: &std::path::Path) {
