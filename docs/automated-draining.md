@@ -1382,8 +1382,10 @@ shape, and an older binary that finds one refuses the whole ledger
   entry: RELEASE WINDOW EXPIRED for <tag>` once and normal admission resumes.
 - **Past its window with the solo entry still in the merge queue, the hold
   stays** (`HOLD EXTENDED`), because letting go would admit the backlog into
-  its push. The queue decides: the entry merges, or the queue removes it. The
-  extension ends at twice `window_minutes` whatever happens.
+  its push. The steward waits for the merge group's required checks to finish.
+  It removes the entry only after a required check is red. A pending or
+  successful check leaves the entry to the queue, and a queue removal ends the
+  attempt.
 - **The hold lets go of a head that cannot be enqueued**: the queue removed
   it (on the next pass, also when its merge group failed before any pass saw
   the entry queued), the enqueue path refused it by name on 3 passes after the gate admitted
@@ -1392,10 +1394,9 @@ shape, and an older binary that finds one refuses the whole ledger
   and counts nothing.
 - **A hold that ended on a head does not engage for that head again.** A new
   head, or another solo pull request, starts the next attempt. A version gets
-  at most 3 attempts, each bounded by `window_minutes`, and an attempt that
-  ends in a merge counts. So the attempts go to the first 3 reconciles after
-  a version bump; later reconciles for that version are admitted like any
-  other pull request.
+  at most 3 attempts. After the third attempt, the steward records the cap,
+  logs it once, ends the hold and admits later reconciles like any other pull
+  request.
 - **A failed release read keeps the last known window** for up to 3 passes in
   a row, so one 5xx does not drop a hold. After that the mode fails open:
   the hold is released and normal admission runs. With no window on record a

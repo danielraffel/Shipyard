@@ -7522,6 +7522,11 @@ New repositories may use SHA-256 object IDs (64 hex characters); existing ones s
 
 Changes to Shipyard steward behavior must carry this note or a reviewed skill-sync exception so the version-and-skill gate records the operational impact.
 
+Solo-entry holds keep a queued merge-group entry while required checks are
+pending or successful. The steward may dequeue it at the hold limit only after
+a required check is red, and it stops re-enqueueing after the configured
+attempt cap.
+
 The pre-gate PR size command reports `needs-split` for an over-limit diff and
 returns a refusal exit code. Relay sentinel classification keeps approved PRs
 with failed, cancelled, timed-out, or action-required checks in the repair
