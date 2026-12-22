@@ -651,6 +651,50 @@ shutil.copy2 = backup_at
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("installed self-test ran", self.install_log())
 
+    def test_candidate_overlay_preserves_checkout_modes_for_git_clean_installer(self):
+        installer = """#!/bin/bash
+set -e
+if [ "${1:-}" = --print-lists ]; then
+    printf 'FILES fleet-pass.sh\\n'
+    for f in scripts/pass-runner/*.py; do printf 'FILES %s\\n' "${f##*/}"; done
+    exit 0
+fi
+if [ "${1:-}" = --self-test-only ]; then
+    status=$(git status --porcelain -- scripts/pass-runner)
+    if [ -n "$status" ]; then
+        echo "refusing: SHA256SUMS is not pinned; set PASS_RUNNER_MANIFEST_SHA256 ..." >&2
+        exit 1
+    fi
+    exit 0
+fi
+for f in scripts/pass-runner/*.py scripts/pass-runner/fleet-pass.sh; do install -m 0755 "$f" "$FLEET_PASS_LIVE/"; done
+"""
+        self.commit("fleet-handbook", "scripts/install-pass-runner.sh", installer)
+        self.update_runner("fleet-pass.sh", "#!/bin/bash\nexit 0\n")
+        work = self.t / "fleet-handbook-work"
+        for name in ("pr_trust.py", "review-workspace.py"):
+            (work / "scripts/pass-runner" / name).chmod(0o644)
+        (work / "scripts/pass-runner/fleet-pass.sh").chmod(0o755)
+        git(work, "add", "scripts/pass-runner")
+        git(work, "commit", "-qm", "set runner modes")
+        git(work, "push", "-q", "origin", "main")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("refusing:", self.install_log())
+
+    def test_candidate_content_difference_refusal_includes_installer_reason(self):
+        installer = FAKE_INSTALLER.replace(
+            'if [ "${1:-}" = --self-test-only ]; then',
+            'if [ "${1:-}" = --self-test-only ]; then\n'
+            '    echo "refusing: SHA256SUMS is not pinned; set PASS_RUNNER_MANIFEST_SHA256 ..." >&2\n'
+            '    exit 1\n'
+        )
+        self.commit("fleet-handbook", "scripts/install-pass-runner.sh", installer)
+        self.update_runner("review-workspace.py", "WORKSPACE = 2\n")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("reason=refusing: SHA256SUMS is not pinned; set PASS_RUNNER_MANIFEST_SHA256 ...", result.stderr)
+
     def test_candidate_self_tests_see_the_full_repository_layout(self):
         # fleet-handbook self-tests read sibling directories of scripts/pass-runner, CI workflow files and
         # fixtures/ exactly as CI lays them out. All three must exist for the candidate check.
