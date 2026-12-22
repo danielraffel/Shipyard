@@ -1597,6 +1597,7 @@ pub(super) fn annotate(
         ledger,
         blockers,
         read_gate,
+        false,
         reports,
         &crate::gate_cost::ReadCache::disabled(),
     );
@@ -1615,6 +1616,7 @@ pub(super) fn annotate_cached(
     ledger: &StewardLedger,
     blockers: &ApprovalBlockers,
     read_gate: bool,
+    inspect_optional_review: bool,
     reports: &mut [PrReport],
     commit_dates: &crate::gate_cost::ReadCache,
 ) {
@@ -1634,11 +1636,18 @@ pub(super) fn annotate_cached(
             report.blocked.next_action = Some(super::next_action::NextAction::unclassified());
             continue;
         };
+        let inspect_optional_review =
+            inspect_optional_review && matches!(report.decision, StewardDecision::ArmMergeQueue);
         if read_gate
             && dry_run_reads_gate(&report.decision, policy)
             && !blockers.contains_key(&report.number)
-            && let Ok((_, queue, blocker, hold)) =
-                super::pr_mutations::read_head_gate_for_report(actions, observation, pr, ledger)
+            && let Ok((_, queue, blocker, hold)) = super::pr_mutations::read_report_gate(
+                actions,
+                observation,
+                pr,
+                ledger,
+                inspect_optional_review,
+            )
         {
             let number = pr.fact.number;
             let head = &pr.fact.head_sha;
@@ -1689,6 +1698,9 @@ pub(super) fn annotate_cached(
             },
             policy,
         );
+        if inspect_optional_review && blocked.blocked_on == "approval_excluded:stale_head" {
+            "no_verdict".clone_into(&mut blocked.blocked_on);
+        }
         if let Some(record) = record {
             record.annotate_hold(&mut blocked);
         }
@@ -1704,6 +1716,7 @@ pub(super) fn annotate_cached(
             pr,
             &hint,
             &mut blocked,
+            !inspect_optional_review,
         );
         settle_fresh_head(&mut blocked, &pr.fact, Utc::now());
         super::billing_blocked::refine_row(actions, observation, pr, policy, &mut blocked);
@@ -1792,8 +1805,10 @@ fn fill_since(
     pr: &ObservedPr,
     hint: &SinceHint,
     blocked: &mut Stall,
+    read_hold_time: bool,
 ) {
-    if blocked.blocked_on.starts_with("held:")
+    if read_hold_time
+        && blocked.blocked_on.starts_with("held:")
         && blocked.since_source != Some("hold_posted")
         && let Some(at) = blocked
             .held_by

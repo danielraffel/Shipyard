@@ -2686,12 +2686,49 @@ pub(super) fn pr_next_action_snapshot_for_base(
         return Ok(snapshot);
     }
     let observation = observation::observe_pull_request(actions, &settings, &base, &row)?;
-    let (mut pr, merge_state, required_contexts, errors) =
-        single_pr_dry_run(actions, state_dir, global_dir, &observation, number)?;
-    match next_action::repair_advice(actions, &observation, &pr) {
-        Ok(Some(advice)) => pr.blocked.next_action = Some(advice),
-        Ok(None) => {}
-        Err(status) => snapshot["repair_comment_read"] = json!(status),
+    let inspect_optional_review = expected_base.is_none()
+        && !observation.required_checks.iter().any(|check| {
+            check
+                .context
+                .eq_ignore_ascii_case(crate::merge_steward::DEFAULT_APPROVAL_CONTEXT)
+        });
+    pr_snapshot_for_default_branch(
+        actions,
+        state_dir,
+        global_dir,
+        &observation,
+        number,
+        inspect_optional_review,
+        snapshot,
+    )
+}
+
+fn pr_snapshot_for_default_branch(
+    actions: &GitHubActions,
+    state_dir: &Path,
+    global_dir: &Path,
+    observation: &RepoObservation,
+    number: u64,
+    inspect_optional_review: bool,
+    mut snapshot: Value,
+) -> Result<Value, String> {
+    let (mut pr, merge_state, required_contexts, errors) = single_pr_dry_run(
+        actions,
+        state_dir,
+        global_dir,
+        observation,
+        number,
+        inspect_optional_review,
+    )?;
+    let inspected_review =
+        inspect_optional_review && matches!(pr.decision, StewardDecision::ArmMergeQueue);
+    // The gate read already carries the HOLD and its comment link.
+    if !inspected_review || pr.blocked.blocked_on != "held:review-verdict" {
+        match next_action::repair_advice(actions, observation, &pr) {
+            Ok(Some(advice)) => pr.blocked.next_action = Some(advice),
+            Ok(None) => {}
+            Err(status) => snapshot["repair_comment_read"] = json!(status),
+        }
     }
     let actionable = pr
         .blocked
@@ -2711,7 +2748,9 @@ pub(super) fn pr_next_action_snapshot_for_base(
         );
         target.insert("pass_errors".to_owned(), Value::from(errors));
 
-        apply_author_handoff(target, &pr.decision);
+        if !inspected_review {
+            apply_author_handoff(target, &pr.decision);
+        }
     }
     Ok(snapshot)
 }
@@ -2746,11 +2785,12 @@ fn single_pr_dry_run(
     global_dir: &Path,
     observation: &RepoObservation,
     number: u64,
+    inspect_optional_review: bool,
 ) -> Result<(PrReport, String, Vec<String>, Vec<String>), String> {
     let ledger_path = state_dir.join("merge-steward.json");
     let mut ledger = load_ledger(&ledger_path).map_err(|error| error.message().to_owned())?;
     let args = single_repo_args(&observation.repo, &observation.base, false);
-    let (report, _, _) = apply_repo_plan(
+    let (report, _, _) = cancellation::apply_repo_plan_with_review(
         actions,
         &args,
         observation,
@@ -2759,6 +2799,7 @@ fn single_pr_dry_run(
         0,
         None,
         Some(global_dir),
+        inspect_optional_review,
     );
     let pr = report
         .prs

@@ -571,7 +571,7 @@ close anything. See [superseded-close.md](superseded-close.md).
 | `defect_fix_removed:<reason>` | This exact head was removed from the merge queue for a defect (a `defect-fix` line in the queue-removals ledger, written by the ghapp queue-removal guard or backed by a confirmed steward receipt), so the steward does not enqueue or arm it again; `blocked_detail` names when, from which host, and the note. `defect_fix_removed:unjudged` means the ledger could not be read and this head left the queue after its last good read. A new head is admitted as usual | repair lane: fix the defect and push a new head |
 | `defect_fix_removal_pending` | A saved dequeue intent holds this exact head. The outcome is unresolved | steward reconciles the exact entry |
 | `admitted` | Enqueued or merged this pass (outranks any label) | nobody |
-| `ready` | Approved and green; a dry run would admit it | steward |
+| `ready` | Required checks are green and the dry-run approval gate admits the head. For `wait pr --state actionable` on a base without a required verdict check, this also requires a counting approval for the current head | steward |
 | `draft`, `unmanaged`, `handoff_missing`, `invalid_head`, `direct_merge_refused`, `required_policy_unknown` | The steward does not own or cannot admit it yet | author or config |
 | `unmanaged` on a bot's pull request | A Dependabot or Renovate pull request on a base that does not list the bot in `[auto_merge] adopt_bot_authors`, or whose head is not yet approved and green. A listed bot is adopted, keyed on who opened the pull request, only at a head the exact-head gate returns `Approved` for, with every required check green; never list a shared identity such as `github-actions` | config (opt the base in), else the reviewer |
 | `unmanaged:automation` | A release-automation PR (`release/version-bump` or `release/version-at-land`, labels `automation` and `shipyard:unmanaged`): the release automation lands it | nobody (actor `automation`; the loss report counts it `intentional`) |
@@ -596,6 +596,14 @@ returns the moment the answer is yours: exit 0 with `blocked_on` and
 `next_action` (`actor`, `action`, `stop`), or exit 1 on timeout, which means
 nothing is yours to do yet. A merged, closed, release-base, stacked or
 empty-diff pull request is answered before any admission read.
+
+When the base has no required `review-verdict` check and required checks are
+green, the wait also checks for a trusted verdict on the current head. A HOLD
+returns `held:review-verdict` with a link to the verdict. With no current
+verdict, including when the only approval names an older head, `no_verdict`
+means the PR is waiting for the standing reviewer. If the verdict read fails
+or the comment history is incomplete, the wait reports `approval_unread` and
+retries on its next poll.
 
 A base other than the default is a release base, read
 `release_base:<base>`, when it matches `[merge_steward] release_bases`

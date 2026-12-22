@@ -112,6 +112,7 @@ fn required(reviewers: &[&str]) -> ApprovalPolicy {
         signer_source: super::SignerSource::Host,
         carry_excluded: None,
         dry_run: false,
+        inspect_optional_review: false,
         source: super::guard::ApprovalSource::Comments,
         trusted_signals: Vec::new(),
     }
@@ -1033,6 +1034,7 @@ fn the_policy_is_read_from_the_auto_merge_table() {
             signer_source: super::SignerSource::Host,
             carry_excluded: None,
             dry_run: false,
+            inspect_optional_review: false,
             source: super::guard::ApprovalSource::Comments,
             trusted_signals: Vec::new(),
         }

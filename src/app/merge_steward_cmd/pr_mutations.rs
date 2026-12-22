@@ -471,7 +471,30 @@ pub(super) fn read_head_gate_for_report(
     ),
     String,
 > {
-    let approval_policy = read_approval_policy(actions, observation)?;
+    read_report_gate(actions, observation, pr, ledger, false)
+}
+
+pub(super) fn read_report_gate(
+    actions: &GitHubActions,
+    observation: &RepoObservation,
+    pr: &ObservedPr,
+    ledger: &StewardLedger,
+    inspect_optional_review: bool,
+) -> Result<
+    (
+        crate::head_approval::HeadGate,
+        Value,
+        Option<crate::head_approval::ApprovalBlocker>,
+        Option<crate::head_approval::HoldEvidence>,
+    ),
+    String,
+> {
+    let mut approval_policy = read_approval_policy(actions, observation)?;
+    if inspect_optional_review && !approval_policy.required {
+        approval_policy.required = true;
+        approval_policy.any_reviewer_but_author = true;
+        approval_policy.inspect_optional_review = true;
+    }
     let queue = read_pr_queue_state(actions, observation, pr.fact.number)?;
     let run_gh = |argv: &[String]| actions.run_gh(argv).map_err(|error| error.to_string());
     let (gate, blocker, hold) =
