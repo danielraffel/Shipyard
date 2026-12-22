@@ -7571,6 +7571,10 @@ procedure](../../docs/review-verdict-status.md#pin-the-review-trigger).
 
 ### `governance onboard`
 
+The rendered review-verdict workflow includes the reviewed trigger blob
+identifier so a generated onboarding PR cannot silently drop trigger-integrity
+protection.
+
 `shipyard governance onboard --repo OWNER/NAME` prints a read-only plan and
 exits 9 if a GitHub read fails.
 An absent contents file is accepted when `ghapp` returns GitHub's exact
