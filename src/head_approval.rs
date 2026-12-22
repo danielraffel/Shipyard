@@ -1176,6 +1176,9 @@ pub struct ApprovalPolicy {
     /// it is never read from a config.
     #[serde(skip)]
     pub dry_run: bool,
+    /// Inspect an optional verdict for the wait report using one comment page.
+    #[serde(skip)]
+    pub inspect_optional_review: bool,
     /// What authorizes a head ([`guard`]): comments and reviews, or the
     /// fleet's admission check run.
     #[serde(default)]
@@ -1202,6 +1205,7 @@ impl Default for ApprovalPolicy {
             signer_source: SignerSource::Host,
             carry_excluded: None,
             dry_run: false,
+            inspect_optional_review: false,
             source: guard::ApprovalSource::default(),
             trusted_signals: Vec::new(),
         }
@@ -1304,6 +1308,7 @@ impl ApprovalPolicy {
                 .unwrap_or(true),
             signer_source: SignerSource::Host,
             dry_run: false,
+            inspect_optional_review: false,
             carry_excluded: carry_paths(section).unwrap_or_else(|_| Some(vec!["**".to_owned()])),
             source: guard::source_from_section(Some(section))
                 .unwrap_or_else(|detail| guard::ApprovalSource::Misconfigured { detail }),
@@ -2783,6 +2788,69 @@ fn read_records(run_gh: RunGh<'_>, path: &str, jq: &str) -> Result<Vec<Value>, S
         .collect()
 }
 
+/// Read one page with edit history so the wait can judge the same records
+/// without a follow-up comment read. A truncated history may hide a HOLD.
+fn read_wait_comments(
+    run_gh: RunGh<'_>,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<Vec<Value>, String> {
+    const QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid comments(last:100){pageInfo{hasPreviousPage} nodes{id fullDatabaseId author{__typename login} authorAssociation createdAt updatedAt lastEditedAt body}}}}}";
+    let (owner, name) = repo.split_once('/').ok_or("invalid repository slug")?;
+    let raw = run_gh(&[
+        "api".to_owned(),
+        "graphql".to_owned(),
+        "-f".to_owned(),
+        format!("query={QUERY}"),
+        "-f".to_owned(),
+        format!("owner={owner}"),
+        "-f".to_owned(),
+        format!("name={name}"),
+        "-F".to_owned(),
+        format!("number={pr}"),
+    ])?;
+    let answer: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    let pull = answer
+        .pointer("/data/repository/pullRequest")
+        .filter(|_| answer.get("errors").is_none_or(Value::is_null))
+        .filter(|pull| pull.get("headRefOid").and_then(Value::as_str) == Some(head))
+        .ok_or("comment read did not confirm the pull request head")?;
+    if pull.pointer("/comments/pageInfo/hasPreviousPage") != Some(&Value::Bool(false)) {
+        return Err("comment history is incomplete".to_owned());
+    }
+    pull.pointer("/comments/nodes")
+        .and_then(Value::as_array)
+        .filter(|nodes| nodes.len() <= 100)
+        .ok_or("comment records are unreadable")?
+        .iter()
+        .map(|record| {
+            let id = record
+                .get("fullDatabaseId")
+                .and_then(Value::as_str)
+                .and_then(|id| id.parse::<u64>().ok())
+                .filter(|id| *id > 0)
+                .ok_or("comment id is unreadable")?;
+            let edited_at = record
+                .get("lastEditedAt")
+                .ok_or("comment edit history is unreadable")?;
+            let comment = serde_json::json!({
+                "id": id,
+                "node_id": record["id"],
+                "login": record["author"]["login"],
+                "type": record["author"]["__typename"],
+                "association": record["authorAssociation"],
+                "at": record["createdAt"],
+                "updated_at": record["updatedAt"],
+                "last_edited_at": edited_at,
+                "body": record["body"],
+            });
+            comment_edit_stamps(&comment)?;
+            Ok(comment)
+        })
+        .collect()
+}
+
 /// Decide for one pull request, reading what the decision needs.
 ///
 /// A repository that does not require approval costs one read.
@@ -2982,6 +3050,13 @@ fn edit_checked(
 
 /// Read edit history for the REST record's GraphQL node.
 pub(crate) fn comment_was_edited(run_gh: RunGh<'_>, record: &Value) -> Result<bool, String> {
+    if let Some(edited_at) = record.get("last_edited_at") {
+        return match edited_at {
+            Value::Null => Ok(false),
+            Value::String(at) if DateTime::parse_from_rfc3339(at).is_ok() => Ok(true),
+            _ => Err("issue comment edit history unreadable".to_owned()),
+        };
+    }
     let id = record
         .get("id")
         .and_then(Value::as_u64)
@@ -3183,11 +3258,15 @@ fn evaluate_events_by_source(
         &format!("repos/{repo}/pulls/{pr}/reviews"),
         REVIEW_RECORD_JQ,
     )?;
-    let comments = read_records(
-        run_gh,
-        &format!("repos/{repo}/issues/{pr}/comments"),
-        COMMENT_RECORD_JQ,
-    )?;
+    let comments = if policy.inspect_optional_review {
+        read_wait_comments(run_gh, repo, pr, head)?
+    } else {
+        read_records(
+            run_gh,
+            &format!("repos/{repo}/issues/{pr}/comments"),
+            COMMENT_RECORD_JQ,
+        )?
+    };
     verdict_records_checked(&reviews, &comments, policy)
         .map_err(|error| format!("PR #{pr}'s verdicts are unreadable: {error}"))?;
     let all_comments = comments.clone();
@@ -3208,11 +3287,15 @@ fn evaluate_events_by_source(
         policy,
         author,
     };
-    let gate = refuse_self_approval(with_carry(run_gh, &carry, gate), head, &comments);
-    let gate = if rollups {
-        with_rollup(run_gh, &carry, gate)
+    let gate = if policy.inspect_optional_review {
+        refuse_self_approval(gate, head, &comments)
     } else {
-        gate
+        let gate = refuse_self_approval(with_carry(run_gh, &carry, gate), head, &comments);
+        if rollups {
+            with_rollup(run_gh, &carry, gate)
+        } else {
+            gate
+        }
     };
     let (allowed, gate) = (gate.allows(), edit_checked(run_gh, head, &comments, gate)?);
     let edited_away = allowed && !gate.allows();

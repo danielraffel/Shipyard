@@ -557,6 +557,121 @@ fn run_open_pr_advice(base: &str) -> (Vec<String>, String) {
 }
 
 #[cfg(unix)]
+fn optional_verdict_comment_response(verdict: &str, head: &str) -> String {
+    let marker = match verdict {
+        "outsider" => "HOLD",
+        "edited" => "APPROVE",
+        _ => verdict,
+    };
+    let mut comment = repair_comment(
+        7_963_916_099,
+        "19:04:59",
+        "shipyard-local[bot]",
+        &format!(
+            "reviewer: infra-review2\n<!-- session: m3/fleet-pass-reviewer-test -->\nverdict: {marker} head:{head}"
+        ),
+    );
+    comment["id"] = json!("IC_kwDOTeE11M8AAAAB2q-3Qw");
+    comment["authorAssociation"] = json!("NONE");
+    comment["createdAt"] = json!("2026-12-22T19:04:59Z");
+    comment["updatedAt"] = comment["createdAt"].clone();
+    if verdict == "outsider" {
+        comment["author"] = json!({"__typename": "User", "login": "outsider"});
+    }
+    if verdict == "edited" {
+        comment["lastEditedAt"] = comment["createdAt"].clone();
+    }
+    let comments = if verdict.is_empty() {
+        vec![]
+    } else {
+        vec![comment]
+    };
+    if verdict == "unread" {
+        r#"  *"comments(last:100)"*) echo 'HTTP 503' >&2; exit 1 ;;"#.to_owned()
+    } else {
+        repair_comments_response(HEAD, verdict == "truncated", &comments)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn actionable_wait_reads_verdicts_without_a_required_verdict_check() {
+    let older_head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let edited = "approval_excluded:edited";
+    let cases = [
+        ("HOLD", HEAD, "SUCCESS", "held:review-verdict", true),
+        ("APPROVE", HEAD, "SUCCESS", "ready", false),
+        ("", HEAD, "SUCCESS", "no_verdict", false),
+        ("APPROVE", older_head, "SUCCESS", "no_verdict", false),
+        ("unread", HEAD, "SUCCESS", "approval_unread", false),
+        ("truncated", HEAD, "SUCCESS", "approval_unread", false),
+        ("outsider", HEAD, "SUCCESS", "no_verdict", false),
+        ("edited", HEAD, "SUCCESS", edited, false),
+        ("HOLD", HEAD, "FAILURE", "required_failed:macos", true),
+    ];
+    for (verdict, head, conclusion, token, actionable) in cases {
+        let temp = tempfile::tempdir().expect("temp");
+        let log = temp.path().join("calls");
+        let rollup = check("macos", conclusion, "2026-12-22T19:20:00Z");
+        let comment_read = optional_verdict_comment_response(verdict, head);
+        let cases = format!(
+            r#"
+  *"rules/branches/main"*) printf '%s' '[{{"type":"required_status_checks","parameters":{{"required_status_checks":[{{"context":"macos","integration_id":15368}}]}}}}]' ;;
+  *"contents/.shipyard/config.toml"*) printf '%s\n' '[auto_merge]' 'reviewer_signers = ["infra-review2"]' 'reviewer_stamp_sessions = ["fleet-pass-reviewer-*"]' ;;
+  *"BASE_REF_CHANGED_EVENT"*) printf '%s' '{no_base_changes}' ;;
+{comment_read}
+"#,
+            no_base_changes = crate::head_approval::base_change::NO_BASE_CHANGES,
+        );
+        let row = pr_row("OPEN", "main", "CLEAN", 3, &rollup);
+        let body = script(&log, &row, "", &cases);
+        let (snapshot, calls) = read_snapshot(&temp, &body);
+        assert_eq!(
+            snapshot["blocked_on"], token,
+            "{verdict}: {snapshot:#}\n{calls}"
+        );
+        assert_eq!(snapshot["actionable"], actionable, "{snapshot:#}");
+        assert_eq!(
+            snapshot["required_contexts"],
+            json!(["macos (app_id=15368)"])
+        );
+        assert_eq!(
+            calls
+                .matches("comments(last:100){pageInfo{hasPreviousPage} nodes{id ")
+                .count(),
+            usize::from(conclusion == "SUCCESS"),
+            "{calls}"
+        );
+        if conclusion == "SUCCESS" {
+            assert_eq!(calls.matches("comments(last:100)").count(), 1, "{calls}");
+            assert!(!calls.contains("issues/42/comments"), "{calls}");
+            assert!(!calls.contains("node(id:"), "{calls}");
+        }
+        if token == "held:review-verdict" {
+            fs::remove_file(&log).expect("reset call log");
+            let (ordinary, calls) = read_snapshot_for_base(&temp, &body, Some("main"));
+            assert_eq!(ordinary["blocked_on"], "ready", "{ordinary:#}");
+            assert_eq!(ordinary["decision"], snapshot["decision"]);
+            assert!(!calls.contains("comments(last:100)"), "{calls}");
+        }
+        let action = snapshot["next_action"]["action"].as_str().expect("action");
+        match token {
+            "held:review-verdict" => assert!(
+                action.contains("https://github.com/owner/repo/pull/42#issuecomment-7963916099"),
+                "{action}"
+            ),
+            "ready" => assert!(action.contains("Approved and green"), "{action}"),
+            "approval_unread" => assert!(action.contains("could not be read"), "{action}"),
+            "no_verdict" => assert!(
+                action.contains("awaiting the standing reviewer"),
+                "{action}"
+            ),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn green_with_no_verdict_is_a_wait_not_an_action() {
     let temp = tempfile::tempdir().expect("temp");

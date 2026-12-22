@@ -296,6 +296,11 @@ The off switch is a host clamp, on the steward host: `shipyard autonomy off --re
 
 ## Overdue pull requests and what lands next: `shipyard overdue`, `shipyard next`
 
+On a base without a required `review-verdict` check, a green head can still
+read `held:review-verdict`. Follow the HOLD link in `next_action`.
+`no_verdict` means the head is waiting for a reviewer.
+`approval_unread` means the wait will retry the verdict read.
+
 `shipyard wait pr --state actionable` shows a one-hour repair deadline when its
 next action names a dated review HOLD on the current head. After the deadline,
 the action starts with `repair-deadline-exceeded`. When opening a PR against the
