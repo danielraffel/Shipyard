@@ -14,8 +14,8 @@ use chrono::Utc;
 use super::CliFailure;
 use super::cli::ClaimCommand;
 use crate::claim_fence::{
-    ClaimRecord, DONE_ENV, Fence, FenceEnv, FenceIo, RECORD_KEY_PATTERN, already_checked,
-    check_push, parse_until, post, pushed_branches, release, take,
+    ClaimRecord, Fence, FenceEnv, FenceIo, RECORD_KEY_PATTERN, check_push, parse_until, post,
+    pushed_branches, release, take,
 };
 
 /// `ghread`'s answer for a repository it does not serve (`danielraffel/*`).
@@ -42,9 +42,6 @@ pub(super) fn claim_command<W: Write>(
                     .map_err(|error| {
                         CliFailure::new(2, format!("cannot read the hook's stdin: {error}"))
                     })?;
-                if already_checked(&stdin, std::env::var(DONE_ENV).ok().as_deref()) {
-                    return Ok(ExitCode::SUCCESS);
-                }
                 pushed_branches(&stdin)
             } else {
                 branches
@@ -236,8 +233,8 @@ fn release_command<W: Write>(
 /// The fence before `shipyard pr`/ship pushes `branch`: a refusal is a
 /// failure; anything else is reported on stderr and the push goes ahead.
 /// `gh_override` is the command's own `--gh-command`, when given. Returns the
-/// environment to hand the push, so the repository's pre-push hook skips the
-/// head this already checked.
+/// environment to hand the push. The hook always reads claims again: the local
+/// commit cannot prove that remote ownership stayed unchanged.
 pub(super) fn fence_before_push(
     cwd: &Path,
     branch: &str,
@@ -327,9 +324,7 @@ fn fence_before_push_with(
             if let Some(message) = other.message() {
                 eprintln!("{message}");
             }
-            Ok(head_sha(cwd)
-                .map(|sha| vec![(OsString::from(DONE_ENV), OsString::from(sha))])
-                .unwrap_or_default())
+            Ok(Vec::new())
         }
     }
 }
@@ -349,16 +344,6 @@ fn fence_env() -> FenceEnv {
         ..env
     };
     env
-}
-
-fn head_sha(cwd: &Path) -> Option<String> {
-    let output = crate::supervised::git_supervised()
-        .args(["rev-parse", "HEAD"])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (output.status.success() && (sha.len() == 40 || sha.len() == 64)).then_some(sha)
 }
 
 fn run_fence(

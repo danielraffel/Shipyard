@@ -5,8 +5,9 @@
 //! App, so an owner is only a name, and `git push --no-verify` skips the hook
 //! that calls this. The fence therefore fails open, loudly, when GitHub cannot
 //! be read within its deadline: refusing every repair push during a GitHub
-//! incident would buy no protection. It is off unless `SHIPYARD_CLAIM_FENCE=on`
-//! (default-off rollout). See `docs/claim-fence.md`.
+//! incident would buy no protection. Ordinary pushes opt in with
+//! `SHIPYARD_CLAIM_FENCE=on`. Repair lanes always read claims and fail closed
+//! when those reads fail. See `docs/claim-fence.md`.
 //!
 //! One check runs without the switch: a repair lane (an owner whose signer is
 //! in [`REPAIR_LANE_SIGNERS`]) never claims or pushes a pull request carrying a
@@ -31,13 +32,10 @@ use serde_json::Value;
 
 use crate::work_claim::{HeldClaim, held_claims_in_records};
 
-/// The switch: the fence runs only with `SHIPYARD_CLAIM_FENCE=on`.
+/// The opt-in switch for pushes that do not identify as repair lanes.
 pub(crate) const SWITCH_ENV: &str = "SHIPYARD_CLAIM_FENCE";
 /// The claim owner this session wrote in its own `repair-claim:`.
 pub(crate) const OWNER_ENV: &str = "SHIPYARD_CLAIM_OWNER";
-/// Set by `shipyard pr` on its own push to the head it already checked, so
-/// the repository's pre-push hook does not check the same push again.
-pub(crate) const DONE_ENV: &str = "SHIPYARD_CLAIM_FENCE_DONE";
 /// How long to wait before the one retry of a failed read.
 pub(crate) const RETRY_DELAY: Duration = Duration::from_secs(2);
 /// The whole check, every read and the retry included, ends by then.
@@ -232,13 +230,18 @@ pub(crate) fn check_push(
             notes,
         };
     }
-    if !env.enabled {
+    if !env.enabled && !env.repair_lane() {
         return Outcome {
             fence: Fence::Disabled,
             notes,
         };
     }
-    let fence = judge(io, env, repo, branches, &mut notes);
+    let fence = match judge(io, env, repo, branches, &mut notes) {
+        Fence::FailOpen(reason) if env.repair_lane() => Fence::Refuse(format!(
+            "claim-fence: cannot verify live repair claims ({reason}); repair push refused"
+        )),
+        other => other,
+    };
     Outcome { fence, notes }
 }
 
@@ -547,23 +550,6 @@ fn refusal(repo: &str, branch: &str, pr: u64, claim: &HeldClaim) -> String {
         id = claim.comment_id,
         identity = identity,
     )
-}
-
-/// Whether `shipyard pr` already checked this push: `done` (from
-/// [`DONE_ENV`]) is a full SHA and every ref the hook was handed pushes it.
-pub(crate) fn already_checked(stdin: &str, done: Option<&str>) -> bool {
-    let Some(done) = done.map(str::trim) else {
-        return false;
-    };
-    if done.len() != 40 && done.len() != 64 || !done.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return false;
-    }
-    let shas: Vec<&str> = stdin
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| line.split_whitespace().nth(1).unwrap_or(""))
-        .collect();
-    !shas.is_empty() && shas.iter().all(|sha| sha.eq_ignore_ascii_case(done))
 }
 
 /// One read, retried once after [`RETRY_DELAY`] when it fails, all inside

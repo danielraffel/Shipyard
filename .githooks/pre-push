@@ -13,7 +13,7 @@ fi
 # SHIPYARD_CLAIM_FENCE=on; fails open, loudly, when GitHub cannot be read in
 # time or this host's shipyard is missing or predates `claim check-push`.
 # A repair lane (SHIPYARD_CLAIM_OWNER signer repair-lane or drain-operator)
-# is always checked for hold labels, and fails closed instead.
+# is always checked for claims and hold labels, and fails closed instead.
 push_refs=""
 [ -t 0 ] || push_refs="$(cat)"
 claim_signer="$(printf '%s' "${SHIPYARD_CLAIM_OWNER:-}" | cut -d/ -f1 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
