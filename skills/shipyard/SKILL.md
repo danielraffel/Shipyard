@@ -7695,6 +7695,6 @@ repository lead when a wait exceeds its budget, which defaults to 24 hours.
 `head_approval` may carry an APPROVE verdict across a base merge when the reviewed
 head is an ancestor, the PR diff has the same stable patch identity, and the
 merged-tree proof still passes. The carry receipt records both heads and the
-SHA-256 digest. A changed digest, a non-ancestor, a HOLD, or an excluded path
-refuses carry. Managed repositories enable `auto_merge.merge_carry` by default,
-and a repository can set that key to `false`.
+byte-exact SHA-256 digest of each diff. A changed patch-id, a non-ancestor, a
+HOLD, or an excluded path refuses carry. `auto_merge.merge_carry` is enabled by
+default, and a repository can set that key to `false`.

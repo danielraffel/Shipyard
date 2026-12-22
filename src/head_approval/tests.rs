@@ -1029,7 +1029,7 @@ fn the_policy_is_read_from_the_auto_merge_table() {
             signer_identities: std::collections::BTreeMap::new(),
             stamp_sessions: None,
             rebase_carry: false,
-            merge_carry: false,
+            merge_carry: true,
             signer_source: super::SignerSource::Host,
             carry_excluded: None,
             dry_run: false,
@@ -1109,7 +1109,7 @@ fn by_default_with_humans(repo: &str, humans: &[&str]) -> ApprovalPolicy {
 #[test]
 fn managed_repositories_enable_merge_carry_and_config_can_disable_it() {
     assert!(by_default("Generous-Corp/vellum").merge_carry);
-    assert!(!by_default("example/repo").merge_carry);
+    assert!(by_default("example/repo").merge_carry);
     let table = "[auto_merge]\nmerge_carry = false\n"
         .parse()
         .expect("config");
@@ -3407,8 +3407,7 @@ fn a_merge_that_moves_the_prs_guard_line_needs_a_new_verdict() {
     });
     assert!(matches!(history.gate(&head), HeadGate::NotApproved { .. }));
     assert!(
-        history.refusal(&head).contains("guard.c at")
-            || history.refusal(&head).contains("PR diff digest changed"),
+        history.refusal(&head).contains("guard.c at"),
         "{}",
         history.refusal(&head)
     );
@@ -3475,12 +3474,11 @@ fn a_merge_that_only_flips_a_prs_file_mode_needs_a_new_verdict() {
     assert!(matches!(history.gate(&head), HeadGate::NotApproved { .. }));
     let why = history.refusal(&head);
     assert!(
-        why.contains("does not keep the mode approved") || why.contains("PR diff digest changed"),
+        why.contains("does not keep the mode approved"),
         "{why}"
     );
     assert!(
-        (why.contains("the merge-tree rule:") && why.contains("the merge was edited"))
-            || why.contains("PR diff digest changed"),
+        why.contains("the merge-tree rule:") && why.contains("the merge was edited"),
         "{why}"
     );
     // Control: the honest merge reads the same trees and carries.
@@ -3504,8 +3502,7 @@ fn a_merge_that_adds_a_line_needs_a_new_verdict() {
     assert!(matches!(history.gate(&head), HeadGate::NotApproved { .. }));
     let why = history.refusal(&head);
     assert!(
-        (why.contains("is not the blob approved") && why.contains("the merge was edited"))
-            || why.contains("PR diff digest changed"),
+        why.contains("is not the blob approved") && why.contains("the merge was edited"),
         "{why}"
     );
     history
@@ -3528,13 +3525,11 @@ fn a_file_both_the_pr_and_the_base_changed_needs_a_new_verdict() {
     assert!(matches!(history.gate(&head), HeadGate::NotApproved { .. }));
     let why = history.refusal(&head);
     assert!(
-        why.starts_with("guard.c was changed by both the pull request and the base")
-            || why.contains("PR diff digest changed"),
+        why.starts_with("guard.c was changed by both the pull request and the base"),
         "{why}"
     );
     assert!(
-        (why.contains("the merge-tree rule:") && why.contains("the merge was edited"))
-            || why.contains("PR diff digest changed"),
+        why.contains("the merge-tree rule:") && why.contains("the merge was edited"),
         "{why}"
     );
     history
@@ -4631,11 +4626,15 @@ fn merge_only_carry_records_a_sha256_diff_digest_and_refuses_modified_heads() {
             &super::ApprovalPolicy::default().carry_excluded_paths(),
         )
         .expect("clean merge carries");
-    assert_eq!(record.diff_sha256.len(), 64);
+    assert_eq!(record.old_diff_sha256.len(), 64);
+    assert_eq!(record.new_diff_sha256.len(), 64);
 
     let modified = history.merge(|history| history.write("feature.txt", b"changed after review\n"));
     let refusal = history.refusal(&modified);
-    assert!(refusal.contains("PR diff digest changed"), "{refusal}");
+    assert!(
+        refusal.contains("PR diff patch-id changed") || refusal.contains("feature.txt"),
+        "{refusal}"
+    );
 }
 
 #[test]
@@ -6201,8 +6200,7 @@ fn merge_tree_refuses_conflicts_with_or_without_a_union_attribute() {
     ]);
     let why = history.refusal(&head);
     assert!(
-        why.contains("conflicts, so the head resolved a conflict")
-            || why.contains("PR diff digest changed"),
+        why.contains("conflicts, so the head resolved a conflict"),
         "{why}"
     );
 
@@ -6213,8 +6211,7 @@ fn merge_tree_refuses_conflicts_with_or_without_a_union_attribute() {
     let union = history.merge(|_| {});
     let why = history.refusal(&union);
     assert!(
-        why.contains("conflicts, so the head resolved a conflict")
-            || why.contains("PR diff digest changed"),
+        why.contains("conflicts, so the head resolved a conflict"),
         "{why}"
     );
 }
@@ -6265,7 +6262,7 @@ fn merge_tree_carry_keeps_the_reviewed_paths_statuses_and_sources() {
         history.git(&["commit", "-qm", "base rename"]);
         let why = history.refusal(&history.merge(|_| {}));
         assert!(
-            why.contains(reason) || why.contains("PR diff digest changed"),
+            why.contains(reason),
             "{why}"
         );
         history.git(&["checkout", "-q", "main"]);
@@ -6308,8 +6305,7 @@ fn merge_tree_directory_rename_refuses_in_either_destination() {
         ]);
         let why = history.refusal(&history.git(&["rev-parse", "HEAD"]));
         assert!(
-            (why.contains("the merge-tree rule:") && why.contains(reason))
-                || why.contains("PR diff digest changed"),
+            why.contains("the merge-tree rule:") && why.contains(reason),
             "{why}"
         );
     }

@@ -1126,7 +1126,7 @@ pub type RunGh<'a> = &'a dyn Fn(&[String]) -> Result<String, String>;
 // Each flag is an independent switch read in a different place; an enum would
 // only rename them.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ApprovalPolicy {
     /// Whether arming requires an approval of the exact head.
     pub required: bool,
@@ -1186,6 +1186,27 @@ pub struct ApprovalPolicy {
     /// run on the exact head before a head is admitted.
     #[serde(default)]
     pub trusted_signals: Vec<trusted_signal::TrustedSignal>,
+}
+
+impl Default for ApprovalPolicy {
+    fn default() -> Self {
+        Self {
+            required: false,
+            reviewer_logins: Vec::new(),
+            any_reviewer_but_author: false,
+            human_reviewer_logins: Vec::new(),
+            signers: None,
+            signer_identities: std::collections::BTreeMap::new(),
+            stamp_sessions: None,
+            rebase_carry: false,
+            merge_carry: true,
+            signer_source: SignerSource::Host,
+            carry_excluded: None,
+            dry_run: false,
+            source: guard::ApprovalSource::default(),
+            trusted_signals: Vec::new(),
+        }
+    }
 }
 
 /// Where an [`ApprovalPolicy`]'s signers came from.
@@ -1281,7 +1302,7 @@ impl ApprovalPolicy {
             merge_carry: section
                 .get(MERGE_CARRY_KEY)
                 .and_then(toml::Value::as_bool)
-                .unwrap_or(false),
+                .unwrap_or(true),
             signer_source: SignerSource::Host,
             dry_run: false,
             carry_excluded: carry_paths(section).unwrap_or_else(|_| Some(vec!["**".to_owned()])),
@@ -1327,13 +1348,6 @@ impl ApprovalPolicy {
         if !set && host_default && requires_review_by_default(repo) {
             policy.required = true;
             policy.any_reviewer_but_author = true;
-        }
-        let merge_carry_set = table
-            .get(CONFIG_TABLE)
-            .and_then(toml::Value::as_table)
-            .is_some_and(|section| section.contains_key(MERGE_CARRY_KEY));
-        if !merge_carry_set && host_default && requires_review_by_default(repo) {
-            policy.merge_carry = true;
         }
         let base_required = table
             .get(CONFIG_TABLE)
@@ -3726,8 +3740,10 @@ pub struct MergeCarry {
     pub new_base: String,
     /// Files the pull request changes.
     pub files: usize,
-    /// SHA-256 of the byte-exact PR diff against its merge base.
-    pub diff_sha256: String,
+    /// SHA-256 of the approved head's byte-exact PR diff against its merge base.
+    pub old_diff_sha256: String,
+    /// SHA-256 of the new head's byte-exact PR diff against its merge base.
+    pub new_diff_sha256: String,
     #[serde(flatten)]
     proof: MergeProof,
 }
@@ -3779,9 +3795,8 @@ pub fn merge_only_carry_record(
     let pin = newest_merged.as_deref().unwrap_or(base.as_str());
     let before = compare_files(run_gh, repo, &format!("{pin}...{from}"))?;
     let after = compare_files(run_gh, repo, &format!("{pin}...{to}"))?;
-    // GitHub may render different hunk context when the base moved. Compare
-    // stable patch IDs, then hash that canonical PR-diff identity for the
-    // auditable receipt.
+    // Compare stable patch IDs as the carry gate, and retain the raw diff
+    // digests for an exact audit receipt.
     let diff = |range: String| {
         run_gh(&[
             "api".to_owned(),
@@ -3811,16 +3826,14 @@ pub fn merge_only_carry_record(
             return Err(format!("the pull request changes a binary file ({name})"));
         }
     }
-    let old_patch = patch_id(&diff(format!("{pin}...{from}"))?)?
+    let old_diff = diff(format!("{pin}...{from}"))?;
+    let new_diff = diff(format!("{pin}...{to}"))?;
+    let old_patch = patch_id(&old_diff)?
         .ok_or_else(|| "the approved PR diff has no stable patch-id".to_owned())?;
-    let new_patch = patch_id(&diff(format!("{pin}...{to}"))?)?
+    let new_patch = patch_id(&new_diff)?
         .ok_or_else(|| "the new PR diff has no stable patch-id".to_owned())?;
-    if old_patch != new_patch {
-        return Err(format!(
-            "the PR diff digest changed ({old_patch} -> {new_patch})"
-        ));
-    }
-    let old_digest = format!("{:x}", Sha256::digest(old_patch.as_bytes()));
+    let old_digest = format!("{:x}", Sha256::digest(old_diff.as_bytes()));
+    let new_digest = format!("{:x}", Sha256::digest(new_diff.as_bytes()));
     let blob_refusal = blob_rule_refusal(run_gh, repo, from, to, &before, &after)?;
     let proof = if let Some(blob_refusal) = blob_refusal {
         let Some(newest) = newest_merged.as_deref() else {
@@ -3856,10 +3869,16 @@ pub fn merge_only_carry_record(
         }
         MergeProof::Blob
     };
+    if old_patch != new_patch {
+        return Err(format!(
+            "the PR diff patch-id changed ({old_patch} -> {new_patch})"
+        ));
+    }
     Ok(MergeCarry {
         merges,
         files: before.0.len(),
-        diff_sha256: old_digest,
+        old_diff_sha256: old_digest,
+        new_diff_sha256: new_digest,
         old_base: before.1,
         new_base: after.1,
         proof,
