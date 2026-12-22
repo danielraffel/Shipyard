@@ -3,8 +3,18 @@
 All notable changes to Shipyard are documented here. Each published version links
 to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 
+<a id="v05400"></a>
+## 0.540.0 - 2026-12-21
+
+- release/version at land ([#2535](https://github.com/danielraffel/Shipyard/pull/2535))
+- lane/shipyard supervisor step9 fence ([#2533](https://github.com/danielraffel/Shipyard/pull/2533))
+- lane/shipyard supervisor steps3 6 ([#2536](https://github.com/danielraffel/Shipyard/pull/2536))
+- fix/onboard missing config ([#2534](https://github.com/danielraffel/Shipyard/pull/2534))
+- lane/shipyard supervisor step9 ([#2532](https://github.com/danielraffel/Shipyard/pull/2532))
+- release/changelog sync ([#2529](https://github.com/danielraffel/Shipyard/pull/2529))
+
 <a id="v05390"></a>
-## 0.539.0 - 2026-12-21
+## [0.539.0] - 2026-12-21
 
 - release/version at land ([#2528](https://github.com/danielraffel/Shipyard/pull/2528))
 - lane/shipyard sentinel cross host ([#2526](https://github.com/danielraffel/Shipyard/pull/2526))
@@ -4222,6 +4232,7 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 
 - feat/shipyard phases 1 4 ([#1](https://github.com/danielraffel/Shipyard/pull/1))
 
+[0.539.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.539.0
 [0.538.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.538.0
 [0.537.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.537.0
 [0.536.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.536.0
