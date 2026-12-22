@@ -78,11 +78,10 @@
 //! Updating an approved head with its base makes a new head no verdict names.
 //! The approval carries to it ([`Approval::Carried`]) only when every commit
 //! on the first-parent chain back to the approved head is a two-parent merge
-//! whose merged parent is on the base, the byte-exact PR diff has the same
-//! SHA-256 digest, and every file the pull request changes has the same blob at
-//! the new head as at the approved one. A file
-//! the base also changed since, or any binary change in the pull request,
-//! needs a new verdict.
+//! whose merged parent is on the base, the PR diffs have the same
+//! `git patch-id --stable`, and the blob or clean merge-tree proof passes.
+//! Binary changes require a new verdict. The carry receipt records the SHA-256
+//! digest of each PR diff for audit.
 //!
 //! ## Ejections
 //!
@@ -3729,7 +3728,7 @@ pub fn merge_only_carry(
     merge_only_carry_record(run_gh, repo, pr, from, to, &excluded, reviewed_base).map(|_| ())
 }
 
-/// What a merge-only carry checked, for the carry log.
+/// Proof and audit data for a successful merge-only carry.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct MergeCarry {
     /// Base merges between the approved head and the new one.
@@ -3740,9 +3739,9 @@ pub struct MergeCarry {
     pub new_base: String,
     /// Files the pull request changes.
     pub files: usize,
-    /// SHA-256 of the approved head's byte-exact PR diff against its merge base.
+    /// Audit digest (SHA-256) of the approved head's PR diff against its merge base.
     pub old_diff_sha256: String,
-    /// SHA-256 of the new head's byte-exact PR diff against its merge base.
+    /// Audit digest (SHA-256) of the new head's PR diff against its merge base.
     pub new_diff_sha256: String,
     #[serde(flatten)]
     proof: MergeProof,
