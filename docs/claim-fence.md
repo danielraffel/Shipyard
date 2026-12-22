@@ -13,10 +13,10 @@ pushes past it ([below](#a-repair-lanes-claim-gives-way-to-the-owner)).
 
 ## Off by default
 
-The fence runs only with `SHIPYARD_CLAIM_FENCE=on`; unset, or any other value,
-is off, and the fence reads nothing (except a repair lane's
-[hold-label check](#held-pull-requests)). This follows the default-off rollout rule
-in `docs/autonomy-contract.md`. Turn it on in this order:
+Ordinary pushes opt in with `SHIPYARD_CLAIM_FENCE=on`. Repair lanes always check
+live claims and [hold labels](#held-pull-requests), and refuse a push when either
+read fails. Other sessions read nothing when the switch is unset or off.
+Turn on the optional fence in this order:
 
 1. The lanes export `SHIPYARD_CLAIM_OWNER` set to the name they write in their
    own `repair-claim:` lines (fleet-pass posts `repair-claim: $SIGNER/$TAG`).
@@ -35,7 +35,8 @@ The refusal text names no switch.
 
 ## Held pull requests
 
-One check runs whether or not the switch is on. A repair lane never claims or
+Repair lanes check claims and hold labels whether or not the switch is on.
+A repair lane never claims or
 pushes a pull request that carries a fleet hold label: any label
 `excluded_admission_label` in `src/merge_steward.rs` matches, the same set that
 denies admission (`owner-decision`, `superseded`, `PARKED/<platform>`, and the
@@ -67,10 +68,9 @@ fleet-pass runs those passes as.
   - in Shipyard's `.githooks/pre-push`, `shipyard` is not on PATH, or `claim
     check-push` exits with anything but 0 or 1 (an older CLI, a usage error).
 
-  A deliberate hold is a hard hold under `docs/autonomy-contract.md`, not
-  claim coordination, so the fence's fail-open rule does not apply to it. The
-  cost is liveness only: while the shared App read budget is drained, the
-  repair and operator lanes push nothing.
+  Repair pushes fail closed on both claims and deliberate holds. While the
+  shared App read budget is drained, repair and operator lanes retain their
+  work and wait for an authoritative read.
 
 This is a convention check, not a boundary. It keys on the owner name the lane
 exports, so an unset `SHIPYARD_CLAIM_OWNER`, another signer, or `git push
@@ -187,9 +187,9 @@ no `ghapp` guard or server-side rule sees a push. The fence is a client-side
 coordination check, not a security boundary: every claim comment posts as the
 same App, so an owner is only a name.
 
-`shipyard pr` checks once and hands its push `SHIPYARD_CLAIM_FENCE_DONE=<head>`;
-the hook skips a push whose every ref pushes that exact head, so one push is not
-checked twice. It is internal to that hand-off.
+`shipyard pr` checks before starting the push. The repository's pre-push hook
+reads claims again, even when the local head has not changed. A remote claim
+can change while gates run. The old `SHIPYARD_CLAIM_FENCE_DONE` marker is ignored.
 
 ## Making a repository's hook run, in every worktree
 
@@ -261,7 +261,7 @@ GitHub unreadable within the deadline, a remote URL that is not GitHub
 (`claim-fence: <url> is not a GitHub remote; not checked`; an SSH host alias
 or a typo lands here), a
 `shipyard` that predates `claim check-push`, and no `shipyard` on PATH (the
-hook prints that one). With the fence off, all of them are silent.
+hook prints that one). With the optional fence off, ordinary pushes are silent. Repair pushes still read claims.
 
 ## How a claim is read
 
@@ -390,13 +390,10 @@ the claim as yours.
 The whole check has one 15-second deadline. Each read gets what is left of it;
 a failed read is retried once, two seconds later, if time remains. A `ghread`
 timeout is not retried through `ghapp`. Past the deadline, or after the retry
-fails, the fence prints `claim-fence: could not read claims (<reason>); pushing
-without the check` and lets the push go.
-
-This differs from the autonomy contract's A11 (fail closed before a mutation)
-on purpose: the fence guards coordination, not policy, `--no-verify` already
-bypasses it, and failing closed would block every repair push during a GitHub
-incident for no protection.
+fails, an ordinary push prints `claim-fence: could not read claims (<reason>);
+pushing without the check` and proceeds. A repair push refuses with
+`claim-fence: cannot verify live repair claims (<reason>); repair push refused`.
+The repair lane must retain its commit until GitHub can establish ownership.
 
 Reads go through `ghapp` for `danielraffel/*` and `ghread` elsewhere (`ghapp`
 when `ghread` is missing or does not serve the repository). A branch with no
@@ -441,6 +438,5 @@ stamper response carrying the marker.
 
 ## Rollback
 
-Unset `SHIPYARD_CLAIM_FENCE` (or set it to anything but `on`). Removing the
-hook line turns the fence off for a repository. Both are for the owner and
-incidents only.
+Unset `SHIPYARD_CLAIM_FENCE` to disable the optional fence for ordinary pushes.
+Repair lanes still require readable claims and hold labels.

@@ -7724,6 +7724,13 @@ and the SHA-256 digest of each PR diff for audit. A HOLD or excluded path
 prevents carry.
 `auto_merge.merge_carry` is enabled by default. A repository can set it to `false`.
 
+# Repair push ownership
+
+Repair and drain-operator lanes always check live claims before pushing, even
+with the optional claim fence off. Unreadable claims refuse a repair push.
+The pre-push hook reads again after the caller's preflight; an unchanged local
+head is not evidence that the remote claim stayed unchanged.
+
 # Durable lane intake
 
 Run `shipyard work submit-lane --lane /absolute/lane` after committing the clone
