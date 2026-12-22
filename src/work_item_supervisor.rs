@@ -60,6 +60,12 @@ pub(crate) struct WorkItem {
     pub(crate) schema: u32,
     pub(crate) id: String,
     pub(crate) repository: String,
+    #[serde(default)]
+    pub(crate) requester: Option<String>,
+    #[serde(default)]
+    pub(crate) acceptance: Option<String>,
+    #[serde(default)]
+    pub(crate) deadline: Option<DateTime<Utc>>,
     pub(crate) branch: String,
     pub(crate) head_sha: String,
     pub(crate) tree_sha: Option<String>,
@@ -145,6 +151,16 @@ impl From<io::Error> for WorkItemError {
 }
 
 /// Durable work-item records and their transition journal.
+#[derive(Debug)]
+pub(crate) struct WorkRequest<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) requester: &'a str,
+    pub(crate) repository: &'a str,
+    pub(crate) acceptance: &'a str,
+    pub(crate) next_action: &'a str,
+    pub(crate) deadline: DateTime<Utc>,
+}
+
 pub(crate) struct WorkItemStore {
     root: PathBuf,
     lease_seconds: i64,
@@ -230,6 +246,9 @@ impl WorkItemStore {
             schema: SCHEMA,
             id: id.to_owned(),
             repository: repository.to_owned(),
+            requester: None,
+            acceptance: None,
+            deadline: None,
             branch: branch.to_owned(),
             head_sha: head_sha.to_owned(),
             tree_sha: None,
@@ -252,6 +271,51 @@ impl WorkItemStore {
         };
         self.save(&item)?;
         Ok(item)
+    }
+
+    /// Record an owner request in the same durable store used by the supervisor.
+    pub(crate) fn add(
+        &self,
+        request: &WorkRequest<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<WorkItem, WorkItemError> {
+        let mut item = self.register(request.id, request.repository, "", "", now)?;
+        item.requester = Some(request.requester.to_owned());
+        item.acceptance = Some(request.acceptance.to_owned());
+        item.deadline = Some(request.deadline);
+        item.next_action = request.next_action.to_owned();
+        self.save(&item)?;
+        Ok(item)
+    }
+
+    /// Return open requests that have had no owner for at least thirty minutes.
+    pub(crate) fn ownerless(&self, now: DateTime<Utc>) -> Result<Vec<WorkItem>, WorkItemError> {
+        Ok(self
+            .list()?
+            .into_iter()
+            .filter(|item| {
+                !item.state.terminal()
+                    && item.owner.is_none()
+                    && (now - item.created_at).num_seconds() >= OWNERLESS_AGE
+            })
+            .collect())
+    }
+
+    pub(crate) fn complete(
+        &self,
+        id: &str,
+        owner: &str,
+        now: DateTime<Utc>,
+    ) -> Result<WorkItem, WorkItemError> {
+        let item = self
+            .load(id)?
+            .ok_or_else(|| WorkItemError::Invalid(format!("unknown item {id}")))?;
+        if item.owner.as_deref() != Some(owner) {
+            return Err(WorkItemError::Invalid(
+                "only the owner can complete an item".to_owned(),
+            ));
+        }
+        self.transition(id, WorkState::Succeeded, "completed", now)
     }
 
     pub(crate) fn claim(
@@ -971,6 +1035,61 @@ mod tests {
                 )
                 .expect("live owner")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn owner_request_round_trip_and_ownerless_check() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let now = Utc::now();
+        let store = WorkItemStore::new(temp.path());
+        let deadline = now + Duration::hours(2);
+        store
+            .add(
+                &WorkRequest {
+                    id: "owner-1",
+                    requester: "daniel",
+                    repository: "danielraffel/Shipyard",
+                    acceptance: "CLI lists the request",
+                    next_action: "route to a lane",
+                    deadline,
+                },
+                now - Duration::minutes(31),
+            )
+            .expect("add");
+        let item = store.load("owner-1").expect("load").expect("item");
+        assert_eq!(item.requester.as_deref(), Some("daniel"));
+        assert_eq!(item.acceptance.as_deref(), Some("CLI lists the request"));
+        assert_eq!(item.deadline, Some(deadline));
+        assert_eq!(store.ownerless(now).expect("check").len(), 1);
+        store.claim("owner-1", "lane-a", now).expect("claim");
+        assert!(store.ownerless(now).expect("check after claim").is_empty());
+        store.complete("owner-1", "lane-a", now).expect("done");
+        assert!(store.ownerless(now).expect("check after done").is_empty());
+    }
+
+    #[test]
+    fn ownerless_check_negative_control_keeps_recent_item_quiet() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let now = Utc::now();
+        WorkItemStore::new(temp.path())
+            .add(
+                &WorkRequest {
+                    id: "recent",
+                    requester: "daniel",
+                    repository: "repo",
+                    acceptance: "accept",
+                    next_action: "next",
+                    deadline: now + Duration::hours(1),
+                },
+                now - Duration::minutes(29),
+            )
+            .expect("add");
+        assert!(
+            WorkItemStore::new(temp.path())
+                .ownerless(now)
+                .expect("check")
+                .is_empty()
         );
     }
 }

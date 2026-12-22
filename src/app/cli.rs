@@ -230,6 +230,12 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: WorkSuperviseCommand,
     },
+    /// Capture and update owner-request work items.
+    Work {
+        /// Work-item subcommand.
+        #[command(subcommand)]
+        command: WorkCommand,
+    },
     /// Show queue, active runs, and recent results.
     Status,
     /// Show last-good-SHA evidence per target.
@@ -2953,6 +2959,56 @@ pub(crate) struct PrWatchDigestArgs {
 pub(crate) enum WorkSuperviseCommand {
     /// Read-only list of durable work items and their next actions.
     Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum WorkCommand {
+    /// Add an owner request to the durable supervisor store.
+    Add {
+        /// Stable work-item identifier.
+        id: String,
+        /// Owner who made the request.
+        #[arg(long)]
+        requester: String,
+        /// Repository associated with the request.
+        #[arg(long)]
+        repo: String,
+        /// Acceptance condition for completion.
+        #[arg(long)]
+        acceptance: String,
+        /// Next action for the live owner.
+        #[arg(long)]
+        next_action: String,
+        /// RFC3339 deadline.
+        #[arg(long, value_parser = parse_work_deadline)]
+        deadline: chrono::DateTime<chrono::Utc>,
+    },
+    /// List all durable owner requests.
+    List,
+    /// Claim an owner request for a live lane or agent.
+    Claim {
+        /// Stable work-item identifier.
+        id: String,
+        /// Live owner identity.
+        #[arg(long)]
+        owner: String,
+    },
+    /// Mark an owned request complete.
+    Done {
+        /// Stable work-item identifier.
+        id: String,
+        /// Live owner identity.
+        #[arg(long)]
+        owner: String,
+    },
+    /// Flag open requests that have been ownerless for thirty minutes.
+    Check,
+}
+
+fn parse_work_deadline(value: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|value| value.with_timezone(&chrono::Utc))
+        .map_err(|error| format!("invalid RFC3339 deadline: {error}"))
 }
 
 #[derive(Debug, Subcommand)]
