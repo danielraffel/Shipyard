@@ -270,6 +270,16 @@ pub(super) fn relay_command<W: Write>(
     };
     let ready_hook: Option<&ReadyAdmission<'_>> =
         (admit_ready != AdmitReady::Off).then_some(&ready);
+    let sentinel_actions = GitHubActions::from_loaded_config(cwd, &config);
+    let sentinel_gh = |gh_args: &[String]| {
+        let output = sentinel_actions
+            .run_gh_with_timeout_output(gh_args, GITHUB_TIMEOUT)
+            .map_err(|error| error.to_string())?;
+        if !output.success() {
+            return Err(output.command_error(gh_args).to_string());
+        }
+        Ok(String::from_utf8_lossy(output.stdout()).into_owned())
+    };
     let mut passes = 0_u64;
     let mut unhealthy;
     loop {
@@ -331,6 +341,7 @@ pub(super) fn relay_command<W: Write>(
                 &here,
                 &mut state,
                 &mut log,
+                Some(&sentinel_gh),
             );
         }
         crate::durable_file::replace_json(&state_path, &state, true).map_err(io_failure)?;

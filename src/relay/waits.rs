@@ -39,6 +39,8 @@ pub(crate) struct Wait {
     repo: String,
     target: Target,
     surface: String,
+    #[serde(default)]
+    host: Option<String>,
     resume: String,
     budget_hours: u32,
     pub(crate) created: DateTime<Utc>,
@@ -96,6 +98,7 @@ impl Wait {
             repo: repo.to_ascii_lowercase(),
             target,
             surface,
+            host: None,
             resume,
             budget_hours,
             created: Utc::now(),
@@ -211,6 +214,45 @@ pub(crate) fn reserve_stall(
     })
 }
 
+pub(crate) fn record_check_wait(
+    dir: &Path,
+    repo: &str,
+    pr: u32,
+    surface: &str,
+    resume: &str,
+) -> Result<bool, String> {
+    edit(dir, |registry| {
+        if registry.waits.values().any(|wait| {
+            !wait.closed
+                && wait.repo == repo
+                && wait.surface == surface.rsplit_once('/').map_or(surface, |(_, value)| value)
+                && wait.host.as_deref() == surface.rsplit_once('/').map(|(host, _)| host)
+                && wait.target == Target::Pr(pr, PrState::Actionable)
+        }) {
+            return Ok(false);
+        }
+        let id = registry
+            .next
+            .checked_add(1)
+            .ok_or("wait ID space exhausted")?;
+        registry.next = id;
+        let mut wait = Wait::new(
+            &format!("{repo}#{pr}"),
+            "pr",
+            Some(PrState::Actionable),
+            surface
+                .rsplit_once('/')
+                .map_or(surface, |(_, value)| value)
+                .to_owned(),
+            resume.to_owned(),
+            24,
+        )?;
+        wait.host = surface.rsplit_once('/').map(|(host, _)| host.to_owned());
+        registry.waits.insert(id, wait);
+        Ok(true)
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Watch {
     waits: BTreeMap<u64, Wait>,
@@ -293,7 +335,7 @@ impl Watch {
             }
             if let Some(outcome) = self.outcomes.get(&id).copied() {
                 let target = Address {
-                    host: input.local_host.to_owned(),
+                    host: wait.host.as_deref().unwrap_or(input.local_host).to_owned(),
                     surface: wait.surface,
                     socket: None,
                 };

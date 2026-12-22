@@ -66,9 +66,19 @@ pub(super) fn run(
             }
         }
         Command::Agent {
-            command: AgentCommand::Register { surface, goal },
+            command:
+                AgentCommand::Register {
+                    surface,
+                    goal,
+                    host,
+                },
         } => {
             waits::validate_surface(&surface).map_err(invalid)?;
+            if let Some(host) = &host {
+                crate::owner_registry::safe_value(host)
+                    .then_some(())
+                    .ok_or_else(|| invalid("host must be a safe fleet host name".into()))?;
+            }
             if goal.trim().is_empty() {
                 return Err(invalid("goal must not be empty".into()));
             }
@@ -78,9 +88,13 @@ pub(super) fn run(
             let agent = Agent {
                 goal,
                 socket,
+                host: host.clone(),
                 notified: None,
             };
-            waits::set_agent(dir, surface.clone(), agent).map_err(storage)?;
+            let key = host
+                .as_deref()
+                .map_or_else(|| surface.clone(), |host| format!("{host}/{surface}"));
+            waits::set_agent(dir, key, agent).map_err(storage)?;
             writeln!(stdout, "{}", json!({"surface":surface}))
                 .map_err(|e| storage(e.to_string()))?;
         }

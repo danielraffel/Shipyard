@@ -247,6 +247,12 @@ pub(crate) fn probe_args(socket: &str, surface: &str) -> Vec<String> {
     screen_args(socket, surface, "1")
 }
 
+pub(crate) fn tree_args(socket: &str) -> Vec<String> {
+    let mut args = socket_args(socket);
+    args.push("tree".to_owned());
+    args
+}
+
 pub(super) fn screen_args(socket: &str, surface: &str, lines: &str) -> Vec<String> {
     let mut args = socket_args(socket);
     args.extend(
