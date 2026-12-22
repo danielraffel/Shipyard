@@ -105,6 +105,7 @@ fn stalled_surfaces(tree: &str) -> Vec<String> {
 enum PrDisposition {
     Finished,
     Pending,
+    NeedsRepair,
     Unknown,
 }
 
@@ -122,13 +123,6 @@ fn pr_disposition(raw: &str) -> PrDisposition {
     };
     if value.get("mergedAt").is_some_and(|v| !v.is_null())
         || value.get("merged").and_then(Value::as_bool) == Some(true)
-    {
-        return PrDisposition::Finished;
-    }
-    if value
-        .get("reviewDecision")
-        .and_then(Value::as_str)
-        .is_some_and(|v| v.eq_ignore_ascii_case("approved"))
     {
         return PrDisposition::Finished;
     }
@@ -152,6 +146,14 @@ fn pr_disposition(raw: &str) -> PrDisposition {
         })
     {
         return PrDisposition::Finished;
+    }
+    if checks.iter().any(|check| {
+        check
+            .get("conclusion")
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s, "FAILURE" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED"))
+    }) {
+        return PrDisposition::NeedsRepair;
     }
     PrDisposition::Unknown
 }
@@ -346,6 +348,13 @@ fn classifies_untracked_blockers_in_the_last_turn() {
     assert_eq!(
         pr_disposition(r#"{"statusCheckRollup":[{"status":"IN_PROGRESS"}]}"#),
         PrDisposition::Pending
+    );
+    assert_eq!(
+        pr_disposition(
+            r#"{"reviewDecision":"APPROVED","statusCheckRollup":[{"status":"COMPLETED","conclusion":"FAILURE"}]}"#
+        ),
+        PrDisposition::NeedsRepair,
+        "an approved review does not make a red required check finished"
     );
 }
 
