@@ -2963,6 +2963,12 @@ pub(crate) enum WorkSuperviseCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum WorkCommand {
+    /// Retain a committed lane result for host gates and publication.
+    SubmitLane {
+        /// Directory containing lane-result.json and its repo clone.
+        #[arg(long)]
+        lane: PathBuf,
+    },
     /// Add an owner request to the durable supervisor store.
     Add {
         /// Stable work-item identifier.
@@ -5366,6 +5372,21 @@ mod tests {
         AuthCommand, Cli, Command, DependencyCommand, PulpDependencyCommand, QueueHoldCommand,
         RunnerCommand, WaitCommand,
     };
+
+    #[test]
+    fn work_submit_lane_accepts_an_explicit_directory() {
+        assert!(
+            Cli::try_parse_from([
+                "shipyard",
+                "work",
+                "submit-lane",
+                "--lane",
+                "/tmp/example-lane",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["shipyard", "work", "submit-lane"]).is_err());
+    }
 
     #[test]
     fn gate_admission_cli_parses_named_options() {

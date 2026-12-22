@@ -47,6 +47,13 @@ pub(super) fn work_command<W: Write>(
 ) -> Result<ExitCode, CliFailure> {
     let store = WorkItemStore::new(state_dir);
     match command {
+        WorkCommand::SubmitLane { lane } => {
+            let item = store
+                .submit_lane(&lane, chrono::Utc::now())
+                .map_err(|error| CliFailure::new(1, error.to_string()))?;
+            write_item(stdout, json, &item)?;
+            Ok(ExitCode::SUCCESS)
+        }
         WorkCommand::Add {
             id,
             requester,

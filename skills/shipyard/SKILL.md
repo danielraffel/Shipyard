@@ -7722,3 +7722,16 @@ Repair and drain-operator lanes always check live claims before pushing, even
 with the optional claim fence off. Unreadable claims refuse a repair push.
 The pre-push hook reads again after the caller's preflight; an unchanged local
 head is not evidence that the remote claim stayed unchanged.
+
+# Durable lane intake
+
+Run `shipyard work submit-lane --lane /absolute/lane` after committing the clone
+in that directory. Intake validates `lane-result.json`, stores the exact head,
+tree, base and PR body, and retains the commit under a local pending ref.
+`shipyard work list --json` shows the durable record. Retrying the same input
+returns the same record; conflicting metadata is refused.
+
+Lane custody has no expiring agent lease. Generic claim and completion commands
+cannot release it. Intake does not run gates, push, open a PR, or establish a
+remote repair claim. The existing host finisher remains required for publication.
+The recorded gate command is untrusted metadata and must not be executed as policy.
