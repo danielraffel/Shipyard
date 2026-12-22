@@ -562,8 +562,9 @@ pub fn read_all_pages(reader: &dyn GithubReader, path: &str) -> Result<Vec<Value
     )))
 }
 
-/// The first-evaluation sweep: every open, non-draft PR, and whether its head
-/// already carries a `review-verdict` status or Actions check run.
+/// The first-evaluation sweep: every open, non-draft PR. Existing verdicts are
+/// deliberately ignored because onboarding changes the pinned trigger and
+/// every head needs a fresh evaluation under that pin.
 ///
 /// The status is read because a comment-triggered or review-triggered run posts
 /// the status on the head while its own check run lands on the default branch.
@@ -630,7 +631,7 @@ pub fn sweep_rows(
             number,
             head,
             trigger: if existing {
-                "skip-existing"
+                "pull_request_target-refresh"
             } else {
                 "pull_request_target"
             }
