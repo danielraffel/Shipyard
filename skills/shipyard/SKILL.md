@@ -7557,6 +7557,9 @@ procedure](../../docs/review-verdict-status.md#pin-the-review-trigger).
 
 `shipyard governance onboard --repo OWNER/NAME` prints a read-only plan and
 exits 9 if a GitHub read fails.
+An absent contents file is accepted when `ghapp` returns GitHub's exact
+not-found response; credential failures and other unreadable responses still
+stop the plan.
 
 Add `--apply --through preflight` to check an owned fleet repo before writing.
 Apply uses `ghapp`, also checks `ghread` access for Generous-Corp, and takes the

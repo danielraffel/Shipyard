@@ -178,6 +178,7 @@ impl GovernanceGh {
                 .any(|line| line == "gh: Branch not protected (HTTP 404)")
         } else {
             crate::head_approval::is_clean_not_found(&detail)
+                || (path.contains("/contents/") && ghapp_json_not_found(&detail))
         };
         if missing {
             return Ok(None);
@@ -191,6 +192,27 @@ impl GovernanceGh {
             }
         ))
     }
+}
+
+// ghapp may concatenate GitHub's JSON response and gh's diagnostic on stderr.
+// Accept only the exact GitHub not-found shape, with no additional diagnostics.
+fn ghapp_json_not_found(detail: &str) -> bool {
+    let Some(json) = detail.strip_suffix("gh: Not Found (HTTP 404)") else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json.trim()) else {
+        return false;
+    };
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object
+        .keys()
+        .all(|key| matches!(key.as_str(), "message" | "documentation_url" | "status"))
+        && object.get("message").and_then(|v| v.as_str()) == Some("Not Found")
+        && object.get("status").and_then(|v| v.as_str()) == Some("404")
+        && object.get("documentation_url").and_then(|v| v.as_str())
+            == Some("https://docs.github.com/rest/repos/contents#get-repository-content")
 }
 
 /// A field-level drift status for one branch-protection knob.
@@ -1054,6 +1076,28 @@ mod tests {
     use toml::Table;
 
     use super::{api_payload_from_rules, glob_matches, resolve_branch_rules};
+
+    #[test]
+    fn ghapp_json_404_requires_exact_not_found_and_no_extra_diagnostics() {
+        let body = r#"{"message":"Not Found","documentation_url":"https://docs.github.com/rest/repos/contents#get-repository-content","status":"404"}"#;
+        assert!(super::ghapp_json_not_found(&format!(
+            "{body}gh: Not Found (HTTP 404)"
+        )));
+        assert!(!super::ghapp_json_not_found(&format!(
+            "token failure {body}gh: Not Found (HTTP 404)"
+        )));
+        assert!(!super::ghapp_json_not_found(&format!(
+            "{body}gh: Bad credentials (HTTP 404)"
+        )));
+        assert!(!super::ghapp_json_not_found(&format!(
+            "{}gh: Not Found (HTTP 404)",
+            body.replace("Not Found", "Bad credentials")
+        )));
+        assert!(!super::ghapp_json_not_found(&format!(
+            "{}gh: Not Found (HTTP 404)",
+            body.replace("\"404\"", "\"403\"")
+        )));
+    }
 
     fn table(contents: &str) -> Table {
         contents.parse::<Table>().expect("toml")
