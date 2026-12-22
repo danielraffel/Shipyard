@@ -121,12 +121,15 @@ jobs:
       - name: Post review-verdict
         env:
           GH_TOKEN: ${{ github.token }}
+          REVIEW_VERDICT_TRIGGER_BLOB: @TRIGGER_BLOB@
         run: '"${{ steps.python.outputs.python-path }}" scripts/review_verdict_status.py'
 "#;
 
 /// The rendered permission-less trigger workflow.
 pub const REVIEW_VERDICT_TRIGGER: &str =
     include_str!("../.github/workflows/review-verdict-trigger.yml");
+/// Git blob of the reviewed trigger rendered above.
+pub const REVIEW_VERDICT_TRIGGER_BLOB: &str = "0be8accb45ca427051650a6a77312ab79c602b27";
 
 /// Why a plan stopped.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -308,6 +311,7 @@ pub fn render_review_verdict(pin: &ShipyardPin) -> String {
     REVIEW_VERDICT_TEMPLATE
         .replace("@VERSION@", &pin.version)
         .replace("@COMMIT@", &pin.commit)
+        .replace("@TRIGGER_BLOB@", REVIEW_VERDICT_TRIGGER_BLOB)
 }
 
 /// Render `.shipyard/config.toml`: `existing` with only [`AUTO_MERGE_KEYS`]
@@ -558,8 +562,9 @@ pub fn read_all_pages(reader: &dyn GithubReader, path: &str) -> Result<Vec<Value
     )))
 }
 
-/// The first-evaluation sweep: every open, non-draft PR, and whether its head
-/// already carries a `review-verdict` status or Actions check run.
+/// The first-evaluation sweep: every open, non-draft PR. Existing verdicts are
+/// deliberately ignored because onboarding changes the pinned trigger and
+/// every head needs a fresh evaluation under that pin.
 ///
 /// The status is read because a comment-triggered or review-triggered run posts
 /// the status on the head while its own check run lands on the default branch.
@@ -626,7 +631,7 @@ pub fn sweep_rows(
             number,
             head,
             trigger: if existing {
-                "skip-existing"
+                "pull_request_target-refresh"
             } else {
                 "pull_request_target"
             }
