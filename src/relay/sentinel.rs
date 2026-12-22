@@ -377,13 +377,18 @@ fn finished_checks_produce_notice_disposition_and_pending_checks_record_wait_dis
     );
 }
 
+#[cfg(test)]
+type SentinelCall = (String, Vec<String>, Option<String>);
+
+#[cfg(test)]
 #[derive(Default)]
 struct SentinelRunner {
-    calls: std::cell::RefCell<Vec<(String, Vec<String>, Option<String>)>>,
+    calls: std::cell::RefCell<Vec<SentinelCall>>,
     tree: std::collections::BTreeMap<String, (bool, String)>,
     screen: std::collections::BTreeMap<String, String>,
 }
 
+#[cfg(test)]
 impl CmuxRunner for SentinelRunner {
     fn run(
         &self,
@@ -423,8 +428,10 @@ impl CmuxRunner for SentinelRunner {
 #[test]
 fn pass_discovers_and_notifies_a_stalled_surface_on_its_fleet_host() {
     let dir = tempfile::tempdir().expect("temp");
-    let mut config = RelayConfig::default();
-    config.sockets = vec![String::new()];
+    let mut config = RelayConfig {
+        sockets: vec![String::new()],
+        ..RelayConfig::default()
+    };
     config.hosts.insert(
         "m5".to_owned(),
         super::config::HostRoute {
@@ -473,8 +480,10 @@ fn pass_discovers_and_notifies_a_stalled_surface_on_its_fleet_host() {
 #[test]
 fn successful_tree_read_clears_a_previous_unreachable_host() {
     let dir = tempfile::tempdir().expect("temp");
-    let mut config = RelayConfig::default();
-    config.sockets = vec![String::new()];
+    let config = RelayConfig {
+        sockets: vec![String::new()],
+        ..RelayConfig::default()
+    };
     let runner = SentinelRunner {
         tree: [("m3".to_owned(), (true, String::new()))]
             .into_iter()
