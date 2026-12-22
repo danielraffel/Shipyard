@@ -7576,6 +7576,10 @@ procedure](../../docs/review-verdict-status.md#pin-the-review-trigger).
 
 ### `governance onboard`
 
+On an unprotected bootstrap branch, the expected GitHub `Branch not protected`
+404 response is treated as an absent check configuration; other 404 and
+credential responses remain errors.
+
 The rendered review-verdict workflow includes the reviewed trigger blob
 identifier so a generated onboarding PR cannot silently drop trigger-integrity
 protection.

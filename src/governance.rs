@@ -176,6 +176,7 @@ impl GovernanceGh {
             detail
                 .lines()
                 .any(|line| line == "gh: Branch not protected (HTTP 404)")
+                || ghapp_branch_not_protected(&detail)
         } else {
             crate::head_approval::is_clean_not_found(&detail)
                 || (path.contains("/contents/") && ghapp_json_not_found(&detail))
@@ -192,6 +193,28 @@ impl GovernanceGh {
             }
         ))
     }
+}
+
+// ghapp may concatenate GitHub's JSON 404 with gh's branch-protection
+// diagnostic. Accept only that exact expected bootstrap response.
+fn ghapp_branch_not_protected(detail: &str) -> bool {
+    let Some(json) = detail.strip_suffix("gh: Branch not protected (HTTP 404)") else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json.trim()) else {
+        return false;
+    };
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object.get("message").and_then(|v| v.as_str()) == Some("Branch not protected")
+        && object
+            .get("status")
+            .is_some_and(|v| v.as_i64() == Some(404) || v.as_str() == Some("404"))
+        && object
+            .get("documentation_url")
+            .and_then(|v| v.as_str())
+            .is_some_and(|url| url.contains("branch-protection"))
 }
 
 // ghapp may concatenate GitHub's JSON response and gh's diagnostic on stderr.
@@ -1096,6 +1119,21 @@ mod tests {
         assert!(!super::ghapp_json_not_found(&format!(
             "{}gh: Not Found (HTTP 404)",
             body.replace("\"404\"", "\"403\"")
+        )));
+    }
+
+    #[test]
+    fn ghapp_branch_protection_404_requires_exact_bootstrap_response() {
+        let body = r#"{"message":"Branch not protected","documentation_url":"https://docs.github.com/rest/branches/branch-protection#get-status-checks-protection","status":"404"}"#;
+        assert!(super::ghapp_branch_not_protected(&format!(
+            "{body}gh: Branch not protected (HTTP 404)"
+        )));
+        assert!(!super::ghapp_branch_not_protected(&format!(
+            "token failure {body}gh: Branch not protected (HTTP 404)"
+        )));
+        assert!(!super::ghapp_branch_not_protected(&format!(
+            "{}gh: Branch not protected (HTTP 404)",
+            body.replace("Branch not protected", "Bad credentials")
         )));
     }
 
