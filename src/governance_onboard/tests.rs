@@ -192,6 +192,8 @@ fn the_rendered_workflow_runs_the_pinned_shipyard_commit() {
     assert!(!rendered.contains("DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}"));
     assert!(!rendered.contains("@COMMIT@") && !rendered.contains("@VERSION@"));
     assert!(!rendered.contains("workflow_dispatch"));
+    assert!(rendered.contains("REVIEW_VERDICT_TRIGGER_BLOB: 0be8accb45ca427051650a6a77312ab79c602b27"));
+    assert!(!rendered.contains("@TRIGGER_BLOB@"));
 }
 
 #[test]
