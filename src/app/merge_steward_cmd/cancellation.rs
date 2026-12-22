@@ -134,6 +134,31 @@ pub(super) fn apply_repo_plan(
     mutation_control: Option<&MutationControl>,
     global_dir: Option<&Path>,
 ) -> (RepoReport, bool, usize) {
+    apply_repo_plan_with_review(
+        actions,
+        args,
+        observation,
+        ledger_path,
+        ledger,
+        remaining_preemptions,
+        mutation_control,
+        global_dir,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(super) fn apply_repo_plan_with_review(
+    actions: &GitHubActions,
+    args: &StewardCommandArgs,
+    observation: &RepoObservation,
+    ledger_path: &Path,
+    ledger: &mut StewardLedger,
+    remaining_preemptions: usize,
+    mutation_control: Option<&MutationControl>,
+    global_dir: Option<&Path>,
+    inspect_optional_review: bool,
+) -> (RepoReport, bool, usize) {
     let mut observation_owned = observation.clone();
     if args.apply
         && let Some(control) = mutation_control
@@ -373,7 +398,7 @@ pub(super) fn apply_repo_plan(
         ));
     }
     mark_phase(actions, "pr_plans");
-    let (mut reports, pr_mutation_failed, listing) = apply_pr_plans_with_poison(
+    let (mut reports, pr_mutation_failed, listing) = apply_pr_plans_with_review(
         actions,
         args,
         observation,
@@ -384,6 +409,7 @@ pub(super) fn apply_repo_plan(
         base_poison.as_ref(),
         Some(&stall_pass),
         Some(&solo_gate),
+        inspect_optional_review,
     );
     for report in &reports {
         if report.mutation.as_deref().is_some_and(|mutation| {
@@ -1099,7 +1125,8 @@ pub(super) fn apply_pr_plans_with_listing(
 
 /// [`apply_pr_plans_with_listing`] under this pass's merge-group reading
 /// ([`super::base_poison`]).
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_pr_plans_with_poison(
     actions: &GitHubActions,
     args: &StewardCommandArgs,
@@ -1111,6 +1138,39 @@ pub(super) fn apply_pr_plans_with_poison(
     base_poison: Option<&super::base_poison::RepoPoison>,
     merge_group_stall: Option<&super::merge_group_stall::StallPass>,
     solo_entry: Option<&super::solo_entry::Gate>,
+) -> (
+    Vec<PrReport>,
+    bool,
+    Option<Vec<super::carried_commits::OpenPr>>,
+) {
+    apply_pr_plans_with_review(
+        actions,
+        args,
+        observation,
+        policy,
+        ledger_path,
+        ledger,
+        mutation_control,
+        base_poison,
+        merge_group_stall,
+        solo_entry,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn apply_pr_plans_with_review(
+    actions: &GitHubActions,
+    args: &StewardCommandArgs,
+    observation: &RepoObservation,
+    policy: &StewardPolicy,
+    ledger_path: &Path,
+    ledger: &mut StewardLedger,
+    mutation_control: Option<&MutationControl>,
+    base_poison: Option<&super::base_poison::RepoPoison>,
+    merge_group_stall: Option<&super::merge_group_stall::StallPass>,
+    solo_entry: Option<&super::solo_entry::Gate>,
+    inspect_optional_review: bool,
 ) -> (
     Vec<PrReport>,
     bool,
@@ -1568,6 +1628,7 @@ pub(super) fn apply_pr_plans_with_poison(
         ledger,
         &approval_blockers,
         true,
+        inspect_optional_review,
         &mut reports,
         &commit_dates,
     );
