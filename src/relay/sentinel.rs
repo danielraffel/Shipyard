@@ -89,16 +89,25 @@ fn last_turn(screen: &str) -> Option<String> {
     None
 }
 
-fn stalled_surfaces(tree: &str) -> Vec<String> {
+fn tree_surfaces(tree: &str) -> Vec<String> {
     static SURFACE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"surface[:= ]([A-Za-z0-9_-]+)").unwrap());
     tree.lines()
-        .filter(|line| {
-            let lower = line.to_ascii_lowercase();
-            lower.contains("goal stalled") || lower.contains("goal is blocked")
-        })
         .filter_map(|line| SURFACE.captures(line).map(|capture| capture[1].to_owned()))
         .collect()
+}
+
+fn screen_is_stalled(screen: &str) -> bool {
+    let tail = screen
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .rev()
+        .take(5);
+    tail.clone().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        (lower.contains("goal stalled") || lower.contains("goal is blocked"))
+            && lower.contains("/goal resume")
+    }) || last_turn(screen).is_some_and(|turn| classify(&turn).is_some())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,12 +118,17 @@ enum PrDisposition {
     Unknown,
 }
 
-fn pr_reference(turn: &str) -> Option<(String, u32)> {
+fn pr_reference(turn: &str, configured_repos: &[String]) -> Option<(String, u32)> {
     static PR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)\b").unwrap()
     });
-    let found = PR.captures(turn)?;
-    Some((found[1].to_owned(), found[2].parse().ok()?))
+    static NUMBERED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bPR\s+#?([1-9][0-9]*)\b").unwrap());
+    if let Some(found) = PR.captures(turn) {
+        return Some((found[1].to_owned(), found[2].parse().ok()?));
+    }
+    let number = NUMBERED.captures(turn)?.get(1)?.as_str().parse().ok()?;
+    (configured_repos.len() == 1).then(|| (configured_repos[0].clone(), number))
 }
 
 fn pr_disposition(raw: &str) -> PrDisposition {
@@ -187,18 +201,30 @@ pub(crate) fn pass(
     let deadline = Instant::now() + Duration::from_secs(5);
 
     for fleet_host in hosts {
+        // Give every configured host its own slice. A slow SSH route must not
+        // consume the pass budget before another host gets a screen read.
+        let host_deadline = (Instant::now() + Duration::from_secs(1)).min(deadline);
         let route = config.route(&fleet_host, host);
         let mut attempted_tree_read = false;
         let mut tree_ok = false;
         for socket in &config.sockets {
-            if Instant::now() >= deadline {
+            if Instant::now() >= host_deadline {
                 break;
             }
             attempted_tree_read = true;
-            let result = runner.run(&route, &tree_args(socket), None, Some(deadline));
+            let result = runner.run(&route, &tree_args(socket), None, Some(host_deadline));
             if result.ok {
                 tree_ok = true;
-                for surface in stalled_surfaces(&result.output) {
+                for surface in tree_surfaces(&result.output).into_iter().take(8) {
+                    let screen = runner.run(
+                        &route,
+                        &screen_args(socket, &surface, "12"),
+                        None,
+                        Some(host_deadline),
+                    );
+                    if !screen.ok || !screen_is_stalled(&screen.output) {
+                        continue;
+                    }
                     let key = register_key(&fleet_host, &surface);
                     if let Entry::Vacant(entry) = agents.entry(key) {
                         let agent = Agent {
@@ -263,7 +289,7 @@ pub(crate) fn pass(
         else {
             continue;
         };
-        if let (Some(gh), Some((repo, pr))) = (gh, pr_reference(&turn)) {
+        if let (Some(gh), Some((repo, pr))) = (gh, pr_reference(&turn, &config.repos)) {
             let args = [
                 "pr",
                 "view",
@@ -360,14 +386,48 @@ fn classifies_untracked_blockers_in_the_last_turn() {
 
 #[test]
 fn remote_tree_discovery_finds_stalled_surface() {
-    let tree = "m5 / surface:1000250002 — Goal stalled waiting on checks";
-    assert_eq!(stalled_surfaces(tree), vec!["1000250002"]);
+    let tree = "m5 / surface:1000250002 — forge agent";
+    assert_eq!(tree_surfaces(tree), vec!["1000250002"]);
 }
 
 #[test]
 fn local_only_scan_has_no_remote_surface() {
     let local_tree = "m3 / surface:1000000001 — working";
-    assert!(stalled_surfaces(local_tree).is_empty());
+    assert_eq!(tree_surfaces(local_tree), vec!["1000000001"]);
+    assert!(!screen_is_stalled("old output: Goal stalled\n› working"));
+}
+
+#[test]
+fn current_screen_status_is_stalled_but_old_scrollback_is_not() {
+    assert!(screen_is_stalled("working\nGoal stalled (/goal resume)"));
+    assert!(!screen_is_stalled(
+        "Goal stalled hours ago\n\n\n\n\nCurrent status: running"
+    ));
+}
+
+#[test]
+fn pr_reference_resolves_numbered_pr_only_with_one_configured_repository() {
+    assert_eq!(
+        pr_reference(
+            "blocked until PR 362 lands",
+            &["Generous-Corp/forge".to_owned()]
+        ),
+        Some(("Generous-Corp/forge".to_owned(), 362))
+    );
+    assert_eq!(
+        pr_reference(
+            "blocked until PR 362 lands",
+            &[
+                "Generous-Corp/forge".to_owned(),
+                "Generous-Corp/pulp".to_owned(),
+            ]
+        ),
+        None
+    );
+    assert_eq!(
+        pr_reference("blocked on Generous-Corp/forge#362", &[]),
+        Some(("Generous-Corp/forge".to_owned(), 362))
+    );
 }
 
 #[test]
@@ -454,17 +514,17 @@ fn pass_discovers_and_notifies_a_stalled_surface_on_its_fleet_host() {
             ("m3".to_owned(), (true, String::new())),
             (
                 "m5".to_owned(),
-                (
-                    true,
-                    "surface:S1 — Goal stalled waiting on checks".to_owned(),
-                ),
+                (true, "surface:S1 — forge agent".to_owned()),
             ),
         ]
         .into_iter()
         .collect(),
-        screen: [("S1".to_owned(), "• Blocked by a red check\n›".to_owned())]
-            .into_iter()
-            .collect(),
+        screen: [(
+            "S1".to_owned(),
+            "Goal stalled (/goal resume)\n• Blocked by a red check\n›".to_owned(),
+        )]
+        .into_iter()
+        .collect(),
         ..SentinelRunner::default()
     };
     let mut state = RelayState::default();

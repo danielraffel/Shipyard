@@ -7538,6 +7538,12 @@ store, require requester, repository, acceptance, owner, next action, and
 deadline fields, and retain the no-owner-after-30-minutes check when changing
 the intake surface.
 
+The relay stall sentinel identifies candidate surfaces from `cmux tree`, then
+reads each candidate's current `cmux read-screen` output before classifying a
+stall. Keep per-host read budgets bounded so a slow SSH route cannot starve
+other configured hosts, and resolve a bare `PR N` only when the surface has one
+configured repository.
+
 The steward's duplicate selector uses ID order for identified same-surface rows, timestamp groups for ID-less rows, and fail-closed cross-surface outcomes.
 
 The opt-in target tests in `src/app/ship_cmd/opt_in_target_tests.rs` assert the
