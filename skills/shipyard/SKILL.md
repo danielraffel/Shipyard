@@ -7715,3 +7715,16 @@ the blob or clean merge-tree proof passes. The carry receipt records both heads
 and the SHA-256 digest of each PR diff for audit. A HOLD or excluded path
 prevents carry.
 `auto_merge.merge_carry` is enabled by default. A repository can set it to `false`.
+
+# Durable lane intake
+
+Run `shipyard work submit-lane --lane /absolute/lane` after committing the clone
+in that directory. Intake validates `lane-result.json`, stores the exact head,
+tree, base and PR body, and retains the commit under a local pending ref.
+`shipyard work list --json` shows the durable record. Retrying the same input
+returns the same record; conflicting metadata is refused.
+
+Lane custody has no expiring agent lease. Generic claim and completion commands
+cannot release it. Intake does not run gates, push, open a PR, or establish a
+remote repair claim. The existing host finisher remains required for publication.
+The recorded gate command is untrusted metadata and must not be executed as policy.

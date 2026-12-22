@@ -13,7 +13,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
+
+pub(crate) mod lane;
 
 const SCHEMA: u32 = 1;
 const DEFAULT_LEASE_SECONDS: i64 = 60;
@@ -57,6 +60,8 @@ pub(crate) struct OutboxMessage {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct WorkItem {
+    #[serde(default)]
+    pub(crate) lane: Option<lane::LaneInput>,
     pub(crate) schema: u32,
     pub(crate) id: String,
     pub(crate) repository: String,
@@ -239,10 +244,22 @@ impl WorkItemStore {
         head_sha: &str,
         now: DateTime<Utc>,
     ) -> Result<WorkItem, WorkItemError> {
+        crate::writer_domain_lease::ensure_protected_dir_all(&self.root)?;
+        let _domain = crate::writer_domain_lease::acquire_for_protected_path(
+            &self.root.join("registration.lock"),
+        )?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.root.join("registration.lock"))?;
+        lock.lock_exclusive()?;
         if self.load(id)?.is_some() {
             return Err(WorkItemError::Invalid(format!("item {id} already exists")));
         }
         let item = WorkItem {
+            lane: None,
             schema: SCHEMA,
             id: id.to_owned(),
             repository: repository.to_owned(),
@@ -310,6 +327,11 @@ impl WorkItemStore {
         let item = self
             .load(id)?
             .ok_or_else(|| WorkItemError::Invalid(format!("unknown item {id}")))?;
+        if item.lane.is_some() {
+            return Err(WorkItemError::Invalid(
+                "lane custody requires a verified supervisor result".to_owned(),
+            ));
+        }
         if item.owner.as_deref() != Some(owner) {
             return Err(WorkItemError::Invalid(
                 "only the owner can complete an item".to_owned(),
@@ -327,6 +349,11 @@ impl WorkItemStore {
         let mut item = self
             .load(id)?
             .ok_or_else(|| WorkItemError::Invalid(format!("unknown item {id}")))?;
+        if item.lane.is_some() {
+            return Err(WorkItemError::Invalid(
+                "lane custody requires a verified supervisor result".to_owned(),
+            ));
+        }
         if item.state.terminal() {
             return Err(WorkItemError::Invalid("terminal item".to_owned()));
         }
@@ -361,6 +388,11 @@ impl WorkItemStore {
         let mut item = self
             .load(id)?
             .ok_or_else(|| WorkItemError::Invalid(format!("unknown item {id}")))?;
+        if item.lane.is_some() {
+            return Err(WorkItemError::Invalid(
+                "lane custody requires a verified supervisor result".to_owned(),
+            ));
+        }
         if item.state != WorkState::Claimed || item.owner.as_deref() != Some(owner) {
             return Err(WorkItemError::Invalid(
                 "only the claimant can start an item".to_owned(),
@@ -382,6 +414,11 @@ impl WorkItemStore {
         let mut item = self
             .load(id)?
             .ok_or_else(|| WorkItemError::Invalid(format!("unknown item {id}")))?;
+        if item.lane.is_some() {
+            return Err(WorkItemError::Invalid(
+                "lane custody requires a verified supervisor result".to_owned(),
+            ));
+        }
         if item.state != WorkState::Running || item.owner.as_deref() != Some(owner) {
             return Err(WorkItemError::Invalid(
                 "heartbeat is not owned by a running item".to_owned(),
@@ -407,6 +444,11 @@ impl WorkItemStore {
         let mut item = self
             .load(id)?
             .ok_or_else(|| WorkItemError::Invalid(format!("unknown item {id}")))?;
+        if item.lane.is_some() {
+            return Err(WorkItemError::Invalid(
+                "lane custody requires a verified supervisor result".to_owned(),
+            ));
+        }
         if item.state.terminal() {
             return Err(WorkItemError::Invalid("terminal item".to_owned()));
         }
@@ -447,6 +489,11 @@ impl WorkItemStore {
         let mut item = self
             .load(id)?
             .ok_or_else(|| WorkItemError::Invalid(format!("unknown item {id}")))?;
+        if item.lane.is_some() {
+            return Err(WorkItemError::Invalid(
+                "lane custody requires a verified supervisor result".to_owned(),
+            ));
+        }
         if item.state != WorkState::Running {
             return Err(WorkItemError::Invalid(
                 "only running items can be adopted".to_owned(),
