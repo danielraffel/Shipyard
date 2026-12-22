@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 const SCHEMA: u32 = 1;
 const DEFAULT_LEASE_SECONDS: i64 = 60;
 const MAX_DELIVERY_ATTEMPTS: u32 = 3;
+const RED_CHECK_AGE: i64 = 30 * 60;
+const UNREAD_MESSAGE_AGE: i64 = 15 * 60;
+const OWNERLESS_AGE: i64 = 30 * 60;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,6 +82,36 @@ pub(crate) struct WorkItem {
     pub(crate) last_error: Option<String>,
     pub(crate) outbox: Vec<OutboxMessage>,
     pub(crate) dead_letter_reason: Option<String>,
+    #[serde(default)]
+    pub(crate) kind: String,
+    #[serde(default)]
+    pub(crate) transcript_tail: Option<String>,
+    #[serde(default)]
+    pub(crate) unread_message: Option<String>,
+}
+
+/// Facts from one supervisor pass. Missing facts remain false, so adoption is
+/// fail closed when the provider did not supply a claim or lane snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RedCheckObservation {
+    pub(crate) repository: String,
+    pub(crate) branch: String,
+    pub(crate) head_sha: String,
+    pub(crate) check_name: String,
+    pub(crate) conclusion: String,
+    pub(crate) completed_at: DateTime<Utc>,
+    pub(crate) live_repair_claim: bool,
+    pub(crate) running_lane: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StalledSessionObservation {
+    pub(crate) session_id: String,
+    pub(crate) state: String,
+    pub(crate) idle: bool,
+    pub(crate) unread_message: Option<String>,
+    pub(crate) message_received_at: Option<DateTime<Utc>>,
+    pub(crate) transcript_tail: String,
 }
 
 #[derive(Debug)]
@@ -118,12 +151,6 @@ impl From<io::Error> for WorkItemError {
 }
 
 /// Durable work-item records and their transition journal.
-pub(crate) struct WorkItemStore {
-    root: PathBuf,
-    lease_seconds: i64,
-    max_delivery_attempts: u32,
-}
-
 #[derive(Debug)]
 pub(crate) struct WorkRequest<'a> {
     pub(crate) id: &'a str,
@@ -132,6 +159,12 @@ pub(crate) struct WorkRequest<'a> {
     pub(crate) acceptance: &'a str,
     pub(crate) next_action: &'a str,
     pub(crate) deadline: DateTime<Utc>,
+}
+
+pub(crate) struct WorkItemStore {
+    root: PathBuf,
+    lease_seconds: i64,
+    max_delivery_attempts: u32,
 }
 
 impl WorkItemStore {
@@ -232,6 +265,9 @@ impl WorkItemStore {
             last_error: None,
             outbox: Vec::new(),
             dead_letter_reason: None,
+            kind: "work".to_owned(),
+            transcript_tail: None,
+            unread_message: None,
         };
         self.save(&item)?;
         Ok(item)
@@ -260,7 +296,7 @@ impl WorkItemStore {
             .filter(|item| {
                 !item.state.terminal()
                     && item.owner.is_none()
-                    && (now - item.created_at).num_seconds() >= 30 * 60
+                    && (now - item.created_at).num_seconds() >= OWNERLESS_AGE
             })
             .collect())
     }
@@ -471,6 +507,164 @@ impl WorkItemStore {
             .collect())
     }
 
+    /// Adopt a required check only when the same head has been red long enough
+    /// and both ownership signals explicitly say the work is unclaimed.
+    pub(crate) fn adopt_red_check(
+        &self,
+        observation: &RedCheckObservation,
+        repair_owner: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<WorkItem>, WorkItemError> {
+        let old_enough = (now - observation.completed_at).num_seconds() >= RED_CHECK_AGE;
+        let red = matches!(
+            observation.conclusion.as_str(),
+            "failure" | "timed_out" | "cancelled" | "action_required"
+        );
+        if !old_enough
+            || !red
+            || observation.check_name == "review-verdict"
+            || observation.live_repair_claim
+            || observation.running_lane
+        {
+            return Ok(None);
+        }
+        let id = safe_id(&format!(
+            "red-check-{}-{}-{}",
+            observation.repository, observation.head_sha, observation.check_name
+        ));
+        if self.load(&id)?.is_some() {
+            return Ok(None);
+        }
+        let mut item = self.register(
+            &id,
+            &observation.repository,
+            &observation.branch,
+            &observation.head_sha,
+            now,
+        )?;
+        item.kind = "red-check-repair".to_owned();
+        item.next_action = format!(
+            "diagnose and repair required check {}",
+            observation.check_name
+        );
+        self.save(&item)?;
+        self.claim(&id, repair_owner, now)?;
+        Ok(Some(self.start(&id, repair_owner, now)?))
+    }
+
+    /// Move orphaned session work to a fresh runner. The old session is never
+    /// written to; its transcript and queued message are copied into the new
+    /// durable item for the runner's continuation preface.
+    pub(crate) fn reassign_stalled_session(
+        &self,
+        item_id: &str,
+        observation: &StalledSessionObservation,
+        fresh_owner: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<WorkItem>, WorkItemError> {
+        let goal_stalled = observation.state.eq_ignore_ascii_case("goal stalled");
+        let unread_old = observation
+            .message_received_at
+            .is_some_and(|received| (now - received).num_seconds() >= UNREAD_MESSAGE_AGE)
+            && observation.unread_message.is_some();
+        let idle_with_old_message = observation.idle && unread_old;
+        if !(goal_stalled || idle_with_old_message) {
+            return Ok(None);
+        }
+        let original = self
+            .load(item_id)?
+            .ok_or_else(|| WorkItemError::Invalid(format!("unknown item {item_id}")))?;
+        let fresh_id = safe_id(&format!(
+            "{}-reassigned-{}",
+            item_id, observation.session_id
+        ));
+        if self.load(&fresh_id)?.is_some() {
+            return Ok(None);
+        }
+        let mut fresh = self.register(
+            &fresh_id,
+            &original.repository,
+            &original.branch,
+            &original.head_sha,
+            now,
+        )?;
+        fresh.kind = "stalled-session-reassignment".to_owned();
+        fresh.transcript_tail = Some(observation.transcript_tail.clone());
+        fresh.unread_message = observation.unread_message.clone();
+        fresh.next_action = "resume reassigned work from transcript tail".to_owned();
+        self.save(&fresh)?;
+        self.claim(&fresh_id, fresh_owner, now)?;
+        let fresh = self.start(&fresh_id, fresh_owner, now)?;
+        let _ = self.transition(
+            item_id,
+            WorkState::Waiting,
+            &format!("reassigned to {fresh_id}"),
+            now,
+        )?;
+        Ok(Some(fresh))
+    }
+
+    /// Emit one deduplicated owner escalation after 30 minutes without a live
+    /// owner. A later SLO breach raises the level instead of repeating text.
+    pub(crate) fn escalate_ownerless(
+        &self,
+        id: &str,
+        now: DateTime<Utc>,
+        lead: &str,
+    ) -> Result<Option<OutboxMessage>, WorkItemError> {
+        let live_owner = self
+            .load(id)?
+            .ok_or_else(|| WorkItemError::Invalid(format!("unknown item {id}")))?
+            .owner
+            .is_some();
+        self.escalate_ownerless_with_liveness(id, live_owner, now, lead)
+    }
+
+    /// Reconcile an item with the owner-registry liveness result from the
+    /// current pass. The registry result is explicit so a stale owner cannot
+    /// suppress escalation.
+    pub(crate) fn escalate_ownerless_with_liveness(
+        &self,
+        id: &str,
+        live_owner: bool,
+        now: DateTime<Utc>,
+        lead: &str,
+    ) -> Result<Option<OutboxMessage>, WorkItemError> {
+        let mut item = self
+            .load(id)?
+            .ok_or_else(|| WorkItemError::Invalid(format!("unknown item {id}")))?;
+        if live_owner
+            || item.next_action.is_empty()
+            || (now - item.updated_at).num_seconds() < OWNERLESS_AGE
+        {
+            return Ok(None);
+        }
+        let level = item
+            .outbox
+            .iter()
+            .filter(|message| message.kind == "owner-escalation")
+            .count()
+            + 1;
+        let body = format!("owner escalation level {level} for work item {id} to {lead}");
+        if item.outbox.iter().any(|message| message.body == body) {
+            return Ok(None);
+        }
+        let message = OutboxMessage {
+            id: format!("{id}:owner-escalation:{level}"),
+            kind: "owner-escalation".to_owned(),
+            body,
+            transition: "ownerless-escalation".to_owned(),
+            attempts: 0,
+            delivered: false,
+            dead_letter: false,
+            last_error: None,
+        };
+        item.outbox.push(message.clone());
+        item.updated_at = now;
+        self.save(&item)?;
+        Ok(Some(message))
+    }
+
     pub(crate) fn deliver_outbox<F>(
         &self,
         id: &str,
@@ -529,6 +723,19 @@ fn git(worktree: &Path, args: &[&str]) -> Result<String, WorkItemError> {
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn safe_id(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || b"._-".contains(&byte) {
+                byte as char
+            } else {
+                '-'
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -673,6 +880,161 @@ mod tests {
         assert_eq!(
             store.load("item-3").expect("load").expect("item").state,
             WorkState::DeadLetter
+        );
+    }
+
+    #[test]
+    fn red_check_adoption_requires_age_and_no_live_claim_negative_control() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let now = Utc::now();
+        let store = WorkItemStore::new(temp.path());
+        let base = |live_repair_claim, running_lane| RedCheckObservation {
+            repository: "r".to_owned(),
+            branch: "lane".to_owned(),
+            head_sha: "abc".to_owned(),
+            check_name: "macos".to_owned(),
+            conclusion: "failure".to_owned(),
+            completed_at: now - Duration::minutes(31),
+            live_repair_claim,
+            running_lane,
+        };
+        assert!(
+            store
+                .adopt_red_check(&base(true, false), "repair", now)
+                .expect("claim")
+                .is_none()
+        );
+        let item = store
+            .adopt_red_check(&base(false, false), "repair", now)
+            .expect("adopt")
+            .expect("item");
+        assert_eq!(item.kind, "red-check-repair");
+        assert_eq!(item.owner.as_deref(), Some("repair"));
+    }
+
+    #[test]
+    fn stalled_session_reassigns_with_context_and_ignores_healthy_idle() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let now = Utc::now();
+        let store = WorkItemStore::new(temp.path());
+        store
+            .register("item", "r", "lane", "head", now)
+            .expect("register");
+        let healthy = StalledSessionObservation {
+            session_id: "s".to_owned(),
+            state: "running".to_owned(),
+            idle: true,
+            unread_message: None,
+            message_received_at: None,
+            transcript_tail: "tail".to_owned(),
+        };
+        assert!(
+            store
+                .reassign_stalled_session("item", &healthy, "fresh", now)
+                .expect("scan")
+                .is_none()
+        );
+        let stalled = StalledSessionObservation {
+            state: "Goal stalled".to_owned(),
+            unread_message: Some("answer".to_owned()),
+            ..healthy
+        };
+        let fresh = store
+            .reassign_stalled_session("item", &stalled, "fresh", now)
+            .expect("reassign")
+            .expect("fresh item");
+        assert_eq!(fresh.kind, "stalled-session-reassignment");
+        assert_eq!(fresh.transcript_tail.as_deref(), Some("tail"));
+        assert_eq!(fresh.unread_message.as_deref(), Some("answer"));
+        assert_eq!(
+            store.load("item").expect("load").expect("old").state,
+            WorkState::Waiting
+        );
+    }
+
+    #[test]
+    fn old_unread_message_reassigns_an_idle_session() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let now = Utc::now();
+        let store = WorkItemStore::new(temp.path());
+        store
+            .register("item", "r", "lane", "head", now)
+            .expect("register");
+        let mut observation = StalledSessionObservation {
+            session_id: "s".to_owned(),
+            state: "running".to_owned(),
+            idle: false,
+            unread_message: Some("answer".to_owned()),
+            message_received_at: Some(now - Duration::minutes(16)),
+            transcript_tail: "tail".to_owned(),
+        };
+        assert!(
+            store
+                .reassign_stalled_session("item", &observation, "fresh", now)
+                .expect("busy session")
+                .is_none()
+        );
+        observation.idle = true;
+        observation.message_received_at = Some(now - Duration::minutes(14));
+        assert!(
+            store
+                .reassign_stalled_session("item", &observation, "fresh", now)
+                .expect("recent message")
+                .is_none()
+        );
+        assert!(
+            store
+                .reassign_stalled_session("item", &observation, "fresh", now + Duration::minutes(2))
+                .expect("idle session with old message")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn ownerless_escalation_deduplicates_and_bumps_level() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let now = Utc::now();
+        let store = WorkItemStore::new(temp.path());
+        let mut item = store
+            .register("item", "r", "lane", "head", now - Duration::minutes(31))
+            .expect("register");
+        item.updated_at = now - Duration::minutes(31);
+        store.save(&item).expect("save");
+        assert_eq!(
+            store
+                .escalate_ownerless("item", now, "lead")
+                .expect("escalate")
+                .expect("message")
+                .body,
+            "owner escalation level 1 for work item item to lead"
+        );
+        assert!(
+            store
+                .escalate_ownerless("item", now, "lead")
+                .expect("dedupe")
+                .is_none()
+        );
+        let later = now + Duration::minutes(31);
+        let store = WorkItemStore::new(temp.path());
+        let next = store
+            .escalate_ownerless_with_liveness("item", false, later, "lead")
+            .expect("bump")
+            .expect("message");
+        assert_eq!(next.id, "item:owner-escalation:2");
+        assert_eq!(
+            next.body,
+            "owner escalation level 2 for work item item to lead"
+        );
+        assert!(
+            store
+                .escalate_ownerless_with_liveness(
+                    "item",
+                    true,
+                    later + Duration::minutes(31),
+                    "lead"
+                )
+                .expect("live owner")
+                .is_none()
         );
     }
 
