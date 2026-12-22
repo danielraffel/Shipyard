@@ -7706,3 +7706,12 @@ holding the owner-decision ask. Keep working on independent items. The send
 relay on the registering host checks dependencies in its configured repositories
 and sends resume or blocker guidance through cmux. It pages the configured
 repository lead when a wait exceeds its budget, which defaults to 24 hours.
+
+# Merge-only approval carry
+
+`head_approval` may carry an APPROVE verdict across a base merge when the reviewed
+head is an ancestor, the PR diffs have the same `git patch-id --stable`, and
+the blob or clean merge-tree proof passes. The carry receipt records both heads
+and the SHA-256 digest of each PR diff for audit. A HOLD or excluded path
+prevents carry.
+`auto_merge.merge_carry` is enabled by default. A repository can set it to `false`.
