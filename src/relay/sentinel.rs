@@ -186,11 +186,13 @@ pub(crate) fn pass(
 
     for fleet_host in hosts {
         let route = config.route(&fleet_host, host);
+        let mut attempted_tree_read = false;
         let mut tree_ok = false;
         for socket in &config.sockets {
             if Instant::now() >= deadline {
                 break;
             }
+            attempted_tree_read = true;
             let result = runner.run(&route, &tree_args(socket), None, Some(deadline));
             if result.ok {
                 tree_ok = true;
@@ -210,7 +212,9 @@ pub(crate) fn pass(
                 }
             }
         }
-        if !tree_ok && !state.sentinel_unreachable_hosts.contains(&fleet_host) {
+        if tree_ok {
+            state.sentinel_unreachable_hosts.remove(&fleet_host);
+        } else if attempted_tree_read && !state.sentinel_unreachable_hosts.contains(&fleet_host) {
             state.sentinel_unreachable_hosts.insert(fleet_host.clone());
             log.push(json!({"kind":"agent_host_unreachable","host":fleet_host}));
         }
@@ -307,15 +311,34 @@ pub(crate) fn pass(
 #[cfg(test)]
 #[test]
 fn classifies_untracked_blockers_in_the_last_turn() {
-    assert_eq!(
-        classify("M1 has capacity but no Forge checkout. The goal is blocked.").map(|x| x.0),
-        Some("dependency")
-    );
-    assert_eq!(
-        classify("Blocked on the merge queue. Registered wait-42."),
-        None
-    );
+    for (turn, kind) in [
+        (
+            "M1 has capacity but no Forge checkout. The goal is blocked.",
+            Some("dependency"),
+        ),
+        (
+            "Fleet enrollment and release publication cannot complete until those infrastructure paths land.",
+            Some("dependency"),
+        ),
+        (
+            "blocked on external gates: the workflow PR needs an independent verdict",
+            Some("review/admission"),
+        ),
+        ("Blocked, no gate slot is available.", Some("capacity")),
+        ("Blocked by a red check.", Some("red/hold")),
+        ("Blocked on an owner decision.", Some("owner-only")),
+        ("I cannot complete the task.", Some("unknown")),
+        ("Blocked on the merge queue. Registered wait-42.", None),
+        ("Not blocked by capacity.", None),
+        ("The tests passed.", None),
+    ] {
+        assert_eq!(classify(turn).map(|(kind, _)| kind), kind, "{turn}");
+    }
     assert_eq!(last_turn("• Blocked by CI\n› New task"), None);
+    assert_eq!(
+        last_turn("• Blocked by CI\n› Do the next item\n• Finished\n›").as_deref(),
+        Some("Finished")
+    );
     assert_eq!(
         pr_disposition(r#"{"statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}"#),
         PrDisposition::Finished
@@ -352,4 +375,145 @@ fn finished_checks_produce_notice_disposition_and_pending_checks_record_wait_dis
         ),
         PrDisposition::Pending
     );
+}
+
+#[derive(Default)]
+struct SentinelRunner {
+    calls: std::cell::RefCell<Vec<(String, Vec<String>, Option<String>)>>,
+    tree: std::collections::BTreeMap<String, (bool, String)>,
+    screen: std::collections::BTreeMap<String, String>,
+}
+
+impl CmuxRunner for SentinelRunner {
+    fn run(
+        &self,
+        route: &super::config::HostRoute,
+        args: &[String],
+        stdin: Option<&str>,
+        _deadline: Option<Instant>,
+    ) -> super::transport::CmuxResult {
+        self.calls
+            .borrow_mut()
+            .push((route.name.clone(), args.to_vec(), stdin.map(str::to_owned)));
+        let result = if args.contains(&"tree".to_owned()) {
+            self.tree
+                .get(&route.name)
+                .cloned()
+                .unwrap_or((false, String::new()))
+        } else if args.contains(&"read-screen".to_owned()) {
+            let surface = args
+                .iter()
+                .position(|arg| arg == "--surface")
+                .and_then(|index| args.get(index + 1))
+                .cloned()
+                .unwrap_or_default();
+            (true, self.screen.get(&surface).cloned().unwrap_or_default())
+        } else {
+            (true, String::new())
+        };
+        super::transport::CmuxResult {
+            ok: result.0,
+            deadline_before_launch: false,
+            failed_before_launch: false,
+            output: result.1,
+        }
+    }
+}
+
+#[test]
+fn pass_discovers_and_notifies_a_stalled_surface_on_its_fleet_host() {
+    let dir = tempfile::tempdir().expect("temp");
+    let mut config = RelayConfig::default();
+    config.sockets = vec![String::new()];
+    config.hosts.insert(
+        "m5".to_owned(),
+        super::config::HostRoute {
+            name: "m5".to_owned(),
+            ssh: Some("m5".to_owned()),
+            cmux: "cmux".to_owned(),
+        },
+    );
+    let runner = SentinelRunner {
+        tree: [
+            ("m3".to_owned(), (true, String::new())),
+            (
+                "m5".to_owned(),
+                (
+                    true,
+                    "surface:S1 — Goal stalled waiting on checks".to_owned(),
+                ),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        screen: [("S1".to_owned(), "• Blocked by a red check\n›".to_owned())]
+            .into_iter()
+            .collect(),
+        ..SentinelRunner::default()
+    };
+    let mut state = RelayState::default();
+    let mut log = Vec::new();
+    pass(
+        dir.path(),
+        &runner,
+        &config,
+        "m3",
+        &mut state,
+        &mut log,
+        None,
+    );
+    assert!(log.iter().any(|row| {
+        row["kind"] == "agent_stall" && row["host"] == "m5" && row["surface"] == "S1"
+    }));
+    assert!(runner.calls.borrow().iter().any(|(host, args, stdin)| {
+        host == "m5" && args.contains(&"message".to_owned()) && stdin.is_some()
+    }));
+}
+
+#[test]
+fn successful_tree_read_clears_a_previous_unreachable_host() {
+    let dir = tempfile::tempdir().expect("temp");
+    let mut config = RelayConfig::default();
+    config.sockets = vec![String::new()];
+    let runner = SentinelRunner {
+        tree: [("m3".to_owned(), (true, String::new()))]
+            .into_iter()
+            .collect(),
+        ..SentinelRunner::default()
+    };
+    let mut state = RelayState {
+        sentinel_unreachable_hosts: ["m3".to_owned()].into_iter().collect(),
+        ..RelayState::default()
+    };
+    pass(
+        dir.path(),
+        &runner,
+        &config,
+        "m3",
+        &mut state,
+        &mut Vec::new(),
+        None,
+    );
+    assert!(!state.sentinel_unreachable_hosts.contains("m3"));
+}
+
+#[test]
+fn an_empty_socket_configuration_does_not_mark_a_host_unreachable() {
+    let dir = tempfile::tempdir().expect("temp");
+    let mut config = RelayConfig::default();
+    config.sockets.clear();
+    let runner = SentinelRunner::default();
+    let mut state = RelayState::default();
+    let mut log = Vec::new();
+    pass(
+        dir.path(),
+        &runner,
+        &config,
+        "m3",
+        &mut state,
+        &mut log,
+        None,
+    );
+    assert!(state.sentinel_unreachable_hosts.is_empty());
+    assert!(log.is_empty());
 }
