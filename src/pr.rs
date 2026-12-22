@@ -90,7 +90,7 @@ pub struct PrSizePolicy {
 }
 
 /// Result of the cheap size check that runs before validation or claim work.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PrSizeStatus {
     /// The measured diff is within the configured refusal threshold.
     Pass {
