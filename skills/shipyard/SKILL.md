@@ -411,6 +411,13 @@ Closing a superseded PR needs no owner override when a merged PR names it:
 live base, and its tree holds every path the PR head changes. Put that line in
 the successor's body before closing; a label or title alone proves nothing.
 
+An approved P refused as `carries_unapproved_commits:#Q` because it replaces Q
+is cleared by closing Q. Label Q `superseded`, comment `superseded by #P` on it,
+then `ghapp pr close Q`. The guard allows it only while Q's head is in P's
+history (compare API), P is open in the same repository with its own head
+branch, and `queue-arm-guard` finds an APPROVE naming P's exact head; a carried
+approval does not count.
+
 An issue endpoint also aliases pull requests. A PATCH to
 `repos/<owner>/<repo>/issues/<number>` with `--input -` is therefore checked
 against the pull request endpoint first: plain issues are allowed, while a

@@ -6,6 +6,10 @@ import io
 import json
 import os
 import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -807,6 +811,195 @@ class PrCloseGuardTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("WARNING", message)
         self.assertEqual(endpoints, [])
+
+
+class OpenSuccessorCloseTests(unittest.TestCase):
+    """A `superseded` #900 may close into the approved open #784 that holds it.
+
+    End to end: the real close guard as a subprocess, the real queue-arm-guard
+    as the approval judge (captured Shipyard #784 as the successor) and a fake
+    native gh.
+    """
+
+    REPO = "danielraffel/Shipyard"
+    Q_HEAD = "9" * 40
+    BASE = "b" * 40
+
+    def setUp(self) -> None:
+        self.root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.guards = self.root / "guards"
+        self.guards.mkdir()
+        here = SCRIPT.parent
+        shutil.copy(here / "ghapp_queue_arm_guard.py", self.guards / "queue-arm-guard")
+        shutil.copy(here / "ghapp_queue_removal_guard.py", self.guards / "queue-removal-guard")
+        fixtures = here.parent / "tests/fixtures/github/review_before_arm"
+
+        def load(name: str) -> object:
+            return json.loads((fixtures / f"shipyard-784-{name}.json").read_text("utf-8"))
+
+        self.target = load("pull")
+        self.target["state"] = "open"
+        self.p_head = self.target["head"]["sha"]
+        self.target_comments = load("comments")
+        self.reviews = load("reviews")
+        self.closing = {
+            "state": "open",
+            "head": {"sha": self.Q_HEAD, "ref": "old-branch", "repo": {"full_name": self.REPO}},
+            "base": {"ref": "main", "repo": {"full_name": self.REPO}},
+            "labels": [{"name": "superseded"}],
+        }
+        self.comment = {
+            "id": 1,
+            "body": "Closing as superseded by #784: same commits.",
+            "user": {"login": "shipyard-local[bot]", "type": "Bot"},
+            "author_association": "NONE",
+        }
+        self.ancestry = {"status": "behind", "ahead_by": 0, "behind_by": 2}
+        self.ancestry_error: str | None = None
+        self.later_closing: dict[str, object] | None = None
+
+    def run_close(self) -> subprocess.CompletedProcess:
+        answers = [
+            ("lastEditedAt", {"data": {"node": {"lastEditedAt": None}}}),
+            ("BASE_REF_CHANGED_EVENT", {"data": {"repository": {"pullRequest": {
+                "baseRefName": "main", "timelineItems": {
+                    "filteredCount": 0, "pageInfo": {"hasNextPage": False}, "nodes": []}}}}}),
+            ("contents/.shipyard/config.toml", "gh: Not Found (HTTP 404)"),
+            ("search/issues", {"items": []}),
+            ("commits/main", {"sha": self.BASE}),
+            (f"compare/{self.BASE}...", {"status": "diverged", "ahead_by": 2, "behind_by": 1}),
+            (f"compare/{self.p_head}...", self.ancestry_error or self.ancestry),
+            ("issues/900/comments", [[self.comment]]),
+            ("issues/784/comments", self.target_comments),
+            ("pulls/784/reviews", self.reviews),
+            ("pulls/900/reviews", [[]]),
+            ("pulls/784", self.target),
+            ("pulls/900", [self.closing, self.later_closing or self.closing]),
+        ]
+        table = self.root / "answers.json"
+        table.write_text(json.dumps(answers), encoding="utf-8")
+        fake = self.root / "gh"
+        # A string answer is a failed read; `pulls/900` moves after four reads.
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            "argv = ' '.join(sys.argv[1:])\n"
+            f"root = pathlib.Path({str(self.root)!r})\n"
+            "for needle, answer in json.loads((root / 'answers.json').read_text()):\n"
+            "    if needle not in argv:\n"
+            "        continue\n"
+            "    if needle == 'pulls/900':\n"
+            "        seen = root / 'seen'\n"
+            "        count = len(seen.read_text()) if seen.exists() else 0\n"
+            "        seen.write_text('x' * (count + 1))\n"
+            "        answer = answer[count >= 4]\n"
+            "    if isinstance(answer, str):\n"
+            "        sys.exit(answer)\n"
+            "    print(json.dumps(answer)); sys.exit(0)\n"
+            "sys.exit('unexpected gh call: ' + argv)\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o700)
+        (self.root / "seen").unlink(missing_ok=True)
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "pr", "close", "900", "--repo", self.REPO],
+            env={"PATH": "/usr/bin:/bin", "HOME": str(self.root), "GHAPP_REAL_GH": str(fake),
+                 "SHIPYARD_GHAPP_GUARDS_DIR": str(self.guards)},
+            capture_output=True, text=True, check=False, timeout=60,
+        )
+
+    def assert_refused(self, why: str) -> None:
+        result = self.run_close()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(why, result.stderr)
+
+    def judge(self, approval: dict[str, object] | None) -> None:
+        """Replace the judge with one that allows the head with `approval`."""
+        (self.guards / "queue-arm-guard").write_text(
+            "def verdict_listing(repo, number):\n"
+            f"    return [{self.comment!r}], []\n"
+            "def review_gate(classification, repo, dry_run=False):\n"
+            f"    approval = {approval!r}\n"
+            "    if approval is not None:\n"
+            "        classification['approval'] = approval\n"
+            "    return True, 'allowed', None\n",
+            encoding="utf-8",
+        )
+
+    def test_approved_successor_holding_the_head_allows_the_close(self) -> None:
+        result = self.run_close()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"open successor #784, approved at {self.p_head}", result.stderr)
+
+    def test_identical_heads_allow_the_close(self) -> None:
+        self.ancestry = {"status": "identical", "ahead_by": 0, "behind_by": 0}
+        self.assertEqual(self.run_close().returncode, 0)
+
+    def test_head_moved_past_the_successor_is_refused(self) -> None:
+        self.ancestry = {"status": "diverged", "ahead_by": 1, "behind_by": 2}
+        self.assert_refused(f"#784 head does not contain head {self.Q_HEAD}")
+
+    def test_head_moving_during_the_proof_is_refused(self) -> None:
+        self.later_closing = {**self.closing, "head": {**self.closing["head"], "sha": "8" * 40}}
+        self.assert_refused("moved during the open-successor proof")
+
+    def test_unreadable_compare_is_refused(self) -> None:
+        self.ancestry_error = "gh: Server Error (HTTP 502)"
+        self.assert_refused("HTTP 502")
+
+    def test_unapproved_successor_is_refused(self) -> None:
+        self.target_comments = [[]]
+        self.assert_refused("no APPROVE of its exact head")
+
+    def test_successor_approved_at_an_older_head_is_refused(self) -> None:
+        self.target["head"]["sha"] = self.p_head = "7" * 40
+        self.assert_refused("no APPROVE of its exact head")
+
+    def test_carried_rollup_or_absent_approval_is_refused_even_when_allowed(self) -> None:
+        for approval in (
+            {"approved_head": "6" * 40},
+            {"approved_head": self.p_head, "rollup": []},
+            None,
+        ):
+            with self.subTest(approval=approval):
+                self.judge(approval)
+                self.assert_refused("no APPROVE of its exact head")
+        # Control: the same stand-in judge with an exact-head approval allows.
+        self.judge({"approved_head": self.p_head})
+        self.assertEqual(self.run_close().returncode, 0)
+
+    def test_a_missing_judge_is_refused(self) -> None:
+        (self.guards / "queue-arm-guard").unlink()
+        self.assert_refused("queue-arm-guard is not installed")
+
+    def test_fork_successor_is_refused(self) -> None:
+        self.target["head"]["repo"]["full_name"] = "someone/Shipyard"
+        self.assert_refused("#784 is not a same-repository pull request")
+
+    def test_closed_successor_is_refused(self) -> None:
+        self.target["state"] = "closed"
+        self.assert_refused("#784 is not open")
+
+    def test_successor_sharing_the_head_branch_is_refused(self) -> None:
+        self.closing["head"]["ref"] = self.target["head"]["ref"]
+        self.assert_refused("shares #900's head branch")
+
+    def test_missing_label_is_refused(self) -> None:
+        self.closing["labels"] = [{"name": "bug"}]
+        self.assert_refused("#900 is not labelled `superseded`")
+
+    def test_comment_must_name_the_successor_and_come_from_member_or_app(self) -> None:
+        for change in (
+            {"body": "see #784"},
+            {"body": "not superseded by #784"},
+            {"user": {"login": "someone", "type": "User"}},
+        ):
+            with self.subTest(change=change):
+                original = dict(self.comment)
+                self.comment.update(change)
+                self.assert_refused("no `superseded by #N` comment names a successor")
+                self.comment = original
 
 
 if __name__ == "__main__":
