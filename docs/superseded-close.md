@@ -140,7 +140,8 @@ and enabling the capability per repository.
 
 `docs/ghapp-guards.md` lists the guard family. Closing a pull request is
 already governed by `pr-close-guard`, which allows a close only for a head
-contained by its live base. close-superseded adds no guard bypass. It adds a
+contained by its live base, held by a merged successor that names it, or held by
+an approved open successor (above). close-superseded adds no guard bypass. It adds a
 steward write path that calls the same close, so the guard judges it like any
 other close. The rollup reconciler's `close_landed_members` already works this
 way for landed rollup members.
