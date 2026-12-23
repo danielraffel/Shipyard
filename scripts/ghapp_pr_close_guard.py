@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pathlib
@@ -737,6 +739,157 @@ def successor_evidence(request: CloseRequest, query: ApiJson) -> tuple[str | Non
     return proof, "; ".join(reasons) or "no merged PR names it"
 
 
+MAX_NAMED_SUCCESSORS = 5
+SUPERSEDED_LABEL = "superseded"
+TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+
+
+def load_review_guard() -> Any:
+    """The installed ``queue-arm-guard``: the one judge of an exact-head APPROVE."""
+
+    directory = os.environ.get("SHIPYARD_GHAPP_GUARDS_DIR")
+    path = (
+        pathlib.Path(directory) if directory else pathlib.Path.home() / ".config/shipyard/guards"
+    ) / "queue-arm-guard"
+    if not path.is_file():
+        raise GuardError("queue-arm-guard is not installed, so no approval can be proved")
+    loader = importlib.machinery.SourceFileLoader("_ghapp_review_judge", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True
+    try:
+        loader.exec_module(module)
+    except Exception as error:  # noqa: BLE001 - no judge means no proof
+        raise GuardError(f"queue-arm-guard cannot be loaded: {error}") from error
+    return module
+
+
+class OpenPull(NamedTuple):
+    state: str
+    head_sha: str
+    head_ref: str
+    head_repo: str
+    base_repo: str
+    labels: frozenset[str]
+
+
+def open_pull(repo: str, pr: int, query: ApiJson) -> OpenPull:
+    pull = query(f"repos/{repo}/pulls/{pr}")
+    head = pull.get("head")
+    base = pull.get("base")
+    labels = pull.get("labels")
+    if not isinstance(head, dict) or not isinstance(base, dict) or not isinstance(labels, list):
+        raise GuardError(f"#{pr} response is missing head, base or labels")
+    head_repo = head.get("repo")
+    base_repo = base.get("repo")
+    return OpenPull(
+        required_string(pull.get("state"), "state"),
+        required_string(head.get("sha"), "head.sha"),
+        required_string(head.get("ref"), "head.ref"),
+        required_string((head_repo or {}).get("full_name"), "head.repo.full_name").lower(),
+        required_string((base_repo or {}).get("full_name"), "base.repo.full_name").lower(),
+        frozenset(str(label.get("name")) for label in labels if isinstance(label, dict)),
+    )
+
+
+def named_successors(request: CloseRequest, comments: list[dict[str, Any]]) -> list[int]:
+    """PR numbers a member's or an App's comment says this one is superseded by."""
+
+    pattern = re.compile(
+        r"(?<!not )\b(?:superseded|replaced) by[ \t]+"
+        rf"(?:#|https://github\.com/{re.escape(request.repo)}/pull/)(\d+)(?!\d)",
+        re.IGNORECASE,
+    )
+    numbers: list[int] = []
+    for comment in reversed(comments):
+        user = comment.get("user") or {}
+        if comment.get("author_association") not in TRUSTED_ASSOCIATIONS and (
+            user.get("type") != "Bot"
+        ):
+            continue
+        for found in pattern.findall(str(comment.get("body") or "")):
+            number = int(found)
+            if number != request.pr and number not in numbers:
+                numbers.append(number)
+    return numbers[:MAX_NAMED_SUCCESSORS]
+
+
+def open_successor_holds(
+    request: CloseRequest,
+    closing: OpenPull,
+    successor: int,
+    judge: Any,
+    query: ApiJson,
+) -> tuple[str | None, str]:
+    """Return (proof, reason) for one named open successor."""
+
+    target = open_pull(request.repo, successor, query)
+    repo = request.repo.lower()
+    if target.state != "open":
+        return None, f"#{successor} is not open"
+    if target.head_repo != repo or target.base_repo != repo:
+        return None, f"#{successor} is not a same-repository pull request"
+    # `pr close --delete-branch` must never delete the successor's branch.
+    if target.head_ref == closing.head_ref and closing.head_repo == repo:
+        return None, f"#{successor} shares #{request.pr}'s head branch"
+    # Is Q's head in P's history: compare P-head...Q-head owns no unique commit.
+    ancestry = query(f"repos/{request.repo}/compare/{target.head_sha}...{closing.head_sha}")
+    if not head_is_contained(ancestry):
+        return None, f"#{successor} head does not contain head {closing.head_sha}"
+    classification: dict[str, Any] = {
+        "repo": request.repo,
+        "pr": successor,
+        "head": target.head_sha,
+        "bound_head": target.head_sha,
+    }
+    allowed, message, _ = judge.review_gate(classification, request.repo, dry_run=True)
+    approval = classification.get("approval")
+    # `allowed` alone is not approval: a host or repository that requires no
+    # review allows every head, and a carried approval names an older head.
+    if (
+        not allowed
+        or not isinstance(approval, dict)
+        or approval.get("approved_head") != target.head_sha.lower()
+        or "rollup" in approval
+    ):
+        return None, f"#{successor} has no APPROVE of its exact head {target.head_sha} ({message})"
+    if open_pull(request.repo, successor, query) != target or (
+        open_pull(request.repo, request.pr, query) != closing
+    ):
+        raise GuardError("a pull request moved during the open-successor proof; retry")
+    return (
+        f"open successor #{successor}, approved at {target.head_sha}, contains head "
+        f"{closing.head_sha}",
+        "",
+    )
+
+
+def open_successor_evidence(request: CloseRequest, query: ApiJson) -> tuple[str | None, str]:
+    """Prove a `superseded` PR's commits all live on an approved open successor."""
+
+    if request.hostname is not None:
+        return None, "approval cannot be proved on another host"
+    closing = open_pull(request.repo, request.pr, query)
+    if closing.state != "open" or SUPERSEDED_LABEL not in closing.labels:
+        return None, f"#{request.pr} is not labelled `{SUPERSEDED_LABEL}`"
+    reasons: list[str] = []
+    try:
+        judge = load_review_guard()
+        comments, _ = judge.verdict_listing(request.repo, request.pr)
+    except Exception as error:  # noqa: BLE001 - no evidence, no close
+        return None, str(error)
+    for successor in named_successors(request, comments):
+        try:
+            proof, reason = open_successor_holds(request, closing, successor, judge, query)
+        except Exception as error:  # noqa: BLE001 - no evidence, no close
+            proof, reason = None, f"#{successor}: {error}"
+        if proof:
+            return proof, ""
+        reasons.append(reason)
+    return None, "; ".join(reasons) or "no `superseded by #N` comment names a successor"
+
+
 def main(args: list[str], *, api_json: ApiJson = api_json) -> int:
     try:
         request = close_request(args)
@@ -777,6 +930,12 @@ def main(args: list[str], *, api_json: ApiJson = api_json) -> int:
     except GuardError as error:
         detail = f"{detail}; successor proof unavailable: {error}"
         proof = None
+    if not proof:
+        try:
+            proof, why = open_successor_evidence(request, query)
+            detail = f"{detail}; no open-successor proof ({why})"
+        except GuardError as error:
+            detail = f"{detail}; open-successor proof unavailable: {error}"
     if proof:
         print(f"pr-close-guard: allowing PR #{request.pr}: {proof}", file=sys.stderr)
         return 0

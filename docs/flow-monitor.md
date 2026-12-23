@@ -10,7 +10,7 @@ The first slice monitors these PR-level states emitted by each steward report:
 | State | Default budget | Next action |
 |---|---:|---|
 | `awaiting_verdict` | 45 minutes | obtain a verdict on the exact head |
-| `approved_green_not_enqueued` | one steward pass (5 minutes default) | run the next steward admission pass |
+| `approved_green_not_enqueued` | one steward pass (5 minutes default) | run the next steward admission pass; for `carries_unapproved_commits:#Q`, name #Q and how to clear it |
 | `merge_group_runner_stalled` | 30 minutes (p90 placeholder) | inspect runner and capacity evidence |
 
 An item records `entered_at`. Once overdue it alerts, then alerts again every

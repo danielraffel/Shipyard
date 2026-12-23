@@ -82,6 +82,23 @@ fn string(v: &Value, path: &str) -> Option<String> {
     v.pointer(path).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// The move for a carried-commit refusal, which no admission pass can clear:
+/// it names the blocking pull request and both ways past it.
+fn carried_commit_move(blocked: &str, number: u64) -> Option<String> {
+    let other: u64 = blocked
+        .split_once("carries_unapproved_commits:#")?
+        .1
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    Some(format!(
+        "#{other} blocks #{number}: get #{other} approved at its head; or, if #{number}'s \
+         head contains #{other}'s and replaces it, label #{other} `superseded`, comment \
+         `superseded by #{number}` on it, then `ghapp pr close {other}`"
+    ))
+}
+
 /// Classify the PR-level states represented by the steward report. Unknown or
 /// incomplete rows are ignored so a partial read never creates a false alert.
 fn classify(repo: &str, pr: &Value) -> Option<(String, String, String, String)> {
@@ -106,7 +123,8 @@ fn classify(repo: &str, pr: &Value) -> Option<(String, String, String, String)> 
             key,
             APPROVED_NOT_ENQUEUED.to_owned(),
             blocked.clone(),
-            "run the next steward admission pass".to_owned(),
+            carried_commit_move(&blocked, number)
+                .unwrap_or_else(|| "run the next steward admission pass".to_owned()),
         ));
     }
     if blocked.starts_with("merge_group_stalled:")
@@ -293,6 +311,24 @@ pub fn save(path: &Path, ledger: &Ledger) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carried_commit_alert_names_the_blocker_and_the_move() {
+        let pr = serde_json::json!({"number":483,"head_sha":"abc",
+            "decision":{"action":"arm_merge_queue"},
+            "blocked_on":"carries_unapproved_commits:#475"});
+        let (_, state, _, next_action) = classify("o/r", &pr).expect("classified");
+        assert_eq!(state, APPROVED_NOT_ENQUEUED);
+        assert!(
+            next_action.starts_with("#475 blocks #483:"),
+            "{next_action}"
+        );
+        assert!(
+            next_action.contains("`ghapp pr close 475`"),
+            "{next_action}"
+        );
+        assert!(carried_commit_move("handoff_missing", 483).is_none());
+    }
     fn report(pr: &Value) -> Value {
         serde_json::json!([{"repo":"o/r","prs":[pr],"api_calls":{"rest":2,"graphql":3}}])
     }
