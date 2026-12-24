@@ -432,8 +432,13 @@ still refused because its body cannot be inspected before `gh` receives it.
 
 Do not place a `shipyard:hold` by hand when you know what ends it. `shipyard
 hold OWNER/REPO#N --until <cond> --reason "<text>" [--placer ID] [--dry-run]`
-adds the label and posts one marker comment, `shipyard-hold: until=<cond>
-reason="<text>" placer=<id>`, through the steward's GitHub client. Conditions:
+adds the label, turns off auto-merge, removes the PR from the merge queue,
+confirms it, and posts one marker comment, `shipyard-hold: until=<cond>
+reason="<text>" placer=<id>`, through the steward's GitHub client. Use it to
+stop a queued PR: converting to draft does not dequeue. It succeeds only after
+a new non-merge queue removal with the PR still open; exit 1 with `NOT
+stopped` means it may still merge, or did. `--until head-changed` fits a plain
+stop. Conditions:
 `merged:OWNER/REPO#M` (lift once #M merges into its default branch),
 `head-changed[:SHA]` (lift once the head moves; no SHA means the live head,
 and a SHA that is not the live head is refused) and
