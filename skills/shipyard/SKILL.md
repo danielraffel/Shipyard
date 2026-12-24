@@ -1230,7 +1230,8 @@ needs-receipt|needs-host> --gate "<what passed or is missing>"`. Use
 Check `shipyard claim kept --pr
 <n> --repo <r>` before you start a repair or ask an owner: exit 0 means a commit
 is kept, and `shipyard claim resume --pr <n>` brings it into your worktree.
-It ends once the PR contains it; `shipyard claim drop --pr <n>` ends it by hand. See
+It is announced on the PR as `repair-lane/kept`, and released once the PR contains
+it; `shipyard claim drop --pr <n>` ends and releases it by hand. See
 `docs/claim-fence.md`, "Keeping a repair that cannot be pushed".
 
 `repair-claim-released: <owner>` ends a claim (a bare one ends all). An
@@ -7780,7 +7781,9 @@ attention, `--state closed` for either PR closure or merge, `--issue OWNER/REPO#
 `--state left-queue` ends when a queued PR merges, closes or is ejected, and says
 which. `--checks OWNER/REPO#NUMBER@FULL_SHA` ends when no check on that head is
 running, and names the failed ones; a pending review gate does not hold it.
-Run `shipyard waits --surface SURFACE` to see open waits.
+Run `shipyard waits --surface SURFACE` to see open waits. They are kept in
+`wait-registry-v2.json`. "The waits are now in wait-registry-v2.json" means that this
+binary or relay is older than the installed one: restart it.
 
 Run `shipyard agent register --surface SURFACE --goal "TEXT"` when starting a
 goal. Before ending a blocked turn, name a gate ticket, wait ID, or the issue
