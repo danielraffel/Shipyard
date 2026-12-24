@@ -18,15 +18,24 @@ use crate::relay::transport::{REFUSED, Routes, SendGuard, send_before};
 const PATIENCE: Duration = Duration::minutes(10);
 const SEND_TIME: std::time::Duration = std::time::Duration::from_mins(1);
 
-#[derive(Clone)]
+/// How long after a lead's last alarm it may hear of a newer fault, so that a
+/// registry that breaks again and again does not flood it.
+const REPEAT: Duration = Duration::minutes(60);
+
+#[derive(Clone, Default)]
 struct Episode {
-    since: DateTime<Utc>,
+    /// When the fault began. `None`: the registry works.
+    since: Option<DateTime<Utc>>,
+    /// Kept when the fault ends.
     leads: BTreeMap<Address, Telling>,
 }
 
 /// How far telling one lead has come.
 #[derive(Clone, Default)]
 struct Telling {
+    /// The beginning of the fault this is about.
+    fault: Option<DateTime<Utc>>,
+    last: Option<DateTime<Utc>>,
     attempts: u32,
     /// Sends that may have arrived although they failed.
     refused: u32,
@@ -41,35 +50,35 @@ static EPISODES: Mutex<BTreeMap<PathBuf, Episode>> = Mutex::new(BTreeMap::new())
 /// Follow the registry's state after a pass, and tell every lead on this host
 /// once when it stays broken. Returns the sends that failed. They are repeated
 /// with the pauses of a wait, and like a wait a lead that refuses three times
-/// is left alone, because the message may have arrived.
+/// is left alone, because the message may have arrived. A newer fault is told
+/// an hour after the lead's last alarm at the earliest.
 pub(super) fn follow(input: &WatchInput<'_>, error: Option<&str>) -> Vec<String> {
     let episodes = || EPISODES.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(error) = error else {
-        episodes().remove(input.dir);
+        if let Some(episode) = episodes().get_mut(input.dir) {
+            episode.since = None;
+        }
         return Vec::new();
     };
-    let known = episodes().get(input.dir).cloned();
-    let mut episode = known.unwrap_or_else(|| {
+    let mut episode = episodes().get(input.dir).cloned().unwrap_or_default();
+    let since = episode.since.unwrap_or_else(|| {
         // The heartbeat is next to the registry, so it may not be written.
         let _ = crate::writer_domain_lease::write_stderr(format_args!(
             "shipyard daemon: wait registry in {}: {error}\n",
             input.dir.display()
         ));
-        let episode = Episode {
-            since: input.now,
-            leads: BTreeMap::new(),
-        };
-        episodes().insert(input.dir.to_owned(), episode.clone());
-        episode
+        input.now
     });
-    if input.now - episode.since <= PATIENCE {
+    episode.since = Some(since);
+    if input.now - since <= PATIENCE {
+        episodes().insert(input.dir.to_owned(), episode);
         return Vec::new();
     }
     let text = format!(
         "Shipyard cannot use the wait registry on {} since {} ({}): no `shipyard wait-for` on that \
          host can wake anybody. Next action: check the free space and wait-registry.json in {}",
         input.local_host,
-        episode.since.format("%Y-%m-%dT%H:%MZ"),
+        since.format("%Y-%m-%dT%H:%MZ"),
         crate::relay::quotable(error).unwrap_or("`shipyard waits` there says why"),
         input.dir.display(),
     );
@@ -83,6 +92,13 @@ pub(super) fn follow(input: &WatchInput<'_>, error: Option<&str>) -> Vec<String>
     let mut routes = Routes::default();
     for lead in &leads {
         let telling = episode.leads.entry(lead.clone()).or_default();
+        if telling.fault != episode.since && telling.last.is_none_or(|at| input.now - at >= REPEAT)
+        {
+            *telling = Telling {
+                fault: episode.since,
+                ..Telling::default()
+            };
+        }
         if telling.done || telling.next.is_some_and(|at| input.now < at) {
             continue;
         }
@@ -98,6 +114,7 @@ pub(super) fn follow(input: &WatchInput<'_>, error: Option<&str>) -> Vec<String>
                 before_send: &mut || Ok(()),
             },
         );
+        telling.last = Some(input.now);
         match sent {
             Ok(_) => telling.done = true,
             Err(error) => {

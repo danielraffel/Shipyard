@@ -3569,6 +3569,7 @@ fn a_session_that_stays_out_of_reach_goes_to_the_lead_once() {
 
 /// A full disk or a damaged file: nothing can be stored, so nothing is sent,
 /// and the lead hears of it once.
+#[cfg(unix)]
 #[test]
 fn a_registry_that_stays_broken_is_reported_without_writing_it() {
     use std::os::unix::fs::PermissionsExt;
@@ -3644,6 +3645,26 @@ fn a_lead_that_refuses_the_registry_alarm_gets_it_three_times() {
         host.pass(minute);
     }
     assert_eq!(host.texts().len(), 4);
+}
+
+/// Broken for 18 minutes and working for 2, over and over.
+#[test]
+fn a_registry_that_breaks_again_and_again_alarms_once_an_hour() {
+    for refuse in [false, true] {
+        let mut host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:2")])).with_lead();
+        host.cmux.refuse_send = refuse;
+        for minute in (0..240).step_by(2) {
+            let state = if minute % 20 < 18 {
+                "{".to_owned()
+            } else {
+                good_registry()
+            };
+            std::fs::write(host.temp.path().join("wait-registry.json"), state).expect("write");
+            host.pass(minute);
+        }
+        let sent = host.texts().len();
+        assert_eq!(sent, if refuse { 9 } else { 4 });
+    }
 }
 
 fn good_registry() -> String {
