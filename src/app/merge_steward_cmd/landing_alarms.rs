@@ -11,6 +11,7 @@ use crate::relay::transport::{DEADLINE_SPENT, SendGuard};
 
 const SEND_FLOOR: Duration = Duration::from_secs(20);
 
+#[cfg(test)]
 pub(super) fn facts(observation: &RepoObservation, ledger: &StewardLedger) -> Facts {
     facts_after(observation, ledger, &[])
 }
