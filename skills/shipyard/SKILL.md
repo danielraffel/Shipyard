@@ -7823,3 +7823,5 @@ Lane custody has no expiring agent lease. Generic claim and completion commands
 cannot release it. Intake does not run gates, push, open a PR, or establish a
 remote repair claim. The existing host finisher remains required for publication.
 The recorded gate command is untrusted metadata and must not be executed as policy.
+
+Kept-repair tests pass the explicit retry count to `keep_and_announce`. Replacement tests expect the release comment for the prior owner before the new pending-head announcement.

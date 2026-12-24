@@ -18,6 +18,8 @@ use crate::kept_repair::{
 
 /// One git transfer may not hang longer than this.
 const GIT_TIMEOUT: Duration = Duration::from_mins(10);
+/// How often `keep` tries a busy lock again, a second each time.
+const LOCK_TRIES: u32 = 60;
 /// Tracked hooks a push from a bare repository would not run.
 const PUSH_HOOKS: [&str; 2] = [".githooks/pre-push", ".husky/pre-push"];
 
@@ -135,8 +137,16 @@ pub(super) fn keep_command<W: Write>(
         gate: args.gate.trim(),
     };
     let now = Utc::now();
-    let kept = keep_and_announce(&store, &RealGit, &write_comment, cwd, &request, now)
-        .map_err(|error| failed(format!("claim keep refused: {error}")))?;
+    let kept = keep_and_announce(
+        &store,
+        &RealGit,
+        &write_comment,
+        cwd,
+        &request,
+        now,
+        LOCK_TRIES,
+    )
+    .map_err(|error| failed(format!("claim keep refused: {error}")))?;
     let Some((record, announced)) = kept else {
         writeln!(
             stdout,
@@ -155,7 +165,11 @@ pub(super) fn keep_command<W: Write>(
     )
     .map_err(failed)?;
     if let Err(error) = announced {
-        eprintln!("claim keep: the commit is kept, but not announced ({error})");
+        eprintln!(
+            "claim keep: the commit is kept, but NOT ANNOUNCED on {repo}#{} ({error}); other \
+             repairers cannot see it. Run the same command again to announce it.",
+            record.pr
+        );
     }
     Ok(ExitCode::SUCCESS)
 }
