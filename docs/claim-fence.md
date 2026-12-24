@@ -399,6 +399,46 @@ Reads go through `ghapp` for `danielraffel/*` and `ghread` elsewhere (`ghapp`
 when `ghread` is missing or does not serve the repository). A branch with no
 open pull request is not fenced, so the first push of a new branch is one read.
 
+## Keeping a repair that cannot be pushed
+
+A lane that has a committed repair and cannot push it keeps the commit instead
+of dropping it with its worktree:
+
+```sh
+# in the worktree that holds the commit
+shipyard claim keep --repo OWNER/REPO --pr 929 --base-head <PR head the repair started from> \
+  --blocker push-check --gate "97 tests and autoreview passed"
+```
+
+`keep` writes a git bundle and a record under `<state-dir>/kept-repairs/`, both
+synced to disk. It refuses a commit that does not descend from `--base-head`,
+and keeps nothing when `HEAD` is that head.
+
+`--blocker push-check` says every gate and the review receipt passed at this
+commit, and only a check before the push could not be read. `needs-receipt` and
+`needs-host` name a gate that is still missing.
+
+```sh
+shipyard claim kept --repo OWNER/REPO --pr 929   # JSON; exit 0 kept, 1 nothing kept, 2 a record is unreadable
+shipyard claim resume --pr 929                   # in the new lane's worktree: fast-forward to the kept commit
+shipyard claim drop --pr 929                     # nobody wants it: delete the bundles
+```
+
+A record ends when `claim kept` finds that the pull request contains the commit,
+has merged, or has been closed for 30 days: it deletes the bundle and stops
+listing it. A pull request that GitHub cannot answer for still counts as kept. A
+commit that was rewritten before it was pushed is not recognised; use `claim
+drop`.
+
+What the runner that owns the lanes has to do:
+
+1. Run `claim keep` in each lane worktree before it deletes the lane's
+   directory. The runner does this, not the lane: a sandboxed lane cannot write
+   the state directory. It passes `push-check` only when the lane's receipt
+   exists for that commit and the late check is what failed.
+2. Give `claim resume` to the next lane when `claim kept` finds a commit.
+3. Not mark a pull request `owner needed` unless `claim kept` exits 1.
+
 ## Naming the session
 
 `ghapp`'s `verdict-session-stamp` guard stamps a comment with a

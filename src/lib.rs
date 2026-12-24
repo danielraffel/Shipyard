@@ -155,6 +155,8 @@ pub mod inspect;
 pub mod job;
 /// Bounded, cached reads of GitHub Actions job logs.
 pub mod job_logs;
+/// Committed repairs that wait on this host for a push.
+pub(crate) mod kept_repair;
 pub mod landability;
 /// Reporting how work actually merges in a repository.
 pub mod landing;

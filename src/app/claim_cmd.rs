@@ -18,14 +18,43 @@ use crate::claim_fence::{
     pushed_branches, release, take,
 };
 
+mod kept;
+
 /// `ghread`'s answer for a repository it does not serve (`danielraffel/*`).
 const GHREAD_NOT_SERVED: i32 = 75;
 /// A write (the take) may not hang longer than this.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Record a pending head: the committed repair and the gate it still needs.
+#[allow(clippy::too_many_arguments)]
+fn pending_command<W: Write>(
+    cwd: &Path,
+    stdout: &mut W,
+    pr: u64,
+    repo: Option<String>,
+    head: &str,
+    reason: &str,
+    gate: &str,
+    until: &str,
+) -> Result<ExitCode, CliFailure> {
+    let repo = repo_or_origin(cwd, repo)?;
+    let owner = std::env::var("SHIPYARD_CLAIM_OWNER")
+        .map_err(|_| CliFailure::new(2, "pending claim requires SHIPYARD_CLAIM_OWNER"))?;
+    let write = |repo: &str, args: &[String]| {
+        run_tool("ghapp", repo, args, true, WRITE_TIMEOUT).map_err(|error| error.text)
+    };
+    let line = pending_line(&owner, head, reason, gate, until, Utc::now())?;
+    let (.., url) = crate::claim_fence::post_line(&write, &repo, pr, &line)
+        .map_err(|error| CliFailure::new(1, format!("pending claim refused: {}", error.0)))?;
+    writeln!(stdout, "{line}\nposted: {url}")
+        .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    Ok(ExitCode::SUCCESS)
+}
+
 pub(super) fn claim_command<W: Write>(
     command: ClaimCommand,
     cwd: &Path,
+    state_dir: &Path,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
     match command {
@@ -61,22 +90,31 @@ pub(super) fn claim_command<W: Write>(
             reason,
             gate,
             until,
+        } => pending_command(cwd, stdout, pr, repo, &head, &reason, &gate, &until),
+        ClaimCommand::Keep {
+            pr,
+            repo,
+            base_head,
+            blocker,
+            gate,
         } => {
-            let repo = repo_or_origin(cwd, repo)?;
-            let owner = std::env::var("SHIPYARD_CLAIM_OWNER")
-                .map_err(|_| CliFailure::new(2, "pending claim requires SHIPYARD_CLAIM_OWNER"))?;
-            let write = |repo: &str, args: &[String]| {
-                run_tool("ghapp", repo, args, true, WRITE_TIMEOUT).map_err(|error| error.text)
+            let args = kept::KeepArgs {
+                pr,
+                repo,
+                base_head,
+                blocker,
+                gate,
             };
-            let line = pending_line(&owner, &head, &reason, &gate, &until, Utc::now())?;
-            let (.., url) =
-                crate::claim_fence::post_line(&write, &repo, pr, &line).map_err(|error| {
-                    CliFailure::new(1, format!("pending claim refused: {}", error.0))
-                })?;
-            writeln!(stdout, "{line}\nposted: {url}")
-                .map_err(|error| CliFailure::new(1, error.to_string()))?;
-            Ok(ExitCode::SUCCESS)
+            kept::keep_command(args, cwd, state_dir, stdout)
         }
+        ClaimCommand::Kept { pr, repo } => {
+            kept::kept_command(pr, repo.as_deref(), state_dir, &kept::read_github, stdout)
+        }
+        ClaimCommand::Drop { pr, repo } => {
+            let repo = repo_or_origin(cwd, repo)?;
+            kept::drop_command(pr, &repo, state_dir, stdout)
+        }
+        ClaimCommand::Resume { pr, repo } => kept::resume_command(pr, repo, cwd, state_dir, stdout),
         ClaimCommand::Release { pr, repo } => release_command(cwd, stdout, pr, repo),
         ClaimCommand::Take {
             from,
