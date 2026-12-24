@@ -1684,13 +1684,27 @@ fn update_flow_monitor(
         crate::config::LoadedConfig::load_machine_global_from_dir(global_dir.to_path_buf())
             .map_err(|e| e.to_string())?;
     let report_value = serde_json::to_value(reports).map_err(|e| e.to_string())?;
-    let path = state_dir.join("flow-monitor.json");
-    let ledger = crate::flow_monitor::load(&path)?;
-    let result =
-        crate::flow_monitor::run_pass(&config.data, repos, &report_value, ledger, Utc::now());
-    // Persist alert records before advancing the ledger's alert cursor. A
-    // malformed relay configuration must not suppress an alert for a full
-    // budget interval, so relay delivery is best-effort and non-fatal.
+    let ledger = crate::flow_monitor::load(&state_dir.join("flow-monitor.json"))?;
+    let result = crate::flow_monitor::run_pass(
+        &config.data,
+        repos,
+        &report_value,
+        ledger,
+        Utc::now(),
+        &|_, _| "unassigned".to_owned(),
+    );
+    let runner = crate::relay::transport::ProcessRunner {
+        timeout: std::time::Duration::from_secs(40),
+    };
+    persist_flow_monitor(state_dir, &config.data, result, &runner)
+}
+
+fn persist_flow_monitor(
+    state_dir: &Path,
+    config: &toml::Table,
+    mut result: crate::flow_monitor::PassResult,
+    runner: &dyn crate::relay::transport::CmuxRunner,
+) -> Result<(), String> {
     if !result.alerts.is_empty() {
         let alert_path = state_dir.join("flow-monitor-alerts.jsonl");
         let mut file = OpenOptions::new()
@@ -1698,41 +1712,37 @@ fn update_flow_monitor(
             .append(true)
             .open(alert_path)
             .map_err(|e| e.to_string())?;
-        let relay = crate::relay::config::parse(&config.data).ok();
+        for alert in &result.alerts {
+            writeln!(
+                file,
+                "{}",
+                serde_json::to_string(alert).map_err(|e| e.to_string())?
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let relay = crate::relay::config::parse(config).ok();
         let local = relay.as_ref().map(super::owner_cmd::local_host);
-        let runner = crate::relay::transport::ProcessRunner {
-            timeout: std::time::Duration::from_secs(40),
-        };
         let mut routes = crate::relay::transport::Routes::default();
         for alert in result.alerts {
-            let repo = alert.key.split('#').next().unwrap_or_default();
             if let (Some(relay), Some(local)) = (relay.as_ref(), local.as_ref())
                 && relay.enabled
                 && relay.mode == crate::relay::config::Mode::Send
-                && let Some(address) = relay.fallbacks(repo).lead
+                && let Some(address) = relay.fallbacks(&alert.repo).lead
             {
                 let text = format!(
                     "flow alert {}: {}\nEvidence: {}\nNext action: {}",
                     alert.state, alert.reason, alert.evidence, alert.next_action
                 );
-                let _ = crate::relay::transport::send(
-                    &runner,
-                    relay,
-                    local,
-                    &address,
-                    &text,
-                    &mut routes,
-                );
+                if crate::relay::transport::send(runner, relay, local, &address, &text, &mut routes)
+                    .is_ok()
+                    && let Some(condition) = result.ledger.conditions.get_mut(&alert.key)
+                {
+                    condition.alerted_at = Some(alert.at);
+                }
             }
-            writeln!(
-                file,
-                "{}",
-                serde_json::to_string(&alert).map_err(|e| e.to_string())?
-            )
-            .map_err(|e| e.to_string())?;
         }
     }
-    crate::flow_monitor::save(&path, &result.ledger)?;
+    crate::flow_monitor::save(&state_dir.join("flow-monitor.json"), &result.ledger)?;
     if let Some(digest) = result.digest {
         let digest_path = state_dir.join("flow-monitor-digests.jsonl");
         let mut file = OpenOptions::new()
