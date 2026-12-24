@@ -606,6 +606,43 @@ fn two_merge_group_failed_checks_removals_reach_the_cap() {
     ));
 }
 
+/// Held and lifted twice on one head: the head is readmitted, because a hold
+/// is not a failure. A manual removal with no hold on still counts.
+#[test]
+fn a_hold_that_dequeues_does_not_reach_the_cap() {
+    let label = |kind: &str, at: &str| json!({"__typename": kind, "createdAt": at, "label": {"name": "shipyard:hold"}});
+    let manual = |at: &str, group| group_removal(at, "manual", group, HEAD);
+    let held = timeline(
+        HEAD,
+        vec![
+            label("LabeledEvent", "2026-10-04T01:00:00Z"),
+            manual("2026-10-04T01:00:05Z", GROUP_1),
+            label("UnlabeledEvent", "2026-10-04T01:30:00Z"),
+            label("LabeledEvent", "2026-10-04T02:00:00Z"),
+            manual("2026-10-04T02:00:05Z", GROUP_2),
+        ],
+    );
+    assert!(head_ejections(&held, HEAD).is_empty());
+    let lifted_first = timeline(
+        HEAD,
+        vec![
+            label("LabeledEvent", "2026-10-04T01:00:00Z"),
+            label("UnlabeledEvent", "2026-10-04T01:30:00Z"),
+            manual("2026-10-04T01:40:00Z", GROUP_1),
+        ],
+    );
+    assert_eq!(head_ejections(&lifted_first, HEAD).len(), 1);
+    // A failed merge group counts whatever labels are on.
+    let failed = timeline(
+        HEAD,
+        vec![
+            label("LabeledEvent", "2026-10-04T01:00:00Z"),
+            group_removal("2026-10-04T01:00:05Z", "failed_checks", GROUP_1, HEAD),
+        ],
+    );
+    assert_eq!(head_ejections(&failed, HEAD).len(), 1);
+}
+
 #[test]
 fn a_removal_of_another_heads_merge_group_does_not_count() {
     // Two removals of OTHER's groups (an earlier head of the pull request):
