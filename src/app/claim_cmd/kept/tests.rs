@@ -376,7 +376,7 @@ fn keep_announces_under_the_lock_and_replaces_what_the_commit_contains() {
         });
         keep_more(9).1.expect("nothing to announce");
     });
-    assert_eq!((store.of(REPO, PR).len(), *posted.borrow()), (0, 1));
+    assert_eq!((store.of(REPO, PR).len(), *posted.borrow()), (0, 2));
 }
 
 #[test]
@@ -402,9 +402,10 @@ fn divergent_kept_repairs_release_the_old_shared_owner_before_announcing() {
         gate: "gate",
     };
 
-    let (record, announced) = keep_and_announce(&store, &RealGit, &write, &next, &request, now())
-        .expect("kept")
-        .expect("a divergent commit");
+    let (record, announced) =
+        keep_and_announce(&store, &RealGit, &write, &next, &request, now(), 0)
+            .expect("kept")
+            .expect("a divergent commit");
     announced.expect("announced");
 
     let posted = posted.into_inner();
@@ -440,7 +441,7 @@ fn stale_end_check_does_not_release_a_newer_kept_repair() {
     let inserted = RefCell::new(false);
     let read = |_: &str, _: &[String], _: Duration| {
         if !inserted.replace(true) {
-            keep_and_announce(&store, &RealGit, &write, &next, &request, now())
+            keep_and_announce(&store, &RealGit, &write, &next, &request, now(), 0)
                 .expect("new repair kept")
                 .expect("new repair commit")
                 .1
