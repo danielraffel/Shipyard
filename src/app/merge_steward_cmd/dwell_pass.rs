@@ -175,6 +175,9 @@ pub(crate) struct OverdueRecord {
     /// The steward handles the lead page for this feed row.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub page_lead: bool,
+    /// A session is registered for it, but no relay runs here to tell it.
+    #[serde(skip)]
+    pub relay_stopped: bool,
     /// The relay transport that accepted the page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page_delivered: Option<String>,
@@ -195,7 +198,8 @@ pub(crate) struct OverdueRecord {
 /// Who an overdue record addresses.
 #[derive(Clone, Debug, Default, Serialize)]
 pub(crate) struct OwnerRef {
-    /// `relay` when an owner record names a session, else `feed`.
+    /// `relay` when an owner record names a session and a relay runs on this
+    /// host to tell it, else `feed`.
     pub route: &'static str,
     /// The role that acts when no session is named (`author`, `reviewer`,
     /// `operator`, `steward`).
@@ -320,6 +324,9 @@ pub(super) struct DwellInput<'a> {
     /// Where owner records and the feed live (`None` in a dry run without a
     /// state directory).
     pub state_dir: Option<&'a Path>,
+    /// Whether a relay on this host delivers the rows routed to it. When none
+    /// does, an owned row pages the lead like an unowned one.
+    pub relay_running: bool,
     pub page_lead: &'a LeadPage<'a>,
     /// Live PR read for a capped direct page candidate, after native arming.
     pub read_page_pr: &'a dyn Fn(u64) -> Result<Value, String>,
@@ -676,8 +683,18 @@ pub(super) fn run(
         input.now,
     );
     // Within the same per-pass escalation cap as every other row.
+    let queued: BTreeSet<u64> = input
+        .observation
+        .prs
+        .iter()
+        .filter(|pr| pr.fact.queue_position.is_some())
+        .map(|pr| pr.fact.number)
+        .collect();
     for row in stuck.iter_mut().filter(|row| row.escalate) {
-        if escalations_left > 0 {
+        if waits_for_queued(&row.overdue.token, &queued) {
+            // Not marked, so it still alerts once if that one leaves.
+            row.escalate = false;
+        } else if escalations_left > 0 {
             escalations_left -= 1;
         } else {
             row.escalate = false;
@@ -810,7 +827,10 @@ pub(super) fn run(
         for row in &report.overdue {
             let key = page_key(row);
             if row.page_lead {
-                if row.escalated
+                // An alert already emitted to a session, and never sent, is
+                // still owed to someone once the relay stops.
+                let orphaned = row.relay_stopped && row.escalated_level >= row.level;
+                if (row.escalated || orphaned)
                     && !state.attempted_lead_pages.contains(&key)
                     && !owner_pages.contains(&key)
                 {
@@ -1076,7 +1096,7 @@ fn read_page_owner(
         Some(Value::Null) => "",
         _ => return Err("page owner body unreadable".to_owned()),
     };
-    if row.owner.role != "author" {
+    if row.owner.role != "author" || !input.relay_running {
         return Ok(None);
     }
     let number = row.pr;
@@ -1274,10 +1294,12 @@ fn page_escalation(
 }
 
 fn page_message(row: &OverdueRecord, level: u32) -> String {
-    let next = row
-        .next_action
-        .as_ref()
-        .map_or("inspect the PR", |next| &next.action);
+    let carried = carried_commit_move(&row.blocked_on, row.pr);
+    let next = carried.as_deref().unwrap_or_else(|| {
+        row.next_action
+            .as_ref()
+            .map_or("inspect the PR", |next| &next.action)
+    });
     sanitize_page_message(&format!(
         "{}#{} state={} over_minutes={} level={} next_action={}",
         row.repo,
@@ -1286,6 +1308,21 @@ fn page_message(row: &OverdueRecord, level: u32) -> String {
         row.over_minutes,
         level,
         next.split_whitespace().collect::<Vec<_>>().join(" "),
+    ))
+}
+
+/// The move for a carried-commit refusal, which no admission pass can clear:
+/// the blocking pull request and both ways past it. The row's own next action
+/// lists the shared commits first, so a page would be cut before the move.
+fn carried_commit_move(token: &str, number: u64) -> Option<String> {
+    let other: u64 = token
+        .strip_prefix("carries_unapproved_commits:#")?
+        .parse()
+        .ok()?;
+    Some(format!(
+        "get #{other} approved at its head; or, if #{number} contains and replaces #{other}, \
+         label #{other} `superseded`, comment `superseded by #{number}` on it, then \
+         `ghapp pr close {other}`"
     ))
 }
 
@@ -1485,6 +1522,33 @@ pub(super) fn failed_merge_group_job<'a>(
             .find(|job| is_failed_merge_group_job(job))
             .map(|job| job.name.clone())
     })
+}
+
+/// Whether the row waits, correctly, for a pull request that is in the queue.
+fn waits_for_queued(token: &str, queued: &BTreeSet<u64>) -> bool {
+    token
+        .strip_prefix("deferred_queued_conflict:#")
+        .and_then(|number| number.parse().ok())
+        .is_some_and(|number| queued.contains(&number))
+}
+
+/// Whether a stuck row pages the lead itself. Its one alert is at level 1,
+/// below the paging level, so it would otherwise reach only the feed. A token
+/// with a dwell state of its own is paged by that state, and an ejection is
+/// reported when it happens.
+fn stuck_pages_lead(token: &str, approval_context: &str) -> bool {
+    dwell::state_for_token(token, approval_context).is_none()
+        && !token.starts_with("ejected_same_head")
+}
+
+/// Whether the row is one the lead is paged for when no session takes it.
+fn page_eligible(input: &DwellInput<'_>, row: &Planned) -> bool {
+    let threshold = input.dwell_policy.page_lead_from_level;
+    row.overdue.state == DwellState::HandoffMissing
+        || (threshold > 0
+            && (row.overdue.level >= threshold
+                || (row.overdue.state == DwellState::ApprovedStuck
+                    && stuck_pages_lead(&row.overdue.token, &input.policy.approval_context))))
 }
 
 /// Pull requests this pass saw approved at their exact head with every
@@ -1740,9 +1804,6 @@ fn overdue_record(
         .iter()
         .find(|pr| pr.fact.number == number);
     let author = observed.and_then(|pr| pr.fact.author.clone());
-    let threshold = input.dwell_policy.page_lead_from_level;
-    let page_eligible = row.overdue.state == DwellState::HandoffMissing
-        || (threshold > 0 && row.overdue.level >= threshold);
     let registered = if role == "author" {
         let repo = &input.observation.repo;
         let local = input
@@ -1754,7 +1815,9 @@ fn overdue_record(
     } else {
         None
     };
-    let page_lead = page_eligible && registered.is_none();
+    let relay_stopped = registered.is_some() && !input.relay_running;
+    let registered = registered.filter(|_| input.relay_running);
+    let page_lead = page_eligible(input, row) && registered.is_none();
     let owner = OwnerRef {
         route: if registered.is_some() {
             "relay"
@@ -1816,6 +1879,7 @@ fn overdue_record(
         escalated: row.escalate,
         escalation_deferred: row.escalation_deferred,
         page_lead,
+        relay_stopped,
         page_delivered: None,
         page_undelivered: None,
         page_state: None,

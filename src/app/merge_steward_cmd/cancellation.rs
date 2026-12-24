@@ -668,6 +668,15 @@ pub(super) fn apply_repo_plan_with_review(
         apply: args.apply,
         ledger_path,
         state_dir: mutation_control.map(|control| control.state_dir.as_path()),
+        relay_running: mutation_control.is_some_and(|control| {
+            relay_config().is_ok_and(|config| {
+                crate::app::relay_cmd::relay_delivers_overdue(
+                    &control.state_dir,
+                    config,
+                    std::time::SystemTime::now(),
+                )
+            })
+        }),
         page_lead: &page_lead,
         read_page_pr: &|number| {
             read_page_pr_before(actions, &observation.repo, number, args.pass_deadline)

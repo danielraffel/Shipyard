@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const AWAITING_VERDICT: &str = "awaiting_verdict";
-const APPROVED_NOT_ENQUEUED: &str = "approved_green_not_enqueued";
 const MERGE_GROUP_STALLED: &str = "merge_group_runner_stalled";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -66,7 +65,6 @@ fn budget_seconds(config: &toml::Table, repo: &str, state: &str) -> i64 {
         .and_then(toml::Value::as_table);
     let (key, default) = match state {
         AWAITING_VERDICT => ("awaiting_verdict_secs", 2700),
-        APPROVED_NOT_ENQUEUED => ("approved_green_not_enqueued_secs", 300),
         MERGE_GROUP_STALLED => ("merge_group_runner_stalled_secs", 1800),
         _ => return 600,
     };
@@ -82,31 +80,14 @@ fn string(v: &Value, path: &str) -> Option<String> {
     v.pointer(path).and_then(Value::as_str).map(str::to_owned)
 }
 
-/// The move for a carried-commit refusal, which no admission pass can clear:
-/// it names the blocking pull request and both ways past it.
-fn carried_commit_move(blocked: &str, number: u64) -> Option<String> {
-    let other: u64 = blocked
-        .split_once("carries_unapproved_commits:#")?
-        .1
-        .split(|c: char| !c.is_ascii_digit())
-        .next()?
-        .parse()
-        .ok()?;
-    Some(format!(
-        "#{other} blocks #{number}: get #{other} approved at its head; or, if #{number}'s \
-         head contains #{other}'s and replaces it, label #{other} `superseded`, comment \
-         `superseded by #{number}` on it, then `ghapp pr close {other}`"
-    ))
-}
-
 /// Classify the PR-level states represented by the steward report. Unknown or
 /// incomplete rows are ignored so a partial read never creates a false alert.
+/// An approved head that is not admitted is the dwell pass's to report.
 fn classify(repo: &str, pr: &Value) -> Option<(String, String, String, String)> {
     let number = pr.get("number")?.as_u64()?;
     let head = string(pr, "/head_sha")?;
     let key = format!("{repo}#{number}@{head}");
     let blocked = string(pr, "/blocked_on").unwrap_or_default();
-    let decision = string(pr, "/decision/action").unwrap_or_default();
     // These are the fields emitted by the steward's serialized `PrReport`.
     // Do not infer state from repair comments or other fields that only exist
     // in the monitor's synthetic tests: the monitor must work on real ticks.
@@ -116,15 +97,6 @@ fn classify(repo: &str, pr: &Value) -> Option<(String, String, String, String)> 
             AWAITING_VERDICT.to_owned(),
             "exact-head reviewer verdict is still missing".to_owned(),
             "re-request review on this exact head".to_owned(),
-        ));
-    }
-    if decision == "arm_merge_queue" && !matches!(blocked.as_str(), "queued" | "merge_queue") {
-        return Some((
-            key,
-            APPROVED_NOT_ENQUEUED.to_owned(),
-            blocked.clone(),
-            carried_commit_move(&blocked, number)
-                .unwrap_or_else(|| "run the next steward admission pass".to_owned()),
         ));
     }
     if blocked.starts_with("merge_group_stalled:")
@@ -312,22 +284,20 @@ pub fn save(path: &Path, ledger: &Ledger) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Main reported each of these as approved, green and not enqueued. The
+    /// decision alone does not say a head is approved.
     #[test]
-    fn carried_commit_alert_names_the_blocker_and_the_move() {
-        let pr = serde_json::json!({"number":483,"head_sha":"abc",
-            "decision":{"action":"arm_merge_queue"},
-            "blocked_on":"carries_unapproved_commits:#475"});
-        let (_, state, _, next_action) = classify("o/r", &pr).expect("classified");
-        assert_eq!(state, APPROVED_NOT_ENQUEUED);
-        assert!(
-            next_action.starts_with("#475 blocks #483:"),
-            "{next_action}"
-        );
-        assert!(
-            next_action.contains("`ghapp pr close 475`"),
-            "{next_action}"
-        );
-        assert!(carried_commit_move("handoff_missing", 483).is_none());
+    fn a_head_the_steward_would_arm_is_not_an_alert_here() {
+        for blocked in [
+            "admitted",
+            "review_quarantined",
+            "held_base_poisoned:macos",
+            "admission_pending",
+        ] {
+            let pr = serde_json::json!({"number":483,"head_sha":"abc",
+                "decision":{"action":"arm_merge_queue"},"blocked_on":blocked});
+            assert_eq!(classify("o/r", &pr), None, "{blocked}");
+        }
     }
     fn report(pr: &Value) -> Value {
         serde_json::json!([{"repo":"o/r","prs":[pr],"api_calls":{"rest":2,"graphql":3}}])
@@ -354,7 +324,7 @@ mod tests {
     #[test]
     fn transition_records_entry_and_alert_repeats() {
         let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
-        let pr = serde_json::json!({"number":1,"head_sha":"abc","decision":{"action":"arm_merge_queue"},"blocked_on":"handoff_missing"});
+        let pr = serde_json::json!({"number":1,"head_sha":"abc","blocked_on":"merge_group_stalled:macos"});
         let first = run_pass(
             &toml::Table::new(),
             &["o/r".into()],
@@ -363,7 +333,7 @@ mod tests {
             now,
         );
         assert!(first.alerts.is_empty());
-        let later = now + Duration::seconds(300);
+        let later = now + Duration::seconds(1800);
         let second = run_pass(
             &toml::Table::new(),
             &["o/r".into()],
@@ -377,7 +347,7 @@ mod tests {
             &["o/r".into()],
             &report(&pr),
             second.ledger,
-            later + Duration::seconds(299),
+            later + Duration::seconds(1799),
         );
         assert!(before_repeat.alerts.is_empty());
         let repeat = run_pass(
@@ -385,7 +355,7 @@ mod tests {
             &["o/r".into()],
             &report(&pr),
             before_repeat.ledger,
-            later + Duration::seconds(300),
+            later + Duration::seconds(1800),
         );
         assert_eq!(repeat.alerts.len(), 1);
         let third = run_pass(
@@ -393,7 +363,7 @@ mod tests {
             &["o/r".into()],
             &serde_json::json!([]),
             repeat.ledger,
-            later + Duration::seconds(600),
+            later + Duration::seconds(1860),
         );
         assert!(third.alerts.is_empty());
     }
@@ -414,7 +384,7 @@ mod tests {
     #[test]
     fn state_change_resets_age_and_repeat_timer() {
         let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
-        let first_pr = serde_json::json!({"number":3,"head_sha":"abc","decision":{"action":"arm_merge_queue"},"blocked_on":"handoff_missing"});
+        let first_pr = serde_json::json!({"number":3,"head_sha":"abc","blocked_on":"merge_group_stalled:macos"});
         let first = run_pass(
             &toml::Table::new(),
             &["o/r".into()],

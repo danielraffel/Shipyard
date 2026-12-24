@@ -847,10 +847,15 @@ pub(super) enum Command {
         #[arg(long)]
         push: bool,
     },
-    /// Place a structured hold that the merge steward lifts by itself.
+    /// Stop a pull request landing, with a hold the merge steward lifts.
     ///
-    /// Adds the `shipyard:hold` label (unless it is already on) and posts one
-    /// marker comment:
+    /// Adds the `shipyard:hold` label (unless it is already on), turns off
+    /// auto-merge, removes the pull request from the merge queue and confirms
+    /// it: GitHub must show a new queue removal that is not a merge, with the
+    /// pull request open and out of the queue. Exits nonzero with "NOT
+    /// stopped" when it cannot confirm that. Converting a queued pull request
+    /// to a draft does not remove it from the queue; this does. Then posts
+    /// one marker comment:
     ///
     ///   shipyard-hold: until=<cond> reason="<text>" placer=<id>
     ///
@@ -4384,6 +4389,58 @@ pub(super) enum ClaimCommand {
         /// When the pending ownership ends.
         #[arg(long)]
         until: String,
+    },
+    /// Keep this worktree's committed repair on this host when it cannot be
+    /// pushed: store the commit durably.
+    /// The next repair lane picks it up with `shipyard claim resume`.
+    Keep {
+        /// The pull request.
+        #[arg(long)]
+        pr: u64,
+        /// Exact OWNER/REPO. Defaults to the `origin` remote.
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+        /// The pull request head the repair started from.
+        #[arg(long, value_name = "SHA")]
+        base_head: String,
+        /// What stopped the push. `push-check` says every gate and the review
+        /// receipt passed at this commit and only a check before the push
+        /// could not be read.
+        #[arg(long, value_parser = ["push-check", "needs-receipt", "needs-host"])]
+        blocker: String,
+        /// The gate still missing, or for `push-check` the evidence that all
+        /// passed.
+        #[arg(long)]
+        gate: String,
+    },
+    /// List kept repairs as JSON. Exits 0 when one is kept, 1 when none is and
+    /// 2 when a record cannot be read, so escalation can check it first. Ends
+    /// the record of a commit the pull request already contains.
+    Kept {
+        /// Only this pull request.
+        #[arg(long)]
+        pr: Option<u64>,
+        /// Only this repository.
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+    },
+    /// Bring the commit kept for a pull request into this worktree.
+    Resume {
+        /// The pull request.
+        #[arg(long)]
+        pr: u64,
+        /// Exact OWNER/REPO. Defaults to the `origin` remote.
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+    },
+    /// Stop keeping a pull request's commits: delete the bundles.
+    Drop {
+        /// The pull request.
+        #[arg(long)]
+        pr: u64,
+        /// Exact OWNER/REPO. Defaults to the `origin` remote.
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
     },
     /// Release the claim this worktree posted: post `repair-claim-released:
     /// <owner>` and remove the worktree's record.
