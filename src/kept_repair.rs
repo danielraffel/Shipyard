@@ -91,21 +91,18 @@ impl Store {
     }
 
     /// Held while a record is removed or retried. It waits a second: a child
-    /// process started by a thread of the last holder keeps the lock until it
-    /// execs.
+    /// that another thread is starting holds an ended lock until it execs.
     pub(crate) fn lock(&self) -> Result<std::fs::File, String> {
-        let busy = |error| format!("{} is busy: {error}", self.root.display());
         let file = std::fs::create_dir_all(&self.root)
             .and_then(|()| std::fs::File::create(self.root.join(".lock")))
-            .map_err(busy)?;
+            .map_err(|error| format!("{}: {error}", self.root.display()))?;
         for _ in 0..20 {
             if file.try_lock_exclusive().is_ok() {
                 return Ok(file);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        file.try_lock_exclusive().map_err(busy)?;
-        Ok(file)
+        Err(format!("another pass holds {}", self.root.display()))
     }
 
     /// The record goes first: a bundle without one is only disk space.
