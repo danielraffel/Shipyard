@@ -63,7 +63,7 @@ pub(super) const INDEX_QUERY: &str = "query($owner:String!,$name:String!){reposi
 /// One read of a held pull request.
 pub(super) const HOLD_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number state headRefOid labels(first:100){pageInfo{hasNextPage} nodes{name}} comments(last:100){pageInfo{hasPreviousPage} nodes{databaseId createdAt body isMinimized authorAssociation author{__typename login}}} timelineItems(itemTypes:[LABELED_EVENT,UNLABELED_EVENT],last:100){nodes{__typename ... on LabeledEvent{createdAt label{name}} ... on UnlabeledEvent{createdAt label{name}}}}}}}";
 /// One read of a condition's target and its repository's default branch.
-const TARGET_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){defaultBranchRef{name} pullRequest(number:$number){number state merged baseRefName}}}";
+const TARGET_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){defaultBranchRef{name} pullRequest:issueOrPullRequest(number:$number){... on Issue{number issueState:state} ... on PullRequest{number state merged baseRefName}}}}";
 
 /// What the row says about a hold.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -840,7 +840,7 @@ fn fleet_bot(node: &Value) -> bool {
             })
 }
 
-/// Parse [`TARGET_QUERY`]'s repository for pull request `number`. Merged
+/// Parse [`TARGET_QUERY`]'s repository for pull request or issue `number`. Merged
 /// counts only into the repository's default branch.
 pub(super) fn parse_target(repository: &Value, number: u64) -> Result<TargetState, String> {
     let default = repository
@@ -852,6 +852,12 @@ pub(super) fn parse_target(repository: &Value, number: u64) -> Result<TargetStat
         return Err(format!(
             "the answer names another pull request than #{number}"
         ));
+    }
+    match pull.get("issueState").and_then(Value::as_str) {
+        Some("OPEN") => return Ok(TargetState::IssueOpen),
+        Some("CLOSED") => return Ok(TargetState::IssueClosed),
+        Some(other) => return Err(format!("unknown issue state {other}")),
+        None => {}
     }
     let merged = pull
         .get("merged")

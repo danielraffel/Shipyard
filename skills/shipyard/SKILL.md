@@ -446,6 +446,7 @@ ejection. Hold label events are read in a window of their own, the PR's last
 100 label events; a removal with no hold label in that window still counts.
 Conditions:
 `merged:OWNER/REPO#M` (lift once #M merges into its default branch),
+`closed:OWNER/REPO#I` (lift once issue #I closes, for work with no PR yet),
 `head-changed[:SHA]` (lift once the head moves; no SHA means the live head,
 and a SHA that is not the live head is refused) and
 `superseded-by:OWNER/REPO#M` (report-only: `would_close`, nothing is

@@ -15,6 +15,7 @@ once the condition is true, lifts the hold itself.
 ```sh
 shipyard hold acme/app#123 --until merged:acme/app#120 --reason "needs the base fix first"
 shipyard hold acme/app#123 --until superseded-by:acme/app#130 --reason "replaced by #130"
+shipyard hold acme/app#123 --until closed:acme/app#118 --reason "waits for work with no pull request yet"
 shipyard hold acme/app#123 --until head-changed --reason "wait for the fix push"
 shipyard hold ... --dry-run
 ```
@@ -79,10 +80,13 @@ shipyard-hold: until=<cond> reason="<text>" placer=<id>
 |---|---|---|
 | `merged:<owner/repo>#<n>` | that pull request merged into its repository's default branch | removes `shipyard:hold` |
 | `superseded-by:<owner/repo>#<n>` | that pull request merged into its repository's default branch | reports `would_close` only |
+| `closed:<owner/repo>#<n>` | that issue is closed | removes `shipyard:hold` |
 | `head-changed:<sha>` | the head is no longer `<sha>` (7 to 40 hex digits, a prefix match) | removes `shipyard:hold` |
 
-A target closed without merging, or merged into a stack parent rather than
-the default branch, meets nothing.
+A pull request closed without merging, or merged into a stack parent rather
+than the default branch, meets nothing. `closed:` takes an issue: name one that
+is closed when the work lands. If it names a pull request, the hold stays and
+the row says so.
 
 `superseded-by` is report-only in this slice, in every mode: the row says
 `would_close:<cond>` and nothing is closed or labelled. Closing waits on the
@@ -203,7 +207,7 @@ held row, printed only when there is one.
 ## Not in this slice
 
 Closing a `superseded-by` pull request (it waits on the superseded-close
-policy), `at:` and `closed:` conditions, `event:` triggers, reading `Supersedes:` from
+policy), `at:` conditions, `event:` triggers, reading `Supersedes:` from
 pull-request bodies, predict-merge placing holds, and expiry reporting for
 manual holds. `shipyard:no-auto-merge` keeps its own `hold-condition:` lines
 and `shipyard advance --release-hold` (`docs/advance.md`).

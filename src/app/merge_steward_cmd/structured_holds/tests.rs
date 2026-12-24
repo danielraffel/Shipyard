@@ -653,6 +653,15 @@ fn the_target_read_counts_a_merge_into_the_default_branch_only() {
         Ok(TargetState::Open)
     );
     assert!(parse_target(&repository("OPEN", false, "main"), 6).is_err());
+    let issue = |state: &str| {
+        json!({"defaultBranchRef": {"name": "main"},
+               "pullRequest": {"number": 5, "issueState": state}})
+    };
+    assert_eq!(
+        parse_target(&issue("CLOSED"), 5),
+        Ok(TargetState::IssueClosed)
+    );
+    assert_eq!(parse_target(&issue("OPEN"), 5), Ok(TargetState::IssueOpen));
     assert!(parse_target(&json!({"pullRequest": {"number": 5}}), 5).is_err());
 }
 
