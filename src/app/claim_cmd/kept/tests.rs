@@ -400,6 +400,66 @@ fn divergent_kept_repairs_release_the_old_shared_owner_before_announcing() {
 }
 
 #[test]
+fn stale_end_check_does_not_release_a_newer_kept_repair() {
+    let world = World::new();
+    commit(&world.lane(), "first");
+    let old = world.keep(Blocker::NeedsHost);
+
+    let next = world.next_lane();
+    git(&next, &["reset", "-q", "--hard", &world.base]);
+    let newer = commit(&next, "newer");
+    let store = world.store();
+    let request = KeepRequest {
+        repo: REPO,
+        pr: PR,
+        base_head: &world.base,
+        blocker: Blocker::NeedsHost,
+        gate: "gate",
+    };
+    let posted = RefCell::new(Vec::new());
+    let write = |_: &str, args: &[String]| {
+        posted.borrow_mut().push(args[3].clone());
+        Ok(String::new())
+    };
+    let inserted = RefCell::new(false);
+    let read = |_: &str, _: &[String], _: Duration| {
+        if !inserted.replace(true) {
+            keep_and_announce(&store, &RealGit, &write, &next, &request, now())
+                .expect("new repair kept")
+                .expect("new repair commit")
+                .1
+                .expect("new repair announced");
+        }
+        Ok(serde_json::json!({
+            "state": "closed",
+            "closed_at": "2026-12-23T12:40:46Z",
+            "merged": true,
+            "head": {"sha": world.base}
+        })
+        .to_string())
+    };
+    let github: (Read<'_>, Post<'_>) = (&read, &write);
+    let mut output = Vec::new();
+    let code =
+        kept_command(Some(PR), Some(REPO), &world.state(), github, &mut output).expect("listed");
+
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(
+        posted
+            .borrow()
+            .iter()
+            .filter(|body| body.contains(&old.commit))
+            .count(),
+        1,
+        "stale record was released more than once"
+    );
+    let records = store.of(REPO, PR);
+    assert_eq!(records.len(), 1, "the newer repair must remain current");
+    assert_eq!(records[0].commit, newer);
+    assert!(String::from_utf8(output).expect("output").contains(&newer));
+}
+
+#[test]
 fn gate_text_is_quoted_and_a_hook_is_not_called_a_missing_gate() {
     let world = World::new();
     commit(&world.lane(), ".githooks/pre-push");

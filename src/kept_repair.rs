@@ -333,8 +333,7 @@ pub(crate) fn keep_and_announce(
         // before announcing this one, including divergent repairs.
         for old in store.of(&record.repo, record.pr) {
             if old.commit != record.commit {
-                let mut old = old;
-                finish(store, write, &mut old, "replaced by a newer kept repair")?;
+                finish_current(store, write, &old, "replaced by a newer kept repair")?;
             }
         }
         announce(store, write, &mut record, now)
@@ -397,6 +396,30 @@ pub(crate) fn finish(
     store.save(record)?;
     comment(write, record, &body)?;
     store.remove(record)
+}
+
+/// Finish a record only when the same bundle is still current for its pull
+/// request. The caller holds the store lock while this check and finish run.
+pub(crate) fn finish_current(
+    store: &Store,
+    write: Write<'_>,
+    record: &Record,
+    why: &str,
+) -> Result<bool, String> {
+    let Some(mut current) = store
+        .of(&record.repo, record.pr)
+        .into_iter()
+        .find(|candidate| {
+            candidate.commit == record.commit
+                && candidate.base_head == record.base_head
+                && candidate.bundle_sha256 == record.bundle_sha256
+                && candidate.kept_at == record.kept_at
+        })
+    else {
+        return Ok(false);
+    };
+    finish(store, write, &mut current, why)?;
+    Ok(true)
 }
 
 fn comment(write: Write<'_>, record: &Record, body: &str) -> Result<(), String> {
