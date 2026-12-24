@@ -42,12 +42,11 @@ pub(super) fn running(state_dir: &Path) -> Option<String> {
         return None;
     }
     let pid = holder(&path).map_or_else(
-        || format!("`lsof {}` shows its pid", path.display()),
+        || format!("whose pid `lsof {}` shows", path.display()),
         |pid| format!("pid {pid}"),
     );
     Some(format!(
-        "an older Shipyard relay is still running on this host ({pid}): stop it and start the \
-         installed one"
+        "an older Shipyard relay, {pid}, still runs on this host and has to be restarted"
     ))
 }
 
@@ -104,7 +103,7 @@ mod tests {
             std::fs::write(dir.path().join("relay/relay.lock"), left).expect("write");
             let why = running(dir.path()).expect("older");
             assert!(
-                why.contains(&format!("(pid {})", std::process::id())),
+                why.contains(&format!(", pid {},", std::process::id())),
                 "{why}"
             );
         }
