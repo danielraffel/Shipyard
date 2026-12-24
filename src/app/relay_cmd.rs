@@ -58,6 +58,22 @@ pub(crate) fn relay_paths(state_dir: &Path, mode: Mode) -> (PathBuf, PathBuf, Pa
     )
 }
 
+/// Whether a relay on this host tells owners about the steward's overdue rows:
+/// it reads the steward's reports, and a sending pass finished recently. Every
+/// sending pass rewrites its state file; a shadow relay writes another one.
+pub(crate) fn relay_delivers_overdue(
+    state_dir: &Path,
+    config: &RelayConfig,
+    now: SystemTime,
+) -> bool {
+    let max_age = Duration::from_secs(config.interval_secs.saturating_mul(3).max(600));
+    config.enabled
+        && config.steward_tick_dir.is_some()
+        && std::fs::metadata(relay_paths(state_dir, Mode::Send).0)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|at| now.duration_since(at).map_or(true, |age| age <= max_age))
+}
+
 /// The steward's newest tick report for `repo` in `dir`, when no older than
 /// `max_age`.
 fn newest_steward_report(dir: Option<&Path>, repo: &str, max_age: Duration) -> Option<Value> {
@@ -405,6 +421,29 @@ mod tests {
         assert_ne!(shadow_log, log);
         assert_eq!(shadow_lock, lock, "one relay per host, whatever the mode");
         assert_eq!(state, Path::new("/s/relay/state.json"));
+    }
+
+    #[test]
+    fn a_relay_delivers_only_while_its_sending_passes_are_recent() {
+        let temp = tempfile::tempdir().expect("temp");
+        let mut config = RelayConfig {
+            steward_tick_dir: Some(temp.path().to_owned()),
+            ..RelayConfig::default()
+        };
+        let now = SystemTime::now();
+        let running = |config: &RelayConfig, at| relay_delivers_overdue(temp.path(), config, at);
+        assert!(!running(&config, now), "never ran");
+        let (shadow, _, _) = relay_paths(temp.path(), Mode::Shadow);
+        std::fs::create_dir_all(shadow.parent().expect("dir")).expect("mkdir");
+        std::fs::write(&shadow, "{}").expect("shadow");
+        assert!(!running(&config, now), "a shadow relay sends nothing");
+        std::fs::write(relay_paths(temp.path(), Mode::Send).0, "{}").expect("state");
+        assert!(running(&config, now));
+        assert!(!running(&config, now + Duration::from_secs(700)), "stopped");
+        config.interval_secs = 600;
+        assert!(running(&config, now + Duration::from_secs(700)));
+        config.steward_tick_dir = None;
+        assert!(!running(&config, now), "it never reads the overdue rows");
     }
 
     #[test]

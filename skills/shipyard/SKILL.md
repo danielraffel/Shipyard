@@ -68,7 +68,9 @@ unreadable or instrument-blind input. Use `--json` for scoreboard consumers.
 
 Use `shipyard flow status --json` to read the latest PR flow ledger on the
 steward host. The command reads local state and makes zero GitHub requests.
-See [Flow monitor](../../docs/flow-monitor.md) for budget configuration.
+See [Flow monitor](../../docs/flow-monitor.md) for budget configuration. An
+approved head that is not admitted is reported by the dwell limits instead
+(`approved_green_not_queued`, `approved_stuck`).
 
 `SHIPYARD_OBSERVATIONS=off` (trimmed, case-insensitive) stops automatic queue
 shadow/timing, command metric copies, route-shadow receipts, daemon GitHub
@@ -285,7 +287,8 @@ A restart can retry an unreserved page. A lost acknowledgement keeps the
 attempt reserved. The relay rebuilds legacy queued notices from a current
 steward row and sends dwell notices separately from ordinary events. A
 definitive lead route failure lets an author notice use the relay fallback
-chain. The steward appends one row per new escalation and updates its route
+chain. An owner record sends a notice to the relay only while one runs on the
+steward's host; otherwise the lead is paged. The steward appends one row per new escalation and updates its route
 in place if an owner takes it.
 
 A relay address of the form `<host>/role:<name>` (name `[a-z0-9_-]+`) is resolved at send time when `relay.role_resolver` names an external command that maps a role to a current delivery target. Shipyard runs `<command> <name>` through the host's route, takes trimmed stdout (stderr is ignored on success, and a target starting with `-` or `role:` is refused), and hands it to the normal delivery path. It never caches the target across passes. A non-zero exit, an unset resolver or an unsafe target is a `page_undelivered` with the reason; there is no fallback to an older address.
