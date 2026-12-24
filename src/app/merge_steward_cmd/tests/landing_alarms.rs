@@ -1,7 +1,9 @@
 //! The steward's facts for the landing alarms, and how alerts are sent.
 use super::admission::managed_pr;
 use super::*;
-use crate::app::merge_steward_cmd::landing_alarms::{Sent, facts, send_alerts, send_deadline};
+use crate::app::merge_steward_cmd::landing_alarms::{
+    Sent, facts, facts_after, send_alerts, send_deadline,
+};
 use crate::flow_monitor::{Alert, Ledger, PassResult, landing};
 
 const HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -26,6 +28,26 @@ fn facts_carry_the_queue_the_hold_and_the_stewards_own_removal() {
     assert_eq!(pr.held.as_deref(), Some("PARKED/linux"));
     let time = |at: &str| at.parse::<chrono::DateTime<chrono::Utc>>().ok();
     assert_eq!(pr.steward_removed_at, time("2026-12-24T04:00:00Z"));
+}
+
+#[test]
+fn confirmed_enqueue_replaces_the_pre_mutation_queue_census() {
+    let pr = managed_pr(HEAD);
+    let observation = observation_for(pr, true);
+    let mut report = super::PrReport {
+        number: 42,
+        head_sha: HEAD.to_owned(),
+        decision: crate::merge_steward::StewardDecision::Unmanaged,
+        mutation: Some("enqueued".to_owned()),
+        error: None,
+        blocked: crate::app::merge_steward_cmd::blocked_on::Stall::default(),
+        required_checks: Vec::new(),
+    };
+    let seen = facts_after(&observation, &StewardLedger::default(), &[report.clone()]);
+    assert!(seen.prs[0].queued);
+    report.mutation = Some("dequeued".to_owned());
+    let seen = facts_after(&observation, &StewardLedger::default(), &[report]);
+    assert!(!seen.prs[0].queued);
 }
 
 /// A lead that cannot be reached gets the alarm on a later pass, and the log

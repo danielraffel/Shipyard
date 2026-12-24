@@ -33,6 +33,10 @@ pub struct Item {
     /// The last alert was logged but not tried: it is due on the next pass.
     #[serde(default)]
     pub skipped: bool,
+    #[serde(default)]
+    pub raised_logged: bool,
+    #[serde(default)]
+    pub delivery_logged: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,6 +59,7 @@ impl Ledger {
     pub fn attempted(&mut self, key: &str, delivered: bool, now: DateTime<Utc>) {
         if let Some(item) = self.items.get_mut(key) {
             item.skipped = false;
+            item.last_alert_at = Some(now);
         }
         if let Some(condition) = self.conditions.get_mut(key) {
             if delivered {
@@ -78,8 +83,8 @@ impl Ledger {
     pub fn logged(&self, key: &str) -> bool {
         self.conditions
             .get(key)
-            .is_some_and(|condition| condition.undelivered_passes > 0)
-            || self.items.get(key).is_some_and(|item| item.skipped)
+            .is_some_and(|condition| condition.raised_logged)
+            || self.items.get(key).is_some_and(|item| item.raised_logged)
     }
 }
 
@@ -191,7 +196,9 @@ fn landing_pass(
     for repo in repos {
         if value(config, repo, "landing_alarms").and_then(toml::Value::as_bool) == Some(false) {
             // Forgotten, so turning them on again starts from what holds then.
-            ledger.landing.remove(repo);
+            ledger
+                .landing
+                .retain(|key, _| !key.starts_with(&format!("{repo}:")));
             ledger
                 .conditions
                 .retain(|_, condition| condition.repo != *repo);
@@ -213,7 +220,10 @@ fn landing_pass(
             now,
         }
         .observe(
-            ledger.landing.entry(repo.clone()).or_default(),
+            ledger
+                .landing
+                .entry(format!("{repo}:{}", facts.base))
+                .or_default(),
             &mut ledger.conditions,
         );
     }
@@ -360,6 +370,8 @@ pub fn run_pass(
                 reason: reason.clone(),
                 next_action: next_action.clone(),
                 skipped: prior.is_some_and(|i| i.state == state && i.skipped),
+                raised_logged: prior.is_some_and(|i| i.state == state && i.raised_logged),
+                delivery_logged: prior.is_some_and(|i| i.state == state && i.delivery_logged),
             };
             if prior.is_some_and(|i| i.state != state) {
                 moved.push(key.clone());
@@ -603,6 +615,8 @@ mod tests {
             reason: "waiting".to_owned(),
             next_action: "review".to_owned(),
             skipped: false,
+            raised_logged: false,
+            delivery_logged: false,
         };
         let mut ledger = Ledger::default();
         ledger.items.insert(other.key.clone(), other);

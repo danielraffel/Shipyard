@@ -289,6 +289,21 @@ fn queued_work_with_an_unmoved_base_pages_after_ninety_minutes() {
     assert_eq!(monitor.pass(595, &report(&moved, &[])).len(), 1);
 }
 
+#[test]
+fn landing_history_is_isolated_by_base_branch() {
+    let mut monitor = Monitor::new();
+    let main = facts(vec![PrFacts {
+        draft: true,
+        ..queued(1)
+    }]);
+    let mut release = main.clone();
+    release.base = "release".to_owned();
+    assert_eq!(monitor.pass(0, &report(&main, &[])).len(), 1);
+    assert_eq!(monitor.pass(1, &report(&release, &[])).len(), 1);
+    assert_eq!(monitor.ledger.landing.len(), 2);
+    assert_eq!(monitor.ledger.conditions.len(), 2);
+}
+
 /// An alarm the lead never got is sent on each pass until one send works,
 /// then never again. An unrelated error in the report does not silence it.
 #[test]

@@ -19,16 +19,47 @@ const SEND_FLOOR: Duration = Duration::from_secs(20);
 
 /// What the alarms need of one observation. It reads nothing.
 pub(super) fn facts(observation: &RepoObservation, ledger: &StewardLedger) -> Facts {
+    facts_after(observation, ledger, &[])
+}
+
+/// Build the landing census from the observation and the mutations confirmed
+/// during this pass. Mutation receipts are authoritative for entries changed
+/// after the pre-mutation GitHub census.
+pub(super) fn facts_after(
+    observation: &RepoObservation,
+    ledger: &StewardLedger,
+    reports: &[super::PrReport],
+) -> Facts {
     let prs = observation
         .prs
         .iter()
         .map(|pr| {
             let fact = &pr.fact;
+            let mutation = reports
+                .iter()
+                .find(|report| report.number == fact.number && report.head_sha == fact.head_sha)
+                .and_then(|report| report.mutation.as_deref());
+            let queued = mutation
+                .and_then(|mutation| {
+                    mutation.split(',').find_map(|part| {
+                        if part.starts_with("enqueued") || part.starts_with("queued") {
+                            Some(true)
+                        } else if part.starts_with("dequeued")
+                            || part.starts_with("removed_from_queue")
+                            || part.starts_with("queue_removed")
+                        {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or_else(|| fact.queue_position.is_some());
             PrFacts {
                 number: fact.number,
                 head: fact.head_sha.clone(),
                 draft: fact.draft,
-                queued: fact.queue_position.is_some(),
+                queued,
                 armed: fact.auto_merge_active,
                 held: crate::merge_steward::excluded_admission_label(&fact.labels),
                 steward_removed_at: super::unapproved_admission::steward_removal_times(
@@ -155,9 +186,28 @@ pub(super) fn send_alerts(
     save: &mut dyn FnMut(&crate::flow_monitor::Ledger) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut outcome = Ok(());
+    // `run_pass` records the due time so a pure monitor caller has a stable
+    // repeat interval. Clear those speculative times before any send so a
+    // durable save can only contain alerts that were actually attempted.
+    for alert in &result.alerts {
+        if let Some(item) = result.ledger.items.get_mut(&alert.key)
+            && item.last_alert_at == Some(alert.at)
+        {
+            item.last_alert_at = None;
+        }
+    }
     for alert in &result.alerts {
         if !result.ledger.logged(&alert.key) {
-            outcome = outcome.and(append(log, &alert.log_record(false)));
+            if append(log, &alert.log_record(false)).is_ok() {
+                if let Some(condition) = result.ledger.conditions.get_mut(&alert.key) {
+                    condition.raised_logged = true;
+                }
+                if let Some(item) = result.ledger.items.get_mut(&alert.key) {
+                    item.raised_logged = true;
+                }
+            } else {
+                outcome = Err(format!("could not append alert {}", alert.key));
+            }
         }
     }
     for alert in std::mem::take(&mut result.alerts) {
@@ -169,14 +219,36 @@ pub(super) fn send_alerts(
             ),
         );
         let delivered = answer == Sent::Delivered;
-        result.ledger.attempted(&alert.key, delivered, now);
         if answer == Sent::NotTried {
             result.ledger.skipped(&alert.key);
+        } else {
+            result.ledger.attempted(&alert.key, delivered, now);
         }
         if delivered {
-            outcome = outcome
-                .and(save(&result.ledger))
-                .and(append(log, &alert.log_record(true)));
+            let delivery_logged = result
+                .ledger
+                .conditions
+                .get(&alert.key)
+                .is_some_and(|condition| condition.delivery_logged)
+                || result
+                    .ledger
+                    .items
+                    .get(&alert.key)
+                    .is_some_and(|item| item.delivery_logged);
+            if !delivery_logged {
+                match append(log, &alert.log_record(true)) {
+                    Ok(()) => {
+                        if let Some(condition) = result.ledger.conditions.get_mut(&alert.key) {
+                            condition.delivery_logged = true;
+                        }
+                        if let Some(item) = result.ledger.items.get_mut(&alert.key) {
+                            item.delivery_logged = true;
+                        }
+                    }
+                    Err(error) => outcome = Err(error),
+                }
+            }
+            outcome = outcome.and(save(&result.ledger));
         }
         result.alerts.push(alert);
     }

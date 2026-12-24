@@ -1939,7 +1939,11 @@ fn steward_repo_observed(
                 (Vec::new(), Vec::new())
             };
             report.ci_health = ci_health;
-            report.landing = Some(landing_alarms::facts(&observation, ledger));
+            report.landing = Some(landing_alarms::facts_after(
+                &observation,
+                ledger,
+                &report.prs,
+            ));
             record_ci_health(
                 ledger_path,
                 ledger,

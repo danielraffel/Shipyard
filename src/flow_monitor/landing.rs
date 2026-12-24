@@ -80,6 +80,8 @@ pub struct Condition {
     pub key: String,
     pub repo: String,
     #[serde(default)]
+    pub base: String,
+    #[serde(default)]
     pub pr: Option<u64>,
     #[serde(default)]
     pub head: Option<String>,
@@ -100,6 +102,11 @@ pub struct Condition {
     /// Passes that raised it without the lead being told.
     #[serde(default)]
     pub undelivered_passes: u32,
+    /// Durable receipts for the append-only alert log.
+    #[serde(default)]
+    pub raised_logged: bool,
+    #[serde(default)]
+    pub delivery_logged: bool,
 }
 
 /// Who answers for a pull request, or for a repository.
@@ -133,7 +140,10 @@ impl Pass<'_> {
         state: &mut RepoState,
         conditions: &mut BTreeMap<String, Condition>,
     ) {
-        for condition in conditions.values_mut().filter(|c| c.repo == self.repo) {
+        for condition in conditions
+            .values_mut()
+            .filter(|c| c.repo == self.repo && c.base == self.facts.base)
+        {
             condition.open = false;
         }
         let mut queued_now = BTreeMap::new();
@@ -159,7 +169,7 @@ impl Pass<'_> {
         state.observed_at = Some(self.now);
         self.no_merges(queued, state, conditions);
         conditions.retain(|_, condition| {
-            if condition.repo != self.repo {
+            if condition.repo != self.repo || condition.base != self.facts.base {
                 return true;
             }
             match condition.pr {
@@ -177,6 +187,7 @@ impl Pass<'_> {
         let prior = conditions.get(&raise.key);
         let condition = Condition {
             repo: self.repo.to_owned(),
+            base: self.facts.base.clone(),
             pr: raise.pr.map(|pr| pr.number),
             head: raise.pr.map(|pr| pr.head.clone()),
             state: raise.state.to_owned(),
@@ -189,6 +200,8 @@ impl Pass<'_> {
             open: true,
             alerted_at: prior.and_then(|prior| prior.alerted_at),
             undelivered_passes: prior.map_or(0, |prior| prior.undelivered_passes),
+            raised_logged: prior.is_some_and(|prior| prior.raised_logged),
+            delivery_logged: prior.is_some_and(|prior| prior.delivery_logged),
             key: raise.key,
         };
         conditions.insert(condition.key.clone(), condition);
@@ -216,7 +229,7 @@ impl Pass<'_> {
     fn draft_queued<'a>(&self, pr: &'a PrFacts) -> Raise<'a> {
         let label = format!("{}#{}", self.repo, pr.number);
         Raise {
-            key: format!("{DRAFT_QUEUED}:{label}@{}", pr.head),
+            key: format!("{DRAFT_QUEUED}:{}:{label}@{}", self.facts.base, pr.head),
             pr: Some(pr),
             state: DRAFT_QUEUED,
             reason: format!("{label} is a draft and still in the merge queue: it will merge"),
@@ -235,7 +248,8 @@ impl Pass<'_> {
             .unwrap_or("see `shipyard landing`");
         Raise {
             key: format!(
-                "{LEFT_QUEUE}:{label}@{}:{}",
+                "{LEFT_QUEUE}:{}:{label}@{}:{}",
+                self.facts.base,
                 pr.head,
                 left.queued_at.timestamp()
             ),
@@ -269,20 +283,28 @@ impl Pass<'_> {
             return;
         }
         let queue_since = *state.queue_since.get_or_insert(self.now);
-        let (Some(sha), Some(base_at), true) = (
+        let (Some(current_sha), Some(sha), Some(base_at), true) = (
+            self.facts.base_sha.as_ref(),
             &state.base_sha,
             state.base_changed_at,
             self.facts.merge_queue,
         ) else {
             return;
         };
+        if current_sha != sha {
+            return;
+        }
         let since = base_at.max(queue_since);
         if self.now - since < Duration::seconds(self.no_merges_secs) {
             return;
         }
         let (repo, base) = (self.repo, &self.facts.base);
         let raise = Raise {
-            key: format!("{NO_MERGES}:{repo}:{sha}:{}", queue_since.timestamp()),
+            key: format!(
+                "{NO_MERGES}:{repo}:{}:{sha}:{}",
+                base,
+                queue_since.timestamp()
+            ),
             pr: None,
             state: NO_MERGES,
             reason: format!(
