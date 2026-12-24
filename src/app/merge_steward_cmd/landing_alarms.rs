@@ -143,8 +143,10 @@ pub(super) enum Sent {
 }
 
 /// Log and send every alert, and `save` the ledger after each delivery, so a
-/// pass killed between two sends repeats none. A landing alarm is logged when
-/// it is first tried and when it is delivered, not on each retry between.
+/// pass killed between two sends repeats none. All of them are logged before
+/// the first send: a pass killed in it leaves their trace, also when their
+/// state ends before the next pass. A delivery adds a second line, and a retry
+/// adds none.
 pub(super) fn send_alerts(
     result: &mut crate::flow_monitor::PassResult,
     log: &Path,
@@ -153,6 +155,11 @@ pub(super) fn send_alerts(
     save: &mut dyn FnMut(&crate::flow_monitor::Ledger) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut outcome = Ok(());
+    for alert in &result.alerts {
+        if !result.ledger.logged(&alert.key) {
+            outcome = outcome.and(append(log, &alert.log_record(false)));
+        }
+    }
     for alert in std::mem::take(&mut result.alerts) {
         let answer = send(
             &alert.repo,
@@ -162,13 +169,14 @@ pub(super) fn send_alerts(
             ),
         );
         let delivered = answer == Sent::Delivered;
-        let retry = result.ledger.logged(&alert.key);
         result.ledger.attempted(&alert.key, delivered, now);
-        if delivered {
-            outcome = outcome.and(save(&result.ledger));
+        if answer == Sent::NotTried {
+            result.ledger.skipped(&alert.key);
         }
-        if !retry || delivered {
-            outcome = outcome.and(append(log, &alert.log_record(delivered)));
+        if delivered {
+            outcome = outcome
+                .and(save(&result.ledger))
+                .and(append(log, &alert.log_record(true)));
         }
         result.alerts.push(alert);
     }

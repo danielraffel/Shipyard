@@ -30,6 +30,9 @@ pub struct Item {
     pub last_alert_at: Option<DateTime<Utc>>,
     pub reason: String,
     pub next_action: String,
+    /// The last alert was logged but not tried: it is due on the next pass.
+    #[serde(default)]
+    pub skipped: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -48,8 +51,11 @@ pub struct Ledger {
 
 impl Ledger {
     /// Record one pass's outcome for the alarm `key`. A repeating per-PR alert
-    /// has no such record and is not affected.
+    /// that was tried waits for its next interval, delivered or not.
     pub fn attempted(&mut self, key: &str, delivered: bool, now: DateTime<Utc>) {
+        if let Some(item) = self.items.get_mut(key) {
+            item.skipped = false;
+        }
         if let Some(condition) = self.conditions.get_mut(key) {
             if delivered {
                 condition.alerted_at = Some(now);
@@ -59,12 +65,21 @@ impl Ledger {
         }
     }
 
+    /// The pass did not try to send the alarm `key`. A landing alarm comes back
+    /// by itself; this brings a repeating per-PR alert back on the next pass.
+    pub fn skipped(&mut self, key: &str) {
+        if let Some(item) = self.items.get_mut(key) {
+            item.skipped = true;
+        }
+    }
+
     /// Whether an earlier pass already logged the alarm `key`.
     #[must_use]
     pub fn logged(&self, key: &str) -> bool {
         self.conditions
             .get(key)
             .is_some_and(|condition| condition.undelivered_passes > 0)
+            || self.items.get(key).is_some_and(|item| item.skipped)
     }
 }
 
@@ -344,6 +359,7 @@ pub fn run_pass(
                 last_alert_at: prior.and_then(|i| i.last_alert_at),
                 reason: reason.clone(),
                 next_action: next_action.clone(),
+                skipped: prior.is_some_and(|i| i.state == state && i.skipped),
             };
             if prior.is_some_and(|i| i.state != state) {
                 moved.push(key.clone());
@@ -351,7 +367,7 @@ pub fn run_pass(
             }
             let budget = Duration::seconds(budget_seconds(config, repo, &state));
             let overdue = now - item.entered_at >= budget;
-            let repeat = item.last_alert_at.is_none_or(|at| now - at >= budget);
+            let repeat = item.skipped || item.last_alert_at.is_none_or(|at| now - at >= budget);
             if overdue && repeat {
                 alerts.push(Alert {
                     key: key.clone(),

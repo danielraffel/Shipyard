@@ -29,7 +29,7 @@ here: the [dwell limits](automated-draining.md) report it.
 
 Each alarm is one message to the lead. If the send fails, or no lead is
 configured, it is tried again on every pass until one send works. The log gets
-one line when it is first tried and one when it is delivered. It closes when its
+one line before it is first sent and one when it is delivered. It closes when its
 state ends. The same head going in and out of a state does not page twice; a new
 queue episode or base commit does. Each records an `owner`: the session
 registered for the PR on this host, else `lead <host>/<surface>`, else
