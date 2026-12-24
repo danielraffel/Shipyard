@@ -5386,8 +5386,8 @@ alone is not infra; a cancelled check is placed by comparison.
 (`[auto_merge] infra_only_same_head_retry`, default on with a merge queue): only
 infra clears a check (a runner conclusion or `cancelled`, a lost-runner
 annotation, a network/interruption signature, or a step-timeout / HTTP 5xx /
-rate-limit / CMake failed-download diagnostic with a nearby HTTP 5xx status /
-runner-shutdown line at the failing step,
+rate-limit / CMake failed-download diagnostic with an exact 500, 502, 503 or
+504 status in the same diagnostic / runner-shutdown line at the failing step,
 `INFRA_STEP_SIGNATURES`; the widened readings and `cancelled` also need the same
 check passed on the head); "passed on the head" alone and "fails on the base"
 no longer do (except a listed `[auto_merge] known_flaky_tests` name, when the

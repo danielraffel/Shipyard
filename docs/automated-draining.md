@@ -753,8 +753,10 @@ known_flaky_tests = []                    # names or `*` globs; empty by default
   failing step's own error, GitHub's step-timeout line (`has timed out after`),
   an HTTP 5xx or `rate limit exceeded` download answer, or a CMake failed-
   download diagnostic ending in `HTTP response code said error` paired with an
-  explicit nearby HTTP 5xx status, or the runner's own
-  shutdown lines (`INFRA_STEP_SIGNATURES` in `src/environment_requeue.rs`). A
+  exact 500, 502, 503 or 504 status in the same diagnostic, or the runner's own
+  shutdown lines (`INFRA_STEP_SIGNATURES` in `src/environment_requeue.rs`).
+  The CMake header, server response, failed-download line and status line must
+  be consecutive. An ambiguous CMake failure cannot use an earlier HTTP error. A
   check that merely passed on the head, or also fails on the base tip, is not
   retried: on Pulp every merge-group-only failure passed on its head; of 23
   same-head retries 12 merged and 9 failed again the same way. The discipline
