@@ -267,7 +267,9 @@ for delivery and retry details.
 Before arming or enqueuing, the steward reads the live merge queue and
 replays its heads in queue order with `git merge-tree`. The result is checked
 against a fresh queue read before admission. A conflict reports the blocking
-PR and paths, and the next steward pass reevaluates the candidate. The replay
+PR and paths, and the next steward pass reevaluates the candidate. A
+`deferred_queued_conflict:#N` row says to wait: do not push or merge the base
+while #N is queued. `deferred_base_conflict` says to merge the base once. The replay
 uses a temporary bare repository. An empty queue uses GitHub's proposed merge
 commit when its parents match the current base and candidate head. GitHub can
 leave that commit on an older base for hours after the base moves; the
