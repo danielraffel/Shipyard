@@ -1200,7 +1200,8 @@ needs-receipt|needs-host> --gate "<what passed or is missing>"`. Use
 Check `shipyard claim kept --pr
 <n> --repo <r>` before you start a repair or ask an owner: exit 0 means a commit
 is kept, and `shipyard claim resume --pr <n>` brings it into your worktree.
-It ends once the PR contains it; `shipyard claim drop --pr <n>` ends it by hand. See
+It is announced on the PR as `repair-lane/kept`, and released once the PR contains
+it; `shipyard claim drop --pr <n>` ends and releases it by hand. See
 `docs/claim-fence.md`, "Keeping a repair that cannot be pushed".
 
 `repair-claim-released: <owner>` ends a claim (a bare one ends all). An
