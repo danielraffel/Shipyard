@@ -4382,6 +4382,48 @@ pub(super) enum ClaimCommand {
         #[arg(long)]
         until: String,
     },
+    /// Keep this worktree's committed repair on this host when it cannot be
+    /// pushed: store the commit durably, then announce it on the pull request.
+    /// The next repair lane picks it up with `shipyard claim resume`.
+    Keep {
+        /// The pull request.
+        #[arg(long)]
+        pr: u64,
+        /// Exact OWNER/REPO. Defaults to the `origin` remote.
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+        /// The pull request head the repair started from.
+        #[arg(long, value_name = "SHA")]
+        base_head: String,
+        /// What stopped the push. `push-check` says every gate and the review
+        /// receipt passed at this commit and only a check before the push
+        /// could not be read.
+        #[arg(long, value_parser = ["push-check", "needs-receipt", "needs-host"])]
+        blocker: String,
+        /// The gate still missing, or for `push-check` the evidence that all
+        /// passed.
+        #[arg(long)]
+        gate: String,
+    },
+    /// List kept repairs as JSON. Exits 0 when one is kept, 1 when none is and
+    /// 2 when a record cannot be read, so escalation can check it first.
+    Kept {
+        /// Only this pull request.
+        #[arg(long)]
+        pr: Option<u64>,
+        /// Only this repository.
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+    },
+    /// Bring the commit kept for a pull request into this worktree.
+    Resume {
+        /// The pull request.
+        #[arg(long)]
+        pr: u64,
+        /// Exact OWNER/REPO. Defaults to the `origin` remote.
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+    },
     /// Release the claim this worktree posted: post `repair-claim-released:
     /// <owner>` and remove the worktree's record.
     Release {

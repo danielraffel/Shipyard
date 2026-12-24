@@ -1193,6 +1193,15 @@ to the repair claim owner and run `shipyard claim pending --pr <n> --head <sha>
 receipt. Run the command again to renew the deadline. The steward reports the
 pending commit after expiry so the next repairer can recover it.
 
+Before the lane's worktree goes away, keep the commit itself: `shipyard claim
+keep --pr <n> --base-head <PR head it started from> --blocker <push-check|
+needs-receipt|needs-host> --gate "<what passed or is missing>"`. Use
+`push-check` only when every gate and the receipt passed at that commit.
+Check `shipyard claim kept --pr
+<n> --repo <r>` before you start a repair or ask an owner: exit 0 means a commit
+is kept, and `shipyard claim resume --pr <n>` brings it into your worktree. See
+`docs/claim-fence.md`, "Keeping a repair that cannot be pushed".
+
 `repair-claim-released: <owner>` ends a claim (a bare one ends all). An
 unreadable time ends 4h after its comment, with a warning. The whole check has
 a 15s deadline, then lets the push go and says why. With no hook, check first:
