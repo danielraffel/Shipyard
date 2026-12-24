@@ -587,6 +587,10 @@ authoritative even when an unrelated hosted check has a similar target name.
   scheduler starts a job only to defer it for host-pool capacity or an
   unavailable local lease, the drain owner requeues that transient `Running`
   job with a retry timestamp; admission ignores it until that timestamp expires.
+  A local validation command or stage that exits 75 (`EX_TEMPFAIL`) says it did
+  not run, for example because no gate slot on the host came free. Its job is
+  deferred the same way and tried again after 60 seconds; no result or failure
+  class is recorded. A command must not exit 75 for a failure it found.
   On Unix and macOS, normal `run`, `ship`, and `pr` submission instead hands the
   durable request to the same-version Shipyard daemon and returns after the
   daemon accepts it. The daemon runs one worker at a time in a separate process

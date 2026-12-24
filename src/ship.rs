@@ -1648,8 +1648,8 @@ fn apply_drain_worker_completion(
                 drain_lock,
                 &[QueueDeferredRequeue {
                     job_id,
+                    defer_until: Some(defer_until(Utc::now(), &reason)),
                     reason,
-                    defer_until: Some(defer_until(Utc::now())),
                 }],
             );
             match requeue_result {
@@ -2046,8 +2046,15 @@ pub(crate) fn execute_started_queued_job(
     Ok((envelope.kind, completed))
 }
 
-fn defer_until(now: DateTime<Utc>) -> DateTime<Utc> {
-    now + chrono::Duration::seconds(5)
+/// When a job deferred for `reason` may start again. A validation command that
+/// did not run may refuse at once, so it is asked again once a minute.
+pub(crate) fn defer_until(now: DateTime<Utc>, reason: &str) -> DateTime<Utc> {
+    let seconds = if reason == crate::executor::local::DID_NOT_RUN_REASON {
+        60
+    } else {
+        5
+    };
+    now + chrono::Duration::seconds(seconds)
 }
 
 fn recover_foreground_running_jobs_for_drain(
@@ -3443,7 +3450,8 @@ mod tests {
     use crate::config::{LoadedConfig, LocalOverlaySource};
     use crate::evidence::EvidenceStore;
     use crate::executor::dispatch::{
-        DispatchValidationRequest, ResolvedBackend, ResolvedTarget, resolve_targets_from_table,
+        DispatchValidationRequest, ResolvedBackend, ResolvedTarget, ResolvedValidation,
+        resolve_targets_from_table,
     };
     use crate::executor::streaming::{ProgressAction, ProgressEvent};
     use crate::host_pool::HostPoolLease;
@@ -5816,6 +5824,58 @@ mod tests {
         let result = durable.results.get("ubuntu").expect("running result");
         assert_eq!(result.status, TargetStatus::Running);
         assert_eq!(result.scheduler_defer_reason, None);
+    }
+
+    #[test]
+    fn a_command_that_did_not_run_waits_longer_than_a_busy_lease() {
+        let now = Utc::now();
+        let wait = |reason| (super::defer_until(now, reason) - now).num_seconds();
+
+        assert_eq!(wait(crate::executor::local::DID_NOT_RUN_REASON), 60);
+        assert_eq!(wait("host_pool_lease_unavailable"), 5);
+    }
+
+    #[test]
+    fn a_local_command_that_did_not_run_requeues_the_job() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut target = local_target("mac", "macos-arm64", temp.path());
+        let ResolvedValidation::Local(validation) = &mut target.validation else {
+            panic!("local validation");
+        };
+        validation.command = Some("exit 75".to_owned());
+        let state_dir = temp.path().join("state");
+        let mut queue = Queue::new(&state_dir).expect("queue");
+        let warm_pool = WarmPool::new(temp.path().join("warm_pool.json"));
+        let request = ship_request(vec![target]);
+        let job = submit_ship(&request, &mut queue, temp.path(), &state_dir).expect("submit");
+        let drain_lock = queue.acquire_drain_lock().expect("lock").expect("held");
+        let started = queue
+            .start_pending_jobs_for_drain(&drain_lock, std::slice::from_ref(&job.id))
+            .expect("start")
+            .pop()
+            .expect("started");
+
+        let outcome = execute_targets_with_options(
+            &request,
+            &state_dir,
+            &mut queue,
+            &warm_pool,
+            &crate::executor::dispatch::ExecutorDispatcher::new(None),
+            started,
+            super::TargetExecOptions {
+                cwd: temp.path(),
+                defer_host_pool_lease_unavailable: true,
+                reclassify_vitals_path: None,
+                transient_retry: crate::ship_retry::TransientRetryPolicy::with_max_retries(2),
+                config: None,
+            },
+        )
+        .expect("targets");
+
+        let super::TargetExecutionOutcome::Deferred { reason, .. } = outcome else {
+            panic!("expected a deferral");
+        };
+        assert_eq!(reason, crate::executor::local::DID_NOT_RUN_REASON);
     }
 
     #[test]

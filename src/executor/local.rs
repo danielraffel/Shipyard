@@ -396,6 +396,9 @@ impl LocalExecutor {
         request.progress_callback = progress_callback.take();
 
         match run_streaming_command(request) {
+            Ok(result) if result.returncode == DID_NOT_RUN_EXIT_CODE => {
+                did_not_run_result(context, result.phase)
+            }
             Ok(result) => single_result(context, contract, result),
             Err(error) => streaming_error_result(context, error),
         }
@@ -603,6 +606,10 @@ impl LocalExecutor {
                     return streaming_error_result(context, error);
                 }
             };
+
+            if result.returncode == DID_NOT_RUN_EXIT_CODE {
+                return did_not_run_result(context, Some(stage_name.clone()));
+            }
 
             final_phase = Some(stage_name.clone());
             last_output_at = result.last_output_at;
@@ -842,6 +849,33 @@ struct LocalRunContext<'a> {
     log_path: &'a Path,
     started_at: DateTime<Utc>,
     start_time: Instant,
+}
+
+/// Exit code (`EX_TEMPFAIL`) a validation command uses to say it did not run,
+/// for example because no gate slot on the host came free.
+const DID_NOT_RUN_EXIT_CODE: i32 = 75;
+
+/// Defer reason for a command that exited [`DID_NOT_RUN_EXIT_CODE`].
+pub(crate) const DID_NOT_RUN_REASON: &str = "local_validation_did_not_run";
+
+/// A command that did not run judged nothing, so the job goes back to the
+/// queue instead of being recorded as a failure.
+fn did_not_run_result(context: &LocalRunContext<'_>, phase: Option<String>) -> TargetResult {
+    let mut result = TargetResult::new(
+        context.target.name.clone(),
+        context.target.platform.clone(),
+        TargetStatus::Pending,
+        "local",
+    );
+    result.duration_secs = Some(context.start_time.elapsed().as_secs_f64());
+    result.started_at = Some(context.started_at);
+    result.log_path = Some(context.log_path.display().to_string());
+    result.phase = phase;
+    result.error_message = Some(format!(
+        "Validation did not run (exit {DID_NOT_RUN_EXIT_CODE}); defer job"
+    ));
+    result.scheduler_defer_reason = Some(DID_NOT_RUN_REASON.to_owned());
+    result
 }
 
 struct StageRunSummary {
@@ -1641,6 +1675,40 @@ mod tests {
                 .expect("log")
                 .contains("SHOULD_NOT_RUN")
         );
+    }
+
+    #[test]
+    fn a_command_that_did_not_run_defers_instead_of_failing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        for (name, validation) in [
+            (
+                "single",
+                LocalValidationConfig {
+                    command: Some("echo waiting; exit 75".to_owned()),
+                    ..LocalValidationConfig::default()
+                },
+            ),
+            (
+                "stages",
+                LocalValidationConfig {
+                    stages: stage_map(&[("setup", "exit 75"), ("build", "echo SHOULD_NOT_RUN")]),
+                    ..LocalValidationConfig::default()
+                },
+            ),
+        ] {
+            let log_path = temp.path().join(format!("{name}.log"));
+            let result = LocalExecutor::default().validate(request(log_path.clone(), validation));
+
+            assert!(result.is_scheduler_deferred(), "{name}: {result:?}");
+            assert_eq!(result.status, TargetStatus::Pending, "{name}");
+            assert_eq!(result.failure_class, None, "{name}");
+            assert!(!result.passed(), "{name}");
+            assert!(
+                !std::fs::read_to_string(log_path)
+                    .expect("log")
+                    .contains("SHOULD_NOT_RUN")
+            );
+        }
     }
 
     #[test]
