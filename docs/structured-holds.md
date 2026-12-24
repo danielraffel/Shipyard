@@ -15,6 +15,7 @@ once the condition is true, lifts the hold itself.
 ```sh
 shipyard hold acme/app#123 --until merged:acme/app#120 --reason "needs the base fix first"
 shipyard hold acme/app#123 --until superseded-by:acme/app#130 --reason "replaced by #130"
+shipyard hold acme/app#7 --until closed:acme/app#8 --reason "waits for work with no pull request yet"
 shipyard hold acme/app#123 --until head-changed --reason "wait for the fix push"
 shipyard hold ... --dry-run
 ```
@@ -79,10 +80,13 @@ shipyard-hold: until=<cond> reason="<text>" placer=<id>
 |---|---|---|
 | `merged:<owner/repo>#<n>` | that pull request merged into its repository's default branch | removes `shipyard:hold` |
 | `superseded-by:<owner/repo>#<n>` | that pull request merged into its repository's default branch | reports `would_close` only |
+| `closed:<owner/repo>#<n>` | that issue is closed | removes `shipyard:hold` |
 | `head-changed:<sha>` | the head is no longer `<sha>` (7 to 40 hex digits, a prefix match) | removes `shipyard:hold` |
 
-A target closed without merging, or merged into a stack parent rather than
-the default branch, meets nothing.
+A pull request closed without merging, or merged into a stack parent rather
+than the default branch, meets nothing. `closed:` takes an issue: name one that
+is closed when the work lands. If it names a pull request, the hold stays and
+the row says so.
 
 `superseded-by` is report-only in this slice, in every mode: the row says
 `would_close:<cond>` and nothing is closed or labelled. Closing waits on the
@@ -147,6 +151,10 @@ Reads, per repository per pass:
 - A `merged:` or `superseded-by:` condition reads its target once per pass,
   cached across rows, through a client scoped to the target's own
   repository, along with that repository's default branch.
+- A `closed:` condition reads its issue through the same scoped client. The
+  steward revalidates a closed issue under the mutation guard before lifting,
+  so an issue closure can take up to the existing 30-minute recheck interval
+  to be noticed. An open or unreadable issue keeps the hold.
 - Unread facts (a failed read, no label event found, a target that cannot be
   read) keep the hold and record `unread`. A rate-limited read stops the
   pass and goes into the repository's `errors`, so the steward's rate-limit
@@ -203,7 +211,7 @@ held row, printed only when there is one.
 ## Not in this slice
 
 Closing a `superseded-by` pull request (it waits on the superseded-close
-policy), `at:` and `closed:` conditions, `event:` triggers, reading `Supersedes:` from
+policy), `at:` conditions, `event:` triggers, reading `Supersedes:` from
 pull-request bodies, predict-merge placing holds, and expiry reporting for
 manual holds. `shipyard:no-auto-merge` keeps its own `hold-condition:` lines
 and `shipyard advance --release-hold` (`docs/advance.md`).
