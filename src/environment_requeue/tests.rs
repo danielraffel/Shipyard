@@ -1022,6 +1022,7 @@ fn the_discipline_reads_real_infrastructure_lines_at_the_failure() {
             "HTTP response code said error",
             &[
                 "CMake Error at rmlui/cmake/VellumRmlUiDependencies.cmake:152 (file):",
+                "    server response: HTTP status code: 503",
                 "  file DOWNLOAD cannot compute hash on failed download",
                 "    status: [22;\"HTTP response code said error\"]",
                 "-- Configuring incomplete, errors occurred!",
@@ -1048,19 +1049,22 @@ fn the_discipline_reads_real_infrastructure_lines_at_the_failure() {
 }
 
 #[test]
-fn generic_cmake_http_error_requires_the_failed_download_diagnostic() {
+fn generic_cmake_http_error_requires_a_transient_status() {
     let ambiguous = step_log(&[
         "configure: dependency lookup failed",
+        "server response: HTTP status code: 404",
+        "  file DOWNLOAD cannot compute hash on failed download",
         "status: [22;\"HTTP response code said error\"]",
         "##[error]Process completed with exit code 1.",
     ]);
     assert_eq!(
         infra_signature_at_failure(&ambiguous, "2026-10-09T23:10:00Z"),
         None,
-        "generic HTTP text without CMake's failed-download diagnostic is ambiguous"
+        "a permanent HTTP status must not earn an infrastructure retry"
     );
 
     let tied_to_download = step_log(&[
+        "server response: HTTP status code: 503",
         "  file DOWNLOAD cannot compute hash on failed download",
         "    status: [22;\"HTTP response code said error\"]",
         "##[error]Process completed with exit code 1.",

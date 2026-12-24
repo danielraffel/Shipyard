@@ -153,13 +153,40 @@ pub const INFRA_STEP_SIGNATURES: [&str; 16] = [
     "The requested URL returned error: 504",
     "502 Bad Gateway",
     "503 Service Unavailable",
-    // CMake's file(DOWNLOAD) and FetchContent, which print no status code.
+    // CMake's file(DOWNLOAD) and FetchContent, when paired with an explicit
+    // transient HTTP status below. The generic CMake error also covers 404s,
+    // so it cannot qualify by itself.
     "HTTP response code said error",
     "The runner has received a shutdown signal",
     "lost communication with the server",
 ];
 
 const CMAKE_DOWNLOAD_FAILURE: &str = "file DOWNLOAD cannot compute hash on failed download";
+const CMAKE_TRANSIENT_HTTP_STATUS: [&str; 23] = [
+    "HTTP Error 500",
+    "HTTP Error 502",
+    "HTTP Error 503",
+    "HTTP Error 504",
+    "The requested URL returned error: 500",
+    "The requested URL returned error: 502",
+    "The requested URL returned error: 503",
+    "The requested URL returned error: 504",
+    "502 Bad Gateway",
+    "503 Service Unavailable",
+    "HTTP status code: 500",
+    "HTTP status code: 501",
+    "HTTP status code: 502",
+    "HTTP status code: 503",
+    "HTTP status code: 504",
+    "HTTP/1.1 500",
+    "HTTP/1.1 502",
+    "HTTP/1.1 503",
+    "HTTP/1.1 504",
+    "HTTP/2 500",
+    "HTTP/2 502",
+    "HTTP/2 503",
+    "HTTP/2 504",
+];
 
 /// A required job cancelled before any runner took it is starved only after
 /// it waited this long. A shorter no-runner cancel is a superseding push or a
@@ -359,7 +386,13 @@ pub fn infra_signature_at_failure(log: &str, started_at: &str) -> Option<Signatu
                 if **signature != "HTTP response code said error" {
                     return true;
                 }
-                index > 0 && tail[index - 1].contains(CMAKE_DOWNLOAD_FAILURE)
+                index > 0
+                    && tail[index - 1].contains(CMAKE_DOWNLOAD_FAILURE)
+                    && tail[..index - 1].iter().rev().take(6).any(|line| {
+                        CMAKE_TRANSIENT_HTTP_STATUS
+                            .iter()
+                            .any(|status| line.contains(status))
+                    })
             })
             .map(|signature| SignatureHit {
                 signature: (*signature).to_owned(),
