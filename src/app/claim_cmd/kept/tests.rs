@@ -1,13 +1,11 @@
 //! Kept repairs: the commit survives its lane, and the next lane gets it.
 #![cfg(unix)]
 
-use std::cell::RefCell;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Duration as ChronoDuration};
 
 use super::*;
-use crate::kept_repair::OWNER;
 
 const REPO: &str = "danielraffel/fleet-handbook";
 const PR: u64 = 929;
@@ -70,8 +68,48 @@ impl World {
         self.temp.path().join("remote.git")
     }
 
+    /// Another worktree on the pull request branch, as the next lane has.
+    fn next_lane(&self) -> PathBuf {
+        let url = self.remote().display().to_string();
+        git(
+            self.temp.path(),
+            &["clone", "-q", "-b", "fix", &url, "next"],
+        );
+        self.temp.path().join("next")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.temp.path().join("state")
+    }
+
+    /// GitHub's answers about the remote as it is now, with `pull` fields on
+    /// top of an open pull request.
+    fn github(&self, args: &[String], pull: &serde_json::Value) -> Result<String, String> {
+        let head = git(&self.remote(), &["rev-parse", "refs/heads/fix"]);
+        if args[1].contains("/pulls/") {
+            let mut answer = serde_json::json!({"state": "open", "head": {"sha": head}});
+            for (key, value) in pull.as_object().expect("fields") {
+                answer[key] = value.clone();
+            }
+            return Ok(answer.to_string());
+        }
+        let commit = args[1].split("/compare/").nth(1).expect("compare");
+        let commit = commit.split("...").next().expect("base");
+        match is_ancestor(&self.remote(), commit, &head) {
+            Ok(true) => Ok("ahead".to_owned()),
+            Ok(false) => Ok("diverged".to_owned()),
+            Err(_) => Err("ghapp exited: gh: Not Found (HTTP 404)".to_owned()),
+        }
+    }
+
+    /// `claim kept` for the pull request.
+    fn kept(&self, pull: &serde_json::Value) -> ExitCode {
+        let read = |_: &str, args: &[String], _: Duration| self.github(args, pull);
+        kept_command(Some(PR), Some(REPO), &self.state(), &read, &mut Vec::new()).expect("listed")
+    }
+
     fn store(&self) -> Store {
-        Store::new(&self.temp.path().join("state"))
+        Store::new(&self.state())
     }
 
     /// Keep the lane's HEAD, then delete the lane as the runner does.
@@ -99,45 +137,6 @@ impl World {
 
 fn now() -> DateTime<Utc> {
     "2026-12-23T12:40:46Z".parse().expect("time")
-}
-
-fn later(minutes: i64) -> DateTime<Utc> {
-    now() + ChronoDuration::minutes(minutes)
-}
-
-/// The runner posts this for the lane right after a pass with no push. It must
-/// not end the kept commit's pending head.
-#[test]
-fn the_lane_release_does_not_end_the_kept_claim() {
-    let world = World::new();
-    commit(&world.lane(), "fix");
-    let mut record = world.keep(Blocker::PushCheck);
-    let body = RefCell::new(String::new());
-    let write = |_: &str, args: &[String]| {
-        body.replace(args[3].trim_start_matches("body=").to_owned());
-        Ok(String::new())
-    };
-    crate::kept_repair::announce(&world.store(), &write, &mut record, now()).expect("announced");
-    let comment = |id: u64, at: &'static str, body: &str| {
-        serde_json::json!({
-            "id": id, "type": "Bot", "login": "shipyard-local[bot]", "association": "NONE",
-            "at": at, "edited": false, "body": body,
-        })
-    };
-    let released = "repair-claim-released: repair-lane/repair (pass ended without a push)";
-    let held = crate::work_claim::live_claims_in_records(
-        &[
-            comment(1, "2026-12-23T12:40:46Z", &body.borrow()),
-            comment(2, "2026-12-23T12:41:03Z", released),
-        ],
-        later(1),
-    );
-    assert_eq!(held.len(), 1, "{held:?}");
-    assert_eq!(held[0].owner, OWNER);
-    assert_eq!(
-        held[0].pending_head.as_deref(),
-        Some(record.commit.as_str())
-    );
 }
 
 #[test]
@@ -180,21 +179,47 @@ fn a_repair_lane_resumes_the_kept_commit() {
     let world = World::new();
     let fix = commit(&world.lane(), "fix");
     world.keep(Blocker::NeedsHost);
-    let next = world.temp.path().join("next");
-    let url = world.remote().display().to_string();
-    git(
-        world.temp.path(),
-        &["clone", "-q", "-b", "fix", &url, "next"],
-    );
-    let state = world.temp.path().join("state");
+    let next = world.next_lane();
     let mut out = Vec::new();
-    resume_command(PR, Some(REPO.to_owned()), &next, &state, &mut out).expect("resumed");
+    resume_command(PR, Some(REPO.to_owned()), &next, &world.state(), &mut out).expect("resumed");
     assert_eq!(git(&next, &["rev-parse", "HEAD"]), fix);
+    let open = serde_json::json!({});
+    assert_eq!(world.kept(&open), ExitCode::SUCCESS);
 
-    let mut out = Vec::new();
-    let listed = kept_command(Some(PR), Some(REPO), &state, &mut out).expect("listed");
-    assert_eq!(listed, ExitCode::SUCCESS);
-    assert!(String::from_utf8_lossy(&out).contains(&fix));
-    let none = kept_command(Some(1), Some(REPO), &state, &mut out).expect("listed");
-    assert_eq!(none, ExitCode::from(1));
+    // The lane adds a commit and pushes both: nothing is kept any more.
+    commit(&next, "more");
+    git(&next, &["push", "-q", "origin", "fix"]);
+    let record = world.store().of(REPO, PR).remove(0);
+    assert_eq!(world.kept(&open), ExitCode::from(1));
+    assert!(!world.store().bundle(&record).exists());
+}
+
+#[test]
+fn a_closed_pull_request_keeps_its_commit_until_it_merges_or_stays_closed() {
+    let world = World::new();
+    commit(&world.lane(), "fix");
+    world.keep(Blocker::PushCheck);
+    let closed = |at: DateTime<Utc>, merged: bool| serde_json::json!({"state": "closed", "closed_at": at, "merged": merged});
+    let recent = Utc::now() - ChronoDuration::days(2);
+    assert_eq!(world.kept(&closed(recent, false)), ExitCode::SUCCESS);
+    // An answer that cannot be read ends nothing.
+    let unreadable = serde_json::json!({"state": null});
+    assert_eq!(world.kept(&unreadable), ExitCode::SUCCESS);
+    let old = Utc::now() - ChronoDuration::days(31);
+    assert_eq!(world.kept(&closed(old, false)), ExitCode::from(1));
+
+    let world = World::new();
+    commit(&world.lane(), "fix");
+    world.keep(Blocker::PushCheck);
+    assert_eq!(world.kept(&closed(recent, true)), ExitCode::from(1));
+}
+
+#[test]
+fn drop_forgets_the_commit() {
+    let world = World::new();
+    commit(&world.lane(), "fix");
+    world.keep(Blocker::NeedsHost);
+    drop_command(PR, REPO, &world.state(), &mut Vec::new()).expect("dropped");
+    assert!(world.store().all().0.is_empty());
+    drop_command(PR, REPO, &world.state(), &mut Vec::new()).expect_err("nothing left to drop");
 }

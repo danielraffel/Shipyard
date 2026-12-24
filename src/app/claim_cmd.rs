@@ -108,7 +108,11 @@ pub(super) fn claim_command<W: Write>(
             kept::keep_command(args, cwd, state_dir, stdout)
         }
         ClaimCommand::Kept { pr, repo } => {
-            kept::kept_command(pr, repo.as_deref(), state_dir, stdout)
+            kept::kept_command(pr, repo.as_deref(), state_dir, &kept::read_github, stdout)
+        }
+        ClaimCommand::Drop { pr, repo } => {
+            let repo = repo_or_origin(cwd, repo)?;
+            kept::drop_command(pr, &repo, state_dir, stdout)
         }
         ClaimCommand::Resume { pr, repo } => kept::resume_command(pr, repo, cwd, state_dir, stdout),
         ClaimCommand::Release { pr, repo } => release_command(cwd, stdout, pr, repo),

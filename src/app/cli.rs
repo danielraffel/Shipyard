@@ -4383,7 +4383,7 @@ pub(super) enum ClaimCommand {
         until: String,
     },
     /// Keep this worktree's committed repair on this host when it cannot be
-    /// pushed: store the commit durably, then announce it on the pull request.
+    /// pushed: store the commit durably.
     /// The next repair lane picks it up with `shipyard claim resume`.
     Keep {
         /// The pull request.
@@ -4406,7 +4406,8 @@ pub(super) enum ClaimCommand {
         gate: String,
     },
     /// List kept repairs as JSON. Exits 0 when one is kept, 1 when none is and
-    /// 2 when a record cannot be read, so escalation can check it first.
+    /// 2 when a record cannot be read, so escalation can check it first. Ends
+    /// the record of a commit the pull request already contains.
     Kept {
         /// Only this pull request.
         #[arg(long)]
@@ -4417,6 +4418,15 @@ pub(super) enum ClaimCommand {
     },
     /// Bring the commit kept for a pull request into this worktree.
     Resume {
+        /// The pull request.
+        #[arg(long)]
+        pr: u64,
+        /// Exact OWNER/REPO. Defaults to the `origin` remote.
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+    },
+    /// Stop keeping a pull request's commits: delete the bundles.
+    Drop {
         /// The pull request.
         #[arg(long)]
         pr: u64,
