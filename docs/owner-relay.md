@@ -230,8 +230,9 @@ What keeps a wake from being lost or repeated:
   repeat the message once. A send that times out after cmux took the message looks
   refused, so that message can arrive up to three times.
 - **A broken registry is reported.** When `wait-registry.json` cannot be read or
-  written, nothing is sent. The error is in `<state_dir>/wait-watch.json` and the
-  daemon's log, and after 10 minutes every lead configured on the host is told once.
+  written, nothing is sent. The daemon prints the error to its stderr when that
+  begins, and puts it in `<state_dir>/wait-watch.json` if that can still be written.
+  After 10 minutes every lead configured on the host is told once.
 - **A dead session goes to the lead at once,** and only cmux's own "Surface not
   found" from every socket means dead. A session that refuses three messages goes
   to the lead too. When the surface cannot be looked up (ssh is down, cmux is

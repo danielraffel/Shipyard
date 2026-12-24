@@ -508,12 +508,13 @@ impl Watch {
                 continue;
             }
             let stored = delivery.edit(|registry| {
-                let live = registry.waits.get_mut(id).ok_or("wait disappeared")?;
-                live.note(finding, now);
-                Ok(live.clone())
+                Ok(registry.waits.get_mut(id).map(|live| {
+                    live.note(finding, now);
+                    live.clone()
+                }))
             });
             match stored {
-                Ok(stored) => *wait = stored,
+                Ok(stored) => *wait = stored.unwrap_or_else(|| wait.clone()),
                 // Not stored, so not sent: the next pass finds it again.
                 Err(error) => log.push(json!({"kind":"wait_registry_error","error":error})),
             }

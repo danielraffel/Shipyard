@@ -7753,8 +7753,8 @@ and sends resume or blocker guidance through cmux. A wake that
 could not be sent is retried, and the repository's lead gets it when the session is
 gone. After its budget, 24 hours by default, a wait ends and the session is told so.
 When this host's `wait-registry.json` cannot be read or written, no wait fires: the
-error is in `wait-watch.json` next to it, and every lead on the host is told after 10
-minutes.
+error is on the daemon's stderr, and in `wait-watch.json` next to it when that can be
+written. Every lead on the host is told after 10 minutes.
 
 # Merge-only approval carry
 

@@ -21,7 +21,7 @@ const SEND_LEASE_SECS: i64 = 120;
 /// Sends a session must refuse before its lead gets the wait. A surface cmux
 /// says is gone goes to the lead at once. A send that times out after cmux took
 /// the message looks refused too, so the message can arrive this many times.
-const REFUSED_ATTEMPTS: u32 = 3;
+pub(super) const REFUSED_ATTEMPTS: u32 = 3;
 /// Checks that must fail before the lead gets a wait whose surface could not
 /// be looked up (ssh down, cmux restarting, a socket that is never there): the
 /// fifth is half an hour after the first.
@@ -274,12 +274,12 @@ impl Delivery<'_> {
         let now = self.clock();
         self.edit(|registry| {
             for id in ids {
-                let wait = registry.waits.get_mut(id).ok_or("wait disappeared")?;
+                let Some(wait) = registry.waits.get_mut(id) else {
+                    continue;
+                };
                 if let Some(error) = error {
                     wait.attempts = wait.attempts.saturating_add(1);
-                    let minutes = 1_i64 << wait.attempts.min(5);
-                    wait.not_before =
-                        Some(now + chrono::Duration::minutes(minutes.min(MAX_BACKOFF_MINUTES)));
+                    wait.not_before = Some(now + backoff(wait.attempts));
                     wait.last_error = Some(error.to_owned());
                 } else {
                     wait.attempts = 0;
@@ -291,6 +291,11 @@ impl Delivery<'_> {
             Ok(())
         })
     }
+}
+
+/// The pause after so many failed sends: 2, 4, 8, 16 and then 30 minutes.
+pub(super) fn backoff(attempts: u32) -> chrono::Duration {
+    chrono::Duration::minutes((1_i64 << attempts.min(5)).min(MAX_BACKOFF_MINUTES))
 }
 
 /// What the lead is told about a session this failed attempt gives up on, or

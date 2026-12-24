@@ -10,8 +10,9 @@ use std::time::Instant;
 use chrono::{DateTime, Duration, Utc};
 
 use super::WatchInput;
+use super::delivery::{REFUSED_ATTEMPTS, backoff};
 use crate::relay::config::Address;
-use crate::relay::transport::{Routes, SendGuard, send_before};
+use crate::relay::transport::{REFUSED, Routes, SendGuard, send_before};
 
 /// How long it must last before the leads hear of it.
 const PATIENCE: Duration = Duration::minutes(10);
@@ -20,28 +21,47 @@ const SEND_TIME: std::time::Duration = std::time::Duration::from_mins(1);
 #[derive(Clone)]
 struct Episode {
     since: DateTime<Utc>,
-    told: BTreeSet<Address>,
+    leads: BTreeMap<Address, Telling>,
+}
+
+/// How far telling one lead has come.
+#[derive(Clone, Default)]
+struct Telling {
+    attempts: u32,
+    /// Sends that may have arrived although they failed.
+    refused: u32,
+    /// `None`: at once.
+    next: Option<DateTime<Utc>>,
+    done: bool,
 }
 
 /// By state directory. A daemon restart starts an episode again.
 static EPISODES: Mutex<BTreeMap<PathBuf, Episode>> = Mutex::new(BTreeMap::new());
 
 /// Follow the registry's state after a pass, and tell every lead on this host
-/// once when it stays broken. Returns the sends that failed; the next pass
-/// repeats those.
+/// once when it stays broken. Returns the sends that failed. They are repeated
+/// with the pauses of a wait, and like a wait a lead that refuses three times
+/// is left alone, because the message may have arrived.
 pub(super) fn follow(input: &WatchInput<'_>, error: Option<&str>) -> Vec<String> {
     let episodes = || EPISODES.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(error) = error else {
         episodes().remove(input.dir);
         return Vec::new();
     };
-    let mut episode = episodes()
-        .entry(input.dir.to_owned())
-        .or_insert_with(|| Episode {
+    let known = episodes().get(input.dir).cloned();
+    let mut episode = known.unwrap_or_else(|| {
+        // The heartbeat is next to the registry, so it may not be written.
+        let _ = crate::writer_domain_lease::write_stderr(format_args!(
+            "shipyard daemon: wait registry in {}: {error}\n",
+            input.dir.display()
+        ));
+        let episode = Episode {
             since: input.now,
-            told: BTreeSet::new(),
-        })
-        .clone();
+            leads: BTreeMap::new(),
+        };
+        episodes().insert(input.dir.to_owned(), episode.clone());
+        episode
+    });
     if input.now - episode.since <= PATIENCE {
         return Vec::new();
     }
@@ -61,7 +81,11 @@ pub(super) fn follow(input: &WatchInput<'_>, error: Option<&str>) -> Vec<String>
         .collect();
     let mut failed = Vec::new();
     let mut routes = Routes::default();
-    for lead in leads.difference(&episode.told.clone()) {
+    for lead in &leads {
+        let telling = episode.leads.entry(lead.clone()).or_default();
+        if telling.done || telling.next.is_some_and(|at| input.now < at) {
+            continue;
+        }
         let sent = send_before(
             input.runner,
             input.config,
@@ -75,10 +99,14 @@ pub(super) fn follow(input: &WatchInput<'_>, error: Option<&str>) -> Vec<String>
             },
         );
         match sent {
-            Ok(_) => {
-                episode.told.insert(lead.clone());
+            Ok(_) => telling.done = true,
+            Err(error) => {
+                telling.attempts += 1;
+                telling.refused += u32::from(error.contains(REFUSED));
+                telling.done = telling.refused >= REFUSED_ATTEMPTS;
+                telling.next = Some(input.now + backoff(telling.attempts));
+                failed.push(format!("wait registry alarm: {error}"));
             }
-            Err(error) => failed.push(format!("wait registry alarm: {error}")),
         }
     }
     episodes().insert(input.dir.to_owned(), episode);

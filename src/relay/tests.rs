@@ -3617,6 +3617,39 @@ fn a_registry_that_stays_broken_is_reported_without_writing_it() {
     assert_eq!(host.to("surface:2").len(), 2);
 }
 
+/// A lead whose cmux takes the message and times out: it may have arrived.
+#[test]
+fn a_lead_that_refuses_the_registry_alarm_gets_it_three_times() {
+    let mut host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:2")])).with_lead();
+    host.cmux.refuse_send = true;
+    std::fs::write(host.temp.path().join("wait-registry.json"), "{").expect("write");
+    let mut sent = Vec::new();
+    for minute in (0..120).step_by(2) {
+        let before = host.texts().len();
+        host.pass(minute);
+        if host.texts().len() > before {
+            sent.push(minute);
+        }
+    }
+    assert_eq!(sent, [12, 14, 18]);
+    // One that cannot be looked up got nothing, so it is told in the end.
+    std::fs::write(host.temp.path().join("wait-registry.json"), good_registry()).expect("write");
+    host.pass(120);
+    std::fs::write(host.temp.path().join("wait-registry.json"), "{").expect("write");
+    for minute in (122..240).step_by(2) {
+        host.pass_with(minute, &NoAnswer);
+    }
+    host.cmux.refuse_send = false;
+    for minute in (240..300).step_by(2) {
+        host.pass(minute);
+    }
+    assert_eq!(host.texts().len(), 4);
+}
+
+fn good_registry() -> String {
+    json!({"next": 1, "waits": {}, "agents": {}}).to_string()
+}
+
 #[test]
 fn with_no_lead_a_dead_sessions_wait_stays_listed() {
     let host = WaitHost::new(FakeCmux::default());
