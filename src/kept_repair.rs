@@ -383,12 +383,11 @@ pub(crate) fn keep_and_announce(
         }
     }
     let announced = lock.and_then(|_lock| {
-        // A resumed commit that was extended and kept again is inside this one.
+        // Only one record may use the shared owner. Release every prior record
+        // before announcing this one, including divergent repairs.
         for old in store.of(&record.repo, record.pr) {
-            if old.commit != record.commit
-                && git.descends(worktree, &old.commit, &record.commit) == Ok(true)
-            {
-                store.remove(&old)?;
+            if old.commit != record.commit {
+                finish_current(store, write, &old, "replaced by a newer kept repair")?;
             }
         }
         announce(store, write, &mut record, now)
@@ -461,6 +460,30 @@ pub(crate) fn finish(
     store.save(record)?;
     comment(write, record, &body)?;
     store.remove(record)
+}
+
+/// Finish a record only when the same bundle is still current for its pull
+/// request. The caller holds the store lock while this check and finish run.
+pub(crate) fn finish_current(
+    store: &Store,
+    write: Write<'_>,
+    record: &Record,
+    why: &str,
+) -> Result<bool, String> {
+    let Some(mut current) = store
+        .of(&record.repo, record.pr)
+        .into_iter()
+        .find(|candidate| {
+            candidate.commit == record.commit
+                && candidate.base_head == record.base_head
+                && candidate.bundle_sha256 == record.bundle_sha256
+                && candidate.kept_at == record.kept_at
+        })
+    else {
+        return Ok(false);
+    };
+    finish(store, write, &mut current, why)?;
+    Ok(true)
 }
 
 fn comment(write: Write<'_>, record: &Record, body: &str) -> Result<(), String> {

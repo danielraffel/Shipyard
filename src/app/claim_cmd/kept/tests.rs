@@ -489,7 +489,7 @@ fn keep_announces_under_the_lock_and_replaces_what_the_commit_contains() {
     });
     let (record, announced) = keep_more(9);
     announced.expect("announced");
-    assert_eq!((record.commit, *posted.borrow()), (more.clone(), 1));
+    assert_eq!((record.commit, *posted.borrow()), (more.clone(), 2));
     let kept = store.of(REPO, PR);
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].commit, more);
@@ -498,13 +498,118 @@ fn keep_announces_under_the_lock_and_replaces_what_the_commit_contains() {
     let held = store.lock().expect("another pass");
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(1500));
+            // Only once the commit is stored again, however slow git is.
+            let until = Instant::now() + Duration::from_secs(60);
+            while store.of(REPO, PR)[0].announced.is_some() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             store.remove(&kept[0]).expect("ended");
             drop(held);
         });
         keep_more(9).1.expect("nothing to announce");
     });
-    assert_eq!((store.of(REPO, PR).len(), *posted.borrow()), (0, 1));
+    assert_eq!((store.of(REPO, PR).len(), *posted.borrow()), (0, 2));
+}
+
+#[test]
+fn divergent_kept_repairs_release_the_old_shared_owner_before_announcing() {
+    let world = World::new();
+    commit(&world.lane(), "first");
+    world.keep(Blocker::NeedsHost);
+
+    let next = world.next_lane();
+    git(&next, &["reset", "-q", "--hard", &world.base]);
+    let divergent = commit(&next, "divergent");
+    let store = world.store();
+    let posted = RefCell::new(Vec::new());
+    let write = |_: &str, args: &[String]| {
+        posted.borrow_mut().push(args[3].clone());
+        Ok(String::new())
+    };
+    let request = KeepRequest {
+        repo: REPO,
+        pr: PR,
+        base_head: &world.base,
+        blocker: Blocker::NeedsHost,
+        gate: "gate",
+    };
+
+    let (record, announced) = world
+        .with_git(|_, git| keep_and_announce(&store, git, &write, &next, &request, now(), 0))
+        .expect("kept")
+        .expect("a divergent commit");
+    announced.expect("announced");
+
+    let posted = posted.into_inner();
+    assert_eq!(posted.len(), 2, "old owner must be released first");
+    assert!(posted[0].contains("repair-claim-released: repair-lane/kept"));
+    assert!(posted[1].contains(&format!("pending-head: {OWNER} {divergent}")));
+    assert_eq!(store.of(REPO, PR).len(), 1);
+    assert_eq!(store.of(REPO, PR)[0].commit, record.commit);
+}
+
+#[test]
+fn stale_end_check_does_not_release_a_newer_kept_repair() {
+    let world = World::new();
+    commit(&world.lane(), "first");
+    let old = world.keep(Blocker::NeedsHost);
+
+    let next = world.next_lane();
+    git(&next, &["reset", "-q", "--hard", &world.base]);
+    let newer = commit(&next, "newer");
+    let store = world.store();
+    let request = KeepRequest {
+        repo: REPO,
+        pr: PR,
+        base_head: &world.base,
+        blocker: Blocker::NeedsHost,
+        gate: "gate",
+    };
+    let posted = RefCell::new(Vec::new());
+    let write = |_: &str, args: &[String]| {
+        posted.borrow_mut().push(args[3].clone());
+        Ok(String::new())
+    };
+    let inserted = RefCell::new(false);
+    let read = |_: &str, _: &[String], _: Duration| {
+        if !inserted.replace(true) {
+            world
+                .with_git(|_, git| {
+                    keep_and_announce(&store, git, &write, &next, &request, now(), 0)
+                })
+                .expect("new repair kept")
+                .expect("new repair commit")
+                .1
+                .expect("new repair announced");
+        }
+        Ok(serde_json::json!({
+            "state": "closed",
+            "closed_at": "2026-12-23T12:40:46Z",
+            "merged": true,
+            "base": {"ref": "main"},
+            "head": {"sha": world.base, "ref": "fix", "repo": {"full_name": REPO}}
+        })
+        .to_string())
+    };
+    let github: (Read<'_>, Post<'_>) = (&read, &write);
+    let mut output = Vec::new();
+    let code =
+        kept_command(Some(PR), Some(REPO), &world.state(), github, &mut output).expect("listed");
+
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(
+        posted
+            .borrow()
+            .iter()
+            .filter(|body| body.contains(&old.commit))
+            .count(),
+        1,
+        "stale record was released more than once"
+    );
+    let records = store.of(REPO, PR);
+    assert_eq!(records.len(), 1, "the newer repair must remain current");
+    assert_eq!(records[0].commit, newer);
+    assert!(String::from_utf8(output).expect("output").contains(&newer));
 }
 
 #[test]

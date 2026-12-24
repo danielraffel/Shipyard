@@ -12,8 +12,8 @@ use super::super::CliFailure;
 use super::{WRITE_TIMEOUT, fleet_gh, git_here, git_ok, repo_or_origin, run_tool};
 use crate::claim_fence::{FenceIo, Read, Write as Post};
 use crate::kept_repair::{
-    Blocker, Git, KeepRequest, OWNER, Outcome, Record, Store, finish, keep_and_announce, over,
-    read_pull, retry, sha256,
+    Blocker, Git, KeepRequest, OWNER, Outcome, Record, Store, finish, finish_current,
+    keep_and_announce, over, read_pull, retry, sha256,
 };
 
 /// One git transfer may not hang longer than this.
@@ -291,12 +291,28 @@ pub(super) fn kept_command<W: Write>(
             Ok(Some(why)) => {
                 let ended = store
                     .lock()
-                    .and_then(|_lock| finish(&store, write, &mut record, why));
-                match ended {
-                    Ok(()) => eprintln!("claim kept: {label} ended: {why}"),
-                    Err(error) => eprintln!("claim kept: {label} is over ({why}), but: {error}"),
+                    .and_then(|_lock| finish_current(&store, write, &record, why));
+                let replaced = match ended {
+                    Ok(true) => {
+                        eprintln!("claim kept: {label} ended: {why}");
+                        false
+                    }
+                    Ok(false) => {
+                        let Some(current) = store.of(&record.repo, record.pr).into_iter().next()
+                        else {
+                            continue;
+                        };
+                        record = current;
+                        true
+                    }
+                    Err(error) => {
+                        eprintln!("claim kept: {label} is over ({why}), but: {error}");
+                        false
+                    }
+                };
+                if !replaced {
+                    continue;
                 }
-                continue;
             }
             Ok(None) => {}
             Err(error) => eprintln!("claim kept: {label} still counts as kept: {error}"),

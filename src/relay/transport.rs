@@ -281,6 +281,33 @@ fn route_key(address: &Address) -> String {
     format!("{} {}", address.host, address.surface)
 }
 
+/// What looking for a surface found.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Located {
+    /// On this socket.
+    On(String),
+    /// Every socket answered, and none has the surface: the session is over.
+    Gone,
+    /// No socket has it, but at least one could not answer (ssh down, cmux
+    /// restarting, a timeout), so the session may still be there. Holds that
+    /// failure.
+    Unknown(String),
+}
+
+/// In the error for a surface every cmux socket on its host says is gone.
+pub(crate) const NO_SOCKET: &str = "no cmux socket on";
+
+/// cmux's own answer for a surface it does not have. A socket that is absent
+/// prints `Socket not found`, which says nothing about the surface.
+const SURFACE_NOT_FOUND: &str = "Surface not found";
+
+/// The last 200 characters of a command's output.
+fn tail(output: &str) -> String {
+    let output = output.trim();
+    let skip = output.chars().count().saturating_sub(200);
+    output.chars().skip(skip).collect()
+}
+
 /// The socket on which `address`'s surface exists, trying the remembered
 /// one, then the one its record named, then the configured order.
 pub(crate) fn resolve(
@@ -301,8 +328,22 @@ pub(crate) fn resolve_before(
     routes: &mut Routes,
     deadline: Option<Instant>,
 ) -> Option<String> {
+    match locate(runner, config, local_host, address, routes, deadline) {
+        Located::On(socket) => Some(socket),
+        Located::Gone | Located::Unknown(_) => None,
+    }
+}
+
+fn locate(
+    runner: &dyn CmuxRunner,
+    config: &RelayConfig,
+    local_host: &str,
+    address: &Address,
+    routes: &mut Routes,
+    deadline: Option<Instant>,
+) -> Located {
     if !config.knows_host(&address.host, local_host) {
-        return None;
+        return Located::Unknown(format!("host {} is not in relay.hosts", address.host));
     }
     let route = config.route(&address.host, local_host);
     let key = route_key(address);
@@ -317,25 +358,31 @@ pub(crate) fn resolve_before(
             order.push(socket.clone());
         }
     }
+    let mut unanswered = order.is_empty().then(|| "no cmux socket to ask".to_owned());
     for socket in order {
         if deadline.is_some_and(|end| Instant::now() >= end) {
-            return None;
+            return Located::Unknown(DEADLINE_SPENT.to_owned());
         }
-        if runner
-            .run(
-                &route,
-                &probe_args(&socket, &address.surface),
-                None,
-                deadline,
-            )
-            .ok
-        {
+        let probe = runner.run(
+            &route,
+            &probe_args(&socket, &address.surface),
+            None,
+            deadline,
+        );
+        if probe.ok {
             routes.insert(key, socket.clone());
-            return Some(socket);
+            return Located::On(socket);
+        }
+        if !probe.output.contains(SURFACE_NOT_FOUND) {
+            unanswered = Some(format!(
+                "{}: {}",
+                socket_label(&socket),
+                tail(&probe.output)
+            ));
         }
     }
     routes.remove(&key);
-    None
+    unanswered.map_or(Located::Gone, Located::Unknown)
 }
 
 /// Human-readable name of a socket.
@@ -413,16 +460,7 @@ fn resolve_role(
         return Err(DEADLINE_SPENT.to_owned());
     }
     if !result.ok {
-        let tail: String = result
-            .output
-            .trim()
-            .chars()
-            .rev()
-            .take(200)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+        let tail = tail(&result.output);
         return Err(format!(
             "{}/{}: {}",
             address.host,
@@ -485,15 +523,24 @@ pub(crate) fn send_before(
     if let Some(role) = address.surface.strip_prefix("role:") {
         resolved.surface = resolve_role(runner, config, local_host, address, role, deadline)?;
     }
-    let socket = resolve_before(runner, config, local_host, &resolved, routes, deadline);
+    let located = locate(runner, config, local_host, &resolved, routes, deadline);
     if deadline_spent() {
         return Err(DEADLINE_SPENT.to_owned());
     }
-    let Some(socket) = socket else {
-        return Err(format!(
-            "{}/{}: no cmux socket on {} knows this surface (session closed or moved)",
-            resolved.host, resolved.surface, resolved.host
-        ));
+    let socket = match located {
+        Located::On(socket) => socket,
+        Located::Gone => {
+            return Err(format!(
+                "{}/{}: {NO_SOCKET} {} knows this surface (session closed or moved)",
+                resolved.host, resolved.surface, resolved.host
+            ));
+        }
+        Located::Unknown(why) => {
+            return Err(format!(
+                "{}/{}: could not check this surface, its session may still be running ({why})",
+                resolved.host, resolved.surface
+            ));
+        }
     };
     let route = config.route(&resolved.host, local_host);
     let args = message_args(&socket, &resolved.surface);
@@ -518,16 +565,7 @@ pub(crate) fn send_before(
         ))
     } else {
         routes.remove(&route_key(&resolved));
-        let tail: String = result
-            .output
-            .trim()
-            .chars()
-            .rev()
-            .take(200)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+        let tail = tail(&result.output);
         Err(format!(
             "{}/{}: agent message failed: {tail}",
             address.host, address.surface

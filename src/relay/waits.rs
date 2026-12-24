@@ -1,4 +1,11 @@
-use std::collections::BTreeMap;
+//! Waits on something GitHub will report, and the message that restarts the
+//! waiting work.
+//!
+//! `shipyard wait-for` records one in this host's `wait-registry-v2.json`. Two
+//! readers check them: the relay, for the repositories it reads anyway, and
+//! the Shipyard daemon, for every open wait on its host ([`watch_pass`]).
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -7,34 +14,21 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::config::{Address, Mode};
+use super::config::{Address, Mode, RelayConfig};
 use super::pass::PassInput;
-use super::transport::{Routes, SendGuard, send_before};
+use super::transport::{CmuxRunner, Routes, SendGuard, send_before};
+use conditions::{Finding, Outcome};
+pub(crate) use conditions::{PrState, Target};
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum PrState {
-    Merged,
-    Actionable,
-    Closed,
-}
+mod conditions;
+pub(crate) mod registry_file;
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Target {
-    Pr(u32, PrState),
-    Issue(u32),
-    Release(String),
-}
+/// A finding that may not last must still hold after this long.
+const SETTLE_SECS: i64 = 60;
+/// A watch heartbeat older than this means nothing checks this host's waits.
+const HEARTBEAT_STALE_MINUTES: i64 = 10;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Outcome {
-    Ready,
-    Impossible,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Wait {
     repo: String,
     target: Target,
@@ -46,6 +40,16 @@ pub(crate) struct Wait {
     pub(crate) created: DateTime<Utc>,
     alerted: bool,
     closed: bool,
+    /// How it ended, what happened, and when that was first seen.
+    #[serde(default)]
+    result: Option<Outcome>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    ended_at: Option<DateTime<Utc>>,
+    /// When a finding that may not last was first seen.
+    #[serde(default)]
+    settling_since: Option<DateTime<Utc>>,
 }
 
 pub(crate) fn validate_surface(surface: &str) -> Result<(), String> {
@@ -73,29 +77,9 @@ impl Wait {
         {
             return Err("resume must be a nonempty line without verdict text".to_owned());
         }
-        let (repo, key) = reference
-            .split_once(if kind == "release" { '@' } else { '#' })
-            .ok_or("expected OWNER/REPO#NUMBER or OWNER/REPO@TAG")?;
-        crate::gh::validate_repo_slug(repo).map_err(|error| error.to_string())?;
-        let number = || {
-            key.parse::<u32>()
-                .ok()
-                .filter(|n| (1..=2_147_483_647).contains(n))
-                .ok_or_else(|| "expected a positive GitHub number".to_owned())
-        };
-        let target = match (kind, state) {
-            ("pr", Some(state)) => Target::Pr(number()?, state),
-            ("issue", Some(PrState::Closed)) => Target::Issue(number()?),
-            ("release", None) if crate::owner_registry::safe_value(key) => {
-                Target::Release(key.to_owned())
-            }
-            _ => return Err(
-                "use --state with --pr, --state closed with --issue, or --release OWNER/REPO@TAG"
-                    .to_owned(),
-            ),
-        };
+        let (repo, target) = Target::parse(reference, kind, state)?;
         Ok(Self {
-            repo: repo.to_ascii_lowercase(),
+            repo,
             target,
             surface,
             host: None,
@@ -104,7 +88,41 @@ impl Wait {
             created: Utc::now(),
             alerted: false,
             closed: false,
+            result: None,
+            detail: None,
+            ended_at: None,
+            settling_since: None,
         })
+    }
+
+    /// Whether only the relay can tell that it is met: nothing else reads the
+    /// steward's verdict on an open pull request.
+    pub(crate) fn needs_relay(&self) -> bool {
+        matches!(self.target, Target::Pr(_, PrState::Actionable))
+    }
+
+    /// Store what a read found. The first result stays.
+    fn note(&mut self, finding: &Finding, now: DateTime<Utc>) {
+        if self.result.is_some() || self.closed {
+            return;
+        }
+        let (outcome, detail) = match finding {
+            Finding::Ended(outcome, detail) => (*outcome, detail),
+            Finding::Settling(outcome, detail) => {
+                let since = *self.settling_since.get_or_insert(now);
+                if now - since < chrono::Duration::seconds(SETTLE_SECS) {
+                    return;
+                }
+                (*outcome, detail)
+            }
+            Finding::Open => {
+                self.settling_since = None;
+                return;
+            }
+        };
+        self.result = Some(outcome);
+        self.detail = Some(detail.clone());
+        self.ended_at = Some(now);
     }
 }
 
@@ -116,11 +134,7 @@ struct Registry {
 }
 
 fn load(dir: &Path) -> Result<Registry, String> {
-    match std::fs::read(dir.join("wait-registry.json")) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Registry::default()),
-        Err(error) => Err(error.to_string()),
-    }
+    registry_file::read(dir)
 }
 
 fn edit<T>(
@@ -136,10 +150,10 @@ fn edit<T>(
         .map_err(|e| e.to_string())?;
     fs2::FileExt::lock_exclusive(&file).map_err(|e| e.to_string())?;
     let _lock = crate::file_lock::LockedFile::new(file);
+    registry_file::move_old(dir)?;
     let mut registry = load(dir)?;
     let output = change(&mut registry)?;
-    crate::durable_file::replace_json(&dir.join("wait-registry.json"), &registry, true)
-        .map_err(|e| e.to_string())?;
+    registry_file::write(dir, &registry)?;
     Ok(output)
 }
 
@@ -162,6 +176,72 @@ pub(crate) struct OpenWait {
     pub(crate) target: Target,
     pub(crate) surface: String,
     pub(crate) age_minutes: i64,
+}
+
+/// What the last [`watch_pass`] on this host did.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct WatchReport {
+    /// When it ran.
+    pub at: Option<DateTime<Utc>>,
+    /// `[relay] enabled = false`: nothing is checked.
+    pub disabled: bool,
+    /// Waits open after the pass.
+    pub open: usize,
+    /// Failed reads and registry errors.
+    pub errors: Vec<String>,
+    /// Repositories GitHub refused to read, and when to ask again.
+    pub paused: BTreeMap<String, Pause>,
+    /// What was delivered, for the daemon log.
+    pub log: Vec<Value>,
+}
+
+/// A repository whose reads fail is left alone for 2, 4, 8, 16 and then 30
+/// minutes. Deadlines and messages go on.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Pause {
+    failures: u32,
+    until: DateTime<Utc>,
+}
+
+const MAX_PAUSE_MINUTES: i64 = 30;
+
+impl Pause {
+    /// The pause after one more failed read.
+    fn after(previous: Option<&Self>, now: DateTime<Utc>) -> Self {
+        let failures = previous.map_or(0, |pause| pause.failures).saturating_add(1);
+        let minutes = (1_i64 << failures.min(5)).min(MAX_PAUSE_MINUTES);
+        Self {
+            failures,
+            until: now + chrono::Duration::minutes(minutes),
+        }
+    }
+}
+
+fn heartbeat_path(dir: &Path) -> std::path::PathBuf {
+    dir.join("wait-watch.json")
+}
+
+/// The last watch pass on this host, if any ran.
+pub(crate) fn last_watch(dir: &Path) -> Option<WatchReport> {
+    serde_json::from_slice(&std::fs::read(heartbeat_path(dir)).ok()?).ok()
+}
+
+/// Why nothing on this host is checking its waits, if nothing is.
+pub(crate) fn unwatched(dir: &Path, now: DateTime<Utc>) -> Option<String> {
+    let Some(report) = last_watch(dir) else {
+        return Some("no Shipyard daemon on this host has checked waits yet".to_owned());
+    };
+    if report.disabled {
+        return Some("`[relay] enabled = false` on this host turns wait checks off".to_owned());
+    }
+    let age = report.at.map_or(i64::MAX, |at| (now - at).num_minutes());
+    (age > HEARTBEAT_STALE_MINUTES).then(|| {
+        report.at.map_or_else(
+            || "the last wait check has no time".to_owned(),
+            |at| format!("the Shipyard daemon on this host last checked waits at {at}"),
+        )
+    })
 }
 
 pub(crate) fn list(
@@ -265,7 +345,7 @@ fn delivery_target(wait: &Wait, local_host: &str) -> Address {
 #[derive(Default)]
 pub(super) struct Watch {
     waits: BTreeMap<u64, Wait>,
-    outcomes: BTreeMap<u64, Outcome>,
+    findings: BTreeMap<u64, Finding>,
 }
 
 impl Watch {
@@ -276,37 +356,64 @@ impl Watch {
                 .into_iter()
                 .filter(|(_, wait)| !wait.closed && wait.repo.eq_ignore_ascii_case(repo))
                 .collect(),
-            outcomes: BTreeMap::new(),
+            findings: BTreeMap::new(),
         })
     }
 
+    /// The waits that still need an answer.
+    fn pending(&self) -> impl Iterator<Item = (u64, &Wait)> {
+        self.waits
+            .iter()
+            .filter(|(_, wait)| wait.result.is_none())
+            .map(|(&id, wait)| (id, wait))
+    }
+
     pub(super) fn fields(&self, live: &[u64]) -> String {
-        let mut fields = std::collections::BTreeSet::new();
-        for (id, wait) in &self.waits {
-            match &wait.target {
-                Target::Pr(number, _) if live.contains(&u64::from(*number)) => {}
-                Target::Pr(number, _) | Target::Issue(number) => {
-                    fields.insert(format!("waitItem{number}:issueOrPullRequest(number:{number}){{__typename ... on PullRequest{{number state merged headRefOid isDraft}} ... on Issue{{number state}}}}"));
-                }
-                Target::Release(tag) => {
-                    fields.insert(format!(
-                        "waitRelease{id}:release(tagName:{}){{tagName isDraft publishedAt}}",
-                        json!(tag)
-                    ));
-                }
-            }
-        }
-        fields.into_iter().collect::<Vec<_>>().join(" ")
+        self.pending()
+            .flat_map(|(id, wait)| wait.target.fields(id, live))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     pub(super) fn observe(
         &mut self,
         read: &super::RepoRead,
         actions: &BTreeMap<u64, super::StewardAction>,
+        gates: &BTreeSet<String>,
     ) {
-        for (&id, wait) in &self.waits {
-            if let Some(outcome) = observed(wait, id, read, actions) {
-                self.outcomes.insert(id, outcome);
+        let found: Vec<_> = self
+            .pending()
+            .filter_map(|(id, wait)| {
+                let action = |number: u64| actions.get(&number).cloned();
+                let finding = wait.target.observed(&wait.repo, id, read, action, gates)?;
+                Some((id, finding))
+            })
+            .collect();
+        self.findings.extend(found);
+    }
+
+    /// Store what was observed. A result that could not be stored is not
+    /// sent: the next pass finds it again.
+    fn store(&mut self, input: &Delivery<'_>, log: &mut Vec<Value>) {
+        for (id, wait) in &mut self.waits {
+            let Some(finding) = self.findings.get(id) else {
+                continue;
+            };
+            let mut noted = wait.clone();
+            noted.note(finding, input.now);
+            if (noted.result, noted.settling_since) == (wait.result, wait.settling_since) {
+                continue;
+            }
+            let stored = edit(input.dir, |registry| {
+                let live = registry.waits.get_mut(id).ok_or("wait disappeared")?;
+                live.note(finding, input.now);
+                Ok(live.clone())
+            });
+            match stored {
+                Ok(stored) => *wait = stored,
+                Err(error) => log.push(json!({"kind":"wait_registry_error","error":error})),
             }
         }
     }
@@ -321,7 +428,31 @@ impl Watch {
         if input.mode != Mode::Send || self.waits.is_empty() {
             return;
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        self.deliver_with(
+            &Delivery {
+                dir: input.state_dir,
+                config: input.config,
+                local_host: input.local_host,
+                runner: input.runner,
+                now: input.now,
+                budget: Duration::from_secs(5),
+            },
+            repo,
+            routes,
+            log,
+        );
+    }
+
+    /// Store what was observed, then send what ended.
+    fn deliver_with(
+        mut self,
+        input: &Delivery<'_>,
+        repo: &str,
+        routes: &mut Routes,
+        log: &mut Vec<Value>,
+    ) {
+        self.store(input, log);
+        let deadline = Instant::now() + input.budget;
         let mut send =
             |address: &Address, text: &str, before_send: &mut dyn FnMut() -> Result<(), String>| {
                 send_before(
@@ -342,19 +473,20 @@ impl Watch {
             if Instant::now() >= deadline {
                 break;
             }
-            if let Some(outcome) = self.outcomes.get(&id).copied() {
+            if let Some(outcome) = wait.result {
+                let what = wait.detail.as_deref().unwrap_or("it ended");
                 let target = delivery_target(&wait, input.local_host);
                 let text = match outcome {
-                    Outcome::Ready => {
-                        format!("Shipyard wait-{id} is ready. Resume: {}", wait.resume)
+                    Outcome::Met => {
+                        format!("Shipyard wait-{id} is met: {what}. Resume: {}", wait.resume)
                     }
-                    Outcome::Impossible => format!(
-                        "Shipyard wait-{id} is impossible because the PR closed without merging. Replan the dependency."
-                    ),
+                    Outcome::Impossible => {
+                        format!("Shipyard wait-{id} is impossible: {what}. Replan the dependency.")
+                    }
                 };
                 let mut reserved = false;
                 let delivered = send(&target, &text, &mut || {
-                    reserve(input.state_dir, id, true)?;
+                    reserve(input.dir, id, true)?;
                     reserved = true;
                     Ok(())
                 });
@@ -366,7 +498,7 @@ impl Watch {
             if !wait.alerted
                 && (input.now - wait.created).num_hours() >= i64::from(wait.budget_hours)
             {
-                if let Err(error) = reserve(input.state_dir, id, false) {
+                if let Err(error) = reserve(input.dir, id, false) {
                     log.push(json!({"kind":"wait_registry_error","error":error}));
                     continue;
                 }
@@ -377,6 +509,17 @@ impl Watch {
             }
         }
     }
+}
+
+/// How one pass sends.
+struct Delivery<'a> {
+    dir: &'a Path,
+    config: &'a RelayConfig,
+    local_host: &'a str,
+    runner: &'a dyn CmuxRunner,
+    now: DateTime<Utc>,
+    /// How long all of one repository's sends may take.
+    budget: Duration,
 }
 
 fn reserve(dir: &Path, id: u64, close: bool) -> Result<(), String> {
@@ -391,88 +534,278 @@ fn reserve(dir: &Path, id: u64, close: bool) -> Result<(), String> {
     })
 }
 
-fn observed(
-    wait: &Wait,
-    id: u64,
-    read: &super::RepoRead,
-    actions: &BTreeMap<u64, super::StewardAction>,
-) -> Option<Outcome> {
-    match &wait.target {
-        Target::Pr(number, wanted) => {
-            let node = read
-                .prs
-                .get(&u64::from(*number))
-                .and_then(Option::as_ref)
-                .or_else(|| {
-                    read.waits
-                        .get(&format!("waitItem{number}"))
-                        .filter(|n| n["__typename"] == "PullRequest")
-                })?;
-            if node["number"].as_u64()? != u64::from(*number) {
-                return None;
+/// Runs `gh` for one repository.
+pub(crate) type RepoGh<'a> = &'a dyn Fn(&str, &[String]) -> Result<String, String>;
+
+/// What a [`watch_pass`] needs.
+pub(crate) struct WatchInput<'a> {
+    pub(crate) dir: &'a Path,
+    pub(crate) config: &'a RelayConfig,
+    pub(crate) local_host: &'a str,
+    pub(crate) runner: &'a dyn CmuxRunner,
+    pub(crate) now: DateTime<Utc>,
+    pub(crate) gh: RepoGh<'a>,
+}
+
+/// Check every open wait on this host and send what is ready.
+///
+/// One GraphQL read per repository that has an open wait, one REST read per
+/// workflow run waited for, and none once every open wait has ended. A registered
+/// wait asks for its message, so it is sent whatever `relay.mode` says;
+/// `[relay] enabled = false` turns the pass off. The result is also this
+/// host's heartbeat ([`unwatched`]).
+pub(crate) fn watch_pass(input: &WatchInput<'_>) -> WatchReport {
+    let mut report = WatchReport {
+        at: Some(input.now),
+        disabled: !input.config.enabled,
+        ..WatchReport::default()
+    };
+    if input.config.enabled {
+        watch_repos(input, &mut report);
+    }
+    if let Err(error) = crate::durable_file::replace_json(&heartbeat_path(input.dir), &report, true)
+    {
+        report.errors.push(format!("wait heartbeat: {error}"));
+    }
+    report
+}
+
+fn watch_repos(input: &WatchInput<'_>, report: &mut WatchReport) {
+    let repos: BTreeSet<String> = match load(input.dir) {
+        Ok(registry) => registry
+            .waits
+            .into_values()
+            .filter(|wait| !wait.closed)
+            .map(|wait| wait.repo)
+            .collect(),
+        Err(error) => {
+            report.errors.push(format!("wait registry: {error}"));
+            return;
+        }
+    };
+    let mut routes = Routes::default();
+    let paused = last_watch(input.dir).unwrap_or_default().paused;
+    for repo in repos {
+        let slug = config_slug(input.config, &repo);
+        let mut watch = match Watch::load(input.dir, &repo) {
+            Ok(watch) => watch,
+            Err(error) => {
+                report.errors.push(format!("wait registry: {error}"));
+                continue;
             }
-            pr_outcome(node, *wanted, actions.get(&u64::from(*number)))
+        };
+        let pause = paused.get(&repo);
+        if let Some(pause) = pause.filter(|pause| input.now < pause.until) {
+            report.paused.insert(repo.clone(), pause.clone());
+            report.errors.push(format!(
+                "{repo}: GitHub refused the last {} reads; asked again at {}",
+                pause.failures, pause.until
+            ));
+        } else {
+            let gh = |args: &[String]| (input.gh)(&slug, args);
+            let failed = watch.read(&gh, &repo, &input.config.review_gates, &mut report.errors);
+            if failed {
+                report
+                    .paused
+                    .insert(repo.clone(), Pause::after(pause, input.now));
+            }
         }
-        Target::Issue(number) => {
-            let node = read.waits.get(&format!("waitItem{number}"))?;
-            (node["__typename"] == "Issue"
-                && node["state"] == "CLOSED"
-                && node["number"].as_u64()? == u64::from(*number))
-            .then_some(Outcome::Ready)
-        }
-        Target::Release(tag) => {
-            let node = read.waits.get(&format!("waitRelease{id}"))?;
-            DateTime::parse_from_rfc3339(node["publishedAt"].as_str()?).ok()?;
-            (node["tagName"].as_str()? == tag && node["isDraft"] == false).then_some(Outcome::Ready)
-        }
+        watch.deliver_with(
+            &Delivery {
+                dir: input.dir,
+                config: input.config,
+                local_host: input.local_host,
+                runner: input.runner,
+                now: input.now,
+                budget: Duration::from_mins(1),
+            },
+            &slug,
+            &mut routes,
+            &mut report.log,
+        );
+    }
+    match list(input.dir, None, input.now) {
+        Ok(open) => report.open = open.len(),
+        Err(error) => report.errors.push(format!("wait registry: {error}")),
     }
 }
 
-fn pr_outcome(
-    node: &Value,
-    wanted: PrState,
-    action: Option<&super::StewardAction>,
-) -> Option<Outcome> {
-    match (node["state"].as_str()?, node["merged"].as_bool()?, wanted) {
-        ("MERGED", true, _) | ("CLOSED", false, PrState::Closed | PrState::Actionable) => {
-            Some(Outcome::Ready)
+/// [`watch_pass`] with this machine's config, `gh` and cmux, as the daemon
+/// runs it.
+#[must_use]
+pub fn daemon_pass(global_dir: &Path, state_dir: &Path, now: DateTime<Utc>) -> WatchReport {
+    let config =
+        match crate::config::LoadedConfig::load_machine_global_from_dir(global_dir.to_path_buf()) {
+            Ok(config) => config,
+            Err(error) => {
+                return WatchReport {
+                    errors: vec![format!("config: {error}")],
+                    ..WatchReport::default()
+                };
+            }
+        };
+    let relay = match super::config::parse(&config.data) {
+        Ok(relay) => relay,
+        Err(error) => {
+            return WatchReport {
+                errors: vec![format!("[relay] config: {error}")],
+                ..WatchReport::default()
+            };
         }
-        ("CLOSED", false, PrState::Merged) => Some(Outcome::Impossible),
-        ("OPEN", false, PrState::Actionable)
-            if node["isDraft"] == false
-                && action.is_some_and(|a| a.2 && !a.0.is_empty() && node["headRefOid"] == a.0) =>
-        {
-            Some(Outcome::Ready)
+    };
+    let local_host =
+        crate::owner_registry::resolve_host_name(relay.host_name.as_deref(), &|name| {
+            std::env::var(name).ok()
+        });
+    let actions = crate::cloud::GitHubActions::from_loaded_config(std::env::temp_dir(), &config);
+    let gh = |repo: &str, args: &[String]| {
+        actions
+            .clone()
+            .with_repo_override(repo)
+            .run_gh_with_timeout_env(args, Duration::from_mins(1), &[("GH_REPO", repo)])
+            .map_err(|error| error.to_string())
+    };
+    let runner = super::transport::ProcessRunner {
+        timeout: Duration::from_secs(40),
+    };
+    watch_pass(&WatchInput {
+        dir: state_dir,
+        config: &relay,
+        local_host: &local_host,
+        runner: &runner,
+        now,
+        gh: &gh,
+    })
+}
+
+/// The repository as the relay config spells it: waits store it lower-cased.
+fn config_slug(config: &RelayConfig, repo: &str) -> String {
+    config
+        .repo
+        .keys()
+        .find(|known| known.eq_ignore_ascii_case(repo))
+        .cloned()
+        .unwrap_or_else(|| repo.to_owned())
+}
+
+impl Watch {
+    /// Read the state of every wait that has not ended, and say whether
+    /// GitHub refused. GitHub fails a whole query that names one number that
+    /// does not exist, so the rest is read again without such a wait, which
+    /// ends when the next pass finds the same. After any other failure nothing
+    /// more is asked. A workflow
+    /// run is one REST read, because GraphQL cannot look one up.
+    fn read(
+        &mut self,
+        gh: crate::owner_registry::Gh<'_>,
+        repo: &str,
+        gates: &BTreeSet<String>,
+        errors: &mut Vec<String>,
+    ) -> bool {
+        if self.read_runs(gh, repo, errors) {
+            return true;
         }
-        _ => None,
+        let mut missing = BTreeSet::new();
+        loop {
+            let fields = self
+                .pending()
+                .filter(|(id, _)| !missing.contains(id))
+                .flat_map(|(id, wait)| wait.target.fields(id, &[]))
+                .collect::<BTreeSet<_>>();
+            if fields.is_empty() {
+                return false;
+            }
+            let fields = fields.into_iter().collect::<Vec<_>>().join(" ");
+            let error = match super::fetch(gh, repo, &[], false, &fields) {
+                Ok(read) => {
+                    self.observe(&read, &BTreeMap::new(), gates);
+                    return false;
+                }
+                Err(error) => error,
+            };
+            let found: Vec<(u64, Finding)> = self
+                .pending()
+                .filter(|(id, _)| !missing.contains(id))
+                .filter_map(|(id, wait)| Some((id, wait.target.missing_in(repo, &error)?)))
+                .collect();
+            if found.is_empty() {
+                errors.push(format!("{repo}: {error}"));
+                return true;
+            }
+            missing.extend(found.iter().map(|(id, _)| *id));
+            self.findings.extend(found);
+        }
+    }
+
+    /// Read the workflow runs waited for. Says whether GitHub refused.
+    fn read_runs(
+        &mut self,
+        gh: crate::owner_registry::Gh<'_>,
+        repo: &str,
+        errors: &mut Vec<String>,
+    ) -> bool {
+        let mut found = Vec::new();
+        let mut refused = false;
+        for (id, wait) in self.pending() {
+            let (Target::Run(run), Some(path)) = (&wait.target, wait.target.run_path(repo)) else {
+                continue;
+            };
+            let read = gh(&["api".to_owned(), path]).and_then(|raw| {
+                serde_json::from_str::<Value>(&raw).map_err(|error| error.to_string())
+            });
+            match read {
+                Ok(value) => {
+                    found.extend(
+                        conditions::run_finding(repo, *run, &value).map(|finding| (id, finding)),
+                    );
+                }
+                Err(error) if error.contains("HTTP 404") => found.push((
+                    id,
+                    conditions::unknown(&format!("workflow run {repo}@{run}")),
+                )),
+                Err(error) => {
+                    errors.push(format!("{repo} wait-{id}: {error}"));
+                    refused = true;
+                    break;
+                }
+            }
+        }
+        self.findings.extend(found);
+        refused
     }
 }
 
 #[cfg(test)]
 #[test]
-fn pr_waits_require_matching_state_and_head() {
-    let closed = json!({"number":7,"state":"CLOSED","merged":false});
-    for (node, state, expected) in [
-        (&closed, PrState::Merged, Some(Outcome::Impossible)),
-        (&closed, PrState::Closed, Some(Outcome::Ready)),
-        (&json!({"state":"CLOSED"}), PrState::Merged, None),
-    ] {
-        assert_eq!(pr_outcome(node, state, None), expected);
-    }
-    let open = json!({"state":"OPEN","merged":false,"headRefOid":"a","isDraft":false});
-    for (head, actionable, expected) in [
-        ("b", true, None),
-        ("a", true, Some(Outcome::Ready)),
-        ("a", false, None),
-    ] {
-        let action = (head.to_owned(), String::new(), actionable);
-        assert_eq!(
-            pr_outcome(&open, PrState::Actionable, Some(&action)),
-            expected
-        );
-    }
+fn checks_must_stay_finished_for_a_minute() {
+    let mut wait = Wait::new(
+        &format!("o/r#7@{}", "a".repeat(40)),
+        "checks",
+        None,
+        "S1".to_owned(),
+        "Read the results".to_owned(),
+        24,
+    )
+    .expect("wait");
+    let start = wait.created;
+    let at = |secs: i64| start + chrono::Duration::seconds(secs);
+    let done = Finding::Settling(Outcome::Met, "every check passed".to_owned());
+    wait.note(&done, at(0));
+    wait.note(&Finding::Open, at(30));
+    wait.note(&done, at(40));
+    wait.note(&done, at(99));
+    assert_eq!(wait.result, None, "a new check started meanwhile");
+    wait.note(&done, at(100));
+    assert_eq!(wait.result, Some(Outcome::Met));
+    // The first result stays.
+    wait.note(
+        &Finding::Ended(Outcome::Impossible, "closed".to_owned()),
+        at(200),
+    );
+    assert_eq!(wait.detail.as_deref(), Some("every check passed"));
 }
 
+#[cfg(test)]
 #[test]
 fn check_wait_deduplication_normalizes_repository_case() {
     let dir = tempfile::tempdir().expect("temp");
