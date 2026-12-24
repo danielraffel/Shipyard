@@ -686,7 +686,7 @@ pub(super) fn dequeue_with_receipt(
     Ok(())
 }
 
-pub(super) fn check_dequeue_response(
+pub(in crate::app) fn check_dequeue_response(
     raw: &str,
     pr: u64,
     expected_entry: Option<&str>,

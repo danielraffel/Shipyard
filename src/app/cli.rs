@@ -847,10 +847,15 @@ pub(super) enum Command {
         #[arg(long)]
         push: bool,
     },
-    /// Place a structured hold that the merge steward lifts by itself.
+    /// Stop a pull request landing, with a hold the merge steward lifts.
     ///
-    /// Adds the `shipyard:hold` label (unless it is already on) and posts one
-    /// marker comment:
+    /// Adds the `shipyard:hold` label (unless it is already on), turns off
+    /// auto-merge, removes the pull request from the merge queue and confirms
+    /// it: GitHub must show a new queue removal that is not a merge, with the
+    /// pull request open and out of the queue. Exits nonzero with "NOT
+    /// stopped" when it cannot confirm that. Converting a queued pull request
+    /// to a draft does not remove it from the queue; this does. Then posts
+    /// one marker comment:
     ///
     ///   shipyard-hold: until=<cond> reason="<text>" placer=<id>
     ///
