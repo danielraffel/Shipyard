@@ -7760,6 +7760,9 @@ Use `shipyard wait-for --pr OWNER/REPO#NUMBER --state merged --resume "Continue 
 and keep the returned wait ID. Use `--state actionable` for a PR that needs
 attention, `--state closed` for either PR closure or merge, `--issue OWNER/REPO#NUMBER
 --state closed` for issue closure, or `--release OWNER/REPO@TAG` for publication.
+`--state left-queue` ends when a queued PR merges, closes or is ejected, and says
+which. `--checks OWNER/REPO#NUMBER@FULL_SHA` ends when no check on that head is
+running, and names the failed ones; a pending review gate does not hold it.
 Run `shipyard waits --surface SURFACE` to see open waits.
 
 Run `shipyard agent register --surface SURFACE --goal "TEXT"` when starting a
