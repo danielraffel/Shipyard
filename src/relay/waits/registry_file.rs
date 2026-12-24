@@ -169,6 +169,16 @@ mod tests {
         assert!(serde_json::from_slice::<Older>(&left).is_err());
     }
 
+    /// Format 1 knows no lease: that binary would drop it, and send too.
+    #[test]
+    fn a_binary_without_leases_refuses_the_file() {
+        let dir = tempfile::tempdir().expect("temp");
+        register(dir.path(), wait()).expect("wait");
+        let bytes = std::fs::read(dir.path().join(FILE)).expect("file");
+        let head: Head = serde_json::from_slice(&bytes).expect("head");
+        assert!(head.format > 1, "format {}", head.format);
+    }
+
     #[test]
     fn a_crash_during_the_move_loses_nothing() {
         let dir = tempfile::tempdir().expect("temp");
