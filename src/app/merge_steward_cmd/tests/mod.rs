@@ -1,5 +1,6 @@
 use super::*;
 
+mod flow_monitor;
 mod ledger_merge;
 #[cfg(unix)]
 mod ready_event;

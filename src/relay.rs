@@ -1074,11 +1074,13 @@ pub(crate) fn fetch(
 }
 
 pub(crate) fn wait_alias(field: &str) -> bool {
-    ["waitItem", "waitRelease"].iter().any(|prefix| {
-        field
-            .strip_prefix(prefix)
-            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
-    })
+    ["waitItem", "waitRelease", "waitQueue", "waitChecks"]
+        .iter()
+        .any(|prefix| {
+            field.strip_prefix(prefix).is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
 }
 
 pub(crate) type StewardAction = (String, String, bool);

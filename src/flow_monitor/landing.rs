@@ -57,8 +57,7 @@ pub struct PrFacts {
 pub struct RepoState {
     /// The queued pull requests and their heads at `observed_at`.
     queued: BTreeMap<u64, String>,
-    /// Pull requests the last observed pass was the first to see out of the
-    /// queue.
+    /// Pull requests observed out of the queue after losing an entry.
     left: BTreeMap<u64, LeftQueue>,
     observed_at: Option<DateTime<Utc>>,
     /// Since when the queue has not been empty.
@@ -135,29 +134,23 @@ impl Pass<'_> {
         conditions: &mut BTreeMap<String, Condition>,
     ) {
         for condition in conditions.values_mut().filter(|c| c.repo == self.repo) {
-            // An ejection is an event: it holds until the pull request is
-            // queued again, moves or goes, which `retain` below judges.
-            condition.open = condition.state == LEFT_QUEUE;
+            condition.open = false;
         }
         let mut queued_now = BTreeMap::new();
         let mut left_now = BTreeMap::new();
         for pr in &self.facts.prs {
-            if pr.queued {
+            if pr.queued || self.admitted(pr) {
                 queued_now.insert(pr.number, pr.head.clone());
-                if pr.draft {
+                if pr.queued && pr.draft {
                     self.raise(conditions, self.draft_queued(pr));
                 }
                 continue;
             }
-            if self.admitted(pr) {
-                queued_now.insert(pr.number, pr.head.clone());
-            }
-            match left_queue(pr, state) {
-                Some((left, true)) => self.raise(conditions, self.left_queue(pr, &left)),
-                Some((left, false)) => {
-                    left_now.insert(pr.number, left);
+            if let Some((left, seen_before)) = left_queue(pr, state) {
+                if seen_before {
+                    self.raise(conditions, self.left_queue(pr, &left));
                 }
-                None => {}
+                left_now.insert(pr.number, left);
             }
         }
         let queued = queued_now.len();
@@ -169,14 +162,14 @@ impl Pass<'_> {
             if condition.repo != self.repo {
                 return true;
             }
-            let Some(number) = condition.pr else {
-                return condition.open;
-            };
-            self.facts.prs.iter().any(|pr| {
-                pr.number == number
-                    && condition.head.as_ref() == Some(&pr.head)
-                    && !(condition.state == LEFT_QUEUE && pr.queued)
-            })
+            match condition.pr {
+                Some(number) if condition.state != LEFT_QUEUE => self
+                    .facts
+                    .prs
+                    .iter()
+                    .any(|pr| pr.number == number && condition.head.as_ref() == Some(&pr.head)),
+                _ => condition.open,
+            }
         });
     }
 

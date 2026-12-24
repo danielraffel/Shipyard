@@ -94,17 +94,26 @@ pub(super) fn update_flow_monitor(
         crate::config::LoadedConfig::load_machine_global_from_dir(global_dir.to_path_buf())
             .map_err(|e| e.to_string())?;
     let reports = serde_json::to_value(reports).map_err(|e| e.to_string())?;
-    let path = state_dir.join("flow-monitor.json");
-    let ledger = crate::flow_monitor::load(&path)?;
+    let ledger = crate::flow_monitor::load(&state_dir.join("flow-monitor.json"))?;
     let now = Utc::now();
     let relay = crate::relay::config::parse(&config.data).ok();
     let owner = |repo: &str, pr: Option<u64>| owner_of(state_dir, relay.as_ref(), repo, pr);
-    let mut result =
-        crate::flow_monitor::run_pass(&config.data, repos, &reports, ledger, now, &owner);
+    let result = crate::flow_monitor::run_pass(&config.data, repos, &reports, ledger, now, &owner);
     let runner = crate::relay::transport::ProcessRunner {
         timeout: Duration::from_secs(40),
     };
-    let mut lead = Lead::new(relay.as_ref(), &runner, deadline);
+    let lead = Lead::new(relay.as_ref(), &runner, deadline);
+    persist_flow_monitor(state_dir, result, now, lead)
+}
+
+/// Send what the pass raised and store what it learned.
+pub(super) fn persist_flow_monitor(
+    state_dir: &Path,
+    mut result: crate::flow_monitor::PassResult,
+    now: DateTime<Utc>,
+    mut lead: Lead<'_>,
+) -> Result<(), String> {
+    let path = state_dir.join("flow-monitor.json");
     let sent = send_alerts(
         &mut result,
         &state_dir.join("flow-monitor-alerts.jsonl"),
@@ -176,7 +185,7 @@ fn append(path: &Path, record: &serde_json::Value) -> Result<(), String> {
 }
 
 /// The repositories' leads, as the relay config names them.
-struct Lead<'a> {
+pub(super) struct Lead<'a> {
     relay: Option<&'a crate::relay::config::RelayConfig>,
     local: String,
     runner: &'a dyn crate::relay::transport::CmuxRunner,
@@ -188,7 +197,7 @@ struct Lead<'a> {
 }
 
 impl<'a> Lead<'a> {
-    fn new(
+    pub(super) fn new(
         relay: Option<&'a crate::relay::config::RelayConfig>,
         runner: &'a dyn crate::relay::transport::CmuxRunner,
         deadline: Option<Instant>,

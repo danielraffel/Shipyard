@@ -2484,6 +2484,7 @@ mod structured_holds;
 mod superseded;
 mod terminal_handoff;
 mod unapproved_admission;
+pub(super) use unapproved_admission::check_dequeue_response;
 mod unpark;
 mod unstable_repair;
 pub(super) use carried_commits::STACKED_LABEL_PREFIX;
