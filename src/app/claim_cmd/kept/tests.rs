@@ -343,24 +343,40 @@ fn keep_announces_under_the_lock_and_replaces_what_the_commit_contains() {
         blocker: Blocker::NeedsHost,
         gate: "gate",
     };
-    let keep_more = || {
-        keep_and_announce(&store, &RealGit, &write, &next, &request, now())
+    let keep_more = |tries| {
+        keep_and_announce(&store, &RealGit, &write, &next, &request, now(), tries)
             .expect("kept")
             .expect("a new commit")
     };
     let held = store.lock().expect("another pass");
-    let (record, announced) = keep_more();
+    let (record, announced) = keep_more(0);
     announced.expect_err("busy");
     assert_eq!((record.announced, *posted.borrow()), (None, 0));
     assert_eq!(store.of(REPO, PR).len(), 2);
-    drop(held);
 
-    let (record, announced) = keep_more();
+    // The other pass ends while this one waits.
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        drop(held);
+    });
+    let (record, announced) = keep_more(9);
     announced.expect("announced");
     assert_eq!((record.commit, *posted.borrow()), (more.clone(), 1));
     let kept = store.of(REPO, PR);
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].commit, more);
+
+    // The other pass ends the record while this one waits: nothing is posted.
+    let held = store.lock().expect("another pass");
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(1500));
+            store.remove(&kept[0]).expect("ended");
+            drop(held);
+        });
+        keep_more(9).1.expect("nothing to announce");
+    });
+    assert_eq!((store.of(REPO, PR).len(), *posted.borrow()), (0, 1));
 }
 
 #[test]

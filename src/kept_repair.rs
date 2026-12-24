@@ -315,7 +315,7 @@ pub(crate) type Kept = (Record, Result<(), String>);
 /// [`keep`], then announce it, and say whether that worked. Under the lock from
 /// before the record exists: a pass that ended it in between would otherwise
 /// see it written again, without its bundle, and announced. The commit is kept
-/// even when the lock is busy.
+/// even when the lock is busy; the lock is then tried `tries` more times.
 pub(crate) fn keep_and_announce(
     store: &Store,
     git: &dyn Git,
@@ -323,11 +323,24 @@ pub(crate) fn keep_and_announce(
     worktree: &Path,
     request: &KeepRequest<'_>,
     now: DateTime<Utc>,
+    tries: u32,
 ) -> Result<Option<Kept>, String> {
-    let lock = store.lock();
+    let mut lock = store.lock();
     let Some(mut record) = keep(store, git, worktree, request, now)? else {
         return Ok(None);
     };
+    for _ in 0..tries {
+        if lock.is_ok() {
+            break;
+        }
+        lock = store.lock();
+        // The pass that held it may have announced or ended the record.
+        let mut stored = store.of(&record.repo, record.pr).into_iter();
+        match stored.find(|stored| stored.commit == record.commit) {
+            Some(stored) => record = stored,
+            None => return Ok(Some((record, Ok(())))),
+        }
+    }
     let announced = lock.and_then(|_lock| {
         // A resumed commit that was extended and kept again is inside this one.
         for old in store.of(&record.repo, record.pr) {
