@@ -46,6 +46,7 @@ pub(super) fn run(
                 args.budget_hours,
             )
             .map_err(invalid)?;
+            let wait = wait.at(None, session_socket());
             if wait.needs_relay() {
                 let _ = crate::writer_domain_lease::write_stderr(format_args!(
                     "warning: only `shipyard relay` can tell when an open PR is actionable; the daemon fires this wait once the PR merges or closes\n"
@@ -95,9 +96,7 @@ pub(super) fn run(
             if goal.trim().is_empty() {
                 return Err(invalid("goal must not be empty".into()));
             }
-            let socket = std::env::var("CMUX_SOCKET_PATH")
-                .or_else(|_| std::env::var("CMUX_SOCKET"))
-                .ok();
+            let socket = session_socket();
             let agent = Agent {
                 goal,
                 socket,
@@ -114,6 +113,14 @@ pub(super) fn run(
         _ => unreachable!("wait registry command"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The cmux socket of the session this runs in, if it runs in one.
+fn session_socket() -> Option<String> {
+    std::env::var("CMUX_SOCKET_PATH")
+        .or_else(|_| std::env::var("CMUX_SOCKET"))
+        .ok()
+        .filter(|socket| !socket.trim().is_empty())
 }
 
 #[cfg(test)]

@@ -17,7 +17,7 @@ pub(crate) const FILE: &str = "wait-registry-v2.json";
 pub(crate) const OLD_FILE: &str = "wait-registry.json";
 /// Raise it with every new field or wait condition: a binary that does not know
 /// them refuses the file, where it would otherwise drop them.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// The old file after the move. An older Shipyard needs a number for `next`,
 /// and its error quotes this text.
@@ -167,6 +167,16 @@ mod tests {
         assert_eq!(register(dir.path(), wait()), Ok(1));
         let left = std::fs::read(dir.path().join(OLD_FILE)).expect("old file");
         assert!(serde_json::from_slice::<Older>(&left).is_err());
+    }
+
+    /// Format 1 knows no lease: that binary would drop it, and send too.
+    #[test]
+    fn a_binary_without_leases_refuses_the_file() {
+        let dir = tempfile::tempdir().expect("temp");
+        register(dir.path(), wait()).expect("wait");
+        let bytes = std::fs::read(dir.path().join(FILE)).expect("file");
+        let head: Head = serde_json::from_slice(&bytes).expect("head");
+        assert!(head.format > 1, "format {}", head.format);
     }
 
     #[test]
