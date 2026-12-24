@@ -22,8 +22,7 @@ pub(crate) use conditions::{PrState, Target};
 
 mod conditions;
 
-/// A head's checks must still all be finished this long after they first
-/// were: more can be created meanwhile.
+/// A finding that may not last must still hold after this long.
 const SETTLE_SECS: i64 = 60;
 /// A watch heartbeat older than this means nothing checks this host's waits.
 const HEARTBEAT_STALE_MINUTES: i64 = 10;
@@ -47,7 +46,7 @@ pub(crate) struct Wait {
     detail: Option<String>,
     #[serde(default)]
     ended_at: Option<DateTime<Utc>>,
-    /// When every check on the head was first seen finished.
+    /// When a finding that may not last was first seen.
     #[serde(default)]
     settling_since: Option<DateTime<Utc>>,
 }
@@ -108,12 +107,12 @@ impl Wait {
         }
         let (outcome, detail) = match finding {
             Finding::Ended(outcome, detail) => (*outcome, detail),
-            Finding::Settling(detail) => {
+            Finding::Settling(outcome, detail) => {
                 let since = *self.settling_since.get_or_insert(now);
                 if now - since < chrono::Duration::seconds(SETTLE_SECS) {
                     return;
                 }
-                (Outcome::Met, detail)
+                (*outcome, detail)
             }
             Finding::Open => {
                 self.settling_since = None;
@@ -695,8 +694,9 @@ fn config_slug(config: &RelayConfig, repo: &str) -> String {
 impl Watch {
     /// Read the state of every wait that has not ended, and say whether
     /// GitHub refused. GitHub fails a whole query that names one number that
-    /// does not exist, so such a wait is reported and the rest read again
-    /// without it. After any other failure nothing more is asked. A workflow
+    /// does not exist, so the rest is read again without such a wait, which
+    /// ends when the next pass finds the same. After any other failure nothing
+    /// more is asked. A workflow
     /// run is one REST read, because GraphQL cannot look one up.
     fn read(
         &mut self,
@@ -726,21 +726,17 @@ impl Watch {
                 }
                 Err(error) => error,
             };
-            let found: Vec<u64> = self
+            let found: Vec<(u64, Finding)> = self
                 .pending()
-                .filter(|(id, wait)| !missing.contains(id) && wait.target.missing_in(&error))
-                .map(|(id, _)| id)
+                .filter(|(id, _)| !missing.contains(id))
+                .filter_map(|(id, wait)| Some((id, wait.target.missing_in(repo, &error)?)))
                 .collect();
             if found.is_empty() {
                 errors.push(format!("{repo}: {error}"));
                 return true;
             }
-            for id in found {
-                errors.push(format!(
-                    "{repo} wait-{id}: GitHub knows no such number there; cancel it if it is mistyped"
-                ));
-                missing.insert(id);
-            }
+            missing.extend(found.iter().map(|(id, _)| *id));
+            self.findings.extend(found);
         }
     }
 
@@ -766,12 +762,14 @@ impl Watch {
                         conditions::run_finding(repo, *run, &value).map(|finding| (id, finding)),
                     );
                 }
+                Err(error) if error.contains("HTTP 404") => found.push((
+                    id,
+                    conditions::unknown(&format!("workflow run {repo}@{run}")),
+                )),
                 Err(error) => {
-                    refused = !error.contains("HTTP 404");
                     errors.push(format!("{repo} wait-{id}: {error}"));
-                    if refused {
-                        break;
-                    }
+                    refused = true;
+                    break;
                 }
             }
         }
@@ -794,7 +792,7 @@ fn checks_must_stay_finished_for_a_minute() {
     .expect("wait");
     let start = wait.created;
     let at = |secs: i64| start + chrono::Duration::seconds(secs);
-    let done = Finding::Settling("every check passed".to_owned());
+    let done = Finding::Settling(Outcome::Met, "every check passed".to_owned());
     wait.note(&done, at(0));
     wait.note(&Finding::Open, at(30));
     wait.note(&done, at(40));

@@ -43,9 +43,10 @@ pub(crate) enum Outcome {
 pub(super) enum Finding {
     /// It ended, and what happened.
     Ended(Outcome, String),
-    /// Every check that exists has finished. A head's first checks can finish
-    /// before the others are created, so a second read must agree.
-    Settling(String),
+    /// It seems to have ended so, and a second read must agree: a head's first
+    /// checks can finish before the others are created, and GitHub can fail to
+    /// find what is there.
+    Settling(Outcome, String),
     /// Still waiting.
     Open,
 }
@@ -136,10 +137,11 @@ impl Target {
         }
     }
 
-    /// Whether GitHub's error says that this target's number does not exist.
-    pub(super) fn missing_in(&self, error: &str) -> bool {
+    /// The finding when GitHub's error says that this target's number does not
+    /// exist.
+    pub(super) fn missing_in(&self, repo: &str, error: &str) -> Option<Finding> {
         let (Self::Pr(number, _) | Self::Issue(number) | Self::Checks(number, _)) = self else {
-            return false;
+            return None;
         };
         let mut answers = vec!["Could not resolve to an issue or pull request"];
         if matches!(self, Self::Pr(_, PrState::LeftQueue)) {
@@ -149,6 +151,7 @@ impl Target {
         answers
             .iter()
             .any(|what| error.contains(&format!("{what} with the number of {number}.")))
+            .then(|| unknown(&format!("{repo}#{number}")))
     }
 
     /// The REST path to read for a workflow run.
@@ -235,13 +238,23 @@ impl Target {
                 }
                 let commit = read.waits.get(&format!("waitChecks{id}"))?;
                 match checks_result(commit, gates) {
-                    Some(result) => Finding::Settling(format!("{label} at {head:.12}: {result}")),
+                    Some(result) => {
+                        Finding::Settling(Outcome::Met, format!("{label} at {head:.12}: {result}"))
+                    }
                     None => Finding::Open,
                 }
             }
             Self::Run(_) => return None,
         })
     }
+}
+
+/// The finding for something GitHub does not know.
+pub(super) fn unknown(what: &str) -> Finding {
+    Finding::Settling(
+        Outcome::Impossible,
+        format!("{what} does not exist, or this host cannot read it"),
+    )
 }
 
 /// Judge a workflow run's REST answer.

@@ -385,9 +385,9 @@ pub fn run_blocking(config: DaemonRunConfig) -> Result<(), DaemonRunError> {
         if !wait_watch_in_flight && now >= next_wait_watch_at {
             wait_watch_in_flight = true;
             next_wait_watch_at = now + WAIT_WATCH_INTERVAL;
+            let (global_dir, state_dir) = (config.global_dir.clone(), config.state_dir.clone());
             start_wait_watch_worker(
-                config.global_dir.clone(),
-                config.state_dir.clone(),
+                move || crate::relay::waits::daemon_pass(&global_dir, &state_dir, Utc::now()),
                 wait_watch_tx.clone(),
             );
         }
@@ -778,14 +778,23 @@ fn publish_pr_watch_pass(
 #[cfg(unix)]
 const WAIT_WATCH_INTERVAL: Duration = Duration::from_mins(2);
 
+/// Run one pass on its own thread. A pass that panics reports that, because
+/// the daemon starts the next one only after a report.
 #[cfg(unix)]
 fn start_wait_watch_worker(
-    global_dir: PathBuf,
-    state_dir: PathBuf,
+    pass: impl FnOnce() -> crate::relay::waits::WatchReport + Send + 'static,
     sender: mpsc::Sender<crate::relay::waits::WatchReport>,
 ) {
     thread::spawn(move || {
-        let report = crate::relay::waits::daemon_pass(&global_dir, &state_dir, Utc::now());
+        let report =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(pass)).unwrap_or_else(|_| {
+                crate::relay::waits::WatchReport {
+                    errors: vec![
+                        "the wait check panicked; the daemon's stderr says where".to_owned(),
+                    ],
+                    ..crate::relay::waits::WatchReport::default()
+                }
+            });
         let _ = sender.send(report);
     });
 }
@@ -3056,6 +3065,17 @@ impl Drop for PidFileGuard {
 mod tests {
     use super::*;
     use std::time::{Duration as StdDuration, Instant as StdInstant};
+
+    /// Without a report the daemon would never start another pass.
+    #[test]
+    fn a_wait_check_that_panics_still_reports() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        super::start_wait_watch_worker(|| panic!("broken wait"), sender);
+        let report = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a report");
+        assert!(report.errors[0].contains("panicked"), "{report:?}");
+    }
 
     #[test]
     fn registration_error_log_repeats_an_unchanged_failure_at_most_hourly() {

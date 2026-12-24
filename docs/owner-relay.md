@@ -219,8 +219,8 @@ two never send the same wait together.
   closes.
 - **When GitHub refuses.** After a rate limit, a server error or any other failed
   read, the daemon leaves that repository alone for 2, 4, 8, 16 and then 30
-  minutes. A number that does not exist is reported and does not hold the other
-  waits.
+  minutes. A number GitHub does not know on two checks ends its wait as impossible,
+  and does not hold the others.
 - **A wait nobody checks is refused.** `wait-for` fails when no daemon on this
   host has checked waits in the last 10 minutes (`<state_dir>/wait-watch.json`).
 - **Mode.** A registered wait asks for its message, so the daemon sends it in

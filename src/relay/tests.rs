@@ -3419,23 +3419,32 @@ fn a_mistyped_wait_does_not_hold_the_others() {
             host.gh.run(args)
         }
     };
-    let report = super::waits::watch_pass(&super::waits::WatchInput {
-        dir: host.temp.path(),
-        config: &host.config,
-        local_host: "m3",
-        runner: &host.cmux,
-        now: at(0),
-        gh: &gh,
-    });
+    let pass = |minute: i64| {
+        super::waits::watch_pass(&super::waits::WatchInput {
+            dir: host.temp.path(),
+            config: &host.config,
+            local_host: "m3",
+            runner: &host.cmux,
+            now: at(minute),
+            gh: &gh,
+        })
+    };
+    assert_eq!(pass(0).errors, Vec::<String>::new());
     assert_eq!(host.texts().len(), 2);
-    assert_eq!(report.errors.len(), 1);
-    assert!(report.errors[0].contains("wait-2"), "{:?}", report.errors);
-    assert_eq!(report.open, 1);
+    assert!(host.texts().iter().all(|(_, text)| text.contains("is met")));
     assert_eq!(
         *reads.borrow(),
         ["mistyped", "good"],
         "not one read per wait"
     );
+    // Still unknown to GitHub a pass later: that settles into a result.
+    pass(2);
+    pass(4);
+    let texts = host.texts();
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert!(texts[2].1.contains("wait-2 is impossible: "), "{texts:?}");
+    assert!(texts[2].1.contains("#999 does not exist"), "{texts:?}");
+    assert_eq!(reads.borrow().len(), 3, "and is not asked about again");
 }
 
 /// An exhausted quota or a failing GitHub is asked less often, never more.
