@@ -55,6 +55,9 @@ struct World {
     listed: String,
     labels: String,
     comments: String,
+    reviews: String,
+    /// The head gets an approval when the clock reaches this.
+    approved_at: Duration,
     statuses: String,
     runs: String,
     /// The clock, which every read moves by three seconds.
@@ -85,6 +88,8 @@ impl World {
             listed: PR.to_string(),
             labels: String::new(),
             comments: String::new(),
+            reviews: String::new(),
+            approved_at: Duration::MAX,
             statuses: String::new(),
             runs: String::new(),
             clock: Cell::default(),
@@ -152,8 +157,12 @@ impl World {
             return self.classic.clone();
         } else if path.contains("/pulls?") {
             self.listed.clone()
+        } else if path.contains("/comments") && self.clock.get() >= self.approved_at {
+            verdict("APPROVE", &self.base, "10:00")
         } else if path.contains("/comments") {
             self.comments.clone()
+        } else if path.contains("/reviews") {
+            self.reviews.clone()
         } else if path.contains("/labels") {
             self.labels.clone()
         } else if path.contains("/pulls/") || path.contains("/compare/") {
@@ -194,6 +203,21 @@ impl World {
             let mut record = store.of(REPO, PR).remove(0);
             retry(store, git, &io, &write, &mut record)
         })
+    }
+
+    /// One retry pushes, or says `why_not` and leaves the pull request alone.
+    fn retry_pushes_unless(&self, why_not: &str, case: &str) {
+        let outcome = self.retry_at(now());
+        if why_not.is_empty() {
+            assert_eq!(outcome, Outcome::Pushed, "{case}");
+            return;
+        }
+        assert!(
+            matches!(&outcome, Outcome::Deferred(why) if why.contains(why_not)),
+            "{case}: {outcome:?}"
+        );
+        assert_eq!(self.live_head(), self.base, "{case}");
+        assert!(!self.claimed(), "{case}");
     }
 
     /// Whether this host ever claimed the pull request for its push.
@@ -247,6 +271,17 @@ impl World {
         std::fs::remove_dir_all(lane).expect("the lane is gone");
         record
     }
+}
+
+/// A comment of the fleet App that ends in a verdict on `head`.
+fn verdict(word: &str, head: &str, at: &str) -> String {
+    serde_json::json!({
+        "id": 1, "type": "Bot", "login": "shipyard-local[bot]", "association": "NONE",
+        "at": format!("2026-12-23T{at}:00Z"), "edited": false,
+        "body": format!("Reviewed.\n\nverdict: {word} head:{head}"),
+    })
+    .to_string()
+        + "\n"
 }
 
 fn now() -> DateTime<Utc> {
@@ -433,25 +468,43 @@ fn keep_announces_under_the_lock_and_replaces_what_the_commit_contains() {
         blocker: Blocker::NeedsHost,
         gate: "gate",
     };
-    let keep_more = || {
+    let keep_more = |tries| {
         world
-            .with_git(|store, git| keep_and_announce(store, git, &write, &next, &request, now()))
+            .with_git(|store, git| {
+                keep_and_announce(store, git, &write, &next, &request, now(), tries)
+            })
             .expect("kept")
             .expect("a new commit")
     };
     let held = store.lock().expect("another pass");
-    let (record, announced) = keep_more();
+    let (record, announced) = keep_more(0);
     announced.expect_err("busy");
     assert_eq!((record.announced, *posted.borrow()), (None, 0));
     assert_eq!(store.of(REPO, PR).len(), 2);
-    drop(held);
 
-    let (record, announced) = keep_more();
+    // The other pass ends while this one waits.
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        drop(held);
+    });
+    let (record, announced) = keep_more(9);
     announced.expect("announced");
     assert_eq!((record.commit, *posted.borrow()), (more.clone(), 1));
     let kept = store.of(REPO, PR);
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].commit, more);
+
+    // The other pass ends the record while this one waits: nothing is posted.
+    let held = store.lock().expect("another pass");
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(1500));
+            store.remove(&kept[0]).expect("ended");
+            drop(held);
+        });
+        keep_more(9).1.expect("nothing to announce");
+    });
+    assert_eq!((store.of(REPO, PR).len(), *posted.borrow()), (0, 1));
 }
 
 #[test]
@@ -496,181 +549,106 @@ fn a_tested_repair_is_pushed_and_claimed_only_right_before() {
     assert!(posted[1].contains(&format!("repaired: the kept repair commit is on the branch at {fix}\nrepair-claim-released: {OWNER}\n")));
 }
 
-#[test]
-fn an_unreadable_answer_keeps_the_commit_and_a_later_pass_pushes_it() {
-    let mut world = World::new();
-    let fix = commit(&world.lane(), "fix");
-    world.keep(Blocker::PushCheck);
-    world.outage = Some("gh: API rate limit exceeded (HTTP 403)".to_owned());
-    assert!(matches!(world.retry_at(now()), Outcome::Deferred(_)));
-    world.outage = None;
-    for (pass, error) in ["Server Error (HTTP 502)", "Not Found (HTTP 404)"]
-        .iter()
-        .enumerate()
-    {
-        world.classic = Err(format!("gh: {error}"));
-        let at = later(60 * (i64::try_from(pass).expect("small") + 1));
-        assert!(matches!(world.retry_at(at), Outcome::Deferred(why) if why.contains(error)));
-        assert_eq!(world.live_head(), world.base, "{error}");
-    }
-    assert_eq!(world.store().of(REPO, PR)[0].attempts, 3);
-    world.classic = Err(NOT_PROTECTED.to_owned());
-    assert_eq!(world.retry_at(later(121)), Outcome::Waiting, "backs off");
-    assert_eq!(world.retry_at(later(240)), Outcome::Pushed);
-    assert_eq!(world.live_head(), fix);
-}
-
 type Change<'a> = &'a dyn Fn(&mut World);
-
-#[test]
-fn whatever_forbids_the_push_is_found_before_the_claim() {
-    let foreign = serde_json::json!({
-        "id": 1, "type": "Bot", "login": "shipyard-local[bot]", "association": "NONE",
-        "at": "2026-12-23T12:40:00Z", "edited": false,
-        "body": "repair-claim: repair-lane/other until 2026-12-23T18:00Z",
-    })
-    .to_string();
-    let fork = serde_json::json!({
-        "head": {"sha": "", "ref": "fix", "repo": {"full_name": "someone/fork"}},
-    });
-    let cases: [(&str, Change<'_>); 7] = [
-        ("someone/fork", &|world| {
-            world.pull = fork.clone();
-            world.pull["head"]["sha"] = world.base.clone().into();
-        }),
-        ("draft", &|world| {
-            world.pull = serde_json::json!({"draft": true});
-        }),
-        ("closed", &|world| {
-            world.pull = serde_json::json!({"state": "closed", "closed_at": now()});
-        }),
-        ("owner-decision", &|world| {
-            world.labels = "owner-decision".to_owned();
-        }),
-        ("repair-lane/other", &|world| {
-            world.comments.clone_from(&foreign);
-        }),
-        ("not among the open pull requests", &|world| {
-            world.listed.clear();
-        }),
-        ("approved", &|world| {
-            world.runs = "success\t10:00\t10:01\treview-verdict\n".to_owned();
-        }),
-    ];
-    for (what, change) in cases {
-        let mut world = World::new();
-        let fix = commit(&world.lane(), "fix");
-        world.keep(Blocker::PushCheck);
-        change(&mut world);
-        let outcome = world.retry_at(now());
-        assert!(
-            matches!(&outcome, Outcome::Deferred(why) | Outcome::Resume(why) if why.contains(what)),
-            "{what}: {outcome:?}"
-        );
-        assert_eq!(world.live_head(), world.base, "{what}");
-        assert!(!world.claimed(), "{what}: {:?}", world.posted);
-        // Once it is out of the way, a closed pull request reopened included.
-        world.pull = serde_json::json!({});
-        world.labels.clear();
-        world.comments.clear();
-        world.listed = PR.to_string();
-        world.runs.push_str("failure\t10:00\t10:01\tci-required");
-        assert_eq!(world.retry_at(later(5)), Outcome::Pushed, "{what}");
-        assert_eq!(world.live_head(), fix, "{what}");
-    }
-}
 
 /// GitHub lists the newest run per suite, so an old result stays next to the
 /// one that replaced it. The first two are the approved heads of
-/// fleet-handbook#642 and fleet-handbook#354.
+/// fleet-handbook#642 and fleet-handbook#354. A line is why nothing is pushed
+/// (empty when it is), the statuses and the check runs.
 #[test]
 fn an_approved_head_is_judged_by_the_newest_result_of_each_check() {
-    let approved = "success 09:00 09:01 review-verdict;";
-    let cases = [
-        (
-            "head is approved",
-            "success 10:35:13 10:35:13 review-verdict;success 11:20:09 11:20:09 shipyard/steward-recovery",
-            "failure 10:24:09 10:24:34 review-verdict;success 10:34:59 10:35:16 review-verdict;\
-             success 10:25:38 10:25:43 ci-required;success 11:23:31 11:23:35 ci-required;\
-             skipped 10:21:59 10:21:53 tests;success 11:09:51 11:20:06 tests",
-        ),
-        (
-            "head is approved",
-            "success 10:56:32 10:56:32 review-verdict",
-            "success 10:56:10 10:56:35 review-verdict;failure 10:40:22 10:40:40 review-verdict;\
-             success 10:42:18 10:42:22 ci-required;success 11:07:04 11:07:09 ci-required",
-        ),
-        // The old result is the failure of a required check.
-        (
-            "head is approved",
-            approved,
-            "success 10:10 10:20 ci-required;failure 10:00 10:05 ci-required",
-        ),
-        (
-            "head is approved",
-            approved,
-            "failure 10:00 10:05 ci-required;queued 10:10  ci-required",
-        ),
-        (
-            "head is approved",
-            approved,
-            "cancelled 10:10 10:11 ci-required;failure 10:00 10:05 optional",
-        ),
-        // A verdict job that was skipped is no verdict.
-        (
-            "head is approved",
-            approved,
-            "skipped 08:59 09:02 review-verdict",
-        ),
-        // It overlaps the other result, or has no time.
-        (
-            "cannot be told",
-            approved,
-            "failure 10:00 10:20 ci-required;success 10:05 10:10 ci-required",
-        ),
-        (
-            "cannot be told",
-            approved,
-            "failure  10:20 ci-required;success 10:30 10:40 ci-required",
-        ),
-        (
-            "cannot be told",
-            approved,
-            "success 08:59 09:02 ci-required;failure 09:00 09:02 review-verdict",
-        ),
-        (
-            "judged again",
-            approved,
-            "in_progress 10:00  review-verdict",
-        ),
-        // The newer result is the failure.
-        (
-            "",
-            approved,
-            "success 10:00 10:05 ci-required;failure 10:10 10:20 ci-required",
-        ),
-        (
-            "",
-            approved,
-            "failure 10:10 10:20 review-verdict;skipped 11:00 11:01 review-verdict",
-        ),
-    ];
-    for (why_not, statuses, runs) in cases {
+    let cases = "\
+head is approved|success 10:35:13 10:35:13 review-verdict|failure 10:24:09 10:24:34 review-verdict;success 10:34:59 10:35:16 review-verdict;success 10:25:38 10:25:43 ci-required;success 11:23:31 11:23:35 ci-required;skipped 10:21:59 10:21:53 tests;success 11:09:51 11:20:06 tests
+head is approved|success 10:56:32 10:56:32 review-verdict|success 10:56:10 10:56:35 review-verdict;failure 10:40:22 10:40:40 review-verdict;success 10:42:18 10:42:22 ci-required;success 11:07:04 11:07:09 ci-required
+head is approved|OK|success 10:10 10:20 ci-required;failure 10:00 10:05 ci-required
+head is approved|OK|failure 10:00 10:05 ci-required;queued 10:10  ci-required
+head is approved|OK|cancelled 10:10 10:11 ci-required;failure 10:00 10:05 optional
+head is approved|OK|skipped 08:59 09:02 review-verdict
+head is approved||success 09:00 09:01 review-verdict
+cannot be told|OK|failure 10:00 10:20 ci-required;success 10:05 10:10 ci-required
+cannot be told|OK|failure  10:20 ci-required;success 10:30 10:40 ci-required
+cannot be told|OK|failure 08:59 09:02 review-verdict
+failed after the head was approved|OK|failure 10:10 10:20 review-verdict;failure 10:10 10:20 ci-required
+being judged|OK|in_progress 10:00  review-verdict
+being judged||in_progress 10:00  review-verdict
+|OK|success 10:00 10:05 ci-required;failure 10:10 10:20 ci-required
+|failure 10:20 10:20 review-verdict|success 09:00 09:01 review-verdict;failure 10:19 10:21 review-verdict
+|pending 10:20 10:20 review-verdict|failure 10:19 10:21 review-verdict";
+    for case in cases.lines() {
+        let case = case.replace("OK", "success 09:00 09:01 review-verdict");
+        let [why_not, statuses, runs] = case.splitn(3, '|').collect::<Vec<_>>()[..] else {
+            panic!("{case}");
+        };
         let mut world = World::new();
         commit(&world.lane(), "fix");
         world.keep(Blocker::PushCheck);
         let answer = |entries: &str| entries.replace(' ', "\t").replace(';', "\n");
         (world.statuses, world.runs) = (answer(statuses), answer(runs));
-        let outcome = world.retry_at(now());
-        if why_not.is_empty() {
-            assert_eq!(outcome, Outcome::Pushed, "{runs}");
-            continue;
-        }
-        assert!(
-            matches!(&outcome, Outcome::Deferred(why) if why.contains(why_not)),
-            "{runs}: {outcome:?}"
-        );
-        assert_eq!(world.live_head(), world.base, "{runs}");
-        assert!(!world.claimed(), "{runs}");
+        world.retry_pushes_unless(why_not, &case);
     }
+}
+
+/// Forge has no `review-verdict`: Generous-Corp/forge#375 merged with a green
+/// `macos / macos` and an exact-head APPROVE comment.
+#[test]
+fn without_a_verdict_job_the_exact_head_verdicts_decide() {
+    let other = "d".repeat(40);
+    let cases: [(&str, Change<'_>); 10] = [
+        ("head is approved", &|_| {}),
+        // Two pages, and an approval after a HOLD.
+        ("head is approved", &|world| {
+            world
+                .comments
+                .insert_str(0, &verdict("HOLD", &world.base, "09:00"));
+        }),
+        ("head is approved", &|world| {
+            world.comments = world.comments.replace("shipyard-local[bot]", "a-member");
+            world.comments = world.comments.replace("NONE", "MEMBER");
+        }),
+        ("head is approved", &|world| {
+            world.reviews = std::mem::take(&mut world.comments);
+        }),
+        // The job posted only that it waits, or its run crashed.
+        ("head is approved", &|world| {
+            world.statuses = "pending\t10:00\t10:00\treview-verdict".to_owned();
+            world
+                .runs
+                .push_str("\nfailure\t10:00\t10:01\treview-verdict");
+        }),
+        ("was cut", &|world| world.comments.truncate(40)),
+        ("", &|world| {
+            world
+                .comments
+                .push_str(&verdict("HOLD", &world.base, "11:00"));
+        }),
+        ("", &|world| {
+            world.comments = verdict("APPROVE", &other, "10:00");
+        }),
+        ("", &|world| {
+            world.comments = world.comments.replace("shipyard-local", "stranger");
+        }),
+        // Anyone may name an account like the App.
+        ("", &|world| {
+            world.comments = world.comments.replace("Bot", "User");
+        }),
+    ];
+    for (index, (why_not, change)) in cases.into_iter().enumerate() {
+        let mut world = World::new();
+        commit(&world.lane(), "fix");
+        world.keep(Blocker::PushCheck);
+        world.runs = "success\t06:29:11\t07:09:19\tmacos / macos".to_owned();
+        world.comments = verdict("APPROVE", &world.base, "10:00");
+        change(&mut world);
+        world.retry_pushes_unless(why_not, &format!("case {index}"));
+    }
+}
+
+#[test]
+fn an_approval_that_comes_during_the_checks_stops_the_push() {
+    let mut world = World::new();
+    commit(&world.lane(), "fix");
+    world.keep(Blocker::PushCheck);
+    // The first look at the verdicts is over by then.
+    world.approved_at = Duration::from_secs(25);
+    world.retry_pushes_unless("head is approved", "late");
 }

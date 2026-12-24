@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::claim_fence::{Fence, FenceEnv, FenceIo, Read, Write, check_push, claim_time};
+use crate::head_approval::{COMMENT_RECORD_JQ, is_fleet_author, trusted_reviewer, verdict_line};
 
 /// The claim owner a kept repair is announced under. It names a repair-lane
 /// signer, so the fence judges it as one, and no fleet-pass lane uses the tag:
@@ -355,7 +356,7 @@ pub(crate) type Kept = (Record, Result<(), String>);
 /// [`keep`], then announce it, and say whether that worked. Under the lock from
 /// before the record exists: a pass that ended it in between would otherwise
 /// see it written again, without its bundle, and announced. The commit is kept
-/// even when the lock is busy.
+/// even when the lock is busy; the lock is then tried `tries` more times.
 pub(crate) fn keep_and_announce(
     store: &Store,
     git: &dyn Git,
@@ -363,11 +364,24 @@ pub(crate) fn keep_and_announce(
     worktree: &Path,
     request: &KeepRequest<'_>,
     now: DateTime<Utc>,
+    tries: u32,
 ) -> Result<Option<Kept>, String> {
-    let lock = store.lock();
+    let mut lock = store.lock();
     let Some(mut record) = keep(store, git, worktree, request, now)? else {
         return Ok(None);
     };
+    for _ in 0..tries {
+        if lock.is_ok() {
+            break;
+        }
+        lock = store.lock();
+        // The pass that held it may have announced or ended the record.
+        let mut stored = store.of(&record.repo, record.pr).into_iter();
+        match stored.find(|stored| stored.commit == record.commit) {
+            Some(stored) => record = stored,
+            None => return Ok(Some((record, Ok(())))),
+        }
+    }
     let announced = lock.and_then(|_lock| {
         // A resumed commit that was extended and kept again is inside this one.
         for old in store.of(&record.repo, record.pr) {
@@ -553,12 +567,11 @@ fn attempt(
     if pull.draft {
         return Err("the pull request is a draft".to_owned());
     }
-    if approved_and_green(io.read, &record.repo, &pull)? {
-        return Err("the live head is approved, with no other required check red".to_owned());
-    }
+    refuse_approved(io.read, record, &pull)?;
     let scratch = git.prepare(record, &store.bundle(record), &pull.branch)?;
     // Last, so that a claim or a hold posted during the work above counts.
     check_fence(io, record, &pull.branch)?;
+    refuse_approved(io.read, record, &pull)?;
     if read_pull(io.read, &record.repo, record.pr)? != pull {
         return Err("the pull request changed during the checks".to_owned());
     }
@@ -753,6 +766,8 @@ pub(crate) fn required_contexts(
 }
 
 const VERDICT: &str = "review-verdict";
+/// Reviews as [`COMMENT_RECORD_JQ`] gives comments, with the verdict each is.
+const REVIEW_RECORD_JQ: &str = ".[] | {APPROVED: \"APPROVE\", CHANGES_REQUESTED: \"HOLD\"}[.state] as $verdict | select($verdict) | {login: .user.login, type: .user.type, association: .author_association, at: .submitted_at, body: \"verdict: \\($verdict) head:\\(.commit_id)\"}";
 
 /// One result of a status context or check run. Skipped, cancelled and timed
 /// out are neither passed nor red: they are run again.
@@ -804,10 +819,21 @@ impl<'a> Entry<'a> {
     }
 }
 
+fn parse_entries(lines: &str) -> Result<Vec<Entry<'_>>, String> {
+    let lines = lines.lines().filter(|line| !line.is_empty());
+    lines.map(Entry::parse).collect()
+}
+
 /// The newest of one context's results: it began and ended after every
 /// different one. The API lists the newest per suite, not per name, so an old
 /// failure stays next to the success that replaced it.
 fn newest(name: &str, entries: &[&Entry<'_>]) -> Result<Option<Check>, String> {
+    // A verdict job that was skipped or cancelled judged nothing.
+    let entries: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.name == name)
+        .filter(|entry| name != VERDICT || entry.check != Check::Other)
+        .collect();
     let newest = entries.iter().find(|entry| {
         entries
             .iter()
@@ -821,10 +847,11 @@ fn newest(name: &str, entries: &[&Entry<'_>]) -> Result<Option<Check>, String> {
 }
 
 /// A push voids an approval, so an approved head is left to land unless
-/// another required check is red.
-fn approved_and_green(read: Read<'_>, repo: &str, pull: &Pull) -> Result<bool, String> {
+/// another required check is red. Whatever cannot be told is an error, and
+/// then nothing is pushed.
+fn refuse_approved(read: Read<'_>, record: &Record, pull: &Pull) -> Result<(), String> {
+    let (repo, head) = (&record.repo, &pull.head);
     let required = required_contexts(read, repo, &pull.base)?;
-    let head = &pull.head;
     let list = |what: &str, jq: &str| {
         let path = format!("repos/{repo}/commits/{head}/{what}?per_page=100");
         api(read, repo, path, &["--paginate", "--jq", jq])
@@ -839,28 +866,79 @@ fn approved_and_green(read: Read<'_>, repo: &str, pull: &Pull) -> Result<bool, S
         ".check_runs[] | [.conclusion // .status, .started_at, .completed_at, .name] \
          | join(\"\\t\")",
     )?;
-    let entries = statuses
-        .lines()
-        .chain(runs.lines())
-        .filter(|line| !line.is_empty())
-        .map(Entry::parse)
-        .collect::<Result<Vec<_>, _>>()?;
-    let verdicts: Vec<_> = entries
-        .iter()
-        .filter(|entry| entry.name == VERDICT && entry.check != Check::Other)
-        .collect();
-    match newest(VERDICT, &verdicts)? {
-        Some(Check::Passed) => {}
-        Some(Check::Running) if verdicts.iter().any(|entry| entry.check == Check::Passed) => {
-            return Err("an approved head is being judged again".to_owned());
-        }
-        _ => return Ok(false),
+    let (statuses, runs) = (parse_entries(&statuses)?, parse_entries(&runs)?);
+    if !verdict_passed(&statuses, &runs)? && !approved_by_comment(read, record, head)? {
+        return Ok(());
     }
+    let results: Vec<_> = statuses.iter().chain(&runs).collect();
     for context in required.iter().filter(|context| *context != VERDICT) {
-        let results: Vec<_> = entries.iter().filter(|e| e.name == *context).collect();
         if newest(context, &results)? == Some(Check::Red) {
-            return Ok(false);
+            return Ok(());
         }
     }
-    Ok(true)
+    Err("the live head is approved, with no other required check red".to_owned())
+}
+
+/// Whether the `review-verdict` job approved the head. Its status is the
+/// answer: the job's run is also red when it could not read the pull request,
+/// and then it posts no status. So a run that is not over before a green
+/// status, and did not pass, leaves the answer open.
+fn verdict_passed(statuses: &[Entry<'_>], runs: &[Entry<'_>]) -> Result<bool, String> {
+    let all: Vec<_> = statuses.iter().chain(runs).collect();
+    let judged = |entry: &&Entry<'_>| entry.name == VERDICT && entry.check == Check::Running;
+    if runs.iter().any(|run| judged(&run)) {
+        return Err("the head is being judged".to_owned());
+    }
+    let passed = |entry: &Entry<'_>| entry.name == VERDICT && entry.check == Check::Passed;
+    if statuses.iter().any(passed) {
+        return match newest(VERDICT, &all)? {
+            Some(Check::Passed) => Ok(true),
+            _ => Err("a verdict job failed after the head was approved".to_owned()),
+        };
+    }
+    if statuses.iter().any(|status| status.name == VERDICT) {
+        return Ok(false);
+    }
+    Ok(newest(VERDICT, &all)? == Some(Check::Passed))
+}
+
+/// Whether the newest verdict on exactly `head`, in a comment or a review, is
+/// an approval. A repository without the `review-verdict` job has only these.
+/// They count from the authors the pull request relay trusts.
+fn approved_by_comment(read: Read<'_>, record: &Record, head: &str) -> Result<bool, String> {
+    let (repo, pr) = (&record.repo, record.pr);
+    let list = |path: String, jq: &str| {
+        api(read, repo, path, &["--paginate", "--jq", jq])
+            .map_err(|error| format!("verdicts unreadable: {error}"))
+    };
+    let raw = list(
+        format!("repos/{repo}/issues/{pr}/comments?per_page=100"),
+        COMMENT_RECORD_JQ,
+    )? + "\n"
+        + &list(
+            format!("repos/{repo}/pulls/{pr}/reviews?per_page=100"),
+            REVIEW_RECORD_JQ,
+        )?;
+    let mut newest: Option<(DateTime<Utc>, bool)> = None;
+    for line in raw.lines().filter(|line| !line.trim().is_empty()) {
+        let value: Value =
+            serde_json::from_str(line).map_err(|error| format!("a verdict was cut: {error}"))?;
+        let text = |key: &str| value[key].as_str();
+        let Some((approve, _)) = verdict_line(text("body").unwrap_or_default())
+            .filter(|(_, named)| named.eq_ignore_ascii_case(head))
+        else {
+            continue;
+        };
+        let login = text("login").unwrap_or_default();
+        if !trusted_reviewer(login, text("association"), None)
+            || (is_fleet_author(login) && text("type") != Some("Bot"))
+        {
+            continue;
+        }
+        let at = text("at").and_then(|at| at.parse().ok());
+        let at = at.ok_or("a verdict on the head has no time")?;
+        // Of two at one time the approval counts.
+        newest = newest.max(Some((at, approve)));
+    }
+    Ok(newest.is_some_and(|(_, approve)| approve))
 }
