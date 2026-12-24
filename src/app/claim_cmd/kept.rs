@@ -12,7 +12,8 @@ use super::super::CliFailure;
 use super::{WRITE_TIMEOUT, fleet_gh, git_here, git_ok, repo_or_origin, run_tool};
 use crate::claim_fence::{Read, Write as Post};
 use crate::kept_repair::{
-    Blocker, Git, KeepRequest, Record, Store, finish, keep, over, read_pull, sha256,
+    Blocker, Git, KeepRequest, OWNER, Record, Store, finish, keep_and_announce, over, read_pull,
+    sha256,
 };
 
 /// One git transfer may not hang longer than this.
@@ -134,9 +135,9 @@ pub(super) fn keep_command<W: Write>(
         gate: args.gate.trim(),
     };
     let now = Utc::now();
-    let kept = keep(&store, &RealGit, cwd, &request, now)
+    let kept = keep_and_announce(&store, &RealGit, &write_comment, cwd, &request, now)
         .map_err(|error| failed(format!("claim keep refused: {error}")))?;
-    let Some(mut record) = kept else {
+    let Some((record, announced)) = kept else {
         writeln!(
             stdout,
             "nothing to keep: HEAD is the head of {repo}#{}",
@@ -153,7 +154,7 @@ pub(super) fn keep_command<W: Write>(
         store.bundle(&record).display()
     )
     .map_err(failed)?;
-    if let Err(error) = crate::kept_repair::announce(&store, &write_comment, &mut record, now) {
+    if let Err(error) = announced {
         eprintln!("claim keep: the commit is kept, but not announced ({error})");
     }
     Ok(ExitCode::SUCCESS)
@@ -261,7 +262,8 @@ pub(super) fn resume_command<W: Write>(
 }
 
 /// Stop keeping every commit of one pull request, because someone decided that
-/// none is wanted. The release is posted first; if that fails nothing goes.
+/// none is wanted. A release that cannot be posted, as on a locked pull request,
+/// is reported and does not stop it.
 pub(super) fn drop_command<W: Write>(
     pr: u64,
     repo: &str,
@@ -277,7 +279,14 @@ pub(super) fn drop_command<W: Write>(
         return Err(failed(format!("nothing is kept for {repo}#{pr}")));
     }
     for mut record in records {
-        finish(&store, write, &mut record, "it was dropped").map_err(refused)?;
+        if let Err(error) = finish(&store, write, &mut record, "it was dropped") {
+            eprintln!(
+                "claim drop: the release of {OWNER} on {repo}#{pr} was not posted ({error}); \
+                 the steward asks for {} until someone posts it",
+                record.commit
+            );
+            store.remove(&record).map_err(refused)?;
+        }
         writeln!(stdout, "dropped {} for {repo}#{pr}", record.commit).map_err(failed)?;
     }
     Ok(ExitCode::SUCCESS)

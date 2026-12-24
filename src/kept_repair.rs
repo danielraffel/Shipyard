@@ -306,8 +306,30 @@ pub(crate) fn keep(
         .map_err(|error| format!("{}: {error}", bundle.display()))?;
     let _ = std::fs::remove_file(&partial);
     store.save(&record)?;
-    // A resumed commit that was extended and kept again is inside this one.
-    if let Ok(_lock) = store.lock() {
+    Ok(Some(record))
+}
+
+/// A kept record, and whether it was announced.
+pub(crate) type Kept = (Record, Result<(), String>);
+
+/// [`keep`], then announce it, and say whether that worked. Under the lock from
+/// before the record exists: a pass that ended it in between would otherwise
+/// see it written again, without its bundle, and announced. The commit is kept
+/// even when the lock is busy.
+pub(crate) fn keep_and_announce(
+    store: &Store,
+    git: &dyn Git,
+    write: Write<'_>,
+    worktree: &Path,
+    request: &KeepRequest<'_>,
+    now: DateTime<Utc>,
+) -> Result<Option<Kept>, String> {
+    let lock = store.lock();
+    let Some(mut record) = keep(store, git, worktree, request, now)? else {
+        return Ok(None);
+    };
+    let announced = lock.and_then(|_lock| {
+        // A resumed commit that was extended and kept again is inside this one.
         for old in store.of(&record.repo, record.pr) {
             if old.commit != record.commit
                 && git.descends(worktree, &old.commit, &record.commit) == Ok(true)
@@ -315,8 +337,9 @@ pub(crate) fn keep(
                 store.remove(&old)?;
             }
         }
-    }
-    Ok(Some(record))
+        announce(store, write, &mut record, now)
+    });
+    Ok(Some((record, announced)))
 }
 
 pub(crate) fn sha256(bytes: &[u8]) -> String {
@@ -358,7 +381,8 @@ fn post_once(
 }
 
 /// End a record: post `why` with the release of the kept claim, then remove
-/// the files. A failed post keeps them, so the release is tried again.
+/// the files. A post that failed or was cut short is tried again: a release
+/// posted twice is harmless, one never posted leaves the steward asking.
 pub(crate) fn finish(
     store: &Store,
     write: Write<'_>,
@@ -369,7 +393,9 @@ pub(crate) fn finish(
         "repair-claim-released: {OWNER}\n\nThe kept repair commit {} is no longer kept: {why}.",
         record.commit
     );
-    post_once(store, write, record, "finished", &body)?;
+    // Nothing is posted by a store that could not then forget the record.
+    store.save(record)?;
+    comment(write, record, &body)?;
     store.remove(record)
 }
 

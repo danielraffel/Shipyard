@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use chrono::{DateTime, Duration as ChronoDuration};
 
 use super::*;
-use crate::kept_repair::OWNER;
+use crate::kept_repair::{OWNER, keep};
 
 const REPO: &str = "danielraffel/fleet-handbook";
 const PR: u64 = 929;
@@ -294,37 +294,73 @@ fn drop_posts_the_release_and_then_forgets_the_commit() {
         let code = drop_command(PR, REPO, &world.state(), &write, &mut Vec::new());
         (code.is_ok(), posted.into_inner())
     };
-    assert!(!drop_it(Err("HTTP 502".to_owned())).0);
-    assert_eq!(world.store().of(REPO, PR).len(), 1, "not released, so kept");
+    // A pass killed while it ended the record may not have posted anything.
+    let mut record = world.store().of(REPO, PR).remove(0);
+    record.announced = Some("finished".to_owned());
+    world.store().save(&record).expect("saved");
     let (dropped, posted) = drop_it(Ok(String::new()));
     assert!(dropped && posted.contains(&format!("repair-claim-released: {OWNER}\n")));
     assert!(world.store().all().0.is_empty());
     assert!(!drop_it(Ok(String::new())).0, "nothing left to drop");
+
+    // A locked pull request takes no comment, and the commit still goes.
+    let world = World::new();
+    commit(&world.lane(), "fix");
+    let record = world.keep(Blocker::NeedsHost);
+    let locked = |_: &str, _: &[String]| Err("gh: Unable to create comment (HTTP 403)".to_owned());
+    drop_command(PR, REPO, &world.state(), &locked, &mut Vec::new()).expect("dropped");
+    assert!(world.store().all().0.is_empty() && !world.store().bundle(&record).exists());
 }
 
+/// The lock is held until the comment is posted, so no other pass ends the
+/// record in between. When another pass holds it, the commit is kept unannounced.
 #[test]
-fn a_commit_kept_again_with_more_on_top_replaces_the_first() {
+fn keep_announces_under_the_lock_and_replaces_what_the_commit_contains() {
     let world = World::new();
     commit(&world.lane(), "fix");
     world.keep(Blocker::NeedsHost);
     let next = world.next_lane();
-    resume_command(
+    let resumed = resume_command(
         PR,
         Some(REPO.to_owned()),
         &next,
         &world.state(),
         &mut Vec::new(),
-    )
-    .expect("resumed");
+    );
+    resumed.expect("resumed");
     let more = commit(&next, "more");
-    world.keep_from(&next, Blocker::NeedsHost, "gate");
-    let commits: Vec<String> = world
-        .store()
-        .of(REPO, PR)
-        .into_iter()
-        .map(|record| record.commit)
-        .collect();
-    assert_eq!(commits, [more]);
+    let store = world.store();
+    let posted = RefCell::new(0);
+    let write = |_: &str, _: &[String]| {
+        store.lock().expect_err("held while posting");
+        *posted.borrow_mut() += 1;
+        Ok(String::new())
+    };
+    let request = KeepRequest {
+        repo: REPO,
+        pr: PR,
+        base_head: &world.base,
+        blocker: Blocker::NeedsHost,
+        gate: "gate",
+    };
+    let keep_more = || {
+        keep_and_announce(&store, &RealGit, &write, &next, &request, now())
+            .expect("kept")
+            .expect("a new commit")
+    };
+    let held = store.lock().expect("another pass");
+    let (record, announced) = keep_more();
+    announced.expect_err("busy");
+    assert_eq!((record.announced, *posted.borrow()), (None, 0));
+    assert_eq!(store.of(REPO, PR).len(), 2);
+    drop(held);
+
+    let (record, announced) = keep_more();
+    announced.expect("announced");
+    assert_eq!((record.commit, *posted.borrow()), (more.clone(), 1));
+    let kept = store.of(REPO, PR);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].commit, more);
 }
 
 #[test]
