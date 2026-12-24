@@ -2,7 +2,8 @@
 //! host so that losing the lane's worktree never loses the commit.
 //!
 //! `shipyard claim keep` writes a git bundle and a record under
-//! `<state-dir>/kept-repairs/<owner>~<name>/<pr>/`. The next repair lane brings it into its worktree with
+//! `<state-dir>/kept-repairs/<owner>~<name>/<pr>/`, then announces the commit
+//! on the pull request. The next repair lane brings it into its worktree with
 //! `shipyard claim resume`. The record ends when the pull request carries the
 //! commit, merges or stays closed, or when someone runs `shipyard claim drop`.
 
@@ -14,11 +15,20 @@ use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::claim_fence::Read;
+use crate::claim_fence::{Read, Write, claim_time};
 
+/// The claim owner a kept repair is announced under. It names a repair-lane
+/// signer, so the fence judges it as one, and no fleet-pass lane uses the tag:
+/// the lane's own `repair-claim-released: repair-lane/<slot>` does not end it.
+pub(crate) const OWNER: &str = "repair-lane/kept";
 const SCHEMA: u32 = 1;
+/// How long a commit a repair lane has to resume keeps other repairers off:
+/// one tick. After it the steward tells the next repairer to recover it.
+const RESUME_CLAIM_MINUTES: i64 = 5;
 /// A closed pull request may reopen, so its commit is kept this much longer.
 const CLOSED_DAYS: i64 = 30;
+/// The most of `--gate` a comment quotes. The record has all of it.
+const QUOTED_GATE_CHARS: usize = 200;
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// What stopped the lane from pushing.
@@ -41,6 +51,14 @@ impl Blocker {
             _ => None,
         }
     }
+
+    /// The `reason=` word of the `pending-head:` line.
+    fn reason(self) -> &'static str {
+        match self {
+            Self::NeedsReceipt => "needs-receipt",
+            Self::PushCheck | Self::NeedsHost => "needs-host",
+        }
+    }
 }
 
 /// One kept commit.
@@ -59,6 +77,52 @@ pub(crate) struct Record {
     pub(crate) has_push_hook: bool,
     pub(crate) bundle_sha256: String,
     pub(crate) kept_at: DateTime<Utc>,
+    /// The last comment made for this record, saved before it is posted, so a
+    /// store that cannot be written never repeats one.
+    #[serde(default)]
+    pub(crate) announced: Option<String>,
+}
+
+impl Record {
+    /// What still stands between the commit and the branch, as posted. The
+    /// gate text is someone's free text: it is quoted as one short code span,
+    /// so it cannot mention anyone, add markup or start a line of its own.
+    pub(crate) fn missing(&self) -> String {
+        let quoted: String = self
+            .gate
+            .chars()
+            .take(QUOTED_GATE_CHARS)
+            .map(|c| match c {
+                '`' | '<' | '>' => '\'',
+                ' '..='~' => c,
+                _ => '?',
+            })
+            .collect();
+        match self.blocker {
+            Blocker::PushCheck if self.has_push_hook => {
+                format!(
+                    "a push from a worktree, whose pre-push hook has to run; passed: `{quoted}`"
+                )
+            }
+            Blocker::PushCheck => format!("only the push; passed: `{quoted}`"),
+            Blocker::NeedsReceipt | Blocker::NeedsHost => format!("`{quoted}`"),
+        }
+    }
+
+    /// The two owned lines, and what a reader can do about them.
+    fn announcement(&self, now: DateTime<Utc>) -> String {
+        format!(
+            "repair-claim-released: {OWNER}\npending-head: {OWNER} {} until {} reason={} gate={}\n\n\
+             This repair is committed but not pushed. The next repairer recovers it with \
+             `shipyard claim resume --repo {} --pr {}` in its worktree instead of starting again.",
+            self.commit,
+            claim_time(now + ChronoDuration::minutes(RESUME_CLAIM_MINUTES)),
+            self.blocker.reason(),
+            self.missing(),
+            self.repo,
+            self.pr
+        )
+    }
 }
 
 /// The records under one state directory.
@@ -227,6 +291,7 @@ pub(crate) fn keep(
         gate: request.gate.to_owned(),
         bundle_sha256: String::new(),
         kept_at: now,
+        announced: None,
     };
     let bundle = store.bundle(&record);
     if let Some(parent) = bundle.parent() {
@@ -244,9 +309,130 @@ pub(crate) fn keep(
     Ok(Some(record))
 }
 
+/// A kept record, and whether it was announced.
+pub(crate) type Kept = (Record, Result<(), String>);
+
+/// [`keep`], then announce it, and say whether that worked. Under the lock from
+/// before the record exists: a pass that ended it in between would otherwise
+/// see it written again, without its bundle, and announced. The commit is kept
+/// even when the lock is busy.
+pub(crate) fn keep_and_announce(
+    store: &Store,
+    git: &dyn Git,
+    write: Write<'_>,
+    worktree: &Path,
+    request: &KeepRequest<'_>,
+    now: DateTime<Utc>,
+) -> Result<Option<Kept>, String> {
+    let lock = store.lock();
+    let Some(mut record) = keep(store, git, worktree, request, now)? else {
+        return Ok(None);
+    };
+    let announced = lock.and_then(|_lock| {
+        // Only one record may use the shared owner. Release every prior record
+        // before announcing this one, including divergent repairs.
+        for old in store.of(&record.repo, record.pr) {
+            if old.commit != record.commit {
+                finish_current(store, write, &old, "replaced by a newer kept repair")?;
+            }
+        }
+        announce(store, write, &mut record, now)
+    });
+    Ok(Some((record, announced)))
+}
+
 pub(crate) fn sha256(bytes: &[u8]) -> String {
     use sha2::{Digest as _, Sha256};
     format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Post the kept commit for other repairers, once.
+pub(crate) fn announce(
+    store: &Store,
+    write: Write<'_>,
+    record: &mut Record,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    let body = record.announcement(now);
+    post_once(store, write, record, "resume", &body)
+}
+
+/// Post `body` unless the record says it was, and save that before posting.
+fn post_once(
+    store: &Store,
+    write: Write<'_>,
+    record: &mut Record,
+    state: &str,
+    body: &str,
+) -> Result<(), String> {
+    if record.announced.as_deref() == Some(state) {
+        return Ok(());
+    }
+    let before = record.announced.replace(state.to_owned());
+    let posted = store
+        .save(record)
+        .and_then(|()| comment(write, record, body));
+    if posted.is_err() {
+        record.announced = before;
+        let _ = store.save(record);
+    }
+    posted
+}
+
+/// End a record: post `why` with the release of the kept claim, then remove
+/// the files. A post that failed or was cut short is tried again: a release
+/// posted twice is harmless, one never posted leaves the steward asking.
+pub(crate) fn finish(
+    store: &Store,
+    write: Write<'_>,
+    record: &mut Record,
+    why: &str,
+) -> Result<(), String> {
+    let body = format!(
+        "repair-claim-released: {OWNER}\n\nThe kept repair commit {} is no longer kept: {why}.",
+        record.commit
+    );
+    // Nothing is posted by a store that could not then forget the record.
+    store.save(record)?;
+    comment(write, record, &body)?;
+    store.remove(record)
+}
+
+/// Finish a record only when the same bundle is still current for its pull
+/// request. The caller holds the store lock while this check and finish run.
+pub(crate) fn finish_current(
+    store: &Store,
+    write: Write<'_>,
+    record: &Record,
+    why: &str,
+) -> Result<bool, String> {
+    let Some(mut current) = store
+        .of(&record.repo, record.pr)
+        .into_iter()
+        .find(|candidate| {
+            candidate.commit == record.commit
+                && candidate.base_head == record.base_head
+                && candidate.bundle_sha256 == record.bundle_sha256
+                && candidate.kept_at == record.kept_at
+        })
+    else {
+        return Ok(false);
+    };
+    finish(store, write, &mut current, why)?;
+    Ok(true)
+}
+
+fn comment(write: Write<'_>, record: &Record, body: &str) -> Result<(), String> {
+    write(
+        &record.repo,
+        &[
+            "api".to_owned(),
+            format!("repos/{}/issues/{}/comments", record.repo, record.pr),
+            "--raw-field".to_owned(),
+            format!("body={body}"),
+        ],
+    )
+    .map(drop)
 }
 
 pub(crate) struct Pull {

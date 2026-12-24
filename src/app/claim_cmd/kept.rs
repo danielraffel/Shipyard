@@ -9,9 +9,12 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 
 use super::super::CliFailure;
-use super::{fleet_gh, git_here, git_ok, repo_or_origin};
-use crate::claim_fence::Read;
-use crate::kept_repair::{Blocker, Git, KeepRequest, Record, Store, keep, over, read_pull, sha256};
+use super::{WRITE_TIMEOUT, fleet_gh, git_here, git_ok, repo_or_origin, run_tool};
+use crate::claim_fence::{Read, Write as Post};
+use crate::kept_repair::{
+    Blocker, Git, KeepRequest, OWNER, Record, Store, finish, finish_current, keep_and_announce,
+    over, read_pull, sha256,
+};
 
 /// One git transfer may not hang longer than this.
 const GIT_TIMEOUT: Duration = Duration::from_mins(10);
@@ -93,6 +96,10 @@ pub(super) fn read_github(
     fleet_gh(repo, args, None, timeout)
 }
 
+pub(super) fn write_comment(repo: &str, args: &[String]) -> Result<String, String> {
+    run_tool("ghapp", repo, args, true, WRITE_TIMEOUT).map_err(|error| error.text)
+}
+
 fn failed(text: impl std::fmt::Display) -> CliFailure {
     CliFailure::new(1, text.to_string())
 }
@@ -128,9 +135,9 @@ pub(super) fn keep_command<W: Write>(
         gate: args.gate.trim(),
     };
     let now = Utc::now();
-    let kept = keep(&store, &RealGit, cwd, &request, now)
+    let kept = keep_and_announce(&store, &RealGit, &write_comment, cwd, &request, now)
         .map_err(|error| failed(format!("claim keep refused: {error}")))?;
-    let Some(record) = kept else {
+    let Some((record, announced)) = kept else {
         writeln!(
             stdout,
             "nothing to keep: HEAD is the head of {repo}#{}",
@@ -147,6 +154,9 @@ pub(super) fn keep_command<W: Write>(
         store.bundle(&record).display()
     )
     .map_err(failed)?;
+    if let Err(error) = announced {
+        eprintln!("claim keep: the commit is kept, but not announced ({error})");
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -158,7 +168,7 @@ pub(super) fn kept_command<W: Write>(
     pr: Option<u64>,
     repo: Option<&str>,
     state_dir: &Path,
-    read: Read<'_>,
+    (read, write): (Read<'_>, Post<'_>),
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
     let store = Store::new(state_dir);
@@ -171,19 +181,37 @@ pub(super) fn kept_command<W: Write>(
             && repo.is_none_or(|repo| record.repo.eq_ignore_ascii_case(repo))
     });
     let mut rows = Vec::new();
-    for record in records {
+    for mut record in records {
         let label = format!("{}#{} {}", record.repo, record.pr, record.commit);
         let now = Utc::now();
         match read_pull(read, &record.repo, record.pr)
             .and_then(|pull| over(read, &record, &pull, now))
         {
             Ok(Some(why)) => {
-                let ended = store.lock().and_then(|_lock| store.remove(&record));
-                match ended {
-                    Ok(()) => eprintln!("claim kept: {label} ended: {why}"),
-                    Err(error) => eprintln!("claim kept: {label} is over ({why}), but: {error}"),
+                let ended = store
+                    .lock()
+                    .and_then(|_lock| finish_current(&store, write, &record, why));
+                let replaced = match ended {
+                    Ok(true) => {
+                        eprintln!("claim kept: {label} ended: {why}");
+                        false
+                    }
+                    Ok(false) => {
+                        let Some(current) = store.of(&record.repo, record.pr).into_iter().next()
+                        else {
+                            continue;
+                        };
+                        record = current;
+                        true
+                    }
+                    Err(error) => {
+                        eprintln!("claim kept: {label} is over ({why}), but: {error}");
+                        false
+                    }
+                };
+                if !replaced {
+                    continue;
                 }
-                continue;
             }
             Ok(None) => {}
             Err(error) => eprintln!("claim kept: {label} still counts as kept: {error}"),
@@ -241,19 +269,22 @@ pub(super) fn resume_command<W: Write>(
     };
     writeln!(
         stdout,
-        "kept commit {commit}\nstarted from {}\ngate: {}\n{next}",
-        record.base_head, record.gate
+        "kept commit {commit}\nstarted from {}\nstill needs: {}\n{next}",
+        record.base_head,
+        record.missing()
     )
     .map_err(failed)?;
     Ok(ExitCode::SUCCESS)
 }
 
 /// Stop keeping every commit of one pull request, because someone decided that
-/// none is wanted.
+/// none is wanted. A release that cannot be posted, as on a locked pull request,
+/// is reported and does not stop it.
 pub(super) fn drop_command<W: Write>(
     pr: u64,
     repo: &str,
     state_dir: &Path,
+    write: Post<'_>,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
     let store = Store::new(state_dir);
@@ -263,8 +294,15 @@ pub(super) fn drop_command<W: Write>(
     if records.is_empty() {
         return Err(failed(format!("nothing is kept for {repo}#{pr}")));
     }
-    for record in records {
-        store.remove(&record).map_err(refused)?;
+    for mut record in records {
+        if let Err(error) = finish(&store, write, &mut record, "it was dropped") {
+            eprintln!(
+                "claim drop: the release of {OWNER} on {repo}#{pr} was not posted ({error}); \
+                 the steward asks for {} until someone posts it",
+                record.commit
+            );
+            store.remove(&record).map_err(refused)?;
+        }
         writeln!(stdout, "dropped {} for {repo}#{pr}", record.commit).map_err(failed)?;
     }
     Ok(ExitCode::SUCCESS)
