@@ -253,6 +253,11 @@ struct RepoReport {
     /// Advisory diagnostics from CI-health probes; these never make a repo unhealthy.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     ci_health_diagnostics: Vec<String>,
+    /// What the landing alarms read of this pass's observation
+    /// ([`crate::flow_monitor::landing`]). Absent when the repository was not
+    /// observed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    landing: Option<crate::flow_monitor::landing::Facts>,
     /// Dwell-time limits, overdue pull requests and the next-to-admit
     /// ranking ([`dwell_pass`]). Absent when the repository was not observed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -734,6 +739,7 @@ pub(crate) use handoff::{
 mod recovery;
 use recovery::{reconcile_management_label, reconcile_recovery_signal};
 mod ci_health;
+mod landing_alarms;
 mod stale_pr_wedge;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1494,7 +1500,6 @@ pub(super) fn admission_clean_command_with_reads<W: Write>(
     );
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn steward_command<W: Write>(
     args: &StewardCommandArgs,
     cwd: &Path,
@@ -1503,6 +1508,32 @@ pub(super) fn steward_command<W: Write>(
     actions: &GitHubActions,
     json_output: bool,
     stdout: &mut W,
+) -> Result<ExitCode, CliFailure> {
+    let runner = crate::relay::transport::ProcessRunner {
+        timeout: Duration::from_secs(40),
+    };
+    steward_with_relay(
+        args,
+        cwd,
+        mode,
+        runtime_paths,
+        actions,
+        json_output,
+        stdout,
+        &runner,
+    )
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn steward_with_relay<W: Write>(
+    args: &StewardCommandArgs,
+    cwd: &Path,
+    mode: RuntimeMode,
+    runtime_paths: &RuntimePaths,
+    actions: &GitHubActions,
+    json_output: bool,
+    stdout: &mut W,
+    runner: &dyn crate::relay::transport::CmuxRunner,
 ) -> Result<ExitCode, CliFailure> {
     let (mut normalized_args, repos) = normalized_steward_args(args, cwd)?;
     normalized_args.unapproved_dequeue =
@@ -1563,9 +1594,12 @@ pub(super) fn steward_command<W: Write>(
     let mut remaining_preemptions =
         usize::from(!recovery_owned_preemption_budget && ledger.pending_cancellations.is_empty());
     let mut rate_limited: Option<String> = None;
-    for repo in repos {
-        let scope_key = actions.rate_limit_scope_key(&repo);
-        let cooldown_key = pass_budget::rate_limit_cooldown_key(&scope_key, &repo);
+    let started = Instant::now();
+    let mut observed_repos = Vec::new();
+    let mut repo_passes = 0u32;
+    for repo in &repos {
+        let scope_key = actions.rate_limit_scope_key(repo);
+        let cooldown_key = pass_budget::rate_limit_cooldown_key(&scope_key, repo);
         let now_epoch = Utc::now().timestamp();
         if let Some(cooldown) = pass_budget::active_rate_limit_cooldown(
             &ledger.rate_limit_cooldowns,
@@ -1574,7 +1608,7 @@ pub(super) fn steward_command<W: Write>(
         ) {
             unhealthy = true;
             reports.push(deferred_rate_limit_repo_report(
-                &repo,
+                repo,
                 &args.base,
                 cooldown.clone(),
                 &ledger,
@@ -1588,7 +1622,7 @@ pub(super) fn steward_command<W: Write>(
         // are reported unread rather than spending the pass on errors.
         if let Some(error) = rate_limited.as_ref() {
             let cooldown = record_rate_limit_cooldown(
-                &repo,
+                repo,
                 &scope_key,
                 error,
                 &mut ledger,
@@ -1597,12 +1631,12 @@ pub(super) fn steward_command<W: Write>(
             if let Ok(cooldown) = cooldown {
                 unhealthy = true;
                 reports.push(deferred_rate_limit_repo_report(
-                    &repo, &args.base, cooldown, &ledger,
+                    repo, &args.base, cooldown, &ledger,
                 ));
             } else {
                 unhealthy = true;
                 reports.push(unreadable_repo_report(
-                    &repo,
+                    repo,
                     &args.base,
                     &ledger,
                     format!("{}: not observed this pass; {error}", pass_budget::DEFERRED),
@@ -1610,10 +1644,11 @@ pub(super) fn steward_command<W: Write>(
             }
             continue;
         }
+        repo_passes += 1;
         let (report, failed) = steward_repo(
             actions,
             args,
-            &repo,
+            repo,
             &ledger_path,
             &mut ledger,
             &mut remaining_preemptions,
@@ -1629,6 +1664,9 @@ pub(super) fn steward_command<W: Write>(
                 .any(|error| pass_budget::is_rate_limited(error))
         {
             rate_limited = Some(format!("GitHub rate-limited observing {repo}"));
+        }
+        if !observed_repos.contains(&report.repo) {
+            observed_repos.push(report.repo.clone());
         }
         unhealthy |= failed;
         reports.push(report);
@@ -1651,11 +1689,19 @@ pub(super) fn steward_command<W: Write>(
         );
     }
     if args.apply
-        && let Err(error) = update_flow_monitor(
+        && let Err(error) = landing_alarms::update_flow_monitor(
             &runtime_paths.state_dir,
             &runtime_paths.global_dir,
-            &args.repos,
+            &observed_repos,
             &reports,
+            landing_alarms::send_deadline(
+                started,
+                // Each repository of the pass has a budget of its own.
+                args.pass_budget
+                    .map(|budget| budget.saturating_mul(repo_passes)),
+                Instant::now(),
+            ),
+            runner,
         )
     {
         // Monitoring is a side channel. A failed ledger write must be visible
@@ -1672,92 +1718,6 @@ pub(super) fn steward_command<W: Write>(
     } else {
         ExitCode::SUCCESS
     })
-}
-
-fn update_flow_monitor(
-    state_dir: &Path,
-    global_dir: &Path,
-    repos: &[String],
-    reports: &[RepoReport],
-) -> Result<(), String> {
-    let config =
-        crate::config::LoadedConfig::load_machine_global_from_dir(global_dir.to_path_buf())
-            .map_err(|e| e.to_string())?;
-    let report_value = serde_json::to_value(reports).map_err(|e| e.to_string())?;
-    let ledger = crate::flow_monitor::load(&state_dir.join("flow-monitor.json"))?;
-    let result = crate::flow_monitor::run_pass(
-        &config.data,
-        repos,
-        &report_value,
-        ledger,
-        Utc::now(),
-        &|_, _| "unassigned".to_owned(),
-    );
-    let runner = crate::relay::transport::ProcessRunner {
-        timeout: std::time::Duration::from_secs(40),
-    };
-    persist_flow_monitor(state_dir, &config.data, result, &runner)
-}
-
-fn persist_flow_monitor(
-    state_dir: &Path,
-    config: &toml::Table,
-    mut result: crate::flow_monitor::PassResult,
-    runner: &dyn crate::relay::transport::CmuxRunner,
-) -> Result<(), String> {
-    if !result.alerts.is_empty() {
-        let alert_path = state_dir.join("flow-monitor-alerts.jsonl");
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(alert_path)
-            .map_err(|e| e.to_string())?;
-        for alert in &result.alerts {
-            writeln!(
-                file,
-                "{}",
-                serde_json::to_string(alert).map_err(|e| e.to_string())?
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        let relay = crate::relay::config::parse(config).ok();
-        let local = relay.as_ref().map(super::owner_cmd::local_host);
-        let mut routes = crate::relay::transport::Routes::default();
-        for alert in result.alerts {
-            if let (Some(relay), Some(local)) = (relay.as_ref(), local.as_ref())
-                && relay.enabled
-                && relay.mode == crate::relay::config::Mode::Send
-                && let Some(address) = relay.fallbacks(&alert.repo).lead
-            {
-                let text = format!(
-                    "flow alert {}: {}\nEvidence: {}\nNext action: {}",
-                    alert.state, alert.reason, alert.evidence, alert.next_action
-                );
-                if crate::relay::transport::send(runner, relay, local, &address, &text, &mut routes)
-                    .is_ok()
-                    && let Some(condition) = result.ledger.conditions.get_mut(&alert.key)
-                {
-                    condition.alerted_at = Some(alert.at);
-                }
-            }
-        }
-    }
-    crate::flow_monitor::save(&state_dir.join("flow-monitor.json"), &result.ledger)?;
-    if let Some(digest) = result.digest {
-        let digest_path = state_dir.join("flow-monitor-digests.jsonl");
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(digest_path)
-            .map_err(|e| e.to_string())?;
-        writeln!(
-            file,
-            "{}",
-            serde_json::to_string(&digest).map_err(|e| e.to_string())?
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(())
 }
 
 /// `actions` for one repository's pass: scoped to `repo` for the token
@@ -2011,6 +1971,11 @@ fn steward_repo_observed(
                 (Vec::new(), Vec::new())
             };
             report.ci_health = ci_health;
+            report.landing = Some(landing_alarms::facts_after(
+                &observation,
+                ledger,
+                &report.prs,
+            ));
             record_ci_health(
                 ledger_path,
                 ledger,
@@ -2162,6 +2127,7 @@ fn deferred_rate_limit_repo_report(
         exit_reasons: Vec::new(),
         ci_health: Vec::new(),
         ci_health_diagnostics: Vec::new(),
+        landing: None,
         dwell: None,
         infra_rerun: None,
         red_everywhere: None,
@@ -2200,6 +2166,7 @@ fn unreadable_repo_report(
         exit_reasons: Vec::new(),
         ci_health: Vec::new(),
         ci_health_diagnostics: Vec::new(),
+        landing: None,
         dwell: None,
         infra_rerun: None,
         red_everywhere: None,
@@ -2288,6 +2255,7 @@ fn append_unmatched_recovery_errors(
             exit_reasons: Vec::new(),
             ci_health: Vec::new(),
             ci_health_diagnostics: Vec::new(),
+            landing: None,
             dwell: None,
             infra_rerun: None,
             red_everywhere: None,
@@ -2336,6 +2304,7 @@ fn persist_final_ledger(
             exit_reasons: Vec::new(),
             ci_health: Vec::new(),
             ci_health_diagnostics: Vec::new(),
+            landing: None,
             dwell: None,
             infra_rerun: None,
             red_everywhere: None,

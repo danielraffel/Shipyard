@@ -3,7 +3,7 @@
 //! The monitor deliberately consumes the steward report instead of making a
 //! second GitHub census. This keeps one read pass per repository and gives the
 //! lead a stable state age and repeatable next action. [`landing`] adds the
-//! alarms that are sent once each, for a report that carries its facts.
+//! alarms that are sent once each.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -30,6 +30,13 @@ pub struct Item {
     pub last_alert_at: Option<DateTime<Utc>>,
     pub reason: String,
     pub next_action: String,
+    /// The last alert was logged but not tried: it is due on the next pass.
+    #[serde(default)]
+    pub skipped: bool,
+    #[serde(default)]
+    pub raised_logged: bool,
+    #[serde(default)]
+    pub delivery_logged: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -44,6 +51,77 @@ pub struct Ledger {
     /// What the previous passes saw of each repository, for those alarms.
     #[serde(default)]
     pub landing: BTreeMap<String, landing::RepoState>,
+    /// Alert rows saved before being copied to the append-only log.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_log: BTreeMap<String, Value>,
+}
+
+impl Ledger {
+    /// Record one pass's outcome for the alarm `key`. A repeating per-PR alert
+    /// that was tried waits for its next interval, delivered or not.
+    pub fn attempted(&mut self, key: &str, delivered: bool, now: DateTime<Utc>) {
+        if let Some(item) = self.items.get_mut(key) {
+            item.skipped = false;
+            item.last_alert_at = Some(now);
+        }
+        if let Some(condition) = self.conditions.get_mut(key) {
+            if delivered {
+                condition.alerted_at = Some(now);
+            } else {
+                condition.undelivered_passes = condition.undelivered_passes.saturating_add(1);
+            }
+        }
+    }
+
+    /// The pass did not try to send the alarm `key`. A landing alarm comes back
+    /// by itself; this brings a repeating per-PR alert back on the next pass.
+    pub fn skipped(&mut self, key: &str) {
+        if let Some(item) = self.items.get_mut(key) {
+            item.skipped = true;
+        }
+    }
+
+    /// Whether the raised row was queued for the log.
+    #[must_use]
+    pub fn logged(&self, key: &str) -> bool {
+        self.conditions
+            .get(key)
+            .is_some_and(|condition| condition.raised_logged)
+            || self.items.get(key).is_some_and(|item| item.raised_logged)
+    }
+    pub fn delivery_logged(&self, key: &str) -> bool {
+        self.conditions
+            .get(key)
+            .is_some_and(|condition| condition.delivery_logged)
+            || self.items.get(key).is_some_and(|item| item.delivery_logged)
+    }
+
+    pub fn queue_log(&mut self, alert: &Alert, delivered: bool) {
+        let receipt = serde_json::json!([
+            alert.key,
+            alert.state,
+            alert.first_seen.unwrap_or(alert.at),
+            delivered
+        ])
+        .to_string();
+        let mut row = alert.log_record(delivered);
+        row["receipt"] = Value::String(receipt.clone());
+        self.pending_log.entry(receipt).or_insert(row);
+        if let Some(condition) = self.conditions.get_mut(&alert.key) {
+            if delivered {
+                condition.delivery_logged = true;
+            } else {
+                condition.raised_logged = true;
+            }
+        }
+        if let Some(item) = self.items.get_mut(&alert.key) {
+            if delivered {
+                item.delivery_logged = true;
+            } else {
+                item.raised_logged = true;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -65,6 +143,30 @@ pub struct Alert {
     pub first_seen: Option<DateTime<Utc>>,
 }
 
+impl Alert {
+    /// The log line: the alert, plus the fields `shipyard flow owners` reads.
+    #[must_use]
+    pub fn log_record(&self, delivered: bool) -> Value {
+        let mut record = serde_json::to_value(self).unwrap_or_default();
+        if let Some(record) = record.as_object_mut() {
+            for (name, value) in [
+                ("id", Value::from(self.key.clone())),
+                ("event", Value::from(self.state.clone())),
+                ("signature", Value::from(self.key.clone())),
+                (
+                    "first_seen",
+                    Value::from(self.first_seen.unwrap_or(self.at).to_rfc3339()),
+                ),
+                ("last_seen", Value::from(self.at.to_rfc3339())),
+                ("delivered", Value::from(delivered)),
+            ] {
+                record.insert(name.to_owned(), value);
+            }
+        }
+        record
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PassResult {
     pub ledger: Ledger,
@@ -83,17 +185,21 @@ fn budget_seconds(config: &toml::Table, repo: &str, state: &str) -> i64 {
     setting(config, repo, key, default)
 }
 
-/// `[flow_monitor] <key>` in seconds, or the repository's own value.
-fn setting(config: &toml::Table, repo: &str, key: &str, default: i64) -> i64 {
-    let table = config.get("flow_monitor").and_then(toml::Value::as_table);
+/// `[flow_monitor] <key>`, or the repository's own value.
+fn value<'a>(config: &'a toml::Table, repo: &str, key: &str) -> Option<&'a toml::Value> {
+    let table = config.get("flow_monitor")?.as_table()?;
     let repo_table = table
-        .and_then(|t| t.get("repo"))
-        .and_then(toml::Value::as_table)
-        .and_then(|t| t.get(repo))
+        .get("repo")
+        .and_then(|repos| repos.get(repo))
         .and_then(toml::Value::as_table);
     repo_table
-        .and_then(|t| t.get(key))
-        .or_else(|| table.and_then(|t| t.get(key)))
+        .and_then(|repo| repo.get(key))
+        .or_else(|| table.get(key))
+}
+
+/// The same, in seconds.
+fn setting(config: &toml::Table, repo: &str, key: &str, default: i64) -> i64 {
+    value(config, repo, key)
         .and_then(toml::Value::as_integer)
         .filter(|v| *v >= 0)
         .unwrap_or(default)
@@ -122,11 +228,23 @@ fn landing_pass(
     ledger: &mut Ledger,
     owner_of: landing::OwnerOf<'_>,
     now: DateTime<Utc>,
-) {
+) -> std::collections::BTreeSet<(String, String)> {
+    let mut observed = std::collections::BTreeSet::new();
     for repo in repos {
+        if value(config, repo, "landing_alarms").and_then(toml::Value::as_bool) == Some(false) {
+            // Forgotten, so turning them on again starts from what holds then.
+            ledger
+                .landing
+                .retain(|key, _| !key.starts_with(&format!("{repo}:")));
+            ledger
+                .conditions
+                .retain(|_, condition| condition.repo != *repo);
+            continue;
+        }
         let Some(facts) = facts_of(reports, repo) else {
             continue;
         };
+        observed.insert((repo.clone(), facts.base.clone()));
         let rows = report_of(reports, repo)
             .and_then(|report| report.get("prs"))
             .and_then(Value::as_array)
@@ -140,10 +258,14 @@ fn landing_pass(
             now,
         }
         .observe(
-            ledger.landing.entry(repo.clone()).or_default(),
+            ledger
+                .landing
+                .entry(format!("{repo}:{}", facts.base))
+                .or_default(),
             &mut ledger.conditions,
         );
     }
+    observed
 }
 
 fn string(v: &Value, path: &str) -> Option<String> {
@@ -172,15 +294,13 @@ fn classify(repo: &str, pr: &Value) -> Option<(String, String, String, String)> 
     if blocked.starts_with("merge_group_stalled:")
         || blocked.starts_with("merge_group_never_started:")
     {
-        let reason = blocked.trim().to_owned();
+        let reason = crate::relay::quotable(blocked.trim());
         return Some((
             key,
             MERGE_GROUP_STALLED.to_owned(),
-            if reason.is_empty() {
-                "merge-group job has no runner or exceeded p90".to_owned()
-            } else {
-                reason
-            },
+            reason
+                .unwrap_or("merge-group job has no runner or exceeded p90")
+                .to_owned(),
             "inspect runner and capacity evidence".to_owned(),
         ));
     }
@@ -196,7 +316,7 @@ pub fn run_pass(
     now: DateTime<Utc>,
     owner_of: landing::OwnerOf<'_>,
 ) -> PassResult {
-    landing_pass(config, repos, reports, &mut ledger, owner_of, now);
+    let observed_bases = landing_pass(config, repos, reports, &mut ledger, owner_of, now);
     let prior_items = ledger.items.clone();
     let observed_repos: std::collections::BTreeSet<&str> = reports
         .as_array()
@@ -232,7 +352,9 @@ pub fn run_pass(
         .conditions
         .values()
         .filter(|condition| condition.open && condition.alerted_at.is_none())
-        .filter(|condition| repos.contains(&condition.repo))
+        .filter(|condition| {
+            observed_bases.contains(&(condition.repo.clone(), condition.base.clone()))
+        })
         .map(|condition| Alert {
             key: condition.key.clone(),
             state: condition.state.clone(),
@@ -245,6 +367,8 @@ pub fn run_pass(
             first_seen: Some(condition.first_seen),
         })
         .collect();
+    // Let alarms skipped behind a slow lead go before alarms already tried.
+    alerts.sort_by_key(|alert| ledger.conditions[&alert.key].undelivered_passes);
     let mut moved = Vec::new();
     let mut api_calls = 0u64;
     for repo_report in reports.as_array().into_iter().flatten() {
@@ -286,6 +410,9 @@ pub fn run_pass(
                 last_alert_at: prior.and_then(|i| i.last_alert_at),
                 reason: reason.clone(),
                 next_action: next_action.clone(),
+                skipped: prior.is_some_and(|i| i.state == state && i.skipped),
+                raised_logged: prior.is_some_and(|i| i.state == state && i.raised_logged),
+                delivery_logged: prior.is_some_and(|i| i.state == state && i.delivery_logged),
             };
             if prior.is_some_and(|i| i.state != state) {
                 moved.push(key.clone());
@@ -293,7 +420,7 @@ pub fn run_pass(
             }
             let budget = Duration::seconds(budget_seconds(config, repo, &state));
             let overdue = now - item.entered_at >= budget;
-            let repeat = item.last_alert_at.is_none_or(|at| now - at >= budget);
+            let repeat = item.skipped || item.last_alert_at.is_none_or(|at| now - at >= budget);
             if overdue && repeat {
                 alerts.push(Alert {
                     key: key.clone(),
@@ -528,6 +655,9 @@ mod tests {
             last_alert_at: None,
             reason: "waiting".to_owned(),
             next_action: "review".to_owned(),
+            skipped: false,
+            raised_logged: false,
+            delivery_logged: false,
         };
         let mut ledger = Ledger::default();
         ledger.items.insert(other.key.clone(), other);

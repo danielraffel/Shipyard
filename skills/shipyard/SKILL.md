@@ -71,12 +71,12 @@ steward host. The command reads local state and makes zero GitHub requests.
 See [Flow monitor](../../docs/flow-monitor.md) for budget configuration. An
 approved head that is not admitted is reported by the dwell limits instead
 (`approved_green_not_queued`, `approved_stuck`).
-The ledger's `conditions` hold the landing alarms: a PR that left the queue
-without merging (after two passes), a draft still queued, and queued work behind
-an unmoved base. An ejection alarm clears when later observations show an
-intentional removal. The relay sends these alarms to the repository lead and
-records successful delivery in the ledger. The evaluator needs a `landing`
-section, which the steward does not write yet.
+The same ledger holds the landing alarms, each sent to the repository's lead
+once: a PR left the queue without merging (seen on two passes), a draft is still
+queued, or nothing merged for 90 minutes with work queued. An ejection
+alarm clears when a later pass shows that the removal was intended. `flow status`
+shows each one's owner and whether the lead was told. `[flow_monitor] landing_alarms =
+false` turns them off, globally or per repository.
 
 `SHIPYARD_OBSERVATIONS=off` (trimmed, case-insensitive) stops automatic queue
 shadow/timing, command metric copies, route-shadow receipts, daemon GitHub
@@ -7579,6 +7579,8 @@ New repositories may use SHA-256 object IDs (64 hex characters); existing ones s
 ## Skill-sync gotcha
 
 Changes to Shipyard steward behavior must carry this note or a reviewed skill-sync exception so the version-and-skill gate records the operational impact.
+
+Landing alarms persist their alert receipts before relay delivery and record successful delivery in the flow-monitor ledger. The evaluator requires the `landing` section so queue ejections, queued drafts, and unmoved bases remain visible across passes.
 
 Kept-repair tests build a real repository and store through one helper before
 calling repair logic, so each test exercises the same persistence and remote
