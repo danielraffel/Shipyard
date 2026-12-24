@@ -63,7 +63,7 @@ use serde_json::Value;
 /// GraphQL document whose response [`classify_pr_queue_state`] consumes.
 ///
 /// Variables: `owner`, `name`, `number`.
-pub const PR_QUEUE_STATE_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number state headRefOid headRefName isCrossRepository isInMergeQueue mergeQueueEntry{id state position headCommit{oid}} autoMergeRequest{enabledAt} timelineItems(last:100,itemTypes:[PULL_REQUEST_COMMIT,HEAD_REF_FORCE_PUSHED_EVENT,ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT,AUTO_MERGE_ENABLED_EVENT,AUTO_MERGE_DISABLED_EVENT,MERGED_EVENT,LABELED_EVENT,UNLABELED_EVENT]){pageInfo{hasPreviousPage} nodes{__typename ... on PullRequestCommit{commit{oid checkSuites(first:1){nodes{createdAt}}}} ... on HeadRefForcePushedEvent{createdAt afterCommit{oid}} ... on AddedToMergeQueueEvent{createdAt actor{login}} ... on RemovedFromMergeQueueEvent{createdAt reason actor{login} beforeCommit{oid parents(first:3){nodes{oid}}}} ... on AutoMergeEnabledEvent{createdAt actor{login}} ... on AutoMergeDisabledEvent{createdAt reason actor{login}} ... on MergedEvent{createdAt} ... on LabeledEvent{createdAt label{name}} ... on UnlabeledEvent{createdAt label{name}}}}}}}";
+pub const PR_QUEUE_STATE_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number state headRefOid headRefName isCrossRepository isInMergeQueue mergeQueueEntry{id state position headCommit{oid}} autoMergeRequest{enabledAt} timelineItems(last:100,itemTypes:[PULL_REQUEST_COMMIT,HEAD_REF_FORCE_PUSHED_EVENT,ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT,AUTO_MERGE_ENABLED_EVENT,AUTO_MERGE_DISABLED_EVENT,MERGED_EVENT]){pageInfo{hasPreviousPage} nodes{__typename ... on PullRequestCommit{commit{oid checkSuites(first:1){nodes{createdAt}}}} ... on HeadRefForcePushedEvent{createdAt afterCommit{oid}} ... on AddedToMergeQueueEvent{createdAt actor{login}} ... on RemovedFromMergeQueueEvent{createdAt reason actor{login} beforeCommit{oid parents(first:3){nodes{oid}}}} ... on AutoMergeEnabledEvent{createdAt actor{login}} ... on AutoMergeDisabledEvent{createdAt reason actor{login}} ... on MergedEvent{createdAt}}} holdLabels:timelineItems(last:100,itemTypes:[LABELED_EVENT,UNLABELED_EVENT]){nodes{__typename ... on LabeledEvent{createdAt label{name}} ... on UnlabeledEvent{createdAt label{name}}}}}}}";
 
 /// Fixed preface printed ahead of every classification a human or agent reads.
 pub const REST_AUTO_MERGE_PREFACE: &str = "REST pulls/<n>.auto_merge is null for every queued PR \
@@ -441,21 +441,20 @@ impl RemovalOf {
     }
 }
 
-/// Whether the `RemovedFromMergeQueueEvent` at `index` is a hold taking the
+/// Whether the `RemovedFromMergeQueueEvent` `removal` is a hold taking the
 /// pull request out: a `manual` removal while `shipyard:hold` was on it.
 ///
 /// `shipyard hold` can run on any host, so its removals are in no steward's
-/// ledger. The label events are the evidence every host reads. With none in
-/// the window the removal is not excused.
+/// ledger. The label events are the evidence every host reads. `queue` holds
+/// them in a window of their own (`holdLabels`), so a pull request whose
+/// labels change often does not push its queue events out of `timelineItems`.
+/// With none in that window the removal is not excused.
 #[must_use]
-pub fn removal_was_a_hold(nodes: &[Value], index: usize) -> bool {
+pub fn removal_was_a_hold(queue: &Value, removal: &Value) -> bool {
     let at = |node: &Value| {
         node.get("createdAt")
             .and_then(Value::as_str)
             .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-    };
-    let Some(removal) = nodes.get(index) else {
-        return false;
     };
     let manual = removal
         .get("reason")
@@ -464,8 +463,11 @@ pub fn removal_was_a_hold(nodes: &[Value], index: usize) -> bool {
     let Some(removed_at) = at(removal).filter(|_| manual) else {
         return false;
     };
-    nodes
-        .iter()
+    queue
+        .pointer("/data/repository/pullRequest/holdLabels/nodes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
         .filter(|node| {
             node.pointer("/label/name")
                 .and_then(Value::as_str)

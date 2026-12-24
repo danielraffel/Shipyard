@@ -434,7 +434,10 @@ reason="<text>" placer=<id>`, through the steward's GitHub client. Use it to
 stop a queued PR: converting to draft does not dequeue. It succeeds only after
 a new non-merge queue removal with the PR still open; exit 1 with `NOT
 stopped` means it may still merge, or did. `--until head-changed` fits a plain
-stop. Conditions:
+stop. A `manual` queue removal while `shipyard:hold` was on is not counted as an
+ejection. Hold label events are read in a window of their own, the PR's last
+100 label events; a removal with no hold label in that window still counts.
+Conditions:
 `merged:OWNER/REPO#M` (lift once #M merges into its default branch),
 `head-changed[:SHA]` (lift once the head moves; no SHA means the live head,
 and a SHA that is not the live head is refused) and
