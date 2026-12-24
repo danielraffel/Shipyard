@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration as StdDuration;
 
-use chrono::{Duration, Utc};
+use chrono::Utc;
 
 use super::{CliFailure, ship_cmd::finish_background_ship};
 use crate::execution_supervisor::verify_worker_authority;
@@ -213,8 +213,8 @@ fn requeue_scheduler_deferred_job(
     let requeued = queue
         .requeue_deferred_daemon_worker(QueueDeferredRequeue {
             job_id: job_id.to_owned(),
+            defer_until: Some(crate::ship::defer_until(Utc::now(), &reason)),
             reason,
-            defer_until: Some(Utc::now() + Duration::seconds(5)),
         })
         .map_err(|queue_error| CliFailure::new(1, queue_error.to_string()))?;
     let Some(_requeued) = requeued else {
