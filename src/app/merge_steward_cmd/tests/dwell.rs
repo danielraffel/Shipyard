@@ -461,6 +461,7 @@ struct Pass<'a> {
     census: Option<&'a dyn Fn(DateTime<Utc>) -> Vec<StewardRun>>,
     read_page_pr: Option<&'a dyn Fn(u64) -> Result<Value, String>>,
     marker_socket_allowed: Option<&'a dwell_pass::MarkerSocketAllowed<'a>>,
+    relay_running: bool,
     autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control,
 }
 
@@ -515,6 +516,7 @@ impl Pass<'_> {
             apply: self.apply,
             ledger_path: &self.temp.path().join("ledger.json"),
             state_dir: Some(&state_dir),
+            relay_running: self.relay_running,
             page_lead,
             read_page_pr: self.read_page_pr.unwrap_or(&|_| Ok(unowned_live_pr())),
             marker_socket_allowed: self.marker_socket_allowed.unwrap_or(&|_| Ok(false)),
@@ -561,6 +563,7 @@ fn pass(temp: &tempfile::TempDir, prs: Vec<ObservedPr>, reports: Vec<PrReport>) 
         census: None,
         read_page_pr: None,
         marker_socket_allowed: None,
+        relay_running: true,
         autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
     }
 }
@@ -3795,6 +3798,165 @@ fn an_approved_green_pull_request_the_steward_did_not_merge_is_alerted_once() {
         events[&1][0].describe(),
         "overdue: approved_stuck for 75 min (limit 60 min); blocked on merge_state:UNSTABLE"
     );
+}
+
+/// Run `pass` at each minute and return the lead's messages.
+fn stuck_pages(pass: &mut Pass<'_>, ledger: &mut StewardLedger, minutes: &[i64]) -> Vec<String> {
+    let config = lead_config("send");
+    let runner = PageRunner::default();
+    let page_lead = lead_pager(&config, &runner);
+    for minute in minutes {
+        pass.now = now() + chrono::Duration::minutes(*minute);
+        pass.run_with_page(ledger, &FakeActs::default(), &page_lead);
+    }
+    runner.messages.borrow().clone()
+}
+
+/// Its one alert is at level 1, below the paging level, so a head stuck on a
+/// token no other dwell state covers reached only the feed.
+#[test]
+fn a_stuck_head_no_other_state_covers_pages_the_lead_once() {
+    for (token, pages) in [
+        ("revalidating", 1),
+        ("merge_state:UNSTABLE", 1),
+        // Reported when the ejection happens.
+        ("ejected_same_head:failed_checks", 0),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut pass = pass(
+            &temp,
+            vec![pr(1, Some("SUCCESS"), Some("SUCCESS"), &[])],
+            vec![report(1, token, None)],
+        );
+        let messages = stuck_pages(&mut pass, &mut established(), &[0, 59, 61, 90, 600]);
+        assert_eq!(messages.len(), pages, "{token}: {messages:?}");
+        assert!(
+            messages.iter().all(|text| text.contains("approved_stuck")),
+            "{messages:?}"
+        );
+    }
+}
+
+/// `admission_pending` pages through its own state only.
+#[test]
+fn a_stuck_head_with_a_state_of_its_own_is_not_paged_twice() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, Some("SUCCESS"), Some("SUCCESS"), &[])],
+        vec![report(1, "admission_pending", None)],
+    );
+    let messages = stuck_pages(&mut pass, &mut established(), &[0, 21, 41, 61, 90]);
+    assert!(!messages.is_empty());
+    assert!(
+        messages.iter().all(|text| !text.contains("approved_stuck")),
+        "{messages:?}"
+    );
+}
+
+fn register_owner(temp: &tempfile::TempDir) {
+    crate::owner_registry::save(
+        &temp.path().join("state"),
+        &crate::owner_registry::OwnerRecord {
+            schema: 1,
+            repo: "owner/repo".to_owned(),
+            pr: 1,
+            host: "m5".to_owned(),
+            client: crate::owner_registry::Client::Codex,
+            cmux_socket: None,
+            surface: Some("surface:owner".to_owned()),
+            agent: None,
+            session: Some("session-1".to_owned()),
+            registered_at: now(),
+            source: crate::owner_registry::Source::Ship,
+            released: false,
+        },
+    )
+    .expect("owner record");
+}
+
+/// Nothing delivers a row routed to a relay that is not running, so the owner
+/// record alone must not take the page away from the lead.
+#[test]
+fn a_registered_head_pages_the_lead_while_no_relay_runs() {
+    for (token, relay_running, pages) in [
+        ("revalidating", true, 0),
+        ("revalidating", false, 1),
+        ("merge_state:DIRTY", false, 1),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        register_owner(&temp);
+        let mut pass = pass(
+            &temp,
+            vec![pr(1, Some("SUCCESS"), Some("SUCCESS"), &[])],
+            vec![report(1, token, None)],
+        );
+        pass.relay_running = relay_running;
+        let messages = stuck_pages(&mut pass, &mut established(), &[0, 61, 125, 130]);
+        assert_eq!(
+            messages.len(),
+            pages,
+            "{token} {relay_running}: {messages:?}"
+        );
+    }
+}
+
+/// The relay took the one alert and stopped before sending it.
+#[test]
+fn an_alert_a_stopped_relay_never_sent_goes_to_the_lead_once() {
+    let temp = tempfile::tempdir().unwrap();
+    register_owner(&temp);
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, Some("SUCCESS"), Some("SUCCESS"), &[])],
+        vec![report(1, "revalidating", None)],
+    );
+    let mut ledger = established();
+    assert!(stuck_pages(&mut pass, &mut ledger, &[0, 61, 70]).is_empty());
+    pass.relay_running = false;
+    assert_eq!(stuck_pages(&mut pass, &mut ledger, &[75, 80, 90]).len(), 1);
+}
+
+/// No admission pass clears a carried commit, so the page itself names the
+/// blocker and both ways past it, inside the message limit.
+#[test]
+fn a_carried_commit_page_names_the_blocker_and_the_move() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut row = report(1, "carries_unapproved_commits:#12475", None);
+    row.blocked.next_action = Some(NextAction::none_for_author());
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, Some("SUCCESS"), Some("SUCCESS"), &[])],
+        vec![row],
+    );
+    let messages = stuck_pages(&mut pass, &mut established(), &[0, 61, 121, 241]);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    for part in [
+        "state=carries_unapproved",
+        "get #12475 approved at its head",
+        "label #12475 `superseded`, comment `superseded by #1` on it",
+        "`ghapp pr close 12475`",
+    ] {
+        assert!(messages[0].contains(part), "{part}: {messages:?}");
+    }
+    // Room for a long repository name and five-digit numbers under the cap.
+    assert!(messages[0].len() < 260, "{}", messages[0].len());
+}
+
+#[test]
+fn a_conflict_with_a_queued_pull_request_is_not_stuck_until_that_one_leaves() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut ahead = pr(2, Some("SUCCESS"), Some("SUCCESS"), &[]);
+    ahead.fact.queue_position = Some(1);
+    let mut pass = pass(
+        &temp,
+        vec![pr(1, Some("SUCCESS"), Some("SUCCESS"), &[]), ahead],
+        vec![report(1, "deferred_queued_conflict:#2", None)],
+    );
+    let mut ledger = established();
+    assert!(stuck_pages(&mut pass, &mut ledger, &[0, 61, 300]).is_empty());
+    pass.observation.prs[1].fact.queue_position = None;
+    assert_eq!(stuck_pages(&mut pass, &mut ledger, &[305, 310]).len(), 1);
 }
 
 /// Approval for the alarm is the newest `review-verdict` observation, green,
