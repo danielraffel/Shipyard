@@ -3,7 +3,7 @@
 //! The monitor deliberately consumes the steward report instead of making a
 //! second GitHub census. This keeps one read pass per repository and gives the
 //! lead a stable state age and repeatable next action. [`landing`] adds the
-//! alarms that are sent once each, for a report that carries its facts.
+//! alarms that are sent once each.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -46,6 +46,28 @@ pub struct Ledger {
     pub landing: BTreeMap<String, landing::RepoState>,
 }
 
+impl Ledger {
+    /// Record one pass's outcome for the alarm `key`. A repeating per-PR alert
+    /// has no such record and is not affected.
+    pub fn attempted(&mut self, key: &str, delivered: bool, now: DateTime<Utc>) {
+        if let Some(condition) = self.conditions.get_mut(key) {
+            if delivered {
+                condition.alerted_at = Some(now);
+            } else {
+                condition.undelivered_passes = condition.undelivered_passes.saturating_add(1);
+            }
+        }
+    }
+
+    /// Whether an earlier pass already logged the alarm `key`.
+    #[must_use]
+    pub fn logged(&self, key: &str) -> bool {
+        self.conditions
+            .get(key)
+            .is_some_and(|condition| condition.undelivered_passes > 0)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Alert {
     pub key: String,
@@ -63,6 +85,30 @@ pub struct Alert {
     /// When the state began.
     #[serde(default)]
     pub first_seen: Option<DateTime<Utc>>,
+}
+
+impl Alert {
+    /// The log line: the alert, plus the fields `shipyard flow owners` reads.
+    #[must_use]
+    pub fn log_record(&self, delivered: bool) -> Value {
+        let mut record = serde_json::to_value(self).unwrap_or_default();
+        if let Some(record) = record.as_object_mut() {
+            for (name, value) in [
+                ("id", Value::from(self.key.clone())),
+                ("event", Value::from(self.state.clone())),
+                ("signature", Value::from(self.key.clone())),
+                (
+                    "first_seen",
+                    Value::from(self.first_seen.unwrap_or(self.at).to_rfc3339()),
+                ),
+                ("last_seen", Value::from(self.at.to_rfc3339())),
+                ("delivered", Value::from(delivered)),
+            ] {
+                record.insert(name.to_owned(), value);
+            }
+        }
+        record
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,17 +129,21 @@ fn budget_seconds(config: &toml::Table, repo: &str, state: &str) -> i64 {
     setting(config, repo, key, default)
 }
 
-/// `[flow_monitor] <key>` in seconds, or the repository's own value.
-fn setting(config: &toml::Table, repo: &str, key: &str, default: i64) -> i64 {
-    let table = config.get("flow_monitor").and_then(toml::Value::as_table);
+/// `[flow_monitor] <key>`, or the repository's own value.
+fn value<'a>(config: &'a toml::Table, repo: &str, key: &str) -> Option<&'a toml::Value> {
+    let table = config.get("flow_monitor")?.as_table()?;
     let repo_table = table
-        .and_then(|t| t.get("repo"))
-        .and_then(toml::Value::as_table)
-        .and_then(|t| t.get(repo))
+        .get("repo")
+        .and_then(|repos| repos.get(repo))
         .and_then(toml::Value::as_table);
     repo_table
-        .and_then(|t| t.get(key))
-        .or_else(|| table.and_then(|t| t.get(key)))
+        .and_then(|repo| repo.get(key))
+        .or_else(|| table.get(key))
+}
+
+/// The same, in seconds.
+fn setting(config: &toml::Table, repo: &str, key: &str, default: i64) -> i64 {
+    value(config, repo, key)
         .and_then(toml::Value::as_integer)
         .filter(|v| *v >= 0)
         .unwrap_or(default)
@@ -124,6 +174,14 @@ fn landing_pass(
     now: DateTime<Utc>,
 ) {
     for repo in repos {
+        if value(config, repo, "landing_alarms").and_then(toml::Value::as_bool) == Some(false) {
+            // Forgotten, so turning them on again starts from what holds then.
+            ledger.landing.remove(repo);
+            ledger
+                .conditions
+                .retain(|_, condition| condition.repo != *repo);
+            continue;
+        }
         let Some(facts) = facts_of(reports, repo) else {
             continue;
         };

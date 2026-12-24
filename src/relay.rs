@@ -555,6 +555,16 @@ pub(crate) fn refuses_verdict_text(text: &str) -> bool {
     re.is_match(text)
 }
 
+/// `text` when it is short and plain enough to quote in a message typed at an
+/// agent, else `None`. A pull request names its own jobs, workflows and
+/// branches, so such a name could carry an instruction, or a verdict that
+/// makes [`refuses_verdict_text`] drop the whole message.
+pub(crate) fn quotable(text: &str) -> Option<&str> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || " _-.:/#@()".contains(c);
+    (!text.is_empty() && text.len() <= 80 && text.chars().all(plain) && !refuses_verdict_text(text))
+        .then_some(text)
+}
+
 /// A comment author whose verdict or claim the relay repeats: a repository
 /// owner, member or collaborator, or a GitHub App (the fleet's reviewers and
 /// lanes post through one). Outside contributors are not.

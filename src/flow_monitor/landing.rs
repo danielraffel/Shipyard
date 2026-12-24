@@ -98,6 +98,9 @@ pub struct Condition {
     /// When the lead was told. `None` while no send has succeeded.
     #[serde(default)]
     pub alerted_at: Option<DateTime<Utc>>,
+    /// Passes that raised it without the lead being told.
+    #[serde(default)]
+    pub undelivered_passes: u32,
 }
 
 /// Who answers for a pull request, or for a repository.
@@ -192,6 +195,7 @@ impl Pass<'_> {
             last_seen: self.now,
             open: true,
             alerted_at: prior.and_then(|prior| prior.alerted_at),
+            undelivered_passes: prior.map_or(0, |prior| prior.undelivered_passes),
             key: raise.key,
         };
         conditions.insert(condition.key.clone(), condition);
@@ -233,7 +237,9 @@ impl Pass<'_> {
 
     fn left_queue<'a>(&self, pr: &'a PrFacts, left: &LeftQueue) -> Raise<'a> {
         let label = format!("{}#{}", self.repo, pr.number);
-        let blocked = self.row_text(pr, "blocked_on");
+        // An ejection's cause can hold a job name the pull request chose.
+        let blocked = crate::relay::quotable(self.row_text(pr, "blocked_on"))
+            .unwrap_or("see `shipyard landing`");
         Raise {
             key: format!(
                 "{LEFT_QUEUE}:{label}@{}:{}",

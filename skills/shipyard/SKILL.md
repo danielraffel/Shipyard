@@ -71,10 +71,11 @@ steward host. The command reads local state and makes zero GitHub requests.
 See [Flow monitor](../../docs/flow-monitor.md) for budget configuration. An
 approved head that is not admitted is reported by the dwell limits instead
 (`approved_green_not_queued`, `approved_stuck`).
-The ledger's `conditions` hold the landing alarms: a PR that left the queue
-without merging (after two passes), a draft still queued, and queued work behind
-an unmoved base. They are evaluated only for a steward report that carries a
-`landing` section, which the steward does not write yet, so today it is empty.
+The same ledger holds the landing alarms, each sent to the repository's lead
+once: a PR left the queue without merging (seen on two passes), a draft is still
+queued, or nothing merged for 90 minutes with work queued. `flow status` shows
+each one's owner and whether the lead was told. `[flow_monitor] landing_alarms =
+false` turns them off, globally or per repository.
 
 `SHIPYARD_OBSERVATIONS=off` (trimmed, case-insensitive) stops automatic queue
 shadow/timing, command metric copies, route-shadow receipts, daemon GitHub
