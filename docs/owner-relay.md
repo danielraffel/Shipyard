@@ -201,7 +201,7 @@ never marks anything delivered.
 
 ## Waits: held until something happens
 
-`shipyard wait-for` records a dependency in this host's `wait-registry.json` and
+`shipyard wait-for` records a dependency in this host's `wait-registry-v2.json` and
 names the session to wake. The Shipyard daemon on the same host checks every open
 wait each 2 minutes, with no relay needed: one GraphQL query per repository that
 has an open wait, one REST read per workflow run waited for, and none when there is
@@ -229,11 +229,15 @@ What keeps a wake from being lost or repeated:
   8, 16 and then every 30 minutes. A crash between a send and its record can
   repeat the message once. A send that times out after cmux took the message looks
   refused, so that message can arrive up to three times.
-- **A broken registry is reported.** When `wait-registry.json` cannot be read or
+- **A broken registry is reported.** When `wait-registry-v2.json` cannot be read or
   written, nothing is sent. The daemon prints the error to its stderr when that
   begins, and puts it in `<state_dir>/wait-watch.json` if that can still be written.
   After 10 minutes every lead configured on the host is told once. One that breaks
   again is told again, but not within an hour of the last alarm.
+- **An older relay stops the waits.** A relay from before `wait-registry-v2.json` that
+  still runs can send for waits it read earlier, and it no longer sees the registered
+  agents. The daemon sends nothing until it is stopped. `wait-for` and
+  `wait-watch.json` name its pid, and the leads are told after 10 minutes.
 - **A dead session goes to the lead at once,** and only cmux's own "Surface not
   found" from every socket means dead. A session that refuses three messages goes
   to the lead too. When the surface cannot be looked up (ssh is down, cmux is

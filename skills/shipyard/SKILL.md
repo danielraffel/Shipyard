@@ -7743,7 +7743,9 @@ attention, `--state closed` for either PR closure or merge, `--issue OWNER/REPO#
 which. `--checks OWNER/REPO#NUMBER@FULL_SHA` ends when no check on that head is
 running, and names the failed ones; a pending review gate does not hold it.
 `--run OWNER/REPO@RUN_ID` ends when that workflow run completes.
-Run `shipyard waits --surface SURFACE` to see open waits.
+Run `shipyard waits --surface SURFACE` to see open waits. They are kept in
+`wait-registry-v2.json`. "The waits are now in wait-registry-v2.json" means that this
+binary or relay is older than the installed one: restart it.
 
 Run `shipyard agent register --surface SURFACE --goal "TEXT"` when starting a
 goal. Before ending a blocked turn, name a gate ticket, wait ID, or the issue
@@ -7752,7 +7754,7 @@ daemon on the registering host checks open waits every 2 minutes, with no relay 
 and sends resume or blocker guidance through cmux. A wake that
 could not be sent is retried, and the repository's lead gets it when the session is
 gone. After its budget, 24 hours by default, a wait ends and the session is told so.
-When this host's `wait-registry.json` cannot be read or written, no wait fires: the
+When this host's `wait-registry-v2.json` cannot be read or written, no wait fires: the
 error is on the daemon's stderr, and in `wait-watch.json` next to it when that can be
 written. Every lead on the host is told after 10 minutes.
 

@@ -1,5 +1,5 @@
-//! The alarm for a wait registry that cannot be read or written: no wait on
-//! this host can wake anybody then. What it knows is kept in memory, because
+//! The alarm for a wait registry that cannot be read or written, or that an
+//! older relay still uses: no wait on this host can wake anybody then. What it knows is kept in memory, because
 //! the disk is what failed.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,7 +52,7 @@ static EPISODES: Mutex<BTreeMap<PathBuf, Episode>> = Mutex::new(BTreeMap::new())
 /// with the pauses of a wait, and like a wait a lead that refuses three times
 /// is left alone, because the message may have arrived. A newer fault is told
 /// an hour after the lead's last alarm at the earliest.
-pub(super) fn follow(input: &WatchInput<'_>, error: Option<&str>) -> Vec<String> {
+pub(super) fn follow(input: &WatchInput<'_>, error: Option<&str>, old_relay: bool) -> Vec<String> {
     let episodes = || EPISODES.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(error) = error else {
         if let Some(episode) = episodes().get_mut(input.dir) {
@@ -64,7 +64,7 @@ pub(super) fn follow(input: &WatchInput<'_>, error: Option<&str>) -> Vec<String>
     let since = episode.since.unwrap_or_else(|| {
         // The heartbeat is next to the registry, so it may not be written.
         let _ = crate::writer_domain_lease::write_stderr(format_args!(
-            "shipyard daemon: wait registry in {}: {error}\n",
+            "shipyard daemon: waits in {}: {error}\n",
             input.dir.display()
         ));
         input.now
@@ -74,14 +74,21 @@ pub(super) fn follow(input: &WatchInput<'_>, error: Option<&str>) -> Vec<String>
         episodes().insert(input.dir.to_owned(), episode);
         return Vec::new();
     }
-    let text = format!(
-        "Shipyard cannot use the wait registry on {} since {} ({}): no `shipyard wait-for` on that \
-         host can wake anybody. Next action: check the free space and wait-registry.json in {}",
-        input.local_host,
-        since.format("%Y-%m-%dT%H:%MZ"),
-        crate::relay::quotable(error).unwrap_or("`shipyard waits` there says why"),
-        input.dir.display(),
-    );
+    let start = since.format("%Y-%m-%dT%H:%MZ");
+    let text = if old_relay {
+        format!(
+            "No `shipyard wait-for` on {} can wake anybody since {start}: {error}",
+            input.local_host
+        )
+    } else {
+        format!(
+            "Shipyard cannot use the wait registry on {} since {start} ({}): no `shipyard wait-for` on that \
+         host can wake anybody. Next action: check the free space and wait-registry-v2.json in {}",
+            input.local_host,
+            crate::relay::quotable(error).unwrap_or("`shipyard waits` there says why"),
+            input.dir.display(),
+        )
+    };
     let leads: BTreeSet<Address> = input
         .config
         .repo

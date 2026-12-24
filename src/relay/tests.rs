@@ -3436,7 +3436,7 @@ fn a_ready_wait_survives_a_failed_send_and_is_delivered_later() {
 fn a_wait_another_reader_is_sending_is_left_alone_until_its_lease_ends() {
     let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
     host.merge();
-    let path = host.temp.path().join("wait-registry.json");
+    let path = host.temp.path().join(super::waits::registry_file::FILE);
     let mut registry: Value =
         serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
     registry["waits"]["1"]["result"] = json!("met");
@@ -3581,7 +3581,7 @@ fn a_registry_that_stays_broken_is_reported_without_writing_it() {
     host.pass(0);
     host.merge();
     let dir = host.temp.path().to_owned();
-    let registry = dir.join("wait-registry.json");
+    let registry = dir.join(super::waits::registry_file::FILE);
     let good = std::fs::read(&registry).expect("read");
     let mode = |mode| {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).expect("mode");
@@ -3623,7 +3623,11 @@ fn a_registry_that_stays_broken_is_reported_without_writing_it() {
 fn a_lead_that_refuses_the_registry_alarm_gets_it_three_times() {
     let mut host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:2")])).with_lead();
     host.cmux.refuse_send = true;
-    std::fs::write(host.temp.path().join("wait-registry.json"), "{").expect("write");
+    std::fs::write(
+        host.temp.path().join(super::waits::registry_file::FILE),
+        "{",
+    )
+    .expect("write");
     let mut sent = Vec::new();
     for minute in (0..120).step_by(2) {
         let before = host.texts().len();
@@ -3634,9 +3638,17 @@ fn a_lead_that_refuses_the_registry_alarm_gets_it_three_times() {
     }
     assert_eq!(sent, [12, 14, 18]);
     // One that cannot be looked up got nothing, so it is told in the end.
-    std::fs::write(host.temp.path().join("wait-registry.json"), good_registry()).expect("write");
+    std::fs::write(
+        host.temp.path().join(super::waits::registry_file::FILE),
+        good_registry(),
+    )
+    .expect("write");
     host.pass(120);
-    std::fs::write(host.temp.path().join("wait-registry.json"), "{").expect("write");
+    std::fs::write(
+        host.temp.path().join(super::waits::registry_file::FILE),
+        "{",
+    )
+    .expect("write");
     for minute in (122..240).step_by(2) {
         host.pass_with(minute, &NoAnswer);
     }
@@ -3659,12 +3671,46 @@ fn a_registry_that_breaks_again_and_again_alarms_once_an_hour() {
             } else {
                 good_registry()
             };
-            std::fs::write(host.temp.path().join("wait-registry.json"), state).expect("write");
+            std::fs::write(
+                host.temp.path().join(super::waits::registry_file::FILE),
+                state,
+            )
+            .expect("write");
             host.pass(minute);
         }
         let sent = host.texts().len();
         assert_eq!(sent, if refuse { 9 } else { 4 });
     }
+}
+
+/// Two versions at once: the relay in memory is from before the update.
+#[cfg(unix)]
+#[test]
+fn nothing_is_sent_while_an_older_relay_runs() {
+    let host = WaitHost::new(FakeCmux::with(&[
+        ("m3", "", "surface:1"),
+        ("m3", "", "surface:2"),
+    ]))
+    .with_lead();
+    host.merge();
+    let dir = host.temp.path();
+    std::fs::create_dir(dir.join("relay")).expect("dir");
+    let lock = std::fs::File::create(dir.join("relay/relay.lock")).expect("lock");
+    fs2::FileExt::try_lock_exclusive(&lock).expect("held");
+    let relay = crate::file_lock::LockedFile::new(lock);
+    let pid = format!("pid {}", std::process::id());
+    for minute in (0..30).step_by(2) {
+        let why = host.pass(minute).old_relay.expect("noticed");
+        assert!(why.contains(&pid), "{why}");
+        assert_eq!(super::waits::unwatched(dir, at(minute)), Some(why));
+    }
+    assert!(host.to("surface:1").is_empty());
+    let told = host.to("surface:2");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains(&pid), "{told:?}");
+    drop(relay);
+    host.pass(30);
+    assert_eq!(host.to("surface:1").len(), 1);
 }
 
 fn good_registry() -> String {
@@ -3786,7 +3832,7 @@ fn the_heartbeat_says_whether_anything_checks_this_hosts_waits() {
 fn a_registry_written_before_the_delivery_fields_loads() {
     let temp = tempfile::tempdir().expect("temp");
     std::fs::write(
-        temp.path().join("wait-registry.json"),
+        temp.path().join(super::waits::registry_file::OLD_FILE),
         json!({"next": 1, "agents": {}, "waits": {"1": {"repo": "o/r",
             "target": {"pr": [7, "merged"]}, "surface": "surface:1", "resume": "go",
             "budget_hours": 24, "created": at(0), "alerted": false, "closed": false}}})

@@ -1,7 +1,7 @@
 //! Waits on something GitHub will report, and the message that restarts the
 //! waiting work.
 //!
-//! `shipyard wait-for` records one in this host's `wait-registry.json`. Two
+//! `shipyard wait-for` records one in this host's `wait-registry-v2.json`. Two
 //! readers check them: the relay, for the repositories it reads anyway, and
 //! the Shipyard daemon, for every open wait on its host ([`watch_pass`]).
 //!
@@ -30,6 +30,8 @@ use delivery::Delivery;
 mod broken;
 mod conditions;
 mod delivery;
+pub(crate) mod old_relay;
+pub(crate) mod registry_file;
 
 /// What a session does when its deadline passes first.
 const FALLBACK: &str = "recheck the condition and report to the lead";
@@ -185,11 +187,7 @@ struct Registry {
 }
 
 fn load(dir: &Path) -> Result<Registry, String> {
-    match std::fs::read(dir.join("wait-registry.json")) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Registry::default()),
-        Err(error) => Err(error.to_string()),
-    }
+    registry_file::read(dir)
 }
 
 fn edit<T>(
@@ -205,10 +203,10 @@ fn edit<T>(
         .map_err(|e| e.to_string())?;
     fs2::FileExt::lock_exclusive(&file).map_err(|e| e.to_string())?;
     let _lock = crate::file_lock::LockedFile::new(file);
+    registry_file::move_old(dir)?;
     let mut registry = load(dir)?;
     let output = change(&mut registry)?;
-    crate::durable_file::replace_json(&dir.join("wait-registry.json"), &registry, true)
-        .map_err(|e| e.to_string())?;
+    registry_file::write(dir, &registry)?;
     Ok(output)
 }
 
@@ -250,6 +248,8 @@ pub struct WatchReport {
     pub at: Option<DateTime<Utc>>,
     /// `[relay] enabled = false`: nothing is checked.
     pub disabled: bool,
+    /// An older relay runs on this host: nothing is checked.
+    pub old_relay: Option<String>,
     /// Waits open after the pass.
     pub open: usize,
     /// Ended waits whose message nobody took.
@@ -300,6 +300,9 @@ pub(crate) fn unwatched(dir: &Path, now: DateTime<Utc>) -> Option<String> {
     };
     if report.disabled {
         return Some("`[relay] enabled = false` on this host turns wait checks off".to_owned());
+    }
+    if report.old_relay.is_some() {
+        return report.old_relay;
     }
     let age = report.at.map_or(i64::MAX, |at| (now - at).num_minutes());
     (age > HEARTBEAT_STALE_MINUTES).then(|| {
@@ -550,13 +553,20 @@ pub(crate) fn watch_pass(input: &WatchInput<'_>) -> WatchReport {
         ..WatchReport::default()
     };
     if input.config.enabled {
-        let broken = watch_repos(input, &mut report).err();
+        report.old_relay = old_relay::running(input.dir);
+        let broken = if report.old_relay.is_some() {
+            report.old_relay.clone()
+        } else {
+            watch_repos(input, &mut report).err()
+        };
         if let Some(error) = &broken {
             report.errors.push(format!("wait registry: {error}"));
         }
-        report
-            .errors
-            .extend(broken::follow(input, broken.as_deref()));
+        report.errors.extend(broken::follow(
+            input,
+            broken.as_deref(),
+            report.old_relay.is_some(),
+        ));
     }
     if let Err(error) = crate::durable_file::replace_json(&heartbeat_path(input.dir), &report, true)
     {
