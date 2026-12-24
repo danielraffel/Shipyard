@@ -687,7 +687,8 @@ A marker newer than the last visit makes the repository due on the next tick.
 Wake requests take priority over interval visits. Within each group, the
 oldest visits come first. Both groups share the
 `SHIPYARD_STEWARD_COLD_PER_TICK` cap (default 2). The visit stamp consumes
-the wake.
+the wake. It carries the time the visit started, so a wake that arrives while the
+pass runs is due on the next tick.
 
 The cadence line logs `hot=N cold_visited=N cold_deferred=N cold_woken=N`.
 `cold_woken` counts wake requests selected within the cap. Without
