@@ -289,6 +289,11 @@ ends four hours after its comment was posted, and the fence prints a warning
 naming the comment. `shipyard advance` keeps its earlier rule, live with no
 end, because a retrigger over a live claim is the riskier mistake there.
 
+`ghapp` refuses to post a comment with a `repair-claim:` line that has no
+owner or no readable time, such as `repair-claim: 60 min for findings 1 and 2`,
+and prints the form to use. Nothing would read that claim, and a second repair
+would start. A line inside a code block is left alone.
+
 This grammar has one parser, `crate::work_claim`. The relay, `shipyard
 advance` and the fence all read claims through it, and all three honour
 releases and takes.
