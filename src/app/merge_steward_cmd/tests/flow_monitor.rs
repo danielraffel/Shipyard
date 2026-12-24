@@ -399,6 +399,39 @@ fn every_repeat_of_an_alert_is_logged() {
     );
 }
 
+/// The version before this one kept the flag of an alert it had sent.
+#[test]
+fn a_repeat_is_logged_after_an_upgrade() {
+    let state = tempfile::tempdir().expect("state directory");
+    let config = config();
+    let up = RelayRunner::new(true);
+    let first = overdue_review(&config, Ledger::default(), 0).ledger;
+    let pass = overdue_review(&config, first, 45);
+    persist_flow_monitor(state.path(), &config, pass, &up).expect("persist");
+    let mut ledger = load(state.path());
+    for item in ledger.items.values_mut() {
+        item.raised_logged = true;
+        item.delivery_logged = true;
+    }
+    let pass = overdue_review(&config, ledger, 90);
+    persist_flow_monitor(state.path(), &config, pass, &up).expect("persist");
+    let delivered: Vec<_> = log(state.path()).into_iter().map(|row| row.1).collect();
+    assert_eq!(delivered, [false, true, false, true]);
+}
+
+/// A ledger that cannot be saved makes the digest due again on every pass.
+#[test]
+fn a_digest_is_not_written_before_the_ledger_is_saved() {
+    let state = tempfile::tempdir().expect("state directory");
+    let config = config();
+    std::fs::create_dir(state.path().join("flow-monitor.json")).expect("block the ledger");
+    let pass = overdue_review(&config, Ledger::default(), 0);
+    assert!(pass.digest.is_some());
+    let up = RelayRunner::new(true);
+    assert!(persist_flow_monitor(state.path(), &config, pass, &up).is_err());
+    assert!(!state.path().join("flow-monitor-digests.jsonl").exists());
+}
+
 /// The hourly digest is marked as made in the ledger, so a log that cannot be
 /// written must not lose its row.
 #[test]

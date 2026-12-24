@@ -25,7 +25,7 @@ Each alarm is one message to the lead. Failed sends are retried when a pass
 observes the same base and the alarm still holds. The ledger saves a raised
 row before the first send and a delivery row after relay success. It retries
 log writes from those saved rows. An alarm closes when its state ends, or when
-no pass has observed its base for 24 hours. A new queue episode or base commit
+no pass has observed its base for 24 hours while the repository was read. A new queue episode or base commit
 can raise another alarm. The owner is the PR's
 registered session on the steward host, the configured lead, or `unassigned`.
 **See what fired.** `shipyard flow status` on the steward host prints the open

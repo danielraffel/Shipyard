@@ -146,13 +146,22 @@ pub(super) fn persist_flow_monitor(
         row["receipt"] = receipt.clone().into();
         result.ledger.pending_digests.insert(receipt, row);
     }
+    let mut saved = false;
     let sent = send_alerts(
         &mut result,
         &state_dir.join("flow-monitor-alerts.jsonl"),
         now,
         &mut |repo, text| lead.send(repo, text),
-        &mut |ledger| crate::flow_monitor::save(&path, ledger),
+        &mut |ledger| {
+            crate::flow_monitor::save(&path, ledger)?;
+            saved = true;
+            Ok(())
+        },
     );
+    if !saved {
+        // Without a ledger that has the digest, every pass would add one.
+        return sent;
+    }
     let digested = flush_log(
         &state_dir.join("flow-monitor-digests.jsonl"),
         &mut result.ledger,

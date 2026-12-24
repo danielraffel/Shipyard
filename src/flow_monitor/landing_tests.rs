@@ -493,9 +493,21 @@ fn an_alarm_of_a_base_no_longer_served_closes_after_a_day() {
     assert_eq!(monitor.pass(0, &report(&release, &[])).len(), 1);
     monitor.see(DAY - 1, vec![], &[]);
     assert_eq!(monitor.only().base, "release");
-    // Passes that observe nothing do not close it.
-    monitor.pass(DAY, &json!([{"repo": REPO, "errors": ["HTTP 502"]}]));
+    // A pass that could not read the repository does not close it, even when
+    // it read another one.
+    let mut result = run_pass(
+        &monitor.config,
+        &["o/other".to_owned(), REPO.to_owned()],
+        &json!([{"repo": "o/other", "prs": [], "landing": facts(vec![])},
+                {"repo": REPO, "errors": ["HTTP 502"]}]),
+        monitor.ledger,
+        at(DAY),
+        &|_, _| "lead".to_owned(),
+    );
+    result.ledger.landing.remove("o/other:main");
+    monitor.ledger = result.ledger;
     assert_eq!(monitor.only().base, "release");
+    assert_eq!(monitor.ledger.landing.len(), 2);
     monitor.see(DAY, vec![], &[]);
     assert!(monitor.ledger.conditions.is_empty());
     assert_eq!(monitor.ledger.landing.len(), 1);
