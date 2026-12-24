@@ -1,7 +1,7 @@
 //! Waits on something GitHub will report, and the message that restarts the
 //! waiting work.
 //!
-//! `shipyard wait-for` records one in this host's `wait-registry.json`. Two
+//! `shipyard wait-for` records one in this host's `wait-registry-v2.json`. Two
 //! readers check them: the relay, for the repositories it reads anyway, and
 //! the Shipyard daemon, for every open wait on its host ([`watch_pass`]).
 
@@ -21,6 +21,7 @@ use conditions::{Finding, Outcome};
 pub(crate) use conditions::{PrState, Target};
 
 mod conditions;
+pub(crate) mod registry_file;
 
 /// A finding that may not last must still hold after this long.
 const SETTLE_SECS: i64 = 60;
@@ -133,11 +134,7 @@ struct Registry {
 }
 
 fn load(dir: &Path) -> Result<Registry, String> {
-    match std::fs::read(dir.join("wait-registry.json")) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Registry::default()),
-        Err(error) => Err(error.to_string()),
-    }
+    registry_file::read(dir)
 }
 
 fn edit<T>(
@@ -153,10 +150,10 @@ fn edit<T>(
         .map_err(|e| e.to_string())?;
     fs2::FileExt::lock_exclusive(&file).map_err(|e| e.to_string())?;
     let _lock = crate::file_lock::LockedFile::new(file);
+    registry_file::move_old(dir)?;
     let mut registry = load(dir)?;
     let output = change(&mut registry)?;
-    crate::durable_file::replace_json(&dir.join("wait-registry.json"), &registry, true)
-        .map_err(|e| e.to_string())?;
+    registry_file::write(dir, &registry)?;
     Ok(output)
 }
 

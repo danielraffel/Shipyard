@@ -201,7 +201,7 @@ never marks anything delivered.
 
 ## Waits: held until something happens
 
-`shipyard wait-for` records a dependency in this host's `wait-registry.json` and
+`shipyard wait-for` records a dependency in this host's `wait-registry-v2.json` and
 names the session to wake. The Shipyard daemon on the same host checks every open
 wait each 2 minutes, with no relay needed: one GraphQL query per repository that
 has an open wait, one REST read per workflow run waited for, and none when there is

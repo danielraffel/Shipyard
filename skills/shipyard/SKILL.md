@@ -7743,7 +7743,9 @@ attention, `--state closed` for either PR closure or merge, `--issue OWNER/REPO#
 which. `--checks OWNER/REPO#NUMBER@FULL_SHA` ends when no check on that head is
 running, and names the failed ones; a pending review gate does not hold it.
 `--run OWNER/REPO@RUN_ID` ends when that workflow run completes.
-Run `shipyard waits --surface SURFACE` to see open waits.
+Run `shipyard waits --surface SURFACE` to see open waits. They are kept in
+`wait-registry-v2.json`. "The waits are now in wait-registry-v2.json" means that this
+binary or relay is older than the installed one: restart it.
 
 Run `shipyard agent register --surface SURFACE --goal "TEXT"` when starting a
 goal. Before ending a blocked turn, name a gate ticket, wait ID, or the issue
