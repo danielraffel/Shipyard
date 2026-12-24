@@ -349,3 +349,134 @@ fn a_repeating_alert_that_was_skipped_is_due_on_the_next_pass() {
     assert_eq!(see(load(state.path()), 90).alerts.len(), 1);
     assert_eq!(see(load(state.path()), 95).alerts.len(), 2);
 }
+
+#[test]
+fn flow_status_labels_failed_attempts() {
+    let state = tempfile::tempdir().expect("state directory");
+    let config = config();
+    let down = RelayRunner::new(false);
+    persist_flow_monitor(state.path(), &config, landing_alarms(&config), &down)
+        .expect("persist failed attempt");
+    let mut status = Vec::new();
+    super::super::super::flow_status_cmd::status_command(state.path(), false, &mut status)
+        .expect("flow status");
+    let status = String::from_utf8(status).expect("status");
+    assert!(status.contains("no (1 failed attempts)"), "{status}");
+    assert!(status.contains("no (0 failed attempts)"), "{status}");
+}
+
+#[cfg(unix)]
+fn queued_draft_gh(temp: &tempfile::TempDir) -> super::GitHubActions {
+    super::fake_gh(
+        temp,
+        r#"
+case "$*" in
+  "api repos/owner/repo") printf '%s' '{"full_name":"owner/repo","allow_auto_merge":true}' ;;
+  *"rules/branches/main --paginate --slurp"*) printf '%s' '[[]]' ;;
+  *"branches/main/protection/required_status_checks"*) printf '%s' '{"contexts":[],"checks":[]}' ;;
+  *"mergeQueue(branch:"*)
+    printf '%s' '{"data":{"repository":{"ref":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"mergeQueue":{"entries":{"nodes":[{"position":1,"enqueuedAt":"2026-12-24T12:03:00Z","headCommit":{"oid":"cccccccccccccccccccccccccccccccccccccccc"},"pullRequest":{"number":42}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}' ;;
+  "pr list "*)
+    printf '%s' '[{"id":"PR_draft","number":42,"isDraft":true,"baseRefName":"main","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRefName":"draft","mergeStateStatus":"CLEAN","autoMergeRequest":null,"labels":[{"name":"shipyard:unmanaged"}],"changedFiles":1}]' ;;
+  *"isInMergeQueue"*)
+    printf '%s' '{"data":{"repository":{"pullRequest":{"number":42,"state":"OPEN","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRefName":"draft","isCrossRepository":false,"isInMergeQueue":true,"mergeQueueEntry":{"id":"MQE_42","state":"QUEUED","position":1,"headCommit":{"oid":"cccccccccccccccccccccccccccccccccccccccc"}},"autoMergeRequest":null,"timelineItems":{"pageInfo":{"hasPreviousPage":false},"nodes":[]},"holdLabels":{"nodes":[]}}}}}' ;;
+  "pr view 42 "*)
+    printf '%s' '{"id":"PR_draft","number":42,"state":"OPEN","isDraft":true,"baseRefName":"main","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRefName":"draft","mergeStateStatus":"CLEAN","autoMergeRequest":null,"labels":[{"name":"shipyard:unmanaged"}],"changedFiles":1,"statusCheckRollup":[]}' ;;
+  *"actions/runs?head_sha="*|*"actions/runs?status="*) printf '%s' '{"total_count":0,"workflow_runs":[]}' ;;
+  *"actions/runners?"*|*"actions/runners/"*) printf '%s' '{"runners":[]}' ;;
+  *"issues?labels=autonomy:off"*) printf '%s' '[]' ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac
+"#,
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn steward_apply_sends_a_queued_draft_and_flow_status_shows_its_owner() {
+    use crate::identity::RuntimeMode;
+    use crate::owner_registry::{self, SessionIdentity, Source};
+    use crate::paths::RuntimePaths;
+    use std::process::{Command, ExitCode};
+
+    let temp = tempfile::tempdir().expect("temp");
+    let dir = temp.path();
+    let paths = RuntimePaths::current_with_overrides(
+        RuntimeMode::Shipyard,
+        Some(dir.join("global")),
+        Some(dir.join("state")),
+    );
+    super::mutation_control(&temp, "test-host", "test-host");
+    let mut config = config();
+    config.insert(
+        "merge_queue".to_owned(),
+        toml::Value::Table(toml::toml! { mutation_machine = "test-host" }),
+    );
+    std::fs::write(
+        paths.global_dir.join("config.toml"),
+        toml::to_string(&config).expect("config TOML"),
+    )
+    .expect("write relay config");
+    let owner = SessionIdentity {
+        host: "owner-host".to_owned(),
+        surface: Some("surface:42".to_owned()),
+        ..SessionIdentity::default()
+    }
+    .record(REPO, 42, Source::Manual, Utc::now());
+    owner_registry::save(&paths.state_dir, &owner).expect("register owner");
+
+    for args in [
+        &["init", "--quiet"][..],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/owner/repo.git",
+        ][..],
+    ] {
+        let result = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(result.status.success(), "{result:?}");
+    }
+    let actions = queued_draft_gh(&temp);
+    let mut args = super::autonomy::args();
+    args.repos.clear();
+    args.preempt_capacity = false;
+    let runner = RelayRunner::new(true);
+    let mut report = Vec::new();
+    let status = super::super::steward_with_relay(
+        &args,
+        dir,
+        RuntimeMode::Shipyard,
+        &paths,
+        &actions,
+        true,
+        &mut report,
+        &runner,
+    )
+    .expect("steward apply");
+    let report = String::from_utf8(report).expect("report");
+    assert_eq!(status, ExitCode::SUCCESS, "{report}");
+    let sends = runner.sends.borrow();
+    assert_eq!(sends.len(), 1, "{report}");
+    assert!(sends[0].starts_with("flow alert draft_in_merge_queue: owner/repo#42"));
+    assert!(sends[0].contains("\nOwner: owner-host/surface:42\n"));
+
+    let mut status = Vec::new();
+    super::super::super::flow_status_cmd::status_command(&paths.state_dir, false, &mut status)
+        .expect("flow status");
+    let status = String::from_utf8(status).expect("status");
+    assert!(
+        status.contains("draft_in_merge_queue\towner/repo\t42\towner-host/surface:42\t"),
+        "{status}"
+    );
+    assert!(
+        load(&paths.state_dir)
+            .conditions
+            .values()
+            .all(|alarm| alarm.alerted_at.is_some())
+    );
+}

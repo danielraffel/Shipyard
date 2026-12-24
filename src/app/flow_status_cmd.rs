@@ -38,6 +38,29 @@ pub(super) fn status_command<W: Write>(
             )
             .map_err(|e| CliFailure::new(1, e.to_string()))?;
         }
+        writeln!(
+            stdout,
+            "\nalarm\trepo\tpr\towner\tfirst_seen\tlead_told\treason\tnext_action"
+        )
+        .map_err(|e| CliFailure::new(1, e.to_string()))?;
+        for alarm in ledger.conditions.values().filter(|alarm| alarm.open) {
+            let told = alarm.alerted_at.map_or_else(
+                || format!("no ({} failed attempts)", alarm.undelivered_passes),
+                |at| at.to_rfc3339(),
+            );
+            writeln!(
+                stdout,
+                "{}\t{}\t{}\t{}\t{}\t{told}\t{}\t{}",
+                alarm.state,
+                alarm.repo,
+                alarm.pr.map(|pr| pr.to_string()).unwrap_or_default(),
+                alarm.owner,
+                alarm.first_seen,
+                alarm.reason,
+                alarm.next_action
+            )
+            .map_err(|e| CliFailure::new(1, e.to_string()))?;
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
