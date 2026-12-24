@@ -575,6 +575,7 @@ pub(super) fn for_row(context: &RowContext<'_>, stall: &Stall) -> NextAction {
     };
     let mut next = callers_move(kind, &facts, stall)
         .or_else(|| code_owners_move(kind, &facts))
+        .or_else(|| conflict_move(kind, &facts))
         .or_else(|| someone_elses_move(kind, &facts))
         .unwrap_or_else(|| {
             NextAction::new(
@@ -763,6 +764,39 @@ fn code_owners_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
                 "GitHub refused to admit this head pending a code-owner review{detail_suffix}. \
                  A code owner approves this exact head; the steward retries on its next pass. \
                  Stop and report; do not push."
+            ),
+        ),
+        _ => return None,
+    })
+}
+
+/// The move for a head that conflicts with a queued pull request or with the
+/// live base.
+fn conflict_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
+    let Facts {
+        arg,
+        base,
+        detail_suffix,
+        ..
+    } = facts;
+    Some(match kind {
+        "deferred_queued_conflict" => NextAction::new(
+            Actor::Steward,
+            format!(
+                "This head conflicts with {arg}, which is in the merge queue{}. \
+                 Nothing to do while {arg} is queued: do not push or merge {base} for this. When \
+                 {arg} leaves the queue the steward tries this head again; if {arg} merged and \
+                 the conflict remains, merge {base} once then.",
+                facts
+                    .detail
+                    .map_or_else(String::new, |detail| format!(" ({detail})"))
+            ),
+        ),
+        "deferred_base_conflict" => NextAction::new(
+            Actor::Repair,
+            format!(
+                "This head conflicts with the live {base}{detail_suffix}: merge {base}, resolve \
+                 the conflict and push once."
             ),
         ),
         _ => return None,
