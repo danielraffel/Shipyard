@@ -52,6 +52,7 @@ own ``marker_verdict``.
 
 from __future__ import annotations
 
+import datetime
 import importlib.machinery
 import importlib.util
 import json
@@ -121,6 +122,16 @@ _RULING = re.compile(
 # stamp written by hand (or copied with the rest of a verdict) must not stand.
 _STAMPED = re.compile(r"<!--\s*session\s*:.*?-->", re.DOTALL | re.IGNORECASE)
 # A claim take, which gets the legacy stamp above its last line.
+# A line meant as a repair claim, and the one form every reader understands
+# (`claim_acts` in src/work_claim.rs).
+_CLAIM_LINE = re.compile(r"^[ \t]*[*_]*repair-claim[*_]*[ \t]*:", re.IGNORECASE)
+_CLAIM = re.compile(
+    r"^[ \t]*"
+    r"repair-claim:[ \t]*(\S+)(?:[ \t]+\([^)]*\))?[ \t]+until[ \t]+"
+    r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:[ \t]*(?:Z|UTC|[+-]\d\d:\d\d))?\.?|\S+)")
+_CLAIM_TIME = re.compile(
+    r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d"
+    r"(?::\d\d(?:\.\d+)?)?(?:[ \t]*(?:Z|UTC|[+-]\d\d:\d\d))?\.?$")
 _ATTRIBUTED = re.compile(r"^[ \t]*repair-claim-taken[ \t]*:", re.MULTILINE | re.IGNORECASE)
 _COMMENT_ENDPOINT = re.compile(
     r"^repos/[^/]+/[^/]+/(?:issues/[0-9]+/comments|issues/comments/[0-9]+|"
@@ -297,6 +308,36 @@ def attributed(body: str) -> bool:
     return _ATTRIBUTED.search(body) is not None
 
 
+def _claim_expiry(until: str) -> datetime.datetime | None:
+    """Parse a claim expiry with the same timestamp forms as work_claim.rs."""
+    text = until.strip().rstrip(".").rstrip()
+    if text.endswith("UTC"):
+        text = text[:-3].rstrip()
+    elif text.endswith("Z"):
+        text = text[:-1]
+    text = text.replace(" ", "T", 1)
+    if not _CLAIM_TIME.fullmatch(until.strip()):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def unreadable_claim(body: str) -> str | None:
+    """The first ``repair-claim:`` line outside a code block that names no
+    owner or no time, or None. No reader sees such a claim, so a second repair
+    would start on the same pull request."""
+    lines = body.splitlines()
+    for index, line in enumerate(lines):
+        if not _CLAIM_LINE.match(line) or _open_fence("\n".join(lines[:index])):
+            continue
+        claim = _CLAIM.match(line)
+        if not claim or _claim_expiry(claim.group(2)) is None:
+            return line.strip()
+    return None
+
+
 _BODIES = [0]  # comment texts stamped by this run (see main)
 _CARRIED = [0]  # of those, the ones holding exactly one identity marker
 _LEGACY_RESPONSE = [False]
@@ -337,6 +378,12 @@ def stamped(body: str, comment: bool = False) -> str | None:
     block: a marker above its last line would split a trailing table or
     paragraph, and one in front would hide a protocol first line."""
     clean = strip_stamps(body)
+    claim = unreadable_claim(clean) if comment else None
+    if claim is not None:
+        now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)
+        raise ValueError(f"nobody can read this claim, so it was not posted: {claim[:120]!r}. "
+                         f"Write `repair-claim: OWNER until {now:%Y-%m-%dT%H:%MZ}`, or run "
+                         "`shipyard claim post --pr N --owner OWNER --until 60m`")
     verdictish = marker_verdict(clean) is not None or marker_ruling(clean) is not None \
         or attributed(clean)
     if not verdictish and not comment:

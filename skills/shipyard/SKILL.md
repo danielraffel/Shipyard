@@ -1213,6 +1213,7 @@ To claim a pull request for this session, run `shipyard claim post --pr <n>
 --owner <id> --until 2h` (posts `repair-claim: <id> until <T>` and records that
 comment in this worktree's own git config); the fence then counts that one
 claim as yours in this worktree, and `shipyard claim release --pr <n>` ends it.
+`ghapp` refuses a comment whose `repair-claim:` line has no owner or time.
 A record for another comment, pull request or worktree, or for an expired,
 released or taken claim, counts for nothing. The fleet runner's
 `SHIPYARD_CLAIM_OWNER` still names its own claims. On a refusal, take the claim:
