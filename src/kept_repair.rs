@@ -90,12 +90,22 @@ impl Store {
             .map_err(|error| format!("{}: {error}", path.display()))
     }
 
-    /// Held while a record is removed or retried.
+    /// Held while a record is removed or retried. It waits a second: a child
+    /// process started by a thread of the last holder keeps the lock until it
+    /// execs.
     pub(crate) fn lock(&self) -> Result<std::fs::File, String> {
-        std::fs::create_dir_all(&self.root)
+        let busy = |error| format!("{} is busy: {error}", self.root.display());
+        let file = std::fs::create_dir_all(&self.root)
             .and_then(|()| std::fs::File::create(self.root.join(".lock")))
-            .and_then(|file| file.try_lock_exclusive().map(|()| file))
-            .map_err(|error| format!("{} is busy: {error}", self.root.display()))
+            .map_err(busy)?;
+        for _ in 0..20 {
+            if file.try_lock_exclusive().is_ok() {
+                return Ok(file);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        file.try_lock_exclusive().map_err(busy)?;
+        Ok(file)
     }
 
     /// The record goes first: a bundle without one is only disk space.
