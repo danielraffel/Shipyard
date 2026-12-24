@@ -4263,6 +4263,9 @@ pub(super) struct WaitForArgs {
     pub issue: Option<String>,
     #[arg(long, group = "wait-target", value_name = "OWNER/REPO@TAG")]
     pub release: Option<String>,
+    /// Every check on this full head SHA of the pull request finished.
+    #[arg(long, group = "wait-target", value_name = "OWNER/REPO#NUMBER@SHA")]
+    pub checks: Option<String>,
     #[arg(long, value_enum)]
     pub state: Option<crate::relay::waits::PrState>,
     #[arg(long, value_name = "TEXT")]
