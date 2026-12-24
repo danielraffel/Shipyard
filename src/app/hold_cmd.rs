@@ -1,8 +1,17 @@
 //! `shipyard hold <owner/repo>#<n> --until <cond> --reason "<text>"`: place
-//! a structured hold. It adds the `shipyard:hold` label and posts one
-//! `shipyard-hold:` marker comment through the same GitHub client the merge
-//! steward uses; the steward lifts the hold once the condition is met
-//! ([`crate::structured_hold`], `docs/structured-holds.md`).
+//! a structured hold and stop the pull request landing. It adds the
+//! `shipyard:hold` label, disarms auto-merge, takes the pull request out of
+//! the merge queue, confirms both, and posts one `shipyard-hold:` marker
+//! comment, all through the GitHub client the merge steward uses; the steward
+//! lifts the hold once the condition is met ([`crate::structured_hold`],
+//! `docs/structured-holds.md`).
+//!
+//! The label alone does not stop a queued pull request, and neither does
+//! converting it to a draft: Generous-Corp/vellum#1534 was drafted while
+//! queued and merged seven minutes later. GitHub also emits
+//! `removed_from_merge_queue` when it merges, so the event alone proves
+//! nothing: the stop is confirmed only by a new removal that is not a merge,
+//! with the pull request open and out of the queue.
 
 use std::io::Write;
 
@@ -17,7 +26,14 @@ use crate::identity::RuntimeMode;
 use crate::structured_hold::{Condition, HOLD_LABEL, Marker, validate_placer, validate_reason};
 
 /// The pull request's live state the hold is placed on.
-const PR_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number state headRefOid labels(first:100){nodes{name}}}}}";
+const PR_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id number state headRefOid isInMergeQueue mergeQueueEntry{state} autoMergeRequest{enabledAt} labels(first:100){nodes{name}} timelineItems(last:20,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{... on RemovedFromMergeQueueEvent{id createdAt reason}}}}}}";
+
+const DISARM_MUTATION: &str = "mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){pullRequest{number}}}";
+
+/// How many times the state is read while stopping the pull request, and the
+/// pause between reads: about 40 seconds in all.
+const STOP_READS: u32 = 9;
+const STOP_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The arguments of `shipyard hold`.
 #[derive(Clone, Debug)]
@@ -32,10 +48,44 @@ pub(super) struct HoldArgs {
 
 /// What the pull request looks like before the hold.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // Independent GitHub facts.
 pub(super) struct PrState {
+    /// The GraphQL node id the queue mutations take.
+    pub id: String,
     pub open: bool,
+    pub merged: bool,
     pub head: String,
     pub labelled: bool,
+    pub armed: bool,
+    pub queued: bool,
+    /// The queue entry's state (`LOCKED` while GitHub merges it).
+    pub entry_state: Option<String>,
+    /// The latest removals from the merge queue, oldest first.
+    pub removals: Vec<Removal>,
+}
+
+/// One `RemovedFromMergeQueueEvent`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub(super) struct Removal {
+    pub id: String,
+    pub at: String,
+    pub reason: String,
+}
+
+/// How stopping the pull request ended.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub(super) enum Stop {
+    /// A dry run: nothing was changed.
+    DryRun,
+    /// It was in the merge queue, and GitHub recorded this removal.
+    Dequeued { removal: Removal },
+    /// It was not in the queue; its auto-merge was turned off.
+    Disarmed,
+    /// It was neither queued nor armed.
+    NotQueued,
+    /// It could not be shown to be stopped: it may still merge, or did.
+    NotStopped { detail: String },
 }
 
 /// What `shipyard hold` did, or would do.
@@ -47,8 +97,14 @@ pub(super) struct Report {
     pub already_labelled: bool,
     pub marker: String,
     pub dry_run: bool,
+    /// Whether the pull request is confirmed out of the queue and unmerged.
+    pub stopped: bool,
+    #[serde(flatten)]
+    pub stop: Stop,
     /// What was done (or, in a dry run, would be), in order.
     pub steps: Vec<String>,
+    /// What failed. The command exits nonzero when there is any.
+    pub failures: Vec<String>,
 }
 
 /// The reads and writes `shipyard hold` makes.
@@ -56,6 +112,10 @@ pub(super) trait HoldGitHub {
     fn read(&self, target: &Target) -> Result<PrState, String>;
     fn add_label(&self, target: &Target) -> Result<(), String>;
     fn post_comment(&self, target: &Target, body: &str) -> Result<(), String>;
+    fn disarm(&self, target: &Target, id: &str) -> Result<(), String>;
+    fn dequeue(&self, target: &Target, id: &str) -> Result<(), String>;
+    /// Wait before the next read.
+    fn pause(&self);
 }
 
 /// The condition `--until` names, with `head-changed` (no SHA) filled in
@@ -115,9 +175,105 @@ fn placer(given: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Result<S
     Ok(id)
 }
 
-/// Place the hold: read the pull request, then add the label (unless it is
-/// there) and post the marker. The label goes first, so a failed comment
-/// leaves a manual hold, the safe side. A dry run reads and writes nothing.
+/// Take the pull request out of the landing path and confirm it.
+///
+/// `before` is the state read before anything was written: a removal it
+/// already lists is an earlier queue episode, never proof of this one. Each
+/// round acts on a fresh read, so an entry that appears between two reads is
+/// removed too, and the result needs two quiet reads in a row, because an
+/// enqueue that passed its own checks just before the label landed can still
+/// arrive.
+fn stop(
+    github: &dyn HoldGitHub,
+    target: &Target,
+    before: &PrState,
+    steps: &mut Vec<String>,
+) -> Stop {
+    let mut was_queued = before.queued;
+    let mut was_armed = before.armed;
+    let mut quiet = 0;
+    let mut last = String::new();
+    for round in 0..STOP_READS {
+        if round > 0 {
+            github.pause();
+        }
+        let state = match github.read(target) {
+            Ok(state) => state,
+            Err(error) => {
+                quiet = 0;
+                last = format!("its state could not be read: {error}");
+                continue;
+            }
+        };
+        if state.merged {
+            return Stop::NotStopped {
+                detail: "it has already merged".to_owned(),
+            };
+        }
+        was_queued |= state.queued;
+        was_armed |= state.armed;
+        if state.armed || state.queued {
+            quiet = 0;
+            "it is still armed or queued".clone_into(&mut last);
+            // Disarm first: an armed pull request that is only dequeued is
+            // put straight back.
+            if state.armed {
+                match github.disarm(target, &state.id) {
+                    Ok(()) => steps.push("disarm auto-merge".to_owned()),
+                    Err(error) => last = format!("disarm failed: {error}"),
+                }
+            }
+            if state.queued {
+                match github.dequeue(target, &state.id) {
+                    Ok(()) => steps.push("remove from the merge queue".to_owned()),
+                    Err(error) => {
+                        last = format!(
+                            "removal from the queue failed (entry {}): {error}",
+                            state.entry_state.as_deref().unwrap_or("unknown")
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+        let removal = state
+            .removals
+            .iter()
+            .rev()
+            .find(|removal| !before.removals.iter().any(|old| old.id == removal.id));
+        // A `merged` removal means GitHub is landing it; the state follows.
+        let landing = removal.is_some_and(|r| r.reason.eq_ignore_ascii_case("merged"));
+        if landing || (was_queued && removal.is_none()) {
+            quiet = 0;
+            last = if landing {
+                "GitHub removed it from the queue as merged".to_owned()
+            } else {
+                "it left the queue, but GitHub shows no removal event for it".to_owned()
+            };
+            continue;
+        }
+        quiet += 1;
+        if quiet < 2 {
+            "it was out of the queue on only one read".clone_into(&mut last);
+            continue;
+        }
+        return match removal {
+            Some(removal) => Stop::Dequeued {
+                removal: removal.clone(),
+            },
+            None if was_armed => Stop::Disarmed,
+            None => Stop::NotQueued,
+        };
+    }
+    Stop::NotStopped { detail: last }
+}
+
+/// Place the hold: read the pull request, add the label (unless it is there),
+/// stop the pull request ([`stop`]) and post the marker. The label goes first
+/// so the steward does not admit the pull request again, and a failed comment
+/// leaves a manual hold, the safe side. The comment never comes before the
+/// stop: a queue entry can merge while a comment is being posted. A dry run
+/// writes nothing.
 pub(super) fn place(
     github: &dyn HoldGitHub,
     target: &Target,
@@ -129,6 +285,9 @@ pub(super) fn place(
     validate_reason(reason)?;
     validate_placer(placer)?;
     let state = github.read(target)?;
+    if state.merged {
+        return Err(format!("{} has already merged", target.label()));
+    }
     if !state.open {
         return Err(format!("{} is not open", target.label()));
     }
@@ -144,34 +303,54 @@ pub(super) fn place(
         already_labelled: state.labelled,
         marker: line.clone(),
         dry_run,
+        stopped: false,
+        stop: Stop::DryRun,
         steps: Vec::new(),
+        failures: Vec::new(),
     };
-    let prefix = if dry_run { "would " } else { "" };
     if state.labelled {
         report.steps.push(format!(
             "`{HOLD_LABEL}` already on it: the marker describes that hold"
         ));
-    } else {
-        if !dry_run {
-            github.add_label(target)?;
+    }
+    if dry_run {
+        if !state.labelled {
+            report.steps.push(format!("would add label `{HOLD_LABEL}`"));
         }
-        report
-            .steps
-            .push(format!("{prefix}add label `{HOLD_LABEL}`"));
+        if state.armed {
+            report.steps.push("would disarm auto-merge".to_owned());
+        }
+        if state.queued {
+            report
+                .steps
+                .push("would remove from the merge queue".to_owned());
+        }
+        report.steps.push(format!("would post marker: {line}"));
+        return Ok(report);
     }
-    if !dry_run {
-        let body = format!(
-            "Structured hold: the merge steward lifts this once the condition is met \
-             (docs/structured-holds.md).\n\n{line}"
-        );
-        github.post_comment(target, &body).map_err(|error| {
-            format!(
-                "the label is on, but the marker comment failed ({error}): it is a manual hold \
-                 until a marker is posted"
-            )
-        })?;
+    if !state.labelled {
+        github.add_label(target)?;
+        report.steps.push(format!("add label `{HOLD_LABEL}`"));
     }
-    report.steps.push(format!("{prefix}post marker: {line}"));
+    report.stop = stop(github, target, &state, &mut report.steps);
+    report.stopped = !matches!(report.stop, Stop::NotStopped { .. });
+    if let Stop::NotStopped { detail } = &report.stop {
+        report.failures.push(format!(
+            "NOT stopped: {detail}. `{HOLD_LABEL}` is on it; read the pull request before \
+             relying on this hold"
+        ));
+    }
+    let body = format!(
+        "Structured hold: the merge steward lifts this once the condition is met \
+         (docs/structured-holds.md).\n\n{line}"
+    );
+    match github.post_comment(target, &body) {
+        Ok(()) => report.steps.push(format!("post marker: {line}")),
+        Err(error) => report.failures.push(format!(
+            "the label is on, but the marker comment failed ({error}): it is a manual hold \
+             until a marker is posted"
+        )),
+    }
     Ok(report)
 }
 
@@ -230,6 +409,43 @@ impl HoldGitHub for LiveGitHub {
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
+
+    fn disarm(&self, _: &Target, id: &str) -> Result<(), String> {
+        self.queue_mutation(DISARM_MUTATION, id).map(|_| ())
+    }
+
+    fn dequeue(&self, target: &Target, id: &str) -> Result<(), String> {
+        let raw = self.queue_mutation(crate::base_health::DEQUEUE_MUTATION, id)?;
+        super::merge_steward_cmd::check_dequeue_response(&raw, target.pr, None)
+    }
+
+    fn pause(&self) {
+        std::thread::sleep(STOP_PAUSE);
+    }
+}
+
+impl LiveGitHub {
+    /// Run one queue mutation. It is deliberately outside the merge-queue
+    /// mutation lease: a hold must work from any host, and while a steward
+    /// pass holds the lease. It can only take a pull request out of the
+    /// landing path.
+    fn queue_mutation(&self, mutation: &str, id: &str) -> Result<String, String> {
+        let raw = self
+            .actions
+            .run_gh_internal_queue_mutation(&[
+                "api".to_owned(),
+                "graphql".to_owned(),
+                "-f".to_owned(),
+                format!("query={mutation}"),
+                "-F".to_owned(),
+                format!("id={id}"),
+            ])
+            .map_err(|error| error.to_string())?;
+        match crate::auto_arm::first_graphql_error(&raw) {
+            Some(error) => Err(error),
+            None => Ok(raw),
+        }
+    }
 }
 
 fn parse_state(raw: &str, number: u64) -> Result<PrState, String> {
@@ -244,8 +460,48 @@ fn parse_state(raw: &str, number: u64) -> Result<PrState, String> {
             "the answer names another pull request than #{number}"
         ));
     }
+    let state = pull
+        .get("state")
+        .and_then(Value::as_str)
+        .ok_or("no state in the answer")?;
+    let text = |node: &Value, key: &str| {
+        node.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
     Ok(PrState {
-        open: pull.get("state").and_then(Value::as_str) == Some("OPEN"),
+        id: pull
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or("no node id in the answer")?
+            .to_owned(),
+        open: state == "OPEN",
+        merged: state == "MERGED",
+        // A missing field must not read as "not queued" or "not armed".
+        queued: pull
+            .get("isInMergeQueue")
+            .and_then(Value::as_bool)
+            .ok_or("no merge-queue membership in the answer")?,
+        armed: !pull
+            .get("autoMergeRequest")
+            .ok_or("no auto-merge state in the answer")?
+            .is_null(),
+        entry_state: pull
+            .pointer("/mergeQueueEntry/state")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        removals: pull
+            .pointer("/timelineItems/nodes")
+            .and_then(Value::as_array)
+            .ok_or("no queue removals in the answer")?
+            .iter()
+            .map(|node| Removal {
+                id: text(node, "id"),
+                at: text(node, "createdAt"),
+                reason: text(node, "reason"),
+            })
+            .collect(),
         head: pull
             .get("headRefOid")
             .and_then(Value::as_str)
@@ -290,7 +546,11 @@ pub(super) fn hold_command<W: Write>(
     )
     .map_err(|error| CliFailure::new(1, format!("hold refused: {error}")))?;
     render(&report, args.json, stdout).map_err(|error| CliFailure::new(1, error.to_string()))?;
-    Ok(std::process::ExitCode::SUCCESS)
+    if report.failures.is_empty() {
+        Ok(std::process::ExitCode::SUCCESS)
+    } else {
+        Ok(std::process::ExitCode::FAILURE)
+    }
 }
 
 fn render<W: Write>(report: &Report, json: bool, stdout: &mut W) -> std::io::Result<()> {
@@ -302,6 +562,19 @@ fn render<W: Write>(report: &Report, json: bool, stdout: &mut W) -> std::io::Res
     writeln!(stdout, "hold {}{mode}", report.pr)?;
     for step in &report.steps {
         writeln!(stdout, "  {step}")?;
+    }
+    match &report.stop {
+        Stop::DryRun | Stop::NotStopped { .. } => {}
+        Stop::Dequeued { removal } => writeln!(
+            stdout,
+            "  stopped: removed from the merge queue at {} ({}), not merged",
+            removal.at, removal.reason
+        )?,
+        Stop::Disarmed => writeln!(stdout, "  stopped: auto-merge is off, it was not queued")?,
+        Stop::NotQueued => writeln!(stdout, "  it was not armed or in the merge queue")?,
+    }
+    for failure in &report.failures {
+        writeln!(stdout, "  FAILED: {failure}")?;
     }
     Ok(())
 }
@@ -315,29 +588,90 @@ mod tests {
     const HEAD: &str = "abcdef1234567890abcdef1234567890abcdef12";
 
     struct Fake {
-        state: PrState,
+        /// The state each read returns, in turn; the last one repeats.
+        reads: RefCell<Vec<Result<PrState, String>>>,
         fail_comment: bool,
+        fail_dequeue: bool,
         writes: RefCell<Vec<String>>,
+    }
+
+    fn state(open: bool, labelled: bool) -> PrState {
+        PrState {
+            id: "PR_7".to_owned(),
+            open,
+            head: HEAD.to_owned(),
+            labelled,
+            ..PrState::default()
+        }
+    }
+
+    fn queued() -> PrState {
+        PrState {
+            queued: true,
+            entry_state: Some("AWAITING_CHECKS".to_owned()),
+            ..state(true, false)
+        }
+    }
+
+    fn removed(ids: &[(&str, &str)]) -> PrState {
+        PrState {
+            removals: ids
+                .iter()
+                .map(|(id, reason)| Removal {
+                    id: (*id).to_owned(),
+                    at: "2026-12-24T05:37:00Z".to_owned(),
+                    reason: (*reason).to_owned(),
+                })
+                .collect(),
+            ..state(true, true)
+        }
     }
 
     impl Fake {
         fn new(open: bool, labelled: bool) -> Self {
+            Self::reading(vec![Ok(state(open, labelled))])
+        }
+
+        fn reading(reads: Vec<Result<PrState, String>>) -> Self {
             Self {
-                state: PrState {
-                    open,
-                    head: HEAD.to_owned(),
-                    labelled,
-                },
+                reads: RefCell::new(reads),
                 fail_comment: false,
+                fail_dequeue: false,
                 writes: RefCell::default(),
             }
+        }
+
+        fn wrote(&self, what: &str) -> usize {
+            let writes = self.writes.borrow();
+            writes.iter().filter(|w| w.starts_with(what)).count()
         }
     }
 
     impl HoldGitHub for Fake {
         fn read(&self, _: &Target) -> Result<PrState, String> {
-            Ok(self.state.clone())
+            let mut reads = self.reads.borrow_mut();
+            if reads.len() > 1 {
+                reads.remove(0)
+            } else {
+                reads[0].clone()
+            }
         }
+
+        fn disarm(&self, _: &Target, id: &str) -> Result<(), String> {
+            self.writes.borrow_mut().push(format!("disarm {id}"));
+            Ok(())
+        }
+
+        fn dequeue(&self, _: &Target, id: &str) -> Result<(), String> {
+            self.writes.borrow_mut().push(format!("dequeue {id}"));
+            if self.fail_dequeue {
+                Err("entry is locked".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn pause(&self) {}
 
         fn add_label(&self, target: &Target) -> Result<(), String> {
             self.writes
@@ -458,8 +792,145 @@ mod tests {
     fn a_failed_marker_comment_says_the_hold_is_manual() {
         let mut fake = Fake::new(true, false);
         fake.fail_comment = true;
-        let error = place(&fake, &target(), "merged:o/r#5", "x", "lead", false).expect_err("fails");
-        assert!(error.contains("manual hold"), "{error}");
+        let report = place(&fake, &target(), "merged:o/r#5", "x", "lead", false).expect("ran");
+        assert!(report.stopped);
+        assert!(report.failures[0].contains("manual hold"), "{report:?}");
+    }
+
+    fn hold(fake: &Fake) -> Report {
+        place(fake, &target(), "head-changed", "stop it", "lead", false).expect("ran")
+    }
+
+    #[test]
+    fn a_queued_pull_request_is_labelled_dequeued_and_confirmed_before_the_comment() {
+        let before = PrState {
+            removals: removed(&[("R0", "failed_checks")]).removals,
+            ..queued()
+        };
+        let fake = Fake::reading(vec![
+            Ok(before.clone()),
+            Ok(before),
+            Ok(removed(&[("R0", "failed_checks"), ("R1", "manual")])),
+        ]);
+        let report = hold(&fake);
+        assert!(report.stopped && report.failures.is_empty(), "{report:?}");
+        assert!(
+            matches!(&report.stop, Stop::Dequeued { removal } if removal.id == "R1"),
+            "{report:?}"
+        );
+        let writes = fake.writes.borrow();
+        assert_eq!(writes[..2], ["label o/r#7", "dequeue PR_7"]);
+        assert!(writes[2].starts_with("comment "));
+    }
+
+    /// A removal from an earlier queue episode is not proof of this one.
+    #[test]
+    fn an_older_removal_event_is_not_a_confirmation() {
+        let old = removed(&[("R0", "manual")]);
+        let fake = Fake::reading(vec![
+            Ok(PrState {
+                removals: old.removals.clone(),
+                ..queued()
+            }),
+            Ok(old),
+        ]);
+        let report = hold(&fake);
+        assert!(!report.stopped);
+        assert!(report.failures[0].contains("NOT stopped"), "{report:?}");
+    }
+
+    /// GitHub emits the removal event when it merges too.
+    #[test]
+    fn a_pull_request_that_merged_is_never_reported_stopped() {
+        let lagging = removed(&[("R1", "merged")]);
+        let merged = PrState {
+            merged: true,
+            open: false,
+            ..lagging.clone()
+        };
+        let report = hold(&Fake::reading(vec![Ok(queued()), Ok(queued()), Ok(merged)]));
+        assert!(!report.stopped);
+        assert!(report.failures[0].contains("already merged"), "{report:?}");
+        // Removed as merged, with the state not caught up yet.
+        let report = hold(&Fake::reading(vec![Ok(queued()), Ok(lagging)]));
+        assert!(!report.stopped);
+    }
+
+    #[test]
+    fn a_locked_entry_that_never_leaves_the_queue_fails_with_the_label_left_on() {
+        let mut fake = Fake::reading(vec![Ok(queued())]);
+        fake.fail_dequeue = true;
+        let report = hold(&fake);
+        assert!(!report.stopped);
+        assert!(report.failures[0].contains("entry is locked"), "{report:?}");
+        assert_eq!(fake.wrote("dequeue"), STOP_READS as usize);
+        assert_eq!((fake.wrote("label"), fake.wrote("comment")), (1, 1));
+    }
+
+    #[test]
+    fn an_unreadable_confirmation_is_not_a_success() {
+        let report = hold(&Fake::reading(vec![
+            Ok(queued()),
+            Err("HTTP 502".to_owned()),
+        ]));
+        assert!(!report.stopped);
+        assert!(report.failures[0].contains("HTTP 502"), "{report:?}");
+    }
+
+    #[test]
+    fn an_already_labelled_queued_pull_request_is_still_dequeued() {
+        let labelled = PrState {
+            labelled: true,
+            ..queued()
+        };
+        let fake = Fake::reading(vec![
+            Ok(labelled.clone()),
+            Ok(labelled),
+            Ok(removed(&[("R1", "manual")])),
+        ]);
+        assert!(hold(&fake).stopped);
+        assert_eq!((fake.wrote("label"), fake.wrote("dequeue")), (0, 1));
+    }
+
+    #[test]
+    fn an_armed_pull_request_is_disarmed() {
+        let armed = PrState {
+            armed: true,
+            ..state(true, false)
+        };
+        let fake = Fake::reading(vec![Ok(armed.clone()), Ok(armed), Ok(state(true, true))]);
+        assert_eq!(hold(&fake).stop, Stop::Disarmed);
+        assert_eq!((fake.wrote("disarm"), fake.wrote("dequeue")), (1, 0));
+    }
+
+    /// An enqueue that passed its checks just before the label landed shows
+    /// up on the second read.
+    #[test]
+    fn an_entry_that_arrives_after_the_first_quiet_read_is_removed() {
+        let fake = Fake::reading(vec![
+            Ok(state(true, false)),
+            Ok(state(true, true)),
+            Ok(queued()),
+            Ok(removed(&[("R1", "manual")])),
+        ]);
+        assert!(matches!(hold(&fake).stop, Stop::Dequeued { .. }));
+    }
+
+    #[test]
+    fn a_pull_request_that_was_never_queued_says_so() {
+        let report = hold(&Fake::new(true, false));
+        assert_eq!(report.stop, Stop::NotQueued);
+        let json = serde_json::to_value(&report).expect("json");
+        assert_eq!(json["outcome"], "not_queued");
+        assert_eq!(json["stopped"], true);
+    }
+
+    #[test]
+    fn a_dry_run_names_the_dequeue_and_does_not_claim_a_stop() {
+        let fake = Fake::reading(vec![Ok(queued())]);
+        let report = place(&fake, &target(), "head-changed", "x", "lead", true).expect("ok");
+        assert!(!report.stopped && fake.writes.borrow().is_empty());
+        assert!(report.steps.iter().any(|s| s.contains("merge queue")));
     }
 
     #[test]
@@ -480,15 +951,15 @@ mod tests {
 
     #[test]
     fn parses_the_live_state() {
-        let raw = r#"{"data":{"repository":{"pullRequest":{"number":7,"state":"OPEN","headRefOid":"abc","labels":{"nodes":[{"name":"Shipyard:Hold"}]}}}}}"#;
-        assert_eq!(
-            parse_state(raw, 7),
-            Ok(PrState {
-                open: true,
-                head: "abc".to_owned(),
-                labelled: true,
-            })
-        );
+        let raw = r#"{"data":{"repository":{"pullRequest":{"id":"PR_7","number":7,"state":"OPEN","headRefOid":"abc","isInMergeQueue":true,"mergeQueueEntry":{"state":"LOCKED"},"autoMergeRequest":null,"labels":{"nodes":[{"name":"Shipyard:Hold"}]},"timelineItems":{"nodes":[{"id":"R1","createdAt":"2026-12-24T05:43:34Z","reason":"manual"}]}}}}}"#;
+        let parsed = parse_state(raw, 7).expect("parsed");
+        assert!(parsed.open && parsed.labelled && parsed.queued && !parsed.armed);
+        assert_eq!(parsed.entry_state.as_deref(), Some("LOCKED"));
+        assert_eq!(parsed.removals[0].reason, "manual");
         assert!(parse_state(raw, 8).is_err());
+        // Missing queue facts are unreadable, never "not queued".
+        for field in ["\"isInMergeQueue\":true,", "\"autoMergeRequest\":null,"] {
+            assert!(parse_state(&raw.replace(field, ""), 7).is_err(), "{field}");
+        }
     }
 }
