@@ -139,7 +139,7 @@ pub const INTERRUPTION_SIGNATURES: [&str; 1] = ["Upload progress stalled"];
 /// (`has timed out after`, a `cancelled` job) still gets its one retry
 /// deliberately: it is far more often a stalled bootstrap or runner than a
 /// merged-tree-only hang, and the retry is bounded to one per head.
-pub const INFRA_STEP_SIGNATURES: [&str; 15] = [
+pub const INFRA_STEP_SIGNATURES: [&str; 16] = [
     "has timed out after",
     "HTTP Error 403: rate limit exceeded",
     "API rate limit exceeded",
@@ -153,6 +153,8 @@ pub const INFRA_STEP_SIGNATURES: [&str; 15] = [
     "The requested URL returned error: 504",
     "502 Bad Gateway",
     "503 Service Unavailable",
+    // CMake's file(DOWNLOAD) and FetchContent, which print no status code.
+    "HTTP response code said error",
     "The runner has received a shutdown signal",
     "lost communication with the server",
 ];

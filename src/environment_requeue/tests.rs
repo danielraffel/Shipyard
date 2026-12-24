@@ -985,7 +985,7 @@ fn the_discipline_still_retries_runner_conclusions_and_cancels() {
 
 #[test]
 fn the_discipline_reads_real_infrastructure_lines_at_the_failure() {
-    let cases: [(&str, &[&str]); 4] = [
+    let cases: [(&str, &[&str]); 5] = [
         // 11441/11446: drift-fast bootstrap FetchContent clones.
         (
             "has timed out after",
@@ -1015,6 +1015,17 @@ fn the_discipline_reads_real_infrastructure_lines_at_the_failure() {
             &[
                 "curl: (22) The requested URL returned error: 504",
                 "##[error]Process completed with exit code 22.",
+            ],
+        ),
+        // Generous-Corp/vellum run 51554873055: a pinned header, at configure.
+        (
+            "HTTP response code said error",
+            &[
+                "CMake Error at rmlui/cmake/VellumRmlUiDependencies.cmake:152 (file):",
+                "  file DOWNLOAD cannot compute hash on failed download",
+                "    status: [22;\"HTTP response code said error\"]",
+                "-- Configuring incomplete, errors occurred!",
+                "##[error]Process completed with exit code 1.",
             ],
         ),
     ];

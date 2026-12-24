@@ -750,7 +750,8 @@ known_flaky_tests = []                    # names or `*` globs; empty by default
   runner conclusion (`timed_out`, `startup_failure`, `stale`) or `cancelled`, a
   lost-runner annotation, a network or interruption signature, or, at the
   failing step's own error, GitHub's step-timeout line (`has timed out after`),
-  an HTTP 5xx or `rate limit exceeded` download answer, or the runner's own
+  an HTTP 5xx or `rate limit exceeded` download answer, a failed CMake
+  download (`HTTP response code said error`), or the runner's own
   shutdown lines (`INFRA_STEP_SIGNATURES` in `src/environment_requeue.rs`). A
   check that merely passed on the head, or also fails on the base tip, is not
   retried: on Pulp every merge-group-only failure passed on its head; of 23
