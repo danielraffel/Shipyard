@@ -258,7 +258,7 @@ fn later(minutes: i64) -> DateTime<Utc> {
 /// The runner posts this for the lane right after a pass with no push. It must
 /// not end the kept commit's pending head.
 #[test]
-fn the_lane_release_does_not_end_the_kept_claim() {
+fn only_the_kept_release_ends_the_pending_head() {
     let world = World::new();
     commit(&world.lane(), "fix");
     let mut record = world.keep(Blocker::PushCheck);
@@ -275,19 +275,28 @@ fn the_lane_release_does_not_end_the_kept_claim() {
         })
     };
     let released = "repair-claim-released: repair-lane/repair (pass ended without a push)";
-    let held = crate::work_claim::live_claims_in_records(
-        &[
-            comment(1, "2026-12-23T12:40:46Z", &body.borrow()),
-            comment(2, "2026-12-23T12:41:03Z", released),
-        ],
-        later(1),
-    );
+    let mut comments = vec![
+        comment(1, "2026-12-23T12:40:46Z", &body.borrow()),
+        comment(2, "2026-12-23T12:41:03Z", released),
+    ];
+    let held = crate::work_claim::live_claims_in_records(&comments, later(1));
     assert_eq!(held.len(), 1, "{held:?}");
     assert_eq!(held[0].owner, OWNER);
     assert_eq!(
         held[0].pending_head.as_deref(),
         Some(record.commit.as_str())
     );
+
+    // Once it expires, the steward asks for the commit whatever else the
+    // branch holds, until the record's own release.
+    let asked_for = |comments: &[serde_json::Value]| {
+        let held = crate::work_claim::held_claims_in_records(comments);
+        crate::work_claim::pending_head(&held, &world.base, later(60)).map(|pending| pending.head)
+    };
+    assert_eq!(asked_for(&comments).as_ref(), Some(&record.commit));
+    finish(&world.store(), &write, &mut record, "landed").expect("ended");
+    comments.push(comment(3, "2026-12-23T13:00:00Z", &body.borrow()));
+    assert_eq!(asked_for(&comments), None);
 }
 
 #[test]
