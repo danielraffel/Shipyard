@@ -7782,14 +7782,15 @@ attention, `--state closed` for either PR closure or merge, `--issue OWNER/REPO#
 `--state left-queue` ends when a queued PR merges, closes or is ejected, and says
 which. `--checks OWNER/REPO#NUMBER@FULL_SHA` ends when no check on that head is
 running, and names the failed ones; a pending review gate does not hold it.
+`--run OWNER/REPO@RUN_ID` ends when that workflow run completes.
 Run `shipyard waits --surface SURFACE` to see open waits. They are kept in
 `wait-registry-v2.json`. "The waits are now in wait-registry-v2.json" means that this
 binary or relay is older than the installed one: restart it.
 
 Run `shipyard agent register --surface SURFACE --goal "TEXT"` when starting a
 goal. Before ending a blocked turn, name a gate ticket, wait ID, or the issue
-holding the owner-decision ask. Keep working on independent items. The send
-relay on the registering host checks dependencies in its configured repositories
+holding the owner-decision ask. Keep working on independent items. The Shipyard
+daemon on the registering host checks open waits every 2 minutes, with no relay needed,
 and sends resume or blocker guidance through cmux. It pages the configured
 repository lead when a wait exceeds its budget, which defaults to 24 hours.
 
