@@ -329,12 +329,12 @@ pub(crate) fn keep_and_announce(
         return Ok(None);
     };
     let announced = lock.and_then(|_lock| {
-        // A resumed commit that was extended and kept again is inside this one.
+        // Only one record may use the shared owner. Release every prior record
+        // before announcing this one, including divergent repairs.
         for old in store.of(&record.repo, record.pr) {
-            if old.commit != record.commit
-                && git.descends(worktree, &old.commit, &record.commit) == Ok(true)
-            {
-                store.remove(&old)?;
+            if old.commit != record.commit {
+                let mut old = old;
+                finish(store, write, &mut old, "replaced by a newer kept repair")?;
             }
         }
         announce(store, write, &mut record, now)

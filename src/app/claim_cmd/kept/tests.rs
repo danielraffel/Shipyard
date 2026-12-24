@@ -357,10 +357,46 @@ fn keep_announces_under_the_lock_and_replaces_what_the_commit_contains() {
 
     let (record, announced) = keep_more();
     announced.expect("announced");
-    assert_eq!((record.commit, *posted.borrow()), (more.clone(), 1));
+    assert_eq!((record.commit, *posted.borrow()), (more.clone(), 2));
     let kept = store.of(REPO, PR);
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].commit, more);
+}
+
+#[test]
+fn divergent_kept_repairs_release_the_old_shared_owner_before_announcing() {
+    let world = World::new();
+    commit(&world.lane(), "first");
+    world.keep(Blocker::NeedsHost);
+
+    let next = world.next_lane();
+    git(&next, &["reset", "-q", "--hard", &world.base]);
+    let divergent = commit(&next, "divergent");
+    let store = world.store();
+    let posted = RefCell::new(Vec::new());
+    let write = |_: &str, args: &[String]| {
+        posted.borrow_mut().push(args[3].clone());
+        Ok(String::new())
+    };
+    let request = KeepRequest {
+        repo: REPO,
+        pr: PR,
+        base_head: &world.base,
+        blocker: Blocker::NeedsHost,
+        gate: "gate",
+    };
+
+    let (record, announced) = keep_and_announce(&store, &RealGit, &write, &next, &request, now())
+        .expect("kept")
+        .expect("a divergent commit");
+    announced.expect("announced");
+
+    let posted = posted.into_inner();
+    assert_eq!(posted.len(), 2, "old owner must be released first");
+    assert!(posted[0].contains("repair-claim-released: repair-lane/kept"));
+    assert!(posted[1].contains(&format!("pending-head: {OWNER} {divergent}")));
+    assert_eq!(store.of(REPO, PR).len(), 1);
+    assert_eq!(store.of(REPO, PR)[0].commit, record.commit);
 }
 
 #[test]
