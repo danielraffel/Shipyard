@@ -7793,8 +7793,9 @@ Run `shipyard agent register --surface SURFACE --goal "TEXT"` when starting a
 goal. Before ending a blocked turn, name a gate ticket, wait ID, or the issue
 holding the owner-decision ask. Keep working on independent items. The Shipyard
 daemon on the registering host checks open waits every 2 minutes, with no relay needed,
-and sends resume or blocker guidance through cmux. It pages the configured
-repository lead when a wait exceeds its budget, which defaults to 24 hours.
+and sends resume or blocker guidance through cmux. A wake that
+could not be sent is retried, and the repository's lead gets it when the session is
+gone. After its budget, 24 hours by default, a wait ends and the session is told so.
 
 # Merge-only approval carry
 

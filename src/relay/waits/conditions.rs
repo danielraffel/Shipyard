@@ -36,6 +36,8 @@ pub(crate) enum Outcome {
     Met,
     /// It can no longer be met.
     Impossible,
+    /// The deadline passed first.
+    Deadline,
 }
 
 /// What one read says about a wait.
@@ -107,6 +109,25 @@ impl Target {
             _ => return Err(usage()),
         };
         Ok((repo.to_ascii_lowercase(), target))
+    }
+
+    /// The condition in words, for a message about it.
+    pub(super) fn describe(&self, repo: &str) -> String {
+        match self {
+            Self::Pr(number, PrState::Merged) => format!("{repo}#{number} merges"),
+            Self::Issue(number) | Self::Pr(number, PrState::Closed) => {
+                format!("{repo}#{number} closes")
+            }
+            Self::Pr(number, PrState::Actionable) => format!("{repo}#{number} is actionable"),
+            Self::Pr(number, PrState::LeftQueue) => {
+                format!("{repo}#{number} leaves the merge queue")
+            }
+            Self::Release(tag) => format!("release {repo}@{tag} is published"),
+            Self::Checks(number, head) => {
+                format!("the checks of {repo}#{number} at {head:.12} finish")
+            }
+            Self::Run(id) => format!("workflow run {repo}@{id} finishes"),
+        }
     }
 
     /// The GraphQL fields that answer for wait `id`. `live`: pull requests
