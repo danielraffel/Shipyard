@@ -153,6 +153,8 @@ shipyard wait-for --pr OWNER/REPO#NUMBER --state merged|actionable|closed|left-q
 shipyard wait-for --issue OWNER/REPO#NUMBER --state closed --resume TEXT --notify SURFACE [--budget-hours 24]
 shipyard wait-for --release OWNER/REPO@TAG --resume TEXT --notify SURFACE [--budget-hours 24]
 shipyard wait-for --checks OWNER/REPO#NUMBER@SHA --resume TEXT --notify SURFACE [--budget-hours 24]
+shipyard wait-for --run OWNER/REPO@RUN_ID --resume TEXT --notify SURFACE [--budget-hours 24]
+                                             # the daemon on this host checks every 2 minutes and sends TEXT to SURFACE
 shipyard waits [--surface SURFACE]           # list this host's open waits and their age
 shipyard agent register --surface SURFACE --goal TEXT [--host FLEET_HOST]
                                              # register a stall sentinel target; --host selects a remote

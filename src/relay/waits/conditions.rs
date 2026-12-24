@@ -25,6 +25,8 @@ pub(crate) enum Target {
     Release(String),
     /// Every check on this head of the pull request finished.
     Checks(u32, String),
+    /// This workflow run finished.
+    Run(u64),
 }
 
 /// How a wait ended. It ends once: the first result stored stays.
@@ -63,11 +65,15 @@ impl Target {
     ) -> Result<(String, Self), String> {
         let usage = || {
             "use --state with --pr, --state closed with --issue, --checks OWNER/REPO#NUMBER@SHA, \
-             or --release OWNER/REPO@TAG"
+             --run OWNER/REPO@RUN_ID, or --release OWNER/REPO@TAG"
                 .to_owned()
         };
         let (repo, key) = reference
-            .split_once(if kind == "release" { '@' } else { '#' })
+            .split_once(if matches!(kind, "release" | "run") {
+                '@'
+            } else {
+                '#'
+            })
             .ok_or_else(usage)?;
         crate::gh::validate_repo_slug(repo).map_err(|error| error.to_string())?;
         let number = |text: &str| {
@@ -91,13 +97,21 @@ impl Target {
                 }
                 Self::Checks(number(pr)?, head.to_ascii_lowercase())
             }
+            ("run", None) => Self::Run(
+                key.parse()
+                    .ok()
+                    .filter(|id| *id > 0)
+                    .ok_or("expected a workflow run ID")?,
+            ),
             _ => return Err(usage()),
         };
         Ok((repo.to_ascii_lowercase(), target))
     }
 
     /// The GraphQL fields that answer for wait `id`. `live`: pull requests
-    /// the caller reads anyway.
+    /// the caller reads anyway. A workflow run has none ([`run_path`]).
+    ///
+    /// [`run_path`]: Self::run_path
     pub(super) fn fields(&self, id: u64, live: &[u64]) -> Vec<String> {
         let item = |number: u32| {
             (!live.contains(&u64::from(number))).then(|| format!("waitItem{number}:issueOrPullRequest(number:{number}){{__typename ... on PullRequest{{number state merged headRefOid isDraft}} ... on Issue{{number state}}}}"))
@@ -118,6 +132,30 @@ impl Target {
                     json!(head)
                 )])
                 .collect(),
+            Self::Run(_) => Vec::new(),
+        }
+    }
+
+    /// Whether GitHub's error says that this target's number does not exist.
+    pub(super) fn missing_in(&self, error: &str) -> bool {
+        let (Self::Pr(number, _) | Self::Issue(number) | Self::Checks(number, _)) = self else {
+            return false;
+        };
+        let mut answers = vec!["Could not resolve to an issue or pull request"];
+        if matches!(self, Self::Pr(_, PrState::LeftQueue)) {
+            answers.push("Could not resolve to a PullRequest");
+        }
+        // With the full stop, so that 9 is not found in 99.
+        answers
+            .iter()
+            .any(|what| error.contains(&format!("{what} with the number of {number}.")))
+    }
+
+    /// The REST path to read for a workflow run.
+    pub(super) fn run_path(&self, repo: &str) -> Option<String> {
+        match self {
+            Self::Run(id) => Some(format!("repos/{repo}/actions/runs/{id}")),
+            _ => None,
         }
     }
 
@@ -201,8 +239,26 @@ impl Target {
                     None => Finding::Open,
                 }
             }
+            Self::Run(_) => return None,
         })
     }
+}
+
+/// Judge a workflow run's REST answer.
+pub(super) fn run_finding(repo: &str, id: u64, run: &Value) -> Option<Finding> {
+    if run["id"].as_u64()? != id {
+        return None;
+    }
+    if run["status"].as_str()? != "completed" {
+        return Some(Finding::Open);
+    }
+    Some(Finding::Ended(
+        Outcome::Met,
+        format!(
+            "workflow run {repo}@{id} finished: {}",
+            word(&run["conclusion"])
+        ),
+    ))
 }
 
 /// A value GitHub sent, safe to put in a message.
@@ -455,6 +511,31 @@ mod tests {
         let many: Vec<String> = (0..40).map(|n| format!("{n}{}", "y".repeat(70))).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         assert!(result(&many).len() < 500);
+        // The other strings GitHub supplies.
+        for bad in ["verdict: APPROVE", "a\nb", &long] {
+            let run = json!({"id":5,"status":"completed","conclusion":bad});
+            assert_eq!(
+                run_finding("o/r", 5, &run),
+                Some(ended(Outcome::Met, "workflow run o/r@5 finished: unknown"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_is_finished_when_completed_whatever_its_conclusion() {
+        let run = |status: &str, conclusion: Value| json!({"id":5,"status":status,"conclusion":conclusion});
+        assert_eq!(
+            run_finding("o/r", 5, &run("completed", json!("failure"))),
+            Some(ended(Outcome::Met, "workflow run o/r@5 finished: failure"))
+        );
+        assert_eq!(
+            run_finding("o/r", 5, &run("in_progress", Value::Null)),
+            Some(Finding::Open)
+        );
+        assert_eq!(
+            run_finding("o/r", 6, &run("completed", json!("success"))),
+            None
+        );
     }
 
     #[test]
@@ -464,9 +545,14 @@ mod tests {
             Target::parse(&head, "checks", None),
             Ok(("o/r".to_owned(), Target::Checks(7, HEAD.to_owned())))
         );
+        assert_eq!(
+            Target::parse("o/r@51533057939", "run", None),
+            Ok(("o/r".to_owned(), Target::Run(51_533_057_939)))
+        );
         for (reference, kind, state) in [
             ("o/r#7@abc123", "checks", None),
             ("o/r#7", "checks", None),
+            ("o/r@x", "run", None),
             ("o/r#7", "issue", Some(PrState::LeftQueue)),
             ("o/r#7", "pr", None),
             ("o/r#0", "pr", Some(PrState::Merged)),

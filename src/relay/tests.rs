@@ -3275,3 +3275,271 @@ fn waits_resolve_once_after_restart_and_page_overdue_dependencies() {
     assert!(messages[0].contains("Resume: Publish the release"));
     assert!(messages[1].contains("exceeded"));
 }
+
+/// A wait registry with one wait on `REPO#7` merging, and a way to run the
+/// daemon's check over it.
+struct WaitHost {
+    temp: tempfile::TempDir,
+    config: RelayConfig,
+    gh: FakeGitHub,
+    cmux: FakeCmux,
+}
+
+impl WaitHost {
+    fn new(cmux: FakeCmux) -> Self {
+        let host = Self {
+            temp: tempfile::tempdir().expect("temp"),
+            config: relay_config(),
+            gh: FakeGitHub::new(&[Pr::open(7)]),
+            cmux,
+        };
+        host.wait(7, super::waits::PrState::Merged);
+        host
+    }
+
+    fn wait(&self, number: u64, state: super::waits::PrState) {
+        let mut wait = super::waits::Wait::new(
+            &format!("{REPO}#{number}"),
+            "pr",
+            Some(state),
+            "surface:1".into(),
+            "Restart the WebAssembly lane".into(),
+            24,
+        )
+        .expect("wait");
+        wait.created = at(0);
+        self.register(wait);
+    }
+
+    fn register(&self, wait: super::waits::Wait) {
+        super::waits::register(self.temp.path(), wait).expect("registered");
+    }
+
+    fn merge(&self) {
+        self.gh.set(Pr {
+            state: "MERGED",
+            merged: true,
+            ..Pr::open(7)
+        });
+    }
+
+    fn pass(&self, minute: i64) -> super::waits::WatchReport {
+        let gh = |_: &str, args: &[String]| self.gh.run(args);
+        super::waits::watch_pass(&super::waits::WatchInput {
+            dir: self.temp.path(),
+            config: &self.config,
+            local_host: "m3",
+            runner: &self.cmux,
+            now: at(minute),
+            gh: &gh,
+        })
+    }
+
+    fn to(&self, surface: &str) -> Vec<String> {
+        self.texts()
+            .into_iter()
+            .filter(|(to, _)| to == surface)
+            .map(|(_, text)| text)
+            .collect()
+    }
+
+    fn texts(&self) -> Vec<(String, String)> {
+        self.cmux
+            .sends()
+            .into_iter()
+            .map(|(_, args, text)| {
+                let surface = args.iter().skip_while(|a| *a != "message").nth(1);
+                (
+                    surface.cloned().unwrap_or_default(),
+                    text.unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// The vellum#1378 case: held until a pull request merges, with no relay
+/// running. The daemon restarts the lane once, in shadow mode too.
+#[test]
+fn the_daemon_restarts_work_when_its_blocker_merges() {
+    let mut host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    host.config.mode = Mode::Shadow;
+    assert_eq!(host.pass(0).open, 1);
+    assert!(host.cmux.sends().is_empty());
+    host.merge();
+    let sent = host.pass(2);
+    assert_eq!((sent.open, sent.log.len()), (0, 1));
+    let texts = host.texts();
+    assert_eq!(texts.len(), 1);
+    assert_eq!(texts[0].0, "surface:1");
+    assert!(texts[0].1.contains("Resume: Restart the WebAssembly lane"));
+    let reads = host.gh.queries.borrow().to_owned();
+    // Sent: no second message and no more reads.
+    host.pass(4);
+    assert_eq!(host.texts().len(), 1);
+    assert_eq!(*host.gh.queries.borrow(), reads);
+}
+
+#[test]
+fn a_blocker_that_merged_before_the_wait_was_registered_fires_at_once() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    host.merge();
+    host.pass(0);
+    assert_eq!(host.texts().len(), 1);
+}
+
+#[test]
+fn a_blocker_closed_without_merging_asks_for_a_new_plan() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    host.gh.set(Pr {
+        state: "CLOSED",
+        ..Pr::open(7)
+    });
+    host.pass(0);
+    assert!(host.texts()[0].1.contains("impossible"));
+}
+
+/// GitHub fails a whole query that names a number that does not exist.
+#[test]
+fn a_mistyped_wait_does_not_hold_the_others() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    host.wait(999, super::waits::PrState::Merged);
+    host.wait(7, super::waits::PrState::Closed);
+    host.merge();
+    let reads = RefCell::new(Vec::new());
+    let gh = |_: &str, args: &[String]| {
+        if args.iter().any(|arg| arg.contains("number:999")) {
+            reads.borrow_mut().push("mistyped");
+            Err(
+                "gh: Could not resolve to an issue or pull request with the number of 999.\n"
+                    .to_owned(),
+            )
+        } else {
+            reads.borrow_mut().push("good");
+            host.gh.run(args)
+        }
+    };
+    let report = super::waits::watch_pass(&super::waits::WatchInput {
+        dir: host.temp.path(),
+        config: &host.config,
+        local_host: "m3",
+        runner: &host.cmux,
+        now: at(0),
+        gh: &gh,
+    });
+    assert_eq!(host.texts().len(), 2);
+    assert_eq!(report.errors.len(), 1);
+    assert!(report.errors[0].contains("wait-2"), "{:?}", report.errors);
+    assert_eq!(report.open, 1);
+    assert_eq!(
+        *reads.borrow(),
+        ["mistyped", "good"],
+        "not one read per wait"
+    );
+}
+
+/// An exhausted quota or a failing GitHub is asked less often, never more.
+#[test]
+fn a_refused_read_is_asked_once_and_then_backs_off() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    host.wait(8, super::waits::PrState::Merged);
+    host.merge();
+    let asked = RefCell::new(0);
+    let answer = RefCell::new(Err("gh: API rate limit exceeded (HTTP 403)".to_owned()));
+    let pass = |minute: i64| {
+        let gh = |_: &str, args: &[String]| {
+            *asked.borrow_mut() += 1;
+            answer.borrow().clone().and_then(|()| host.gh.run(args))
+        };
+        super::waits::watch_pass(&super::waits::WatchInput {
+            dir: host.temp.path(),
+            config: &host.config,
+            local_host: "m3",
+            runner: &host.cmux,
+            now: at(minute),
+            gh: &gh,
+        })
+    };
+    // Refused at 0, 2, 6, 14 and 30 minutes, then every 30.
+    for minute in (0..60).step_by(2) {
+        assert_eq!(pass(minute).errors.len(), 1, "{minute}");
+    }
+    assert_eq!(*asked.borrow(), 5);
+    *answer.borrow_mut() = Err("HTTP 502".to_owned());
+    pass(60);
+    assert_eq!(*asked.borrow(), 6);
+    *answer.borrow_mut() = Ok(());
+    assert!(pass(88).errors[0].contains("asked again at"));
+    let report = pass(90);
+    assert!(report.errors.is_empty() && report.paused.is_empty());
+    assert_eq!(host.texts().len(), 1);
+}
+
+#[test]
+fn the_heartbeat_says_whether_anything_checks_this_hosts_waits() {
+    let mut host = WaitHost::new(FakeCmux::default());
+    let dir = host.temp.path().to_owned();
+    assert!(super::waits::unwatched(&dir, at(0)).is_some());
+    host.pass(0);
+    assert_eq!(super::waits::unwatched(&dir, at(10)), None);
+    assert!(super::waits::unwatched(&dir, at(11)).is_some());
+    host.config.enabled = false;
+    host.pass(12);
+    assert!(
+        super::waits::unwatched(&dir, at(12))
+            .expect("off")
+            .contains("enabled = false")
+    );
+}
+
+/// Checks need two reads a minute apart; a run is one REST read.
+#[test]
+fn checks_and_runs_fire_from_the_daemon() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    let head = "a".repeat(40);
+    for (reference, kind) in [
+        (format!("{REPO}#7@{head}"), "checks"),
+        (format!("{REPO}@55"), "run"),
+    ] {
+        let wait = super::waits::Wait::new(
+            &reference,
+            kind,
+            None,
+            "surface:1".into(),
+            "Read the results".into(),
+            24,
+        )
+        .expect("wait");
+        host.register(wait);
+    }
+    let gh = |_: &str, args: &[String]| {
+        if args[1].ends_with("/actions/runs/55") {
+            return Ok(json!({"id":55,"status":"completed","conclusion":"failure"}).to_string());
+        }
+        Ok(json!({"data":{"repository":{
+            "waitItem7":{"__typename":"PullRequest","number":7,"state":"OPEN","merged":false,
+                         "headRefOid":head,"isDraft":false},
+            "waitChecks2":{"oid":head,"statusCheckRollup":{"contexts":{
+                "checkRunCountsByState":[{"state":"SUCCESS","count":3}],
+                "statusContextCountsByState":[],"nodes":[]}}}}}})
+        .to_string())
+    };
+    let pass = |minute: i64| {
+        super::waits::watch_pass(&super::waits::WatchInput {
+            dir: host.temp.path(),
+            config: &host.config,
+            local_host: "m3",
+            runner: &host.cmux,
+            now: at(minute),
+            gh: &gh,
+        })
+    };
+    pass(0);
+    let texts = host.to("surface:1");
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("finished: failure"));
+    pass(2);
+    let texts = host.to("surface:1");
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[1].contains("every check passed"));
+}

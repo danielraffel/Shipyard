@@ -278,6 +278,9 @@ pub fn run_blocking(config: DaemonRunConfig) -> Result<(), DaemonRunError> {
         mpsc::channel::<crate::metrics::import_schedule::ImportPass>();
     let mut metrics_import_in_flight = false;
     let mut next_metrics_import_at = Instant::now() + initial_metrics_import_delay();
+    let (wait_watch_tx, wait_watch_rx) = mpsc::channel::<crate::relay::waits::WatchReport>();
+    let mut wait_watch_in_flight = false;
+    let mut next_wait_watch_at = Instant::now() + WAIT_WATCH_INTERVAL;
     let mut previous_states = ship_state_map(&ship_dir);
     let mut next_ship_state_scan_at = Instant::now() + SHIP_STATE_SCAN_INTERVAL;
     let mut registration_sync = RegistrationSyncState::default();
@@ -338,6 +341,10 @@ pub fn run_blocking(config: DaemonRunConfig) -> Result<(), DaemonRunError> {
             metrics_import_in_flight = false;
             publish_metrics_import_pass(&server, &last_event_at, &pass);
         }
+        while let Ok(report) = wait_watch_rx.try_recv() {
+            wait_watch_in_flight = false;
+            publish_wait_watch_pass(&server, &last_event_at, &report);
+        }
         let now = Instant::now();
         let has_subscribers = server.subscriber_count() > 0;
         if should_start_reconcile(has_subscribers, reconcile_in_flight, now, next_reconcile_at) {
@@ -373,6 +380,15 @@ pub fn run_blocking(config: DaemonRunConfig) -> Result<(), DaemonRunError> {
                 config.state_dir.clone(),
                 repos.clone(),
                 metrics_import_tx.clone(),
+            );
+        }
+        if !wait_watch_in_flight && now >= next_wait_watch_at {
+            wait_watch_in_flight = true;
+            next_wait_watch_at = now + WAIT_WATCH_INTERVAL;
+            start_wait_watch_worker(
+                config.global_dir.clone(),
+                config.state_dir.clone(),
+                wait_watch_tx.clone(),
             );
         }
         // Note: we deliberately do NOT push `next_reconcile_at` forward while
@@ -754,6 +770,43 @@ fn publish_pr_watch_pass(
     server.broadcast_event(serde_json::json!({
         "kind": "pr_watch_pass",
         "payload": pass,
+    }));
+}
+
+/// Open waits (`shipyard wait-for`) are checked this often. A pass with no
+/// open wait reads nothing from GitHub.
+#[cfg(unix)]
+const WAIT_WATCH_INTERVAL: Duration = Duration::from_mins(2);
+
+#[cfg(unix)]
+fn start_wait_watch_worker(
+    global_dir: PathBuf,
+    state_dir: PathBuf,
+    sender: mpsc::Sender<crate::relay::waits::WatchReport>,
+) {
+    thread::spawn(move || {
+        let report = crate::relay::waits::daemon_pass(&global_dir, &state_dir, Utc::now());
+        let _ = sender.send(report);
+    });
+}
+
+/// Broadcast a pass that sent something or failed; a quiet one is only the
+/// heartbeat file.
+#[cfg(unix)]
+fn publish_wait_watch_pass(
+    server: &IpcServer,
+    last_event_at: &Arc<Mutex<Option<f64>>>,
+    report: &crate::relay::waits::WatchReport,
+) {
+    if report.log.is_empty() && report.errors.is_empty() {
+        return;
+    }
+    if let Ok(mut last_event_at) = last_event_at.lock() {
+        *last_event_at = Some(daemon_timestamp());
+    }
+    server.broadcast_event(serde_json::json!({
+        "kind": "wait_watch_pass",
+        "payload": report,
     }));
 }
 
