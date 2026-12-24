@@ -221,6 +221,21 @@ two never send the same wait together.
   read, the daemon leaves that repository alone for 2, 4, 8, 16 and then 30
   minutes. A number GitHub does not know on two checks ends its wait as impossible,
   and does not hold the others.
+
+What keeps a wake from being lost or repeated:
+
+- **It is stored first.** The result is stored before anything is sent. A daemon
+  restart, a crash or a failed send leaves it, and it is tried again after 2, 4,
+  8, 16 and then every 30 minutes. A crash between a send and its record can
+  repeat the message once.
+- **A dead session goes to the lead at once,** and only cmux's own "Surface not
+  found" from every socket means dead. A session that refuses three messages goes
+  to the lead too. When the surface cannot be looked up (ssh is down, cmux is
+  restarting, a socket is never there), the wait is tried for half an hour first.
+  In both cases the lead is told that the session may still be running.
+- With no lead an undelivered wait stays open.
+- **A deadline ends a wait.** After `--budget-hours` (24) the session is told to
+  recheck the condition and report to the lead.
 - **A wait nobody checks is refused.** `wait-for` fails when no daemon on this
   host has checked waits in the last 10 minutes (`<state_dir>/wait-watch.json`).
 - **Mode.** A registered wait asks for its message, so the daemon sends it in

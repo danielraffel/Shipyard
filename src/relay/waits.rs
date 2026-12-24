@@ -4,24 +4,34 @@
 //! `shipyard wait-for` records one in this host's `wait-registry.json`. Two
 //! readers check them: the relay, for the repositories it reads anyway, and
 //! the Shipyard daemon, for every open wait on its host ([`watch_pass`]).
+//!
+//! A wait ends once, as met, impossible or past its deadline. The result is
+//! stored before anything is sent, and the wait closes only when its session
+//! or its lead took the message: a crash or an unreachable session delays the
+//! message and never loses it.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::config::{Address, Mode, RelayConfig};
+use super::config::{Mode, RelayConfig};
 use super::pass::PassInput;
-use super::transport::{CmuxRunner, Routes, SendGuard, send_before};
+use super::transport::{CmuxRunner, Routes};
 use conditions::{Finding, Outcome};
 pub(crate) use conditions::{PrState, Target};
+use delivery::Delivery;
 
 mod conditions;
+mod delivery;
 
+/// What a session does when its deadline passes first.
+const FALLBACK: &str = "recheck the condition and report to the lead";
 /// A finding that may not last must still hold after this long.
 const SETTLE_SECS: i64 = 60;
 /// A watch heartbeat older than this means nothing checks this host's waits.
@@ -35,10 +45,15 @@ pub(crate) struct Wait {
     #[serde(default)]
     host: Option<String>,
     resume: String,
+    /// The deadline, in hours after `created`.
     budget_hours: u32,
     pub(crate) created: DateTime<Utc>,
+    /// Written for older binaries, which page an overdue wait by it.
     alerted: bool,
     closed: bool,
+    /// The cmux socket of the session that registered it, when it had one.
+    #[serde(default)]
+    socket: Option<String>,
     /// How it ended, what happened, and when that was first seen.
     #[serde(default)]
     result: Option<Outcome>,
@@ -49,6 +64,15 @@ pub(crate) struct Wait {
     /// When a finding that may not last was first seen.
     #[serde(default)]
     settling_since: Option<DateTime<Utc>>,
+    /// Failed sends since it ended.
+    #[serde(default)]
+    attempts: u32,
+    /// No sender may try before this: a lease while one is sending, a backoff
+    /// after a failure.
+    #[serde(default)]
+    not_before: Option<DateTime<Utc>>,
+    #[serde(default)]
+    last_error: Option<String>,
 }
 
 pub(crate) fn validate_surface(surface: &str) -> Result<(), String> {
@@ -87,11 +111,24 @@ impl Wait {
             created: Utc::now(),
             alerted: false,
             closed: false,
+            socket: None,
             result: None,
             detail: None,
             ended_at: None,
             settling_since: None,
+            attempts: 0,
+            not_before: None,
+            last_error: None,
         })
+    }
+
+    /// Address the session: its fleet host (this one by default) and the cmux
+    /// socket it runs under.
+    pub(crate) fn at(mut self, host: Option<String>, socket: Option<String>) -> Self {
+        // A socket path is only meaningful on the host that recorded it.
+        self.socket = socket.filter(|_| host.is_none());
+        self.host = host;
+        self
     }
 
     /// Whether only the relay can tell that it is met: nothing else reads the
@@ -100,28 +137,42 @@ impl Wait {
         matches!(self.target, Target::Pr(_, PrState::Actionable))
     }
 
-    /// Store what a read found. The first result stays.
-    fn note(&mut self, finding: &Finding, now: DateTime<Utc>) {
+    pub(crate) fn deadline(&self) -> DateTime<Utc> {
+        self.created + chrono::Duration::hours(i64::from(self.budget_hours))
+    }
+
+    /// Whether a sender may try it now.
+    fn due(&self, now: DateTime<Utc>) -> bool {
+        self.not_before.is_none_or(|at| at <= now)
+    }
+
+    /// Store what a read found. The first result stays; without one, a passed
+    /// deadline is the result.
+    fn note(&mut self, finding: Option<&Finding>, now: DateTime<Utc>) {
         if self.result.is_some() || self.closed {
             return;
         }
-        let (outcome, detail) = match finding {
-            Finding::Ended(outcome, detail) => (*outcome, detail),
-            Finding::Settling(outcome, detail) => {
+        match finding {
+            Some(Finding::Ended(outcome, detail)) => {
+                self.result = Some(*outcome);
+                self.detail = Some(detail.clone());
+                self.ended_at = Some(now);
+            }
+            Some(Finding::Settling(outcome, detail)) => {
                 let since = *self.settling_since.get_or_insert(now);
-                if now - since < chrono::Duration::seconds(SETTLE_SECS) {
-                    return;
+                if now - since >= chrono::Duration::seconds(SETTLE_SECS) {
+                    self.result = Some(*outcome);
+                    self.detail = Some(detail.clone());
+                    self.ended_at = Some(now);
                 }
-                (*outcome, detail)
             }
-            Finding::Open => {
-                self.settling_since = None;
-                return;
-            }
-        };
-        self.result = Some(outcome);
-        self.detail = Some(detail.clone());
-        self.ended_at = Some(now);
+            Some(Finding::Open) => self.settling_since = None,
+            None => {}
+        }
+        if self.result.is_none() && now >= self.deadline() {
+            self.result = Some(Outcome::Deadline);
+            self.ended_at = Some(now);
+        }
     }
 }
 
@@ -179,6 +230,15 @@ pub(crate) struct OpenWait {
     pub(crate) target: Target,
     pub(crate) surface: String,
     pub(crate) age_minutes: i64,
+    pub(crate) deadline: DateTime<Utc>,
+    /// How it ended, once it has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) result: Option<Outcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) detail: Option<String>,
+    pub(crate) attempts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last_error: Option<String>,
 }
 
 /// What the last [`watch_pass`] on this host did.
@@ -191,6 +251,8 @@ pub struct WatchReport {
     pub disabled: bool,
     /// Waits open after the pass.
     pub open: usize,
+    /// Ended waits whose message nobody took.
+    pub undelivered: Vec<String>,
     /// Failed reads and registry errors.
     pub errors: Vec<String>,
     /// Repositories GitHub refused to read, and when to ask again.
@@ -258,10 +320,15 @@ pub(crate) fn list(
         .filter(|(_, w)| !w.closed && surface.is_none_or(|s| s == w.surface))
         .map(|(id, w)| OpenWait {
             id: format!("wait-{id}"),
+            deadline: w.deadline(),
             repo: w.repo,
             target: w.target,
             surface: w.surface,
             age_minutes: (now - w.created).num_minutes().max(0),
+            result: w.result,
+            detail: w.detail,
+            attempts: w.attempts,
+            last_error: w.last_error,
         })
         .collect())
 }
@@ -297,6 +364,9 @@ pub(crate) fn reserve_stall(
     })
 }
 
+/// The deadline of a wait the stall sentinel records.
+const CHECK_WAIT_HOURS: u32 = 24;
+
 pub(crate) fn record_check_wait(
     dir: &Path,
     repo: &str,
@@ -329,20 +399,12 @@ pub(crate) fn record_check_wait(
                 .map_or(surface, |(_, value)| value)
                 .to_owned(),
             resume.to_owned(),
-            24,
+            CHECK_WAIT_HOURS,
         )?;
         wait.host = surface.rsplit_once('/').map(|(host, _)| host.to_owned());
         registry.waits.insert(id, wait);
         Ok(true)
     })
-}
-
-fn delivery_target(wait: &Wait, local_host: &str) -> Address {
-    Address {
-        host: wait.host.as_deref().unwrap_or(local_host).to_owned(),
-        surface: wait.surface.clone(),
-        socket: None,
-    }
 }
 
 #[derive(Default)]
@@ -397,30 +459,6 @@ impl Watch {
         self.findings.extend(found);
     }
 
-    /// Store what was observed. A result that could not be stored is not
-    /// sent: the next pass finds it again.
-    fn store(&mut self, input: &Delivery<'_>, log: &mut Vec<Value>) {
-        for (id, wait) in &mut self.waits {
-            let Some(finding) = self.findings.get(id) else {
-                continue;
-            };
-            let mut noted = wait.clone();
-            noted.note(finding, input.now);
-            if (noted.result, noted.settling_since) == (wait.result, wait.settling_since) {
-                continue;
-            }
-            let stored = edit(input.dir, |registry| {
-                let live = registry.waits.get_mut(id).ok_or("wait disappeared")?;
-                live.note(finding, input.now);
-                Ok(live.clone())
-            });
-            match stored {
-                Ok(stored) => *wait = stored,
-                Err(error) => log.push(json!({"kind":"wait_registry_error","error":error})),
-            }
-        }
-    }
-
     pub(super) fn deliver(
         self,
         input: &PassInput<'_>,
@@ -439,6 +477,7 @@ impl Watch {
                 runner: input.runner,
                 now: input.now,
                 budget: Duration::from_secs(5),
+                held: RefCell::default(),
             },
             repo,
             routes,
@@ -446,95 +485,36 @@ impl Watch {
         );
     }
 
-    /// Store what was observed, then send what ended.
+    /// Store what was observed and which deadlines passed, then send what
+    /// ended.
     fn deliver_with(
         mut self,
-        input: &Delivery<'_>,
+        delivery: &Delivery<'_>,
         repo: &str,
         routes: &mut Routes,
         log: &mut Vec<Value>,
     ) {
-        self.store(input, log);
-        let deadline = Instant::now() + input.budget;
-        let mut send =
-            |address: &Address, text: &str, before_send: &mut dyn FnMut() -> Result<(), String>| {
-                send_before(
-                    input.runner,
-                    input.config,
-                    input.local_host,
-                    address,
-                    text,
-                    routes,
-                    SendGuard {
-                        deadline: Some(deadline),
-                        before_send,
-                    },
-                )
-                .is_ok()
-            };
-        for (id, wait) in self.waits {
-            if Instant::now() >= deadline {
-                break;
+        let now = delivery.now;
+        for (id, wait) in &mut self.waits {
+            let finding = self.findings.get(id);
+            let mut noted = wait.clone();
+            noted.note(finding, now);
+            if (noted.result, noted.settling_since) == (wait.result, wait.settling_since) {
+                continue;
             }
-            if let Some(outcome) = wait.result {
-                let what = wait.detail.as_deref().unwrap_or("it ended");
-                let target = delivery_target(&wait, input.local_host);
-                let text = match outcome {
-                    Outcome::Met => {
-                        format!("Shipyard wait-{id} is met: {what}. Resume: {}", wait.resume)
-                    }
-                    Outcome::Impossible => {
-                        format!("Shipyard wait-{id} is impossible: {what}. Replan the dependency.")
-                    }
-                };
-                let mut reserved = false;
-                let delivered = send(&target, &text, &mut || {
-                    reserve(input.dir, id, true)?;
-                    reserved = true;
-                    Ok(())
-                });
-                if reserved {
-                    log.push(json!({"kind":"wait_result","id":id,"repo":repo,"outcome":outcome,"delivered":delivered}));
-                    continue;
-                }
-            }
-            if !wait.alerted
-                && (input.now - wait.created).num_hours() >= i64::from(wait.budget_hours)
-            {
-                if let Err(error) = reserve(input.dir, id, false) {
-                    log.push(json!({"kind":"wait_registry_error","error":error}));
-                    continue;
-                }
-                let delivered = input.config.fallbacks(repo).lead.is_some_and(|lead| {
-                    send(&lead, &format!("Shipyard wait-{id} for {repo} exceeded its {}h budget. Check the dependency and its resume plan.", wait.budget_hours), &mut || Ok(()))
-                });
-                log.push(json!({"kind":"wait_overdue","repo":repo,"id":id,"delivered":delivered}));
+            let stored = edit(delivery.dir, |registry| {
+                let live = registry.waits.get_mut(id).ok_or("wait disappeared")?;
+                live.note(finding, now);
+                Ok(live.clone())
+            });
+            match stored {
+                Ok(stored) => *wait = stored,
+                // Not stored, so not sent: the next pass finds it again.
+                Err(error) => log.push(json!({"kind":"wait_registry_error","error":error})),
             }
         }
+        delivery.run(repo, &self.waits, routes, log);
     }
-}
-
-/// How one pass sends.
-struct Delivery<'a> {
-    dir: &'a Path,
-    config: &'a RelayConfig,
-    local_host: &'a str,
-    runner: &'a dyn CmuxRunner,
-    now: DateTime<Utc>,
-    /// How long all of one repository's sends may take.
-    budget: Duration,
-}
-
-fn reserve(dir: &Path, id: u64, close: bool) -> Result<(), String> {
-    edit(dir, |registry| {
-        let wait = registry.waits.get_mut(&id).ok_or("wait disappeared")?;
-        if wait.closed || (!close && wait.alerted) {
-            return Err("wait event already reserved".to_owned());
-        }
-        wait.closed = close;
-        wait.alerted |= !close;
-        Ok(())
-    })
 }
 
 /// Runs `gh` for one repository.
@@ -621,6 +601,7 @@ fn watch_repos(input: &WatchInput<'_>, report: &mut WatchReport) {
                 runner: input.runner,
                 now: input.now,
                 budget: Duration::from_mins(1),
+                held: RefCell::default(),
             },
             &slug,
             &mut routes,
@@ -628,7 +609,12 @@ fn watch_repos(input: &WatchInput<'_>, report: &mut WatchReport) {
         );
     }
     match list(input.dir, None, input.now) {
-        Ok(open) => report.open = open.len(),
+        Ok(open) => {
+            report.open = open.len();
+            for wait in open.into_iter().filter(|wait| wait.result.is_some()) {
+                report.undelivered.push(wait.id);
+            }
+        }
         Err(error) => report.errors.push(format!("wait registry: {error}")),
     }
 }
@@ -793,16 +779,16 @@ fn checks_must_stay_finished_for_a_minute() {
     let start = wait.created;
     let at = |secs: i64| start + chrono::Duration::seconds(secs);
     let done = Finding::Settling(Outcome::Met, "every check passed".to_owned());
-    wait.note(&done, at(0));
-    wait.note(&Finding::Open, at(30));
-    wait.note(&done, at(40));
-    wait.note(&done, at(99));
+    wait.note(Some(&done), at(0));
+    wait.note(Some(&Finding::Open), at(30));
+    wait.note(Some(&done), at(40));
+    wait.note(Some(&done), at(99));
     assert_eq!(wait.result, None, "a new check started meanwhile");
-    wait.note(&done, at(100));
+    wait.note(Some(&done), at(100));
     assert_eq!(wait.result, Some(Outcome::Met));
     // The first result stays.
     wait.note(
-        &Finding::Ended(Outcome::Impossible, "closed".to_owned()),
+        Some(&Finding::Ended(Outcome::Impossible, "closed".to_owned())),
         at(200),
     );
     assert_eq!(wait.detail.as_deref(), Some("every check passed"));
@@ -840,9 +826,10 @@ fn check_wait_deduplication_normalizes_repository_case() {
     );
 }
 
+#[cfg(test)]
 #[test]
 fn recorded_wait_delivery_targets_the_recorded_host() {
-    let wait = Wait::new(
+    let mut wait = Wait::new(
         "Generous-Corp/pulp#2526",
         "pr",
         Some(PrState::Actionable),
@@ -851,9 +838,8 @@ fn recorded_wait_delivery_targets_the_recorded_host() {
         24,
     )
     .expect("wait");
-    let mut wait = wait;
     wait.host = Some("m5".to_owned());
-    let target = delivery_target(&wait, "m3");
+    let target = delivery::owner_address(&wait, "m3");
     assert_eq!(target.host, "m5");
     assert_eq!(target.surface, "S1");
 }

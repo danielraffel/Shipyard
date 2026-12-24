@@ -417,6 +417,9 @@ pub(crate) fn send(
     )
 }
 
+/// In the error for a message cmux ran and did not take.
+pub(crate) const REFUSED: &str = "agent message failed";
+
 pub(crate) const SEND_NOT_LAUNCHED: &str = "cmux message command could not start";
 
 /// Returned only when the deadline prevents launching the send.
@@ -567,7 +570,7 @@ pub(crate) fn send_before(
         routes.remove(&route_key(&resolved));
         let tail = tail(&result.output);
         Err(format!(
-            "{}/{}: agent message failed: {tail}",
+            "{}/{}: {REFUSED}: {tail}",
             address.host, address.surface
         ))
     }

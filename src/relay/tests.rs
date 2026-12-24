@@ -3264,7 +3264,7 @@ fn waits_resolve_once_after_restart_and_page_overdue_dependencies() {
     h.pass(61, Mode::Send);
     assert_eq!(*h.gh.queries.borrow(), 4);
     let open = waits::list(&dir, Some("surface:1"), at(61)).unwrap();
-    assert_eq!(open.len(), 1);
+    assert!(open.is_empty(), "both were sent");
     let messages: Vec<_> = h
         .cmux
         .sends()
@@ -3273,7 +3273,7 @@ fn waits_resolve_once_after_restart_and_page_overdue_dependencies() {
         .collect();
     assert_eq!(messages.len(), 2);
     assert!(messages[0].contains("Resume: Publish the release"));
-    assert!(messages[1].contains("exceeded"));
+    assert!(messages[1].contains("reached its deadline"));
 }
 
 /// A wait registry with one wait on `REPO#7` merging, and a way to run the
@@ -3304,7 +3304,7 @@ impl WaitHost {
             Some(state),
             "surface:1".into(),
             "Restart the WebAssembly lane".into(),
-            24,
+            4,
         )
         .expect("wait");
         wait.created = at(0);
@@ -3313,6 +3313,13 @@ impl WaitHost {
 
     fn register(&self, wait: super::waits::Wait) {
         super::waits::register(self.temp.path(), wait).expect("registered");
+    }
+
+    /// Make `surface:2` the lead.
+    fn with_lead(mut self) -> Self {
+        self.config.repo.entry(REPO.to_owned()).or_default().lead =
+            Some(address("m3", "surface:2"));
+        self
     }
 
     fn merge(&self) {
@@ -3324,23 +3331,19 @@ impl WaitHost {
     }
 
     fn pass(&self, minute: i64) -> super::waits::WatchReport {
+        self.pass_with(minute, &self.cmux)
+    }
+
+    fn pass_with(&self, minute: i64, runner: &dyn CmuxRunner) -> super::waits::WatchReport {
         let gh = |_: &str, args: &[String]| self.gh.run(args);
         super::waits::watch_pass(&super::waits::WatchInput {
             dir: self.temp.path(),
             config: &self.config,
             local_host: "m3",
-            runner: &self.cmux,
+            runner,
             now: at(minute),
             gh: &gh,
         })
-    }
-
-    fn to(&self, surface: &str) -> Vec<String> {
-        self.texts()
-            .into_iter()
-            .filter(|(to, _)| to == surface)
-            .map(|(_, text)| text)
-            .collect()
     }
 
     fn texts(&self) -> Vec<(String, String)> {
@@ -3355,6 +3358,10 @@ impl WaitHost {
                 )
             })
             .collect()
+    }
+
+    fn open(&self) -> Vec<super::waits::OpenWait> {
+        super::waits::list(self.temp.path(), None, at(0)).expect("list")
     }
 }
 
@@ -3397,6 +3404,176 @@ fn a_blocker_closed_without_merging_asks_for_a_new_plan() {
     });
     host.pass(0);
     assert!(host.texts()[0].1.contains("impossible"));
+}
+
+/// The condition is met and the sender dies before anything is sent: the
+/// next daemon still sends it, without asking GitHub again.
+#[test]
+fn a_ready_wait_survives_a_failed_send_and_is_delivered_later() {
+    let mut host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    host.cmux.refuse_send = true;
+    host.merge();
+    let report = host.pass(0);
+    assert_eq!(report.undelivered, ["wait-1"]);
+    let open = host.open();
+    assert!(open[0].result.is_some() && open[0].attempts == 1);
+    assert!(open[0].last_error.is_some());
+    let reads = *host.gh.queries.borrow();
+    host.cmux.refuse_send = false;
+    let tried = host.cmux.sends().len();
+    // Backing off.
+    host.pass(1);
+    assert_eq!(host.cmux.sends().len(), tried);
+    host.pass(3);
+    assert_eq!(host.cmux.sends().len(), tried + 1);
+    assert!(host.open().is_empty());
+    assert_eq!(*host.gh.queries.borrow(), reads);
+}
+
+/// A sender that died while sending holds the wait for two minutes, then
+/// another one takes over.
+#[test]
+fn a_wait_another_reader_is_sending_is_left_alone_until_its_lease_ends() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    host.merge();
+    let path = host.temp.path().join("wait-registry.json");
+    let mut registry: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+    registry["waits"]["1"]["result"] = json!("met");
+    registry["waits"]["1"]["not_before"] = json!(at(2).to_rfc3339());
+    std::fs::write(&path, registry.to_string()).expect("write");
+    host.pass(1);
+    assert!(host.cmux.sends().is_empty());
+    host.pass(2);
+    assert_eq!(host.texts().len(), 1);
+}
+
+#[test]
+fn a_dead_session_goes_to_the_lead_once() {
+    let mut host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:2")]));
+    host.config.repo.entry(REPO.to_owned()).or_default().lead = Some(address("m3", "surface:2"));
+    host.merge();
+    for minute in [0, 10, 60] {
+        host.pass(minute);
+    }
+    let texts = host.texts();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert_eq!(texts[0].0, "surface:2");
+    assert!(texts[0].1.contains("Restart the WebAssembly lane"));
+    assert!(
+        texts[0]
+            .1
+            .contains("waits of m3/surface:1: Its session is gone: restart that work.")
+    );
+}
+
+/// The session's surface exists and refuses every message: after three tries
+/// the lead gets it, once.
+#[test]
+fn a_session_that_keeps_refusing_goes_to_the_lead() {
+    let mut host = WaitHost::new(FakeCmux::with(&[
+        ("m3", "", "surface:1"),
+        ("m3", "", "surface:2"),
+    ]));
+    host.config.repo.entry(REPO.to_owned()).or_default().lead = Some(address("m3", "surface:2"));
+    host.cmux.reject_surface = Some("surface:1".to_owned());
+    host.merge();
+    for minute in [0, 2, 6, 60] {
+        host.pass(minute);
+    }
+    let to_lead: Vec<_> = host
+        .texts()
+        .into_iter()
+        .filter(|(surface, _)| surface == "surface:2")
+        .collect();
+    assert_eq!(to_lead.len(), 1, "{to_lead:?}");
+    assert!(to_lead[0].1.contains("may still be running"), "{to_lead:?}");
+    assert_eq!(host.texts().len(), 4, "three refusals, then the lead");
+    assert!(host.open().is_empty());
+}
+
+/// A cmux that cannot answer, as when ssh is down or cmux restarts.
+struct NoAnswer;
+
+impl CmuxRunner for NoAnswer {
+    fn run(
+        &self,
+        _route: &HostRoute,
+        _args: &[String],
+        _stdin: Option<&str>,
+        _deadline: Option<std::time::Instant>,
+    ) -> CmuxResult {
+        CmuxResult {
+            ok: false,
+            deadline_before_launch: false,
+            failed_before_launch: false,
+            output: "ssh: connect to host m5 port 22: Operation timed out".to_owned(),
+        }
+    }
+}
+
+/// `surface:1` cannot be looked up; every other surface is `cmux`'s.
+struct Unanswered<'a>(&'a FakeCmux);
+
+impl CmuxRunner for Unanswered<'_> {
+    fn run(
+        &self,
+        route: &HostRoute,
+        args: &[String],
+        stdin: Option<&str>,
+        deadline: Option<std::time::Instant>,
+    ) -> CmuxResult {
+        if args.contains(&"surface:1".to_owned()) {
+            NoAnswer.run(route, args, stdin, deadline)
+        } else {
+            self.0.run(route, args, stdin, deadline)
+        }
+    }
+}
+
+/// A host that is down says nothing about the session on it: it is tried
+/// again, and told once the host is back.
+#[test]
+fn a_session_that_cannot_be_looked_up_is_not_taken_for_dead() {
+    let host = WaitHost::new(FakeCmux::with(&[
+        ("m3", "", "surface:1"),
+        ("m3", "", "surface:2"),
+    ]))
+    .with_lead();
+    host.merge();
+    for minute in [0, 2, 6, 14] {
+        host.pass_with(minute, &Unanswered(&host.cmux));
+    }
+    assert!(host.texts().is_empty(), "{:?}", host.texts());
+    assert_eq!(host.open()[0].attempts, 4);
+    host.pass(30);
+    assert_eq!(host.to("surface:1").len(), 1);
+    assert!(host.to("surface:2").is_empty());
+}
+
+/// A socket that is never there does not keep a wait open for ever: the lead
+/// hears of it once, half an hour later, and is not told to redo the work.
+#[test]
+fn a_session_that_stays_out_of_reach_goes_to_the_lead_once() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:2")])).with_lead();
+    host.merge();
+    for minute in (0..240).step_by(2) {
+        host.pass_with(minute, &Unanswered(&host.cmux));
+        assert_eq!(host.texts().len(), usize::from(minute >= 30), "{minute}");
+    }
+    let told = host.to("surface:2");
+    assert!(told[0].contains("may still be running"), "{told:?}");
+    assert!(!told[0].contains("restart that work. "), "{told:?}");
+    assert!(host.open().is_empty());
+}
+
+#[test]
+fn with_no_lead_a_dead_sessions_wait_stays_listed() {
+    let host = WaitHost::new(FakeCmux::default());
+    host.merge();
+    let report = host.pass(0);
+    assert_eq!(report.undelivered, ["wait-1"]);
+    assert!(host.open()[0].last_error.is_some());
 }
 
 /// GitHub fails a whole query that names a number that does not exist.
@@ -3501,6 +3678,119 @@ fn the_heartbeat_says_whether_anything_checks_this_hosts_waits() {
     );
 }
 
+#[test]
+fn a_registry_written_before_the_delivery_fields_loads() {
+    let temp = tempfile::tempdir().expect("temp");
+    std::fs::write(
+        temp.path().join("wait-registry.json"),
+        json!({"next": 1, "agents": {}, "waits": {"1": {"repo": "o/r",
+            "target": {"pr": [7, "merged"]}, "surface": "surface:1", "resume": "go",
+            "budget_hours": 24, "created": at(0), "alerted": false, "closed": false}}})
+        .to_string(),
+    )
+    .expect("write");
+    let open = super::waits::list(temp.path(), None, at(1)).expect("loads");
+    assert_eq!(open.len(), 1);
+    assert!(open[0].result.is_none());
+    assert_eq!(open[0].deadline, at(24 * 60));
+}
+
+/// Dies like a killed daemon: at the first cmux call, or once the message is
+/// out and nothing has recorded it.
+struct DyingCmux<'a> {
+    cmux: &'a FakeCmux,
+    after_message: bool,
+}
+
+impl CmuxRunner for DyingCmux<'_> {
+    fn run(
+        &self,
+        route: &HostRoute,
+        args: &[String],
+        stdin: Option<&str>,
+        deadline: Option<std::time::Instant>,
+    ) -> CmuxResult {
+        assert!(self.after_message, "daemon killed");
+        let result = self.cmux.run(route, args, stdin, deadline);
+        assert!(!args.contains(&"message".to_owned()), "daemon killed");
+        result
+    }
+
+    fn run_role_resolver(
+        &self,
+        route: &HostRoute,
+        command: &str,
+        role: &str,
+        deadline: Option<std::time::Instant>,
+    ) -> CmuxResult {
+        self.cmux.run_role_resolver(route, command, role, deadline)
+    }
+}
+
+impl WaitHost {
+    /// A pass whose daemon is killed before or after the message goes out.
+    fn killed_pass(&self, minute: i64, after_message: bool) {
+        let gh = |_: &str, args: &[String]| self.gh.run(args);
+        let runner = DyingCmux {
+            cmux: &self.cmux,
+            after_message,
+        };
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::waits::watch_pass(&super::waits::WatchInput {
+                dir: self.temp.path(),
+                config: &self.config,
+                local_host: "m3",
+                runner: &runner,
+                now: at(minute),
+                gh: &gh,
+            })
+        }));
+        assert!(died.is_err(), "the pass was killed");
+    }
+
+    fn to(&self, surface: &str) -> Vec<String> {
+        self.texts()
+            .into_iter()
+            .filter(|(to, _)| to == surface)
+            .map(|(_, text)| text)
+            .collect()
+    }
+}
+
+#[test]
+fn a_daemon_killed_between_the_condition_and_the_wake_delivers_after_restart() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")])).with_lead();
+    host.merge();
+    host.killed_pass(0, false);
+    assert!(host.texts().is_empty());
+    assert!(host.open()[0].result.is_some(), "stored before sending");
+    let reads = *host.gh.queries.borrow();
+    host.pass(2);
+    assert_eq!(host.to("surface:1").len(), 1);
+    assert_eq!(*host.gh.queries.borrow(), reads, "not asked again");
+}
+
+#[test]
+fn a_deadline_sends_the_fallback_once_and_a_later_merge_changes_nothing() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    host.pass(239);
+    assert!(host.texts().is_empty());
+    host.pass(240);
+    host.merge();
+    host.pass(242);
+    let texts = host.to("surface:1");
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("reached its deadline"));
+}
+
+#[test]
+fn a_condition_met_at_its_deadline_is_met() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    host.merge();
+    host.pass(240);
+    assert!(host.texts()[0].1.contains("is met"));
+}
+
 /// Checks need two reads a minute apart; a run is one REST read.
 #[test]
 fn checks_and_runs_fire_from_the_daemon() {
@@ -3516,7 +3806,7 @@ fn checks_and_runs_fire_from_the_daemon() {
             None,
             "surface:1".into(),
             "Read the results".into(),
-            24,
+            4,
         )
         .expect("wait");
         host.register(wait);
