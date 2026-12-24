@@ -43,8 +43,6 @@ class StewardTickArchiveTests(unittest.TestCase):
             # appending to summary.log after the tick exits and races the temp
             # dir cleanup ("Directory not empty"). Only the canary tests opt in.
             SHIPYARD_RELEASE_CANARY="off",
-            # Detached the same way: only its own test opts in.
-            SHIPYARD_KEPT_REPAIRS="off",
         )
         self.log_dir = self.home / "Library" / "Logs" / "shipyard-steward-tick"
         self.log_dir.mkdir(parents=True)
@@ -132,33 +130,6 @@ class StewardTickArchiveTests(unittest.TestCase):
             time.sleep(0.1)
         self.assertIn("acme/repo release-canary status=fail tag=v1.0.1", summary.read_text())
         self.assertIn("--repo acme/repo --daily --apply", (self.home / "canary-args").read_text())
-
-    def test_kept_repairs_are_retried_detached_and_only_by_a_binary_that_can(self):
-        shipyard = self.home / ".local" / "bin" / "shipyard"
-        body = (
-            "#!/bin/bash\n"
-            "if [ \"$1\" = --version ]; then echo 'shipyard 1.0'; exit 0; fi\n"
-            "if [ \"$1\" = claim ]; then\n"
-            "  [ -n \"$OLD_BINARY\" ] && exit 2\n"
-            "  [ \"$3\" = --help ] && exit 0\n"
-            "  echo \"$*\" > \"$HOME/claim-args\"\n"
-            "  echo 'kept-repair acme/repo#7 abc pushed'; echo 'kept-repairs kept=0 pushed=1'; exit 0\n"
-            "fi\n"
-            "printf '%s\\n' '{\"repos\":[]}'\n"
-        )
-        shipyard.write_text(body)
-        summary = self.log_dir / "summary.log"
-        for env in ({"SHIPYARD_KEPT_REPAIRS": "on", "OLD_BINARY": "1"}, {"SHIPYARD_KEPT_REPAIRS": "off"}):
-            self.assertEqual(self.run_tick(**env).returncode, 0)
-            time.sleep(1)
-            self.assertFalse((self.home / "claim-args").exists(), env)
-        self.assertEqual(self.run_tick(SHIPYARD_KEPT_REPAIRS="on").returncode, 0)
-        for _ in range(100):
-            if "kept-repairs kept=0 pushed=1" in summary.read_text():
-                break
-            time.sleep(0.1)
-        self.assertIn("kept-repair acme/repo#7 abc pushed", summary.read_text())
-        self.assertEqual((self.home / "claim-args").read_text(), "claim retry\n")
 
     def test_loss_report_gets_the_five_repos_a_sized_cap_and_keeps_its_stderr(self):
         fake = self.home / "fake_loss_report.py"

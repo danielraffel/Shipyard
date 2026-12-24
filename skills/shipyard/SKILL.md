@@ -1196,11 +1196,11 @@ pending commit after expiry so the next repairer can recover it.
 Before the lane's worktree goes away, keep the commit itself: `shipyard claim
 keep --pr <n> --base-head <PR head it started from> --blocker <push-check|
 needs-receipt|needs-host> --gate "<what passed or is missing>"`. Use
-`push-check` only when every gate and the receipt passed at that commit. The
-steward tick then pushes it (`shipyard claim retry`) if the pull request head has not
-moved and the repository has no pre-push hook. Check `shipyard claim kept --pr
+`push-check` only when every gate and the receipt passed at that commit.
+Check `shipyard claim kept --pr
 <n> --repo <r>` before you start a repair or ask an owner: exit 0 means a commit
-is kept, and `shipyard claim resume --pr <n>` brings it into your worktree. See
+is kept, and `shipyard claim resume --pr <n>` brings it into your worktree.
+It ends once the PR contains it; `shipyard claim drop --pr <n>` ends it by hand. See
 `docs/claim-fence.md`, "Keeping a repair that cannot be pushed".
 
 `repair-claim-released: <owner>` ends a claim (a bare one ends all). An

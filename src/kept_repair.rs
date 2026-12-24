@@ -3,29 +3,32 @@
 //!
 //! `shipyard claim keep` writes a git bundle and a record under
 //! `<state-dir>/kept-repairs/<owner>~<name>/<pr>/`, then announces the commit
-//! on the pull request. `shipyard claim retry` runs from the steward tick and
-//! pushes a kept commit once every check it needs can be read. It pushes only
-//! when all of these hold:
+//! on the pull request. The next repair lane brings it into its worktree with
+//! `shipyard claim resume`. The record ends when the pull request carries the
+//! commit, merges or stays closed, or when someone runs `shipyard claim drop`.
 //!
-//! * the pull request is open and its live head is still the head the repair
-//!   started from, so the push is a plain fast-forward. A moved head is never
-//!   pushed to: the commit has to be merged and tested again by a repair lane
-//!   (`shipyard claim resume`);
+//! `shipyard claim retry` pushes a kept commit from this host when all of these
+//! hold, and otherwise keeps it and backs off:
+//!
+//! * the pull request is open, is not a draft, and its live head is still the
+//!   head the repair started from, so the push is a plain fast-forward. A moved
+//!   head is never pushed to: a repair lane has to merge and test again;
 //! * the lane recorded that its gates and its review receipt had passed
-//!   ([`Blocker::PushCheck`]), and the repository tracks no pre-push hook,
-//!   which a push from here would not run;
+//!   ([`Blocker::PushCheck`]), the branch is in this repository, and the
+//!   repository tracks no pre-push hook, which a push from here would not run;
+//! * the live head is not approved, or a required check on it is red;
 //! * no other session holds a live claim and no hold label is set
 //!   ([`crate::claim_fence::check_push`], judged as a repair lane, so an
-//!   unreadable answer refuses);
-//! * the live head is not approved, or a required check on it is red.
+//!   unreadable answer refuses).
 //!
-//! A read that fails keeps the commit and backs off. Nothing here merges,
-//! arms or enqueues anything.
+//! It claims the pull request only after all of that, right before the push.
+//! Nothing here merges, arms or enqueues anything.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -36,13 +39,21 @@ use crate::claim_fence::{Fence, FenceEnv, FenceIo, Read, Write, check_push, clai
 /// the lane's own `repair-claim-released: repair-lane/<slot>` does not end it.
 pub(crate) const OWNER: &str = "repair-lane/kept";
 const SCHEMA: u32 = 1;
-/// How long an announced commit this host will push keeps other repairers off.
-const PUSH_CLAIM_HOURS: i64 = 2;
 /// How long a commit a repair lane has to resume keeps other repairers off:
 /// one tick. After it the steward tells the next repairer to recover it.
 const RESUME_CLAIM_MINUTES: i64 = 5;
-const READ_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the claim right before a push lasts: one git transfer.
+const PUSH_CLAIM_MINUTES: i64 = 10;
+/// The first retry waits one tick, the last ones an hour.
 const MAX_BACKOFF_MINUTES: i64 = 60;
+const PUSHED: &str = "this host pushed it";
+/// [`Record::announced`] once the push claim is posted.
+const CLAIMED: &str = "claimed";
+/// A closed pull request may reopen, so its commit is kept this much longer.
+const CLOSED_DAYS: i64 = 30;
+/// The most of `--gate` a comment quotes. The record has all of it.
+const QUOTED_GATE_CHARS: usize = 200;
+const READ_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// What stopped the lane from pushing.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -90,7 +101,8 @@ pub(crate) struct Record {
     pub(crate) has_push_hook: bool,
     pub(crate) bundle_sha256: String,
     pub(crate) kept_at: DateTime<Utc>,
-    /// What the last announcement said (`push`, `resume` or `moved:<head>`).
+    /// The last comment made for this record, saved before it is posted, so a
+    /// store that cannot be written never repeats one.
     #[serde(default)]
     pub(crate) announced: Option<String>,
     #[serde(default)]
@@ -102,47 +114,45 @@ pub(crate) struct Record {
 }
 
 impl Record {
-    /// Whether this host may push the commit itself.
-    fn pushable(&self) -> bool {
-        self.blocker == Blocker::PushCheck && !self.has_push_hook
+    /// The gate text as posted. It is someone's free text: it is quoted as one
+    /// short code span, so it cannot mention anyone, add markup or start a line
+    /// of its own.
+    fn quoted(&self) -> String {
+        self.gate
+            .chars()
+            .take(QUOTED_GATE_CHARS)
+            .map(|c| match c {
+                '`' | '<' | '>' => '\'',
+                ' '..='~' => c,
+                _ => '?',
+            })
+            .collect()
+    }
+
+    /// What still stands between the commit and the branch, as posted.
+    pub(crate) fn missing(&self) -> String {
+        let quoted = self.quoted();
+        match self.blocker {
+            Blocker::PushCheck if self.has_push_hook => {
+                format!(
+                    "a push from a worktree, whose pre-push hook has to run; passed: `{quoted}`"
+                )
+            }
+            Blocker::PushCheck => format!("only the push; passed: `{quoted}`"),
+            Blocker::NeedsReceipt | Blocker::NeedsHost => format!("`{quoted}`"),
+        }
     }
 
     /// The two owned lines, and what a reader can do about them.
-    fn announcement(&self, now: DateTime<Utc>, moved_to: Option<&str>) -> String {
-        let gate = &self.gate;
-        let pending = |until: DateTime<Utc>| {
-            format!(
-                "pending-head: {OWNER} {} until {} reason={} gate={gate}",
-                self.commit,
-                claim_time(until),
-                self.blocker.reason()
-            )
-        };
-        if self.pushable() && moved_to.is_none() {
-            let until = now + ChronoDuration::hours(PUSH_CLAIM_HOURS);
-            // The claim line is for readers that do not know pending heads.
-            return format!(
-                "repair-claim: {OWNER} until {}\n{}\n\nThis repair is committed and tested, and \
-                 a check before its push could not be read. The commit is kept on the fleet \
-                 host, which pushes it when the check answers. No owner action is needed.",
-                claim_time(until),
-                pending(until)
-            );
-        }
-        let why = moved_to.map_or_else(
-            || "It still needs the gate named above.".to_owned(),
-            |head| {
-                format!(
-                    "The pull request moved to {head} since, so it needs a merge and a new test \
-                     run."
-                )
-            },
-        );
+    fn announcement(&self, now: DateTime<Utc>) -> String {
         format!(
-            "repair-claim-released: {OWNER}\n{}\n\nThis repair is committed but not pushed. {why} \
-             The next repairer recovers it with `shipyard claim resume --repo {} --pr {}` in its \
-             worktree instead of starting again.",
-            pending(now + ChronoDuration::minutes(RESUME_CLAIM_MINUTES)),
+            "repair-claim-released: {OWNER}\npending-head: {OWNER} {} until {} reason={} gate={}\n\n\
+             This repair is committed but not pushed. The next repairer recovers it with \
+             `shipyard claim resume --repo {} --pr {}` in its worktree instead of starting again.",
+            self.commit,
+            claim_time(now + ChronoDuration::minutes(RESUME_CLAIM_MINUTES)),
+            self.blocker.reason(),
+            self.missing(),
             self.repo,
             self.pr
         )
@@ -155,6 +165,10 @@ pub(crate) struct Store {
 }
 
 impl Store {
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub(crate) fn new(state_dir: &Path) -> Self {
         Self {
             root: state_dir.join("kept-repairs"),
@@ -172,18 +186,32 @@ impl Store {
             .join(format!("{}.bundle", record.commit))
     }
 
-    pub(crate) fn lock_path(&self) -> PathBuf {
-        self.root.join(".lock")
-    }
-
-    pub(crate) fn root(&self) -> &Path {
-        &self.root
-    }
-
     pub(crate) fn save(&self, record: &Record) -> Result<(), String> {
         let path = self.bundle(record).with_extension("json");
         crate::durable_file::replace_json(&path, record, true)
             .map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    /// Held while a record is removed or retried.
+    pub(crate) fn lock(&self) -> Result<std::fs::File, String> {
+        std::fs::create_dir_all(&self.root)
+            .and_then(|()| std::fs::File::create(self.root.join(".lock")))
+            .and_then(|file| file.try_lock_exclusive().map(|()| file))
+            .map_err(|error| format!("{} is busy: {error}", self.root.display()))
+    }
+
+    /// The record goes first: a bundle without one is only disk space.
+    pub(crate) fn remove(&self, record: &Record) -> Result<(), String> {
+        let bundle = self.bundle(record);
+        for path in [bundle.with_extension("json"), bundle] {
+            match std::fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("{}: {error}", path.display()));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Every record, newest first. A record that does not parse is an error
@@ -221,35 +249,11 @@ impl Store {
         (records, errors)
     }
 
-    pub(crate) fn newest(&self, repo: &str, pr: u64) -> Option<Record> {
-        self.all()
-            .0
-            .into_iter()
-            .find(|record| record.repo.eq_ignore_ascii_case(repo) && record.pr == pr)
-    }
-
-    /// Drop `record` and every older one for its pull request. A commit kept
-    /// while this pass ran stays. Each record goes before its bundle, so a
-    /// crash leaves a bundle with no record, never a record with no bundle.
-    fn remove(&self, record: &Record) -> Result<(), String> {
-        for old in self.all().0.into_iter().filter(|old| {
-            old.repo.eq_ignore_ascii_case(&record.repo)
-                && old.pr == record.pr
-                && old.kept_at <= record.kept_at
-        }) {
-            let bundle = self.bundle(&old);
-            for file in [bundle.with_extension("json"), bundle] {
-                match std::fs::remove_file(&file) {
-                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(format!("{}: {error}", file.display()));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        // Not empty when a newer commit is kept there.
-        let _ = std::fs::remove_dir(self.pr_dir(&record.repo, record.pr));
-        Ok(())
+    /// The records of one pull request, newest first.
+    pub(crate) fn of(&self, repo: &str, pr: u64) -> Vec<Record> {
+        let mut records = self.all().0;
+        records.retain(|record| record.repo.eq_ignore_ascii_case(repo) && record.pr == pr);
+        records
     }
 }
 
@@ -276,8 +280,16 @@ pub(crate) trait Git {
     fn descends(&self, worktree: &Path, base: &str, commit: &str) -> Result<bool, String>;
     /// Whether `commit` tracks a pre-push hook.
     fn has_push_hook(&self, worktree: &Path, commit: &str) -> Result<bool, String>;
-    /// Push the bundled commit to `branch`, as a plain fast-forward.
-    fn push(&self, record: &Record, bundle: &Path, branch: &str) -> Result<(), String>;
+    /// A scratch repository that holds the bundled commit, checked to descend
+    /// from the live `branch`. Fails when the branch is not at the record's base.
+    fn prepare(
+        &self,
+        record: &Record,
+        bundle: &Path,
+        branch: &str,
+    ) -> Result<tempfile::TempDir, String>;
+    /// Fast-forward `branch` from the record's base to its commit.
+    fn push(&self, scratch: &Path, record: &Record, branch: &str) -> Result<(), String>;
 }
 
 /// What `keep` was asked to store.
@@ -338,6 +350,16 @@ pub(crate) fn keep(
         .map_err(|error| format!("{}: {error}", bundle.display()))?;
     let _ = std::fs::remove_file(&partial);
     store.save(&record)?;
+    // A resumed commit that was extended and kept again is inside this one.
+    if let Ok(_lock) = store.lock() {
+        for old in store.of(&record.repo, record.pr) {
+            if old.commit != record.commit
+                && git.descends(worktree, &old.commit, &record.commit) == Ok(true)
+            {
+                store.remove(&old)?;
+            }
+        }
+    }
     Ok(Some(record))
 }
 
@@ -346,26 +368,63 @@ pub(crate) fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-/// Post what the record's state means for other repairers, once per state.
-/// The commit is already on disk, so a failed post loses nothing: the next
-/// retry posts it.
+/// Post the kept commit for other repairers, once.
 pub(crate) fn announce(
     store: &Store,
     write: Write<'_>,
     record: &mut Record,
-    moved_to: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<(), String> {
-    let state = moved_to.map_or_else(
-        || if record.pushable() { "push" } else { "resume" }.to_owned(),
-        |head| format!("moved:{head}"),
-    );
-    if record.announced.as_deref() == Some(state.as_str()) {
+    let body = record.announcement(now);
+    post_once(store, write, record, "resume", &body)
+}
+
+/// Post `body` unless the record says it was, and save that before posting.
+fn post_once(
+    store: &Store,
+    write: Write<'_>,
+    record: &mut Record,
+    state: &str,
+    body: &str,
+) -> Result<(), String> {
+    if record.announced.as_deref() == Some(state) {
         return Ok(());
     }
-    comment(write, record, &record.announcement(now, moved_to))?;
-    record.announced = Some(state);
-    store.save(record)
+    let before = record.announced.replace(state.to_owned());
+    let posted = store
+        .save(record)
+        .and_then(|()| comment(write, record, body));
+    if posted.is_err() {
+        record.announced = before;
+        let _ = store.save(record);
+    }
+    posted
+}
+
+/// End a record: post `why` with the release of the kept claim, then remove
+/// the files. A failed post keeps them, so the release is tried again.
+pub(crate) fn finish(
+    store: &Store,
+    write: Write<'_>,
+    record: &mut Record,
+    why: &str,
+) -> Result<(), String> {
+    let repaired = if why == PUSHED {
+        format!(
+            "repaired: the kept repair commit is on the branch at {}\n",
+            record.commit
+        )
+    } else {
+        String::new()
+    };
+    let body = format!(
+        "{repaired}repair-claim-released: {OWNER}\n\nThe kept repair commit {} is no longer kept: {why}. \
+         Recorded when it was kept: `{}`",
+        record.commit,
+        record.quoted()
+    );
+    post_once(store, write, record, "finished", &body)?;
+    store.remove(record)
 }
 
 fn comment(write: Write<'_>, record: &Record, body: &str) -> Result<(), String> {
@@ -386,9 +445,9 @@ fn comment(write: Write<'_>, record: &Record, body: &str) -> Result<(), String> 
 pub(crate) enum Outcome {
     /// Not due yet.
     Waiting,
-    /// Pushed by this pass, and the pull request head reads as the commit.
+    /// Pushed by this host.
     Pushed,
-    /// The pull request already carries the commit, or it closed.
+    /// Nobody needs it any more.
     Finished(&'static str),
     /// Kept, for a repair lane to resume.
     Resume(String),
@@ -396,16 +455,7 @@ pub(crate) enum Outcome {
     Deferred(String),
 }
 
-struct Pull {
-    state: String,
-    head: String,
-    branch: String,
-    head_repo: String,
-    base: String,
-}
-
-/// One retry of `record`. Removes it only when the pull request carries the
-/// commit or has closed.
+/// One retry of `record`, under [`Store::lock`].
 pub(crate) fn retry(
     store: &Store,
     git: &dyn Git,
@@ -416,24 +466,31 @@ pub(crate) fn retry(
     if record.next_attempt_at.is_some_and(|at| io.now < at) {
         return Outcome::Waiting;
     }
-    let outcome = attempt(store, git, io, write, record).unwrap_or_else(Outcome::Deferred);
-    match &outcome {
-        Outcome::Pushed | Outcome::Finished(_) => {
-            if let Err(error) = store.remove(record) {
-                return Outcome::Deferred(format!("the kept files could not be removed: {error}"));
-            }
+    let mut outcome = attempt(store, git, io, write, record).unwrap_or_else(Outcome::Deferred);
+    let over = match &outcome {
+        Outcome::Pushed => Some(PUSHED),
+        Outcome::Finished(why) => Some(*why),
+        _ => None,
+    };
+    if let Some(why) = over
+        && let Err(error) = finish(store, write, record, why)
+    {
+        outcome = Outcome::Deferred(format!("{why}, but its record could not end: {error}"));
+    }
+    if let Outcome::Deferred(why) | Outcome::Resume(why) = &mut outcome {
+        // `keep` could not post it.
+        if record.announced.is_none()
+            && let Err(error) = announce(store, write, record, io.now)
+        {
+            *why = format!("{why}; not announced: {error}");
         }
-        Outcome::Deferred(why) | Outcome::Resume(why) => {
-            record.attempts = record.attempts.saturating_add(1);
-            let minutes =
-                (5_i64 << record.attempts.saturating_sub(1).min(5)).min(MAX_BACKOFF_MINUTES);
-            record.next_attempt_at = Some(io.now + ChronoDuration::minutes(minutes));
-            record.last_result = Some(why.clone());
-            if let Err(error) = store.save(record) {
-                return Outcome::Deferred(format!("{why}; the record could not be saved: {error}"));
-            }
+        record.attempts = record.attempts.saturating_add(1);
+        let minutes = (5_i64 << record.attempts.saturating_sub(1).min(5)).min(MAX_BACKOFF_MINUTES);
+        record.next_attempt_at = Some(io.now + ChronoDuration::minutes(minutes));
+        record.last_result = Some(why.clone());
+        if let Err(error) = store.save(record) {
+            *why = format!("{why}; the record could not be saved: {error}");
         }
-        Outcome::Waiting => {}
     }
     outcome
 }
@@ -446,82 +503,111 @@ fn attempt(
     record: &mut Record,
 ) -> Result<Outcome, String> {
     let pull = read_pull(io.read, &record.repo, record.pr)?;
-    if pull.state != "open" {
-        return Ok(Outcome::Finished("the pull request closed"));
+    if pull.head == record.commit && record.announced.as_deref() == Some(CLAIMED) {
+        // An earlier pass pushed it and could not say so.
+        return Ok(Outcome::Pushed);
     }
-    if pull.head == record.commit {
-        finish_comment(write, record)?;
-        return Ok(Outcome::Finished(
-            "the pull request head is the kept commit",
-        ));
+    if let Some(why) = over(io.read, record, &pull, io.now)? {
+        return Ok(Outcome::Finished(why));
+    }
+    if pull.closed_at.is_some() {
+        return Err("the pull request is closed; kept in case it reopens".to_owned());
     }
     if pull.head != record.base_head {
-        if contains(io.read, &record.repo, &record.commit, &pull.head)? {
-            finish_comment(write, record)?;
-            return Ok(Outcome::Finished(
-                "the pull request contains the kept commit",
-            ));
-        }
-        announce(store, write, record, Some(&pull.head), io.now)?;
         return Ok(Outcome::Resume(format!(
             "the pull request moved from {} to {}; merge and test again",
             record.base_head, pull.head
         )));
     }
-    announce(store, write, record, None, io.now)?;
-    if !record.pushable() {
-        return Ok(Outcome::Resume(if record.blocker == Blocker::PushCheck {
-            "the repository has a pre-push hook, which only a repair lane's worktree runs"
-                .to_owned()
-        } else {
-            format!("it still needs {}", record.gate)
-        }));
+    if record.blocker != Blocker::PushCheck || record.has_push_hook {
+        return Ok(Outcome::Resume(format!("it needs {}", record.missing())));
     }
     if !pull.head_repo.eq_ignore_ascii_case(&record.repo) {
         return Ok(Outcome::Resume(format!(
-            "the head branch is in {}, not {}",
+            "the head branch is in {:?}, not {}",
             pull.head_repo, record.repo
         )));
+    }
+    if pull.draft {
+        return Err("the pull request is a draft".to_owned());
     }
     if approved_and_green(io.read, &record.repo, &pull)? {
         return Err("the live head is approved with no red required check".to_owned());
     }
-    // Last, so that a claim or a hold posted during the reads above counts.
+    let scratch = git.prepare(record, &store.bundle(record), &pull.branch)?;
+    // Last, so that a claim or a hold posted during the work above counts.
+    check_fence(io, record, &pull.branch)?;
+    if read_pull(io.read, &record.repo, record.pr)? != pull {
+        return Err("the pull request changed during the checks".to_owned());
+    }
+    // One claim comment per record: a push that keeps failing stays quiet.
+    if record.announced.as_deref() != Some("push failed") {
+        let until = claim_time(io.now + ChronoDuration::minutes(PUSH_CLAIM_MINUTES));
+        let body = format!(
+            "repair-claim: {OWNER} until {until}\n\nEvery check passed; this host is pushing the \
+             kept repair commit {}.",
+            record.commit
+        );
+        post_once(store, write, record, CLAIMED, &body)?;
+    }
+    if let Err(error) = git.push(scratch.path(), record, &pull.branch) {
+        let body = record.announcement(io.now);
+        let released = post_once(store, write, record, "push failed", &body);
+        return Err(match released {
+            Ok(()) => error,
+            Err(why) => format!("{error}; claim not released: {why}"),
+        });
+    }
+    record.announced = Some(CLAIMED.to_owned());
+    Ok(Outcome::Pushed)
+}
+
+/// Whether the claim fence lets a repair lane push `branch` now.
+fn check_fence(io: &FenceIo<'_>, record: &Record, branch: &str) -> Result<(), String> {
+    // The fence has its own deadline, which the reads before it do not use up.
+    let start = (io.elapsed)();
+    let elapsed = || (io.elapsed)().saturating_sub(start);
+    // It allows a branch with no open pull request. Here there is one, so a
+    // list without it is not an answer.
+    let read = |repo: &str, args: &[String], timeout: Duration| {
+        let out = (io.read)(repo, args, timeout)?;
+        let listed = || out.lines().any(|line| line.trim() == record.pr.to_string());
+        if args.iter().any(|arg| arg.contains("/pulls?state=open")) && !listed() {
+            return Err(format!(
+                "#{} is not among the open pull requests",
+                record.pr
+            ));
+        }
+        Ok(out)
+    };
     let env = FenceEnv {
         owner: Some(OWNER.to_owned()),
         enabled: true,
         records: Vec::new(),
     };
-    let fence = check_push(io, &env, &record.repo, std::slice::from_ref(&pull.branch));
-    if !matches!(fence.fence, Fence::Allow) {
-        return Err(fence
-            .fence
+    let io = FenceIo {
+        read: &read,
+        sleep: io.sleep,
+        elapsed: &elapsed,
+        now: io.now,
+    };
+    match check_push(&io, &env, &record.repo, &[branch.to_owned()]).fence {
+        Fence::Allow => Ok(()),
+        other => Err(other
             .message()
-            .unwrap_or_else(|| "the claim fence did not answer".to_owned()));
+            .unwrap_or_else(|| "the claim fence did not answer".to_owned())),
     }
-    git.push(record, &store.bundle(record), &pull.branch)?;
-    let live = read_pull(io.read, &record.repo, record.pr)?;
-    if live.head != record.commit {
-        return Err(format!(
-            "pushed, but the pull request head still reads {}",
-            live.head
-        ));
-    }
-    finish_comment(write, record)?;
-    Ok(Outcome::Pushed)
 }
 
-/// Tell reviewers the repaired head is there and end the kept claim.
-fn finish_comment(write: Write<'_>, record: &Record) -> Result<(), String> {
-    comment(
-        write,
-        record,
-        &format!(
-            "repaired: the kept repair commit is on the branch at {}\n\
-             repair-claim-released: {OWNER}\n\nEvidence recorded when it was kept: {}",
-            record.commit, record.gate
-        ),
-    )
+#[derive(Eq, PartialEq)]
+pub(crate) struct Pull {
+    head: String,
+    branch: String,
+    head_repo: String,
+    base: String,
+    draft: bool,
+    merged: bool,
+    closed_at: Option<DateTime<Utc>>,
 }
 
 fn api(read: Read<'_>, repo: &str, path: String, extra: &[&str]) -> Result<String, String> {
@@ -530,31 +616,59 @@ fn api(read: Read<'_>, repo: &str, path: String, extra: &[&str]) -> Result<Strin
     read(repo, &args, READ_TIMEOUT)
 }
 
-fn parsed(raw: &str, what: &str) -> Result<Value, String> {
-    serde_json::from_str(raw).map_err(|error| format!("{what} was not JSON: {error}"))
-}
-
-fn text(value: &Value, pointer: &str, what: &str) -> Result<String, String> {
-    value
-        .pointer(pointer)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| format!("{what} has no {pointer}"))
-}
-
-fn read_pull(read: Read<'_>, repo: &str, pr: u64) -> Result<Pull, String> {
+pub(crate) fn read_pull(read: Read<'_>, repo: &str, pr: u64) -> Result<Pull, String> {
     let what = format!("{repo}#{pr}");
-    let value = parsed(
-        &api(read, repo, format!("repos/{repo}/pulls/{pr}"), &[])?,
-        &what,
-    )?;
+    let raw = api(read, repo, format!("repos/{repo}/pulls/{pr}"), &[])?;
+    let value: Value =
+        serde_json::from_str(&raw).map_err(|error| format!("{what} was not JSON: {error}"))?;
+    let text = |pointer: &str| {
+        value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{what} has no {pointer}"))
+    };
     Ok(Pull {
-        state: text(&value, "/state", &what)?,
-        head: text(&value, "/head/sha", &what)?.to_ascii_lowercase(),
-        branch: text(&value, "/head/ref", &what)?,
+        closed_at: match text("/state")?.as_str() {
+            "open" => None,
+            _ => Some(
+                text("/closed_at")?
+                    .parse()
+                    .map_err(|error| format!("{what} closed_at: {error}"))?,
+            ),
+        },
+        merged: value["merged"] == true,
+        head: text("/head/sha")?.to_ascii_lowercase(),
+        branch: text("/head/ref")?,
         // A deleted fork reads as null, which is not this repository.
-        head_repo: text(&value, "/head/repo/full_name", &what).unwrap_or_default(),
-        base: text(&value, "/base/ref", &what)?,
+        head_repo: text("/head/repo/full_name").unwrap_or_default(),
+        base: text("/base/ref")?,
+        draft: value["draft"] != false,
+    })
+}
+
+/// Why nobody needs `record` any more. `None` while someone does.
+pub(crate) fn over(
+    read: Read<'_>,
+    record: &Record,
+    pull: &Pull,
+    now: DateTime<Utc>,
+) -> Result<Option<&'static str>, String> {
+    Ok(if pull.head == record.commit {
+        Some("it is the head of the pull request")
+    } else if pull.merged {
+        Some("the pull request merged")
+    } else if pull
+        .closed_at
+        .is_some_and(|at| now - at > ChronoDuration::days(CLOSED_DAYS))
+    {
+        Some("the pull request stayed closed")
+    } else if pull.head != record.base_head
+        && contains(read, &record.repo, &record.commit, &pull.head)?
+    {
+        Some("the pull request contains it")
+    } else {
+        None
     })
 }
 
@@ -617,7 +731,7 @@ pub(crate) fn required_contexts(
 }
 
 /// A push voids an approval, so an approved head with no red required check is
-/// left to land. The kept commit waits, and goes when the pull request closes.
+/// left to land.
 fn approved_and_green(read: Read<'_>, repo: &str, pull: &Pull) -> Result<bool, String> {
     let required = required_contexts(read, repo, &pull.base)?;
     let head = &pull.head;

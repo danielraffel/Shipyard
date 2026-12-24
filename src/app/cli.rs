@@ -4407,7 +4407,8 @@ pub(super) enum ClaimCommand {
         gate: String,
     },
     /// List kept repairs as JSON. Exits 0 when one is kept, 1 when none is and
-    /// 2 when a record cannot be read, so escalation can check it first.
+    /// 2 when a record cannot be read, so escalation can check it first. Ends
+    /// the record of a commit the pull request already contains.
     Kept {
         /// Only this pull request.
         #[arg(long)]
@@ -4427,8 +4428,17 @@ pub(super) enum ClaimCommand {
     },
     /// Try every kept repair that is due. Pushes only a tested commit, as a
     /// plain fast-forward of the head it was made from, and keeps the rest.
-    /// The steward tick runs this.
     Retry,
+    /// Stop keeping a pull request's commits: post the release of
+    /// `repair-lane/kept` and delete the bundles.
+    Drop {
+        /// The pull request.
+        #[arg(long)]
+        pr: u64,
+        /// Exact OWNER/REPO. Defaults to the `origin` remote.
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+    },
     /// Release the claim this worktree posted: post `repair-claim-released:
     /// <owner>` and remove the worktree's record.
     Release {

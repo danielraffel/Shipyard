@@ -618,30 +618,6 @@ os.execv("/usr/bin/python3", ["python3", "-I", sys.argv[1], "--tick", "--log-dir
 ' "$drain_watch" "$log_dir" || true
 fi
 
-# Kept repairs (docs/claim-fence.md, "Keeping a repair that cannot be pushed"):
-# push committed, tested repairs whose last check before the push could not be
-# read, once it can. It pushes a pull request branch and never admits anything.
-# Detached like the others, bounded, under its own lock. An older binary has no
-# `claim retry` and is skipped. SHIPYARD_KEPT_REPAIRS=off turns it off.
-if [ "${SHIPYARD_KEPT_REPAIRS:-on}" != "off" ] && "$steward_bin" claim retry --help >/dev/null 2>&1; then
-  /usr/bin/python3 -c '
-import os, sys
-if os.fork():
-    sys.exit(0)
-os.setsid()
-if os.fork():
-    os._exit(0)
-fd = os.open(os.devnull, os.O_RDWR)
-for n in (0, 1, 2):
-    os.dup2(fd, n)
-os.execv("/bin/bash", ["bash", "-c", sys.argv[1], "kept-repairs"] + sys.argv[2:])
-' '
-  bin=$1 log=$2 stamp=$3
-  timeout 1800 "$bin" claim retry 2>>"$log/kept-repairs.err" \
-    | while IFS= read -r line; do echo "$stamp $line" >> "$log/summary.log"; done
-' "$steward_bin" "$log_dir" "$stamp" || true
-fi
-
 # Release notify (docs/release-watchdog.md): the release watchdog keeps every
 # blocked release in an open `release-blocked` issue; this messages the lead
 # sessions in tools/metrics/release-notify-targets.txt (or the host's
