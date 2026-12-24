@@ -416,24 +416,31 @@ shipyard claim keep --repo OWNER/REPO --pr 929 --base-head <PR head the repair s
 ```
 
 `keep` writes a git bundle and a record under `<state-dir>/kept-repairs/`, both
-synced to disk. It refuses a commit that does not descend from `--base-head`,
-and keeps nothing when `HEAD` is that head.
+synced to disk, and only then comments on the pull request. A failed comment
+does not lose the commit. It refuses a commit that does not descend from
+`--base-head`, and keeps nothing when `HEAD` is that head.
 
 `--blocker push-check` says every gate and the review receipt passed at this
 commit, and only a check before the push could not be read. `needs-receipt` and
 `needs-host` name a gate that is still missing.
 
+The comment names the owner `repair-lane/kept`, which no lane uses, so the
+release a lane or its runner posts after the pass does not end it. It holds a
+pending head for 5 minutes and no claim. It quotes at most 200 characters of
+`--gate`, as code; the record has the whole text.
+
 ```sh
 shipyard claim kept --repo OWNER/REPO --pr 929   # JSON; exit 0 kept, 1 nothing kept, 2 a record is unreadable
 shipyard claim resume --pr 929                   # in the new lane's worktree: fast-forward to the kept commit
-shipyard claim drop --pr 929                     # nobody wants it: delete the bundles
+shipyard claim drop --pr 929                     # nobody wants it: release repair-lane/kept, delete the bundles
 ```
 
 A record ends when `claim kept` finds that the pull request contains the commit,
-has merged, or has been closed for 30 days: it deletes the bundle and stops
-listing it. A pull request that GitHub cannot answer for still counts as kept. A
-commit that was rewritten before it was pushed is not recognised; use `claim
-drop`.
+has merged, or has been closed for 30 days: it posts `repair-claim-released:
+repair-lane/kept`, deletes the bundle and stops listing it. A pull request that
+GitHub cannot answer for still counts as kept. Keeping a commit that contains an
+earlier kept one replaces it. A commit that was rewritten before it was pushed
+is not recognised; use `claim drop`.
 
 What the runner that owns the lanes has to do:
 

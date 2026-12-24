@@ -4391,7 +4391,7 @@ pub(super) enum ClaimCommand {
         until: String,
     },
     /// Keep this worktree's committed repair on this host when it cannot be
-    /// pushed: store the commit durably.
+    /// pushed: store the commit durably, then announce it on the pull request.
     /// The next repair lane picks it up with `shipyard claim resume`.
     Keep {
         /// The pull request.
@@ -4433,7 +4433,8 @@ pub(super) enum ClaimCommand {
         #[arg(long, value_name = "OWNER/REPO")]
         repo: Option<String>,
     },
-    /// Stop keeping a pull request's commits: delete the bundles.
+    /// Stop keeping a pull request's commits: post the release of
+    /// `repair-lane/kept` and delete the bundles.
     Drop {
         /// The pull request.
         #[arg(long)]
