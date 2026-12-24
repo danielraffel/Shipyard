@@ -196,6 +196,30 @@ fn merged_condition_false_keeps_holding() {
 }
 
 #[test]
+fn closed_issue_is_revalidated_before_a_lift() {
+    let fake = Fake::held(vec![comment(1, 10, &marker("closed:o/r#5"))])
+        .target("o/r#5", TargetState::IssueOpen);
+    let plan = Plan {
+        marker: Marker {
+            condition: crate::structured_hold::Condition::Closed(
+                Target::parse("o/r#5").expect("target"),
+            ),
+            reason: "waits".to_owned(),
+            placer: "pulp-lead".to_owned(),
+        },
+        marker_comment: 1,
+        evidence: "o/r#5 was closed".to_owned(),
+        audited: false,
+    };
+    let result = revalidate_plan(&fake, HEAD, &plan);
+    assert!(
+        result.is_err(),
+        "an issue reopened after assessment must keep its hold"
+    );
+    assert!(fake.writes().is_empty());
+}
+
+#[test]
 fn head_changed_true_and_false() {
     let held = Fake::held(vec![comment(
         1,
@@ -634,7 +658,7 @@ fn the_hold_read_parses_and_binds_to_the_last_label_events() {
 fn the_target_read_counts_a_merge_into_the_default_branch_only() {
     let repository = |state: &str, merged: bool, base: &str| {
         json!({"defaultBranchRef": {"name": "main"},
-               "pullRequest": {"number": 5, "state": state, "merged": merged, "baseRefName": base}})
+               "pullRequest": {"__typename": "PullRequest", "number": 5, "state": state, "merged": merged, "baseRefName": base}})
     };
     assert_eq!(
         parse_target(&repository("MERGED", true, "main"), 5),
@@ -653,7 +677,36 @@ fn the_target_read_counts_a_merge_into_the_default_branch_only() {
         Ok(TargetState::Open)
     );
     assert!(parse_target(&repository("OPEN", false, "main"), 6).is_err());
+    let issue = |state: &str| {
+        json!({"defaultBranchRef": {"name": "main"},
+               "pullRequest": {"__typename": "Issue", "number": 5, "issueState": state,
+                                "closedBy": {"__typename": "Bot", "login": "shipyard-local[bot]"}}})
+    };
+    assert_eq!(
+        parse_target(&issue("CLOSED"), 5),
+        Ok(TargetState::IssueClosed)
+    );
+    assert_eq!(parse_target(&issue("OPEN"), 5), Ok(TargetState::IssueOpen));
     assert!(parse_target(&json!({"pullRequest": {"number": 5}}), 5).is_err());
+}
+
+#[test]
+fn target_parser_rejects_mixed_variants_and_untrusted_issue_closers() {
+    let mixed = json!({"defaultBranchRef": {"name": "main"},
+        "pullRequest": {"__typename": "Issue", "number": 5, "issueState": "CLOSED",
+                         "merged": true, "closedBy": {"__typename": "Bot", "login": "shipyard[bot]"}}});
+    assert!(parse_target(&mixed, 5).is_err());
+    let untrusted = json!({"pullRequest": {"__typename": "Issue", "number": 5,
+        "issueState": "CLOSED", "closedBy": {"__typename": "User", "login": "contributor"}}});
+    assert!(parse_target(&untrusted, 5).is_err());
+}
+
+#[test]
+fn closed_issue_does_not_require_default_branch() {
+    let issue = json!({"defaultBranchRef": null,
+        "pullRequest": {"__typename": "Issue", "number": 5, "issueState": "CLOSED",
+                         "closedBy": {"__typename": "Bot", "login": "shipyard-local[bot]"}}});
+    assert_eq!(parse_target(&issue, 5), Ok(TargetState::IssueClosed));
 }
 
 #[test]

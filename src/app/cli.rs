@@ -863,9 +863,11 @@ pub(super) enum Command {
     /// request merges into its default branch; `superseded-by:<owner/repo>#<n>`
     /// reports this pull request superseded once that one merges (report
     /// only: closing waits on the superseded-close policy);
+    /// `closed:<owner/repo>#<n>` lifts it once that issue is closed, for work
+    /// that has no pull request yet;
     /// `head-changed[:<sha>]` lifts it once the head is no longer <sha> (the
     /// live head when no SHA is given; a SHA that is not the live head is
-    /// refused). A closed target never counts, only a merged one.
+    /// refused). A pull request closed without merging never counts.
     ///
     /// The steward reads the marker on every pass. Under `[auto_merge]
     /// structured_holds = "shadow"` (the default) it only reports
@@ -878,7 +880,8 @@ pub(super) enum Command {
         #[arg(value_name = "OWNER/REPO#N")]
         target: String,
         /// What lifts the hold: `merged:<owner/repo>#<n>`,
-        /// `superseded-by:<owner/repo>#<n>` or `head-changed[:<sha>]`.
+        /// `superseded-by:<owner/repo>#<n>`, `closed:<owner/repo>#<n>` (an
+        /// issue) or `head-changed[:<sha>]`.
         #[arg(long, value_name = "COND")]
         until: String,
         /// Why the hold is placed (no `"` or line breaks, at most 300
