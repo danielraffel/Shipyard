@@ -199,6 +199,33 @@ when the relay saw it, and the pull request's state then. Shadow mode writes
 `shadow-state.json` and `shadow-deliveries.jsonl` instead, so a shadow day
 never marks anything delivered.
 
+## Waits: held until something happens
+
+`shipyard wait-for` records a dependency in this host's `wait-registry-v2.json` and
+names the session to wake. The Shipyard daemon on the same host checks every open
+wait each 2 minutes, with no relay needed: one GraphQL query per repository that
+has an open wait, one REST read per workflow run waited for, and none when there is
+no wait. The relay checks the waits of the repositories it reads as well, and the
+two never send the same wait together.
+
+- `--state left-queue` says whether the pull request merged, closed or was
+  ejected, with GitHub's reason.
+- `--checks` ends when no check on that head is running, on two reads at least a
+  minute apart, and names the failed ones. A pending review gate
+  (`relay.review_gates`) does not hold it.
+- `--run` ends when the run completes and gives its conclusion.
+- `--state actionable` on an open pull request needs the relay, which reads the
+  steward's verdict. The daemon ends it only once the pull request merges or
+  closes.
+- **When GitHub refuses.** After a rate limit, a server error or any other failed
+  read, the daemon leaves that repository alone for 2, 4, 8, 16 and then 30
+  minutes. A number GitHub does not know on two checks ends its wait as impossible,
+  and does not hold the others.
+- **A wait nobody checks is refused.** `wait-for` fails when no daemon on this
+  host has checked waits in the last 10 minutes (`<state_dir>/wait-watch.json`).
+- **Mode.** A registered wait asks for its message, so the daemon sends it in
+  shadow mode too. `relay.enabled = false` turns it off.
+
 ## `shipyard who --contact`
 
 ```
