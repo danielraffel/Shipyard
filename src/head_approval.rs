@@ -1597,7 +1597,7 @@ pub fn head_ejections(queue: &Value, head: &str) -> Vec<Ejection> {
                 evidence,
             )
         })
-        .filter(|(index, _)| !crate::pr_queue_state::removal_was_a_hold(nodes, *index))
+        .filter(|(_, node)| !crate::pr_queue_state::removal_was_a_hold(queue, node))
         .filter_map(|(_, node)| {
             // A removal without a readable reason is not proven a merge, so
             // it counts too.
