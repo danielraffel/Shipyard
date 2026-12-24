@@ -95,7 +95,7 @@ shipyard apply-derived --pr 123 --push       # write, commit "chore: apply CI's 
                                              # config: base branch [derived_files] paths / artifacts / drift_tests / carry_trailers
 
 # Hold a pull request until a condition, and let the steward lift it (see docs/structured-holds.md)
-shipyard hold OWNER/REPO#N --until merged:OWNER/REPO#M --reason "needs the base fix"   # label + marker comment
+shipyard hold OWNER/REPO#N --until merged:OWNER/REPO#M --reason "needs the base fix"   # label, disarm, dequeue and confirm, then a marker comment
 shipyard hold OWNER/REPO#N --until superseded-by:OWNER/REPO#M --reason "..."          # closed as superseded once #M merges
 shipyard hold OWNER/REPO#N --until head-changed --reason "wait for a new push"         # the current head is filled in
 shipyard hold ... --dry-run                  # read the pull request, print what would be done, write nothing
@@ -149,9 +149,10 @@ shipyard owner register [--pr 123 | --all] [--repo OWNER/REPO]
                                              #   as the PR's owner: state dir + PR-body marker; shipyard pr/ship do it
 shipyard owner release --pr 123 [--repo OWNER/REPO]
                                              # hand the PR to the repo's repair lane
-shipyard wait-for --pr OWNER/REPO#NUMBER --state merged|actionable|closed --resume TEXT --notify SURFACE [--budget-hours 24]
+shipyard wait-for --pr OWNER/REPO#NUMBER --state merged|actionable|closed|left-queue --resume TEXT --notify SURFACE [--budget-hours 24]
 shipyard wait-for --issue OWNER/REPO#NUMBER --state closed --resume TEXT --notify SURFACE [--budget-hours 24]
 shipyard wait-for --release OWNER/REPO@TAG --resume TEXT --notify SURFACE [--budget-hours 24]
+shipyard wait-for --checks OWNER/REPO#NUMBER@SHA --resume TEXT --notify SURFACE [--budget-hours 24]
 shipyard waits [--surface SURFACE]           # list this host's open waits and their age
 shipyard agent register --surface SURFACE --goal TEXT [--host FLEET_HOST]
                                              # register a stall sentinel target; --host selects a remote

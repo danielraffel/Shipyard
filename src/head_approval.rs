@@ -1563,6 +1563,10 @@ pub fn ejection_cause(reason: &str) -> &'static str {
 /// let a head that keeps failing in the queue be re-armed without a fresh
 /// review, while counting it costs at most one approval newer than the
 /// removal. When in doubt the gate refuses, never admits.
+///
+/// A `manual` removal while `shipyard:hold` was on the pull request
+/// ([`crate::pr_queue_state::removal_was_a_hold`]) is not an ejection: it says
+/// nothing against the head, which is readmitted once the hold is lifted.
 #[must_use]
 pub fn head_ejections(queue: &Value, head: &str) -> Vec<Ejection> {
     let nodes = queue
@@ -1593,6 +1597,7 @@ pub fn head_ejections(queue: &Value, head: &str) -> Vec<Ejection> {
                 evidence,
             )
         })
+        .filter(|(_, node)| !crate::pr_queue_state::removal_was_a_hold(queue, node))
         .filter_map(|(_, node)| {
             // A removal without a readable reason is not proven a merge, so
             // it counts too.

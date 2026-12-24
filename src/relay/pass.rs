@@ -355,7 +355,7 @@ fn run_repo(
         read.prs.extend(extra.prs);
     }
     let steward = (input.steward)(repo);
-    watch.observe(&read, &steward);
+    watch.observe(&read, &steward, &input.config.review_gates);
     let window = Duration::minutes(input.config.rate_limit_minutes);
     for (number, node) in &read.prs {
         let Some(tracked) = state.prs.get_mut(&key(repo, *number)) else {

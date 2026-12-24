@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -10,31 +10,17 @@ use serde_json::{Value, json};
 use super::config::{Address, Mode};
 use super::pass::PassInput;
 use super::transport::{Routes, SendGuard, send_before};
+use conditions::{Finding, Outcome};
+pub(crate) use conditions::{PrState, Target};
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum PrState {
-    Merged,
-    Actionable,
-    Closed,
-}
+mod conditions;
+pub(crate) mod registry_file;
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Target {
-    Pr(u32, PrState),
-    Issue(u32),
-    Release(String),
-}
+/// A head's checks must still all be finished this long after they first
+/// were: more can be created meanwhile.
+const SETTLE_SECS: i64 = 60;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Outcome {
-    Ready,
-    Impossible,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Wait {
     repo: String,
     target: Target,
@@ -46,6 +32,16 @@ pub(crate) struct Wait {
     pub(crate) created: DateTime<Utc>,
     alerted: bool,
     closed: bool,
+    /// How it ended, what happened, and when that was first seen.
+    #[serde(default)]
+    result: Option<Outcome>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    ended_at: Option<DateTime<Utc>>,
+    /// When every check on the head was first seen finished.
+    #[serde(default)]
+    settling_since: Option<DateTime<Utc>>,
 }
 
 pub(crate) fn validate_surface(surface: &str) -> Result<(), String> {
@@ -73,29 +69,9 @@ impl Wait {
         {
             return Err("resume must be a nonempty line without verdict text".to_owned());
         }
-        let (repo, key) = reference
-            .split_once(if kind == "release" { '@' } else { '#' })
-            .ok_or("expected OWNER/REPO#NUMBER or OWNER/REPO@TAG")?;
-        crate::gh::validate_repo_slug(repo).map_err(|error| error.to_string())?;
-        let number = || {
-            key.parse::<u32>()
-                .ok()
-                .filter(|n| (1..=2_147_483_647).contains(n))
-                .ok_or_else(|| "expected a positive GitHub number".to_owned())
-        };
-        let target = match (kind, state) {
-            ("pr", Some(state)) => Target::Pr(number()?, state),
-            ("issue", Some(PrState::Closed)) => Target::Issue(number()?),
-            ("release", None) if crate::owner_registry::safe_value(key) => {
-                Target::Release(key.to_owned())
-            }
-            _ => return Err(
-                "use --state with --pr, --state closed with --issue, or --release OWNER/REPO@TAG"
-                    .to_owned(),
-            ),
-        };
+        let (repo, target) = Target::parse(reference, kind, state)?;
         Ok(Self {
-            repo: repo.to_ascii_lowercase(),
+            repo,
             target,
             surface,
             host: None,
@@ -104,7 +80,35 @@ impl Wait {
             created: Utc::now(),
             alerted: false,
             closed: false,
+            result: None,
+            detail: None,
+            ended_at: None,
+            settling_since: None,
         })
+    }
+
+    /// Store what a read found. The first result stays.
+    fn note(&mut self, finding: &Finding, now: DateTime<Utc>) {
+        if self.result.is_some() || self.closed {
+            return;
+        }
+        let (outcome, detail) = match finding {
+            Finding::Ended(outcome, detail) => (*outcome, detail),
+            Finding::Settling(detail) => {
+                let since = *self.settling_since.get_or_insert(now);
+                if now - since < chrono::Duration::seconds(SETTLE_SECS) {
+                    return;
+                }
+                (Outcome::Met, detail)
+            }
+            Finding::Open => {
+                self.settling_since = None;
+                return;
+            }
+        };
+        self.result = Some(outcome);
+        self.detail = Some(detail.clone());
+        self.ended_at = Some(now);
     }
 }
 
@@ -116,11 +120,7 @@ struct Registry {
 }
 
 fn load(dir: &Path) -> Result<Registry, String> {
-    match std::fs::read(dir.join("wait-registry.json")) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Registry::default()),
-        Err(error) => Err(error.to_string()),
-    }
+    registry_file::read(dir)
 }
 
 fn edit<T>(
@@ -136,10 +136,10 @@ fn edit<T>(
         .map_err(|e| e.to_string())?;
     fs2::FileExt::lock_exclusive(&file).map_err(|e| e.to_string())?;
     let _lock = crate::file_lock::LockedFile::new(file);
+    registry_file::move_old(dir)?;
     let mut registry = load(dir)?;
     let output = change(&mut registry)?;
-    crate::durable_file::replace_json(&dir.join("wait-registry.json"), &registry, true)
-        .map_err(|e| e.to_string())?;
+    registry_file::write(dir, &registry)?;
     Ok(output)
 }
 
@@ -265,7 +265,7 @@ fn delivery_target(wait: &Wait, local_host: &str) -> Address {
 #[derive(Default)]
 pub(super) struct Watch {
     waits: BTreeMap<u64, Wait>,
-    outcomes: BTreeMap<u64, Outcome>,
+    findings: BTreeMap<u64, Finding>,
 }
 
 impl Watch {
@@ -276,43 +276,70 @@ impl Watch {
                 .into_iter()
                 .filter(|(_, wait)| !wait.closed && wait.repo.eq_ignore_ascii_case(repo))
                 .collect(),
-            outcomes: BTreeMap::new(),
+            findings: BTreeMap::new(),
         })
     }
 
+    /// The waits that still need an answer.
+    fn pending(&self) -> impl Iterator<Item = (u64, &Wait)> {
+        self.waits
+            .iter()
+            .filter(|(_, wait)| wait.result.is_none())
+            .map(|(&id, wait)| (id, wait))
+    }
+
     pub(super) fn fields(&self, live: &[u64]) -> String {
-        let mut fields = std::collections::BTreeSet::new();
-        for (id, wait) in &self.waits {
-            match &wait.target {
-                Target::Pr(number, _) if live.contains(&u64::from(*number)) => {}
-                Target::Pr(number, _) | Target::Issue(number) => {
-                    fields.insert(format!("waitItem{number}:issueOrPullRequest(number:{number}){{__typename ... on PullRequest{{number state merged headRefOid isDraft}} ... on Issue{{number state}}}}"));
-                }
-                Target::Release(tag) => {
-                    fields.insert(format!(
-                        "waitRelease{id}:release(tagName:{}){{tagName isDraft publishedAt}}",
-                        json!(tag)
-                    ));
-                }
-            }
-        }
-        fields.into_iter().collect::<Vec<_>>().join(" ")
+        self.pending()
+            .flat_map(|(id, wait)| wait.target.fields(id, live))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     pub(super) fn observe(
         &mut self,
         read: &super::RepoRead,
         actions: &BTreeMap<u64, super::StewardAction>,
+        gates: &BTreeSet<String>,
     ) {
-        for (&id, wait) in &self.waits {
-            if let Some(outcome) = observed(wait, id, read, actions) {
-                self.outcomes.insert(id, outcome);
+        let found: Vec<_> = self
+            .pending()
+            .filter_map(|(id, wait)| {
+                let action = |number: u64| actions.get(&number).cloned();
+                let finding = wait.target.observed(&wait.repo, id, read, action, gates)?;
+                Some((id, finding))
+            })
+            .collect();
+        self.findings.extend(found);
+    }
+
+    /// Store what was observed. A result that could not be stored is not
+    /// sent: the next pass finds it again.
+    fn store(&mut self, input: &PassInput<'_>, log: &mut Vec<Value>) {
+        for (id, wait) in &mut self.waits {
+            let Some(finding) = self.findings.get(id) else {
+                continue;
+            };
+            let mut noted = wait.clone();
+            noted.note(finding, input.now);
+            if (noted.result, noted.settling_since) == (wait.result, wait.settling_since) {
+                continue;
+            }
+            let stored = edit(input.state_dir, |registry| {
+                let live = registry.waits.get_mut(id).ok_or("wait disappeared")?;
+                live.note(finding, input.now);
+                Ok(live.clone())
+            });
+            match stored {
+                Ok(stored) => *wait = stored,
+                Err(error) => log.push(json!({"kind":"wait_registry_error","error":error})),
             }
         }
     }
 
     pub(super) fn deliver(
-        self,
+        mut self,
         input: &PassInput<'_>,
         repo: &str,
         routes: &mut Routes,
@@ -321,6 +348,7 @@ impl Watch {
         if input.mode != Mode::Send || self.waits.is_empty() {
             return;
         }
+        self.store(input, log);
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut send =
             |address: &Address, text: &str, before_send: &mut dyn FnMut() -> Result<(), String>| {
@@ -342,15 +370,16 @@ impl Watch {
             if Instant::now() >= deadline {
                 break;
             }
-            if let Some(outcome) = self.outcomes.get(&id).copied() {
+            if let Some(outcome) = wait.result {
+                let what = wait.detail.as_deref().unwrap_or("it ended");
                 let target = delivery_target(&wait, input.local_host);
                 let text = match outcome {
-                    Outcome::Ready => {
-                        format!("Shipyard wait-{id} is ready. Resume: {}", wait.resume)
+                    Outcome::Met => {
+                        format!("Shipyard wait-{id} is met: {what}. Resume: {}", wait.resume)
                     }
-                    Outcome::Impossible => format!(
-                        "Shipyard wait-{id} is impossible because the PR closed without merging. Replan the dependency."
-                    ),
+                    Outcome::Impossible => {
+                        format!("Shipyard wait-{id} is impossible: {what}. Replan the dependency.")
+                    }
                 };
                 let mut reserved = false;
                 let delivered = send(&target, &text, &mut || {
@@ -391,88 +420,37 @@ fn reserve(dir: &Path, id: u64, close: bool) -> Result<(), String> {
     })
 }
 
-fn observed(
-    wait: &Wait,
-    id: u64,
-    read: &super::RepoRead,
-    actions: &BTreeMap<u64, super::StewardAction>,
-) -> Option<Outcome> {
-    match &wait.target {
-        Target::Pr(number, wanted) => {
-            let node = read
-                .prs
-                .get(&u64::from(*number))
-                .and_then(Option::as_ref)
-                .or_else(|| {
-                    read.waits
-                        .get(&format!("waitItem{number}"))
-                        .filter(|n| n["__typename"] == "PullRequest")
-                })?;
-            if node["number"].as_u64()? != u64::from(*number) {
-                return None;
-            }
-            pr_outcome(node, *wanted, actions.get(&u64::from(*number)))
-        }
-        Target::Issue(number) => {
-            let node = read.waits.get(&format!("waitItem{number}"))?;
-            (node["__typename"] == "Issue"
-                && node["state"] == "CLOSED"
-                && node["number"].as_u64()? == u64::from(*number))
-            .then_some(Outcome::Ready)
-        }
-        Target::Release(tag) => {
-            let node = read.waits.get(&format!("waitRelease{id}"))?;
-            DateTime::parse_from_rfc3339(node["publishedAt"].as_str()?).ok()?;
-            (node["tagName"].as_str()? == tag && node["isDraft"] == false).then_some(Outcome::Ready)
-        }
-    }
-}
-
-fn pr_outcome(
-    node: &Value,
-    wanted: PrState,
-    action: Option<&super::StewardAction>,
-) -> Option<Outcome> {
-    match (node["state"].as_str()?, node["merged"].as_bool()?, wanted) {
-        ("MERGED", true, _) | ("CLOSED", false, PrState::Closed | PrState::Actionable) => {
-            Some(Outcome::Ready)
-        }
-        ("CLOSED", false, PrState::Merged) => Some(Outcome::Impossible),
-        ("OPEN", false, PrState::Actionable)
-            if node["isDraft"] == false
-                && action.is_some_and(|a| a.2 && !a.0.is_empty() && node["headRefOid"] == a.0) =>
-        {
-            Some(Outcome::Ready)
-        }
-        _ => None,
-    }
+#[cfg(test)]
+#[test]
+fn checks_must_stay_finished_for_a_minute() {
+    let mut wait = Wait::new(
+        &format!("o/r#7@{}", "a".repeat(40)),
+        "checks",
+        None,
+        "S1".to_owned(),
+        "Read the results".to_owned(),
+        24,
+    )
+    .expect("wait");
+    let start = wait.created;
+    let at = |secs: i64| start + chrono::Duration::seconds(secs);
+    let done = Finding::Settling("every check passed".to_owned());
+    wait.note(&done, at(0));
+    wait.note(&Finding::Open, at(30));
+    wait.note(&done, at(40));
+    wait.note(&done, at(99));
+    assert_eq!(wait.result, None, "a new check started meanwhile");
+    wait.note(&done, at(100));
+    assert_eq!(wait.result, Some(Outcome::Met));
+    // The first result stays.
+    wait.note(
+        &Finding::Ended(Outcome::Impossible, "closed".to_owned()),
+        at(200),
+    );
+    assert_eq!(wait.detail.as_deref(), Some("every check passed"));
 }
 
 #[cfg(test)]
-#[test]
-fn pr_waits_require_matching_state_and_head() {
-    let closed = json!({"number":7,"state":"CLOSED","merged":false});
-    for (node, state, expected) in [
-        (&closed, PrState::Merged, Some(Outcome::Impossible)),
-        (&closed, PrState::Closed, Some(Outcome::Ready)),
-        (&json!({"state":"CLOSED"}), PrState::Merged, None),
-    ] {
-        assert_eq!(pr_outcome(node, state, None), expected);
-    }
-    let open = json!({"state":"OPEN","merged":false,"headRefOid":"a","isDraft":false});
-    for (head, actionable, expected) in [
-        ("b", true, None),
-        ("a", true, Some(Outcome::Ready)),
-        ("a", false, None),
-    ] {
-        let action = (head.to_owned(), String::new(), actionable);
-        assert_eq!(
-            pr_outcome(&open, PrState::Actionable, Some(&action)),
-            expected
-        );
-    }
-}
-
 #[test]
 fn check_wait_deduplication_normalizes_repository_case() {
     let dir = tempfile::tempdir().expect("temp");
