@@ -602,6 +602,7 @@ mod tests {
             last_alert_at: None,
             reason: "waiting".to_owned(),
             next_action: "review".to_owned(),
+            skipped: false,
         };
         let mut ledger = Ledger::default();
         ledger.items.insert(other.key.clone(), other);
