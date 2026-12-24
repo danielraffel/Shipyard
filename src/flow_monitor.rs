@@ -2,7 +2,8 @@
 //!
 //! The monitor deliberately consumes the steward report instead of making a
 //! second GitHub census. This keeps one read pass per repository and gives the
-//! lead a stable state age and repeatable next action.
+//! lead a stable state age and repeatable next action. [`landing`] adds the
+//! alarms that are sent once each, for a report that carries its facts.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,6 +13,8 @@ use std::path::Path;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub mod landing;
 
 const AWAITING_VERDICT: &str = "awaiting_verdict";
 const MERGE_GROUP_STALLED: &str = "merge_group_runner_stalled";
@@ -35,6 +38,12 @@ pub struct Ledger {
     pub last_digest_at: Option<DateTime<Utc>>,
     pub last_digest_items: BTreeMap<String, String>,
     pub last_api_calls: u64,
+    /// The landing alarms, by key.
+    #[serde(default)]
+    pub conditions: BTreeMap<String, landing::Condition>,
+    /// What the previous passes saw of each repository, for those alarms.
+    #[serde(default)]
+    pub landing: BTreeMap<String, landing::RepoState>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,6 +54,15 @@ pub struct Alert {
     pub evidence: String,
     pub next_action: String,
     pub at: DateTime<Utc>,
+    /// The repository it is about.
+    #[serde(default)]
+    pub repo: String,
+    /// Who answers for it.
+    #[serde(default)]
+    pub owner: String,
+    /// When the state began.
+    #[serde(default)]
+    pub first_seen: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -57,23 +75,75 @@ pub struct PassResult {
 }
 
 fn budget_seconds(config: &toml::Table, repo: &str, state: &str) -> i64 {
+    let (key, default) = match state {
+        AWAITING_VERDICT => ("awaiting_verdict_secs", 2700),
+        MERGE_GROUP_STALLED => ("merge_group_runner_stalled_secs", 1800),
+        _ => return 600,
+    };
+    setting(config, repo, key, default)
+}
+
+/// `[flow_monitor] <key>` in seconds, or the repository's own value.
+fn setting(config: &toml::Table, repo: &str, key: &str, default: i64) -> i64 {
     let table = config.get("flow_monitor").and_then(toml::Value::as_table);
     let repo_table = table
         .and_then(|t| t.get("repo"))
         .and_then(toml::Value::as_table)
         .and_then(|t| t.get(repo))
         .and_then(toml::Value::as_table);
-    let (key, default) = match state {
-        AWAITING_VERDICT => ("awaiting_verdict_secs", 2700),
-        MERGE_GROUP_STALLED => ("merge_group_runner_stalled_secs", 1800),
-        _ => return 600,
-    };
     repo_table
         .and_then(|t| t.get(key))
         .or_else(|| table.and_then(|t| t.get(key)))
         .and_then(toml::Value::as_integer)
         .filter(|v| *v >= 0)
         .unwrap_or(default)
+}
+
+fn report_of<'a>(reports: &'a Value, repo: &str) -> Option<&'a Value> {
+    reports
+        .as_array()?
+        .iter()
+        .find(|report| report.get("repo").and_then(Value::as_str) == Some(repo))
+}
+
+/// The landing facts of `repo`'s report, present only when the pass observed
+/// the repository.
+fn facts_of(reports: &Value, repo: &str) -> Option<landing::Facts> {
+    let facts = report_of(reports, repo)?.get("landing")?;
+    serde_json::from_value(facts.clone()).ok()
+}
+
+/// Raise and close the landing alarms of every repository this pass observed.
+/// What is known of the others is kept as it was.
+fn landing_pass(
+    config: &toml::Table,
+    repos: &[String],
+    reports: &Value,
+    ledger: &mut Ledger,
+    owner_of: landing::OwnerOf<'_>,
+    now: DateTime<Utc>,
+) {
+    for repo in repos {
+        let Some(facts) = facts_of(reports, repo) else {
+            continue;
+        };
+        let rows = report_of(reports, repo)
+            .and_then(|report| report.get("prs"))
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        landing::Pass {
+            repo,
+            facts: &facts,
+            rows,
+            no_merges_secs: setting(config, repo, "queued_work_not_merging_secs", 5400),
+            owner_of,
+            now,
+        }
+        .observe(
+            ledger.landing.entry(repo.clone()).or_default(),
+            &mut ledger.conditions,
+        );
+    }
 }
 
 fn string(v: &Value, path: &str) -> Option<String> {
@@ -124,7 +194,9 @@ pub fn run_pass(
     reports: &Value,
     mut ledger: Ledger,
     now: DateTime<Utc>,
+    owner_of: landing::OwnerOf<'_>,
 ) -> PassResult {
+    landing_pass(config, repos, reports, &mut ledger, owner_of, now);
     let prior_items = ledger.items.clone();
     let observed_repos: std::collections::BTreeSet<&str> = reports
         .as_array()
@@ -156,7 +228,23 @@ pub fn run_pass(
         .items
         .retain(|_, item| !observed_repos.contains(item.repo.as_str()));
     let mut active = ledger.items;
-    let mut alerts = Vec::new();
+    let mut alerts: Vec<Alert> = ledger
+        .conditions
+        .values()
+        .filter(|condition| condition.open && condition.alerted_at.is_none())
+        .filter(|condition| repos.contains(&condition.repo))
+        .map(|condition| Alert {
+            key: condition.key.clone(),
+            state: condition.state.clone(),
+            reason: condition.reason.clone(),
+            evidence: condition.evidence.clone(),
+            next_action: condition.next_action.clone(),
+            at: now,
+            repo: condition.repo.clone(),
+            owner: condition.owner.clone(),
+            first_seen: Some(condition.first_seen),
+        })
+        .collect();
     let mut moved = Vec::new();
     let mut api_calls = 0u64;
     for repo_report in reports.as_array().into_iter().flatten() {
@@ -214,6 +302,9 @@ pub fn run_pass(
                     evidence: format!("{repo} PR #{} head {}", item.pr, item.head),
                     next_action: next_action.clone(),
                     at: now,
+                    repo: repo.to_owned(),
+                    owner: owner_of(repo, Some(item.pr)),
+                    first_seen: Some(item.entered_at),
                 });
                 item.last_alert_at = Some(now);
             }
@@ -281,8 +372,24 @@ pub fn save(path: &Path, ledger: &Ledger) -> Result<(), String> {
 }
 
 #[cfg(test)]
+mod landing_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pass with no owner registry.
+    fn run_pass(
+        config: &toml::Table,
+        repos: &[String],
+        reports: &Value,
+        ledger: Ledger,
+        now: DateTime<Utc>,
+    ) -> PassResult {
+        super::run_pass(config, repos, reports, ledger, now, &|_, _| {
+            "unassigned".to_owned()
+        })
+    }
 
     /// Main reported each of these as approved, green and not enqueued. The
     /// decision alone does not say a head is approved.
