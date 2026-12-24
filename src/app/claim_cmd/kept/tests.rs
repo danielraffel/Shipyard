@@ -104,6 +104,10 @@ impl World {
         }
     }
 
+    fn with_git<T>(&self, run: impl FnOnce(&Store, &RealGit) -> T) -> T {
+        run(&self.store(), &RealGit)
+    }
+
     /// `claim kept` for the pull request, and what it posted.
     fn kept(&self, pull: &serde_json::Value) -> (ExitCode, Vec<String>) {
         let posted = RefCell::new(Vec::new());
@@ -128,22 +132,24 @@ impl World {
     }
 
     fn keep_from(&self, lane: &Path, blocker: Blocker, gate: &str) -> Record {
-        let store = self.store();
-        let record = keep(
-            &store,
-            &RealGit,
-            lane,
-            &KeepRequest {
-                repo: REPO,
-                pr: PR,
-                base_head: &self.base,
-                blocker,
-                gate,
-            },
-            now(),
-        )
-        .expect("kept")
-        .expect("a new commit");
+        let record = self
+            .with_git(|store, git| {
+                keep(
+                    store,
+                    git,
+                    lane,
+                    &KeepRequest {
+                        repo: REPO,
+                        pr: PR,
+                        base_head: &self.base,
+                        blocker,
+                        gate,
+                    },
+                    now(),
+                )
+            })
+            .expect("kept")
+            .expect("a new commit");
         std::fs::remove_dir_all(lane).expect("the lane is gone");
         record
     }
@@ -212,26 +218,16 @@ fn a_head_with_no_repair_or_one_that_needs_a_force_push_keeps_nothing() {
         blocker: Blocker::NeedsHost,
         gate: "gate",
     };
-    let nothing = keep(
-        &store,
-        &RealGit,
-        &world.lane(),
-        &request(&world.base),
-        now(),
-    );
+    let nothing =
+        world.with_git(|store, git| keep(store, git, &world.lane(), &request(&world.base), now()));
     assert_eq!(nothing.expect("read"), None);
 
     // A branch that does not contain the pull request head.
     git(&world.lane(), &["checkout", "-q", "main"]);
     commit(&world.lane(), "elsewhere");
-    let error = keep(
-        &store,
-        &RealGit,
-        &world.lane(),
-        &request(&world.base),
-        now(),
-    )
-    .expect_err("not a descendant");
+    let error = world
+        .with_git(|store, git| keep(store, git, &world.lane(), &request(&world.base), now()))
+        .expect_err("not a descendant");
     assert!(error.contains("force push"), "{error}");
     assert!(store.all().0.is_empty());
 }
@@ -344,7 +340,10 @@ fn keep_announces_under_the_lock_and_replaces_what_the_commit_contains() {
         gate: "gate",
     };
     let keep_more = |tries| {
-        keep_and_announce(&store, &RealGit, &write, &next, &request, now(), tries)
+        world
+            .with_git(|store, git| {
+                keep_and_announce(store, git, &write, &next, &request, now(), tries)
+            })
             .expect("kept")
             .expect("a new commit")
     };
@@ -370,7 +369,11 @@ fn keep_announces_under_the_lock_and_replaces_what_the_commit_contains() {
     let held = store.lock().expect("another pass");
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(1500));
+            // Only once the commit is stored again, however slow git is.
+            let until = Instant::now() + Duration::from_secs(60);
+            while store.of(REPO, PR)[0].announced.is_some() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             store.remove(&kept[0]).expect("ended");
             drop(held);
         });
@@ -402,10 +405,10 @@ fn divergent_kept_repairs_release_the_old_shared_owner_before_announcing() {
         gate: "gate",
     };
 
-    let (record, announced) =
-        keep_and_announce(&store, &RealGit, &write, &next, &request, now(), 0)
-            .expect("kept")
-            .expect("a divergent commit");
+    let (record, announced) = world
+        .with_git(|_, git| keep_and_announce(&store, git, &write, &next, &request, now(), 0))
+        .expect("kept")
+        .expect("a divergent commit");
     announced.expect("announced");
 
     let posted = posted.into_inner();
@@ -441,7 +444,10 @@ fn stale_end_check_does_not_release_a_newer_kept_repair() {
     let inserted = RefCell::new(false);
     let read = |_: &str, _: &[String], _: Duration| {
         if !inserted.replace(true) {
-            keep_and_announce(&store, &RealGit, &write, &next, &request, now(), 0)
+            world
+                .with_git(|_, git| {
+                    keep_and_announce(&store, git, &write, &next, &request, now(), 0)
+                })
                 .expect("new repair kept")
                 .expect("new repair commit")
                 .1
