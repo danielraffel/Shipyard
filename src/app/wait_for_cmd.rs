@@ -26,10 +26,17 @@ pub(super) fn run(
                 ("issue", args.issue),
                 ("release", args.release),
                 ("checks", args.checks),
+                ("run", args.run),
             ]
             .into_iter()
             .find_map(|(kind, value)| value.map(|value| (kind, value)))
             .ok_or_else(|| invalid("a dependency is required".into()))?;
+            // A wait nothing checks would be a promise nobody keeps.
+            if let Some(why) = waits::unwatched(dir, Utc::now()) {
+                return Err(storage(format!(
+                    "{why}, so this wait would never fire. Start or restart the Shipyard daemon here, or register it on a host that runs one"
+                )));
+            }
             let wait = waits::Wait::new(
                 &reference,
                 kind,
@@ -39,6 +46,11 @@ pub(super) fn run(
                 args.budget_hours,
             )
             .map_err(invalid)?;
+            if wait.needs_relay() {
+                let _ = crate::writer_domain_lease::write_stderr(format_args!(
+                    "warning: only `shipyard relay` can tell when an open PR is actionable; the daemon fires this wait once the PR merges or closes\n"
+                ));
+            }
             let id = format!("wait-{}", waits::register(dir, wait).map_err(storage)?);
             let line = if json {
                 json!({"id":id}).to_string()
@@ -102,4 +114,36 @@ pub(super) fn run(
         _ => unreachable!("wait registry command"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_nothing_checks_is_refused() {
+        let temp = tempfile::tempdir().expect("temp");
+        let call = [
+            "shipyard", "wait-for", "--pr", "o/r#7", "--state", "merged", "--resume", "Go on",
+            "--notify", "S1",
+        ];
+        let register = || {
+            let cli = super::super::cli::Cli::try_parse_from(call).expect("parses");
+            run(cli.command, temp.path(), true, Vec::new())
+        };
+        let error = format!("{:?}", register().expect_err("refused"));
+        assert!(error.contains("never fire"), "{error}");
+        let report = waits::WatchReport {
+            at: Some(Utc::now()),
+            ..waits::WatchReport::default()
+        };
+        std::fs::write(
+            temp.path().join("wait-watch.json"),
+            json!(report).to_string(),
+        )
+        .expect("write");
+        assert!(register().is_ok());
+        let open = waits::list(temp.path(), None, Utc::now()).expect("list");
+        assert_eq!(open.len(), 1);
+    }
 }
