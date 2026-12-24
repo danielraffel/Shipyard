@@ -62,8 +62,8 @@ pub(super) const RECHECK_AFTER: Duration = Duration::minutes(30);
 pub(super) const INDEX_QUERY: &str = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){pullRequests(states:OPEN,labels:[\"shipyard:hold\"],first:100){pageInfo{hasNextPage} nodes{number updatedAt}}}}";
 /// One read of a held pull request.
 pub(super) const HOLD_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number state headRefOid labels(first:100){pageInfo{hasNextPage} nodes{name}} comments(last:100){pageInfo{hasPreviousPage} nodes{databaseId createdAt body isMinimized authorAssociation author{__typename login}}} timelineItems(itemTypes:[LABELED_EVENT,UNLABELED_EVENT],last:100){nodes{__typename ... on LabeledEvent{createdAt label{name}} ... on UnlabeledEvent{createdAt label{name}}}}}}}";
-/// One read of a condition's target and its repository's default branch.
-const TARGET_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){defaultBranchRef{name} pullRequest:issueOrPullRequest(number:$number){... on Issue{number issueState:state} ... on PullRequest{number state merged baseRefName}}}}";
+/// One read of a condition's target and the metadata needed to validate it.
+const TARGET_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){defaultBranchRef{name} pullRequest:issueOrPullRequest(number:$number){__typename ... on Issue{number issueState:state closedBy{__typename login}} ... on PullRequest{number state merged baseRefName}}}}";
 
 /// What the row says about a hold.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -597,7 +597,11 @@ fn guarded_perform(
         // another machine's authority): not an attempt.
         Err(error) => return Acted::Refused(format!("mutation guard refused: {error}")),
     };
-    let (outcome, error) = perform(io, pr.fact.number, plan);
+    let plan = match Ok(plan.clone()) {
+        Ok(plan) => plan,
+        Err(reason) => return Acted::Refused(reason),
+    };
+    let (outcome, error) = perform(io, pr.fact.number, &plan);
     let audit = guard.finish(&format!("structured_hold_{outcome}")).err();
     let error = match (error, audit) {
         (Some(error), Some(audit)) => Some(format!("{error}; mutation audit also failed: {audit}")),
@@ -605,6 +609,32 @@ fn guarded_perform(
         (error, None) => error,
     };
     Acted::Done(outcome, error)
+}
+
+fn revalidate_plan(io: &dyn HoldIo, head: &str, plan: &Plan) -> Result<Plan, String> {
+    if !matches!(plan.marker.condition, hold::Condition::Closed(_)) {
+        return Ok(plan.clone());
+    }
+    let target = plan
+        .marker
+        .condition
+        .target()
+        .expect("closed condition has a target");
+    let state = io
+        .read_target(target)
+        .map_err(|error| format!("closed target unreadable during lift revalidation: {error}"))?;
+    match hold::evaluate(&plan.marker.condition, head, Some(&Ok(state))) {
+        Verdict::Lift(evidence) => Ok(Plan {
+            evidence,
+            ..plan.clone()
+        }),
+        Verdict::Holding(reason) | Verdict::Unread(reason) => {
+            Err(format!("closed target no longer authorizes lift: {reason}"))
+        }
+        Verdict::Superseded(reason) => Err(format!(
+            "closed target returned an unexpected superseded verdict: {reason}"
+        )),
+    }
 }
 
 /// Put each row's hold on its report, and each failed act in its error.
@@ -843,40 +873,72 @@ fn fleet_bot(node: &Value) -> bool {
 /// Parse [`TARGET_QUERY`]'s repository for pull request or issue `number`. Merged
 /// counts only into the repository's default branch.
 pub(super) fn parse_target(repository: &Value, number: u64) -> Result<TargetState, String> {
-    let default = repository
-        .pointer("/defaultBranchRef/name")
-        .and_then(Value::as_str)
-        .ok_or("no default branch")?;
     let pull = pull_request(repository, &format!("#{number}"))?;
+    let typename = pull
+        .get("__typename")
+        .and_then(Value::as_str)
+        .ok_or("target has no GraphQL type discriminator")?;
     if pull.get("number").and_then(Value::as_u64) != Some(number) {
-        return Err(format!(
-            "the answer names another pull request than #{number}"
-        ));
+        return Err(format!("the answer names another target than #{number}"));
     }
-    match pull.get("issueState").and_then(Value::as_str) {
-        Some("OPEN") => return Ok(TargetState::IssueOpen),
-        Some("CLOSED") => return Ok(TargetState::IssueClosed),
-        Some(other) => return Err(format!("unknown issue state {other}")),
-        None => {}
+    match typename {
+        "Issue" => {
+            if pull.get("merged").is_some() || pull.get("baseRefName").is_some() {
+                return Err("issue response contains pull request fields".to_owned());
+            }
+            match pull.get("issueState").and_then(Value::as_str) {
+                Some("OPEN") => Ok(TargetState::IssueOpen),
+                Some("CLOSED") => {
+                    let closed_by = pull
+                        .pointer("/closedBy")
+                        .ok_or("closed issue has no closer")?;
+                    let typename = closed_by.get("__typename").and_then(Value::as_str);
+                    let login = closed_by.get("login").and_then(Value::as_str);
+                    let trusted = typename == Some("Bot")
+                        && login.is_some_and(|login| {
+                            let login = login.strip_suffix("[bot]").unwrap_or(login);
+                            super::superseded::FLEET_APP_LOGINS
+                                .contains(&login.to_ascii_lowercase().as_str())
+                        });
+                    if trusted {
+                        Ok(TargetState::IssueClosed)
+                    } else {
+                        Err("closed issue was not closed by the fleet App".to_owned())
+                    }
+                }
+                Some(other) => Err(format!("unknown issue state {other}")),
+                None => Err("issue response has no state".to_owned()),
+            }
+        }
+        "PullRequest" => {
+            if pull.get("issueState").is_some() || pull.get("closedBy").is_some() {
+                return Err("pull request response contains issue fields".to_owned());
+            }
+            let default = repository
+                .pointer("/defaultBranchRef/name")
+                .and_then(Value::as_str)
+                .ok_or("no default branch")?;
+            let merged = pull
+                .get("merged")
+                .and_then(Value::as_bool)
+                .ok_or("no merged field")?;
+            let state = pull
+                .get("state")
+                .and_then(Value::as_str)
+                .ok_or("no state")?;
+            let base = pull
+                .get("baseRefName")
+                .and_then(Value::as_str)
+                .ok_or("no base branch")?;
+            Ok(match (merged, state) {
+                (true, _) if base == default => TargetState::Merged,
+                (true, _) => TargetState::MergedElsewhere,
+                (false, "OPEN") => TargetState::Open,
+                (false, _) => TargetState::Closed,
+            })
+        }
+        other => Err(format!("unknown target GraphQL type {other}")),
     }
-    let merged = pull
-        .get("merged")
-        .and_then(Value::as_bool)
-        .ok_or("no merged field")?;
-    let state = pull
-        .get("state")
-        .and_then(Value::as_str)
-        .ok_or("no state")?;
-    let base = pull
-        .get("baseRefName")
-        .and_then(Value::as_str)
-        .ok_or("no base branch")?;
-    Ok(match (merged, state) {
-        (true, _) if base == default => TargetState::Merged,
-        (true, _) => TargetState::MergedElsewhere,
-        (false, "OPEN") => TargetState::Open,
-        (false, _) => TargetState::Closed,
-    })
 }
 
 fn parse_time(text: &str) -> Option<DateTime<Utc>> {

@@ -151,6 +151,10 @@ Reads, per repository per pass:
 - A `merged:` or `superseded-by:` condition reads its target once per pass,
   cached across rows, through a client scoped to the target's own
   repository, along with that repository's default branch.
+- A `closed:` condition reads its issue through the same scoped client. The
+  steward revalidates a closed issue under the mutation guard before lifting,
+  so an issue closure can take up to the existing 30-minute recheck interval
+  to be noticed. An open or unreadable issue keeps the hold.
 - Unread facts (a failed read, no label event found, a target that cannot be
   read) keep the hold and record `unread`. A rate-limited read stops the
   pass and goes into the repository's `errors`, so the steward's rate-limit
