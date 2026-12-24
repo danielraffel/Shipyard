@@ -99,6 +99,7 @@ class Stamp(unittest.TestCase):
             "repair-claim: lane-a until soon",
             "repair-claim: lane-a until 60m",
             "repair-claim: lane-a until 2026-13-24T18:00Z",
+            "repair-claim: lane-a until 2026-12-24T18:00+99:99",
             "Repair-Claim: lane-a until 2026-12-24T18:00Z",
             "**repair-claim:** lane-a until 2026-12-24T18:00Z",
         ):

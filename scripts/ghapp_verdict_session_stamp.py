@@ -129,6 +129,9 @@ _CLAIM = re.compile(
     r"^[ \t]*"
     r"repair-claim:[ \t]*(\S+)(?:[ \t]+\([^)]*\))?[ \t]+until[ \t]+"
     r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:[ \t]*(?:Z|UTC|[+-]\d\d:\d\d))?\.?|\S+)")
+_CLAIM_TIME = re.compile(
+    r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d"
+    r"(?::\d\d(?:\.\d+)?)?(?:[ \t]*(?:Z|UTC|[+-]\d\d:\d\d))?\.?$")
 _ATTRIBUTED = re.compile(r"^[ \t]*repair-claim-taken[ \t]*:", re.MULTILINE | re.IGNORECASE)
 _COMMENT_ENDPOINT = re.compile(
     r"^repos/[^/]+/[^/]+/(?:issues/[0-9]+/comments|issues/comments/[0-9]+|"
@@ -305,6 +308,22 @@ def attributed(body: str) -> bool:
     return _ATTRIBUTED.search(body) is not None
 
 
+def _claim_expiry(until: str) -> datetime.datetime | None:
+    """Parse a claim expiry with the same timestamp forms as work_claim.rs."""
+    text = until.strip().rstrip(".").rstrip()
+    if text.endswith("UTC"):
+        text = text[:-3].rstrip()
+    elif text.endswith("Z"):
+        text = text[:-1]
+    text = text.replace(" ", "T", 1)
+    if not _CLAIM_TIME.fullmatch(until.strip()):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
 def unreadable_claim(body: str) -> str | None:
     """The first ``repair-claim:`` line outside a code block that names no
     owner or no time, or None. No reader sees such a claim, so a second repair
@@ -314,13 +333,7 @@ def unreadable_claim(body: str) -> str | None:
         if not _CLAIM_LINE.match(line) or _open_fence("\n".join(lines[:index])):
             continue
         claim = _CLAIM.match(line)
-        # The date and the time of day; what follows them is a known suffix.
-        digits = claim and re.match(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d)?", claim.group(2))
-        try:
-            if not digits:
-                raise ValueError
-            datetime.datetime.fromisoformat(digits.group(0).replace(" ", "T"))
-        except ValueError:
+        if not claim or _claim_expiry(claim.group(2)) is None:
             return line.strip()
     return None
 
