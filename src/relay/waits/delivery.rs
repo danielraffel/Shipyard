@@ -31,15 +31,18 @@ const MAX_BACKOFF_MINUTES: i64 = 30;
 /// Waits one message to the lead names; the rest go in the next.
 const WAITS_PER_PAGE: usize = 8;
 
+/// How long a pass has run. Tests fix it, so that a slow host changes nothing.
+pub(crate) type Elapsed<'a> = &'a dyn Fn() -> Duration;
+
 /// How one pass sends.
 pub(super) struct Delivery<'a> {
     pub(super) dir: &'a Path,
     pub(super) config: &'a RelayConfig,
     pub(super) local_host: &'a str,
     pub(super) runner: &'a dyn CmuxRunner,
-    /// When the pass began, on the wall clock and on the monotonic one.
+    /// When the pass began, and how long it has run.
     pub(super) now: DateTime<Utc>,
-    pub(super) started: Instant,
+    pub(super) elapsed: Elapsed<'a>,
     /// How long all of one repository's sends may take.
     pub(super) budget: Duration,
     /// The waits this pass holds the lease of: a session that refused the
@@ -77,7 +80,7 @@ impl Delivery<'_> {
     /// The time now. A pass can take longer than a lease lasts, so a lease
     /// counted from its start could have ended already.
     pub(super) fn clock(&self) -> DateTime<Utc> {
-        let secs = i64::try_from(self.started.elapsed().as_secs()).unwrap_or(0);
+        let secs = i64::try_from((self.elapsed)().as_secs()).unwrap_or(0);
         self.now + chrono::Duration::seconds(secs)
     }
 
@@ -388,9 +391,7 @@ mod tests {
             local_host: "m3",
             runner: &runner,
             now,
-            started: Instant::now()
-                .checked_sub(Duration::from_mins(3))
-                .expect("uptime"),
+            elapsed: &|| Duration::from_mins(3),
             budget: Duration::from_mins(1),
             held: RefCell::default(),
             broken: RefCell::default(),

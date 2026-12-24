@@ -25,7 +25,7 @@ use super::pass::PassInput;
 use super::transport::{CmuxRunner, Routes};
 use conditions::{Finding, Outcome};
 pub(crate) use conditions::{PrState, Target};
-use delivery::Delivery;
+use delivery::{Delivery, Elapsed};
 
 mod broken;
 mod conditions;
@@ -482,7 +482,7 @@ impl Watch {
                 local_host: input.local_host,
                 runner: input.runner,
                 now: input.now,
-                started,
+                elapsed: &|| started.elapsed(),
                 budget: Duration::from_secs(5),
                 held: RefCell::default(),
                 broken: RefCell::default(),
@@ -537,6 +537,7 @@ pub(crate) struct WatchInput<'a> {
     pub(crate) runner: &'a dyn CmuxRunner,
     pub(crate) now: DateTime<Utc>,
     pub(crate) gh: RepoGh<'a>,
+    pub(crate) elapsed: Elapsed<'a>,
 }
 
 /// Check every open wait on this host and send what is ready.
@@ -577,7 +578,6 @@ pub(crate) fn watch_pass(input: &WatchInput<'_>) -> WatchReport {
 
 /// Fails when the registry could not be read or written.
 fn watch_repos(input: &WatchInput<'_>, report: &mut WatchReport) -> Result<(), String> {
-    let started = Instant::now();
     let mut broken = None;
     let repos: BTreeSet<String> = load(input.dir)?
         .waits
@@ -612,7 +612,7 @@ fn watch_repos(input: &WatchInput<'_>, report: &mut WatchReport) -> Result<(), S
             local_host: input.local_host,
             runner: input.runner,
             now: input.now,
-            started,
+            elapsed: input.elapsed,
             budget: Duration::from_mins(1),
             held: RefCell::default(),
             broken: RefCell::default(),
@@ -632,6 +632,7 @@ fn watch_repos(input: &WatchInput<'_>, report: &mut WatchReport) -> Result<(), S
 /// runs it.
 #[must_use]
 pub fn daemon_pass(global_dir: &Path, state_dir: &Path, now: DateTime<Utc>) -> WatchReport {
+    let started = Instant::now();
     let config =
         match crate::config::LoadedConfig::load_machine_global_from_dir(global_dir.to_path_buf()) {
             Ok(config) => config,
@@ -673,6 +674,7 @@ pub fn daemon_pass(global_dir: &Path, state_dir: &Path, now: DateTime<Utc>) -> W
         runner: &runner,
         now,
         gh: &gh,
+        elapsed: &|| started.elapsed(),
     })
 }
 

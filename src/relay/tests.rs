@@ -3343,6 +3343,7 @@ impl WaitHost {
             runner,
             now: at(minute),
             gh: &gh,
+            elapsed: &|| std::time::Duration::ZERO,
         })
     }
 
@@ -3754,6 +3755,7 @@ fn a_mistyped_wait_does_not_hold_the_others() {
             runner: &host.cmux,
             now: at(minute),
             gh: &gh,
+            elapsed: &|| std::time::Duration::ZERO,
         })
     };
     assert_eq!(pass(0).errors, Vec::<String>::new());
@@ -3794,6 +3796,7 @@ fn a_refused_read_is_asked_once_and_then_backs_off() {
             runner: &host.cmux,
             now: at(minute),
             gh: &gh,
+            elapsed: &|| std::time::Duration::ZERO,
         })
     };
     // Refused at 0, 2, 6, 14 and 30 minutes, then every 30.
@@ -3893,6 +3896,7 @@ impl WaitHost {
                 runner: &runner,
                 now: at(minute),
                 gh: &gh,
+                elapsed: &|| std::time::Duration::ZERO,
             })
         }));
         assert!(died.is_err(), "the pass was killed");
@@ -3981,6 +3985,7 @@ fn checks_and_runs_fire_from_the_daemon() {
             runner: &host.cmux,
             now: at(minute),
             gh: &gh,
+            elapsed: &|| std::time::Duration::ZERO,
         })
     };
     pass(0);
