@@ -167,6 +167,38 @@ fn a_hold_a_push_and_the_stewards_own_removal_are_not_ejections() {
     }
 }
 
+#[test]
+fn an_open_ejection_closes_after_intentional_removal() {
+    for pr_now in [
+        PrFacts {
+            held: Some("shipyard:hold".to_owned()),
+            ..pr(1)
+        },
+        PrFacts {
+            armed: true,
+            ..pr(1)
+        },
+        PrFacts {
+            steward_removed_at: Some(at(4)),
+            ..pr(1)
+        },
+    ] {
+        let mut monitor = Monitor::new();
+        monitor.reachable = false;
+        assert!(monitor.see(0, vec![queued(1)], &[]).is_empty());
+        assert!(monitor.see(5, vec![pr(1)], &[]).is_empty());
+        assert_eq!(monitor.see(10, vec![pr(1)], &[]), LEFT);
+        assert_eq!(monitor.see(15, vec![pr(1)], &[]), LEFT);
+        assert!(
+            monitor.see(20, vec![pr_now.clone()], &[]).is_empty(),
+            "{pr_now:?}"
+        );
+        assert!(monitor.quiet(), "{pr_now:?}");
+        assert!(monitor.see(25, vec![pr(1)], &[]).is_empty());
+        assert!(monitor.quiet());
+    }
+}
+
 /// A pull request enqueued by the pass is not in the census that pass
 /// reports, and can be ejected before the next one.
 #[test]
