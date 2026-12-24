@@ -441,7 +441,10 @@ reason="<text>" placer=<id>`, through the steward's GitHub client. Use it to
 stop a queued PR: converting to draft does not dequeue. It succeeds only after
 a new non-merge queue removal with the PR still open; exit 1 with `NOT
 stopped` means it may still merge, or did. `--until head-changed` fits a plain
-stop. Conditions:
+stop. A `manual` queue removal while `shipyard:hold` was on is not counted as an
+ejection. Hold label events are read in a window of their own, the PR's last
+100 label events; a removal with no hold label in that window still counts.
+Conditions:
 `merged:OWNER/REPO#M` (lift once #M merges into its default branch),
 `head-changed[:SHA]` (lift once the head moves; no SHA means the live head,
 and a SHA that is not the live head is refused) and
@@ -576,6 +579,15 @@ time. The queue's locked mutation helpers save the file only when the serialized
 job list changes. An empty pending cancellation request skips the queue read.
 A nonempty request can still save the file if it trims terminal jobs, even when
 no pending job matches.
+
+## Local commands that cannot start are deferred
+
+The local executor treats exit 75 (`EX_TEMPFAIL`) as a start deferral, because
+the command did not run. The queue retries it after the configured delay and
+records the first deferral time. Once `ship.did_not_run_limit_secs` elapses,
+the target fails as `INFRA` with the command, deferral count, and elapsed wait.
+Any command result clears that limit, while host-pool lease deferrals retain
+their existing behavior.
 
 ## Webhook repository identity
 
@@ -7759,6 +7771,9 @@ Use `shipyard wait-for --pr OWNER/REPO#NUMBER --state merged --resume "Continue 
 and keep the returned wait ID. Use `--state actionable` for a PR that needs
 attention, `--state closed` for either PR closure or merge, `--issue OWNER/REPO#NUMBER
 --state closed` for issue closure, or `--release OWNER/REPO@TAG` for publication.
+`--state left-queue` ends when a queued PR merges, closes or is ejected, and says
+which. `--checks OWNER/REPO#NUMBER@FULL_SHA` ends when no check on that head is
+running, and names the failed ones; a pending review gate does not hold it.
 Run `shipyard waits --surface SURFACE` to see open waits.
 
 Run `shipyard agent register --surface SURFACE --goal "TEXT"` when starting a

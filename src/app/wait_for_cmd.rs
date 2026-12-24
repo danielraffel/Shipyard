@@ -25,6 +25,7 @@ pub(super) fn run(
                 ("pr", args.pr),
                 ("issue", args.issue),
                 ("release", args.release),
+                ("checks", args.checks),
             ]
             .into_iter()
             .find_map(|(kind, value)| value.map(|value| (kind, value)))
