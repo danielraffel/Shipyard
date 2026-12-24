@@ -3,7 +3,7 @@
 //! The monitor deliberately consumes the steward report instead of making a
 //! second GitHub census. This keeps one read pass per repository and gives the
 //! lead a stable state age and repeatable next action. [`landing`] adds the
-//! alarms that are sent once each, for a report that carries its facts.
+//! alarms that are sent once each.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -185,17 +185,21 @@ fn budget_seconds(config: &toml::Table, repo: &str, state: &str) -> i64 {
     setting(config, repo, key, default)
 }
 
-/// `[flow_monitor] <key>` in seconds, or the repository's own value.
-fn setting(config: &toml::Table, repo: &str, key: &str, default: i64) -> i64 {
-    let table = config.get("flow_monitor").and_then(toml::Value::as_table);
+/// `[flow_monitor] <key>`, or the repository's own value.
+fn value<'a>(config: &'a toml::Table, repo: &str, key: &str) -> Option<&'a toml::Value> {
+    let table = config.get("flow_monitor")?.as_table()?;
     let repo_table = table
-        .and_then(|t| t.get("repo"))
-        .and_then(toml::Value::as_table)
-        .and_then(|t| t.get(repo))
+        .get("repo")
+        .and_then(|repos| repos.get(repo))
         .and_then(toml::Value::as_table);
     repo_table
-        .and_then(|t| t.get(key))
-        .or_else(|| table.and_then(|t| t.get(key)))
+        .and_then(|repo| repo.get(key))
+        .or_else(|| table.get(key))
+}
+
+/// The same, in seconds.
+fn setting(config: &toml::Table, repo: &str, key: &str, default: i64) -> i64 {
+    value(config, repo, key)
         .and_then(toml::Value::as_integer)
         .filter(|v| *v >= 0)
         .unwrap_or(default)
@@ -227,6 +231,16 @@ fn landing_pass(
 ) -> std::collections::BTreeSet<(String, String)> {
     let mut observed = std::collections::BTreeSet::new();
     for repo in repos {
+        if value(config, repo, "landing_alarms").and_then(toml::Value::as_bool) == Some(false) {
+            // Forgotten, so turning them on again starts from what holds then.
+            ledger
+                .landing
+                .retain(|key, _| !key.starts_with(&format!("{repo}:")));
+            ledger
+                .conditions
+                .retain(|_, condition| condition.repo != *repo);
+            continue;
+        }
         let Some(facts) = facts_of(reports, repo) else {
             continue;
         };
@@ -353,6 +367,8 @@ pub fn run_pass(
             first_seen: Some(condition.first_seen),
         })
         .collect();
+    // Let alarms skipped behind a slow lead go before alarms already tried.
+    alerts.sort_by_key(|alert| ledger.conditions[&alert.key].undelivered_passes);
     let mut moved = Vec::new();
     let mut api_calls = 0u64;
     for repo_report in reports.as_array().into_iter().flatten() {

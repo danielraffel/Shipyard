@@ -2,18 +2,117 @@ use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
-use super::RepoReport;
+use super::{RepoObservation, RepoReport, StewardLedger};
+use crate::flow_monitor::landing::{Facts, PrFacts, QueueEntry};
 use crate::relay::transport::{DEADLINE_SPENT, SendGuard};
+
+const SEND_FLOOR: Duration = Duration::from_secs(20);
+
+#[cfg(all(test, unix))]
+pub(super) fn facts(observation: &RepoObservation, ledger: &StewardLedger) -> Facts {
+    facts_after(observation, ledger, &[])
+}
+
+pub(super) fn facts_after(
+    observation: &RepoObservation,
+    ledger: &StewardLedger,
+    reports: &[super::PrReport],
+) -> Facts {
+    let prs = observation
+        .prs
+        .iter()
+        .map(|pr| {
+            let fact = &pr.fact;
+            let queue_write = reports
+                .iter()
+                .filter(|report| report.number == fact.number && report.head_sha == fact.head_sha)
+                .filter_map(|report| report.mutation.as_deref())
+                .flat_map(|mutation| mutation.split(','))
+                .filter_map(|part| match part.split(':').next().unwrap_or_default() {
+                    "enqueued" | "enqueued_priority_restored" => Some(true),
+                    "dequeued"
+                    | "dequeued_held"
+                    | "dequeued_unapproved"
+                    | "dequeued_unreadable_streak"
+                    | "dequeued_solo_entry"
+                    | "doomed_group_dequeued" => Some(false),
+                    _ => None,
+                })
+                .next_back();
+            let queued = queue_write.unwrap_or_else(|| fact.queue_position.is_some());
+            let queue_entry = match queue_write {
+                Some(true) => Some(QueueEntry::EnqueuedThisPass),
+                None if queued => observation
+                    .merge_group_enqueued_at
+                    .get(&fact.number)
+                    .and_then(|at| at.parse().ok())
+                    .map(QueueEntry::ObservedAt),
+                _ => None,
+            };
+            PrFacts {
+                number: fact.number,
+                head: fact.head_sha.clone(),
+                draft: fact.draft,
+                queued,
+                queue_entry,
+                armed: fact.auto_merge_active,
+                held: crate::merge_steward::excluded_admission_label(&fact.labels),
+                steward_removed_at: super::unapproved_admission::steward_removal_times(
+                    ledger,
+                    &observation.repo,
+                    fact.number,
+                    &fact.head_sha,
+                )
+                .into_iter()
+                .max(),
+            }
+        })
+        .collect();
+    Facts {
+        base: observation.base.clone(),
+        base_sha: observation.base_sha.clone(),
+        merge_queue: observation.merge_queue,
+        prs,
+    }
+}
+
+fn owner_of(
+    state_dir: &Path,
+    relay: Option<&crate::relay::config::RelayConfig>,
+    repo: &str,
+    pr: Option<u64>,
+) -> String {
+    pr.and_then(|pr| crate::owner_registry::load(state_dir, repo, pr))
+        .filter(|record| !record.released)
+        .and_then(|record| {
+            let session = record.surface.or(record.agent).or(record.session)?;
+            Some(format!("{}/{session}", record.host))
+        })
+        .or_else(|| {
+            let lead = relay?.fallbacks(repo).lead?;
+            Some(format!("lead {}/{}", lead.host, lead.surface))
+        })
+        .unwrap_or_else(|| "unassigned".to_owned())
+}
+
+pub(super) fn send_deadline(
+    started: Instant,
+    budget: Option<Duration>,
+    now: Instant,
+) -> Option<Instant> {
+    budget.map(|budget| (started + budget).max(now + SEND_FLOOR))
+}
 
 pub(super) fn update_flow_monitor(
     state_dir: &Path,
     global_dir: &Path,
     repos: &[String],
     reports: &[RepoReport],
+    deadline: Option<Instant>,
     runner: &dyn crate::relay::transport::CmuxRunner,
 ) -> Result<(), String> {
     let config =
@@ -27,9 +126,9 @@ pub(super) fn update_flow_monitor(
     let ledger = crate::flow_monitor::load(&path)?;
     let now = Utc::now();
     let relay = crate::relay::config::parse(&config.data).ok();
-    let owner = |_: &str, _: Option<u64>| "unassigned".to_owned();
+    let owner = |repo: &str, pr: Option<u64>| owner_of(state_dir, relay.as_ref(), repo, pr);
     let result = crate::flow_monitor::run_pass(&config.data, repos, &reports, ledger, now, &owner);
-    let lead = Lead::new(relay.as_ref(), runner, None);
+    let lead = Lead::new(relay.as_ref(), runner, deadline);
     persist_flow_monitor(state_dir, result, now, lead)
 }
 

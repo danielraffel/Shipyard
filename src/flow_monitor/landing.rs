@@ -258,7 +258,9 @@ impl Pass<'_> {
 
     fn left_queue<'a>(&self, pr: &'a PrFacts, left: &LeftQueue) -> Raise<'a> {
         let label = format!("{}#{}", self.repo, pr.number);
-        let blocked = self.row_text(pr, "blocked_on");
+        // An ejection's cause can hold a job name the pull request chose.
+        let blocked = crate::relay::quotable(self.row_text(pr, "blocked_on"))
+            .unwrap_or("see `shipyard landing`");
         Raise {
             key: format!(
                 "{LEFT_QUEUE}:{}:{label}@{}:{}",
