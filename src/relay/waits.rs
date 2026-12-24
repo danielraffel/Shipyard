@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,7 @@ use conditions::{Finding, Outcome};
 pub(crate) use conditions::{PrState, Target};
 use delivery::Delivery;
 
+mod broken;
 mod conditions;
 mod delivery;
 
@@ -459,9 +460,11 @@ impl Watch {
         self.findings.extend(found);
     }
 
+    /// `started`: when the pass began, which is `input.now`.
     pub(super) fn deliver(
         self,
         input: &PassInput<'_>,
+        started: Instant,
         repo: &str,
         routes: &mut Routes,
         log: &mut Vec<Value>,
@@ -476,8 +479,10 @@ impl Watch {
                 local_host: input.local_host,
                 runner: input.runner,
                 now: input.now,
+                started,
                 budget: Duration::from_secs(5),
                 held: RefCell::default(),
+                broken: RefCell::default(),
             },
             repo,
             routes,
@@ -494,7 +499,7 @@ impl Watch {
         routes: &mut Routes,
         log: &mut Vec<Value>,
     ) {
-        let now = delivery.now;
+        let now = delivery.clock();
         for (id, wait) in &mut self.waits {
             let finding = self.findings.get(id);
             let mut noted = wait.clone();
@@ -502,7 +507,7 @@ impl Watch {
             if (noted.result, noted.settling_since) == (wait.result, wait.settling_since) {
                 continue;
             }
-            let stored = edit(delivery.dir, |registry| {
+            let stored = delivery.edit(|registry| {
                 let live = registry.waits.get_mut(id).ok_or("wait disappeared")?;
                 live.note(finding, now);
                 Ok(live.clone())
@@ -544,7 +549,13 @@ pub(crate) fn watch_pass(input: &WatchInput<'_>) -> WatchReport {
         ..WatchReport::default()
     };
     if input.config.enabled {
-        watch_repos(input, &mut report);
+        let broken = watch_repos(input, &mut report).err();
+        if let Some(error) = &broken {
+            report.errors.push(format!("wait registry: {error}"));
+        }
+        report
+            .errors
+            .extend(broken::follow(input, broken.as_deref()));
     }
     if let Err(error) = crate::durable_file::replace_json(&heartbeat_path(input.dir), &report, true)
     {
@@ -553,30 +564,21 @@ pub(crate) fn watch_pass(input: &WatchInput<'_>) -> WatchReport {
     report
 }
 
-fn watch_repos(input: &WatchInput<'_>, report: &mut WatchReport) {
-    let repos: BTreeSet<String> = match load(input.dir) {
-        Ok(registry) => registry
-            .waits
-            .into_values()
-            .filter(|wait| !wait.closed)
-            .map(|wait| wait.repo)
-            .collect(),
-        Err(error) => {
-            report.errors.push(format!("wait registry: {error}"));
-            return;
-        }
-    };
+/// Fails when the registry could not be read or written.
+fn watch_repos(input: &WatchInput<'_>, report: &mut WatchReport) -> Result<(), String> {
+    let started = Instant::now();
+    let mut broken = None;
+    let repos: BTreeSet<String> = load(input.dir)?
+        .waits
+        .into_values()
+        .filter(|wait| !wait.closed)
+        .map(|wait| wait.repo)
+        .collect();
     let mut routes = Routes::default();
     let paused = last_watch(input.dir).unwrap_or_default().paused;
     for repo in repos {
         let slug = config_slug(input.config, &repo);
-        let mut watch = match Watch::load(input.dir, &repo) {
-            Ok(watch) => watch,
-            Err(error) => {
-                report.errors.push(format!("wait registry: {error}"));
-                continue;
-            }
-        };
+        let mut watch = Watch::load(input.dir, &repo)?;
         let pause = paused.get(&repo);
         if let Some(pause) = pause.filter(|pause| input.now < pause.until) {
             report.paused.insert(repo.clone(), pause.clone());
@@ -593,30 +595,26 @@ fn watch_repos(input: &WatchInput<'_>, report: &mut WatchReport) {
                     .insert(repo.clone(), Pause::after(pause, input.now));
             }
         }
-        watch.deliver_with(
-            &Delivery {
-                dir: input.dir,
-                config: input.config,
-                local_host: input.local_host,
-                runner: input.runner,
-                now: input.now,
-                budget: Duration::from_mins(1),
-                held: RefCell::default(),
-            },
-            &slug,
-            &mut routes,
-            &mut report.log,
-        );
+        let delivery = Delivery {
+            dir: input.dir,
+            config: input.config,
+            local_host: input.local_host,
+            runner: input.runner,
+            now: input.now,
+            started,
+            budget: Duration::from_mins(1),
+            held: RefCell::default(),
+            broken: RefCell::default(),
+        };
+        watch.deliver_with(&delivery, &slug, &mut routes, &mut report.log);
+        broken = delivery.broken.into_inner().or(broken);
     }
-    match list(input.dir, None, input.now) {
-        Ok(open) => {
-            report.open = open.len();
-            for wait in open.into_iter().filter(|wait| wait.result.is_some()) {
-                report.undelivered.push(wait.id);
-            }
-        }
-        Err(error) => report.errors.push(format!("wait registry: {error}")),
+    let open = list(input.dir, None, input.now)?;
+    report.open = open.len();
+    for wait in open.into_iter().filter(|wait| wait.result.is_some()) {
+        report.undelivered.push(wait.id);
     }
+    broken.map_or(Ok(()), Err)
 }
 
 /// [`watch_pass`] with this machine's config, `gh` and cmux, as the daemon

@@ -3567,6 +3567,56 @@ fn a_session_that_stays_out_of_reach_goes_to_the_lead_once() {
     assert!(host.open().is_empty());
 }
 
+/// A full disk or a damaged file: nothing can be stored, so nothing is sent,
+/// and the lead hears of it once.
+#[test]
+fn a_registry_that_stays_broken_is_reported_without_writing_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let host = WaitHost::new(FakeCmux::with(&[
+        ("m3", "", "surface:1"),
+        ("m3", "", "surface:2"),
+    ]))
+    .with_lead();
+    host.pass(0);
+    host.merge();
+    let dir = host.temp.path().to_owned();
+    let registry = dir.join("wait-registry.json");
+    let good = std::fs::read(&registry).expect("read");
+    let mode = |mode| {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).expect("mode");
+    };
+    let broken = |minute: i64| {
+        let report = host.pass(minute);
+        let named = report.errors.iter().any(|e| e.contains("wait registry: "));
+        assert!(named, "{:?}", report.errors);
+    };
+    mode(0o555);
+    for minute in [2, 8, 12] {
+        broken(minute);
+        assert!(host.texts().is_empty(), "{:?}", host.texts());
+    }
+    for minute in [14, 16, 60] {
+        broken(minute);
+    }
+    mode(0o755);
+    assert!(host.to("surface:1").is_empty());
+    let told = host.to("surface:2");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("cannot use the wait registry on m3"),
+        "{told:?}"
+    );
+    // It works again: the wake goes out.
+    assert!(host.pass(62).errors.is_empty());
+    assert_eq!(host.to("surface:1").len(), 1);
+    // Damaged this time: another episode.
+    std::fs::write(&registry, &good[..good.len() / 2]).expect("write");
+    for minute in [64, 70, 76, 78] {
+        broken(minute);
+    }
+    assert_eq!(host.to("surface:2").len(), 2);
+}
+
 #[test]
 fn with_no_lead_a_dead_sessions_wait_stays_listed() {
     let host = WaitHost::new(FakeCmux::default());
