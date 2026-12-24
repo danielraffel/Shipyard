@@ -612,35 +612,52 @@ fn two_merge_group_failed_checks_removals_reach_the_cap() {
 fn a_hold_that_dequeues_does_not_reach_the_cap() {
     let label = |kind: &str, at: &str| json!({"__typename": kind, "createdAt": at, "label": {"name": "shipyard:hold"}});
     let manual = |at: &str, group| group_removal(at, "manual", group, HEAD);
-    let held = timeline(
-        HEAD,
+    let queue = |removals: Vec<Value>, labels: Vec<Value>| {
+        let mut queue = timeline(HEAD, removals);
+        queue["data"]["repository"]["pullRequest"]["holdLabels"] = json!({"nodes": labels});
+        queue
+    };
+    let held = queue(
+        vec![
+            manual("2026-10-04T01:00:05Z", GROUP_1),
+            manual("2026-10-04T02:00:05Z", GROUP_2),
+        ],
         vec![
             label("LabeledEvent", "2026-10-04T01:00:00Z"),
-            manual("2026-10-04T01:00:05Z", GROUP_1),
             label("UnlabeledEvent", "2026-10-04T01:30:00Z"),
             label("LabeledEvent", "2026-10-04T02:00:00Z"),
-            manual("2026-10-04T02:00:05Z", GROUP_2),
         ],
     );
     assert!(head_ejections(&held, HEAD).is_empty());
-    let lifted_first = timeline(
-        HEAD,
+    let lifted_first = queue(
+        vec![manual("2026-10-04T01:40:00Z", GROUP_1)],
         vec![
             label("LabeledEvent", "2026-10-04T01:00:00Z"),
             label("UnlabeledEvent", "2026-10-04T01:30:00Z"),
-            manual("2026-10-04T01:40:00Z", GROUP_1),
         ],
     );
     assert_eq!(head_ejections(&lifted_first, HEAD).len(), 1);
     // A failed merge group counts whatever labels are on.
-    let failed = timeline(
-        HEAD,
-        vec![
-            label("LabeledEvent", "2026-10-04T01:00:00Z"),
-            group_removal("2026-10-04T01:00:05Z", "failed_checks", GROUP_1, HEAD),
-        ],
+    let failed = queue(
+        vec![group_removal(
+            "2026-10-04T01:00:05Z",
+            "failed_checks",
+            GROUP_1,
+            HEAD,
+        )],
+        vec![label("LabeledEvent", "2026-10-04T01:00:00Z")],
     );
     assert_eq!(head_ejections(&failed, HEAD).len(), 1);
+}
+
+/// `timelineItems` is the last 100 of the types it asks for: label events
+/// among them would push out the removals the ejection cap counts.
+#[test]
+fn label_events_do_not_share_the_queue_events_window() {
+    let query = crate::pr_queue_state::PR_QUEUE_STATE_QUERY;
+    let (queue_events, labels) = query.split_once("holdLabels:").expect("own window");
+    assert!(!queue_events.contains("LABELED_EVENT"), "{queue_events}");
+    assert!(labels.contains("itemTypes:[LABELED_EVENT,UNLABELED_EVENT]"));
 }
 
 #[test]
