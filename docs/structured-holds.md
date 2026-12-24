@@ -15,15 +15,17 @@ once the condition is true, lifts the hold itself.
 ```sh
 shipyard hold acme/app#123 --until merged:acme/app#120 --reason "needs the base fix first"
 shipyard hold acme/app#123 --until superseded-by:acme/app#130 --reason "replaced by #130"
+shipyard hold acme/app#7 --until closed:acme/app#8 --reason "waits for work with no pull request yet"
 shipyard hold acme/app#123 --until head-changed --reason "wait for the fix push"
 shipyard hold ... --dry-run
 ```
 
 `shipyard hold` reads the pull request, refuses one that is not open, adds
-`shipyard:hold` unless it is already there, and posts one comment carrying
-the marker. Both writes go through the same GitHub client the steward uses
-(the machine-global config's App). The label goes on first, so a failed
-comment leaves a manual hold, which is the safe side. `head-changed` with no
+`shipyard:hold` unless it is already there, stops the pull request (below),
+and posts one comment carrying the marker. The writes go through the same
+GitHub client the steward uses (the machine-global config's App). The label
+goes on first, so the steward does not admit the pull request again, and a
+failed comment leaves a manual hold, which is the safe side. `head-changed` with no
 SHA is filled in with the live head; a SHA that does not prefix the live head
 is refused, since the steward would lift that hold on its next pass. `--placer` defaults to
 `$SHIPYARD_CLAIM_OWNER`, else `<user>@<host>`. `--dry-run` reads the pull
@@ -31,6 +33,35 @@ request and prints what it would do; `--json` prints the report.
 
 Labelling a pull request that already carries the label adds no label event,
 so the marker then describes the existing hold.
+
+## Stopping a queued pull request
+
+Converting a queued pull request to a draft does not take it out of GitHub's
+merge queue: it still merges. `shipyard hold` does take it out. After the label
+it turns off auto-merge, removes the queue entry, and reads the state back
+every 5 seconds for about 40 seconds. It reports `stopped` only when two reads
+in a row show the pull request open, not armed and not queued and, if it had
+been queued, a `removed_from_merge_queue` event that is newer than the hold and
+whose reason is not `merged`. GitHub emits that event for a merge too, so the
+event alone is not proof.
+
+| `outcome` | Meaning | Exit |
+|---|---|---|
+| `dequeued` | it was queued; the removal event is in the report | 0 |
+| `disarmed` | it was armed but not queued | 0 |
+| `not_queued` | it was neither | 0 |
+| `not_stopped` | it merged, its entry would not leave the queue, or the state could not be read | 1 |
+
+On `not_stopped` the label stays on, and the steward removes a held pull
+request from the queue on its next pass. A failed marker comment also exits 1,
+with the outcome still reported.
+
+The command does not take the merge-queue mutation lease, so it works from any
+host and while a steward pass runs. The steward rereads labels just before it
+enqueues, so it does not put a held pull request back. The removal does not
+count toward the head's ejection cap: a `manual` removal while `shipyard:hold`
+is on says nothing against the head, and once the hold is lifted the same head
+is admitted without a new approval.
 
 ## The marker
 
@@ -49,10 +80,13 @@ shipyard-hold: until=<cond> reason="<text>" placer=<id>
 |---|---|---|
 | `merged:<owner/repo>#<n>` | that pull request merged into its repository's default branch | removes `shipyard:hold` |
 | `superseded-by:<owner/repo>#<n>` | that pull request merged into its repository's default branch | reports `would_close` only |
+| `closed:<owner/repo>#<n>` | that issue is closed | removes `shipyard:hold` |
 | `head-changed:<sha>` | the head is no longer `<sha>` (7 to 40 hex digits, a prefix match) | removes `shipyard:hold` |
 
-A target closed without merging, or merged into a stack parent rather than
-the default branch, meets nothing.
+A pull request closed without merging, or merged into a stack parent rather
+than the default branch, meets nothing. `closed:` takes an issue: name one that
+is closed when the work lands. If it names a pull request, the hold stays and
+the row says so.
 
 `superseded-by` is report-only in this slice, in every mode: the row says
 `would_close:<cond>` and nothing is closed or labelled. Closing waits on the
@@ -117,6 +151,10 @@ Reads, per repository per pass:
 - A `merged:` or `superseded-by:` condition reads its target once per pass,
   cached across rows, through a client scoped to the target's own
   repository, along with that repository's default branch.
+- A `closed:` condition reads its issue through the same scoped client. The
+  steward revalidates a closed issue under the mutation guard before lifting,
+  so an issue closure can take up to the existing 30-minute recheck interval
+  to be noticed. An open or unreadable issue keeps the hold.
 - Unread facts (a failed read, no label event found, a target that cannot be
   read) keep the hold and record `unread`. A rate-limited read stops the
   pass and goes into the repository's `errors`, so the steward's rate-limit
@@ -173,7 +211,7 @@ held row, printed only when there is one.
 ## Not in this slice
 
 Closing a `superseded-by` pull request (it waits on the superseded-close
-policy), `at:` and `closed:` conditions, `event:` triggers, reading `Supersedes:` from
+policy), `at:` conditions, `event:` triggers, reading `Supersedes:` from
 pull-request bodies, predict-merge placing holds, and expiry reporting for
 manual holds. `shipyard:no-auto-merge` keeps its own `hold-condition:` lines
 and `shipyard advance --release-hold` (`docs/advance.md`).

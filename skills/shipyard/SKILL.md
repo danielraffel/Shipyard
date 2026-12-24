@@ -68,7 +68,15 @@ unreadable or instrument-blind input. Use `--json` for scoreboard consumers.
 
 Use `shipyard flow status --json` to read the latest PR flow ledger on the
 steward host. The command reads local state and makes zero GitHub requests.
-See [Flow monitor](../../docs/flow-monitor.md) for budget configuration.
+See [Flow monitor](../../docs/flow-monitor.md) for budget configuration. An
+approved head that is not admitted is reported by the dwell limits instead
+(`approved_green_not_queued`, `approved_stuck`).
+The ledger's `conditions` hold the landing alarms: a PR that left the queue
+without merging (after two passes), a draft still queued, and queued work behind
+an unmoved base. An ejection alarm clears when later observations show an
+intentional removal. The relay sends these alarms to the repository lead and
+records successful delivery in the ledger. The evaluator needs a `landing`
+section, which the steward does not write yet.
 
 `SHIPYARD_OBSERVATIONS=off` (trimmed, case-insensitive) stops automatic queue
 shadow/timing, command metric copies, route-shadow receipts, daemon GitHub
@@ -267,7 +275,9 @@ for delivery and retry details.
 Before arming or enqueuing, the steward reads the live merge queue and
 replays its heads in queue order with `git merge-tree`. The result is checked
 against a fresh queue read before admission. A conflict reports the blocking
-PR and paths, and the next steward pass reevaluates the candidate. The replay
+PR and paths, and the next steward pass reevaluates the candidate. A
+`deferred_queued_conflict:#N` row says to wait: do not push or merge the base
+while #N is queued. `deferred_base_conflict` says to merge the base once. The replay
 uses a temporary bare repository. An empty queue uses GitHub's proposed merge
 commit when its parents match the current base and candidate head. GitHub can
 leave that commit on an older base for hours after the base moves; the
@@ -285,7 +295,8 @@ A restart can retry an unreserved page. A lost acknowledgement keeps the
 attempt reserved. The relay rebuilds legacy queued notices from a current
 steward row and sends dwell notices separately from ordinary events. A
 definitive lead route failure lets an author notice use the relay fallback
-chain. The steward appends one row per new escalation and updates its route
+chain. An owner record sends a notice to the relay only while one runs on the
+steward's host; otherwise the lead is paged. The steward appends one row per new escalation and updates its route
 in place if an owner takes it.
 
 A relay address of the form `<host>/role:<name>` (name `[a-z0-9_-]+`) is resolved at send time when `relay.role_resolver` names an external command that maps a role to a current delivery target. Shipyard runs `<command> <name>` through the host's route, takes trimmed stdout (stderr is ignored on success, and a target starting with `-` or `role:` is refused), and hands it to the normal delivery path. It never caches the target across passes. A non-zero exit, an unset resolver or an unsafe target is a `page_undelivered` with the reason; there is no fallback to an older address.
@@ -430,9 +441,18 @@ still refused because its body cannot be inspected before `gh` receives it.
 
 Do not place a `shipyard:hold` by hand when you know what ends it. `shipyard
 hold OWNER/REPO#N --until <cond> --reason "<text>" [--placer ID] [--dry-run]`
-adds the label and posts one marker comment, `shipyard-hold: until=<cond>
-reason="<text>" placer=<id>`, through the steward's GitHub client. Conditions:
+adds the label, turns off auto-merge, removes the PR from the merge queue,
+confirms it, and posts one marker comment, `shipyard-hold: until=<cond>
+reason="<text>" placer=<id>`, through the steward's GitHub client. Use it to
+stop a queued PR: converting to draft does not dequeue. It succeeds only after
+a new non-merge queue removal with the PR still open; exit 1 with `NOT
+stopped` means it may still merge, or did. `--until head-changed` fits a plain
+stop. A `manual` queue removal while `shipyard:hold` was on is not counted as an
+ejection. Hold label events are read in a window of their own, the PR's last
+100 label events; a removal with no hold label in that window still counts.
+Conditions:
 `merged:OWNER/REPO#M` (lift once #M merges into its default branch),
+`closed:OWNER/REPO#I` (lift once issue #I closes, for work with no PR yet),
 `head-changed[:SHA]` (lift once the head moves; no SHA means the live head,
 and a SHA that is not the live head is refused) and
 `superseded-by:OWNER/REPO#M` (report-only: `would_close`, nothing is
@@ -566,6 +586,15 @@ time. The queue's locked mutation helpers save the file only when the serialized
 job list changes. An empty pending cancellation request skips the queue read.
 A nonempty request can still save the file if it trims terminal jobs, even when
 no pending job matches.
+
+## Local commands that cannot start are deferred
+
+The local executor treats exit 75 (`EX_TEMPFAIL`) as a start deferral, because
+the command did not run. The queue retries it after the configured delay and
+records the first deferral time. Once `ship.did_not_run_limit_secs` elapses,
+the target fails as `INFRA` with the command, deferral count, and elapsed wait.
+Any command result clears that limit, while host-pool lease deferrals retain
+their existing behavior.
 
 ## Webhook repository identity
 
@@ -1184,6 +1213,7 @@ To claim a pull request for this session, run `shipyard claim post --pr <n>
 --owner <id> --until 2h` (posts `repair-claim: <id> until <T>` and records that
 comment in this worktree's own git config); the fence then counts that one
 claim as yours in this worktree, and `shipyard claim release --pr <n>` ends it.
+`ghapp` refuses a comment whose `repair-claim:` line has no owner or time.
 A record for another comment, pull request or worktree, or for an expired,
 released or taken claim, counts for nothing. The fleet runner's
 `SHIPYARD_CLAIM_OWNER` still names its own claims. On a refusal, take the claim:
@@ -1194,6 +1224,17 @@ to the repair claim owner and run `shipyard claim pending --pr <n> --head <sha>
 --reason needs-host --gate <gate> --until 3h`. Use `needs-receipt` for a missing
 receipt. Run the command again to renew the deadline. The steward reports the
 pending commit after expiry so the next repairer can recover it.
+
+Before the lane's worktree goes away, keep the commit itself: `shipyard claim
+keep --pr <n> --base-head <PR head it started from> --blocker <push-check|
+needs-receipt|needs-host> --gate "<what passed or is missing>"`. Use
+`push-check` only when every gate and the receipt passed at that commit.
+Check `shipyard claim kept --pr
+<n> --repo <r>` before you start a repair or ask an owner: exit 0 means a commit
+is kept, and `shipyard claim resume --pr <n>` brings it into your worktree.
+It is announced on the PR as `repair-lane/kept`, and released once the PR contains
+it; `shipyard claim drop --pr <n>` ends and releases it by hand. See
+`docs/claim-fence.md`, "Keeping a repair that cannot be pushed".
 
 `repair-claim-released: <owner>` ends a claim (a bare one ends all). An
 unreadable time ends 4h after its comment, with a warning. The whole check has
@@ -5348,7 +5389,8 @@ alone is not infra; a cancelled check is placed by comparison.
 (`[auto_merge] infra_only_same_head_retry`, default on with a merge queue): only
 infra clears a check (a runner conclusion or `cancelled`, a lost-runner
 annotation, a network/interruption signature, or a step-timeout / HTTP 5xx /
-rate-limit / runner-shutdown line at the failing step,
+rate-limit / CMake failed-download diagnostic with an exact 500, 502, 503 or
+504 status in the same diagnostic / runner-shutdown line at the failing step,
 `INFRA_STEP_SIGNATURES`; the widened readings and `cancelled` also need the same
 check passed on the head); "passed on the head" alone and "fails on the base"
 no longer do (except a listed `[auto_merge] known_flaky_tests` name, when the
@@ -7786,3 +7828,5 @@ Lane custody has no expiring agent lease. Generic claim and completion commands
 cannot release it. Intake does not run gates, push, open a PR, or establish a
 remote repair claim. The existing host finisher remains required for publication.
 The recorded gate command is untrusted metadata and must not be executed as policy.
+
+Kept-repair tests pass the explicit retry count to `keep_and_announce`. Replacement tests expect the release comment for the prior owner before the new pending-head announcement.

@@ -795,10 +795,11 @@ and `headRefOid` yourself and ask the steward to disarm or dequeue.
 
 To keep a pull request out of admission until something happens, run
 `shipyard hold OWNER/REPO#N --until <cond> --reason "<text>"` instead of
-adding `shipyard:hold` by hand. It adds the label and posts a
+adding `shipyard:hold` by hand. It adds the label, takes the PR out of the
+merge queue and confirms that (a draft conversion does not), and posts a
 `shipyard-hold: until=<cond> reason="..." placer=<id>` marker. The steward
-lifts the hold once `merged:OWNER/REPO#M` merges or `head-changed[:SHA]`
-moves (shadow by default: it reports `would_lift` until the base sets
+lifts the hold once `merged:OWNER/REPO#M` merges, issue `closed:OWNER/REPO#I`
+closes or `head-changed[:SHA]` moves (shadow by default: it reports `would_lift` until the base sets
 `[auto_merge] structured_holds = "enforce"`). `superseded-by:OWNER/REPO#M`
 is report-only (`would_close`); nothing is closed. A bare label stays a manual hold. See
 `docs/structured-holds.md`.

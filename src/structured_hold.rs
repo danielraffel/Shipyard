@@ -87,14 +87,16 @@ pub enum Condition {
     Merged(Target),
     /// Once that pull request merged, close this one as superseded.
     SupersededBy(Target),
+    /// Lift once that issue is closed: for work that has no pull request yet.
+    Closed(Target),
     /// Lift once the head is no longer this commit (a prefix of at least 7
     /// hex digits, or the full SHA).
     HeadChanged(String),
 }
 
 impl Condition {
-    /// Parse `merged:<owner/repo>#<n>`, `superseded-by:<owner/repo>#<n>` or
-    /// `head-changed:<sha>`.
+    /// Parse `merged:<owner/repo>#<n>`, `superseded-by:<owner/repo>#<n>`,
+    /// `closed:<owner/repo>#<n>` or `head-changed:<sha>`.
     ///
     /// # Errors
     ///
@@ -106,6 +108,7 @@ impl Condition {
         match kind {
             "merged" => Target::parse(value).map(Self::Merged),
             "superseded-by" => Target::parse(value).map(Self::SupersededBy),
+            "closed" => Target::parse(value).map(Self::Closed),
             "head-changed" => {
                 let sha = value.to_ascii_lowercase();
                 if (7..=40).contains(&sha.len()) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -118,16 +121,18 @@ impl Condition {
                 }
             }
             other => Err(format!(
-                "unknown condition {other:?} (merged, superseded-by, head-changed)"
+                "unknown condition {other:?} (merged, superseded-by, closed, head-changed)"
             )),
         }
     }
 
-    /// The pull request the condition waits on, if it waits on one.
+    /// The pull request or issue the condition waits on, if it waits on one.
     #[must_use]
     pub const fn target(&self) -> Option<&Target> {
         match self {
-            Self::Merged(target) | Self::SupersededBy(target) => Some(target),
+            Self::Merged(target) | Self::SupersededBy(target) | Self::Closed(target) => {
+                Some(target)
+            }
             Self::HeadChanged(_) => None,
         }
     }
@@ -138,6 +143,7 @@ impl fmt::Display for Condition {
         match self {
             Self::Merged(target) => write!(formatter, "merged:{}", target.label()),
             Self::SupersededBy(target) => write!(formatter, "superseded-by:{}", target.label()),
+            Self::Closed(target) => write!(formatter, "closed:{}", target.label()),
             Self::HeadChanged(sha) => write!(formatter, "head-changed:{sha}"),
         }
     }
@@ -414,7 +420,7 @@ fn spent(comments: &[Comment], marker: u64, labeled_at: DateTime<Utc>) -> bool {
         .any(|comment| comment.fleet_app && comment.at < labeled_at && comment.body.contains(&tag))
 }
 
-/// A target pull request's state, as one read found it.
+/// The state of a target pull request or issue, as one read found it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetState {
@@ -426,6 +432,10 @@ pub enum TargetState {
     MergedElsewhere,
     /// Closed without merging.
     Closed,
+    /// An issue that is open.
+    IssueOpen,
+    /// An issue that is closed.
+    IssueClosed,
 }
 
 impl TargetState {
@@ -437,6 +447,8 @@ impl TargetState {
             Self::Merged => "merged",
             Self::MergedElsewhere => "merged into a branch that is not the default",
             Self::Closed => "closed",
+            Self::IssueOpen => "an open issue",
+            Self::IssueClosed => "a closed issue",
         }
     }
 }
@@ -458,7 +470,7 @@ pub enum Verdict {
 /// Judge `condition` against the live head and, when it names one, the
 /// target's state. Only a merge into the default branch counts for a
 /// target: a target closed without merging, or merged into a stack parent,
-/// meets nothing.
+/// meets nothing. `closed:` is met by a closed issue only.
 #[must_use]
 pub fn evaluate(
     condition: &Condition,
@@ -476,11 +488,21 @@ pub fn evaluate(
                 Verdict::Lift(format!("the head moved from {sha} to {head}"))
             }
         }
-        Condition::Merged(name) | Condition::SupersededBy(name) => {
+        Condition::Merged(name) | Condition::SupersededBy(name) | Condition::Closed(name) => {
             let label = name.label();
+            let issue = matches!(condition, Condition::Closed(_));
             match target {
                 None => Verdict::Unread(format!("{label} was not read")),
                 Some(Err(why)) => Verdict::Unread(format!("{label} unreadable: {why}")),
+                Some(Ok(TargetState::IssueClosed)) if issue => {
+                    Verdict::Lift(format!("{label} was closed"))
+                }
+                Some(Ok(TargetState::IssueOpen)) if issue => {
+                    Verdict::Holding(format!("{label} is open"))
+                }
+                Some(Ok(_)) if issue => Verdict::Unread(format!(
+                    "{label} is a pull request, and `closed:` needs an issue"
+                )),
                 Some(Ok(TargetState::Merged)) => {
                     let evidence = format!("{label} merged");
                     if matches!(condition, Condition::SupersededBy(_)) {
@@ -590,7 +612,10 @@ mod tests {
             Condition::parse("head-changed:ABCDEF1"),
             Ok(Condition::HeadChanged("abcdef1".to_owned()))
         );
-        assert!(Condition::parse("closed:o/r#9").is_err());
+        assert_eq!(
+            Condition::parse("closed:o/r#9").map(|condition| condition.to_string()),
+            Ok("closed:o/r#9".to_owned())
+        );
         assert!(Condition::parse("head-changed:abc").is_err());
         assert!(Condition::parse("merged:o/r").is_err());
     }
@@ -794,6 +819,29 @@ mod tests {
         assert!(matches!(
             evaluate(&condition, "a", None),
             Verdict::Unread(_)
+        ));
+    }
+
+    #[test]
+    fn closed_lifts_when_the_issue_closes_and_for_nothing_else() {
+        let judge = |condition: &str, state| {
+            let condition = Condition::parse(condition).expect("condition");
+            evaluate(&condition, "a", Some(&Ok(state)))
+        };
+        assert_eq!(
+            judge("closed:o/r#5", TargetState::IssueClosed),
+            Verdict::Lift("o/r#5 was closed".to_owned())
+        );
+        assert!(matches!(
+            judge("closed:o/r#5", TargetState::IssueOpen),
+            Verdict::Holding(_)
+        ));
+        for pull in [TargetState::Open, TargetState::Closed, TargetState::Merged] {
+            assert!(matches!(judge("closed:o/r#5", pull), Verdict::Unread(_)));
+        }
+        assert!(matches!(
+            judge("merged:o/r#5", TargetState::IssueClosed),
+            Verdict::Holding(_)
         ));
     }
 
