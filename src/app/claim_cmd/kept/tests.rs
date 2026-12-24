@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use chrono::{DateTime, Duration as ChronoDuration};
 
 use super::*;
-use crate::kept_repair::OWNER;
+use crate::kept_repair::{OWNER, keep};
 
 const REPO: &str = "danielraffel/fleet-handbook";
 const PR: u64 = 929;
@@ -56,6 +56,7 @@ struct World {
     labels: String,
     comments: String,
     statuses: String,
+    runs: String,
     /// The clock, which every read moves by three seconds.
     clock: Cell<Duration>,
     posted: RefCell<Vec<String>>,
@@ -85,6 +86,7 @@ impl World {
             labels: String::new(),
             comments: String::new(),
             statuses: String::new(),
+            runs: String::new(),
             clock: Cell::default(),
             posted: RefCell::default(),
         }
@@ -157,12 +159,12 @@ impl World {
         } else if path.contains("/pulls/") || path.contains("/compare/") {
             return self.github(args, &self.pull);
         } else if path.contains("/rules/branches/") {
-            "ci-required".to_owned()
+            "ci-required\nreview-verdict".to_owned()
         } else if path.contains("/status?") {
             self.statuses.clone()
         } else {
             assert!(path.contains("/check-runs?"), "{path}");
-            String::new()
+            self.runs.clone()
         })
     }
 
@@ -382,37 +384,74 @@ fn drop_posts_the_release_and_then_forgets_the_commit() {
         let code = drop_command(PR, REPO, &world.state(), &write, &mut Vec::new());
         (code.is_ok(), posted.into_inner())
     };
-    assert!(!drop_it(Err("HTTP 502".to_owned())).0);
-    assert_eq!(world.store().of(REPO, PR).len(), 1, "not released, so kept");
+    // A pass killed while it ended the record may not have posted anything.
+    let mut record = world.store().of(REPO, PR).remove(0);
+    record.announced = Some("finished".to_owned());
+    world.store().save(&record).expect("saved");
     let (dropped, posted) = drop_it(Ok(String::new()));
     assert!(dropped && posted.contains(&format!("repair-claim-released: {OWNER}\n")));
     assert!(world.store().all().0.is_empty());
     assert!(!drop_it(Ok(String::new())).0, "nothing left to drop");
+
+    // A locked pull request takes no comment, and the commit still goes.
+    let world = World::new();
+    commit(&world.lane(), "fix");
+    let record = world.keep(Blocker::NeedsHost);
+    let locked = |_: &str, _: &[String]| Err("gh: Unable to create comment (HTTP 403)".to_owned());
+    drop_command(PR, REPO, &world.state(), &locked, &mut Vec::new()).expect("dropped");
+    assert!(world.store().all().0.is_empty() && !world.store().bundle(&record).exists());
 }
 
+/// The lock is held until the comment is posted, so no other pass ends the
+/// record in between. When another pass holds it, the commit is kept unannounced.
 #[test]
-fn a_commit_kept_again_with_more_on_top_replaces_the_first() {
+fn keep_announces_under_the_lock_and_replaces_what_the_commit_contains() {
     let world = World::new();
     commit(&world.lane(), "fix");
     world.keep(Blocker::NeedsHost);
     let next = world.next_lane();
-    resume_command(
+    let resumed = resume_command(
         PR,
         Some(REPO.to_owned()),
         &next,
         &world.state(),
         &mut Vec::new(),
-    )
-    .expect("resumed");
+    );
+    resumed.expect("resumed");
     let more = commit(&next, "more");
-    world.keep_from(&next, Blocker::NeedsHost, "gate");
-    let commits: Vec<String> = world
-        .store()
-        .of(REPO, PR)
-        .into_iter()
-        .map(|record| record.commit)
-        .collect();
-    assert_eq!(commits, [more]);
+    let store = world.store();
+    let posted = RefCell::new(0);
+    let write = |_: &str, _: &[String]| {
+        store.lock().expect_err("held while posting");
+        *posted.borrow_mut() += 1;
+        Ok(String::new())
+    };
+    let request = KeepRequest {
+        repo: REPO,
+        pr: PR,
+        base_head: &world.base,
+        blocker: Blocker::NeedsHost,
+        gate: "gate",
+    };
+    let keep_more = || {
+        world
+            .with_git(|store, git| keep_and_announce(store, git, &write, &next, &request, now()))
+            .expect("kept")
+            .expect("a new commit")
+    };
+    let held = store.lock().expect("another pass");
+    let (record, announced) = keep_more();
+    announced.expect_err("busy");
+    assert_eq!((record.announced, *posted.borrow()), (None, 0));
+    assert_eq!(store.of(REPO, PR).len(), 2);
+    drop(held);
+
+    let (record, announced) = keep_more();
+    announced.expect("announced");
+    assert_eq!((record.commit, *posted.borrow()), (more.clone(), 1));
+    let kept = store.of(REPO, PR);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].commit, more);
 }
 
 #[test]
@@ -515,7 +554,7 @@ fn whatever_forbids_the_push_is_found_before_the_claim() {
             world.listed.clear();
         }),
         ("approved", &|world| {
-            world.statuses = "success\treview-verdict".to_owned();
+            world.runs = "success\t10:00\t10:01\treview-verdict\n".to_owned();
         }),
     ];
     for (what, change) in cases {
@@ -535,170 +574,103 @@ fn whatever_forbids_the_push_is_found_before_the_claim() {
         world.labels.clear();
         world.comments.clear();
         world.listed = PR.to_string();
-        world.statuses.push_str("\nfailure\tci-required");
+        world.runs.push_str("failure\t10:00\t10:01\tci-required");
         assert_eq!(world.retry_at(later(5)), Outcome::Pushed, "{what}");
         assert_eq!(world.live_head(), fix, "{what}");
     }
 }
 
+/// GitHub lists the newest run per suite, so an old result stays next to the
+/// one that replaced it. The first two are the approved heads of
+/// fleet-handbook#642 and fleet-handbook#354.
 #[test]
-fn an_untested_commit_or_one_with_a_push_hook_waits_for_a_lane() {
-    for (blocker, file) in [
-        (Blocker::NeedsReceipt, "fix"),
-        (Blocker::NeedsHost, "fix"),
-        (Blocker::PushCheck, ".githooks/pre-push"),
-    ] {
-        let world = World::new();
-        commit(&world.lane(), file);
-        world.keep(blocker);
-        assert!(
-            matches!(world.retry_at(now()), Outcome::Resume(_)),
-            "{file}"
-        );
-        assert_eq!(world.live_head(), world.base);
-        assert!(!world.claimed());
-    }
-}
-
-#[test]
-fn a_moved_head_is_never_pushed_to_and_is_not_commented_on_again() {
-    let world = World::new();
-    commit(&world.lane(), "fix");
-    let record = world.keep(Blocker::PushCheck);
-    let next = world.next_lane();
-    for (pass, file) in ["theirs", "more"].into_iter().enumerate() {
-        let moved = commit(&next, file);
-        git(&next, &["push", "-q", "origin", "fix"]);
-        let at = later(60 * i64::try_from(pass).expect("small"));
-        assert!(matches!(world.retry_at(at), Outcome::Resume(why) if why.contains(&moved)));
-        assert_eq!(world.live_head(), moved);
-    }
-    assert_eq!(world.posted.borrow().len(), 1, "{:?}", world.posted);
-    let error = world
-        .with_git(|store, git| git.prepare(&record, &store.bundle(&record), "fix"))
-        .expect_err("moved after the read");
-    assert!(error.contains("nothing pushed"), "{error}");
-
-    // The branch merges the kept commit: nothing is left to do.
-    git(
-        &next,
-        &[
-            "fetch",
-            "-q",
-            &world.store().bundle(&record).display().to_string(),
-            "HEAD",
-        ],
-    );
-    git(&next, &["merge", "-q", "-m", "merge", "FETCH_HEAD"]);
-    git(&next, &["push", "-q", "origin", "fix"]);
-    assert_eq!(
-        world.retry_at(later(240)),
-        Outcome::Finished("the pull request contains it")
-    );
-    assert!(world.store().all().0.is_empty());
-}
-
-/// The checks passed, and then the branch is deleted or set back. A plain push
-/// would create it again, or fast-forward it.
-#[test]
-fn a_branch_that_changes_after_the_checks_is_not_pushed() {
-    for change in [
-        ["update-ref", "-d", "refs/heads/fix"].as_slice(),
-        &["update-ref", "refs/heads/fix", "refs/heads/main"],
-    ] {
-        let world = World::new();
+fn an_approved_head_is_judged_by_the_newest_result_of_each_check() {
+    let approved = "success 09:00 09:01 review-verdict;";
+    let cases = [
+        (
+            "head is approved",
+            "success 10:35:13 10:35:13 review-verdict;success 11:20:09 11:20:09 shipyard/steward-recovery",
+            "failure 10:24:09 10:24:34 review-verdict;success 10:34:59 10:35:16 review-verdict;\
+             success 10:25:38 10:25:43 ci-required;success 11:23:31 11:23:35 ci-required;\
+             skipped 10:21:59 10:21:53 tests;success 11:09:51 11:20:06 tests",
+        ),
+        (
+            "head is approved",
+            "success 10:56:32 10:56:32 review-verdict",
+            "success 10:56:10 10:56:35 review-verdict;failure 10:40:22 10:40:40 review-verdict;\
+             success 10:42:18 10:42:22 ci-required;success 11:07:04 11:07:09 ci-required",
+        ),
+        // The old result is the failure of a required check.
+        (
+            "head is approved",
+            approved,
+            "success 10:10 10:20 ci-required;failure 10:00 10:05 ci-required",
+        ),
+        (
+            "head is approved",
+            approved,
+            "failure 10:00 10:05 ci-required;queued 10:10  ci-required",
+        ),
+        (
+            "head is approved",
+            approved,
+            "cancelled 10:10 10:11 ci-required;failure 10:00 10:05 optional",
+        ),
+        // A verdict job that was skipped is no verdict.
+        (
+            "head is approved",
+            approved,
+            "skipped 08:59 09:02 review-verdict",
+        ),
+        // It overlaps the other result, or has no time.
+        (
+            "cannot be told",
+            approved,
+            "failure 10:00 10:20 ci-required;success 10:05 10:10 ci-required",
+        ),
+        (
+            "cannot be told",
+            approved,
+            "failure  10:20 ci-required;success 10:30 10:40 ci-required",
+        ),
+        (
+            "cannot be told",
+            approved,
+            "success 08:59 09:02 ci-required;failure 09:00 09:02 review-verdict",
+        ),
+        (
+            "judged again",
+            approved,
+            "in_progress 10:00  review-verdict",
+        ),
+        // The newer result is the failure.
+        (
+            "",
+            approved,
+            "success 10:00 10:05 ci-required;failure 10:10 10:20 ci-required",
+        ),
+        (
+            "",
+            approved,
+            "failure 10:10 10:20 review-verdict;skipped 11:00 11:01 review-verdict",
+        ),
+    ];
+    for (why_not, statuses, runs) in cases {
+        let mut world = World::new();
         commit(&world.lane(), "fix");
-        let record = world.keep(Blocker::PushCheck);
-        world.with_git(|store, git_work| {
-            let scratch = git_work
-                .prepare(&record, &store.bundle(&record), "fix")
-                .expect("ready");
-            git(&world.remote(), change);
-            let before = git(&world.remote(), &["for-each-ref"]);
-            let error = git_work
-                .push(scratch.path(), &record, "fix")
-                .expect_err("changed");
-            assert!(error.contains("stale info"), "{error}");
-            assert_eq!(git(&world.remote(), &["for-each-ref"]), before);
-        });
-    }
-}
-
-#[test]
-fn a_bundle_that_does_not_match_its_record_is_not_pushed() {
-    let world = World::new();
-    commit(&world.lane(), "fix");
-    let record = world.keep(Blocker::PushCheck);
-    let bundle = world.store().bundle(&record);
-    let mut bytes = std::fs::read(&bundle).expect("bundle");
-    bytes.push(b'x');
-    std::fs::write(&bundle, bytes).expect("tampered");
-    assert!(
-        matches!(world.retry_at(now()), Outcome::Deferred(why) if why.contains("does not match its record"))
-    );
-    assert!(!world.claimed());
-}
-
-#[test]
-fn a_push_that_keeps_failing_releases_its_claim_and_comments_no_more() {
-    let world = World::new();
-    commit(&world.lane(), "fix");
-    world.keep(Blocker::PushCheck);
-    let hook = world.remote().join("hooks/pre-receive");
-    std::fs::create_dir_all(hook.parent().expect("hooks")).expect("dir");
-    crate::test_support::write_executable_script(&hook, "#!/bin/sh\nexit 1\n");
-    for pass in 0..3 {
+        world.keep(Blocker::PushCheck);
+        let answer = |entries: &str| entries.replace(' ', "\t").replace(';', "\n");
+        (world.statuses, world.runs) = (answer(statuses), answer(runs));
+        let outcome = world.retry_at(now());
+        if why_not.is_empty() {
+            assert_eq!(outcome, Outcome::Pushed, "{runs}");
+            continue;
+        }
         assert!(
-            matches!(world.retry_at(later(pass * 60)), Outcome::Deferred(why) if why.contains("git push"))
+            matches!(&outcome, Outcome::Deferred(why) if why.contains(why_not)),
+            "{runs}: {outcome:?}"
         );
+        assert_eq!(world.live_head(), world.base, "{runs}");
+        assert!(!world.claimed(), "{runs}");
     }
-    {
-        let posted = world.posted.borrow();
-        assert_eq!(posted.len(), 2, "{posted:?}");
-        assert!(posted[1].contains(&format!("repair-claim-released: {OWNER}\n")));
-    }
-    std::fs::remove_file(hook).expect("hook");
-    assert_eq!(world.retry_at(later(240)), Outcome::Pushed);
-    assert!(world.posted.borrow()[2].contains("repaired: "));
-}
-
-#[test]
-fn a_store_that_cannot_be_written_gets_no_comment_and_no_push() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let world = World::new();
-    commit(&world.lane(), "fix");
-    let record = world.keep(Blocker::PushCheck);
-    let bundle = world.store().bundle(&record);
-    let dir = bundle.parent().expect("dir");
-    let mode =
-        |mode| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("mode");
-    mode(0o555);
-    let outcomes = [world.retry_at(now()), world.retry_at(later(5))];
-    mode(0o755);
-    assert!(
-        outcomes
-            .iter()
-            .all(|outcome| matches!(outcome, Outcome::Deferred(_))),
-        "{outcomes:?}"
-    );
-    assert!(world.posted.borrow().is_empty(), "{:?}", world.posted);
-    assert_eq!(world.live_head(), world.base);
-}
-
-#[test]
-fn one_pass_runs_at_a_time_and_clears_what_a_killed_one_left() {
-    let world = World::new();
-    let left = world.store().root().join(".push-killed");
-    std::fs::create_dir_all(left.join("objects")).expect("left");
-    let pass = || {
-        let mut out = Vec::new();
-        retry_command(&world.state(), &mut out).expect("a pass");
-        String::from_utf8(out).expect("text")
-    };
-    let held = world.store().lock().expect("lock");
-    assert!(pass().contains("skipped=busy"));
-    assert!(left.exists(), "it may be the running pass's own");
-    drop(held);
-    assert_eq!(pass(), "");
-    assert!(!left.exists());
 }

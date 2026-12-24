@@ -430,8 +430,9 @@ otherwise keeps it and tries again after 5 minutes, then up to an hour:
 - the repository tracks no `.githooks/pre-push` or `.husky/pre-push`. A push
   from the host would not run that hook, so a commit in such a repository
   (Shipyard, Vellum, Pulp) waits for a lane;
-- the head is not approved, or one of its required checks is red. A push would
-  void the approval;
+- the head is not approved, or a required check other than `review-verdict` is
+  red. A push would void the approval. Each check counts by its newest result
+  over check runs and statuses; if that cannot be told, nothing is pushed;
 - the claim fence allows it, judged as a repair lane: a live claim by anyone
   else, a hold label or an unreadable answer stops it.
 

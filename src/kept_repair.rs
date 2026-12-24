@@ -346,8 +346,30 @@ pub(crate) fn keep(
         .map_err(|error| format!("{}: {error}", bundle.display()))?;
     let _ = std::fs::remove_file(&partial);
     store.save(&record)?;
-    // A resumed commit that was extended and kept again is inside this one.
-    if let Ok(_lock) = store.lock() {
+    Ok(Some(record))
+}
+
+/// A kept record, and whether it was announced.
+pub(crate) type Kept = (Record, Result<(), String>);
+
+/// [`keep`], then announce it, and say whether that worked. Under the lock from
+/// before the record exists: a pass that ended it in between would otherwise
+/// see it written again, without its bundle, and announced. The commit is kept
+/// even when the lock is busy.
+pub(crate) fn keep_and_announce(
+    store: &Store,
+    git: &dyn Git,
+    write: Write<'_>,
+    worktree: &Path,
+    request: &KeepRequest<'_>,
+    now: DateTime<Utc>,
+) -> Result<Option<Kept>, String> {
+    let lock = store.lock();
+    let Some(mut record) = keep(store, git, worktree, request, now)? else {
+        return Ok(None);
+    };
+    let announced = lock.and_then(|_lock| {
+        // A resumed commit that was extended and kept again is inside this one.
         for old in store.of(&record.repo, record.pr) {
             if old.commit != record.commit
                 && git.descends(worktree, &old.commit, &record.commit) == Ok(true)
@@ -355,8 +377,9 @@ pub(crate) fn keep(
                 store.remove(&old)?;
             }
         }
-    }
-    Ok(Some(record))
+        announce(store, write, &mut record, now)
+    });
+    Ok(Some((record, announced)))
 }
 
 pub(crate) fn sha256(bytes: &[u8]) -> String {
@@ -398,7 +421,8 @@ fn post_once(
 }
 
 /// End a record: post `why` with the release of the kept claim, then remove
-/// the files. A failed post keeps them, so the release is tried again.
+/// the files. A post that failed or was cut short is tried again: a release
+/// posted twice is harmless, one never posted leaves the steward asking.
 pub(crate) fn finish(
     store: &Store,
     write: Write<'_>,
@@ -419,7 +443,9 @@ pub(crate) fn finish(
         record.commit,
         record.quoted()
     );
-    post_once(store, write, record, "finished", &body)?;
+    // Nothing is posted by a store that could not then forget the record.
+    store.save(record)?;
+    comment(write, record, &body)?;
     store.remove(record)
 }
 
@@ -528,7 +554,7 @@ fn attempt(
         return Err("the pull request is a draft".to_owned());
     }
     if approved_and_green(io.read, &record.repo, &pull)? {
-        return Err("the live head is approved with no red required check".to_owned());
+        return Err("the live head is approved, with no other required check red".to_owned());
     }
     let scratch = git.prepare(record, &store.bundle(record), &pull.branch)?;
     // Last, so that a claim or a hold posted during the work above counts.
@@ -726,52 +752,115 @@ pub(crate) fn required_contexts(
     Ok(contexts)
 }
 
-/// A push voids an approval, so an approved head with no red required check is
-/// left to land.
+const VERDICT: &str = "review-verdict";
+
+/// One result of a status context or check run. Skipped, cancelled and timed
+/// out are neither passed nor red: they are run again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Check {
+    Passed,
+    Red,
+    Running,
+    Other,
+}
+
+struct Entry<'a> {
+    check: Check,
+    start: &'a str,
+    end: &'a str,
+    name: &'a str,
+}
+
+impl<'a> Entry<'a> {
+    fn parse(line: &'a str) -> Result<Self, String> {
+        let mut fields = line.splitn(4, '\t');
+        let mut field = || {
+            fields
+                .next()
+                .ok_or_else(|| format!("{line:?} is no result"))
+        };
+        let check = match field()? {
+            "success" => Check::Passed,
+            "failure" | "error" | "action_required" | "startup_failure" => Check::Red,
+            "skipped" | "neutral" | "cancelled" | "timed_out" | "stale" => Check::Other,
+            _ => Check::Running,
+        };
+        let (start, end, name) = (field()?, field()?, field()?);
+        // Unfinished sorts after every time.
+        let end = if check == Check::Running { "~" } else { end };
+        Ok(Self {
+            check,
+            start,
+            end,
+            name,
+        })
+    }
+
+    fn is_after(&self, other: &Self) -> bool {
+        let known = [self.start, self.end, other.start, other.end];
+        known.iter().all(|time| !time.is_empty())
+            && self.start > other.start
+            && self.end > other.end
+    }
+}
+
+/// The newest of one context's results: it began and ended after every
+/// different one. The API lists the newest per suite, not per name, so an old
+/// failure stays next to the success that replaced it.
+fn newest(name: &str, entries: &[&Entry<'_>]) -> Result<Option<Check>, String> {
+    let newest = entries.iter().find(|entry| {
+        entries
+            .iter()
+            .all(|other| other.check == entry.check || entry.is_after(other))
+    });
+    match newest {
+        Some(entry) => Ok(Some(entry.check)),
+        None if entries.is_empty() => Ok(None),
+        None => Err(format!("the newest result of {name} cannot be told")),
+    }
+}
+
+/// A push voids an approval, so an approved head is left to land unless
+/// another required check is red.
 fn approved_and_green(read: Read<'_>, repo: &str, pull: &Pull) -> Result<bool, String> {
     let required = required_contexts(read, repo, &pull.base)?;
     let head = &pull.head;
-    let statuses = api(
-        read,
-        repo,
-        format!("repos/{repo}/commits/{head}/status?per_page=100"),
-        &[
-            "--paginate",
-            "--jq",
-            ".statuses[] | \"\\(.state)\\t\\(.context)\"",
-        ],
-    )
-    .map_err(|error| format!("statuses unreadable: {error}"))?;
-    let runs = api(
-        read,
-        repo,
-        format!("repos/{repo}/commits/{head}/check-runs?per_page=100"),
-        &[
-            "--paginate",
-            "--jq",
-            ".check_runs[] | \"\\(.conclusion // .status)\\t\\(.name)\"",
-        ],
-    )
-    .map_err(|error| format!("check runs unreadable: {error}"))?;
-    let outcomes: Vec<(&str, &str)> = statuses
+    let list = |what: &str, jq: &str| {
+        let path = format!("repos/{repo}/commits/{head}/{what}?per_page=100");
+        api(read, repo, path, &["--paginate", "--jq", jq])
+            .map_err(|error| format!("{what} unreadable: {error}"))
+    };
+    let statuses = list(
+        "status",
+        ".statuses[] | [.state, .created_at, .updated_at, .context] | join(\"\\t\")",
+    )?;
+    let runs = list(
+        "check-runs",
+        ".check_runs[] | [.conclusion // .status, .started_at, .completed_at, .name] \
+         | join(\"\\t\")",
+    )?;
+    let entries = statuses
         .lines()
         .chain(runs.lines())
-        .filter_map(|line| line.split_once('\t'))
-        .collect();
-    let approved = outcomes
+        .filter(|line| !line.is_empty())
+        .map(Entry::parse)
+        .collect::<Result<Vec<_>, _>>()?;
+    let verdicts: Vec<_> = entries
         .iter()
-        .any(|(state, name)| *name == "review-verdict" && *state == "success");
-    let required_failed = outcomes.iter().any(|(state, name)| {
-        required.iter().any(|context| context == name)
-            && matches!(
-                *state,
-                "failure"
-                    | "error"
-                    | "timed_out"
-                    | "cancelled"
-                    | "action_required"
-                    | "startup_failure"
-            )
-    });
-    Ok(approved && !required_failed)
+        .filter(|entry| entry.name == VERDICT && entry.check != Check::Other)
+        .collect();
+    match newest(VERDICT, &verdicts)? {
+        Some(Check::Passed) => {}
+        Some(Check::Running) if verdicts.iter().any(|entry| entry.check == Check::Passed) => {
+            return Err("an approved head is being judged again".to_owned());
+        }
+        _ => return Ok(false),
+    }
+    for context in required.iter().filter(|context| *context != VERDICT) {
+        let results: Vec<_> = entries.iter().filter(|e| e.name == *context).collect();
+        if newest(context, &results)? == Some(Check::Red) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
