@@ -415,13 +415,38 @@ synced to disk, and only then comments on the pull request. A failed comment
 does not lose the commit. It refuses a commit that does not descend from
 `--base-head`, and keeps nothing when `HEAD` is that head.
 
-`--blocker push-check` says every gate and the review receipt passed at this
-commit, and only a check before the push could not be read. `needs-receipt` and
-`needs-host` name a gate that is still missing.
+| `--blocker` | Means | What happens next |
+|---|---|---|
+| `push-check` | every gate and the review receipt passed at this commit, and only a check before the push could not be read | the fleet host pushes it |
+| `needs-receipt`, `needs-host` | a gate is still missing | the next repair lane resumes it |
+
+The steward tick runs `shipyard claim retry`. It pushes a `push-check` commit
+when all of these hold, and otherwise keeps it and tries again after 5 minutes,
+then up to an hour:
+
+- the pull request is open and its head is still `--base-head`. The push is a
+  plain fast-forward from a fresh repository; nothing is ever forced;
+- the repository tracks no `.githooks/pre-push` or `.husky/pre-push`. A push
+  from the host would not run that hook, so a commit in such a repository
+  (Shipyard, Vellum, Pulp) waits for a lane;
+- the claim fence allows it, judged as a repair lane: a live claim by anyone
+  else, a hold label or an unreadable answer stops it;
+- the head is not approved, or one of its required checks is red. A push would
+  void the approval.
+
+GitHub's `Branch not protected` 404 is an answer: the branch has no classic
+protection, and its rulesets are the whole list of required checks. Any other
+error, another 404 included, is a failed read.
+
+When the pull request head has moved, nothing is pushed. The repair has to be
+merged and tested again, so `retry` says so on the pull request once and leaves
+it to a lane. A record goes away only when the pull request carries the commit
+or closes.
 
 The comment names the owner `repair-lane/kept`, which no lane uses, so the
-release a lane or its runner posts after the pass does not end it. It holds a
-pending head for 5 minutes and no claim.
+release a lane or its runner posts after the pass does not end it. For a commit
+the host will push it holds a claim for 2 hours. For one a lane must resume it
+holds a pending head for 5 minutes and no claim.
 
 ```sh
 shipyard claim kept --repo OWNER/REPO --pr 929   # JSON; exit 0 kept, 1 nothing kept, 2 a record is unreadable
@@ -436,6 +461,8 @@ What the runner that owns the lanes has to do:
    exists for that commit and the late check is what failed.
 2. Give `claim resume` to the next lane when `claim kept` finds a commit.
 3. Not mark a pull request `owner needed` unless `claim kept` exits 1.
+
+`SHIPYARD_KEPT_REPAIRS=off` stops the tick from retrying. Kept commits stay.
 
 ## Naming the session
 

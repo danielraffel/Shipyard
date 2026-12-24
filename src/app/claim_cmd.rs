@@ -111,6 +111,7 @@ pub(super) fn claim_command<W: Write>(
             kept::kept_command(pr, repo.as_deref(), state_dir, stdout)
         }
         ClaimCommand::Resume { pr, repo } => kept::resume_command(pr, repo, cwd, state_dir, stdout),
+        ClaimCommand::Retry => kept::retry_command(state_dir, stdout),
         ClaimCommand::Release { pr, repo } => release_command(cwd, stdout, pr, repo),
         ClaimCommand::Take {
             from,
