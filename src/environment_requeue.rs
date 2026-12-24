@@ -159,6 +159,8 @@ pub const INFRA_STEP_SIGNATURES: [&str; 16] = [
     "lost communication with the server",
 ];
 
+const CMAKE_DOWNLOAD_FAILURE: &str = "file DOWNLOAD cannot compute hash on failed download";
+
 /// A required job cancelled before any runner took it is starved only after
 /// it waited this long. A shorter no-runner cancel is a superseding push or a
 /// concurrency-group cancel, which says nothing about capacity.
@@ -347,10 +349,18 @@ pub fn read_failing_step(log: &str, started_at: &str) -> StepReading {
 pub fn infra_signature_at_failure(log: &str, started_at: &str) -> Option<SignatureHit> {
     let output = failing_step_output(log, started_at)?;
     let tail = &output[output.len().saturating_sub(FAILURE_PROXIMITY_LINES)..];
-    tail.iter().rev().find_map(|line| {
+    tail.iter().enumerate().rev().find_map(|(index, line)| {
         INFRA_STEP_SIGNATURES
             .iter()
-            .find(|signature| line.contains(**signature))
+            .find(|signature| {
+                if !line.contains(**signature) {
+                    return false;
+                }
+                if **signature != "HTTP response code said error" {
+                    return true;
+                }
+                index > 0 && tail[index - 1].contains(CMAKE_DOWNLOAD_FAILURE)
+            })
             .map(|signature| SignatureHit {
                 signature: (*signature).to_owned(),
                 line: line.trim().chars().take(240).collect(),

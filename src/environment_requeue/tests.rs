@@ -1048,6 +1048,29 @@ fn the_discipline_reads_real_infrastructure_lines_at_the_failure() {
 }
 
 #[test]
+fn generic_cmake_http_error_requires_the_failed_download_diagnostic() {
+    let ambiguous = step_log(&[
+        "configure: dependency lookup failed",
+        "status: [22;\"HTTP response code said error\"]",
+        "##[error]Process completed with exit code 1.",
+    ]);
+    assert_eq!(
+        infra_signature_at_failure(&ambiguous, "2026-10-09T23:10:00Z"),
+        None,
+        "generic HTTP text without CMake's failed-download diagnostic is ambiguous"
+    );
+
+    let tied_to_download = step_log(&[
+        "  file DOWNLOAD cannot compute hash on failed download",
+        "    status: [22;\"HTTP response code said error\"]",
+        "##[error]Process completed with exit code 1.",
+    ]);
+    let hit = infra_signature_at_failure(&tied_to_download, "2026-10-09T23:10:00Z")
+        .expect("CMake's status must remain attributable to its failed download");
+    assert_eq!(hit.signature, "HTTP response code said error");
+}
+
+#[test]
 fn infrastructure_lines_in_the_script_echo_or_far_from_the_failure_do_not_count() {
     // The script echo quotes two signatures; the output is a test failure.
     let log = step_log(&[
