@@ -597,7 +597,7 @@ fn guarded_perform(
         // another machine's authority): not an attempt.
         Err(error) => return Acted::Refused(format!("mutation guard refused: {error}")),
     };
-    let plan = match Ok(plan.clone()) {
+    let plan = match revalidate_plan(io, &pr.fact.head_sha, plan) {
         Ok(plan) => plan,
         Err(reason) => return Acted::Refused(reason),
     };

@@ -15,7 +15,7 @@ once the condition is true, lifts the hold itself.
 ```sh
 shipyard hold acme/app#123 --until merged:acme/app#120 --reason "needs the base fix first"
 shipyard hold acme/app#123 --until superseded-by:acme/app#130 --reason "replaced by #130"
-shipyard hold acme/app#123 --until closed:acme/app#118 --reason "waits for work with no pull request yet"
+shipyard hold acme/app#7 --until closed:acme/app#8 --reason "waits for work with no pull request yet"
 shipyard hold acme/app#123 --until head-changed --reason "wait for the fix push"
 shipyard hold ... --dry-run
 ```
