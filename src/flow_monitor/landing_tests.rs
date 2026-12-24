@@ -1,0 +1,260 @@
+use serde_json::json;
+
+use super::landing::{Facts, PrFacts};
+use super::*;
+
+const REPO: &str = "o/r";
+const LEFT: [&str; 1] = ["left_queue_without_merging"];
+
+fn at(minutes: i64) -> DateTime<Utc> {
+    "2026-12-24T00:00:00Z"
+        .parse::<DateTime<Utc>>()
+        .expect("time")
+        + Duration::minutes(minutes)
+}
+
+fn pr(number: u64) -> PrFacts {
+    PrFacts {
+        number,
+        head: format!("head{number}"),
+        ..PrFacts::default()
+    }
+}
+
+fn queued(number: u64) -> PrFacts {
+    PrFacts {
+        queued: true,
+        ..pr(number)
+    }
+}
+
+fn facts(prs: Vec<PrFacts>) -> Facts {
+    Facts {
+        base: "main".to_owned(),
+        base_sha: Some("base1".to_owned()),
+        merge_queue: true,
+        prs,
+    }
+}
+
+/// A steward row: its decision and `blocked_on`.
+fn row(number: u64, action: &str, blocked: &str) -> Value {
+    json!({"number": number, "head_sha": format!("head{number}"),
+           "decision": {"action": action}, "blocked_on": blocked})
+}
+
+fn report(facts: &Facts, rows: &[Value]) -> Value {
+    json!([{"repo": REPO, "prs": rows, "landing": facts}])
+}
+
+struct Monitor {
+    ledger: Ledger,
+    /// Whether the lead can be reached.
+    reachable: bool,
+}
+
+impl Monitor {
+    fn new() -> Self {
+        Self {
+            ledger: Ledger::default(),
+            reachable: true,
+        }
+    }
+
+    /// One pass; returns the states sent. The ledger goes through its JSON
+    /// form, as it does between two steward processes.
+    fn pass(&mut self, minutes: i64, reports: &Value) -> Vec<String> {
+        let saved = serde_json::to_string(&self.ledger).expect("save");
+        let mut result = run_pass(
+            &toml::Table::new(),
+            &[REPO.to_owned()],
+            reports,
+            serde_json::from_str(&saved).expect("load"),
+            at(minutes),
+            &|_, pr| pr.map_or("lead m3/s1".to_owned(), |pr| format!("m5/pr{pr}")),
+        );
+        for alert in result.alerts.iter().filter(|_| self.reachable) {
+            if let Some(condition) = result.ledger.conditions.get_mut(&alert.key) {
+                condition.alerted_at = Some(at(minutes));
+            }
+        }
+        self.ledger = result.ledger;
+        result.alerts.into_iter().map(|alert| alert.state).collect()
+    }
+
+    fn see(&mut self, minutes: i64, prs: Vec<PrFacts>, rows: &[Value]) -> Vec<String> {
+        self.pass(minutes, &report(&facts(prs), rows))
+    }
+
+    fn only(&self) -> &landing::Condition {
+        let open: Vec<_> = self.ledger.conditions.values().filter(|c| c.open).collect();
+        assert_eq!(open.len(), 1, "{open:?}");
+        open[0]
+    }
+
+    fn quiet(&self) -> bool {
+        !self.ledger.conditions.values().any(|c| c.open)
+    }
+}
+
+/// One page for one ejection, however long the head then sits: the idle page
+/// belongs to the dwell limits, which leave an ejected head to this alarm.
+#[test]
+fn leaving_the_queue_without_merging_pages_once_with_an_owner() {
+    let mut monitor = Monitor::new();
+    let in_queue = [row(1, "queued", "queued")];
+    let ejected = [row(1, "arm_merge_queue", "ejected_same_head:failed_checks")];
+    assert!(monitor.see(0, vec![queued(1)], &in_queue).is_empty());
+    assert!(monitor.see(5, vec![pr(1)], &ejected).is_empty());
+    assert_eq!(monitor.see(10, vec![pr(1)], &ejected), LEFT);
+    assert_eq!(monitor.only().owner, "m5/pr1");
+    assert!(monitor.only().reason.contains("failed_checks"));
+    for minutes in [15, 20, 35, 40, 65, 300] {
+        assert!(
+            monitor.see(minutes, vec![pr(1)], &ejected).is_empty(),
+            "{minutes}"
+        );
+    }
+    assert!(monitor.ledger.items.is_empty());
+    // Queued again and removed again is another episode.
+    monitor.see(305, vec![queued(1)], &in_queue);
+    assert!(monitor.quiet());
+    assert!(monitor.see(310, vec![pr(1)], &ejected).is_empty());
+    assert_eq!(monitor.see(315, vec![pr(1)], &ejected), LEFT);
+}
+
+/// The queue removes the entry seconds before the pull request reads as
+/// merged, and a pass can land between the two.
+#[test]
+fn a_merge_seen_halfway_is_not_an_ejection() {
+    let mut monitor = Monitor::new();
+    monitor.see(0, vec![queued(1), queued(2)], &[]);
+    assert!(monitor.see(5, vec![pr(1), pr(2)], &[]).is_empty());
+    // #1 merged; #2 was queued again.
+    assert!(monitor.see(10, vec![queued(2)], &[]).is_empty());
+    assert!(monitor.quiet());
+}
+
+#[test]
+fn a_hold_a_push_and_the_stewards_own_removal_are_not_ejections() {
+    let left = [
+        PrFacts {
+            held: Some("shipyard:hold".to_owned()),
+            ..pr(1)
+        },
+        PrFacts {
+            head: "pushed".to_owned(),
+            ..pr(1)
+        },
+        PrFacts {
+            steward_removed_at: Some(at(4)),
+            ..pr(1)
+        },
+        PrFacts {
+            armed: true,
+            ..pr(1)
+        },
+    ];
+    for pr_now in left {
+        let mut monitor = Monitor::new();
+        monitor.see(0, vec![queued(1)], &[]);
+        for minutes in [5, 10, 15] {
+            assert!(
+                monitor.see(minutes, vec![pr_now.clone()], &[]).is_empty(),
+                "{pr_now:?}"
+            );
+        }
+    }
+}
+
+/// A pull request enqueued by the pass is not in the census that pass
+/// reports, and can be ejected before the next one.
+#[test]
+fn an_entry_admitted_by_the_pass_and_ejected_before_the_next_is_seen() {
+    let mut monitor = Monitor::new();
+    let mut admitted = row(1, "arm_merge_queue", "admitted");
+    admitted["mutation"] = json!("enqueued");
+    assert!(monitor.see(0, vec![pr(1)], &[admitted]).is_empty());
+    assert!(monitor.see(5, vec![pr(1)], &[]).is_empty());
+    assert_eq!(monitor.see(10, vec![pr(1)], &[]), LEFT);
+}
+
+/// What was queued before an outage is still known after it.
+#[test]
+fn passes_that_observed_nothing_keep_what_was_known() {
+    let failed = json!([{"repo": REPO, "prs": [], "errors": ["HTTP 502"]}]);
+    let mut monitor = Monitor::new();
+    monitor.see(0, vec![queued(1)], &[]);
+    assert!(monitor.pass(5, &failed).is_empty());
+    assert!(monitor.pass(60, &json!([])).is_empty());
+    assert!(monitor.see(65, vec![pr(1)], &[]).is_empty());
+    assert!(monitor.pass(70, &failed).is_empty());
+    assert_eq!(monitor.see(75, vec![pr(1)], &[]), LEFT);
+}
+
+#[test]
+fn a_draft_in_the_queue_pages_at_once() {
+    let mut monitor = Monitor::new();
+    let draft = PrFacts {
+        draft: true,
+        ..queued(1)
+    };
+    assert_eq!(
+        monitor.see(0, vec![draft.clone()], &[]),
+        ["draft_in_merge_queue"]
+    );
+    assert!(monitor.only().next_action.contains("shipyard hold o/r#1"));
+    assert!(monitor.see(5, vec![draft], &[]).is_empty());
+    assert!(monitor.see(10, vec![queued(1)], &[]).is_empty());
+    assert!(monitor.quiet());
+}
+
+#[test]
+fn queued_work_with_an_unmoved_base_pages_after_ninety_minutes() {
+    let mut monitor = Monitor::new();
+    assert!(monitor.see(0, vec![], &[]).is_empty());
+    // An empty queue for hours is not a stall; the clock starts with work.
+    assert!(monitor.see(300, vec![queued(1)], &[]).is_empty());
+    assert!(monitor.see(389, vec![queued(1)], &[]).is_empty());
+    assert_eq!(
+        monitor.see(390, vec![queued(1)], &[]),
+        ["queued_work_not_merging"]
+    );
+    assert_eq!(monitor.only().owner, "lead m3/s1");
+    assert!(monitor.see(500, vec![queued(1)], &[]).is_empty());
+    // The base moved: closed, and the clock starts over.
+    let mut moved = facts(vec![queued(1)]);
+    moved.base_sha = Some("base2".to_owned());
+    assert!(monitor.pass(505, &report(&moved, &[])).is_empty());
+    assert!(monitor.quiet());
+    assert!(monitor.pass(594, &report(&moved, &[])).is_empty());
+    assert_eq!(monitor.pass(595, &report(&moved, &[])).len(), 1);
+}
+
+/// An alarm the lead never got is sent on each pass until one send works,
+/// then never again. An unrelated error in the report does not silence it.
+#[test]
+fn an_undelivered_alarm_is_retried_until_delivered() {
+    let draft = PrFacts {
+        draft: true,
+        ..queued(1)
+    };
+    let mut reports = report(&facts(vec![draft]), &[]);
+    reports[0]["errors"] = json!(["relay config invalid"]);
+    let mut monitor = Monitor::new();
+    monitor.reachable = false;
+    for minutes in [0, 5, 10] {
+        assert_eq!(monitor.pass(minutes, &reports).len(), 1, "{minutes}");
+    }
+    monitor.reachable = true;
+    assert_eq!(monitor.pass(15, &reports).len(), 1);
+    assert!(monitor.pass(20, &reports).is_empty());
+}
+
+#[test]
+fn a_ledger_written_before_the_alarms_loads() {
+    let old = json!({"items": {}, "last_digest_at": null, "last_digest_items": {},
+                     "last_api_calls": 3});
+    let ledger: Ledger = serde_json::from_value(old).expect("loads");
+    assert!(ledger.conditions.is_empty());
+}

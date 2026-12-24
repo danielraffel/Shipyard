@@ -1686,8 +1686,14 @@ fn update_flow_monitor(
     let report_value = serde_json::to_value(reports).map_err(|e| e.to_string())?;
     let path = state_dir.join("flow-monitor.json");
     let ledger = crate::flow_monitor::load(&path)?;
-    let result =
-        crate::flow_monitor::run_pass(&config.data, repos, &report_value, ledger, Utc::now());
+    let result = crate::flow_monitor::run_pass(
+        &config.data,
+        repos,
+        &report_value,
+        ledger,
+        Utc::now(),
+        &|_, _| "unassigned".to_owned(),
+    );
     // Persist alert records before advancing the ledger's alert cursor. A
     // malformed relay configuration must not suppress an alert for a full
     // budget interval, so relay delivery is best-effort and non-fatal.
