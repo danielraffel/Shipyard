@@ -393,12 +393,16 @@ if [ "${SHIPYARD_STEWARD_PARALLEL:-0}" = 1 ]; then
 fi
 
 visit_repo() {
-  local repo=$1
-  steward_one "$repo"
+  local repo=$1 started=
+  # Stamped before the pass reads GitHub and put in place after it, so a wake
+  # that arrives while the pass runs is newer than the visit and stays due.
   if [ -n "${cold_visit[*]-}" ] && printf '%s\n' "${cold_visit[@]}" | grep -qxF -- "$repo"; then
-    mkdir -p "$cold_state" 2>/dev/null \
-      && date +%s > "$cold_state/.${repo//\//_}.tmp" 2>/dev/null \
-      && mv -f "$cold_state/.${repo//\//_}.tmp" "$cold_state/${repo//\//_}" 2>/dev/null || true
+    started="$cold_state/.${repo//\//_}.tmp"
+    mkdir -p "$cold_state" 2>/dev/null && date +%s > "$started" 2>/dev/null || started=
+  fi
+  steward_one "$repo"
+  if [ -n "$started" ]; then
+    mv -f "$started" "$cold_state/${repo//\//_}" 2>/dev/null || true
   fi
 }
 
