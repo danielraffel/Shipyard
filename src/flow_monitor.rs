@@ -54,15 +54,21 @@ pub struct Ledger {
     /// Alert rows saved before being copied to the append-only log.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_log: BTreeMap<String, Value>,
+    /// The same for the digest log.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_digests: BTreeMap<String, Value>,
 }
 
 impl Ledger {
     /// Record one pass's outcome for the alarm `key`. A repeating per-PR alert
-    /// that was tried waits for its next interval, delivered or not.
+    /// that was tried waits for its next interval, delivered or not, and is
+    /// logged again then.
     pub fn attempted(&mut self, key: &str, delivered: bool, now: DateTime<Utc>) {
         if let Some(item) = self.items.get_mut(key) {
             item.skipped = false;
             item.last_alert_at = Some(now);
+            item.raised_logged = false;
+            item.delivery_logged = false;
         }
         if let Some(condition) = self.conditions.get_mut(key) {
             if delivered {
@@ -97,13 +103,7 @@ impl Ledger {
     }
 
     pub fn queue_log(&mut self, alert: &Alert, delivered: bool) {
-        let receipt = serde_json::json!([
-            alert.key,
-            alert.state,
-            alert.first_seen.unwrap_or(alert.at),
-            delivered
-        ])
-        .to_string();
+        let receipt = serde_json::json!([alert.key, alert.state, alert.at, delivered]).to_string();
         let mut row = alert.log_record(delivered);
         row["receipt"] = Value::String(receipt.clone());
         self.pending_log.entry(receipt).or_insert(row);
@@ -265,7 +265,29 @@ fn landing_pass(
             &mut ledger.conditions,
         );
     }
+    // A pass that observed nothing says nothing about what is served.
+    if !observed.is_empty() {
+        forget_unserved_bases(ledger, now);
+    }
     observed
+}
+
+/// Forget the alarms of a base no pass has observed for a day: the steward no
+/// longer serves it, so nothing else would close them.
+fn forget_unserved_bases(ledger: &mut Ledger, now: DateTime<Utc>) {
+    let live = |seen: DateTime<Utc>| now - seen < Duration::hours(24);
+    let landing = &ledger.landing;
+    ledger.conditions.retain(|_, condition| {
+        live(
+            landing
+                .get(&format!("{}:{}", condition.repo, condition.base))
+                .and_then(landing::RepoState::observed_at)
+                .unwrap_or(condition.last_seen),
+        )
+    });
+    ledger
+        .landing
+        .retain(|_, state| state.observed_at().is_none_or(live));
 }
 
 fn string(v: &Value, path: &str) -> Option<String> {

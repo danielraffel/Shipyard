@@ -350,6 +350,81 @@ fn a_repeating_alert_that_was_skipped_is_due_on_the_next_pass() {
     assert_eq!(see(load(state.path()), 95).alerts.len(), 2);
 }
 
+fn overdue_review(config: &toml::Table, ledger: Ledger, minutes: i64) -> PassResult {
+    flow_monitor::run_pass(
+        config,
+        &[REPO.to_owned()],
+        &json!([{"repo": REPO, "prs": [
+            {"number": 1, "head_sha": "h", "blocked_on": "no_verdict"}]}]),
+        ledger,
+        at(minutes),
+        &|_, _| "lead".to_owned(),
+    )
+}
+
+/// `shipyard flow owners` reads `last_seen` from the log to see that an alert
+/// goes on after its row was closed.
+#[test]
+fn every_repeat_of_an_alert_is_logged() {
+    let state = tempfile::tempdir().expect("state directory");
+    let config = config();
+    let up = RelayRunner::new(true);
+    let mut ledger = overdue_review(&config, Ledger::default(), 0).ledger;
+    for minutes in [45, 50, 90] {
+        let pass = overdue_review(&config, ledger, minutes);
+        persist_flow_monitor(state.path(), &config, pass, &up).expect("persist");
+        ledger = load(state.path());
+    }
+    let down = RelayRunner::new(false);
+    let pass = overdue_review(&config, ledger, 135);
+    persist_flow_monitor(state.path(), &config, pass, &down).expect("persist");
+
+    let text = std::fs::read_to_string(state.path().join("flow-monitor-alerts.jsonl"));
+    let rows: Vec<_> = text
+        .expect("log")
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json"))
+        .map(|row| (row["last_seen"].clone(), row["delivered"] == true))
+        .collect();
+    let row = |minutes: i64, delivered| (json!(at(minutes).to_rfc3339()), delivered);
+    assert_eq!(
+        rows,
+        [
+            row(45, false),
+            row(45, true),
+            row(90, false),
+            row(90, true),
+            row(135, false)
+        ]
+    );
+}
+
+/// The hourly digest is marked as made in the ledger, so a log that cannot be
+/// written must not lose its row.
+#[test]
+fn a_digest_survives_a_failed_log_write() {
+    for blocked in ["flow-monitor-alerts.jsonl", "flow-monitor-digests.jsonl"] {
+        let state = tempfile::tempdir().expect("state directory");
+        let config = config();
+        let up = RelayRunner::new(true);
+        let mut first = overdue_review(&config, Ledger::default(), 0).ledger;
+        first.last_digest_at = None;
+        let pass = overdue_review(&config, first, 45);
+        assert!(pass.digest.is_some() && pass.alerts.len() == 1);
+        std::fs::create_dir(state.path().join(blocked)).expect("block log writes");
+        assert!(persist_flow_monitor(state.path(), &config, pass, &up).is_err());
+        std::fs::remove_dir(state.path().join(blocked)).expect("restore log path");
+
+        let next = overdue_review(&config, load(state.path()), 50);
+        assert!(next.digest.is_none());
+        persist_flow_monitor(state.path(), &config, next, &up).expect("persist");
+        let digests = std::fs::read_to_string(state.path().join("flow-monitor-digests.jsonl"));
+        let digests = digests.unwrap_or_default();
+        assert_eq!(digests.lines().count(), 1, "{blocked}: {digests}");
+        assert!(digests.contains("awaiting_verdict"), "{digests}");
+    }
+}
+
 #[test]
 fn flow_status_labels_failed_attempts() {
     let state = tempfile::tempdir().expect("state directory");
