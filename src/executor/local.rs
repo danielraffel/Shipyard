@@ -397,7 +397,7 @@ impl LocalExecutor {
 
         match run_streaming_command(request) {
             Ok(result) if result.returncode == DID_NOT_RUN_EXIT_CODE => {
-                did_not_run_result(context, result.phase)
+                did_not_run_result(context, command, result.phase)
             }
             Ok(result) => single_result(context, contract, result),
             Err(error) => streaming_error_result(context, error),
@@ -608,7 +608,7 @@ impl LocalExecutor {
             };
 
             if result.returncode == DID_NOT_RUN_EXIT_CODE {
-                return did_not_run_result(context, Some(stage_name.clone()));
+                return did_not_run_result(context, command, Some(stage_name.clone()));
             }
 
             final_phase = Some(stage_name.clone());
@@ -860,7 +860,11 @@ pub(crate) const DID_NOT_RUN_REASON: &str = "local_validation_did_not_run";
 
 /// A command that did not run judged nothing, so the job goes back to the
 /// queue instead of being recorded as a failure.
-fn did_not_run_result(context: &LocalRunContext<'_>, phase: Option<String>) -> TargetResult {
+fn did_not_run_result(
+    context: &LocalRunContext<'_>,
+    command: &str,
+    phase: Option<String>,
+) -> TargetResult {
     let mut result = TargetResult::new(
         context.target.name.clone(),
         context.target.platform.clone(),
@@ -872,7 +876,7 @@ fn did_not_run_result(context: &LocalRunContext<'_>, phase: Option<String>) -> T
     result.log_path = Some(context.log_path.display().to_string());
     result.phase = phase;
     result.error_message = Some(format!(
-        "Validation did not run (exit {DID_NOT_RUN_EXIT_CODE}); defer job"
+        "validation command `{command}` did not run (exit {DID_NOT_RUN_EXIT_CODE})"
     ));
     result.scheduler_defer_reason = Some(DID_NOT_RUN_REASON.to_owned());
     result
