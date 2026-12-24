@@ -3436,7 +3436,7 @@ fn a_ready_wait_survives_a_failed_send_and_is_delivered_later() {
 fn a_wait_another_reader_is_sending_is_left_alone_until_its_lease_ends() {
     let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
     host.merge();
-    let path = host.temp.path().join("wait-registry.json");
+    let path = host.temp.path().join(super::waits::registry_file::FILE);
     let mut registry: Value =
         serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
     registry["waits"]["1"]["result"] = json!("met");
@@ -3682,7 +3682,7 @@ fn the_heartbeat_says_whether_anything_checks_this_hosts_waits() {
 fn a_registry_written_before_the_delivery_fields_loads() {
     let temp = tempfile::tempdir().expect("temp");
     std::fs::write(
-        temp.path().join("wait-registry.json"),
+        temp.path().join(super::waits::registry_file::OLD_FILE),
         json!({"next": 1, "agents": {}, "waits": {"1": {"repo": "o/r",
             "target": {"pr": [7, "merged"]}, "surface": "surface:1", "resume": "go",
             "budget_hours": 24, "created": at(0), "alerted": false, "closed": false}}})
