@@ -372,6 +372,27 @@ class StewardTickArchiveTests(unittest.TestCase):
         self.assertEqual(self.visited(), [])
         self.assertTrue(marker.is_file())
 
+    def test_a_wake_during_the_pass_is_still_due_on_the_next_tick(self):
+        # The pass read GitHub before the approval that asked for the wake.
+        self.cadence_fleet([], ["a"])
+        marker = self.cold_path("cold-wake", "a")
+        marker.parent.mkdir()
+        stub = self.home / ".local" / "bin" / "shipyard"
+        plain = stub.read_text()
+        stub.write_text(plain.replace(
+            "'runner steward' ]; then\n",
+            f"'runner steward' ]; then\n  sleep 0.1; touch '{marker}'; sleep 0.1\n"))
+
+        self.assertEqual(self.run_tick().returncode, 0)
+        self.assertEqual(self.visited(), ["acme/a"])
+        self.assertTrue(marker.is_file())
+
+        stub.write_text(plain)
+        self.assertEqual(self.run_tick().returncode, 0)
+        self.assertEqual(self.visited(), ["acme/a"])
+        self.assertEqual(self.run_tick().returncode, 0)
+        self.assertEqual(self.visited(), [])
+
     def test_wake_older_than_the_last_visit_is_ignored(self):
         self.cadence_fleet([], ["a"])
         result = self.request_wake("acme/a")

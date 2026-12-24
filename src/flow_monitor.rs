@@ -2,7 +2,8 @@
 //!
 //! The monitor deliberately consumes the steward report instead of making a
 //! second GitHub census. This keeps one read pass per repository and gives the
-//! lead a stable state age and repeatable next action.
+//! lead a stable state age and repeatable next action. [`landing`] adds the
+//! alarms that are sent once each, for a report that carries its facts.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,8 +14,9 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod landing;
+
 const AWAITING_VERDICT: &str = "awaiting_verdict";
-const APPROVED_NOT_ENQUEUED: &str = "approved_green_not_enqueued";
 const MERGE_GROUP_STALLED: &str = "merge_group_runner_stalled";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -36,6 +38,12 @@ pub struct Ledger {
     pub last_digest_at: Option<DateTime<Utc>>,
     pub last_digest_items: BTreeMap<String, String>,
     pub last_api_calls: u64,
+    /// The landing alarms, by key.
+    #[serde(default)]
+    pub conditions: BTreeMap<String, landing::Condition>,
+    /// What the previous passes saw of each repository, for those alarms.
+    #[serde(default)]
+    pub landing: BTreeMap<String, landing::RepoState>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -46,6 +54,15 @@ pub struct Alert {
     pub evidence: String,
     pub next_action: String,
     pub at: DateTime<Utc>,
+    /// The repository it is about.
+    #[serde(default)]
+    pub repo: String,
+    /// Who answers for it.
+    #[serde(default)]
+    pub owner: String,
+    /// When the state began.
+    #[serde(default)]
+    pub first_seen: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -58,18 +75,22 @@ pub struct PassResult {
 }
 
 fn budget_seconds(config: &toml::Table, repo: &str, state: &str) -> i64 {
+    let (key, default) = match state {
+        AWAITING_VERDICT => ("awaiting_verdict_secs", 2700),
+        MERGE_GROUP_STALLED => ("merge_group_runner_stalled_secs", 1800),
+        _ => return 600,
+    };
+    setting(config, repo, key, default)
+}
+
+/// `[flow_monitor] <key>` in seconds, or the repository's own value.
+fn setting(config: &toml::Table, repo: &str, key: &str, default: i64) -> i64 {
     let table = config.get("flow_monitor").and_then(toml::Value::as_table);
     let repo_table = table
         .and_then(|t| t.get("repo"))
         .and_then(toml::Value::as_table)
         .and_then(|t| t.get(repo))
         .and_then(toml::Value::as_table);
-    let (key, default) = match state {
-        AWAITING_VERDICT => ("awaiting_verdict_secs", 2700),
-        APPROVED_NOT_ENQUEUED => ("approved_green_not_enqueued_secs", 300),
-        MERGE_GROUP_STALLED => ("merge_group_runner_stalled_secs", 1800),
-        _ => return 600,
-    };
     repo_table
         .and_then(|t| t.get(key))
         .or_else(|| table.and_then(|t| t.get(key)))
@@ -78,35 +99,65 @@ fn budget_seconds(config: &toml::Table, repo: &str, state: &str) -> i64 {
         .unwrap_or(default)
 }
 
+fn report_of<'a>(reports: &'a Value, repo: &str) -> Option<&'a Value> {
+    reports
+        .as_array()?
+        .iter()
+        .find(|report| report.get("repo").and_then(Value::as_str) == Some(repo))
+}
+
+/// The landing facts of `repo`'s report, present only when the pass observed
+/// the repository.
+fn facts_of(reports: &Value, repo: &str) -> Option<landing::Facts> {
+    let facts = report_of(reports, repo)?.get("landing")?;
+    serde_json::from_value(facts.clone()).ok()
+}
+
+/// Raise and close the landing alarms of every repository this pass observed.
+/// What is known of the others is kept as it was.
+fn landing_pass(
+    config: &toml::Table,
+    repos: &[String],
+    reports: &Value,
+    ledger: &mut Ledger,
+    owner_of: landing::OwnerOf<'_>,
+    now: DateTime<Utc>,
+) {
+    for repo in repos {
+        let Some(facts) = facts_of(reports, repo) else {
+            continue;
+        };
+        let rows = report_of(reports, repo)
+            .and_then(|report| report.get("prs"))
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        landing::Pass {
+            repo,
+            facts: &facts,
+            rows,
+            no_merges_secs: setting(config, repo, "queued_work_not_merging_secs", 5400),
+            owner_of,
+            now,
+        }
+        .observe(
+            ledger.landing.entry(repo.clone()).or_default(),
+            &mut ledger.conditions,
+        );
+    }
+}
+
 fn string(v: &Value, path: &str) -> Option<String> {
     v.pointer(path).and_then(Value::as_str).map(str::to_owned)
 }
 
-/// The move for a carried-commit refusal, which no admission pass can clear:
-/// it names the blocking pull request and both ways past it.
-fn carried_commit_move(blocked: &str, number: u64) -> Option<String> {
-    let other: u64 = blocked
-        .split_once("carries_unapproved_commits:#")?
-        .1
-        .split(|c: char| !c.is_ascii_digit())
-        .next()?
-        .parse()
-        .ok()?;
-    Some(format!(
-        "#{other} blocks #{number}: get #{other} approved at its head; or, if #{number}'s \
-         head contains #{other}'s and replaces it, label #{other} `superseded`, comment \
-         `superseded by #{number}` on it, then `ghapp pr close {other}`"
-    ))
-}
-
 /// Classify the PR-level states represented by the steward report. Unknown or
 /// incomplete rows are ignored so a partial read never creates a false alert.
+/// An approved head that is not admitted is the dwell pass's to report.
 fn classify(repo: &str, pr: &Value) -> Option<(String, String, String, String)> {
     let number = pr.get("number")?.as_u64()?;
     let head = string(pr, "/head_sha")?;
     let key = format!("{repo}#{number}@{head}");
     let blocked = string(pr, "/blocked_on").unwrap_or_default();
-    let decision = string(pr, "/decision/action").unwrap_or_default();
     // These are the fields emitted by the steward's serialized `PrReport`.
     // Do not infer state from repair comments or other fields that only exist
     // in the monitor's synthetic tests: the monitor must work on real ticks.
@@ -116,15 +167,6 @@ fn classify(repo: &str, pr: &Value) -> Option<(String, String, String, String)> 
             AWAITING_VERDICT.to_owned(),
             "exact-head reviewer verdict is still missing".to_owned(),
             "re-request review on this exact head".to_owned(),
-        ));
-    }
-    if decision == "arm_merge_queue" && !matches!(blocked.as_str(), "queued" | "merge_queue") {
-        return Some((
-            key,
-            APPROVED_NOT_ENQUEUED.to_owned(),
-            blocked.clone(),
-            carried_commit_move(&blocked, number)
-                .unwrap_or_else(|| "run the next steward admission pass".to_owned()),
         ));
     }
     if blocked.starts_with("merge_group_stalled:")
@@ -152,7 +194,9 @@ pub fn run_pass(
     reports: &Value,
     mut ledger: Ledger,
     now: DateTime<Utc>,
+    owner_of: landing::OwnerOf<'_>,
 ) -> PassResult {
+    landing_pass(config, repos, reports, &mut ledger, owner_of, now);
     let prior_items = ledger.items.clone();
     let observed_repos: std::collections::BTreeSet<&str> = reports
         .as_array()
@@ -184,7 +228,23 @@ pub fn run_pass(
         .items
         .retain(|_, item| !observed_repos.contains(item.repo.as_str()));
     let mut active = ledger.items;
-    let mut alerts = Vec::new();
+    let mut alerts: Vec<Alert> = ledger
+        .conditions
+        .values()
+        .filter(|condition| condition.open && condition.alerted_at.is_none())
+        .filter(|condition| repos.contains(&condition.repo))
+        .map(|condition| Alert {
+            key: condition.key.clone(),
+            state: condition.state.clone(),
+            reason: condition.reason.clone(),
+            evidence: condition.evidence.clone(),
+            next_action: condition.next_action.clone(),
+            at: now,
+            repo: condition.repo.clone(),
+            owner: condition.owner.clone(),
+            first_seen: Some(condition.first_seen),
+        })
+        .collect();
     let mut moved = Vec::new();
     let mut api_calls = 0u64;
     for repo_report in reports.as_array().into_iter().flatten() {
@@ -242,6 +302,9 @@ pub fn run_pass(
                     evidence: format!("{repo} PR #{} head {}", item.pr, item.head),
                     next_action: next_action.clone(),
                     at: now,
+                    repo: repo.to_owned(),
+                    owner: owner_of(repo, Some(item.pr)),
+                    first_seen: Some(item.entered_at),
                 });
                 item.last_alert_at = Some(now);
             }
@@ -309,25 +372,39 @@ pub fn save(path: &Path, ledger: &Ledger) -> Result<(), String> {
 }
 
 #[cfg(test)]
+mod landing_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A pass with no owner registry.
+    fn run_pass(
+        config: &toml::Table,
+        repos: &[String],
+        reports: &Value,
+        ledger: Ledger,
+        now: DateTime<Utc>,
+    ) -> PassResult {
+        super::run_pass(config, repos, reports, ledger, now, &|_, _| {
+            "unassigned".to_owned()
+        })
+    }
+
+    /// Main reported each of these as approved, green and not enqueued. The
+    /// decision alone does not say a head is approved.
     #[test]
-    fn carried_commit_alert_names_the_blocker_and_the_move() {
-        let pr = serde_json::json!({"number":483,"head_sha":"abc",
-            "decision":{"action":"arm_merge_queue"},
-            "blocked_on":"carries_unapproved_commits:#475"});
-        let (_, state, _, next_action) = classify("o/r", &pr).expect("classified");
-        assert_eq!(state, APPROVED_NOT_ENQUEUED);
-        assert!(
-            next_action.starts_with("#475 blocks #483:"),
-            "{next_action}"
-        );
-        assert!(
-            next_action.contains("`ghapp pr close 475`"),
-            "{next_action}"
-        );
-        assert!(carried_commit_move("handoff_missing", 483).is_none());
+    fn a_head_the_steward_would_arm_is_not_an_alert_here() {
+        for blocked in [
+            "admitted",
+            "review_quarantined",
+            "held_base_poisoned:macos",
+            "admission_pending",
+        ] {
+            let pr = serde_json::json!({"number":483,"head_sha":"abc",
+                "decision":{"action":"arm_merge_queue"},"blocked_on":blocked});
+            assert_eq!(classify("o/r", &pr), None, "{blocked}");
+        }
     }
     fn report(pr: &Value) -> Value {
         serde_json::json!([{"repo":"o/r","prs":[pr],"api_calls":{"rest":2,"graphql":3}}])
@@ -354,7 +431,7 @@ mod tests {
     #[test]
     fn transition_records_entry_and_alert_repeats() {
         let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
-        let pr = serde_json::json!({"number":1,"head_sha":"abc","decision":{"action":"arm_merge_queue"},"blocked_on":"handoff_missing"});
+        let pr = serde_json::json!({"number":1,"head_sha":"abc","blocked_on":"merge_group_stalled:macos"});
         let first = run_pass(
             &toml::Table::new(),
             &["o/r".into()],
@@ -363,7 +440,7 @@ mod tests {
             now,
         );
         assert!(first.alerts.is_empty());
-        let later = now + Duration::seconds(300);
+        let later = now + Duration::seconds(1800);
         let second = run_pass(
             &toml::Table::new(),
             &["o/r".into()],
@@ -377,7 +454,7 @@ mod tests {
             &["o/r".into()],
             &report(&pr),
             second.ledger,
-            later + Duration::seconds(299),
+            later + Duration::seconds(1799),
         );
         assert!(before_repeat.alerts.is_empty());
         let repeat = run_pass(
@@ -385,7 +462,7 @@ mod tests {
             &["o/r".into()],
             &report(&pr),
             before_repeat.ledger,
-            later + Duration::seconds(300),
+            later + Duration::seconds(1800),
         );
         assert_eq!(repeat.alerts.len(), 1);
         let third = run_pass(
@@ -393,7 +470,7 @@ mod tests {
             &["o/r".into()],
             &serde_json::json!([]),
             repeat.ledger,
-            later + Duration::seconds(600),
+            later + Duration::seconds(1860),
         );
         assert!(third.alerts.is_empty());
     }
@@ -414,7 +491,7 @@ mod tests {
     #[test]
     fn state_change_resets_age_and_repeat_timer() {
         let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
-        let first_pr = serde_json::json!({"number":3,"head_sha":"abc","decision":{"action":"arm_merge_queue"},"blocked_on":"handoff_missing"});
+        let first_pr = serde_json::json!({"number":3,"head_sha":"abc","blocked_on":"merge_group_stalled:macos"});
         let first = run_pass(
             &toml::Table::new(),
             &["o/r".into()],

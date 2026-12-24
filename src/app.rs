@@ -404,7 +404,7 @@ where
             return guards_cmd::guards_command(command, cli.json, stdout);
         }
         Command::Claim { command } => {
-            return claim_cmd::claim_command(command, &cwd, stdout);
+            return claim_cmd::claim_command(command, &cwd, &runtime_paths.state_dir, stdout);
         }
         Command::Dependency { command } => {
             return dependency_command(command, &cwd, &runtime_paths, cli.json, stdout);

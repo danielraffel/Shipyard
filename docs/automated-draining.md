@@ -687,7 +687,8 @@ A marker newer than the last visit makes the repository due on the next tick.
 Wake requests take priority over interval visits. Within each group, the
 oldest visits come first. Both groups share the
 `SHIPYARD_STEWARD_COLD_PER_TICK` cap (default 2). The visit stamp consumes
-the wake.
+the wake. It carries the time the visit started, so a wake that arrives while the
+pass runs is due on the next tick.
 
 The cadence line logs `hot=N cold_visited=N cold_deferred=N cold_woken=N`.
 `cold_woken` counts wake requests selected within the cap. Without
@@ -750,8 +751,12 @@ known_flaky_tests = []                    # names or `*` globs; empty by default
   runner conclusion (`timed_out`, `startup_failure`, `stale`) or `cancelled`, a
   lost-runner annotation, a network or interruption signature, or, at the
   failing step's own error, GitHub's step-timeout line (`has timed out after`),
-  an HTTP 5xx or `rate limit exceeded` download answer, or the runner's own
-  shutdown lines (`INFRA_STEP_SIGNATURES` in `src/environment_requeue.rs`). A
+  an HTTP 5xx or `rate limit exceeded` download answer, or a CMake failed-
+  download diagnostic ending in `HTTP response code said error` paired with an
+  exact 500, 502, 503 or 504 status in the same diagnostic, or the runner's own
+  shutdown lines (`INFRA_STEP_SIGNATURES` in `src/environment_requeue.rs`).
+  The CMake header, server response, failed-download line and status line must
+  be consecutive. An ambiguous CMake failure cannot use an earlier HTTP error. A
   check that merely passed on the head, or also fails on the base tip, is not
   retried: on Pulp every merge-group-only failure passed on its head; of 23
   same-head retries 12 merged and 9 failed again the same way. The discipline
@@ -1577,7 +1582,10 @@ is acting on this pass are omitted from the ordinary owner relay.
 
 The steward pages the machine's `[relay.repo."OWNER/REPO"].lead` at level 3
 and higher by default. An author escalation with an active local registration
-and a surface goes to the relay. A PR body marker can take the same route
+and a surface goes to the relay, while one runs on this host: its last sending
+pass finished within three intervals (at least 10 minutes) and
+`relay.steward_tick_dir` is set. Without one the lead gets the page, including
+an alert the relay took and never sent. A PR body marker can take the same route
 when the head branch belongs to the repository and the configured cmux route
 answers. Reviewer and operator escalations stay eligible for lead paging.
 Before paging, the steward checks that the PR is open at the observed head
@@ -1612,7 +1620,8 @@ from the census facts it carries.
 Everything is keyed on (pull request, head). The first pass that judges it
 eligible at a head records `first_eligible_at`, which is never reset while it
 stays open at that head: a verdict re-run, a deferred row, a missing tick or a
-stretch queued or held changes nothing. It is dropped only on a new head or
+stretch queued or held changes nothing. While it waits on
+`deferred_queued_conflict:#N` and #N is queued it does not alert. It is dropped only on a new head or
 once the pull request is no longer open. A pass that judges it eligible
 `approved_stuck` minutes (60; `0` turns it off) or more after
 `first_eligible_at` reports one overdue row naming the `blocked_on`, routed to
@@ -1620,6 +1629,11 @@ the author; it escalates exactly **once per (pull request, head)**, so a second
 stuck episode at the same head does not alert again. Only an `--apply` pass
 marks it, within the per-pass escalation cap, so a dry run (`shipyard wait`)
 never uses it up. Later eligible passes keep reporting it without escalating.
+When no other dwell state covers its `blocked_on` (`revalidating`,
+`merge_state:UNSTABLE`, a conflict with a pull request that has left the queue),
+the steward pages the lead at that one alert, unless a session on this host is
+registered for it and a relay runs here. `page_lead_from_level = 0` turns that off too. An
+`ejected_same_head` token does not page here.
 It reaches people three ways: the overdue feed (once); `shipyard relay` to the
 owning session, or to the repository's lead for an unowned pull request (event
 `overdue`, naming the reason, which is not part of the dedup key); and drain

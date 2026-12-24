@@ -3219,6 +3219,42 @@ esac
     assert_eq!(reads(), 4);
 }
 
+/// A head the steward defers because it conflicts with a queued one is
+/// waiting correctly, and its row says so.
+#[test]
+fn a_queued_conflict_deferral_says_what_it_waits_for() {
+    use crate::app::merge_steward_cmd::next_action::Actor;
+    let policy = app_bound_policy(&["macos"]);
+    let pr = pr_with(1520, &[], "CLEAN", &json!([]));
+    let next = |token: &str| {
+        crate::app::merge_steward_cmd::next_action::for_row(
+            &crate::app::merge_steward_cmd::next_action::RowContext {
+                repo: "Generous-Corp/vellum",
+                base: "main",
+                pr: &pr.fact,
+                policy: &policy,
+                error: None,
+            },
+            &Stall {
+                blocked_on: token.to_owned(),
+                ..Stall::default()
+            },
+        )
+    };
+    let waiting = next("deferred_queued_conflict:#1534");
+    assert_eq!(waiting.actor, Actor::Steward);
+    assert!(
+        waiting
+            .action
+            .starts_with("This head conflicts with #1534, which is in the merge queue."),
+        "{}",
+        waiting.action
+    );
+    let conflict = next("deferred_base_conflict");
+    assert_eq!(conflict.actor, Actor::Repair);
+    assert!(!conflict.action.contains("Unrecognized"));
+}
+
 /// Pulp #13800 (2026-12-16): an approved head waiting on the live base
 /// mergeability read gets a real next action, not "Unrecognized token".
 #[test]
