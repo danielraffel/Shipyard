@@ -1,17 +1,18 @@
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::collections::BTreeSet;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
 use super::{RepoObservation, RepoReport, StewardLedger};
-use crate::flow_monitor::landing::{Facts, PrFacts};
+use crate::flow_monitor::landing::{Facts, PrFacts, QueueEntry};
 use crate::relay::transport::{DEADLINE_SPENT, SendGuard};
 
 const SEND_FLOOR: Duration = Duration::from_secs(20);
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn facts(observation: &RepoObservation, ledger: &StewardLedger) -> Facts {
     facts_after(observation, ledger, &[])
 }
@@ -26,31 +27,38 @@ pub(super) fn facts_after(
         .iter()
         .map(|pr| {
             let fact = &pr.fact;
-            let mutation = reports
+            let queue_write = reports
                 .iter()
-                .find(|report| report.number == fact.number && report.head_sha == fact.head_sha)
-                .and_then(|report| report.mutation.as_deref());
-            let queued = mutation
-                .and_then(|mutation| {
-                    mutation.split(',').find_map(|part| {
-                        if part.starts_with("enqueued") || part.starts_with("queued") {
-                            Some(true)
-                        } else if part.starts_with("dequeued")
-                            || part.starts_with("removed_from_queue")
-                            || part.starts_with("queue_removed")
-                        {
-                            Some(false)
-                        } else {
-                            None
-                        }
-                    })
+                .filter(|report| report.number == fact.number && report.head_sha == fact.head_sha)
+                .filter_map(|report| report.mutation.as_deref())
+                .flat_map(|mutation| mutation.split(','))
+                .filter_map(|part| match part.split(':').next().unwrap_or_default() {
+                    "enqueued" | "enqueued_priority_restored" => Some(true),
+                    "dequeued"
+                    | "dequeued_held"
+                    | "dequeued_unapproved"
+                    | "dequeued_unreadable_streak"
+                    | "dequeued_solo_entry"
+                    | "doomed_group_dequeued" => Some(false),
+                    _ => None,
                 })
-                .unwrap_or_else(|| fact.queue_position.is_some());
+                .next_back();
+            let queued = queue_write.unwrap_or_else(|| fact.queue_position.is_some());
+            let queue_entry = match queue_write {
+                Some(true) => Some(QueueEntry::EnqueuedThisPass),
+                None if queued => observation
+                    .merge_group_enqueued_at
+                    .get(&fact.number)
+                    .and_then(|at| at.parse().ok())
+                    .map(QueueEntry::ObservedAt),
+                _ => None,
+            };
             PrFacts {
                 number: fact.number,
                 head: fact.head_sha.clone(),
                 draft: fact.draft,
                 queued,
+                queue_entry,
                 armed: fact.auto_merge_active,
                 held: crate::merge_steward::excluded_admission_label(&fact.labels),
                 steward_removed_at: super::unapproved_admission::steward_removal_times(
@@ -105,20 +113,22 @@ pub(super) fn update_flow_monitor(
     repos: &[String],
     reports: &[RepoReport],
     deadline: Option<Instant>,
+    runner: &dyn crate::relay::transport::CmuxRunner,
 ) -> Result<(), String> {
     let config =
         crate::config::LoadedConfig::load_machine_global_from_dir(global_dir.to_path_buf())
             .map_err(|e| e.to_string())?;
     let reports = serde_json::to_value(reports).map_err(|e| e.to_string())?;
-    let ledger = crate::flow_monitor::load(&state_dir.join("flow-monitor.json"))?;
+    let path = state_dir.join("flow-monitor.json");
+    let _lock = super::try_acquire_ledger_lock(&path)
+        .map_err(|e| e.message)?
+        .ok_or("another flow monitor pass is writing its ledger")?;
+    let ledger = crate::flow_monitor::load(&path)?;
     let now = Utc::now();
     let relay = crate::relay::config::parse(&config.data).ok();
     let owner = |repo: &str, pr: Option<u64>| owner_of(state_dir, relay.as_ref(), repo, pr);
     let result = crate::flow_monitor::run_pass(&config.data, repos, &reports, ledger, now, &owner);
-    let runner = crate::relay::transport::ProcessRunner {
-        timeout: Duration::from_secs(40),
-    };
-    let lead = Lead::new(relay.as_ref(), &runner, deadline);
+    let lead = Lead::new(relay.as_ref(), runner, deadline);
     persist_flow_monitor(state_dir, result, now, lead)
 }
 
@@ -129,17 +139,15 @@ pub(super) fn persist_flow_monitor(
     mut lead: Lead<'_>,
 ) -> Result<(), String> {
     let path = state_dir.join("flow-monitor.json");
-    let sent = send_alerts(
+    send_alerts(
         &mut result,
         &state_dir.join("flow-monitor-alerts.jsonl"),
         now,
         &mut |repo, text| lead.send(repo, text),
         &mut |ledger| crate::flow_monitor::save(&path, ledger),
-    );
-    crate::flow_monitor::save(&path, &result.ledger)?;
-    sent?;
-    if let Some(digest) = &result.digest {
-        append(&state_dir.join("flow-monitor-digests.jsonl"), digest)?;
+    )?;
+    if let Some(digest) = result.digest {
+        append(&state_dir.join("flow-monitor-digests.jsonl"), &digest)?;
     }
     Ok(())
 }
@@ -165,22 +173,15 @@ pub(super) fn send_alerts(
         {
             item.last_alert_at = None;
         }
-    }
-    for alert in &result.alerts {
         if !result.ledger.logged(&alert.key) {
-            if append(log, &alert.log_record(false)).is_ok() {
-                if let Some(condition) = result.ledger.conditions.get_mut(&alert.key) {
-                    condition.raised_logged = true;
-                }
-                if let Some(item) = result.ledger.items.get_mut(&alert.key) {
-                    item.raised_logged = true;
-                }
-            } else {
-                outcome = Err(format!("could not append alert {}", alert.key));
-            }
+            result.ledger.queue_log(alert, false);
         }
     }
-    for alert in std::mem::take(&mut result.alerts) {
+    save(&result.ledger)?;
+    if let Err(error) = flush_log(log, &mut result.ledger, save) {
+        outcome = Err(error);
+    }
+    for alert in &result.alerts {
         let answer = send(
             &alert.repo,
             &format!(
@@ -188,41 +189,75 @@ pub(super) fn send_alerts(
                 alert.state, alert.reason, alert.owner, alert.evidence, alert.next_action
             ),
         );
-        let delivered = answer == Sent::Delivered;
         if answer == Sent::NotTried {
             result.ledger.skipped(&alert.key);
         } else {
-            result.ledger.attempted(&alert.key, delivered, now);
-        }
-        if delivered {
-            let delivery_logged = result
+            result
                 .ledger
-                .conditions
-                .get(&alert.key)
-                .is_some_and(|condition| condition.delivery_logged)
-                || result
-                    .ledger
-                    .items
-                    .get(&alert.key)
-                    .is_some_and(|item| item.delivery_logged);
-            if !delivery_logged {
-                match append(log, &alert.log_record(true)) {
-                    Ok(()) => {
-                        if let Some(condition) = result.ledger.conditions.get_mut(&alert.key) {
-                            condition.delivery_logged = true;
-                        }
-                        if let Some(item) = result.ledger.items.get_mut(&alert.key) {
-                            item.delivery_logged = true;
-                        }
-                    }
-                    Err(error) => outcome = Err(error),
-                }
-            }
-            outcome = outcome.and(save(&result.ledger));
+                .attempted(&alert.key, answer == Sent::Delivered, now);
         }
-        result.alerts.push(alert);
+        if answer == Sent::Delivered && !result.ledger.delivery_logged(&alert.key) {
+            result.ledger.queue_log(alert, true);
+        }
+        // Save a successful send before exposing its delivery row.
+        save(&result.ledger)?;
+    }
+    if !result.alerts.is_empty()
+        && let Err(error) = flush_log(log, &mut result.ledger, save)
+    {
+        outcome = Err(error);
     }
     outcome
+}
+
+fn flush_log(
+    path: &Path,
+    ledger: &mut crate::flow_monitor::Ledger,
+    save: &mut dyn FnMut(&crate::flow_monitor::Ledger) -> Result<(), String>,
+) -> Result<(), String> {
+    if ledger.pending_log.is_empty() {
+        return Ok(());
+    }
+    let mut written = BTreeSet::new();
+    match File::open(path) {
+        Ok(file) => {
+            for line in BufReader::new(file).split(b'\n') {
+                let line = line.map_err(|e| format!("{}: {e}", path.display()))?;
+                if let Ok(row) = serde_json::from_slice::<serde_json::Value>(&line)
+                    && let Some(receipt) = row.get("receipt").and_then(serde_json::Value::as_str)
+                    && ledger.pending_log.contains_key(receipt)
+                {
+                    written.insert(receipt.to_owned());
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    }
+    let write = || -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
+        if file.metadata()?.len() > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut tail = [0];
+            file.read_exact(&mut tail)?;
+            if tail != *b"\n" {
+                writeln!(file)?;
+            }
+        }
+        for (receipt, record) in &ledger.pending_log {
+            if !written.contains(receipt) {
+                writeln!(file, "{record}")?;
+            }
+        }
+        file.sync_all()
+    };
+    write().map_err(|e| format!("{}: {e}", path.display()))?;
+    ledger.pending_log.clear();
+    save(ledger)
 }
 
 fn append(path: &Path, record: &serde_json::Value) -> Result<(), String> {
@@ -271,6 +306,9 @@ impl<'a> Lead<'a> {
         let Some(address) = relay.fallbacks(repo).lead else {
             return Sent::Failed;
         };
+        if crate::relay::refuses_verdict_text(text) {
+            return Sent::Failed;
+        }
         if self.unreachable.contains(&address) {
             return Sent::NotTried;
         }

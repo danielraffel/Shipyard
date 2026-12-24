@@ -21,13 +21,12 @@ here: the [dwell limits](automated-draining.md) report it.
 | `left_queue_without_merging` | a queued PR is open, at the same head, and out of the queue on two passes in a row | second pass |
 | `draft_in_merge_queue` | a draft PR is in the queue; GitHub will still merge it | at once |
 | `queued_work_not_merging` | the queue is not empty and the base has not moved | 90 minutes |
-Each alarm is one message to the lead. If the send fails, or no lead is
-configured, it is tried again on every pass until one send works. The log gets
-one line before it is first sent and one when it is delivered. It closes when its
-state ends. The same head going in and out of a state does not page twice; a new
-queue episode or base commit does. Each records an `owner`: the session
-registered for the PR on this host, else `lead <host>/<surface>`, else
-`unassigned`.
+Each alarm is one message to the lead. Failed sends are retried when a pass
+observes the same base and the alarm still holds. The ledger saves a raised
+row before the first send and a delivery row after relay success. It retries
+log writes from those saved rows. An alarm closes when its state ends. A new
+queue episode or base commit can raise another alarm. The owner is the PR's
+registered session on the steward host, the configured lead, or `unassigned`.
 **See what fired.** `shipyard flow status` on the steward host prints the open
 alarms with the owner, since when, and whether the lead was told; `--json`
 returns the complete ledger. `flow-monitor-alerts.jsonl` keeps every line.
@@ -42,4 +41,3 @@ landing_alarms = true
 [flow_monitor.repo."OWNER/REPO"]
 merge_group_runner_stalled_secs = 1800
 ```
-

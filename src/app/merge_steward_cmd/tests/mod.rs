@@ -285,6 +285,7 @@ mod flake_requeue;
 mod head_rollup;
 #[cfg(unix)]
 mod held_withdrawal;
+#[cfg(unix)]
 mod landing_alarms;
 mod merge_group_failed;
 mod merge_group_stall;

@@ -45,7 +45,7 @@ pub(super) fn status_command<W: Write>(
         .map_err(|e| CliFailure::new(1, e.to_string()))?;
         for alarm in ledger.conditions.values().filter(|alarm| alarm.open) {
             let told = alarm.alerted_at.map_or_else(
-                || format!("no ({} passes)", alarm.undelivered_passes),
+                || format!("no ({} failed attempts)", alarm.undelivered_passes),
                 |at| at.to_rfc3339(),
             );
             writeln!(

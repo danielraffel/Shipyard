@@ -50,6 +50,37 @@ fn confirmed_enqueue_replaces_the_pre_mutation_queue_census() {
     assert!(!seen.prs[0].queued);
 }
 
+#[test]
+fn queue_facts_use_the_last_confirmed_write_for_the_exact_head() {
+    let mut pr = managed_pr(HEAD);
+    pr.fact.queue_position = Some(1);
+    let observation = observation_for(pr, true);
+    let mut report = super::PrReport {
+        number: 42,
+        head_sha: HEAD.to_owned(),
+        decision: crate::merge_steward::StewardDecision::Unmanaged,
+        mutation: Some("enqueued,dequeued".to_owned()),
+        error: None,
+        blocked: crate::app::merge_steward_cmd::blocked_on::Stall::default(),
+        required_checks: Vec::new(),
+    };
+    let ledger = StewardLedger::default();
+    assert!(!facts_after(&observation, &ledger, &[report.clone()]).prs[0].queued);
+    report.mutation = Some("dequeued,queued_diagnostic,enqueued".to_owned());
+    let queued = facts_after(&observation, &ledger, &[report.clone()]);
+    assert!(queued.prs[0].queued);
+    assert_eq!(
+        queued.prs[0].queue_entry,
+        Some(landing::QueueEntry::EnqueuedThisPass)
+    );
+
+    report.mutation = Some("dequeued_diagnostic".to_owned());
+    assert!(facts_after(&observation, &ledger, &[report.clone()]).prs[0].queued);
+    report.mutation = Some("dequeued".to_owned());
+    report.head_sha = "a".repeat(40);
+    assert!(facts_after(&observation, &ledger, &[report]).prs[0].queued);
+}
+
 /// A lead that cannot be reached gets the alarm on a later pass, and the log
 /// has one line for raising it and one for delivering it.
 #[test]
@@ -104,7 +135,13 @@ fn an_alarm_is_logged_when_raised_and_when_delivered() {
             sent == Sent::Delivered
         );
     }
-    assert_eq!(saved, [Some(now)], "saved once, with the delivery in it");
+    assert_eq!(saved.first(), Some(&None));
+    assert_eq!(saved.last(), Some(&Some(now)));
+    assert_eq!(
+        saved.iter().filter(|at| at.is_some()).count(),
+        2,
+        "save delivery with its pending log row, then save the drained log"
+    );
     assert!(texts[0].contains("Owner: m5/s"), "{}", texts[0]);
     let lines: Vec<Value> = fs::read_to_string(&log)
         .expect("log")
@@ -154,7 +191,8 @@ fn each_delivery_is_saved_before_the_next_send() {
         },
     );
     assert!(logged.is_err());
-    assert_eq!(*events.borrow(), ["send", "save", "send", "save"]);
+    assert_eq!(*events.borrow(), ["save", "send", "save", "send", "save"]);
+    assert_eq!(result.ledger.pending_log.len(), 4);
 }
 
 #[test]

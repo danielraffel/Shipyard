@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use super::landing::{Facts, PrFacts};
+use super::landing::{Facts, PrFacts, QueueEntry};
 use super::*;
 
 const REPO: &str = "o/r";
@@ -232,9 +232,41 @@ fn an_entry_admitted_by_the_pass_and_ejected_before_the_next_is_seen() {
     let mut monitor = Monitor::new();
     let mut admitted = row(1, "arm_merge_queue", "admitted");
     admitted["mutation"] = json!("enqueued");
-    assert!(monitor.see(0, vec![pr(1)], &[admitted]).is_empty());
+    let just_enqueued = PrFacts {
+        queue_entry: Some(QueueEntry::EnqueuedThisPass),
+        ..queued(1)
+    };
+    assert!(monitor.see(0, vec![just_enqueued], &[admitted]).is_empty());
     assert!(monitor.see(5, vec![pr(1)], &[]).is_empty());
     assert_eq!(monitor.see(10, vec![pr(1)], &[]), LEFT);
+}
+
+#[test]
+fn a_prior_removal_does_not_hide_an_ejection_from_the_next_entry() {
+    let mut monitor = Monitor::new();
+    let removed = PrFacts {
+        steward_removed_at: Some(at(0)),
+        ..pr(1)
+    };
+    let next_entry = PrFacts {
+        queue_entry: Some(QueueEntry::ObservedAt(at(2))),
+        queued: true,
+        ..removed.clone()
+    };
+    assert!(monitor.see(3, vec![next_entry], &[]).is_empty());
+    assert!(monitor.see(5, vec![removed.clone()], &[]).is_empty());
+    assert_eq!(monitor.see(10, vec![removed], &[]), LEFT);
+}
+
+#[test]
+fn an_enqueue_row_for_another_head_cannot_restore_queue_membership() {
+    let mut monitor = Monitor::new();
+    let mut stale = row(1, "arm_merge_queue", "admitted");
+    stale["head_sha"] = json!("other-head");
+    stale["mutation"] = json!("enqueued");
+    assert!(monitor.see(0, vec![pr(1)], &[stale]).is_empty());
+    assert!(monitor.see(5, vec![pr(1)], &[]).is_empty());
+    assert!(monitor.see(10, vec![pr(1)], &[]).is_empty());
 }
 
 /// What was queued before an outage is still known after it.
@@ -302,6 +334,61 @@ fn landing_history_is_isolated_by_base_branch() {
     assert_eq!(monitor.pass(1, &report(&release, &[])).len(), 1);
     assert_eq!(monitor.ledger.landing.len(), 2);
     assert_eq!(monitor.ledger.conditions.len(), 2);
+}
+
+#[test]
+fn an_undelivered_landing_alarm_waits_for_its_own_base_to_be_observed() {
+    let mut monitor = Monitor::new();
+    monitor.reachable = false;
+    let main = facts(vec![PrFacts {
+        draft: true,
+        ..queued(1)
+    }]);
+    let release = Facts {
+        base: "release".to_owned(),
+        ..facts(vec![])
+    };
+    assert_eq!(monitor.pass(0, &report(&main, &[])).len(), 1);
+    assert_eq!(monitor.only().undelivered_passes, 1);
+
+    monitor.reachable = true;
+    assert!(monitor.pass(5, &report(&release, &[])).is_empty());
+    assert!(
+        monitor
+            .pass(10, &json!([{"repo": REPO, "errors": ["HTTP 502"]}]))
+            .is_empty()
+    );
+    assert!(monitor.only().alerted_at.is_none());
+    assert_eq!(monitor.pass(15, &report(&main, &[])).len(), 1);
+}
+
+#[test]
+fn an_alarm_without_an_attempt_goes_before_a_failed_alarm() {
+    let draft = |number| PrFacts {
+        draft: true,
+        ..queued(number)
+    };
+    let mut monitor = Monitor::new();
+    monitor.reachable = false;
+    assert_eq!(monitor.see(0, vec![draft(1)], &[]).len(), 1);
+    let result = run_pass(
+        &monitor.config,
+        &[REPO.to_owned()],
+        &report(&facts(vec![draft(1), draft(2)]), &[]),
+        monitor.ledger,
+        at(5),
+        &|_, _| "lead".to_owned(),
+    );
+    assert_eq!(result.alerts.len(), 2);
+    assert!(result.alerts[0].key.contains("#2@"));
+}
+
+#[test]
+fn a_repeating_stall_alert_does_not_quote_verdict_text() {
+    let reason = "merge_group_stalled:verdict: APPROVE";
+    let (_, state, message, _) = classify(REPO, &row(1, "queued", reason)).expect("stall");
+    assert_eq!(state, MERGE_GROUP_STALLED);
+    assert_eq!(message, "merge-group job has no runner or exceeded p90");
 }
 
 /// An alarm the lead never got is sent on each pass until one send works,

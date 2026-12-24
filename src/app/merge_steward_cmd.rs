@@ -1500,7 +1500,6 @@ pub(super) fn admission_clean_command_with_reads<W: Write>(
     );
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn steward_command<W: Write>(
     args: &StewardCommandArgs,
     cwd: &Path,
@@ -1509,6 +1508,32 @@ pub(super) fn steward_command<W: Write>(
     actions: &GitHubActions,
     json_output: bool,
     stdout: &mut W,
+) -> Result<ExitCode, CliFailure> {
+    let runner = crate::relay::transport::ProcessRunner {
+        timeout: Duration::from_secs(40),
+    };
+    steward_with_relay(
+        args,
+        cwd,
+        mode,
+        runtime_paths,
+        actions,
+        json_output,
+        stdout,
+        &runner,
+    )
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn steward_with_relay<W: Write>(
+    args: &StewardCommandArgs,
+    cwd: &Path,
+    mode: RuntimeMode,
+    runtime_paths: &RuntimePaths,
+    actions: &GitHubActions,
+    json_output: bool,
+    stdout: &mut W,
+    runner: &dyn crate::relay::transport::CmuxRunner,
 ) -> Result<ExitCode, CliFailure> {
     let (mut normalized_args, repos) = normalized_steward_args(args, cwd)?;
     normalized_args.unapproved_dequeue =
@@ -1570,9 +1595,11 @@ pub(super) fn steward_command<W: Write>(
         usize::from(!recovery_owned_preemption_budget && ledger.pending_cancellations.is_empty());
     let mut rate_limited: Option<String> = None;
     let started = Instant::now();
-    for repo in repos {
-        let scope_key = actions.rate_limit_scope_key(&repo);
-        let cooldown_key = pass_budget::rate_limit_cooldown_key(&scope_key, &repo);
+    let mut observed_repos = Vec::new();
+    let mut repo_passes = 0u32;
+    for repo in &repos {
+        let scope_key = actions.rate_limit_scope_key(repo);
+        let cooldown_key = pass_budget::rate_limit_cooldown_key(&scope_key, repo);
         let now_epoch = Utc::now().timestamp();
         if let Some(cooldown) = pass_budget::active_rate_limit_cooldown(
             &ledger.rate_limit_cooldowns,
@@ -1581,7 +1608,7 @@ pub(super) fn steward_command<W: Write>(
         ) {
             unhealthy = true;
             reports.push(deferred_rate_limit_repo_report(
-                &repo,
+                repo,
                 &args.base,
                 cooldown.clone(),
                 &ledger,
@@ -1595,7 +1622,7 @@ pub(super) fn steward_command<W: Write>(
         // are reported unread rather than spending the pass on errors.
         if let Some(error) = rate_limited.as_ref() {
             let cooldown = record_rate_limit_cooldown(
-                &repo,
+                repo,
                 &scope_key,
                 error,
                 &mut ledger,
@@ -1604,12 +1631,12 @@ pub(super) fn steward_command<W: Write>(
             if let Ok(cooldown) = cooldown {
                 unhealthy = true;
                 reports.push(deferred_rate_limit_repo_report(
-                    &repo, &args.base, cooldown, &ledger,
+                    repo, &args.base, cooldown, &ledger,
                 ));
             } else {
                 unhealthy = true;
                 reports.push(unreadable_repo_report(
-                    &repo,
+                    repo,
                     &args.base,
                     &ledger,
                     format!("{}: not observed this pass; {error}", pass_budget::DEFERRED),
@@ -1617,10 +1644,11 @@ pub(super) fn steward_command<W: Write>(
             }
             continue;
         }
+        repo_passes += 1;
         let (report, failed) = steward_repo(
             actions,
             args,
-            &repo,
+            repo,
             &ledger_path,
             &mut ledger,
             &mut remaining_preemptions,
@@ -1636,6 +1664,9 @@ pub(super) fn steward_command<W: Write>(
                 .any(|error| pass_budget::is_rate_limited(error))
         {
             rate_limited = Some(format!("GitHub rate-limited observing {repo}"));
+        }
+        if !observed_repos.contains(&report.repo) {
+            observed_repos.push(report.repo.clone());
         }
         unhealthy |= failed;
         reports.push(report);
@@ -1661,15 +1692,16 @@ pub(super) fn steward_command<W: Write>(
         && let Err(error) = landing_alarms::update_flow_monitor(
             &runtime_paths.state_dir,
             &runtime_paths.global_dir,
-            &args.repos,
+            &observed_repos,
             &reports,
             landing_alarms::send_deadline(
                 started,
                 // Each repository of the pass has a budget of its own.
                 args.pass_budget
-                    .map(|budget| budget * u32::try_from(reports.len()).unwrap_or(1)),
+                    .map(|budget| budget.saturating_mul(repo_passes)),
                 Instant::now(),
             ),
+            runner,
         )
     {
         // Monitoring is a side channel. A failed ledger write must be visible

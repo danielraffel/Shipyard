@@ -34,6 +34,16 @@ pub struct Facts {
     pub prs: Vec<PrFacts>,
 }
 
+/// How the steward dated the current queue entry.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueEntry {
+    /// The entry's timestamp from the queue census.
+    ObservedAt(DateTime<Utc>),
+    /// The current pass confirmed a new enqueue.
+    EnqueuedThisPass,
+}
+
 /// What the steward observed about one open pull request.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PrFacts {
@@ -41,6 +51,8 @@ pub struct PrFacts {
     pub head: String,
     pub draft: bool,
     pub queued: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_entry: Option<QueueEntry>,
     /// Native auto-merge is armed.
     pub armed: bool,
     /// The fleet hold label it carries.
@@ -57,6 +69,8 @@ pub struct PrFacts {
 pub struct RepoState {
     /// The queued pull requests and their heads at `observed_at`.
     queued: BTreeMap<u64, String>,
+    /// When the current queue entries began, by pull request.
+    queue_entered_at: BTreeMap<u64, DateTime<Utc>>,
     /// Pull requests observed out of the queue after losing an entry.
     left: BTreeMap<u64, LeftQueue>,
     observed_at: Option<DateTime<Utc>>,
@@ -99,10 +113,10 @@ pub struct Condition {
     /// When the lead was told. `None` while no send has succeeded.
     #[serde(default)]
     pub alerted_at: Option<DateTime<Utc>>,
-    /// Passes that raised it without the lead being told.
+    /// Failed attempts to reach the lead.
     #[serde(default)]
     pub undelivered_passes: u32,
-    /// Durable receipts for the append-only alert log.
+    /// Whether the raised and delivered rows were queued for the log.
     #[serde(default)]
     pub raised_logged: bool,
     #[serde(default)]
@@ -147,11 +161,18 @@ impl Pass<'_> {
             condition.open = false;
         }
         let mut queued_now = BTreeMap::new();
+        let mut entered_now = BTreeMap::new();
         let mut left_now = BTreeMap::new();
         for pr in &self.facts.prs {
-            if pr.queued || self.admitted(pr) {
+            if self.facts.merge_queue && pr.queued {
                 queued_now.insert(pr.number, pr.head.clone());
-                if pr.queued && pr.draft {
+                let entered = match pr.queue_entry {
+                    Some(QueueEntry::ObservedAt(at)) => at,
+                    Some(QueueEntry::EnqueuedThisPass) => self.now,
+                    None => queue_entered_at(pr, state).unwrap_or(self.now),
+                };
+                entered_now.insert(pr.number, entered);
+                if pr.draft {
                     self.raise(conditions, self.draft_queued(pr));
                 }
                 continue;
@@ -165,6 +186,7 @@ impl Pass<'_> {
         }
         let queued = queued_now.len();
         state.queued = queued_now;
+        state.queue_entered_at = entered_now;
         state.left = left_now;
         state.observed_at = Some(self.now);
         self.no_merges(queued, state, conditions);
@@ -210,20 +232,13 @@ impl Pass<'_> {
     fn row_text(&self, pr: &PrFacts, field: &str) -> &str {
         self.rows
             .iter()
-            .find(|row| row.get("number").and_then(Value::as_u64) == Some(pr.number))
+            .find(|row| {
+                row.get("number").and_then(Value::as_u64) == Some(pr.number)
+                    && row.get("head_sha").and_then(Value::as_str) == Some(&pr.head)
+            })
             .and_then(|row| row.get(field))
             .and_then(Value::as_str)
             .unwrap_or_default()
-    }
-
-    /// Whether this pass put the pull request in the queue: the census it
-    /// reports was read before that write.
-    fn admitted(&self, pr: &PrFacts) -> bool {
-        self.facts.merge_queue
-            && self
-                .row_text(pr, "mutation")
-                .split(',')
-                .any(|part| part.starts_with("enqueued"))
     }
 
     fn draft_queued<'a>(&self, pr: &'a PrFacts) -> Raise<'a> {
@@ -257,7 +272,7 @@ impl Pass<'_> {
             state: LEFT_QUEUE,
             reason: format!("{label} left the merge queue without merging ({blocked})"),
             evidence: format!(
-                "{label} head {}, last queued at {}",
+                "{label} head {}, queue entry since {}",
                 pr.head, left.queued_at
             ),
             next_action: "read the merge group's failure: fix the pull request, or re-enqueue it \
@@ -319,6 +334,18 @@ impl Pass<'_> {
     }
 }
 
+fn queue_entered_at(pr: &PrFacts, state: &RepoState) -> Option<DateTime<Utc>> {
+    (state.queued.get(&pr.number) == Some(&pr.head))
+        .then(|| {
+            state
+                .queue_entered_at
+                .get(&pr.number)
+                .copied()
+                .or(state.observed_at)
+        })
+        .flatten()
+}
+
 /// The queue entry an unqueued pull request lost, and whether an earlier pass
 /// already saw it out. The queue drops an entry seconds before the pull
 /// request reads as merged, so one pass alone does not prove an ejection.
@@ -331,15 +358,13 @@ fn left_queue(pr: &PrFacts, state: &RepoState) -> Option<(LeftQueue, bool)> {
         .get(&pr.number)
         .filter(|left| left.head == pr.head);
     let left = seen_before.cloned().or_else(|| {
-        (state.queued.get(&pr.number) == Some(&pr.head)).then_some(LeftQueue {
+        Some(LeftQueue {
             head: pr.head.clone(),
-            queued_at: state.observed_at?,
+            queued_at: queue_entered_at(pr, state)?,
         })
     })?;
     let on_purpose = pr.held.is_some()
         || pr.armed
-        || pr
-            .steward_removed_at
-            .is_some_and(|at| at >= left.queued_at - Duration::minutes(5));
+        || pr.steward_removed_at.is_some_and(|at| at >= left.queued_at);
     (!on_purpose).then_some((left, seen_before.is_some()))
 }
