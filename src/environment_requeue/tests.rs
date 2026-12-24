@@ -985,7 +985,7 @@ fn the_discipline_still_retries_runner_conclusions_and_cancels() {
 
 #[test]
 fn the_discipline_reads_real_infrastructure_lines_at_the_failure() {
-    let cases: [(&str, &[&str]); 4] = [
+    let cases: [(&str, &[&str]); 5] = [
         // 11441/11446: drift-fast bootstrap FetchContent clones.
         (
             "has timed out after",
@@ -1017,6 +1017,18 @@ fn the_discipline_reads_real_infrastructure_lines_at_the_failure() {
                 "##[error]Process completed with exit code 22.",
             ],
         ),
+        // Generous-Corp/vellum run 51554873055: a pinned header, at configure.
+        (
+            "HTTP response code said error",
+            &[
+                "CMake Error at rmlui/cmake/VellumRmlUiDependencies.cmake:152 (file):",
+                "    server response: HTTP status code: 503",
+                "  file DOWNLOAD cannot compute hash on failed download",
+                "    status: [22;\"HTTP response code said error\"]",
+                "-- Configuring incomplete, errors occurred!",
+                "##[error]Process completed with exit code 1.",
+            ],
+        ),
     ];
     for (signature, lines) in cases {
         let log = step_log(lines);
@@ -1033,6 +1045,99 @@ fn the_discipline_reads_real_infrastructure_lines_at_the_failure() {
         assert!(
             matches!(only_cause(&strict), FailureAttribution::Infra(detail) if detail.contains(signature))
         );
+    }
+}
+
+#[test]
+fn generic_cmake_http_error_requires_a_transient_status() {
+    let ambiguous = step_log(&[
+        "configure: dependency lookup failed",
+        "server response: HTTP status code: 404",
+        "  file DOWNLOAD cannot compute hash on failed download",
+        "status: [22;\"HTTP response code said error\"]",
+        "##[error]Process completed with exit code 1.",
+    ]);
+    assert_eq!(
+        infra_signature_at_failure(&ambiguous, "2026-10-09T23:10:00Z"),
+        None,
+        "a permanent HTTP status must not earn an infrastructure retry"
+    );
+
+    let tied_to_download = step_log(&[
+        "CMake Error at dependencies.cmake:152 (file):",
+        "server response: HTTP status code: 503",
+        "  file DOWNLOAD cannot compute hash on failed download",
+        "    status: [22;\"HTTP response code said error\"]",
+        "##[error]Process completed with exit code 1.",
+    ]);
+    let hit = infra_signature_at_failure(&tied_to_download, "2026-10-09T23:10:00Z")
+        .expect("CMake's status must remain attributable to its failed download");
+    assert_eq!(hit.signature, "HTTP response code said error");
+}
+
+#[test]
+fn cmake_download_rejects_conflicting_unattributed_and_inexact_statuses() {
+    let cases: &[&[&str]] = &[
+        &[
+            "server response: HTTP status code: 503",
+            "CMake Error at dependencies.cmake:152 (file):",
+            "server response: HTTP status code: 404",
+        ],
+        &[
+            "curl: (22) The requested URL returned error: 503",
+            "CMake Error at dependencies.cmake:152 (file):",
+            "server response: HTTP status code: 404",
+        ],
+        &[
+            "CMake Error at dependencies.cmake:152 (file):",
+            "server response: HTTP status code: 404",
+            "server response: HTTP status code: 503",
+        ],
+        &[
+            "CMake Error at dependencies.cmake:152 (file):",
+            "server response: HTTP status code: 503",
+            "server response: HTTP status code: 404",
+        ],
+        &["server response: HTTP status code: 503"],
+        &[
+            "CMake Error at dependencies.cmake:152 (file):",
+            "HTTP/2 503",
+        ],
+        &[
+            "CMake Error at dependencies.cmake:152 (file):",
+            "server response: HTTP status code: 5030",
+        ],
+        &[
+            "CMake Error at dependencies.cmake:152 (file):",
+            "server response: HTTP status code: 503 or 404",
+        ],
+        &[
+            "CMake Error at dependencies.cmake:152 (file):",
+            "server response: HTTP status code: 501",
+        ],
+        &[
+            "CMake Error at dependencies.cmake:152 (file):",
+            "server response: HTTP status code: 503",
+            "Fetching another dependency",
+        ],
+    ];
+    for prefix in cases {
+        let mut lines = prefix.to_vec();
+        lines.extend([
+            "  file DOWNLOAD cannot compute hash on failed download",
+            "    status: [22;\"HTTP response code said error\"]",
+            "##[error]Process completed with exit code 1.",
+        ]);
+        let log = step_log(&lines);
+        assert_eq!(
+            infra_signature_at_failure(&log, "2026-10-09T23:10:00Z"),
+            None,
+            "{prefix:?}"
+        );
+        let mut answers = interrupted_group("failure", &test_failure_job(), &log);
+        compare(&mut answers, Some("success"), Some("success"));
+        let strict = assess_strict(&answers, 1);
+        assert!(!strict.allowed, "{prefix:?}: {}", strict.reason);
     }
 }
 
