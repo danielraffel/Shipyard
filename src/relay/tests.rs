@@ -769,6 +769,64 @@ fn the_transport_falls_back_from_nightly_to_the_default_socket_and_remembers() {
     );
 }
 
+/// Answers each probe by socket; nothing has the surface.
+struct ProbeAnswers(&'static [(&'static str, &'static str)]);
+
+impl CmuxRunner for ProbeAnswers {
+    fn run(
+        &self,
+        _route: &HostRoute,
+        args: &[String],
+        _stdin: Option<&str>,
+        _deadline: Option<std::time::Instant>,
+    ) -> CmuxResult {
+        let socket = if args[0] == "--socket" { &args[1] } else { "" };
+        let output = self.0.iter().find(|(name, _)| *name == socket);
+        CmuxResult {
+            deadline_before_launch: false,
+            failed_before_launch: false,
+            ok: false,
+            output: output.expect("socket").1.to_owned(),
+        }
+    }
+}
+
+/// A host that is down or a cmux that is restarting says nothing about the
+/// session, so the error must not claim it closed.
+#[test]
+fn only_cmux_saying_so_from_every_socket_means_the_surface_is_gone() {
+    const GONE: &str = "Error: not_found: Surface not found for the given surface_id";
+    let nightly = "/tmp/cmux-nightly.sock";
+    let error = |answers: &'static [(&'static str, &'static str)]| {
+        let mut config = relay_config();
+        config.sockets = vec![nightly.to_owned(), String::new()];
+        transport::send(
+            &ProbeAnswers(answers),
+            &config,
+            "m3",
+            &address("m3", "S1"),
+            "hi",
+            &mut transport::Routes::new(),
+        )
+        .expect_err("not sent")
+    };
+    let gone = error(&[("/tmp/cmux-nightly.sock", GONE), ("", GONE)]);
+    assert!(gone.contains(transport::NO_SOCKET), "{gone}");
+    for why in [
+        "Error: Socket not found at /tmp/cmux-nightly.sock",
+        "ssh: connect to host m3 port 22: Operation timed out",
+        "cmux on m3 timed out after 40s",
+        "",
+    ] {
+        let answers: &'static [_] =
+            Box::leak(Box::new([("/tmp/cmux-nightly.sock", why), ("", GONE)]));
+        let unknown = error(answers);
+        assert!(!unknown.contains(transport::NO_SOCKET), "{unknown}");
+        assert!(unknown.contains("may still be running"), "{unknown}");
+        assert!(unknown.contains(why), "{unknown}");
+    }
+}
+
 #[test]
 fn a_surface_no_socket_knows_is_unreachable_and_verdict_text_never_leaves() {
     let cmux = FakeCmux::with(&[("m3", "/tmp/cmux-nightly.sock", "S1")]);
