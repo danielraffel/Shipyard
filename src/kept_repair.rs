@@ -7,22 +7,11 @@
 //! `shipyard claim resume`. The record ends when the pull request carries the
 //! commit, merges or stays closed, or when someone runs `shipyard claim drop`.
 //!
-//! `shipyard claim retry` pushes a kept commit from this host when all of these
-//! hold, and otherwise keeps it and backs off:
-//!
-//! * the pull request is open, is not a draft, and its live head is still the
-//!   head the repair started from, so the push is a plain fast-forward. A moved
-//!   head is never pushed to: a repair lane has to merge and test again;
-//! * the lane recorded that its gates and its review receipt had passed
-//!   ([`Blocker::PushCheck`]), the branch is in this repository, and the
-//!   repository tracks no pre-push hook, which a push from here would not run;
-//! * the live head is not approved, or a required check on it is red;
-//! * no other session holds a live claim and no hold label is set
-//!   ([`crate::claim_fence::check_push`], judged as a repair lane, so an
-//!   unreadable answer refuses).
-//!
-//! It claims the pull request only after all of that, right before the push.
-//! Nothing here merges, arms or enqueues anything.
+//! `shipyard claim retry` pushes a kept commit from this host once every check
+//! passes (docs/claim-fence.md, "Keeping a repair that cannot be pushed"). It
+//! only ever fast-forwards the head the repair started from, and it claims the
+//! pull request last, right before the push. Otherwise it keeps the commit and
+//! backs off. Nothing here merges, arms or enqueues anything.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
