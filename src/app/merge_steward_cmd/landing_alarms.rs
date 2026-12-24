@@ -1,7 +1,3 @@
-//! The steward's side of the landing alarms ([`crate::flow_monitor`]): the
-//! facts taken from its observation, and sending what the monitor raises to the
-//! repository's lead.
-
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
@@ -13,18 +9,12 @@ use super::{RepoObservation, RepoReport, StewardLedger};
 use crate::flow_monitor::landing::{Facts, PrFacts};
 use crate::relay::transport::{DEADLINE_SPENT, SendGuard};
 
-/// What sending alerts may take when the pass has already spent its budget: a
-/// repository whose passes always run out must not fall silent.
 const SEND_FLOOR: Duration = Duration::from_secs(20);
 
-/// What the alarms need of one observation. It reads nothing.
 pub(super) fn facts(observation: &RepoObservation, ledger: &StewardLedger) -> Facts {
     facts_after(observation, ledger, &[])
 }
 
-/// Build the landing census from the observation and the mutations confirmed
-/// during this pass. Mutation receipts are authoritative for entries changed
-/// after the pre-mutation GitHub census.
 pub(super) fn facts_after(
     observation: &RepoObservation,
     ledger: &StewardLedger,
@@ -81,8 +71,6 @@ pub(super) fn facts_after(
     }
 }
 
-/// Who answers for a pull request on this host: its registered session, else
-/// the repository's lead, else `unassigned`.
 fn owner_of(
     state_dir: &Path,
     relay: Option<&crate::relay::config::RelayConfig>,
@@ -102,8 +90,6 @@ fn owner_of(
         .unwrap_or_else(|| "unassigned".to_owned())
 }
 
-/// When sending alerts must stop: `budget` after the pass `started`, and never
-/// less than [`SEND_FLOOR`] from now. `None` when the pass has no budget.
 pub(super) fn send_deadline(
     started: Instant,
     budget: Option<Duration>,
@@ -112,8 +98,6 @@ pub(super) fn send_deadline(
     budget.map(|budget| (started + budget).max(now + SEND_FLOOR))
 }
 
-/// Advance the durable flow monitor from this pass's reports and send what it
-/// raises.
 pub(super) fn update_flow_monitor(
     state_dir: &Path,
     global_dir: &Path,
@@ -137,7 +121,6 @@ pub(super) fn update_flow_monitor(
     persist_flow_monitor(state_dir, result, now, lead)
 }
 
-/// Send what the pass raised and store what it learned.
 pub(super) fn persist_flow_monitor(
     state_dir: &Path,
     mut result: crate::flow_monitor::PassResult,
@@ -152,8 +135,6 @@ pub(super) fn persist_flow_monitor(
         &mut |repo, text| lead.send(repo, text),
         &mut |ledger| crate::flow_monitor::save(&path, ledger),
     );
-    // Saved even when an alert could not be logged: what the pass learned must
-    // not be lost with it.
     crate::flow_monitor::save(&path, &result.ledger)?;
     sent?;
     if let Some(digest) = &result.digest {
@@ -162,22 +143,13 @@ pub(super) fn persist_flow_monitor(
     Ok(())
 }
 
-/// What became of one send.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Sent {
     Delivered,
-    /// It was not accepted, or no lead is configured.
     Failed,
-    /// Not tried: the pass is out of time, or its lead already failed to
-    /// answer this pass.
     NotTried,
 }
 
-/// Log and send every alert, and `save` the ledger after each delivery, so a
-/// pass killed between two sends repeats none. All of them are logged before
-/// the first send: a pass killed in it leaves their trace, also when their
-/// state ends before the next pass. A delivery adds a second line, and a retry
-/// adds none.
 pub(super) fn send_alerts(
     result: &mut crate::flow_monitor::PassResult,
     log: &Path,
@@ -186,9 +158,6 @@ pub(super) fn send_alerts(
     save: &mut dyn FnMut(&crate::flow_monitor::Ledger) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut outcome = Ok(());
-    // `run_pass` records the due time so a pure monitor caller has a stable
-    // repeat interval. Clear those speculative times before any send so a
-    // durable save can only contain alerts that were actually attempted.
     for alert in &result.alerts {
         if let Some(item) = result.ledger.items.get_mut(&alert.key)
             && item.last_alert_at == Some(alert.at)
@@ -264,14 +233,11 @@ fn append(path: &Path, record: &serde_json::Value) -> Result<(), String> {
     writeln!(file, "{record}").map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The repositories' leads, as the relay config names them.
 pub(super) struct Lead<'a> {
     relay: Option<&'a crate::relay::config::RelayConfig>,
     local: String,
     runner: &'a dyn crate::relay::transport::CmuxRunner,
     routes: crate::relay::transport::Routes,
-    /// Leads a send failed to reach this pass: each failure can cost the full
-    /// timeout, so the rest of their alerts wait for the next pass.
     unreachable: std::collections::BTreeSet<crate::relay::config::Address>,
     deadline: Option<Instant>,
 }
