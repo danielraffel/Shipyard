@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::process::{Command, Output};
 use std::time::Instant;
 
-use super::replay_cache::{GitFailure, ReplayCache, checked_git, last_words, run_git};
+use super::replay_cache::{GitFailure, ReplayCache, last_words};
 use super::{GitHubActions, ObservedPr, Value, is_full_sha, observation::gh_json};
 
 struct Snapshot {
@@ -60,23 +61,29 @@ impl BaseMergeability {
     }
 }
 
+/// `owner` and `name`, both safe as a path component.
+pub(super) fn split_slug(repo: &str) -> Result<(&str, &str), String> {
+    let (owner, name) = repo.split_once('/').ok_or("malformed repository slug")?;
+    if [owner, name].into_iter().any(|part| {
+        part.is_empty()
+            || matches!(part, "." | "..")
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    }) {
+        return Err("malformed repository slug".to_owned());
+    }
+    Ok((owner, name))
+}
+
 pub(super) fn read(
     actions: &GitHubActions,
-    state_dir: Option<&Path>,
+    cache: Option<&ReplayCache>,
     repo: &str,
     base: &str,
     pr: &ObservedPr,
 ) -> Result<BaseMergeability, String> {
-    // An audit has no state directory to keep a clone in.
-    let audit_dir = match state_dir {
-        Some(_) => None,
-        None => Some(tempfile::tempdir().map_err(|error| format!("merge replay: {error}"))?),
-    };
-    let state_dir = state_dir
-        .or(audit_dir.as_ref().map(tempfile::TempDir::path))
-        .ok_or("merge replay has no directory")?;
-    let cache = ReplayCache::new(state_dir, repo)?;
-    let (owner, name) = repo.split_once('/').ok_or("malformed repository slug")?;
+    let (owner, name) = split_slug(repo)?;
     let args = [
         "api".to_owned(),
         "graphql".to_owned(),
@@ -103,7 +110,13 @@ pub(super) fn read(
     if !live.needs_replay() {
         return Ok(live.cached);
     }
-    let result = cache.replay(&live.base, &live.ahead, head)?;
+    let result = if let Some(cache) = cache {
+        cache.replay(&live.base, &live.ahead, head)?
+    } else {
+        // An audit has no state directory to keep a clone in.
+        let dir = tempfile::tempdir().map_err(|error| format!("queue merge tree: {error}"))?;
+        ReplayCache::new(dir.path(), repo, None)?.replay(&live.base, &live.ahead, head)?
+    };
     let confirmation = gh_json(&actions, &args, "queue mergeability confirmation")?;
     if snapshot(&confirmation, base, number, head)?.is_none_or(|next| next.base != live.base)
         || confirmation.pointer("/data/repository/mergeQueue")
@@ -213,6 +226,62 @@ fn queue_heads(entries: &Value, candidate: u64) -> Option<Vec<(u64, String)>> {
         }
     }
     Some(positions.into_values().collect())
+}
+
+fn run_git(dir: &Path, deadline: Instant, args: &[&str]) -> Result<Output, GitFailure> {
+    let started = Instant::now();
+    let mut command = Command::new("git");
+    command
+        .current_dir(dir)
+        .args(["--no-replace-objects", "-c", "maintenance.auto=false"])
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        // A damaged clone must not be mistaken for a repository above it.
+        .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap_or(dir))
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", "Shipyard")
+        .env("GIT_AUTHOR_EMAIL", "shipyard@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Shipyard")
+        .env("GIT_COMMITTER_EMAIL", "shipyard@example.invalid");
+    let label = format!("queue merge tree git {}", args[0]);
+    crate::process::run_output_until(&mut command, deadline, label).map_err(|error| {
+        let (timed_out, stderr) = match &error {
+            crate::process::BoundedOutputError::TimedOut { stderr, .. } => {
+                (true, last_words(stderr))
+            }
+            _ => (false, String::new()),
+        };
+        GitFailure {
+            text: format!(
+                "{error} after {:.1} s{stderr}",
+                started.elapsed().as_secs_f32()
+            ),
+            timed_out,
+        }
+    })
+}
+
+pub(super) fn checked_git(
+    dir: &Path,
+    deadline: Instant,
+    args: &[&str],
+) -> Result<String, GitFailure> {
+    let started = Instant::now();
+    let output = run_git(dir, deadline, args)?;
+    if !output.status.success() {
+        return Err(format!(
+            "queue merge tree git {} {} after {:.1} s{}",
+            args[0],
+            output.status,
+            started.elapsed().as_secs_f32(),
+            last_words(&output.stderr)
+        )
+        .into());
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|error| format!("queue merge tree git {}: {error}", args[0]).into())
 }
 
 struct MergeTree {

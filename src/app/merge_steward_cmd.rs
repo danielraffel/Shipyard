@@ -676,6 +676,7 @@ struct MutationApplyContext<'a> {
     observation: &'a RepoObservation,
     ledger_path: &'a Path,
     mutation_control: &'a MutationControl,
+    pass_deadline: Option<Instant>,
     /// Every exact-head approval verdict this pass read, by PR number: the
     /// head it judged and, when refused, why. The report's `blocked_on` reads
     /// it instead of asking GitHub again.

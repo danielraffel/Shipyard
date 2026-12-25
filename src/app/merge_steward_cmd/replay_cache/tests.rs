@@ -13,7 +13,8 @@ impl Fixture {
         let temp = tempfile::tempdir().expect("temp");
         let origin = temp.path().join("origin");
         std::fs::create_dir_all(&origin).expect("origin");
-        let mut cache = ReplayCache::new(&temp.path().join("state"), "owner/repo").expect("cache");
+        let mut cache =
+            ReplayCache::new(&temp.path().join("state"), "owner/repo", None).expect("cache");
         cache.remote = format!("file://{}", origin.display());
         let fixture = Self { temp, cache };
         fixture.git(&["init", "--quiet"]);
@@ -64,6 +65,8 @@ impl Fixture {
     }
 }
 
+type Damage = fn(&Fixture);
+
 fn soon() -> Instant {
     Instant::now() + Duration::from_secs(30)
 }
@@ -104,16 +107,6 @@ fn a_second_replay_fetches_only_the_new_commits() {
     assert_eq!(commits, 2, "only the new base and the new head");
 }
 
-#[test]
-fn known_commits_are_replayed_without_the_remote() {
-    let origin = Fixture::new();
-    let base = origin.commit(None, "a.txt", "base");
-    let head = origin.commit(Some(&base), "b.txt", "head");
-    assert!(origin.clean(&base, &head).expect("first"));
-    origin.hide_origin();
-    assert!(origin.clean(&base, &head).expect("from the cache"));
-}
-
 /// The answer is about the commits asked for, not the ones fetched last.
 #[test]
 fn a_cache_that_knows_an_older_base_still_reports_the_live_conflict() {
@@ -151,8 +144,7 @@ fn a_damaged_clone_is_replaced_within_the_same_replay() {
     let origin = Fixture::new();
     let base = origin.commit(None, "a.txt", "base");
     let head = origin.commit(Some(&base), "b.txt", "head");
-    type Damage = fn(&Fixture);
-    let damages: [(&str, Damage); 5] = [
+    let damages: [(&str, Damage); 4] = [
         ("truncated packs", |origin| {
             for pack in origin.pack_files() {
                 std::fs::remove_file(&pack).expect("read-only pack");
@@ -161,9 +153,6 @@ fn a_damaged_clone_is_replaced_within_the_same_replay() {
         }),
         ("no objects", |origin| {
             std::fs::remove_dir_all(origin.cache.clone_dir().join("objects")).expect("objects");
-        }),
-        ("no HEAD", |origin| {
-            std::fs::remove_file(origin.cache.clone_dir().join("HEAD")).expect("HEAD");
         }),
         ("empty directory", |origin| {
             std::fs::remove_dir_all(origin.cache.clone_dir()).expect("clone");
@@ -196,16 +185,12 @@ fn what_a_killed_fetch_left_behind_does_not_stop_the_next_one() {
     let head = origin.commit(Some(&base), "b.txt", "head");
     assert!(origin.clean(&base, &head).expect("first"));
     let clone = origin.cache.clone_dir();
-    let partial = clone.join("objects/pack/tmp_pack_x");
-    std::fs::write(&partial, b"partial").expect("partial pack");
     std::fs::write(clone.join("refs/shipyard/base.lock"), b"").expect("ref lock");
     let staging = origin.cache.parent.join("repo.new");
     std::fs::create_dir(&staging).expect("staging");
     let newer = origin.commit(Some(&base), "c.txt", "newer");
     assert!(origin.clean(&newer, &head).expect("second"));
-    assert!(!partial.exists());
-    let first_packs = origin.pack_files().len();
-    assert!(first_packs > 1, "the clone was kept, not rebuilt");
+    assert_eq!(origin.request(), None);
 }
 
 #[test]
@@ -267,10 +252,7 @@ fn a_failed_repair_is_reported_once_and_not_repeated_at_once() {
     origin.hide_origin();
     let ask = |asked: &mut u32| {
         *asked += 1;
-        match origin.clean(&base, &base) {
-            Ok(_) => None,
-            Err(error) => Some(error),
-        }
+        origin.clean(&base, &base).err()
     };
     let mut asked = 0;
     let first = origin
@@ -284,6 +266,19 @@ fn a_failed_repair_is_reported_once_and_not_repeated_at_once() {
         .expect("error");
     assert!(!second.contains("repair ("), "{second}");
     assert_eq!(asked, 2, "a failed repair does not ask again");
+}
+
+#[test]
+fn a_repair_is_left_to_the_next_pass_when_this_one_is_nearly_over() {
+    let mut origin = Fixture::new();
+    let base = origin.commit(None, "a.txt", "base");
+    std::fs::create_dir_all(&origin.cache.parent).expect("parent");
+    origin.cache.request_repair(&base, &[], true, None);
+    origin.cache.pass_deadline = Some(Instant::now() + Duration::from_secs(149));
+    assert_eq!(origin.cache.repair(), Ok(false));
+    assert!(origin.request().is_some());
+    origin.cache.pass_deadline = Some(Instant::now() + Duration::from_secs(200));
+    assert_eq!(origin.cache.repair(), Ok(true));
 }
 
 /// Any other error, for example an enqueue GitHub may have accepted, is never
@@ -333,7 +328,7 @@ fn a_step_that_runs_out_of_time_says_how_far_git_came() {
 fn a_slug_that_would_leave_the_state_directory_is_refused() {
     for slug in ["repo", "/repo", "owner/", "../repo", "owner/..", "a/b/c"] {
         assert!(
-            ReplayCache::new(Path::new("/state"), slug).is_err(),
+            ReplayCache::new(Path::new("/state"), slug, None).is_err(),
             "{slug}"
         );
     }

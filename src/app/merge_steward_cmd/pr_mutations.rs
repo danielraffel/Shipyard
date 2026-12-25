@@ -571,10 +571,7 @@ fn enqueue_pull_request_with_recovery(
         admission,
         super::base_poison::Admission::FastTrack { jump: true }
     );
-    let cache = match super::replay_cache::ReplayCache::new(
-        &context.mutation_control.state_dir,
-        &context.observation.repo,
-    ) {
+    let cache = match replay_cache(context) {
         Ok(cache) => cache,
         Err(error) => return (None, Some(error)),
     };
@@ -628,6 +625,16 @@ fn enqueue_pull_request_with_recovery(
         ),
         None => (mutation, error),
     }
+}
+
+fn replay_cache(
+    context: &MutationApplyContext<'_>,
+) -> Result<super::replay_cache::ReplayCache, String> {
+    super::replay_cache::ReplayCache::new(
+        &context.mutation_control.state_dir,
+        &context.observation.repo,
+        context.pass_deadline,
+    )
 }
 
 /// Whether the exact-head gate lets this head be enqueued. An adopted bot's
@@ -981,13 +988,15 @@ fn enqueue_unstacked_pull_request(
             }
         }
     }
-    let base_check = super::base_mergeability::read(
-        context.actions,
-        Some(&context.mutation_control.state_dir),
-        &context.observation.repo,
-        &context.observation.base,
-        &pr,
-    );
+    let base_check = replay_cache(context).and_then(|cache| {
+        super::base_mergeability::read(
+            context.actions,
+            Some(&cache),
+            &context.observation.repo,
+            &context.observation.base,
+            &pr,
+        )
+    });
     match base_check {
         Ok(check) => {
             if let Some(outcome) = check.deferral() {

@@ -260,21 +260,6 @@ writes `invariants=ok|FAIL:<id>,...|off` on each repository's summary line and
 `fleet invariants=...` once per tick, and `SHIPYARD_STEWARD_INVARIANTS=0` turns
 both off.
 
-## Replaying a merge into the live base
-
-Before it queues a head, the steward needs proof that the head merges into the
-live base behind the heads already queued. When GitHub's test merge is on an
-older base, or something is queued, it replays the merge with `git merge-tree`
-in a bare clone without file contents, `<state dir>/merge-replay/<owner>/<repo>.git`,
-and fetches only the commits that are missing.
-
-A replay without an answer leaves the pull request at `waiting_base_mergeability`.
-Its error starts with `merge replay gave no answer:` and gives, for each
-attempt, the git step, the time it took and git's last words. A timeout at
-`Receiving objects` points to the network, one at `Resolving deltas` to a host
-short of CPU. A damaged clone is replaced on its own; deleting the directory
-while no pass runs is safe.
-
 ## What a pass costs GitHub (`api_calls`)
 
 Every repository in a `runner steward --json` report carries `api_calls`:
