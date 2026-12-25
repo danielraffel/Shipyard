@@ -5,7 +5,5 @@
 # Use a stable id (the session's surface or agent UUID), never `surface:N`:
 # those refs change after a reboot.
 #
-# The m3 orchestrator.
-local 654D7FD3-5762-47E1-9E06-3E6ED569FB76 /tmp/cmux-nightly.sock
-# The Shipyard lead on m5s.
-m5s A90D2C0A-A0E4-4045-9242-42F522E78E95 /tmp/cmux-nightly.sock
+# The lead of the fleet's work queue, on m5s.
+m5s 22642381-8FEA-4F9F-BCDF-FB674577E6EC /tmp/cmux-nightly.sock

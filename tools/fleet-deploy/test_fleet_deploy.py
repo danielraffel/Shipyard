@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
@@ -391,6 +392,13 @@ class FleetDeployTests(unittest.TestCase):
         self.assertIn("timed out after 1s", self.log.read_text())
         time.sleep(3)
         self.assertFalse((self.live / "escaped").exists())
+
+    def test_the_default_limit_leaves_a_loaded_host_time_for_the_self_tests(self):
+        # 2026-12-25, a host at load 40: 900 s killed the installer, and the same install then passed in 1,680 s.
+        default = re.search(r'"FLEET_DEPLOY_PASS_RUNNER_TIMEOUT_S", "(\d+)"', SCRIPT.read_text())
+        self.assertIsNotNone(default)
+        self.assertGreaterEqual(int(default[1]), 2 * 1680)
+        self.assertIn(f"`FLEET_DEPLOY_PASS_RUNNER_TIMEOUT_S` | `{default[1]}`", (HERE / "README.md").read_text())
 
     def test_pass_runner_rejects_nonfinite_timeout_with_a_receipt(self):
         result = self.run_deploy(FLEET_DEPLOY_PASS_RUNNER_TIMEOUT_S="nan")
