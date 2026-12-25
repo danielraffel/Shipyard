@@ -53,6 +53,8 @@ use crate::tunnel::{
 };
 #[cfg(unix)]
 use crate::webhook::{decode_webhook_event, is_valid_signature};
+#[cfg(unix)]
+use crate::webhook_intake::{Admission, ArchiveConfirmer, Intake};
 
 #[cfg(unix)]
 const SHIP_STATE_SCAN_INTERVAL: Duration = Duration::from_secs(1);
@@ -197,15 +199,16 @@ pub fn run_blocking(config: DaemonRunConfig) -> Result<(), DaemonRunError> {
             .ok()
             .as_ref(),
     );
+    let repos = normalize_repos(config.repos);
     let (webhook_tx, webhook_rx) = mpsc::channel::<Value>();
     let tunnel_runtime = start_tunnel_runtime(
         &running,
         &config.state_dir,
         std::env::var("SHIPYARD_DEV_TUNNEL_URL").ok(),
         enable_tunnel.as_deref(),
+        &repos,
         webhook_tx,
     )?;
-    let repos = normalize_repos(config.repos);
     let registrar_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let registrar = Registrar::new_with_context(config.mode, &config.state_dir, &registrar_cwd);
     let registration = Arc::new(RegistrationState::new(registrar));
@@ -213,6 +216,10 @@ pub fn run_blocking(config: DaemonRunConfig) -> Result<(), DaemonRunError> {
     let execution_error = Arc::new(Mutex::new(None::<String>));
     let ship_dir = config.state_dir.join("ship");
     let ship_dir_for_list = ship_dir.clone();
+    let mut archive_confirmer = ArchiveConfirmer::spawn(
+        ship_dir.clone(),
+        pull_request_lifecycle_reader(config.mode, registrar_cwd),
+    );
     let (mut canary_job_runtime, canary_job_init_error) =
         match crate::config::LoadedConfig::load_machine_global_from_dir(config.global_dir.clone()) {
             Ok(loaded) => {
@@ -311,7 +318,7 @@ pub fn run_blocking(config: DaemonRunConfig) -> Result<(), DaemonRunError> {
             &webhook_rx,
             &server,
             &last_event_at,
-            &ship_dir,
+            &mut archive_confirmer,
             &mut previous_states,
         );
         sync_tunnel_registration(
@@ -528,16 +535,15 @@ fn drain_webhook_events(
     webhook_rx: &mpsc::Receiver<Value>,
     server: &IpcServer,
     last_event_at: &Arc<Mutex<Option<f64>>>,
-    ship_dir: &Path,
+    archive_confirmer: &mut ArchiveConfirmer,
     previous_states: &mut BTreeMap<(String, u64), ShipState>,
 ) {
     while let Ok(event) = webhook_rx.try_recv() {
-        let archived_event =
-            archive_closed_pull_request_ship_state(&event, ship_dir, previous_states);
+        archive_confirmer.observe(&event);
         publish_daemon_event(server, last_event_at, event);
-        if let Some(archived_event) = archived_event {
-            publish_daemon_event(server, last_event_at, archived_event);
-        }
+    }
+    for archived_event in archive_confirmer.drain(previous_states) {
+        publish_daemon_event(server, last_event_at, archived_event);
     }
 }
 
@@ -550,60 +556,22 @@ fn publish_daemon_event(server: &IpcServer, last_event_at: &Arc<Mutex<Option<f64
     server.broadcast_event(event);
 }
 
+/// Read a pull request's state now, with the token of the repository it is in,
+/// whatever checkout the daemon was started from.
 #[cfg(unix)]
-fn archive_closed_pull_request_ship_state(
-    event: &Value,
-    ship_dir: &Path,
-    previous_states: &mut BTreeMap<(String, u64), ShipState>,
-) -> Option<Value> {
-    let payload = event.get("payload")?;
-    if event.get("kind").and_then(Value::as_str) != Some("pull_request") {
-        return None;
+fn pull_request_lifecycle_reader(
+    mode: RuntimeMode,
+    cwd: PathBuf,
+) -> impl FnMut(&str, u64) -> crate::ship_liveness::PrLifecycle + Send + 'static {
+    move |repo, pr| {
+        let client = crate::gh::GhClient::from_cwd(mode, &cwd)
+            .ok()
+            .and_then(|client| client.with_repo_override(repo).ok());
+        // Without a client the read would use whatever `gh` login is around.
+        let state = client
+            .and_then(|client| crate::gh::pr_lifecycle_state(Some(&client), repo, pr, &cwd, None));
+        crate::ship_liveness::PrLifecycle::from_gh_state(state.as_deref())
     }
-
-    let pr = payload.get("number").and_then(Value::as_u64)?;
-    let repo = payload.get("repo").and_then(Value::as_str)?.to_owned();
-    let action = payload
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let state = payload
-        .get("state")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let merged = payload
-        .get("merged")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let closed_at = payload
-        .get("closed_at")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let is_terminal =
-        action == "closed" || state == "closed" || merged || !closed_at.trim().is_empty();
-    if !is_terminal {
-        return None;
-    }
-
-    let store = ShipStateStore::new(ship_dir.to_path_buf()).ok()?;
-    let lock = store.lock_pr_scoped(&repo, pr).ok()?;
-    let current = store.get_locked_scoped(&repo, pr, &lock)?;
-    store
-        .archive_scoped_locked(&repo, pr, &lock)
-        .ok()
-        .flatten()?;
-    previous_states.remove(&(crate::evidence::canonical_repository(&current.repo), pr));
-
-    let outcome = if merged { "merged" } else { "closed" };
-    Some(serde_json::json!({
-        "kind": "state-archived",
-        "payload": {
-            "pr": pr,
-            "repo": repo,
-            "source": "pull_request.closed",
-            "message": format!("PR #{pr} {outcome}; archived local ship state."),
-        }
-    }))
 }
 
 #[cfg(unix)]
@@ -1536,6 +1504,7 @@ fn start_tunnel_runtime(
     state_dir: &Path,
     url_override: Option<String>,
     enable_tunnel: Option<&str>,
+    repos: &[String],
     event_sender: mpsc::Sender<Value>,
 ) -> Result<TunnelRuntime, DaemonRunError> {
     let initial = daemon_tunnel_config(url_override);
@@ -1546,7 +1515,8 @@ fn start_tunnel_runtime(
     }
 
     let secret = load_or_create_webhook_secret(state_dir)?;
-    let webhook = start_webhook_listener(running, event_sender, secret.clone())?;
+    let webhook =
+        start_webhook_listener(running, event_sender, secret.clone(), Intake::new(repos))?;
     let ingress = crate::tunnel::IngressReport::default();
     let supervisor = spawn_tailscale_tunnel_supervisor(
         Arc::clone(running),
@@ -1629,14 +1599,13 @@ const REFUSAL_FOLD_WINDOW: Duration = Duration::from_mins(1);
 /// Longest attacker-supplied field the refusal log copies verbatim.
 #[cfg(unix)]
 const LOG_FIELD_LIMIT: usize = 64;
-#[cfg(unix)]
-const DELIVERY_DEDUPE_TTL: Duration = Duration::from_mins(5);
 
 #[cfg(unix)]
 fn start_webhook_listener(
     running: &Arc<AtomicBool>,
     event_sender: mpsc::Sender<Value>,
     secret: String,
+    intake: Intake,
 ) -> Result<LocalWebhookListener, DaemonRunError> {
     // `write_stderr` waits for the shared writer-domain lease, which an
     // exclusive sandbox audit can hold for minutes; it gives up after its
@@ -1654,7 +1623,7 @@ fn start_webhook_listener(
         }
     })
     .folding_per_reason();
-    start_webhook_listener_with_log(running, event_sender, secret, log)
+    start_webhook_listener_with_log(running, event_sender, secret, intake, log)
 }
 
 /// What the refusal writer does with its next line, given daemon.log's size.
@@ -1704,6 +1673,7 @@ fn start_webhook_listener_with_log(
     running: &Arc<AtomicBool>,
     event_sender: mpsc::Sender<Value>,
     secret: String,
+    intake: Intake,
     log: DeliveryLog,
 ) -> Result<LocalWebhookListener, DaemonRunError> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
@@ -1713,7 +1683,7 @@ fn start_webhook_listener_with_log(
     let shared = Arc::new(WebhookWorkerShared {
         secret,
         event_sender,
-        seen_delivery_ids: Mutex::new(BTreeMap::new()),
+        intake,
         log: Mutex::new(log),
     });
     let join = thread::spawn(move || {
@@ -1814,7 +1784,7 @@ fn start_webhook_listener_with_log(
 struct WebhookWorkerShared {
     secret: String,
     event_sender: mpsc::Sender<Value>,
-    seen_delivery_ids: Mutex<BTreeMap<String, Instant>>,
+    intake: Intake,
     log: Mutex<DeliveryLog>,
 }
 
@@ -1844,15 +1814,12 @@ fn serve_webhook_connection(mut stream: TcpStream, started: Instant, shared: &We
             return;
         }
         Ok(request) => {
-            let response = match shared.seen_delivery_ids.lock() {
-                Ok(mut seen) => handle_webhook_request(
-                    &request,
-                    &shared.secret,
-                    &shared.event_sender,
-                    &mut seen,
-                ),
-                Err(_) => HttpResponse::bad_request(),
-            };
+            let response = handle_webhook_request(
+                &request,
+                &shared.secret,
+                &shared.event_sender,
+                &shared.intake,
+            );
             let rejection =
                 (response.status != 200).then(|| WebhookRejection::for_request(&request, response));
             (response, rejection)
@@ -1906,6 +1873,15 @@ impl HttpResponse {
         Self {
             status: 200,
             body: "ok\n",
+        }
+    }
+
+    /// Signed, so GitHub sent it, but not for a repository this daemon
+    /// watches. A 2xx keeps it out of the endpoint's failure count.
+    const fn unwatched_repository() -> Self {
+        Self {
+            status: 202,
+            body: "repository not watched\n",
         }
     }
 
@@ -2476,7 +2452,7 @@ fn handle_webhook_request(
     request: &WebhookRequest,
     secret: &str,
     event_sender: &mpsc::Sender<Value>,
-    seen_delivery_ids: &mut BTreeMap<String, Instant>,
+    intake: &Intake,
 ) -> HttpResponse {
     if request.method != "POST" {
         return HttpResponse::method_not_allowed();
@@ -2495,34 +2471,22 @@ fn handle_webhook_request(
         return HttpResponse::unauthorized();
     }
 
+    // Only a verified body is parsed or remembered.
+    match intake.admit(
+        request.headers.get("x-github-delivery").map(String::as_str),
+        &request.body,
+    ) {
+        Admission::New => {}
+        Admission::Duplicate => return HttpResponse::ok(),
+        Admission::UnwatchedRepository => return HttpResponse::unwatched_repository(),
+    }
     if let Some(event) = decode_webhook_event(
         request.headers.get("x-github-event").map(String::as_str),
         &request.body,
-    ) && should_accept_delivery(
-        request.headers.get("x-github-delivery").map(String::as_str),
-        seen_delivery_ids,
     ) {
         let _ = event_sender.send(event.to_wire());
     }
     HttpResponse::ok()
-}
-
-#[cfg(unix)]
-fn should_accept_delivery(
-    delivery_id: Option<&str>,
-    seen_delivery_ids: &mut BTreeMap<String, Instant>,
-) -> bool {
-    let Some(delivery_id) = delivery_id.filter(|value| !value.is_empty()) else {
-        return true;
-    };
-    let now = Instant::now();
-    let cutoff = now.checked_sub(DELIVERY_DEDUPE_TTL).unwrap_or(now);
-    seen_delivery_ids.retain(|_, seen_at| *seen_at >= cutoff);
-    if seen_delivery_ids.contains_key(delivery_id) {
-        return false;
-    }
-    seen_delivery_ids.insert(delivery_id.to_owned(), now);
-    true
 }
 
 /// Send the listener's answer without letting a peer that stops reading
@@ -2550,6 +2514,7 @@ fn ingress_probe_nonce(request: &WebhookRequest) -> Option<&str> {
 fn write_http_response(stream: &mut TcpStream, response: &HttpResponse) -> std::io::Result<()> {
     let status_text = match response.status {
         200 => "OK",
+        202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
@@ -3248,10 +3213,9 @@ mod tests {
     #[cfg(unix)]
     use super::{
         DaemonRunConfig, DaemonRunError, RegistrationState, RegistrationSyncState, TunnelSnapshot,
-        WebhookRequest, archive_closed_pull_request_ship_state, daemon_status_provider,
-        daemon_tunnel_config, handle_webhook_request, load_or_create_webhook_secret,
-        parse_tunnel_enabled, pid_alive, prepare_daemon_temp_dir,
-        process_looks_like_shipyard_daemon, reconcile_healed_event, run_blocking, ship_state_map,
+        WebhookRequest, daemon_status_provider, daemon_tunnel_config, handle_webhook_request,
+        load_or_create_webhook_secret, parse_tunnel_enabled, pid_alive, prepare_daemon_temp_dir,
+        process_looks_like_shipyard_daemon, reconcile_healed_event, run_blocking,
         should_start_reconcile, start_tunnel_runtime, stop_running, update_canary_runtime_health,
     };
     #[cfg(unix)]
@@ -3683,6 +3647,7 @@ mod tests {
             temp.path(),
             Some("https://shipyard-dev.local".to_owned()),
             Some("1"),
+            &[],
             tx,
         )
         .expect("runtime");
@@ -3700,8 +3665,8 @@ mod tests {
         let running = Arc::new(AtomicBool::new(true));
         let temp = tempfile::tempdir().expect("tempdir");
         let (tx, _rx) = mpsc::channel();
-        let runtime =
-            start_tunnel_runtime(&running, temp.path(), None, Some("false"), tx).expect("runtime");
+        let runtime = start_tunnel_runtime(&running, temp.path(), None, Some("false"), &[], tx)
+            .expect("runtime");
         let snapshot = runtime.snapshot.lock().expect("snapshot").clone();
 
         assert_eq!(snapshot.backend, "inactive");
@@ -3727,12 +3692,12 @@ mod tests {
                 "html_url":"https://github.com/owner/repo/actions/runs/321"
             }
         }"#;
-        let mut seen = BTreeMap::new();
+        let intake = watching_owner_repo();
         let response = handle_webhook_request(
             &signed_webhook_request(secret, "delivery-1", "workflow_run", body),
             secret,
             &tx,
-            &mut seen,
+            &intake,
         );
 
         assert_eq!(response.status, 200);
@@ -3745,10 +3710,46 @@ mod tests {
             &signed_webhook_request(secret, "delivery-1", "workflow_run", body),
             secret,
             &tx,
-            &mut seen,
+            &intake,
         );
 
         assert_eq!(response.status, 200);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    fn watching_owner_repo() -> crate::webhook_intake::Intake {
+        crate::webhook_intake::Intake::new(&["owner/repo".to_owned()])
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn webhook_handler_drops_replays_and_unwatched_repositories() {
+        let (tx, rx) = mpsc::channel();
+        let secret = "dev-secret";
+        let intake = watching_owner_repo();
+        let closed = |repo: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "action": "closed",
+                "repository": {"full_name": repo},
+                "pull_request": {"number": 7, "state": "closed", "merged": false},
+            }))
+            .expect("body")
+        };
+        let send = |id: &str, body: &[u8], signed_with: &str| {
+            let request = signed_webhook_request(signed_with, id, "pull_request", body);
+            handle_webhook_request(&request, secret, &tx, &intake).status
+        };
+        let body = closed("owner/repo");
+
+        // A forged body is refused before it can be remembered.
+        assert_eq!(send("a", &body, "wrong-secret"), 401);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(send("a", &body, secret), 200);
+        assert_eq!(rx.try_recv().expect("event")["payload"]["number"], 7);
+        assert_eq!(send("a-new-id", &body, secret), 200);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(send("b", &closed("other/repo"), secret), 202);
         assert!(rx.try_recv().is_err());
     }
 
@@ -3758,23 +3759,23 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let secret = "dev-secret";
         let body = br#"{"zen":"Keep it logically awesome."}"#;
-        let mut seen = BTreeMap::new();
+        let intake = watching_owner_repo();
         let mut request = signed_webhook_request(secret, "delivery-1", "ping", body);
         request.method = "GET".to_owned();
 
-        let response = handle_webhook_request(&request, secret, &tx, &mut seen);
+        let response = handle_webhook_request(&request, secret, &tx, &intake);
         assert_eq!(response.status, 405);
 
         let mut request = signed_webhook_request(secret, "delivery-2", "ping", body);
         request.path = "/not-webhook".to_owned();
-        let response = handle_webhook_request(&request, secret, &tx, &mut seen);
+        let response = handle_webhook_request(&request, secret, &tx, &intake);
         assert_eq!(response.status, 404);
 
         let mut request = signed_webhook_request(secret, "delivery-3", "ping", body);
         request
             .headers
             .insert("x-hub-signature-256".to_owned(), "sha256=bad".to_owned());
-        let response = handle_webhook_request(&request, secret, &tx, &mut seen);
+        let response = handle_webhook_request(&request, secret, &tx, &intake);
         assert_eq!(response.status, 401);
         assert!(rx.try_recv().is_err());
     }
@@ -3786,7 +3787,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let secret = "dev-secret";
         let listener =
-            super::start_webhook_listener(&running, tx, secret.to_owned()).expect("listener");
+            super::start_webhook_listener(&running, tx, secret.to_owned(), watching_owner_repo())
+                .expect("listener");
         let body = br#"{
             "action":"published",
             "repository":{"full_name":"owner/repo"},
@@ -3969,7 +3971,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let secret = "dev-secret";
         let listener =
-            super::start_webhook_listener(&running, tx, secret.to_owned()).expect("listener");
+            super::start_webhook_listener(&running, tx, secret.to_owned(), watching_owner_repo())
+                .expect("listener");
 
         let (refused, accepted) = forged_then_genuine(listener.port, secret, 3);
         drop(held_stderr);
@@ -4004,8 +4007,14 @@ mod tests {
         let running = Arc::new(AtomicBool::new(true));
         let (tx, rx) = mpsc::channel();
         let secret = "dev-secret";
-        let listener = super::start_webhook_listener_with_log(&running, tx, secret.to_owned(), log)
-            .expect("listener");
+        let listener = super::start_webhook_listener_with_log(
+            &running,
+            tx,
+            secret.to_owned(),
+            watching_owner_repo(),
+            log,
+        )
+        .expect("listener");
 
         let (refused, accepted) = forged_then_genuine(listener.port, secret, 5);
         // Once the writer frees up, a later refusal carries the drop count.
@@ -4100,9 +4109,14 @@ mod tests {
         });
         let running = Arc::new(AtomicBool::new(true));
         let (tx, _rx) = mpsc::channel();
-        let listener =
-            super::start_webhook_listener_with_log(&running, tx, "dev-secret".to_owned(), log)
-                .expect("listener");
+        let listener = super::start_webhook_listener_with_log(
+            &running,
+            tx,
+            "dev-secret".to_owned(),
+            watching_owner_repo(),
+            log,
+        )
+        .expect("listener");
 
         let mut slowest = Duration::ZERO;
         for index in 0..5 {
@@ -4128,9 +4142,14 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (line_tx, line_rx) = mpsc::channel::<String>();
         let log = super::DeliveryLog::spawn(8, move |line| line_tx.send(line.to_owned()).is_ok());
-        let listener =
-            super::start_webhook_listener_with_log(&running, tx, "dev-secret".to_owned(), log)
-                .expect("listener");
+        let listener = super::start_webhook_listener_with_log(
+            &running,
+            tx,
+            "dev-secret".to_owned(),
+            watching_owner_repo(),
+            log,
+        )
+        .expect("listener");
         let get = |path: &str| {
             send_with_timeout(
                 listener.port,
@@ -4172,8 +4191,13 @@ mod tests {
     fn webhook_listener_answers_within_a_second_while_a_self_check_is_in_flight() {
         let running = Arc::new(AtomicBool::new(true));
         let (tx, _rx) = mpsc::channel();
-        let listener =
-            super::start_webhook_listener(&running, tx, "dev-secret".to_owned()).expect("listener");
+        let listener = super::start_webhook_listener(
+            &running,
+            tx,
+            "dev-secret".to_owned(),
+            watching_owner_repo(),
+        )
+        .expect("listener");
         // The self-check runs where the tunnel supervisor runs: its own thread.
         let report = crate::tunnel::IngressReport::default();
         let mut check = crate::tunnel_ingress::IngressCheck::reporting_to(Arc::clone(&report));
@@ -4214,7 +4238,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let secret = "dev-secret";
         let listener =
-            super::start_webhook_listener(&running, tx, secret.to_owned()).expect("listener");
+            super::start_webhook_listener(&running, tx, secret.to_owned(), watching_owner_repo())
+                .expect("listener");
         // Twenty sockets that never send a byte, plus more stalled mid-header
         // than there are workers.
         let idle = (0..20)
@@ -4256,8 +4281,13 @@ mod tests {
     fn webhook_listener_closes_a_client_that_sends_no_headers() {
         let running = Arc::new(AtomicBool::new(true));
         let (tx, _rx) = mpsc::channel();
-        let listener =
-            super::start_webhook_listener(&running, tx, "dev-secret".to_owned()).expect("listener");
+        let listener = super::start_webhook_listener(
+            &running,
+            tx,
+            "dev-secret".to_owned(),
+            watching_owner_repo(),
+        )
+        .expect("listener");
         let mut idle = TcpStream::connect(("127.0.0.1", listener.port)).expect("connect");
         idle.set_read_timeout(Some(Duration::from_secs(8)))
             .expect("timeout");
@@ -4283,7 +4313,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let secret = "dev-secret";
         let listener =
-            super::start_webhook_listener(&running, tx, secret.to_owned()).expect("listener");
+            super::start_webhook_listener(&running, tx, secret.to_owned(), watching_owner_repo())
+                .expect("listener");
         // Each head promises a body that never comes: only a refusal made from
         // the headers alone can answer before the body deadline.
         let heads = [
@@ -4443,7 +4474,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let secret = "dev-secret";
         let listener =
-            super::start_webhook_listener(&running, tx, secret.to_owned()).expect("listener");
+            super::start_webhook_listener(&running, tx, secret.to_owned(), watching_owner_repo())
+                .expect("listener");
         let (request, header_bytes) = check_run_delivery(secret, "delivery-split");
 
         let response = send_split(
@@ -4588,7 +4620,7 @@ mod tests {
         let request = super::read_webhook_request(&mut server, Duration::from_secs(5))
             .unwrap_or_else(|rejection| panic!("complete request refused: {}", rejection.reason));
         let (tx, rx) = mpsc::channel();
-        let response = handle_webhook_request(&request, "dev-secret", &tx, &mut BTreeMap::new());
+        let response = handle_webhook_request(&request, "dev-secret", &tx, &watching_owner_repo());
 
         assert_eq!(response.status, 401);
         assert!(rx.try_recv().is_err());
@@ -4772,78 +4804,6 @@ mod tests {
         assert_eq!(event["payload"]["target"], "macos");
         assert_eq!(event["payload"]["from_status"], "failed");
         assert_eq!(event["payload"]["to_status"], "completed");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn closed_pull_request_webhook_archives_matching_ship_state() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let ship_dir = temp.path().join("ship");
-        let store = ShipStateStore::new(ship_dir.clone()).expect("store");
-        let state = ShipState::new(151, "owner/repo", "feature/x", "main", "a".repeat(40), "p1");
-        store.save(&state).expect("save");
-        let mut previous_states = ship_state_map(&ship_dir);
-        let event = serde_json::json!({
-            "kind": "pull_request",
-            "payload": {
-                "action": "closed",
-                "number": 151,
-                "repo": "owner/repo",
-                "state": "closed",
-                "merged": true,
-                "closed_at": "2026-05-06T12:00:00Z",
-                "merged_at": "2026-05-06T12:00:00Z",
-            }
-        });
-
-        let archived_event =
-            archive_closed_pull_request_ship_state(&event, &ship_dir, &mut previous_states)
-                .expect("archive event");
-
-        assert!(store.get(151).is_none());
-        assert_eq!(store.list_archived().len(), 1);
-        assert!(!previous_states.contains_key(&("owner/repo".to_owned(), 151)));
-        assert_eq!(archived_event["kind"], "state-archived");
-        assert_eq!(archived_event["payload"]["pr"], 151);
-        assert_eq!(archived_event["payload"]["repo"], "owner/repo");
-        assert_eq!(archived_event["payload"]["source"], "pull_request.closed");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn closed_pull_request_webhook_ignores_same_number_from_other_repo() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let ship_dir = temp.path().join("ship");
-        let store = ShipStateStore::new(ship_dir.clone()).expect("store");
-        store
-            .save(&ShipState::new(
-                151,
-                "owner/repo",
-                "feature/x",
-                "main",
-                "a".repeat(40),
-                "p1",
-            ))
-            .expect("save");
-        let mut previous_states = ship_state_map(&ship_dir);
-        let event = serde_json::json!({
-            "kind": "pull_request",
-            "payload": {
-                "action": "closed",
-                "number": 151,
-                "repo": "other/repo",
-                "state": "closed",
-                "merged": false,
-                "closed_at": "2026-05-06T12:00:00Z",
-            }
-        });
-
-        assert!(
-            archive_closed_pull_request_ship_state(&event, &ship_dir, &mut previous_states)
-                .is_none()
-        );
-        assert!(store.get(151).is_some());
-        assert!(previous_states.contains_key(&("owner/repo".to_owned(), 151)));
     }
 
     #[cfg(unix)]

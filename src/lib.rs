@@ -354,6 +354,9 @@ pub mod warm_pool;
 pub mod watch;
 /// GitHub webhook signature validation and event decoding.
 pub mod webhook;
+/// What a signed webhook delivery is allowed to do.
+#[cfg(unix)]
+pub(crate) mod webhook_intake;
 /// Lease decision core for PR work claims and final push preconditions.
 pub(crate) mod work_claim;
 pub(crate) mod work_item_supervisor;
