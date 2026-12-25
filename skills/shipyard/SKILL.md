@@ -1240,7 +1240,10 @@ Check `shipyard claim kept --pr
 <n> --repo <r>` before you start a repair or ask an owner: exit 0 means a commit
 is kept, and `shipyard claim resume --pr <n>` brings it into your worktree.
 `shipyard claim retry` pushes a `push-check` commit itself if the PR head has not
-moved and the repository has no pre-push hook.
+moved and the repository has no pre-push hook. It never pushes over an approved
+head, or when a claim, hold or check cannot be read. It tries four pushes at most,
+5, 15 and 45 minutes apart; its last comment says that this host has stopped, and
+then a repair lane has to `resume` the commit.
 It is announced on the PR as `repair-lane/kept`, and released once the PR contains
 it; `shipyard claim drop --pr <n>` ends and releases it by hand. See
 `docs/claim-fence.md`, "Keeping a repair that cannot be pushed".
