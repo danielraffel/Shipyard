@@ -125,6 +125,19 @@ install -m 0755 tools/fleet-deploy/fleet-deploy.sh ~/.local/libexec/shipyard-fle
 install -m 0755 tools/steward-tick/shipyard-steward-tick.sh ~/.local/libexec/shipyard-steward-tick.sh
 ```
 
+Then load the launchd agent that runs the tick:
+
+```bash
+python3 scripts/install_steward_tick_agent.py             # print the change
+python3 scripts/install_steward_tick_agent.py --install --wait-secs 1500
+```
+
+The agent has `ProcessType` `Interactive`. Without it launchd runs the tick
+below the priority of the builds on the host, and a busy host then slows a pass
+until its time limits end it. The installer keeps the interval and the
+`SHIPYARD_*` variables of an agent that is already there, saves the old file
+next to it, and never unloads a tick that is running.
+
 ## Tests
 
 ```bash
