@@ -152,7 +152,9 @@ It reads an allowlist of sources each pass:
   each repo in the tick's `summary.log`;
 - a pass-runner revision that fleet-deploy refused to install on this host (a
   failed self-test or the time limit), from the same `summary.log`. Until it is
-  installed the host runs older code.
+  installed the host runs older code. The comment names the revision and a fixed
+  cause (`timeout`, `rc=<n>` or `other`), never the log line. When a newer
+  revision is refused, the alert of the older one closes and a new one opens.
 
 Each condition has a key made of the condition, the host or repository and the
 subject, with no hour and, except for `deploy_refused`, no head SHA (`stuck_approved:Generous-Corp/vellum#811`,

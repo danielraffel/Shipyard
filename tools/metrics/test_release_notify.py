@@ -321,7 +321,22 @@ class DeployRefusedTests(unittest.TestCase):
         posts = self.passes(one, again, again, again + INSTALLED.format(at="20261225T094725Z", rev="c9156cae41cd"))
         self.assertEqual([("event=open" in p, "event=close" in p) for p in posts], [(True, False), (False, True)])
         self.assertIn("deploy_refused:pass-runner:c9156cae41cd", posts[0])
-        self.assertIn("timed out after 900s", posts[0])
+        self.assertIn("cause: timeout; details are in this host's summary.log", posts[0])
+
+    def test_nothing_of_the_log_line_but_a_fixed_cause_is_posted(self) -> None:
+        # The other lines fleet-deploy writes for a refused install; the thread is public.
+        log = "log=/Users/someone/.local/share/shipyard-steward/deploy/pass-runner-install-x.log"
+        for tail, cause in ((f"rc=1 installed=605db48b10b7 {log}", "rc=1"),
+                            (f"reason=assembled pass-runner self-test failed reason=refusing: secret-test.py failed, {log}", "other"),
+                            (f"reason=timeout detail=pass-runner command timed out after 900s: ['bash', '/Users/someone/x'] {log}", "timeout"),
+                            ("reason=[Errno 2] No such file: '/Users/someone/repo'", "other"),
+                            ("reason=timeouts-of-/Users/someone", "other")):
+            for mark in ("INCIDENT ", ""):
+                with self.subTest(tail + mark):
+                    post, = self.passes(f"20261225T090344Z fleet-deploy {mark}unit=pass-runner refused rev=c9156cae41cd {tail}\n")
+                    self.assertIn(f"cause: {cause};", post)
+                    for word in ("/Users", "someone", "log=", "detail=", "secret-test", "605db48b10b7", "bash"):
+                        self.assertNotIn(word, post)
 
     def test_a_newer_refused_revision_is_a_new_alert(self) -> None:
         one = REFUSED.format(at="20261225T090344Z", rev="c9156cae41cd")

@@ -463,9 +463,12 @@ def deploy_conditions(text: str) -> tuple[list[dict], bool]:
     if last.group(2) == "installed":
         return [], True
     rev = last.group(3)[:12]
+    # The thread is public and the line can hold a home path or a command, so only a fixed word leaves the host.
+    cause = re.match(r" (?:reason=(timeout)(?= |$)|(rc=\d{1,3})\b)", last.group(4))
+    cause = next(filter(None, cause.groups())) if cause else "other"
     return [{"key": alert_key("deploy_refused", "pass-runner", rev), "source": "fleet_deploy",
              "title": f"fleet-deploy cannot install pass-runner {rev}; this host runs older code",
-             "lines": [f"summary.log {last.group(1)}: {last.group(4).strip()[:300]}",
+             "lines": [f"refused {last.group(1)}, cause: {cause}; details are in this host's summary.log",
                        f"first refused {tries[last.group(3)]}; every steward tick may try again"]}], True
 
 
