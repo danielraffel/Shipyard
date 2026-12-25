@@ -690,7 +690,19 @@ oldest visits come first. Both groups share the
 the wake. It carries the time the visit started, so a wake that arrives while the
 pass runs is due on the next tick.
 
-The cadence line logs `hot=N cold_visited=N cold_deferred=N cold_woken=N`.
+The tick also wakes a cold repository by itself. An approval requests a wake,
+but the last required check can turn green after that wake was consumed. At its
+start the tick asks GitHub, with one GraphQL request per account, for the open
+pull requests of all cold repositories, and wakes a repository when a pull
+request can merge that could not at the previous tick (same head included, if it
+was blocked in between or was waiting on an optional check). It keeps that list in `cold-ready/<owner>_<repo>`. A
+repository it cannot read is not woken and stays on its interval.
+`SHIPYARD_STEWARD_COLD_PROBE=off` turns the question off.
+
+The cadence line logs `hot=N cold_visited=N cold_deferred=N cold_woken=N
+probe_requests=N probe_woke=N probe_unread=N`. `probe_requests` is what the
+question cost, `probe_woke` the repositories it woke and `probe_unread` those
+it could not read.
 `cold_woken` counts wake requests selected within the cap. Without
 `fleet-repos-cold.txt`, or with `SHIPYARD_STEWARD_COLD=off`, every
 repository is visited on every tick.
