@@ -39,6 +39,9 @@ const MAX_BACKOFF_MINUTES: i64 = 60;
 const PUSHED: &str = "this host pushed it";
 /// [`Record::announced`] once the push claim is posted.
 const CLAIMED: &str = "claimed";
+/// A commit whose push was tried this often is left to a repair lane, so that
+/// a push that cannot work does not claim the pull request again and again.
+const MAX_PUSHES: u32 = 4;
 /// A closed pull request may reopen, so its commit is kept this much longer.
 const CLOSED_DAYS: i64 = 30;
 /// The most of `--gate` a comment quotes. The record has all of it.
@@ -95,6 +98,9 @@ pub(crate) struct Record {
     /// store that cannot be written never repeats one.
     #[serde(default)]
     pub(crate) announced: Option<String>,
+    /// How many pushes were claimed on the pull request and then begun.
+    #[serde(default)]
+    pub(crate) pushes: u32,
     #[serde(default)]
     pub(crate) attempts: u32,
     #[serde(default)]
@@ -135,9 +141,17 @@ impl Record {
 
     /// The two owned lines, and what a reader can do about them.
     fn announcement(&self, now: DateTime<Utc>) -> String {
+        let stopped = if self.pushes >= MAX_PUSHES {
+            format!(
+                " This host has stopped trying: {} pushes did not land.",
+                self.pushes
+            )
+        } else {
+            String::new()
+        };
         format!(
             "repair-claim-released: {OWNER}\npending-head: {OWNER} {} until {} reason={} gate={}\n\n\
-             This repair is committed but not pushed. The next repairer recovers it with \
+             This repair is committed but not pushed.{stopped} The next repairer recovers it with \
              `shipyard claim resume --repo {} --pr {}` in its worktree instead of starting again.",
             self.commit,
             claim_time(now + ChronoDuration::minutes(RESUME_CLAIM_MINUTES)),
@@ -287,6 +301,8 @@ pub(crate) trait Git {
     ) -> Result<tempfile::TempDir, String>;
     /// Fast-forward `branch` from the record's base to its commit.
     fn push(&self, scratch: &Path, record: &Record, branch: &str) -> Result<(), String>;
+    /// The commit the remote's `branch` is at now, empty when it is gone.
+    fn remote_head(&self, scratch: &Path, branch: &str) -> Result<String, String>;
 }
 
 /// What `keep` was asked to store.
@@ -330,6 +346,7 @@ pub(crate) fn keep(
         bundle_sha256: String::new(),
         kept_at: now,
         announced: None,
+        pushes: 0,
         attempts: 0,
         next_attempt_at: None,
         last_result: None,
@@ -536,6 +553,23 @@ pub(crate) fn retry(
     {
         outcome = Outcome::Deferred(format!("{why}, but its record could not end: {error}"));
     }
+    if matches!(outcome, Outcome::Resume(_)) && record.announced.as_deref() == Some(CLAIMED) {
+        // A claimed push did not land, and no pass has said so.
+        record.announced = None;
+    }
+    if matches!(&outcome, Outcome::Deferred(why) if why == HELD_AND_APPROVED) {
+        // The merge gate takes that HOLD as final, so the pull request would
+        // wait forever, neither pushed to nor admitted.
+        let body = format!(
+            "{}\n\nThis host does not push it, because {HELD_AND_APPROVED}. The HOLD still \
+             refuses the head, so this pull request cannot land until someone pushes a new head: \
+             resume the kept commit, test it and push it.",
+            record.announcement(clock(io))
+        );
+        if let Err(error) = post_once(store, write, record, "held", &body) {
+            outcome = Outcome::Deferred(format!("{HELD_AND_APPROVED}; not announced: {error}"));
+        }
+    }
     if let Outcome::Deferred(why) | Outcome::Resume(why) = &mut outcome {
         // `keep` could not post it.
         if record.announced.is_none()
@@ -544,14 +578,25 @@ pub(crate) fn retry(
             *why = format!("{why}; not announced: {error}");
         }
         record.attempts = record.attempts.saturating_add(1);
-        let minutes = (5_i64 << record.attempts.saturating_sub(1).min(5)).min(MAX_BACKOFF_MINUTES);
-        record.next_attempt_at = Some(io.now + ChronoDuration::minutes(minutes));
+        record.next_attempt_at = Some(io.now + backoff(record));
         record.last_result = Some(why.clone());
         if let Err(error) = store.save(record) {
             *why = format!("{why}; the record could not be saved: {error}");
         }
     }
     outcome
+}
+
+/// 5 minutes, doubled with every attempt, and after a push 5, 15 and 45
+/// minutes, so that an outage of up to an hour does not use up the pushes.
+fn backoff(record: &Record) -> ChronoDuration {
+    let steps = |count: u32| count.saturating_sub(1).min(4);
+    let minutes = match record.pushes {
+        0 => 0,
+        pushes => 5 * 3_i64.pow(steps(pushes)),
+    };
+    let minutes = minutes.max(5 << steps(record.attempts));
+    ChronoDuration::minutes(minutes.min(MAX_BACKOFF_MINUTES))
 }
 
 fn attempt(
@@ -562,7 +607,7 @@ fn attempt(
     record: &mut Record,
 ) -> Result<Outcome, String> {
     let pull = read_pull(io.read, &record.repo, record.pr)?;
-    if pull.head == record.commit && record.announced.as_deref() == Some(CLAIMED) {
+    if pull.head == record.commit && record.pushes > 0 {
         // An earlier pass pushed it and could not say so.
         return Ok(Outcome::Pushed);
     }
@@ -581,6 +626,12 @@ fn attempt(
     if record.blocker != Blocker::PushCheck || record.has_push_hook {
         return Ok(Outcome::Resume(format!("it needs {}", record.missing())));
     }
+    if record.pushes >= MAX_PUSHES {
+        return Ok(Outcome::Resume(format!(
+            "{} pushes did not land",
+            record.pushes
+        )));
+    }
     if !pull.head_repo.eq_ignore_ascii_case(&record.repo) {
         return Ok(Outcome::Resume(format!(
             "the head branch is in {:?}, not {}",
@@ -598,26 +649,56 @@ fn attempt(
     if read_pull(io.read, &record.repo, record.pr)? != pull {
         return Err("the pull request changed during the checks".to_owned());
     }
-    // One claim comment per record: a push that keeps failing stays quiet.
-    if record.announced.as_deref() != Some("push failed") {
-        let until = claim_time(io.now + ChronoDuration::minutes(PUSH_CLAIM_MINUTES));
-        let body = format!(
-            "repair-claim: {OWNER} until {until}\n\nEvery check passed; this host is pushing the \
-             kept repair commit {}.",
-            record.commit
-        );
-        post_once(store, write, record, CLAIMED, &body)?;
+    claim(store, io, write, record)?;
+    let Err(error) = git.push(scratch.path(), record, &pull.branch) else {
+        return Ok(Outcome::Pushed);
+    };
+    // The push may have landed although git reports an error.
+    match git.remote_head(scratch.path(), &pull.branch) {
+        Ok(head) if head == record.commit => Ok(Outcome::Pushed),
+        Ok(_) => {
+            let body = record.announcement(clock(io));
+            let released = post_once(store, write, record, "push failed", &body);
+            Err(match released {
+                Ok(()) => error,
+                Err(why) => format!("{error}; claim not released: {why}"),
+            })
+        }
+        // Say nothing: the next pass reads the head, and the claim expires.
+        Err(why) => Err(format!(
+            "{error}; whether it landed could not be read: {why}"
+        )),
     }
-    if let Err(error) = git.push(scratch.path(), record, &pull.branch) {
-        let body = record.announcement(io.now);
-        let released = post_once(store, write, record, "push failed", &body);
-        return Err(match released {
-            Ok(()) => error,
-            Err(why) => format!("{error}; claim not released: {why}"),
-        });
-    }
+}
+
+/// The time now. `io.now` is when this retry began.
+fn clock(io: &FenceIo<'_>) -> DateTime<Utc> {
+    io.now + ChronoDuration::from_std((io.elapsed)()).unwrap_or_default()
+}
+
+/// Claim the pull request for one push. An earlier claim proves nothing: it
+/// was released or expired, or a pass was killed before it was posted. The
+/// record is written before the comment and after it, so a store that cannot
+/// count the push gets neither.
+fn claim(
+    store: &Store,
+    io: &FenceIo<'_>,
+    write: Write<'_>,
+    record: &mut Record,
+) -> Result<(), String> {
+    store.save(record)?;
+    let until = claim_time(clock(io) + ChronoDuration::minutes(PUSH_CLAIM_MINUTES));
+    let body = format!(
+        "repair-claim: {OWNER} until {until}\n\nEvery check passed; this host is pushing the \
+         kept repair commit {}.",
+        record.commit
+    );
+    comment(write, record, &body)?;
     record.announced = Some(CLAIMED.to_owned());
-    Ok(Outcome::Pushed)
+    record.pushes += 1;
+    // For a pass that is killed before it can set this.
+    record.next_attempt_at = Some(clock(io) + backoff(record));
+    store.save(record)
 }
 
 /// Whether the claim fence lets a repair lane push `branch` now.
@@ -662,6 +743,7 @@ pub(crate) struct Pull {
     head: String,
     branch: String,
     head_repo: String,
+    author: String,
     base: String,
     draft: bool,
     merged: bool,
@@ -700,6 +782,7 @@ pub(crate) fn read_pull(read: Read<'_>, repo: &str, pr: u64) -> Result<Pull, Str
         branch: text("/head/ref")?,
         // A deleted fork reads as null, which is not this repository.
         head_repo: text("/head/repo/full_name").unwrap_or_default(),
+        author: text("/user/login")?,
         base: text("/base/ref")?,
         draft: value["draft"] != false,
     })
@@ -789,6 +872,9 @@ pub(crate) fn required_contexts(
 }
 
 const VERDICT: &str = "review-verdict";
+const HELD_AND_APPROVED: &str = "the head has a HOLD and a later APPROVE";
+/// How many merges of the base an approval is looked for under.
+const MAX_MERGES: usize = 10;
 /// Reviews as [`COMMENT_RECORD_JQ`] gives comments, with the verdict each is.
 const REVIEW_RECORD_JQ: &str = ".[] | {APPROVED: \"APPROVE\", CHANGES_REQUESTED: \"HOLD\"}[.state] as $verdict | select($verdict) | {login: .user.login, type: .user.type, association: .author_association, at: .submitted_at, body: \"verdict: \\($verdict) head:\\(.commit_id)\"}";
 
@@ -890,8 +976,11 @@ fn refuse_approved(read: Read<'_>, record: &Record, pull: &Pull) -> Result<(), S
          | join(\"\\t\")",
     )?;
     let (statuses, runs) = (parse_entries(&statuses)?, parse_entries(&runs)?);
-    if !verdict_passed(&statuses, &runs)? && !approved_by_comment(read, record, head)? {
-        return Ok(());
+    if !verdict_passed(&statuses, &runs)? {
+        let has_job = statuses.iter().any(|status| status.name == VERDICT);
+        if !approved_by_comment(read, record, pull, has_job)? {
+            return Ok(());
+        }
     }
     let results: Vec<_> = statuses.iter().chain(&runs).collect();
     for context in required.iter().filter(|context| *context != VERDICT) {
@@ -927,8 +1016,80 @@ fn verdict_passed(statuses: &[Entry<'_>], runs: &[Entry<'_>]) -> Result<bool, St
 
 /// Whether the newest verdict on exactly `head`, in a comment or a review, is
 /// an approval. A repository without the `review-verdict` job has only these.
-/// They count from the authors the pull request relay trusts.
-fn approved_by_comment(read: Read<'_>, record: &Record, head: &str) -> Result<bool, String> {
+/// There an approval may also carry over a merge of the base, which no comment
+/// says, so a merge on top of an approved commit is no answer.
+fn approved_by_comment(
+    read: Read<'_>,
+    record: &Record,
+    pull: &Pull,
+    has_job: bool,
+) -> Result<bool, String> {
+    let verdicts = read_verdicts(read, record, &pull.author)?;
+    let on = |commit: &str| {
+        let named = |verdict: &&CommitVerdict| verdict.commit.eq_ignore_ascii_case(commit);
+        // Of two at one time the approval counts.
+        let newest = verdicts.iter().filter(named);
+        let newest = newest.max_by_key(|verdict| (verdict.at, verdict.approve));
+        let unknown = verdicts
+            .iter()
+            .filter(named)
+            .find(|verdict| !verdict.trusted);
+        unknown.map_or(Ok(newest), |verdict| {
+            Err(format!("an unknown reviewer approved {}", verdict.commit))
+        })
+    };
+    if let Some(newest) = on(&pull.head)? {
+        let refused = |verdict: &CommitVerdict| !verdict.approve && verdict.commit == newest.commit;
+        if newest.approve && verdicts.iter().any(refused) {
+            return Err(HELD_AND_APPROVED.to_owned());
+        }
+        return Ok(newest.approve);
+    }
+    if has_job {
+        return Ok(false);
+    }
+    let mut commit = pull.head.clone();
+    for _ in 0..MAX_MERGES {
+        let path = format!("repos/{}/commits/{commit}", record.repo);
+        let parents = api(read, &record.repo, path, &["--jq", ".parents[].sha"])
+            .map_err(|error| format!("commit unreadable: {error}"))?;
+        let parents: Vec<_> = parents.split_whitespace().collect();
+        if parents.len() < 2 {
+            return Ok(false);
+        }
+        let mut below = None;
+        for parent in &parents {
+            below = below.or(on(parent)?);
+        }
+        match below {
+            Some(newest) if newest.approve => {
+                return Err("the head is a merge on top of an approved commit".to_owned());
+            }
+            Some(_) => return Ok(false),
+            None => {}
+        }
+        parents[0].clone_into(&mut commit);
+    }
+    Err("the head is a merge on top of too many others".to_owned())
+}
+
+struct CommitVerdict {
+    commit: String,
+    approve: bool,
+    at: DateTime<Utc>,
+    /// Its author is one the pull request relay trusts.
+    trusted: bool,
+}
+
+/// Every verdict that may count. The pull request's own author has none, as in
+/// the merge gate, unless it is the App all agents share. A stranger cannot
+/// hold a head, but an approval by one may be from a reviewer that only the
+/// repository's settings name.
+fn read_verdicts(
+    read: Read<'_>,
+    record: &Record,
+    author: &str,
+) -> Result<Vec<CommitVerdict>, String> {
     let (repo, pr) = (&record.repo, record.pr);
     let list = |path: String, jq: &str| {
         api(read, repo, path, &["--paginate", "--jq", jq])
@@ -942,26 +1103,27 @@ fn approved_by_comment(read: Read<'_>, record: &Record, head: &str) -> Result<bo
             format!("repos/{repo}/pulls/{pr}/reviews?per_page=100"),
             REVIEW_RECORD_JQ,
         )?;
-    let mut newest: Option<(DateTime<Utc>, bool)> = None;
+    let mut verdicts = Vec::new();
     for line in raw.lines().filter(|line| !line.trim().is_empty()) {
         let value: Value =
             serde_json::from_str(line).map_err(|error| format!("a verdict was cut: {error}"))?;
         let text = |key: &str| value[key].as_str();
-        let Some((approve, _)) = verdict_line(text("body").unwrap_or_default())
-            .filter(|(_, named)| named.eq_ignore_ascii_case(head))
-        else {
+        let Some((approve, commit)) = verdict_line(text("body").unwrap_or_default()) else {
             continue;
         };
         let login = text("login").unwrap_or_default();
-        if !trusted_reviewer(login, text("association"), None)
-            || (is_fleet_author(login) && text("type") != Some("Bot"))
-        {
+        let trusted = trusted_reviewer(login, text("association"), Some(author))
+            && (!is_fleet_author(login) || text("type") == Some("Bot"));
+        if !trusted && (!approve || login.eq_ignore_ascii_case(author)) {
             continue;
         }
         let at = text("at").and_then(|at| at.parse().ok());
-        let at = at.ok_or("a verdict on the head has no time")?;
-        // Of two at one time the approval counts.
-        newest = newest.max(Some((at, approve)));
+        verdicts.push(CommitVerdict {
+            commit,
+            approve,
+            at: at.ok_or("a verdict has no time")?,
+            trusted,
+        });
     }
-    Ok(newest.is_some_and(|(_, approve)| approve))
+    Ok(verdicts)
 }

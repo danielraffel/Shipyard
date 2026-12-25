@@ -571,13 +571,22 @@ fn enqueue_pull_request_with_recovery(
         admission,
         super::base_poison::Admission::FastTrack { jump: true }
     );
-    let (mutation, error) = enqueue_admitted_pull_request(
-        context,
-        pr,
-        policy,
-        ledger,
-        recover_hosted_setup_eviction_priority,
-        fast_track_jump,
+    let cache = match replay_cache(context) {
+        Ok(cache) => cache,
+        Err(error) => return (None, Some(error)),
+    };
+    let (mutation, error) = cache.ask_with_repair(
+        || {
+            enqueue_admitted_pull_request(
+                context,
+                pr,
+                policy,
+                ledger,
+                recover_hosted_setup_eviction_priority,
+                fast_track_jump,
+            )
+        },
+        |(_, error)| error.as_mut(),
     );
     // The solo pull request: read the queue again now that it is in, and
     // take its own entry back out when anything landed ahead of it.
@@ -616,6 +625,16 @@ fn enqueue_pull_request_with_recovery(
         ),
         None => (mutation, error),
     }
+}
+
+fn replay_cache(
+    context: &MutationApplyContext<'_>,
+) -> Result<super::replay_cache::ReplayCache, String> {
+    super::replay_cache::ReplayCache::new(
+        &context.mutation_control.state_dir,
+        &context.observation.repo,
+        context.pass_deadline,
+    )
 }
 
 /// Whether the exact-head gate lets this head be enqueued. An adopted bot's
@@ -969,12 +988,15 @@ fn enqueue_unstacked_pull_request(
             }
         }
     }
-    let base_check = super::base_mergeability::read(
-        context.actions,
-        &context.observation.repo,
-        &context.observation.base,
-        &pr,
-    );
+    let base_check = replay_cache(context).and_then(|cache| {
+        super::base_mergeability::read(
+            context.actions,
+            Some(&cache),
+            &context.observation.repo,
+            &context.observation.base,
+            &pr,
+        )
+    });
     match base_check {
         Ok(check) => {
             if let Some(outcome) = check.deferral() {

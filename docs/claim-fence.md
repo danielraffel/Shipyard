@@ -420,9 +420,49 @@ synced to disk, and only then comments on the pull request. A failed comment
 does not lose the commit. It refuses a commit that does not descend from
 `--base-head`, and keeps nothing when `HEAD` is that head.
 
-`--blocker push-check` says every gate and the review receipt passed at this
-commit, and only a check before the push could not be read. `needs-receipt` and
-`needs-host` name a gate that is still missing.
+| `--blocker` | Means | What happens next |
+|---|---|---|
+| `push-check` | every gate and the review receipt passed at this commit, and only a check before the push could not be read | `shipyard claim retry` pushes it, or a lane resumes it |
+| `needs-receipt`, `needs-host` | a gate is still missing | the next repair lane resumes it |
+
+`shipyard claim retry` pushes a `push-check` commit when all of these hold, and
+otherwise keeps it and tries again after 5 minutes, then up to an hour:
+
+- the pull request is open, is not a draft, its branch is in this repository,
+  and its head is still `--base-head`. The push is a fast-forward from a fresh
+  repository. It carries a lease on that head, so git refuses it if the branch
+  moved or was deleted in the meantime;
+- the repository tracks no `.githooks/pre-push` or `.husky/pre-push`. A push
+  from the host would not run that hook, so a commit in such a repository
+  (Shipyard, Vellum, Pulp) waits for a lane;
+- the head is not approved, or a required check other than `review-verdict` is
+  red. A push would void the approval. A green `review-verdict` approves it, and
+  so does the newest exact-head verdict in a comment or review of a trusted
+  author, which is all a repository without that job has. There, a head that is
+  a merge on top of an approved commit is left alone too: the approval may have
+  carried over. So is one approved by a reviewer the fleet does not know. The
+  author's own verdict is ignored, unless it is the shared App. When an approval follows a HOLD on the same head, the merge gate
+  refuses the head, so the pull request gets a comment that it needs a new one.
+  Each check counts by
+  its newest result over check runs and statuses. If any of this cannot be read
+  or told, nothing is pushed. It is checked again right before the push;
+- the claim fence allows it, judged as a repair lane: a live claim by anyone
+  else, a hold label or an unreadable answer stops it.
+
+Only then does it claim the pull request, for 10 minutes, and push. When git
+reports an error it reads the branch: if the commit is there, the push counts as
+done; if not, the claim is released; if the branch cannot be read, it says
+nothing and the next pass looks again. Every push is claimed anew. They are
+5, 15 and 45 minutes apart. After four that did not land, the comment
+says that this host has stopped trying, and the commit waits for a repair lane.
+
+GitHub's `Branch not protected` 404 is an answer: the branch has no classic
+protection, and its rulesets are the whole list of required checks. Any other
+error, another 404 included, is a failed read.
+
+When the pull request head has moved, nothing is pushed. The repair has to be
+merged and tested again by a lane. The comment `keep` posted already says how to
+recover it, so `retry` adds none.
 
 The comment names the owner `repair-lane/kept`, which no lane uses, so the
 release a lane or its runner posts after the pass does not end it. It holds a
@@ -435,12 +475,12 @@ shipyard claim resume --pr 929                   # in the new lane's worktree: f
 shipyard claim drop --pr 929                     # nobody wants it: release repair-lane/kept, delete the bundles
 ```
 
-A record ends when `claim kept` finds that the pull request contains the commit,
-has merged, or has been closed for 30 days: it posts `repair-claim-released:
-repair-lane/kept`, deletes the bundle and stops listing it. A pull request that
-GitHub cannot answer for still counts as kept. Keeping a commit that contains an
-earlier kept one replaces it. A commit that was rewritten before it was pushed
-is not recognised; use `claim drop`.
+A record ends when `claim kept` or `claim retry` finds that the pull request
+contains the commit, has merged, or has been closed for 30 days: it posts
+`repair-claim-released: repair-lane/kept`, deletes the bundle and stops listing
+it. A pull request that GitHub cannot answer for still counts as kept. Only the
+newest commit of a pull request stays kept: `claim keep` ends the earlier ones,
+also when the new commit does not contain them, before it announces the new one.
 
 What the runner that owns the lanes has to do:
 
