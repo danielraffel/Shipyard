@@ -134,7 +134,7 @@ python3 scripts/install_steward_tick_agent.py --install --wait-secs 1500
 
 The agent has `ProcessType` `Interactive`. Without it launchd runs the tick
 below the priority of the builds on the host, and a busy host then slows a pass
-until its time limits end it.The installer keeps the interval and the
+until its time limits end it. The installer keeps the interval and the
 environment variables of an agent that is already there and drops any other key
 of the old file, so read the printed difference first. It saves the old file
 next to the new one. Directly before it unloads the job it asks launchd, and it
