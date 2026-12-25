@@ -440,6 +440,112 @@ class StewardTickArchiveTests(unittest.TestCase):
         self.assertEqual(self.run_tick(**env).returncode, 0)
         self.assertEqual(self.visited(), ["acme/a"])
 
+    def github_shows(self, repos, rc=0):
+        """The probe's GraphQL answer: {slug: [(number, head, state[, draft])] or None for unreadable}."""
+        data = {}
+        for i, (slug, prs) in enumerate(repos.items()):
+            data[f"r{i}"] = None if prs is None else {"nameWithOwner": slug, "pullRequests": {"nodes": [
+                {"number": pr[0], "headRefOid": pr[1], "mergeStateStatus": pr[2], "isDraft": len(pr) > 3}
+                for pr in prs]}}
+        (self.home / "graphql.json").write_text(json.dumps({"data": data}))
+        self.probes = self.home / "probes"
+        self.probes.write_text("")
+        stub = self.home / ".local" / "bin" / "ghapp"
+        stub.write_text(
+            "#!/bin/bash\n"
+            "if [ \"$1 $2\" = 'api graphql' ]; then\n"
+            f"  echo \"$GH_REPO $4\" >> '{self.probes}'; cat '{self.home / 'graphql.json'}'; exit {rc}\n"
+            "fi\n"
+            "if [ \"$1\" = api ]; then echo 1000; fi\n")
+        stub.chmod(0o755)
+
+    def probed_visits(self, repos, rc=0, **env):
+        self.github_shows(repos, rc)
+        self.assertEqual(self.run_tick(**env).returncode, 0)
+        return self.visited()
+
+    def quiet_cold_fleet(self, *names):
+        """Cold repos all visited a moment ago: only a wake can make them due."""
+        self.cadence_fleet([], list(names))
+        for name in names:
+            self.record_cold_visit(name, int(time.time()) - 100)
+
+    def test_a_check_that_turns_green_after_the_wake_was_consumed_wakes_the_repo(self):
+        self.quiet_cold_fleet("a")
+        self.assertEqual(self.probed_visits({"acme/a": [(945, "h1", "BLOCKED")]}), [])
+        self.assertEqual(self.probed_visits({"acme/a": [(945, "h1", "CLEAN")]}), ["acme/a"])
+        self.assertIn("cold_woken=1 probe_requests=1 probe_woke=1 probe_unread=0",
+                      (self.log_dir / "summary.log").read_text())
+        # Still open and still mergeable is not news.
+        self.assertEqual(self.probed_visits({"acme/a": [(945, "h1", "CLEAN")]}), [])
+
+    def test_a_new_head_or_a_second_ready_pr_or_a_green_rerun_wakes_again(self):
+        self.quiet_cold_fleet("a")
+        for prs, expected in (
+            ([(1, "h1", "UNSTABLE")], ["acme/a"]),
+            ([(1, "h2", "CLEAN")], ["acme/a"]),
+            ([(1, "h2", "CLEAN"), (2, "h3", "HAS_HOOKS")], ["acme/a"]),
+            ([(1, "h2", "CLEAN"), (2, "h3", "BLOCKED")], []),
+            ([(1, "h2", "CLEAN"), (2, "h3", "CLEAN")], ["acme/a"]),
+        ):
+            with self.subTest(prs=prs):
+                self.assertEqual(self.probed_visits({"acme/a": prs}), expected)
+
+    def test_unknown_mergeability_neither_wakes_nor_forgets(self):
+        self.quiet_cold_fleet("a")
+        self.assertEqual(self.probed_visits({"acme/a": [(1, "h1", "UNKNOWN")]}), [])
+        self.assertEqual(self.probed_visits({"acme/a": [(1, "h1", "CLEAN")]}), ["acme/a"])
+        self.assertEqual(self.probed_visits({"acme/a": [(1, "h1", "UNKNOWN")]}), [])
+        self.assertEqual(self.probed_visits({"acme/a": [(1, "h1", "CLEAN")]}), [])
+
+    def test_drafts_and_unmergeable_prs_do_not_wake(self):
+        self.quiet_cold_fleet("a")
+        self.assertEqual(self.probed_visits({"acme/a": [
+            (1, "h1", "CLEAN", "draft"), (2, "h2", "DIRTY"), (3, "h3", "BEHIND")]}), [])
+
+    def test_an_unreadable_repo_does_not_hide_the_others_and_keeps_its_record(self):
+        self.quiet_cold_fleet("a", "b")
+        ready = [(1, "h1", "CLEAN")]
+        self.assertEqual(self.probed_visits({"acme/a": ready, "acme/b": []}), ["acme/a"])
+        self.assertEqual(self.probed_visits({"acme/a": None, "acme/b": ready}, rc=1), ["acme/b"])
+        self.assertIn("probe_woke=1 probe_unread=1", (self.log_dir / "summary.log").read_text())
+        self.assertEqual(self.probed_visits({"acme/a": ready, "acme/b": ready}), [])
+        # Nothing at all came back.
+        self.github_shows({}, rc=1)
+        (self.home / "graphql.json").write_text("HTTP 502")
+        self.assertEqual(self.run_tick().returncode, 0)
+        self.assertEqual(self.visited(), [])
+        self.assertIn("probe_woke=0 probe_unread=2", (self.log_dir / "summary.log").read_text())
+
+    def test_a_ready_repo_beyond_the_cap_is_visited_on_the_next_tick(self):
+        self.quiet_cold_fleet("a", "b")
+        both = {"acme/a": [(1, "h1", "CLEAN")], "acme/b": [(2, "h2", "CLEAN")]}
+        first = self.probed_visits(both, SHIPYARD_STEWARD_COLD_PER_TICK="1")
+        second = self.probed_visits(both, SHIPYARD_STEWARD_COLD_PER_TICK="1")
+        self.assertEqual(sorted(first + second), ["acme/a", "acme/b"])
+        self.assertEqual(self.probed_visits(both, SHIPYARD_STEWARD_COLD_PER_TICK="1"), [])
+
+    def test_the_probe_asks_once_per_account_and_only_about_cold_repos(self):
+        self.owner_fleet(["acme/hot", "acme/a", "acme/b", "other/c"])
+        base = self.home / ".local" / "share" / "shipyard-steward"
+        (base / "fleet-repos-cold.txt").write_text("acme/a\nacme/b\nother/c\nacme/unlisted\n")
+        self.github_shows({})
+        self.assertEqual(self.run_tick().returncode, 0)
+        asked = self.probes.read_text().splitlines()
+        self.assertEqual([line.split()[0] for line in asked], ["acme/a", "other/c"])
+        self.assertIn('name: "b"', asked[0])
+        self.assertNotIn("hot", asked[0])
+        self.assertNotIn("unlisted", asked[0])
+        self.assertIn("probe_requests=2", (self.log_dir / "summary.log").read_text())
+
+    def test_the_probe_switch_off_asks_nothing(self):
+        for switch in ("SHIPYARD_STEWARD_COLD_PROBE", "SHIPYARD_STEWARD_COLD"):
+            with self.subTest(switch=switch):
+                self.quiet_cold_fleet("a")
+                self.probed_visits({"acme/a": [(1, "h1", "CLEAN")]}, **{switch: "off"})
+                self.assertEqual(self.probes.read_text(), "")
+                self.assertFalse(self.cold_path("cold-wake", "a").exists())
+
     def test_without_a_cold_list_every_repo_is_visited_every_tick(self):
         self.cadence_fleet(["pulp"], ["a", "b", "c"], cold_listed=False)
         self.run_tick()

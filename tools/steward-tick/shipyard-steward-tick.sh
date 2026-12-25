@@ -321,6 +321,69 @@ cold_state="$clones/cold-visits"
 cold_wake="$clones/cold-wake"
 case "$cold_interval" in ''|*[!0-9]*) cold_interval=1200 ;; esac
 case "$cold_per_tick" in ''|*[!0-9]*) cold_per_tick=2 ;; esac
+# A repository can become ready without an approval arriving: when the last
+# required check turns green after the approval, nothing requests a wake, and
+# the wake the approval left may already be consumed. Ask GitHub once per
+# account (one GraphQL request, one point) which open pull requests of the cold
+# repositories can merge now, and wake a repository when one can that could not
+# at the previous probe. A failed or partial answer wakes nothing and forgets
+# nothing. SHIPYARD_STEWARD_COLD_PROBE=off turns it off.
+cold_ready="$clones/cold-ready"
+probe_cold_owner() {
+  local owner=$1 query='' i=0 repo out key answer ready unknown
+  shift
+  for repo in "$@"; do
+    query="$query r$i: repository(owner: \"$owner\", name: \"${repo#*/}\") { nameWithOwner pullRequests(states: OPEN, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number isDraft headRefOid mergeStateStatus } } }"
+    i=$((i + 1))
+  done
+  cold_probe_requests=$((cold_probe_requests + 1))
+  # gh exits nonzero when one repository is unreadable but still prints the
+  # others, so the answer decides, not the exit code.
+  out=$(GH_REPO="$1" timeout 30 "$HOME/.local/bin/ghapp" api graphql -f query="{$query }" 2>/dev/null)
+  for repo in "$@"; do
+    key="$cold_ready/${repo//\//_}"
+    answer=$(jq -r --arg repo "$repo" '
+      [.data[]? | select(. != null and ((.nameWithOwner // "") | ascii_downcase) == ($repo | ascii_downcase))][0]
+      | if (.pullRequests.nodes | type) != "array" then error("unread") else . end
+      | "read", (.pullRequests.nodes[] | select(. != null and .isDraft == false)
+        | if (.mergeStateStatus | IN("CLEAN", "UNSTABLE", "HAS_HOOKS")) then "ready \(.number) \(.headRefOid)"
+          elif .mergeStateStatus == "UNKNOWN" then "unknown \(.number) \(.headRefOid)" else empty end)' <<<"$out" 2>/dev/null) || answer=
+    if [ -z "$answer" ]; then
+      cold_probe_unread=$((cold_probe_unread + 1))
+      continue
+    fi
+    ready=$(sed -n 's/^ready //p' <<<"$answer")
+    # GitHub answers UNKNOWN while it recomputes mergeability, for example after
+    # main moved. That is not news about the pull request: keep what was known.
+    unknown=$(sed -n 's/^unknown //p' <<<"$answer")
+    if [ -n "$unknown" ] && [ -s "$key" ]; then
+      ready=$(printf '%s\n%s\n' "$ready" "$(grep -xF -- "$unknown" "$key")" | sed '/^$/d')
+    fi
+    if [ -n "$ready" ] && { [ ! -s "$key" ] || grep -qvxF -f "$key" <<<"$ready"; }; then
+      # Not recorded unless the wake was written, so a failure is tried again.
+      { mkdir -p "$cold_wake" && touch "$cold_wake/${repo//\//_}"; } 2>/dev/null || continue
+      cold_probe_woke=$((cold_probe_woke + 1))
+    fi
+    { mkdir -p "$cold_ready" && printf '%s\n' "$ready" | sed '/^$/d' > "$key.tmp" && mv -f "$key.tmp" "$key"; } 2>/dev/null || true
+  done
+}
+cold_probe_requests=0
+cold_probe_unread=0
+cold_probe_woke=0
+if [ "${SHIPYARD_STEWARD_COLD:-on}" != off ] && [ "${SHIPYARD_STEWARD_COLD_PROBE:-on}" != off ] && [ -f "$cold_file" ]; then
+  cold_repos=()
+  for repo in "${repos[@]}"; do
+    if grep -qxF -- "$repo" "$cold_file" 2>/dev/null; then cold_repos+=("$repo"); fi
+  done
+  while IFS= read -r owner; do
+    [ -n "$owner" ] || continue
+    owned=()
+    for repo in "${cold_repos[@]}"; do
+      if [ "${repo%%/*}" = "$owner" ]; then owned+=("$repo"); fi
+    done
+    probe_cold_owner "$owner" "${owned[@]}"
+  done < <(printf '%s\n' ${cold_repos[@]+"${cold_repos[@]}"} | sed 's,/.*,,' | sort -u)
+fi
 now_epoch=$(date +%s)
 hot_repos=()
 due_lines=()
@@ -354,7 +417,7 @@ if [ "${#due_lines[@]}" -gt 0 ]; then
   done < <(printf '%s\n' "${due_lines[@]}" | sort -k1,1n -k2,2n | head -n "$cold_per_tick")
 fi
 if [ "$cold_total" -gt 0 ]; then
-  echo "$stamp cadence hot=${#hot_repos[@]} cold_visited=${#cold_visit[@]} cold_deferred=$((cold_total - ${#cold_visit[@]})) cold_woken=$cold_woken" >> "$log_dir/summary.log"
+  echo "$stamp cadence hot=${#hot_repos[@]} cold_visited=${#cold_visit[@]} cold_deferred=$((cold_total - ${#cold_visit[@]})) cold_woken=$cold_woken probe_requests=$cold_probe_requests probe_woke=$cold_probe_woke probe_unread=$cold_probe_unread" >> "$log_dir/summary.log"
 fi
 
 # Parallel passes (default off): SHIPYARD_STEWARD_PARALLEL=1 runs up to
