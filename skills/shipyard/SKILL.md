@@ -77,6 +77,10 @@ queued, or nothing merged for 90 minutes with work queued. An ejection
 alarm clears when a later pass shows that the removal was intended. `flow status`
 shows each one's owner and whether the lead was told. `[flow_monitor] landing_alarms =
 false` turns them off, globally or per repository.
+An alarm also closes when no pass has observed its base for 24 hours while its
+repository was read under another base. The alarms of a repository taken out of
+the steward stay open. `flow-monitor-alerts.jsonl` has a line for every repeat of
+a repeating alert, so `flow owners` sees that it continues.
 
 `SHIPYARD_OBSERVATIONS=off` (trimmed, case-insensitive) stops automatic queue
 shadow/timing, command metric copies, route-shadow receipts, daemon GitHub
