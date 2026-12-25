@@ -6,10 +6,9 @@ everything works without it: waits poll GitHub.
 
 ## Not ready to enable
 
-Do not set `[daemon] public_ingress = true` yet. This is finished first:
+Do not set `[daemon] public_ingress = true` or `SHIPYARD_ENABLE_TUNNEL=1` yet.
+This is finished first:
 
-- **Events only wake the daemon.** It asks GitHub before it changes a ship
-  record, and accepts events only for repositories it watches.
 - **No waiting on the daemon loop.** Archiving a finished pull request must not
   wait for a validation that is still running.
 - **Handle a missing event header.** A delivery is remembered only once it
