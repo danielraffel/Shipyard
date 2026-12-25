@@ -1,7 +1,7 @@
 //! Kept repairs: the commit survives its lane, and the next lane gets it.
 #![cfg(unix)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Duration as ChronoDuration};
@@ -11,6 +11,7 @@ use crate::kept_repair::{OWNER, keep};
 
 const REPO: &str = "danielraffel/fleet-handbook";
 const PR: u64 = 929;
+const NOT_PROTECTED: &str = "ghapp exited: gh: Branch not protected (HTTP 404)";
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = git_here(dir)
@@ -41,16 +42,35 @@ fn commit(dir: &Path, file: &str) -> String {
     git(dir, &["rev-parse", "HEAD"])
 }
 
-/// A pull request on a local remote.
+/// A pull request on a local remote, and what GitHub answers about it.
 struct World {
     temp: tempfile::TempDir,
     base: String,
+    /// Fields on top of an open pull request.
+    pull: serde_json::Value,
+    /// The answer of the classic-protection read.
+    classic: Result<String, String>,
+    /// Every read fails with this.
+    outage: Option<String>,
+    listed: String,
+    labels: String,
+    comments: String,
+    reviews: String,
+    /// The head gets an approval when the clock reaches this.
+    approved_at: Duration,
+    statuses: String,
+    runs: String,
+    /// The clock, which every read moves by three seconds.
+    clock: Cell<Duration>,
+    posted: RefCell<Vec<String>>,
 }
 
 impl World {
     fn new() -> Self {
         let temp = tempfile::tempdir().expect("temp");
         git(temp.path(), &["init", "-q", "--bare", "remote.git"]);
+        let remote = temp.path().join("remote.git");
+        git(&remote, &["config", "uploadpack.allowFilter", "true"]);
         let lane = temp.path().join("lane");
         git(temp.path(), &["init", "-q", "-b", "main", "lane"]);
         commit(&lane, "one");
@@ -59,7 +79,22 @@ impl World {
         let url = format!("file://{}", temp.path().join("remote.git").display());
         git(&lane, &["remote", "add", "origin", &url]);
         git(&lane, &["push", "-q", "origin", "main", "fix"]);
-        Self { temp, base }
+        Self {
+            temp,
+            base,
+            pull: serde_json::json!({}),
+            classic: Err(NOT_PROTECTED.to_owned()),
+            outage: None,
+            listed: PR.to_string(),
+            labels: String::new(),
+            comments: String::new(),
+            reviews: String::new(),
+            approved_at: Duration::MAX,
+            statuses: String::new(),
+            runs: String::new(),
+            clock: Cell::default(),
+            posted: RefCell::default(),
+        }
     }
 
     fn lane(&self) -> PathBuf {
@@ -89,7 +124,10 @@ impl World {
     fn github(&self, args: &[String], pull: &serde_json::Value) -> Result<String, String> {
         let head = git(&self.remote(), &["rev-parse", "refs/heads/fix"]);
         if args[1].contains("/pulls/") {
-            let mut answer = serde_json::json!({"state": "open", "head": {"sha": head}});
+            let mut answer = serde_json::json!({
+                "state": "open", "draft": false, "base": {"ref": "main"},
+                "head": {"sha": head, "ref": "fix", "repo": {"full_name": REPO}},
+            });
             for (key, value) in pull.as_object().expect("fields") {
                 answer[key] = value.clone();
             }
@@ -104,8 +142,88 @@ impl World {
         }
     }
 
-    fn with_git<T>(&self, run: impl FnOnce(&Store, &RealGit) -> T) -> T {
-        run(&self.store(), &RealGit)
+    fn live_head(&self) -> String {
+        git(&self.remote(), &["rev-parse", "refs/heads/fix"])
+    }
+
+    fn read(&self, args: &[String]) -> Result<String, String> {
+        self.clock.set(self.clock.get() + Duration::from_secs(3));
+        if let Some(error) = &self.outage {
+            return Err(error.clone());
+        }
+        let path = args.iter().find(|arg| arg.starts_with("repos/"));
+        let path = path.expect("a path");
+        Ok(if path.contains("/protection/") {
+            return self.classic.clone();
+        } else if path.contains("/pulls?") {
+            self.listed.clone()
+        } else if path.contains("/comments") && self.clock.get() >= self.approved_at {
+            verdict("APPROVE", &self.base, "10:00")
+        } else if path.contains("/comments") {
+            self.comments.clone()
+        } else if path.contains("/reviews") {
+            self.reviews.clone()
+        } else if path.contains("/labels") {
+            self.labels.clone()
+        } else if path.contains("/pulls/") || path.contains("/compare/") {
+            return self.github(args, &self.pull);
+        } else if path.contains("/rules/branches/") {
+            "ci-required\nreview-verdict".to_owned()
+        } else if path.contains("/status?") {
+            self.statuses.clone()
+        } else {
+            assert!(path.contains("/check-runs?"), "{path}");
+            self.runs.clone()
+        })
+    }
+
+    fn with_git<T>(&self, run: impl FnOnce(&Store, &RealGit<'_>) -> T) -> T {
+        let store = self.store();
+        let remote = |_: &str| format!("file://{}", self.remote().display());
+        let git = RealGit {
+            store: &store,
+            remote: &remote,
+        };
+        run(&store, &git)
+    }
+
+    fn retry_at(&self, at: DateTime<Utc>) -> Outcome {
+        let read = |_: &str, args: &[String], _: Duration| self.read(args);
+        let write = |_: &str, args: &[String]| {
+            self.posted.borrow_mut().push(args[3].clone());
+            Ok(String::new())
+        };
+        let io = FenceIo {
+            read: &read,
+            sleep: &|time| self.clock.set(self.clock.get() + time),
+            elapsed: &|| self.clock.get(),
+            now: at,
+        };
+        self.with_git(|store, git| {
+            let mut record = store.of(REPO, PR).remove(0);
+            retry(store, git, &io, &write, &mut record)
+        })
+    }
+
+    /// One retry pushes, or says `why_not` and leaves the pull request alone.
+    fn retry_pushes_unless(&self, why_not: &str, case: &str) {
+        let outcome = self.retry_at(now());
+        if why_not.is_empty() {
+            assert_eq!(outcome, Outcome::Pushed, "{case}");
+            return;
+        }
+        assert!(
+            matches!(&outcome, Outcome::Deferred(why) if why.contains(why_not)),
+            "{case}: {outcome:?}"
+        );
+        assert_eq!(self.live_head(), self.base, "{case}");
+        assert!(!self.claimed(), "{case}");
+    }
+
+    /// Whether this host ever claimed the pull request for its push.
+    fn claimed(&self) -> bool {
+        let posted = self.posted.borrow();
+        posted.iter().any(|body| body.contains("repair-claim: "))
     }
 
     /// `claim kept` for the pull request, and what it posted.
@@ -153,6 +271,17 @@ impl World {
         std::fs::remove_dir_all(lane).expect("the lane is gone");
         record
     }
+}
+
+/// A comment of the fleet App that ends in a verdict on `head`.
+fn verdict(word: &str, head: &str, at: &str) -> String {
+    serde_json::json!({
+        "id": 1, "type": "Bot", "login": "shipyard-local[bot]", "association": "NONE",
+        "at": format!("2026-12-23T{at}:00Z"), "edited": false,
+        "body": format!("Reviewed.\n\nverdict: {word} head:{head}"),
+    })
+    .to_string()
+        + "\n"
 }
 
 fn now() -> DateTime<Utc> {
@@ -457,7 +586,8 @@ fn stale_end_check_does_not_release_a_newer_kept_repair() {
             "state": "closed",
             "closed_at": "2026-12-23T12:40:46Z",
             "merged": true,
-            "head": {"sha": world.base}
+            "base": {"ref": "main"},
+            "head": {"sha": world.base, "ref": "fix", "repo": {"full_name": REPO}}
         })
         .to_string())
     };
@@ -505,4 +635,125 @@ fn gate_text_is_quoted_and_a_hook_is_not_called_a_missing_gate() {
     let nowhere = Store::new(&world.remote().join("HEAD"));
     let refuse = |_: &str, _: &[String]| panic!("commented without a saved record");
     crate::kept_repair::announce(&nowhere, &refuse, &mut record, now()).expect_err("unwritable");
+}
+
+/// fleet-handbook#929: the lane's worktree is gone, and the only thing in the
+/// way was GitHub saying the branch has no classic protection. The reads before
+/// the fence take longer than the fence's own deadline.
+#[test]
+fn a_tested_repair_is_pushed_and_claimed_only_right_before() {
+    let world = World::new();
+    let fix = commit(&world.lane(), "fix");
+    world.keep(Blocker::PushCheck);
+    assert_eq!(world.retry_at(now()), Outcome::Pushed);
+    assert_eq!(world.live_head(), fix);
+    assert!(world.store().all().0.is_empty());
+    let posted = world.posted.borrow();
+    assert_eq!(posted.len(), 2, "{posted:?}");
+    assert!(posted[0].contains(&format!("repair-claim: {OWNER} until ")));
+    assert!(posted[1].contains(&format!("repaired: the kept repair commit is on the branch at {fix}\nrepair-claim-released: {OWNER}\n")));
+}
+
+type Change<'a> = &'a dyn Fn(&mut World);
+
+/// GitHub lists the newest run per suite, so an old result stays next to the
+/// one that replaced it. The first two are the approved heads of
+/// fleet-handbook#642 and fleet-handbook#354. A line is why nothing is pushed
+/// (empty when it is), the statuses and the check runs.
+#[test]
+fn an_approved_head_is_judged_by_the_newest_result_of_each_check() {
+    let cases = "\
+head is approved|success 10:35:13 10:35:13 review-verdict|failure 10:24:09 10:24:34 review-verdict;success 10:34:59 10:35:16 review-verdict;success 10:25:38 10:25:43 ci-required;success 11:23:31 11:23:35 ci-required;skipped 10:21:59 10:21:53 tests;success 11:09:51 11:20:06 tests
+head is approved|success 10:56:32 10:56:32 review-verdict|success 10:56:10 10:56:35 review-verdict;failure 10:40:22 10:40:40 review-verdict;success 10:42:18 10:42:22 ci-required;success 11:07:04 11:07:09 ci-required
+head is approved|OK|success 10:10 10:20 ci-required;failure 10:00 10:05 ci-required
+head is approved|OK|failure 10:00 10:05 ci-required;queued 10:10  ci-required
+head is approved|OK|cancelled 10:10 10:11 ci-required;failure 10:00 10:05 optional
+head is approved|OK|skipped 08:59 09:02 review-verdict
+head is approved||success 09:00 09:01 review-verdict
+cannot be told|OK|failure 10:00 10:20 ci-required;success 10:05 10:10 ci-required
+cannot be told|OK|failure  10:20 ci-required;success 10:30 10:40 ci-required
+cannot be told|OK|failure 08:59 09:02 review-verdict
+failed after the head was approved|OK|failure 10:10 10:20 review-verdict;failure 10:10 10:20 ci-required
+being judged|OK|in_progress 10:00  review-verdict
+being judged||in_progress 10:00  review-verdict
+|OK|success 10:00 10:05 ci-required;failure 10:10 10:20 ci-required
+|failure 10:20 10:20 review-verdict|success 09:00 09:01 review-verdict;failure 10:19 10:21 review-verdict
+|pending 10:20 10:20 review-verdict|failure 10:19 10:21 review-verdict";
+    for case in cases.lines() {
+        let case = case.replace("OK", "success 09:00 09:01 review-verdict");
+        let [why_not, statuses, runs] = case.splitn(3, '|').collect::<Vec<_>>()[..] else {
+            panic!("{case}");
+        };
+        let mut world = World::new();
+        commit(&world.lane(), "fix");
+        world.keep(Blocker::PushCheck);
+        let answer = |entries: &str| entries.replace(' ', "\t").replace(';', "\n");
+        (world.statuses, world.runs) = (answer(statuses), answer(runs));
+        world.retry_pushes_unless(why_not, &case);
+    }
+}
+
+/// Forge has no `review-verdict`: Generous-Corp/forge#375 merged with a green
+/// `macos / macos` and an exact-head APPROVE comment.
+#[test]
+fn without_a_verdict_job_the_exact_head_verdicts_decide() {
+    let other = "d".repeat(40);
+    let cases: [(&str, Change<'_>); 10] = [
+        ("head is approved", &|_| {}),
+        // Two pages, and an approval after a HOLD.
+        ("head is approved", &|world| {
+            world
+                .comments
+                .insert_str(0, &verdict("HOLD", &world.base, "09:00"));
+        }),
+        ("head is approved", &|world| {
+            world.comments = world.comments.replace("shipyard-local[bot]", "a-member");
+            world.comments = world.comments.replace("NONE", "MEMBER");
+        }),
+        ("head is approved", &|world| {
+            world.reviews = std::mem::take(&mut world.comments);
+        }),
+        // The job posted only that it waits, or its run crashed.
+        ("head is approved", &|world| {
+            world.statuses = "pending\t10:00\t10:00\treview-verdict".to_owned();
+            world
+                .runs
+                .push_str("\nfailure\t10:00\t10:01\treview-verdict");
+        }),
+        ("was cut", &|world| world.comments.truncate(40)),
+        ("", &|world| {
+            world
+                .comments
+                .push_str(&verdict("HOLD", &world.base, "11:00"));
+        }),
+        ("", &|world| {
+            world.comments = verdict("APPROVE", &other, "10:00");
+        }),
+        ("", &|world| {
+            world.comments = world.comments.replace("shipyard-local", "stranger");
+        }),
+        // Anyone may name an account like the App.
+        ("", &|world| {
+            world.comments = world.comments.replace("Bot", "User");
+        }),
+    ];
+    for (index, (why_not, change)) in cases.into_iter().enumerate() {
+        let mut world = World::new();
+        commit(&world.lane(), "fix");
+        world.keep(Blocker::PushCheck);
+        world.runs = "success\t06:29:11\t07:09:19\tmacos / macos".to_owned();
+        world.comments = verdict("APPROVE", &world.base, "10:00");
+        change(&mut world);
+        world.retry_pushes_unless(why_not, &format!("case {index}"));
+    }
+}
+
+#[test]
+fn an_approval_that_comes_during_the_checks_stops_the_push() {
+    let mut world = World::new();
+    commit(&world.lane(), "fix");
+    world.keep(Blocker::PushCheck);
+    // The first look at the verdicts is over by then.
+    world.approved_at = Duration::from_secs(25);
+    world.retry_pushes_unless("head is approved", "late");
 }
