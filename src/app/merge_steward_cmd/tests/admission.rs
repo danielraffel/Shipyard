@@ -1,6 +1,6 @@
 use super::*;
 
-fn managed_pr(head: &str) -> ObservedPr {
+pub(super) fn managed_pr(head: &str) -> ObservedPr {
     ObservedPr {
         node_id: "PR_managed".to_owned(),
         owner: Some("team-lead".to_owned()),

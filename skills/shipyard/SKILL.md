@@ -71,12 +71,12 @@ steward host. The command reads local state and makes zero GitHub requests.
 See [Flow monitor](../../docs/flow-monitor.md) for budget configuration. An
 approved head that is not admitted is reported by the dwell limits instead
 (`approved_green_not_queued`, `approved_stuck`).
-The ledger's `conditions` hold the landing alarms: a PR that left the queue
-without merging (after two passes), a draft still queued, and queued work behind
-an unmoved base. An ejection alarm clears when later observations show an
-intentional removal. The relay sends these alarms to the repository lead and
-records successful delivery in the ledger. The evaluator needs a `landing`
-section, which the steward does not write yet.
+The same ledger holds the landing alarms, each sent to the repository's lead
+once: a PR left the queue without merging (seen on two passes), a draft is still
+queued, or nothing merged for 90 minutes with work queued. An ejection
+alarm clears when a later pass shows that the removal was intended. `flow status`
+shows each one's owner and whether the lead was told. `[flow_monitor] landing_alarms =
+false` turns them off, globally or per repository.
 
 `SHIPYARD_OBSERVATIONS=off` (trimmed, case-insensitive) stops automatic queue
 shadow/timing, command metric copies, route-shadow receipts, daemon GitHub
@@ -867,6 +867,13 @@ fold repeats into one counted line per reason per minute, and stop once
 daemon.log reaches 64 MiB (it rotates at the next start). The webhook secret is
 written to a fresh 0600 file and renamed into place; `daemon.sock` is 0600, and
 a connection that has not subscribed is closed after 10s without a request.
+
+A signed delivery only wakes work; it never decides anything
+(`src/webhook_intake.rs`). It is dropped when it names a repository the daemon
+does not watch (HTTP 202 `repository not watched`, logged like a refusal; an
+empty watch list drops everything) or when its delivery ID or its exact body
+was seen before. GitHub does not sign the ID, so never dedupe on the ID alone.
+Keep new webhook consumers wake-only: read GitHub before changing state.
 
 ## A config PATCH replaces; it does not merge
 
@@ -1867,7 +1874,8 @@ and expect a non-empty plan.
 ## Stale ship-state records: `discard --repo` and `prune`
 
 The daemon archives a record when its PR's `pull_request.closed` webhook
-arrives, but only on a host whose daemon receives webhooks for that
+arrives and a fresh GitHub read confirms the PR is merged or closed (an open or
+unreadable PR, or a record whose head changed meanwhile, is kept), but only on a host whose daemon receives webhooks for that
 repository, so other hosts accumulate merged records. `shipyard ship-state
 prune` (dry run; `--apply` to archive) asks GitHub about every active record,
 follows a renamed repository (danielraffel/pulp is Generous-Corp/pulp now),
@@ -7579,6 +7587,12 @@ New repositories may use SHA-256 object IDs (64 hex characters); existing ones s
 ## Skill-sync gotcha
 
 Changes to Shipyard steward behavior must carry this note or a reviewed skill-sync exception so the version-and-skill gate records the operational impact.
+
+Landing alarms persist their alert receipts before relay delivery and record successful delivery in the flow-monitor ledger. The evaluator requires the `landing` section so queue ejections, queued drafts, and unmoved bases remain visible across passes.
+
+Kept-repair tests build a real repository and store through one helper before
+calling repair logic, so each test exercises the same persistence and remote
+setup.
 
 Solo-entry holds keep a queued merge-group entry while required checks are
 pending or successful. The steward may dequeue it at the hold limit only after
