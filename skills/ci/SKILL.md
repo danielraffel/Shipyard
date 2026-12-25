@@ -2461,8 +2461,9 @@ own terminal evidence even when a similarly named hosted check is green. If a
 local failure and hosted success disagree, classify the local log; do not
 expect daemon reconciliation to turn it green.
 
-See [`docs/live-mode.md`](../../docs/live-mode.md) for setup (≈1
-click on a Tailscale-ready Mac) and troubleshooting. The macOS
+Webhook delivery to the daemon is off by default and not ready to
+enable; [`docs/live-mode.md`](../../docs/live-mode.md) lists what is
+missing. The macOS
 menu-bar app (`shipyard-macos-gui`) is a thin subscriber to this
 same daemon.
 
