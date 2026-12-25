@@ -327,7 +327,9 @@ case "$cold_per_tick" in ''|*[!0-9]*) cold_per_tick=2 ;; esac
 # account (one GraphQL request, one point) which open pull requests of the cold
 # repositories can merge now, and wake a repository when one can that could not
 # at the previous probe. A failed or partial answer wakes nothing and forgets
-# nothing. SHIPYARD_STEWARD_COLD_PROBE=off turns it off.
+# nothing. The record keeps the state GitHub gave: the steward may wait on
+# UNSTABLE (an optional check still runs) and admit the same head once it is
+# CLEAN, so that step is news too. SHIPYARD_STEWARD_COLD_PROBE=off turns it off.
 cold_ready="$clones/cold-ready"
 probe_cold_owner() {
   local owner=$1 query='' i=0 repo out key answer ready unknown
@@ -339,25 +341,26 @@ probe_cold_owner() {
   cold_probe_requests=$((cold_probe_requests + 1))
   # gh exits nonzero when one repository is unreadable but still prints the
   # others, so the answer decides, not the exit code.
-  out=$(GH_REPO="$1" timeout 30 "$HOME/.local/bin/ghapp" api graphql -f query="{$query }" 2>/dev/null)
+  out=$(GH_REPO="$1" timeout 30 "$HOME/.local/bin/ghapp" api graphql -f query="{$query }" 2>/dev/null </dev/null)
   for repo in "$@"; do
     key="$cold_ready/${repo//\//_}"
     answer=$(jq -r --arg repo "$repo" '
       [.data[]? | select(. != null and ((.nameWithOwner // "") | ascii_downcase) == ($repo | ascii_downcase))][0]
-      | if (.pullRequests.nodes | type) != "array" then error("unread") else . end
-      | "read", (.pullRequests.nodes[] | select(. != null and .isDraft == false)
-        | if (.mergeStateStatus | IN("CLEAN", "UNSTABLE", "HAS_HOOKS")) then "ready \(.number) \(.headRefOid)"
-          elif .mergeStateStatus == "UNKNOWN" then "unknown \(.number) \(.headRefOid)" else empty end)' <<<"$out" 2>/dev/null) || answer=
+      | if (.pullRequests.nodes | type) != "array" or any(.pullRequests.nodes[]; . == null) then error("unread") else . end
+      | "read", (.pullRequests.nodes[] | select(.isDraft == false)
+        | if (.mergeStateStatus | IN("CLEAN", "UNSTABLE", "HAS_HOOKS")) then "ready \(.number) \(.headRefOid) \(.mergeStateStatus)"
+          elif .mergeStateStatus == "UNKNOWN" then "unknown \(.number) \(.headRefOid) " else empty end)' <<<"$out" 2>/dev/null) || answer=
     if [ -z "$answer" ]; then
       cold_probe_unread=$((cold_probe_unread + 1))
       continue
     fi
     ready=$(sed -n 's/^ready //p' <<<"$answer")
     # GitHub answers UNKNOWN while it recomputes mergeability, for example after
-    # main moved. That is not news about the pull request: keep what was known.
+    # main moved. That is not news about the pull request: keep what was known,
+    # with its state.
     unknown=$(sed -n 's/^unknown //p' <<<"$answer")
     if [ -n "$unknown" ] && [ -s "$key" ]; then
-      ready=$(printf '%s\n%s\n' "$ready" "$(grep -xF -- "$unknown" "$key")" | sed '/^$/d')
+      ready=$(printf '%s\n%s\n' "$ready" "$(grep -f <(sed 's/^/^/' <<<"$unknown") "$key")" | sed '/^$/d')
     fi
     if [ -n "$ready" ] && { [ ! -s "$key" ] || grep -qvxF -f "$key" <<<"$ready"; }; then
       # Not recorded unless the wake was written, so a failure is tried again.

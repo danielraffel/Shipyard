@@ -695,7 +695,7 @@ but the last required check can turn green after that wake was consumed. At its
 start the tick asks GitHub, with one GraphQL request per account, for the open
 pull requests of all cold repositories, and wakes a repository when a pull
 request can merge that could not at the previous tick (same head included, if it
-was blocked in between). It keeps that list in `cold-ready/<owner>_<repo>`. A
+was blocked in between or was waiting on an optional check). It keeps that list in `cold-ready/<owner>_<repo>`. A
 repository it cannot read is not woken and stays on its interval.
 `SHIPYARD_STEWARD_COLD_PROBE=off` turns the question off.
 

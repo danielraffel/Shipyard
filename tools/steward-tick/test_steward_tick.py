@@ -498,6 +498,29 @@ class StewardTickArchiveTests(unittest.TestCase):
         self.assertEqual(self.probed_visits({"acme/a": [(1, "h1", "UNKNOWN")]}), [])
         self.assertEqual(self.probed_visits({"acme/a": [(1, "h1", "CLEAN")]}), [])
 
+    def test_a_head_that_waited_on_an_optional_check_wakes_again_when_it_is_clean(self):
+        self.quiet_cold_fleet("a")
+        for state, expected in (("UNSTABLE", ["acme/a"]), ("UNSTABLE", []), ("CLEAN", ["acme/a"]), ("CLEAN", [])):
+            with self.subTest(state=state):
+                self.assertEqual(self.probed_visits({"acme/a": [(1, "h1", state)]}), expected)
+
+    def test_unknown_between_unstable_and_clean_does_not_hide_the_change(self):
+        self.quiet_cold_fleet("a")
+        for state, expected in (("UNSTABLE", ["acme/a"]), ("UNKNOWN", []), ("CLEAN", ["acme/a"])):
+            with self.subTest(state=state):
+                self.assertEqual(self.probed_visits({"acme/a": [(1, "h1", state)]}), expected)
+
+    def test_an_unknown_pr_does_not_take_over_another_ones_record(self):
+        self.quiet_cold_fleet("a")
+        # Two pull requests can share a head, and "1 h1" is a part of "11 h1".
+        for prs, expected in (
+            ([(11, "h1", "CLEAN")], ["acme/a"]),
+            ([(1, "h1", "UNKNOWN"), (11, "h1", "BLOCKED")], []),
+            ([(1, "h1", "UNKNOWN"), (11, "h1", "CLEAN")], ["acme/a"]),
+        ):
+            with self.subTest(prs=prs):
+                self.assertEqual(self.probed_visits({"acme/a": prs}), expected)
+
     def test_drafts_and_unmergeable_prs_do_not_wake(self):
         self.quiet_cold_fleet("a")
         self.assertEqual(self.probed_visits({"acme/a": [
@@ -510,6 +533,13 @@ class StewardTickArchiveTests(unittest.TestCase):
         self.assertEqual(self.probed_visits({"acme/a": None, "acme/b": ready}, rc=1), ["acme/b"])
         self.assertIn("probe_woke=1 probe_unread=1", (self.log_dir / "summary.log").read_text())
         self.assertEqual(self.probed_visits({"acme/a": ready, "acme/b": ready}), [])
+        # One pull request of an otherwise readable list is missing.
+        self.github_shows({"acme/a": ready, "acme/b": ready})
+        shown = json.loads((self.home / "graphql.json").read_text())
+        shown["data"]["r0"]["pullRequests"]["nodes"].append(None)
+        (self.home / "graphql.json").write_text(json.dumps(shown))
+        self.run_tick()
+        self.assertEqual(self.visited(), [])
         # Nothing at all came back.
         self.github_shows({}, rc=1)
         (self.home / "graphql.json").write_text("HTTP 502")
