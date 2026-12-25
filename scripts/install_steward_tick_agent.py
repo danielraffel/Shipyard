@@ -26,6 +26,9 @@ import time
 
 LABEL = "com.danielraffel.shipyard.steward-tick"
 LAUNCHCTL = os.environ.get("SHIPYARD_LAUNCHCTL_BIN", "/bin/launchctl")
+LAUNCHCTL_LIMIT_S = float(os.environ.get("SHIPYARD_LAUNCHCTL_LIMIT_S", "60"))
+NO_SUCH_SERVICE = 113
+TIMED_OUT = 124
 
 
 def wanted(home: Path, interval: int, installed: dict) -> dict:
@@ -44,31 +47,40 @@ def wanted(home: Path, interval: int, installed: dict) -> dict:
 
 
 def launchctl(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run([LAUNCHCTL, *args], capture_output=True, text=True, timeout=60)
+    command = [LAUNCHCTL, *args]
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=LAUNCHCTL_LIMIT_S)
+    except subprocess.TimeoutExpired:
+        error = f"launchctl {args[0]} gave no answer in {LAUNCHCTL_LIMIT_S:.0f} s"
+        return subprocess.CompletedProcess(command, TIMED_OUT, "", error)
 
 
 def tick_state(service: str) -> str:
-    """`absent`, `idle` or `running`."""
+    """`absent`, `idle`, `running`, or `unknown` when launchd does not say."""
     shown = launchctl("print", service)
-    if shown.returncode != 0:
+    if shown.returncode == NO_SUCH_SERVICE:
         return "absent"
+    if shown.returncode != 0:
+        return "unknown"
     # Only the service's own keys are indented by one tab.
     return "running" if re.search(r"(?m)^\t(?:pid = \d+|state = running)$", shown.stdout) else "idle"
 
 
 def wait_until_idle(service: str, seconds: int) -> str:
     deadline = time.monotonic() + seconds
-    while (state := tick_state(service)) == "running" and time.monotonic() < deadline:
+    while (state := tick_state(service)) in ("running", "unknown") and time.monotonic() < deadline:
         time.sleep(1)
     return state
 
 
 def load(domain: str, plist: Path) -> str | None:
-    """Load the agent; the error text when launchd refuses."""
+    """Load the agent; the error text when it is not loaded afterwards."""
     for attempt in range(5):
         done = launchctl("bootstrap", domain, str(plist))
         if done.returncode == 0:
             return None
+        if done.returncode == TIMED_OUT:
+            break
         # launchd may still be removing the old job.
         time.sleep(0.2 * (attempt + 1))
     return done.stderr.strip() or f"exit {done.returncode}"
@@ -113,8 +125,12 @@ def main() -> int:
 
     # Unloading the job ends a running tick, and with it a pass in the middle
     # of a mutation.
-    if wait_until_idle(service, args.wait_secs) == "running":
+    state = wait_until_idle(service, args.wait_secs)
+    if state == "running":
         print("refused: a tick is running; pass --wait-secs", file=sys.stderr)
+        return 1
+    if state == "unknown":
+        print("refused: launchctl does not say whether a tick is running", file=sys.stderr)
         return 1
     old = plist.read_bytes() if installed else None
     plist.parent.mkdir(parents=True, exist_ok=True)
@@ -122,18 +138,23 @@ def main() -> int:
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         plist.with_name(f"{plist.name}.bak-{stamp}").write_bytes(old)
     write(plist, plistlib.dumps(agent))
-    launchctl("bootout", service)
+    if state == "idle":
+        unloaded = launchctl("bootout", service)
+        if unloaded.returncode != 0:
+            # Loading below still decides; it fails while the old job is there.
+            print(f"warning: bootout: {unloaded.stderr.strip() or unloaded.returncode}", file=sys.stderr)
     error = load(domain, plist)
     if error is None:
         print(f"installed: {LABEL}, every {interval} s")
         return 0
+    print(f"failed: {error}", file=sys.stderr)
     if old is not None:
         write(plist, old)
-        restored = load(domain, plist) is None
-        print(f"refused by launchd: {error}; previous agent "
-              f"{'loaded again' if restored else 'restored on disk but NOT loaded'}", file=sys.stderr)
-    else:
-        print(f"refused by launchd: {error}", file=sys.stderr)
+        load(domain, plist)
+        print("the previous file is back", file=sys.stderr)
+    loaded = {"absent": "NOT loaded: no steward tick will run",
+              "unknown": "in an unknown state: check it with launchctl print"}
+    print(f"the agent is {loaded.get(tick_state(service), 'loaded')}", file=sys.stderr)
     return 1
 
 
