@@ -4398,7 +4398,8 @@ pub(super) enum ClaimCommand {
     },
     /// Keep this worktree's committed repair on this host when it cannot be
     /// pushed: store the commit durably, then announce it on the pull request.
-    /// The next repair lane picks it up with `shipyard claim resume`.
+    /// `shipyard claim retry` pushes it once every check can be read, or a
+    /// repair lane picks it up with `shipyard claim resume`.
     Keep {
         /// The pull request.
         #[arg(long)]
@@ -4411,7 +4412,7 @@ pub(super) enum ClaimCommand {
         base_head: String,
         /// What stopped the push. `push-check` says every gate and the review
         /// receipt passed at this commit and only a check before the push
-        /// could not be read.
+        /// could not be read; only such a commit is pushed by `retry`.
         #[arg(long, value_parser = ["push-check", "needs-receipt", "needs-host"])]
         blocker: String,
         /// The gate still missing, or for `push-check` the evidence that all
@@ -4439,6 +4440,9 @@ pub(super) enum ClaimCommand {
         #[arg(long, value_name = "OWNER/REPO")]
         repo: Option<String>,
     },
+    /// Try every kept repair that is due. Pushes only a tested commit, as a
+    /// plain fast-forward of the head it was made from, and keeps the rest.
+    Retry,
     /// Stop keeping a pull request's commits: post the release of
     /// `repair-lane/kept` and delete the bundles.
     Drop {
