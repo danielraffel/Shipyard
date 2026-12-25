@@ -158,9 +158,13 @@ fn a_damaged_clone_is_replaced_within_the_same_replay() {
     let head = origin.commit(Some(&base), "b.txt", "head");
     let damages: [(&str, Damage); 4] = [
         ("truncated packs", |origin| {
-            for pack in origin.pack_files() {
-                std::fs::remove_file(&pack).expect("read-only pack");
-                std::fs::write(&pack, b"PACK").expect("truncate");
+            // Under another name, so that a new fetch cannot replace them.
+            for (number, pack) in origin.pack_files().iter().enumerate() {
+                let other = pack.with_file_name(format!("pack-{number:040}.pack"));
+                std::fs::remove_file(pack).expect("read-only pack");
+                std::fs::write(&other, b"PACK").expect("truncate");
+                std::fs::rename(pack.with_extension("idx"), other.with_extension("idx"))
+                    .expect("index");
             }
         }),
         ("no objects", |origin| {
@@ -184,7 +188,11 @@ fn a_damaged_clone_is_replaced_within_the_same_replay() {
         damage(&origin);
         assert!(origin.clean(&base, &head).expect(name), "{name}");
         // The replacement is whole, and nothing is left to repair.
-        checked_git(&origin.cache.clone_dir(), soon(), &["fsck"]).expect(name);
+        let clone = origin.cache.clone_dir();
+        checked_git(&clone, soon(), &["fsck"]).expect(name);
+        let url = ["config", "remote.origin.url"];
+        let url = checked_git(&clone, soon(), &url).expect(name);
+        assert_eq!(url.trim(), origin.cache.remote, "{name}");
         assert_eq!(origin.request(), None, "{name}");
         assert!(!origin.cache.parent.join("repo.new").exists(), "{name}");
     }

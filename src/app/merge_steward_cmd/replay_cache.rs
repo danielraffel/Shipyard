@@ -315,9 +315,7 @@ impl ReplayCache {
             let get_url = ["config", "--get-all", "remote.origin.url"];
             let url = checked_git(&clone, Instant::now() + LOCAL_STEP, &get_url)?;
             if url.trim() != self.remote {
-                return Err("merge replay cache belongs to another repository"
-                    .to_owned()
-                    .into());
+                return Err("merge replay cache belongs to another repository".into());
             }
             return fetch(&clone, update_deadline, base, heads);
         }
@@ -380,9 +378,7 @@ fn fetch(dir: &Path, deadline: Instant, base: &str, heads: &[String]) -> Result<
         .lines()
         .ne(std::iter::once(base).chain(heads.iter().map(String::as_str)))
     {
-        return Err("merge replay cache does not hold the exact commits"
-            .to_owned()
-            .into());
+        return Err("merge replay cache does not hold the exact commits".into());
     }
     Ok(())
 }
