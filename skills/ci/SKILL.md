@@ -2741,6 +2741,11 @@ Reading that failure correctly:
 - **A cheap pre-filter beats a cheaper census.** Every consumer of a pull
   request's checks is gated behind the managed label, so the expensive per-head
   work belongs behind that label rather than spread across every open PR.
+- **Admission never reads a merge state.** It compares heads, labels and the
+  handoff of labelled heads, so its list leaves out `mergeStateStatus`
+  (`ADMISSION_PR_LIST_FIELDS`), and its REST fallback makes no `GET pulls/{n}`
+  per open PR. Every row it sees is `UNKNOWN`; a steward decision needs
+  `PrCensus::Steward`.
 - **A nested connection on the list is refused outright, not slowly.** `gh pr
   list --json commits` expands to `commits` times each commit's `authors`, so a
   100-PR page requests over 1,000,000 possible nodes and GitHub answers

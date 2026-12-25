@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::app::merge_steward_cmd::head_rollup::{HEADS_PER_QUERY, StatusHistory};
-use crate::app::merge_steward_cmd::observation::hydrate_census_check_identities_with_history;
+use crate::app::merge_steward_cmd::observation::{PrCensus, hydrate_census_check_identities_for};
 use crate::merge_steward::{StewardDecision, StewardPolicy, classify_pr};
 
 const ACTIONS_APP: u64 = 15_368;
@@ -403,12 +403,13 @@ fn rest_census(heads: &[Head]) -> Vec<ObservedPr> {
     let actions = fixture_gh(&temp, heads);
     fs::write(temp.path().join("fixtures/no-graphql"), "").expect("disable rollup");
     let mut prs = census_rows(heads);
-    hydrate_census_check_identities_with_history(
+    hydrate_census_check_identities_for(
         &actions,
         "owner/repo",
         &required(),
         &mut prs,
         None,
+        PrCensus::Steward,
     )
     .expect("REST census");
     prs
@@ -424,12 +425,13 @@ fn rollup_census_hydrates_the_same_checks_and_decisions_as_the_rest_census() {
     let actions = fixture_gh(&temp, &heads);
     let mut store = StatusHistory::load(&temp.path().join("history.json"), "owner/repo");
     let mut cold = census_rows(&heads);
-    hydrate_census_check_identities_with_history(
+    hydrate_census_check_identities_for(
         &actions,
         "owner/repo",
         &required(),
         &mut cold,
         Some(&mut store),
+        PrCensus::Steward,
     )
     .expect("cold census");
     let cold_calls = calls(&temp);
@@ -441,12 +443,13 @@ fn rollup_census_hydrates_the_same_checks_and_decisions_as_the_rest_census() {
 
     let mut store = StatusHistory::load(&temp.path().join("history.json"), "owner/repo");
     let mut warm = census_rows(&heads);
-    hydrate_census_check_identities_with_history(
+    hydrate_census_check_identities_for(
         &actions,
         "owner/repo",
         &required(),
         &mut warm,
         Some(&mut store),
+        PrCensus::Steward,
     )
     .expect("warm census");
     let warm_calls = calls(&temp)[cold_calls.len()..].to_vec();
@@ -521,12 +524,13 @@ fn a_status_posted_since_the_last_pass_is_read_again() {
     let history = temp.path().join("history.json");
     let mut store = StatusHistory::load(&history, "owner/repo");
     let mut prs = census_rows(&heads);
-    hydrate_census_check_identities_with_history(
+    hydrate_census_check_identities_for(
         &actions,
         "owner/repo",
         &required(),
         &mut prs,
         Some(&mut store),
+        PrCensus::Steward,
     )
     .expect("first census");
     let before = calls(&temp).len();
@@ -541,12 +545,13 @@ fn a_status_posted_since_the_last_pass_is_read_again() {
     write_heads(&temp.path().join("fixtures"), &heads);
     let mut store = StatusHistory::load(&history, "owner/repo");
     let mut prs = census_rows(&heads);
-    hydrate_census_check_identities_with_history(
+    hydrate_census_check_identities_for(
         &actions,
         "owner/repo",
         &required(),
         &mut prs,
         Some(&mut store),
+        PrCensus::Steward,
     )
     .expect("second census");
     let second = calls(&temp)[before..].to_vec();
@@ -604,12 +609,13 @@ fn rollup_census_cuts_check_reads_per_pull_request() {
             fs::write(temp.path().join("fixtures/no-graphql"), "").expect("disable");
         }
         let mut prs = census_rows(&heads);
-        hydrate_census_check_identities_with_history(
+        hydrate_census_check_identities_for(
             &actions,
             "owner/repo",
             &required(),
             &mut prs,
             store,
+            PrCensus::Steward,
         )
         .expect("census");
         let log = calls(&temp);
@@ -787,12 +793,13 @@ fn rollup_census(
     let _ = temp;
     let mut store = StatusHistory::load(history, "owner/repo");
     let mut prs = census_rows(heads);
-    hydrate_census_check_identities_with_history(
+    hydrate_census_check_identities_for(
         actions,
         "owner/repo",
         &required(),
         &mut prs,
         Some(&mut store),
+        PrCensus::Steward,
     )?;
     Ok(prs)
 }
