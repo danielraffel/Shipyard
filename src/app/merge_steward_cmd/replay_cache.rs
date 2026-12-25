@@ -21,10 +21,9 @@ use serde::{Deserialize, Serialize};
 
 use super::base_mergeability::{BaseMergeability, checked_git, replay, split_slug};
 
-/// All fetches of one replay together, while the pass holds the mutation guard.
-const FETCH: Duration = Duration::from_secs(45);
-/// The first of them into an existing clone, which leaves time for a second.
-const FIRST_FETCH: Duration = Duration::from_secs(25);
+/// All fetches of one replay together, while the pass holds the mutation guard,
+/// and the first of them into an existing clone, which leaves time for a second.
+const FETCH: (Duration, Duration) = (Duration::from_secs(45), Duration::from_secs(25));
 const REPLAY: Duration = Duration::from_secs(30);
 /// The fetch of a repair, which runs with no guard held.
 const REPAIR: Duration = Duration::from_secs(150);
@@ -84,6 +83,7 @@ pub(super) struct ReplayCache {
     parent: PathBuf,
     name: String,
     remote: String,
+    fetch_limits: (Duration, Duration),
     pass_deadline: Option<Instant>,
 }
 
@@ -106,6 +106,7 @@ impl ReplayCache {
             parent: state_dir.join("merge-replay").join(owner),
             name: name.to_owned(),
             remote,
+            fetch_limits: FETCH,
             pass_deadline,
         })
     }
@@ -130,7 +131,8 @@ impl ReplayCache {
         let heads: Vec<String> = std::iter::once(head.to_owned())
             .chain(ahead.iter().map(|(_, oid)| oid.clone()))
             .collect();
-        let deadline = Instant::now() + FETCH;
+        let (all, first) = self.fetch_limits;
+        let deadline = Instant::now() + all;
         let mut fresh = false;
         let mut failures = Vec::new();
         for attempt in 1..=2 {
@@ -139,9 +141,9 @@ impl ReplayCache {
                 break;
             }
             let started = Instant::now();
-            let first = started + if attempt == 1 { FIRST_FETCH } else { FETCH };
+            let update = started + if attempt == 1 { first } else { all };
             let result = self
-                .prepare(base, &heads, fresh, first.min(deadline), deadline)
+                .prepare(base, &heads, fresh, update.min(deadline), deadline)
                 .and_then(|()| {
                     let until = Instant::now() + REPLAY;
                     replay(&self.clone_dir(), until, base, ahead, head)
@@ -313,7 +315,9 @@ impl ReplayCache {
             let get_url = ["config", "--get-all", "remote.origin.url"];
             let url = checked_git(&clone, Instant::now() + LOCAL_STEP, &get_url)?;
             if url.trim() != self.remote {
-                return Err("merge replay cache belongs to another repository".into());
+                return Err("merge replay cache belongs to another repository"
+                    .to_owned()
+                    .into());
             }
             return fetch(&clone, update_deadline, base, heads);
         }
@@ -376,7 +380,9 @@ fn fetch(dir: &Path, deadline: Instant, base: &str, heads: &[String]) -> Result<
         .lines()
         .ne(std::iter::once(base).chain(heads.iter().map(String::as_str)))
     {
-        return Err("merge replay cache does not hold the exact commits".into());
+        return Err("merge replay cache does not hold the exact commits"
+            .to_owned()
+            .into());
     }
     Ok(())
 }

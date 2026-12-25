@@ -241,6 +241,7 @@ fn run_git(dir: &Path, deadline: Instant, args: &[&str]) -> Result<Output, GitFa
         // A damaged clone must not be mistaken for a repository above it.
         .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap_or(dir))
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
         .env("GIT_AUTHOR_NAME", "Shipyard")
         .env("GIT_AUTHOR_EMAIL", "shipyard@example.invalid")
         .env("GIT_COMMITTER_NAME", "Shipyard")
@@ -270,7 +271,10 @@ pub(super) fn checked_git(
 ) -> Result<String, GitFailure> {
     let started = Instant::now();
     let output = run_git(dir, deadline, args)?;
-    if !output.status.success() {
+    // Git can work around a damaged pack: it complains and exits with 0.
+    let complaint = output.stderr.starts_with(b"error: ")
+        || output.stderr.windows(8).any(|part| part == b"\nerror: ");
+    if complaint || !output.status.success() {
         return Err(format!(
             "queue merge tree git {} {} after {:.1} s{}",
             args[0],

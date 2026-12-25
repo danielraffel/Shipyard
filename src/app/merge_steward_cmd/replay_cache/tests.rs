@@ -80,31 +80,38 @@ fn a_second_replay_fetches_only_the_new_commits() {
     }
     let head = origin.commit(Some(&tip), "b.txt", "one");
     assert!(origin.clean(&tip, &head).expect("first"));
-    let first = origin.pack_files();
+    let packed = || {
+        let clone = origin.cache.clone_dir();
+        let counts = checked_git(&clone, soon(), &["count-objects", "-v"]).expect("count");
+        let line = counts
+            .lines()
+            .find_map(|line| line.strip_prefix("in-pack: "));
+        line.expect("in-pack").parse::<usize>().expect("number")
+    };
+    let before = packed();
 
     let next_base = origin.commit(Some(&tip), "c.txt", "two");
     let next_head = origin.commit(Some(&tip), "d.txt", "three");
     assert!(origin.clean(&next_base, &next_head).expect("second"));
+    // A commit and its tree, for the new base and for the new head.
+    assert_eq!(packed() - before, 4);
+}
 
-    let commits: usize = origin
-        .pack_files()
-        .iter()
-        .filter(|pack| !first.contains(pack))
-        .map(|pack| {
-            let index = pack.with_extension("idx");
-            let listing = checked_git(
-                &origin.cache.clone_dir(),
-                soon(),
-                &["verify-pack", "-v", index.to_str().expect("utf-8")],
-            )
-            .expect("verify-pack");
-            listing
-                .lines()
-                .filter(|line| line.contains(" commit "))
-                .count()
-        })
-        .sum();
-    assert_eq!(commits, 2, "only the new base and the new head");
+#[test]
+fn a_slow_fetch_keeps_the_clone_and_asks_for_a_repair() {
+    let mut origin = Fixture::new();
+    let base = origin.commit(None, "a.txt", "base");
+    assert!(origin.clean(&base, &base).expect("first"));
+    origin.cache.fetch_limits = (Duration::from_secs(1), Duration::from_secs(1));
+    // Stands in for `git upload-pack` on a slow connection.
+    let pack = "printf 'Receiving objects: 37%%\\r' >&2; sleep 30; false";
+    let slow = ["config", "remote.origin.uploadpack", pack];
+    checked_git(&origin.cache.clone_dir(), soon(), &slow).expect("slow remote");
+    let head = origin.commit(Some(&base), "b.txt", "head");
+    let error = origin.clean(&base, &head).expect_err("too slow");
+    assert!(error.contains("timed out after"), "{error}");
+    assert!(error.ends_with("Receiving objects: 37%"), "{error}");
+    assert!(!origin.request().expect("request").fresh);
 }
 
 /// The answer is about the commits asked for, not the ones fetched last.
@@ -135,6 +142,11 @@ fn a_commit_the_remote_does_not_have_is_an_error_and_keeps_the_clone() {
     assert!(error.contains("not our ref"), "{error}");
     assert!(error.contains(" after 0."), "{error}");
     assert!(origin.request().expect("request").fresh);
+    // A tag object names a commit, but it is not that commit.
+    origin.git(&["tag", "-a", "-m", "tag", "v1", &head]);
+    let tag = origin.git(&["rev-parse", "v1"]);
+    let error = origin.clean(&base, tag.trim()).expect_err("a tag");
+    assert!(error.contains("exact commits"), "{error}");
     origin.hide_origin();
     assert!(origin.clean(&base, &head).expect("the old clone"));
 }
@@ -299,29 +311,6 @@ fn an_error_that_is_not_a_failed_replay_is_never_asked_again() {
     );
     assert_eq!(answer.as_deref(), Some("enqueue outcome unknown"));
     assert_eq!(asked, 1);
-}
-
-#[test]
-fn a_step_that_runs_out_of_time_says_how_far_git_came() {
-    let temp = tempfile::tempdir().expect("temp");
-    let deadline = Instant::now() + Duration::from_secs(2);
-    // An alias stands in for a slow fetch.
-    let failure = checked_git(
-        temp.path(),
-        deadline,
-        &[
-            "-c",
-            "alias.slow=!printf 'Receiving objects: 37%%\\r' >&2; sleep 30",
-            "slow",
-        ],
-    )
-    .expect_err("timeout");
-    assert!(failure.timed_out);
-    assert!(failure.text.contains("timed out after"), "{failure}");
-    assert!(
-        failure.text.ends_with("Receiving objects: 37%"),
-        "{failure}"
-    );
 }
 
 #[test]
