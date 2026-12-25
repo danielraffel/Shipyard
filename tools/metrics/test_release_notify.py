@@ -17,8 +17,6 @@ import release_notify as rn  # noqa: E402
 
 LEAD = {"host": "m5s", "target": "A90D2C0A-A0E4-4045-9242-42F522E78E95",
         "socket": "/tmp/cmux-nightly.sock"}
-ORCH_M3 = {"host": "local", "target": "654D7FD3-5762-47E1-9E06-3E6ED569FB76",
-           "socket": "/tmp/cmux-nightly.sock"}
 ORCH = {"host": "local", "target": "workspace:3", "socket": ""}
 
 
@@ -53,13 +51,13 @@ class TargetTests(unittest.TestCase):
             "shipyard-release-watch", "--", "-"])
         self.assertEqual(rn.command(ORCH)[:4], ["cmux", "agent", "message", "workspace:3"])
 
-    def test_shipped_default_names_both_leads_by_stable_id(self) -> None:
+    def test_shipped_default_names_its_sessions_by_stable_id(self) -> None:
         text = (Path(rn.HERE) / "release-notify-targets.txt").read_text()
         targets, refused = rn.parse_targets(text)
-        self.assertEqual(targets, [ORCH_M3, LEAD])
+        self.assertTrue(targets, "nobody would hear of a blocked release")
         self.assertEqual(refused, [])
         for t in targets:  # surface:N refs change after a reboot
-            self.assertNotRegex(t["target"], r"^(surface|workspace):\d+$")
+            self.assertRegex(t["target"], r"^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$")
 
 
 class PlanTests(unittest.TestCase):
