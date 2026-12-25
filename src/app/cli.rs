@@ -847,6 +847,40 @@ pub(super) enum Command {
         #[arg(long)]
         push: bool,
     },
+    /// Cancel workflow runs of a pull request's head on purpose.
+    ///
+    /// Nothing re-runs them, counts them red or repairs the pull request for
+    /// them until the time is over, `--lift` ends it, or the head changes.
+    /// Without `--run` it takes every run of the head that waits for a runner.
+    /// A run with a job in progress is refused. See docs/deliberate-cancel.md.
+    #[command(name = "cancel-runs")]
+    CancelRuns {
+        /// The pull request, as OWNER/REPO#NUMBER.
+        #[arg(value_name = "OWNER/REPO#N")]
+        target: String,
+        /// A workflow run of the current head; repeat for several.
+        #[arg(long = "run", value_name = "RUN_ID")]
+        runs: Vec<u64>,
+        /// Why (no `"` or line breaks). About 40 characters are kept.
+        #[arg(long, required_unless_present = "lift", conflicts_with = "lift")]
+        reason: Option<String>,
+        /// Who cancels: up to 40 letters, digits or `._-/@`. Defaults to
+        /// `$SHIPYARD_CLAIM_OWNER`, else `<user>@<host>`.
+        #[arg(long, value_name = "ID", conflicts_with = "lift")]
+        owner: Option<String>,
+        /// Hours until the steward re-runs them, at most 72.
+        #[arg(long = "for", value_name = "HOURS", default_value_t = crate::deliberate_cancel::DEFAULT_HOURS)]
+        hours: u32,
+        /// Also cancel a run that has a job in progress.
+        #[arg(long, conflicts_with = "lift")]
+        allow_started: bool,
+        /// End the cancel: re-run the cancelled runs of this head.
+        #[arg(long)]
+        lift: bool,
+        /// Print what would be done; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Stop a pull request landing, with a hold the merge steward lifts.
     ///
     /// Adds the `shipyard:hold` label (unless it is already on), turns off
@@ -5491,6 +5525,25 @@ mod tests {
         };
         assert_eq!((pr, push, repo.as_deref()), (12, false, Some("o/r")));
         assert!(Cli::try_parse_from(["shipyard", "apply-derived"]).is_err());
+    }
+
+    #[test]
+    fn cancel_runs_takes_a_reason_or_a_lift() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from([&["shipyard", "cancel-runs", "o/r#7"], args].concat())
+        };
+        let Command::CancelRuns { runs, hours, .. } =
+            parse(&["--run", "1", "--run", "2", "--reason", "x"])
+                .expect("cancel parses")
+                .command
+        else {
+            panic!("not cancel-runs");
+        };
+        assert_eq!((runs, hours), (vec![1, 2], 6));
+        assert!(parse(&["--lift", "--run", "1"]).is_ok());
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--lift", "--reason", "x"]).is_err());
+        assert!(parse(&["--lift", "--allow-started"]).is_err());
     }
 
     #[test]

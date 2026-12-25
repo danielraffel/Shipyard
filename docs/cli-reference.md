@@ -94,6 +94,12 @@ shipyard apply-derived --pr 123              # dry run in a clean checkout at th
 shipyard apply-derived --pr 123 --push       # write, commit "chore: apply CI's expected derived files from run <id>", push
                                              # config: base branch [derived_files] paths / artifacts / drift_tests / carry_trailers
 
+# Cancel a head's workflow runs on purpose, so that nothing re-runs them (see docs/deliberate-cancel.md)
+shipyard cancel-runs OWNER/REPO#N --reason "the release needs a Mac"   # every run that waits for a runner; --run ID for one
+shipyard cancel-runs OWNER/REPO#N --run ID --for 12 --reason "..."     # 12 hours instead of 6, then the steward re-runs it
+shipyard cancel-runs OWNER/REPO#N --lift     # end it now: re-run the cancelled runs of this head
+shipyard cancel-runs ... --dry-run           # print what would be done, write nothing
+
 # Hold a pull request until a condition, and let the steward lift it (see docs/structured-holds.md)
 shipyard hold OWNER/REPO#N --until merged:OWNER/REPO#M --reason "needs the base fix"   # label, disarm, dequeue and confirm, then a marker comment
 shipyard hold OWNER/REPO#N --until superseded-by:OWNER/REPO#M --reason "..."          # closed as superseded once #M merges

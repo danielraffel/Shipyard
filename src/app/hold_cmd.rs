@@ -140,7 +140,10 @@ fn condition(until: &str, head: &str) -> Result<Condition, String> {
 
 /// The placer id: `--placer`, else `$SHIPYARD_CLAIM_OWNER`, else
 /// `<user>@<host>` with any character the grammar refuses replaced by `-`.
-fn placer(given: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+pub(super) fn placer(
+    given: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<String, String> {
     if let Some(given) = given {
         validate_placer(given)?;
         return Ok(given.to_owned());
