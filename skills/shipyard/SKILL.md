@@ -3726,6 +3726,10 @@ title, and a branch that had merged its base at the tip as "Merge
 remote-tracking branch …". When the base ref is unreachable the tip walk is the
 fallback, and it skips `Merge ` subjects. `pr.body.attribution` appends a
 closing line once (not if a commit body already carries it).
+`shipyard pr --body` reaches `create_pr` as `PrBody::Given`, which is sent as it
+is. Only `PrBody::Composed` gets the size note. Keep new automatic lines on the
+composed side: a caller that passes `--body` counts on its text being exact.
+
 `--body-append` (on `pr` and `ship`) reads the live body after the provenance
 hook and writes it back once with the text inserted before `<!-- whence `,
 through `pr_text::apply_body_append`; an `@file` is read at dispatch, before
