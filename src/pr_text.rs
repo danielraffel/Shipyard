@@ -124,14 +124,28 @@ pub fn compose_pr_body_with_policy(
 /// Marker that opens the provenance block a stamping hook appends.
 const PROVENANCE_MARKER: &str = "<!-- whence ";
 
+/// The body given with `--body`. A blank one is refused: a pull request never opens without a description.
+pub fn resolve_body(argument: &str, cwd: &Path) -> Result<String, String> {
+    let body = text_or_file(argument, cwd).map_err(|error| format!("--body {error}"))?;
+    if body.trim().is_empty() {
+        return Err(
+            "--body is empty; leave it out to compose the body from the commits".to_owned(),
+        );
+    }
+    Ok(body)
+}
+
 /// `text`, or the contents of the file named by a leading `@`.
 pub fn resolve_body_append(argument: &str, cwd: &Path) -> Result<String, String> {
+    text_or_file(argument, cwd).map_err(|error| format!("--body-append {error}"))
+}
+
+fn text_or_file(argument: &str, cwd: &Path) -> Result<String, String> {
     let Some(path) = argument.strip_prefix('@') else {
         return Ok(argument.to_owned());
     };
     let path = cwd.join(path);
-    std::fs::read_to_string(&path)
-        .map_err(|error| format!("--body-append {}: {error}", path.display()))
+    std::fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// `body` with `text` added once: after everything already written (the
@@ -306,7 +320,7 @@ mod tests {
 
     use super::{
         BodyAppend, append_to_body, apply_body_append, compose_pr_body,
-        compose_pr_body_with_policy, compose_pr_title, resolve_body_append,
+        compose_pr_body_with_policy, compose_pr_title, resolve_body, resolve_body_append,
     };
 
     const ATTRIBUTION: &str = "🤖 Generated with [Claude Code](https://claude.com/claude-code)";
@@ -600,5 +614,20 @@ mod tests {
             Ok("plain")
         );
         assert!(resolve_body_append("@missing.md", temp.path()).is_err());
+    }
+
+    #[test]
+    fn a_given_body_is_kept_as_written_and_never_blank() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(temp.path().join("body.md"), "Why.\n\nTests.\n").expect("write");
+        std::fs::write(temp.path().join("blank.md"), " \n").expect("write");
+        assert_eq!(
+            resolve_body("@body.md", temp.path()).as_deref(),
+            Ok("Why.\n\nTests.\n")
+        );
+        for refused in ["@blank.md", "", "@missing.md"] {
+            let error = resolve_body(refused, temp.path()).expect_err(refused);
+            assert!(error.starts_with("--body "), "{error}");
+        }
     }
 }
