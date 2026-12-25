@@ -1,8 +1,8 @@
 //! The marker of a deliberate cancel: "these runs were cancelled on purpose,
 //! leave them alone".
 //!
-//! `shipyard cancel-runs` writes one commit status per cancelled workflow run
-//! on the pull request's head, context `shipyard/deliberate-cancel/<run id>`.
+//! It is one commit status per cancelled workflow run on the pull request's
+//! head, context `shipyard/deliberate-cancel/<run id>`.
 //! While it is active, a required check that this run left `cancelled` is a
 //! wait: the steward does not re-run it, does not count it red and starts no
 //! repair pass for it. It is still not a pass, so the head cannot land. A
@@ -18,8 +18,7 @@
 //! ```
 //!
 //! Only a status the fleet App wrote counts ([`description_counts`]). An
-//! active marker stays in force past `until`: the steward then lifts it, which
-//! re-runs the run, so no reader needs a clock and a cancel is never forgotten.
+//! active marker stays in force past `until`, so no reader needs a clock.
 
 use std::collections::BTreeMap;
 
