@@ -1842,6 +1842,10 @@ App installation, one REST budget) never overlap, so each reads the budget after
 the previous pass of that owner has spent it. A worker that exits nonzero logs
 `<repo> worker exited rc=<n>`.
 
+Install the tick's launchd agent with `scripts/install_steward_tick_agent.py`,
+never by hand: without `ProcessType` `Interactive` launchd runs the steward below
+the priority of the builds on its host, and its git steps time out.
+
 The steward ledger (`merge-steward.json`) can be saved by a three-way merge
 of what a pass loaded, what it holds and what is on disk, so passes for
 different repositories keep each other's entries. No command enables it yet,
