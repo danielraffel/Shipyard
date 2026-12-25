@@ -1767,6 +1767,8 @@ pub(crate) fn parse_rest_check(value: &Value) -> Option<StewardCheck> {
 
 pub(crate) fn parse_rest_status(value: &Value) -> Option<StewardCheck> {
     let state = value.get("state")?.as_str()?;
+    let context = value.get("context")?.as_str()?;
+    let creator = value.pointer("/creator/login").and_then(Value::as_str);
     // An approval script that predates `pending` for "no verdict yet" posts
     // `failure` with a fixed description; that head is waiting on review.
     let state = if crate::merge_steward::is_awaiting_verdict_failure(
@@ -1778,10 +1780,10 @@ pub(crate) fn parse_rest_status(value: &Value) -> Option<StewardCheck> {
         state
     };
     Some(StewardCheck {
-        name: value.get("context")?.as_str()?.to_owned(),
+        name: context.to_owned(),
         source: crate::merge_steward::StewardCheckSource::StatusContext,
         app_id: crate::merge_steward::status_creator_app_id(
-            value.pointer("/creator/login").and_then(Value::as_str),
+            creator,
             value.pointer("/creator/id").and_then(Value::as_u64),
         ),
         status: if state.eq_ignore_ascii_case("pending") {
@@ -1807,9 +1809,12 @@ pub(crate) fn parse_rest_status(value: &Value) -> Option<StewardCheck> {
             .or_else(|| value.get("created_at").and_then(Value::as_str))
             .map(str::to_owned),
         check_id: value.get("id").and_then(Value::as_u64),
+        // Anyone can post a status of a marker's name; only the fleet App's
+        // keeps the text that makes it one.
         description: value
             .get("description")
             .and_then(Value::as_str)
+            .filter(|_| crate::deliberate_cancel::description_counts(context, creator))
             .map(str::to_owned),
     })
 }

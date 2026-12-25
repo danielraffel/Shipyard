@@ -16,7 +16,8 @@
 //! - a run in which a required job failed for a reason that is not a
 //!   diagnosed infra failure;
 //! - cancelled and timed-out required checks, which belong to the steward's
-//!   interruption path (`RerunTransient`), so the two never act on one check.
+//!   interruption path (`RerunTransient`), so the two never act on one check;
+//! - a run cancelled on purpose ([`crate::deliberate_cancel`]).
 //!
 //! What is re-run: the infra job itself (`POST /actions/jobs/{id}/rerun`,
 //! which also re-runs its dependents), so a non-required job that failed for
@@ -332,6 +333,8 @@ pub(super) fn candidates(
         let Some(head_checks) = checks.get(&pr.fact.number) else {
             continue;
         };
+        // Re-running any job of a run cancelled on purpose undoes the cancel.
+        let deliberate = crate::deliberate_cancel::markers(head_checks);
         for check in latest_checks(head_checks) {
             if check.source != StewardCheckSource::CheckRun
                 || !is(Some(&check.status), "completed")
@@ -344,6 +347,9 @@ pub(super) fn candidates(
             let (Some(run_id), Some(check_id)) = (check.run_id, check.check_id) else {
                 continue;
             };
+            if crate::deliberate_cancel::holds(&deliberate, Some(run_id)) {
+                continue;
+            }
             let run_in_flight = head_checks
                 .iter()
                 .any(|other| other.run_id == Some(run_id) && !is(Some(&other.status), "completed"));
@@ -630,10 +636,10 @@ impl Acts for GitHubActs<'_> {
         for batch in heads.chunks(super::head_rollup::HEADS_PER_QUERY) {
             let read =
                 super::head_rollup::read_rollups(self.actions, self.repo, batch, self.deadline)?;
-            out.extend(
-                read.into_iter()
-                    .map(|(head, rollup)| (head, rollup.check_runs)),
-            );
+            out.extend(read.into_iter().map(|(head, mut rollup)| {
+                rollup.check_runs.append(&mut rollup.cancel_markers);
+                (head, rollup.check_runs)
+            }));
         }
         Ok(out)
     }

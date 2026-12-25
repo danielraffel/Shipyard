@@ -50,7 +50,7 @@ const CONTEXTS_PER_PAGE: usize = 100;
 /// REST path's 1,000-row cap.
 pub(super) const MAX_PAGES: usize = 10;
 
-const CONTEXT_FIELDS: &str = "__typename ... on CheckRun{name status conclusion databaseId detailsUrl startedAt completedAt checkSuite{app{databaseId}}} ... on StatusContext{context state targetUrl createdAt creator{__typename login ... on Bot{databaseId} ... on User{databaseId}}}";
+const CONTEXT_FIELDS: &str = "__typename ... on CheckRun{name status conclusion databaseId detailsUrl startedAt completedAt checkSuite{app{databaseId}}} ... on StatusContext{context state description targetUrl createdAt creator{__typename login ... on Bot{databaseId} ... on User{databaseId}}}";
 
 /// What the newest status of one context says, in a form both the rollup and
 /// a REST history row produce.
@@ -76,6 +76,9 @@ pub(super) struct HeadRollup {
     /// Whether some reported status could not be keyed, so no cached history
     /// can be shown current.
     pub(super) unkeyable_status: bool,
+    /// The newest deliberate-cancel marker of each run, for readers that take
+    /// the rollup without the status history.
+    pub(super) cancel_markers: Vec<StewardCheck>,
 }
 
 impl HeadRollup {
@@ -174,6 +177,38 @@ pub(super) fn rollup_check_run(node: &Value) -> Option<StewardCheck> {
         .map(|conclusion| conclusion.to_ascii_lowercase());
     check.check_id = node.get("databaseId").and_then(Value::as_u64);
     Some(check)
+}
+
+/// A deliberate-cancel marker status the fleet App wrote, as
+/// `parse_rest_status` reads the same status.
+pub(super) fn cancel_marker(node: &Value) -> Option<StewardCheck> {
+    let name = node.get("context").and_then(Value::as_str)?;
+    // GraphQL names a bot without REST's `[bot]` suffix.
+    let creator = node.get("creator")?;
+    let login = creator.get("login").and_then(Value::as_str)?;
+    let bot = creator.get("__typename").and_then(Value::as_str) == Some("Bot");
+    if !name.starts_with(crate::deliberate_cancel::CONTEXT_PREFIX)
+        || !bot
+        || !crate::deliberate_cancel::description_counts(name, Some(&format!("{login}[bot]")))
+    {
+        return None;
+    }
+    Some(StewardCheck {
+        name: name.to_owned(),
+        source: crate::merge_steward::StewardCheckSource::StatusContext,
+        app_id: None,
+        status: "completed".to_owned(),
+        conclusion: Some("success".to_owned()),
+        run_id: None,
+        observed_at: None,
+        check_id: None,
+        description: Some(
+            node.get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        ),
+    })
 }
 
 fn rollup_query(heads: &[(String, Option<String>)]) -> String {
@@ -349,6 +384,7 @@ fn absorb_page(
             }
             Some("StatusContext") => {
                 rollup.has_statuses = true;
+                rollup.cancel_markers.extend(cancel_marker(context));
                 match rollup_status_key(context) {
                     Some(key) => {
                         rollup.latest_statuses.insert(key);

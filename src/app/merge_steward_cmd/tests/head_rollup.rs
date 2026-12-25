@@ -980,6 +980,29 @@ fn recorded_rest_and_rollup_answers_parse_alike() {
 }
 
 #[test]
+fn a_rollup_reads_only_the_fleet_apps_cancel_markers() {
+    let read = |typename: &str, login: &str, context: &str| {
+        crate::app::merge_steward_cmd::head_rollup::cancel_marker(&serde_json::json!({
+            "__typename": "StatusContext", "context": context, "state": "SUCCESS",
+            "description": "active until=2026-12-25T10:00:00Z attempt=1 owner=lead: x",
+            "creator": {"__typename": typename, "login": login},
+        }))
+    };
+    let context = crate::deliberate_cancel::context(5);
+    let marker = read("Bot", "shipyard-local", &context).expect("marker");
+    let markers = crate::deliberate_cancel::markers(&[marker]);
+    assert!(crate::deliberate_cancel::holds(&markers, Some(5)));
+    for (typename, login) in [
+        ("User", "shipyard-local"),
+        ("User", "shipyard-local[bot]"),
+        ("Bot", "github-actions"),
+    ] {
+        assert!(read(typename, login, &context).is_none(), "{login}");
+    }
+    assert!(read("Bot", "shipyard-local", "review-verdict").is_none());
+}
+
+#[test]
 fn a_dead_writers_temp_file_is_swept_on_load_and_a_live_one_is_kept() {
     let temp = tempfile::tempdir().expect("temp");
     let path = temp.path().join("merge-steward.status-history.o~r.json");
