@@ -9,7 +9,7 @@ undoes the decision.
 
 ```sh
 shipyard cancel-runs acme/app#123 --reason "the release needs a Mac"
-shipyard cancel-runs acme/app#123 --run 5171 --run 5172 --for 12 --reason "..."
+shipyard cancel-runs acme/app#123 --run 5171 --run 5172 --reason "..."
 shipyard cancel-runs acme/app#123 --lift
 ```
 
@@ -52,11 +52,6 @@ nothing is re-run on that pass.
 
 ## How it ends
 
-- **Time.** After 6 hours, or what `--for` says (at most 72), the steward
-  re-runs the run and lifts the marker, on any attempt. A pull request with a
-  hold label (`shipyard:hold`, `owner-decision`, `superseded`, `PARKED/*`)
-  waits: its row says that the time is over, and the first pass without the
-  label re-runs the run.
-- **`--lift`.** The same, now. It fails while GitHub is still cancelling the
-  run.
+- **`--lift`.** Re-runs the run and lifts the marker, on any attempt. It fails
+  while GitHub is still cancelling the run.
 - **A push.** The new head has no marker and runs its checks.

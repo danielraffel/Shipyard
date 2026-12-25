@@ -905,9 +905,9 @@ fn cancelled_on_purpose(detail: &str) -> NextAction {
     NextAction::new(
         Actor::Steward,
         format!(
-            "Required check(s) were cancelled on purpose ({detail}). Nothing to do: the steward \
-             re-runs them when that time is over. Only whoever cancelled them ends it earlier, \
-             with `shipyard cancel-runs OWNER/REPO#N --lift`. Do not push or re-run."
+            "Required check(s) were cancelled on purpose ({detail}). Nothing to do: only \
+             whoever cancelled them ends it, with `shipyard cancel-runs OWNER/REPO#N --lift`. \
+             Do not push or re-run."
         ),
     )
 }

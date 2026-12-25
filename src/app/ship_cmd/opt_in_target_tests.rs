@@ -173,6 +173,7 @@ pub(super) fn ship_args(pr: Option<u64>, gh: Option<std::path::PathBuf>) -> Ship
         foreground: true,
         arm_auto_merge: crate::app::cli::ArmRequest::Off,
         leave_unarmed: false,
+        body: None,
         body_append: None,
         stacked_on: None,
         not_stacked: false,

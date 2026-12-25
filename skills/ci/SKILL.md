@@ -364,6 +364,10 @@ body is never empty. Set `pr.body.attribution` (for example the Claude Code
 longer needs patching after `shipyard pr`. Before this, 32 of 47 Pulp PRs it
 opened were edited afterwards, 30 of them to add that line.
 
+When the PR text is already written, open with `shipyard pr --body
+@PR-BODY.md`. Without it the body is composed from the commit messages, and
+`--body-append` puts your text below them.
+
 To add a note to a PR body (a proxy reading, a follow-up), use
 `shipyard pr --body-append "<text>"` or `shipyard ship --pr <n> --body-append
 @notes.md` instead of hand-patching with `ghapp api -X PATCH`. The text lands
@@ -2737,6 +2741,11 @@ Reading that failure correctly:
 - **A cheap pre-filter beats a cheaper census.** Every consumer of a pull
   request's checks is gated behind the managed label, so the expensive per-head
   work belongs behind that label rather than spread across every open PR.
+- **Admission never reads a merge state.** It compares heads, labels and the
+  handoff of labelled heads, so its list leaves out `mergeStateStatus`
+  (`ADMISSION_PR_LIST_FIELDS`), and its REST fallback makes no `GET pulls/{n}`
+  per open PR. Every row it sees is `UNKNOWN`; a steward decision needs
+  `PrCensus::Steward`.
 - **A nested connection on the list is refused outright, not slowly.** `gh pr
   list --json commits` expands to `commits` times each commit's `authors`, so a
   100-PR page requests over 1,000,000 possible nodes and GitHub answers

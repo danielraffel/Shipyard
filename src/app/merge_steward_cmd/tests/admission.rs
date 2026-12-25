@@ -764,6 +764,104 @@ esac
     .with_repo_override("owner/repo")
 }
 
+/// A fake `gh` whose bulk open-PR list times out in front of 30 open pull
+/// requests. Pull request 1 has the managed label and its handoff, conflicts
+/// with the base, and has a run of an older head that is still queued.
+#[cfg(unix)]
+fn burst_actions(dir: &tempfile::TempDir, calls: &Path) -> GitHubActions {
+    let rows = (1..=30)
+        .map(|number| {
+            let label = if number == 1 {
+                "shipyard:managed"
+            } else {
+                "other"
+            };
+            json!({
+                "node_id": format!("PR_{number}"), "number": number, "draft": false,
+                "base": {"ref": "main"}, "auto_merge": null,
+                "head": {"sha": format!("{number:040}"), "ref": format!("f{number}")},
+                "labels": [{"name": label}],
+            })
+        })
+        .collect::<Vec<_>>();
+    fake_gh(
+        dir,
+        &format!(
+            r#"
+printf '%s\n' "$*" >> '{calls}'
+case "$*" in
+  "api repos/owner/repo") printf '%s' '{{"full_name":"owner/repo","allow_auto_merge":true}}' ;;
+  *"rules/branches/main --paginate --slurp"*) printf '%s' '[[]]' ;;
+  *"branches/main/protection/required_status_checks"*) printf '%s' '{{"contexts":[],"checks":[]}}' ;;
+  "api graphql "*) printf '%s' '{{"data":{{"repository":{{"mergeQueue":null}}}}}}' ;;
+  "pr list "*) echo "gh command timed out after 60 seconds" >&2; exit 1 ;;
+  *"pulls?state=open"*) printf '%s' '{rows}' ;;
+  *"repos/owner/repo/pulls/"*)
+    printf '{{"mergeable_state":"dirty","head":{{"sha":"%040d"}}}}' "${{2##*/}}" ;;
+  *"/check-runs"*) printf '%s' '{{"check_runs":[]}}' ;;
+  *"/statuses"*) printf '%s' '[{{"context":"shipyard/steward-handoff","state":"success","updated_at":"2026-08-30T00:00:00Z"}}]' ;;
+  *"actions/runs?status=queued"*)
+    printf '%s' '{{"workflow_runs":[{{"id":9001,"workflow_id":77,"run_attempt":1,"name":"Build","head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","head_branch":"f1","status":"queued","event":"pull_request","pull_requests":[{{"number":1}}],"created_at":"2026-08-30T00:00:00Z"}}]}}' ;;
+  *"actions/runs?status="*) printf '%s' '{{"workflow_runs":[]}}' ;;
+  *"actions/runs/9001/jobs"*)
+    printf '%s' '{{"jobs":[{{"name":"macOS","status":"queued","conclusion":null,"labels":["self-hosted","macOS","ARM64"],"runner_name":null}}]}}' ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac
+"#,
+            calls = calls.display(),
+            rows = Value::Array(rows),
+        ),
+    )
+    .with_repo_override("owner/repo")
+}
+
+/// Admission compares heads, labels and handoffs, so a burst that makes the
+/// bulk list fail costs it no read per open pull request, on the observation
+/// or on its fence. It still finds the superseded run. The steward's own
+/// census keeps reading each merge state, because its decisions depend on it.
+#[cfg(unix)]
+#[test]
+fn admission_reads_no_merge_state_when_the_open_pr_list_fails() {
+    let temp = tempfile::tempdir().expect("temp");
+    let calls = temp.path().join("calls");
+    let actions = burst_actions(&temp, &calls);
+    let count = |matches: &dyn Fn(&str) -> bool| {
+        fs::read_to_string(&calls)
+            .expect("calls")
+            .lines()
+            .filter(|line| matches(line))
+            .count()
+    };
+    let single_pr = |line: &str| line.starts_with("api repos/owner/repo/pulls/");
+    let labels = ["arm64", "macos", "self-hosted"].map(str::to_owned);
+
+    let (observation, candidates, blocking) =
+        observe_admission_candidates(&actions, "owner/repo", "main", &labels, true)
+            .expect("admission observes through the REST list");
+    assert_eq!(observation.prs.len(), 30);
+    assert_eq!(count(&single_pr), 0);
+    assert_eq!(count(&|line| line.contains("mergeStateStatus")), 0);
+    assert_eq!(
+        candidates.iter().map(|run| run.run_id).collect::<Vec<_>>(),
+        vec![9001]
+    );
+    assert!(blocking.is_empty());
+    // One labelled head, read by the observation and by its fence.
+    assert_eq!(count(&|line| line.contains("/statuses")), 2);
+
+    fs::remove_file(&calls).expect("reset calls");
+    let steward = observe_repo(&actions, "owner/repo", "main", false).expect("steward census");
+    assert_eq!(count(&single_pr), 30);
+    assert_eq!(count(&|line| line.contains("mergeStateStatus")), 1);
+    assert!(steward.prs.iter().all(|pr| pr.fact.merge_state == "DIRTY"));
+    // The steward's census, merge states included, gives admission the same
+    // heads and the same exclusions.
+    assert_eq!(
+        admission_pr_authority(&steward.prs),
+        admission_pr_authority(&observation.prs)
+    );
+}
+
 /// Admission's clean verdict is made entirely by its read client: when that
 /// client carries a dedicated credential, the shared one is never spent. The
 /// read cache then collapses the repeated per-head reads of one verdict, and of

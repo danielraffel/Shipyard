@@ -548,7 +548,7 @@ close anything. See [superseded-close.md](superseded-close.md).
 | `capacity_queued` | Every pending required check is a check run still queued for a runner, and none has started. The pull request is not blocked: `next_action` is `ci` with `stop: false` and says to take other work. Dwell limits treat it like `required_pending`. |
 | `required_failed:<contexts>` | A required check failed. On a merge-queue base (`red_check_outranks_pending`, see [Ejection guards](#ejection-guards)) this outranks `required_pending`: a red head reads failed while its other checks still run. No red required check is ever admitted, whichever token it reads. When the only red context is the approval context (`review-verdict`), the row names the approval token instead; an apply pass that did not read the gate for that head reads the approval status's own description instead: a HOLD naming this head reads `held:<context>` (repair lane), "no reviewer verdict names head" reads `no_verdict` (reviewer), and only an absent or unrecognised description keeps this token and says so in `blocked_detail` When every failing required check failed only the base's `[derived_files] drift_tests` and a failed run at the head uploaded the expected files, the next action names `shipyard apply-derived --pr N --push` instead (see `docs/apply-derived.md`); the token is unchanged | author or repair lane |
 | `transient_rerun` | The steward is rerunning an interrupted check | steward |
-| `deliberate_cancel` | A required check's run was cancelled on purpose (`shipyard cancel-runs`), and no other required check failed. `blocked_detail` names the run, who cancelled it, until when and why. Not red, never handed to the repair lane. See [Deliberate cancels](deliberate-cancel.md) | steward: re-runs it when the time is over |
+| `deliberate_cancel` | A required check's run was cancelled on purpose (`shipyard cancel-runs`), and no other required check failed. `blocked_detail` names the run, who cancelled it, until when and why. Not red, never handed to the repair lane. See [Deliberate cancels](deliberate-cancel.md) | whoever cancelled it: `shipyard cancel-runs OWNER/REPO#N --lift` |
 | `merge_state:<STATE>` | GitHub says `DIRTY`, `BEHIND`, `BLOCKED`, `UNSTABLE`, ... On a base with no merge queue, `UNSTABLE` with every required check green is admitted only when each other red or pending check is named in the base's `[auto_merge] unstable_advisory_checks`; `blocked_detail` names the check that holds it | repair lane: merge the base; for `UNSTABLE`, fix or rerun the named check, or list it advisory in the base config if it is report-only |
 | `unstable_failed:<checks>` | `[auto_merge] repair_unstable_reds = true` only (no-queue base): an approved head GitHub holds `UNSTABLE` on red check(s) that are neither required nor in `unstable_advisory_checks` | repair lane: fix the named check(s) like a required red; after two red runs of one check at one head it reads `unstable_red_exhausted:<checks>`, for the coordinator |
 | `ejected_same_head:<cause>` | The queue ejected this exact head and the steward will not re-enqueue it: the failure is the head's, could not be placed, or the head's one retry is spent. `blocked_detail` carries the classifier's reason (the failing job and whether the retry was spent). Read from the same queue state in a dry run and an apply pass; `since` is the removal | repair lane |
@@ -691,7 +691,19 @@ oldest visits come first. Both groups share the
 the wake. It carries the time the visit started, so a wake that arrives while the
 pass runs is due on the next tick.
 
-The cadence line logs `hot=N cold_visited=N cold_deferred=N cold_woken=N`.
+The tick also wakes a cold repository by itself. An approval requests a wake,
+but the last required check can turn green after that wake was consumed. At its
+start the tick asks GitHub, with one GraphQL request per account, for the open
+pull requests of all cold repositories, and wakes a repository when a pull
+request can merge that could not at the previous tick (same head included, if it
+was blocked in between or was waiting on an optional check). It keeps that list in `cold-ready/<owner>_<repo>`. A
+repository it cannot read is not woken and stays on its interval.
+`SHIPYARD_STEWARD_COLD_PROBE=off` turns the question off.
+
+The cadence line logs `hot=N cold_visited=N cold_deferred=N cold_woken=N
+probe_requests=N probe_woke=N probe_unread=N`. `probe_requests` is what the
+question cost, `probe_woke` the repositories it woke and `probe_unread` those
+it could not read.
 `cold_woken` counts wake requests selected within the cap. Without
 `fleet-repos-cold.txt`, or with `SHIPYARD_STEWARD_COLD=off`, every
 repository is visited on every tick.

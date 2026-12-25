@@ -331,6 +331,9 @@ shipyard pr --arm                                   # arm when the head's review
                                                     #   there is no override for an unapproved head
                                                     # title/body come from origin/<base>..HEAD non-merge commits (never empty);
                                                     #   [pr.body] attribution = "..." closes every composed body once
+shipyard pr --body @PR-BODY.md                      # open the PR with this body, not one composed from the commits (only the
+                                                    #   whence block is still added); an open PR keeps its body; an empty body
+                                                    #   is refused
 shipyard pr --body-append "Proxy: ..."              # add text to the PR body once, after the attribution line and before the
 shipyard ship --pr 123 --body-append @notes.md      #   whence block; @path reads a file; repeating the same text changes nothing
                                                     # `shipyard pr` first prints a fold suggestion (advisory) when open PRs from the

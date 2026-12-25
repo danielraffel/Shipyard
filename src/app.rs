@@ -1891,6 +1891,7 @@ fn handle_ship_variant<W: Write>(
             foreground,
             arm_auto_merge,
             leave_unarmed: arm_auto_merge.leaves_unarmed(),
+            body: None,
             body_append,
             stacked_on: None,
             not_stacked: false,
@@ -1941,6 +1942,7 @@ fn handle_pr_variant<W: Write>(
         no_arm: _,
         arm,
         fold,
+        body,
         body_append,
         pre_review,
         pre_review_prompt,
@@ -1967,6 +1969,10 @@ fn handle_pr_variant<W: Write>(
         return pr_status_cmd::status_command(cwd, all, json, stdout);
     }
     // Read an `@file` before any side effect, so a bad path fails first.
+    let body = body
+        .map(|argument| crate::pr_text::resolve_body(&argument, cwd))
+        .transpose()
+        .map_err(|error| CliFailure::new(2, error))?;
     let body_append = body_append
         .map(|argument| crate::pr_text::resolve_body_append(&argument, cwd))
         .transpose()
@@ -2026,6 +2032,7 @@ fn handle_pr_variant<W: Write>(
             arm_auto_merge,
             explicit_arm: arm,
             fold,
+            body,
             body_append,
             pre_review,
         },

@@ -203,6 +203,7 @@ pub(super) fn apply_native_arm_backstop<A: ArmAuthority>(
 ) -> (NativeArmRepoStatus, bool) {
     apply_native_arm_backstop_under(
         actions,
+        None,
         observation,
         pr_reports,
         opt_out_label,
@@ -217,8 +218,10 @@ pub(super) fn apply_native_arm_backstop<A: ArmAuthority>(
 /// group C act: a clamp turns the opt-in off, and a clamp written since the
 /// pass started stops the re-arm write. Arming a green head that was never
 /// queued is landing and is left alone.
+#[allow(clippy::too_many_arguments)] // The pass's own values, one caller.
 pub(super) fn apply_native_arm_backstop_under<A: ArmAuthority>(
     actions: &GitHubActions,
+    replay_cache: Option<&super::replay_cache::ReplayCache>,
     observation: &RepoObservation,
     pr_reports: &[PrReport],
     opt_out_label: &str,
@@ -299,15 +302,21 @@ pub(super) fn apply_native_arm_backstop_under<A: ArmAuthority>(
             results.push(held_by_uncertainty(pr));
             continue;
         }
-        let result = consider_candidate(
-            actions,
-            &observation.repo,
-            &observation.base,
-            pr,
-            apply,
-            &mut carried,
-            autonomy,
-        );
+        let mut consider = || {
+            consider_candidate(
+                actions,
+                replay_cache,
+                observation,
+                pr,
+                apply,
+                &mut carried,
+                autonomy,
+            )
+        };
+        let result = match replay_cache {
+            Some(cache) => cache.ask_with_repair(consider, |result| result.error.as_mut()),
+            None => consider(),
+        };
         unhealthy |= result.error.is_some();
         results.push(result);
     }
@@ -431,13 +440,14 @@ fn required_green_despite_blocked(
 #[allow(clippy::too_many_lines)] // One candidate, in order; each check is a call.
 fn consider_candidate(
     actions: &GitHubActions,
-    repo: &str,
-    base: &str,
+    replay_cache: Option<&super::replay_cache::ReplayCache>,
+    observation: &RepoObservation,
     pr: &ObservedPr,
     apply: bool,
     carried: &mut super::carried_commits::PassCache,
     autonomy: Option<&super::autonomy_pass::Control>,
 ) -> NativeArmResult {
+    let (repo, base) = (observation.repo.as_str(), observation.base.as_str());
     let clamped = autonomy.is_some_and(super::autonomy_pass::Control::clamped);
     let number = pr.fact.number;
     let head_sha = pr.fact.head_sha.clone();
@@ -532,7 +542,7 @@ fn consider_candidate(
     };
     let verdict = if verdict == ArmVerdict::Arm {
         use super::base_mergeability::BaseMergeability;
-        match super::base_mergeability::read(actions, repo, base, pr) {
+        match super::base_mergeability::read(actions, replay_cache, repo, base, pr) {
             Ok(BaseMergeability::Clean) => ArmVerdict::Arm,
             Ok(check) => ArmVerdict::Skip(match check.detail() {
                 Some(detail) => ArmSkip::QueuedConflict { detail },

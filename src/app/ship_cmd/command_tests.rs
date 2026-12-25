@@ -146,6 +146,7 @@ fn ship_command_runs_local_target_merges_and_archives_state() {
             foreground: true,
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             leave_unarmed: false,
+            body: None,
             body_append: None,
             stacked_on: None,
             not_stacked: false,
@@ -241,6 +242,7 @@ fn ship_command_green_merge_failure_keeps_active_state_and_exits_success() {
             foreground: true,
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             leave_unarmed: false,
+            body: None,
             body_append: None,
             stacked_on: None,
             not_stacked: false,
@@ -624,6 +626,7 @@ fn ship_command_preflight_failure_happens_before_state_mutation() {
             foreground: true,
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             leave_unarmed: false,
+            body: None,
             body_append: None,
             stacked_on: None,
             not_stacked: false,
@@ -706,6 +709,7 @@ exit 2
             foreground: true,
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             leave_unarmed: false,
+            body: None,
             body_append: None,
             stacked_on: None,
             not_stacked: false,
@@ -775,6 +779,7 @@ exit 2
         foreground: true,
         arm_auto_merge: crate::app::cli::ArmRequest::Off,
         leave_unarmed: false,
+        body: None,
         body_append: None,
         stacked_on: None,
         not_stacked: false,
@@ -845,6 +850,7 @@ fn ship_command_skip_target_excludes_unreachable_target_before_preflight() {
             foreground: true,
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             leave_unarmed: false,
+            body: None,
             body_append: None,
             stacked_on: None,
             not_stacked: false,
@@ -930,6 +936,7 @@ exit 2
             foreground: true,
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             leave_unarmed: false,
+            body: None,
             body_append: None,
             stacked_on: None,
             not_stacked: false,
@@ -966,6 +973,65 @@ exit 2
         std::fs::read_to_string(gh_log)
             .expect("gh log")
             .contains("pr list")
+    );
+}
+
+/// The text a new pull request opens with, given `--body` or not.
+#[cfg(unix)]
+fn opened_body(body: Option<&str>) -> String {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (repo, remote) = (temp.path().join("repo"), temp.path().join("remote.git"));
+    seed_repo_with_local_origin(&repo, &remote);
+    for name in ["one", "two"] {
+        std::fs::write(repo.join(name), "x\n").expect("file");
+        git(&["add", "."], &repo);
+        git(&["commit", "-q", "-m", &format!("Add {name}")], &repo);
+    }
+    let sent = temp.path().join("sent.md");
+    let gh = temp.path().join("gh");
+    fake_gh(
+        &gh,
+        &format!(
+            r#"
+if [ "$2" = "create" ]; then
+  while [ "$1" != "--body" ]; do shift; done
+  printf '%s' "$2" > "{}"
+  echo 'https://github.com/o/r/pull/89'
+else
+  echo '{{"number":89,"url":"https://github.com/o/r/pull/89","title":"t","state":"OPEN","headRefName":"feature/test","headRefOid":"abc","baseRefName":"main"}}'
+fi
+"#,
+            sent.display()
+        ),
+    );
+    let policy = crate::lane_policy::LanePolicy {
+        advisory_targets: std::iter::once("mac".to_owned()).collect(),
+        ..Default::default()
+    };
+    super::create_current_branch_pr(
+        &loaded_config(temp.path()),
+        &repo,
+        Some(&gh),
+        "feature/test",
+        "main",
+        &policy,
+        body,
+    )
+    .expect("pull request");
+    std::fs::read_to_string(sent).expect("body")
+}
+
+#[test]
+#[cfg(unix)]
+fn a_given_body_opens_the_pull_request_without_the_commit_messages() {
+    let given = "Why it matters.\n\nTests: 3.\n";
+    assert_eq!(opened_body(Some(given)), given);
+    let composed = opened_body(None);
+    assert!(
+        composed.contains("### Add one")
+            && composed.contains("Advisory lanes")
+            && composed.contains("## PR size"),
+        "{composed}"
     );
 }
 
@@ -1050,6 +1116,7 @@ exit 2
             foreground: true,
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             leave_unarmed: false,
+            body: None,
             body_append: None,
             stacked_on: None,
             not_stacked: false,
@@ -1128,6 +1195,7 @@ fn ship_pr_44_keeping_state(
             foreground: true,
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             leave_unarmed: false,
+            body: None,
             body_append: None,
             stacked_on: None,
             not_stacked: false,
@@ -1261,6 +1329,7 @@ exit 2
             foreground: true,
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             leave_unarmed: false,
+            body: None,
             body_append: None,
             stacked_on: None,
             not_stacked: false,

@@ -1292,6 +1292,12 @@ pub(super) enum Command {
         /// are skipped) onto the current branch. Repeatable; all-or-nothing.
         #[arg(long = "fold", value_name = "BRANCH")]
         fold: Vec<String>,
+        /// Open the pull request with this body instead of one composed from
+        /// the branch's commits. `@path` reads it from a file. Only the
+        /// provenance block is still added. A pull request that is already
+        /// open keeps its body.
+        #[arg(long = "body", value_name = "TEXT|@FILE")]
+        body: Option<String>,
         /// Add this text to the pull request body once, after the
         /// attribution line and before the provenance block. `@path` reads
         /// the text from a file. Re-running with the same text changes nothing.
@@ -6185,6 +6191,24 @@ mod tests {
         assert!(!help.contains("never holds other pull requests"), "{help}");
         assert!(help.contains("repair-lane marker only"), "{help}");
         assert!(help.contains("like any other open pull request"), "{help}");
+    }
+
+    #[test]
+    fn body_is_accepted_by_pr_next_to_body_append() {
+        let pr = Cli::try_parse_from([
+            "shipyard",
+            "pr",
+            "--body",
+            "@PR-BODY.md",
+            "--body-append",
+            "Proxy: 3 of 9",
+        ])
+        .expect("pr parses");
+        assert!(matches!(
+            pr.command,
+            Command::Pr { body: Some(ref body), body_append: Some(ref text), .. }
+                if body == "@PR-BODY.md" && text == "Proxy: 3 of 9"
+        ));
     }
 
     #[test]

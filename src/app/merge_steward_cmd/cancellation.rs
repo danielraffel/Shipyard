@@ -769,8 +769,13 @@ pub(super) fn apply_repo_plan_with_review(
                 false,
             )
         } else if args.arm_unqueued {
+            let replay_cache = mutation_control.and_then(|control| {
+                let (dir, repo) = (&control.state_dir, &observation.repo);
+                super::replay_cache::ReplayCache::new(dir, repo, args.pass_deadline).ok()
+            });
             super::native_arm::apply_native_arm_backstop_under(
                 actions,
+                replay_cache.as_ref(),
                 observation,
                 // A head a defect-fix removal blocks is never offered to the
                 // backstop: a pull request with no row is no candidate.
@@ -1192,6 +1197,7 @@ fn apply_pr_plans_with_review(
         observation,
         ledger_path,
         mutation_control,
+        pass_deadline: args.pass_deadline,
         approval_blockers: std::cell::RefCell::default(),
         carried_commits: std::cell::RefCell::default(),
         changed_files: std::cell::RefCell::default(),

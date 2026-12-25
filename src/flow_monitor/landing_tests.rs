@@ -460,3 +460,55 @@ fn an_alert_record_carries_what_flow_owners_reads() {
     }
     assert_eq!(record["owner"], "m5/x");
 }
+
+/// The base's commit can be unreadable for one pass. That does not end the
+/// stall, so the lead is not told twice.
+#[test]
+fn an_unreadable_base_does_not_send_the_same_stall_twice() {
+    let mut monitor = Monitor::new();
+    monitor.see(0, vec![queued(1)], &[]);
+    assert_eq!(monitor.see(90, vec![queued(1)], &[]).len(), 1);
+    let mut unreadable = facts(vec![queued(1)]);
+    unreadable.base_sha = None;
+    assert!(monitor.pass(95, &report(&unreadable, &[])).is_empty());
+    assert_eq!(monitor.only().state, "queued_work_not_merging");
+    assert!(monitor.see(100, vec![queued(1)], &[]).is_empty());
+    // An empty queue ends it, readable or not.
+    unreadable.prs.clear();
+    monitor.pass(105, &report(&unreadable, &[]));
+    assert!(monitor.quiet());
+}
+
+#[test]
+fn an_alarm_of_a_base_no_longer_served_closes_after_a_day() {
+    const DAY: i64 = 24 * 60;
+    let mut monitor = Monitor::new();
+    let release = Facts {
+        base: "release".to_owned(),
+        ..facts(vec![PrFacts {
+            draft: true,
+            ..queued(1)
+        }])
+    };
+    assert_eq!(monitor.pass(0, &report(&release, &[])).len(), 1);
+    monitor.see(DAY - 1, vec![], &[]);
+    assert_eq!(monitor.only().base, "release");
+    // A pass that could not read the repository does not close it, even when
+    // it read another one.
+    let mut result = run_pass(
+        &monitor.config,
+        &["o/other".to_owned(), REPO.to_owned()],
+        &json!([{"repo": "o/other", "prs": [], "landing": facts(vec![])},
+                {"repo": REPO, "errors": ["HTTP 502"]}]),
+        monitor.ledger,
+        at(DAY),
+        &|_, _| "lead".to_owned(),
+    );
+    result.ledger.landing.remove("o/other:main");
+    monitor.ledger = result.ledger;
+    assert_eq!(monitor.only().base, "release");
+    assert_eq!(monitor.ledger.landing.len(), 2);
+    monitor.see(DAY, vec![], &[]);
+    assert!(monitor.ledger.conditions.is_empty());
+    assert_eq!(monitor.ledger.landing.len(), 1);
+}

@@ -18,8 +18,7 @@
 //! ```
 //!
 //! Only a status the fleet App wrote counts ([`description_counts`]). An
-//! active marker stays in force past `until`: the steward then lifts it, which
-//! re-runs the run, so no reader needs a clock and a cancel is never forgotten.
+//! active marker stays in force past `until`, so no reader needs a clock.
 
 use std::collections::BTreeMap;
 

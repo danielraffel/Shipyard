@@ -164,6 +164,7 @@ fn later(left: Option<&str>, right: Option<&str>) -> bool {
 
 /// Run one pass, updating `state`.
 pub(crate) fn run_pass(input: &PassInput<'_>, state: &mut RelayState) -> PassReport {
+    let started = std::time::Instant::now();
     let mut report = PassReport {
         mode: input.mode.as_str().to_owned(),
         ..PassReport::default()
@@ -189,7 +190,7 @@ pub(crate) fn run_pass(input: &PassInput<'_>, state: &mut RelayState) -> PassRep
         ) {
             repo_pass.errors.push(error);
         }
-        watch.deliver(input, repo, &mut state.routes, &mut report.log);
+        watch.deliver(input, started, repo, &mut state.routes, &mut report.log);
         report.repos.push(repo_pass);
     }
     let horizon = input.now - Duration::days(DONE_RETENTION_DAYS);

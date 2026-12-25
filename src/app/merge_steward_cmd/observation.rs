@@ -69,6 +69,34 @@ pub(super) fn observe_repo_with_status_history(
     preempt_capacity: bool,
     status_history: Option<&Path>,
 ) -> Result<RepoObservation, String> {
+    observe_repo_for(
+        actions,
+        repo,
+        base,
+        preempt_capacity,
+        status_history,
+        PrCensus::Steward,
+    )
+}
+
+/// [`observe_repo`] for the runner admission gate, which reads the open pull
+/// requests as [`PrCensus::Admission`].
+pub(super) fn observe_repo_for_admission(
+    actions: &GitHubActions,
+    repo: &str,
+    base: &str,
+) -> Result<RepoObservation, String> {
+    observe_repo_for(actions, repo, base, false, None, PrCensus::Admission)
+}
+
+fn observe_repo_for(
+    actions: &GitHubActions,
+    repo: &str,
+    base: &str,
+    preempt_capacity: bool,
+    status_history: Option<&Path>,
+    census: PrCensus,
+) -> Result<RepoObservation, String> {
     let settings = gh_json(
         actions,
         &["api".to_owned(), format!("repos/{repo}")],
@@ -84,15 +112,16 @@ pub(super) fn observe_repo_with_status_history(
         required_checks_with_evaluated_rules(actions, &repo, base, &evaluated_rules)?;
     let (merge_queue, queue_positions, merge_group_heads, merge_group_enqueued_at, base_sha) =
         merge_queue_snapshot_with_base(actions, &repo, base)?;
-    let mut prs = pull_requests(actions, &repo, base, &queue_positions)?;
+    let mut prs = pull_requests_for(actions, &repo, base, &queue_positions, census)?;
     let mut history =
         status_history.map(|path| super::head_rollup::StatusHistory::load(path, &repo));
-    hydrate_census_check_identities_with_history(
+    hydrate_census_check_identities_for(
         actions,
         &repo,
         &required_checks,
         &mut prs,
         history.as_mut(),
+        census,
     )?;
     let mut runs = active_runs(actions, &repo)?;
     let capacity_preemption_policy = CapacityPreemptionPolicy::for_repository(&repo);
@@ -763,6 +792,41 @@ fn merge_queue_next_cursor(queue: &Value) -> Result<Option<&str>, String> {
 ///   owner wake, which [`hydrate_owner`] reads per pull request on demand.
 pub(super) const OPEN_PR_LIST_FIELDS: &str = "id,number,isDraft,baseRefName,headRefOid,headRefName,mergeStateStatus,autoMergeRequest,labels,author,changedFiles,createdAt,isCrossRepository";
 
+/// [`OPEN_PR_LIST_FIELDS`] without `mergeStateStatus`, for
+/// [`PrCensus::Admission`]. GitHub works that field out per row, which makes
+/// it the slowest one in the list.
+pub(super) const ADMISSION_PR_LIST_FIELDS: &str = "id,number,isDraft,baseRefName,headRefOid,headRefName,autoMergeRequest,labels,author,changedFiles,createdAt,isCrossRepository";
+
+/// Which facts a census of the open pull requests has to carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PrCensus {
+    /// Everything a steward decision reads, the merge state included.
+    Steward,
+    /// What the runner admission gate compares: each head, its labels, and the
+    /// handoff status of a head with the managed label. The merge state of
+    /// every row is `UNKNOWN`, so no decision that reads it may use this
+    /// census.
+    Admission,
+}
+
+impl PrCensus {
+    const fn list_fields(self) -> &'static str {
+        match self {
+            Self::Steward => OPEN_PR_LIST_FIELDS,
+            Self::Admission => ADMISSION_PR_LIST_FIELDS,
+        }
+    }
+
+    /// Whether this census needs the checks of `pr`. Admission excludes a pull
+    /// request without the managed label whatever its checks say.
+    fn needs_checks(self, pr: &ObservedPr) -> bool {
+        match self {
+            Self::Steward => checks_are_consulted(pr) && checks_can_change_decision(pr),
+            Self::Admission => has_managed_label(pr),
+        }
+    }
+}
+
 /// Fields read per pull request to resolve the owner a wake is addressed to.
 pub(super) const OWNER_VIEW_FIELDS: &str = "body,commits";
 
@@ -813,6 +877,16 @@ pub(super) fn pull_requests(
     base: &str,
     positions: &BTreeMap<u64, u64>,
 ) -> Result<Vec<ObservedPr>, String> {
+    pull_requests_for(actions, repo, base, positions, PrCensus::Steward)
+}
+
+pub(super) fn pull_requests_for(
+    actions: &GitHubActions,
+    repo: &str,
+    base: &str,
+    positions: &BTreeMap<u64, u64>,
+    census: PrCensus,
+) -> Result<Vec<ObservedPr>, String> {
     let args = vec![
         "pr".to_owned(),
         "list".to_owned(),
@@ -825,7 +899,7 @@ pub(super) fn pull_requests(
         "--limit".to_owned(),
         MAX_OPEN_PR_ROWS.to_string(),
         "--json".to_owned(),
-        OPEN_PR_LIST_FIELDS.to_owned(),
+        census.list_fields().to_owned(),
     ];
     let value = match gh_json(actions, &args, "open PR list") {
         Ok(value) => value,
@@ -848,7 +922,9 @@ pub(super) fn pull_requests(
                 );
             }
             let mut rows = rows.iter().map(rest_pull_request_row).collect::<Vec<_>>();
-            hydrate_rest_merge_states(actions, repo, positions, &mut rows);
+            if census == PrCensus::Steward {
+                hydrate_rest_merge_states(actions, repo, positions, &mut rows);
+            }
             Value::Array(rows)
         }
         Err(error) => return Err(error),
@@ -1245,19 +1321,27 @@ pub(super) fn hydrate_required_check_identities(
 /// Hydration costs one round trip per pull request, so over a census it scales
 /// with the backlog -- the same coupling that makes a global snapshot fail
 /// exactly when the queue is deepest. Only a managed pull request can have its
-/// checks reach a decision, so the census hydrates those and leaves the rest,
-/// while the single-pull-request callers below still hydrate unconditionally.
+/// checks reach a decision, so the census hydrates those and leaves the rest
+/// (see [`PrCensus::needs_checks`]), while the single-pull-request callers
+/// below still hydrate unconditionally.
 pub(super) fn hydrate_census_check_identities(
     actions: &GitHubActions,
     repo: &str,
     required_checks: &[RequiredCheck],
     prs: &mut [ObservedPr],
 ) -> Result<(), String> {
-    hydrate_census_check_identities_with_history(actions, repo, required_checks, prs, None)
+    hydrate_census_check_identities_for(
+        actions,
+        repo,
+        required_checks,
+        prs,
+        None,
+        PrCensus::Steward,
+    )
 }
 
-/// [`hydrate_census_check_identities`], with an optional store of status
-/// histories read on earlier passes.
+/// [`hydrate_census_check_identities`] for the rows `census` needs, with an
+/// optional store of status histories read on earlier passes.
 ///
 /// A head without a usable rollup row (every census row, since the bulk list
 /// leaves the rollup out) needs its complete check set. Those heads are read
@@ -1265,16 +1349,17 @@ pub(super) fn hydrate_census_check_identities(
 /// rollup query, with each head's status history read over REST only when
 /// the rollup shows it may have changed. The store, when given, is rewritten
 /// to hold exactly the histories this census used.
-pub(super) fn hydrate_census_check_identities_with_history(
+pub(super) fn hydrate_census_check_identities_for(
     actions: &GitHubActions,
     repo: &str,
     required_checks: &[RequiredCheck],
     prs: &mut [ObservedPr],
     history: Option<&mut super::head_rollup::StatusHistory>,
+    census: PrCensus,
 ) -> Result<(), String> {
     let (complete, partial): (Vec<_>, Vec<_>) = prs
         .iter_mut()
-        .filter(|pr| checks_are_consulted(pr) && checks_can_change_decision(pr))
+        .filter(|pr| census.needs_checks(pr))
         .partition(|pr| pr.check_rollup_maybe_truncated && is_full_sha(&pr.fact.head_sha));
     run_bounded(partial, &|pr: &mut ObservedPr| {
         hydrate_required_check_identities_with_deadline(
@@ -1395,11 +1480,7 @@ fn hydrate_complete_head_checks_batch(
 /// supersedence.
 fn checks_can_change_decision(pr: &ObservedPr) -> bool {
     let fact = &pr.fact;
-    if fact
-        .labels
-        .iter()
-        .any(|label| label.eq_ignore_ascii_case(super::MANAGED_LABEL))
-    {
+    if has_managed_label(pr) {
         return true;
     }
     fact.queue_position.is_none()
@@ -1505,11 +1586,14 @@ fn hydrate_app_bound_status_identities(
 /// whose checks cannot change an outcome costs a round trip per open pull
 /// request, which is the cost that must not scale with the backlog.
 fn checks_are_consulted(pr: &ObservedPr) -> bool {
+    has_managed_label(pr) || is_implicitly_managed(&pr.fact)
+}
+
+fn has_managed_label(pr: &ObservedPr) -> bool {
     pr.fact
         .labels
         .iter()
         .any(|label| label.eq_ignore_ascii_case(super::MANAGED_LABEL))
-        || is_implicitly_managed(&pr.fact)
 }
 
 /// `observation` with the complete check set of every pull request from a

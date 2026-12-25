@@ -77,6 +77,10 @@ queued, or nothing merged for 90 minutes with work queued. An ejection
 alarm clears when a later pass shows that the removal was intended. `flow status`
 shows each one's owner and whether the lead was told. `[flow_monitor] landing_alarms =
 false` turns them off, globally or per repository.
+An alarm also closes when no pass has observed its base for 24 hours while its
+repository was read under another base. The alarms of a repository taken out of
+the steward stay open. `flow-monitor-alerts.jsonl` has a line for every repeat of
+a repeating alert, so `flow owners` sees that it continues.
 
 `SHIPYARD_OBSERVATIONS=off` (trimmed, case-insensitive) stops automatic queue
 shadow/timing, command metric copies, route-shadow receipts, daemon GitHub
@@ -278,12 +282,15 @@ against a fresh queue read before admission. A conflict reports the blocking
 PR and paths, and the next steward pass reevaluates the candidate. A
 `deferred_queued_conflict:#N` row says to wait: do not push or merge the base
 while #N is queued. `deferred_base_conflict` says to merge the base once. The replay
-uses a temporary bare repository. An empty queue uses GitHub's proposed merge
+uses one bare clone per repository, `<state dir>/merge-replay/<owner>/<repo>.git`.
+A damaged clone replaces itself. An empty queue uses GitHub's proposed merge
 commit when its parents match the current base and candidate head. GitHub can
 leave that commit on an older base for hours after the base moves; the
 steward then replays the candidate against the live base itself. A replay
 that cannot run keeps the PR at `waiting_base_mergeability`, never admitted on
-the stale answer.
+the stale answer. Its error, `merge replay gave no answer:`, names for each
+attempt the git step, its time and git's own words. A timeout at `Receiving
+objects` points to the network, one at `Resolving deltas` to a host short of CPU.
 
 The steward checks the native-arm backstop before probing lead routes. It
 handles at most five pending pages per repository per pass, giving pages
@@ -1251,7 +1258,11 @@ Check `shipyard claim kept --pr
 <n> --repo <r>` before you start a repair or ask an owner: exit 0 means a commit
 is kept, and `shipyard claim resume --pr <n>` brings it into your worktree.
 `shipyard claim retry` pushes a `push-check` commit itself if the PR head has not
-moved and the repository has no pre-push hook.
+moved and the repository has no pre-push hook. It does not push when a claim, hold
+or check cannot be read. It pushes over an approved head only when another required
+check is red; that push voids the approval. It tries four pushes at most, at least
+5, 15 and 45 minutes apart; its last comment says that this host has stopped, and
+then a repair lane has to `resume` the commit.
 It is announced on the PR as `repair-lane/kept`, and released once the PR contains
 it; `shipyard claim drop --pr <n>` ends and releases it by hand. See
 `docs/claim-fence.md`, "Keeping a repair that cannot be pushed".
@@ -1852,6 +1863,10 @@ or `reason=probe_failed` and stays sequential. Passes of one owner (one GitHub
 App installation, one REST budget) never overlap, so each reads the budget after
 the previous pass of that owner has spent it. A worker that exits nonzero logs
 `<repo> worker exited rc=<n>`.
+
+Install the tick's launchd agent with `scripts/install_steward_tick_agent.py`,
+never by hand: without `ProcessType` `Interactive` launchd runs the steward below
+the priority of the builds on its host, and its git steps time out.
 
 The steward ledger (`merge-steward.json`) can be saved by a three-way merge
 of what a pass loaded, what it holds and what is on disk, so passes for
@@ -3456,6 +3471,11 @@ Reading that failure correctly:
 - **A cheap pre-filter beats a cheaper census.** Every consumer of a pull
   request's checks is gated behind the managed label, so the expensive per-head
   work belongs behind that label rather than spread across every open PR.
+- **Admission never reads a merge state.** It compares heads, labels and the
+  handoff of labelled heads, so its list leaves out `mergeStateStatus`
+  (`ADMISSION_PR_LIST_FIELDS`), and its REST fallback makes no `GET pulls/{n}`
+  per open PR. Every row it sees is `UNKNOWN`; a steward decision needs
+  `PrCensus::Steward`.
 - **A nested connection on the list is refused outright, not slowly.** `gh pr
   list --json commits` expands to `commits` times each commit's `authors`, so a
   100-PR page requests over 1,000,000 possible nodes and GitHub answers
@@ -3737,6 +3757,10 @@ title, and a branch that had merged its base at the tip as "Merge
 remote-tracking branch …". When the base ref is unreachable the tip walk is the
 fallback, and it skips `Merge ` subjects. `pr.body.attribution` appends a
 closing line once (not if a commit body already carries it).
+`shipyard pr --body` reaches `create_pr` as `PrBody::Given`, which is sent as it
+is. Only `PrBody::Composed` gets the size note. Keep new automatic lines on the
+composed side: a caller that passes `--body` counts on its text being exact.
+
 `--body-append` (on `pr` and `ship`) reads the live body after the provenance
 hook and writes it back once with the text inserted before `<!-- whence `,
 through `pr_text::apply_body_append`; an `@file` is read at dispatch, before
@@ -7823,6 +7847,9 @@ daemon on the registering host checks open waits every 2 minutes, with no relay 
 and sends resume or blocker guidance through cmux. A wake that
 could not be sent is retried, and the repository's lead gets it when the session is
 gone. After its budget, 24 hours by default, a wait ends and the session is told so.
+When this host's `wait-registry-v2.json` cannot be read or written, no wait fires: the
+error is on the daemon's stderr, and in `wait-watch.json` next to it when that can be
+written. Every lead on the host is told after 10 minutes.
 
 # Merge-only approval carry
 

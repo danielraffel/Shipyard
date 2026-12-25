@@ -81,6 +81,13 @@ pub struct RepoState {
     base_changed_at: Option<DateTime<Utc>>,
 }
 
+impl RepoState {
+    /// When a pass last observed this base.
+    pub(super) fn observed_at(&self) -> Option<DateTime<Utc>> {
+        self.observed_at
+    }
+}
+
 /// A head that is out of the queue, and when it was last seen in it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct LeftQueue {
@@ -298,6 +305,16 @@ impl Pass<'_> {
             return;
         }
         let queue_since = *state.queue_since.get_or_insert(self.now);
+        if self.facts.base_sha.is_none() {
+            // An unreadable base does not show that it moved. Dropping the
+            // alarm here would send it again on the next pass.
+            for condition in conditions.values_mut().filter(|c| {
+                c.state == NO_MERGES && c.repo == self.repo && c.base == self.facts.base
+            }) {
+                condition.open = true;
+            }
+            return;
+        }
         let (Some(current_sha), Some(sha), Some(base_at), true) = (
             self.facts.base_sha.as_ref(),
             &state.base_sha,

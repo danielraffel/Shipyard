@@ -227,7 +227,17 @@ What keeps a wake from being lost or repeated:
 - **It is stored first.** The result is stored before anything is sent. A daemon
   restart, a crash or a failed send leaves it, and it is tried again after 2, 4,
   8, 16 and then every 30 minutes. A crash between a send and its record can
-  repeat the message once.
+  repeat the message once. A send that times out after cmux took the message looks
+  refused, so that message can arrive up to three times.
+- **A broken registry is reported.** When `wait-registry-v2.json` cannot be read or
+  written, nothing is sent. The daemon prints the error to its stderr when that
+  begins, and puts it in `<state_dir>/wait-watch.json` if that can still be written.
+  After 10 minutes every lead configured on the host is told once. One that breaks
+  again is told again, but not within an hour of the last alarm.
+- **An older relay stops the waits.** A relay from before `wait-registry-v2.json` that
+  still runs can send for waits it read earlier, and it no longer sees the registered
+  agents. The daemon sends nothing until it is stopped. `wait-for` and
+  `wait-watch.json` name its pid, and the leads are told after 10 minutes.
 - **A dead session goes to the lead at once,** and only cmux's own "Surface not
   found" from every socket means dead. A session that refuses three messages goes
   to the lead too. When the surface cannot be looked up (ssh is down, cmux is

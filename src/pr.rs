@@ -779,6 +779,15 @@ fn select_unique_head_match(
     }
 }
 
+/// The text a pull request opens with.
+#[derive(Clone, Copy, Debug)]
+pub enum PrBody<'a> {
+    /// Built from the commits; the size note is added.
+    Composed(&'a str),
+    /// Written by the caller; sent as it is.
+    Given(&'a str),
+}
+
 /// Create a PR and normalize its metadata through `gh pr view`.
 pub fn create_pr(
     config: &LoadedConfig,
@@ -787,7 +796,7 @@ pub fn create_pr(
     branch: &str,
     base: &str,
     title: &str,
-    body: &str,
+    body: PrBody<'_>,
 ) -> Result<PrInfo, PrError> {
     let comparison = SizeComparison::capture(cwd, base, "HEAD")?;
     let (policy, generated) = load_policy_at(config, cwd, &comparison.base_sha)?;
@@ -795,7 +804,10 @@ pub fn create_pr(
     // size having been measured against the trusted policy.
     let count = size::measure_at(cwd, &comparison, &policy, &generated)?;
     comparison.verify(cwd)?;
-    let body = format!("{body}{}", size::size_guidance(&count, &policy));
+    let body = match body {
+        PrBody::Composed(text) => format!("{text}{}", size::size_guidance(&count, &policy)),
+        PrBody::Given(text) => text.to_owned(),
+    };
     count.report();
     eprintln!("▸ PR size: {} changed lines", count.lines);
     let client = gh_client(config)?;
@@ -2072,7 +2084,7 @@ mod tests {
             "feature",
             "main",
             "title",
-            "body",
+            super::PrBody::Composed("body"),
         )
         .unwrap_err();
         assert!(error.to_string().contains("unverified-size"), "{error}");

@@ -54,11 +54,15 @@ pub struct Ledger {
     /// Alert rows saved before being copied to the append-only log.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_log: BTreeMap<String, Value>,
+    /// The same for the digest log.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_digests: BTreeMap<String, Value>,
 }
 
 impl Ledger {
     /// Record one pass's outcome for the alarm `key`. A repeating per-PR alert
-    /// that was tried waits for its next interval, delivered or not.
+    /// that was tried waits for its next interval, delivered or not, and is
+    /// logged again then.
     pub fn attempted(&mut self, key: &str, delivered: bool, now: DateTime<Utc>) {
         if let Some(item) = self.items.get_mut(key) {
             item.skipped = false;
@@ -97,13 +101,7 @@ impl Ledger {
     }
 
     pub fn queue_log(&mut self, alert: &Alert, delivered: bool) {
-        let receipt = serde_json::json!([
-            alert.key,
-            alert.state,
-            alert.first_seen.unwrap_or(alert.at),
-            delivered
-        ])
-        .to_string();
+        let receipt = serde_json::json!([alert.key, alert.state, alert.at, delivered]).to_string();
         let mut row = alert.log_record(delivered);
         row["receipt"] = Value::String(receipt.clone());
         self.pending_log.entry(receipt).or_insert(row);
@@ -265,7 +263,35 @@ fn landing_pass(
             &mut ledger.conditions,
         );
     }
+    forget_unserved_bases(ledger, &observed, now);
     observed
+}
+
+/// Forget the alarms of a base no pass has observed for a day while this pass
+/// observed its repository under another base: the steward no longer serves it,
+/// so nothing else would close them. A repository this pass did not observe may
+/// be unreadable, or belong to another invocation, so its alarms stay.
+fn forget_unserved_bases(
+    ledger: &mut Ledger,
+    observed: &std::collections::BTreeSet<(String, String)>,
+    now: DateTime<Utc>,
+) {
+    let readable = |repo: &str| observed.iter().any(|(seen, _)| seen == repo);
+    let recent = |seen: DateTime<Utc>| now - seen < Duration::hours(24);
+    let landing = &ledger.landing;
+    ledger.conditions.retain(|_, condition| {
+        !readable(&condition.repo)
+            || recent(
+                landing
+                    .get(&format!("{}:{}", condition.repo, condition.base))
+                    .and_then(landing::RepoState::observed_at)
+                    .unwrap_or(condition.last_seen),
+            )
+    });
+    ledger.landing.retain(|key, state| {
+        let repo = key.split_once(':').map_or(key.as_str(), |(repo, _)| repo);
+        !readable(repo) || state.observed_at().is_none_or(recent)
+    });
 }
 
 fn string(v: &Value, path: &str) -> Option<String> {
@@ -411,8 +437,12 @@ pub fn run_pass(
                 reason: reason.clone(),
                 next_action: next_action.clone(),
                 skipped: prior.is_some_and(|i| i.state == state && i.skipped),
-                raised_logged: prior.is_some_and(|i| i.state == state && i.raised_logged),
-                delivery_logged: prior.is_some_and(|i| i.state == state && i.delivery_logged),
+                // Only an alert that was not tried yet is already logged; the
+                // next repeat gets its own lines.
+                raised_logged: prior.is_some_and(|i| {
+                    i.state == state && i.last_alert_at.is_none() && i.raised_logged
+                }),
+                delivery_logged: false,
             };
             if prior.is_some_and(|i| i.state != state) {
                 moved.push(key.clone());

@@ -281,6 +281,7 @@ MARK = re.compile(r"<!--\s*fleet-alert key=(\S+) event=(open|close|overflow)"
 MAX_PAGES = 30
 REPO_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.][A-Za-z0-9_.-]*$")
 UNSAFE = re.compile(r"[^A-Za-z0-9._:/#@+=-]")
+DEPLOY = re.compile(r"^(\d{8}T\d{6}Z) fleet-deploy (?:INCIDENT )?unit=pass-runner (refused|installed) rev=([0-9a-f]{7,64})\b(.*)")
 INVARIANT = re.compile(r"^(\d{8}T\d{6}Z) (\S+) rc=.*? invariants=(\S+)")
 
 
@@ -444,6 +445,33 @@ def invariant_conditions(text: str, now: float) -> tuple[list[dict], set[str], l
     return out, ok, bad
 
 
+def deploy_conditions(text: str) -> tuple[list[dict], bool]:
+    """A pass-runner revision that fleet-deploy last refused to install (a failed
+    self-test or its time limit), from the tick's summary.log, and whether the
+    log says anything about it. The host stays on the old code meanwhile. The
+    revision is part of the key: one alert per revision, however often the
+    install is tried again, and one more when a revision is installed."""
+    last, tries = None, {}
+    for line in text.splitlines():
+        m = DEPLOY.match(line)
+        if m:
+            last = m
+            if m.group(2) == "refused":
+                tries.setdefault(m.group(3), m.group(1))
+    if last is None:
+        return [], False
+    if last.group(2) == "installed":
+        return [], True
+    rev = last.group(3)[:12]
+    # The thread is public and the line can hold a home path or a command, so only a fixed word leaves the host.
+    cause = re.match(r" (?:reason=(timeout)(?= |$)|(rc=\d{1,3})\b)", last.group(4))
+    cause = next(filter(None, cause.groups())) if cause else "other"
+    return [{"key": alert_key("deploy_refused", "pass-runner", rev), "source": "fleet_deploy",
+             "title": f"fleet-deploy cannot install pass-runner {rev}; this host runs older code",
+             "lines": [f"refused {last.group(1)}, cause: {cause}; details are in this host's summary.log",
+                       f"first refused {tries[last.group(3)]}; every steward tick may try again"]}], True
+
+
 def parse_marker(c: dict, bot_id: int) -> dict | None:
     """The marker of a comment the loop posted: marker and the bot's numeric id
     both match. Anyone else's lookalike is not ours."""
@@ -569,6 +597,8 @@ def gather(cfg: dict, a: argparse.Namespace, now: float,
         found, seen, bad = invariant_conditions(read_fresh(a.summary, now, tail=512 * 1024), now)
         conds, ok = conds + found, ok | seen
         errors += bad
+        found, told = deploy_conditions(read_fresh(a.summary, now, tail=8 * 1024 * 1024))
+        conds, ok = conds + found, ok | ({"fleet_deploy"} if told else set())
     except (OSError, RuntimeError) as exc:
         errors.append(f"invariants: {str(exc)[:100]}")
     return conds, ok, errors
