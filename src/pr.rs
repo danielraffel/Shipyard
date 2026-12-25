@@ -566,6 +566,8 @@ pub(crate) fn push_branch_unless_current(
 /// push, which a separate `ls-remote` would not. It sends nothing, so
 /// `--no-verify` leaves out a hook with nothing to judge; the real push never
 /// carries that flag. `-u` stays out because its dry-run note is translated.
+/// `check` makes the dry run fail when a submodule has a commit to send, where
+/// `on-demand` would start a push of its own there and still report "current".
 fn nothing_to_push(
     cwd: &Path,
     branch: &str,
@@ -574,6 +576,7 @@ fn nothing_to_push(
 ) -> bool {
     let output = push_command(cwd, branch, Some(expected_remote_head), environment)
         .args(["--dry-run", "--porcelain", "--no-verify"])
+        .arg("--recurse-submodules=check")
         .output();
     output.is_ok_and(|output| {
         output.status.success()
@@ -1884,6 +1887,61 @@ mod tests {
         assert!(refused.to_string().contains("mirror.git"), "{refused}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_submodule_commit_that_is_not_on_its_remote_is_still_sent() {
+        let branch = PushedBranch::new();
+        branch.bare("lib.git");
+        branch.git(&["config", "push.recurseSubmodules", "on-demand"]);
+        let lib = branch.path("repo/lib");
+        let in_lib = |args: &[&str]| branch.git(&[&["-C", lib.as_str()], args].concat());
+        let commit_lib = |message: &str| {
+            in_lib(&["commit", "-q", "--allow-empty", "-m", message]);
+            branch.git(&["add", "lib"]);
+            branch.commit(message);
+        };
+        // Git pushes the submodule's branch of the same name.
+        branch.git(&["init", "-q", "--initial-branch=feature/x", &lib]);
+        for (key, value) in [
+            ("user.email", "test@example.com"),
+            ("user.name", "Test"),
+            ("commit.gpgsign", "false"),
+        ] {
+            in_lib(&["config", key, value]);
+        }
+        in_lib(&["commit", "-q", "--allow-empty", "-m", "lib"]);
+        in_lib(&["remote", "add", "origin", &branch.path("lib.git")]);
+        in_lib(&["push", "-q", "-u", "origin", "feature/x"]);
+        std::fs::write(
+            branch.repo.join(".gitmodules"),
+            format!(
+                "[submodule \"lib\"]\n\tpath = lib\n\turl = {}\n",
+                branch.path("lib.git")
+            ),
+        )
+        .expect("gitmodules");
+        branch.git(&["add", ".gitmodules", "lib"]);
+        branch.commit("add lib");
+        assert_eq!(branch.push().expect("push"), PushOutcome::Pushed);
+        assert_eq!(branch.push().expect("push"), PushOutcome::AlreadyCurrent);
+
+        // The branch reaches the remote by its URL, without the submodule.
+        commit_lib("more");
+        branch.git(&[
+            "push",
+            "-q",
+            "--no-verify",
+            "--recurse-submodules=no",
+            &branch.path("origin.git"),
+            "feature/x",
+        ]);
+        assert_eq!(branch.push().expect("push"), PushOutcome::Pushed);
+        assert_eq!(
+            branch.remote_ref("lib.git", "refs/heads/feature/x"),
+            in_lib(&["rev-parse", "HEAD"])
+        );
+    }
+
     #[test]
     fn only_a_report_of_current_refs_means_nothing_to_push() {
         let current = "=\trefs/heads/x:refs/heads/x\t[up to date]";
@@ -1898,7 +1956,7 @@ mod tests {
             "To origin\n=\trefs/tags/x:refs/tags/x\t[up to date]\nDone\n".to_owned(),
             format!("To origin\n{current}\n*\trefs/tags/v1:refs/tags/v1\t[new tag]\nDone\n"),
             format!("To origin\n{current}\n!\trefs/heads/x:refs/heads/x\t[rejected]\nDone\n"),
-            format!("Pushing submodule 'lib'\nTo origin\n{current}\nDone\n"),
+            format!("a line git does not print today\nTo origin\n{current}\nDone\n"),
         ] {
             assert!(!reports_nothing_to_push(&report, "x"), "{report:?}");
         }

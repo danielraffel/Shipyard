@@ -538,9 +538,9 @@ authoritative even when an unrelated hosted check has a similar target name.
   Shipyard asks the remote with `git push --dry-run --porcelain`. When every ref
   that push would send is already there, it prints `origin/<branch> already has
   this head; nothing to push`, sets the upstream, and goes on. A failed or
-  unclear answer, a new commit, or a tag still to send leads to the ordinary
-  push. A run that carries a changed-surface receipt always pushes, because the
-  receipt is verified against the hook's result.
+  unclear answer, a new commit, or a tag or submodule commit still to send
+  leads to the ordinary push. A run that carries a changed-surface receipt
+  always pushes, because the receipt is verified against the hook's result.
 - **Per-file patch check:** after a successful branch push and before creating
   a new PR, `shipyard pr` compares the requested base with the pushed SHA using
   GitHub's file inventory. Missing patches for changed text files warn by
