@@ -102,6 +102,9 @@ pub(super) struct ShipCommandArgs {
     /// Skip the post-validation merge phase, which arms or enqueues
     /// (`--no-arm`, via [`super::cli::ArmRequest::leaves_unarmed`]).
     pub(super) leave_unarmed: bool,
+    /// The whole body of a pull request this command opens (`shipyard pr --body`).
+    /// `None` composes it from the branch's commits.
+    pub(super) body: Option<String>,
     /// Text (or `@file` contents) added to the pull request body once, after
     /// the attribution line and before the provenance block.
     pub(super) body_append: Option<String>,
@@ -412,6 +415,7 @@ pub(super) fn ship_command<W: Write>(
                 &branch,
                 &args.base,
                 &lane_policy,
+                args.body.as_deref(),
             )?;
             if let Some(approved) = guarded_head.as_deref() {
                 let live = crate::pr::get_pr_checkout_status(
@@ -1793,7 +1797,21 @@ fn create_current_branch_pr(
     branch: &str,
     base: &str,
     lane_policy: &LanePolicy,
+    body: Option<&str>,
 ) -> Result<PrInfo, CliFailure> {
+    let composed;
+    let body = if let Some(text) = body {
+        crate::pr::PrBody::Given(text)
+    } else {
+        composed = compose_pr_body_with_policy(
+            cwd,
+            branch,
+            base,
+            Some(lane_policy),
+            config.get_str(crate::pr_text::ATTRIBUTION_CONFIG_KEY),
+        );
+        crate::pr::PrBody::Composed(&composed)
+    };
     create_pr(
         config,
         cwd,
@@ -1801,13 +1819,7 @@ fn create_current_branch_pr(
         branch,
         base,
         &compose_pr_title(cwd, branch, base),
-        &compose_pr_body_with_policy(
-            cwd,
-            branch,
-            base,
-            Some(lane_policy),
-            config.get_str(crate::pr_text::ATTRIBUTION_CONFIG_KEY),
-        ),
+        body,
     )
     .map_err(|error| CliFailure::new(1, error.to_string()))
 }
