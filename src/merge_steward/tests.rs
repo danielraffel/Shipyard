@@ -496,6 +496,61 @@ fn only_a_cancellation_is_a_rerun_candidate_and_the_budget_is_one() {
 }
 
 #[test]
+fn a_run_cancelled_on_purpose_waits_and_masks_no_real_failure() {
+    let marker = |run_id: u64, word: &str| StewardCheck {
+        name: crate::deliberate_cancel::context(run_id),
+        source: StewardCheckSource::StatusContext,
+        description: Some(format!(
+            "{word} until=2026-12-25T10:00:00Z attempt=1 owner=lead: the release"
+        )),
+        ..check("marker", "COMPLETED", Some("SUCCESS"))
+    };
+    let decide = |pr: &StewardPullRequest, attempts: &BTreeMap<u64, u32>| {
+        classify_pr(pr, &queue_policy(), attempts)
+    };
+    let mut pr = green_pr();
+    pr.checks[0].conclusion = Some("CANCELLED".to_owned());
+    pr.checks.push(marker(10, "active"));
+    // Nor is it red once its one re-run is spent.
+    for attempts in [BTreeMap::new(), BTreeMap::from([(10, 1)])] {
+        assert!(matches!(
+            decide(&pr, &attempts),
+            StewardDecision::WaitingRequired { .. }
+        ));
+    }
+    // A lifted marker, or one of another run, changes nothing.
+    for other in [marker(10, "lifted"), marker(9, "active")] {
+        pr.checks[1] = other;
+        assert_eq!(
+            decide(&pr, &BTreeMap::new()),
+            StewardDecision::RerunTransient { run_ids: vec![10] }
+        );
+    }
+    // A run that failed for real is red, marked or not.
+    pr.checks[1] = marker(10, "active");
+    pr.checks[0].conclusion = Some("FAILURE".to_owned());
+    assert!(matches!(
+        decide(&pr, &BTreeMap::new()),
+        StewardDecision::RequiredFailed { .. }
+    ));
+    // So is another required check beside a cancelled one.
+    pr.checks[0].conclusion = Some("CANCELLED".to_owned());
+    pr.checks.push(StewardCheck {
+        run_id: Some(12),
+        ..check("lint", "COMPLETED", Some("FAILURE"))
+    });
+    let mut policy = queue_policy();
+    policy.required_checks.push(RequiredCheck {
+        context: "lint".to_owned(),
+        app_id: None,
+    });
+    assert!(matches!(
+        classify_pr(&pr, &policy, &BTreeMap::new()),
+        StewardDecision::RequiredFailed { contexts } if contexts == ["lint"]
+    ));
+}
+
+#[test]
 fn never_direct_merges_a_behind_private_pr() {
     let mut pr = green_pr();
     pr.merge_state = "BEHIND".to_owned();

@@ -314,6 +314,7 @@ pub(crate) fn state_for(
             | "provenance_blocked"
             | "direct_merge_refused"
             | "invalid_head"
+            | "deliberate_cancel"
     ) {
         return None;
     }

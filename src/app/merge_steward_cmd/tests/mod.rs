@@ -272,6 +272,8 @@ mod capacity;
 #[cfg(unix)]
 mod code_owner_wait;
 mod defect_fix_removals;
+#[cfg(unix)]
+mod deliberate_cancels;
 mod derived_drift;
 mod dwell;
 #[cfg(unix)]

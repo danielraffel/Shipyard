@@ -405,6 +405,24 @@ fn candidates_skip_unrequired_cancelled_opted_out_and_superseded() {
 }
 
 #[test]
+fn a_red_of_a_run_cancelled_on_purpose_is_no_candidate() {
+    let marker = |word: &str| StewardCheck {
+        name: crate::deliberate_cancel::context(10),
+        source: StewardCheckSource::StatusContext,
+        description: Some(format!(
+            "{word} until=2026-12-25T10:00:00Z attempt=1 owner=lead: the release"
+        )),
+        ..check("marker", "SUCCESS", 0, 1)
+    };
+    for (word, expected) in [("active", 0), ("lifted", 1)] {
+        let red = check("macos", "FAILURE", 10, 100);
+        let observation = observation(vec![pr(1, vec![red, marker(word)], &[])]);
+        let found = candidates(&observation, &census(&observation), "review-verdict", &[]);
+        assert_eq!(found.len(), expected, "{word}");
+    }
+}
+
+#[test]
 fn candidates_use_the_newest_attempt_of_a_check() {
     // The newer attempt passed: the older red is history, not a candidate.
     let observation = observation(vec![pr(

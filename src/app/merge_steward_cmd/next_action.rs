@@ -860,6 +860,7 @@ fn someone_elses_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
                  push."
             ),
         ),
+        "deliberate_cancel" => cancelled_on_purpose(detail),
         "transient_rerun" => NextAction::new(
             Actor::Steward,
             format!(
@@ -897,6 +898,17 @@ fn someone_elses_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
         ),
         _ => return reviewers_move(kind, facts).or_else(|| operators_move(kind, facts)),
     })
+}
+
+/// A required check whose run was cancelled on purpose (`crate::deliberate_cancel`).
+fn cancelled_on_purpose(detail: &str) -> NextAction {
+    NextAction::new(
+        Actor::Steward,
+        format!(
+            "Required check(s) were cancelled on purpose ({detail}). Nothing to do: the steward \
+             leaves them alone until whoever cancelled them ends it. Do not push or re-run."
+        ),
+    )
 }
 
 /// The review-wait tokens: the standing reviewer moves.
@@ -1556,6 +1568,7 @@ mod tests {
             "ready",
             "admitted",
             "transient_rerun",
+            "deliberate_cancel",
             "revalidating",
         ] {
             let next = next(token, Some("position 1"), true, "CLEAN");

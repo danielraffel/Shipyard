@@ -445,6 +445,14 @@ against the pull request endpoint first: plain issues are allowed, while a
 pull request alias remains guarded. A PATCH to `pulls/<number>` with stdin is
 still refused because its body cannot be inspected before `gh` receives it.
 
+## A run cancelled on purpose stays cancelled
+
+The steward re-runs a cancelled required check as an interruption, except when the
+head carries an active `shipyard/deliberate-cancel/<run id>` status written by the
+fleet App. Then it does not re-run that run, count it red or start a repair; the row
+reads `deliberate_cancel`, and the PR still cannot merge. A push ends it. Do not
+write that status by hand. See `docs/deliberate-cancel.md`.
+
 ## Structured holds lift themselves: `shipyard hold`
 
 Do not place a `shipyard:hold` by hand when you know what ends it. `shipyard

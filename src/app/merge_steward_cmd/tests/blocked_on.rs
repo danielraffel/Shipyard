@@ -350,6 +350,32 @@ fn a_queued_required_job_is_capacity_queued_and_not_blocked() {
 }
 
 #[test]
+fn a_run_cancelled_on_purpose_names_who_until_when_and_why() {
+    let mut pr = pr_with(
+        14,
+        &[],
+        "CLEAN",
+        &json!([{"__typename": "CheckRun", "name": "macos", "status": "COMPLETED",
+                "conclusion": "CANCELLED", "completedAt": "2026-12-25T04:12:00Z",
+                "detailsUrl": "https://github.com/owner/repo/actions/runs/100"}]),
+    );
+    pr.fact
+        .checks
+        .extend(crate::app::merge_steward_cmd::parse_rest_status(&json!({
+            "id": 1, "context": crate::deliberate_cancel::context(100), "state": "success",
+            "creator": {"login": crate::deliberate_cancel::WRITER, "id": 9},
+            "description": "active until=2026-12-25T10:00:00Z attempt=1 owner=lead: the release",
+        })));
+    let (blocked, _) = row(&pr, None, GateRead::Unread);
+    assert_eq!(blocked.blocked_on, "deliberate_cancel");
+    assert_eq!(blocked.since.as_deref(), Some("2026-12-25T04:12:00Z"));
+    assert_eq!(
+        blocked.blocked_detail.as_deref(),
+        Some("run 100 cancelled on purpose by lead until 2026-12-25T10:00:00Z: the release")
+    );
+}
+
+#[test]
 fn pending_and_failed_required_checks_are_told_apart_and_dated() {
     let pending = pr_with(
         12,

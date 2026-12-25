@@ -441,6 +441,7 @@ fn classify_token(facts: &RowFacts<'_>, policy: &StewardPolicy) -> (Stall, Since
             SinceHint::HeadPushed,
         ),
         StewardDecision::WaitingRequired { contexts } => red_while_pending(pr, policy, contexts)
+            .or_else(|| cancelled_on_purpose(pr, policy, contexts))
             .or_else(|| approval_context_only(facts, policy, contexts, false))
             .or_else(|| unstable_red_for_repair(facts, policy, contexts))
             .unwrap_or_else(|| waiting_required(pr, policy, contexts)),
@@ -504,6 +505,54 @@ fn red_while_pending(
             "red while {} still run(s); never admitted red",
             context_names(policy, pending)
         )),
+    ))
+}
+
+/// A required check whose run was cancelled on purpose: the head waits until
+/// the marker is lifted, whatever else still runs. The detail names each run,
+/// who cancelled it, until when and why.
+fn cancelled_on_purpose(
+    pr: &StewardPullRequest,
+    policy: &StewardPolicy,
+    contexts: &[String],
+) -> Option<(Stall, SinceHint)> {
+    let markers = crate::deliberate_cancel::markers(&pr.checks);
+    let waiting: Vec<_> = policy
+        .required_checks
+        .iter()
+        .filter(|required| contexts.contains(&required.label()))
+        .filter_map(|required| selected_required_check(&pr.checks, required))
+        .filter(|check| {
+            check
+                .conclusion
+                .as_deref()
+                .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("cancelled"))
+                && crate::deliberate_cancel::holds(&markers, check.run_id)
+        })
+        .collect();
+    let since = waiting
+        .iter()
+        .filter_map(|check| check.observed_at.clone())
+        .max();
+    let runs: std::collections::BTreeSet<u64> =
+        waiting.iter().filter_map(|check| check.run_id).collect();
+    if runs.is_empty() {
+        return None;
+    }
+    let detail = runs
+        .iter()
+        .filter_map(|run_id| Some((run_id, markers.get(run_id)?)))
+        .map(|(run_id, marker)| match marker {
+            Ok(marker) => marker.describe(*run_id),
+            Err(error) => format!("run {run_id}: {error}"),
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(dated(
+        "deliberate_cancel".to_owned(),
+        since,
+        "check_completed",
+        Some(detail),
     ))
 }
 

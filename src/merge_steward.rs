@@ -909,6 +909,8 @@ fn bucket_required_checks(
     let approval_pending = approval_status_pending(pr, policy);
     let approval_context = policy.approval_context.trim();
     let mut approval_waiting = Vec::new();
+    let deliberate = crate::deliberate_cancel::markers(&pr.checks);
+    let mut cancelled_on_purpose = Vec::new();
     for (context, check) in selected {
         let waits = check.is_none_or(|check| !check.status.eq_ignore_ascii_case("COMPLETED"));
         if waits {
@@ -930,6 +932,12 @@ fn bucket_required_checks(
         if matches!(conclusion.as_str(), "SUCCESS" | "NEUTRAL" | "SKIPPED") {
             continue;
         }
+        // Cancelled on purpose: neither red nor re-run until the marker is
+        // lifted, and never a pass.
+        if conclusion == "CANCELLED" && crate::deliberate_cancel::holds(&deliberate, check.run_id) {
+            cancelled_on_purpose.push(context);
+            continue;
+        }
         if is_transient_conclusion(&conclusion)
             && let Some(run_id) = check.run_id
             && transient_attempts.get(&run_id).copied().unwrap_or(0)
@@ -940,10 +948,11 @@ fn bucket_required_checks(
             failed.push(context);
         }
     }
-    // A reviewer-only wait must not mask a genuine terminal failure in another
-    // required check: the failure stays actionable for the author and recovery.
+    // Neither wait may mask a genuine terminal failure in another required
+    // check: the failure stays actionable for the author and recovery.
     if failed.is_empty() {
         waiting.extend(approval_waiting);
+        waiting.extend(cancelled_on_purpose);
     }
     (waiting, failed, transient_runs)
 }

@@ -80,6 +80,8 @@ pub mod deferred_tier;
 /// Durable identity for native auto-merge ships whose validation is delegated
 /// to the repository's required checks.
 pub mod delegated_validation;
+/// The per-run commit-status marker of a cancel made on purpose.
+pub mod deliberate_cancel;
 /// Typed dependency-channel policy and immutable consumer locks.
 pub mod dependency;
 /// Bounded CI failure diagnosis (`shipyard diagnose`): failing step, tests,
