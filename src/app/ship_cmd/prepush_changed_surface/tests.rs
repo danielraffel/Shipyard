@@ -518,3 +518,53 @@ fn an_opt_in_target_still_supplies_the_shadow_selector_policy() {
     );
     assert_eq!(unique_policy_target(&protected, &[]), None);
 }
+
+/// The branch is already on the remote, so only a run with a receipt has a
+/// reason to push: its receipt is verified against what the hook writes.
+#[cfg(unix)]
+#[test]
+fn a_run_with_a_receipt_pushes_even_when_the_remote_is_current() {
+    let temp = tempfile::tempdir().expect("temp");
+    let repo = temp.path().join("repo");
+    crate::app::ship_cmd::test_support::seed_repo_with_local_origin(
+        &repo,
+        &temp.path().join("remote.git"),
+    );
+    let git = |args: &[&str]| {
+        let output = crate::supervised::git_supervised()
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .expect("git");
+        assert!(output.status.success(), "{}: {output:?}", args.join(" "));
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    git(&["push", "-q", "origin", "feature/test"]);
+    let hooks = temp.path().join("hooks");
+    let log = temp.path().join("hook.log");
+    fs::create_dir(&hooks).expect("hooks");
+    crate::test_support::write_executable_script(
+        &hooks.join("pre-push"),
+        &format!("#!/bin/sh\necho run >> '{}'\n", log.display()),
+    );
+    git(&["config", "core.hooksPath", &hooks.display().to_string()]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let config = loaded_config(&temp.path().join("global"), toml::Table::new());
+    let push = |receipt: Option<&mut ProspectivePush>| {
+        crate::app::ship_cmd::push_pr_branch(
+            &config,
+            &repo,
+            "feature/test",
+            &head,
+            receipt,
+            Vec::new(),
+        )
+        .expect("push");
+        fs::read_to_string(&log).map_or(0, |log| log.lines().count())
+    };
+
+    assert_eq!(push(None), 0);
+    let mut receipt = prospective(&temp.path().join("state"));
+    assert_eq!(push(Some(&mut receipt)), 1);
+    assert!(receipt.supervised_push_succeeded);
+}

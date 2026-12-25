@@ -532,27 +532,122 @@ pub(crate) fn push_branch_with_expected_head(
     push_branch_internal(cwd, branch, Some(expected_remote_head), environment)
 }
 
+/// What [`push_branch_unless_current`] did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PushOutcome {
+    Pushed,
+    AlreadyCurrent,
+}
+
+/// Push like [`push_branch_with_expected_head`], unless the remote already
+/// holds everything that push would send. Git runs `pre-push` even for a push
+/// with no ref to update, so repeating one repeats the repository's hook over
+/// a head it already let through.
+///
+/// Anything short of a clear "nothing to send" ends in the ordinary push.
+pub(crate) fn push_branch_unless_current(
+    cwd: &Path,
+    branch: &str,
+    expected_remote_head: &str,
+    environment: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<PushOutcome, PrError> {
+    let environment: Vec<_> = environment.into_iter().collect();
+    if nothing_to_push(cwd, branch, expected_remote_head, &environment)
+        && record_upstream(cwd, branch, &environment)
+    {
+        return Ok(PushOutcome::AlreadyCurrent);
+    }
+    push_branch_internal(cwd, branch, Some(expected_remote_head), environment)?;
+    Ok(PushOutcome::Pushed)
+}
+
+/// Ask git what the push would send, against the remote as it is now. The dry
+/// run reads the same push URLs, credentials and `push.*` settings as the real
+/// push, which a separate `ls-remote` would not. It sends nothing, so
+/// `--no-verify` leaves out a hook with nothing to judge; the real push never
+/// carries that flag. `-u` stays out because its dry-run note is translated.
+fn nothing_to_push(
+    cwd: &Path,
+    branch: &str,
+    expected_remote_head: &str,
+    environment: &[(OsString, OsString)],
+) -> bool {
+    let output = push_command(cwd, branch, Some(expected_remote_head), environment)
+        .args(["--dry-run", "--porcelain", "--no-verify"])
+        .output();
+    output.is_ok_and(|output| {
+        output.status.success()
+            && reports_nothing_to_push(&String::from_utf8_lossy(&output.stdout), branch)
+    })
+}
+
+/// Read `git push --porcelain`: a `=` line is a ref the remote already holds.
+/// Any other ref line, and any line this does not know, means "push".
+fn reports_nothing_to_push(report: &str, branch: &str) -> bool {
+    let current = format!("=\trefs/heads/{branch}:refs/heads/{branch}\t");
+    report.lines().any(|line| line.starts_with(&current))
+        && report
+            .lines()
+            .all(|line| line.starts_with("=\t") || line.starts_with("To ") || line == "Done")
+}
+
+/// Leave the checkout as `git push -u` would: the branch tracks `origin`, and
+/// its remote-tracking ref names the pushed head.
+fn record_upstream(cwd: &Path, branch: &str, environment: &[(OsString, OsString)]) -> bool {
+    let local = format!("refs/heads/{branch}");
+    let tracking = format!("refs/remotes/origin/{branch}");
+    let git = |args: &[&str]| {
+        crate::supervised::git_push_supervised(cwd)
+            .envs(environment.iter().map(|(key, value)| (key, value)))
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| output.stdout)
+    };
+    if git(&["rev-parse", "--verify", "--quiet", &tracking])
+        != git(&["rev-parse", "--verify", "--quiet", &local])
+    {
+        // Updates the tracking ref when the configured refspec covers it.
+        let _ = git(&["fetch", "--quiet", "--no-tags", "origin", &local]);
+    }
+    git(&["config", &format!("branch.{branch}.remote"), "origin"]).is_some()
+        && git(&["config", &format!("branch.{branch}.merge"), &local]).is_some()
+}
+
+fn push_command(
+    cwd: &Path,
+    branch: &str,
+    expected_remote_head: Option<&str>,
+    environment: &[(OsString, OsString)],
+) -> std::process::Command {
+    // Supervised git push — sets SHIPYARD_PR_RUNNING=1 so downstream
+    // pre-push hooks know this push originated from `shipyard pr`.
+    let mut command = crate::supervised::git_push_supervised(cwd);
+    command
+        .envs(environment.iter().map(|(key, value)| (key, value)))
+        .args(["push", "origin", branch]);
+    if let Some(expected) = expected_remote_head {
+        command.arg(format!("--force-with-lease=refs/heads/{branch}:{expected}"));
+    }
+    command.current_dir(cwd);
+    command
+}
+
 fn push_branch_internal(
     cwd: &Path,
     branch: &str,
     expected_remote_head: Option<&str>,
     environment: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Result<(), PrError> {
-    // Supervised git push — sets SHIPYARD_PR_RUNNING=1 so downstream
-    // pre-push hooks know this push originated from `shipyard pr`.
     let environment: Vec<_> = environment.into_iter().collect();
     let child_writer_path = environment.iter().find_map(|(key, value)| {
         (key == crate::writer_domain_lease::CHILD_WRITER_PATH_ENV)
             .then(|| std::path::PathBuf::from(value))
     });
-    let mut command = crate::supervised::git_push_supervised(cwd);
-    command
-        .envs(environment)
-        .args(["push", "-u", "origin", branch]);
-    if let Some(expected) = expected_remote_head {
-        command.arg(format!("--force-with-lease=refs/heads/{branch}:{expected}"));
-    }
-    command.current_dir(cwd);
+    let mut command = push_command(cwd, branch, expected_remote_head, &environment);
+    command.arg("-u");
     let mut command = if let Some(path) = child_writer_path {
         crate::writer_domain_lease::guarded_child_command(&command, &path)
             .map_err(|error| PrError::new(format!("git push guardian failed to start: {error}")))?
@@ -1437,10 +1532,11 @@ fn nested_string_field(value: &Value, path: &[&str]) -> Result<String, PrError> 
 #[cfg(test)]
 mod tests {
     use super::{
-        PrInfo, PrSizePolicy, excluded_size_path, is_graphql_pr_create_integration_blocked,
-        is_graphql_rate_limited, is_integration_blocked, parse_github_remote_slug,
-        parse_pr_checkout_info, parse_pr_checkout_rest_info, parse_pr_info, parse_pr_list,
-        parse_pr_rest_info, parse_pr_rest_list, push_branch_with_expected_head,
+        PrInfo, PrSizePolicy, PushOutcome, excluded_size_path,
+        is_graphql_pr_create_integration_blocked, is_graphql_rate_limited, is_integration_blocked,
+        parse_github_remote_slug, parse_pr_checkout_info, parse_pr_checkout_rest_info,
+        parse_pr_info, parse_pr_list, parse_pr_rest_info, parse_pr_rest_list,
+        push_branch_unless_current, push_branch_with_expected_head, reports_nothing_to_push,
         scoped_push_environment, select_unique_head_match, selector_pr_number, shell_single_quote,
         size_decision, url_encode,
     };
@@ -1587,6 +1683,225 @@ mod tests {
                 || duplicate.to_string().contains("rejected"),
             "{duplicate}"
         );
+    }
+
+    /// A checkout on `feature/x` whose `pre-push` hook counts its runs in
+    /// `hook.log`, with the branch already on a bare `origin`.
+    #[cfg(unix)]
+    struct PushedBranch {
+        temp: tempfile::TempDir,
+        repo: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl PushedBranch {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let this = Self {
+                repo: temp.path().join("repo"),
+                temp,
+            };
+            std::fs::create_dir(&this.repo).expect("repo");
+            this.bare("origin.git");
+            this.git(&["init", "-q", "--initial-branch=feature/x"]);
+            this.git(&["config", "user.email", "test@example.com"]);
+            this.git(&["config", "user.name", "Test"]);
+            this.git(&["config", "commit.gpgsign", "false"]);
+            this.git(&["config", "tag.gpgsign", "false"]);
+            this.commit("base");
+            this.git(&["remote", "add", "origin", &this.path("origin.git")]);
+            this.git(&["push", "-q", "origin", "feature/x"]);
+            this.git(&["config", "core.hooksPath", &this.path("hooks")]);
+            std::fs::create_dir(this.temp.path().join("hooks")).expect("hooks");
+            crate::test_support::write_executable_script(
+                &this.temp.path().join("hooks/pre-push"),
+                &format!("#!/bin/sh\necho run >> '{}'\n", this.path("hook.log")),
+            );
+            this
+        }
+
+        fn path(&self, name: &str) -> String {
+            self.temp.path().join(name).display().to_string()
+        }
+
+        fn bare(&self, name: &str) {
+            self.git(&["init", "--bare", "-q", &self.path(name)]);
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(&self.repo)
+                .output()
+                .expect("git");
+            assert!(output.status.success(), "{}: {output:?}", args.join(" "));
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        }
+
+        fn commit(&self, message: &str) {
+            self.git(&["commit", "-q", "--allow-empty", "-m", message]);
+        }
+
+        fn remote_ref(&self, remote: &str, name: &str) -> String {
+            let line = self.git(&["ls-remote", &self.path(remote), name]);
+            line.split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        }
+
+        fn hook_runs(&self) -> usize {
+            std::fs::read_to_string(self.temp.path().join("hook.log"))
+                .map_or(0, |log| log.lines().count())
+        }
+
+        /// Push with the lease `ship` would take: the remote head it reads
+        /// before its local checks.
+        fn push(&self) -> Result<PushOutcome, super::PrError> {
+            let lease = self.remote_ref("origin.git", "refs/heads/feature/x");
+            push_branch_unless_current(&self.repo, "feature/x", &lease, std::iter::empty())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_branch_already_on_the_remote_is_not_pushed_again() {
+        let branch = PushedBranch::new();
+        assert_eq!(branch.push().expect("push"), PushOutcome::AlreadyCurrent);
+        assert_eq!(branch.hook_runs(), 0);
+        assert_eq!(
+            branch.git(&["rev-parse", "--abbrev-ref", "feature/x@{upstream}"]),
+            "origin/feature/x"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_skipped_push_still_refreshes_the_tracking_ref() {
+        let branch = PushedBranch::new();
+        branch.git(&["update-ref", "-d", "refs/remotes/origin/feature/x"]);
+        assert_eq!(branch.push().expect("push"), PushOutcome::AlreadyCurrent);
+        assert_eq!(
+            branch.git(&["rev-parse", "refs/remotes/origin/feature/x"]),
+            branch.git(&["rev-parse", "HEAD"])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_commit_is_pushed_through_the_hook() {
+        let branch = PushedBranch::new();
+        branch.commit("more");
+        assert_eq!(branch.push().expect("push"), PushOutcome::Pushed);
+        assert_eq!(branch.hook_runs(), 1);
+        assert_eq!(
+            branch.remote_ref("origin.git", "refs/heads/feature/x"),
+            branch.git(&["rev-parse", "HEAD"])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_remote_is_read_when_pushing_not_when_the_lease_was_taken() {
+        let branch = PushedBranch::new();
+        let lease = branch.git(&["rev-parse", "HEAD"]);
+        // Another writer moves the branch on; the stale lease and tracking ref
+        // still name this checkout's head.
+        branch.git(&["checkout", "-q", "--detach"]);
+        branch.commit("other");
+        let other = branch.git(&["rev-parse", "HEAD"]);
+        branch.git(&[
+            "push",
+            "-q",
+            "--no-verify",
+            &branch.path("origin.git"),
+            "HEAD:refs/heads/feature/x",
+        ]);
+        branch.git(&["checkout", "-q", "feature/x"]);
+        let refused =
+            push_branch_unless_current(&branch.repo, "feature/x", &lease, std::iter::empty())
+                .expect_err("a moved branch must be refused, not taken for current");
+        assert!(refused.to_string().contains("git push failed"), "{refused}");
+        assert_eq!(
+            branch.remote_ref("origin.git", "refs/heads/feature/x"),
+            other
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_remote_read_falls_back_to_the_ordinary_push() {
+        let branch = PushedBranch::new();
+        let head = branch.git(&["rev-parse", "HEAD"]);
+        // The first connection drops, every later one works.
+        let ssh = branch.temp.path().join("ssh");
+        crate::test_support::write_executable_script(
+            &ssh,
+            &format!(
+                "#!/bin/sh\nif [ ! -e '{0}' ]; then : > '{0}'; exit 255; fi\nexec git receive-pack '{1}'\n",
+                branch.path("dropped"),
+                branch.path("origin.git"),
+            ),
+        );
+        branch.git(&["config", "core.sshCommand", &branch.path("ssh")]);
+        branch.git(&["remote", "set-url", "origin", "git@example.com:o/r.git"]);
+        let outcome =
+            push_branch_unless_current(&branch.repo, "feature/x", &head, std::iter::empty())
+                .expect("push");
+        assert_eq!(outcome, PushOutcome::Pushed);
+        assert!(branch.temp.path().join("dropped").exists());
+        assert_eq!(branch.hook_runs(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_push_with_a_tag_to_send_is_not_skipped() {
+        let branch = PushedBranch::new();
+        branch.git(&["config", "push.followTags", "true"]);
+        branch.git(&["tag", "-a", "v1", "-m", "v1"]);
+        assert_eq!(branch.push().expect("push"), PushOutcome::Pushed);
+        assert!(!branch.remote_ref("origin.git", "refs/tags/v1").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_push_url_that_lacks_the_head_still_gets_it() {
+        let branch = PushedBranch::new();
+        branch.bare("mirror.git");
+        for name in ["origin.git", "mirror.git"] {
+            branch.git(&[
+                "remote",
+                "set-url",
+                "--push",
+                "--add",
+                "origin",
+                &branch.path(name),
+            ]);
+        }
+        // The mirror lacks the branch, so the lease on origin's head cannot
+        // hold there: the push is tried and says so.
+        let refused = branch.push().expect_err("the mirror refuses the lease");
+        assert!(refused.to_string().contains("mirror.git"), "{refused}");
+    }
+
+    #[test]
+    fn only_a_report_of_current_refs_means_nothing_to_push() {
+        let current = "=\trefs/heads/x:refs/heads/x\t[up to date]";
+        assert!(reports_nothing_to_push(
+            &format!("To origin\n{current}\nDone\n"),
+            "x"
+        ));
+        for report in [
+            String::new(),
+            "Done\n".to_owned(),
+            "To origin\n=\trefs/heads/xy:refs/heads/xy\t[up to date]\nDone\n".to_owned(),
+            "To origin\n=\trefs/tags/x:refs/tags/x\t[up to date]\nDone\n".to_owned(),
+            format!("To origin\n{current}\n*\trefs/tags/v1:refs/tags/v1\t[new tag]\nDone\n"),
+            format!("To origin\n{current}\n!\trefs/heads/x:refs/heads/x\t[rejected]\nDone\n"),
+            format!("Pushing submodule 'lib'\nTo origin\n{current}\nDone\n"),
+        ] {
+            assert!(!reports_nothing_to_push(&report, "x"), "{report:?}");
+        }
     }
 
     #[test]
