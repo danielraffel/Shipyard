@@ -771,6 +771,7 @@ pub(super) fn apply_repo_plan_with_review(
         } else if args.arm_unqueued {
             super::native_arm::apply_native_arm_backstop_under(
                 actions,
+                mutation_control.map(|control| control.state_dir.as_path()),
                 observation,
                 // A head a defect-fix removal blocks is never offered to the
                 // backstop: a pull request with no row is no candidate.

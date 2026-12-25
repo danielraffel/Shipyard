@@ -2509,6 +2509,7 @@ pub(super) mod ready_event;
 mod red_base_ejections;
 mod red_everywhere;
 mod render;
+mod replay_cache;
 mod resume_record;
 mod review_quarantine;
 mod scheduling_loop;

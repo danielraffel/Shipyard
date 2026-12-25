@@ -571,13 +571,25 @@ fn enqueue_pull_request_with_recovery(
         admission,
         super::base_poison::Admission::FastTrack { jump: true }
     );
-    let (mutation, error) = enqueue_admitted_pull_request(
-        context,
-        pr,
-        policy,
-        ledger,
-        recover_hosted_setup_eviction_priority,
-        fast_track_jump,
+    let cache = match super::replay_cache::ReplayCache::new(
+        &context.mutation_control.state_dir,
+        &context.observation.repo,
+    ) {
+        Ok(cache) => cache,
+        Err(error) => return (None, Some(error)),
+    };
+    let (mutation, error) = cache.ask_with_repair(
+        || {
+            enqueue_admitted_pull_request(
+                context,
+                pr,
+                policy,
+                ledger,
+                recover_hosted_setup_eviction_priority,
+                fast_track_jump,
+            )
+        },
+        |(_, error)| error.as_mut(),
     );
     // The solo pull request: read the queue again now that it is in, and
     // take its own entry back out when anything landed ahead of it.
@@ -971,6 +983,7 @@ fn enqueue_unstacked_pull_request(
     }
     let base_check = super::base_mergeability::read(
         context.actions,
+        Some(&context.mutation_control.state_dir),
         &context.observation.repo,
         &context.observation.base,
         &pr,

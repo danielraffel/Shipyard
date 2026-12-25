@@ -203,6 +203,7 @@ pub(super) fn apply_native_arm_backstop<A: ArmAuthority>(
 ) -> (NativeArmRepoStatus, bool) {
     apply_native_arm_backstop_under(
         actions,
+        None,
         observation,
         pr_reports,
         opt_out_label,
@@ -219,6 +220,7 @@ pub(super) fn apply_native_arm_backstop<A: ArmAuthority>(
 /// queued is landing and is left alone.
 pub(super) fn apply_native_arm_backstop_under<A: ArmAuthority>(
     actions: &GitHubActions,
+    state_dir: Option<&std::path::Path>,
     observation: &RepoObservation,
     pr_reports: &[PrReport],
     opt_out_label: &str,
@@ -299,15 +301,24 @@ pub(super) fn apply_native_arm_backstop_under<A: ArmAuthority>(
             results.push(held_by_uncertainty(pr));
             continue;
         }
-        let result = consider_candidate(
-            actions,
-            &observation.repo,
-            &observation.base,
-            pr,
-            apply,
-            &mut carried,
-            autonomy,
-        );
+        let mut consider = || {
+            consider_candidate(
+                actions,
+                state_dir,
+                &observation.repo,
+                &observation.base,
+                pr,
+                apply,
+                &mut carried,
+                autonomy,
+            )
+        };
+        let result = match state_dir
+            .and_then(|dir| super::replay_cache::ReplayCache::new(dir, &observation.repo).ok())
+        {
+            Some(cache) => cache.ask_with_repair(consider, |result| result.error.as_mut()),
+            None => consider(),
+        };
         unhealthy |= result.error.is_some();
         results.push(result);
     }
@@ -431,6 +442,7 @@ fn required_green_despite_blocked(
 #[allow(clippy::too_many_lines)] // One candidate, in order; each check is a call.
 fn consider_candidate(
     actions: &GitHubActions,
+    state_dir: Option<&std::path::Path>,
     repo: &str,
     base: &str,
     pr: &ObservedPr,
@@ -532,7 +544,7 @@ fn consider_candidate(
     };
     let verdict = if verdict == ArmVerdict::Arm {
         use super::base_mergeability::BaseMergeability;
-        match super::base_mergeability::read(actions, repo, base, pr) {
+        match super::base_mergeability::read(actions, state_dir, repo, base, pr) {
             Ok(BaseMergeability::Clean) => ArmVerdict::Arm,
             Ok(check) => ArmVerdict::Skip(match check.detail() {
                 Some(detail) => ArmSkip::QueuedConflict { detail },
