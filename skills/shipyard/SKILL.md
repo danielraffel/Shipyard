@@ -868,6 +868,13 @@ daemon.log reaches 64 MiB (it rotates at the next start). The webhook secret is
 written to a fresh 0600 file and renamed into place; `daemon.sock` is 0600, and
 a connection that has not subscribed is closed after 10s without a request.
 
+A signed delivery only wakes work; it never decides anything
+(`src/webhook_intake.rs`). It is dropped when it names a repository the daemon
+does not watch (HTTP 202 `repository not watched`, logged like a refusal; an
+empty watch list drops everything) or when its delivery ID or its exact body
+was seen before. GitHub does not sign the ID, so never dedupe on the ID alone.
+Keep new webhook consumers wake-only: read GitHub before changing state.
+
 ## A config PATCH replaces; it does not merge
 
 `PATCH /repos/{owner}/{repo}/hooks/{id}` replaces the whole `config` object.
@@ -1865,7 +1872,8 @@ and expect a non-empty plan.
 ## Stale ship-state records: `discard --repo` and `prune`
 
 The daemon archives a record when its PR's `pull_request.closed` webhook
-arrives, but only on a host whose daemon receives webhooks for that
+arrives and a fresh GitHub read confirms the PR is merged or closed (an open or
+unreadable PR, or a record whose head changed meanwhile, is kept), but only on a host whose daemon receives webhooks for that
 repository, so other hosts accumulate merged records. `shipyard ship-state
 prune` (dry run; `--apply` to archive) asks GitHub about every active record,
 follows a renamed repository (danielraffel/pulp is Generous-Corp/pulp now),
