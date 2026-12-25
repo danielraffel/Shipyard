@@ -407,8 +407,10 @@ migration = root / "pass-runner.migrated"
 revision = root / "pass-runner.rev"
 installer = ["bash", "scripts/install-pass-runner.sh"]
 pass_runner_timeout_error = None
+# Bound on one installer command. The installer runs every pass-runner self-test. On a
+# host at load 40 a limit of 900 s killed it; the same install then passed in 28 minutes (2026-12-25).
 try:
-    pass_runner_timeout = float(os.environ.get("FLEET_DEPLOY_PASS_RUNNER_TIMEOUT_S", "900"))
+    pass_runner_timeout = float(os.environ.get("FLEET_DEPLOY_PASS_RUNNER_TIMEOUT_S", "3600"))
 except ValueError:
     pass_runner_timeout = None
     pass_runner_timeout_error = "invalid FLEET_DEPLOY_PASS_RUNNER_TIMEOUT_S"
