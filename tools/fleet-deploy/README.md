@@ -107,6 +107,7 @@ file, and logs `reason=--force-overwrite` with both hashes.
 | `FLEET_DEPLOY_INTERVAL_S` | `600` |
 | `FLEET_DEPLOY_ROOT` | `~/.local/share/shipyard-steward/deploy` |
 | `FLEET_DEPLOY_KEEP_BACKUPS` | `5` |
+| `FLEET_DEPLOY_PASS_RUNNER_TIMEOUT_S` | `3600` (bound on each installer command; its self-tests take up to half an hour on a loaded host) |
 | `FLEET_PASS_LIVE` | `~/.local/share/shipyard-steward/pass-runner` |
 | `FLEET_DEPLOY_FLEET_LOOP` | `on`; `off` disables the fleet-loop unit |
 | `FLEET_DEPLOY_FLEET_LOOP_TIMEOUT_S` | `2400` (bound on the installer, which waits up to 30 min for a pre-queue worker) |
