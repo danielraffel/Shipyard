@@ -278,12 +278,15 @@ against a fresh queue read before admission. A conflict reports the blocking
 PR and paths, and the next steward pass reevaluates the candidate. A
 `deferred_queued_conflict:#N` row says to wait: do not push or merge the base
 while #N is queued. `deferred_base_conflict` says to merge the base once. The replay
-uses a temporary bare repository. An empty queue uses GitHub's proposed merge
+uses one bare clone per repository, `<state dir>/merge-replay/<owner>/<repo>.git`.
+A damaged clone replaces itself. An empty queue uses GitHub's proposed merge
 commit when its parents match the current base and candidate head. GitHub can
 leave that commit on an older base for hours after the base moves; the
 steward then replays the candidate against the live base itself. A replay
 that cannot run keeps the PR at `waiting_base_mergeability`, never admitted on
-the stale answer.
+the stale answer. Its error, `merge replay gave no answer:`, names for each
+attempt the git step, its time and git's own words. A timeout at `Receiving
+objects` points to the network, one at `Resolving deltas` to a host short of CPU.
 
 The steward checks the native-arm backstop before probing lead routes. It
 handles at most five pending pages per repository per pass, giving pages
