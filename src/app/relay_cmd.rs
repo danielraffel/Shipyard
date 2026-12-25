@@ -253,7 +253,8 @@ pub(super) fn relay_command<W: Write>(
             ),
         )
     })?;
-    let _lock = crate::file_lock::LockedFile::new(lock);
+    let lock = crate::file_lock::LockedFile::new(lock);
+    crate::relay::waits::old_relay::stamp(&lock).map_err(io_failure)?;
     let runner = ProcessRunner {
         timeout: CMUX_TIMEOUT,
     };

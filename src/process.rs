@@ -20,7 +20,12 @@ pub(crate) const DEADLINE_TEARDOWN_BUDGET: Duration = Duration::from_millis(500)
 #[derive(Debug)]
 pub(crate) enum BoundedOutputError {
     /// The deadline elapsed. `launched` records whether the child was spawned.
-    TimedOut { label: String, launched: bool },
+    /// `stderr` is what the child had written by then.
+    TimedOut {
+        label: String,
+        launched: bool,
+        stderr: Vec<u8>,
+    },
     /// The command could not be spawned, waited, or captured.
     Unreadable {
         label: String,
@@ -85,6 +90,7 @@ fn run_output_with_optional_input_until(
         return Err(BoundedOutputError::TimedOut {
             label,
             launched: false,
+            stderr: Vec::new(),
         });
     }
     let mut stdout = tempfile::tempfile().map_err(|source| BoundedOutputError::Unreadable {
@@ -142,6 +148,7 @@ fn run_output_with_optional_input_until(
         return Err(BoundedOutputError::TimedOut {
             label,
             launched: false,
+            stderr: Vec::new(),
         });
     }
     let mut tree =
@@ -187,9 +194,12 @@ fn run_output_with_optional_input_until(
             }
             Ok(None) => {
                 tree.terminate_until(deadline);
+                let stderr =
+                    read_bounded_capture(&mut stderr, &label, "stderr").unwrap_or_default();
                 return Err(BoundedOutputError::TimedOut {
                     label,
                     launched: true,
+                    stderr,
                 });
             }
             Err(source) => {

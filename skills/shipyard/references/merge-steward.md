@@ -260,6 +260,11 @@ writes `invariants=ok|FAIL:<id>,...|off` on each repository's summary line and
 `fleet invariants=...` once per tick, and `SHIPYARD_STEWARD_INVARIANTS=0` turns
 both off.
 
+`scripts/install_steward_tick_agent.py` installs the launchd agent that runs the
+tick (a dry run unless `--install` is given). The agent must keep `ProcessType`
+`Interactive`: launchd runs a job without it at CPU priority 20, below the
+builds on the host, and git steps then hit their time limits.
+
 ## What a pass costs GitHub (`api_calls`)
 
 Every repository in a `runner steward --json` report carries `api_calls`:

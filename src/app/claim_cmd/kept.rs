@@ -154,6 +154,14 @@ impl Git for RealGit<'_> {
         )
         .map(drop)
     }
+
+    fn remote_head(&self, scratch: &Path, branch: &str) -> Result<String, String> {
+        let listed = git_until(
+            git_here(scratch).args(["ls-remote", "origin", &format!("refs/heads/{branch}")]),
+            "git ls-remote",
+        )?;
+        Ok(listed.split('\t').next().unwrap_or_default().to_owned())
+    }
 }
 
 fn check_bundle(record: &Record, bundle: &Path) -> Result<(), String> {

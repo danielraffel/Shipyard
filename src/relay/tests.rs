@@ -3343,6 +3343,7 @@ impl WaitHost {
             runner,
             now: at(minute),
             gh: &gh,
+            elapsed: &|| std::time::Duration::ZERO,
         })
     }
 
@@ -3567,6 +3568,156 @@ fn a_session_that_stays_out_of_reach_goes_to_the_lead_once() {
     assert!(host.open().is_empty());
 }
 
+/// A full disk or a damaged file: nothing can be stored, so nothing is sent,
+/// and the lead hears of it once.
+#[cfg(unix)]
+#[test]
+fn a_registry_that_stays_broken_is_reported_without_writing_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let host = WaitHost::new(FakeCmux::with(&[
+        ("m3", "", "surface:1"),
+        ("m3", "", "surface:2"),
+    ]))
+    .with_lead();
+    host.pass(0);
+    host.merge();
+    let dir = host.temp.path().to_owned();
+    let registry = dir.join(super::waits::registry_file::FILE);
+    let good = std::fs::read(&registry).expect("read");
+    let mode = |mode| {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).expect("mode");
+    };
+    let broken = |minute: i64| {
+        let report = host.pass(minute);
+        let named = report.errors.iter().any(|e| e.contains("wait registry: "));
+        assert!(named, "{:?}", report.errors);
+    };
+    mode(0o555);
+    for minute in [2, 8, 12] {
+        broken(minute);
+        assert!(host.texts().is_empty(), "{:?}", host.texts());
+    }
+    for minute in [14, 16, 60] {
+        broken(minute);
+    }
+    mode(0o755);
+    assert!(host.to("surface:1").is_empty());
+    let told = host.to("surface:2");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("cannot use the wait registry on m3"),
+        "{told:?}"
+    );
+    // It works again: the wake goes out.
+    assert!(host.pass(62).errors.is_empty());
+    assert_eq!(host.to("surface:1").len(), 1);
+    // Damaged this time: another episode.
+    std::fs::write(&registry, &good[..good.len() / 2]).expect("write");
+    for minute in [64, 70, 76, 78] {
+        broken(minute);
+    }
+    assert_eq!(host.to("surface:2").len(), 2);
+}
+
+/// A lead whose cmux takes the message and times out: it may have arrived.
+#[test]
+fn a_lead_that_refuses_the_registry_alarm_gets_it_three_times() {
+    let mut host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:2")])).with_lead();
+    host.cmux.refuse_send = true;
+    std::fs::write(
+        host.temp.path().join(super::waits::registry_file::FILE),
+        "{",
+    )
+    .expect("write");
+    let mut sent = Vec::new();
+    for minute in (0..120).step_by(2) {
+        let before = host.texts().len();
+        host.pass(minute);
+        if host.texts().len() > before {
+            sent.push(minute);
+        }
+    }
+    assert_eq!(sent, [12, 14, 18]);
+    // One that cannot be looked up got nothing, so it is told in the end.
+    std::fs::write(
+        host.temp.path().join(super::waits::registry_file::FILE),
+        good_registry(),
+    )
+    .expect("write");
+    host.pass(120);
+    std::fs::write(
+        host.temp.path().join(super::waits::registry_file::FILE),
+        "{",
+    )
+    .expect("write");
+    for minute in (122..240).step_by(2) {
+        host.pass_with(minute, &NoAnswer);
+    }
+    host.cmux.refuse_send = false;
+    for minute in (240..300).step_by(2) {
+        host.pass(minute);
+    }
+    assert_eq!(host.texts().len(), 4);
+}
+
+/// Broken for 18 minutes and working for 2, over and over.
+#[test]
+fn a_registry_that_breaks_again_and_again_alarms_once_an_hour() {
+    for refuse in [false, true] {
+        let mut host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:2")])).with_lead();
+        host.cmux.refuse_send = refuse;
+        for minute in (0..240).step_by(2) {
+            let state = if minute % 20 < 18 {
+                "{".to_owned()
+            } else {
+                good_registry()
+            };
+            std::fs::write(
+                host.temp.path().join(super::waits::registry_file::FILE),
+                state,
+            )
+            .expect("write");
+            host.pass(minute);
+        }
+        let sent = host.texts().len();
+        assert_eq!(sent, if refuse { 9 } else { 4 });
+    }
+}
+
+/// Two versions at once: the relay in memory is from before the update.
+#[cfg(unix)]
+#[test]
+fn nothing_is_sent_while_an_older_relay_runs() {
+    let host = WaitHost::new(FakeCmux::with(&[
+        ("m3", "", "surface:1"),
+        ("m3", "", "surface:2"),
+    ]))
+    .with_lead();
+    host.merge();
+    let dir = host.temp.path();
+    std::fs::create_dir(dir.join("relay")).expect("dir");
+    let lock = std::fs::File::create(dir.join("relay/relay.lock")).expect("lock");
+    fs2::FileExt::try_lock_exclusive(&lock).expect("held");
+    let relay = crate::file_lock::LockedFile::new(lock);
+    let pid = format!("pid {}", std::process::id());
+    for minute in (0..30).step_by(2) {
+        let why = host.pass(minute).old_relay.expect("noticed");
+        assert!(why.contains(&pid), "{why}");
+        assert_eq!(super::waits::unwatched(dir, at(minute)), Some(why));
+    }
+    assert!(host.to("surface:1").is_empty());
+    let told = host.to("surface:2");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains(&pid), "{told:?}");
+    drop(relay);
+    host.pass(30);
+    assert_eq!(host.to("surface:1").len(), 1);
+}
+
+fn good_registry() -> String {
+    json!({"next": 1, "waits": {}, "agents": {}}).to_string()
+}
+
 #[test]
 fn with_no_lead_a_dead_sessions_wait_stays_listed() {
     let host = WaitHost::new(FakeCmux::default());
@@ -3604,6 +3755,7 @@ fn a_mistyped_wait_does_not_hold_the_others() {
             runner: &host.cmux,
             now: at(minute),
             gh: &gh,
+            elapsed: &|| std::time::Duration::ZERO,
         })
     };
     assert_eq!(pass(0).errors, Vec::<String>::new());
@@ -3644,6 +3796,7 @@ fn a_refused_read_is_asked_once_and_then_backs_off() {
             runner: &host.cmux,
             now: at(minute),
             gh: &gh,
+            elapsed: &|| std::time::Duration::ZERO,
         })
     };
     // Refused at 0, 2, 6, 14 and 30 minutes, then every 30.
@@ -3743,6 +3896,7 @@ impl WaitHost {
                 runner: &runner,
                 now: at(minute),
                 gh: &gh,
+                elapsed: &|| std::time::Duration::ZERO,
             })
         }));
         assert!(died.is_err(), "the pass was killed");
@@ -3831,6 +3985,7 @@ fn checks_and_runs_fire_from_the_daemon() {
             runner: &host.cmux,
             now: at(minute),
             gh: &gh,
+            elapsed: &|| std::time::Duration::ZERO,
         })
     };
     pass(0);

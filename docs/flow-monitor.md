@@ -24,12 +24,14 @@ here: the [dwell limits](automated-draining.md) report it.
 Each alarm is one message to the lead. Failed sends are retried when a pass
 observes the same base and the alarm still holds. The ledger saves a raised
 row before the first send and a delivery row after relay success. It retries
-log writes from those saved rows. An alarm closes when its state ends. A new
-queue episode or base commit can raise another alarm. The owner is the PR's
+log writes from those saved rows. An alarm closes when its state ends, or when
+no pass has observed its base for 24 hours while the repository was read. A new queue episode or base commit
+can raise another alarm. The owner is the PR's
 registered session on the steward host, the configured lead, or `unassigned`.
 **See what fired.** `shipyard flow status` on the steward host prints the open
 alarms with the owner, since when, and whether the lead was told; `--json`
-returns the complete ledger. `flow-monitor-alerts.jsonl` keeps every line.
+returns the complete ledger. `flow-monitor-alerts.jsonl` has one line when an
+alert is raised and one when it is delivered, for each repeat as well.
 ## Settings
 Each can be set globally or per repository in the steward host's machine config:
 ```toml

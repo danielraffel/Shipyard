@@ -676,6 +676,7 @@ struct MutationApplyContext<'a> {
     observation: &'a RepoObservation,
     ledger_path: &'a Path,
     mutation_control: &'a MutationControl,
+    pass_deadline: Option<Instant>,
     /// Every exact-head approval verdict this pass read, by PR number: the
     /// head it judged and, when refused, why. The report's `blocked_on` reads
     /// it instead of asking GitHub again.
@@ -1027,7 +1028,7 @@ fn observe_admission_candidates(
     require_authority_fence: bool,
 ) -> Result<(RepoObservation, Vec<RunCancellation>, Vec<u64>), String> {
     with_stable_admission_authority(|| {
-        let observation = observe_repo(actions, repo, base, false)?;
+        let observation = observe_repo_for_admission(actions, repo, base)?;
         let (candidates, blocking_only) = admission_candidates(actions, &observation, labels)?;
         // A read-only verdict has no subsequent mutation to protect. Avoid a
         // second full GitHub census there; the apply path keeps the exact-head
@@ -1045,8 +1046,21 @@ fn refreshed_admission_authority(
 ) -> Result<(Vec<ObservedPr>, BTreeMap<u64, String>), String> {
     let (_, positions, heads, _) =
         merge_queue_snapshot(actions, &observation.repo, &observation.base)?;
-    let mut prs = pull_requests(actions, &observation.repo, &observation.base, &positions)?;
-    hydrate_census_check_identities(actions, &observation.repo, &[], &mut prs)?;
+    let mut prs = pull_requests_for(
+        actions,
+        &observation.repo,
+        &observation.base,
+        &positions,
+        PrCensus::Admission,
+    )?;
+    hydrate_census_check_identities_for(
+        actions,
+        &observation.repo,
+        &[],
+        &mut prs,
+        None,
+        PrCensus::Admission,
+    )?;
     Ok((prs, heads))
 }
 
@@ -2509,6 +2523,7 @@ pub(super) mod ready_event;
 mod red_base_ejections;
 mod red_everywhere;
 mod render;
+mod replay_cache;
 mod resume_record;
 mod review_quarantine;
 mod scheduling_loop;
@@ -2920,12 +2935,12 @@ fn open_pull_request_for_head(actions: &GitHubActions, repo: &str, branch: &str)
 }
 
 use observation::{
-    active_runs, complete_checks_for_head, fetch_run_jobs, fetch_run_jobs_before, gh_json,
-    gh_json_before, gh_json_timeout, hydrate_census_check_identities,
+    PrCensus, active_runs, complete_checks_for_head, fetch_run_jobs, fetch_run_jobs_before,
+    gh_json, gh_json_before, gh_json_timeout, hydrate_census_check_identities_for,
     hydrate_required_check_identities, hydrate_required_check_identities_before,
-    merge_queue_snapshot, merge_queue_snapshot_before, observe_repo,
+    merge_queue_snapshot, merge_queue_snapshot_before, observe_repo, observe_repo_for_admission,
     observe_repo_with_status_history, parse_job, parse_pr, parse_run, pull_requests,
-    required_checks, resolve_repos,
+    pull_requests_for, required_checks, resolve_repos,
 };
 #[cfg(test)]
 use pr_mutations::mutate_pr;

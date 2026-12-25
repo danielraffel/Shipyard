@@ -796,6 +796,7 @@ impl GitHubReads<'_> {
             observation: self.observation,
             ledger_path: self.ledger_path,
             mutation_control: control,
+            pass_deadline: None,
             approval_blockers: std::cell::RefCell::default(),
             carried_commits: std::cell::RefCell::default(),
             changed_files: std::cell::RefCell::default(),

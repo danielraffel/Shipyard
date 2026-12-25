@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -139,17 +139,36 @@ pub(super) fn persist_flow_monitor(
     mut lead: Lead<'_>,
 ) -> Result<(), String> {
     let path = state_dir.join("flow-monitor.json");
-    send_alerts(
+    if let Some(digest) = result.digest.take() {
+        // Saved with the ledger that records this digest as made.
+        let receipt = now.to_rfc3339();
+        let mut row = digest;
+        row["receipt"] = receipt.clone().into();
+        result.ledger.pending_digests.insert(receipt, row);
+    }
+    let mut saved = false;
+    let sent = send_alerts(
         &mut result,
         &state_dir.join("flow-monitor-alerts.jsonl"),
         now,
         &mut |repo, text| lead.send(repo, text),
-        &mut |ledger| crate::flow_monitor::save(&path, ledger),
-    )?;
-    if let Some(digest) = result.digest {
-        append(&state_dir.join("flow-monitor-digests.jsonl"), &digest)?;
+        &mut |ledger| {
+            crate::flow_monitor::save(&path, ledger)?;
+            saved = true;
+            Ok(())
+        },
+    );
+    if !saved {
+        // Without a ledger that has the digest, every pass would add one.
+        return sent;
     }
-    Ok(())
+    let digested = flush_log(
+        &state_dir.join("flow-monitor-digests.jsonl"),
+        &mut result.ledger,
+        |ledger| &mut ledger.pending_digests,
+        &mut |ledger| crate::flow_monitor::save(&path, ledger),
+    );
+    sent.and(digested)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -178,7 +197,7 @@ pub(super) fn send_alerts(
         }
     }
     save(&result.ledger)?;
-    if let Err(error) = flush_log(log, &mut result.ledger, save) {
+    if let Err(error) = flush_log(log, &mut result.ledger, |l| &mut l.pending_log, save) {
         outcome = Err(error);
     }
     for alert in &result.alerts {
@@ -203,19 +222,22 @@ pub(super) fn send_alerts(
         save(&result.ledger)?;
     }
     if !result.alerts.is_empty()
-        && let Err(error) = flush_log(log, &mut result.ledger, save)
+        && let Err(error) = flush_log(log, &mut result.ledger, |l| &mut l.pending_log, save)
     {
         outcome = Err(error);
     }
     outcome
 }
 
+/// Append the saved rows `pending` selects, then drop them from the ledger.
 fn flush_log(
     path: &Path,
     ledger: &mut crate::flow_monitor::Ledger,
+    pending: fn(&mut crate::flow_monitor::Ledger) -> &mut BTreeMap<String, serde_json::Value>,
     save: &mut dyn FnMut(&crate::flow_monitor::Ledger) -> Result<(), String>,
 ) -> Result<(), String> {
-    if ledger.pending_log.is_empty() {
+    let rows = pending(ledger).clone();
+    if rows.is_empty() {
         return Ok(());
     }
     let mut written = BTreeSet::new();
@@ -225,7 +247,7 @@ fn flush_log(
                 let line = line.map_err(|e| format!("{}: {e}", path.display()))?;
                 if let Ok(row) = serde_json::from_slice::<serde_json::Value>(&line)
                     && let Some(receipt) = row.get("receipt").and_then(serde_json::Value::as_str)
-                    && ledger.pending_log.contains_key(receipt)
+                    && rows.contains_key(receipt)
                 {
                     written.insert(receipt.to_owned());
                 }
@@ -248,7 +270,7 @@ fn flush_log(
                 writeln!(file)?;
             }
         }
-        for (receipt, record) in &ledger.pending_log {
+        for (receipt, record) in &rows {
             if !written.contains(receipt) {
                 writeln!(file, "{record}")?;
             }
@@ -256,17 +278,8 @@ fn flush_log(
         file.sync_all()
     };
     write().map_err(|e| format!("{}: {e}", path.display()))?;
-    ledger.pending_log.clear();
+    pending(ledger).clear();
     save(ledger)
-}
-
-fn append(path: &Path, record: &serde_json::Value) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    writeln!(file, "{record}").map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub(super) struct Lead<'a> {
