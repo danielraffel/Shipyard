@@ -4,6 +4,22 @@ use super::*;
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+#[derive(Default)]
+enum CancelResponse {
+    #[default]
+    Confirmed,
+    Lost,
+    LostAfterCompletion,
+}
+
+#[derive(Default)]
+enum RerunResponse {
+    #[default]
+    Confirmed,
+    Lost,
+    LostAfterAdvance,
+}
+
 /// A repository that logs every write, in order.
 #[derive(Default)]
 struct Fake {
@@ -14,13 +30,11 @@ struct Fake {
     markers: RefCell<Markers>,
     read_jobs: RefCell<Vec<u64>>,
     writes: RefCell<Vec<String>>,
-    refuse_cancel: bool,
+    cancel_response: CancelResponse,
     refuse_mark: bool,
     lose_mark_reply: bool,
     advance_on_mark: bool,
-    complete_on_cancel: bool,
-    lose_rerun_reply: bool,
-    advance_on_rerun: bool,
+    rerun_response: RerunResponse,
 }
 
 impl RunsGitHub for Fake {
@@ -88,8 +102,8 @@ impl RunsGitHub for Fake {
     }
 
     fn cancel(&self, run_id: u64) -> Result<(), String> {
-        if self.refuse_cancel {
-            if self.complete_on_cancel {
+        if !matches!(self.cancel_response, CancelResponse::Confirmed) {
+            if matches!(self.cancel_response, CancelResponse::LostAfterCompletion) {
                 self.runs
                     .borrow_mut()
                     .insert(run_id, run_of(run_id, "completed", "success", 2));
@@ -102,14 +116,14 @@ impl RunsGitHub for Fake {
 
     fn rerun(&self, run_id: u64) -> Result<(), String> {
         self.writes.borrow_mut().push(format!("rerun {run_id}"));
-        if self.advance_on_rerun {
+        if matches!(self.rerun_response, RerunResponse::LostAfterAdvance) {
             let mut runs = self.runs.borrow_mut();
             let run = runs.get_mut(&run_id).expect("run");
             run.attempt += 1;
             run.status = "queued".to_owned();
             run.conclusion.clear();
         }
-        if self.lose_rerun_reply {
+        if !matches!(self.rerun_response, RerunResponse::Confirmed) {
             return Err("rerun reply lost".to_owned());
         }
         Ok(())
@@ -238,8 +252,7 @@ fn a_named_run_is_cancelled_marked_or_refused() {
 #[test]
 fn a_cancel_that_does_not_go_through_leaves_no_active_marker() {
     let refused = Fake {
-        refuse_cancel: true,
-        complete_on_cancel: true,
+        cancel_response: CancelResponse::LostAfterCompletion,
         ..repository()
     };
     // The job started while the marker was written.
@@ -331,8 +344,11 @@ fn a_lift_reruns_what_is_still_cancelled_and_ends_the_marker() {
 fn a_lost_rerun_reply_requires_a_new_attempt_before_lifting() {
     for advance_on_rerun in [false, true] {
         let fake = Fake {
-            lose_rerun_reply: true,
-            advance_on_rerun,
+            rerun_response: if advance_on_rerun {
+                RerunResponse::LostAfterAdvance
+            } else {
+                RerunResponse::Lost
+            },
             ..repository()
         };
         fake.markers.borrow_mut().insert(4, Ok(marker()));
@@ -418,7 +434,7 @@ fn a_lost_marker_reply_is_reconciled_before_cancelling() {
 #[test]
 fn an_ambiguous_cancel_retains_the_confirmed_marker_after_restart() {
     let fake = Fake {
-        refuse_cancel: true,
+        cancel_response: CancelResponse::Lost,
         ..repository()
     };
     let rows = cancel(&fake, 7, &args(&[1]), &marker()).expect("rows");
