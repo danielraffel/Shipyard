@@ -4,6 +4,14 @@ use super::*;
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+#[derive(Default)]
+enum CancelResponse {
+    #[default]
+    Confirmed,
+    Lost,
+    LostAfterCompletion,
+}
+
 /// A repository that logs every write, in order.
 #[derive(Default)]
 struct Fake {
@@ -14,11 +22,10 @@ struct Fake {
     markers: RefCell<Markers>,
     read_jobs: RefCell<Vec<u64>>,
     writes: RefCell<Vec<String>>,
-    refuse_cancel: bool,
+    cancel_response: CancelResponse,
     refuse_mark: bool,
     lose_mark_reply: bool,
     advance_on_mark: bool,
-    complete_on_cancel: bool,
 }
 
 impl RunsGitHub for Fake {
@@ -73,8 +80,8 @@ impl RunsGitHub for Fake {
     }
 
     fn cancel(&self, run_id: u64) -> Result<(), String> {
-        if self.refuse_cancel {
-            if self.complete_on_cancel {
+        if !matches!(self.cancel_response, CancelResponse::Confirmed) {
+            if matches!(self.cancel_response, CancelResponse::LostAfterCompletion) {
                 self.runs
                     .borrow_mut()
                     .insert(run_id, run_of(run_id, "completed", "success", 2));
@@ -187,8 +194,7 @@ fn a_named_run_is_cancelled_marked_or_refused() {
 #[test]
 fn a_cancel_that_does_not_go_through_leaves_no_active_marker() {
     let refused = Fake {
-        refuse_cancel: true,
-        complete_on_cancel: true,
+        cancel_response: CancelResponse::LostAfterCompletion,
         ..repository()
     };
     // The job started while the marker was written.
@@ -262,7 +268,7 @@ fn a_lost_marker_reply_is_reconciled_before_cancelling() {
 #[test]
 fn an_ambiguous_cancel_retains_the_confirmed_marker_after_restart() {
     let fake = Fake {
-        refuse_cancel: true,
+        cancel_response: CancelResponse::Lost,
         ..repository()
     };
     let rows = cancel(&fake, 7, &args(&[1]), &marker()).expect("rows");
