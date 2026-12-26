@@ -95,6 +95,10 @@ fn wait_eligibility(jobs: &[Job], allow_started: bool) -> Result<(), String> {
     if !allow_started && let Some(job) = jobs.iter().find(|job| job.status == "in_progress") {
         return Err(format!("job {} is in progress", job.name));
     }
+    // A new attempt has no jobs for a moment.
+    if !allow_started && jobs.is_empty() {
+        return Err("no job is listed; pass --allow-started to cancel anyway".to_owned());
+    }
     Ok(())
 }
 
@@ -271,6 +275,30 @@ fn parse_run(value: &Value) -> Result<Run, String> {
     run().ok_or_else(|| "a workflow run with incomplete identity or status".to_owned())
 }
 
+/// The latest attempt's jobs, which must not be newer than `attempt`: a
+/// cancel names only the run, so it would stop the newer attempt.
+fn parse_jobs(value: &Value, attempt: u64) -> Result<Vec<Job>, String> {
+    let mut jobs = Vec::new();
+    for job in listed(value, "jobs")? {
+        let text = |key: &str| job.get(key).and_then(Value::as_str).map(str::to_owned);
+        let parsed = || {
+            Some((
+                job.get("run_attempt")?.as_u64()?,
+                Job {
+                    name: text("name")?,
+                    status: text("status")?,
+                },
+            ))
+        };
+        let (found, job) = parsed().ok_or("a job without name, status or attempt")?;
+        if found > attempt {
+            return Err(format!("the run moved on to attempt {found}"));
+        }
+        jobs.push(job);
+    }
+    Ok(jobs)
+}
+
 /// The rows of a listing, which must be complete.
 fn listed<'a>(value: &'a Value, key: &str) -> Result<&'a Vec<Value>, String> {
     let rows = value
@@ -316,20 +344,10 @@ impl RunsGitHub for LiveRuns<'_> {
 
     fn jobs(&self, run: &Run) -> Result<Vec<Job>, String> {
         let value = self.get(&format!(
-            "actions/runs/{}/attempts/{}/jobs?per_page=100",
-            run.id, run.attempt
+            "actions/runs/{}/jobs?filter=latest&per_page=100",
+            run.id
         ))?;
-        listed(&value, "jobs")?
-            .iter()
-            .map(|job| {
-                let text = |key: &str| job.get(key).and_then(Value::as_str).map(str::to_owned);
-                Some(Job {
-                    name: text("name")?,
-                    status: text("status")?,
-                })
-            })
-            .collect::<Option<_>>()
-            .ok_or_else(|| "a job without name or status".to_owned())
+        parse_jobs(&value, run.attempt)
     }
 
     fn markers(&self, head: &str) -> Result<Markers, String> {

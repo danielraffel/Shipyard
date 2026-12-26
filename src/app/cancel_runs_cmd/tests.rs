@@ -218,11 +218,16 @@ fn a_cancel_that_does_not_go_through_leaves_no_active_marker() {
         later_jobs: BTreeMap::from([(1, vec![job("macos", "in_progress")])]),
         ..repository()
     };
+    // A new attempt that has no jobs yet.
+    let no_jobs = Fake {
+        later_jobs: BTreeMap::from([(1, vec![])]),
+        ..repository()
+    };
     let started_last = Fake {
         meanwhile: Meanwhile::JobStarts,
         ..repository()
     };
-    for fake in [refused, started, started_last] {
+    for fake in [refused, started, no_jobs, started_last] {
         let rows = cancel(&fake, 7, &args(&[1]), &marker()).expect("rows");
         assert_eq!(actions(&rows), [(1, "failed")]);
         assert_eq!(
@@ -302,6 +307,7 @@ fn an_ambiguous_cancel_retains_the_confirmed_marker_after_restart() {
     let restarted = Fake {
         markers: fake.markers,
         runs: fake.runs,
+        jobs: fake.jobs,
         ..Fake::default()
     };
     let rows = cancel(&restarted, 7, &args(&[1]), &marker()).expect("rows");
@@ -319,6 +325,25 @@ fn only_the_fleet_apps_status_is_confirmed() {
     assert!(confirm_writer(&by("octocat")).is_err());
     assert!(confirm_writer(&by("github-actions[bot]")).is_err());
     assert!(confirm_writer("{}").is_err());
+}
+
+#[test]
+fn jobs_of_a_newer_attempt_are_refused() {
+    let listing = |attempts: &[u64]| {
+        let jobs: Vec<Value> = attempts
+            .iter()
+            .map(|attempt| {
+                serde_json::json!({"name": "CI", "status": "completed", "run_attempt": attempt})
+            })
+            .collect();
+        serde_json::json!({"total_count": jobs.len(), "jobs": jobs})
+    };
+    assert_eq!(parse_jobs(&listing(&[1, 2]), 2).expect("jobs").len(), 2);
+    assert!(parse_jobs(&listing(&[1, 2]), 1).is_err());
+    let unknown = serde_json::json!({
+        "total_count": 1, "jobs": [{"name": "CI", "status": "completed"}]
+    });
+    assert!(parse_jobs(&unknown, 1).is_err());
 }
 
 #[test]
