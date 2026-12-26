@@ -2542,7 +2542,7 @@ pub(super) use carried_commits::STACKED_LABEL_PREFIX;
 pub(super) use infra_rerun::Mode as InfraRerunMode;
 pub(super) use unapproved_admission::DequeueMode;
 // `shipyard advance` reads checks and protection exactly as the steward does.
-pub(super) use observation::{parse_rest_check, parse_rest_status};
+pub(super) use observation::{commit_statuses, parse_rest_check, parse_rest_status};
 pub(super) use render::{is_admin_protection_denied, is_private_free_entitlement};
 
 use cancellation::{

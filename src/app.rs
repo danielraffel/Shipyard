@@ -17,6 +17,7 @@ mod auth_cmd;
 mod auto_merge_cmd;
 mod base_health_cmd;
 mod branch_cmd;
+mod cancel_runs_cmd;
 mod capacity_cmd;
 mod cause_cmd;
 
@@ -584,6 +585,32 @@ where
                 },
                 cli.mode.into(),
                 &cwd,
+                stdout,
+            );
+        }
+        Command::CancelRuns {
+            target,
+            runs,
+            reason,
+            owner,
+            hours,
+            allow_started,
+            lift,
+            dry_run,
+        } => {
+            return cancel_runs_cmd::cancel_runs_command(
+                &cancel_runs_cmd::CancelRunsArgs {
+                    target,
+                    runs,
+                    reason,
+                    owner,
+                    hours,
+                    allow_started,
+                    lift,
+                    dry_run,
+                    json: cli.json,
+                },
+                cli.mode.into(),
                 stdout,
             );
         }
@@ -1378,6 +1405,7 @@ fn handle_operational_variant<W: Write>(
         | Command::Diagnose { .. }
         | Command::Consult { .. }
         | Command::ApplyDerived { .. }
+        | Command::CancelRuns { .. }
         | Command::Hold { .. }
         | Command::Doctor { .. }
         | Command::Daemon { .. }

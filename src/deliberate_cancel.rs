@@ -1,8 +1,8 @@
 //! The marker of a deliberate cancel: "these runs were cancelled on purpose,
 //! leave them alone".
 //!
-//! It is one commit status per cancelled workflow run on the pull request's
-//! head, context `shipyard/deliberate-cancel/<run id>`.
+//! `shipyard cancel-runs` writes one commit status per cancelled workflow run
+//! on the pull request's head, context `shipyard/deliberate-cancel/<run id>`.
 //! While it is active, a required check that this run left `cancelled` is a
 //! wait: the steward does not re-run it, does not count it red and starts no
 //! repair pass for it. It is still not a pass, so the head cannot land. A
