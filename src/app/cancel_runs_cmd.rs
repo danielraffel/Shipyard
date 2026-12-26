@@ -185,9 +185,6 @@ fn cancel_one(
     }
 
     let recheck = (|| {
-        if !args.allow_started {
-            check_jobs(&github.jobs(run)?)?;
-        }
         let current = refresh()?;
         if current.attempt != run.attempt
             || current.path != run.path
@@ -195,6 +192,10 @@ fn cancel_one(
             || current.completed()
         {
             return Err("workflow run changed before cancellation".to_owned());
+        }
+        // Read last: a job may have started during the calls above.
+        if !args.allow_started {
+            check_jobs(&github.jobs(run)?)?;
         }
         Ok(())
     })();

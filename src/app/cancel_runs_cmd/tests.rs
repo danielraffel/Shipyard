@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use super::*;
 
@@ -10,6 +10,14 @@ enum CancelResponse {
     Confirmed,
     Lost,
     LostAfterCompletion,
+}
+
+/// What else happens while a marked run is read.
+#[derive(Default, PartialEq)]
+enum Meanwhile {
+    #[default]
+    Nothing,
+    JobStarts,
 }
 
 /// A repository that logs every write, in order.
@@ -26,6 +34,8 @@ struct Fake {
     refuse_mark: bool,
     lose_mark_reply: bool,
     advance_on_mark: bool,
+    meanwhile: Meanwhile,
+    read_marked: Cell<bool>,
 }
 
 impl RunsGitHub for Fake {
@@ -34,6 +44,9 @@ impl RunsGitHub for Fake {
     }
 
     fn run(&self, run_id: u64) -> Result<Run, String> {
+        if marker::holds(&self.markers.borrow(), Some(run_id)) {
+            self.read_marked.set(true);
+        }
         let runs = self.runs.borrow();
         runs.get(&run_id)
             .cloned()
@@ -42,6 +55,9 @@ impl RunsGitHub for Fake {
 
     fn jobs(&self, run: &Run) -> Result<Vec<Job>, String> {
         let run_id = run.id;
+        if self.meanwhile == Meanwhile::JobStarts && self.read_marked.get() {
+            return Ok(vec![job("macos", "in_progress")]);
+        }
         let again = self.read_jobs.borrow().contains(&run_id);
         self.read_jobs.borrow_mut().push(run_id);
         let later = self.later_jobs.get(&run_id).filter(|_| again);
@@ -202,7 +218,11 @@ fn a_cancel_that_does_not_go_through_leaves_no_active_marker() {
         later_jobs: BTreeMap::from([(1, vec![job("macos", "in_progress")])]),
         ..repository()
     };
-    for fake in [refused, started] {
+    let started_last = Fake {
+        meanwhile: Meanwhile::JobStarts,
+        ..repository()
+    };
+    for fake in [refused, started, started_last] {
         let rows = cancel(&fake, 7, &args(&[1]), &marker()).expect("rows");
         assert_eq!(actions(&rows), [(1, "failed")]);
         assert_eq!(
