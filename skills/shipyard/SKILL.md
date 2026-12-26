@@ -224,7 +224,8 @@ exits non-zero and prints nothing, the error reads `gh pr create failed: process
 exited with status N and produced no diagnostic` instead of an empty message
 after the colon. A GraphQL rate-limit failure that does print text still takes
 the REST fallback. After such an error, check for the pushed branch and open the
-PR from it; do not push again.
+PR from it; do not push again. A rerun of
+`shipyard pr` at the same head skips the push and the `pre-push` hook by itself.
 
 Before opening, `shipyard pr` warns about any changed text file GitHub gives
 no per-file patch for. The fleet reviewer reconciles each file's patch, so an

@@ -368,6 +368,10 @@ When the PR text is already written, open with `shipyard pr --body
 @PR-BODY.md`. Without it the body is composed from the commit messages, and
 `--body-append` puts your text below them.
 
+If the branch is already on the remote at your head, `shipyard pr` prints
+`origin/<branch> already has this head; nothing to push` and does not run the
+`pre-push` hook again. A new commit still goes through the hook.
+
 To add a note to a PR body (a proxy reading, a follow-up), use
 `shipyard pr --body-append "<text>"` or `shipyard ship --pr <n> --body-append
 @notes.md` instead of hand-patching with `ghapp api -X PATCH`. The text lands

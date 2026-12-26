@@ -1590,13 +1590,24 @@ fn push_pr_branch(
                 environment
             }),
     );
-    crate::pr::push_branch_with_expected_head(cwd, branch, expected_remote_head, environment)
-        .map_err(|error| CliFailure::new(1, error.to_string()))?;
     if let Some(push) = prospective_push {
+        // Only a push that runs the hook produces the result this receipt is
+        // verified against, so it is never skipped.
+        crate::pr::push_branch_with_expected_head(cwd, branch, expected_remote_head, environment)
+            .map_err(|error| CliFailure::new(1, error.to_string()))?;
         // This private state transition is the pass authority. The hook result
         // is identity telemetry only; untrusted test descendants cannot turn a
         // nonzero/aborted git push into this parent-observed state.
         push.mark_supervised_push_succeeded();
+        return Ok(());
+    }
+    let outcome =
+        crate::pr::push_branch_unless_current(cwd, branch, expected_remote_head, environment)
+            .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    if outcome == crate::pr::PushOutcome::AlreadyCurrent {
+        let _ = crate::writer_domain_lease::write_stderr(format_args!(
+            "origin/{branch} already has this head; nothing to push"
+        ));
     }
     Ok(())
 }
