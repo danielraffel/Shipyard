@@ -448,9 +448,9 @@ still refused because its body cannot be inspected before `gh` receives it.
 ## Cancel a run and keep it cancelled: `shipyard cancel-runs`
 
 A plain cancel of a required check is re-run as an interruption. `shipyard
-cancel-runs OWNER/REPO#N --reason "<text>" [--run ID] [--for HOURS]` cancels it
+cancel-runs OWNER/REPO#N --run ID --reason "<text>" [--for HOURS]` cancels it
 and marks it with a `shipyard/deliberate-cancel/<run id>` status, so the
-steward does not re-run it, count it red or start a repair until `--lift` or a push. The row
+steward does not re-run it, count it red or start a repair for that head. The row
 reads `deliberate_cancel`, and the PR still cannot merge. A run with a job in
 progress is refused without `--allow-started`. It works only where Shipyard
 writes as the fleet App. Do not write that status by hand. See
