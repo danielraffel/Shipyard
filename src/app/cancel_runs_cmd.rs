@@ -1,4 +1,4 @@
-//! Cancel named workflow runs and reconcile their markers.
+//! Cancel workflow runs deliberately, or lift a deliberate cancellation.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -12,22 +12,25 @@ use crate::advance::Target;
 use crate::cloud::GitHubActions;
 use crate::config::LoadedConfig;
 use crate::deliberate_cancel::{self as marker, MAX_HOURS, Marker, WRITER};
+use crate::head_approval::{read_policy_repository_side, trusted_signal};
 use crate::identity::RuntimeMode;
 
 /// The arguments of `shipyard cancel-runs`.
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)] // Independent flags.
 pub(super) struct CancelRunsArgs {
     pub target: String,
     pub runs: Vec<u64>,
-    pub reason: String,
+    pub reason: Option<String>,
     pub owner: Option<String>,
     pub hours: u32,
     pub allow_started: bool,
+    pub lift: bool,
     pub dry_run: bool,
     pub json: bool,
 }
 
-/// A workflow run and its current attempt.
+/// A workflow run, as far as a cancel or a lift needs it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Run {
     pub id: u64,
@@ -60,23 +63,27 @@ pub(super) struct Job {
 /// The markers of a head, by run.
 pub(super) type Markers = BTreeMap<u64, Result<Marker, String>>;
 
-/// The reads and writes cancellation needs on one repository.
+/// The reads and writes a cancel and a lift make on one repository.
 pub(super) trait RunsGitHub {
     /// The pull request's head, or an error when it is not open.
     fn open_head(&self, number: u64) -> Result<String, String>;
+    fn runs(&self, head: &str) -> Result<Vec<Run>, String>;
     fn run(&self, run_id: u64) -> Result<Run, String>;
     fn jobs(&self, run: &Run) -> Result<Vec<Job>, String>;
+    fn approval_paths(&self, number: u64) -> Result<Vec<String>, String>;
     fn markers(&self, head: &str) -> Result<Markers, String>;
     /// Write a marker, and confirm that it counts.
     fn mark(&self, head: &str, run_id: u64, marker: &Marker) -> Result<(), String>;
     fn cancel(&self, run_id: u64) -> Result<(), String>;
+    fn rerun(&self, run_id: u64) -> Result<(), String>;
 }
 
 /// What was done to one run.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(super) struct Row {
     pub run_id: u64,
-    /// `cancelled`, `marked`, `failed`, or a `would_*` action in a dry run.
+    /// `cancelled`, `marked` (it was cancelled already), `lifted`, `rerun`,
+    /// `skipped`, `failed`, or a `would_*` action in a dry run.
     pub action: &'static str,
     pub detail: String,
 }
@@ -91,11 +98,23 @@ impl Row {
     }
 }
 
-fn wait_eligibility(jobs: &[Job], allow_started: bool) -> Result<(), String> {
-    if !allow_started && let Some(job) = jobs.iter().find(|job| job.status == "in_progress") {
-        return Err(format!("job {} is in progress", job.name));
+fn wait_eligibility(jobs: &[Job], named: bool, allow_started: bool) -> Result<(), String> {
+    if named && allow_started {
+        return Ok(());
     }
-    Ok(())
+    if let Some(job) = jobs.iter().find(|job| job.status == "in_progress") {
+        let override_help = if named {
+            "; --allow-started cancels it anyway"
+        } else {
+            ""
+        };
+        return Err(format!("job {} is in progress{override_help}", job.name));
+    }
+    if named || jobs.iter().any(|job| job.status == "queued") {
+        Ok(())
+    } else {
+        Err("no queued job".to_owned())
+    }
 }
 
 pub(super) fn cancel(
@@ -105,13 +124,35 @@ pub(super) fn cancel(
     marker: &Marker,
 ) -> Result<Vec<Row>, String> {
     let head = github.open_head(number)?;
-    Ok(args
-        .runs
-        .iter()
-        .map(|&id| {
-            exact_run(github, &head, id)
-                .and_then(|run| cancel_one(github, number, &run, args, marker))
-                .unwrap_or_else(|error| Row::new(id, "failed", error))
+    let named = !args.runs.is_empty();
+    let (runs, protected) = if named {
+        (
+            args.runs.iter().map(|&id| (id, github.run(id))).collect(),
+            Vec::new(),
+        )
+    } else {
+        let protected = github.approval_paths(number)?;
+        let runs = github
+            .runs(&head)?
+            .into_iter()
+            .filter(|run| !run.completed())
+            .map(|run| (run.id, Ok(run)))
+            .collect::<Vec<_>>();
+        (runs, protected)
+    };
+    Ok(runs
+        .into_iter()
+        .map(|(id, run)| {
+            run.and_then(|run| {
+                if run.id != id || run.head != head {
+                    return Err("workflow run does not match the requested ID and head".to_owned());
+                }
+                if !named && (run.event == "pull_request_target" || protected.contains(&run.path)) {
+                    return Ok(Row::new(id, "skipped", "protected workflow"));
+                }
+                cancel_one(github, number, &run, args, marker)
+            })
+            .unwrap_or_else(|error| Row::new(id, "failed", error))
         })
         .collect())
 }
@@ -142,16 +183,23 @@ fn cancel_one(
     args: &CancelRunsArgs,
     marker: &Marker,
 ) -> Result<Row, String> {
+    let named = !args.runs.is_empty();
     let marker = Marker {
         attempt: run.attempt,
         ..marker.clone()
     };
-    let check_jobs = |jobs: &[Job]| wait_eligibility(jobs, args.allow_started);
+    let check_jobs = |jobs: &[Job]| wait_eligibility(jobs, named, args.allow_started);
     if run.completed() && !run.cancelled() {
         return Err(format!("the run has already ended: {}", run.conclusion));
     }
-    if !run.completed() {
-        check_jobs(&github.jobs(run)?)?;
+    if !run.completed()
+        && let Err(error) = check_jobs(&github.jobs(run)?)
+    {
+        return if named {
+            Err(error)
+        } else {
+            Ok(Row::new(run.id, "skipped", error))
+        };
     }
     if args.dry_run {
         return Ok(Row::new(
@@ -171,9 +219,7 @@ fn cancel_one(
         exact_run(github, &run.head, run.id)
     };
     if !run.cancelled() && marker::holds(&github.markers(&run.head)?, Some(run.id)) {
-        return Err(
-            "an active marker already exists; cancel outcome needs reconciliation".to_owned(),
-        );
+        return Err("an active marker already exists; reconcile it with --lift".to_owned());
     }
     let current = refresh()?;
     if current != *run {
@@ -185,7 +231,7 @@ fn cancel_one(
     }
 
     let recheck = (|| {
-        if !args.allow_started {
+        if !named || !args.allow_started {
             check_jobs(&github.jobs(run)?)?;
         }
         let current = refresh()?;
@@ -230,6 +276,72 @@ fn lift_marker(github: &dyn RunsGitHub, run: &Run, marker: &Marker) -> Result<()
             ..marker.clone()
         },
     )
+}
+
+/// Lift every active marker of the head, or those of `args.runs`.
+pub(super) fn lift_all(
+    github: &dyn RunsGitHub,
+    number: u64,
+    args: &CancelRunsArgs,
+) -> Result<Vec<Row>, String> {
+    let head = github.open_head(number)?;
+    let markers = github.markers(&head)?;
+    let mut rows: Vec<Row> = args
+        .runs
+        .iter()
+        .filter(|run_id| !marker::holds(&markers, Some(**run_id)))
+        .map(|run_id| Row::new(*run_id, "failed", format!("no active marker at {head}")))
+        .collect();
+    for (run_id, found) in &markers {
+        if !marker::holds(&markers, Some(*run_id))
+            || !(args.runs.is_empty() || args.runs.contains(run_id))
+        {
+            continue;
+        }
+        let row = found
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|marker| lift(github, &head, *run_id, marker, args.dry_run));
+        rows.push(row.unwrap_or_else(|error| Row::new(*run_id, "failed", error)));
+    }
+    Ok(rows)
+}
+
+fn lift(
+    github: &dyn RunsGitHub,
+    head: &str,
+    run_id: u64,
+    marker: &Marker,
+    dry_run: bool,
+) -> Result<Row, String> {
+    let run = exact_run(github, head, run_id)?;
+    if run.attempt < marker.attempt {
+        return Err("run attempt precedes the marker".to_owned());
+    }
+    let same_attempt = run.attempt == marker.attempt;
+    if same_attempt && !run.completed() {
+        return Err("GitHub is still cancelling the run; try again in a minute".to_owned());
+    }
+    let rerun = same_attempt && run.cancelled();
+    if dry_run {
+        return Ok(Row::new(
+            run_id,
+            if rerun { "would_rerun" } else { "would_lift" },
+            run.name,
+        ));
+    }
+    if rerun
+        && let Err(error) = github.rerun(run_id)
+        && !exact_run(github, head, run_id).is_ok_and(|current| current.attempt > run.attempt)
+    {
+        return Err(format!("rerun unconfirmed; marker retained: {error}"));
+    }
+    lift_marker(github, &run, marker)?;
+    Ok(Row::new(
+        run_id,
+        if rerun { "rerun" } else { "lifted" },
+        run.name,
+    ))
 }
 
 /// [`RunsGitHub`] over the configured GitHub client.
@@ -309,8 +421,40 @@ impl RunsGitHub for LiveRuns<'_> {
             .ok_or_else(|| "no head in the answer".to_owned())
     }
 
+    fn runs(&self, head: &str) -> Result<Vec<Run>, String> {
+        let value = self.get(&format!("actions/runs?head_sha={head}&per_page=100"))?;
+        listed(&value, "workflow_runs")?
+            .iter()
+            .map(parse_run)
+            .collect()
+    }
+
     fn run(&self, run_id: u64) -> Result<Run, String> {
         parse_run(&self.get(&format!("actions/runs/{run_id}"))?)
+    }
+
+    fn approval_paths(&self, number: u64) -> Result<Vec<String>, String> {
+        let pull = self.get(&format!("pulls/{number}"))?;
+        let base = pull
+            .pointer("/base/sha")
+            .and_then(Value::as_str)
+            .filter(|sha| {
+                matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+            .ok_or("no base commit in the pull request")?;
+        let policy = read_policy_repository_side(
+            &|args| self.actions.run_gh(args).map_err(|error| error.to_string()),
+            self.repo,
+            base,
+        )?;
+        let mut paths = vec![".github/workflows/review-verdict.yml".to_owned()];
+        for signal in trusted_signal::required(self.repo, &policy.trusted_signals) {
+            if !signal.workflow.starts_with(".github/workflows/") {
+                return Err("invalid trusted approval workflow in base policy".to_owned());
+            }
+            paths.push(signal.workflow);
+        }
+        Ok(paths)
     }
 
     fn jobs(&self, run: &Run) -> Result<Vec<Job>, String> {
@@ -365,6 +509,18 @@ impl RunsGitHub for LiveRuns<'_> {
             .cancel_workflow_run(self.repo, run_id)
             .map_err(|error| error.to_string())
     }
+
+    fn rerun(&self, run_id: u64) -> Result<(), String> {
+        self.actions
+            .run_gh(&[
+                "api".to_owned(),
+                "-X".to_owned(),
+                "POST".to_owned(),
+                format!("repos/{}/actions/runs/{run_id}/rerun", self.repo),
+            ])
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// The marker the arguments ask for; each run fills in its own attempt.
@@ -372,7 +528,7 @@ fn wanted(args: &CancelRunsArgs, now: DateTime<Utc>) -> Result<Marker, String> {
     if args.hours == 0 || args.hours > MAX_HOURS {
         return Err(format!("--for takes 1 to {MAX_HOURS} hours"));
     }
-    let reason = args.reason.clone();
+    let reason = args.reason.clone().unwrap_or_default();
     crate::structured_hold::validate_reason(&reason)?;
     let owner = super::hold_cmd::placer(args.owner.as_deref(), &|name| std::env::var(name).ok())?;
     marker::validate_owner(&owner)?;
@@ -393,7 +549,11 @@ pub(super) fn cancel_runs_command<W: Write>(
 ) -> Result<std::process::ExitCode, CliFailure> {
     let usage = |error: String| CliFailure::new(2, format!("cancel-runs refused: {error}"));
     let target = Target::parse(&args.target).map_err(usage)?;
-    let marker = wanted(args, Utc::now()).map_err(usage)?;
+    let marker = if args.lift {
+        None
+    } else {
+        Some(wanted(args, Utc::now()).map_err(usage)?)
+    };
     // Machine-global config only, as `shipyard hold` reads it.
     let config = LoadedConfig::load_machine_global(mode)
         .map_err(|error| CliFailure::new(2, format!("config error: {error}")))?;
@@ -403,8 +563,11 @@ pub(super) fn cancel_runs_command<W: Write>(
         actions: &actions,
         repo: &target.repo,
     };
-    let rows = cancel(&github, target.pr, args, &marker)
-        .map_err(|error| CliFailure::new(1, format!("cancel-runs refused: {error}")))?;
+    let rows = match &marker {
+        Some(marker) => cancel(&github, target.pr, args, marker),
+        None => lift_all(&github, target.pr, args),
+    }
+    .map_err(|error| CliFailure::new(1, format!("cancel-runs refused: {error}")))?;
     render(&target.label(), &rows, args.json, stdout)
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
     Ok(if rows.iter().any(|row| row.action == "failed") {

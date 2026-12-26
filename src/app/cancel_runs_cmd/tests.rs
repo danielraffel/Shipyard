@@ -19,6 +19,8 @@ struct Fake {
     lose_mark_reply: bool,
     advance_on_mark: bool,
     complete_on_cancel: bool,
+    lose_rerun_reply: bool,
+    advance_on_rerun: bool,
 }
 
 impl RunsGitHub for Fake {
@@ -26,11 +28,24 @@ impl RunsGitHub for Fake {
         Ok(HEAD.to_owned())
     }
 
+    fn runs(&self, head: &str) -> Result<Vec<Run>, String> {
+        let runs = self.runs.borrow();
+        Ok(runs
+            .values()
+            .filter(|run| run.head == head)
+            .cloned()
+            .collect())
+    }
+
     fn run(&self, run_id: u64) -> Result<Run, String> {
         let runs = self.runs.borrow();
         runs.get(&run_id)
             .cloned()
             .ok_or_else(|| "no run".to_owned())
+    }
+
+    fn approval_paths(&self, _: u64) -> Result<Vec<String>, String> {
+        Ok(vec![".github/workflows/custom-verdict.yml".to_owned()])
     }
 
     fn jobs(&self, run: &Run) -> Result<Vec<Job>, String> {
@@ -84,6 +99,21 @@ impl RunsGitHub for Fake {
         self.writes.borrow_mut().push(format!("cancel {run_id}"));
         Ok(())
     }
+
+    fn rerun(&self, run_id: u64) -> Result<(), String> {
+        self.writes.borrow_mut().push(format!("rerun {run_id}"));
+        if self.advance_on_rerun {
+            let mut runs = self.runs.borrow_mut();
+            let run = runs.get_mut(&run_id).expect("run");
+            run.attempt += 1;
+            run.status = "queued".to_owned();
+            run.conclusion.clear();
+        }
+        if self.lose_rerun_reply {
+            return Err("rerun reply lost".to_owned());
+        }
+        Ok(())
+    }
 }
 
 fn run_of(id: u64, status: &str, conclusion: &str, attempt: u64) -> Run {
@@ -106,13 +136,14 @@ fn job(name: &str, status: &str) -> Job {
     }
 }
 
-/// 1 waits, 2 has a job in progress, 4 was cancelled already, 5 passed,
-/// and 6 waits at an older head.
+/// 1 waits, 2 has a job in progress, 3 is the approval check, 4 was cancelled
+/// already, 5 passed, 6 waits at an older head.
 fn repository() -> Fake {
     let fake = Fake {
         jobs: BTreeMap::from([
             (1, vec![job("lint", "completed"), job("macos", "queued")]),
             (2, vec![job("linux", "queued"), job("macos", "in_progress")]),
+            (3, vec![job("setup", "queued")]),
             (6, vec![job("macos", "queued")]),
         ]),
         ..Fake::default()
@@ -120,6 +151,13 @@ fn repository() -> Fake {
     fake.runs.borrow_mut().extend([
         (1, run_of(1, "queued", "", 2)),
         (2, run_of(2, "in_progress", "", 1)),
+        (
+            3,
+            Run {
+                path: ".github/workflows/custom-verdict.yml".to_owned(),
+                ..run_of(3, "queued", "", 1)
+            },
+        ),
         (4, run_of(4, "completed", "cancelled", 1)),
         (5, run_of(5, "completed", "success", 1)),
         (
@@ -137,10 +175,11 @@ fn args(runs: &[u64]) -> CancelRunsArgs {
     CancelRunsArgs {
         target: "owner/repo#7".to_owned(),
         runs: runs.to_vec(),
-        reason: "the release needs a Mac".to_owned(),
+        reason: Some("the release needs a Mac".to_owned()),
         owner: Some("lead".to_owned()),
         hours: 6,
         allow_started: false,
+        lift: false,
         dry_run: false,
         json: false,
     }
@@ -152,6 +191,18 @@ fn marker() -> Marker {
 
 fn actions(rows: &[Row]) -> Vec<(u64, &str)> {
     rows.iter().map(|row| (row.run_id, row.action)).collect()
+}
+
+#[test]
+fn without_run_ids_only_the_runs_that_wait_are_cancelled() {
+    let fake = repository();
+    let rows = cancel(&fake, 7, &args(&[]), &marker()).expect("rows");
+    assert_eq!(
+        actions(&rows),
+        [(1, "cancelled"), (2, "skipped"), (3, "skipped")]
+    );
+    // The marker comes before the cancel, with the run's own attempt.
+    assert_eq!(*fake.writes.borrow(), ["active 1 attempt 2", "cancel 1"]);
 }
 
 #[test]
@@ -227,7 +278,112 @@ fn a_dry_run_writes_nothing() {
     fake.markers.borrow_mut().insert(4, Ok(marker()));
     let rows = cancel(&fake, 7, &dry(&[1, 4]), &marker()).expect("rows");
     assert_eq!(actions(&rows), [(1, "would_cancel"), (4, "would_mark")]);
+    let rows = lift_all(&fake, 7, &dry(&[])).expect("rows");
+    assert_eq!(actions(&rows), [(4, "would_rerun")]);
     assert!(fake.writes.borrow().is_empty());
+}
+
+#[test]
+fn a_lift_reruns_what_is_still_cancelled_and_ends_the_marker() {
+    let fake = repository();
+    fake.runs.borrow_mut().extend([
+        // Someone re-ran it since; it was cancelled again, not on purpose.
+        (7, run_of(7, "completed", "cancelled", 2)),
+        // GitHub is still cancelling it.
+        (8, run_of(8, "in_progress", "", 1)),
+    ]);
+    let marked = Marker {
+        attempt: 1,
+        ..marker()
+    };
+    let over = Marker {
+        active: false,
+        ..marked.clone()
+    };
+    fake.markers.borrow_mut().extend([
+        (4, Ok(marked.clone())),
+        (5, Ok(over)),
+        (7, Ok(marked.clone())),
+        (8, Ok(marked)),
+    ]);
+    let preview = CancelRunsArgs {
+        dry_run: true,
+        ..args(&[])
+    };
+    let rows = lift_all(&fake, 7, &preview).expect("rows");
+    assert_eq!(
+        actions(&rows),
+        [(4, "would_rerun"), (7, "would_lift"), (8, "failed")]
+    );
+    assert!(fake.writes.borrow().is_empty());
+    let rows = lift_all(&fake, 7, &args(&[])).expect("rows");
+    assert_eq!(actions(&rows), [(4, "rerun"), (7, "lifted"), (8, "failed")]);
+    assert_eq!(
+        *fake.writes.borrow(),
+        ["rerun 4", "lifted 4 attempt 1", "lifted 7 attempt 1"]
+    );
+    // Lifting again, or lifting what was never marked, is an error.
+    let rows = lift_all(&fake, 7, &args(&[4, 1])).expect("rows");
+    assert_eq!(actions(&rows), [(4, "failed"), (1, "failed")]);
+}
+
+#[test]
+fn a_lost_rerun_reply_requires_a_new_attempt_before_lifting() {
+    for advance_on_rerun in [false, true] {
+        let fake = Fake {
+            lose_rerun_reply: true,
+            advance_on_rerun,
+            ..repository()
+        };
+        fake.markers.borrow_mut().insert(4, Ok(marker()));
+        let rows = lift_all(&fake, 7, &args(&[4])).expect("rows");
+        if advance_on_rerun {
+            assert_eq!(actions(&rows), [(4, "rerun")]);
+            assert_eq!(*fake.writes.borrow(), ["rerun 4", "lifted 4 attempt 1"]);
+        } else {
+            assert_eq!(actions(&rows), [(4, "failed")]);
+            assert_eq!(*fake.writes.borrow(), ["rerun 4"]);
+        }
+        assert_eq!(
+            marker::holds(&fake.markers(HEAD).expect("markers"), Some(4)),
+            !advance_on_rerun
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_marker_does_not_authorize_a_rerun() {
+    let fake = repository();
+    let mut found = Markers::new();
+    found.insert(4, Err("garbled".to_owned()));
+    *fake.markers.borrow_mut() = found;
+    let rows = lift_all(&fake, 7, &args(&[])).expect("rows");
+    assert_eq!(actions(&rows), [(4, "failed")]);
+    assert!(fake.writes.borrow().is_empty());
+}
+
+#[test]
+fn bulk_requires_a_queued_job_on_both_reads() {
+    for jobs in [
+        vec![job("CI", "pending")],
+        vec![],
+        vec![job("CI", "completed")],
+    ] {
+        let mut initial = repository();
+        initial.jobs.insert(1, jobs.clone());
+        let rows = cancel(&initial, 7, &args(&[]), &marker()).expect("rows");
+        assert_eq!(actions(&rows)[0], (1, "skipped"));
+        assert!(initial.writes.borrow().is_empty());
+
+        let mut later = repository();
+        later.later_jobs.insert(1, jobs);
+        let rows = cancel(&later, 7, &args(&[]), &marker()).expect("rows");
+        assert_eq!(actions(&rows)[0], (1, "failed"));
+        assert_eq!(
+            *later.writes.borrow(),
+            ["active 1 attempt 2", "lifted 1 attempt 2"]
+        );
+    }
 }
 
 #[test]
@@ -283,7 +439,29 @@ fn an_ambiguous_cancel_retains_the_confirmed_marker_after_restart() {
         rows[0].detail.contains("active marker already exists"),
         "{rows:?}"
     );
+    let rows = lift_all(&restarted, 7, &args(&[1])).expect("rows");
+    assert_eq!(actions(&rows), [(1, "failed")]);
     assert!(restarted.writes.borrow().is_empty());
+}
+
+#[test]
+fn a_lift_refuses_wrong_head_or_older_attempt() {
+    let fake = repository();
+    for run in [
+        Run {
+            head: "b".repeat(40),
+            ..run_of(4, "completed", "cancelled", 2)
+        },
+        run_of(4, "completed", "cancelled", 1),
+    ] {
+        fake.runs.borrow_mut().insert(4, run);
+        let marked = Marker {
+            attempt: 2,
+            ..marker()
+        };
+        assert!(lift(&fake, HEAD, 4, &marked, false).is_err());
+        assert!(fake.writes.borrow().is_empty());
+    }
 }
 
 #[test]

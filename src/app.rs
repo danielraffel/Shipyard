@@ -595,6 +595,7 @@ where
             owner,
             hours,
             allow_started,
+            lift,
             dry_run,
         } => {
             return cancel_runs_cmd::cancel_runs_command(
@@ -605,6 +606,7 @@ where
                     owner,
                     hours,
                     allow_started,
+                    lift,
                     dry_run,
                     json: cli.json,
                 },
