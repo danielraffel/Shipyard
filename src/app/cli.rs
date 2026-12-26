@@ -847,29 +847,36 @@ pub(super) enum Command {
         #[arg(long)]
         push: bool,
     },
-    /// Cancel named workflow runs on a pull request head.
+    /// Cancel workflow runs of a pull request's head on purpose.
     ///
+    /// Nothing re-runs them, counts them red or repairs the pull request for
+    /// them until `--lift` ends it or the head changes.
+    /// Without `--run` it takes every run of the head that waits for a runner.
+    /// A run with a job in progress is refused. See docs/deliberate-cancel.md.
     #[command(name = "cancel-runs")]
     CancelRuns {
         /// The pull request, as OWNER/REPO#NUMBER.
         #[arg(value_name = "OWNER/REPO#N")]
         target: String,
         /// A workflow run of the current head; repeat for several.
-        #[arg(long = "run", required = true, value_name = "RUN_ID")]
+        #[arg(long = "run", value_name = "RUN_ID")]
         runs: Vec<u64>,
         /// Why (no `"` or line breaks). About 40 characters are kept.
-        #[arg(long)]
-        reason: String,
+        #[arg(long, required_unless_present = "lift", conflicts_with = "lift")]
+        reason: Option<String>,
         /// Who cancels: up to 40 letters, digits or `._-/@`. Defaults to
         /// `$SHIPYARD_CLAIM_OWNER`, else `<user>@<host>`.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, value_name = "ID", conflicts_with = "lift")]
         owner: Option<String>,
-        /// Hours to record in the marker, at most 72.
+        /// Hours to record in the marker, at most 72. Use `--lift` to end the cancel.
         #[arg(long = "for", value_name = "HOURS", default_value_t = crate::deliberate_cancel::DEFAULT_HOURS)]
         hours: u32,
         /// Allow a named run with a job in progress.
-        #[arg(long)]
+        #[arg(long, requires = "runs", conflicts_with = "lift")]
         allow_started: bool,
+        /// Lift the marker and rerun a matching cancelled attempt.
+        #[arg(long)]
+        lift: bool,
         /// Print what would be done; write nothing.
         #[arg(long)]
         dry_run: bool,
@@ -5527,7 +5534,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_runs_requires_run_ids_and_a_reason() {
+    fn cancel_runs_takes_a_reason_or_a_lift() {
         let parse = |args: &[&str]| {
             Cli::try_parse_from([&["shipyard", "cancel-runs", "o/r#7"], args].concat())
         };
@@ -5539,9 +5546,13 @@ mod tests {
             panic!("not cancel-runs");
         };
         assert_eq!((runs, hours), (vec![1, 2], 6));
-        assert!(parse(&["--run", "1"]).is_err());
-        assert!(parse(&["--reason", "x"]).is_err());
-        assert!(parse(&["--lift", "--run", "1"]).is_err());
+        assert!(parse(&["--lift", "--run", "1"]).is_ok());
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--lift", "--reason", "x"]).is_err());
+        assert!(parse(&["--lift", "--allow-started"]).is_err());
+        assert!(parse(&["--reason", "x", "--allow-started"]).is_err());
+        let help = parse(&["--help"]).expect_err("display help").to_string();
+        assert!(help.contains("Hours to record in the marker"), "{help}");
     }
 
     #[test]
