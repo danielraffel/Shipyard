@@ -1776,6 +1776,15 @@ pub(super) fn retry_check_observation<T>(
     unreachable!("the final attempt returns")
 }
 
+/// Every commit status of `head_sha`, oldest ones included.
+pub(crate) fn commit_statuses(
+    actions: &GitHubActions,
+    repo: &str,
+    head_sha: &str,
+) -> Result<Vec<StewardCheck>, String> {
+    commit_statuses_for_head_with_deadline(actions, repo, head_sha, None)
+}
+
 pub(super) fn commit_statuses_for_head_with_deadline(
     actions: &GitHubActions,
     repo: &str,

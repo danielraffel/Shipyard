@@ -847,6 +847,33 @@ pub(super) enum Command {
         #[arg(long)]
         push: bool,
     },
+    /// Cancel named workflow runs on a pull request head.
+    ///
+    #[command(name = "cancel-runs")]
+    CancelRuns {
+        /// The pull request, as OWNER/REPO#NUMBER.
+        #[arg(value_name = "OWNER/REPO#N")]
+        target: String,
+        /// A workflow run of the current head; repeat for several.
+        #[arg(long = "run", required = true, value_name = "RUN_ID")]
+        runs: Vec<u64>,
+        /// Why (no `"` or line breaks). About 40 characters are kept.
+        #[arg(long)]
+        reason: String,
+        /// Who cancels: up to 40 letters, digits or `._-/@`. Defaults to
+        /// `$SHIPYARD_CLAIM_OWNER`, else `<user>@<host>`.
+        #[arg(long, value_name = "ID")]
+        owner: Option<String>,
+        /// Hours to record in the marker, at most 72.
+        #[arg(long = "for", value_name = "HOURS", default_value_t = crate::deliberate_cancel::DEFAULT_HOURS)]
+        hours: u32,
+        /// Allow a named run with a job in progress.
+        #[arg(long)]
+        allow_started: bool,
+        /// Print what would be done; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Stop a pull request landing, with a hold the merge steward lifts.
     ///
     /// Adds the `shipyard:hold` label (unless it is already on), turns off
@@ -5497,6 +5524,24 @@ mod tests {
         };
         assert_eq!((pr, push, repo.as_deref()), (12, false, Some("o/r")));
         assert!(Cli::try_parse_from(["shipyard", "apply-derived"]).is_err());
+    }
+
+    #[test]
+    fn cancel_runs_requires_run_ids_and_a_reason() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from([&["shipyard", "cancel-runs", "o/r#7"], args].concat())
+        };
+        let Command::CancelRuns { runs, hours, .. } =
+            parse(&["--run", "1", "--run", "2", "--reason", "x"])
+                .expect("cancel parses")
+                .command
+        else {
+            panic!("not cancel-runs");
+        };
+        assert_eq!((runs, hours), (vec![1, 2], 6));
+        assert!(parse(&["--run", "1"]).is_err());
+        assert!(parse(&["--reason", "x"]).is_err());
+        assert!(parse(&["--lift", "--run", "1"]).is_err());
     }
 
     #[test]
