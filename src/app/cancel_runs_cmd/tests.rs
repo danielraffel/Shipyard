@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use super::*;
 
@@ -20,6 +20,16 @@ enum RerunResponse {
     LostAfterAdvance,
 }
 
+/// What else happens while a marked run is read.
+#[derive(Default, PartialEq)]
+enum Meanwhile {
+    #[default]
+    Nothing,
+    JobStarts,
+    HeadMoves,
+    MarkerChanges,
+}
+
 /// A repository that logs every write, in order.
 #[derive(Default)]
 struct Fake {
@@ -35,10 +45,15 @@ struct Fake {
     lose_mark_reply: bool,
     advance_on_mark: bool,
     rerun_response: RerunResponse,
+    meanwhile: Meanwhile,
+    read_marked: Cell<bool>,
 }
 
 impl RunsGitHub for Fake {
     fn open_head(&self, _number: u64) -> Result<String, String> {
+        if self.meanwhile == Meanwhile::HeadMoves && self.read_marked.get() {
+            return Ok("b".repeat(40));
+        }
         Ok(HEAD.to_owned())
     }
 
@@ -52,6 +67,9 @@ impl RunsGitHub for Fake {
     }
 
     fn run(&self, run_id: u64) -> Result<Run, String> {
+        if marker::holds(&self.markers.borrow(), Some(run_id)) {
+            self.read_marked.set(true);
+        }
         let runs = self.runs.borrow();
         runs.get(&run_id)
             .cloned()
@@ -64,6 +82,9 @@ impl RunsGitHub for Fake {
 
     fn jobs(&self, run: &Run) -> Result<Vec<Job>, String> {
         let run_id = run.id;
+        if self.meanwhile == Meanwhile::JobStarts && self.read_marked.get() {
+            return Ok(vec![job("macos", "in_progress")]);
+        }
         let again = self.read_jobs.borrow().contains(&run_id);
         self.read_jobs.borrow_mut().push(run_id);
         let later = self.later_jobs.get(&run_id).filter(|_| again);
@@ -74,7 +95,13 @@ impl RunsGitHub for Fake {
     }
 
     fn markers(&self, _head: &str) -> Result<Markers, String> {
-        Ok(self.markers.borrow().clone())
+        let mut markers = self.markers.borrow().clone();
+        if self.meanwhile == Meanwhile::MarkerChanges && self.read_marked.get() {
+            for marker in markers.values_mut().flatten() {
+                marker.owner = "someone-else".to_owned();
+            }
+        }
+        Ok(markers)
     }
 
     fn mark(&self, head: &str, run_id: u64, marker: &Marker) -> Result<(), String> {
@@ -260,7 +287,11 @@ fn a_cancel_that_does_not_go_through_leaves_no_active_marker() {
         later_jobs: BTreeMap::from([(1, vec![job("macos", "in_progress")])]),
         ..repository()
     };
-    for fake in [refused, started] {
+    let started_last = Fake {
+        meanwhile: Meanwhile::JobStarts,
+        ..repository()
+    };
+    for fake in [refused, started, started_last] {
         let rows = cancel(&fake, 7, &args(&[1]), &marker()).expect("rows");
         assert_eq!(actions(&rows), [(1, "failed")]);
         assert_eq!(
@@ -364,6 +395,20 @@ fn a_lost_rerun_reply_requires_a_new_attempt_before_lifting() {
             marker::holds(&fake.markers(HEAD).expect("markers"), Some(4)),
             !advance_on_rerun
         );
+    }
+}
+
+#[test]
+fn a_lift_does_not_rerun_after_the_head_or_marker_changed() {
+    for meanwhile in [Meanwhile::HeadMoves, Meanwhile::MarkerChanges] {
+        let fake = Fake {
+            meanwhile,
+            ..repository()
+        };
+        fake.markers.borrow_mut().insert(4, Ok(marker()));
+        let rows = lift_all(&fake, 7, &args(&[4])).expect("rows");
+        assert_eq!(actions(&rows), [(4, "failed")]);
+        assert!(fake.writes.borrow().is_empty());
     }
 }
 
@@ -475,7 +520,7 @@ fn a_lift_refuses_wrong_head_or_older_attempt() {
             attempt: 2,
             ..marker()
         };
-        assert!(lift(&fake, HEAD, 4, &marked, false).is_err());
+        assert!(lift(&fake, 7, HEAD, 4, &marked, false).is_err());
         assert!(fake.writes.borrow().is_empty());
     }
 }

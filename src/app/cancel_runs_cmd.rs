@@ -231,9 +231,6 @@ fn cancel_one(
     }
 
     let recheck = (|| {
-        if !named || !args.allow_started {
-            check_jobs(&github.jobs(run)?)?;
-        }
         let current = refresh()?;
         if current.attempt != run.attempt
             || current.path != run.path
@@ -241,6 +238,10 @@ fn cancel_one(
             || current.completed()
         {
             return Err("workflow run changed before cancellation".to_owned());
+        }
+        // Read last: a job may have started during the calls above.
+        if !named || !args.allow_started {
+            check_jobs(&github.jobs(run)?)?;
         }
         Ok(())
     })();
@@ -263,11 +264,16 @@ fn cancel_one(
     Err(error)
 }
 
-fn lift_marker(github: &dyn RunsGitHub, run: &Run, marker: &Marker) -> Result<(), String> {
+fn same_marker(github: &dyn RunsGitHub, run: &Run, marker: &Marker) -> Result<(), String> {
     let found = github.markers(&run.head)?;
     if !matches!(found.get(&run.id), Some(Ok(found)) if found.render() == marker.render()) {
         return Err("active marker changed".to_owned());
     }
+    Ok(())
+}
+
+fn lift_marker(github: &dyn RunsGitHub, run: &Run, marker: &Marker) -> Result<(), String> {
+    same_marker(github, run, marker)?;
     write_marker(
         github,
         run,
@@ -301,7 +307,7 @@ pub(super) fn lift_all(
         let row = found
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|marker| lift(github, &head, *run_id, marker, args.dry_run));
+            .and_then(|marker| lift(github, number, &head, *run_id, marker, args.dry_run));
         rows.push(row.unwrap_or_else(|error| Row::new(*run_id, "failed", error)));
     }
     Ok(rows)
@@ -309,6 +315,7 @@ pub(super) fn lift_all(
 
 fn lift(
     github: &dyn RunsGitHub,
+    number: u64,
     head: &str,
     run_id: u64,
     marker: &Marker,
@@ -329,6 +336,12 @@ fn lift(
             if rerun { "would_rerun" } else { "would_lift" },
             run.name,
         ));
+    }
+    if rerun {
+        same_marker(github, &run, marker)?;
+        if github.open_head(number)? != head {
+            return Err("pull request head changed".to_owned());
+        }
     }
     if rerun
         && let Err(error) = github.rerun(run_id)
